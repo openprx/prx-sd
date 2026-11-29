@@ -1,3 +1,5 @@
+import "pe"
+
 rule ASPack_Packed
 {
     meta:
@@ -63,13 +65,18 @@ rule PECompact_Packed
         severity = "info"
 
     strings:
-        $pec = "PEC2"
-        $pec2 = "pec"
+        $pec_name = "PECompact2"
         $section = ".petite"
 
     condition:
+        // PECompact names its sections PEC2, PEC2TO, PEC2MO or pec1..pec3.
+        // The old three-letter "pec" anywhere in the file matched words
+        // such as "spec" in every Windows launcher and DLL.
         uint16(0) == 0x5A4D and
-        (1 of them)
+        (
+            $pec_name or $section or
+            for any s in pe.sections : (s.name startswith "PEC2" or s.name startswith "pec")
+        )
 }
 
 rule MPRESS_Packed
