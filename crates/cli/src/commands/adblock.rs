@@ -8,7 +8,6 @@
 //! `sd adblock log`     — show recent blocked entries
 //! `sd adblock add/remove` — manage custom lists
 
-use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -62,8 +61,8 @@ pub fn log_blocked(data_dir: &Path, domain: &str, url: &str, category: &str, sou
         "source": source,
         "action": "blocked",
     });
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{record}");
+    if let Err(e) = prx_sd_realtime::adblock_filter::append_line_no_follow(&path, &record.to_string()) {
+        tracing::warn!(path = %path.display(), "could not write the adblock log: {e}");
     }
 }
 

@@ -496,6 +496,44 @@ fn is_fresh(path: &Path, max_age: Duration) -> bool {
         .is_some_and(|modified| SystemTime::now().duration_since(modified).unwrap_or(Duration::MAX) < max_age)
 }
 
+/// Append `line` and a newline to the log at `path`, creating it when missing.
+///
+/// On Unix the file is opened with `O_NOFOLLOW | O_NONBLOCK`, so a symbolic
+/// link at `path` is not followed and a FIFO does not block the open; the
+/// opened descriptor must then be a regular file. A link, FIFO, device or
+/// directory is skipped with a warning and `Ok(())`: a log line is never
+/// worth failing a command for, and never goes anywhere but a regular file.
+/// Other open or write errors are returned.
+pub fn append_line_no_follow(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
+    }
+    let mut file = match options.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(e) if matches!(e.raw_os_error(), Some(code) if code == nix::errno::Errno::ELOOP as i32 || code == nix::errno::Errno::ENXIO as i32) =>
+        {
+            tracing::warn!(path = %path.display(), "log path is a link or a FIFO, line not written");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.file_type().is_file() {
+        tracing::warn!(path = %path.display(), "log path is not a regular file, line not written");
+        return Ok(());
+    }
+    // One write call, so concurrent appenders do not interleave a line.
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    file.write_all(&bytes)
+}
+
 /// Write `bytes` to `path` without following a link at `path`.
 ///
 /// The bytes go to a new temporary file in the same directory (create-new,
@@ -864,5 +902,53 @@ mod tests {
         assert!(!is_fresh(&link, Duration::from_secs(60)));
         assert!(read_cached_list(&link).is_none());
         assert!(read_cached_list(&real).is_some());
+    }
+
+    #[test]
+    fn append_line_appends_and_creates() {
+        let dir = test_cache_dir();
+        let path = dir.path().join("log.jsonl");
+        append_line_no_follow(&path, "{\"a\":1}").unwrap();
+        append_line_no_follow(&path, "{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}\n{\"a\":2}\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_line_skips_links_fifos_and_devices() {
+        let dir = test_cache_dir();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "keep").unwrap();
+        let dangling = dir.path().join("missing");
+        for target in [&outside, &dangling] {
+            let link = dir.path().join("l");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            append_line_no_follow(&link, "x").unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            std::fs::remove_file(&link).unwrap();
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        assert!(!dangling.exists());
+
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        append_line_no_follow(&fifo, "x").unwrap();
+
+        // A FIFO with a reader is opened, found not to be a regular file, skipped.
+        let _reader = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+                .open(&fifo)
+                .unwrap()
+        };
+        append_line_no_follow(&fifo, "x").unwrap();
+
+        append_line_no_follow(Path::new("/dev/null"), "x").unwrap();
+        assert!(
+            append_line_no_follow(dir.path(), "x").is_err(),
+            "a directory is not a log"
+        );
     }
 }

@@ -768,3 +768,81 @@ deadbeefdeadbeefdeadbeefdeadbeef:512:CVD.Test.Malware-3\n";
         .stdout(predicate::str::contains("ClamAV import complete"))
         .stdout(predicate::str::contains("MD5"));
 }
+
+// ── adblock log: no write through links, FIFOs or devices ───────────────────
+
+/// A data directory whose adblock cache blocks `ads.example.com` without any
+/// network access (fresh cached list, long sync interval).
+fn adblock_data_dir() -> tempfile::TempDir {
+    let dir = setup_data_dir();
+    let ab = dir.path().join("adblock");
+    fs::create_dir_all(ab.join("lists")).unwrap();
+    let config = serde_json::json!({
+        "sources": [{"name": "Local", "url": "https://lists.invalid/l.txt", "category": "Ads", "enabled": true}],
+        "sync_interval_secs": 999_999,
+        "enabled": true
+    });
+    fs::write(ab.join("adblock_config.json"), config.to_string()).unwrap();
+    fs::write(ab.join("lists/Local.txt"), "||ads.example.com^\n").unwrap();
+    dir
+}
+
+fn adblock_check_blocked(dir: &tempfile::TempDir) {
+    sd_cmd()
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "adblock",
+            "check",
+            "ads.example.com",
+        ])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BLOCKED"));
+}
+
+#[test]
+fn adblock_check_appends_to_the_log_and_log_reads_it() {
+    let dir = adblock_data_dir();
+    adblock_check_blocked(&dir);
+    adblock_check_blocked(&dir);
+    let log = fs::read_to_string(dir.path().join("adblock/blocked_log.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    assert!(log.contains("ads.example.com"));
+    sd_cmd()
+        .args(["--data-dir", dir.path().to_str().unwrap(), "adblock", "log"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ads.example.com"));
+}
+
+#[cfg(unix)]
+#[test]
+fn adblock_log_is_not_written_through_a_symlink() {
+    for existing in [true, false] {
+        let dir = adblock_data_dir();
+        let outside = dir.path().join("outside.txt");
+        if existing {
+            fs::write(&outside, "keep").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, dir.path().join("adblock/blocked_log.jsonl")).unwrap();
+        adblock_check_blocked(&dir);
+        if existing {
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+        } else {
+            assert!(!outside.exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn adblock_log_fifo_does_not_hang_the_command() {
+    let dir = adblock_data_dir();
+    let fifo = dir.path().join("adblock/blocked_log.jsonl");
+    // The mkfifo tool is on every Unix; the CLI crate has no nix "fs" feature.
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success());
+    adblock_check_blocked(&dir); // assert_cmd timeout fails the test on a hang
+}
