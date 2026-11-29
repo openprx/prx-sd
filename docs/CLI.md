@@ -480,7 +480,7 @@ sd status
 
 ### `sd tui`
 
-Open the interactive terminal interface: a full-screen view of the engine for local terminals and SSH sessions. It needs an interactive terminal; with standard input or output redirected, or with `TERM=dumb`, it refuses to start (exit code 2) and names the line-oriented commands that cover the same ground (`sd status`, `sd info`, `sd scan --json`, `sd quarantine list`, `sd update`, `sd adblock stats`). Keys `1` to `8` switch screens, `[` and `]` go to the previous and next screen, `q` quits, `Ctrl-C` quits at once, `Ctrl-L` redraws and `Ctrl-Z` suspends (Unix). This version provides the shell; the screens are filled in by later releases.
+Open the interactive terminal interface: a full-screen view of the engine for local terminals and SSH sessions. It needs an interactive terminal; with standard input or output redirected, with `TERM=dumb`, or on a terminal whose settings cannot be read, it refuses to start (exit code 2) and names the line-oriented commands that cover the same ground (`sd status`, `sd info`, `sd scan --json`, `sd quarantine list`, `sd update`, `sd adblock stats`). Keys `1` to `8` switch screens, `[` and `]` go to the previous and next screen, `q` quits, `Ctrl-C` quits at once, `Ctrl-L` redraws and `Ctrl-Z` suspends (Unix). This version provides the shell; the screens are filled in by later releases.
 
 ```bash
 sd tui
@@ -496,7 +496,7 @@ sudo sd tui --data-dir /etc/prx-sd
 | `--lang <TAG>` | Language: `en` or `zh-CN`. Other tags fall back to English with a notice. | from the environment |
 | `--no-color` | No colour; same as setting `NO_COLOR` | off |
 | `--ascii` | ASCII borders and markers only (also chosen when the locale is not UTF-8) | off |
-| `--read-only` | Disable every state-changing action, also as root | off |
+| `--read-only` | Disable every state-changing action, also as root. Nothing is written anywhere: the data directory is not created or set up, and a missing or uninitialised one is reported in the status line. | off |
 
 Language: `--lang`, then `lang` in `tui.json`, then the first non-empty of `LC_ALL`, `LC_MESSAGES` and `LANG`, then the operating system's locale, then English. `zh`, `zh-CN`, `zh-SG` and `zh-Hans` select Simplified Chinese; Traditional Chinese tags (`zh-TW`, `zh-HK`, `zh-MO`, `zh-Hant`) select English.
 
@@ -508,9 +508,11 @@ Preferences are read from `<data-dir>/tui.json` (optional; this version does not
 {"theme": "sublime", "lang": "zh-CN", "transparent_background": false, "color_depth": "auto"}
 ```
 
-`color_depth` is `auto`, `truecolor`, `256` or `16` (useful under tmux with RGB support, which cannot be detected). `transparent_background: true` keeps the terminal's background at every depth. A file that cannot be read is ignored with a notice and left unchanged.
+`color_depth` is `auto`, `truecolor`, `256` or `16` (useful under tmux with RGB support, which cannot be detected). `transparent_background: true` keeps the terminal's background at every depth. A file that cannot be read, is larger than 64 KiB, is a symbolic link (never followed) or is not a regular file is ignored with a notice and left unchanged.
 
-Exit codes: 0 after `q`, 130 after `Ctrl-C`, 128 plus the signal number after `SIGTERM`, `SIGHUP` or `SIGINT`, 2 when it refuses to start, 1 on an error. The terminal is restored in every case.
+Data directory: the terminal checks come first, so a refusal writes nothing. Without `--read-only`, `sd tui` then creates and sets up the data directory on first use, as the other commands do.
+
+Exit codes: 0 after `q`, 130 after `Ctrl-C`, 128 plus the signal number after `SIGTERM` (143), `SIGHUP` (129), `SIGINT` (130) or `SIGQUIT` (131, without a core dump), 2 when it refuses to start, 1 on an error. The terminal is restored in every case; if restoring fails after a signal (the terminal of a closed SSH session), the exit code is still that of the signal. A `SIGTSTP` sent from outside suspends the TUI like `Ctrl-Z`: the terminal is restored, the process stops, and `SIGCONT` (`fg`) re-enters and redraws.
 
 ---
 
