@@ -880,3 +880,80 @@ fn walk_dotdot_reopen_uses_o_path_for_search_only_parent() {
     // One retry descending into `s`, one for the `..` reopen of `s`.
     assert_eq!(retries.get(), 2);
 }
+
+#[test]
+fn stamp_from_statat_equals_stamp_from_metadata() {
+    let (_tmp, base) = base();
+    fs::write(base.join("f"), b"content").unwrap();
+    fs::create_dir(base.join("d")).unwrap();
+    symlink(base.join("f"), base.join("l")).unwrap();
+    let walked = walk(&base, euid()).unwrap();
+    for (name, kind) in [
+        ("f", EntryKind::RegularFile),
+        ("d", EntryKind::Directory),
+        ("l", EntryKind::Symlink),
+    ] {
+        let facts = entry_facts(&walked.deepest, OsStr::new(name)).unwrap().unwrap();
+        let meta = fs::symlink_metadata(base.join(name)).unwrap();
+        assert_eq!(facts.kind, kind, "{name}");
+        assert_eq!(Some(facts.stamp), crate::FileStamp::of(&meta), "{name}");
+        assert_eq!(facts.nlink, std::os::unix::fs::MetadataExt::nlink(&meta), "{name}");
+    }
+    // The stamp of the opened descriptor equals the entry's.
+    let file = open_file_nofollow(&walked.deepest, OsStr::new("f")).unwrap();
+    let facts = entry_facts(&walked.deepest, OsStr::new("f")).unwrap().unwrap();
+    assert_eq!(crate::FileStamp::of(&file.metadata().unwrap()), Some(facts.stamp));
+    assert_eq!(entry_facts(&walked.deepest, OsStr::new("missing")).unwrap(), None);
+}
+
+#[test]
+fn open_file_nofollow_refuses_link_and_opens_fifo_without_blocking() {
+    let (_tmp, base) = base();
+    fs::write(base.join("f"), b"content").unwrap();
+    symlink(base.join("f"), base.join("l")).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(base.join("fifo"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir_path = base;
+    std::thread::spawn(move || {
+        let dir = walk(&dir_path, effective_uid()).unwrap().deepest;
+        let link = matches!(open_file_nofollow(&dir, OsStr::new("l")), Err(OpenFileError::Symlink));
+        let missing = matches!(
+            open_file_nofollow(&dir, OsStr::new("none")),
+            Err(OpenFileError::Missing)
+        );
+        let fifo = open_file_nofollow(&dir, OsStr::new("fifo"))
+            .map(|f| std::os::unix::fs::FileTypeExt::is_fifo(&f.metadata().unwrap().file_type()));
+        let _ = tx.send((link, missing, fifo.ok()));
+    });
+    let (link, missing, fifo) = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("open of a FIFO blocked");
+    assert!(link, "a link at the name is refused");
+    assert!(missing);
+    assert_eq!(
+        fifo,
+        Some(true),
+        "the FIFO is opened without blocking; the caller checks its type"
+    );
+}
+
+#[test]
+fn list_names_reads_through_the_descriptor() {
+    let (_tmp, base) = base();
+    fs::create_dir(base.join("d")).unwrap();
+    fs::write(base.join("d").join("a"), b"").unwrap();
+    fs::write(base.join("d").join("b"), b"").unwrap();
+    let dir = walk(&base.join("d"), euid()).unwrap().deepest;
+    // The path now names another directory; the listing still comes from
+    // the held one.
+    fs::rename(base.join("d"), base.join("moved")).unwrap();
+    fs::create_dir(base.join("d")).unwrap();
+    fs::write(base.join("d").join("decoy"), b"").unwrap();
+    let mut names = list_names(&dir).unwrap();
+    names.sort();
+    assert_eq!(names, vec![OsString::from("a"), OsString::from("b")]);
+}

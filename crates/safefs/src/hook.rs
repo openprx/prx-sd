@@ -31,6 +31,10 @@ pub enum Hook {
     BeforePathRetry,
     /// A restore target was resolved; nothing has been created yet.
     AfterResolve,
+    /// `create_missing_dirs` is about to call `mkdirat` for the `n`th
+    /// missing directory (counted from 0): another process can still take
+    /// the name, which the call then sees as `EEXIST`.
+    BeforeMkdir(usize),
     /// `mkdirat` for the `n`th missing directory (counted from 0) either
     /// created it or found the name taken (`EEXIST`); the directory has not
     /// been opened yet.
@@ -52,6 +56,12 @@ pub enum Hook {
     /// `ops::remove_regular_file` checked the entry and is about to unlink
     /// it.
     RemoveBeforeUnlink,
+    /// A quarantine add read the whole source file from its descriptor;
+    /// nothing is written to the vault yet.
+    AddAfterRead,
+    /// A quarantine add wrote the vault entry and is about to check the
+    /// source entry again and unlink it.
+    AddBeforeUnlink,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

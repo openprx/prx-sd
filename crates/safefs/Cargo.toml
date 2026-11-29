@@ -11,6 +11,12 @@ repository.workspace = true
 # of dependent crates can pause an operation at a fixed point. Only ever
 # enabled from a `[dev-dependencies]` entry; release builds never carry it.
 test-hooks = []
+# Serialize and Deserialize for `FileStamp`, for crates that carry a stamp in
+# their own serialised types (design 14.2 item 1).
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["std", "fs", "process"] }

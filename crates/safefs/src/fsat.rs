@@ -88,6 +88,7 @@ use rustix::io::Errno;
 use crate::error::{LinkInfo, SymlinkReason};
 use crate::hook::{Hook, hook};
 use crate::mount::fd_mount_trusted;
+use crate::stamp::FileStamp;
 
 /// Most symbolic links one walk follows.
 pub const MAX_LINKS: usize = 40;
@@ -276,6 +277,14 @@ impl Dir {
     /// [`dir_trusted`] for the effective uid of the walk.
     pub const fn trusted(&self) -> bool {
         self.info.trusted
+    }
+
+    /// A second descriptor for the same directory, with the same facts.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            info: self.info,
+        })
     }
 }
 
@@ -908,6 +917,7 @@ fn create_level(
         tracing::warn!(path = %at.display(), check = why, "directory at a missing name refused");
         CreateError::Changed { at: at.to_path_buf() }
     };
+    hook(Hook::BeforeMkdir(index)).map_err(io)?;
     let made = make_dir(parent, name).map_err(io)?;
     hook(Hook::AfterMkdir(index)).map_err(io)?;
     if made {
@@ -944,6 +954,11 @@ impl Created {
     /// The levels below the deepest existing directory, outermost first.
     pub fn levels(&self) -> &[Level] {
         &self.levels
+    }
+
+    /// Keep everything that was created and take the final directory.
+    pub fn into_dir(self) -> Dir {
+        self.dir
     }
 
     /// Undo after a failure (design 13.3 item 5): remove `file` (its name in
@@ -1142,6 +1157,147 @@ pub fn sync_dir(dir: &Dir) -> io::Result<()> {
 /// Number of links of an open file.
 pub fn link_count(file: &File) -> io::Result<u64> {
     file.metadata().map(|m| m.nlink())
+}
+
+/// [`FileStamp`] of a `statat` or `fstat` result, converted field by field
+/// exactly as `std`'s `MetadataExt` converts the same `struct stat` on this
+/// platform, so that a stamp taken through `std` equals one taken here (test
+/// `stamp_from_statat_equals_stamp_from_metadata`). On macOS `st_dev` is a
+/// signed 32-bit value that `std` widens with `as u64`; the same cast is used.
+#[allow(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_lossless,
+    clippy::unnecessary_cast
+)] // the integer types of `struct stat` differ by platform; these are std's casts
+pub(crate) const fn stamp_of_stat(st: &Stat) -> FileStamp {
+    FileStamp {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        size: st.st_size as u64,
+        ctime_sec: st.st_ctime as i64,
+        ctime_nsec: st.st_ctime_nsec as i64,
+    }
+}
+
+#[allow(clippy::cast_lossless, clippy::unnecessary_cast)] // `st_nlink` is u16, u32 or u64 by platform
+const fn nlink_of(st: &Stat) -> u64 {
+    st.st_nlink as u64
+}
+
+/// What `statat(dir, name, AT_SYMLINK_NOFOLLOW)` reports about an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryFacts {
+    /// The entry's type (a link is not followed).
+    pub kind: EntryKind,
+    /// Device, inode, size and change time of the entry itself.
+    pub stamp: FileStamp,
+    /// Number of names of the entry.
+    pub nlink: u64,
+}
+
+/// `statat(dir, name, AT_SYMLINK_NOFOLLOW)`: `None` when the name does not
+/// exist.
+pub fn entry_facts(dir: &Dir, name: &OsStr) -> io::Result<Option<EntryFacts>> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(EntryFacts {
+            kind: kind_of(&stat),
+            stamp: stamp_of_stat(&stat),
+            nlink: nlink_of(&stat),
+        })),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Why [`open_file_nofollow`] returned no descriptor.
+#[derive(Debug)]
+pub enum OpenFileError {
+    /// The name is a symbolic link; it was not followed.
+    Symlink,
+    /// The name does not exist.
+    Missing,
+    /// Any other error.
+    Io(io::Error),
+}
+
+impl fmt::Display for OpenFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Symlink => f.write_str("symbolic link not followed"),
+            Self::Missing => f.write_str("not found"),
+            Self::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for OpenFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Symlink | Self::Missing => None,
+        }
+    }
+}
+
+/// Open the entry `name` in `dir` for reading with `O_NOFOLLOW | O_NONBLOCK |
+/// O_NOCTTY` (design 2.3 "open source", 2.7).
+///
+/// A symbolic link at the name is never followed. `O_NONBLOCK` makes the open
+/// of a FIFO return at once instead of waiting for a writer, so a FIFO put at
+/// the name cannot hang the caller. The entry can be of any type: the caller
+/// checks the type on the returned descriptor (`file.metadata()`), never with
+/// a lookup before the open.
+pub fn open_file_nofollow(dir: &Dir, name: &OsStr) -> Result<File, OpenFileError> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(File::from(fd)),
+        Err(Errno::LOOP) => Err(OpenFileError::Symlink),
+        Err(Errno::NOENT) => Err(OpenFileError::Missing),
+        Err(e) => Err(OpenFileError::Io(e.into())),
+    }
+}
+
+/// `unlinkat(dir, name)` for a name that is not a directory.
+///
+/// The caller decides beforehand, relative to the same `dir`, that the entry
+/// is the one to remove (for example with [`entry_facts`] against a held
+/// descriptor); a swap in between can only remove a name in `dir`, never
+/// another file's data.
+pub fn unlink_file(dir: &Dir, name: &OsStr) -> io::Result<()> {
+    rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(io::Error::from)
+}
+
+/// Free and total space of the file system holding a directory, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeSpace {
+    /// Bytes available to unprivileged users (`f_bavail * f_frsize`).
+    pub available: u64,
+    /// Size of the file system (`f_blocks * f_frsize`).
+    pub total: u64,
+}
+
+/// `fstatvfs` of `dir`, as [`FreeSpace`].
+pub fn free_space(dir: &Dir) -> io::Result<FreeSpace> {
+    let vfs = rustix::fs::fstatvfs(dir)?;
+    Ok(FreeSpace {
+        available: vfs.f_bavail.saturating_mul(vfs.f_frsize),
+        total: vfs.f_blocks.saturating_mul(vfs.f_frsize),
+    })
+}
+
+/// The names in a directory, read through its descriptor (`.` and `..`
+/// left out).
+pub fn list_names(dir: &Dir) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let n = entry.file_name().to_bytes();
+        if n != b"." && n != b".." {
+            names.push(OsStr::from_bytes(n).to_os_string());
+        }
+    }
+    Ok(names)
 }
 
 /// The effective uid of this process.

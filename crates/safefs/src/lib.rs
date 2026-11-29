@@ -15,7 +15,7 @@
 //! and whenever the link is dangling, the walk refuses. See [`fsat`] for the
 //! rules and the residual risks.
 //!
-//! [`ops`] and [`error`] exist on every platform: other crates call the
+//! [`ops`], [`error`] and [`stamp`] exist on every platform: other crates call the
 //! helpers in [`ops`] instead of path-based `std::fs` functions. The walker,
 //! the mount check and the hooks are Unix only; on other platforms [`ops`]
 //! is implemented with path-based calls and is not hardened.
@@ -34,3 +34,6 @@ pub mod hook;
 #[cfg(unix)]
 pub mod mount;
 pub mod ops;
+pub mod stamp;
+
+pub use stamp::FileStamp;
