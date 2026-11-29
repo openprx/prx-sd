@@ -18,7 +18,11 @@ pub enum Refusal {
     SystemDirectory,
     /// The path contains a `..` component.
     ParentDirComponent,
-    /// The path is, or resolves through, a symbolic link that is not followed.
+    /// The path is, or resolves through, a symbolic link that is not
+    /// followed: in a directory that is not trusted (writable by someone other
+    /// than its owner, owned by someone other than root or the caller, or on a
+    /// `nosuid`, FUSE or ownership-ignoring file system), dangling, or the
+    /// target itself.
     Symlink,
     /// The path is not a regular file.
     NotARegularFile,
@@ -28,6 +32,9 @@ pub enum Refusal {
     ArchiveEntryLink,
     /// An archive is larger than allowed.
     ArchiveTooLarge,
+    /// A path component or the target changed during the operation; nothing
+    /// was written or removed outside the walked directories.
+    TargetChanged,
 }
 
 impl fmt::Display for Refusal {
@@ -40,6 +47,7 @@ impl fmt::Display for Refusal {
             Self::ArchiveEntryEscapes => "archive entry escapes the target",
             Self::ArchiveEntryLink => "archive entry is a link",
             Self::ArchiveTooLarge => "archive too large",
+            Self::TargetChanged => "the target changed during the operation",
         })
     }
 }
@@ -309,6 +317,7 @@ mod tests {
             serde_json::to_value(Refusal::SystemDirectory).unwrap(),
             "system_directory"
         );
+        assert_eq!(serde_json::to_value(Refusal::TargetChanged).unwrap(), "target_changed");
         assert_eq!(
             serde_json::to_value(Operation::ModifyHostsFile).unwrap(),
             "modify_hosts_file"

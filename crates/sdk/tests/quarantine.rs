@@ -212,6 +212,54 @@ async fn restore_creates_missing_parent_directories() {
     assert_eq!(fs::read(&target).unwrap(), PAYLOAD);
 }
 
+/// A symbolic link in a directory others can write is never followed, even
+/// when it points to a directory the caller could write to: the link could
+/// be swapped at any time by whoever can write the parent.
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_refuses_symlink_in_world_writable_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, sdk) = common::sdk();
+    let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    let shared = tmp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let victim = tmp.path().join("victim");
+    fs::create_dir(&victim).unwrap();
+    std::os::unix::fs::symlink(&victim, shared.join("link")).unwrap();
+
+    for target in [
+        shared.join("link").join("x.bin"),
+        shared.join("link").join("new").join("x.bin"),
+    ] {
+        let err = sdk
+            .quarantine_restore(id, RestoreTarget::Path(target.clone()), true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SdkError::Refused {
+                    reason: Refusal::Symlink,
+                    ..
+                }
+            ),
+            "{}: {err:?}",
+            target.display()
+        );
+    }
+    assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 1, "entry must stay");
+
+    // Plain descent into the same directory works.
+    let written = sdk
+        .quarantine_restore(id, RestoreTarget::Path(shared.join("x.bin")), false)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(written.as_path()).unwrap(), PAYLOAD);
+}
+
 #[tokio::test]
 async fn resolve_prefix_ambiguous_and_not_found() {
     let (tmp, sdk) = common::sdk();

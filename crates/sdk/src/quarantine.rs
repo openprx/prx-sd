@@ -224,7 +224,8 @@ fn map_restore_error(err: &anyhow::Error, requested: &Path) -> SdkError {
     match denied {
         RestoreDenied::ParentDirComponent { .. } => refused(Refusal::ParentDirComponent),
         RestoreDenied::SystemDirectory { .. } => refused(Refusal::SystemDirectory),
-        RestoreDenied::Symlink { .. } | RestoreDenied::TargetChanged { .. } => refused(Refusal::Symlink),
+        RestoreDenied::Symlink { .. } => refused(Refusal::Symlink),
+        RestoreDenied::TargetChanged { .. } => refused(Refusal::TargetChanged),
         RestoreDenied::NotARegularFile { .. } => refused(Refusal::NotARegularFile),
         RestoreDenied::AlreadyExists { path } => SdkError::AlreadyExists {
             path: SdkPath::from(path.as_path()),
@@ -232,6 +233,10 @@ fn map_restore_error(err: &anyhow::Error, requested: &Path) -> SdkError {
         RestoreDenied::NoFileName { .. } | RestoreDenied::RelativePath { .. } => {
             SdkError::invalid("restore target", denied.to_string())
         }
+        RestoreDenied::UnsupportedPlatform { .. } => SdkError::NotSupported {
+            what: "quarantine restore",
+            hint: "restore is not available on Windows in this version; the file stays in the vault".to_string(),
+        },
         _ => SdkError::Engine {
             context: "failed to restore".to_string(),
             message: denied.to_string(),
@@ -340,17 +345,22 @@ impl Sdk {
         blocking(move || add_blocking(&dir, &path, &threat_name)).await
     }
 
-    /// Restore an entry and remove it from the vault. Returns the path the
-    /// file was written to.
+    /// Restore an entry and remove it from the vault. Returns the physical
+    /// path the file was written to.
     ///
-    /// Refuses a relative target, including a relative original path from old
-    /// metadata ([`SdkError::InvalidInput`]), a target with a `..` component, a
-    /// target in a system directory,
-    /// a symbolic link or non-regular file at the target, and an existing file
+    /// The target is resolved once, component by component from `/` with
+    /// directory descriptors; a symbolic link is followed only in a trusted
+    /// directory ([`Refusal::Symlink`]). Refuses a relative target, including
+    /// a relative original path from old metadata ([`SdkError::InvalidInput`]),
+    /// a target with a `..` component, a target in a system directory, a
+    /// symbolic link or non-regular file at the target, and an existing file
     /// unless `overwrite` is set ([`SdkError::AlreadyExists`]), all before
-    /// anything is written. Creates missing parent directories. If the entry
-    /// cannot be removed after the restore, returns [`SdkError::Io`] naming the
-    /// restored path.
+    /// anything is decrypted or created. Creates missing parent directories
+    /// with mode `0700` and the file with mode `0600`. A race detected while
+    /// writing returns [`Refusal::TargetChanged`]; only what this call created
+    /// is removed and the entry stays in the vault. On Windows every restore
+    /// returns [`SdkError::NotSupported`]. If the entry cannot be removed
+    /// after the restore, returns [`SdkError::Io`] naming the restored path.
     pub async fn quarantine_restore(
         &self,
         id: QuarantineId,
@@ -458,6 +468,41 @@ mod tests {
         assert_eq!(resolve_in(&entries, "12345678-9a").unwrap().as_uuid(), &id);
         assert_eq!(resolve_in(&entries, "123456789ABC").unwrap().as_uuid(), &id);
         assert!(matches!(resolve_in(&entries, "9abc"), Err(SdkError::NotFound { .. })));
+    }
+
+    #[test]
+    fn restore_error_maps_target_changed() {
+        let requested = Path::new("/home/u/x");
+        let raced = anyhow::Error::new(RestoreDenied::TargetChanged {
+            path: PathBuf::from("/home/u/new"),
+        });
+        match map_restore_error(&raced, requested) {
+            SdkError::Refused {
+                reason: Refusal::TargetChanged,
+                path,
+            } => assert_eq!(path, Some(SdkPath::from(Path::new("/home/u/new")))),
+            other => panic!("{other:?}"),
+        }
+        let link = anyhow::Error::new(RestoreDenied::Symlink {
+            path: PathBuf::from("/tmp/l"),
+        });
+        assert!(matches!(
+            map_restore_error(&link, requested),
+            SdkError::Refused {
+                reason: Refusal::Symlink,
+                ..
+            }
+        ));
+        let windows = anyhow::Error::new(RestoreDenied::UnsupportedPlatform {
+            path: requested.to_path_buf(),
+        });
+        match map_restore_error(&windows, requested) {
+            SdkError::NotSupported { what, hint } => {
+                assert_eq!(what, "quarantine restore");
+                assert!(hint.contains("Windows"), "{hint}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
