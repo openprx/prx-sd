@@ -215,6 +215,21 @@ sd quarantine stats
 | `delete-all` | Delete all quarantined files (`--yes` to skip confirmation) |
 | `stats` | Show quarantine statistics |
 
+#### When a detected file is not quarantined
+
+Automatic quarantine (`sd scan --auto-quarantine`, `sd scan-usb --auto-quarantine`, the daemon, `--remediate`) moves a file into the vault only when it can do so safely. Otherwise the file is left where it is, the refusal is printed next to the finding (the daemon logs it and records the threat in the audit log with a failed `Quarantined` action), and nothing is retried with another method. A file is not quarantined when:
+
+- it is a symbolic link, or a symbolic link on its path is in a directory that someone other than root or you can change (or is on a removable, FUSE or `nosuid` file system), or the link is dangling;
+- it is not a regular file (a FIFO, a device, a directory);
+- the path contains `..`;
+- running as root, the file has other hard links and its directory is not owned by the file's owner or can be written by other users (for example a hard link in `/tmp`);
+- it changed or was replaced while it was being quarantined;
+- the vault's file system would fall below 5 % free space (at most 1 GiB is kept free).
+
+When a quarantined file has other hard links, only the detected name is removed; the output and the log say how many other names remain, and its content stays on disk under them.
+
+The vault directory is created with mode `0700` and its key with mode `0600`. `sd daemon` and `sd monitor` open the vault once at start and log an error naming the path when it cannot be opened (for example when the data directory path runs through a symbolic link in a directory other users can write); detection continues. On Windows, quarantine uses path-based file operations that are not hardened against junction or reparse-point swaps.
+
 ---
 
 ## Signature Database
