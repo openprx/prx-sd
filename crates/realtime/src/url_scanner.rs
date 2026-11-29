@@ -141,15 +141,15 @@ impl UrlScanner {
                     continue;
                 }
                 // Also check domain extraction from the URL against the IOC domain list.
-                if let Some(domain) = extract_domain_from_url(&lower) {
-                    if filter.check_domain(&domain) {
-                        malicious_urls.push(MaliciousUrl {
-                            url: url.clone(),
-                            reason: format!("domain '{domain}' found in IOC blocklist"),
-                        });
-                        score = score.saturating_add(25);
-                        continue;
-                    }
+                if let Some(domain) = extract_domain_from_url(&lower)
+                    && filter.check_domain(&domain)
+                {
+                    malicious_urls.push(MaliciousUrl {
+                        url: url.clone(),
+                        reason: format!("domain '{domain}' found in IOC blocklist"),
+                    });
+                    score = score.saturating_add(25);
+                    continue;
                 }
             }
 

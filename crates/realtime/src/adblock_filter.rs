@@ -367,7 +367,7 @@ impl AdblockFilterManager {
 
         AdblockResult {
             blocked: result.matched,
-            filter_name: result.filter.as_ref().map(|f| format!("{f:?}")).unwrap_or_default(),
+            filter_name: result.filter.as_ref().map_or_default(|f| format!("{f:?}")),
             matched_rule: result.filter.map(|f| format!("{f:?}")),
             important: result.important,
             category: if result.matched {
@@ -434,8 +434,7 @@ fn is_fresh(path: &Path, max_age: Duration) -> bool {
     path.exists()
         && std::fs::metadata(path)
             .and_then(|m| m.modified())
-            .map(|modified| SystemTime::now().duration_since(modified).unwrap_or(Duration::MAX) < max_age)
-            .unwrap_or(false)
+            .is_ok_and(|modified| SystemTime::now().duration_since(modified).unwrap_or(Duration::MAX) < max_age)
 }
 
 fn download_list(url: &str) -> Result<String> {

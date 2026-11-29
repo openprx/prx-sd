@@ -465,9 +465,7 @@ fn parse_single_audit_line(line: &str) -> Option<AuditEvent> {
     let pid: u32 = pid_str.parse().ok().unwrap_or(0);
 
     let syscall = extract_field(line, "syscall=").unwrap_or_default();
-    let exe = extract_field(line, "exe=")
-        .map(|s| s.trim_matches('"').to_string())
-        .unwrap_or_default();
+    let exe = extract_field(line, "exe=").map_or_default(|s| s.trim_matches('"').to_string());
 
     // Collect all key=value pairs
     let mut fields = HashMap::new();
@@ -566,7 +564,7 @@ pub fn check_sensitive_file_access(pid: u32, sensitive_paths: &[String]) -> Vec<
 
         for sp in sensitive_paths {
             if link_str.starts_with(sp.as_str()) {
-                accessed.push(link_str.clone());
+                accessed.push(link_str);
                 break;
             }
         }
@@ -589,7 +587,7 @@ mod tests {
         assert_eq!(cfg.score_threshold_suspicious, 30);
         assert_eq!(cfg.score_threshold_malicious, 60);
         assert!(cfg.poll_interval_ms > 0);
-        assert!(!cfg.sensitive_paths.is_empty());
+        assert_ne!(cfg.sensitive_paths, [] as [String; 0]);
     }
 
     #[test]
@@ -753,7 +751,7 @@ type=SYSCALL msg=audit(1700000001.456:789): arch=c000003e syscall=42 success=yes
     #[test]
     fn parse_audit_events_missing_file() {
         let events = parse_audit_events(Path::new("/nonexistent/audit.log"));
-        assert!(events.is_empty());
+        assert_eq!(events, [] as [AuditEvent; 0]);
     }
 
     #[test]

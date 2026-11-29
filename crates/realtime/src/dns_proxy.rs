@@ -169,10 +169,10 @@ impl DnsProxy {
                 }
             };
 
-            if !response.is_empty() {
-                if let Err(e) = socket.send_to(&response, src) {
-                    tracing::warn!(error = %e, "send_to failed");
-                }
+            if !response.is_empty()
+                && let Err(e) = socket.send_to(&response, src)
+            {
+                tracing::warn!(error = %e, "send_to failed");
             }
 
             // Write log entry
@@ -187,10 +187,10 @@ impl DnsProxy {
     /// Returns `(blocked, reason)`.
     fn check_domain(&self, domain: &str) -> (bool, Option<BlockReason>) {
         // 1. Adblock (fast, 173K rules)
-        if let Some(ref adblock) = self.adblock {
-            if adblock.check_domain(domain) {
-                return (true, Some(BlockReason::Adblock));
-            }
+        if let Some(ref adblock) = self.adblock
+            && adblock.check_domain(domain)
+        {
+            return (true, Some(BlockReason::Adblock));
         }
 
         // 2. DNS custom blocklist
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn test_blocked_response_too_short() {
         let resp = build_blocked_response(&[0u8; 5]);
-        assert!(resp.is_empty());
+        assert_eq!(resp, [] as [u8; 0]);
     }
 
     #[test]

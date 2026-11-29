@@ -9,6 +9,8 @@ use crate::event::FileEvent;
 /// Trait for file system monitors that watch paths and emit file events.
 ///
 /// Implementations must be safe to share across threads (`Send + Sync`).
+// The `#[must_use]` that `async_trait` emits on the boxed futures trips `double_must_use` on some clippy versions.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait FileSystemMonitor: Send + Sync {
     /// Start monitoring the given paths for file system events.

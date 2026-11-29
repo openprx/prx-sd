@@ -184,10 +184,10 @@ impl ProtectedDirsEnforcer {
 
         // Check binary path whitelist.
         let binary_path = process_binary_from_pid(pid);
-        if let Some(bin) = &binary_path {
-            if self.config.allowed_binaries.contains(bin) {
-                return ProtectionVerdict::Allowed;
-            }
+        if let Some(bin) = &binary_path
+            && self.config.allowed_binaries.contains(bin)
+        {
+            return ProtectionVerdict::Allowed;
         }
 
         let matched_dir = self
@@ -195,8 +195,7 @@ impl ProtectedDirsEnforcer {
             .protected_paths
             .iter()
             .find(|p| path.starts_with(p))
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+            .map_or_default(|p| p.display().to_string());
 
         ProtectionVerdict::Blocked {
             path: path.to_path_buf(),
@@ -260,12 +259,11 @@ fn process_name_from_pid(pid: u32) -> String {
         if let Ok(output) = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !name.is_empty() {
-                    return name;
-                }
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
             }
         }
     }
@@ -290,12 +288,11 @@ fn process_binary_from_pid(pid: u32) -> Option<PathBuf> {
         if let Ok(output) = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(PathBuf::from(path));
-                }
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
             }
         }
     }
