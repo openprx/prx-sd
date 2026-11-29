@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -12,6 +14,21 @@ use crate::engine::ScanEngine;
 use crate::magic;
 use crate::result::{DetectionType, ScanResult, ThreatLevel};
 use crate::virustotal::VtVerdict;
+
+/// One file scanned by [`ScanEngine::scan_directory_with`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ScannedFile<'a> {
+    /// Position of the file in walk order, `0..planned`.
+    pub index: usize,
+    /// Path of the file as walked.
+    pub path: &'a Path,
+    /// The scan result, or why the file could not be scanned (for example it
+    /// could not be read).
+    pub outcome: Result<ScanResult>,
+    /// Wall-clock time spent on this file, in milliseconds.
+    pub elapsed_ms: u64,
+}
 
 impl ScanEngine {
     /// Scan a single file through the full detection pipeline.
@@ -114,17 +131,88 @@ impl ScanEngine {
     /// Recursively scan every file under `dir`, returning results for all files
     /// (including clean ones).
     ///
-    /// Uses `walkdir` for traversal and `rayon` for parallel scanning.
+    /// Uses `walkdir` for traversal and `rayon` for parallel scanning. A thin
+    /// wrapper over [`ScanEngine::scan_directory_with`]: results come back in
+    /// walk order, and a file that fails to scan yields a clean result whose
+    /// details start with `scan error:`.
     pub fn scan_directory(&self, dir: &Path) -> Vec<ScanResult> {
-        let entries: Vec<_> = WalkDir::new(dir)
-            .follow_links(false)
+        let slots: OnceLock<Vec<OnceLock<ScanResult>>> = OnceLock::new();
+        let never = AtomicBool::new(false);
+        self.scan_directory_with(
+            dir,
+            None,
+            &never,
+            |count| {
+                let _ = slots.set((0..count).map(|_| OnceLock::new()).collect());
+            },
+            |file| {
+                let result = match file.outcome {
+                    Ok(result) => result,
+                    Err(err) => {
+                        let mut r = ScanResult::clean(file.path, file.elapsed_ms);
+                        r.details.push(format!("scan error: {err}"));
+                        r
+                    }
+                };
+                if let Some(slot) = slots.get().and_then(|s| s.get(file.index)) {
+                    let _ = slot.set(result);
+                }
+            },
+        );
+        slots
+            .into_inner()
+            .unwrap_or_default()
             .into_iter()
+            .filter_map(OnceLock::into_inner)
+            .collect()
+    }
+
+    /// Scan every file under `root` with a progress and cancellation hook.
+    ///
+    /// Walks like [`ScanEngine::scan_directory`]: `walkdir` without following
+    /// symbolic links below the root, regular files only, the configured
+    /// exclusions applied, then a `rayon` pool sized by `scan_threads`. A
+    /// `root` that is a regular file yields that one file. `max_depth` limits
+    /// the walk (`Some(1)`: the directory's own entries only; `None`: no
+    /// limit).
+    ///
+    /// `on_planned` is called once, after the walk and before any file is
+    /// scanned, with the number of files that will be scanned. `sink` is
+    /// called once per scanned file, from the pool's threads, in no
+    /// particular order; [`ScannedFile::index`] is the file's position in
+    /// walk order (`0..planned`). `cancel` is checked during the walk and
+    /// before each file: once it is set no further file is started, files
+    /// already being scanned finish and reach `sink`, and the method returns.
+    /// Files skipped by cancellation never reach `sink`.
+    ///
+    /// The method blocks until every started file has reached `sink`; a
+    /// `sink` that blocks (for example on a bounded channel) holds back the
+    /// pool accordingly.
+    pub fn scan_directory_with<P, S>(
+        &self,
+        root: &Path,
+        max_depth: Option<usize>,
+        cancel: &AtomicBool,
+        on_planned: P,
+        sink: S,
+    ) where
+        P: FnOnce(usize),
+        S: Fn(ScannedFile<'_>) + Sync,
+    {
+        let mut walker = WalkDir::new(root).follow_links(false);
+        if let Some(depth) = max_depth {
+            walker = walker.max_depth(depth);
+        }
+        let entries: Vec<_> = walker
+            .into_iter()
+            .take_while(|_| !cancel.load(Ordering::Relaxed))
             .filter_map(std::result::Result::ok)
             .filter(|e| e.file_type().is_file())
             .filter(|e| !self.config.is_excluded(e.path()))
             .collect();
 
-        debug!(count = entries.len(), dir = %dir.display(), "scanning directory");
+        debug!(count = entries.len(), dir = %root.display(), "scanning directory");
+        on_planned(entries.len());
 
         // Build a custom thread pool with the configured parallelism.
         let pool = match rayon::ThreadPoolBuilder::new()
@@ -141,40 +229,43 @@ impl ScanEngine {
                             error = %e2,
                             "failed to build even a default rayon pool"
                         );
-                        // Return error results for all entries instead of panicking.
-                        return entries
-                            .iter()
-                            .map(|entry| {
-                                let mut r = ScanResult::clean(entry.path(), 0);
-                                r.details
-                                    .push(format!("scan error: failed to create thread pool: {e2}"));
-                                r
-                            })
-                            .collect();
+                        // Report an error for every entry instead of panicking.
+                        for (index, entry) in entries.iter().enumerate() {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            sink(ScannedFile {
+                                index,
+                                path: entry.path(),
+                                outcome: Err(anyhow::anyhow!("failed to create thread pool: {e2}")),
+                                elapsed_ms: 0,
+                            });
+                        }
+                        return;
                     }
                 }
             }
         };
 
         pool.install(|| {
-            entries
-                .par_iter()
-                .map(|entry| {
-                    let path = entry.path();
-                    let start = Instant::now();
-
-                    match self.scan_file_sync(path) {
-                        Ok(result) => result,
-                        Err(err) => {
-                            error!(path = %path.display(), error = %err, "scan failed");
-                            let mut r = ScanResult::clean(path, elapsed_ms(&start));
-                            r.details.push(format!("scan error: {err}"));
-                            r
-                        }
-                    }
-                })
-                .collect()
-        })
+            entries.par_iter().enumerate().for_each(|(index, entry)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let path = entry.path();
+                let start = Instant::now();
+                let outcome = self.scan_file_sync(path);
+                if let Err(err) = &outcome {
+                    error!(path = %path.display(), error = %err, "scan failed");
+                }
+                sink(ScannedFile {
+                    index,
+                    path,
+                    outcome,
+                    elapsed_ms: elapsed_ms(&start),
+                });
+            });
+        });
     }
 
     // ---- internal helpers -------------------------------------------------------
@@ -305,6 +396,7 @@ mod tests {
     use crate::config::ScanConfig;
     use crate::engine::ScanEngine;
     use crate::result::ThreatLevel;
+    use std::path::PathBuf;
 
     /// Create a minimal `ScanEngine` backed by a temporary directory.
     fn setup_test_engine() -> (tempfile::TempDir, ScanEngine) {
@@ -536,6 +628,158 @@ mod tests {
         for r in &results {
             assert_eq!(r.threat_level, ThreatLevel::Clean);
         }
+    }
+
+    /// Engine with the given exclusions and thread count, plus a directory
+    /// `tree` holding `n` files in nested subdirectories.
+    fn hook_fixture(excludes: &[&str], threads: usize, n: usize) -> (tempfile::TempDir, ScanEngine, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sig_dir = dir.path().join("signatures");
+        let yara_dir = dir.path().join("yara");
+        std::fs::create_dir_all(&sig_dir).expect("create sig dir");
+        std::fs::create_dir_all(&yara_dir).expect("create yara dir");
+        let mut config = ScanConfig::default()
+            .with_signatures_dir(&sig_dir)
+            .with_yara_rules_dir(&yara_dir)
+            .with_quarantine_dir(dir.path().join("quarantine"))
+            .with_scan_threads(threads);
+        config.exclude_paths = excludes.iter().map(ToString::to_string).collect();
+        let engine = ScanEngine::new(config).expect("engine init");
+        let tree = dir.path().join("tree");
+        for i in 0..n {
+            let sub = tree.join(format!("d{}", i % 4)).join(format!("e{}", i % 3));
+            std::fs::create_dir_all(&sub).expect("create subdir");
+            std::fs::write(sub.join(format!("f{i}.txt")), format!("clean file {i}")).expect("write");
+        }
+        (dir, engine, tree)
+    }
+
+    /// Run the hook and collect (planned, sink calls by index).
+    fn run_hook(
+        engine: &ScanEngine,
+        root: &Path,
+        max_depth: Option<usize>,
+        cancel: &AtomicBool,
+        cancel_after_first: bool,
+    ) -> (Option<usize>, Vec<(usize, PathBuf, bool)>) {
+        let planned = std::cell::Cell::new(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.scan_directory_with(
+            root,
+            max_depth,
+            cancel,
+            |n| planned.set(Some(n)),
+            |file| {
+                if cancel_after_first {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                tx.send((file.index, file.path.to_path_buf(), file.outcome.is_ok()))
+                    .expect("send");
+            },
+        );
+        drop(tx);
+        (planned.get(), rx.into_iter().collect())
+    }
+
+    #[test]
+    fn hook_planned_count_equals_walked_files() {
+        let (_dir, engine, tree) = hook_fixture(&[], 4, 37);
+        let never = AtomicBool::new(false);
+        let (planned, calls) = run_hook(&engine, &tree, None, &never, false);
+        assert_eq!(planned, Some(37));
+        assert_eq!(calls.len(), 37);
+        let mut indices: Vec<usize> = calls.iter().map(|c| c.0).collect();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..37).collect::<Vec<_>>());
+        assert!(calls.iter().all(|c| c.2));
+        // The wrapper sees the same files.
+        assert_eq!(engine.scan_directory(&tree).len(), 37);
+    }
+
+    #[test]
+    fn hook_respects_exclusions() {
+        let (_dir, engine, tree) = hook_fixture(&["/d1/", "f7.txt"], 2, 40);
+        let never = AtomicBool::new(false);
+        let (planned, calls) = run_hook(&engine, &tree, None, &never, false);
+        // d1 holds files 1, 5, 9, ... (10 of 40); f7.txt sits in d3.
+        assert_eq!(planned, Some(29));
+        assert_eq!(calls.len(), 29);
+        for (_, path, _) in &calls {
+            let s = path.to_string_lossy();
+            assert!(
+                !s.contains("/d1/") && !s.ends_with("f7.txt"),
+                "excluded file scanned: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_cancellation_stops_early() {
+        let (_dir, engine, tree) = hook_fixture(&[], 1, 50);
+        let cancel = AtomicBool::new(false);
+        let (planned, calls) = run_hook(&engine, &tree, None, &cancel, true);
+        assert_eq!(planned, Some(50));
+        // One pool thread: the flag set by the first file stops the rest.
+        assert_eq!(calls.len(), 1);
+
+        // Cancelled before the walk: nothing planned, nothing scanned.
+        let cancelled = AtomicBool::new(true);
+        let (planned, calls) = run_hook(&engine, &tree, None, &cancelled, false);
+        assert_eq!(planned, Some(0));
+        assert_eq!(calls.len(), 0);
+    }
+
+    #[test]
+    fn hook_max_depth_and_single_file_root() {
+        let (_dir, engine, tree) = hook_fixture(&[], 2, 12);
+        std::fs::write(tree.join("top.txt"), "top level").expect("write");
+        let never = AtomicBool::new(false);
+        let (planned, calls) = run_hook(&engine, &tree, Some(1), &never, false);
+        assert_eq!(planned, Some(1));
+        assert_eq!(calls.len(), 1);
+
+        let (planned, calls) = run_hook(&engine, &tree.join("top.txt"), None, &never, false);
+        assert_eq!(planned, Some(1));
+        assert_eq!(calls.first().map(|c| c.1.clone()), Some(tree.join("top.txt")));
+    }
+
+    #[test]
+    fn hook_reports_vanished_file_as_error() {
+        let (_dir, engine, tree) = hook_fixture(&[], 1, 3);
+        let victim = tree.join("d0").join("e0").join("f0.txt");
+        let never = AtomicBool::new(false);
+        let errors = std::sync::atomic::AtomicUsize::new(0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        engine.scan_directory_with(
+            &tree,
+            None,
+            &never,
+            // Remove a file between the walk and its scan.
+            |_| std::fs::remove_file(&victim).expect("remove"),
+            |f| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if f.outcome.is_err() {
+                    assert_eq!(f.path, victim.as_path());
+                    errors.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(errors.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scan_directory_keeps_walk_order() {
+        let (_dir, engine, tree) = hook_fixture(&[], 8, 60);
+        let walked: Vec<PathBuf> = WalkDir::new(&tree)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.path().to_path_buf())
+            .collect();
+        let scanned: Vec<PathBuf> = engine.scan_directory(&tree).into_iter().map(|r| r.path).collect();
+        assert_eq!(scanned, walked);
     }
 
     #[test]

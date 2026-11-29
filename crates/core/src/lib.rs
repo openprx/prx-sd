@@ -39,3 +39,4 @@ pub use config::ScanConfig;
 pub use engine::ScanEngine;
 pub use magic::{FileType, detect_magic};
 pub use result::{DetectionType, ScanResult, ThreatLevel};
+pub use scanner::ScannedFile;
