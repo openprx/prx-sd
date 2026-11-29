@@ -257,7 +257,7 @@ impl Quarantine {
         }
 
         // Sort by quarantine time (newest first).
-        entries.sort_by(|a, b| b.1.quarantine_time.cmp(&a.1.quarantine_time));
+        entries.sort_by_key(|e| std::cmp::Reverse(e.1.quarantine_time));
         Ok(entries)
     }
 
