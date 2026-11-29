@@ -424,9 +424,12 @@ mod tests {
         // Save and restore LD_PRELOAD.
         let original = std::env::var("LD_PRELOAD").ok();
 
-        // SAFETY: test-only. `set_var` is unsafe because other threads may read the
-        // environment concurrently; no other test in this crate sets LD_PRELOAD, and
-        // the original value is restored below.
+        // SAFETY: test-only, and not fully guaranteed. `set_var` is unsound while
+        // any other thread reads or writes the process environment (`std::env::var`,
+        // or `getenv` inside a C dependency), and the test harness runs this crate's
+        // tests on parallel threads. The risk is accepted: this is the only test in
+        // the crate that changes the environment, the window spans a few statements,
+        // and the original value is restored below. `--test-threads=1` removes it.
         unsafe { std::env::set_var("LD_PRELOAD", "/tmp/evil.so") };
         let result = check_ld_preload();
         assert!(result.is_some());
@@ -434,7 +437,7 @@ mod tests {
         assert!(msg.contains("/tmp/evil.so"));
 
         // Restore.
-        // SAFETY: test-only, same reasoning as the `set_var` above.
+        // SAFETY: test-only; same caveat as the `set_var` above.
         unsafe {
             match original {
                 Some(v) => std::env::set_var("LD_PRELOAD", v),

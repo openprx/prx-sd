@@ -48,6 +48,9 @@ impl RemediationEngine {
     /// threat level, executes each action in order, and logs everything
     /// to the audit trail.
     // Public async API kept as is for callers; the body has no `.await` yet.
+    // Clippy 1.100 also reports this inherent method under
+    // `unused_async_trait_impl`, although that lint's documentation describes
+    // only trait impls; without that allow the 1.100 gate fails.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn handle_threat(
         &self,
