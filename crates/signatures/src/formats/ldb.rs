@@ -52,7 +52,7 @@ pub fn parse_ldb(content: &str) -> Result<Vec<LdbSignature>> {
         let target_str = *parts.get(1).context("LDB: missing target type field")?;
         let target_type = target_str
             .parse::<u32>()
-            .with_context(|| format!("LDB line {}: invalid target type '{target_str}'", line_num + 1,))?;
+            .with_context(|| format!("LDB line {}: invalid target type '{target_str}'", line_num + 1))?;
 
         let logical_expression = parts
             .get(2)

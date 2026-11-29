@@ -151,6 +151,6 @@ mod tests {
         let header_str = "ClamAV-VDB:ts:100:5000:90:md5val:builder:12345";
         let data = make_cvd_header(header_str);
         let cvd = parse_cvd(&data).unwrap();
-        assert!(cvd.data.is_empty());
+        assert_eq!(cvd.data, [] as [u8; 0]);
     }
 }

@@ -67,7 +67,7 @@ pub fn parse_ndb(content: &str) -> Result<Vec<NdbSignature>> {
         let target_str = *parts.get(1).context("NDB: missing target type field")?;
         let target_type = target_str
             .parse::<u32>()
-            .with_context(|| format!("NDB line {}: invalid target type '{target_str}'", line_num + 1,))?;
+            .with_context(|| format!("NDB line {}: invalid target type '{target_str}'", line_num + 1))?;
 
         let offset_str = *parts.get(2).context("NDB: missing offset field")?;
         let offset = parse_offset(offset_str)
