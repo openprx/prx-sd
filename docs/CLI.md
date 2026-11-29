@@ -480,7 +480,7 @@ sd status
 
 ### `sd tui`
 
-Open the interactive terminal interface: a full-screen view of the engine for local terminals and SSH sessions. It needs an interactive terminal; with standard input or output redirected, with `TERM=dumb`, or on a terminal whose settings cannot be read, it refuses to start (exit code 2) and names the line-oriented commands that cover the same ground (`sd status`, `sd info`, `sd scan --json`, `sd quarantine list`, `sd update`, `sd adblock stats`). Keys `1` to `8` switch screens, `[` and `]` go to the previous and next screen, `q` quits, `Ctrl-C` quits at once, `Ctrl-L` redraws and `Ctrl-Z` suspends (Unix). This version provides the shell; the screens are filled in by later releases.
+Open the interactive terminal interface: a full-screen view of the engine for local terminals and SSH sessions. It needs an interactive terminal; with standard input or output redirected, with `TERM=dumb`, or on a terminal whose settings cannot be read, it refuses to start (exit code 2) and names the line-oriented commands that cover the same ground (`sd status`, `sd info`, `sd scan --json`, `sd quarantine list`, `sd update`, `sd adblock stats`). Keys `1` to `8` switch screens, `[` and `]` go to the previous and next screen, `q` quits, `Ctrl-C` quits at once, `Ctrl-L` redraws and `Ctrl-Z` suspends (Unix, when a shell with job control started it; see below). This version provides the shell; the screens are filled in by later releases.
 
 ```bash
 sd tui
@@ -512,7 +512,9 @@ Preferences are read from `<data-dir>/tui.json` (optional; this version does not
 
 Data directory: the terminal checks come first, so a refusal writes nothing. Without `--read-only`, `sd tui` then creates and sets up the data directory on first use, as the other commands do.
 
-Exit codes: 0 after `q`, 130 after `Ctrl-C`, 128 plus the signal number after `SIGTERM` (143), `SIGHUP` (129), `SIGINT` (130) or `SIGQUIT` (131, without a core dump), 2 when it refuses to start, 1 on an error. The terminal is restored in every case; if restoring fails after a signal (the terminal of a closed SSH session), the exit code is still that of the signal. A `SIGTSTP` sent from outside suspends the TUI like `Ctrl-Z`: the terminal is restored, the process stops, and `SIGCONT` (`fg`) re-enters and redraws.
+Exit codes: 0 after `q`, 130 after `Ctrl-C`, 128 plus the signal number after `SIGTERM` (143), `SIGHUP` (129), `SIGINT` (130) or `SIGQUIT` (131, without a core dump), 2 when it refuses to start, 1 on an error. The terminal is restored in every case; if restoring fails after a signal (the terminal of a closed SSH session), the exit code is still that of the signal. A `SIGTSTP` sent from outside suspends the TUI like `Ctrl-Z`: the terminal is restored, the process stops, and `SIGCONT` (`fg`) re-enters and redraws. Suspending stops the whole process group (with `SIGSTOP`, so that a wrapper script stops too) and happens only when a shell with job control can resume it, that is when the TUI runs as a job of an interactive shell. When it is the session leader or in the session leader's group (a terminal window started for it, `ssh -t host sd tui`, `script`), `Ctrl-Z` and `SIGTSTP` are ignored and the status line says that suspend is not available. Only `SIGKILL` (`kill -9`) leaves the terminal in raw mode on the alternate screen, since nothing can run after it; type `reset` and press Enter (the characters may not be shown while you type) to get the terminal back.
+
+The data directory must be an absolute path; a relative `--data-dir` is refused before anything is created (exit code 1). The data-directory path in the first-run messages is printed with control characters and escape sequences shown as visible escapes.
 
 ---
 
