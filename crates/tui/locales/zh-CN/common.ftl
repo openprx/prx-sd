@@ -35,6 +35,7 @@ common-prefs-corrupt = 已忽略 { $path }（{ $details }）。
 common-prefs-symlink = 已忽略 { $path }：它是符号链接，不会跟随。
 common-prefs-not-regular = 已忽略 { $path }：它不是普通文件。
 common-prefs-too-large = 已忽略 { $path }：文件大于 { $max_kib } KiB。
+common-data-dir-not-initialised = 数据目录 { $path } 不存在或尚未初始化；使用 { $flag } 时不会创建任何内容。
 
 ## 整屏消息
 
@@ -44,6 +45,7 @@ common-too-small = 终端窗口太小（{ $width }x{ $height }），至少需要
 
 common-refusal-no-terminal = { $command } 需要交互式终端（标准输入和标准输出都必须是终端）。请改用以下命令行命令：{ $commands }
 common-refusal-dumb-terminal = { $command } 无法在不支持光标控制的终端上运行（TERM=dumb）。请改用以下命令行命令：{ $commands }
+common-refusal-unusable-terminal = { $command } 无法使用此终端（无法读取终端设置）。请改用以下命令行命令：{ $commands }
 common-error-terminal = 终端错误：{ $details }
 
 ## 判定结果

@@ -6,7 +6,8 @@
 //! the terminal first and then hands the panic to the previous hook, so the
 //! message is printed on the normal screen. A watchdog thread restores the
 //! terminal and ends the process if the event loop does not finish soon after
-//! `Ctrl-C`, so `Ctrl-C` works even when the loop is stuck.
+//! `Ctrl-C` or a terminating signal, so both work even when the loop is
+//! stuck.
 
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
@@ -49,6 +50,19 @@ impl TerminalOps for Crossterm {
         ];
         steps.into_iter().collect()
     }
+}
+
+/// Whether the terminal on standard input can be taken over: its settings
+/// can be read (raw mode starts from them). Reads only.
+#[cfg(unix)]
+pub fn usable() -> bool {
+    nix::sys::termios::tcgetattr(io::stdin()).is_ok()
+}
+
+/// Whether the console can be taken over; checked when entering.
+#[cfg(not(unix))]
+pub const fn usable() -> bool {
+    true
 }
 
 type Hook = Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
@@ -123,7 +137,7 @@ impl TerminalGuard {
 }
 
 /// Restores the terminal and runs an action if the event loop has not
-/// finished in time after `Ctrl-C`.
+/// finished in time after `Ctrl-C` or a terminating signal.
 #[derive(Clone)]
 pub struct Watchdog {
     ops: Arc<dyn TerminalOps>,
@@ -133,7 +147,8 @@ pub struct Watchdog {
 impl Watchdog {
     /// Unless the guard has restored the terminal within `timeout`, restore
     /// it and run `on_expire` (on a thread of its own, independent of the
-    /// async runtime).
+    /// async runtime). `on_expire` runs even when the restore blocks, after
+    /// at most `RESTORE_BOUND`.
     pub(crate) fn arm(&self, timeout: Duration, on_expire: impl FnOnce() + Send + 'static) {
         let ops = Arc::clone(&self.ops);
         let active = Arc::clone(&self.active);
@@ -142,13 +157,32 @@ impl Watchdog {
             .spawn(move || {
                 std::thread::sleep(timeout);
                 if active.swap(false, Ordering::SeqCst) {
-                    let _ = ops.restore();
+                    restore_bounded(ops, RESTORE_BOUND);
                     on_expire();
                 }
             });
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "could not start the Ctrl-C watchdog");
         }
+    }
+}
+
+/// How long the watchdog waits for the terminal to be restored. A restore
+/// can block (the stdout lock is held by a write stalled on a dead SSH
+/// connection); the process ends regardless.
+const RESTORE_BOUND: Duration = Duration::from_secs(1);
+
+/// Restore the terminal on a thread of its own and wait at most `bound`.
+fn restore_bounded(ops: Arc<dyn TerminalOps>, bound: Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("sd-tui-restore".into())
+        .spawn(move || {
+            let _ = ops.restore();
+            let _ = tx.send(());
+        });
+    if spawned.is_ok() {
+        let _ = rx.recv_timeout(bound);
     }
 }
 
@@ -269,5 +303,28 @@ mod tests {
         watchdog.active.store(false, Ordering::SeqCst);
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
         assert_eq!(*rec.log.lock(), ["restore"]);
+    }
+
+    /// A restore that blocks (stdout lock held by a stalled write) does not
+    /// keep the watchdog from ending the process.
+    #[test]
+    fn watchdog_fires_even_when_restore_blocks() {
+        struct Stuck;
+        impl TerminalOps for Stuck {
+            fn enter(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn restore(&self) -> io::Result<()> {
+                std::thread::sleep(Duration::from_secs(3600));
+                Ok(())
+            }
+        }
+        let watchdog = Watchdog {
+            ops: Arc::new(Stuck),
+            active: Arc::new(AtomicBool::new(true)),
+        };
+        let (tx, rx) = mpsc::channel();
+        watchdog.arm(Duration::from_millis(10), move || tx.send(()).unwrap());
+        rx.recv_timeout(RESTORE_BOUND + Duration::from_secs(4)).unwrap();
     }
 }

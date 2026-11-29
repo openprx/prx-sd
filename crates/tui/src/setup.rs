@@ -59,6 +59,8 @@ pub enum Refusal {
     NoTerminal,
     /// `TERM=dumb`.
     DumbTerminal,
+    /// The terminal's settings cannot be read, so raw mode cannot be set.
+    Unusable,
 }
 
 impl Refusal {
@@ -68,16 +70,21 @@ impl Refusal {
         match self {
             Self::NoTerminal => msg::common_refusal_no_terminal(&command, &commands),
             Self::DumbTerminal => msg::common_refusal_dumb_terminal(&command, &commands),
+            Self::Unusable => msg::common_refusal_unusable_terminal(&command, &commands),
         }
     }
 }
 
-/// Decide whether to refuse to start.
-pub fn refusal(env: &Env, stdin_tty: bool, stdout_tty: bool) -> Option<Refusal> {
+/// Decide whether to refuse to start. `usable` probes the terminal and is
+/// called only when standard input and output are terminals and `TERM` is
+/// not `dumb`.
+pub fn refusal(env: &Env, stdin_tty: bool, stdout_tty: bool, usable: impl FnOnce() -> bool) -> Option<Refusal> {
     if !stdin_tty || !stdout_tty {
         Some(Refusal::NoTerminal)
     } else if env.term.as_deref() == Some("dumb") {
         Some(Refusal::DumbTerminal)
+    } else if !usable() {
+        Some(Refusal::Unusable)
     } else {
         None
     }
@@ -165,15 +172,17 @@ mod tests {
     #[test]
     fn refusal_without_terminal_or_with_dumb_term() {
         let env = Env::default();
-        assert_eq!(refusal(&env, false, true), Some(Refusal::NoTerminal));
-        assert_eq!(refusal(&env, true, false), Some(Refusal::NoTerminal));
-        assert_eq!(refusal(&env, true, true), None);
+        let never = || -> bool { panic!("the terminal is probed only after the other checks") };
+        assert_eq!(refusal(&env, false, true, never), Some(Refusal::NoTerminal));
+        assert_eq!(refusal(&env, true, false, never), Some(Refusal::NoTerminal));
+        assert_eq!(refusal(&env, true, true, || true), None);
+        assert_eq!(refusal(&env, true, true, || false), Some(Refusal::Unusable));
         let dumb = Env {
             term: Some("dumb".into()),
             ..Env::default()
         };
-        assert_eq!(refusal(&dumb, true, true), Some(Refusal::DumbTerminal));
-        assert_eq!(refusal(&dumb, false, false), Some(Refusal::NoTerminal));
+        assert_eq!(refusal(&dumb, true, true, never), Some(Refusal::DumbTerminal));
+        assert_eq!(refusal(&dumb, false, false, never), Some(Refusal::NoTerminal));
         // The refusal text, in English and Chinese, names the CLI commands.
         let catalog = crate::i18n::Catalog::new();
         let en = catalog.plain(Locale::En, &Refusal::NoTerminal.msg());
@@ -181,6 +190,8 @@ mod tests {
         let zh = catalog.plain(Locale::ZhCn, &Refusal::DumbTerminal.msg());
         assert!(zh.contains("TERM=dumb") && zh.contains("sd quarantine list"), "{zh}");
         assert!(zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{zh}");
+        let en = catalog.plain(Locale::En, &Refusal::Unusable.msg());
+        assert!(en.contains("sd tui") && en.contains("sd status"), "{en}");
     }
 
     #[test]

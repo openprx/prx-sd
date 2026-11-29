@@ -10,6 +10,9 @@ pub const STATUS: &str = "sd status";
 /// The line-oriented commands that cover what the TUI shows (plan T7).
 pub const LINE_COMMANDS: &str = "sd status, sd info, sd scan --json, sd quarantine list, sd update, sd adblock stats";
 
+/// The flag that makes the TUI look only, named in its notes.
+pub const READ_ONLY_FLAG: &str = "--read-only";
+
 /// Every command shown (the pseudo-locale test allows their words).
 #[cfg(test)]
-pub const ALL: [&str; 4] = [TUI, SUDO_TUI, STATUS, LINE_COMMANDS];
+pub const ALL: [&str; 5] = [TUI, SUDO_TUI, STATUS, LINE_COMMANDS, READ_ONLY_FLAG];

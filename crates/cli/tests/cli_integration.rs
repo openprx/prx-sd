@@ -1143,3 +1143,75 @@ fn mixed_namespace_warning_is_logged_once_on_stderr() {
     );
     assert!(!stdout.contains("is fed by rule files"), "{stdout}");
 }
+
+// ── sd tui: no writes before the terminal checks, none with --read-only ──
+
+/// Every entry under `root` (the root included) with its kind, size and
+/// modification time, sorted; empty when `root` does not exist.
+fn tree_listing(root: &std::path::Path) -> Vec<String> {
+    fn walk(path: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        let rel = path.strip_prefix(root).unwrap().display().to_string();
+        let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let kind = if meta.is_dir() { "d" } else { "f" };
+        out.push(format!("{kind} {rel:?} {} {}", meta.len(), mtime.as_nanos()));
+        if meta.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                walk(&entry.unwrap().path(), root, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// `sd --data-dir <dir> tui [extra]` with standard input and output not a
+/// terminal: refused with exit code 2 and the English refusal.
+fn sd_tui_refused(dir: &std::path::Path, extra: &[&str]) {
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("sd"))
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("tui")
+        .args(extra)
+        .env("LC_ALL", "C")
+        .env("TERM", "xterm-256color")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("interactive terminal"), "{stderr}");
+    assert!(!stderr.contains("Welcome"), "first-run set-up ran: {stderr}");
+}
+
+#[test]
+fn tui_refusal_on_fresh_path_creates_nothing() {
+    for extra in [&[][..], &["--read-only"][..]] {
+        let parent = tempfile::tempdir().unwrap();
+        let fresh = parent.path().join("fresh");
+        let before = tree_listing(parent.path());
+        sd_tui_refused(&fresh, extra);
+        assert!(!fresh.exists(), "{extra:?}");
+        assert_eq!(tree_listing(parent.path()), before, "{extra:?}");
+    }
+}
+
+#[test]
+fn tui_refusal_on_initialised_dir_changes_nothing() {
+    for extra in [&[][..], &["--read-only"][..]] {
+        let data_dir = tempfile::tempdir().unwrap();
+        // Initialise it as any other command does.
+        sd_cmd()
+            .args(["--data-dir", data_dir.path().to_str().unwrap(), "info"])
+            .assert()
+            .success();
+        assert!(data_dir.path().join("signatures").is_dir());
+        let before = tree_listing(data_dir.path());
+        sd_tui_refused(data_dir.path(), extra);
+        assert_eq!(tree_listing(data_dir.path()), before, "{extra:?}");
+    }
+}

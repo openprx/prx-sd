@@ -84,33 +84,61 @@ pub async fn read_input<S>(
     }
 }
 
-/// Process signals that end the TUI: `SIGTERM`, `SIGHUP` (SSH disconnect)
-/// and `SIGINT` (sent by `kill`; the terminal sends none in raw mode).
+/// What a process signal asks of the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalEvent {
+    /// End the TUI, restore the terminal and exit with `128 + signal`.
+    Terminate(i32),
+    /// Restore the terminal and stop, like `Ctrl-Z` (an external `SIGTSTP`).
+    Suspend,
+    /// The process was continued (`SIGCONT`): draw everything again.
+    Continue,
+}
+
+/// Process signals of the TUI. `SIGTERM`, `SIGHUP` (SSH disconnect),
+/// `SIGINT` (sent by `kill`; the terminal sends none in raw mode) and
+/// `SIGQUIT` end it; `SIGTSTP` suspends it; `SIGCONT` redraws.
+///
+/// Once a signal is registered here its default action no longer happens.
+/// `SIGQUIT` therefore ends the TUI with exit code 131 after the terminal is
+/// restored, without the default core dump: putting the default disposition
+/// back to re-raise it needs `sigaction`, which is `unsafe`. `SIGTSTP` can no
+/// longer stop the process, so suspending raises `SIGSTOP` instead.
 #[cfg(unix)]
 pub struct Signals {
     term: tokio::signal::unix::Signal,
     hup: tokio::signal::unix::Signal,
     int: tokio::signal::unix::Signal,
+    quit: tokio::signal::unix::Signal,
+    tstp: tokio::signal::unix::Signal,
+    cont: tokio::signal::unix::Signal,
 }
 
 #[cfg(unix)]
 impl Signals {
     pub(crate) fn new() -> io::Result<Self> {
+        use nix::sys::signal::Signal;
         use tokio::signal::unix::{SignalKind, signal};
         Ok(Self {
             term: signal(SignalKind::terminate())?,
             hup: signal(SignalKind::hangup())?,
             int: signal(SignalKind::interrupt())?,
+            quit: signal(SignalKind::quit())?,
+            tstp: signal(SignalKind::from_raw(Signal::SIGTSTP as i32))?,
+            cont: signal(SignalKind::from_raw(Signal::SIGCONT as i32))?,
         })
     }
 
-    /// The number of the next signal.
-    pub(crate) async fn recv(&mut self) -> i32 {
+    /// The next signal.
+    pub(crate) async fn recv(&mut self) -> SignalEvent {
         use nix::sys::signal::Signal;
         tokio::select! {
-            _ = self.term.recv() => Signal::SIGTERM as i32,
-            _ = self.hup.recv() => Signal::SIGHUP as i32,
-            _ = self.int.recv() => Signal::SIGINT as i32,
+            _ = self.term.recv() => SignalEvent::Terminate(Signal::SIGTERM as i32),
+            _ = self.hup.recv() => SignalEvent::Terminate(Signal::SIGHUP as i32),
+            _ = self.int.recv() => SignalEvent::Terminate(Signal::SIGINT as i32),
+            _ = self.quit.recv() => SignalEvent::Terminate(Signal::SIGQUIT as i32),
+            _ = self.tstp.recv() => SignalEvent::Suspend,
+            _ = self.cont.recv() => SignalEvent::Continue,
         }
     }
 }
@@ -125,9 +153,33 @@ impl Signals {
         Ok(Self)
     }
 
-    pub(crate) async fn recv(&mut self) -> i32 {
+    pub(crate) async fn recv(&mut self) -> SignalEvent {
         let _ = tokio::signal::ctrl_c().await;
-        2
+        SignalEvent::Terminate(2)
+    }
+}
+
+/// The signals as a stream, for [`forward_signals`].
+pub fn signal_stream(signals: Signals) -> impl Stream<Item = SignalEvent> + Unpin {
+    Box::pin(futures_util::stream::unfold(signals, |mut signals| async move {
+        Some((signals.recv().await, signals))
+    }))
+}
+
+/// Forward signals to the loop. A terminating signal first calls
+/// `on_terminate` (which arms the watchdog), so the process ends even when
+/// the loop is stuck and never takes the event.
+pub async fn forward_signals<S>(mut events: S, tx: mpsc::Sender<SignalEvent>, on_terminate: impl Fn(i32) + Send)
+where
+    S: Stream<Item = SignalEvent> + Unpin,
+{
+    while let Some(event) = events.next().await {
+        if let SignalEvent::Terminate(signal) = event {
+            on_terminate(signal);
+        }
+        if tx.send(event).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -144,14 +196,18 @@ pub struct Sources {
     pub(crate) interrupt: mpsc::Receiver<()>,
     pub(crate) messages: mpsc::Receiver<Message>,
     pub(crate) message_tx: mpsc::Sender<Message>,
-    /// `None` in tests, so that the test process keeps its signal handling.
-    pub(crate) signals: Option<Signals>,
+    /// Signals forwarded by [`forward_signals`]; `None` in tests that do
+    /// not send any.
+    pub(crate) signals: Option<mpsc::Receiver<SignalEvent>>,
 }
 
 /// The next signal, or never when there is no signal source.
-async fn next_signal(signals: &mut Option<Signals>) -> i32 {
+async fn next_signal(signals: &mut Option<mpsc::Receiver<SignalEvent>>) -> SignalEvent {
     match signals {
-        Some(signals) => signals.recv().await,
+        Some(rx) => match rx.recv().await {
+            Some(event) => event,
+            None => std::future::pending().await,
+        },
         None => std::future::pending().await,
     }
 }
@@ -193,7 +249,12 @@ where
         let effect = tokio::select! {
             biased;
             _ = sources.interrupt.recv() => Effect::Quit(ExitStatus::Interrupted),
-            signal = next_signal(&mut sources.signals) => Effect::Quit(ExitStatus::Signal(signal)),
+            signal = next_signal(&mut sources.signals) => match signal {
+                SignalEvent::Terminate(n) => Effect::Quit(ExitStatus::Signal(n)),
+                SignalEvent::Suspend if cfg!(unix) => Effect::Suspend,
+                SignalEvent::Suspend => Effect::None,
+                SignalEvent::Continue => Effect::Clear,
+            },
             input = sources.input.recv() => match input {
                 Some(Input::Event(Event::Key(key))) => app.handle_key(key),
                 Some(Input::Event(Event::Resize(_, _))) => Effect::Redraw,
@@ -398,5 +459,61 @@ mod tests {
             .unwrap();
         assert_eq!(status, ExitStatus::Quit);
         drop(ch.messages);
+    }
+
+    /// A terminating signal arms the watchdog before it is queued for the
+    /// loop, so a stuck loop still ends; other signals do not arm it.
+    #[tokio::test]
+    async fn terminating_signals_arm_the_watchdog_before_reaching_the_loop() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let armed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let armed2 = Arc::clone(&armed);
+        let events = futures_util::stream::iter(vec![
+            SignalEvent::Suspend,
+            SignalEvent::Continue,
+            SignalEvent::Terminate(15),
+            SignalEvent::Terminate(3),
+        ]);
+        forward_signals(events, tx, move |signal| armed2.lock().push(signal)).await;
+        assert_eq!(*armed.lock(), [15, 3]);
+        let mut received = Vec::new();
+        while let Some(event) = rx.recv().await {
+            received.push(event);
+        }
+        assert_eq!(
+            received,
+            [
+                SignalEvent::Suspend,
+                SignalEvent::Continue,
+                SignalEvent::Terminate(15),
+                SignalEvent::Terminate(3)
+            ]
+        );
+    }
+
+    /// An external `SIGTSTP` suspends like `Ctrl-Z`, `SIGCONT` redraws, and
+    /// `SIGQUIT` ends the loop with exit code 131.
+    #[tokio::test]
+    async fn signals_suspend_redraw_and_quit_the_loop() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let (mut sources, _ch) = make_sources(16);
+        let (signal_tx, signal_rx) = mpsc::channel(8);
+        sources.signals = Some(signal_rx);
+        for event in [SignalEvent::Suspend, SignalEvent::Continue, SignalEvent::Terminate(3)] {
+            signal_tx.try_send(event).unwrap();
+        }
+        let mut host = NoHost(0);
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&mut terminal, &mut host, &mut app, &catalog, None, sources),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status, ExitStatus::Signal(3));
+        assert_eq!(status.code(), 131);
+        assert_eq!(host.0, usize::from(cfg!(unix)));
     }
 }

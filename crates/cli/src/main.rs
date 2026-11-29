@@ -445,8 +445,9 @@ struct Cli {
 
 impl Cli {
     /// Resolve the data directory, creating it if it does not exist.
-    fn resolve_data_dir(&self) -> Result<PathBuf> {
-        let dir = self.data_dir.as_ref().map_or_else(
+    /// The data directory: `--data-dir`, or `~/.prx-sd`. Creates nothing.
+    fn data_dir_path(&self) -> PathBuf {
+        self.data_dir.as_ref().map_or_else(
             || {
                 let home = std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
@@ -454,10 +455,20 @@ impl Cli {
                 PathBuf::from(home).join(".prx-sd")
             },
             Clone::clone,
-        );
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+        )
     }
+}
+
+/// Create the data directory and run first-time initialization if it is
+/// empty or missing essential subdirectories. A failed initialization is a
+/// warning; a data directory that cannot be created is an error.
+fn prepare_data_dir(data_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    if let Err(e) = first_run_setup(data_dir) {
+        tracing::warn!("First-run setup encountered an error: {e:#}");
+        eprintln!("Warning: first-run setup incomplete ({e:#}). Some features may be limited.");
+    }
+    Ok(())
 }
 
 /// Perform first-run initialization when the data directory is missing
@@ -540,13 +551,11 @@ async fn main() -> Result<()> {
             .init();
     }
 
-    let data_dir = cli.resolve_data_dir()?;
-
-    // Run first-time initialization if the data directory is empty or
-    // missing essential subdirectories.
-    if let Err(e) = first_run_setup(&data_dir) {
-        tracing::warn!("First-run setup encountered an error: {e:#}");
-        eprintln!("Warning: first-run setup incomplete ({e:#}). Some features may be limited.");
+    let data_dir = cli.data_dir_path();
+    // `sd tui` prepares the data directory itself, after its terminal checks
+    // and never with `--read-only`.
+    if !matches!(cli.command, Commands::Tui { .. }) {
+        prepare_data_dir(&data_dir)?;
     }
 
     match cli.command {
@@ -678,7 +687,7 @@ async fn main() -> Result<()> {
             {
                 opts.debug_panic = debug_panic;
             }
-            commands::tui::run(opts).await
+            commands::tui::run(opts, prepare_data_dir).await
         }
     }
 }

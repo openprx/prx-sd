@@ -2,7 +2,8 @@
 //!
 //! [`run`] takes over the terminal, runs the event loop on tokio and always
 //! restores the terminal: on return, on error, on panic and on `SIGTERM`,
-//! `SIGHUP` or `SIGINT`. The crate reaches the engine only through
+//! `SIGHUP`, `SIGINT` or `SIGQUIT`, and around a suspend (`Ctrl-Z` or
+//! `SIGTSTP`). The crate reaches the engine only through
 //! `prx-sd-sdk`, never prints (the terminal is written through the ratatui
 //! backend), draws untrusted text only as sanitised `SafeText`, takes every
 //! user-visible string from the Fluent catalogues under `locales/`, and every
@@ -42,9 +43,9 @@ use crate::i18n::{Catalog, Locale, Msg, msg};
 use crate::sanitize::SafeText;
 use crate::terminal::{Crossterm, TerminalGuard};
 
-/// How long the loop may take to finish after `Ctrl-C` before the watchdog
-/// restores the terminal and ends the process.
-const CTRL_C_GRACE: Duration = Duration::from_secs(2);
+/// How long the loop may take to finish after `Ctrl-C` or a terminating
+/// signal before the watchdog restores the terminal and ends the process.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// Options of `sd tui`. Build with [`TuiOptions::new`] and set the fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,7 +90,7 @@ pub enum ExitStatus {
     Quit,
     /// `Ctrl-C`.
     Interrupted,
-    /// A signal (`SIGTERM`, `SIGHUP`, `SIGINT`) ended the TUI.
+    /// A signal (`SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`) ended the TUI.
     Signal(i32),
 }
 
@@ -147,66 +148,149 @@ fn plain_joined(catalog: &Catalog, locale: Locale, parts: &[Msg]) -> String {
         .join(&joiner)
 }
 
-/// The terminal glue of the event loop: suspend on `Ctrl-Z`.
+/// The terminal glue of the event loop: suspend on `Ctrl-Z` or `SIGTSTP`.
 struct RealHost<'a> {
     guard: &'a TerminalGuard,
 }
 
 impl event_loop::Host for RealHost<'_> {
+    /// Restore the terminal, stop until `SIGCONT`, re-enter. The stop is
+    /// `SIGSTOP`: `SIGTSTP` is caught by the TUI (see `event_loop::Signals`)
+    /// and would not stop the process.
     fn suspend(&mut self) -> io::Result<()> {
         self.guard.suspend()?;
         #[cfg(unix)]
-        nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP).map_err(io::Error::from)?;
+        nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP).map_err(io::Error::from)?;
         self.guard.resume()
     }
 }
 
-/// Run the TUI until the user quits.
+/// The exit status after the terminal was restored. A failed restore is an
+/// error after a normal quit, but never replaces the status of a signal or
+/// `Ctrl-C` (after `SIGHUP` the terminal is usually gone and restoring it
+/// fails with `EIO`; the exit code must still be 129).
+fn final_status(result: io::Result<ExitStatus>, restored: io::Result<()>) -> io::Result<ExitStatus> {
+    let status = result?;
+    match restored {
+        Ok(()) => Ok(status),
+        Err(e) if status == ExitStatus::Quit => Err(e),
+        Err(e) => {
+            tracing::warn!(error = %e, "terminal restore failed after a signal");
+            Ok(status)
+        }
+    }
+}
+
+/// Start-up state computed before the terminal is touched: environment,
+/// preferences, locale, theme. Building it reads the environment and
+/// `tui.json` and writes nothing.
+struct Start {
+    env: setup::Env,
+    setup: setup::Setup,
+    catalog: Catalog,
+}
+
+impl Start {
+    fn new(opts: &TuiOptions, env: setup::Env, os_locale: Option<&str>) -> Self {
+        let (prefs, prefs_error) = prefs::load(&opts.data_dir);
+        let setup = setup::resolve(opts, &env, os_locale, &prefs, prefs_error.as_ref());
+        Self {
+            env,
+            setup,
+            catalog: Catalog::new(),
+        }
+    }
+
+    fn from_process(opts: &TuiOptions) -> Self {
+        Self::new(opts, setup::Env::from_process(), sys_locale::get_locale().as_deref())
+    }
+
+    fn failed(&self, parts: &[Msg]) -> TuiError {
+        TuiError {
+            kind: TuiErrorKind::Failed,
+            message: plain_joined(&self.catalog, self.setup.locale, parts),
+        }
+    }
+
+    /// Refuse to start unless standard input and output are a usable
+    /// terminal. `usable` is asked only when both are terminals.
+    fn check_terminal(&self, stdin_tty: bool, stdout_tty: bool, usable: impl FnOnce() -> bool) -> Result<(), TuiError> {
+        setup::refusal(&self.env, stdin_tty, stdout_tty, usable).map_or(Ok(()), |refusal| {
+            Err(TuiError {
+                kind: TuiErrorKind::Refused,
+                message: self.catalog.plain(self.setup.locale, &refusal.msg()),
+            })
+        })
+    }
+
+    fn check_process_terminal(&self) -> Result<(), TuiError> {
+        self.check_terminal(io::stdin().is_terminal(), io::stdout().is_terminal(), terminal::usable)
+    }
+
+    fn open_sdk(&self, opts: &TuiOptions) -> Result<Sdk, TuiError> {
+        Sdk::open(SdkOptions::new(opts.data_dir.clone())).map_err(|e| self.failed(&i18n::sdk::error_parts(&e)))
+    }
+
+    /// The initial state. With `--read-only`, a data directory that does not
+    /// exist or is not set up is reported in the status line; nothing is
+    /// created.
+    fn app(&self, opts: &TuiOptions, sdk: &Sdk) -> App {
+        let mut app = App {
+            screen: opts.screen.unwrap_or_default(),
+            locale: self.setup.locale,
+            theme: self.setup.theme,
+            ascii: self.setup.ascii,
+            read_only: opts.read_only,
+            header: Header {
+                version: SafeText::new(env!("CARGO_PKG_VERSION")),
+                data_dir: SafeText::from_path(&opts.data_dir),
+                privilege: sdk.privilege(),
+                service: ServiceView::Checking,
+            },
+            status: Vec::new(),
+        };
+        for note in &self.setup.notes {
+            app.push_status(StatusKind::Warning, vec![note.clone()]);
+        }
+        let paths = sdk.data_paths();
+        if opts.read_only && !(paths.signatures.as_path().is_dir() && paths.yara.as_path().is_dir()) {
+            app.push_status(
+                StatusKind::Warning,
+                vec![msg::common_data_dir_not_initialised(
+                    &SafeText::from_path(&opts.data_dir),
+                    &SafeText::new(cli_commands::READ_ONLY_FLAG),
+                )],
+            );
+        }
+        app
+    }
+}
+
+/// Decide whether `sd tui` can start on this terminal, writing nothing.
+///
+/// Standard input and output must be terminals, `TERM` must not be `dumb`,
+/// and the terminal's settings must be readable. Writes nothing anywhere, so
+/// the caller can run it before any set-up of the data directory. The error
+/// is a translated refusal (exit code 2).
+pub fn preflight(opts: &TuiOptions) -> Result<(), TuiError> {
+    Start::from_process(opts).check_process_terminal()
+}
+
+/// Run the TUI until the user quits. Checks the terminal first (see
+/// [`preflight`]). Writes nothing to the data directory itself.
 pub async fn run(opts: TuiOptions) -> Result<ExitStatus, TuiError> {
-    let env = setup::Env::from_process();
-    let (prefs, prefs_error) = prefs::load(&opts.data_dir);
-    let os_locale = sys_locale::get_locale();
-    let setup = setup::resolve(&opts, &env, os_locale.as_deref(), &prefs, prefs_error.as_ref());
-    let catalog = Catalog::new();
-    let failed = |parts: &[Msg]| TuiError {
-        kind: TuiErrorKind::Failed,
-        message: plain_joined(&catalog, setup.locale, parts),
-    };
+    let start = Start::from_process(&opts);
+    start.check_process_terminal()?;
+    let sdk = start.open_sdk(&opts)?;
+    let mut app = start.app(&opts, &sdk);
 
-    if let Some(refusal) = setup::refusal(&env, io::stdin().is_terminal(), io::stdout().is_terminal()) {
-        return Err(TuiError {
-            kind: TuiErrorKind::Refused,
-            message: catalog.plain(setup.locale, &refusal.msg()),
-        });
-    }
-    let sdk = Sdk::open(SdkOptions::new(opts.data_dir.clone())).map_err(|e| failed(&i18n::sdk::error_parts(&e)))?;
-    let mut app = App {
-        screen: opts.screen.unwrap_or_default(),
-        locale: setup.locale,
-        theme: setup.theme,
-        ascii: setup.ascii,
-        read_only: opts.read_only,
-        header: Header {
-            version: SafeText::new(env!("CARGO_PKG_VERSION")),
-            data_dir: SafeText::from_path(&opts.data_dir),
-            privilege: sdk.privilege(),
-            service: ServiceView::Checking,
-        },
-        status: Vec::new(),
-    };
-    for note in setup.notes {
-        app.push_status(StatusKind::Warning, vec![note]);
-    }
-
-    let terminal_error = |e: &io::Error| failed(&[msg::common_error_terminal(&SafeText::new(&e.to_string()))]);
+    let terminal_error = |e: &io::Error| start.failed(&[msg::common_error_terminal(&SafeText::new(&e.to_string()))]);
     let signals = event_loop::Signals::new().map_err(|e| terminal_error(&e))?;
     let guard = TerminalGuard::enter(Arc::new(Crossterm)).map_err(|e| terminal_error(&e))?;
-    let result = run_entered(&opts, &guard, &mut app, &catalog, &sdk, signals).await;
+    let result = run_entered(&opts, &guard, &mut app, &start.catalog, &sdk, signals).await;
     let restored = guard.suspend();
     drop(guard);
-    let status = result.map_err(|e| terminal_error(&e))?;
-    restored.map_err(|e| terminal_error(&e))?;
-    Ok(status)
+    final_status(result, restored).map_err(|e| terminal_error(&e))
 }
 
 /// The part of [`run`] that owns the terminal.
@@ -230,22 +314,32 @@ async fn run_entered(
     let (input_tx, input) = mpsc::channel(256);
     let (interrupt_tx, interrupt) = mpsc::channel(1);
     let (message_tx, messages) = mpsc::channel(64);
+    let (signal_tx, signal_rx) = mpsc::channel(8);
     let watchdog = guard.watchdog();
     let reader = tokio::spawn(event_loop::read_input(
         EventStream::new(),
         input_tx,
         interrupt_tx,
-        move || watchdog.arm(CTRL_C_GRACE, || std::process::exit(ExitStatus::Interrupted.code())),
+        move || watchdog.arm(GRACE, || std::process::exit(ExitStatus::Interrupted.code())),
+    ));
+    let watchdog = guard.watchdog();
+    let forwarder = tokio::spawn(event_loop::forward_signals(
+        event_loop::signal_stream(signals),
+        signal_tx,
+        move |signal| {
+            watchdog.arm(GRACE, move || std::process::exit(ExitStatus::Signal(signal).code()));
+        },
     ));
     let sources = event_loop::Sources {
         input,
         interrupt,
         messages,
         message_tx,
-        signals: Some(signals),
+        signals: Some(signal_rx),
     };
     let result = event_loop::run(&mut terminal, &mut RealHost { guard }, app, catalog, Some(sdk), sources).await;
     reader.abort();
+    forwarder.abort();
     result
 }
 
@@ -257,4 +351,173 @@ async fn run_entered(
 )]
 fn debug_panic() {
     panic!("forced panic (--debug-panic)");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::app::Message;
+    use crate::event_loop::Input;
+
+    struct NoHost;
+
+    impl event_loop::Host for NoHost {
+        fn suspend(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Every entry under `root` (the root included) with kind, size and
+    /// modification time; empty when `root` does not exist.
+    fn listing(root: &Path) -> Vec<String> {
+        fn walk(path: &Path, root: &Path, out: &mut Vec<String>) {
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return;
+            };
+            let rel = path.strip_prefix(root).unwrap().display().to_string();
+            let mtime = meta.modified().unwrap();
+            out.push(format!("{rel:?} {} {} {mtime:?}", meta.is_dir(), meta.len()));
+            if meta.is_dir() {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    walk(&entry.unwrap().path(), root, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Start the TUI on `data_dir` with `--read-only` against a fake
+    /// terminal, let the first service check run, quit with `q`; returns the
+    /// status-line texts.
+    async fn run_read_only(data_dir: &Path) -> Vec<String> {
+        let mut opts = TuiOptions::new(data_dir.to_path_buf());
+        opts.read_only = true;
+        let env = setup::Env {
+            term: Some("xterm-256color".into()),
+            ..setup::Env::default()
+        };
+        let start = Start::new(&opts, env, None);
+        start.check_terminal(true, true, || true).unwrap();
+        let sdk = start.open_sdk(&opts).unwrap();
+        let mut app = start.app(&opts, &sdk);
+        let (input_tx, input) = mpsc::channel(4);
+        let (_interrupt_tx, interrupt) = mpsc::channel(1);
+        let (message_tx, messages) = mpsc::channel::<Message>(4);
+        let sources = event_loop::Sources {
+            input,
+            interrupt,
+            messages,
+            message_tx,
+            signals: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let quit = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let event = crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('q'),
+                crossterm::event::KeyModifiers::NONE,
+            );
+            input_tx
+                .send(Input::Event(crossterm::event::Event::Key(event)))
+                .await
+                .unwrap();
+        });
+        let status = event_loop::run(
+            &mut terminal,
+            &mut NoHost,
+            &mut app,
+            &start.catalog,
+            Some(&sdk),
+            sources,
+        )
+        .await
+        .unwrap();
+        quit.await.unwrap();
+        assert_eq!(status, ExitStatus::Quit);
+        app.status
+            .iter()
+            .map(|s| plain_joined(&start.catalog, Locale::En, &s.parts))
+            .collect()
+    }
+
+    /// With `--read-only` nothing is written: not into a missing, an empty
+    /// or an initialised data directory. The directories are mode 0500, so
+    /// a write would fail for a normal user; as root it would succeed, and
+    /// the listings before and after catch it either way.
+    #[tokio::test]
+    async fn read_only_start_writes_nothing() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("missing");
+        let empty = parent.path().join("empty");
+        let initialised = parent.path().join("initialised");
+        std::fs::create_dir(&empty).unwrap();
+        for sub in ["signatures", "yara"] {
+            std::fs::create_dir_all(initialised.join(sub)).unwrap();
+        }
+        std::fs::write(initialised.join("config.json"), b"{}").unwrap();
+        #[cfg(unix)]
+        for dir in [
+            &empty,
+            &initialised.join("signatures"),
+            &initialised.join("yara"),
+            &initialised,
+            &parent.path().to_path_buf(),
+        ] {
+            set_mode(dir, 0o500);
+        }
+
+        let before = listing(parent.path());
+        let notes = run_read_only(&missing).await;
+        assert!(
+            notes.iter().any(|n| n.contains("does not exist or is not set up")),
+            "{notes:?}"
+        );
+        let notes = run_read_only(&empty).await;
+        assert!(
+            notes.iter().any(|n| n.contains("does not exist or is not set up")),
+            "{notes:?}"
+        );
+        let notes = run_read_only(&initialised).await;
+        assert!(
+            !notes.iter().any(|n| n.contains("does not exist or is not set up")),
+            "{notes:?}"
+        );
+        assert!(!missing.exists());
+        assert_eq!(listing(parent.path()), before);
+
+        #[cfg(unix)]
+        for dir in [
+            &parent.path().to_path_buf(),
+            &empty,
+            &initialised,
+            &initialised.join("signatures"),
+            &initialised.join("yara"),
+        ] {
+            set_mode(dir, 0o700);
+        }
+    }
+
+    #[test]
+    fn restore_failure_never_replaces_a_signal_exit_status() {
+        let eio = || Err(io::Error::other("EIO"));
+        assert_eq!(final_status(Ok(ExitStatus::Signal(1)), eio()).unwrap().code(), 129);
+        assert_eq!(final_status(Ok(ExitStatus::Signal(3)), eio()).unwrap().code(), 131);
+        assert_eq!(final_status(Ok(ExitStatus::Interrupted), eio()).unwrap().code(), 130);
+        assert!(final_status(Ok(ExitStatus::Quit), eio()).is_err());
+        assert_eq!(final_status(Ok(ExitStatus::Quit), Ok(())).unwrap(), ExitStatus::Quit);
+        assert!(final_status(Err(io::Error::other("loop")), Ok(())).is_err());
+    }
 }

@@ -102,6 +102,12 @@ common-prefs-not-regular = Ignored { $path }: it is not a regular file.
 # $max_kib (Number) the size limit in KiB
 common-prefs-too-large = Ignored { $path }: it is larger than { $max_kib } KiB.
 
+# Footer status line, with --read-only only: the data directory does not
+# exist or has not been set up, and read-only mode creates nothing.
+# $path (Text) the data directory
+# $flag (Text) the command-line flag, never translated (--read-only)
+common-data-dir-not-initialised = Data directory { $path } does not exist or is not set up; nothing is created with { $flag }.
+
 ## Whole-screen messages
 
 # Whole screen: the terminal is smaller than the minimum. Must fit in 59
@@ -124,6 +130,12 @@ common-refusal-no-terminal = { $command } needs an interactive terminal (standar
 # $command (Text) the command itself, never translated (sd tui)
 # $commands (Text) a list of CLI commands, never translated
 common-refusal-dumb-terminal = { $command } cannot run on a terminal without cursor control (TERM=dumb). Use the line-oriented commands instead: { $commands }
+
+# Printed instead of starting: the terminal's settings cannot be read, so the
+# TUI cannot take over the terminal.
+# $command (Text) the command itself, never translated (sd tui)
+# $commands (Text) a list of CLI commands, never translated
+common-refusal-unusable-terminal = { $command } cannot use this terminal (its settings cannot be read). Use the line-oriented commands instead: { $commands }
 
 # Printed after leaving the TUI: the terminal could not be set up or used.
 # $details (Text) the system's message, untranslated
