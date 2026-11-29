@@ -96,11 +96,16 @@ fn walk_trust_requires_trusted_mount() {
 
 #[test]
 fn created_dir_check_rejects_wrong_mode_or_entries() {
-    assert!(made_dir_ok(501, 0o40700, 501, true));
+    // Design 13.6 item 1: owner bits are free (a umask may remove them),
+    // group and other bits are not.
+    for mode in [0o40700, 0o40500, 0o40300, 0o40000] {
+        assert!(made_dir_ok(501, mode, 501, true), "{mode:o}");
+    }
+    for mode in [0o40750, 0o40705, 0o40770, 0o40755, 0o40777, 0o40710, 0o40701] {
+        assert!(!made_dir_ok(501, mode, 501, true), "{mode:o}");
+    }
     assert!(!made_dir_ok(502, 0o40700, 501, true), "other owner");
     assert!(!made_dir_ok(0, 0o40700, 501, true), "root-owned");
-    assert!(!made_dir_ok(501, 0o40755, 501, true), "other mode");
-    assert!(!made_dir_ok(501, 0o40777, 501, true), "world-writable");
     // Only the permission bits are compared (design 2.4): a directory made
     // in a setgid parent inherits setgid on Linux and is still ours.
     assert!(made_dir_ok(501, 0o42700, 501, true), "setgid inherited");
@@ -112,6 +117,20 @@ fn created_dir_check_rejects_wrong_mode_or_entries() {
     let parent = walk(&base, euid()).unwrap().deepest;
     assert!(make_dir(&parent, OsStr::new("d")).unwrap());
     assert!(open_made_dir(&parent, OsStr::new("d"), euid()).is_ok());
+    // Owner bits removed (as a umask would): accepted and set to 0700 on
+    // the opened descriptor. Group or other bits: refused and left alone.
+    assert!(make_dir(&parent, OsStr::new("u")).unwrap());
+    set_mode(&base.join("u"), 0o500);
+    let u = open_made_dir(&parent, OsStr::new("u"), euid()).unwrap();
+    assert_eq!(u.mode() & 0o7777, 0o700);
+    assert_eq!(fs::metadata(base.join("u")).unwrap().mode() & 0o7777, 0o700);
+    assert!(make_dir(&parent, OsStr::new("g")).unwrap());
+    set_mode(&base.join("g"), 0o750);
+    assert!(matches!(
+        open_made_dir(&parent, OsStr::new("g"), euid()),
+        Err(OpenError::Changed)
+    ));
+    assert_eq!(fs::metadata(base.join("g")).unwrap().mode() & 0o7777, 0o750);
     assert!(
         !make_dir(&parent, OsStr::new("d")).unwrap(),
         "EEXIST reported as not created"

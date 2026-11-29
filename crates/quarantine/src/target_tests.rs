@@ -990,3 +990,28 @@ fn child_restore_deep_tree_under_low_fd_limit() {
     assert!(!f.base.join("f").exists(), "all created levels removed");
     assert_eq!(state(&f.base).0, before.0);
 }
+
+#[test]
+fn restore_under_umask_0277_creates_usable_0700_dirs() {
+    run_child("child_restore_under_umask_0277");
+}
+
+#[test]
+#[ignore = "run as a child process by restore_under_umask_0277_creates_usable_0700_dirs"]
+fn child_restore_under_umask_0277() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let f = fixture();
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o277));
+    let result = restore(&f.base.join("m1").join("m2").join("file"), false);
+    let report = result.unwrap();
+    assert_eq!(
+        report.created_dirs,
+        vec![f.base.join("m1"), f.base.join("m1").join("m2")]
+    );
+    for dir in &report.created_dirs {
+        assert_eq!(fs::metadata(dir).unwrap().mode() & 0o7777, 0o700, "{}", dir.display());
+    }
+    assert_eq!(fs::read(&report.path).unwrap(), PAYLOAD);
+}

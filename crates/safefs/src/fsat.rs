@@ -131,12 +131,16 @@ pub const fn untrusted_reason(uid: u32, mode: u32, mount_trusted: bool, euid: u3
 }
 
 /// Whether a directory opened right after `mkdirat(.., 0o700)` is the one
-/// this process created.
+/// this process created (design 2.4 phase 2 step 1, as amended in 13.6).
 ///
-/// It must be owned by `euid`, have mode `0700` and be empty. Anything else means another directory was put at the name between
-/// the `mkdirat` and the open (audit P2-1).
+/// It must be owned by `euid`, have no group or other permission bits, and
+/// be empty. The owner bits are not compared: a umask may have removed some
+/// of them, and [`open_made_dir`] then sets `0700` on the opened descriptor.
+/// Anything else means another directory was put at the name between the
+/// `mkdirat` and the open (audit P2-1).
+#[allow(clippy::verbose_bit_mask)] // the group and other bits, spelled as the design states them
 pub const fn made_dir_ok(uid: u32, mode: u32, euid: u32, empty: bool) -> bool {
-    uid == euid && mode & 0o777 == 0o700 && empty
+    uid == euid && mode & 0o077 == 0 && empty
 }
 
 /// Which property of a directory found at a missing name (`mkdirat` gave
@@ -730,19 +734,27 @@ pub fn make_dir(parent: &Dir, name: &OsStr) -> io::Result<bool> {
 }
 
 /// Open the directory [`make_dir`] just created and verify it is that
-/// directory ([`made_dir_ok`]).
+/// directory ([`made_dir_ok`]); then give it mode `0700` if a umask removed
+/// owner bits.
 ///
-/// A failed check is [`OpenError::Changed`]:
-/// another real directory was put at the name in between, and the caller
-/// must neither change it nor remove it.
+/// A failed check is [`OpenError::Changed`]: another real directory was put
+/// at the name in between, and the caller must neither change it nor remove
+/// it. A directory that cannot be listed or whose mode cannot be set (an
+/// `O_PATH` descriptor on Linux) cannot be proven ours and fails the same
+/// way (design 13.6 item 2).
 pub fn open_made_dir(parent: &Dir, name: &OsStr, euid: u32) -> Result<Dir, OpenError> {
     let dir = open_dir_nofollow(parent, name, euid)?;
     let empty = dir_is_empty(&dir).unwrap_or(false);
-    if made_dir_ok(dir.uid(), dir.mode(), euid, empty) {
-        Ok(dir)
-    } else {
-        Err(OpenError::Changed)
+    if !made_dir_ok(dir.uid(), dir.mode(), euid, empty) {
+        return Err(OpenError::Changed);
     }
+    if dir.mode() & 0o777 == 0o700 {
+        return Ok(dir);
+    }
+    if rustix::fs::fchmod(&dir, Mode::RWXU).is_err() {
+        return Err(OpenError::Changed);
+    }
+    Dir::from_file(dir.file, euid).map_err(OpenError::Io)
 }
 
 /// Whether the directory holds nothing but `.` and `..`.
