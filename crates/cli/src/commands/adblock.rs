@@ -76,34 +76,8 @@ pub fn run_enable(data_dir: &Path) -> Result<()> {
     let stats = mgr.stats();
     println!("  Loaded {} lists ({} rules)", stats.list_count, stats.total_rules);
 
-    // 2. Generate hosts file entries from adblock engine
-    // We use the dns_filter module to write entries to /etc/hosts
-    let mut dns = prx_sd_realtime::DnsFilter::new();
-
-    // Load all domains from cached lists and add to DNS filter
-    let lists_dir = adblock_dir(data_dir).join("lists");
-    if lists_dir.is_dir() {
-        for entry in std::fs::read_dir(&lists_dir)? {
-            let entry = entry?;
-            if let Ok(content) = std::fs::read_to_string(entry.path()) {
-                for line in content.lines() {
-                    let line = line.trim();
-                    if line.is_empty() || line.starts_with('!') || line.starts_with('#') || line.starts_with('[') {
-                        continue;
-                    }
-                    // Extract domain from ABP rule "||domain.com^"
-                    if let Some(domain) = line.strip_prefix("||").and_then(|rest| rest.strip_suffix('^')) {
-                        dns.add_domain(domain);
-                    }
-                    // Extract domain from hosts line "0.0.0.0 domain.com"
-                    let is_hosts_entry = line.starts_with("0.0.0.0 ") || line.starts_with("127.0.0.1 ");
-                    if let Some(domain) = is_hosts_entry.then(|| line.split_whitespace().nth(1)).flatten() {
-                        dns.add_domain(domain);
-                    }
-                }
-            }
-        }
-    }
+    // 2. Generate hosts file entries from the cached lists (shared extraction)
+    let mut dns = prx_sd_realtime::DnsFilter::from_adblock_lists(&adblock_dir(data_dir))?;
 
     let domain_count = dns.domain_count();
 

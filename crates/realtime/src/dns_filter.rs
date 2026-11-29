@@ -23,7 +23,20 @@ const fn default_hosts_path() -> &'static str {
 
 // ── Marker comment used to identify prx-sd entries in /etc/hosts ─────────────
 
-const HOSTS_MARKER: &str = "# prx-sd-dns-filter";
+/// Trailing comment on every hosts-file line this crate writes.
+pub const HOSTS_MARKER: &str = "# prx-sd-dns-filter";
+
+/// Longest list line the domain extraction looks at (longer lines are skipped).
+const MAX_LIST_LINE_BYTES: usize = 2048;
+
+/// Largest cached list file the domain extraction reads (larger files are skipped).
+const MAX_LIST_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Most domains the extraction collects from all lists together.
+pub const MAX_BLOCKED_DOMAINS: usize = 1_000_000;
+
+/// Names that must never be redirected to `0.0.0.0` even when a list asks for it.
+const NEVER_BLOCK: &[&str] = &["localhost.localdomain", "local", "broadcasthost"];
 
 // ── Public types ─────────────────────────────────────────────────────────────
 
@@ -189,6 +202,55 @@ impl DnsFilter {
         Ok(())
     }
 
+    /// Build a filter from the filter lists cached under `<adblock_dir>/lists`.
+    ///
+    /// Takes the domain of every Adblock Plus rule of the form `||domain^` and
+    /// of every hosts-format line (`0.0.0.0 domain` or `127.0.0.1 domain`).
+    /// The lists are untrusted input: a domain is kept only when
+    /// [`is_valid_block_domain`] accepts it, lines longer than 2 048 bytes and
+    /// files larger than 64 MiB are skipped, symbolic links are not followed,
+    /// and at most [`MAX_BLOCKED_DOMAINS`] domains are collected. A missing
+    /// `lists` directory gives an empty filter.
+    pub fn from_adblock_lists(adblock_dir: &Path) -> Result<Self> {
+        let mut filter = Self::new();
+        let lists_dir = adblock_dir.join("lists");
+        let entries = match std::fs::read_dir(&lists_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(filter),
+            Err(e) => return Err(e).with_context(|| format!("failed to read {}", lists_dir.display())),
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| format!("failed to read {}", lists_dir.display()))?;
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        for path in files {
+            let Some(content) = read_list_file(&path) else {
+                continue;
+            };
+            for line in content.lines() {
+                if filter.blocked_domains.len() >= MAX_BLOCKED_DOMAINS {
+                    tracing::warn!(max = MAX_BLOCKED_DOMAINS, "domain limit reached, ignoring the rest of the lists");
+                    return Ok(filter);
+                }
+                if let Some(domain) = list_line_domain(line) {
+                    filter.add_domain(domain);
+                }
+            }
+        }
+        Ok(filter)
+    }
+
+    /// The blocked domains in sorted order.
+    pub fn domains_sorted(&self) -> Vec<&str> {
+        let mut domains: Vec<&str> = self.blocked_domains.iter().map(String::as_str).collect();
+        domains.sort_unstable();
+        domains
+    }
+
     /// Return the number of domains in the blocklist.
     pub fn domain_count(&self) -> usize {
         self.blocked_domains.len()
@@ -207,6 +269,73 @@ impl Default for DnsFilter {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Read a cached list file; `None` when it cannot be read or is too large.
+fn read_list_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_LIST_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_LIST_FILE_BYTES {
+        tracing::warn!(path = %path.display(), "filter list too large, skipped");
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// The candidate domain of one list line, before validation of the result.
+fn list_line_domain(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if line.is_empty() || line.len() > MAX_LIST_LINE_BYTES {
+        return None;
+    }
+    if line.starts_with('!') || line.starts_with('#') || line.starts_with('[') {
+        return None;
+    }
+    let candidate = if let Some(rest) = line.strip_prefix("||") {
+        rest.strip_suffix('^')?
+    } else if line.starts_with("0.0.0.0 ") || line.starts_with("127.0.0.1 ") {
+        line.split_whitespace().nth(1)?
+    } else {
+        return None;
+    };
+    is_valid_block_domain(candidate).then_some(candidate)
+}
+
+/// Whether `domain` is safe to write into the hosts file as a blocked name.
+///
+/// Accepts only a fully qualified ASCII host name: at least two dot-separated
+/// labels of letters, digits and hyphens (not starting or ending with a
+/// hyphen, at most 63 bytes each), at most 253 bytes in all, and a last label
+/// that is not all digits (so no IP addresses). A single trailing dot is
+/// tolerated. Whitespace, control characters, wildcards, `#` and anything
+/// else that could start a second field or comment in a hosts line are
+/// rejected, as are a few special names such as `localhost.localdomain`.
+pub fn is_valid_block_domain(domain: &str) -> bool {
+    let name = domain.strip_suffix('.').unwrap_or(domain);
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    if NEVER_BLOCK.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        return false;
+    }
+    let mut labels = 0usize;
+    let mut last_all_digits = false;
+    for label in name.split('.') {
+        let bytes = label.as_bytes();
+        let ok = !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-');
+        if !ok {
+            return false;
+        }
+        last_all_digits = bytes.iter().all(u8::is_ascii_digit);
+        labels += 1;
+    }
+    labels >= 2 && !last_all_digits
+}
 
 /// Normalise a domain: lowercase + strip trailing dot.
 fn normalise_domain(domain: &str) -> String {
@@ -369,5 +498,77 @@ mod tests {
         let filter = DnsFilter::default();
         assert_eq!(filter.domain_count(), 0);
         assert!(!filter.is_hosts_active());
+    }
+
+    #[test]
+    fn domain_validation_accepts_plain_names_only() {
+        for ok in ["evil.com", "a-b.example.org", "x1.y2.z3.co", "EVIL.com.", "xn--80ak6aa92e.com"] {
+            assert!(is_valid_block_domain(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "com",
+            "localhost",
+            "localhost.localdomain",
+            "0.0.0.0",
+            "127.0.0.1",
+            "evil.com extra",
+            "evil.com\t# x",
+            "evil.com\nbad.com",
+            "evil.com\u{1b}[31m",
+            "*.evil.com",
+            "evil.com#c",
+            "-evil.com",
+            "evil-.com",
+            "a..com",
+            ".com",
+            "evil.com/path",
+            "\u{e9}vil.com",
+        ] {
+            assert!(!is_valid_block_domain(bad), "{bad:?}");
+        }
+        assert!(!is_valid_block_domain(&format!("{}.com", "a".repeat(64))));
+        assert!(!is_valid_block_domain(&format!("{}.com", vec!["a".repeat(60); 5].join("."))));
+    }
+
+    #[test]
+    fn from_adblock_lists_extracts_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = dir.path().join("lists");
+        std::fs::create_dir_all(&lists).unwrap();
+        let long = format!("||{}.com^", "a".repeat(3000));
+        std::fs::write(
+            lists.join("a.txt"),
+            format!(
+                "[Adblock Plus 2.0]\n! comment\n# c\n||Evil.COM^\n||bad.com^$third-party\n||x.com^extra\n\
+                 ||with space.com^\n0.0.0.0 hosts.example.net # tail\n127.0.0.1 localhost\n0.0.0.0 0.0.0.0\n\
+                 0.0.0.0 a.com b.com\n{long}\n||inject.com\n0.0.0.0 x.com\r\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(lists.join("b.txt"), "||second.org^\n").unwrap();
+        let filter = DnsFilter::from_adblock_lists(dir.path()).unwrap();
+        assert_eq!(
+            filter.domains_sorted(),
+            vec!["a.com", "evil.com", "hosts.example.net", "second.org", "x.com"]
+        );
+    }
+
+    #[test]
+    fn from_adblock_lists_missing_dir_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(DnsFilter::from_adblock_lists(dir.path()).unwrap().domain_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_adblock_lists_does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = dir.path().join("lists");
+        std::fs::create_dir_all(&lists).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "||linked.com^\n").unwrap();
+        std::os::unix::fs::symlink(&outside, lists.join("l.txt")).unwrap();
+        assert_eq!(DnsFilter::from_adblock_lists(dir.path()).unwrap().domain_count(), 0);
     }
 }

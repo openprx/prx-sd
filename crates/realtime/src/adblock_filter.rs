@@ -85,6 +85,59 @@ impl Default for AdblockConfig {
     }
 }
 
+/// Largest filter list accepted from the network or read from the cache.
+const MAX_LIST_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest `adblock_config.json` that is read.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// A configured list source with what the local cache holds for it.
+#[derive(Debug, Clone)]
+pub struct CachedList {
+    pub source: FilterListSource,
+    /// A cache file exists for this list.
+    pub cached: bool,
+    /// Rules in the cache file (0 when not cached).
+    pub rules: usize,
+}
+
+/// What the local cache holds, read without any network access.
+#[derive(Debug, Clone)]
+pub struct CachedOverview {
+    pub config: AdblockConfig,
+    pub lists: Vec<CachedList>,
+    /// Rules of all enabled lists (0 when the engine is disabled by config).
+    pub total_rules: usize,
+    pub last_sync: Option<String>,
+}
+
+/// Read the cached state under `cache_dir` without downloading or creating
+/// anything. A missing or corrupt config gives the defaults.
+pub fn cached_overview(cache_dir: &Path) -> Result<CachedOverview> {
+    let config = read_config(cache_dir)?;
+    let lists_dir = cache_dir.join("lists");
+    let mut lists = Vec::with_capacity(config.sources.len());
+    let mut total_rules = 0usize;
+    for source in &config.sources {
+        let content = read_cached_list(&lists_dir.join(sanitize_filename(&source.name)));
+        let rules = content.as_deref().map_or(0, |c| list_rules(c).len());
+        if source.enabled && config.enabled {
+            total_rules += rules;
+        }
+        lists.push(CachedList {
+            source: source.clone(),
+            cached: content.is_some(),
+            rules,
+        });
+    }
+    Ok(CachedOverview {
+        config,
+        lists,
+        total_rules,
+        last_sync: read_last_sync(cache_dir),
+    })
+}
+
 // ── Default sources ─────────────────────────────────────────────────────────
 
 fn default_sources() -> Vec<FilterListSource> {
@@ -214,23 +267,12 @@ impl AdblockFilterManager {
                 tracing::warn!(list = %source.name, "no cached data, skipping");
                 continue;
             }
-            let content = match std::fs::read_to_string(&cached) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(list = %source.name, "failed to read cache: {e}");
-                    continue;
-                }
+            let Some(content) = read_cached_list(&cached) else {
+                tracing::warn!(list = %source.name, "failed to read cache");
+                continue;
             };
 
-            let rules: Vec<String> = content
-                .lines()
-                .filter(|l| {
-                    let t = l.trim();
-                    !t.is_empty() && !t.starts_with('!')
-                })
-                .map(std::string::ToString::to_string)
-                .collect();
-
+            let rules = list_rules(&content);
             let count = rules.len();
             filter_set.add_filters(&rules, ParseOptions::default());
             loaded.push((source.name.clone(), source.category.clone(), count));
@@ -253,9 +295,34 @@ impl AdblockFilterManager {
         })
     }
 
+    /// Load the manager from the local cache only: reads
+    /// `adblock_config.json` and `lists/`, never downloads and creates
+    /// nothing on disk. A missing or corrupt config gives the defaults.
+    pub fn load_cached(cache_dir: &Path) -> Result<Self> {
+        let config = read_config(cache_dir)?;
+        let mut mgr = Self {
+            engine: Engine::from_filter_set(FilterSet::new(false), true),
+            config,
+            cache_dir: cache_dir.to_path_buf(),
+            loaded_lists: Vec::new(),
+        };
+        if mgr.config.enabled {
+            mgr.rebuild_engine();
+        }
+        Ok(mgr)
+    }
+
     /// Force re-download all lists and rebuild the engine.
+    ///
+    /// Creates the cache directory and the default config when they are
+    /// missing, so it works after [`AdblockFilterManager::load_cached`].
     pub fn sync(&mut self) -> Result<usize> {
         let lists_dir = self.cache_dir.join("lists");
+        std::fs::create_dir_all(&lists_dir)
+            .with_context(|| format!("failed to create {}", lists_dir.display()))?;
+        if !self.cache_dir.join("adblock_config.json").exists() {
+            self.save_config()?;
+        }
 
         let mut downloaded = 0usize;
         for source in &self.config.sources {
@@ -295,15 +362,8 @@ impl AdblockFilterManager {
                 continue;
             }
             let cached = lists_dir.join(sanitize_filename(&source.name));
-            if let Ok(content) = std::fs::read_to_string(&cached) {
-                let rules: Vec<String> = content
-                    .lines()
-                    .filter(|l| {
-                        let t = l.trim();
-                        !t.is_empty() && !t.starts_with('!')
-                    })
-                    .map(std::string::ToString::to_string)
-                    .collect();
+            if let Some(content) = read_cached_list(&cached) {
+                let rules = list_rules(&content);
                 let count = rules.len();
                 filter_set.add_filters(&rules, ParseOptions::default());
                 loaded.push((source.name.clone(), source.category.clone(), count));
@@ -388,8 +448,7 @@ impl AdblockFilterManager {
 
     /// Get engine statistics.
     pub fn stats(&self) -> AdblockStats {
-        let last_sync = self.cache_dir.join("last_sync");
-        let sync_time = std::fs::read_to_string(&last_sync).ok();
+        let sync_time = std::fs::read_to_string(self.cache_dir.join("last_sync")).ok();
 
         AdblockStats {
             list_count: self.loaded_lists.len(),
@@ -437,14 +496,41 @@ fn is_fresh(path: &Path, max_age: Duration) -> bool {
             .is_ok_and(|modified| SystemTime::now().duration_since(modified).unwrap_or(Duration::MAX) < max_age)
 }
 
+/// Whether a list may be downloaded from `url`: `https`, or plain `http` for
+/// a loopback host only.
+fn list_url_allowed(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => url.host_str().is_some_and(|host| {
+            let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+            bare.eq_ignore_ascii_case("localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        }),
+        _ => false,
+    }
+}
+
 fn download_list(url: &str) -> Result<String> {
+    use std::io::Read;
+
+    let parsed = reqwest::Url::parse(url).with_context(|| "invalid filter list URL".to_string())?;
+    if !list_url_allowed(&parsed) {
+        anyhow::bail!("filter list URLs must use https (plain http only for loopback)");
+    }
+
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && list_url_allowed(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .build()
         .context("failed to create HTTP client")?;
 
     let resp = client
-        .get(url)
+        .get(parsed)
         .header("User-Agent", "PRX-SD/0.1 adblock-sync")
         .send()
         .with_context(|| format!("failed to download {url}"))?;
@@ -453,7 +539,80 @@ fn download_list(url: &str) -> Result<String> {
         anyhow::bail!("HTTP {} for {url}", resp.status());
     }
 
-    resp.text().with_context(|| format!("failed to read body from {url}"))
+    let mut body = Vec::new();
+    resp.take(MAX_LIST_BYTES + 1)
+        .read_to_end(&mut body)
+        .with_context(|| format!("failed to read body from {url}"))?;
+    if body.len() as u64 > MAX_LIST_BYTES {
+        anyhow::bail!("filter list from {url} is larger than {MAX_LIST_BYTES} bytes");
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Rules of a list: every line that is not blank or a `!` comment.
+fn list_rules(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('!')
+        })
+        .map(std::string::ToString::to_string)
+        .collect()
+}
+
+/// Read a cache file of at most [`MAX_LIST_BYTES`]; `None` when it is missing,
+/// unreadable or larger. Symbolic links are not followed.
+fn read_cached_list(path: &Path) -> Option<String> {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_LIST_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_LIST_BYTES {
+        tracing::warn!(path = %path.display(), "cached filter list too large, skipped");
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Read the config without creating it; defaults when missing or corrupt.
+fn read_config(cache_dir: &Path) -> Result<AdblockConfig> {
+    use std::io::Read;
+    let path = cache_dir.join("adblock_config.json");
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AdblockConfig::default()),
+        Err(e) => return Err(e).context("failed to read adblock config"),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut buf)
+        .context("failed to read adblock config")?;
+    if buf.len() as u64 > MAX_CONFIG_BYTES {
+        tracing::warn!("oversized adblock config, using defaults");
+        return Ok(AdblockConfig::default());
+    }
+    Ok(serde_json::from_slice(&buf).unwrap_or_else(|_| {
+        tracing::warn!("corrupt adblock config, using defaults");
+        AdblockConfig::default()
+    }))
+}
+
+fn read_last_sync(cache_dir: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(cache_dir.join("last_sync"))
+        .ok()?
+        .take(256)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).trim().to_string())
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -572,5 +731,40 @@ mod tests {
         let mgr = AdblockFilterManager::init(dir.path()).unwrap();
         let result = mgr.check_url("not-a-url", "", "");
         assert!(!result.blocked);
+    }
+
+    #[test]
+    fn load_cached_creates_nothing_and_reads_cache() {
+        let dir = test_cache_dir();
+        let cache = dir.path().join("adblock");
+        let mgr = AdblockFilterManager::load_cached(&cache).unwrap();
+        assert!(!cache.exists());
+        assert_eq!(mgr.stats().list_count, 0);
+
+        let lists_dir = cache.join("lists");
+        std::fs::create_dir_all(&lists_dir).unwrap();
+        std::fs::write(lists_dir.join("EasyList.txt"), "! c\n||evil.ads.com^\n").unwrap();
+        let mgr = AdblockFilterManager::load_cached(&cache).unwrap();
+        assert_eq!(mgr.stats().list_count, 1);
+        assert!(mgr.check_domain("evil.ads.com"));
+        let overview = cached_overview(&cache).unwrap();
+        assert_eq!(overview.total_rules, 1);
+        assert!(overview.lists.iter().any(|l| l.source.name == "EasyList" && l.cached));
+        assert!(overview.lists.iter().any(|l| l.source.name == "EasyPrivacy" && !l.cached));
+        assert!(overview.last_sync.is_none());
+    }
+
+    #[test]
+    fn list_urls_must_be_https_or_loopback_http() {
+        let ok = |u: &str| list_url_allowed(&reqwest::Url::parse(u).unwrap());
+        assert!(ok("https://example.com/list.txt"));
+        assert!(ok("http://127.0.0.1:8080/list.txt"));
+        assert!(ok("http://localhost/list.txt"));
+        assert!(ok("http://[::1]/list.txt"));
+        assert!(!ok("http://example.com/list.txt"));
+        assert!(!ok("ftp://example.com/list.txt"));
+        assert!(!ok("file:///etc/passwd"));
+        assert!(download_list("http://example.com/list.txt").is_err());
+        assert!(download_list("not a url").is_err());
     }
 }
