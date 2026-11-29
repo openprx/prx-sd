@@ -30,7 +30,7 @@ pub use adblock::{
     AdblockCategory, AdblockEnableReport, AdblockLogEntry, AdblockStatus, AdblockSyncReport, AdblockVerdict, FilterList,
 };
 pub use error::{ErrorCode, ErrorDto, Operation, Refusal, SdkError};
-pub use job::{CancelToken, Job, JobId, JobKind};
+pub use job::{CancelToken, EVENT_CAPACITY, Job, JobId, JobKind};
 pub use path::SdkPath;
 pub use privilege::{Capabilities, Privilege};
 pub use quarantine::{DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreTarget};

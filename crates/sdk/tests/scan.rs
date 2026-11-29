@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use prx_sd_sdk::{
-    DetectionKind, JobKind, ScanEvent, ScanJob, ScanRequest, ScanSummary, Sdk, SdkError, SdkOptions, SettingsPatch,
-    Verdict,
+    DetectionKind, EVENT_CAPACITY, JobKind, ScanEvent, ScanJob, ScanRequest, ScanSummary, Sdk, SdkError, SdkOptions,
+    SettingsPatch, Verdict,
 };
 use prx_sd_signatures::SignatureDatabase;
 
@@ -245,7 +245,13 @@ async fn cancel_after_first_event_finishes_cancelled() {
     for i in 0..3000 {
         write(&target.join(format!("f{i}.txt")), format!("clean {i}").as_bytes());
     }
-    let mut job = sdk.start_scan(request(&[&target])).unwrap();
+    // Every clean file is an event, and nothing is read between the first
+    // event and the cancel: once the channel is full the single scan thread
+    // waits on its send, so it can finish at most one file more than the
+    // channel holds, whatever the timing.
+    let mut req = request(&[&target]);
+    req.report_clean = true;
+    let mut job = sdk.start_scan(req).unwrap();
     let first = tokio::time::timeout(LIMIT, job.next_event()).await.unwrap().unwrap();
     assert!(matches!(first, ScanEvent::Planned { files: 3000, .. }), "{first:?}");
     job.cancel();
@@ -253,7 +259,8 @@ async fn cancel_after_first_event_finishes_cancelled() {
     let run = drain(job, Duration::ZERO).await;
     let s = &run.finished;
     assert!(s.cancelled);
-    assert!(s.scanned < 3000, "cancel did not stop the scan early: {s:?}");
+    let bound = u64::try_from(EVENT_CAPACITY).unwrap() + 1;
+    assert!(s.scanned <= bound, "cancel did not stop the scan early: {s:?}");
     assert_counts_add_up(s);
 
     // The slot is free again.

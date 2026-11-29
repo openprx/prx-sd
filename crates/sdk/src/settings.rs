@@ -66,6 +66,8 @@ pub struct Settings {
     pub exclude_paths: Vec<String>,
     /// Untrusted text: sanitise before display.
     pub update_server_url: Option<String>,
+    /// Whether a `VirusTotal` key is stored. SDK scans do not use it (no
+    /// `VirusTotal` lookups from the SDK yet); the CLI does.
     pub vt_api_key_set: bool,
     pub source: SettingsSource,
 }
@@ -512,8 +514,10 @@ fn save_blocking(data_dir: &Path, file: &Path, patch: SettingsPatch) -> Result<S
     Ok(settings_from(&doc, file, true))
 }
 
-/// The engine configuration for a scan: the effective settings (including
-/// the `VirusTotal` key) over the data directory's own locations.
+/// The engine configuration for a scan: the effective settings over the data
+/// directory's own locations. The `VirusTotal` key is deliberately left out:
+/// SDK scans do not use it, so it is not kept in the long-lived cached
+/// engine either.
 pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkError> {
     let doc = load(file)?.unwrap_or_default();
     let defaults = ScanConfig::default();
@@ -534,7 +538,6 @@ pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkE
     config.scan_archives = typed(&doc, &ARCHIVES, defaults.scan_archives);
     config.max_archive_depth = typed(&doc, &ARCHIVE_DEPTH, defaults.max_archive_depth);
     config.exclude_paths = typed(&doc, &EXCLUDES, defaults.exclude_paths);
-    config.vt_api_key = typed(&doc, &VT_KEY, String::new());
     Ok(config)
 }
 

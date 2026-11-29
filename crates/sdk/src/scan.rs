@@ -334,13 +334,15 @@ impl ScanWork {
 /// gets `Progress` in turn instead of never; it never blocks a thread, and
 /// `stop` ends the wait.
 async fn progress_loop(counters: Arc<Counters>, events: mpsc::Sender<ScanEvent>, stop: CancelToken) {
-    let mut last: Option<Snapshot> = None;
+    // Start from the current (all-zero) reading, so the first `Progress`
+    // comes only after a counter moved and never before `Planned`.
+    let mut last = counters.snapshot();
     loop {
         tokio::select! {
             () = tokio::time::sleep(PROGRESS_INTERVAL) => {}
             () = stop.cancelled() => return,
         }
-        if last == Some(counters.snapshot()) {
+        if last == counters.snapshot() {
             continue;
         }
         let permit = tokio::select! {
@@ -352,7 +354,7 @@ async fn progress_loop(counters: Arc<Counters>, events: mpsc::Sender<ScanEvent>,
         };
         let now = counters.snapshot();
         permit.send(counters.progress(now));
-        last = Some(now);
+        last = now;
     }
 }
 
@@ -472,6 +474,9 @@ impl Sdk {
     /// caller must keep reading events (or call [`Job::wait`]), or drop the
     /// job, which cancels it. A cancelled scan ends with `Finished` where
     /// `cancelled` is `true`, and [`Job::wait`] returns `Ok`.
+    ///
+    /// SDK scans do not consult `VirusTotal`: the key in `config.json` is not
+    /// passed to the engine and no hash leaves the machine.
     pub fn start_scan(&self, mut req: ScanRequest) -> Result<ScanJob, SdkError> {
         validate(&mut req)?;
         let sdk = self.clone();
@@ -567,6 +572,50 @@ mod tests {
         assert!(sdk.save_settings(bad).await.is_err());
         let still = sdk.engine().await.unwrap();
         assert!(Arc::ptr_eq(&rebuilt.yara, &still.yara));
+    }
+
+    #[tokio::test]
+    async fn progress_loop_sends_nothing_until_a_counter_moves() {
+        let counters = Arc::new(Counters::default());
+        let (tx, mut rx) = mpsc::channel(8);
+        let stop = CancelToken::default();
+        let ticker = tokio::spawn(progress_loop(Arc::clone(&counters), tx, stop.clone()));
+
+        // Several intervals with unchanged (all-zero) counters: nothing.
+        tokio::time::sleep(PROGRESS_INTERVAL * 4).await;
+        assert!(rx.try_recv().is_err(), "progress sent although nothing changed");
+
+        // A counter moves: exactly that reading is sent.
+        counters.planned.fetch_add(7, Ordering::Relaxed);
+        let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await.unwrap();
+        match ev {
+            Some(ScanEvent::Progress { planned, scanned, .. }) => assert_eq!((planned, scanned), (7, 0)),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // Unchanged again: nothing more.
+        tokio::time::sleep(PROGRESS_INTERVAL * 3).await;
+        assert!(rx.try_recv().is_err());
+
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(30), ticker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn engine_config_carries_no_virustotal_key() {
+        let (_tmp, sdk) = sdk();
+        fs::write(
+            sdk.data_paths().config_file.as_path(),
+            r#"{"vt_api_key": "abc123", "scan": {"vt_api_key": "nested456"}}"#,
+        )
+        .unwrap();
+        assert!(sdk.settings().await.unwrap().vt_api_key_set);
+        let engine = sdk.engine().await.unwrap();
+        assert_eq!(engine.config.vt_api_key, "");
+        assert!(engine.vt_client.is_none());
+        assert!(!format!("{:?}", engine.config).contains("abc123"));
     }
 
     #[test]

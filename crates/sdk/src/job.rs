@@ -14,8 +14,9 @@ use tokio::task::JoinHandle;
 
 use crate::error::SdkError;
 
-/// Capacity of a job's event channel.
-const EVENT_CAPACITY: usize = 1024;
+/// Capacity of every job's event channel. A consumer that stops reading
+/// holds a job back once this many events are queued.
+pub const EVENT_CAPACITY: usize = 1024;
 
 /// Identifier of a job, unique per [`crate::Sdk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -120,6 +121,9 @@ impl<E, R> Job<E, R> {
     }
 
     /// Request cancellation. Idempotent.
+    ///
+    /// Cancelling does not drain the event channel: keep reading events (or
+    /// call [`Job::wait`]), or drop the job.
     pub fn cancel(&self) {
         self.cancel.cancel();
     }
