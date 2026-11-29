@@ -6,7 +6,7 @@ PRX-SD provides the `sd` command-line tool for threat detection and system prote
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--log-level <LEVEL>` | Logging verbosity: `trace`, `debug`, `info`, `warn`, `error` | `warn` |
+| `--log-level <LEVEL>` | Logging verbosity: `trace`, `debug`, `info`, `warn`, `error`. Log messages go to stderr; stdout carries only the command output (for example the `--json` array) | `warn` |
 | `--data-dir <PATH>` | Data directory for signatures, quarantine, config | `~/.prx-sd/` |
 
 ---
@@ -47,7 +47,22 @@ Every file gets one of three verdicts: `Clean`, `Suspicious` or `Malicious`. Eac
 
 Several matches do not add up: three `medium` rules still give `Suspicious`. Hash matches and `VirusTotal` hits are `Malicious`; heuristic scores of 60 and above are `Malicious`, 30-59 `Suspicious`, as before.
 
-A rule's severity comes from, in this order: a user override in `config.json` (`yara_levels`, see [Configuration](#yara-rule-severity-overrides-yara_levels)); an override compiled into `sd` for known identifier rule sets; the rule's own `severity` meta (`critical`, `high`, `medium`, `low`, `info`; `test` counts as `high`); a numeric `severity` or `score` meta (0-39 `info`, 40-59 `low`, 60-79 `medium`, 80-100 `high`) or `threat_level` (0-10); an informational `category` meta or tag (`PEiD`, `packer`); otherwise the default of the rule's source directory (the first directory under `yara/`, for example `elastic`; `medium` unless listed otherwise). A `confidence = "low"` meta caps the result at `medium`.
+A rule's severity comes from, in this order: a user override in `config.json` (`yara_levels`, see [Configuration](#yara-rule-severity-overrides-yara_levels)); an override compiled into `sd` for known identifier rule sets; the rule's own `severity` meta (`critical`, `high`, `medium`, `low`, `info`; `test` counts as `high`); a numeric `severity` or `score` meta (0-39 `info`, 40-59 `low`, 60-79 `medium`, 80-100 `high`) or `threat_level` (0-10); an informational `category` meta or tag (`PEiD`, `packer`); otherwise the default of the rule's source directory (see below). A `confidence = "low"` meta caps the result at `medium`.
+
+The source of a rule is the first directory under `<data-dir>/yara/` that holds its file (`yara/elastic/x/y.yar` is `elastic`). The built-in rules (`test/`, `malware/`, `packer/`, `pua/` and the downloaded `builtin/` copy) are `builtin`; a file directly in `yara/`, or in a directory whose name is not made of letters, digits, `.`, `_` and `-` (at most 64 characters), is `local`. The default applies only to rules without usable level metadata:
+
+| Source | Default severity | Verdict |
+|--------|------------------|---------|
+| `eset`, `gcti`, `reversinglabs` | `high` | `Malicious` |
+| `icewater` | `info` | `Clean` (observation) |
+| `builtin`, `elastic`, `signature-base`, `yara-rules` | `medium` | `Suspicious` |
+| `local`, `mixed` and any other directory | `medium` | `Suspicious` |
+
+Files of the downloaded `yara-rules` set that only identify packers, compilers, crypto constants, URLs, IP addresses, domains, base64 runs and similar (`peid`, `packer`, `crypto_signatures`, `url`, `domain` and others) are `info` whatever their metadata says, and so is the rule `android_meterpreter`.
+
+**Change for your own rules.** A rule without a `severity` (or `score`) meta that you put in `yara/` yourself was `Malicious` before this version. It is now `medium`, so the file is reported as `Suspicious`, and `--auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block` no longer act on it. To keep the old behaviour, either give the rule a level, for example `severity = "high"` in its `meta:` block, or set a default for its source in `config.json`: `"yara_levels": {"sources": {"local": {"default": "high"}}}` for files directly in `yara/`, or the name of your own directory instead of `local`.
+
+**Shared namespaces.** Rules are compiled with the file name (without extension) as namespace. When files with the same name come from two different source directories (for example `yara/eset/foo.yar` and `yara/icewater/foo.yar`), the namespace is reported as source `mixed` (default `medium`), a warning names it at startup, and `<source>:<rule>` keys and `sources.<name>` settings in `yara_levels` do not apply to its rules, nor do the built-in `yara-rules` file overrides; a bare `<rule>` key still does.
 
 Text output lists the details of each threat with the rule's severity, for example `yara rule: EICAR_Test_File (high)`, and the summary adds `Observations (info only): N` when Clean files carry informational matches.
 
@@ -288,6 +303,8 @@ The top-level `yara_levels` key in `<data-dir>/config.json` changes the severity
 - Values are exactly `info`, `low`, `medium`, `high` or `critical`. There is no `off` or `clean`: the lowest level is `info`, so an overridden rule stays visible in `details` and JSON.
 - Invalid entries (unknown value, malformed key, unknown field) are skipped one by one with a warning in the log; the rest apply.
 - A detection whose severity a user override decided says `"level_source": "user_override"`.
+
+- If `config.json` cannot be read or is not valid JSON (one trailing comma is enough), a warning names the file and the position of the error, and none of its settings apply, `yara_levels` included: every rule is back at its normal level.
 
 Lowering a rule to `info` stops `--auto-quarantine`, the daemon and `--block` from acting on it. Keep `config.json` writable only by the account whose scans it configures.
 
