@@ -201,6 +201,17 @@ pub struct Sources {
     pub(crate) signals: Option<mpsc::Receiver<SignalEvent>>,
 }
 
+/// What the loop does for a signal: end with `128 + signal`, suspend like
+/// `Ctrl-Z` (Unix), or redraw everything after `SIGCONT`.
+const fn signal_effect(signal: SignalEvent) -> Effect {
+    match signal {
+        SignalEvent::Terminate(n) => Effect::Quit(ExitStatus::Signal(n)),
+        SignalEvent::Suspend if cfg!(unix) => Effect::Suspend,
+        SignalEvent::Suspend => Effect::None,
+        SignalEvent::Continue => Effect::Clear,
+    }
+}
+
 /// The next signal, or never when there is no signal source.
 async fn next_signal(signals: &mut Option<mpsc::Receiver<SignalEvent>>) -> SignalEvent {
     match signals {
@@ -249,12 +260,7 @@ where
         let effect = tokio::select! {
             biased;
             _ = sources.interrupt.recv() => Effect::Quit(ExitStatus::Interrupted),
-            signal = next_signal(&mut sources.signals) => match signal {
-                SignalEvent::Terminate(n) => Effect::Quit(ExitStatus::Signal(n)),
-                SignalEvent::Suspend if cfg!(unix) => Effect::Suspend,
-                SignalEvent::Suspend => Effect::None,
-                SignalEvent::Continue => Effect::Clear,
-            },
+            signal = next_signal(&mut sources.signals) => signal_effect(signal),
             input = sources.input.recv() => match input {
                 Some(Input::Event(Event::Key(key))) => app.handle_key(key),
                 Some(Input::Event(Event::Resize(_, _))) => Effect::Redraw,
@@ -489,6 +495,17 @@ mod tests {
                 SignalEvent::Terminate(3)
             ]
         );
+    }
+
+    #[test]
+    fn signal_effects() {
+        assert_eq!(signal_effect(SignalEvent::Continue), Effect::Clear);
+        assert_eq!(
+            signal_effect(SignalEvent::Terminate(3)),
+            Effect::Quit(ExitStatus::Signal(3))
+        );
+        let suspend = if cfg!(unix) { Effect::Suspend } else { Effect::None };
+        assert_eq!(signal_effect(SignalEvent::Suspend), suspend);
     }
 
     /// An external `SIGTSTP` suspends like `Ctrl-Z`, `SIGCONT` redraws, and

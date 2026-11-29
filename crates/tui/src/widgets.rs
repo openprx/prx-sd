@@ -385,3 +385,29 @@ fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
     let text = p.line(&msg::common_not_available(), Token::TextMuted);
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), body);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When even the short labels of the current screen and its neighbours
+    /// leave no room, those three keep their labels (the row is then cut at
+    /// the end) and every other label is hidden.
+    #[test]
+    fn tab_labels_keep_current_and_neighbours_when_nothing_fits() {
+        let long: Vec<SafeText> = (0..8)
+            .map(|i| SafeText::new(&format!("{i}-label-that-is-long")))
+            .collect();
+        for current in Screen::ALL {
+            let labels = tab_labels(current, &long, &long, 30);
+            for screen in Screen::ALL {
+                let kept = labels.get(screen.index()).unwrap().is_some();
+                let near = screen == current || screen == current.previous() || screen == current.next();
+                assert_eq!(kept, near, "{current:?} {screen:?}");
+            }
+        }
+        // Wide enough: every full label.
+        let full: Vec<SafeText> = (0..8).map(|i| SafeText::new(&format!("Name{i}"))).collect();
+        assert!(tab_labels(Screen::Scan, &full, &full, 200).iter().all(Option::is_some));
+    }
+}
