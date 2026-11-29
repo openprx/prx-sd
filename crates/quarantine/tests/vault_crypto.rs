@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::thread;
 
 use prx_sd_quarantine::Quarantine;
+#[cfg(unix)]
+use prx_sd_quarantine::RestoreDenied;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -141,7 +143,9 @@ fn restore_rejects_path_with_dotdot() {
 /// prefix) must be unconditionally denied to prevent overwriting critical
 /// system files.
 ///
-/// Only meaningful on Unix systems where `/etc` is a system directory.
+/// The assertion is on the vault's own typed refusal, which is returned before
+/// anything is decrypted or written, so the test cannot pass on an OS error
+/// and never touches `/etc`.
 #[cfg(unix)]
 #[test]
 fn restore_rejects_system_directory() {
@@ -150,24 +154,17 @@ fn restore_rejects_system_directory() {
     let path = write_file(tmp.path(), "rootkit.elf", b"ELF data");
     let id = vault.quarantine(&path, "Test.Rootkit").unwrap();
 
-    // Attempt to restore directly to a system path.
     let system_target = std::path::PathBuf::from("/etc/passwd");
-    let result = vault.restore(id, &system_target);
-    assert!(result.is_err(), "restore to /etc/passwd must be denied");
-
-    let err_msg = format!("{}", result.unwrap_err());
-    // Must be an application-level denial, NOT an OS permission error.
-    assert!(
-        !err_msg.contains("Permission denied"),
-        "error should come from application-level check, not OS permission; got: {err_msg}"
-    );
-    assert!(
-        err_msg.contains("system")
-            || err_msg.contains("/etc")
-            || err_msg.contains("denied")
-            || err_msg.contains("protected"),
-        "error message should mention system-directory denial; got: {err_msg}"
-    );
+    let err = vault.restore(id, &system_target).unwrap_err();
+    match err.downcast_ref::<RestoreDenied>() {
+        Some(RestoreDenied::SystemDirectory { path }) => {
+            assert!(path.ends_with("etc/passwd"), "denied path: {}", path.display());
+        }
+        other => panic!("expected the vault's SystemDirectory refusal, got {other:?} ({err:#})"),
+    }
+    assert_eq!(err.to_string(), "restoring to system directory is denied: /etc/passwd");
+    // The entry is untouched and still restorable elsewhere.
+    vault.restore(id, &tmp.path().join("ok.bin")).unwrap();
 }
 
 // ---------------------------------------------------------------------------

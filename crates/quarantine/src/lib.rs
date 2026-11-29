@@ -8,7 +8,9 @@
 //! SHA-256 hash) is stored as JSON sidecar files.
 
 pub mod restore;
+mod target;
 pub mod vault;
 
 pub use restore::{batch_delete, batch_restore, cleanup_expired};
+pub use target::{RestoreDenied, RestoreOptions};
 pub use vault::{Quarantine, QuarantineId, QuarantineMeta, QuarantineStats};

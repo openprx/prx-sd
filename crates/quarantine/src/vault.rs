@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::target::{self, RestoreOptions};
+
 /// Unique identifier for a quarantined file.
 pub type QuarantineId = Uuid;
 
@@ -127,63 +129,32 @@ impl Quarantine {
         Ok(id)
     }
 
+    /// Restore a quarantined file to the specified path without overwriting.
+    ///
+    /// Same as [`Self::restore_with_options`] with default options: an
+    /// existing file at `to` is refused.
+    pub fn restore(&self, id: QuarantineId, to: &Path) -> Result<()> {
+        self.restore_with_options(id, to, RestoreOptions::default()).map(|_| ())
+    }
+
     /// Restore a quarantined file to the specified path.
     ///
-    /// Decrypts the file and writes it to `to`. The quarantine entry
-    /// is **not** removed; call [`delete`] separately if desired.
+    /// Decrypts the file and writes it to `to`, creating missing parent
+    /// directories. The quarantine entry is **not** removed; call
+    /// [`Self::delete`] separately if desired. Returns the resolved path the
+    /// file was written to.
     ///
-    /// The restore path is validated to prevent path traversal attacks:
-    /// - Paths containing `..` components are rejected.
-    /// - Restoring to system-critical directories is denied.
-    pub fn restore(&self, id: QuarantineId, to: &Path) -> Result<()> {
-        // Path traversal protection: reject `..` components.
-        for component in to.components() {
-            if matches!(component, std::path::Component::ParentDir) {
-                anyhow::bail!(
-                    "restore path contains '..' component, which is not allowed: {}",
-                    to.display()
-                );
-            }
-        }
-
-        // Resolve symlinks to prevent bypass via symbolic links.
-        // If the path doesn't exist yet, canonicalize the parent directory.
-        let resolved = if to.exists() {
-            to.canonicalize()
-                .with_context(|| format!("failed to resolve restore path: {}", to.display()))?
-        } else if let Some(parent) = to.parent() {
-            if parent.exists() {
-                let resolved_parent = parent
-                    .canonicalize()
-                    .with_context(|| format!("failed to resolve parent of restore path: {}", parent.display()))?;
-                resolved_parent.join(to.file_name().unwrap_or_default())
-            } else {
-                to.to_path_buf()
-            }
-        } else {
-            to.to_path_buf()
-        };
-
-        // Deny restoring to system-critical directories (check resolved path).
-        let denied_prefixes: &[&str] = &[
-            "/etc",
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/boot",
-            "/proc",
-            "/sys",
-            "/lib",
-            "/lib64",
-            "/dev",
-            "/run/systemd",
-        ];
-        let path_str = resolved.to_string_lossy();
-        for prefix in denied_prefixes {
-            if path_str.starts_with(prefix) {
-                anyhow::bail!("restoring to system directory is denied: {}", resolved.display());
-            }
-        }
+    /// The target is validated before anything is decrypted or created; a
+    /// refusal is a [`crate::RestoreDenied`] inside the returned error:
+    /// - paths containing `..` components are rejected;
+    /// - the nearest existing ancestor is canonicalised and the result compared
+    ///   with the system deny list by path components;
+    /// - an existing symbolic link or non-regular file at the target is
+    ///   refused, and an existing regular file unless `options.overwrite`.
+    ///
+    /// The write never follows a symbolic link at the target.
+    pub fn restore_with_options(&self, id: QuarantineId, to: &Path, options: RestoreOptions) -> Result<PathBuf> {
+        let resolved = target::resolve(to, options)?;
 
         let meta = self.load_meta(id)?;
 
@@ -197,16 +168,11 @@ impl Quarantine {
             .decrypt(&nonce, ciphertext.as_ref())
             .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
 
-        // Ensure parent directory exists (use resolved path to prevent symlink bypass).
-        if let Some(parent) = resolved.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("failed to create parent dir: {}", parent.display()))?;
-        }
+        target::write(&resolved, &plaintext)?;
 
-        fs::write(&resolved, &plaintext)
-            .with_context(|| format!("failed to write restored file: {}", resolved.display()))?;
-
-        tracing::info!(id = %id, to = %resolved.display(), "file restored from quarantine");
-        Ok(())
+        let restored = resolved.path().to_path_buf();
+        tracing::info!(id = %id, to = %restored.display(), "file restored from quarantine");
+        Ok(restored)
     }
 
     /// Permanently delete a quarantined file and its metadata.

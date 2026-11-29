@@ -73,22 +73,8 @@ fn cmd_restore(data_dir: &Path, id: &str, dest: Option<&Path>) -> Result<()> {
 
     let restore_to = dest.map_or_else(|| meta.original_path.clone(), std::path::Path::to_path_buf);
 
-    // Security: reject restore to sensitive system paths
-    let blocked_prefixes = ["/etc/", "/usr/", "/bin/", "/sbin/", "/boot/", "/root/.ssh/"];
-    let restore_str = restore_to.to_string_lossy();
-    for prefix in &blocked_prefixes {
-        if restore_str.starts_with(prefix) {
-            anyhow::bail!(
-                "refusing to restore to sensitive path '{}' — use a safe destination",
-                restore_to.display()
-            );
-        }
-    }
-
-    if let Some(parent) = restore_to.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
+    // The vault validates the target (system deny list, symbolic links,
+    // existing files) and creates missing parent directories safely.
     q.restore(*full_id, &restore_to)
         .with_context(|| format!("failed to restore {full_id}"))?;
 
