@@ -874,13 +874,13 @@ fn pecompact_sample() -> Vec<u8> {
     let mut data = vec![0u8; 256];
     data[0] = b'M';
     data[1] = b'Z';
-    data.extend_from_slice(b"PEC2");
+    data.extend_from_slice(b"PECompact2");
     data.extend_from_slice(&[0u8; 64]);
     data
 }
 
-/// Satisfies `PUA_Remote_Admin_Tool` (low).
-const PUA_SAMPLE: &[u8] = b"TeamViewer launcher, silent install, CreateService";
+/// Satisfies `PUA_Remote_Admin_Tool` (low): the rule needs a PE header.
+const PUA_SAMPLE: &[u8] = b"MZ TeamViewer launcher, silent install, CreateService";
 
 fn scan_json(data_dir: &std::path::Path, target: &std::path::Path) -> Vec<serde_json::Value> {
     // Default log level: log lines go to stderr, stdout is the JSON alone.

@@ -97,7 +97,7 @@ fn yara_detections(r: &ScanResult) -> Vec<(String, Severity, LevelSource, Option
 #[test]
 fn pecompact_match_is_clean_with_one_info_detection() {
     let (_tmp, engine) = engine();
-    let r = engine.scan_bytes(&mz_with(b"PEC2"), "pecompact.exe");
+    let r = engine.scan_bytes(&mz_with(b"PECompact2"), "pecompact.exe");
     assert_eq!(r.threat_level, ThreatLevel::Clean, "{r:?}");
     assert!(!r.permits_automatic_action());
     assert_eq!(
@@ -127,7 +127,7 @@ fn upx_sample_is_clean() {
 #[test]
 fn pua_remote_admin_tool_sample_is_suspicious() {
     let (_tmp, engine) = engine();
-    let r = engine.scan_bytes(b"TeamViewer launcher, silent install, CreateService", "rat.bin");
+    let r = engine.scan_bytes(b"MZ TeamViewer launcher, silent install, CreateService", "rat.bin");
     assert_eq!(r.threat_level, ThreatLevel::Suspicious, "{r:?}");
     assert_eq!(r.detection_type, Some(DetectionType::YaraRule));
     assert_eq!(r.threat_name.as_deref(), Some("PUA_Remote_Admin_Tool"));
