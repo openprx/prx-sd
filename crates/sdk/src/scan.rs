@@ -1,0 +1,642 @@
+//! Scanning: the cached engine, [`Sdk::warm_up`] and [`Sdk::start_scan`].
+//!
+//! A scan job walks its targets with `ScanEngine::scan_directory_with` on a
+//! blocking thread. The engine's rayon threads hand every result to a sink
+//! that sends `Finding`, `Clean` and `FileError` events with `blocking_send`:
+//! when the consumer falls behind, the bounded channel fills and the rayon
+//! threads wait, so nothing that must be delivered is dropped. Those threads
+//! are never tokio worker threads, so the runtime keeps running and the
+//! consumer can drain. Dropping the job closes the channel, which turns a
+//! waiting send into an error at once, so a scan never outlives its job
+//! blocked on a full channel. Progress is not sent per file: the sink only
+//! updates atomic counters, and a timer task sends `Progress` when something
+//! changed, with at least 100 ms between two sends.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use prx_sd_core::{DetectionType, ScanEngine, ScanResult, ScannedFile, ThreatLevel};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::error::{Operation, SdkError};
+use crate::job::{CancelToken, Job, JobKind};
+use crate::path::SdkPath;
+use crate::settings::{load_scan_config, validate_excludes};
+use crate::status::Verdict;
+use crate::{Sdk, blocking};
+
+/// Minimum interval between two `Progress` events.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// What to scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanRequest {
+    /// Files or directories, scanned in order.
+    #[serde(with = "sdk_paths")]
+    pub targets: Vec<PathBuf>,
+    /// Descend into subdirectories (default `true`).
+    pub recursive: bool,
+    /// Exclusion patterns added to the settings' `exclude_paths` for this
+    /// job; same matching rules (substring, or `*`/`?` glob).
+    pub extra_excludes: Vec<String>,
+    /// Stream a `Clean` event per clean file (default `false`: clean files
+    /// are only counted).
+    pub report_clean: bool,
+}
+
+impl Default for ScanRequest {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            recursive: true,
+            extra_excludes: Vec::new(),
+            report_clean: false,
+        }
+    }
+}
+
+/// A running scan.
+pub type ScanJob = Job<ScanEvent, ScanSummary>;
+
+/// Event of a scan job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScanEvent {
+    /// A target was walked; `files` will be scanned. Sent once per target,
+    /// before its files.
+    Planned { target: SdkPath, files: u64 },
+    /// Counters so far, at most one per 100 ms and only when they changed.
+    /// `Finished` carries the final counts. `planned` is the sum over the
+    /// targets walked so far.
+    Progress {
+        scanned: u64,
+        planned: u64,
+        bytes: u64,
+        threats: u64,
+        errors: u64,
+        current: Option<SdkPath>,
+    },
+    /// A suspicious or malicious file. Never dropped.
+    Finding(Finding),
+    /// A clean file; only with [`ScanRequest::report_clean`].
+    Clean { path: SdkPath },
+    /// A file that could not be scanned. Never dropped.
+    ///
+    /// Untrusted text: sanitise before display.
+    FileError { path: SdkPath, message: String },
+    /// The final event; the same value [`Job::wait`] returns.
+    Finished(ScanSummary),
+}
+
+/// How a file was detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DetectionKind {
+    /// Known-bad hash (SHA-256 or MD5).
+    Hash,
+    /// YARA rule.
+    YaraRule,
+    /// Heuristic score over the threshold.
+    Heuristic,
+    /// Behavioural analysis.
+    Behavioral,
+}
+
+impl From<&DetectionType> for DetectionKind {
+    fn from(d: &DetectionType) -> Self {
+        match d {
+            DetectionType::Hash => Self::Hash,
+            DetectionType::YaraRule => Self::YaraRule,
+            DetectionType::Heuristic => Self::Heuristic,
+            DetectionType::Behavioral => Self::Behavioral,
+        }
+    }
+}
+
+/// A suspicious or malicious file.
+///
+/// Untrusted text: sanitise before display (path, threat name, details).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Finding {
+    pub path: SdkPath,
+    pub verdict: Verdict,
+    pub detection: Option<DetectionKind>,
+    pub threat_name: Option<String>,
+    pub details: Vec<String>,
+    pub scan_time_ms: u64,
+}
+
+/// Result of a scan job.
+///
+/// `scanned` counts every file the job finished, so it equals
+/// `clean + suspicious + malicious + errors`. `bytes` is the size of the
+/// files that were read (files over `max_file_size` are counted as clean but
+/// not read).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ScanSummary {
+    pub targets: Vec<SdkPath>,
+    pub scanned: u64,
+    pub clean: u64,
+    pub suspicious: u64,
+    pub malicious: u64,
+    pub errors: u64,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+    pub cancelled: bool,
+}
+
+const fn verdict_of(level: ThreatLevel) -> Verdict {
+    match level {
+        ThreatLevel::Clean => Verdict::Clean,
+        ThreatLevel::Suspicious => Verdict::Suspicious,
+        ThreatLevel::Malicious => Verdict::Malicious,
+    }
+}
+
+impl Finding {
+    fn from_result(r: ScanResult) -> Self {
+        Self {
+            verdict: verdict_of(r.threat_level),
+            detection: r.detection_type.as_ref().map(DetectionKind::from),
+            path: SdkPath::from(r.path),
+            threat_name: r.threat_name,
+            details: r.details,
+            scan_time_ms: r.scan_time_ms,
+        }
+    }
+}
+
+/// Counters shared by the sink (rayon threads) and the progress timer.
+#[derive(Debug, Default)]
+struct Counters {
+    planned: AtomicU64,
+    clean: AtomicU64,
+    suspicious: AtomicU64,
+    malicious: AtomicU64,
+    errors: AtomicU64,
+    bytes: AtomicU64,
+    current: parking_lot::Mutex<Option<PathBuf>>,
+}
+
+/// One `Progress` worth of counters, compared to skip unchanged ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Snapshot {
+    scanned: u64,
+    planned: u64,
+    bytes: u64,
+    threats: u64,
+    errors: u64,
+}
+
+impl Counters {
+    fn snapshot(&self) -> Snapshot {
+        let clean = self.clean.load(Ordering::Relaxed);
+        let suspicious = self.suspicious.load(Ordering::Relaxed);
+        let malicious = self.malicious.load(Ordering::Relaxed);
+        let errors = self.errors.load(Ordering::Relaxed);
+        Snapshot {
+            scanned: clean + suspicious + malicious + errors,
+            planned: self.planned.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            threats: suspicious + malicious,
+            errors,
+        }
+    }
+
+    fn progress(&self, s: Snapshot) -> ScanEvent {
+        ScanEvent::Progress {
+            scanned: s.scanned,
+            planned: s.planned,
+            bytes: s.bytes,
+            threats: s.threats,
+            errors: s.errors,
+            current: self.current.lock().clone().map(SdkPath::from),
+        }
+    }
+
+    fn summary(&self, targets: &[PathBuf], elapsed: Duration, cancelled: bool) -> ScanSummary {
+        let s = self.snapshot();
+        ScanSummary {
+            targets: targets.iter().map(|t| SdkPath::from(t.as_path())).collect(),
+            scanned: s.scanned,
+            clean: self.clean.load(Ordering::Relaxed),
+            suspicious: self.suspicious.load(Ordering::Relaxed),
+            malicious: self.malicious.load(Ordering::Relaxed),
+            errors: s.errors,
+            bytes: s.bytes,
+            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            cancelled,
+        }
+    }
+}
+
+/// Everything the blocking scan needs.
+struct ScanWork {
+    engine: ScanEngine,
+    targets: Vec<PathBuf>,
+    recursive: bool,
+    report_clean: bool,
+    events: mpsc::Sender<ScanEvent>,
+    cancel: CancelToken,
+    counters: Arc<Counters>,
+}
+
+impl ScanWork {
+    /// Walk and scan every target in order, on the calling (blocking) thread.
+    fn run(&self) {
+        let max_depth = if self.recursive { None } else { Some(1) };
+        for target in &self.targets {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            self.engine.scan_directory_with(
+                target,
+                max_depth,
+                self.cancel.flag(),
+                |files| {
+                    let files = u64::try_from(files).unwrap_or(u64::MAX);
+                    self.counters.planned.fetch_add(files, Ordering::Relaxed);
+                    self.send(ScanEvent::Planned {
+                        target: SdkPath::from(target.as_path()),
+                        files,
+                    });
+                },
+                |file| self.on_file(file),
+            );
+        }
+    }
+
+    /// Sink for one scanned file; runs on a rayon thread.
+    fn on_file(&self, file: ScannedFile<'_>) {
+        *self.counters.current.lock() = Some(file.path.to_path_buf());
+        match file.outcome {
+            Ok(result) => {
+                if let Ok(meta) = fs::metadata(file.path)
+                    && meta.len() <= self.engine.config.max_file_size
+                {
+                    self.counters.bytes.fetch_add(meta.len(), Ordering::Relaxed);
+                }
+                match result.threat_level {
+                    ThreatLevel::Clean => {
+                        self.counters.clean.fetch_add(1, Ordering::Relaxed);
+                        if self.report_clean {
+                            self.send(ScanEvent::Clean {
+                                path: SdkPath::from(result.path),
+                            });
+                        }
+                    }
+                    ThreatLevel::Suspicious => {
+                        self.counters.suspicious.fetch_add(1, Ordering::Relaxed);
+                        self.send(ScanEvent::Finding(Finding::from_result(result)));
+                    }
+                    ThreatLevel::Malicious => {
+                        self.counters.malicious.fetch_add(1, Ordering::Relaxed);
+                        self.send(ScanEvent::Finding(Finding::from_result(result)));
+                    }
+                }
+            }
+            Err(err) => {
+                self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                self.send(ScanEvent::FileError {
+                    path: SdkPath::from(file.path),
+                    message: format!("{err:#}"),
+                });
+            }
+        }
+    }
+
+    /// Send with back-pressure. Never called on a tokio worker thread (the
+    /// sink runs on rayon threads, `on_planned` on the blocking thread). An
+    /// error means the receiver is gone, i.e. the job was dropped and is
+    /// being cancelled; the event has no reader left.
+    fn send(&self, event: ScanEvent) {
+        if self.events.blocking_send(event).is_err() {
+            self.cancel.cancel();
+        }
+    }
+}
+
+/// Send `Progress` while something changed, with at least
+/// [`PROGRESS_INTERVAL`] between two sends, until `stop` is cancelled.
+///
+/// The slot is reserved before the counters are read, so the event is fresh
+/// when it is queued. Reserving waits in the channel's FIFO queue together
+/// with the scan threads' blocking sends, so a consumer that is behind still
+/// gets `Progress` in turn instead of never; it never blocks a thread, and
+/// `stop` ends the wait.
+async fn progress_loop(counters: Arc<Counters>, events: mpsc::Sender<ScanEvent>, stop: CancelToken) {
+    let mut last: Option<Snapshot> = None;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(PROGRESS_INTERVAL) => {}
+            () = stop.cancelled() => return,
+        }
+        if last == Some(counters.snapshot()) {
+            continue;
+        }
+        let permit = tokio::select! {
+            permit = events.reserve() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return, // receiver gone
+            },
+            () = stop.cancelled() => return,
+        };
+        let now = counters.snapshot();
+        permit.send(counters.progress(now));
+        last = Some(now);
+    }
+}
+
+/// Serde adapter for `Vec<PathBuf>` in the [`SdkPath`] wire form.
+mod sdk_paths {
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::path::SdkPath;
+
+    pub fn serialize<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+        paths
+            .iter()
+            .map(|p| SdkPath::from(p.as_path()))
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PathBuf>, D::Error> {
+        Ok(Vec::<SdkPath>::deserialize(deserializer)?
+            .into_iter()
+            .map(SdkPath::into_path_buf)
+            .collect())
+    }
+}
+
+/// Check the request and make its targets absolute.
+fn validate(req: &mut ScanRequest) -> Result<(), SdkError> {
+    if req.targets.is_empty() {
+        return Err(SdkError::invalid("targets", "no target given"));
+    }
+    validate_excludes(&req.extra_excludes).map_err(|e| match e {
+        SdkError::InvalidInput { reason, .. } => SdkError::invalid("extra_excludes", reason),
+        other => other,
+    })?;
+    for target in &mut req.targets {
+        if target.as_os_str().is_empty() {
+            return Err(SdkError::invalid("targets", "empty path"));
+        }
+        match fs::symlink_metadata(&*target) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SdkError::invalid(
+                    "targets",
+                    format!("{} does not exist", target.to_string_lossy()),
+                ));
+            }
+            Err(e) => {
+                return Err(SdkError::io(
+                    "failed to stat scan target",
+                    e,
+                    Operation::ReadFile,
+                    Some(target),
+                ));
+            }
+        }
+        *target = std::path::absolute(&*target)
+            .map_err(|e| SdkError::io("failed to resolve scan target", e, Operation::ReadFile, Some(target)))?;
+    }
+    Ok(())
+}
+
+impl Sdk {
+    /// Mark the cached engine stale; the next scan builds a new one.
+    pub(crate) fn invalidate_engine(&self) {
+        self.inner.engine_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The cached engine, built (in a blocking task, under the cache lock, so
+    /// concurrent callers build it once) when missing or stale.
+    pub(crate) async fn engine(&self) -> Result<ScanEngine, SdkError> {
+        let mut slot = self.inner.engine.lock().await;
+        // Read the generation before the settings: a save that lands in
+        // between leaves this engine marked stale, never the reverse.
+        let generation = self.inner.engine_generation.load(Ordering::SeqCst);
+        if let Some((built, engine)) = slot.as_ref()
+            && *built == generation
+        {
+            return Ok(engine.clone());
+        }
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
+        let file = self.inner.paths.config_file.as_path().to_path_buf();
+        let engine = blocking(move || {
+            let config = load_scan_config(&data_dir, &file)?;
+            ScanEngine::new(config).map_err(|e| {
+                SdkError::engine(
+                    "failed to load the scan engine",
+                    &e,
+                    Operation::ReadDataDir,
+                    Some(&data_dir),
+                )
+            })
+        })
+        .await?;
+        *slot = Some((generation, engine.clone()));
+        drop(slot);
+        Ok(engine)
+    }
+
+    /// Build and cache the scan engine (loads signatures and compiles the
+    /// YARA rules; can take seconds). Optional: a scan builds the engine
+    /// itself when needed.
+    pub async fn warm_up(&self) -> Result<(), SdkError> {
+        self.engine().await.map(|_| ())
+    }
+
+    /// Start a scan of files and directories with the settings from
+    /// `config.json`.
+    ///
+    /// Validates the request and returns at once; the engine is built inside
+    /// the job if [`Sdk::warm_up`] has not run. One scan runs at a time: a
+    /// second call while one runs returns [`SdkError::Busy`]. Must be called
+    /// within a tokio runtime.
+    ///
+    /// Findings and file errors wait for room in the job's channel, so the
+    /// caller must keep reading events (or call [`Job::wait`]), or drop the
+    /// job, which cancels it. A cancelled scan ends with `Finished` where
+    /// `cancelled` is `true`, and [`Job::wait`] returns `Ok`.
+    pub fn start_scan(&self, mut req: ScanRequest) -> Result<ScanJob, SdkError> {
+        validate(&mut req)?;
+        let sdk = self.clone();
+        self.inner.jobs.start(
+            JobKind::Scan,
+            move |ctx| async move {
+                let started = Instant::now();
+                let counters = Arc::new(Counters::default());
+                let ScanRequest {
+                    targets,
+                    recursive,
+                    extra_excludes,
+                    report_clean,
+                } = req;
+
+                let mut engine = tokio::select! {
+                    engine = sdk.engine() => engine?,
+                    () = ctx.cancel.cancelled() => {
+                        return Ok(counters.summary(&targets, started.elapsed(), true));
+                    }
+                };
+                engine.config.exclude_paths.extend(extra_excludes);
+
+                let stop = CancelToken::default();
+                let ticker = tokio::spawn(progress_loop(Arc::clone(&counters), ctx.events.clone(), stop.clone()));
+                let work = ScanWork {
+                    engine,
+                    targets: targets.clone(),
+                    recursive,
+                    report_clean,
+                    events: ctx.events,
+                    cancel: ctx.cancel.clone(),
+                    counters: Arc::clone(&counters),
+                };
+                let scanned = tokio::task::spawn_blocking(move || work.run()).await;
+                // Stop the timer before returning, so no `Progress` follows
+                // `Finished`.
+                stop.cancel();
+                let _ = ticker.await;
+                scanned.map_err(|e| SdkError::Engine {
+                    context: "scan task".to_string(),
+                    message: e.to_string(),
+                })?;
+                Ok(counters.summary(&targets, started.elapsed(), ctx.cancel.is_cancelled()))
+            },
+            ScanEvent::Finished,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{SdkOptions, SettingsPatch};
+
+    fn sdk() -> (tempfile::TempDir, Sdk) {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().canonicalize().unwrap().join("data");
+        fs::create_dir_all(data_dir.join("signatures")).unwrap();
+        fs::create_dir_all(data_dir.join("yara")).unwrap();
+        (tmp, Sdk::open(SdkOptions::new(data_dir)).unwrap())
+    }
+
+    #[tokio::test]
+    async fn engine_is_cached_and_save_settings_invalidates_it() {
+        let (_tmp, sdk) = sdk();
+        let first = sdk.engine().await.unwrap();
+        let again = sdk.engine().await.unwrap();
+        assert!(Arc::ptr_eq(&first.yara, &again.yara), "engine rebuilt without a change");
+        assert!(Arc::ptr_eq(&first.signatures, &again.signatures));
+
+        let patch = SettingsPatch {
+            max_file_size: Some(4096),
+            ..SettingsPatch::default()
+        };
+        sdk.save_settings(patch).await.unwrap();
+        let rebuilt = sdk.engine().await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&first.yara, &rebuilt.yara),
+            "save_settings kept the old engine"
+        );
+        assert_eq!(rebuilt.config.max_file_size, 4096);
+        // The engine a running job holds is not changed.
+        assert_ne!(first.config.max_file_size, 4096);
+
+        // A failed save does not invalidate.
+        let bad = SettingsPatch {
+            heuristic_threshold: Some(500),
+            ..SettingsPatch::default()
+        };
+        assert!(sdk.save_settings(bad).await.is_err());
+        let still = sdk.engine().await.unwrap();
+        assert!(Arc::ptr_eq(&rebuilt.yara, &still.yara));
+    }
+
+    #[test]
+    fn request_default_is_recursive_and_serialises() {
+        let req = ScanRequest::default();
+        assert!(req.recursive);
+        assert!(!req.report_clean);
+        let req = ScanRequest {
+            targets: vec![PathBuf::from("/tmp/a")],
+            ..ScanRequest::default()
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json.get("targets"), Some(&serde_json::json!(["/tmp/a"])));
+        let back: ScanRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, req);
+        let partial: ScanRequest = serde_json::from_str(r#"{"targets": ["/x"]}"#).unwrap();
+        assert!(partial.recursive);
+    }
+
+    #[test]
+    fn events_serialise_tagged() {
+        let ev = ScanEvent::Planned {
+            target: SdkPath::from(PathBuf::from("/t")),
+            files: 3,
+        };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json.get("type"), Some(&serde_json::json!("planned")));
+        assert_eq!(json.get("files"), Some(&serde_json::json!(3)));
+        let finding = ScanEvent::Finding(Finding {
+            path: SdkPath::from(PathBuf::from("/f")),
+            verdict: Verdict::Malicious,
+            detection: Some(DetectionKind::YaraRule),
+            threat_name: Some("T".to_string()),
+            details: vec![],
+            scan_time_ms: 1,
+        });
+        let json = serde_json::to_value(&finding).unwrap();
+        assert_eq!(json.get("type"), Some(&serde_json::json!("finding")));
+        assert_eq!(json.get("detection"), Some(&serde_json::json!("yara_rule")));
+        assert_eq!(serde_json::from_value::<ScanEvent>(json).unwrap(), finding);
+    }
+
+    #[tokio::test]
+    async fn invalid_requests_are_refused_synchronously() {
+        let (tmp, sdk) = sdk();
+        assert!(matches!(
+            sdk.start_scan(ScanRequest::default()),
+            Err(SdkError::InvalidInput { field: "targets", .. })
+        ));
+        let missing = ScanRequest {
+            targets: vec![tmp.path().join("nope")],
+            ..ScanRequest::default()
+        };
+        assert!(matches!(
+            sdk.start_scan(missing),
+            Err(SdkError::InvalidInput { field: "targets", .. })
+        ));
+        let bad_exclude = ScanRequest {
+            targets: vec![tmp.path().to_path_buf()],
+            extra_excludes: vec![String::new()],
+            ..ScanRequest::default()
+        };
+        assert!(matches!(
+            sdk.start_scan(bad_exclude),
+            Err(SdkError::InvalidInput {
+                field: "extra_excludes",
+                ..
+            })
+        ));
+        // Nothing was started.
+        assert!(!sdk.inner.jobs.is_running(JobKind::Scan));
+    }
+}

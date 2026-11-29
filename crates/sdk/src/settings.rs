@@ -26,6 +26,7 @@ const MAX_EXCLUDES: usize = 1_000;
 const MAX_EXCLUDE_LEN: usize = 4_096;
 const MAX_URL_LEN: usize = 2_048;
 const MAX_KEY_LEN: usize = 256;
+const MAX_SCAN_THREADS: u32 = 1024;
 
 /// Layout of `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -299,7 +300,7 @@ fn check_range<T: PartialOrd + std::fmt::Display + Copy>(
     Ok(())
 }
 
-fn validate_excludes(excludes: &[String]) -> Result<(), SdkError> {
+pub fn validate_excludes(excludes: &[String]) -> Result<(), SdkError> {
     if excludes.len() > MAX_EXCLUDES {
         return Err(SdkError::invalid(
             "exclude_paths",
@@ -366,7 +367,7 @@ fn validate(patch: &SettingsPatch) -> Result<(), SdkError> {
         check_range("heuristic_threshold", v, 0, 100)?;
     }
     if let Some(v) = patch.scan_threads {
-        check_range("scan_threads", v, 1, 1024)?;
+        check_range("scan_threads", v, 1, MAX_SCAN_THREADS)?;
     }
     if let Some(v) = patch.max_archive_depth {
         check_range("max_archive_depth", v, 0, 16)?;
@@ -511,6 +512,32 @@ fn save_blocking(data_dir: &Path, file: &Path, patch: SettingsPatch) -> Result<S
     Ok(settings_from(&doc, file, true))
 }
 
+/// The engine configuration for a scan: the effective settings (including
+/// the `VirusTotal` key) over the data directory's own locations.
+pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkError> {
+    let doc = load(file)?.unwrap_or_default();
+    let defaults = ScanConfig::default();
+    let threads: u32 = typed(
+        &doc,
+        &SCAN_THREADS,
+        u32::try_from(defaults.scan_threads).unwrap_or(u32::MAX),
+    );
+    let mut config = ScanConfig::default()
+        .with_signatures_dir(data_dir.join("signatures"))
+        .with_yara_rules_dir(data_dir.join("yara"))
+        .with_quarantine_dir(data_dir.join("quarantine"))
+        .with_max_file_size(typed(&doc, &MAX_FILE_SIZE, defaults.max_file_size))
+        // The file is not validated on read; keep a hand-edited value sane.
+        .with_scan_threads(usize::try_from(threads.min(MAX_SCAN_THREADS)).unwrap_or(1))
+        .with_timeout(typed(&doc, &TIMEOUT, defaults.timeout_per_file_ms))
+        .with_heuristic_threshold(typed(&doc, &HEURISTIC, defaults.heuristic_threshold));
+    config.scan_archives = typed(&doc, &ARCHIVES, defaults.scan_archives);
+    config.max_archive_depth = typed(&doc, &ARCHIVE_DEPTH, defaults.max_archive_depth);
+    config.exclude_paths = typed(&doc, &EXCLUDES, defaults.exclude_paths);
+    config.vt_api_key = typed(&doc, &VT_KEY, String::new());
+    Ok(config)
+}
+
 impl Sdk {
     /// Effective scan settings from `config.json`.
     pub async fn settings(&self) -> Result<Settings, SdkError> {
@@ -533,7 +560,11 @@ impl Sdk {
         let _guard = self.inner.config_lock.lock().await;
         let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
         let file = self.inner.paths.config_file.as_path().to_path_buf();
-        blocking(move || save_blocking(&data_dir, &file, patch)).await
+        let settings = blocking(move || save_blocking(&data_dir, &file, patch)).await?;
+        // The next scan builds an engine with the new settings; a running
+        // scan keeps its engine.
+        self.invalidate_engine();
+        Ok(settings)
     }
 }
 

@@ -70,6 +70,11 @@ impl CancelToken {
         self.state.notify.notify_waiters();
     }
 
+    /// The flag itself, for engine code that polls an `AtomicBool`.
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.state.cancelled
+    }
+
     /// Whether cancellation was requested.
     pub fn is_cancelled(&self) -> bool {
         self.state.cancelled.load(Ordering::SeqCst)
@@ -153,7 +158,6 @@ impl<E, R> Drop for Job<E, R> {
 pub use registry::JobRegistry;
 
 /// Starting jobs: identifiers, one slot per [`JobKind`], the spawned task.
-#[cfg_attr(not(test), expect(dead_code, reason = "first job is start_scan in batch 1b"))]
 mod registry {
     use std::collections::HashSet;
     use std::future::Future;
@@ -193,6 +197,7 @@ mod registry {
 
     impl JobRegistry {
         /// Whether a job of `kind` is running.
+        #[cfg(test)]
         pub fn is_running(&self, kind: JobKind) -> bool {
             self.running.lock().contains(&kind)
         }

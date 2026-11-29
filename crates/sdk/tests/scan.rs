@@ -1,0 +1,437 @@
+//! Scanning through the SDK: `warm_up`, `start_scan` and the scan job.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use prx_sd_sdk::{
+    DetectionKind, JobKind, ScanEvent, ScanJob, ScanRequest, ScanSummary, Sdk, SdkError, SdkOptions, SettingsPatch,
+    Verdict,
+};
+use prx_sd_signatures::SignatureDatabase;
+
+/// The EICAR test string, assembled at run time so the repository holds no
+/// file that other scanners flag.
+fn eicar() -> Vec<u8> {
+    let head = ["X5O!P%@AP[4", "\\PZX54(P^)7CC)7}$"].concat();
+    let tail = ["EICAR-STANDARD-", "ANTIVIRUS-TEST-FILE!$H+H*"].concat();
+    [head, tail].concat().into_bytes()
+}
+
+/// A payload whose hash the fixture database lists.
+const PAYLOAD: &[u8] = b"prx-sd sdk scan test payload, listed by hash";
+
+/// A 2 KiB payload whose hash the fixture database lists.
+fn big_payload() -> Vec<u8> {
+    let mut data = b"prx-sd sdk oversized payload ".to_vec();
+    data.resize(2048, b'z');
+    data
+}
+
+/// Generous bound for anything that must finish; CI runners are slow.
+const LIMIT: Duration = Duration::from_secs(120);
+
+/// A data directory with an empty YARA directory and a signature database
+/// listing the EICAR string, [`PAYLOAD`] and [`big_payload`]; `config` is
+/// written as `config.json` when given. Returns the temporary root, the SDK
+/// and an empty directory to scan.
+#[allow(clippy::unwrap_used)]
+fn fixture(config: Option<&str>) -> (tempfile::TempDir, Sdk, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let data_dir = root.join("data");
+    fs::create_dir_all(data_dir.join("yara")).unwrap();
+    fs::create_dir_all(data_dir.join("signatures")).unwrap();
+    {
+        let db = SignatureDatabase::open(&data_dir.join("signatures")).unwrap();
+        let hash = prx_sd_signatures::hash::sha256_hash;
+        db.import_hashes(&[
+            (hash(&eicar()), "EICAR-Test-File".to_string()),
+            (hash(PAYLOAD), "Test.Payload".to_string()),
+            (hash(&big_payload()), "Test.Big".to_string()),
+        ])
+        .unwrap();
+    }
+    if let Some(json) = config {
+        fs::write(data_dir.join("config.json"), json).unwrap();
+    }
+    let target = root.join("target");
+    fs::create_dir(&target).unwrap();
+    let sdk = Sdk::open(SdkOptions::new(data_dir)).unwrap();
+    (tmp, sdk, target)
+}
+
+#[allow(clippy::unwrap_used)]
+fn write(path: &Path, contents: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+fn request(targets: &[&Path]) -> ScanRequest {
+    ScanRequest {
+        targets: targets.iter().map(|t| t.to_path_buf()).collect(),
+        ..ScanRequest::default()
+    }
+}
+
+/// Every event with its arrival time, the `Finished` summary, and the
+/// result of `wait`.
+struct Run {
+    events: Vec<(Instant, ScanEvent)>,
+    finished: ScanSummary,
+}
+
+impl Run {
+    fn findings(&self) -> Vec<&prx_sd_sdk::Finding> {
+        self.events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                ScanEvent::Finding(f) => Some(f),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn planned(&self) -> Vec<(PathBuf, u64)> {
+        self.events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                ScanEvent::Planned { target, files } => Some((target.as_path().to_path_buf(), *files)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Read every event (sleeping `delay` after each one), check that
+/// `Finished` comes last and matches `wait`.
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // Test helper.
+async fn drain(mut job: ScanJob, delay: Duration) -> Run {
+    let run = async {
+        let mut events = Vec::new();
+        while let Some(ev) = job.next_event().await {
+            events.push((Instant::now(), ev));
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        let finished = match events.last() {
+            Some((_, ScanEvent::Finished(s))) => s.clone(),
+            other => panic!("last event is not Finished: {other:?}"),
+        };
+        let finished_count = events
+            .iter()
+            .filter(|(_, e)| matches!(e, ScanEvent::Finished(_)))
+            .count();
+        assert_eq!(finished_count, 1);
+        let waited = job.wait().await.unwrap();
+        assert_eq!(waited, finished);
+        Run { events, finished }
+    };
+    tokio::time::timeout(LIMIT, run)
+        .await
+        .expect("scan did not finish in time")
+}
+
+fn assert_counts_add_up(s: &ScanSummary) {
+    assert_eq!(s.scanned, s.clean + s.suspicious + s.malicious + s.errors, "{s:?}");
+}
+
+#[tokio::test]
+async fn eicar_yields_one_finding_and_matching_summary() {
+    let (_tmp, sdk, target) = fixture(None);
+    let eicar_file = target.join("sub").join("eicar.com");
+    write(&eicar_file, &eicar());
+    for i in 0..9 {
+        write(
+            &target.join(format!("clean{i}.txt")),
+            format!("clean file {i}").as_bytes(),
+        );
+    }
+
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+
+    let findings = run.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let finding = findings.first().unwrap();
+    assert_eq!(finding.verdict, Verdict::Malicious);
+    assert_eq!(finding.detection, Some(DetectionKind::Hash));
+    assert_eq!(finding.path.as_path(), eicar_file);
+    assert_eq!(finding.threat_name.as_deref(), Some("EICAR-Test-File"));
+
+    assert_eq!(run.planned(), vec![(target.clone(), 10)]);
+    let s = &run.finished;
+    assert_eq!(
+        (s.scanned, s.clean, s.malicious, s.suspicious, s.errors),
+        (10, 9, 1, 0, 0)
+    );
+    assert!(!s.cancelled);
+    assert_eq!(s.targets.len(), 1);
+    assert_eq!(s.targets.first().unwrap().as_path(), target);
+    let expected_bytes: u64 = 68 + (0..9).map(|i| format!("clean file {i}").len() as u64).sum::<u64>();
+    assert_eq!(s.bytes, expected_bytes);
+    assert_counts_add_up(s);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_consumer_loses_no_finding_and_progress_is_throttled() {
+    let (_tmp, sdk, target) = fixture(None);
+    // 1 500 findings: more than the channel holds, so the scan threads wait
+    // on the consumer.
+    let mut threats = HashSet::new();
+    for i in 0..2000 {
+        let path = target.join(format!("d{}", i % 10)).join(format!("f{i}.bin"));
+        if i % 4 == 3 {
+            write(&path, format!("clean {i}").as_bytes());
+        } else {
+            write(&path, PAYLOAD);
+            threats.insert(path);
+        }
+    }
+    assert_eq!(threats.len(), 1500);
+
+    let started = Instant::now();
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::from_millis(1)).await;
+    let elapsed = started.elapsed();
+
+    let found: HashSet<PathBuf> = run.findings().iter().map(|f| f.path.as_path().to_path_buf()).collect();
+    assert_eq!(run.findings().len(), 1500, "duplicate or lost findings");
+    assert_eq!(found, threats);
+    let s = &run.finished;
+    assert_eq!((s.scanned, s.malicious, s.clean, s.errors), (2000, 1500, 500, 0));
+    assert_counts_add_up(s);
+
+    // Progress gets through although the channel is full most of the time.
+    let progress: Vec<(Instant, u64)> = run
+        .events
+        .iter()
+        .filter_map(|(t, e)| match e {
+            ScanEvent::Progress { scanned, .. } => Some((*t, *scanned)),
+            _ => None,
+        })
+        .collect();
+    assert!(!progress.is_empty(), "no progress while the consumer was behind");
+    // At most one per 100 ms over the job's lifetime, plus one of tolerance
+    // for the rounding at both ends.
+    let allowed = u64::try_from(elapsed.as_millis() / 100).unwrap() + 1;
+    assert!(
+        progress.len() as u64 <= allowed,
+        "{} progress events in {elapsed:?}",
+        progress.len()
+    );
+    // The first one is sent no earlier than one interval after the start.
+    let (first, _) = progress.first().unwrap();
+    assert!(first.duration_since(started) >= Duration::from_millis(100));
+    // Arrival gaps: the consumer reads at its own steady pace, so the gaps
+    // follow the sending gaps (at least 100 ms); 50 ms of tolerance for
+    // scheduling on slow runners.
+    for pair in progress.windows(2) {
+        let (a, b) = (pair.first().unwrap(), pair.get(1).unwrap());
+        let gap = b.0.duration_since(a.0);
+        assert!(gap >= Duration::from_millis(50), "progress events {gap:?} apart");
+        // Counters never go backwards.
+        assert!(a.1 <= b.1);
+    }
+    assert!(progress.iter().all(|(_, scanned)| *scanned <= 2000));
+}
+
+#[tokio::test]
+async fn cancel_after_first_event_finishes_cancelled() {
+    // One scan thread, so the scan is slow enough to be cut short.
+    let (_tmp, sdk, target) = fixture(Some(r#"{"scan_threads": 1}"#));
+    for i in 0..3000 {
+        write(&target.join(format!("f{i}.txt")), format!("clean {i}").as_bytes());
+    }
+    let mut job = sdk.start_scan(request(&[&target])).unwrap();
+    let first = tokio::time::timeout(LIMIT, job.next_event()).await.unwrap().unwrap();
+    assert!(matches!(first, ScanEvent::Planned { files: 3000, .. }), "{first:?}");
+    job.cancel();
+
+    let run = drain(job, Duration::ZERO).await;
+    let s = &run.finished;
+    assert!(s.cancelled);
+    assert!(s.scanned < 3000, "cancel did not stop the scan early: {s:?}");
+    assert_counts_add_up(s);
+
+    // The slot is free again.
+    let again = drain(
+        sdk.start_scan(request(&[&target.join("f1.txt")])).unwrap(),
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(again.finished.scanned, 1);
+    assert!(!again.finished.cancelled);
+}
+
+#[tokio::test]
+async fn second_scan_while_one_runs_is_busy() {
+    let (_tmp, sdk, target) = fixture(None);
+    for i in 0..200 {
+        write(&target.join(format!("f{i}.txt")), b"clean");
+    }
+    let first = sdk.start_scan(request(&[&target])).unwrap();
+    let second = sdk.start_scan(request(&[&target]));
+    assert!(
+        matches!(second, Err(SdkError::Busy { job: JobKind::Scan })),
+        "{second:?}"
+    );
+    first.cancel();
+    let run = drain(first, Duration::ZERO).await;
+    assert_counts_add_up(&run.finished);
+    let third = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+    assert_eq!(third.finished.scanned, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_job_blocked_on_a_full_channel_cancels_it() {
+    let (_tmp, sdk, target) = fixture(None);
+    for i in 0..1500 {
+        write(&target.join(format!("f{i}.bin")), PAYLOAD);
+    }
+    let job = sdk.start_scan(request(&[&target])).unwrap();
+    // Nobody reads: the channel fills and the scan threads wait.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(job);
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            match sdk.start_scan(request(&[&target.join("f1.bin")])) {
+                Err(SdkError::Busy { .. }) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Ok(job) => break job.wait().await.unwrap(),
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("dropped scan did not end");
+}
+
+#[tokio::test]
+async fn settings_exclude_paths_and_max_file_size_are_applied() {
+    let (_tmp, sdk, target) = fixture(Some(r#"{"exclude_paths": ["skip_me"], "max_file_size": 1024}"#));
+    write(&target.join("skip_me").join("eicar.com"), &eicar());
+    write(&target.join("big.bin"), &big_payload());
+    write(&target.join("small.txt"), b"small");
+
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+    // The excluded file is not walked; the oversized one is counted clean and
+    // not read, so its listed hash does not match.
+    assert_eq!(run.planned(), vec![(target.clone(), 2)]);
+    assert_eq!(run.findings().len(), 0);
+    let s = &run.finished;
+    assert_eq!((s.scanned, s.clean, s.malicious), (2, 2, 0));
+    assert_eq!(s.bytes, 5);
+
+    // extra_excludes add to the settings for one job.
+    let mut req = request(&[&target]);
+    req.extra_excludes = vec!["small".to_string()];
+    let run = drain(sdk.start_scan(req).unwrap(), Duration::ZERO).await;
+    assert_eq!(run.planned(), vec![(target.clone(), 1)]);
+
+    // Without the limits both threats are found (control).
+    let (_tmp2, plain, target2) = fixture(None);
+    write(&target2.join("skip_me").join("eicar.com"), &eicar());
+    write(&target2.join("big.bin"), &big_payload());
+    let run = drain(plain.start_scan(request(&[&target2])).unwrap(), Duration::ZERO).await;
+    assert_eq!(run.finished.malicious, 2);
+}
+
+#[tokio::test]
+async fn save_settings_invalidates_cached_engine() {
+    let (_tmp, sdk, target) = fixture(None);
+    write(&target.join("eicar.com"), &eicar());
+    sdk.warm_up().await.unwrap();
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+    assert_eq!(run.findings().len(), 1);
+
+    let patch = SettingsPatch {
+        exclude_paths: Some(vec!["eicar".to_string()]),
+        ..SettingsPatch::default()
+    };
+    sdk.save_settings(patch).await.unwrap();
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+    assert_eq!(run.planned(), vec![(target.clone(), 0)]);
+    assert_eq!(run.finished.scanned, 0);
+}
+
+#[tokio::test]
+async fn targets_in_order_non_recursive_and_report_clean() {
+    let (_tmp, sdk, target) = fixture(None);
+    let a = target.join("a");
+    let b = target.join("b");
+    write(&a.join("top.txt"), b"top");
+    write(&a.join("deep").join("below.txt"), b"below");
+    write(&b.join("one.txt"), b"one");
+    let file = target.join("single.bin");
+    write(&file, PAYLOAD);
+
+    let req = ScanRequest {
+        targets: vec![b.clone(), a.clone(), file.clone()],
+        recursive: false,
+        report_clean: true,
+        ..ScanRequest::default()
+    };
+    let run = drain(sdk.start_scan(req).unwrap(), Duration::ZERO).await;
+    assert_eq!(run.planned(), vec![(b.clone(), 1), (a.clone(), 1), (file.clone(), 1)]);
+    let clean: Vec<PathBuf> = run
+        .events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            ScanEvent::Clean { path } => Some(path.as_path().to_path_buf()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clean, vec![b.join("one.txt"), a.join("top.txt")]);
+    assert_eq!(run.findings().len(), 1);
+    let s = &run.finished;
+    assert_eq!((s.scanned, s.clean, s.malicious), (3, 2, 1));
+    let targets: Vec<&Path> = s.targets.iter().map(prx_sd_sdk::SdkPath::as_path).collect();
+    assert_eq!(targets, vec![b.as_path(), a.as_path(), file.as_path()]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_file_is_reported_as_file_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, sdk, target) = fixture(None);
+    let locked = target.join("locked.bin");
+    write(&locked, b"secret");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read(&locked).is_ok(); // true when running as root
+
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+    let errors: Vec<(PathBuf, String)> = run
+        .events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            ScanEvent::FileError { path, message } => Some((path.as_path().to_path_buf(), message.clone())),
+            _ => None,
+        })
+        .collect();
+    if readable {
+        assert_eq!(errors.len(), 0);
+        assert_eq!(run.finished.clean, 1);
+    } else {
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let (path, message) = errors.first().unwrap();
+        assert_eq!(path, &locked);
+        assert!(message.contains("cannot read"), "{message}");
+        assert_eq!(run.finished.errors, 1);
+    }
+    assert_counts_add_up(&run.finished);
+}
+
+#[tokio::test]
+async fn engine_load_failure_fails_the_job() {
+    let (_tmp, sdk, target) = fixture(None);
+    write(&target.join("x.txt"), b"x");
+    fs::remove_dir(sdk.data_paths().yara.as_path()).unwrap();
+    let mut job = sdk.start_scan(request(&[&target])).unwrap();
+    assert!(tokio::time::timeout(LIMIT, job.next_event()).await.unwrap().is_none());
+    let err = job.wait().await.unwrap_err();
+    assert!(matches!(err, SdkError::Engine { .. } | SdkError::Io { .. }), "{err:?}");
+    assert!(sdk.warm_up().await.is_err());
+}

@@ -17,6 +17,7 @@ mod job;
 mod path;
 mod privilege;
 mod quarantine;
+mod scan;
 mod settings;
 mod status;
 
@@ -33,6 +34,7 @@ pub use job::{CancelToken, Job, JobId, JobKind};
 pub use path::SdkPath;
 pub use privilege::{Capabilities, Privilege};
 pub use quarantine::{DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreTarget};
+pub use scan::{DetectionKind, Finding, ScanEvent, ScanJob, ScanRequest, ScanSummary};
 pub use settings::{ConfigLayout, SecretUpdate, Settings, SettingsPatch, SettingsSource};
 pub use status::{
     ActionTaken, AlertAction, AlertQuery, AlertRecord, Dashboard, DayCount, EngineInfo, HealthWarning, Platform,
@@ -113,8 +115,12 @@ pub struct Sdk {
 
 struct Inner {
     paths: DataPaths,
-    #[expect(dead_code, reason = "first job is start_scan in batch 1b")]
     jobs: job::JobRegistry,
+    /// Cached scan engine with the generation it was built for.
+    engine: tokio::sync::Mutex<Option<(u64, prx_sd_core::ScanEngine)>>,
+    /// Bumped by `invalidate_engine`; a cached engine of an older
+    /// generation is rebuilt.
+    engine_generation: std::sync::atomic::AtomicU64,
     /// Serialises `save_settings`.
     config_lock: tokio::sync::Mutex<()>,
     /// Serialises adblock enable, disable and sync.
@@ -153,6 +159,8 @@ impl Sdk {
             inner: Arc::new(Inner {
                 paths: DataPaths::new(&data_dir),
                 jobs: job::JobRegistry::default(),
+                engine: tokio::sync::Mutex::new(None),
+                engine_generation: std::sync::atomic::AtomicU64::new(0),
                 config_lock: tokio::sync::Mutex::new(()),
                 adblock_lock: tokio::sync::Mutex::new(()),
                 hosts_file: hosts_file.map_or_else(|| privilege::hosts_file().to_path_buf(), SdkPath::into_path_buf),
