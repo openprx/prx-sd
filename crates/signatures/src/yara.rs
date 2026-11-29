@@ -126,6 +126,13 @@ fn source_of(rel_path: &Path) -> String {
     dir.to_string()
 }
 
+/// Source name of the rule file at `path` under `rules_dir`; a path outside
+/// `rules_dir` is [`SOURCE_UNATTRIBUTED`], never `local`.
+fn source_under(rules_dir: &Path, path: &Path) -> String {
+    path.strip_prefix(rules_dir)
+        .map_or_else(|_| SOURCE_UNATTRIBUTED.to_string(), source_of)
+}
+
 /// `[A-Za-z0-9._-]{1,64}`.
 pub fn is_valid_source_name(name: &str) -> bool {
     !name.is_empty()
@@ -279,9 +286,7 @@ impl YaraEngine {
             // Record the source before compiling: when a file fails, YARA-X
             // keeps the rules of that file that compiled before the error, and
             // their matches must still carry the file's source.
-            let source_name = path
-                .strip_prefix(rules_dir)
-                .map_or_else(|_| SOURCE_UNATTRIBUTED.to_string(), source_of);
+            let source_name = source_under(rules_dir, path);
             if let Some(warning) = record_namespace_source(&mut namespace_sources, namespace, source_name) {
                 tracing::warn!("{warning}");
                 namespace_warnings.push(warning);
@@ -344,11 +349,7 @@ impl YaraEngine {
             .matching_rules()
             .map(|rule| {
                 let namespace = rule.namespace();
-                let (source, file_stem) = self
-                    .namespace_sources
-                    .get(namespace)
-                    .cloned()
-                    .unwrap_or_else(|| (SOURCE_UNATTRIBUTED.to_string(), namespace.to_string()));
+                let (source, file_stem) = self.namespace_source(namespace);
                 YaraMatch {
                     name: rule.identifier().to_string(),
                     namespace: namespace.to_string(),
@@ -359,6 +360,15 @@ impl YaraEngine {
                 }
             })
             .collect()
+    }
+
+    /// (source, file stem) of a namespace; a namespace no loaded file fed is
+    /// [`SOURCE_UNATTRIBUTED`], never `local`.
+    fn namespace_source(&self, namespace: &str) -> (String, String) {
+        self.namespace_sources
+            .get(namespace)
+            .cloned()
+            .unwrap_or_else(|| (SOURCE_UNATTRIBUTED.to_string(), namespace.to_string()))
     }
 
     /// Warnings of the load that built this engine about namespaces fed by
@@ -636,6 +646,27 @@ rule MetaRule {{
         // Not a plain relative path: never `local`.
         assert_eq!(source_of(Path::new("/t.yar")), SOURCE_UNATTRIBUTED);
         assert_eq!(source_of(Path::new("../t.yar")), SOURCE_UNATTRIBUTED);
+        // A directory name that is not UTF-8.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let rel = Path::new(std::ffi::OsStr::from_bytes(b"\xffset/t.yar"));
+            assert_eq!(source_of(rel), SOURCE_UNATTRIBUTED);
+        }
+        // The defensive fallbacks are not `local` either.
+        let root = Path::new("/data/yara");
+        assert_eq!(source_under(root, Path::new("/data/yara/t.yar")), SOURCE_LOCAL);
+        assert_eq!(source_under(root, Path::new("/data/yara/eset/t.yar")), "eset");
+        assert_eq!(source_under(root, Path::new("/elsewhere/t.yar")), SOURCE_UNATTRIBUTED);
+        let (_dir, engine) = engine_with(&[("eset/known.yar", &marker_rule("Known", "KNOWN_MARK"))]);
+        assert_eq!(
+            engine.namespace_source("known"),
+            ("eset".to_string(), "known".to_string())
+        );
+        assert_eq!(
+            engine.namespace_source("unknown"),
+            (SOURCE_UNATTRIBUTED.to_string(), "unknown".to_string())
+        );
     }
 
     #[test]
