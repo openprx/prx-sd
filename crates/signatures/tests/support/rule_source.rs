@@ -42,11 +42,16 @@ pub struct Pattern {
     pub body: String,
     /// The whole right-hand side, modifiers included.
     pub decl: String,
+    /// The modifier letters right after a regex's closing slash (`is` in
+    /// `/x/is nocase`); empty for text and hex strings.
+    pub flags: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct Rule {
     pub name: String,
+    /// The `severity` value in the `meta:` section, if any.
+    pub severity: Option<String>,
     pub patterns: Vec<Pattern>,
     pub condition: String,
 }
@@ -62,6 +67,7 @@ pub fn parse_rules(source: &str) -> Vec<Rule> {
             let name = rest.split_whitespace().next().unwrap_or_default().to_string();
             current = Some(Rule {
                 name,
+                severity: None,
                 patterns: Vec::new(),
                 condition: String::new(),
             });
@@ -86,6 +92,10 @@ pub fn parse_rules(source: &str) -> Vec<Rule> {
             let code = trimmed.split("//").next().unwrap_or_default();
             rule.condition.push_str(code);
             rule.condition.push('\n');
+            continue;
+        }
+        if let Some(value) = trimmed.strip_prefix("severity = ") {
+            rule.severity = Some(value.trim_matches('"').to_string());
             continue;
         }
         if let Some(p) = parse_pattern(trimmed) {
@@ -119,8 +129,25 @@ fn parse_pattern(line: &str) -> Option<Pattern> {
             break;
         }
     }
-    let body = inner.get(..end?)?.to_string();
-    Some(Pattern { id, kind, body, decl })
+    let end = end?;
+    let body = inner.get(..end)?.to_string();
+    let flags = if kind == Kind::Regex {
+        inner
+            .get(end + 1..)
+            .unwrap_or_default()
+            .chars()
+            .take_while(char::is_ascii_alphabetic)
+            .collect()
+    } else {
+        String::new()
+    };
+    Some(Pattern {
+        id,
+        kind,
+        body,
+        decl,
+        flags,
+    })
 }
 
 /// The bytes of a text string, with YARA's escapes resolved.
