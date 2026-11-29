@@ -242,10 +242,20 @@ async fn service_status_pid_file_refuses_fifo_symlink_and_oversize() {
     let pid_file = sdk.data_paths().pid_file.as_path().to_path_buf();
     let deadline = std::time::Duration::from_secs(5);
 
-    // FIFO with no writer: returns at once, refused.
+    // FIFO with no writer: returns at once, refused. Asked on a runtime of
+    // its own on another thread, so that a blocked read fails this test at
+    // the deadline instead of hanging it in the runtime shutdown.
     nix::unistd::mkfifo(&pid_file, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
-    let err = tokio::time::timeout(deadline, sdk.service_status())
-        .await
+    let (tx, rx) = std::sync::mpsc::channel();
+    let probe = sdk.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _ = tx.send(runtime.block_on(probe.service_status()));
+        // A blocked read would keep this thread (and only it) alive.
+        std::mem::forget(runtime);
+    });
+    let err = rx
+        .recv_timeout(deadline)
         .expect("service_status blocked on a FIFO")
         .unwrap_err();
     assert!(
