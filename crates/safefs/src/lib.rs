@@ -22,6 +22,9 @@
 //!
 //! The crate contains no `unsafe` code: every system call goes through the
 //! safe API of `rustix`, and descriptors are owned as [`std::fs::File`].
+//! Path-based `std::fs` and `rustix::fs` functions are refused by the
+//! path-call check (P002 batch 1e design 13.9) for the whole crate.
+#![deny(clippy::disallowed_methods)]
 
 pub mod error;
 #[cfg(unix)]

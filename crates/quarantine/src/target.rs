@@ -31,6 +31,8 @@
 //! for root follow in batch 1e-3. On other platforms restore is refused
 //! ([`RestoreDenied::UnsupportedPlatform`]).
 
+#![deny(clippy::disallowed_methods)]
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 

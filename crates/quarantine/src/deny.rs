@@ -12,7 +12,9 @@
 //! Rule identities are computed once with `fs::metadata` on the fixed rule
 //! roots. Those roots are root-owned trusted locations, so following their
 //! links at build time is safe; this is the only path-based lookup in the
-//! restore code.
+//! restore code, and the two functions that do it carry the only exemption
+//! from the path-call check (P002 batch 1e design 13.9).
+#![deny(clippy::disallowed_methods)]
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -94,11 +96,13 @@ fn normalise(path: &Path) -> Vec<String> {
         .collect()
 }
 
+#[allow(clippy::disallowed_methods)] // fixed root-owned rule roots, design 2.4 step 3
 fn identity(path: &Path) -> Option<FileId> {
     fs::metadata(path).ok().map(|m| FileId::of(&m))
 }
 
 impl DenyList {
+    #[allow(clippy::disallowed_methods)] // fixed root-owned rule roots, design 2.4 step 3
     fn build() -> Self {
         let mut rules = Vec::new();
         for (path, deny) in rule_paths() {
