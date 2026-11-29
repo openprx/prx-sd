@@ -247,7 +247,7 @@ mod tests {
         let data = make_minimal_macho64();
         let info = parse_macho(&data).expect("should parse minimal Mach-O");
         assert!(info.sections.is_empty());
-        assert!(info.imports.is_empty());
+        assert_eq!(info.imports, [] as [String; 0]);
     }
 
     #[test]

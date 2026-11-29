@@ -159,13 +159,13 @@ pub fn compute_imphash(imports: &[ImportInfo]) -> String {
 /// Try to extract a PDB path or debug GUID from the PE debug directory.
 fn extract_debug_info(pe: &goblin::pe::PE, data: &[u8]) -> Option<String> {
     // goblin exposes debug_data which may contain a CodeView entry
-    if let Some(debug_data) = pe.debug_data {
-        if let Some(codeview) = debug_data.codeview_pdb70_debug_info {
-            let path = std::str::from_utf8(codeview.filename)
-                .unwrap_or("<invalid utf8>")
-                .trim_end_matches('\0');
-            return Some(path.to_string());
-        }
+    if let Some(debug_data) = pe.debug_data
+        && let Some(codeview) = debug_data.codeview_pdb70_debug_info
+    {
+        let path = std::str::from_utf8(codeview.filename)
+            .unwrap_or("<invalid utf8>")
+            .trim_end_matches('\0');
+        return Some(path.to_string());
     }
 
     // Fallback: scan for RSDS signature in the raw data using debug directory
@@ -513,8 +513,8 @@ mod tests {
         let info = parse_pe(&data).expect("should parse PE");
         // Our minimal PE has no import directory, so imports should be empty
         assert!(info.imports.is_empty());
-        assert!(info.exports.is_empty());
-        assert!(info.imphash.is_empty());
+        assert_eq!(info.exports, [] as [String; 0]);
+        assert_eq!(info.imphash, "");
     }
 
     #[test]

@@ -69,17 +69,17 @@ pub fn parse_elf(data: &[u8]) -> Result<ElfInfo> {
     // Symbols (both static and dynamic)
     let mut symbols: Vec<String> = Vec::new();
     for sym in &elf.syms {
-        if let Some(name) = elf.strtab.get_at(sym.st_name) {
-            if !name.is_empty() {
-                symbols.push(name.to_string());
-            }
+        if let Some(name) = elf.strtab.get_at(sym.st_name)
+            && !name.is_empty()
+        {
+            symbols.push(name.to_string());
         }
     }
     for sym in &elf.dynsyms {
-        if let Some(name) = elf.dynstrtab.get_at(sym.st_name) {
-            if !name.is_empty() {
-                symbols.push(name.to_string());
-            }
+        if let Some(name) = elf.dynstrtab.get_at(sym.st_name)
+            && !name.is_empty()
+        {
+            symbols.push(name.to_string());
         }
     }
     symbols.sort();
@@ -260,8 +260,8 @@ mod tests {
         let data = make_minimal_elf64();
         let info = parse_elf(&data).expect("should parse minimal ELF");
         assert!(info.sections.is_empty());
-        assert!(info.symbols.is_empty());
-        assert!(info.dynamic_libs.is_empty());
+        assert_eq!(info.symbols, [] as [String; 0]);
+        assert_eq!(info.dynamic_libs, [] as [String; 0]);
         assert!(info.interpreter.is_none());
     }
 

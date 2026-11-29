@@ -137,7 +137,7 @@ fn parse_ooxml(data: &[u8]) -> Result<OfficeInfo> {
 
         // ActiveX controls
         if name_lower.contains("activex") {
-            embedded_objects.push(name.clone());
+            embedded_objects.push(name);
         }
 
         // Check .rels files for external targets
@@ -724,7 +724,7 @@ mod tests {
         assert!(!analysis.has_macros);
         assert!(!analysis.has_dde);
         assert_eq!(analysis.threat_score, 0);
-        assert!(analysis.auto_exec_macros.is_empty());
+        assert_eq!(analysis.auto_exec_macros, [] as [String; 0]);
         assert!(analysis.suspicious_functions.is_empty());
     }
 
@@ -753,7 +753,7 @@ mod tests {
     fn network_and_autoexec_combined() {
         let content = b"Sub Document_Open()\nSet x = CreateObject(\"MSXML2.XMLHTTP\")\nx.Open \"GET\", url\nEnd Sub";
         let analysis = scan_vba_content(content, true, false);
-        assert!(!analysis.auto_exec_macros.is_empty());
+        assert_ne!(analysis.auto_exec_macros, [] as [String; 0]);
         let has_network = analysis
             .suspicious_functions
             .iter()

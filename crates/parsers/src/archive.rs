@@ -181,10 +181,7 @@ fn inspect_tar(data: &[u8]) -> Result<ArchiveInfo> {
 
     for entry in archive.entries().context("failed to read tar entries")? {
         let entry = entry.context("failed to read tar entry")?;
-        let path = entry
-            .path()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let path = entry.path().map_or_default(|p| p.to_string_lossy().to_string());
         let size = entry.size();
         total_uncompressed_size = total_uncompressed_size.saturating_add(size);
         entries.push(ArchiveEntry {
@@ -212,10 +209,7 @@ fn extract_tar_from_reader<R: Read>(reader: R, max_depth: u32) -> Result<Vec<(St
 
     for entry in archive.entries().context("failed to read tar entries")? {
         let mut entry = entry.context("failed to read tar entry")?;
-        let path = entry
-            .path()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let path = entry.path().map_or_default(|p| p.to_string_lossy().to_string());
 
         if entry.header().entry_type().is_dir() {
             continue;
@@ -265,10 +259,7 @@ fn inspect_targz(data: &[u8]) -> Result<ArchiveInfo> {
 
     for entry in archive.entries().context("failed to read tar.gz entries")? {
         let entry = entry.context("failed to read tar.gz entry")?;
-        let path = entry
-            .path()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let path = entry.path().map_or_default(|p| p.to_string_lossy().to_string());
         let size = entry.size();
         total_uncompressed_size = total_uncompressed_size.saturating_add(size);
         entries.push(ArchiveEntry {
@@ -496,7 +487,7 @@ mod tests {
     fn extract_at_zero_depth_returns_empty() {
         let data = make_minimal_zip();
         let files = extract_archive(&data, ArchiveFormat::Zip, 0).expect("should return empty at depth 0");
-        assert!(files.is_empty());
+        assert_eq!(files, [] as [(String, Vec<u8>); 0]);
     }
 
     #[test]
