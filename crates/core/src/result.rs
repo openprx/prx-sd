@@ -50,6 +50,126 @@ impl std::fmt::Display for ThreatLevel {
     }
 }
 
+/// Severity of a single detection (a matching rule, a hash hit, a heuristic
+/// score) on a five-step scale. The file verdict stays three-valued: see
+/// [`Severity::verdict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// An observation: recorded, never changes the verdict.
+    Info,
+    /// Suspicious.
+    Low,
+    /// Suspicious.
+    Medium,
+    /// Malicious.
+    High,
+    /// Malicious.
+    Critical,
+}
+
+impl Severity {
+    /// The verdict a detection of this severity gives on its own:
+    /// info is `Clean`, low and medium are `Suspicious`, high and critical
+    /// are `Malicious`.
+    pub const fn verdict(self) -> ThreatLevel {
+        match self {
+            Self::Info => ThreatLevel::Clean,
+            Self::Low | Self::Medium => ThreatLevel::Suspicious,
+            Self::High | Self::Critical => ThreatLevel::Malicious,
+        }
+    }
+
+    /// The lower-case word (`"info"` ... `"critical"`), the same as the serde
+    /// form.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+impl std::fmt::Display for Severity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How the severity of a detection was decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LevelSource {
+    /// The rule's `severity` meta (word, or a number as a score).
+    RuleSeverity,
+    /// The rule's `score` meta.
+    RuleScore,
+    /// The rule's `threat_level` meta.
+    RuleThreatLevel,
+    /// The rule's `category` meta is informational.
+    RuleCategory,
+    /// One of the rule's tags is informational.
+    RuleTag,
+    /// The default of the rule's source (no usable metadata).
+    SourceDefault,
+    /// The override table compiled into the binary.
+    ShippedOverride,
+    /// The user's `yara_levels` in `config.json`.
+    UserOverride,
+    /// A known-bad hash.
+    HashMatch,
+    /// The heuristic score.
+    HeuristicScore,
+    /// A `VirusTotal` lookup.
+    VirusTotal,
+}
+
+/// One detection of one layer on a scanned file, including informational
+/// observations that do not change the verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detection {
+    /// The layer that produced it.
+    pub layer: DetectionType,
+    /// Its severity.
+    pub severity: Severity,
+    /// How the severity was decided.
+    pub level_source: LevelSource,
+    /// Rule identifier, hash signature name, `"Heuristic.Score.N"`, `"VT:..."`.
+    pub name: String,
+    /// YARA source directory; `"virustotal"`; `None` for hash and heuristic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// YARA namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Heuristic score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<u32>,
+    /// A cap (low `confidence` meta, or the user's per-source `max`) lowered
+    /// the severity.
+    #[serde(default)]
+    pub capped: bool,
+}
+
+impl Detection {
+    /// A detection with no source, namespace or score, not capped.
+    pub fn new(layer: DetectionType, severity: Severity, level_source: LevelSource, name: impl Into<String>) -> Self {
+        Self {
+            layer,
+            severity,
+            level_source,
+            name: name.into(),
+            source: None,
+            namespace: None,
+            score: None,
+            capped: false,
+        }
+    }
+}
+
 impl std::fmt::Display for DetectionType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -76,6 +196,10 @@ pub struct ScanResult {
     pub details: Vec<String>,
     /// Wall-clock time spent scanning this file, in milliseconds.
     pub scan_time_ms: u64,
+    /// Every detection of every layer, including informational observations
+    /// that do not change the verdict.
+    #[serde(default)]
+    pub detections: Vec<Detection>,
 }
 
 impl ScanResult {
@@ -88,6 +212,7 @@ impl ScanResult {
             threat_name: None,
             details: Vec::new(),
             scan_time_ms,
+            detections: Vec::new(),
         }
     }
 
@@ -107,7 +232,15 @@ impl ScanResult {
             threat_name: Some(threat_name.into()),
             details,
             scan_time_ms,
+            detections: Vec::new(),
         }
+    }
+
+    /// Builder: append one detection.
+    #[must_use]
+    pub fn with_detection(mut self, detection: Detection) -> Self {
+        self.detections.push(detection);
+        self
     }
 
     /// Merge multiple results for the same path (e.g. different engines) into
@@ -143,6 +276,8 @@ impl ScanResult {
 
         let scan_time_ms = results.iter().map(|r| r.scan_time_ms).sum();
 
+        let detections: Vec<Detection> = results.iter().flat_map(|r| r.detections.iter().cloned()).collect();
+
         Self {
             path: path.as_ref().to_path_buf(),
             threat_level,
@@ -150,6 +285,7 @@ impl ScanResult {
             threat_name,
             details,
             scan_time_ms,
+            detections,
         }
     }
 
@@ -157,9 +293,20 @@ impl ScanResult {
     pub fn is_threat(&self) -> bool {
         self.threat_level != ThreatLevel::Clean
     }
+
+    /// True when an automatic action (quarantine, block, delete, remediation
+    /// beyond reporting) may run for this result without asking the user.
+    ///
+    /// Every automatic action on a scan verdict goes through this function.
+    /// Today it holds for `Malicious` only, so info rules (Clean) and low or
+    /// medium rules (Suspicious) never act on their own.
+    pub fn permits_automatic_action(&self) -> bool {
+        self.threat_level == ThreatLevel::Malicious
+    }
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -195,5 +342,118 @@ mod tests {
         assert_eq!(agg.threat_level, ThreatLevel::Malicious);
         assert_eq!(agg.scan_time_ms, 5);
         assert_eq!(agg.details.len(), 1);
+    }
+
+    fn yara_detection(name: &str, severity: Severity) -> Detection {
+        let mut d = Detection::new(DetectionType::YaraRule, severity, LevelSource::RuleSeverity, name);
+        d.source = Some("builtin".into());
+        d.namespace = Some("ns".into());
+        d
+    }
+
+    #[test]
+    fn severity_maps_to_verdict() {
+        assert_eq!(Severity::Info.verdict(), ThreatLevel::Clean);
+        assert_eq!(Severity::Low.verdict(), ThreatLevel::Suspicious);
+        assert_eq!(Severity::Medium.verdict(), ThreatLevel::Suspicious);
+        assert_eq!(Severity::High.verdict(), ThreatLevel::Malicious);
+        assert_eq!(Severity::Critical.verdict(), ThreatLevel::Malicious);
+        assert!(Severity::Info < Severity::Low && Severity::High < Severity::Critical);
+        assert_eq!(Severity::Medium.to_string(), "medium");
+    }
+
+    #[test]
+    fn aggregate_concatenates_detections() {
+        let a = ScanResult::detected(
+            "/tmp/x",
+            ThreatLevel::Suspicious,
+            DetectionType::YaraRule,
+            "R1",
+            vec!["yara rule: R1 (low)".into(), "yara rule: R0 (info)".into()],
+            1,
+        )
+        .with_detection(yara_detection("R1", Severity::Low))
+        .with_detection(yara_detection("R0", Severity::Info));
+        let mut h = Detection::new(
+            DetectionType::Heuristic,
+            Severity::High,
+            LevelSource::HeuristicScore,
+            "Heuristic.Score.70",
+        );
+        h.score = Some(70);
+        let b = ScanResult::detected(
+            "/tmp/x",
+            ThreatLevel::Malicious,
+            DetectionType::Heuristic,
+            "Heuristic.Score.70",
+            vec![],
+            1,
+        )
+        .with_detection(h.clone());
+        let agg = ScanResult::aggregate("/tmp/x", &[a, b]);
+        assert_eq!(agg.threat_level, ThreatLevel::Malicious);
+        let names: Vec<&str> = agg.detections.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["R1", "R0", "Heuristic.Score.70"]);
+        assert_eq!(agg.detections[2], h);
+        assert_eq!(ScanResult::aggregate("/tmp/x", &[]).detections.len(), 0);
+    }
+
+    #[test]
+    fn permits_automatic_action_only_for_malicious() {
+        let clean = ScanResult::clean("/tmp/x", 0).with_detection(yara_detection("R0", Severity::Info));
+        assert!(!clean.permits_automatic_action());
+        for (level, expected) in [
+            (ThreatLevel::Clean, false),
+            (ThreatLevel::Suspicious, false),
+            (ThreatLevel::Malicious, true),
+        ] {
+            let r = ScanResult::detected("/tmp/x", level, DetectionType::YaraRule, "R", vec![], 0);
+            assert_eq!(r.permits_automatic_action(), expected, "{level}");
+        }
+    }
+
+    #[test]
+    fn old_scan_result_json_without_detections_deserialises() {
+        let old = r#"{
+            "path": "/tmp/x",
+            "threat_level": "Malicious",
+            "detection_type": "YaraRule",
+            "threat_name": "EICAR_Test_File",
+            "details": ["yara rule: EICAR_Test_File"],
+            "scan_time_ms": 3
+        }"#;
+        let r: ScanResult = serde_json::from_str(old).expect("old JSON");
+        assert_eq!(r.threat_level, ThreatLevel::Malicious);
+        assert_eq!(r.detections.len(), 0);
+    }
+
+    #[test]
+    fn detection_serde_form() {
+        let mut d = yara_detection("PECompact_Packed", Severity::Info);
+        d.namespace = Some("common_packers".into());
+        let v = serde_json::to_value(&d).expect("serialise");
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "layer": "YaraRule",
+                "severity": "info",
+                "level_source": "rule_severity",
+                "name": "PECompact_Packed",
+                "source": "builtin",
+                "namespace": "common_packers",
+                "capped": false
+            })
+        );
+        let vt = Detection::new(DetectionType::Hash, Severity::High, LevelSource::VirusTotal, "VT:x");
+        assert_eq!(
+            serde_json::to_value(&vt).expect("serialise")["level_source"],
+            "virus_total"
+        );
+        // `capped` and the optional fields may be absent.
+        let back: Detection =
+            serde_json::from_str(r#"{"layer":"Hash","severity":"high","level_source":"hash_match","name":"H"}"#)
+                .expect("deserialise");
+        assert!(!back.capped);
+        assert_eq!(back.source, None);
     }
 }
