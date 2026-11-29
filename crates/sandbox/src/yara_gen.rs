@@ -241,12 +241,13 @@ fn extract_unique_patterns(data: &[u8]) -> Vec<Vec<u8>> {
 
     // 1. Entry-point region (first 64 bytes, capped to data length).
     let header_len = data.len().min(64);
-    if let Some(header_block) = data.get(..header_len) {
-        if header_len >= MIN_PATTERN_LEN && !is_trivial_block(header_block) {
-            let take = header_len.min(MAX_PATTERN_LEN);
-            if let Some(take_block) = data.get(..take) {
-                patterns.push(take_block.to_vec());
-            }
+    if let Some(header_block) = data.get(..header_len)
+        && header_len >= MIN_PATTERN_LEN
+        && !is_trivial_block(header_block)
+    {
+        let take = header_len.min(MAX_PATTERN_LEN);
+        if let Some(take_block) = data.get(..take) {
+            patterns.push(take_block.to_vec());
         }
     }
 
@@ -256,10 +257,11 @@ fn extract_unique_patterns(data: &[u8]) -> Vec<Vec<u8>> {
     let mut offset = 64;
     while offset + MIN_PATTERN_LEN <= data.len() && patterns.len() < MAX_BYTE_PATTERNS {
         let end = (offset + MAX_PATTERN_LEN).min(data.len());
-        if let Some(candidate) = data.get(offset..end) {
-            if !is_trivial_block(candidate) && !patterns.iter().any(|p| p.as_slice() == candidate) {
-                patterns.push(candidate.to_vec());
-            }
+        if let Some(candidate) = data.get(offset..end)
+            && !is_trivial_block(candidate)
+            && !patterns.iter().any(|p| p.as_slice() == candidate)
+        {
+            patterns.push(candidate.to_vec());
         }
         offset += step;
     }
@@ -554,7 +556,7 @@ fn generate_behavior_rule(
     Some(GeneratedRule {
         name: base_name,
         source: src,
-        generation_reason: format!("Behavior-based rule from categories: {}", categories_used.join(", "),),
+        generation_reason: format!("Behavior-based rule from categories: {}", categories_used.join(", ")),
         confidence,
     })
 }
@@ -624,20 +626,20 @@ mod tests {
     #[test]
     fn test_extract_unique_patterns_empty_data() {
         let patterns = extract_unique_patterns(&[]);
-        assert!(patterns.is_empty());
+        assert_eq!(patterns, [] as [Vec<u8>; 0]);
     }
 
     #[test]
     fn test_extract_unique_patterns_short_data() {
         let patterns = extract_unique_patterns(&[0x4D, 0x5A, 0x90]);
-        assert!(patterns.is_empty());
+        assert_eq!(patterns, [] as [Vec<u8>; 0]);
     }
 
     #[test]
     fn test_extract_unique_patterns_nontrivial() {
         let data: Vec<u8> = (0..128).collect();
         let patterns = extract_unique_patterns(&data);
-        assert!(!patterns.is_empty());
+        assert_ne!(patterns, [] as [Vec<u8>; 0]);
         assert!(patterns.len() <= MAX_BYTE_PATTERNS);
         for pat in &patterns {
             assert!(pat.len() >= MIN_PATTERN_LEN);
@@ -776,12 +778,12 @@ mod tests {
     #[test]
     fn test_behavior_ioc_strings_coverage() {
         // Verify that key categories return IOCs.
-        assert!(!behavior_ioc_strings(&ThreatCategory::ReverseShell).is_empty());
-        assert!(!behavior_ioc_strings(&ThreatCategory::Persistence).is_empty());
-        assert!(!behavior_ioc_strings(&ThreatCategory::CryptoMining).is_empty());
-        assert!(!behavior_ioc_strings(&ThreatCategory::Ransomware).is_empty());
+        assert_ne!(behavior_ioc_strings(&ThreatCategory::ReverseShell), [] as [&str; 0]);
+        assert_ne!(behavior_ioc_strings(&ThreatCategory::Persistence), [] as [&str; 0]);
+        assert_ne!(behavior_ioc_strings(&ThreatCategory::CryptoMining), [] as [&str; 0]);
+        assert_ne!(behavior_ioc_strings(&ThreatCategory::Ransomware), [] as [&str; 0]);
 
         // Categories without specific IOCs return empty.
-        assert!(behavior_ioc_strings(&ThreatCategory::AntiAnalysis).is_empty());
+        assert_eq!(behavior_ioc_strings(&ThreatCategory::AntiAnalysis), [] as [&str; 0]);
     }
 }

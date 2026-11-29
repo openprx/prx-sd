@@ -1,9 +1,10 @@
 //! macOS sandbox implementation using sandbox-exec (seatbelt) profiles.
 //!
 //! On macOS, process sandboxing is achieved through the `sandbox-exec` command
-//! which applies Seatbelt profiles (`.sb` files) written in TinyScheme.
+//! which applies Seatbelt profiles (`.sb` files) written in `TinyScheme`.
 //! When running as root, dtrace can also be used for syscall tracing.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::Result;
@@ -63,7 +64,7 @@ impl MacOSSandbox {
                     network_attempts: Vec::new(),
                     file_operations: Vec::new(),
                     process_operations: Vec::new(),
-                    execution_time_ms: elapsed.as_millis() as u64,
+                    execution_time_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 });
             }
         };
@@ -82,7 +83,7 @@ impl MacOSSandbox {
             network_attempts: Vec::new(),
             file_operations: Vec::new(),
             process_operations: Vec::new(),
-            execution_time_ms: elapsed.as_millis() as u64,
+            execution_time_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         })
     }
 
@@ -102,7 +103,7 @@ impl MacOSSandbox {
 
         // Allow reading from allowed paths.
         for path in &self.config.allowed_paths {
-            profile.push_str(&format!("(allow file-read* (subpath \"{}\"))\n", path.display()));
+            let _ = writeln!(profile, "(allow file-read* (subpath \"{}\"))", path.display());
         }
 
         // Allow basic temp directory access.

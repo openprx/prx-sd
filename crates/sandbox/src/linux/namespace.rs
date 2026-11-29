@@ -184,10 +184,9 @@ impl NamespaceSandbox {
             c_args.push(CString::new(arg.as_str()).context("invalid argument for execve")?);
         }
 
-        // Exec the target binary.
-        nix::unistd::execvp(&c_cmd, &c_args).context("execvp in namespace failed")?;
-
-        Ok(())
+        // Exec the target binary; `execvp` only returns on failure.
+        let Err(errno) = nix::unistd::execvp(&c_cmd, &c_args);
+        Err(errno).context("execvp in namespace failed")
     }
 
     /// Set up the mount namespace with a tmpfs root and bind mounts.

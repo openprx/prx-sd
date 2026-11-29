@@ -191,8 +191,8 @@ mod tests {
         assert_eq!(config.memory_limit_mb, 256);
         assert_eq!(config.cpu_time_limit_secs, 30);
         assert_eq!(config.max_processes, 16);
-        assert!(config.allowed_syscalls.is_empty());
-        assert!(config.writable_paths.is_empty());
+        assert_eq!(config.allowed_syscalls, [] as [String; 0]);
+        assert_eq!(config.writable_paths, [] as [std::path::PathBuf; 0]);
     }
 
     #[test]

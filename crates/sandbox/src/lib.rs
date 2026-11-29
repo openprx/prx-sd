@@ -344,7 +344,7 @@ mod tests {
         let config = SandboxConfig::default();
         assert_eq!(config.timeout_secs, 30);
         assert_eq!(config.max_memory_mb, 256);
-        assert!(config.allowed_paths.is_empty());
+        assert_eq!(config.allowed_paths, [] as [std::path::PathBuf; 0]);
         assert!(!config.network_allowed);
     }
 
