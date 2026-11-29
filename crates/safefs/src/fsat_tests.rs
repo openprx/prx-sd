@@ -282,11 +282,14 @@ fn step_of(path: &Path) -> usize {
     path.components().count() - 2
 }
 
+type Entry = (OsString, u32, u32, u64, Vec<u8>);
+type DirState = (u32, u32, i64, i64, Vec<Entry>);
+
 /// Everything observable about a directory and its direct entries: its own
 /// mode, owner and modification time, and each entry's name, kind, size,
 /// mode, owner and (for files) content. An entry added and removed again
 /// still changes the modification time.
-fn dir_state(dir: &Path) -> (u32, u32, i64, i64, Vec<(OsString, u32, u32, u64, Vec<u8>)>) {
+fn dir_state(dir: &Path) -> DirState {
     let meta = fs::symlink_metadata(dir).unwrap();
     let mut entries: Vec<_> = fs::read_dir(dir)
         .unwrap()

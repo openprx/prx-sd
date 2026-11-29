@@ -79,9 +79,11 @@ fn lookalike(f: &Fixture) -> PathBuf {
     dir
 }
 
+type State = (BTreeMap<PathBuf, Option<Vec<u8>>>, u32, u32, i64, i64);
+
 /// [`snapshot`] plus the directory's own mode, owner and modification time,
 /// so that an entry added and removed again is still seen.
-fn state(dir: &Path) -> (BTreeMap<PathBuf, Option<Vec<u8>>>, u32, u32, i64, i64) {
+fn state(dir: &Path) -> State {
     let meta = fs::symlink_metadata(dir).unwrap();
     (snapshot(dir), meta.mode(), meta.uid(), meta.mtime(), meta.mtime_nsec())
 }
