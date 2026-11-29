@@ -276,6 +276,135 @@ fn walk_component_swapped_for_symlink_mid_walk_is_refused() {
     assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
 }
 
+/// Hook index of the last component of `path` (every component after the
+/// root counts, from 0).
+fn step_of(path: &Path) -> usize {
+    path.components().count() - 2
+}
+
+/// Everything observable about a directory and its direct entries: its own
+/// mode, owner and modification time, and each entry's name, kind, size,
+/// mode, owner and (for files) content. An entry added and removed again
+/// still changes the modification time.
+fn dir_state(dir: &Path) -> (u32, u32, i64, i64, Vec<(OsString, u32, u32, u64, Vec<u8>)>) {
+    let meta = fs::symlink_metadata(dir).unwrap();
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let m = fs::symlink_metadata(e.path()).unwrap();
+            let content = if m.is_file() {
+                fs::read(e.path()).unwrap()
+            } else {
+                Vec::new()
+            };
+            (e.file_name(), m.mode(), m.uid(), m.size(), content)
+        })
+        .collect();
+    entries.sort();
+    (meta.mode(), meta.uid(), meta.mtime(), meta.mtime_nsec(), entries)
+}
+
+/// Replace the directory `dir` with a symbolic link to `victim`, keeping the
+/// directory at `store`.
+fn replace_with_link(dir: &Path, store: &Path, victim: &Path) -> io::Result<()> {
+    fs::rename(dir, store)?;
+    symlink(victim, dir)
+}
+
+#[test]
+fn walk_dir_swapped_for_symlink_after_inspection_is_refused() {
+    // `statat` saw a real directory; before `openat` the attacker replaces
+    // it with a link to `victim`. Only `O_NOFOLLOW` on the open stops the
+    // walk from entering `victim`. The victim is an empty `0700` directory
+    // of the test user, which passes every other check if it is reached.
+    let (_tmp, base) = base();
+    let shared = base.join("shared");
+    fs::create_dir(&shared).unwrap();
+    set_mode(&shared, 0o777);
+    let victim = base.join("victim");
+    fs::create_dir(&victim).unwrap();
+    set_mode(&victim, 0o700);
+    let victim_before = dir_state(&victim);
+
+    // (directory swapped, walked path): a component in the trusted base and
+    // in the untrusted `shared`, each in the middle of the walk and as its
+    // final component.
+    let cases = [
+        (base.join("t1"), base.join("t1").join("x")),
+        (base.join("t2"), base.join("t2")),
+        (shared.join("u1"), shared.join("u1").join("x")),
+        (shared.join("u2"), shared.join("u2")),
+    ];
+    for (dir, walked) in &cases {
+        fs::create_dir(dir).unwrap();
+        let parent = dir.parent().unwrap().to_path_buf();
+        let store = parent.join("store");
+        let step = step_of(dir);
+        let (d, s, v) = (dir.clone(), store.clone(), victim.clone());
+        let guard = set_hook(move |point| {
+            if point == Hook::BeforeOpen(step) {
+                replace_with_link(&d, &s, &v)?;
+            }
+            Ok(())
+        });
+        let result = walk(walked, euid());
+        drop(guard);
+        assert!(
+            matches!(&result, Err(WalkError::Changed { at }) if at == dir),
+            "{}: {result:?}",
+            walked.display()
+        );
+        assert_eq!(dir_state(&victim), victim_before, "{}", walked.display());
+        // The attacker's link and the moved directory stay as they are.
+        assert_eq!(fs::read_link(dir).unwrap(), victim);
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        fs::remove_file(dir).unwrap();
+        fs::remove_dir(&store).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn walk_search_only_dir_swapped_before_o_path_retry_is_refused() {
+    // Linux `O_PATH` retry: the first open of the search-only directory
+    // fails with `EACCES`; before the retry the attacker replaces it with a
+    // link to `victim`. Root never gets `EACCES`, so the retry is not taken.
+    if euid() == 0 {
+        return;
+    }
+    let (_tmp, base) = base();
+    let victim = base.join("victim");
+    fs::create_dir(&victim).unwrap();
+    set_mode(&victim, 0o700);
+    let victim_before = dir_state(&victim);
+    let dir = base.join("s");
+    fs::create_dir(&dir).unwrap();
+    set_mode(&dir, 0o311);
+    let store = base.join("store");
+    let (d, s, v) = (dir.clone(), store.clone(), victim.clone());
+    let mut hits = 0usize;
+    let guard = set_hook(move |point| {
+        if point == Hook::BeforePathRetry {
+            hits += 1;
+            if hits == 1 {
+                replace_with_link(&d, &s, &v)?;
+            }
+        }
+        Ok(())
+    });
+    let result = walk(&dir.join("x"), euid());
+    drop(guard);
+    set_mode(&store, 0o700);
+    assert!(
+        matches!(&result, Err(WalkError::Changed { at }) if *at == dir),
+        "{result:?}"
+    );
+    assert_eq!(dir_state(&victim), victim_before);
+    assert_eq!(fs::read_link(&dir).unwrap(), victim);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+}
+
 #[test]
 fn unlink_if_same_leaves_replaced_entry() {
     let (_tmp, base) = base();
