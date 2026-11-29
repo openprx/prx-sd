@@ -1106,3 +1106,40 @@ fn unparsable_config_json_is_warned_and_its_overrides_are_not_applied() {
     let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(parsed[0]["threat_level"], "Malicious");
 }
+
+#[test]
+fn mixed_namespace_warning_is_logged_once_on_stderr() {
+    let data_dir = setup_data_dir();
+    let yara_dir = data_dir.path().join("yara");
+    for (dir, rule) in [("eset", "Mixed_One"), ("icewater", "Mixed_Two")] {
+        fs::create_dir_all(yara_dir.join(dir)).unwrap();
+        fs::write(
+            yara_dir.join(dir).join("shared.yar"),
+            format!("rule {rule} {{ strings: $m = \"{rule}_MARKER\" condition: $m }}"),
+        )
+        .unwrap();
+    }
+    let file = data_dir.path().join("clean.txt");
+    fs::write(&file, "nothing to see").unwrap();
+
+    let output = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stderr.matches("is fed by rule files of sources").count(), 1, "{stderr}");
+    assert!(stderr.contains("WARN"), "{stderr}");
+    assert!(stderr.contains("\"shared\""), "{stderr}");
+    assert!(
+        stderr.contains("\"eset\"") && stderr.contains("\"icewater\""),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("is fed by rule files"), "{stdout}");
+}

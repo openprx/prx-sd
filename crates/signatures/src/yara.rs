@@ -165,6 +165,32 @@ where
     out
 }
 
+/// Record that a file of `source` feeds `namespace`. Returns the warning to
+/// log when this makes the namespace `mixed`: once per namespace, because
+/// later files find it already mixed. Source names are validated (or
+/// `local`); the namespace is a file stem, quoted with escapes.
+fn record_namespace_source(
+    namespace_sources: &mut HashMap<String, (String, String)>,
+    namespace: &str,
+    source: String,
+) -> Option<String> {
+    let Some((existing, _)) = namespace_sources.get_mut(namespace) else {
+        namespace_sources.insert(namespace.to_string(), (source, namespace.to_string()));
+        return None;
+    };
+    if *existing == source || existing == SOURCE_MIXED {
+        return None;
+    }
+    let warning = format!(
+        "YARA namespace {namespace:?} is fed by rule files of sources {:?} and {source:?}; \
+         its rules are reported as source \"mixed\", so <source>:<rule> keys and \
+         sources.<name> settings in yara_levels do not apply to them",
+        existing.as_str()
+    );
+    *existing = SOURCE_MIXED.to_string();
+    Some(warning)
+}
+
 /// YARA rule scanning engine backed by `yara-x`.
 ///
 /// Compiles all `.yar`/`.yara` rule files from a directory into an optimized
@@ -178,6 +204,9 @@ pub struct YaraEngine {
     /// A namespace fed by files of two sources has source [`SOURCE_MIXED`];
     /// its file stem is the first file's.
     namespace_sources: HashMap<String, (String, String)>,
+    /// Warnings of this load about namespaces fed by two sources, one per
+    /// namespace, in the order they were found (also logged at `warn`).
+    namespace_warnings: Vec<String>,
 }
 
 impl YaraEngine {
@@ -195,6 +224,7 @@ impl YaraEngine {
         let mut count = 0usize;
         let mut errors = 0usize;
         let mut namespace_sources: HashMap<String, (String, String)> = HashMap::new();
+        let mut namespace_warnings: Vec<String> = Vec::new();
 
         for entry in WalkDir::new(rules_dir)
             .follow_links(false)
@@ -237,24 +267,9 @@ impl YaraEngine {
             let source_name = path
                 .strip_prefix(rules_dir)
                 .map_or_else(|_| SOURCE_LOCAL.to_string(), source_of);
-            match namespace_sources.get_mut(namespace) {
-                Some((existing, _)) => {
-                    if *existing != source_name && existing != SOURCE_MIXED {
-                        // Once per namespace: later files see it already mixed.
-                        // Source names are validated (or `local`); the
-                        // namespace is a file stem, quoted with escapes.
-                        tracing::warn!(
-                            "YARA namespace {namespace:?} is fed by rule files of sources {:?} and {source_name:?}; \
-                             its rules are reported as source \"mixed\", so <source>:<rule> keys and \
-                             sources.<name> settings in yara_levels do not apply to them",
-                            existing.as_str()
-                        );
-                        *existing = SOURCE_MIXED.to_string();
-                    }
-                }
-                None => {
-                    namespace_sources.insert(namespace.to_string(), (source_name, namespace.to_string()));
-                }
+            if let Some(warning) = record_namespace_source(&mut namespace_sources, namespace, source_name) {
+                tracing::warn!("{warning}");
+                namespace_warnings.push(warning);
             }
 
             if let Err(e) = compiler.add_source(source.as_str()) {
@@ -286,6 +301,7 @@ impl YaraEngine {
             rule_count: count,
             compiled_rules,
             namespace_sources,
+            namespace_warnings,
         })
     }
 
@@ -328,6 +344,13 @@ impl YaraEngine {
                 }
             })
             .collect()
+    }
+
+    /// Warnings of the load that built this engine about namespaces fed by
+    /// rule files of two sources (reported as source `mixed`): one per
+    /// namespace. Each load starts afresh, so a reload reports them again.
+    pub fn namespace_warnings(&self) -> &[String] {
+        &self.namespace_warnings
     }
 
     /// Return the number of successfully compiled YARA rule files.
@@ -583,45 +606,6 @@ rule MetaRule {{
         );
     }
 
-    /// Collects the messages of WARN events while `f` runs.
-    fn warnings_during(f: impl FnOnce()) -> Vec<String> {
-        use tracing::field::{Field, Visit};
-
-        struct Collector {
-            out: std::sync::mpsc::Sender<String>,
-        }
-        struct Message(String);
-        impl Visit for Message {
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                if field.name() == "message" {
-                    self.0 = format!("{value:?}");
-                }
-            }
-        }
-        impl tracing::Subscriber for Collector {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, event: &tracing::Event<'_>) {
-                if *event.metadata().level() == tracing::Level::WARN {
-                    let mut m = Message(String::new());
-                    event.record(&mut m);
-                    let _ = self.out.send(m.0);
-                }
-            }
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        tracing::subscriber::with_default(Collector { out: tx }, f);
-        rx.try_iter().collect()
-    }
-
     #[test]
     fn mixed_namespace_is_warned_once_with_both_sources() {
         let dir = tempfile::tempdir().unwrap();
@@ -634,30 +618,46 @@ rule MetaRule {{
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, marker_rule(name, &format!("MARK_{name}"))).unwrap();
         }
-        let warnings = warnings_during(|| {
-            YaraEngine::load_rules(dir.path()).unwrap();
-        });
-        let mixed: Vec<&String> = warnings.iter().filter(|w| w.contains("mixed")).collect();
-        assert_eq!(mixed.len(), 1, "{warnings:#?}");
-        let w = mixed[0];
+        let engine = YaraEngine::load_rules(dir.path()).unwrap();
+        let warnings = engine.namespace_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        let w = &warnings[0];
         assert!(w.contains("\"shared\""), "{w}");
-        // Walk order decides which source comes first; both are named.
+        // Walk order decides which source comes first; exactly two are named.
         let named = ["\"eset\"", "\"icewater\"", "\"third\""]
             .into_iter()
             .filter(|s| w.contains(s))
             .count();
         assert_eq!(named, 2, "{w}");
-        assert!(w.contains("do not apply"), "{w}");
+        assert!(w.contains("mixed") && w.contains("do not apply"), "{w}");
+
+        // A second load warns again (per load, not per process).
+        let again = YaraEngine::load_rules(dir.path()).unwrap();
+        assert_eq!(again.namespace_warnings().len(), 1);
 
         // One source only: no warning.
         let single = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(single.path().join("eset")).unwrap();
         std::fs::write(single.path().join("eset/a.yar"), marker_rule("B1", "MARK_B1")).unwrap();
         std::fs::write(single.path().join("eset/b.yar"), marker_rule("B2", "MARK_B2")).unwrap();
-        let warnings = warnings_during(|| {
-            YaraEngine::load_rules(single.path()).unwrap();
-        });
-        assert!(warnings.iter().all(|w| !w.contains("mixed")), "{warnings:#?}");
+        let engine = YaraEngine::load_rules(single.path()).unwrap();
+        assert_eq!(engine.namespace_warnings().len(), 0);
+    }
+
+    #[test]
+    fn namespace_warning_is_decided_once_and_escaped() {
+        let mut map = HashMap::new();
+        let ns = "evil\u{1b}[31m";
+        assert_eq!(record_namespace_source(&mut map, ns, "eset".into()), None);
+        assert_eq!(record_namespace_source(&mut map, ns, "eset".into()), None);
+        let w = record_namespace_source(&mut map, ns, "icewater".into()).unwrap();
+        assert!(!w.contains('\u{1b}'), "{w}");
+        assert!(w.contains("\\u{1b}"), "{w}");
+        assert!(w.contains("\"eset\"") && w.contains("\"icewater\""), "{w}");
+        // Already mixed: no second warning, whatever the next source is.
+        assert_eq!(record_namespace_source(&mut map, ns, "third".into()), None);
+        assert_eq!(record_namespace_source(&mut map, ns, "eset".into()), None);
+        assert_eq!(map.get(ns).map(|(s, _)| s.as_str()), Some(SOURCE_MIXED));
     }
 
     #[test]
