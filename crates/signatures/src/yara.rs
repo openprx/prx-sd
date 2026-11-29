@@ -240,7 +240,15 @@ impl YaraEngine {
             match namespace_sources.get_mut(namespace) {
                 Some((existing, _)) => {
                     if *existing != source_name && existing != SOURCE_MIXED {
-                        tracing::debug!(namespace, "YARA namespace fed by two sources, reporting it as mixed");
+                        // Once per namespace: later files see it already mixed.
+                        // Source names are validated (or `local`); the
+                        // namespace is a file stem, quoted with escapes.
+                        tracing::warn!(
+                            "YARA namespace {namespace:?} is fed by rule files of sources {:?} and {source_name:?}; \
+                             its rules are reported as source \"mixed\", so <source>:<rule> keys and \
+                             sources.<name> settings in yara_levels do not apply to them",
+                            existing.as_str()
+                        );
                         *existing = SOURCE_MIXED.to_string();
                     }
                 }
@@ -573,6 +581,83 @@ rule MetaRule {{
             (survivor.source.as_str(), survivor.file_stem.as_str()),
             ("builtin", "partial")
         );
+    }
+
+    /// Collects the messages of WARN events while `f` runs.
+    fn warnings_during(f: impl FnOnce()) -> Vec<String> {
+        use tracing::field::{Field, Visit};
+
+        struct Collector {
+            out: std::sync::mpsc::Sender<String>,
+        }
+        struct Message(String);
+        impl Visit for Message {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        impl tracing::Subscriber for Collector {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut m = Message(String::new());
+                    event.record(&mut m);
+                    let _ = self.out.send(m.0);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        tracing::subscriber::with_default(Collector { out: tx }, f);
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn mixed_namespace_is_warned_once_with_both_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, name) in [
+            ("eset/shared.yar", "A1"),
+            ("icewater/shared.yar", "A2"),
+            ("third/shared.yar", "A3"),
+        ] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, marker_rule(name, &format!("MARK_{name}"))).unwrap();
+        }
+        let warnings = warnings_during(|| {
+            YaraEngine::load_rules(dir.path()).unwrap();
+        });
+        let mixed: Vec<&String> = warnings.iter().filter(|w| w.contains("mixed")).collect();
+        assert_eq!(mixed.len(), 1, "{warnings:#?}");
+        let w = mixed[0];
+        assert!(w.contains("\"shared\""), "{w}");
+        // Walk order decides which source comes first; both are named.
+        let named = ["\"eset\"", "\"icewater\"", "\"third\""]
+            .into_iter()
+            .filter(|s| w.contains(s))
+            .count();
+        assert_eq!(named, 2, "{w}");
+        assert!(w.contains("do not apply"), "{w}");
+
+        // One source only: no warning.
+        let single = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(single.path().join("eset")).unwrap();
+        std::fs::write(single.path().join("eset/a.yar"), marker_rule("B1", "MARK_B1")).unwrap();
+        std::fs::write(single.path().join("eset/b.yar"), marker_rule("B2", "MARK_B2")).unwrap();
+        let warnings = warnings_during(|| {
+            YaraEngine::load_rules(single.path()).unwrap();
+        });
+        assert!(warnings.iter().all(|w| !w.contains("mixed")), "{warnings:#?}");
     }
 
     #[test]
