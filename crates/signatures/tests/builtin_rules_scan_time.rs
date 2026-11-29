@@ -1,46 +1,58 @@
-//! Scan-time budget for the built-in YARA rules.
+//! Scan-time bounds for the built-in YARA rules.
 //!
-//! YARA-X searches every pattern before it evaluates any condition, so a
-//! pattern without a good literal atom (a bare run of a character class, a
-//! regex that starts with a class) costs time on every scanned file whatever
-//! its rule's condition says. This test builds adversarial buffers at run
-//! time and requires that scanning them with every built-in rule file stays
-//! within a multiple of scanning them with `eicar.yar` alone (one literal
-//! pattern), with an absolute floor so a loaded machine does not make it
-//! flaky. A further buffer packs the literal anchors of the built-in regexes
-//! back to back to bound their verification cost; only the floor applies
-//! to it.
+//! YARA-X searches every pattern before it evaluates any condition, and it
+//! verifies a regex from its best literal (its atom), backwards and
+//! forwards. A pattern without a good atom, or with a repetition next to
+//! its atom that can run across earlier copies of the atom, costs time on
+//! every scanned file whatever its rule's condition says.
 //!
-//! Measured on round 1's rules (release build, 8 MiB): 23.5 s for the
-//! 199-character runs and 6.6 s for the unbroken run, against a 4 s floor.
+//! The adversarial buffers are built from the rules themselves: every
+//! literal of every string in every built-in file (text strings whole,
+//! regexes as their literal runs of three bytes or more, see
+//! `support/rule_source.rs`) is repeated on one line to fill a buffer, once
+//! with no separator and once with each single-byte filler in `FILLERS`,
+//! and scanned with the file that owns the string. A new rule is covered
+//! without editing this test. Every buffer must scan within `BOUND`.
+//!
+//! Measured in a debug build on the shared development host (load average
+//! 30 to 40; round 3 of P008 batch 1): with the round 2 rules, the
+//! `authorized_keys` and `release_agent` buffers hit the 10 s scanner
+//! timeout already at 64 KiB; with the bounded rules the slowest of the
+//! 4,950 buffers took 0.40 s (`.ssh/id_` followed by a space, scanned with
+//! `cross_platform.yar`), so `BOUND` (2.5 s) leaves six times headroom. The
+//! whole test took 51 s in debug.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::print_stdout)]
 
-use std::path::{Path, PathBuf};
+#[path = "support/rule_source.rs"]
+#[allow(dead_code)]
+mod rule_source;
+
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use prx_sd_signatures::YaraEngine;
+use rule_source::{Kind, builtin_rule_files, builtin_yara_dir, parse_rules, regex_literals, text_bytes};
 
-/// Size of each adversarial buffer.
-const BUFFER_SIZE: usize = 8 * 1024 * 1024;
+/// Size of each per-literal buffer.
+const DENSE_SIZE: usize = 64 * 1024;
 
-/// Size of the dense-anchors buffer. It holds nothing but regex anchors, so
-/// it measures verification cost, not the search; `eicar.yar` has no regex,
-/// so for this buffer only the floor applies.
-const DENSE_SIZE: usize = 1024 * 1024;
+/// Size of each generic buffer.
+const GENERIC_SIZE: usize = 8 * 1024 * 1024;
 
-/// Allowed ratio of the full rule set to `eicar.yar` alone.
-const MAX_RATIO: u32 = 5;
+/// Bound for any single buffer.
+const BOUND: Duration = Duration::from_millis(2500);
 
-/// Below this the full rule set always passes: fixed costs and the ordinary
-/// work of a few hundred literal patterns, in a debug build on a busy runner.
-const FLOOR: Duration = Duration::from_secs(4);
+/// The scanner gives up here, so a stalling pattern fails the test quickly
+/// instead of running for minutes.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bytes placed between the repeats of a literal: none, a letter, a path
+/// separator, a dot, an equals sign and a space, which between them cover
+/// the classes the built-in regexes accept between their literals.
+const FILLERS: &[&[u8]] = &[b"", b"a", b"/", b".", b"=", b" "];
 
 const B64_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn builtin_yara_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../signatures-db/yara")
-}
 
 /// A deterministic byte stream (xorshift64), so a failure reproduces.
 fn pseudo_random(len: usize) -> Vec<u8> {
@@ -73,115 +85,191 @@ fn repeated(unit: &[u8], len: usize) -> Vec<u8> {
     unit.iter().copied().cycle().take(len).collect()
 }
 
-/// Runs of 199 base64 characters, each ended by a byte outside the alphabet:
-/// one short of the 200 a bare `[A-Za-z0-9+/=]{200}` needs, so such a
-/// pattern is retried at every position and never matches.
-fn runs_of_199() -> Vec<u8> {
-    let mut unit = base64_text(199);
-    unit.push(b'-');
-    repeated(&unit, BUFFER_SIZE)
-}
-
-/// The literal anchors of every built-in regex, packed without line breaks
-/// and each followed by base64 text, so each anchor's verification runs as
-/// far as the pattern allows.
-fn dense_anchors() -> Vec<u8> {
-    let anchors: &[&[u8]] = &[
-        b"eval(atob(\"",
-        b"exec(base64.b64decode(b'",
-        b"| base64 -d | ",
-        b"curl -F ",
-        b"wget --post-file=",
-        b"tar czf - ",
-        b"nslookup $(",
-        b"nsenter -t 1 ",
-        b"echo 1 > release_agent",
-        b"mount /dev/sda1 ",
-        b"-v /:/",
-        b"os.dup2(s.fileno(), ",
-        b"open(STDIN, \">&",
-        b"socat tcp-connect:",
-        b".gets IO.popen(",
-        b"preg_replace(\"/",
-        b"proc_open($_GET",
-        b"system($_POST",
-        b"* * * * ",
-        b"@reboot ",
-        b"ExecStart=",
-        b"echo ssh-rsa AAAA",
-        b"ssh-rsa AAAA",
-        b"chattr +i ",
-        b"sed -i ",
-        b"useradd -o ",
-        b"> /var/log/",
-        b"security find-generic-password ",
-        b"security dump-keychain ",
-        b"cp Keychains/login.keychain",
-        b"launchctl setenv ",
-        b"DYLD_INSERT_LIBRARIES=",
-        b"scp -r ",
-        b"zip -r ",
-    ];
-    let filler = base64_text(64);
-    let mut unit = Vec::new();
-    for a in anchors {
-        unit.extend_from_slice(a);
-        unit.extend_from_slice(&filler);
-        unit.push(b' ');
+/// Seconds for one scan, or `None` when the scanner timed out.
+fn scan_seconds(rules: &yara_x::Rules, data: &[u8]) -> Option<f64> {
+    let mut scanner = yara_x::Scanner::new(rules);
+    scanner.set_timeout(SCAN_TIMEOUT);
+    let t = Instant::now();
+    match scanner.scan(data) {
+        Ok(_) => Some(t.elapsed().as_secs_f64()),
+        Err(yara_x::ScanError::Timeout) => None,
+        Err(e) => panic!("scan failed: {e}"),
     }
-    repeated(&unit, DENSE_SIZE)
 }
 
-fn best_of_two(engine: &YaraEngine, data: &[u8]) -> Duration {
-    (0..2)
-        .map(|_| {
-            let t = Instant::now();
-            let _ = engine.scan(data);
-            t.elapsed()
-        })
-        .min()
-        .unwrap_or_default()
+/// The distinct literals of every string in one rule file.
+fn file_literals(source: &str) -> (BTreeSet<Vec<u8>>, Vec<String>) {
+    let mut literals = BTreeSet::new();
+    let mut without = Vec::new();
+    for rule in parse_rules(source) {
+        for p in &rule.patterns {
+            let found = match p.kind {
+                Kind::Text => vec![text_bytes(&p.body)],
+                Kind::Regex => regex_literals(&p.body, 3),
+                Kind::Hex => continue,
+            };
+            if found.is_empty() {
+                without.push(format!("{} ${}", rule.name, p.id));
+            }
+            literals.extend(found);
+        }
+    }
+    (literals, without)
 }
 
 #[test]
-fn builtin_rules_scan_adversarial_buffers_in_bounded_time() {
+fn every_regex_has_a_literal_for_the_dense_buffers() {
+    let mut without = Vec::new();
+    let mut regexes = 0usize;
+    for path in builtin_rule_files() {
+        let source = std::fs::read_to_string(&path).expect("read rule file");
+        regexes += parse_rules(&source)
+            .iter()
+            .flat_map(|r| r.patterns.iter())
+            .filter(|p| p.kind == Kind::Regex)
+            .count();
+        without.extend(file_literals(&source).1);
+    }
+    assert!(regexes >= 40, "the reader found only {regexes} regexes");
+    assert!(without.is_empty(), "no literal of 3+ bytes found in: {without:?}");
+}
+
+#[test]
+fn dense_literal_buffers_scan_in_bounded_time() {
+    let mut failures = Vec::new();
+    let mut worst: Vec<(f64, String)> = Vec::new();
+    let mut buffers = 0usize;
+    for path in builtin_rule_files() {
+        let source = std::fs::read_to_string(&path).expect("read rule file");
+        let mut compiler = yara_x::Compiler::new();
+        compiler.add_source(source.as_str()).expect("compile rule file");
+        let rules = compiler.build();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        for literal in file_literals(&source).0 {
+            for filler in FILLERS {
+                let mut unit = literal.clone();
+                unit.extend_from_slice(filler);
+                let data = repeated(&unit, DENSE_SIZE);
+                buffers += 1;
+                let shape = format!(
+                    "{name}: {:?} + {:?}",
+                    String::from_utf8_lossy(&literal),
+                    String::from_utf8_lossy(filler)
+                );
+                match scan_seconds(&rules, &data) {
+                    Some(secs) => {
+                        if secs > BOUND.as_secs_f64() {
+                            failures.push(format!("{shape}: {secs:.2}s"));
+                        }
+                        worst.push((secs, shape));
+                    }
+                    None => failures.push(format!("{shape}: timed out after {}s", SCAN_TIMEOUT.as_secs())),
+                }
+            }
+        }
+    }
+    worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("{buffers} dense buffers of {} KiB; slowest:", DENSE_SIZE / 1024);
+    for (secs, shape) in worst.iter().take(10) {
+        println!("  {secs:.3}s {shape}");
+    }
+    assert!(buffers > 500, "only {buffers} dense buffers were built");
+    assert!(
+        failures.is_empty(),
+        "{} buffer(s) over {:?}:\n{}",
+        failures.len(),
+        BOUND,
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn generic_adversarial_buffers_scan_in_bounded_time() {
     let all = YaraEngine::load_rules(&builtin_yara_dir()).expect("load built-in rules");
-
-    let eicar_dir = tempfile::tempdir().expect("temp dir");
-    std::fs::copy(
-        builtin_yara_dir().join("test/eicar.yar"),
-        eicar_dir.path().join("eicar.yar"),
-    )
-    .expect("copy eicar.yar");
-    let eicar = YaraEngine::load_rules(eicar_dir.path()).expect("load eicar.yar");
-    assert_eq!(eicar.rule_count(), 1);
-
-    let buffers: [(&str, Vec<u8>); 4] = [
-        ("runs of 199 base64 characters", runs_of_199()),
-        ("one unbroken base64 run", base64_text(BUFFER_SIZE)),
-        ("pseudo-random bytes", pseudo_random(BUFFER_SIZE)),
-        ("dense regex anchors", dense_anchors()),
+    let mut run_of_199 = base64_text(199);
+    run_of_199.push(b'-');
+    let buffers: [(&str, Vec<u8>); 3] = [
+        ("runs of 199 base64 characters", repeated(&run_of_199, GENERIC_SIZE)),
+        ("one unbroken base64 run", base64_text(GENERIC_SIZE)),
+        ("pseudo-random bytes", pseudo_random(GENERIC_SIZE)),
     ];
-
     let mut failures = Vec::new();
     for (name, data) in &buffers {
-        let base = best_of_two(&eicar, data);
-        let full = best_of_two(&all, data);
-        let budget = (base * MAX_RATIO).max(FLOOR);
-        println!(
-            "{name}: all rules {:.3}s, eicar.yar {:.3}s, ratio {:.1}, budget {:.3}s",
-            full.as_secs_f64(),
-            base.as_secs_f64(),
-            full.as_secs_f64() / base.as_secs_f64().max(f64::EPSILON),
-            budget.as_secs_f64()
-        );
-        if full > budget {
-            failures.push(format!(
-                "{name}: {:.3}s with all rules, budget {:.3}s",
-                full.as_secs_f64(),
-                budget.as_secs_f64()
-            ));
+        let t = Instant::now();
+        let _ = all.scan(data);
+        let secs = t.elapsed().as_secs_f64();
+        println!("{name}: {secs:.3}s");
+        if secs > BOUND.as_secs_f64() {
+            failures.push(format!("{name}: {secs:.2}s"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The slowest dense buffer of `size` bytes over `literals` and `FILLERS`,
+/// best of five scans each (the minimum filters out preemption on a shared
+/// host), with a description of its shape.
+fn worst_dense_cost(rules: &yara_x::Rules, literals: &[Vec<u8>], size: usize) -> (f64, String) {
+    let mut worst = (0.0_f64, String::new());
+    for literal in literals {
+        for filler in FILLERS {
+            let mut unit = literal.clone();
+            unit.extend_from_slice(filler);
+            let data = repeated(&unit, size);
+            let secs = (0..5)
+                .map(|_| scan_seconds(rules, &data).unwrap_or(f64::INFINITY))
+                .fold(f64::INFINITY, f64::min);
+            if secs > worst.0 {
+                let shape = format!(
+                    "{:?}+{:?}",
+                    String::from_utf8_lossy(literal),
+                    String::from_utf8_lossy(filler)
+                );
+                worst = (secs, shape);
+            }
+        }
+    }
+    worst
+}
+
+/// Release-build cost report, one regex at a time: for each regex in the
+/// built-in files, every dense buffer of its literals at 1 MiB, scanned
+/// with a rule that holds only that regex. Prints seconds per MiB for the
+/// worst buffer and fails above `PER_REGEX_BUDGET`. Run by hand:
+///
+/// ```text
+/// cargo test --release -p prx-sd-signatures --test builtin_rules_scan_time -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "release-build cost report; run by hand"]
+fn per_regex_cost_report() {
+    const MIB: usize = 1024 * 1024;
+    const PER_REGEX_BUDGET: f64 = 0.1;
+    let mut over = Vec::new();
+    for path in builtin_rule_files() {
+        let source = std::fs::read_to_string(&path).expect("read rule file");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        for rule in parse_rules(&source) {
+            for p in rule.patterns.iter().filter(|p| p.kind == Kind::Regex) {
+                let single = format!("rule t {{ strings: $x = {} condition: $x }}", p.decl);
+                let mut compiler = yara_x::Compiler::new();
+                compiler.add_source(single.as_str()).expect("compile single regex");
+                let rules = compiler.build();
+                let worst = worst_dense_cost(&rules, &regex_literals(&p.body, 3), MIB);
+                println!("cost\t{:.4}\t{name}\t${}\t{}", worst.0, p.id, worst.1);
+                if worst.0 > PER_REGEX_BUDGET {
+                    over.push(format!("{name} ${}: {:.3} s/MiB on {}", p.id, worst.0, worst.1));
+                }
+            }
+        }
+    }
+    assert!(over.is_empty(), "over {PER_REGEX_BUDGET} s/MiB:\n{}", over.join("\n"));
 }
