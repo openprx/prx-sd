@@ -1057,6 +1057,10 @@ const fn kind_of(stat: &Stat) -> EntryKind {
 /// never following or reusing an existing entry. `AlreadyExists` when the
 /// name is taken by anything, a symbolic link included.
 pub fn create_file_exclusive(dir: &Dir, name: &OsStr) -> io::Result<File> {
+    // O_EXCL with O_CREAT already refuses a symbolic link at the name (POSIX, Linux and macOS
+    // open(2)), so O_NOFOLLOW is defence in depth that no test can observe; its guard is the O_EXCL
+    // tests: create_file_exclusive_never_follows_or_reuses, restore_target_planted_after_resolve_is_refused,
+    // restore_target_planted_as_file_after_resolve_is_refused (design 13.8).
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     rustix::fs::openat(dir, name, flags, Mode::RUSR | Mode::WUSR)
         .map(File::from)
