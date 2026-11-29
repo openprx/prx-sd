@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use prx_sd_quarantine::{Quarantine, QuarantineMeta, RestoreDenied, RestoreOptions};
+use prx_sd_quarantine::{Quarantine, QuarantineDenied, QuarantineMeta, RestoreDenied, RestoreOptions};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -64,6 +64,16 @@ pub struct QuarantineEntry {
     pub sha256: String,
     /// Size of the original file in bytes.
     pub size: u64,
+    /// Owner of the original file; `None` for entries quarantined before
+    /// batch 1e-2 and on Windows.
+    #[serde(default)]
+    pub original_uid: Option<u32>,
+    /// Group of the original file; `None` as for `original_uid`.
+    #[serde(default)]
+    pub original_gid: Option<u32>,
+    /// `st_mode & 0o7777` of the original file; `None` as for `original_uid`.
+    #[serde(default)]
+    pub original_mode: Option<u32>,
 }
 
 /// Count and total original size of the quarantined files.
@@ -101,6 +111,9 @@ fn entry_from(id: Uuid, meta: QuarantineMeta) -> QuarantineEntry {
         quarantined_at: meta.quarantine_time,
         sha256: meta.sha256,
         size: meta.file_size,
+        original_uid: meta.source.map(|s| s.uid),
+        original_gid: meta.source.map(|s| s.gid),
+        original_mode: meta.source.map(|s| s.mode),
     }
 }
 
@@ -135,10 +148,10 @@ fn open_existing(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
     if probe(dir, op)?.is_none() || probe(&key, op)?.is_none() || probe(&meta, op)?.is_none() {
         return Ok(None);
     }
-    // `Quarantine::new` flattens a key read error into text; probe first so a
-    // permission problem is reported as one.
-    fs::File::open(&key).map_err(|e| SdkError::io("failed to open vault key", e, op, Some(&key)))?;
-    fs::read_dir(&meta).map_err(|e| SdkError::io("failed to read vault metadata", e, op, Some(&meta)))?;
+    // `Quarantine::new` opens the key without following a link and without
+    // blocking (a FIFO planted at `.key` cannot hang this call) and keeps the
+    // I/O error in its chain, so a permission problem maps to
+    // `PermissionDenied`.
     Quarantine::new(dir.to_path_buf())
         .map(Some)
         .map_err(|e| SdkError::engine("failed to open quarantine vault", &e, op, Some(dir)))
@@ -237,6 +250,10 @@ fn map_restore_error(err: &anyhow::Error, requested: &Path) -> SdkError {
             what: "quarantine restore",
             hint: "restore is not available on Windows in this version; the file stays in the vault".to_string(),
         },
+        RestoreDenied::UnsupportedFormat { .. } => SdkError::NotSupported {
+            what: "quarantine entry format",
+            hint: "written by a newer version; restore it with that version".to_string(),
+        },
         _ => SdkError::Engine {
             context: "failed to restore".to_string(),
             message: denied.to_string(),
@@ -244,31 +261,48 @@ fn map_restore_error(err: &anyhow::Error, requested: &Path) -> SdkError {
     }
 }
 
+/// Map an error of `Quarantine::add` (design 7.3, contract A4).
+fn map_add_error(err: &anyhow::Error, requested: &Path) -> SdkError {
+    if let Some(denied) = err.downcast_ref::<QuarantineDenied>() {
+        let reason = match denied {
+            QuarantineDenied::ParentDirComponent { .. } => Refusal::ParentDirComponent,
+            QuarantineDenied::Symlink { .. } => Refusal::Symlink,
+            QuarantineDenied::NotARegularFile { .. } => Refusal::NotARegularFile,
+            QuarantineDenied::HardLinked { .. } => Refusal::HardLinked,
+            QuarantineDenied::SourceChanged { .. } => Refusal::TargetChanged,
+            QuarantineDenied::VaultFull { .. } => Refusal::VaultFull,
+            _ => {
+                return SdkError::Engine {
+                    context: "failed to quarantine file".to_string(),
+                    message: denied.to_string(),
+                };
+            }
+        };
+        return SdkError::Refused {
+            reason,
+            path: Some(SdkPath::from(denied.path())),
+        };
+    }
+    let not_found = err
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|e| e.kind() == io::ErrorKind::NotFound);
+    if not_found {
+        return SdkError::NotFound {
+            what: "file",
+            id: requested.to_string_lossy().into_owned(),
+        };
+    }
+    SdkError::engine("failed to quarantine file", err, Operation::ReadFile, Some(requested))
+}
+
 fn add_blocking(dir: &Path, path: &Path, threat_name: &str) -> Result<QuarantineId, SdkError> {
-    // Absolute against the current directory now, without resolving links
-    // (the final component must not be a link anyway), so the stored original
-    // path never depends on a later process's current directory.
+    // Absolute against the current directory now, without resolving links,
+    // so the stored original path never depends on a later process's current
+    // directory. Every other check runs in the vault on descriptors (contract
+    // A4); a refused add never falls back to a path-based operation.
     let absolute = std::path::absolute(path)
         .map_err(|e| SdkError::io("failed to make path absolute", e, Operation::ReadFile, Some(path)))?;
-    let path = absolute.as_path();
-    let meta = probe(path, Operation::ReadFile)?.ok_or_else(|| SdkError::NotFound {
-        what: "file",
-        id: path.to_string_lossy().into_owned(),
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(SdkError::Refused {
-            reason: Refusal::Symlink,
-            path: Some(SdkPath::from(path)),
-        });
-    }
-    if !meta.is_file() {
-        return Err(SdkError::Refused {
-            reason: Refusal::NotARegularFile,
-            path: Some(SdkPath::from(path)),
-        });
-    }
-    fs::File::open(path).map_err(|e| SdkError::io("failed to open file", e, Operation::ReadFile, Some(path)))?;
-
     let vault = Quarantine::new(dir.to_path_buf()).map_err(|e| {
         SdkError::engine(
             "failed to open quarantine vault",
@@ -278,9 +312,9 @@ fn add_blocking(dir: &Path, path: &Path, threat_name: &str) -> Result<Quarantine
         )
     })?;
     vault
-        .quarantine(path, threat_name)
+        .quarantine(&absolute, threat_name)
         .map(QuarantineId)
-        .map_err(|e| SdkError::engine("failed to quarantine file", &e, Operation::WriteQuarantine, Some(path)))
+        .map_err(|e| map_add_error(&e, &absolute))
 }
 
 fn restore_blocking(dir: &Path, id: QuarantineId, target: RestoreTarget, overwrite: bool) -> Result<SdkPath, SdkError> {
@@ -334,10 +368,21 @@ impl Sdk {
         blocking(move || resolve_in(&list_existing(&dir)?, &input)).await
     }
 
-    /// Move a regular file into the vault. Refuses symbolic links and
-    /// anything that is not a regular file. A relative `path` is made absolute
-    /// against the current directory at call time, and that absolute path is
-    /// recorded as the original path.
+    /// Move a regular file into the vault (contract A4).
+    ///
+    /// A relative `path` is made absolute against the current directory at
+    /// call time, and that absolute path is recorded as the original path.
+    /// The parent is walked from `/` with directory descriptors and the file
+    /// is opened without following a link and without blocking. Refusals:
+    /// [`Refusal::ParentDirComponent`], [`Refusal::Symlink`] (the file is a
+    /// link, or a link on its path is in a directory that is not trusted),
+    /// [`Refusal::NotARegularFile`], [`Refusal::HardLinked`] (as root, a file
+    /// with other links whose owner does not own the parent or whose parent
+    /// others can write), [`Refusal::VaultFull`], and
+    /// [`Refusal::TargetChanged`] when the name no longer refers to the file
+    /// that was read (the new entry is removed again and the file left in
+    /// place); a missing file is [`SdkError::NotFound`]. Owner, group, mode
+    /// and modification time are recorded with the entry.
     pub async fn quarantine_add(&self, path: &Path, threat_name: &str) -> Result<QuarantineId, SdkError> {
         let dir = self.quarantine_dir();
         let path = path.to_path_buf();
@@ -441,6 +486,8 @@ mod tests {
             sha256: String::new(),
             file_size: 1,
             nonce: [0; 12],
+            format_version: prx_sd_quarantine::META_FORMAT_VERSION,
+            source: None,
         }
     }
 
@@ -503,6 +550,107 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn add_error_maps_source_changed_and_hard_linked() {
+        let requested = Path::new("/home/u/x");
+        let cases = [
+            (
+                QuarantineDenied::SourceChanged {
+                    path: PathBuf::from("/home/u/x"),
+                },
+                Refusal::TargetChanged,
+            ),
+            (
+                QuarantineDenied::HardLinked {
+                    path: PathBuf::from("/tmp/x"),
+                    links: 2,
+                },
+                Refusal::HardLinked,
+            ),
+            (
+                QuarantineDenied::VaultFull {
+                    path: PathBuf::from("/v"),
+                    available: 1,
+                    needed: 2,
+                },
+                Refusal::VaultFull,
+            ),
+            (
+                QuarantineDenied::Symlink {
+                    path: PathBuf::from("/tmp/l"),
+                },
+                Refusal::Symlink,
+            ),
+            (
+                QuarantineDenied::NotARegularFile {
+                    path: PathBuf::from("/tmp/f"),
+                },
+                Refusal::NotARegularFile,
+            ),
+            (
+                QuarantineDenied::ParentDirComponent {
+                    path: PathBuf::from("/a/../b"),
+                },
+                Refusal::ParentDirComponent,
+            ),
+        ];
+        for (denied, expected) in cases {
+            let path = SdkPath::from(denied.path());
+            match map_add_error(&anyhow::Error::new(denied), requested) {
+                SdkError::Refused { reason, path: got } => {
+                    assert_eq!(reason, expected);
+                    assert_eq!(got, Some(path));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let missing = anyhow::Error::new(io::Error::from(io::ErrorKind::NotFound)).context("not found: /home/u/x");
+        assert!(matches!(
+            map_add_error(&missing, requested),
+            SdkError::NotFound { what: "file", .. }
+        ));
+        let denied_io =
+            anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied)).context("failed to open file");
+        assert!(matches!(
+            map_add_error(&denied_io, requested),
+            SdkError::PermissionDenied {
+                operation: Operation::ReadFile,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn restore_error_maps_unsupported_format() {
+        let newer = anyhow::Error::new(RestoreDenied::UnsupportedFormat {
+            path: PathBuf::from("/v/meta/x.json"),
+            version: 3,
+        });
+        assert!(matches!(
+            map_restore_error(&newer, Path::new("/x")),
+            SdkError::NotSupported {
+                what: "quarantine entry format",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn entry_carries_recorded_source_attributes() {
+        let mut m = meta();
+        assert_eq!(entry_from(Uuid::new_v4(), m.clone()).original_uid, None);
+        m.source = Some(prx_sd_quarantine::SourceAttributes {
+            uid: 501,
+            gid: 20,
+            mode: 0o640,
+            mtime: None,
+        });
+        let entry = entry_from(Uuid::new_v4(), m);
+        assert_eq!(entry.original_uid, Some(501));
+        assert_eq!(entry.original_gid, Some(20));
+        assert_eq!(entry.original_mode, Some(0o640));
     }
 
     #[test]

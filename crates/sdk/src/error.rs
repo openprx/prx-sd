@@ -35,6 +35,12 @@ pub enum Refusal {
     /// A path component or the target changed during the operation; nothing
     /// was written or removed outside the walked directories.
     TargetChanged,
+    /// Running as root, the file to quarantine has other links, and either
+    /// its owner does not own the parent directory or the parent is writable
+    /// by group or others.
+    HardLinked,
+    /// The vault's file system would fall below the free-space floor.
+    VaultFull,
 }
 
 impl fmt::Display for Refusal {
@@ -48,6 +54,8 @@ impl fmt::Display for Refusal {
             Self::ArchiveEntryLink => "archive entry is a link",
             Self::ArchiveTooLarge => "archive too large",
             Self::TargetChanged => "the target changed during the operation",
+            Self::HardLinked => "the file has other hard links",
+            Self::VaultFull => "the quarantine vault's file system is full",
         })
     }
 }
@@ -318,6 +326,8 @@ mod tests {
             "system_directory"
         );
         assert_eq!(serde_json::to_value(Refusal::TargetChanged).unwrap(), "target_changed");
+        assert_eq!(serde_json::to_value(Refusal::HardLinked).unwrap(), "hard_linked");
+        assert_eq!(serde_json::to_value(Refusal::VaultFull).unwrap(), "vault_full");
         assert_eq!(
             serde_json::to_value(Operation::ModifyHostsFile).unwrap(),
             "modify_hosts_file"

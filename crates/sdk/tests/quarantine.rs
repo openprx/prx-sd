@@ -1,6 +1,8 @@
 //! Quarantine through the SDK.
 
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
 use prx_sd_sdk::{QuarantineId, Refusal, RestoreTarget, Sdk, SdkError};
@@ -348,6 +350,49 @@ async fn quarantine_add_refuses_symlink() {
         .unwrap_err();
     assert!(matches!(err, SdkError::NotFound { .. }), "{err:?}");
     assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn quarantine_add_refuses_fifo() {
+    let (tmp, sdk) = common::sdk();
+    let fifo = tmp.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), sdk.quarantine_add(&fifo, "Test"))
+        .await
+        .expect("quarantine_add blocked on a FIFO");
+    let err = result.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::Refused {
+                reason: Refusal::NotARegularFile,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn quarantine_add_records_original_owner_and_mode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (tmp, sdk) = common::sdk();
+    let file = tmp.path().join("m.bin");
+    common::write(&file, PAYLOAD);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let uid = fs::metadata(&file).unwrap().uid();
+    sdk.quarantine_add(&file, "Test").await.unwrap();
+    let entries = sdk.quarantine_list().await.unwrap();
+    let [entry] = entries.as_slice() else {
+        panic!("expected one entry, got {entries:?}");
+    };
+    assert_eq!(entry.original_uid, Some(uid));
+    assert_eq!(entry.original_mode, Some(0o640));
+    assert!(entry.original_gid.is_some());
 }
 
 #[tokio::test]
