@@ -68,6 +68,30 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     out
 }
 
+/// A second protected location that looks like a directory this restore
+/// made: empty, mode `0700`, owned by the test user. If a link to it were
+/// ever followed, the "is it ours" checks after `mkdirat` would accept it,
+/// so only `O_NOFOLLOW` keeps a restore out of it.
+fn lookalike(f: &Fixture) -> PathBuf {
+    let dir = f.base.join("lookalike");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// [`snapshot`] plus the directory's own mode, owner and modification time,
+/// so that an entry added and removed again is still seen.
+fn state(dir: &Path) -> (BTreeMap<PathBuf, Option<Vec<u8>>>, u32, u32, i64, i64) {
+    let meta = fs::symlink_metadata(dir).unwrap();
+    (snapshot(dir), meta.mode(), meta.uid(), meta.mtime(), meta.mtime_nsec())
+}
+
+/// Hook index of the last component of `path` in the walk of a restore
+/// target's parent (every component after the root counts, from 0).
+fn step_of(path: &Path) -> usize {
+    path.components().count() - 2
+}
+
 fn request(overwrite: bool) -> Request<'static> {
     Request {
         euid: fsat::effective_uid(),
@@ -209,22 +233,183 @@ fn restore_alternating_parent_swaps_never_reach_victim() {
 
 #[test]
 fn restore_missing_dir_replaced_by_symlink_is_refused() {
+    // The directory this restore just created is replaced by a link between
+    // `mkdirat` and the open. The lookalike victim passes the owner, mode
+    // and emptiness checks, so only `O_NOFOLLOW` refuses it.
     let f = fixture();
-    let new = f.shared.join("new");
-    let before = snapshot(&f.victim);
-    let (n, v) = (new.clone(), f.victim.clone());
-    let _guard = set_hook(move |point| {
-        if point == Hook::AfterMkdir(0) {
-            fs::remove_dir(&n)?;
-            symlink(&v, &n)?;
+    let lookalike = lookalike(&f);
+    for (i, victim) in [f.victim.clone(), lookalike].iter().enumerate() {
+        let new = f.shared.join(format!("new{i}"));
+        let before = state(victim);
+        let (n, v) = (new.clone(), victim.clone());
+        let guard = set_hook(move |point| {
+            if point == Hook::AfterMkdir(0) {
+                fs::remove_dir(&n)?;
+                symlink(&v, &n)?;
+            }
+            Ok(())
+        });
+        let reason = denial(restore(&new.join("file"), false));
+        drop(guard);
+        assert_eq!(reason, RestoreDenied::TargetChanged { path: new.clone() });
+        assert_eq!(state(victim), before, "{}", victim.display());
+        // Not ours: left in place.
+        assert_eq!(fs::read_link(&new).unwrap(), *victim);
+    }
+}
+
+#[test]
+fn restore_dir_swapped_for_symlink_between_inspection_and_open_is_refused() {
+    // The walk of the parent inspected a real directory; before it opens it,
+    // the directory is replaced by a link to the victim. Cases: a directory
+    // in the untrusted `shared` and one in the trusted base, each as the
+    // deepest existing directory and with a missing directory below it.
+    let f = fixture();
+    let lookalike = lookalike(&f);
+    for victim in [f.victim.clone(), lookalike] {
+        for (i, (parent, below)) in [
+            (f.shared.clone(), PathBuf::from("file")),
+            (f.shared.clone(), Path::new("sub").join("file")),
+            (f.base.clone(), PathBuf::from("file")),
+            (f.base.clone(), Path::new("sub").join("file")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = parent.join(format!("d{i}"));
+            fs::create_dir(&dir).unwrap();
+            let store = parent.join(format!("store{i}"));
+            let before = state(&victim);
+            let step = step_of(&dir);
+            let (d, s, v) = (dir.clone(), store.clone(), victim.clone());
+            let guard = set_hook(move |point| {
+                if point == Hook::BeforeOpen(step) {
+                    fs::rename(&d, &s)?;
+                    symlink(&v, &d)?;
+                }
+                Ok(())
+            });
+            let reason = denial(restore(&dir.join(&below), false));
+            drop(guard);
+            assert_eq!(reason, RestoreDenied::TargetChanged { path: dir.clone() });
+            assert_eq!(state(&victim), before, "{}", dir.join(&below).display());
+            assert_eq!(fs::read_link(&dir).unwrap(), victim);
+            assert_eq!(fs::read_dir(&store).unwrap().count(), 0, "nothing created");
+            fs::remove_file(&dir).unwrap();
+            fs::remove_dir(&store).unwrap();
         }
-        Ok(())
-    });
-    let reason = denial(restore(&new.join("file"), false));
-    assert_eq!(reason, RestoreDenied::TargetChanged { path: new.clone() });
-    assert_eq!(snapshot(&f.victim), before);
-    // Not ours: left in place.
-    assert!(fs::symlink_metadata(&new).unwrap().file_type().is_symlink());
+    }
+}
+
+#[test]
+fn restore_missing_dir_planted_as_symlink_before_mkdir_is_refused() {
+    // After resolve, the attacker puts a link to the victim at the name of a
+    // missing directory: `mkdirat` reports `EEXIST`, and the open of the
+    // existing entry must refuse the link. An existing directory is accepted
+    // whatever its owner and mode, so this holds for any victim.
+    let f = fixture();
+    let lookalike = lookalike(&f);
+    for victim in [f.victim.clone(), lookalike] {
+        for below in [PathBuf::from("file"), Path::new("sub").join("file")] {
+            let new = f.shared.join("new");
+            let before = state(&victim);
+            let shared_before = snapshot(&f.shared);
+            let (n, v) = (new.clone(), victim.clone());
+            let mut hits = 0usize;
+            let guard = set_hook(move |point| {
+                if point == Hook::AfterResolve {
+                    symlink(&v, &n)?;
+                }
+                if point == Hook::AfterMkdir(0) {
+                    hits += 1;
+                    if !fs::symlink_metadata(&n)?.file_type().is_symlink() || hits > 1 {
+                        return Err(io::Error::other("mkdirat did not find the planted link"));
+                    }
+                }
+                Ok(())
+            });
+            let reason = denial(restore(&new.join(&below), false));
+            drop(guard);
+            assert_eq!(reason, RestoreDenied::TargetChanged { path: new.clone() });
+            assert_eq!(state(&victim), before, "{}", new.join(&below).display());
+            // The link stays, and nothing else changed in `shared`.
+            assert_eq!(fs::read_link(&new).unwrap(), victim);
+            fs::remove_file(&new).unwrap();
+            assert_eq!(snapshot(&f.shared), shared_before);
+        }
+    }
+}
+
+#[test]
+fn restore_missing_dir_planted_as_real_dir_is_used_but_not_owned() {
+    // Design 2.4 phase 2 step 1: a real directory created concurrently at a
+    // missing name (`EEXIST`) is accepted, never chowned and never recorded
+    // for cleanup. The file lands in it; the directory and its other
+    // entries are left exactly as the other party made them.
+    let f = fixture();
+    let victim_before = state(&f.victim);
+    for fail in [false, true] {
+        let new = f.shared.join(if fail { "new-fail" } else { "new" });
+        let n = new.clone();
+        let guard = set_hook(move |point| match point {
+            Hook::AfterResolve => {
+                fs::create_dir(&n)?;
+                fs::set_permissions(&n, fs::Permissions::from_mode(0o777))?;
+                fs::write(n.join("theirs"), b"theirs")
+            }
+            Hook::AfterCreate if fail => Err(io::Error::other("injected write failure")),
+            _ => Ok(()),
+        });
+        let result = restore(&new.join("file"), false);
+        drop(guard);
+        if fail {
+            let err = result.unwrap_err();
+            assert!(err.downcast_ref::<RestoreDenied>().is_none(), "{err:#}");
+            assert!(!new.join("file").exists(), "own file removed");
+        } else {
+            let report = result.unwrap();
+            assert_eq!(report.path, new.join("file"));
+            assert_eq!(report.created_dirs, Vec::<PathBuf>::new(), "not recorded as ours");
+            assert_eq!(fs::read(new.join("file")).unwrap(), PAYLOAD);
+        }
+        // Their directory: still there, mode unchanged, their entry intact.
+        assert_eq!(fs::metadata(&new).unwrap().mode() & 0o7777, 0o777);
+        assert_eq!(fs::read(new.join("theirs")).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(&new).unwrap().count(), if fail { 1 } else { 2 });
+    }
+    assert_eq!(state(&f.victim), victim_before);
+}
+
+#[test]
+fn restore_target_planted_as_file_after_resolve_is_refused() {
+    // After resolve, the attacker puts an existing file at the target name:
+    // their own file, or a hard link to a protected file. The exclusive
+    // create refuses it; nothing is written into it and nothing removed.
+    let f = fixture();
+    let canary = f.victim.join("canary");
+    let victim_before = state(&f.victim);
+    let theirs: &[u8] = b"their file, longer than the payload written by restore";
+    for hard_link in [false, true] {
+        let target = f.shared.join(if hard_link { "linked" } else { "theirs" });
+        let (t, c) = (target.clone(), canary.clone());
+        let guard = set_hook(move |point| {
+            if point == Hook::AfterResolve {
+                if hard_link {
+                    fs::hard_link(&c, &t)?;
+                } else {
+                    fs::write(&t, theirs)?;
+                }
+            }
+            Ok(())
+        });
+        let reason = denial(restore(&target, false));
+        drop(guard);
+        assert_eq!(reason, RestoreDenied::AlreadyExists { path: target.clone() });
+        let expected: &[u8] = if hard_link { b"canary" } else { theirs };
+        assert_eq!(fs::read(&target).unwrap(), expected, "planted file left as it was");
+        assert_eq!(state(&f.victim), victim_before);
+    }
+    assert_eq!(fs::metadata(&canary).unwrap().nlink(), 2);
 }
 
 #[test]
