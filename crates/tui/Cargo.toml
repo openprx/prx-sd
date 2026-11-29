@@ -1,0 +1,40 @@
+[package]
+name = "prx-sd-tui"
+description = "Terminal user interface of the PRX-SD antivirus engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[dependencies]
+prx-sd-sdk = { workspace = true }
+crossterm = { workspace = true }
+fluent-bundle = { workspace = true }
+futures-util = "0.3"
+parking_lot = { workspace = true }
+ratatui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sys-locale = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+unic-langid = { workspace = true }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["fs", "signal"] }
+
+[build-dependencies]
+fluent-syntax = { workspace = true }
+
+[dev-dependencies]
+fluent-syntax = { workspace = true }
+insta = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

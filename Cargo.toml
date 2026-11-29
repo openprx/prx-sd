@@ -14,6 +14,7 @@ members = [
     "crates/plugins",
     "crates/cli",
     "crates/sdk",
+    "crates/tui",
     "update-server",
 ]
 exclude = ["gui/src-tauri"]
@@ -25,6 +26,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Open-source antivirus engine with hash, YARA, and heuristic detection"
 repository = "https://github.com/openprx/prx-sd"
+rust-version = "1.88"
 
 [workspace.dependencies]
 # Async runtime
@@ -108,6 +110,17 @@ axum = "0.8"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 
+# Terminal UI
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
+insta = "1"
+
+# Localisation (terminal UI catalogues)
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+unic-langid = "0.9"
+sys-locale = "0.3"
+
 # ML inference (optional, gated behind feature flag)
 tract-onnx = "0.22"
 
@@ -123,6 +136,8 @@ prx-sd-remediation = { path = "crates/remediation" }
 prx-sd-sandbox = { path = "crates/sandbox" }
 prx-sd-updater = { path = "crates/updater" }
 prx-sd-plugins = { path = "crates/plugins" }
+prx-sd-sdk = { path = "crates/sdk" }
+prx-sd-tui = { path = "crates/tui" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
