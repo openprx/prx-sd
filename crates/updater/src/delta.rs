@@ -155,8 +155,8 @@ mod tests {
         let compressed = encode_delta(&patch).unwrap();
         let decoded = decode_delta(&compressed).unwrap();
         assert_eq!(decoded.version, 1);
-        assert!(decoded.add_hashes.is_empty());
-        assert!(decoded.remove_hashes.is_empty());
+        assert_eq!(decoded.add_hashes, [] as [(Vec<u8>, String); 0]);
+        assert_eq!(decoded.remove_hashes, [] as [Vec<u8>; 0]);
         assert!(decoded.yara_rules.is_empty());
     }
 }

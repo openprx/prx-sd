@@ -98,12 +98,12 @@ mod tests {
     #[test]
     fn os_info_is_non_empty() {
         let info = os_info_string();
-        assert!(!info.is_empty());
+        assert_ne!(info, "");
     }
 
     #[test]
     fn hostname_returns_something() {
         let name = hostname();
-        assert!(!name.is_empty());
+        assert_ne!(name, "");
     }
 }

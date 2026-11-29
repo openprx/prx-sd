@@ -104,10 +104,8 @@ impl SdCommunityReporter {
             buf.len() >= self.config.batch_size
         };
 
-        if should_flush {
-            if let Err(e) = self.flush().await {
-                error!(error = %e, "failed to flush signal batch");
-            }
+        if should_flush && let Err(e) = self.flush().await {
+            error!(error = %e, "failed to flush signal batch");
         }
     }
 
