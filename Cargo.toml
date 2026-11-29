@@ -75,7 +75,7 @@ notify = "7"
 heed = "0.20"
 
 # YARA
-yara-x = "1.14"
+yara-x = "1.25"
 
 # Regex
 regex = "1"
