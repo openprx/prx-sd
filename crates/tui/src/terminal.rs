@@ -325,6 +325,7 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         watchdog.arm(Duration::from_millis(10), move || tx.send(()).unwrap());
-        rx.recv_timeout(RESTORE_BOUND + Duration::from_secs(4)).unwrap();
+        // A fixed deadline, independent of RESTORE_BOUND (1 s).
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 }
