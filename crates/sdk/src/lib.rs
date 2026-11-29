@@ -146,10 +146,8 @@ impl Sdk {
         if !data_dir.is_absolute() {
             return Err(SdkError::invalid("data_dir", "not an absolute path"));
         }
-        if let Some(hosts) = &hosts_file {
-            if !hosts.as_path().is_absolute() {
-                return Err(SdkError::invalid("hosts_file", "not an absolute path"));
-            }
+        if hosts_file.as_ref().is_some_and(|h| !h.as_path().is_absolute()) {
+            return Err(SdkError::invalid("hosts_file", "not an absolute path"));
         }
         Ok(Self {
             inner: Arc::new(Inner {
