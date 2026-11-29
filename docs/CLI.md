@@ -47,7 +47,7 @@ Every file gets one of three verdicts: `Clean`, `Suspicious` or `Malicious`. Eac
 
 Several matches do not add up: three `medium` rules still give `Suspicious`. Hash matches and `VirusTotal` hits are `Malicious`; heuristic scores of 60 and above are `Malicious`, 30-59 `Suspicious`, as before.
 
-A rule's severity comes from, in this order: a user override in `config.json` (`yara_levels`, see [Configuration](#yara-rule-severity-overrides-yara_levels)); an override compiled into `sd` for known identifier rule sets; the rule's own `severity` meta (`critical`, `high`, `medium`, `low`, `info`; `test` counts as `high`); a numeric `severity` or `score` meta (0-39 `info`, 40-59 `low`, 60-79 `medium`, 80-100 `high`) or `threat_level` (0-10); an informational `category` meta or tag (`PEiD`, `packer`); otherwise the default of the rule's source directory (see below). A `confidence = "low"` meta caps the result at `medium`.
+A rule's severity comes from, in this order: a user override in `config.json` (`yara_levels`, see [Configuration](#yara-rule-severity-overrides-yara_levels)); an override compiled into `sd` for known identifier rule sets; the rule's own `severity` meta (`critical`, `high`, `medium`, `low`, `info`; `test` counts as `high`); a numeric `severity` or `score` meta (0-39 `info`, 40-59 `low`, 60-79 `medium`, 80-100 `high`) or `threat_level` (0-10); an informational `category` meta (`info`, `informational`, `hunting`, `capability`, `capabilities`, `packer`, `compiler`) or tag (`PEiD`, `packer`, `PECheck`); otherwise the default of the rule's source directory (see below). Two caps then apply to a level that came from the rule's metadata or the source default, never to an override: a `confidence = "low"` meta caps it at `medium`, and so does the cap of a third-party source (see [Caps for third-party sources](#caps-for-third-party-sources)).
 
 The source of a rule is the first directory under `<data-dir>/yara/` that holds its file (`yara/elastic/x/y.yar` is `elastic`). The built-in rules (`test/`, `malware/`, `packer/`, `pua/` and the downloaded `builtin/` copy) are `builtin`; a file directly in `yara/`, or in a directory whose name is not made of letters, digits, `.`, `_` and `-` (at most 64 characters), is `local`. The default applies only to rules without usable level metadata:
 
@@ -60,9 +60,24 @@ The source of a rule is the first directory under `<data-dir>/yara/` that holds 
 
 Files of the downloaded `yara-rules` set that only identify packers, compilers, crypto constants, URLs, IP addresses, domains, base64 runs and similar (`peid`, `packer`, `crypto_signatures`, `url`, `domain` and others) are `info` whatever their metadata says, and so is the rule `android_meterpreter`.
 
-**Change for your own rules.** A rule without a `severity` (or `score`) meta that you put in `yara/` yourself was `Malicious` before this version. It is now `medium`, so the file is reported as `Suspicious`, and `--auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block` no longer act on it. To keep the old behaviour, either give the rule a level, for example `severity = "high"` in its `meta:` block, or set a default for its source in `config.json`: `"yara_levels": {"sources": {"local": {"default": "high"}}}` for files directly in `yara/`, or the name of your own directory instead of `local`.
+**Change for your own rules.** A rule without a `severity` (or `score`) meta that you put in `yara/` yourself was `Malicious` before this version. It is now `medium`, so the file is reported as `Suspicious`, and `--auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block` no longer act on it. To keep the old behaviour, give the rule a level, for example `severity = "high"` in its `meta:` block. Files directly in `yara/` (source `local`) may instead get a default in `config.json`: `"yara_levels": {"sources": {"local": {"default": "high"}}}`. A file you put in `test/`, `malware/`, `packer/` or `pua/` counts as `builtin`, so its setting is `sources.builtin.default`. A directory of your own is a third-party source and is capped at `medium` (next section): set both its `default` and its `max`, for example `"my-rules": {"default": "high", "max": "critical"}`.
 
-**Shared namespaces.** Rules are compiled with the file name (without extension) as namespace. When files with the same name come from two different source directories (for example `yara/eset/foo.yar` and `yara/icewater/foo.yar`), the namespace is reported as source `mixed` (default `medium`), a warning names it at startup, and `<source>:<rule>` keys and `sources.<name>` settings in `yara_levels` do not apply to its rules, nor do the built-in `yara-rules` file overrides; a bare `<rule>` key still does.
+#### Caps for third-party sources
+
+Community, generated and unknown rule sets report but never act on their own: a rule from such a source that declares itself `high` or `critical` (by `severity`, `score` or `threat_level`) is reported at `medium`, so the file is `Suspicious` and no automatic action (`--auto-quarantine`, the daemon, `sd monitor --block`) touches it. This follows common antivirus practice: third-party and community detections alert, and automatic removal is kept for vendor-curated signatures or set explicitly by the operator.
+
+| Source | Cap |
+|--------|-----|
+| `yara-rules`, `icewater`, `signature-base` | `medium` |
+| `mixed` (shared namespace, see below) | `medium` |
+| any other directory under `yara/` (a new feed, a directory of your own) | `medium` |
+| `builtin`, `eset`, `gcti`, `reversinglabs`, `elastic`, `local` | none |
+
+A capped detection says `"capped": true`, `"level_source": "shipped_override"` and `"uncapped_severity"` with the level the rule declared. Two files of the downloaded built-in copy, `builtin/.../macos_malware.yar` and `builtin/.../worm.yar`, are also held at `medium` (`level_source: shipped_override`) until they pass the false-positive review; this does not affect the rules compiled into `sd`.
+
+To let one source act, raise its cap in `config.json` with `"yara_levels": {"sources": {"yara-rules": {"max": "critical"}}}`; to let one rule act, give it a rule override such as `"yara-rules:Some_Rule": "critical"`. Either way, every detection the change lets through says `"level_source": "user_override"`, and `sd info` lists the raised caps. A raised source can trigger the automatic actions you switched on. Raising `default` alone does not lift a cap.
+
+**Shared namespaces.** Rules are compiled with the file name (without extension) as namespace. When files with the same name come from two different source directories (for example `yara/eset/foo.yar` and `yara/icewater/foo.yar`), the namespace is reported as source `mixed` (default `medium`, capped at `medium`), a warning names it at startup, and `<source>:<rule>` keys and `sources.<name>` settings in `yara_levels` do not apply to its rules, nor do the built-in `yara-rules` file overrides; a bare `<rule>` key still does. `sources.mixed` cannot be configured.
 
 Text output lists the details of each threat with the rule's severity, for example `yara rule: EICAR_Test_File (high)`, and the summary adds `Observations (info only): N` when Clean files carry informational matches.
 
@@ -94,7 +109,8 @@ Text output lists the details of each threat with the rule's severity, for examp
 | `source` | YARA source directory (`builtin`, `local` for files directly in `yara/`, `mixed`), or `virustotal`; absent for hash and heuristic |
 | `namespace` | YARA namespace (absent for other layers) |
 | `score` | Heuristic score (heuristic layer only) |
-| `capped` | `true` when a cap (low `confidence`, or a `max` in `yara_levels`) lowered the severity |
+| `capped` | `true` when a cap (low `confidence`, the cap of a third-party source, or a `max` in `yara_levels`) lowered the severity |
+| `uncapped_severity` | The severity before the cap; present only when `capped` is `true` |
 
 Results written before this field existed still parse; `detections` is then empty.
 
@@ -252,7 +268,12 @@ Display engine version, signature database status, and system information.
 sd info
 ```
 
-Shows: version, YARA rule count, hash signature count, quarantine stats, platform info.
+Shows: version, YARA rule count, the YARA severity caps (and any cap `config.json` raises or lowers), hash signature count, quarantine stats, platform info.
+
+```
+  YARA severity caps:    medium for yara-rules, icewater, signature-base, mixed, other sources
+                         raised in config.json: yara-rules -> critical
+```
 
 ---
 
@@ -279,7 +300,7 @@ Values support JSON types: boolean (`true`/`false`), numbers, `null`, arrays, ob
 
 ### YARA rule severity overrides (`yara_levels`)
 
-The top-level `yara_levels` key in `<data-dir>/config.json` changes the severity of individual YARA rules or of whole rule sources. It is read by `sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monitor`, `sd daemon` and the SDK. Edit the file by hand:
+The top-level `yara_levels` key in `<data-dir>/config.json` changes the severity of individual YARA rules or of whole rule sources. It is read by `sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monitor`, `sd daemon` and the SDK; `sd info` shows the caps it changes. Edit the file by hand:
 
 ```json
 {
@@ -299,14 +320,13 @@ The top-level `yara_levels` key in `<data-dir>/config.json` changes the severity
 
 - `rules`: a rule name, or `<source>:<rule>` for one source only (the qualified key wins). Exact names only; no wildcards or patterns. At most 10,000 entries are read.
 - `sources.<name>.default`: the severity of that source's rules that carry no usable level metadata.
-- `sources.<name>.max`: a cap on the severity that source's rules get from their metadata or the default. There is no `min`. At most 256 source entries are read.
+- `sources.<name>.max`: a cap on the severity that source's rules get from their metadata or the default. It replaces the built-in cap of that source in both directions: it can raise it (up to `critical`, which lifts it) or lower it. There is no `min`. At most 256 source entries are read. `sources.mixed` is skipped with a warning; use a rule override.
 - Values are exactly `info`, `low`, `medium`, `high` or `critical`. There is no `off` or `clean`: the lowest level is `info`, so an overridden rule stays visible in `details` and JSON.
 - Invalid entries (unknown value, malformed key, unknown field) are skipped one by one with a warning in the log; the rest apply.
-- A detection whose severity a user override decided says `"level_source": "user_override"`.
-
+- A detection whose severity a user override decided, or that a raised `max` let past a built-in cap, says `"level_source": "user_override"`.
 - If `config.json` cannot be read or is not valid JSON (one trailing comma is enough), a warning names the file and the position of the error, and none of its settings apply, `yara_levels` included: every rule is back at its normal level.
 
-Lowering a rule to `info` stops `--auto-quarantine`, the daemon and `--block` from acting on it. Keep `config.json` writable only by the account whose scans it configures.
+Lowering a rule to `info` stops `--auto-quarantine`, the daemon and `--block` from acting on it; raising a rule to `high` or `critical`, or a source's `max` above its built-in cap, lets them act on it. Keep `config.json` writable only by the account whose scans it configures.
 
 ---
 
