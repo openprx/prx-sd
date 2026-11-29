@@ -14,12 +14,12 @@
   <Package
     Name="PRX-SD Antivirus"
     Version="$(var.Version)"
-    Manufacturer="PRX-SD Team"
+    Manufacturer="Sylvode"
     UpgradeCode="a3e7c1d0-5f8b-4e2a-9c6d-1b0f3e7a5d92">
 
     <SummaryInformation
       Description="PRX-SD open-source antivirus engine"
-      Manufacturer="PRX-SD Team" />
+      Manufacturer="Sylvode" />
 
     <MajorUpgrade
       DowngradeErrorMessage="A newer version of PRX-SD is already installed." />

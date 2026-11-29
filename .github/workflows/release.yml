@@ -156,7 +156,7 @@ jobs:
           Priority: optional
           Architecture: ${ARCH}
           Installed-Size: ${INSTALLED_SIZE}
-          Maintainer: OpenPRX <team@openprx.dev>
+          Maintainer: Sylvode <info@sylvode.org>
           Homepage: https://github.com/openprx/prx-sd
           Description: Open-source Rust antivirus engine
            PRX-SD is a fast, modular antivirus engine written in Rust. Features:

@@ -6,7 +6,7 @@ If you discover a security vulnerability in PRX-SD, please report it responsibly
 
 **Do NOT open a public GitHub issue for security vulnerabilities.**
 
-Instead, please email: **security@openprx.dev**
+Instead, please email: **info@sylvode.org**
 
 Include:
 - Description of the vulnerability

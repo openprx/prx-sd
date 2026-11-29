@@ -17,7 +17,7 @@ members = [
 exclude = ["gui/src-tauri"]
 
 [workspace.package]
-authors = ["g1e2x87"]
+authors = ["Sylvode <info@sylvode.org>"]
 version = "0.2.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"

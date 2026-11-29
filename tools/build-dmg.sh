@@ -102,7 +102,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST_EOF
     <string>6.0</string>
 
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright 2024-2026 PRX-SD Team. All rights reserved.</string>
+    <string>Copyright 2024-2026 Sylvode (sylvode.org). All rights reserved.</string>
 </dict>
 </plist>
 PLIST_EOF
