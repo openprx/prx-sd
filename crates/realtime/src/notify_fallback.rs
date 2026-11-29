@@ -201,17 +201,29 @@ mod tests {
         let file_path = tmp_dir.path().join("test_file.txt");
         fs::write(&file_path, "hello").expect("failed to write file");
 
-        // Wait for an event with a timeout
-        let result = timeout(Duration::from_secs(5), monitor.rx.recv()).await;
-        assert!(result.is_ok(), "timed out waiting for file event");
-        let event = result.expect("timeout").expect("channel closed");
-
-        // The event path should reference our file
-        let event_path = event.path();
+        // Receive events until one references our file. Some platforms (FSEvents on macOS)
+        // may deliver events for the directory or other paths first.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut seen: Vec<String> = Vec::new();
+        let mut matched = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match timeout(remaining, monitor.rx.recv()).await {
+                Ok(Some(event)) => {
+                    let path = event.path().to_string_lossy().into_owned();
+                    if path.contains("test_file.txt") {
+                        matched = true;
+                        break;
+                    }
+                    seen.push(path);
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
         assert!(
-            event_path.to_string_lossy().contains("test_file.txt"),
-            "event path {:?} does not contain test_file.txt",
-            event_path
+            matched,
+            "no event for test_file.txt within 10s (or channel closed); paths seen: {:?}",
+            seen
         );
 
         monitor.stop().await.expect("stop failed");
