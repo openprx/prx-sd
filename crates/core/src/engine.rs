@@ -8,6 +8,7 @@ use prx_sd_signatures::{SignatureDatabase, YaraEngine};
 
 use crate::config::ScanConfig;
 use crate::virustotal::VtClient;
+use crate::yara_levels::LevelPolicy;
 
 /// Central scan engine that owns shared handles to every detection sub-system.
 ///
@@ -25,6 +26,9 @@ pub struct ScanEngine {
     pub vt_client: Option<Arc<VtClient>>,
     /// Active configuration snapshot.
     pub config: ScanConfig,
+    /// YARA rule severity policy: shipped tables merged with
+    /// `config.yara_levels`.
+    pub level_policy: Arc<LevelPolicy>,
 }
 
 impl ScanEngine {
@@ -54,12 +58,15 @@ impl ScanEngine {
             info!("VirusTotal cloud lookup enabled");
         }
 
+        let level_policy = Arc::new(LevelPolicy::new(&config.yara_levels));
+
         Ok(Self {
             signatures: sig_arc,
             yara: Arc::new(yara),
             heuristic: Arc::new(heuristic),
             vt_client,
             config,
+            level_policy,
         })
     }
 

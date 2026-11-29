@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::yara_levels::YaraLevels;
+
 /// Configuration for the scan engine.
 ///
 /// Sensible defaults are provided via [`Default`]; individual fields can be
@@ -47,6 +49,12 @@ pub struct ScanConfig {
     /// `VirusTotal` API key for cloud hash lookups. Empty string disables VT.
     #[serde(default)]
     pub vt_api_key: String,
+
+    /// User overrides of YARA rule severity (`yara_levels` in `config.json`).
+    /// Invalid entries are skipped with a warning; see
+    /// [`YaraLevels::from_config_value`].
+    #[serde(default, skip_serializing_if = "YaraLevels::is_empty")]
+    pub yara_levels: YaraLevels,
 }
 
 impl Default for ScanConfig {
@@ -65,6 +73,7 @@ impl Default for ScanConfig {
             yara_rules_dir: PathBuf::from("/var/lib/prx-sd/yara"),
             quarantine_dir: PathBuf::from("/var/lib/prx-sd/quarantine"),
             vt_api_key: String::new(),
+            yara_levels: YaraLevels::default(),
         }
     }
 }
@@ -212,5 +221,22 @@ mod tests {
         assert_eq!(cfg.max_file_size, 50 * 1024 * 1024);
         assert_eq!(cfg.scan_threads, 2);
         assert_eq!(cfg.heuristic_threshold, 80);
+    }
+
+    #[test]
+    fn yara_levels_absent_by_default_and_read_when_present() {
+        // A first-run config.json does not grow a new key.
+        let v = serde_json::to_value(ScanConfig::default()).unwrap();
+        assert!(v.get("yara_levels").is_none());
+        let mut v = v;
+        v.as_object_mut().unwrap().insert(
+            "yara_levels".into(),
+            serde_json::json!({ "rules": { "R": "info", "Bad": "off" } }),
+        );
+        let cfg: ScanConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(cfg.yara_levels.rules.len(), 1);
+        // Old documents without the key still deserialise.
+        let old: ScanConfig = serde_json::from_value(serde_json::to_value(ScanConfig::default()).unwrap()).unwrap();
+        assert!(old.yara_levels.is_empty());
     }
 }

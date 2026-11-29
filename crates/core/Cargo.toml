@@ -14,6 +14,7 @@ walkdir = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 reqwest = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -36,7 +37,6 @@ prx-sd-updater = { workspace = true }
 prx-sd-realtime = { workspace = true }
 ed25519-dalek = { workspace = true }
 chrono = { workspace = true }
-serde_json = { workspace = true }
 
 [[bench]]
 name = "scan_bench"

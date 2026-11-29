@@ -33,10 +33,12 @@ pub mod result;
 pub mod rootkit;
 pub mod scanner;
 pub mod virustotal;
+pub mod yara_levels;
 
 // Re-export the primary public API at the crate root for convenience.
 pub use config::ScanConfig;
 pub use engine::ScanEngine;
 pub use magic::{FileType, detect_magic};
-pub use result::{DetectionType, ScanResult, ThreatLevel};
+pub use result::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
 pub use scanner::ScannedFile;
+pub use yara_levels::{LevelPolicy, YaraLevels};
