@@ -10,6 +10,7 @@ repository.workspace = true
 prx-sd-core = { workspace = true }
 prx-sd-signatures = { workspace = true }
 prx-sd-quarantine = { workspace = true }
+prx-sd-realtime = { workspace = true }
 prx-sd-remediation = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }

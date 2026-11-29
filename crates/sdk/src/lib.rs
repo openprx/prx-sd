@@ -11,6 +11,7 @@
 //! escape sequences and bidi overrides; every front end must sanitise them
 //! before display. Types that carry such text say so in their documentation.
 
+mod adblock;
 mod error;
 mod job;
 mod path;
@@ -24,6 +25,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+pub use adblock::{
+    AdblockCategory, AdblockEnableReport, AdblockLogEntry, AdblockStatus, AdblockSyncReport, AdblockVerdict, FilterList,
+};
 pub use error::{ErrorCode, ErrorDto, Operation, Refusal, SdkError};
 pub use job::{CancelToken, Job, JobId, JobKind};
 pub use path::SdkPath;
@@ -45,6 +49,11 @@ pub struct SdkOptions {
     /// Must be absolute.
     #[serde(with = "path::as_sdk_path")]
     pub data_dir: PathBuf,
+    /// Hosts file that adblock enable and disable edit; `None` for the
+    /// system file (`/etc/hosts`, or the Windows equivalent). Set it to keep
+    /// tests away from the real file.
+    #[serde(default)]
+    pub hosts_file: Option<SdkPath>,
 }
 
 impl SdkOptions {
@@ -52,7 +61,15 @@ impl SdkOptions {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            hosts_file: None,
         }
+    }
+
+    /// Use another hosts file than the system one.
+    #[must_use]
+    pub fn with_hosts_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.hosts_file = Some(SdkPath::from(path.into()));
+        self
     }
 }
 
@@ -99,6 +116,10 @@ struct Inner {
     jobs: job::JobRegistry,
     /// Serialises `save_settings`.
     config_lock: tokio::sync::Mutex<()>,
+    /// Serialises adblock enable, disable and sync.
+    adblock_lock: tokio::sync::Mutex<()>,
+    /// Hosts file edited by adblock enable and disable.
+    hosts_file: PathBuf,
 }
 
 impl std::fmt::Debug for Sdk {
@@ -117,7 +138,7 @@ impl Sdk {
     /// empty or not absolute; a missing directory is reported by the methods
     /// that need it.
     pub fn open(opts: SdkOptions) -> Result<Self, SdkError> {
-        let SdkOptions { data_dir } = opts;
+        let SdkOptions { data_dir, hosts_file } = opts;
         if data_dir.as_os_str().is_empty() {
             return Err(SdkError::invalid("data_dir", "empty"));
         }
@@ -129,6 +150,8 @@ impl Sdk {
                 paths: DataPaths::new(&data_dir),
                 jobs: job::JobRegistry::default(),
                 config_lock: tokio::sync::Mutex::new(()),
+                adblock_lock: tokio::sync::Mutex::new(()),
+                hosts_file: hosts_file.map_or_else(|| privilege::hosts_file().to_path_buf(), SdkPath::into_path_buf),
             }),
         })
     }

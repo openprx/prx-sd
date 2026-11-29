@@ -92,6 +92,12 @@ pub fn can_read(path: &Path) -> bool {
     std::fs::File::open(path).is_ok()
 }
 
+/// Whether the hosts file can be replaced: the file and its directory are
+/// writable (a change is written to a temporary file that is renamed).
+fn hosts_writable(path: &Path) -> bool {
+    can_write(path) && path.parent().is_some_and(can_write)
+}
+
 /// Whether the read-only quarantine calls can read the vault. A vault that
 /// does not exist yet counts as readable (the calls return empty results).
 fn quarantine_readable(dir: &Path) -> bool {
@@ -109,13 +115,14 @@ impl Sdk {
     /// What the current process can do, without writing anything.
     pub async fn capabilities(&self) -> Capabilities {
         let paths = self.inner.paths.clone();
+        let hosts = self.inner.hosts_file.clone();
         let privilege = self.privilege();
         let probe = blocking(move || {
             Ok(Capabilities {
                 privilege,
                 data_dir_writable: can_write(paths.data_dir.as_path()),
                 quarantine_readable: quarantine_readable(paths.quarantine.as_path()),
-                hosts_file_writable: can_write(hosts_file()),
+                hosts_file_writable: hosts_writable(&hosts),
             })
         })
         .await;

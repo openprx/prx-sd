@@ -233,7 +233,10 @@ impl DnsFilter {
             };
             for line in content.lines() {
                 if filter.blocked_domains.len() >= MAX_BLOCKED_DOMAINS {
-                    tracing::warn!(max = MAX_BLOCKED_DOMAINS, "domain limit reached, ignoring the rest of the lists");
+                    tracing::warn!(
+                        max = MAX_BLOCKED_DOMAINS,
+                        "domain limit reached, ignoring the rest of the lists"
+                    );
                     return Ok(filter);
                 }
                 if let Some(domain) = list_line_domain(line) {
@@ -502,7 +505,13 @@ mod tests {
 
     #[test]
     fn domain_validation_accepts_plain_names_only() {
-        for ok in ["evil.com", "a-b.example.org", "x1.y2.z3.co", "EVIL.com.", "xn--80ak6aa92e.com"] {
+        for ok in [
+            "evil.com",
+            "a-b.example.org",
+            "x1.y2.z3.co",
+            "EVIL.com.",
+            "xn--80ak6aa92e.com",
+        ] {
             assert!(is_valid_block_domain(ok), "{ok}");
         }
         for bad in [
@@ -528,7 +537,10 @@ mod tests {
             assert!(!is_valid_block_domain(bad), "{bad:?}");
         }
         assert!(!is_valid_block_domain(&format!("{}.com", "a".repeat(64))));
-        assert!(!is_valid_block_domain(&format!("{}.com", vec!["a".repeat(60); 5].join("."))));
+        assert!(!is_valid_block_domain(&format!(
+            "{}.com",
+            vec!["a".repeat(60); 5].join(".")
+        )));
     }
 
     #[test]

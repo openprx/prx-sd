@@ -3920,6 +3920,7 @@ dependencies = [
  "parking_lot",
  "prx-sd-core",
  "prx-sd-quarantine",
+ "prx-sd-realtime",
  "prx-sd-remediation",
  "prx-sd-signatures",
  "reqwest",

@@ -318,8 +318,7 @@ impl AdblockFilterManager {
     /// missing, so it works after [`AdblockFilterManager::load_cached`].
     pub fn sync(&mut self) -> Result<usize> {
         let lists_dir = self.cache_dir.join("lists");
-        std::fs::create_dir_all(&lists_dir)
-            .with_context(|| format!("failed to create {}", lists_dir.display()))?;
+        std::fs::create_dir_all(&lists_dir).with_context(|| format!("failed to create {}", lists_dir.display()))?;
         if !self.cache_dir.join("adblock_config.json").exists() {
             self.save_config()?;
         }
@@ -750,7 +749,12 @@ mod tests {
         let overview = cached_overview(&cache).unwrap();
         assert_eq!(overview.total_rules, 1);
         assert!(overview.lists.iter().any(|l| l.source.name == "EasyList" && l.cached));
-        assert!(overview.lists.iter().any(|l| l.source.name == "EasyPrivacy" && !l.cached));
+        assert!(
+            overview
+                .lists
+                .iter()
+                .any(|l| l.source.name == "EasyPrivacy" && !l.cached)
+        );
         assert!(overview.last_sync.is_none());
     }
 
