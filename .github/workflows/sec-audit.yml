@@ -2,7 +2,7 @@ name: Sec Audit
 
 on:
   push:
-    branches: [main]
+    branches: [main, next]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -10,7 +10,7 @@ on:
       - "deny.toml"
       - '.cargo/audit.toml'
   pull_request:
-    branches: [main]
+    branches: [main, next]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
