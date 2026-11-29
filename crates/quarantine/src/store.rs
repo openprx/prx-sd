@@ -1,0 +1,535 @@
+//! Vault and source I/O on directory descriptors (Unix; P002 batch 1e design
+//! 2.5, 2.7, 14.2 item 6, 14.8).
+//!
+//! The vault directory and `meta/` are walked (and created where missing)
+//! once, in [`Store::open`], and held open; every vault file is then created
+//! exclusively, read, listed and unlinked relative to those descriptors.
+//! Reads open with `O_NOFOLLOW | O_NONBLOCK`, check that the descriptor is a
+//! regular file and cap the size before reading, so a link, a FIFO or a huge
+//! file planted in a vault that its owner (not root) can write never makes a
+//! root process follow it, hang, or exhaust memory.
+//!
+//! A file to quarantine ([`Source`]) is opened relative to its parent's
+//! descriptor from the walk, read from that descriptor, and its name is
+//! unlinked only while `statat` still shows the file that was read.
+
+#![deny(clippy::disallowed_methods)]
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use aes_gcm::aead::OsRng;
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use prx_sd_safefs::FileStamp;
+use prx_sd_safefs::fsat::{
+    self, CreateError, CreatePolicy, Created, Dir, DirInfo, EntryKind, FreeSpace, OpenError, OpenFileError, WalkError,
+};
+use prx_sd_safefs::hook::{Hook, hook};
+use rand::RngCore;
+
+use crate::vault::{QuarantineDenied, SourceAttributes, denied};
+
+/// Name of the key file in the vault directory.
+const KEY_NAME: &str = ".key";
+/// Name of the metadata directory in the vault directory.
+const META_NAME: &str = "meta";
+/// Length of the vault key.
+const KEY_LEN: usize = 32;
+
+/// Which held directory a vault file is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    /// The vault directory (`<id>.enc`, `.key`).
+    Vault,
+    /// The metadata directory (`<id>.json`).
+    Meta,
+}
+
+/// A vault file this process created and may have to remove again.
+#[derive(Debug)]
+pub struct NewFile {
+    area: Area,
+    name: OsString,
+    file: File,
+}
+
+/// Whether a vault whose directories and key have these facts can be
+/// trusted by a process with effective uid `euid` (design 2.7): always for a
+/// non-root process; as root only when both directories are mount-trusted,
+/// owned by root and not writable by group or others, and the key is owned
+/// by root.
+pub const fn vault_trusted(euid: u32, vault: &DirInfo, meta: &DirInfo, key_uid: u32) -> bool {
+    euid != 0
+        || (vault.mount_trusted
+            && meta.mount_trusted
+            && vault.uid == 0
+            && meta.uid == 0
+            && key_uid == 0
+            && vault.mode & 0o022 == 0
+            && meta.mode & 0o022 == 0)
+}
+
+/// Whether a process with effective uid `euid` may quarantine a file with
+/// owner `file_uid` and `nlink` names from the directory `parent` (design 2.5
+/// step 4, audit P1-2): as root, a file with other names only when its owner
+/// owns the parent and the parent is writable by its owner alone (in such a
+/// directory only that owner can have placed the link, and only to a file
+/// they own). Non-root callers can read only what they can read anyway.
+pub const fn hard_link_allowed(euid: u32, file_uid: u32, nlink: u64, parent: &DirInfo) -> bool {
+    euid != 0 || nlink <= 1 || (file_uid == parent.uid && parent.mode & 0o022 == 0)
+}
+
+fn walk_error(context: &str, err: WalkError) -> anyhow::Error {
+    let at = err.at().display().to_string();
+    anyhow::Error::new(err).context(format!("{context}: {at}"))
+}
+
+fn create_error(err: CreateError) -> anyhow::Error {
+    let what = match &err {
+        CreateError::Changed { at } => format!(
+            "refused to use a vault directory that is not the one this call created or would have created \
+             (replaced, a link, on another device, owned by another user or writable by others): {}",
+            at.display()
+        ),
+        CreateError::Io { at, .. } => format!("failed to create vault directory: {}", at.display()),
+        other => other.to_string(),
+    };
+    anyhow::Error::new(err).context(what)
+}
+
+/// The vault directories and key, held for the life of a `Quarantine`.
+#[derive(Debug)]
+pub struct Store {
+    path: PathBuf,
+    meta_path: PathBuf,
+    vault: Dir,
+    meta: Dir,
+    key: [u8; KEY_LEN],
+    trusted: bool,
+}
+
+impl Store {
+    /// Walk `dir` from `/`, create what is missing (design 14.8), open
+    /// `meta/` and the key. On failure, remove only what this call created.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let euid = fsat::effective_uid();
+        let absolute =
+            std::path::absolute(dir).with_context(|| format!("failed to make path absolute: {}", dir.display()))?;
+        let walked = fsat::walk(&absolute, euid).map_err(|e| walk_error("failed to open quarantine vault", e))?;
+        // The vault location comes from the administrator's configuration or
+        // --data-dir, not from attacker-influenced metadata; the restore deny
+        // list would refuse packaged layouts without protecting anything.
+        let never = |_| false;
+        let policy = CreatePolicy::new(euid, &never);
+        let vault_created = fsat::create_missing_dirs(walked.deepest, &walked.physical, &walked.missing, &policy)
+            .map_err(create_error)?;
+        let meta_created = match open_meta(&vault_created, &policy) {
+            Ok(m) => m,
+            Err(e) => {
+                vault_created.cleanup(None);
+                return Err(e);
+            }
+        };
+        let path = vault_created.physical().to_path_buf();
+        let (key, key_uid) = match load_or_create_key(vault_created.dir(), &path) {
+            Ok(k) => k,
+            Err(e) => {
+                meta_created.cleanup(None);
+                vault_created.cleanup(None);
+                return Err(e);
+            }
+        };
+        let meta_path = meta_created.physical().to_path_buf();
+        let vault = vault_created.into_dir();
+        let meta = meta_created.into_dir();
+        let trusted = vault_trusted(euid, &vault.info(), &meta.info(), key_uid);
+        Ok(Self {
+            path,
+            meta_path,
+            vault,
+            meta,
+            key,
+            trusted,
+        })
+    }
+
+    /// Physical path of the vault directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Physical path of the metadata directory.
+    pub fn meta_path(&self) -> &Path {
+        &self.meta_path
+    }
+
+    /// The vault key.
+    pub const fn key(&self) -> &[u8; KEY_LEN] {
+        &self.key
+    }
+
+    /// [`vault_trusted`] for the effective uid when the vault was opened.
+    pub const fn trusted(&self) -> bool {
+        self.trusted
+    }
+
+    const fn dir(&self, area: Area) -> &Dir {
+        match area {
+            Area::Vault => &self.vault,
+            Area::Meta => &self.meta,
+        }
+    }
+
+    fn shown(&self, area: Area, name: &OsStr) -> PathBuf {
+        match area {
+            Area::Vault => self.path.join(name),
+            Area::Meta => self.meta_path.join(name),
+        }
+    }
+
+    /// Free space of the vault's file system.
+    pub fn free_space(&self) -> Result<Option<FreeSpace>> {
+        fsat::free_space(&self.vault)
+            .map(Some)
+            .with_context(|| format!("failed to read free space of {}", self.path.display()))
+    }
+
+    /// Create `name` exclusively (mode `0600`) in `area`, write `data` and
+    /// `fsync` it. Removes it again when the write fails.
+    pub fn create(&self, area: Area, name: &str, data: &[u8]) -> Result<NewFile> {
+        let name = OsString::from(name);
+        let dir = self.dir(area);
+        let shown = self.shown(area, &name);
+        let file = fsat::create_file_exclusive(dir, &name)
+            .with_context(|| format!("failed to create vault file: {}", shown.display()))?;
+        let new = NewFile { area, name, file };
+        let mut writer = &new.file;
+        if let Err(e) = writer.write_all(data).and_then(|()| new.file.sync_all()) {
+            self.discard(&new);
+            return Err(anyhow::Error::new(e).context(format!("failed to write vault file: {}", shown.display())));
+        }
+        Ok(new)
+    }
+
+    /// Remove a file [`Self::create`] made, while its name still refers to
+    /// it (rollback). Anything left is logged.
+    pub fn discard(&self, new: &NewFile) {
+        let shown = self.shown(new.area, &new.name);
+        match fsat::unlink_if_same(self.dir(new.area), &new.name, &new.file) {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(path = ?shown, "rollback: vault entry is no longer the created file; left"),
+            Err(e) => tracing::warn!(path = ?shown, error = %e, "rollback: failed to remove vault file"),
+        }
+    }
+
+    /// `fsync` of both vault directories, best effort.
+    pub fn sync_dirs(&self) {
+        for (dir, path) in [(&self.vault, &self.path), (&self.meta, &self.meta_path)] {
+            if let Err(e) = fsat::sync_dir(dir) {
+                tracing::warn!(path = ?path, error = %e, "vault directory sync failed");
+            }
+        }
+    }
+
+    /// Read `name` in `area`: opened with `O_NOFOLLOW | O_NONBLOCK`, a
+    /// regular file, at most `cap` bytes (design 2.7).
+    pub fn read(&self, area: Area, name: &str, cap: u64) -> Result<Vec<u8>> {
+        let name = OsString::from(name);
+        let shown = self.shown(area, &name);
+        read_capped(self.dir(area), &name, &shown, cap).map(|(data, _)| data)
+    }
+
+    /// Unlink `name` in `area`; a missing name is not an error.
+    pub fn remove(&self, area: Area, name: &str) -> Result<()> {
+        let name = OsString::from(name);
+        match fsat::unlink_file(self.dir(area), &name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => {
+                Err(anyhow::Error::new(e).context(format!("failed to delete: {}", self.shown(area, &name).display())))
+            }
+        }
+    }
+
+    /// Names in the metadata directory that are valid UTF-8, read through
+    /// its descriptor.
+    pub fn meta_names(&self) -> Result<Vec<String>> {
+        let names = fsat::list_names(&self.meta)
+            .with_context(|| format!("failed to read metadata directory: {}", self.meta_path.display()))?;
+        Ok(names.into_iter().filter_map(|n| n.into_string().ok()).collect())
+    }
+}
+
+/// Open `meta/` in the vault: created (and verified) when missing, opened
+/// without following a link when present. Returns it as a [`Created`] so the
+/// caller can remove it again after a later failure.
+fn open_meta(vault: &Created, policy: &CreatePolicy<'_>) -> Result<Created> {
+    let name = OsStr::new(META_NAME);
+    let at = vault.physical().join(name);
+    let dir = vault
+        .dir()
+        .try_clone()
+        .with_context(|| format!("failed to open quarantine vault: {}", vault.physical().display()))?;
+    let kind = fsat::entry_kind(&dir, name).with_context(|| format!("failed to inspect: {}", at.display()))?;
+    match kind {
+        EntryKind::Missing => {
+            fsat::create_missing_dirs(dir, vault.physical(), &[name.to_os_string()], policy).map_err(create_error)
+        }
+        EntryKind::Directory => {
+            let euid = fsat::effective_uid();
+            let meta = fsat::open_existing_dir(&dir, name, euid).map_err(|e| match e {
+                OpenError::Changed => {
+                    anyhow::anyhow!("vault metadata directory changed while it was opened: {}", at.display())
+                }
+                OpenError::Io(source) => {
+                    anyhow::Error::new(source).context(format!("failed to open: {}", at.display()))
+                }
+            })?;
+            fsat::create_missing_dirs(meta, &at, &[], policy).map_err(create_error)
+        }
+        EntryKind::Symlink | EntryKind::RegularFile | EntryKind::Other => Err(anyhow::anyhow!(
+            "vault metadata directory is not a directory (a symbolic link or another file type is never followed): {}",
+            at.display()
+        )),
+    }
+}
+
+/// Open `name` in `dir` for reading, as a regular file of at most `cap`
+/// bytes; `shown` names it in errors. Returns the content and the metadata
+/// of the descriptor it was read from.
+fn read_capped(dir: &Dir, name: &OsStr, shown: &Path, cap: u64) -> Result<(Vec<u8>, std::fs::Metadata)> {
+    let file = match fsat::open_file_nofollow(dir, name) {
+        Ok(f) => f,
+        Err(OpenFileError::Symlink) => {
+            anyhow::bail!("vault file is a symbolic link; not followed: {}", shown.display())
+        }
+        Err(OpenFileError::Missing) => {
+            return Err(anyhow::Error::new(io::Error::from(io::ErrorKind::NotFound))
+                .context(format!("vault file not found: {}", shown.display())));
+        }
+        Err(OpenFileError::Io(e)) => {
+            return Err(anyhow::Error::new(e).context(format!("failed to open vault file: {}", shown.display())));
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat vault file: {}", shown.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("vault file is not a regular file: {}", shown.display());
+    }
+    if meta.len() > cap {
+        anyhow::bail!(
+            "vault file is larger than allowed ({} bytes, at most {cap}): {}",
+            meta.len(),
+            shown.display()
+        );
+    }
+    let mut data = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut data)
+        .with_context(|| format!("failed to read vault file: {}", shown.display()))?;
+    if data.len() as u64 > cap {
+        anyhow::bail!(
+            "vault file grew beyond {cap} bytes while it was read: {}",
+            shown.display()
+        );
+    }
+    Ok((data, meta))
+}
+
+/// Read the key, or create it exclusively when it does not exist. Returns
+/// the key and its owner.
+fn load_or_create_key(vault: &Dir, vault_path: &Path) -> Result<([u8; KEY_LEN], u32)> {
+    let name = OsStr::new(KEY_NAME);
+    let shown = vault_path.join(name);
+    match read_key(vault, name, &shown) {
+        Err(e) if is_not_found(&e) => {}
+        other => return other,
+    }
+    let mut key = [0u8; KEY_LEN];
+    OsRng.fill_bytes(&mut key);
+    let file = match fsat::create_file_exclusive(vault, name) {
+        Ok(f) => f,
+        // Another process created it between the read and the create.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return read_key(vault, name, &shown),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("failed to create vault key: {}", shown.display()))),
+    };
+    let written = hook(Hook::AfterCreate)
+        .and_then(|()| (&file).write_all(&key))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| file.metadata());
+    match written {
+        Ok(meta) => {
+            tracing::info!(path = ?shown, "generated new vault encryption key");
+            Ok((key, meta.uid()))
+        }
+        Err(e) => {
+            match fsat::unlink_if_same(vault, name, &file) {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(path = ?shown, "vault key is no longer the created file; left"),
+                Err(e) => tracing::warn!(path = ?shown, error = %e, "failed to remove partly written vault key"),
+            }
+            Err(anyhow::Error::new(e).context(format!("failed to write vault key: {}", shown.display())))
+        }
+    }
+}
+
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|c| c.downcast_ref::<io::Error>())
+        .any(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn read_key(vault: &Dir, name: &OsStr, shown: &Path) -> Result<([u8; KEY_LEN], u32)> {
+    let (data, meta) = read_capped(vault, name, shown, KEY_LEN as u64)?;
+    let key: [u8; KEY_LEN] = data.as_slice().try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid vault key length: expected {KEY_LEN} bytes, got {}: {}",
+            data.len(),
+            shown.display()
+        )
+    })?;
+    tracing::debug!("loaded existing vault key");
+    Ok((key, meta.uid()))
+}
+
+/// A file being quarantined: its parent's descriptor from the walk, its
+/// name, and the descriptor it is read from (design 2.5 steps 2 to 5, 7).
+#[derive(Debug)]
+pub struct Source {
+    dir: Dir,
+    name: OsString,
+    shown: PathBuf,
+    file: File,
+    stamp: FileStamp,
+    attributes: SourceAttributes,
+}
+
+fn walk_denial(err: WalkError) -> anyhow::Error {
+    match err {
+        WalkError::Symlink { at, .. } | WalkError::TooManyLinks { at } => {
+            denied(QuarantineDenied::Symlink { path: at })
+        }
+        WalkError::NotADirectory { at } => denied(QuarantineDenied::NotARegularFile { path: at }),
+        WalkError::Changed { at } => denied(QuarantineDenied::SourceChanged { path: at }),
+        other => walk_error("failed to resolve the file to quarantine", other),
+    }
+}
+
+fn not_found(path: &Path) -> anyhow::Error {
+    anyhow::Error::new(io::Error::from(io::ErrorKind::NotFound))
+        .context(format!("file to quarantine not found: {}", path.display()))
+}
+
+impl Source {
+    /// Steps 2 to 4 of design 2.5, and the first stamp check of 14.2 item 6.
+    /// `path` is absolute and has no `..` component.
+    pub fn open(path: &Path, expect: Option<FileStamp>) -> Result<Self> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(denied(QuarantineDenied::NotARegularFile {
+                path: path.to_path_buf(),
+            }));
+        };
+        let euid = fsat::effective_uid();
+        let walked = fsat::walk(parent, euid).map_err(walk_denial)?;
+        if !walked.missing.is_empty() {
+            let mut missing = walked.physical;
+            missing.extend(&walked.missing);
+            missing.push(name);
+            return Err(not_found(&missing));
+        }
+        let dir = walked.deepest;
+        let shown = walked.physical.join(name);
+        let file = match fsat::open_file_nofollow(&dir, name) {
+            Ok(f) => f,
+            Err(OpenFileError::Symlink) => return Err(denied(QuarantineDenied::Symlink { path: shown })),
+            Err(OpenFileError::Missing) => return Err(not_found(&shown)),
+            Err(OpenFileError::Io(e)) => {
+                return Err(anyhow::Error::new(e).context(format!("failed to open file: {}", shown.display())));
+            }
+        };
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat file: {}", shown.display()))?;
+        if !meta.is_file() {
+            return Err(denied(QuarantineDenied::NotARegularFile { path: shown }));
+        }
+        let stamp = FileStamp::of(&meta).ok_or_else(|| anyhow::anyhow!("no file stamp on this platform"))?;
+        if expect.is_some_and(|expected| expected != stamp) {
+            tracing::debug!(path = ?shown, "quarantine refused: the file is not the one that was scanned");
+            return Err(denied(QuarantineDenied::SourceChanged { path: shown }));
+        }
+        if !hard_link_allowed(euid, meta.uid(), meta.nlink(), &dir.info()) {
+            return Err(denied(QuarantineDenied::HardLinked {
+                path: shown,
+                links: meta.nlink(),
+            }));
+        }
+        let attributes = SourceAttributes {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o7777,
+            mtime: meta.modified().ok().map(DateTime::<Utc>::from),
+        };
+        Ok(Self {
+            dir,
+            name: name.to_os_string(),
+            shown,
+            file,
+            stamp,
+            attributes,
+        })
+    }
+
+    /// Physical path of the file.
+    pub fn path(&self) -> &Path {
+        &self.shown
+    }
+
+    /// Owner, group, mode and modification time from the opened descriptor.
+    #[allow(clippy::unnecessary_wraps)] // same signature as the non-Unix fallback, which records none
+    pub const fn attributes(&self) -> Option<SourceAttributes> {
+        Some(self.attributes)
+    }
+
+    /// Step 5: the whole content, from the descriptor.
+    pub fn read_all(&mut self) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.file
+            .read_to_end(&mut data)
+            .with_context(|| format!("failed to read file: {}", self.shown.display()))?;
+        hook(Hook::AddAfterRead).with_context(|| format!("failed to read file: {}", self.shown.display()))?;
+        Ok(data)
+    }
+
+    /// Step 7: unlink the name while it still refers to the file that was
+    /// read (`dev`/`ino`), or, with an expected stamp, while it still carries
+    /// that whole stamp. Returns how many other names the file has.
+    pub fn remove(self, expect: Option<FileStamp>) -> Result<u64> {
+        hook(Hook::AddBeforeUnlink).with_context(|| format!("failed to remove original: {}", self.shown.display()))?;
+        let facts = fsat::entry_facts(&self.dir, &self.name)
+            .with_context(|| format!("failed to inspect original: {}", self.shown.display()))?;
+        let unchanged = facts.is_some_and(|f| match expect {
+            Some(expected) => f.stamp == expected,
+            None => f.stamp.same_file(&self.stamp),
+        });
+        let Some(facts) = facts.filter(|_| unchanged) else {
+            tracing::warn!(path = ?self.shown, "quarantine refused: source changed before its name was removed");
+            return Err(denied(QuarantineDenied::SourceChanged { path: self.shown }));
+        };
+        fsat::unlink_file(&self.dir, &self.name).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                denied(QuarantineDenied::SourceChanged {
+                    path: self.shown.clone(),
+                })
+            } else {
+                anyhow::Error::new(e).context(format!("failed to delete original file: {}", self.shown.display()))
+            }
+        })?;
+        Ok(facts.nlink.saturating_sub(1))
+    }
+}

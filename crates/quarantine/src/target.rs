@@ -131,6 +131,9 @@ pub enum RestoreDenied {
     /// Restore is not available on this platform (Windows) in this version;
     /// the entry stays in the vault.
     UnsupportedPlatform { path: PathBuf },
+    /// The entry was written in a metadata format newer than this version
+    /// knows (`path` is its metadata file); restore it with that version.
+    UnsupportedFormat { path: PathBuf, version: u32 },
 }
 
 impl RestoreDenied {
@@ -145,7 +148,8 @@ impl RestoreDenied {
             | Self::NotARegularFile { path }
             | Self::AlreadyExists { path }
             | Self::TargetChanged { path }
-            | Self::UnsupportedPlatform { path } => path,
+            | Self::UnsupportedPlatform { path }
+            | Self::UnsupportedFormat { path, .. } => path,
         }
     }
 }
@@ -182,6 +186,12 @@ impl fmt::Display for RestoreDenied {
             Self::UnsupportedPlatform { path } => write!(
                 f,
                 "restore is not available on this platform in this version; the file stays in the vault: {}",
+                path.display()
+            ),
+            Self::UnsupportedFormat { path, version } => write!(
+                f,
+                "the entry was written in metadata format {version}, which this version does not know; restore \
+                 it with the version that wrote it: {}",
                 path.display()
             ),
         }

@@ -4,15 +4,282 @@
 //! (P002 batch 1e design section 5, owner decision O1): it is the only
 //! operation that writes attacker-influenced content to a chosen location,
 //! and the path-based checks are bypassable with junctions, reparse points
-//! and UNC forms. Add, delete and vault I/O keep their path-based code in
-//! `vault.rs` and are documented as not hardened against those swaps.
+//! and UNC forms.
+//!
+//! Add, delete and vault I/O keep path-based code here, with the same
+//! interface as the Unix `store` module (design 2.8). It is **not hardened**
+//! against junction or reparse-point swaps between a check and the operation
+//! that follows it; the Windows hardening batch replaces it (design 13.12).
+//! The path-call check of design 13.9 runs on Unix hosts only, where this
+//! file is not compiled.
+#![allow(clippy::disallowed_methods)] // non-Unix path fallback, design 2.8
 
-use std::path::Path;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use aes_gcm::aead::OsRng;
+use anyhow::{Context, Result};
+use prx_sd_safefs::FileStamp;
+use rand::RngCore;
 
 use crate::target::RestoreDenied;
+use crate::vault::{QuarantineDenied, SourceAttributes, denied};
+
+const KEY_NAME: &str = ".key";
+const META_NAME: &str = "meta";
+const KEY_LEN: usize = 32;
 
 /// The refusal every restore gets on this platform, returned before any
 /// metadata is read or anything is decrypted.
 pub fn restore_refused(to: &Path) -> anyhow::Error {
     anyhow::Error::new(RestoreDenied::UnsupportedPlatform { path: to.to_path_buf() })
+}
+
+/// Which vault directory a vault file is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    /// The vault directory (`<id>.enc`, `.key`).
+    Vault,
+    /// The metadata directory (`<id>.json`).
+    Meta,
+}
+
+/// A vault file this process created and may have to remove again.
+#[derive(Debug)]
+pub struct NewFile {
+    path: PathBuf,
+}
+
+/// Free space is not checked on this platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeSpace {
+    pub available: u64,
+    pub total: u64,
+}
+
+/// The vault directories and key.
+#[derive(Debug)]
+pub struct Store {
+    path: PathBuf,
+    meta_path: PathBuf,
+    key: [u8; KEY_LEN],
+}
+
+impl Store {
+    /// Create the vault and `meta/` when missing and load or create the key.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let path =
+            std::path::absolute(dir).with_context(|| format!("failed to make path absolute: {}", dir.display()))?;
+        let meta_path = path.join(META_NAME);
+        fs::create_dir_all(&meta_path)
+            .with_context(|| format!("failed to create vault dir: {}", meta_path.display()))?;
+        let key = load_or_create_key(&path.join(KEY_NAME))?;
+        Ok(Self { path, meta_path, key })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn meta_path(&self) -> &Path {
+        &self.meta_path
+    }
+
+    pub const fn key(&self) -> &[u8; KEY_LEN] {
+        &self.key
+    }
+
+    /// No ownership checks exist on this platform.
+    pub const fn trusted(&self) -> bool {
+        false
+    }
+
+    fn file(&self, area: Area, name: &str) -> PathBuf {
+        match area {
+            Area::Vault => self.path.join(name),
+            Area::Meta => self.meta_path.join(name),
+        }
+    }
+
+    /// Not checked on this platform.
+    pub const fn free_space(&self) -> Result<Option<FreeSpace>> {
+        Ok(None)
+    }
+
+    pub fn create(&self, area: Area, name: &str, data: &[u8]) -> Result<NewFile> {
+        let path = self.file(area, name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("failed to create vault file: {}", path.display()))?;
+        if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(anyhow::Error::new(e).context(format!("failed to write vault file: {}", path.display())));
+        }
+        Ok(NewFile { path })
+    }
+
+    pub fn discard(&self, new: &NewFile) {
+        if let Err(e) = fs::remove_file(&new.path) {
+            tracing::warn!(path = ?new.path, error = %e, "rollback: failed to remove vault file");
+        }
+    }
+
+    /// Directory sync is not available through `std` on this platform.
+    pub const fn sync_dirs(&self) {}
+
+    pub fn read(&self, area: Area, name: &str, cap: u64) -> Result<Vec<u8>> {
+        read_capped(&self.file(area, name), cap)
+    }
+
+    pub fn remove(&self, area: Area, name: &str) -> Result<()> {
+        let path = self.file(area, name);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("failed to delete: {}", path.display()))),
+        }
+    }
+
+    pub fn meta_names(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.meta_path).context("failed to read meta directory")? {
+            let entry = entry.context("failed to read directory entry")?;
+            if let Ok(name) = entry.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+}
+
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("failed to inspect: {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("vault file is a symbolic link; not followed: {}", path.display());
+    }
+    if !meta.is_file() {
+        anyhow::bail!("vault file is not a regular file: {}", path.display());
+    }
+    if meta.len() > cap {
+        anyhow::bail!(
+            "vault file is larger than allowed ({} bytes, at most {cap}): {}",
+            meta.len(),
+            path.display()
+        );
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(cap.saturating_add(1)).read_to_end(&mut data))
+        .with_context(|| format!("failed to read vault file: {}", path.display()))?;
+    if data.len() as u64 > cap {
+        anyhow::bail!(
+            "vault file grew beyond {cap} bytes while it was read: {}",
+            path.display()
+        );
+    }
+    Ok(data)
+}
+
+fn load_or_create_key(path: &Path) -> Result<[u8; KEY_LEN]> {
+    match read_capped(path, KEY_LEN as u64) {
+        Ok(data) => return to_key(&data, path),
+        Err(e)
+            if e.chain()
+                .filter_map(|c| c.downcast_ref::<io::Error>())
+                .any(|e| e.kind() == io::ErrorKind::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    let mut key = [0u8; KEY_LEN];
+    OsRng.fill_bytes(&mut key);
+    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(&key).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(anyhow::Error::new(e).context(format!("failed to write vault key: {}", path.display())));
+            }
+            tracing::info!("generated new vault encryption key");
+            Ok(key)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => to_key(&read_capped(path, KEY_LEN as u64)?, path),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("failed to create vault key: {}", path.display()))),
+    }
+}
+
+fn to_key(data: &[u8], path: &Path) -> Result<[u8; KEY_LEN]> {
+    data.try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid vault key length: expected {KEY_LEN} bytes, got {}: {}",
+            data.len(),
+            path.display()
+        )
+    })
+}
+
+/// A file being quarantined, by path.
+#[derive(Debug)]
+pub struct Source {
+    path: PathBuf,
+}
+
+impl Source {
+    /// The checks of design 2.5 that `std` can do by path: not a link, a
+    /// regular file. No stamp exists on this platform; an expected stamp is
+    /// compared by size only (design 14.2 item 4, non-Unix).
+    pub fn open(path: &Path, expect: Option<FileStamp>) -> Result<Self> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!("failed to inspect file: {}", path.display())));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(denied(QuarantineDenied::Symlink {
+                path: path.to_path_buf(),
+            }));
+        }
+        if !meta.is_file() {
+            return Err(denied(QuarantineDenied::NotARegularFile {
+                path: path.to_path_buf(),
+            }));
+        }
+        if expect.is_some_and(|s| s.size != meta.len()) {
+            return Err(denied(QuarantineDenied::SourceChanged {
+                path: path.to_path_buf(),
+            }));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Not recorded on this platform (design 4.1).
+    pub const fn attributes(&self) -> Option<SourceAttributes> {
+        None
+    }
+
+    pub fn read_all(&mut self) -> Result<Vec<u8>> {
+        fs::read(&self.path).with_context(|| format!("failed to read file: {}", self.path.display()))
+    }
+
+    /// Remove the original by path, after checking it is still a regular
+    /// file (and, with an expected stamp, of the expected size).
+    pub fn remove(self, expect: Option<FileStamp>) -> Result<u64> {
+        let meta = fs::symlink_metadata(&self.path)
+            .with_context(|| format!("failed to inspect original: {}", self.path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() || expect.is_some_and(|s| s.size != meta.len()) {
+            return Err(denied(QuarantineDenied::SourceChanged { path: self.path }));
+        }
+        fs::remove_file(&self.path)
+            .with_context(|| format!("failed to delete original file: {}", self.path.display()))?;
+        Ok(0)
+    }
 }

@@ -1,0 +1,837 @@
+//! Vault and add tests (P002 batch 1e design 2.5, 2.7, 4.1, 14.2 item 6,
+//! 14.3, 14.8), with deterministic hooks where another process races.
+//!
+//! Every file is inert test data created by the test.
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use prx_sd_safefs::fsat::{DirInfo, FileId};
+use prx_sd_safefs::hook::{Hook, set_hook};
+
+use super::*;
+use crate::RestoreDenied;
+use crate::store::{hard_link_allowed, vault_trusted};
+
+/// A temporary directory and its physical path.
+fn base() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap();
+    (tmp, path)
+}
+
+fn open_vault(base: &Path) -> Quarantine {
+    Quarantine::new(base.join("vault")).unwrap()
+}
+
+fn denial(err: &anyhow::Error) -> QuarantineDenied {
+    err.downcast_ref::<QuarantineDenied>()
+        .cloned()
+        .unwrap_or_else(|| panic!("expected a QuarantineDenied refusal, got: {err:#}"))
+}
+
+/// Every name in the vault and `meta/` except the key and `meta` itself.
+fn vault_files(vault_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for dir in [vault_dir.to_path_buf(), vault_dir.join("meta")] {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if name != ".key" && name != "meta" {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+fn write(path: &Path, data: &[u8]) {
+    fs::write(path, data).unwrap();
+}
+
+fn mkfifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success(), "mkfifo failed");
+}
+
+/// Run `f` on another thread and fail when it does not return within 5 s
+/// (an open of a FIFO without `O_NONBLOCK` would block forever).
+fn within_5s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("the operation blocked (FIFO opened without O_NONBLOCK?)")
+}
+
+fn stamp(path: &Path) -> FileStamp {
+    FileStamp::of(&fs::metadata(path).unwrap()).unwrap()
+}
+
+/// The single entry of the vault.
+fn only_entry(v: &Quarantine) -> (QuarantineId, QuarantineMeta) {
+    match v.list().unwrap().as_slice() {
+        [one] => one.clone(),
+        other => panic!("expected one entry, got {}", other.len()),
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    format!("{:x}", hasher.finalize())
+}
+
+fn dir_info(uid: u32, mode: u32, mount_trusted: bool) -> DirInfo {
+    DirInfo {
+        id: FileId { dev: 1, ino: 2 },
+        uid,
+        gid: 0,
+        mode: 0o040_000 | mode,
+        mount_trusted,
+        trusted: true,
+    }
+}
+
+/// Resets the free-space floor override when dropped.
+struct FloorOverride;
+
+impl FloorOverride {
+    fn set(floor: u64) -> Self {
+        FLOOR_OVERRIDE.with(|f| f.set(Some(floor)));
+        Self
+    }
+}
+
+impl Drop for FloorOverride {
+    fn drop(&mut self) {
+        FLOOR_OVERRIDE.with(|f| f.set(None));
+    }
+}
+
+#[test]
+fn add_refuses_symlink_source() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let outside = base.join("outside.txt");
+    write(&outside, b"readable regular file outside");
+    let dir = base.join("d");
+    fs::create_dir(&dir).unwrap();
+    let link = dir.join("link");
+    symlink(&outside, &link).unwrap();
+
+    let err = v.quarantine(&link, "Test.Link").unwrap_err();
+    assert_eq!(denial(&err), QuarantineDenied::Symlink { path: link.clone() });
+    assert_eq!(fs::read(&outside).unwrap(), b"readable regular file outside");
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(v.list().unwrap().is_empty());
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn add_refuses_path_through_symlink_in_world_writable_dir() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let shared = base.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let real = base.join("real");
+    fs::create_dir(&real).unwrap();
+    write(&real.join("x"), b"x");
+    symlink(&real, shared.join("l")).unwrap();
+
+    let err = v.quarantine(&shared.join("l").join("x"), "Test").unwrap_err();
+    assert_eq!(denial(&err), QuarantineDenied::Symlink { path: shared.join("l") });
+    assert_eq!(fs::read(real.join("x")).unwrap(), b"x");
+    assert!(v.list().unwrap().is_empty());
+}
+
+#[test]
+fn add_refuses_fifo_without_blocking() {
+    let (_tmp, base) = base();
+    let fifo = base.join("fifo");
+    mkfifo(&fifo);
+    let (vault_base, target) = (base, fifo.clone());
+    let (refusal, entries) = within_5s(move || {
+        let v = open_vault(&vault_base);
+        let refusal = v.quarantine(&target, "Test.Fifo").map_err(|e| denial(&e));
+        (refusal, v.list().unwrap().len())
+    });
+    assert_eq!(refusal, Err(QuarantineDenied::NotARegularFile { path: fifo.clone() }));
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    assert_eq!(entries, 0);
+}
+
+#[test]
+fn add_refuses_directory() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let dir = base.join("dir");
+    fs::create_dir(&dir).unwrap();
+    let err = v.quarantine(&dir, "Test").unwrap_err();
+    assert_eq!(denial(&err), QuarantineDenied::NotARegularFile { path: dir.clone() });
+    assert!(dir.is_dir());
+}
+
+#[test]
+fn add_refuses_parent_dir_component() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"x");
+    let dotdot = base.join("d").join("..").join("x");
+    let err = v.quarantine(&dotdot, "Test").unwrap_err();
+    assert_eq!(denial(&err), QuarantineDenied::ParentDirComponent { path: dotdot });
+    assert!(file.exists());
+}
+
+#[test]
+fn add_parent_swapped_after_read_unlinks_only_original() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let parent = base.join("p");
+    fs::create_dir(&parent).unwrap();
+    write(&parent.join("x"), b"original");
+    let (p, moved) = (parent.clone(), base.join("p_moved"));
+    let moved_in_hook = moved.clone();
+    let guard = set_hook(move |point| {
+        if point == Hook::AddAfterRead {
+            fs::rename(&p, &moved_in_hook)?;
+            fs::create_dir(&p)?;
+            fs::write(p.join("x"), b"decoy")?;
+        }
+        Ok(())
+    });
+    let report = v.add(&parent.join("x"), "Test.Swap", AddOptions::new()).unwrap();
+    drop(guard);
+
+    // The name was unlinked in the walked directory (now at p_moved); the
+    // decoy at the path is untouched.
+    assert!(!moved.join("x").exists());
+    assert_eq!(fs::read(parent.join("x")).unwrap(), b"decoy");
+    let (id, meta) = only_entry(&v);
+    assert_eq!(id, report.id);
+    assert_eq!(meta.sha256, sha256_hex(b"original"));
+}
+
+#[test]
+fn add_source_replaced_after_read_rolls_back() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"original");
+    let (f, aside) = (file.clone(), base.join("x.orig"));
+    let aside_in_hook = aside.clone();
+    let guard = set_hook(move |point| {
+        if point == Hook::AddBeforeUnlink {
+            fs::rename(&f, &aside_in_hook)?;
+            fs::write(&f, b"replacement")?;
+        }
+        Ok(())
+    });
+    let err = v.quarantine(&file, "Test.Replace").unwrap_err();
+    drop(guard);
+
+    assert_eq!(denial(&err), QuarantineDenied::SourceChanged { path: file.clone() });
+    assert_eq!(fs::read(&aside).unwrap(), b"original");
+    assert_eq!(fs::read(&file).unwrap(), b"replacement");
+    assert!(v.list().unwrap().is_empty());
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn add_hard_link_policy_refuses_foreign_owner_as_root() {
+    // Root, sticky world-writable root directory (/tmp), root file, 2 names.
+    assert!(!hard_link_allowed(0, 0, 2, &dir_info(0, 0o1777, true)));
+    // Root, root-owned group-writable directory.
+    assert!(!hard_link_allowed(0, 0, 2, &dir_info(0, 0o775, true)));
+    // Root, a file owned by someone other than the directory's owner.
+    assert!(!hard_link_allowed(0, 1001, 2, &dir_info(1000, 0o755, true)));
+    // Root, the owner's own file in a group-writable directory it owns.
+    assert!(!hard_link_allowed(0, 1000, 2, &dir_info(1000, 0o775, true)));
+    // Root, the owner's own file in a 0755 directory it owns: accepted.
+    assert!(hard_link_allowed(0, 1000, 2, &dir_info(1000, 0o755, true)));
+    // Root, a file with one name: no extra rule.
+    assert!(hard_link_allowed(0, 0, 1, &dir_info(1000, 0o1777, true)));
+    // Non-root callers are unaffected.
+    assert!(hard_link_allowed(1000, 0, 2, &dir_info(0, 0o1777, true)));
+}
+
+#[test]
+fn vault_refuses_fifo_key_without_blocking() {
+    let (_tmp, base) = base();
+    let vault_dir = base.join("vault");
+    fs::create_dir_all(vault_dir.join("meta")).unwrap();
+    mkfifo(&vault_dir.join(".key"));
+    let err = within_5s(move || Quarantine::new(vault_dir).err().map(|e| format!("{e:#}")));
+    let err = err.expect("a FIFO key is refused");
+    assert!(err.contains("not a regular file"), "{err}");
+    assert!(err.contains(".key"), "{err}");
+}
+
+#[test]
+fn vault_refuses_symlinked_key() {
+    let (_tmp, base) = base();
+    let vault_dir = base.join("vault");
+    fs::create_dir_all(vault_dir.join("meta")).unwrap();
+    write(&base.join("other_key"), &[7u8; 32]);
+    symlink(base.join("other_key"), vault_dir.join(".key")).unwrap();
+    let err = format!("{:#}", Quarantine::new(vault_dir).err().unwrap());
+    assert!(err.contains("symbolic link"), "{err}");
+}
+
+#[test]
+fn vault_refuses_oversized_metadata() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"payload");
+    let id = v.quarantine(&file, "Test.Big").unwrap();
+    let meta_path = v.vault_dir().join("meta").join(format!("{id}.json"));
+    // Still valid JSON (trailing whitespace), but over the 1 MiB cap.
+    let mut json = fs::read(&meta_path).unwrap();
+    json.resize(usize::try_from(MAX_META_LEN).unwrap() + 1, b' ');
+    write(&meta_path, &json);
+
+    assert!(v.list().unwrap().is_empty(), "an oversized metadata file is skipped");
+    let err = format!("{:#}", v.restore(id, &base.join("out")).unwrap_err());
+    assert!(err.contains("larger than allowed"), "{err}");
+    assert!(err.contains(&format!("{id}.json")), "{err}");
+    assert!(!base.join("out").exists());
+}
+
+#[test]
+fn vault_list_reads_through_held_descriptor() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"payload");
+    let id = v.quarantine(&file, "Test.Held").unwrap();
+    let meta_dir = v.vault_dir().join("meta");
+    let original = fs::read(meta_dir.join(format!("{id}.json"))).unwrap();
+
+    // The path `meta` now names another directory with a forged entry.
+    fs::rename(&meta_dir, v.vault_dir().join("meta.held")).unwrap();
+    fs::create_dir(&meta_dir).unwrap();
+    let forged = String::from_utf8(original).unwrap().replace("Test.Held", "Forged");
+    write(&meta_dir.join(format!("{}.json", Uuid::new_v4())), forged.as_bytes());
+
+    let (listed, meta) = only_entry(&v);
+    assert_eq!(listed, id);
+    assert_eq!(meta.threat_name, "Test.Held");
+}
+
+#[test]
+fn vault_full_refuses_add_and_writes_nothing() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"payload");
+    let floor = FloorOverride::set(u64::MAX);
+    let err = v.quarantine(&file, "Test.Full").unwrap_err();
+    drop(floor);
+    match denial(&err) {
+        QuarantineDenied::VaultFull { path, .. } => assert_eq!(path, v.vault_dir()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"payload");
+    assert!(v.list().unwrap().is_empty());
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+    // Control: the same add with the real floor goes through.
+    v.quarantine(&file, "Test.Full").unwrap();
+}
+
+#[test]
+fn space_floor_is_five_percent_capped_at_one_gib() {
+    assert_eq!(space_floor(0), 0);
+    assert_eq!(space_floor(100 << 20), 5 << 20);
+    assert_eq!(space_floor(20 << 30), 1 << 30);
+    assert_eq!(space_floor(u64::MAX), 1 << 30);
+}
+
+#[test]
+fn vault_trust_requires_trusted_mount() {
+    let root = dir_info(0, 0o755, true);
+    assert!(vault_trusted(0, &root, &root, 0));
+    let untrusted_mount = dir_info(0, 0o755, false);
+    assert!(!vault_trusted(0, &untrusted_mount, &root, 0));
+    assert!(!vault_trusted(0, &root, &untrusted_mount, 0));
+    assert!(!vault_trusted(0, &dir_info(1000, 0o755, true), &root, 0));
+    assert!(!vault_trusted(0, &root, &dir_info(1000, 0o755, true), 0));
+    assert!(!vault_trusted(0, &root, &root, 1000));
+    assert!(!vault_trusted(0, &dir_info(0, 0o775, true), &root, 0));
+    assert!(!vault_trusted(0, &root, &dir_info(0, 0o757, true), 0));
+    // A non-root process trusts its own vault.
+    assert!(vault_trusted(1000, &untrusted_mount, &untrusted_mount, 1000));
+}
+
+#[test]
+fn add_records_source_attributes() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"payload");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::metadata(&file).unwrap();
+    let id = v.quarantine(&file, "Test.Attrs").unwrap();
+    let entries = v.list().unwrap();
+    let (_, meta) = entries.iter().find(|(e, _)| *e == id).unwrap();
+    assert_eq!(meta.format_version, META_FORMAT_VERSION);
+    assert_eq!(
+        meta.source,
+        Some(SourceAttributes {
+            uid: before.uid(),
+            gid: before.gid(),
+            mode: 0o640,
+            mtime: Some(DateTime::<Utc>::from(before.modified().unwrap())),
+        })
+    );
+    let json = fs::read_to_string(v.vault_dir().join("meta").join(format!("{id}.json"))).unwrap();
+    assert!(json.contains("\"format_version\": 2"), "{json}");
+}
+
+#[test]
+fn vault_writes_stay_in_vault_after_meta_swap() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let meta_dir = v.vault_dir().join("meta");
+    fs::rename(&meta_dir, v.vault_dir().join("meta.held")).unwrap();
+    symlink(&outside, &meta_dir).unwrap();
+
+    let file = base.join("x");
+    write(&file, b"payload");
+    let id = v.quarantine(&file, "Test.Swap").unwrap();
+    assert_eq!(
+        fs::read_dir(&outside).unwrap().count(),
+        0,
+        "nothing written through the link"
+    );
+    assert!(v.vault_dir().join("meta.held").join(format!("{id}.json")).exists());
+    assert_eq!(v.list().unwrap().len(), 1);
+}
+
+#[test]
+fn vault_delete_unlinks_relative_to_vault_dir() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"payload");
+    let id = v.quarantine(&file, "Test.Delete").unwrap();
+    let vault_dir = v.vault_dir().to_path_buf();
+    let moved = base.join("vault_moved");
+    fs::rename(&vault_dir, &moved).unwrap();
+    // Decoys with the entry's names at the old path.
+    fs::create_dir_all(vault_dir.join("meta")).unwrap();
+    write(&vault_dir.join(format!("{id}.enc")), b"decoy");
+    write(&vault_dir.join("meta").join(format!("{id}.json")), b"decoy");
+
+    v.delete(id).unwrap();
+    assert!(!moved.join(format!("{id}.enc")).exists());
+    assert!(!moved.join("meta").join(format!("{id}.json")).exists());
+    assert_eq!(fs::read(vault_dir.join(format!("{id}.enc"))).unwrap(), b"decoy");
+    assert_eq!(
+        fs::read(vault_dir.join("meta").join(format!("{id}.json"))).unwrap(),
+        b"decoy"
+    );
+    // A second delete of the same id is not an error.
+    v.delete(id).unwrap();
+}
+
+#[test]
+fn load_meta_refuses_symlinked_metadata_file() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"payload");
+    let id = v.quarantine(&file, "Test.MetaLink").unwrap();
+    let meta_file = v.vault_dir().join("meta").join(format!("{id}.json"));
+    let outside = base.join("outside.json");
+    fs::rename(&meta_file, &outside).unwrap();
+    symlink(&outside, &meta_file).unwrap();
+    let before = fs::read(&outside).unwrap();
+
+    assert!(v.list().unwrap().is_empty(), "a linked metadata file is never read");
+    let err = format!("{:#}", v.restore(id, &base.join("out")).unwrap_err());
+    assert!(err.contains("symbolic link"), "{err}");
+    assert!(!base.join("out").exists());
+    assert_eq!(fs::read(&outside).unwrap(), before);
+}
+
+#[test]
+fn vault_refuses_symlinked_encrypted_file() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"payload");
+    let id = v.quarantine(&file, "Test.EncLink").unwrap();
+    let enc = v.vault_dir().join(format!("{id}.enc"));
+    let outside = base.join("outside.enc");
+    fs::rename(&enc, &outside).unwrap();
+    symlink(&outside, &enc).unwrap();
+    let err = format!("{:#}", v.restore(id, &base.join("out")).unwrap_err());
+    assert!(err.contains("symbolic link"), "{err}");
+    assert!(!base.join("out").exists());
+}
+
+#[test]
+fn old_metadata_loads_as_format_v1() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let id = Uuid::new_v4();
+    let old = r#"{"original_path":"/x","threat_name":"Old","quarantine_time":"2026-01-01T00:00:00Z",
+        "sha256":"00","file_size":1,"nonce":[0,0,0,0,0,0,0,0,0,0,0,0]}"#;
+    write(&v.vault_dir().join("meta").join(format!("{id}.json")), old.as_bytes());
+    let entries = v.list().unwrap();
+    let (_, meta) = entries.iter().find(|(e, _)| *e == id).unwrap();
+    assert_eq!(meta.format_version, 1);
+    assert_eq!(meta.source, None);
+    // Written back, the record has the version and no `source`.
+    let json = serde_json::to_value(meta).unwrap();
+    assert_eq!(json.get("format_version"), Some(&serde_json::json!(1)));
+    assert!(json.get("source").is_none());
+}
+
+#[test]
+fn restore_refuses_newer_metadata_format() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"payload");
+    let id = v.quarantine(&file, "Test.Newer").unwrap();
+    let meta_file = v.vault_dir().join("meta").join(format!("{id}.json"));
+    let json = fs::read_to_string(&meta_file)
+        .unwrap()
+        .replace("\"format_version\": 2", "\"format_version\": 3");
+    write(&meta_file, json.as_bytes());
+
+    let out = base.join("out");
+    let err = v.restore(id, &out).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<RestoreDenied>(),
+        Some(&RestoreDenied::UnsupportedFormat {
+            path: meta_file,
+            version: 3
+        })
+    );
+    assert!(!out.exists());
+    assert_eq!(v.list().unwrap().len(), 1, "the entry is still listed");
+}
+
+#[test]
+fn add_with_expected_stamp_refuses_replaced_file() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"scanned");
+    let scanned = stamp(&file);
+    // An atomic save after the scan: a new inode at the name.
+    write(&base.join("x.new"), b"saved later");
+    fs::rename(base.join("x.new"), &file).unwrap();
+
+    let err = v.add(&file, "Test", AddOptions::new().expect(scanned)).unwrap_err();
+    assert_eq!(denial(&err), QuarantineDenied::SourceChanged { path: file.clone() });
+    assert_eq!(fs::read(&file).unwrap(), b"saved later");
+    assert!(v.list().unwrap().is_empty());
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn add_with_expected_stamp_refuses_rewritten_file() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"scanned");
+    let scanned = stamp(&file);
+    // In place: same inode, other size.
+    write(&file, b"rewritten in place");
+    assert_eq!(stamp(&file).ino, scanned.ino);
+
+    let err = v.add(&file, "Test", AddOptions::new().expect(scanned)).unwrap_err();
+    assert_eq!(denial(&err), QuarantineDenied::SourceChanged { path: file.clone() });
+    assert_eq!(fs::read(&file).unwrap(), b"rewritten in place");
+    assert!(v.list().unwrap().is_empty());
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn add_with_expected_stamp_refuses_modification_during_read() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"scanned");
+    let scanned = stamp(&file);
+    let f = file.clone();
+    let guard = set_hook(move |point| {
+        if point == Hook::AddAfterRead {
+            fs::OpenOptions::new().append(true).open(&f)?.write_all(b" appended")?;
+        }
+        Ok(())
+    });
+    let err = v.add(&file, "Test", AddOptions::new().expect(scanned)).unwrap_err();
+    drop(guard);
+    assert_eq!(denial(&err), QuarantineDenied::SourceChanged { path: file.clone() });
+    assert_eq!(fs::read(&file).unwrap(), b"scanned appended");
+    assert!(v.list().unwrap().is_empty());
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn add_without_stamp_takes_file_modified_during_read() {
+    // Control for the test above: an unbound add compares only the identity
+    // (design 2.5 unchanged), so the same append does not refuse it.
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"scanned");
+    let f = file.clone();
+    let guard = set_hook(move |point| {
+        if point == Hook::AddAfterRead {
+            fs::OpenOptions::new().append(true).open(&f)?.write_all(b" appended")?;
+        }
+        Ok(())
+    });
+    v.add(&file, "Test", AddOptions::new()).unwrap();
+    drop(guard);
+    assert!(!file.exists());
+}
+
+#[test]
+fn add_with_matching_stamp_quarantines() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"scanned");
+    let report = v.add(&file, "Test", AddOptions::new().expect(stamp(&file))).unwrap();
+    assert!(!file.exists());
+    assert_eq!(report.other_links, 0);
+    let (id, meta) = only_entry(&v);
+    assert_eq!(id, report.id);
+    assert_eq!(meta.sha256, sha256_hex(b"scanned"));
+}
+
+#[test]
+fn add_reports_other_links_for_own_hard_link() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"linked content");
+    let other = base.join("y");
+    fs::hard_link(&file, &other).unwrap();
+    let report = v.add(&file, "Test.Linked", AddOptions::new()).unwrap();
+    assert_eq!(report.other_links, 1);
+    assert!(!file.exists());
+    assert_eq!(fs::read(&other).unwrap(), b"linked content");
+    assert_eq!(v.list().unwrap().len(), 1);
+}
+
+#[test]
+fn vault_new_creates_missing_dirs_0700() {
+    let (_tmp, base) = base();
+    let vault_dir = base.join("a").join("b").join("vault");
+    let v = Quarantine::new(vault_dir.clone()).unwrap();
+    assert_eq!(v.vault_dir(), vault_dir);
+    for dir in [
+        base.join("a"),
+        base.join("a").join("b"),
+        vault_dir.clone(),
+        vault_dir.join("meta"),
+    ] {
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700, "{}", dir.display());
+    }
+    assert_eq!(fs::metadata(vault_dir.join(".key")).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(vault_dir.join(".key")).unwrap().len(), 32);
+}
+
+/// Install a hook that, at `point`, puts a directory with `mode` at `path`
+/// (after removing the one `mkdirat` just made there, if any).
+fn plant_dir_at(point: Hook, path: &Path, mode: u32) -> prx_sd_safefs::hook::HookGuard {
+    let p = path.to_path_buf();
+    let mut done = false;
+    set_hook(move |at| {
+        if at == point && !done {
+            done = true;
+            if p.exists() {
+                fs::remove_dir(&p)?;
+            }
+            fs::create_dir(&p)?;
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn vault_new_eexist_dir_writable_by_others_is_refused() {
+    // Another process puts a directory that others can write at the vault's
+    // name: before `mkdirat` (the call sees EEXIST) and right after it (the
+    // directory it made is replaced before it is opened).
+    for point in [Hook::BeforeMkdir(0), Hook::AfterMkdir(0)] {
+        let (_tmp, base) = base();
+        let planted = base.join("vault");
+        let guard = plant_dir_at(point, &planted, 0o777);
+        let err = Quarantine::new(planted.clone()).err().map(|e| format!("{e:#}"));
+        drop(guard);
+        let err = err.unwrap_or_else(|| panic!("{point:?}: a planted directory writable by others is refused"));
+        assert!(err.contains(&planted.display().to_string()), "{point:?}: {err}");
+        assert!(planted.is_dir(), "{point:?}: the planted directory is not removed");
+        assert_eq!(
+            fs::metadata(&planted).unwrap().mode() & 0o777,
+            0o777,
+            "{point:?}: nor changed"
+        );
+        assert_eq!(
+            fs::read_dir(&planted).unwrap().count(),
+            0,
+            "{point:?}: nothing written into it"
+        );
+    }
+}
+
+#[test]
+fn vault_new_accepts_eexist_dir_like_its_own() {
+    // Control: a 0700 directory of the same user, put at the name before
+    // `mkdirat`, is used.
+    let (_tmp, base) = base();
+    let planted = base.join("vault");
+    let guard = plant_dir_at(Hook::BeforeMkdir(0), &planted, 0o700);
+    let v = Quarantine::new(planted.clone());
+    drop(guard);
+    let v = v.unwrap();
+    assert_eq!(v.vault_dir(), planted);
+    assert!(planted.join(".key").exists());
+}
+
+#[test]
+fn vault_new_cleanup_removes_only_own_levels() {
+    let (_tmp, base) = base();
+    let parent = base.join("parent");
+    fs::create_dir(&parent).unwrap();
+    let guard = set_hook(|point| {
+        if point == Hook::AfterCreate {
+            return Err(std::io::Error::other("injected failure after the directories"));
+        }
+        Ok(())
+    });
+    let err = Quarantine::new(parent.join("a").join("b"))
+        .err()
+        .map(|e| format!("{e:#}"));
+    drop(guard);
+    let err = err.expect("the injected failure fails new");
+    assert!(err.contains("injected failure"), "{err}");
+    assert!(parent.is_dir(), "the pre-existing parent is kept");
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0, "both created levels removed");
+}
+
+#[test]
+fn vault_new_keeps_existing_vault_after_failure() {
+    // A failure in an existing vault removes nothing that was there.
+    let (_tmp, base) = base();
+    let vault_dir = base.join("vault");
+    fs::create_dir_all(vault_dir.join("meta")).unwrap();
+    let guard = set_hook(|point| {
+        if point == Hook::AfterCreate {
+            return Err(std::io::Error::other("injected"));
+        }
+        Ok(())
+    });
+    assert!(Quarantine::new(vault_dir.clone()).is_err());
+    drop(guard);
+    assert!(vault_dir.join("meta").is_dir());
+    assert!(!vault_dir.join(".key").exists(), "the partly written key is removed");
+}
+
+#[test]
+fn quarantine_restore_round_trip_on_descriptors() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"round trip");
+    let id = v.quarantine(&file, "Test.RoundTrip").unwrap();
+    assert!(!file.exists());
+    let report = v.restore_with_options(id, &file, RestoreOptions::new()).unwrap();
+    assert_eq!(report.path, file);
+    assert_eq!(fs::read(&file).unwrap(), b"round trip");
+    // A second vault value on the same directory reads the same key.
+    let again = Quarantine::new(base.join("vault")).unwrap();
+    assert_eq!(again.list().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+fn root_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (tmp, base) = base();
+    assert_eq!(prx_sd_safefs::fsat::effective_uid(), 0, "run as root");
+    // A root-owned 0600 file in a root-only directory.
+    let secret_dir = base.join("secret");
+    fs::create_dir(&secret_dir).unwrap();
+    fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let secret = secret_dir.join("s.txt");
+    write(&secret, b"root secret");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    (tmp, base, secret)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root"]
+fn root_add_refuses_hard_link_to_root_owned_file() {
+    let (_tmp, base, secret) = root_fixture();
+    let v = open_vault(&base);
+    // A directory owned by an unprivileged user, holding a hard link to the
+    // root-owned file.
+    let user_dir = base.join("user");
+    fs::create_dir(&user_dir).unwrap();
+    std::os::unix::fs::chown(&user_dir, Some(65534), Some(65534)).unwrap();
+    let link = user_dir.join("x");
+    fs::hard_link(&secret, &link).unwrap();
+
+    let err = v.quarantine(&link, "Test.Root").unwrap_err();
+    assert_eq!(
+        denial(&err),
+        QuarantineDenied::HardLinked {
+            path: link.clone(),
+            links: 2
+        }
+    );
+    assert_eq!(fs::read(&secret).unwrap(), b"root secret");
+    assert!(link.exists());
+    assert!(v.list().unwrap().is_empty());
+
+    // Control: the user's own hard-linked file in their own 0755 directory.
+    let own = user_dir.join("own");
+    write(&own, b"own");
+    std::os::unix::fs::chown(&own, Some(65534), Some(65534)).unwrap();
+    fs::hard_link(&own, user_dir.join("own2")).unwrap();
+    let report = v.add(&own, "Test.Own", AddOptions::new()).unwrap();
+    assert_eq!(report.other_links, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root"]
+fn root_add_refuses_root_owned_link_in_sticky_dir() {
+    let (_tmp, base, secret) = root_fixture();
+    let v = open_vault(&base);
+    let sticky = base.join("sticky");
+    fs::create_dir(&sticky).unwrap();
+    fs::set_permissions(&sticky, fs::Permissions::from_mode(0o1777)).unwrap();
+    let link = sticky.join("x");
+    fs::hard_link(&secret, &link).unwrap();
+
+    let err = v.quarantine(&link, "Test.Sticky").unwrap_err();
+    assert_eq!(
+        denial(&err),
+        QuarantineDenied::HardLinked {
+            path: link.clone(),
+            links: 2
+        }
+    );
+    assert_eq!(fs::read(&secret).unwrap(), b"root secret");
+    assert!(link.exists());
+    assert!(v.list().unwrap().is_empty());
+}

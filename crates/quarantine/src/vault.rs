@@ -1,15 +1,32 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+//! The encrypted vault: add, restore, delete and list (P002 batch 1e design
+//! 2.5 to 2.7, 4.1, 14.2 item 6, 14.3, 14.8).
+//!
+//! On Unix every vault file is reached relative to the vault and metadata
+//! directory descriptors held since [`Quarantine::new`], and a file is
+//! quarantined from the descriptor of its parent reached by the descriptor
+//! walk of `prx_sd_safefs` (module `store`). On other platforms the vault
+//! keeps path-based code that is not hardened against junction or
+//! reparse-point swaps (module `path_fallback`, design 2.8).
+
+#![deny(clippy::disallowed_methods)]
+
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit, OsRng};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use prx_sd_safefs::FileStamp;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[cfg(not(unix))]
+use crate::path_fallback::{Area, Source, Store};
+#[cfg(unix)]
+use crate::store::{Area, Source, Store};
 #[cfg(unix)]
 use crate::target;
 use crate::target::{RestoreOptions, RestoreReport};
@@ -17,7 +34,42 @@ use crate::target::{RestoreOptions, RestoreReport};
 /// Unique identifier for a quarantined file.
 pub type QuarantineId = Uuid;
 
+/// The metadata format this version writes (design 4.1).
+pub const META_FORMAT_VERSION: u32 = 2;
+
+/// Largest metadata file read (design 2.7).
+pub const MAX_META_LEN: u64 = 1 << 20;
+
+/// Largest encrypted file read (design 2.7).
+pub const MAX_ENCRYPTED_LEN: u64 = 4 << 30;
+
+/// Length of the AES-GCM authentication tag appended to every ciphertext.
+#[cfg(unix)]
+const TAG_LEN: u64 = 16;
+
+const fn format_v1() -> u32 {
+    1
+}
+
+/// Owner, group, mode and modification time of a file when it was
+/// quarantined, from the `fstat` of the descriptor it was read from
+/// (design 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceAttributes {
+    /// Owner (`st_uid`).
+    pub uid: u32,
+    /// Group (`st_gid`).
+    pub gid: u32,
+    /// `st_mode & 0o7777` as found; a restore strips bits, the record does
+    /// not.
+    pub mode: u32,
+    /// Modification time, when it could be read.
+    pub mtime: Option<DateTime<Utc>>,
+}
+
 /// Metadata stored alongside each quarantined file.
+///
+/// Untrusted data when the vault is not root's: its owner can write it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineMeta {
     /// Original path of the file before quarantine.
@@ -32,6 +84,15 @@ pub struct QuarantineMeta {
     pub file_size: u64,
     /// AES-GCM nonce used for encryption.
     pub nonce: [u8; 12],
+    /// Format of this record: 1 for entries written before batch 1e-2 (the
+    /// field is absent there), [`META_FORMAT_VERSION`] for new ones. A
+    /// restore refuses a format newer than this version knows.
+    #[serde(default = "format_v1")]
+    pub format_version: u32,
+    /// Owner, group, mode and modification time of the original; `None` for
+    /// format 1 and on platforms without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceAttributes>,
 }
 
 /// Summary statistics for the quarantine vault.
@@ -43,74 +104,275 @@ pub struct QuarantineStats {
     pub total_size: u64,
 }
 
+/// An add refused by the vault's own checks (design 7.1). Nothing was
+/// written to the vault, and the file was left where it was.
+///
+/// Returned inside the [`anyhow::Error`] of [`Quarantine::add`] and
+/// [`Quarantine::quarantine`]; callers recover it with
+/// `err.downcast_ref::<QuarantineDenied>()`. A caller never retries a
+/// refused add with another method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QuarantineDenied {
+    /// The path contains a `..` component.
+    ParentDirComponent { path: PathBuf },
+    /// The file, or a directory on its path, is a symbolic link that is not
+    /// followed: the file itself, a link in a directory that is not trusted,
+    /// a dangling link, or a loop.
+    Symlink { path: PathBuf },
+    /// The file, or a component that must be a directory, is of another
+    /// type (a FIFO, a device, a directory, ...).
+    NotARegularFile { path: PathBuf },
+    /// Running as root, the file has other names, and either its owner does
+    /// not own the parent directory or the parent is writable by group or
+    /// others (design 2.5 step 4).
+    HardLinked { path: PathBuf, links: u64 },
+    /// The file at the name changed or was replaced while it was being
+    /// quarantined, or is not the one that was scanned (an expected stamp
+    /// did not match).
+    SourceChanged { path: PathBuf },
+    /// Writing the entry would leave the vault's file system below its
+    /// free-space floor (design 2.7). `path` is the vault directory.
+    VaultFull { path: PathBuf, available: u64, needed: u64 },
+}
+
+impl QuarantineDenied {
+    /// The path the refusal is about.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::ParentDirComponent { path }
+            | Self::Symlink { path }
+            | Self::NotARegularFile { path }
+            | Self::HardLinked { path, .. }
+            | Self::SourceChanged { path }
+            | Self::VaultFull { path, .. } => path,
+        }
+    }
+
+    /// A stable name of the refusal class, for logs (design 2.5).
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::ParentDirComponent { .. } => "parent_dir_component",
+            Self::Symlink { .. } => "symlink",
+            Self::NotARegularFile { .. } => "not_a_regular_file",
+            Self::HardLinked { .. } => "hard_linked",
+            Self::SourceChanged { .. } => "source_changed",
+            Self::VaultFull { .. } => "vault_full",
+        }
+    }
+}
+
+impl fmt::Display for QuarantineDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ParentDirComponent { path } => write!(
+                f,
+                "not quarantined: the path contains a '..' component, which is not allowed: {}",
+                path.display()
+            ),
+            Self::Symlink { path } => write!(
+                f,
+                "not quarantined: symbolic link not followed (the file itself, or a link in a directory others \
+                 can change, dangling or looping): {}",
+                path.display()
+            ),
+            Self::NotARegularFile { path } => write!(f, "not quarantined: not a regular file: {}", path.display()),
+            Self::HardLinked { path, links } => write!(
+                f,
+                "not quarantined: the file has {links} names, and as root a file with other names is moved only \
+                 from a directory that its owner alone can write: {}",
+                path.display()
+            ),
+            Self::SourceChanged { path } => write!(
+                f,
+                "not quarantined: the file changed or was replaced while it was being quarantined, or is not the \
+                 one that was scanned; it was left in place: {}",
+                path.display()
+            ),
+            Self::VaultFull {
+                path,
+                available,
+                needed,
+            } => write!(
+                f,
+                "not quarantined: the vault's file system would fall below its free-space floor ({available} bytes \
+                 available, {needed} needed): {}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for QuarantineDenied {}
+
+pub(crate) fn denied(reason: QuarantineDenied) -> anyhow::Error {
+    anyhow::Error::new(reason)
+}
+
+/// Options for [`Quarantine::add`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AddOptions {
+    /// The stamp of the descriptor that was scanned. With it, the add
+    /// refuses with [`QuarantineDenied::SourceChanged`] unless both the
+    /// opened file and the entry checked before the unlink carry exactly
+    /// this stamp (design 14.2 item 6).
+    pub expect: Option<FileStamp>,
+}
+
+impl AddOptions {
+    /// Default options: no expected stamp (an add of whatever regular file
+    /// is at the name, design 2.5).
+    pub const fn new() -> Self {
+        Self { expect: None }
+    }
+
+    /// Quarantine only the file that carries `stamp`.
+    #[must_use]
+    pub const fn expect(mut self, stamp: FileStamp) -> Self {
+        self.expect = Some(stamp);
+        self
+    }
+}
+
+/// What a successful add did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AddReport {
+    /// The new entry.
+    pub id: QuarantineId,
+    /// Other names the file still has after its quarantined name was
+    /// removed (design 14.3); its content stays reachable through them.
+    /// Always 0 on platforms without link counts.
+    pub other_links: u64,
+}
+
+/// The free-space floor for a file system of `total` bytes: 5 % of it, at
+/// most 1 GiB (design 2.7).
+pub(crate) const fn space_floor(total: u64) -> u64 {
+    let five_percent = total / 20;
+    if five_percent < (1 << 30) {
+        five_percent
+    } else {
+        1 << 30
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Floor used instead of [`space_floor`] by tests on this thread.
+    pub(crate) static FLOOR_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[allow(clippy::missing_const_for_fn)] // reads a thread-local under cfg(test)
+fn floor_for(total: u64) -> u64 {
+    #[cfg(test)]
+    if let Some(floor) = FLOOR_OVERRIDE.with(std::cell::Cell::get) {
+        return floor;
+    }
+    space_floor(total)
+}
+
 /// Encrypted quarantine vault for malicious files.
 ///
 /// Files are encrypted with AES-256-GCM using a vault-level key,
 /// each with a unique random nonce. Metadata is stored as JSON sidecar files.
 pub struct Quarantine {
-    vault_dir: PathBuf,
-    key: [u8; 32],
-    meta_dir: PathBuf,
+    store: Store,
 }
 
 impl Quarantine {
     /// Create or open a quarantine vault at the given directory.
     ///
-    /// Creates the vault directory structure if it does not exist.
-    /// Loads an existing encryption key or generates a new one.
+    /// On Unix the directory is walked from `/` with directory descriptors
+    /// and its missing components are created one level at a time with mode
+    /// `0700`, each verified to be the one this call created; a directory
+    /// another process put at a missing name first is used only when it is
+    /// on the same device as its parent, owned by the effective user and not
+    /// writable by group or others (design 13.4, 14.8). The vault and `meta/`
+    /// directories are held open for the life of the value, so every later
+    /// read, write and unlink stays in them whatever happens to their paths.
+    /// The key is created exclusively with mode `0600`, or read with
+    /// `O_NOFOLLOW | O_NONBLOCK` and accepted only when it is a regular file
+    /// of exactly 32 bytes. A failed call removes only the directories and
+    /// the key it created.
+    #[allow(clippy::needless_pass_by_value)] // public signature kept for existing callers
     pub fn new(vault_dir: PathBuf) -> Result<Self> {
-        let meta_dir = vault_dir.join("meta");
-        fs::create_dir_all(&vault_dir)
-            .with_context(|| format!("failed to create vault dir: {}", vault_dir.display()))?;
-        fs::create_dir_all(&meta_dir).with_context(|| format!("failed to create meta dir: {}", meta_dir.display()))?;
-
-        let key = load_or_create_key(&vault_dir)?;
-
         Ok(Self {
-            vault_dir,
-            key,
-            meta_dir,
+            store: Store::open(&vault_dir)?,
         })
+    }
+
+    /// Path of the vault directory (physical on Unix, as walked by
+    /// [`Self::new`]).
+    pub fn vault_dir(&self) -> &Path {
+        self.store.path()
+    }
+
+    /// Whether this vault can be trusted by the effective user (design 2.7):
+    /// always for a non-root process; as root only when the vault and
+    /// `meta/` directories are on file systems whose ownership is believed,
+    /// owned by root and not writable by group or others, and the key is
+    /// owned by root. On platforms without these checks: `false`.
+    pub const fn is_trusted(&self) -> bool {
+        self.store.trusted()
     }
 
     /// Quarantine a file: encrypt it, store metadata, and delete the original.
     ///
-    /// Returns the unique [`QuarantineId`] assigned to the quarantined file.
-    ///
-    /// The original path is recorded as an absolute path (made absolute
-    /// against the current directory without resolving symbolic links), so a
-    /// later restore does not depend on the restoring process's current
-    /// directory.
+    /// Same as [`Self::add`] with default options; returns the new entry's
+    /// [`QuarantineId`].
     pub fn quarantine(&self, path: &Path, threat_name: &str) -> Result<QuarantineId> {
+        self.add(path, threat_name, AddOptions::new()).map(|report| report.id)
+    }
+
+    /// Quarantine a file (design 2.5 with 14.2 item 6 and 14.3).
+    ///
+    /// `path` is made absolute against the current directory without
+    /// resolving links; a `..` component is refused. On Unix:
+    /// 1. the parent is walked from `/` with directory descriptors (a
+    ///    symbolic link on the way is followed only in a trusted directory);
+    /// 2. the file is opened relative to the walked parent with
+    ///    `O_NOFOLLOW | O_NONBLOCK` and must be a regular file; with
+    ///    `options.expect`, its stamp must equal the expected one;
+    /// 3. as root, a file with other names is accepted only when its owner
+    ///    owns the parent and the parent is writable by its owner alone;
+    /// 4. the content is read from that descriptor, encrypted, and written
+    ///    with exclusive creates relative to the held vault directories,
+    ///    unless that would cross the free-space floor;
+    /// 5. the name is unlinked only while it still refers to the file that
+    ///    was read (with `options.expect`: still carries the expected stamp);
+    ///    otherwise the new entry is removed again.
+    ///
+    /// A refusal is a [`QuarantineDenied`] inside the returned error; the
+    /// file is left in place and the vault has no new entry. Nothing ever
+    /// falls back to a path-based read, copy or delete. On other platforms
+    /// the same steps run with path-based calls (design 2.8).
+    pub fn add(&self, path: &Path, threat_name: &str, options: AddOptions) -> Result<AddReport> {
         let original_path =
             std::path::absolute(path).with_context(|| format!("failed to make path absolute: {}", path.display()))?;
-        let id = Uuid::new_v4();
-        let data = fs::read(path).with_context(|| format!("failed to read file: {}", path.display()))?;
+        if original_path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(denied(QuarantineDenied::ParentDirComponent { path: original_path }));
+        }
 
-        // Compute SHA-256 of original contents.
+        let mut source = Source::open(&original_path, options.expect)?;
+        let data = source.read_all()?;
+        let id = Uuid::new_v4();
+
         let mut hasher = Sha256::new();
         hasher.update(&data);
         let sha256 = format!("{:x}", hasher.finalize());
-
         let file_size = data.len() as u64;
 
-        // Generate a random nonce.
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from(nonce_bytes);
-
-        // Encrypt the file contents.
-        let cipher = Aes256Gcm::new_from_slice(&self.key).context("failed to create AES-256-GCM cipher")?;
+        let cipher = Aes256Gcm::new_from_slice(self.store.key()).context("failed to create AES-256-GCM cipher")?;
         let ciphertext = cipher
             .encrypt(&nonce, data.as_ref())
             .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?;
+        drop(data);
 
-        // Write encrypted data.
-        let encrypted_path = self.vault_dir.join(format!("{id}.enc"));
-        fs::write(&encrypted_path, &ciphertext)
-            .with_context(|| format!("failed to write encrypted file: {}", encrypted_path.display()))?;
-
-        // Write metadata.
         let meta = QuarantineMeta {
             original_path,
             threat_name: threat_name.to_string(),
@@ -118,24 +380,59 @@ impl Quarantine {
             sha256,
             file_size,
             nonce: nonce_bytes,
+            format_version: META_FORMAT_VERSION,
+            source: source.attributes(),
+        };
+        let meta_json = serde_json::to_vec_pretty(&meta).context("failed to serialize quarantine metadata")?;
+
+        self.check_free_space(ciphertext.len() as u64 + meta_json.len() as u64)?;
+
+        let enc = self.store.create(Area::Vault, &format!("{id}.enc"), &ciphertext)?;
+        let meta_file = match self.store.create(Area::Meta, &format!("{id}.json"), &meta_json) {
+            Ok(f) => f,
+            Err(e) => {
+                self.store.discard(&enc);
+                return Err(e);
+            }
+        };
+        self.store.sync_dirs();
+
+        let shown = source.path().to_path_buf();
+        let other_links = match source.remove(options.expect) {
+            Ok(n) => n,
+            Err(e) => {
+                self.store.discard(&meta_file);
+                self.store.discard(&enc);
+                self.store.sync_dirs();
+                return Err(e);
+            }
         };
 
-        let meta_path = self.meta_dir.join(format!("{id}.json"));
-        let meta_json = serde_json::to_string_pretty(&meta).context("failed to serialize quarantine metadata")?;
-        fs::write(&meta_path, meta_json)
-            .with_context(|| format!("failed to write metadata: {}", meta_path.display()))?;
+        tracing::info!(id = %id, path = ?shown, threat = threat_name, "file quarantined");
+        if other_links > 0 {
+            tracing::warn!(
+                id = %id,
+                path = ?shown,
+                other_links,
+                "quarantined one name of a file that has other names; its content is still on disk under them"
+            );
+        }
+        Ok(AddReport { id, other_links })
+    }
 
-        // Delete the original file.
-        fs::remove_file(path).with_context(|| format!("failed to delete original file: {}", path.display()))?;
-
-        tracing::info!(
-            id = %id,
-            path = %path.display(),
-            threat = threat_name,
-            "file quarantined"
-        );
-
-        Ok(id)
+    fn check_free_space(&self, len: u64) -> Result<()> {
+        let Some(space) = self.store.free_space()? else {
+            return Ok(());
+        };
+        let floor = floor_for(space.total);
+        if space.available.saturating_sub(len) < floor || space.available < len {
+            return Err(denied(QuarantineDenied::VaultFull {
+                path: self.store.path().to_path_buf(),
+                available: space.available,
+                needed: len.saturating_add(floor),
+            }));
+        }
+        Ok(())
     }
 
     /// Restore a quarantined file to the specified path without overwriting.
@@ -164,15 +461,19 @@ impl Quarantine {
     /// - the path as requested, every directory the walk opened (by identity)
     ///   and the physical path are checked against the system deny list;
     /// - an existing symbolic link or non-regular file at the target is
-    ///   refused, and an existing regular file unless `options.overwrite`.
+    ///   refused, and an existing regular file unless `options.overwrite`;
+    /// - an entry written by a newer metadata format is refused
+    ///   ([`crate::RestoreDenied::UnsupportedFormat`]).
     ///
-    /// Every create, write and rename then acts relative to the directory
-    /// descriptors of that walk: missing directories are created with mode
-    /// `0700`, the file exclusively with mode `0600`, owned by the restoring
-    /// process. A change detected while writing returns
-    /// [`crate::RestoreDenied::TargetChanged`] after removing only what this
-    /// call created. On other platforms every restore is refused with
-    /// [`crate::RestoreDenied::UnsupportedPlatform`].
+    /// The metadata and the encrypted file are read relative to the held
+    /// vault directories, with `O_NOFOLLOW | O_NONBLOCK`, as regular files
+    /// within their size caps. Every create, write and rename then acts
+    /// relative to the directory descriptors of the walk: missing
+    /// directories are created with mode `0700`, the file exclusively with
+    /// mode `0600`, owned by the restoring process. A change detected while
+    /// writing returns [`crate::RestoreDenied::TargetChanged`] after removing
+    /// only what this call created. On other platforms every restore is
+    /// refused with [`crate::RestoreDenied::UnsupportedPlatform`].
     pub fn restore_with_options(&self, id: QuarantineId, to: &Path, options: RestoreOptions) -> Result<RestoreReport> {
         #[cfg(unix)]
         {
@@ -184,18 +485,23 @@ impl Quarantine {
             let resolved = target::resolve(to, &request)?;
 
             let meta = self.load_meta(id)?;
-            let encrypted_path = self.vault_dir.join(format!("{id}.enc"));
-            let ciphertext = fs::read(&encrypted_path)
-                .with_context(|| format!("failed to read encrypted file: {}", encrypted_path.display()))?;
+            if meta.format_version > META_FORMAT_VERSION {
+                return Err(anyhow::Error::new(crate::RestoreDenied::UnsupportedFormat {
+                    path: self.store.meta_path().join(format!("{id}.json")),
+                    version: meta.format_version,
+                }));
+            }
+            let cap = meta.file_size.saturating_add(TAG_LEN).min(MAX_ENCRYPTED_LEN);
+            let ciphertext = self.store.read(Area::Vault, &format!("{id}.enc"), cap)?;
             let nonce = Nonce::from(meta.nonce);
-            let cipher = Aes256Gcm::new_from_slice(&self.key).context("failed to create AES-256-GCM cipher")?;
+            let cipher = Aes256Gcm::new_from_slice(self.store.key()).context("failed to create AES-256-GCM cipher")?;
             let plaintext = cipher
                 .decrypt(&nonce, ciphertext.as_ref())
                 .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
 
-            tracing::debug!(id = %id, to = %resolved.path().display(), "restoring from quarantine");
+            tracing::debug!(id = %id, to = ?resolved.path(), "restoring from quarantine");
             let report = target::write(resolved, &plaintext)?;
-            tracing::info!(id = %id, to = %report.path.display(), "file restored from quarantine");
+            tracing::info!(id = %id, to = ?report.path, "file restored from quarantine");
             Ok(report)
         }
         #[cfg(not(unix))]
@@ -206,53 +512,35 @@ impl Quarantine {
     }
 
     /// Permanently delete a quarantined file and its metadata.
+    ///
+    /// Both names are unlinked relative to the held vault directories; a name
+    /// that does not exist is not an error.
     pub fn delete(&self, id: QuarantineId) -> Result<()> {
-        let encrypted_path = self.vault_dir.join(format!("{id}.enc"));
-        let meta_path = self.meta_dir.join(format!("{id}.json"));
-
-        if encrypted_path.exists() {
-            fs::remove_file(&encrypted_path)
-                .with_context(|| format!("failed to delete: {}", encrypted_path.display()))?;
-        }
-
-        if meta_path.exists() {
-            fs::remove_file(&meta_path).with_context(|| format!("failed to delete: {}", meta_path.display()))?;
-        }
-
+        self.store.remove(Area::Vault, &format!("{id}.enc"))?;
+        self.store.remove(Area::Meta, &format!("{id}.json"))?;
         tracing::info!(id = %id, "quarantine entry deleted");
         Ok(())
     }
 
-    /// List all quarantined files and their metadata.
+    /// List all quarantined files and their metadata, newest first.
+    ///
+    /// Names are read through the held metadata directory; an entry whose
+    /// metadata cannot be read (a link, a FIFO, oversized, unparsable) is
+    /// skipped with a warning.
     pub fn list(&self) -> Result<Vec<(QuarantineId, QuarantineMeta)>> {
         let mut entries = Vec::new();
-
-        for entry in fs::read_dir(&self.meta_dir).context("failed to read meta directory")? {
-            let entry = entry.context("failed to read directory entry")?;
-            let path = entry.path();
-
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        for name in self.store.meta_names()? {
+            let Some(stem) = name.strip_suffix(".json") else {
                 continue;
             };
-
-            let id: QuarantineId = match stem.parse() {
-                Ok(id) => id,
-                Err(_) => continue,
+            let Ok(id) = stem.parse::<QuarantineId>() else {
+                continue;
             };
-
             match self.load_meta(id) {
                 Ok(meta) => entries.push((id, meta)),
-                Err(e) => {
-                    tracing::warn!(id = %id, error = %e, "failed to load quarantine metadata");
-                }
+                Err(e) => tracing::warn!(id = %id, error = %format!("{e:#}"), "failed to load quarantine metadata"),
             }
         }
-
-        // Sort by quarantine time (newest first).
         entries.sort_by_key(|e| std::cmp::Reverse(e.1.quarantine_time));
         Ok(entries)
     }
@@ -267,79 +555,18 @@ impl Quarantine {
 
     /// Load metadata for a specific quarantine ID.
     fn load_meta(&self, id: QuarantineId) -> Result<QuarantineMeta> {
-        let meta_path = self.meta_dir.join(format!("{id}.json"));
-        let data = fs::read_to_string(&meta_path)
-            .with_context(|| format!("failed to read metadata: {}", meta_path.display()))?;
-        let meta: QuarantineMeta = serde_json::from_str(&data).context("failed to parse quarantine metadata")?;
-        Ok(meta)
+        let name = format!("{id}.json");
+        let data = self.store.read(Area::Meta, &name, MAX_META_LEN)?;
+        serde_json::from_slice(&data).with_context(|| {
+            format!(
+                "failed to parse quarantine metadata: {}",
+                self.store.meta_path().join(&name).display()
+            )
+        })
     }
 }
 
-/// Load an existing vault encryption key or create a new one.
-///
-/// The key is stored as raw bytes in `vault_dir/.key`. Uses atomic
-/// file creation (`create_new`) to eliminate TOCTOU race conditions.
-/// On Unix, the key file is created with mode 0o600 to restrict access.
-fn load_or_create_key(vault_dir: &Path) -> Result<[u8; 32]> {
-    use std::io::Write;
-    let key_path = vault_dir.join(".key");
-
-    // Try to read existing key first.
-    match fs::read(&key_path) {
-        Ok(data) => {
-            if data.len() != 32 {
-                anyhow::bail!("invalid vault key length: expected 32 bytes, got {}", data.len());
-            }
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&data);
-            tracing::debug!("loaded existing vault key");
-            Ok(key)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Key does not exist -- generate and write atomically.
-            let mut key = [0u8; 32];
-            OsRng.fill_bytes(&mut key);
-
-            // Use create_new (O_CREAT | O_EXCL) to atomically create the file
-            // and fail if it was created by another process in the meantime.
-            let open_result = {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(&key_path)
-                }
-                #[cfg(not(unix))]
-                {
-                    fs::OpenOptions::new().write(true).create_new(true).open(&key_path)
-                }
-            };
-
-            match open_result {
-                Ok(mut file) => {
-                    file.write_all(&key).context("failed to write vault key")?;
-                    file.sync_all().context("failed to sync vault key to disk")?;
-                    tracing::info!("generated new vault encryption key");
-                    Ok(key)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Another process created the key between our read attempt
-                    // and our create attempt -- read the key it wrote.
-                    let data = fs::read(&key_path).context("failed to read vault key")?;
-                    if data.len() != 32 {
-                        anyhow::bail!("invalid vault key length: expected 32 bytes, got {}", data.len());
-                    }
-                    let mut existing = [0u8; 32];
-                    existing.copy_from_slice(&data);
-                    tracing::debug!("loaded vault key created by concurrent process");
-                    Ok(existing)
-                }
-                Err(e) => Err(anyhow::anyhow!("failed to create vault key file: {e}")),
-            }
-        }
-        Err(e) => Err(anyhow::anyhow!("failed to read vault key: {e}")),
-    }
-}
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "vault_tests.rs"]
+mod tests;
