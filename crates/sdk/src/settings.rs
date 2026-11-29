@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
 
-use prx_sd_core::ScanConfig;
+use prx_sd_core::{ScanConfig, YaraLevels};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -515,9 +515,10 @@ fn save_blocking(data_dir: &Path, file: &Path, patch: SettingsPatch) -> Result<S
 }
 
 /// The engine configuration for a scan: the effective settings over the data
-/// directory's own locations. The `VirusTotal` key is deliberately left out:
-/// SDK scans do not use it, so it is not kept in the long-lived cached
-/// engine either.
+/// directory's own locations, and the YARA level overrides (`yara_levels`,
+/// invalid entries skipped with a warning). The `VirusTotal` key is
+/// deliberately left out: SDK scans do not use it, so it is not kept in the
+/// long-lived cached engine either.
 pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkError> {
     let doc = load(file)?.unwrap_or_default();
     let defaults = ScanConfig::default();
@@ -538,6 +539,13 @@ pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkE
     config.scan_archives = typed(&doc, &ARCHIVES, defaults.scan_archives);
     config.max_archive_depth = typed(&doc, &ARCHIVE_DEPTH, defaults.max_archive_depth);
     config.exclude_paths = typed(&doc, &EXCLUDES, defaults.exclude_paths);
+    if let Some(value) = doc.get("yara_levels") {
+        let (levels, warnings) = YaraLevels::from_config_value(value);
+        for warning in &warnings {
+            tracing::warn!("config.json: {warning}");
+        }
+        config.yara_levels = levels;
+    }
     Ok(config)
 }
 
@@ -617,5 +625,25 @@ mod tests {
             format!("{:?}", SecretUpdate::Set("hunter2".to_string())),
             "Set(<redacted>)"
         );
+    }
+
+    #[test]
+    fn load_scan_config_reads_yara_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        fs::write(
+            &file,
+            r#"{"yara_levels": {"rules": {"R": "info", "Bad*": "info"}, "sources": {"icewater": {"max": "low"}}}}"#,
+        )
+        .unwrap();
+        let config = load_scan_config(dir.path(), &file).unwrap();
+        assert_eq!(config.yara_levels.rules.len(), 1);
+        assert_eq!(config.yara_levels.sources.len(), 1);
+
+        // Absent key, or no file: no overrides.
+        fs::write(&file, "{}").unwrap();
+        assert!(load_scan_config(dir.path(), &file).unwrap().yara_levels.is_empty());
+        let missing = dir.path().join("missing.json");
+        assert!(load_scan_config(dir.path(), &missing).unwrap().yara_levels.is_empty());
     }
 }
