@@ -1,0 +1,317 @@
+//! Error type of the SDK and its serialisable form.
+
+use std::fmt;
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::job::JobKind;
+use crate::path::SdkPath;
+
+/// Why the SDK refused an operation on a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Refusal {
+    /// The path lies in a protected system location.
+    SystemDirectory,
+    /// The path contains a `..` component.
+    ParentDirComponent,
+    /// The path is, or resolves through, a symbolic link that is not followed.
+    Symlink,
+    /// The path is not a regular file.
+    NotARegularFile,
+    /// An archive entry would be written outside the extraction directory.
+    ArchiveEntryEscapes,
+    /// An archive entry is a link or device.
+    ArchiveEntryLink,
+    /// An archive is larger than allowed.
+    ArchiveTooLarge,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SystemDirectory => "system directory",
+            Self::ParentDirComponent => "path contains '..'",
+            Self::Symlink => "symbolic link",
+            Self::NotARegularFile => "not a regular file",
+            Self::ArchiveEntryEscapes => "archive entry escapes the target",
+            Self::ArchiveEntryLink => "archive entry is a link",
+            Self::ArchiveTooLarge => "archive too large",
+        })
+    }
+}
+
+/// The operation that hit a permission error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Operation {
+    ModifyHostsFile,
+    ReadDataDir,
+    WriteDataDir,
+    ReadQuarantine,
+    WriteQuarantine,
+    RestoreFile,
+    ReadFile,
+    WatchPath,
+}
+
+impl Operation {
+    /// A hint that names the usual fix.
+    pub(crate) fn hint(self) -> String {
+        match self {
+            Self::ModifyHostsFile => "changing the hosts file needs root; run `sudo sd tui`",
+            Self::ReadDataDir | Self::WriteDataDir | Self::ReadQuarantine | Self::WriteQuarantine => {
+                "the data directory belongs to another user; run as that user, or `sudo sd tui --data-dir <dir>`"
+            }
+            Self::RestoreFile => "the target is not writable for this user; choose another target or run `sudo sd tui`",
+            Self::ReadFile => "the file is not readable for this user; run `sudo sd tui` to act on it",
+            Self::WatchPath => "the path is not readable for this user",
+        }
+        .to_string()
+    }
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ModifyHostsFile => "modify the hosts file",
+            Self::ReadDataDir => "read the data directory",
+            Self::WriteDataDir => "write the data directory",
+            Self::ReadQuarantine => "read the quarantine vault",
+            Self::WriteQuarantine => "write the quarantine vault",
+            Self::RestoreFile => "restore the file",
+            Self::ReadFile => "read the file",
+            Self::WatchPath => "watch the path",
+        })
+    }
+}
+
+/// Every error the SDK returns.
+///
+/// Messages can contain untrusted text (paths, engine messages): sanitise
+/// before display.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SdkError {
+    #[error("invalid {field}: {reason}")]
+    InvalidInput { field: &'static str, reason: String },
+    #[error("{what} not found: {id}")]
+    NotFound { what: &'static str, id: String },
+    #[error("{prefix:?} matches {matches} {what} entries")]
+    Ambiguous {
+        what: &'static str,
+        prefix: String,
+        matches: u64,
+    },
+    #[error("already exists: {}", path.to_string_lossy())]
+    AlreadyExists { path: SdkPath },
+    #[error("permission denied: cannot {operation}{}", fmt_path(path.as_ref()))]
+    PermissionDenied {
+        operation: Operation,
+        path: Option<SdkPath>,
+        hint: String,
+    },
+    #[error("refused ({reason}){}", fmt_path(path.as_ref()))]
+    Refused { reason: Refusal, path: Option<SdkPath> },
+    #[error("{what} is not supported: {hint}")]
+    NotSupported { what: &'static str, hint: String },
+    #[error("a {job} job is already running")]
+    Busy { job: JobKind },
+    #[error("cancelled")]
+    Cancelled,
+    #[error("{context}: {message}")]
+    Network { context: String, message: String },
+    #[error("{what} integrity check failed: expected {expected}, got {actual}")]
+    Integrity {
+        what: &'static str,
+        expected: String,
+        actual: String,
+    },
+    #[error("{what} is corrupt: {detail}")]
+    Corrupt { what: &'static str, detail: String },
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{context}: {message}")]
+    Engine { context: String, message: String },
+}
+
+fn fmt_path(path: Option<&SdkPath>) -> String {
+    path.map_or_else(String::new, |p| format!(": {}", p.to_string_lossy()))
+}
+
+/// Closed list of error codes, one per [`SdkError`] variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorCode {
+    InvalidInput,
+    NotFound,
+    Ambiguous,
+    AlreadyExists,
+    PermissionDenied,
+    Refused,
+    NotSupported,
+    Busy,
+    Cancelled,
+    Network,
+    Integrity,
+    Corrupt,
+    Io,
+    Engine,
+}
+
+/// Serialisable form of an [`SdkError`].
+///
+/// Untrusted text: sanitise before display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ErrorDto {
+    pub code: ErrorCode,
+    pub message: String,
+    pub path: Option<SdkPath>,
+    pub hint: Option<String>,
+}
+
+impl SdkError {
+    /// The error code of this error.
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidInput { .. } => ErrorCode::InvalidInput,
+            Self::NotFound { .. } => ErrorCode::NotFound,
+            Self::Ambiguous { .. } => ErrorCode::Ambiguous,
+            Self::AlreadyExists { .. } => ErrorCode::AlreadyExists,
+            Self::PermissionDenied { .. } => ErrorCode::PermissionDenied,
+            Self::Refused { .. } => ErrorCode::Refused,
+            Self::NotSupported { .. } => ErrorCode::NotSupported,
+            Self::Busy { .. } => ErrorCode::Busy,
+            Self::Cancelled => ErrorCode::Cancelled,
+            Self::Network { .. } => ErrorCode::Network,
+            Self::Integrity { .. } => ErrorCode::Integrity,
+            Self::Corrupt { .. } => ErrorCode::Corrupt,
+            Self::Io { .. } => ErrorCode::Io,
+            Self::Engine { .. } => ErrorCode::Engine,
+        }
+    }
+
+    /// The serialisable form of this error.
+    pub fn to_dto(&self) -> ErrorDto {
+        let (path, hint) = match self {
+            Self::AlreadyExists { path } => (Some(path.clone()), None),
+            Self::PermissionDenied { path, hint, .. } => (path.clone(), Some(hint.clone())),
+            Self::Refused { path, .. } => (path.clone(), None),
+            Self::NotSupported { hint, .. } => (None, Some(hint.clone())),
+            _ => (None, None),
+        };
+        ErrorDto {
+            code: self.code(),
+            message: self.to_string(),
+            path,
+            hint,
+        }
+    }
+
+    pub(crate) fn invalid(field: &'static str, reason: impl Into<String>) -> Self {
+        Self::InvalidInput {
+            field,
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn permission(operation: Operation, path: Option<&Path>) -> Self {
+        Self::PermissionDenied {
+            operation,
+            path: path.map(SdkPath::from),
+            hint: operation.hint(),
+        }
+    }
+
+    /// Map an I/O error; `PermissionDenied` becomes [`SdkError::PermissionDenied`].
+    pub(crate) fn io(context: impl Into<String>, source: io::Error, operation: Operation, path: Option<&Path>) -> Self {
+        if source.kind() == io::ErrorKind::PermissionDenied {
+            Self::permission(operation, path)
+        } else {
+            Self::Io {
+                context: context.into(),
+                source,
+            }
+        }
+    }
+
+    /// Flatten an engine error. A permission error anywhere in the chain
+    /// becomes [`SdkError::PermissionDenied`]; another I/O error becomes
+    /// [`SdkError::Io`]; anything else [`SdkError::Engine`].
+    pub(crate) fn engine(
+        context: impl Into<String>,
+        err: &anyhow::Error,
+        operation: Operation,
+        path: Option<&Path>,
+    ) -> Self {
+        let io_kind = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<io::Error>())
+            .map(io::Error::kind);
+        match io_kind {
+            Some(io::ErrorKind::PermissionDenied) => Self::permission(operation, path),
+            Some(kind) => Self::Io {
+                context: context.into(),
+                source: io::Error::new(kind, format!("{err:#}")),
+            },
+            None => Self::Engine {
+                context: context.into(),
+                message: format!("{err:#}"),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn dto_carries_code_path_and_hint() {
+        let err = SdkError::permission(Operation::RestoreFile, Some(Path::new("/x")));
+        let dto = err.to_dto();
+        assert_eq!(dto.code, ErrorCode::PermissionDenied);
+        assert_eq!(dto.path, Some(SdkPath::from(PathBuf::from("/x"))));
+        assert!(dto.hint.is_some());
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json.get("code"), Some(&serde_json::json!("permission_denied")));
+    }
+
+    #[test]
+    fn engine_error_with_permission_cause_maps_to_permission_denied() {
+        let io = io::Error::new(io::ErrorKind::PermissionDenied, "nope");
+        let err = anyhow::Error::new(io).context("outer");
+        let mapped = SdkError::engine("ctx", &err, Operation::ReadQuarantine, None);
+        assert_eq!(mapped.code(), ErrorCode::PermissionDenied);
+
+        let plain = anyhow::anyhow!("boom");
+        assert_eq!(
+            SdkError::engine("ctx", &plain, Operation::ReadQuarantine, None).code(),
+            ErrorCode::Engine
+        );
+    }
+
+    #[test]
+    fn refusal_and_operation_serialise_snake_case() {
+        assert_eq!(
+            serde_json::to_value(Refusal::SystemDirectory).unwrap(),
+            "system_directory"
+        );
+        assert_eq!(
+            serde_json::to_value(Operation::ModifyHostsFile).unwrap(),
+            "modify_hosts_file"
+        );
+    }
+}

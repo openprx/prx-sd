@@ -1,0 +1,157 @@
+//! Front-end API of the PRX-SD antivirus engine.
+//!
+//! [`Sdk`] is the single entry point for the terminal UI and any later front
+//! end. It wraps the engine crates behind an async API on tokio: every call
+//! that touches the disk or the engine runs off the calling runtime thread,
+//! errors are typed ([`SdkError`]), and every public data type is
+//! serialisable with paths as [`SdkPath`].
+//!
+//! The SDK returns raw data. File names, threat names, audit records and
+//! error messages are attacker-influenced and can contain control characters,
+//! escape sequences and bidi overrides; every front end must sanitise them
+//! before display. Types that carry such text say so in their documentation.
+
+mod error;
+mod job;
+mod path;
+mod privilege;
+mod quarantine;
+mod settings;
+mod status;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+pub use error::{ErrorCode, ErrorDto, Operation, Refusal, SdkError};
+pub use job::{CancelToken, Job, JobId, JobKind};
+pub use path::SdkPath;
+pub use privilege::{Capabilities, Privilege};
+pub use quarantine::{DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreTarget};
+pub use settings::{ConfigLayout, SecretUpdate, Settings, SettingsPatch, SettingsSource};
+pub use status::{
+    ActionTaken, AlertAction, AlertQuery, AlertRecord, Dashboard, DayCount, EngineInfo, HealthWarning, Platform,
+    ServiceState, ServiceStatus, SignatureDbInfo, Verdict,
+};
+
+/// Options for [`Sdk::open`]; build with [`SdkOptions::new`], or field by
+/// field over [`SdkOptions::default`]. Non-exhaustive because later batches
+/// add options (the signature source).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SdkOptions {
+    /// Data directory, resolved by the caller (`--data-dir` or `~/.prx-sd`).
+    /// Must be absolute.
+    #[serde(with = "path::as_sdk_path")]
+    pub data_dir: PathBuf,
+}
+
+impl SdkOptions {
+    /// Options for the given data directory.
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
+    }
+}
+
+/// Locations inside the data directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DataPaths {
+    pub data_dir: SdkPath,
+    pub signatures: SdkPath,
+    pub yara: SdkPath,
+    pub quarantine: SdkPath,
+    pub audit: SdkPath,
+    pub adblock: SdkPath,
+    pub config_file: SdkPath,
+    pub pid_file: SdkPath,
+}
+
+impl DataPaths {
+    fn new(data_dir: &std::path::Path) -> Self {
+        let at = |name: &str| SdkPath::from(data_dir.join(name));
+        Self {
+            data_dir: SdkPath::from(data_dir),
+            signatures: at("signatures"),
+            yara: at("yara"),
+            quarantine: at("quarantine"),
+            audit: at("audit"),
+            adblock: at("adblock"),
+            config_file: at("config.json"),
+            pid_file: at("prx-sd.pid"),
+        }
+    }
+}
+
+/// Handle to the engine for one data directory. Cheap to clone; `Send` and
+/// `Sync`.
+#[derive(Clone)]
+pub struct Sdk {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    paths: DataPaths,
+    #[expect(dead_code, reason = "first job is start_scan in batch 1b")]
+    jobs: job::JobRegistry,
+    /// Serialises `save_settings`.
+    config_lock: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for Sdk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sdk")
+            .field("data_dir", &self.inner.paths.data_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Sdk {
+    /// Open the SDK on a data directory.
+    ///
+    /// Synchronous and cheap: no engine load, no network, nothing created on
+    /// disk. Fails with [`SdkError::InvalidInput`] only when `data_dir` is
+    /// empty or not absolute; a missing directory is reported by the methods
+    /// that need it.
+    pub fn open(opts: SdkOptions) -> Result<Self, SdkError> {
+        let SdkOptions { data_dir } = opts;
+        if data_dir.as_os_str().is_empty() {
+            return Err(SdkError::invalid("data_dir", "empty"));
+        }
+        if !data_dir.is_absolute() {
+            return Err(SdkError::invalid("data_dir", "not an absolute path"));
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                paths: DataPaths::new(&data_dir),
+                jobs: job::JobRegistry::default(),
+                config_lock: tokio::sync::Mutex::new(()),
+            }),
+        })
+    }
+
+    /// Locations inside the data directory.
+    pub fn data_paths(&self) -> &DataPaths {
+        &self.inner.paths
+    }
+
+    /// Privilege of the current process. Synchronous and cheap.
+    pub fn privilege(&self) -> Privilege {
+        privilege::current()
+    }
+}
+
+/// Run blocking work off the runtime thread.
+async fn blocking<T, F>(f: F) -> Result<T, SdkError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, SdkError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| SdkError::Engine {
+        context: "blocking task".to_string(),
+        message: e.to_string(),
+    })?
+}

@@ -1,0 +1,31 @@
+[package]
+name = "prx-sd-sdk"
+description = "Front-end API of the PRX-SD antivirus engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prx-sd-core = { workspace = true }
+prx-sd-signatures = { workspace = true }
+prx-sd-quarantine = { workspace = true }
+prx-sd-remediation = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+walkdir = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["fs", "signal", "user"] }
+
+[lints]
+workspace = true

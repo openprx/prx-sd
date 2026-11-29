@@ -1,0 +1,266 @@
+//! Quarantine through the SDK.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use prx_sd_sdk::{QuarantineId, Refusal, RestoreTarget, Sdk, SdkError};
+
+mod common;
+
+const PAYLOAD: &[u8] = b"X5O!P%@AP-like test payload";
+
+/// Quarantine a new file named `name` in the temporary directory.
+#[allow(clippy::unwrap_used)]
+async fn add(sdk: &Sdk, dir: &Path, name: &str) -> (QuarantineId, PathBuf) {
+    let file = dir.join(name);
+    common::write(&file, PAYLOAD);
+    let id = sdk.quarantine_add(&file, "Test.Threat").await.unwrap();
+    (id, file)
+}
+
+#[tokio::test]
+async fn read_only_calls_do_not_create_vault() {
+    let (_tmp, sdk) = common::sdk();
+    let vault = sdk.data_paths().quarantine.as_path().to_path_buf();
+
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
+    assert_eq!(sdk.quarantine_stats().await.unwrap().count, 0);
+    assert!(matches!(
+        sdk.quarantine_resolve("abcd").await,
+        Err(SdkError::NotFound { .. })
+    ));
+    assert!(sdk.engine_info().await.unwrap().quarantine.is_none());
+    sdk.dashboard().await.unwrap();
+    sdk.capabilities().await;
+    assert!(!vault.exists(), "read-only calls created the vault");
+
+    // First-run setup creates an empty vault directory without a key; reading
+    // it must not create the key or the metadata directory either.
+    fs::create_dir(&vault).unwrap();
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
+    assert_eq!(sdk.engine_info().await.unwrap().quarantine.map(|s| s.count), Some(0));
+    assert!(!vault.join(".key").exists());
+    assert!(!vault.join("meta").exists());
+}
+
+#[tokio::test]
+async fn list_stats_and_entry_fields() {
+    let (tmp, sdk) = common::sdk();
+    let (id, original) = add(&sdk, tmp.path(), "a.bin").await;
+    assert!(!original.exists());
+    let entries = sdk.quarantine_list().await.unwrap();
+    let [entry] = entries.as_slice() else {
+        panic!("expected one entry, got {entries:?}");
+    };
+    assert_eq!(entry.id, id);
+    assert_eq!(entry.original_path.as_path(), original);
+    assert_eq!(entry.threat_name, "Test.Threat");
+    assert_eq!(entry.size, u64::try_from(PAYLOAD.len()).unwrap());
+    assert_eq!(entry.sha256.len(), 64);
+    let stats = sdk.quarantine_stats().await.unwrap();
+    assert_eq!((stats.count, stats.total_size), (1, entry.size));
+}
+
+#[tokio::test]
+async fn restore_refuses_existing_target_without_overwrite() {
+    let (tmp, sdk) = common::sdk();
+    let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    let target = tmp.path().join("existing.txt");
+    common::write(&target, b"keep");
+
+    let err = sdk
+        .quarantine_restore(id, RestoreTarget::Path(target.clone()), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::AlreadyExists { .. }), "{err:?}");
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 1, "entry must stay");
+
+    let written = sdk
+        .quarantine_restore(id, RestoreTarget::Path(target.clone()), true)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(written.as_path()).unwrap(), PAYLOAD);
+}
+
+#[tokio::test]
+async fn restore_refuses_parent_dir_component() {
+    let (tmp, sdk) = common::sdk();
+    let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    let target = tmp.path().join("sub").join("..").join("escape.bin");
+    let err = sdk
+        .quarantine_restore(id, RestoreTarget::Path(target.clone()), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::Refused {
+                reason: Refusal::ParentDirComponent,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(!tmp.path().join("escape.bin").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_refuses_system_directory() {
+    let (tmp, sdk) = common::sdk();
+    let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    for target in ["/etc/passwd", "/private/etc/passwd", "/root/.ssh/authorized_keys"] {
+        let err = sdk
+            .quarantine_restore(id, RestoreTarget::Path(PathBuf::from(target)), true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SdkError::Refused {
+                    reason: Refusal::SystemDirectory,
+                    ..
+                }
+            ),
+            "{target}: {err:?}"
+        );
+    }
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn restore_deletes_entry_after_success() {
+    let (tmp, sdk) = common::sdk();
+    let (id, original) = add(&sdk, tmp.path(), "a.bin").await;
+    let written = sdk
+        .quarantine_restore(id, RestoreTarget::Original, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        written.as_path(),
+        original.parent().unwrap().canonicalize().unwrap().join("a.bin")
+    );
+    assert_eq!(fs::read(&original).unwrap(), PAYLOAD);
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
+    assert!(matches!(
+        sdk.quarantine_restore(id, RestoreTarget::Original, false).await,
+        Err(SdkError::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn restore_creates_missing_parent_directories() {
+    let (tmp, sdk) = common::sdk();
+    let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    let target = tmp.path().join("x").join("y").join("z.bin");
+    sdk.quarantine_restore(id, RestoreTarget::Path(target.clone()), false)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), PAYLOAD);
+}
+
+#[tokio::test]
+async fn resolve_prefix_ambiguous_and_not_found() {
+    let (tmp, sdk) = common::sdk();
+    let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
+
+    // Full id and unique prefix.
+    let full = id.to_string();
+    assert_eq!(sdk.quarantine_resolve(&full).await.unwrap(), id);
+    assert_eq!(sdk.quarantine_resolve(full.get(..8).unwrap()).await.unwrap(), id);
+
+    // A second entry sharing the first eight digits: copy the metadata under
+    // a crafted id.
+    let first8 = full.get(..8).unwrap();
+    let last = full.chars().last().unwrap();
+    let twin_last = if last == '0' { '1' } else { '0' };
+    let twin = format!("{}{twin_last}", full.get(..35).unwrap());
+    assert_ne!(twin, full);
+    let meta_dir = sdk.data_paths().quarantine.as_path().join("meta");
+    fs::copy(
+        meta_dir.join(format!("{full}.json")),
+        meta_dir.join(format!("{twin}.json")),
+    )
+    .unwrap();
+
+    match sdk.quarantine_resolve(first8).await {
+        Err(SdkError::Ambiguous { matches, .. }) => assert_eq!(matches, 2),
+        other => panic!("expected Ambiguous, got {other:?}"),
+    }
+    assert_eq!(sdk.quarantine_resolve(&full).await.unwrap(), id);
+
+    // A prefix matching neither.
+    let first = full.chars().next().unwrap();
+    let other = if first == 'f' { "0000" } else { "ffff" };
+    assert!(matches!(
+        sdk.quarantine_resolve(other).await,
+        Err(SdkError::NotFound { .. })
+    ));
+    // Too short and not hexadecimal.
+    assert!(matches!(
+        sdk.quarantine_resolve("abc").await,
+        Err(SdkError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        sdk.quarantine_resolve("not-hex!").await,
+        Err(SdkError::InvalidInput { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn quarantine_add_refuses_symlink() {
+    let (tmp, sdk) = common::sdk();
+    let victim = tmp.path().join("victim.bin");
+    common::write(&victim, PAYLOAD);
+    let link = tmp.path().join("link.bin");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+    let err = sdk.quarantine_add(&link, "Test").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::Refused {
+                reason: Refusal::Symlink,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(victim.exists());
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+    let err = sdk.quarantine_add(tmp.path(), "Test").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::Refused {
+                reason: Refusal::NotARegularFile,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let err = sdk
+        .quarantine_add(&tmp.path().join("missing"), "Test")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::NotFound { .. }), "{err:?}");
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn delete_and_delete_all() {
+    let (tmp, sdk) = common::sdk();
+    let (a, _) = add(&sdk, tmp.path(), "a.bin").await;
+    add(&sdk, tmp.path(), "b.bin").await;
+    add(&sdk, tmp.path(), "c.bin").await;
+
+    sdk.quarantine_delete(a).await.unwrap();
+    assert!(matches!(sdk.quarantine_delete(a).await, Err(SdkError::NotFound { .. })));
+    let report = sdk.quarantine_delete_all().await.unwrap();
+    assert_eq!(report.deleted, 2);
+    assert_eq!(report.failed.len(), 0);
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
+}

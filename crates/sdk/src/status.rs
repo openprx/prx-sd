@@ -1,0 +1,671 @@
+//! Engine information, service status, alert history and the dashboard.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use prx_sd_remediation::audit::AuditLogger;
+use prx_sd_remediation::{PersistenceType, RemediationAction, RemediationResult, ThreatAuditRecord};
+use prx_sd_signatures::SignatureDatabase;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Operation, SdkError};
+use crate::path::SdkPath;
+use crate::privilege::{Privilege, can_write};
+use crate::quarantine::{QuarantineStats, stats_if_exists};
+use crate::{DataPaths, Sdk, blocking};
+
+/// Signatures older than this many days raise [`HealthWarning::SignaturesStale`].
+const STALE_AFTER_DAYS: u64 = 7;
+/// Default and maximum number of records from [`Sdk::alert_history`].
+const ALERT_LIMIT_DEFAULT: u32 = 500;
+const ALERT_LIMIT_MAX: u32 = 5_000;
+/// Default window of [`Sdk::alert_history`] and the dashboard, in days.
+const ALERT_WINDOW_DAYS: i64 = 30;
+const RECENT_THREATS: usize = 10;
+const DAYS_IN_CHART: i64 = 7;
+
+/// Verdict of a scan or a threat record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Clean,
+    Suspicious,
+    Malicious,
+}
+
+impl Verdict {
+    /// Map the free-text level of an audit record. Records exist only for
+    /// threats, so an unknown level counts as suspicious.
+    fn from_audit_level(level: &str) -> Self {
+        match level.to_ascii_lowercase().as_str() {
+            "malicious" => Self::Malicious,
+            "clean" => Self::Clean,
+            _ => Self::Suspicious,
+        }
+    }
+}
+
+/// Operating system and architecture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Platform {
+    pub os: String,
+    pub arch: String,
+}
+
+/// Summary of the hash signature database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SignatureDbInfo {
+    pub version: u64,
+    pub sha256_count: u64,
+    pub md5_count: u64,
+    pub last_update: Option<DateTime<Utc>>,
+}
+
+/// Engine and data directory summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct EngineInfo {
+    pub version: String,
+    pub data_dir: SdkPath,
+    /// `None` when `signatures/` does not exist.
+    pub signature_db: Option<SignatureDbInfo>,
+    /// Commit of the installed signature set (`signatures/commit_sha`).
+    /// Untrusted text: sanitise before display.
+    pub signatures_commit: Option<String>,
+    /// `.yar` and `.yara` files under `yara/`.
+    pub yara_rule_files: u64,
+    /// `None` when the vault directory does not exist.
+    pub quarantine: Option<QuarantineStats>,
+    pub platform: Platform,
+    pub privilege: Privilege,
+}
+
+/// Condition the status screen should point out.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HealthWarning {
+    /// No signature update has been installed (`signatures/commit_sha` absent).
+    SignaturesNeverUpdated,
+    /// The installed signature set is older than seven days.
+    SignaturesStale {
+        days: u64,
+    },
+    NoYaraRules,
+    SignatureDbUnreadable,
+    ServiceNotDetected,
+    StalePidFile {
+        pid: u32,
+    },
+    DataDirNotWritable,
+    QuarantineUnreadable,
+}
+
+/// State of the background service, from its PID file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ServiceState {
+    Running { pid: u32, since: Option<DateTime<Utc>> },
+    StalePidFile { pid: u32 },
+    NotDetected,
+}
+
+/// Service status. Only `sd daemon` writes the PID file; a running
+/// `sd monitor` shows as [`ServiceState::NotDetected`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ServiceStatus {
+    pub pid_file: SdkPath,
+    pub state: ServiceState,
+}
+
+/// Query for [`Sdk::alert_history`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertQuery {
+    /// First day (UTC), inclusive; default 30 days before `until`.
+    pub since: Option<NaiveDate>,
+    /// Last day (UTC), inclusive; default today.
+    pub until: Option<NaiveDate>,
+    /// Maximum records (1 to 5 000; default 500).
+    pub limit: u32,
+}
+
+impl Default for AlertQuery {
+    fn default() -> Self {
+        Self {
+            since: None,
+            until: None,
+            limit: ALERT_LIMIT_DEFAULT,
+        }
+    }
+}
+
+/// What was done about a threat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ActionTaken {
+    ReportOnly,
+    Quarantined { quarantine_id: String },
+    Blocked,
+    ProcessKilled { pid: u32, name: String },
+    PersistenceCleaned { persistence_type: String, detail: String },
+    Deleted,
+    NetworkIsolated,
+    AddedToBlocklist,
+    Whitelisted,
+}
+
+/// One remediation step of an [`AlertRecord`].
+///
+/// Untrusted text: sanitise before display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AlertAction {
+    pub action: ActionTaken,
+    pub success: bool,
+    pub error: Option<String>,
+    pub timestamp: DateTime<Utc>,
+    pub requires_reboot: bool,
+}
+
+/// A threat record from the audit log.
+///
+/// Untrusted text: sanitise before display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AlertRecord {
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    pub file_path: SdkPath,
+    pub threat_name: String,
+    pub verdict: Verdict,
+    pub detection: String,
+    pub actions: Vec<AlertAction>,
+    pub hostname: String,
+}
+
+/// Threat records on one day (UTC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DayCount {
+    pub date: NaiveDate,
+    pub count: u64,
+}
+
+/// Everything the status screen shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Dashboard {
+    pub engine: EngineInfo,
+    pub service: ServiceStatus,
+    /// Newest ten threat records of the last 30 days.
+    pub recent_threats: Vec<AlertRecord>,
+    /// Threat records per day for the last seven days, oldest first,
+    /// zero-filled.
+    pub threat_records_by_day: Vec<DayCount>,
+    pub adblock_enabled: bool,
+    pub health: Vec<HealthWarning>,
+}
+
+// ---------------------------------------------------------------------------
+// Engine info
+// ---------------------------------------------------------------------------
+
+/// Engine info plus the errors that `engine_info` reports and the dashboard
+/// turns into warnings.
+struct EngineProbe {
+    info: EngineInfo,
+    signature_error: Option<SdkError>,
+    quarantine_error: Option<SdkError>,
+    /// Modification time of `signatures/commit_sha`.
+    commit_written: Option<DateTime<Utc>>,
+}
+
+fn signature_db_info(dir: &Path) -> Result<Option<SignatureDbInfo>, SdkError> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SdkError::io(
+                "failed to inspect signatures",
+                e,
+                Operation::ReadDataDir,
+                Some(dir),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let corrupt = |e: &anyhow::Error| match SdkError::engine("signature database", e, Operation::ReadDataDir, Some(dir))
+    {
+        denied @ SdkError::PermissionDenied { .. } => denied,
+        _ => SdkError::Corrupt {
+            what: "signature database",
+            detail: format!("{e:#}"),
+        },
+    };
+    let db = SignatureDatabase::open(dir).map_err(|e| corrupt(&e))?;
+    let stats = db.get_stats().map_err(|e| corrupt(&e))?;
+    Ok(Some(SignatureDbInfo {
+        version: stats.version,
+        sha256_count: stats.hash_count,
+        md5_count: stats.md5_count,
+        last_update: stats.last_update.and_then(|ts| DateTime::from_timestamp(ts, 0)),
+    }))
+}
+
+fn read_commit(dir: &Path) -> (Option<String>, Option<DateTime<Utc>>) {
+    let file = dir.join("commit_sha");
+    let commit = fs::read_to_string(&file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let written = commit
+        .as_ref()
+        .and_then(|_| fs::metadata(&file).ok())
+        .and_then(|m| m.modified().ok())
+        .map(DateTime::<Utc>::from);
+    (commit, written)
+}
+
+fn count_yara_files(dir: &Path) -> u64 {
+    let count = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_type().is_file()
+                && e.path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara"))
+        })
+        .count();
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+fn probe_engine(paths: &DataPaths, privilege: Privilege) -> EngineProbe {
+    let (signature_db, signature_error) = match signature_db_info(paths.signatures.as_path()) {
+        Ok(info) => (info, None),
+        Err(e) => (None, Some(e)),
+    };
+    let (quarantine, quarantine_error) = match stats_if_exists(paths.quarantine.as_path()) {
+        Ok(stats) => (stats, None),
+        Err(e) => (None, Some(e)),
+    };
+    let (signatures_commit, commit_written) = read_commit(paths.signatures.as_path());
+    EngineProbe {
+        info: EngineInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            data_dir: paths.data_dir.clone(),
+            signature_db,
+            signatures_commit,
+            yara_rule_files: count_yara_files(paths.yara.as_path()),
+            quarantine,
+            platform: Platform {
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+            },
+            privilege,
+        },
+        signature_error,
+        quarantine_error,
+        commit_written,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service status
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_alive(pid: u32) -> bool {
+    use nix::errno::Errno;
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    // Signal 0 checks existence; EPERM means it exists under another user.
+    matches!(kill(Pid::from_raw(raw), None), Ok(()) | Err(Errno::EPERM))
+}
+
+fn read_service_status(pid_file: &Path) -> Result<ServiceStatus, SdkError> {
+    let status = |state| ServiceStatus {
+        pid_file: SdkPath::from(pid_file),
+        state,
+    };
+    let text = match fs::read_to_string(pid_file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(status(ServiceState::NotDetected)),
+        Err(e) => {
+            return Err(SdkError::io(
+                "failed to read PID file",
+                e,
+                Operation::ReadDataDir,
+                Some(pid_file),
+            ));
+        }
+    };
+    // PID 0 and values beyond i32 would address process groups or nothing.
+    let pid = match text.trim().parse::<u32>() {
+        Ok(pid) if pid > 0 && i32::try_from(pid).is_ok() => pid,
+        _ => {
+            tracing::warn!(path = %pid_file.display(), "PID file does not hold a valid PID");
+            return Ok(status(ServiceState::NotDetected));
+        }
+    };
+    #[cfg(unix)]
+    {
+        if process_alive(pid) {
+            let since = fs::metadata(pid_file)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(DateTime::<Utc>::from);
+            Ok(status(ServiceState::Running { pid, since }))
+        } else {
+            Ok(status(ServiceState::StalePidFile { pid }))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // No liveness check on this platform in this version.
+        let _ = pid;
+        Ok(status(ServiceState::NotDetected))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alerts
+// ---------------------------------------------------------------------------
+
+fn action_from(result: RemediationResult) -> AlertAction {
+    let action = match result.action {
+        RemediationAction::ReportOnly => ActionTaken::ReportOnly,
+        RemediationAction::Quarantined { quarantine_id } => ActionTaken::Quarantined { quarantine_id },
+        RemediationAction::Blocked => ActionTaken::Blocked,
+        RemediationAction::ProcessKilled { pid, name } => ActionTaken::ProcessKilled { pid, name },
+        RemediationAction::PersistenceCleaned {
+            persistence_type,
+            detail,
+        } => ActionTaken::PersistenceCleaned {
+            persistence_type: persistence_name(&persistence_type).to_string(),
+            detail,
+        },
+        RemediationAction::Deleted => ActionTaken::Deleted,
+        RemediationAction::NetworkIsolated => ActionTaken::NetworkIsolated,
+        RemediationAction::AddedToBlocklist => ActionTaken::AddedToBlocklist,
+        RemediationAction::Whitelisted => ActionTaken::Whitelisted,
+    };
+    AlertAction {
+        action,
+        success: result.success,
+        error: result.error,
+        timestamp: result.timestamp,
+        requires_reboot: result.requires_reboot,
+    }
+}
+
+const fn persistence_name(kind: &PersistenceType) -> &'static str {
+    match kind {
+        PersistenceType::Crontab => "crontab",
+        PersistenceType::SystemdService => "systemd_service",
+        PersistenceType::SystemdTimer => "systemd_timer",
+        PersistenceType::BashProfile => "bash_profile",
+        PersistenceType::InitScript => "init_script",
+        PersistenceType::AuthorizedKeys => "authorized_keys",
+        PersistenceType::LdPreload => "ld_preload",
+        PersistenceType::LaunchAgent => "launch_agent",
+        PersistenceType::LaunchDaemon => "launch_daemon",
+        PersistenceType::LoginItem => "login_item",
+        PersistenceType::RegistryRun => "registry_run",
+        PersistenceType::ScheduledTask => "scheduled_task",
+        PersistenceType::Service => "service",
+        PersistenceType::StartupFolder => "startup_folder",
+        PersistenceType::CronJob => "cron_job",
+        PersistenceType::ShellRc => "shell_rc",
+    }
+}
+
+fn record_from(r: ThreatAuditRecord) -> AlertRecord {
+    AlertRecord {
+        id: r.id,
+        timestamp: r.timestamp,
+        file_path: SdkPath::from(std::path::PathBuf::from(r.file_path)),
+        threat_name: r.threat_name,
+        verdict: Verdict::from_audit_level(&r.threat_level),
+        detection: r.detection_type,
+        actions: r.actions_taken.into_iter().map(action_from).collect(),
+        hostname: r.hostname,
+    }
+}
+
+/// Earliest day that has an `audit-YYYY-MM-DD.jsonl` file.
+fn earliest_audit_day(dir: &Path) -> Result<Option<NaiveDate>, SdkError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| SdkError::io("failed to read audit log", e, Operation::ReadDataDir, Some(dir)))?;
+    Ok(entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name = name.to_str()?;
+            let day = name.strip_prefix("audit-")?.strip_suffix(".jsonl")?;
+            NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+        })
+        .min())
+}
+
+/// Threat records between two days (inclusive), newest first, unbounded.
+fn read_alerts(dir: &Path, since: NaiveDate, until: NaiveDate) -> Result<Vec<AlertRecord>, SdkError> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(SdkError::io(
+                "failed to inspect audit log",
+                e,
+                Operation::ReadDataDir,
+                Some(dir),
+            ));
+        }
+        Ok(_) => {}
+    }
+    // Start at the first day that has a file, so an old `since` does not
+    // walk through days that cannot have records.
+    let Some(first) = earliest_audit_day(dir)? else {
+        return Ok(Vec::new());
+    };
+    let since = since.max(first);
+    if since > until {
+        return Ok(Vec::new());
+    }
+    let logger = AuditLogger::new(dir.to_path_buf())
+        .map_err(|e| SdkError::engine("failed to open audit log", &e, Operation::ReadDataDir, Some(dir)))?;
+    let records = logger
+        .query(since, until)
+        .map_err(|e| SdkError::engine("failed to read audit log", &e, Operation::ReadDataDir, Some(dir)))?;
+    let mut alerts: Vec<AlertRecord> = records.into_iter().map(record_from).collect();
+    alerts.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+    Ok(alerts)
+}
+
+fn alert_window(q: &AlertQuery, today: NaiveDate) -> Result<(NaiveDate, NaiveDate, usize), SdkError> {
+    if q.limit == 0 {
+        return Err(SdkError::invalid("limit", "must be at least 1"));
+    }
+    let until = q.until.unwrap_or(today);
+    let since = q.since.unwrap_or_else(|| {
+        until
+            .checked_sub_signed(Duration::days(ALERT_WINDOW_DAYS))
+            .unwrap_or(NaiveDate::MIN)
+    });
+    if since > until {
+        return Err(SdkError::invalid("since", "after until"));
+    }
+    let limit = usize::try_from(q.limit.min(ALERT_LIMIT_MAX)).unwrap_or(usize::MAX);
+    Ok((since, until, limit))
+}
+
+fn count_by_day(alerts: &[AlertRecord], today: NaiveDate) -> Vec<DayCount> {
+    (0..DAYS_IN_CHART)
+        .rev()
+        .filter_map(|back| today.checked_sub_signed(Duration::days(back)))
+        .map(|date| DayCount {
+            date,
+            count: u64::try_from(alerts.iter().filter(|a| a.timestamp.date_naive() == date).count())
+                .unwrap_or(u64::MAX),
+        })
+        .collect()
+}
+
+fn health_of(
+    probe: &EngineProbe,
+    service: &ServiceStatus,
+    data_dir_writable: bool,
+    now: DateTime<Utc>,
+) -> Vec<HealthWarning> {
+    let mut health = Vec::new();
+    if probe.signature_error.is_some() {
+        health.push(HealthWarning::SignatureDbUnreadable);
+    }
+    if probe.info.signatures_commit.is_none() {
+        health.push(HealthWarning::SignaturesNeverUpdated);
+    } else if let Some(written) = probe.commit_written {
+        let days = u64::try_from((now - written).num_days()).unwrap_or(0);
+        if days > STALE_AFTER_DAYS {
+            health.push(HealthWarning::SignaturesStale { days });
+        }
+    }
+    if probe.info.yara_rule_files == 0 {
+        health.push(HealthWarning::NoYaraRules);
+    }
+    match service.state {
+        ServiceState::NotDetected => health.push(HealthWarning::ServiceNotDetected),
+        ServiceState::StalePidFile { pid } => health.push(HealthWarning::StalePidFile { pid }),
+        ServiceState::Running { .. } => {}
+    }
+    if !data_dir_writable {
+        health.push(HealthWarning::DataDirNotWritable);
+    }
+    if probe.quarantine_error.is_some() {
+        health.push(HealthWarning::QuarantineUnreadable);
+    }
+    health
+}
+
+impl Sdk {
+    /// Engine version, signature database, rule files, quarantine summary.
+    /// Never creates the vault.
+    pub async fn engine_info(&self) -> Result<EngineInfo, SdkError> {
+        let paths = self.inner.paths.clone();
+        let privilege = self.privilege();
+        blocking(move || {
+            let probe = probe_engine(&paths, privilege);
+            match (probe.signature_error, probe.quarantine_error) {
+                (Some(e), _) | (None, Some(e)) => Err(e),
+                (None, None) => Ok(probe.info),
+            }
+        })
+        .await
+    }
+
+    /// State of the background service from its PID file.
+    pub async fn service_status(&self) -> Result<ServiceStatus, SdkError> {
+        let pid_file = self.inner.paths.pid_file.as_path().to_path_buf();
+        blocking(move || read_service_status(&pid_file)).await
+    }
+
+    /// Threat records from the audit log, newest first.
+    pub async fn alert_history(&self, q: AlertQuery) -> Result<Vec<AlertRecord>, SdkError> {
+        let dir = self.inner.paths.audit.as_path().to_path_buf();
+        let (since, until, limit) = alert_window(&q, Utc::now().date_naive())?;
+        blocking(move || {
+            let mut alerts = read_alerts(&dir, since, until)?;
+            alerts.truncate(limit);
+            Ok(alerts)
+        })
+        .await
+    }
+
+    /// Everything the status screen shows. Problems that `engine_info` would
+    /// report as errors appear here as health warnings instead.
+    pub async fn dashboard(&self) -> Result<Dashboard, SdkError> {
+        let paths = self.inner.paths.clone();
+        let privilege = self.privilege();
+        blocking(move || {
+            let now = Utc::now();
+            let today = now.date_naive();
+            let probe = probe_engine(&paths, privilege);
+            let service = read_service_status(paths.pid_file.as_path())?;
+            let since = today
+                .checked_sub_signed(Duration::days(ALERT_WINDOW_DAYS))
+                .unwrap_or(NaiveDate::MIN);
+            let alerts = read_alerts(paths.audit.as_path(), since, today)?;
+            let threat_records_by_day = count_by_day(&alerts, today);
+            let recent_threats = alerts.into_iter().take(RECENT_THREATS).collect();
+            let health = health_of(&probe, &service, can_write(paths.data_dir.as_path()), now);
+            Ok(Dashboard {
+                engine: probe.info,
+                service,
+                recent_threats,
+                threat_records_by_day,
+                adblock_enabled: paths.adblock.as_path().join("enabled").exists(),
+                health,
+            })
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verdict_from_audit_level_is_case_insensitive() {
+        assert_eq!(Verdict::from_audit_level("Malicious"), Verdict::Malicious);
+        assert_eq!(Verdict::from_audit_level("suspicious"), Verdict::Suspicious);
+        assert_eq!(Verdict::from_audit_level("CLEAN"), Verdict::Clean);
+        assert_eq!(Verdict::from_audit_level("weird"), Verdict::Suspicious);
+    }
+
+    #[test]
+    fn alert_window_defaults_and_limits() {
+        let today = NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
+        let (since, until, limit) = alert_window(&AlertQuery::default(), today).unwrap();
+        assert_eq!(until, today);
+        assert_eq!(since, NaiveDate::from_ymd_opt(2026, 3, 1).unwrap());
+        assert_eq!(limit, 500);
+
+        let q = AlertQuery {
+            limit: 1_000_000,
+            ..AlertQuery::default()
+        };
+        assert_eq!(alert_window(&q, today).unwrap().2, 5_000);
+
+        let q = AlertQuery {
+            limit: 0,
+            ..AlertQuery::default()
+        };
+        assert!(matches!(alert_window(&q, today), Err(SdkError::InvalidInput { .. })));
+
+        let q = AlertQuery {
+            since: Some(today),
+            until: today.pred_opt(),
+            limit: 1,
+        };
+        assert!(matches!(alert_window(&q, today), Err(SdkError::InvalidInput { .. })));
+    }
+
+    #[test]
+    fn health_warning_serialises_tagged() {
+        let json = serde_json::to_value(HealthWarning::SignaturesStale { days: 9 }).unwrap();
+        assert_eq!(json, serde_json::json!({"type": "signatures_stale", "days": 9}));
+    }
+}

@@ -1,0 +1,539 @@
+//! Scan settings in `config.json`.
+//!
+//! The file has two layouts today: `first_run_setup` writes a flat serialised
+//! `ScanConfig` at top level, while `sd config set` writes nested keys such as
+//! `scan.max_file_size` (and `scan.threads` for the thread count). Reading
+//! prefers top-level keys, falls back to the nested `scan` object, then to the
+//! defaults. Writing patches the existing document: every key that is not
+//! patched, known or not, keeps its value.
+
+use std::fs;
+use std::io::{self, Write};
+use std::net::IpAddr;
+use std::path::Path;
+
+use prx_sd_core::ScanConfig;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::error::{Operation, SdkError};
+use crate::path::SdkPath;
+use crate::{Sdk, blocking};
+
+const KIB: u64 = 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+const MAX_EXCLUDES: usize = 1_000;
+const MAX_EXCLUDE_LEN: usize = 4_096;
+const MAX_URL_LEN: usize = 2_048;
+const MAX_KEY_LEN: usize = 256;
+
+/// Layout of `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ConfigLayout {
+    /// Settings at top level (written by first-run setup and by the SDK).
+    Flat,
+    /// Settings only in the nested `scan` object (written by `sd config set`).
+    Nested,
+    /// Both.
+    Mixed,
+    /// No config file.
+    Absent,
+}
+
+/// Where the settings came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SettingsSource {
+    pub file: SdkPath,
+    pub exists: bool,
+    pub layout: ConfigLayout,
+}
+
+/// Effective scan settings. The `VirusTotal` key itself is never returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Settings {
+    pub max_file_size: u64,
+    pub scan_threads: u32,
+    pub timeout_per_file_ms: u64,
+    pub heuristic_threshold: u32,
+    pub scan_archives: bool,
+    pub max_archive_depth: u32,
+    /// Untrusted text: sanitise before display.
+    pub exclude_paths: Vec<String>,
+    /// Untrusted text: sanitise before display.
+    pub update_server_url: Option<String>,
+    pub vt_api_key_set: bool,
+    pub source: SettingsSource,
+}
+
+/// Change to the `VirusTotal` API key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretUpdate {
+    Set(String),
+    Clear,
+}
+
+impl std::fmt::Debug for SecretUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Set(_) => f.write_str("Set(<redacted>)"),
+            Self::Clear => f.write_str("Clear"),
+        }
+    }
+}
+
+/// Fields to change; `None` leaves a field unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsPatch {
+    pub max_file_size: Option<u64>,
+    pub scan_threads: Option<u32>,
+    pub timeout_per_file_ms: Option<u64>,
+    pub heuristic_threshold: Option<u32>,
+    pub scan_archives: Option<bool>,
+    pub max_archive_depth: Option<u32>,
+    pub exclude_paths: Option<Vec<String>>,
+    /// `Some(None)` removes the custom update server.
+    pub update_server_url: Option<Option<String>>,
+    pub vt_api_key: Option<SecretUpdate>,
+}
+
+/// A setting as stored: its top-level key and its key in the nested `scan`
+/// object, if it has one.
+struct Field {
+    flat: &'static str,
+    nested: Option<&'static str>,
+}
+
+const MAX_FILE_SIZE: Field = Field {
+    flat: "max_file_size",
+    nested: Some("max_file_size"),
+};
+const SCAN_THREADS: Field = Field {
+    flat: "scan_threads",
+    nested: Some("threads"),
+};
+const TIMEOUT: Field = Field {
+    flat: "timeout_per_file_ms",
+    nested: Some("timeout_per_file_ms"),
+};
+const HEURISTIC: Field = Field {
+    flat: "heuristic_threshold",
+    nested: Some("heuristic_threshold"),
+};
+const ARCHIVES: Field = Field {
+    flat: "scan_archives",
+    nested: Some("scan_archives"),
+};
+const ARCHIVE_DEPTH: Field = Field {
+    flat: "max_archive_depth",
+    nested: Some("max_archive_depth"),
+};
+const EXCLUDES: Field = Field {
+    flat: "exclude_paths",
+    nested: Some("exclude_paths"),
+};
+const VT_KEY: Field = Field {
+    flat: "vt_api_key",
+    nested: Some("vt_api_key"),
+};
+const UPDATE_URL: Field = Field {
+    flat: "update_server_url",
+    nested: None,
+};
+
+const SCAN_FIELDS: [&Field; 8] = [
+    &MAX_FILE_SIZE,
+    &SCAN_THREADS,
+    &TIMEOUT,
+    &HEURISTIC,
+    &ARCHIVES,
+    &ARCHIVE_DEPTH,
+    &EXCLUDES,
+    &VT_KEY,
+];
+
+fn nested(doc: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    doc.get("scan").and_then(Value::as_object)
+}
+
+/// The stored value of a field: top level first, then nested; `null` counts
+/// as absent.
+fn lookup<'a>(doc: &'a Map<String, Value>, field: &Field) -> Option<&'a Value> {
+    let flat = doc.get(field.flat).filter(|v| !v.is_null());
+    flat.or_else(|| {
+        field
+            .nested
+            .and_then(|key| nested(doc)?.get(key))
+            .filter(|v| !v.is_null())
+    })
+}
+
+fn typed<T: serde::de::DeserializeOwned>(doc: &Map<String, Value>, field: &Field, default: T) -> T {
+    match lookup(doc, field) {
+        None => default,
+        Some(value) => serde_json::from_value(value.clone()).unwrap_or_else(|e| {
+            tracing::warn!(key = field.flat, error = %e, "ignoring config value of the wrong type");
+            default
+        }),
+    }
+}
+
+fn layout_of(doc: &Map<String, Value>) -> ConfigLayout {
+    let flat = SCAN_FIELDS
+        .iter()
+        .any(|f| doc.get(f.flat).is_some_and(|v| !v.is_null()));
+    let nested = nested(doc).is_some_and(|scan| {
+        SCAN_FIELDS
+            .iter()
+            .filter_map(|f| f.nested)
+            .any(|key| scan.get(key).is_some_and(|v| !v.is_null()))
+    });
+    match (flat, nested) {
+        (false, true) => ConfigLayout::Nested,
+        (true, true) => ConfigLayout::Mixed,
+        _ => ConfigLayout::Flat,
+    }
+}
+
+fn settings_from(doc: &Map<String, Value>, file: &Path, exists: bool) -> Settings {
+    let defaults = ScanConfig::default();
+    let default_threads = u32::try_from(defaults.scan_threads).unwrap_or(u32::MAX);
+    let vt_key: String = typed(doc, &VT_KEY, String::new());
+    Settings {
+        max_file_size: typed(doc, &MAX_FILE_SIZE, defaults.max_file_size),
+        scan_threads: typed(doc, &SCAN_THREADS, default_threads),
+        timeout_per_file_ms: typed(doc, &TIMEOUT, defaults.timeout_per_file_ms),
+        heuristic_threshold: typed(doc, &HEURISTIC, defaults.heuristic_threshold),
+        scan_archives: typed(doc, &ARCHIVES, defaults.scan_archives),
+        max_archive_depth: typed(doc, &ARCHIVE_DEPTH, defaults.max_archive_depth),
+        exclude_paths: typed(doc, &EXCLUDES, defaults.exclude_paths),
+        update_server_url: typed(doc, &UPDATE_URL, None),
+        vt_api_key_set: !vt_key.is_empty(),
+        source: SettingsSource {
+            file: SdkPath::from(file),
+            exists,
+            layout: if exists { layout_of(doc) } else { ConfigLayout::Absent },
+        },
+    }
+}
+
+/// The parsed document, or `None` when the file does not exist.
+fn load(file: &Path) -> Result<Option<Map<String, Value>>, SdkError> {
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SdkError::io(
+                "failed to read config",
+                e,
+                Operation::ReadDataDir,
+                Some(file),
+            ));
+        }
+    };
+    let value: Value = serde_json::from_str(&text).map_err(|e| SdkError::Corrupt {
+        what: "config.json",
+        detail: e.to_string(),
+    })?;
+    match value {
+        Value::Object(map) => Ok(Some(map)),
+        _ => Err(SdkError::Corrupt {
+            what: "config.json",
+            detail: "top level is not a JSON object".to_string(),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+fn check_range<T: PartialOrd + std::fmt::Display + Copy>(
+    field: &'static str,
+    value: T,
+    min: T,
+    max: T,
+) -> Result<(), SdkError> {
+    if value < min || value > max {
+        return Err(SdkError::invalid(field, format!("must be between {min} and {max}")));
+    }
+    Ok(())
+}
+
+fn validate_excludes(excludes: &[String]) -> Result<(), SdkError> {
+    if excludes.len() > MAX_EXCLUDES {
+        return Err(SdkError::invalid(
+            "exclude_paths",
+            format!("at most {MAX_EXCLUDES} entries"),
+        ));
+    }
+    for entry in excludes {
+        if entry.is_empty() {
+            return Err(SdkError::invalid("exclude_paths", "entries must not be empty"));
+        }
+        if entry.len() > MAX_EXCLUDE_LEN {
+            return Err(SdkError::invalid(
+                "exclude_paths",
+                format!("entries are at most {MAX_EXCLUDE_LEN} bytes"),
+            ));
+        }
+        if entry.contains('\0') {
+            return Err(SdkError::invalid("exclude_paths", "entries must not contain NUL"));
+        }
+    }
+    Ok(())
+}
+
+fn is_loopback(host: &str) -> bool {
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_url(url: &str) -> Result<(), SdkError> {
+    const FIELD: &str = "update_server_url";
+    if url.len() > MAX_URL_LEN {
+        return Err(SdkError::invalid(FIELD, format!("at most {MAX_URL_LEN} bytes")));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|e| SdkError::invalid(FIELD, e.to_string()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SdkError::invalid(FIELD, "must not contain user information"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| SdkError::invalid(FIELD, "has no host"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback(host) => Ok(()),
+        "http" => Err(SdkError::invalid(
+            FIELD,
+            "plain http is allowed only for loopback hosts",
+        )),
+        _ => Err(SdkError::invalid(FIELD, "must use https")),
+    }
+}
+
+fn validate_key(key: &str) -> Result<(), SdkError> {
+    if key.is_empty() || key.len() > MAX_KEY_LEN || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(SdkError::invalid(
+            "vt_api_key",
+            format!("must be 1 to {MAX_KEY_LEN} printable ASCII characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate(patch: &SettingsPatch) -> Result<(), SdkError> {
+    if let Some(v) = patch.heuristic_threshold {
+        check_range("heuristic_threshold", v, 0, 100)?;
+    }
+    if let Some(v) = patch.scan_threads {
+        check_range("scan_threads", v, 1, 1024)?;
+    }
+    if let Some(v) = patch.max_archive_depth {
+        check_range("max_archive_depth", v, 0, 16)?;
+    }
+    if let Some(v) = patch.max_file_size {
+        check_range("max_file_size", v, KIB, 4 * GIB)?;
+    }
+    if let Some(v) = patch.timeout_per_file_ms {
+        check_range("timeout_per_file_ms", v, 100, 600_000)?;
+    }
+    if let Some(excludes) = &patch.exclude_paths {
+        validate_excludes(excludes)?;
+    }
+    if let Some(Some(url)) = &patch.update_server_url {
+        validate_url(url)?;
+    }
+    if let Some(SecretUpdate::Set(key)) = &patch.vt_api_key {
+        validate_key(key)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Write
+// ---------------------------------------------------------------------------
+
+/// Set a field at top level and, where the nested `scan` object already holds
+/// it, there too.
+fn put(doc: &mut Map<String, Value>, field: &Field, value: Value) {
+    if let Some(key) = field.nested
+        && let Some(scan) = doc.get_mut("scan").and_then(Value::as_object_mut)
+        && scan.contains_key(key)
+    {
+        scan.insert(key.to_string(), value.clone());
+    }
+    doc.insert(field.flat.to_string(), value);
+}
+
+fn apply(doc: &mut Map<String, Value>, patch: SettingsPatch) {
+    if let Some(v) = patch.max_file_size {
+        put(doc, &MAX_FILE_SIZE, Value::from(v));
+    }
+    if let Some(v) = patch.scan_threads {
+        put(doc, &SCAN_THREADS, Value::from(v));
+    }
+    if let Some(v) = patch.timeout_per_file_ms {
+        put(doc, &TIMEOUT, Value::from(v));
+    }
+    if let Some(v) = patch.heuristic_threshold {
+        put(doc, &HEURISTIC, Value::from(v));
+    }
+    if let Some(v) = patch.scan_archives {
+        put(doc, &ARCHIVES, Value::from(v));
+    }
+    if let Some(v) = patch.max_archive_depth {
+        put(doc, &ARCHIVE_DEPTH, Value::from(v));
+    }
+    if let Some(v) = patch.exclude_paths {
+        put(doc, &EXCLUDES, Value::from(v));
+    }
+    match patch.update_server_url {
+        Some(Some(url)) => put(doc, &UPDATE_URL, Value::from(url)),
+        // Keep the key (as null) if it was there, so the layout is unchanged.
+        Some(None) if doc.contains_key(UPDATE_URL.flat) => put(doc, &UPDATE_URL, Value::Null),
+        Some(None) | None => {}
+    }
+    match patch.vt_api_key {
+        Some(SecretUpdate::Set(key)) => put(doc, &VT_KEY, Value::from(key)),
+        // An empty key disables VirusTotal and keeps the flat layout
+        // deserialisable as `ScanConfig`.
+        Some(SecretUpdate::Clear) => put(doc, &VT_KEY, Value::from("")),
+        None => {}
+    }
+}
+
+/// A new file starts from the same document first-run setup writes.
+fn default_document(data_dir: &Path) -> Result<Map<String, Value>, SdkError> {
+    let config = ScanConfig::default()
+        .with_signatures_dir(data_dir.join("signatures"))
+        .with_yara_rules_dir(data_dir.join("yara"))
+        .with_quarantine_dir(data_dir.join("quarantine"));
+    match serde_json::to_value(config) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(SdkError::Engine {
+            context: "default config".to_string(),
+            message: "not a JSON object".to_string(),
+        }),
+        Err(e) => Err(SdkError::Engine {
+            context: "default config".to_string(),
+            message: e.to_string(),
+        }),
+    }
+}
+
+/// Write `doc` to `file` atomically: temporary file in the same directory,
+/// mode 0600 on Unix, fsync, rename.
+fn write_atomically(file: &Path, doc: &Map<String, Value>) -> Result<(), SdkError> {
+    let op = Operation::WriteDataDir;
+    let dir = file
+        .parent()
+        .ok_or_else(|| SdkError::invalid("data_dir", "has no parent"))?;
+    let json = serde_json::to_string_pretty(doc).map_err(|e| SdkError::Engine {
+        context: "serialise config".to_string(),
+        message: e.to_string(),
+    })?;
+    // `NamedTempFile` creates the file with mode 0600 on Unix.
+    let mut temp = tempfile::Builder::new()
+        .prefix(".config.json.")
+        .tempfile_in(dir)
+        .map_err(|e| SdkError::io("failed to create temporary config", e, op, Some(dir)))?;
+    temp.write_all(json.as_bytes())
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|e| SdkError::io("failed to write temporary config", e, op, Some(dir)))?;
+    temp.persist(file)
+        .map_err(|e| SdkError::io("failed to replace config", e.error, op, Some(file)))?;
+    #[cfg(unix)]
+    {
+        // Make the rename durable; failure here does not undo the write.
+        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::warn!(error = %e, "failed to sync data directory after config write");
+        }
+    }
+    Ok(())
+}
+
+fn save_blocking(data_dir: &Path, file: &Path, patch: SettingsPatch) -> Result<Settings, SdkError> {
+    validate(&patch)?;
+    let mut doc = match load(file)? {
+        Some(doc) => doc,
+        None => default_document(data_dir)?,
+    };
+    apply(&mut doc, patch);
+    fs::create_dir_all(data_dir).map_err(|e| {
+        SdkError::io(
+            "failed to create data directory",
+            e,
+            Operation::WriteDataDir,
+            Some(data_dir),
+        )
+    })?;
+    write_atomically(file, &doc)?;
+    Ok(settings_from(&doc, file, true))
+}
+
+impl Sdk {
+    /// Effective scan settings from `config.json`.
+    pub async fn settings(&self) -> Result<Settings, SdkError> {
+        let file = self.inner.paths.config_file.as_path().to_path_buf();
+        blocking(move || {
+            Ok(load(&file)?.map_or_else(
+                || settings_from(&Map::new(), &file, false),
+                |doc| settings_from(&doc, &file, true),
+            ))
+        })
+        .await
+    }
+
+    /// Validate and apply `patch` to `config.json`, keeping every other key.
+    ///
+    /// Refuses a file that is not valid JSON ([`SdkError::Corrupt`]) and never
+    /// overwrites it. The write is atomic and, on Unix, leaves the file with
+    /// mode 0600. Returns the settings after the change.
+    pub async fn save_settings(&self, patch: SettingsPatch) -> Result<Settings, SdkError> {
+        let _guard = self.inner.config_lock.lock().await;
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
+        let file = self.inner.paths.config_file.as_path().to_path_buf();
+        blocking(move || save_blocking(&data_dir, &file, patch)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validation() {
+        assert!(validate_url("https://updates.example.org/x").is_ok());
+        assert!(validate_url("http://127.0.0.1:8080/").is_ok());
+        assert!(validate_url("http://[::1]/").is_ok());
+        assert!(validate_url("http://localhost/").is_ok());
+        assert!(validate_url("http://example.org/").is_err());
+        assert!(validate_url("ftp://example.org/").is_err());
+        assert!(validate_url("https://user:pw@example.org/").is_err());
+        assert!(validate_url("https://user@example.org/").is_err());
+        assert!(validate_url(&format!("https://example.org/{}", "a".repeat(2_100))).is_err());
+        assert!(validate_url("not a url").is_err());
+    }
+
+    #[test]
+    fn key_validation() {
+        assert!(validate_key("abc123").is_ok());
+        assert!(validate_key("").is_err());
+        assert!(validate_key("has space").is_err());
+        assert!(validate_key("ctl\u{1b}").is_err());
+        assert!(validate_key(&"k".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn secret_update_debug_redacts() {
+        assert_eq!(
+            format!("{:?}", SecretUpdate::Set("hunter2".to_string())),
+            "Set(<redacted>)"
+        );
+    }
+}

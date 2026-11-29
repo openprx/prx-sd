@@ -3911,6 +3911,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "prx-sd-sdk"
+version = "0.2.3"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "nix 0.29.0",
+ "parking_lot",
+ "prx-sd-core",
+ "prx-sd-quarantine",
+ "prx-sd-remediation",
+ "prx-sd-signatures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
 name = "prx-sd-signatures"
 version = "0.2.3"
 dependencies = [

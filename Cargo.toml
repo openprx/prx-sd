@@ -12,6 +12,7 @@ members = [
     "crates/updater",
     "crates/plugins",
     "crates/cli",
+    "crates/sdk",
     "update-server",
 ]
 exclude = ["gui/src-tauri"]
