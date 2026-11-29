@@ -1,0 +1,52 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: dump
+---
+00 | PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service not detected |
+   0-1:text 1-13:accent 13-51:text 51-57:badge 57-80:text
+01 | 1 Status  2  3  4  5  6  7  8                                                  |
+   0-1:text 1-2:key_hint 2-3:text 3-9:accent 9-11:text 11-12:key_hint 12-14:text 14-15:key_hint 15-17:text 17-18:key_hint 18-20:text 20-21:key_hint 21-23:text 23-24:key_hint 24-26:text 26-27:key_hint 27-29:text 29-30:key_hint 30-80:text
+02 |┌ Status ──────────────────────────────────────────────────────────────────────┐|
+   0-2:text 2-8:accent 8-80:text
+03 |│                                                                              │|
+   0-80:text
+04 |│ Not available in this build.                                                 │|
+   0-80:text
+05 |│                                                                              │|
+   0-80:text
+06 |│                                                                              │|
+   0-80:text
+07 |│                                                                              │|
+   0-80:text
+08 |│                                                                              │|
+   0-80:text
+09 |│                                                                              │|
+   0-80:text
+10 |│                                                                              │|
+   0-80:text
+11 |│                                                                              │|
+   0-80:text
+12 |│                                                                              │|
+   0-80:text
+13 |│                                                                              │|
+   0-80:text
+14 |│                                                                              │|
+   0-80:text
+15 |│                                                                              │|
+   0-80:text
+16 |│                                                                              │|
+   0-80:text
+17 |│                                                                              │|
+   0-80:text
+18 |│                                                                              │|
+   0-80:text
+19 |│                                                                              │|
+   0-80:text
+20 |│                                                                              │|
+   0-80:text
+21 |└──────────────────────────────────────────────────────────────────────────────┘|
+   0-80:text
+22 | 1-8 Screens   [ ] Previous/next   q Quit                                       |
+   0-1:text 1-4:key_hint 4-15:text 15-18:key_hint 18-35:text 35-36:key_hint 36-80:text
+23 | Error: Permission denied: The data directory belongs to another user; run as t…|
+   0-1:text 1-7:error 7-80:text

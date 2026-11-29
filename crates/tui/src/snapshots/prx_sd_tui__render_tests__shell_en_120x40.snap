@@ -1,0 +1,43 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: "text(&draw(&en, 120, 40))"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service not detected 
+               ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
+ 1 Status      │                                                                                                       │
+ 2 Scan        │ Not available in this build.                                                                          │
+ 3 Quarantine  │                                                                                                       │
+ 4 Protection  │                                                                                                       │
+ 5 Signatures  │                                                                                                       │
+ 6 Network     │                                                                                                       │
+ 7 Settings    │                                                                                                       │
+ 8 Logs        │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   [ ] Previous/next   q Quit
