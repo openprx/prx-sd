@@ -206,6 +206,28 @@ async fn service_status_detects_stale_pid_file() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn dashboard_survives_unreadable_pid_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, sdk) = common::sdk();
+    if sdk.privilege() == prx_sd_sdk::Privilege::Root {
+        // Root reads any file; the condition cannot be produced.
+        return;
+    }
+    let pid_file = sdk.data_paths().pid_file.as_path().to_path_buf();
+    fs::write(&pid_file, std::process::id().to_string()).unwrap();
+    fs::set_permissions(&pid_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err = sdk.service_status().await.unwrap_err();
+    assert!(matches!(err, prx_sd_sdk::SdkError::PermissionDenied { .. }), "{err:?}");
+    let dash = sdk.dashboard().await.unwrap();
+    assert_eq!(dash.service.state, ServiceState::NotDetected);
+
+    fs::set_permissions(&pid_file, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 #[tokio::test]
 async fn engine_info_reports_rules_commit_and_database() {
     let (_tmp, sdk) = common::sdk();

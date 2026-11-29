@@ -594,7 +594,9 @@ impl Sdk {
     }
 
     /// Everything the status screen shows. Problems that `engine_info` would
-    /// report as errors appear here as health warnings instead.
+    /// report as errors appear here as health warnings instead, and an
+    /// unreadable PID file (the daemon writes it with mode 0600) shows as
+    /// [`ServiceState::NotDetected`]; [`Sdk::service_status`] reports it.
     pub async fn dashboard(&self) -> Result<Dashboard, SdkError> {
         let paths = self.inner.paths.clone();
         let privilege = self.privilege();
@@ -602,7 +604,13 @@ impl Sdk {
             let now = Utc::now();
             let today = now.date_naive();
             let probe = probe_engine(&paths, privilege);
-            let service = read_service_status(paths.pid_file.as_path())?;
+            let service = read_service_status(paths.pid_file.as_path()).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "service status unavailable");
+                ServiceStatus {
+                    pid_file: paths.pid_file.clone(),
+                    state: ServiceState::NotDetected,
+                }
+            });
             let since = today
                 .checked_sub_signed(Duration::days(ALERT_WINDOW_DAYS))
                 .unwrap_or(NaiveDate::MIN);
