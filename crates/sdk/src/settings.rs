@@ -70,7 +70,28 @@ pub struct Settings {
 }
 
 /// Change to the `VirusTotal` API key.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Input only: it implements `Deserialize` but deliberately not `Serialize`,
+/// so the key cannot end up in serialised logs or traces, and its `Debug`
+/// output is redacted. The same holds for [`SettingsPatch`], which carries it.
+///
+/// ```compile_fail
+/// fn needs_serialize<T: serde::Serialize>() {}
+/// needs_serialize::<prx_sd_sdk::SecretUpdate>();
+/// ```
+///
+/// ```compile_fail
+/// fn needs_serialize<T: serde::Serialize>() {}
+/// needs_serialize::<prx_sd_sdk::SettingsPatch>();
+/// ```
+///
+/// (Control: the same check compiles for an output type.)
+///
+/// ```
+/// fn needs_serialize<T: serde::Serialize>() {}
+/// needs_serialize::<prx_sd_sdk::Settings>();
+/// ```
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretUpdate {
     Set(String),
@@ -86,8 +107,9 @@ impl std::fmt::Debug for SecretUpdate {
     }
 }
 
-/// Fields to change; `None` leaves a field unchanged.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Fields to change; `None` leaves a field unchanged. Input only (no
+/// `Serialize`), because it can carry the API key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct SettingsPatch {
     pub max_file_size: Option<u64>,
     pub scan_threads: Option<u32>,
@@ -96,9 +118,22 @@ pub struct SettingsPatch {
     pub scan_archives: Option<bool>,
     pub max_archive_depth: Option<u32>,
     pub exclude_paths: Option<Vec<String>>,
-    /// `Some(None)` removes the custom update server.
+    /// `Some(None)` removes the custom update server. On the wire, an absent
+    /// field leaves it unchanged and `null` removes it.
+    #[serde(default, deserialize_with = "present_or_null")]
     pub update_server_url: Option<Option<String>>,
     pub vt_api_key: Option<SecretUpdate>,
+}
+
+/// Deserialise a field that is present (possibly `null`) as `Some(..)`; an
+/// absent field falls back to `None` through `#[serde(default)]`.
+#[allow(clippy::option_option)] // Matches the contract's `Option<Option<String>>` patch field.
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// A setting as stored: its top-level key and its key in the nested `scan`
@@ -527,6 +562,19 @@ mod tests {
         assert!(validate_key("has space").is_err());
         assert!(validate_key("ctl\u{1b}").is_err());
         assert!(validate_key(&"k".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn settings_patch_deserialises_the_secret() {
+        let patch: SettingsPatch = serde_json::from_str(r#"{"vt_api_key": {"set": "abc"}}"#).unwrap();
+        assert_eq!(patch.vt_api_key, Some(SecretUpdate::Set("abc".to_string())));
+        let patch: SettingsPatch = serde_json::from_str(r#"{"vt_api_key": "clear"}"#).unwrap();
+        assert_eq!(patch.vt_api_key, Some(SecretUpdate::Clear));
+        assert_eq!(patch.update_server_url, None);
+        let patch: SettingsPatch = serde_json::from_str(r#"{"update_server_url": null}"#).unwrap();
+        assert_eq!(patch.update_server_url, Some(None));
+        let patch: SettingsPatch = serde_json::from_str(r#"{"update_server_url": "https://u.example"}"#).unwrap();
+        assert_eq!(patch.update_server_url, Some(Some("https://u.example".to_string())));
     }
 
     #[test]

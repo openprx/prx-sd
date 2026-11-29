@@ -229,7 +229,9 @@ fn map_restore_error(err: &anyhow::Error, requested: &Path) -> SdkError {
         RestoreDenied::AlreadyExists { path } => SdkError::AlreadyExists {
             path: SdkPath::from(path.as_path()),
         },
-        RestoreDenied::NoFileName { .. } => SdkError::invalid("restore target", denied.to_string()),
+        RestoreDenied::NoFileName { .. } | RestoreDenied::RelativePath { .. } => {
+            SdkError::invalid("restore target", denied.to_string())
+        }
         _ => SdkError::Engine {
             context: "failed to restore".to_string(),
             message: denied.to_string(),
@@ -238,6 +240,12 @@ fn map_restore_error(err: &anyhow::Error, requested: &Path) -> SdkError {
 }
 
 fn add_blocking(dir: &Path, path: &Path, threat_name: &str) -> Result<QuarantineId, SdkError> {
+    // Absolute against the current directory now, without resolving links
+    // (the final component must not be a link anyway), so the stored original
+    // path never depends on a later process's current directory.
+    let absolute = std::path::absolute(path)
+        .map_err(|e| SdkError::io("failed to make path absolute", e, Operation::ReadFile, Some(path)))?;
+    let path = absolute.as_path();
     let meta = probe(path, Operation::ReadFile)?.ok_or_else(|| SdkError::NotFound {
         what: "file",
         id: path.to_string_lossy().into_owned(),
@@ -321,7 +329,9 @@ impl Sdk {
     }
 
     /// Move a regular file into the vault. Refuses symbolic links and
-    /// anything that is not a regular file.
+    /// anything that is not a regular file. A relative `path` is made absolute
+    /// against the current directory at call time, and that absolute path is
+    /// recorded as the original path.
     pub async fn quarantine_add(&self, path: &Path, threat_name: &str) -> Result<QuarantineId, SdkError> {
         let dir = self.quarantine_dir();
         let path = path.to_path_buf();
@@ -332,7 +342,9 @@ impl Sdk {
     /// Restore an entry and remove it from the vault. Returns the path the
     /// file was written to.
     ///
-    /// Refuses a target with a `..` component, a target in a system directory,
+    /// Refuses a relative target, including a relative original path from old
+    /// metadata ([`SdkError::InvalidInput`]), a target with a `..` component, a
+    /// target in a system directory,
     /// a symbolic link or non-regular file at the target, and an existing file
     /// unless `overwrite` is set ([`SdkError::AlreadyExists`]), all before
     /// anything is written. Creates missing parent directories. If the entry

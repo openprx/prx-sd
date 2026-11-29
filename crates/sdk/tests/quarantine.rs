@@ -130,6 +130,58 @@ async fn restore_refuses_system_directory() {
 }
 
 #[tokio::test]
+async fn restore_refuses_relative_target_and_relative_original_path() {
+    let (tmp, sdk) = common::sdk();
+    let (id, original) = add(&sdk, tmp.path(), "a.bin").await;
+
+    let err = sdk
+        .quarantine_restore(id, RestoreTarget::Path(PathBuf::from("restored.bin")), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::InvalidInput {
+                field: "restore target",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(!PathBuf::from("restored.bin").exists());
+
+    // Metadata written by an older version may hold a relative original path.
+    let meta_file = sdk
+        .data_paths()
+        .quarantine
+        .as_path()
+        .join("meta")
+        .join(format!("{id}.json"));
+    let mut meta: serde_json::Value = serde_json::from_str(&fs::read_to_string(&meta_file).unwrap()).unwrap();
+    meta.as_object_mut()
+        .unwrap()
+        .insert("original_path".to_string(), serde_json::json!("relative/a.bin"));
+    fs::write(&meta_file, meta.to_string()).unwrap();
+    let err = sdk
+        .quarantine_restore(id, RestoreTarget::Original, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::InvalidInput {
+                field: "restore target",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(!PathBuf::from("relative").exists());
+    assert!(!original.exists());
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 1, "entry must stay");
+}
+
+#[tokio::test]
 async fn restore_deletes_entry_after_success() {
     let (tmp, sdk) = common::sdk();
     let (id, original) = add(&sdk, tmp.path(), "a.bin").await;
