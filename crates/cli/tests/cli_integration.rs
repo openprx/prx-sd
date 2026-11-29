@@ -883,11 +883,9 @@ fn pecompact_sample() -> Vec<u8> {
 const PUA_SAMPLE: &[u8] = b"TeamViewer launcher, silent install, CreateService";
 
 fn scan_json(data_dir: &std::path::Path, target: &std::path::Path) -> Vec<serde_json::Value> {
-    // Log lines go to stdout today; keep them out of the JSON.
+    // Default log level: log lines go to stderr, stdout is the JSON alone.
     let output = sd_cmd()
         .args([
-            "--log-level",
-            "error",
             "--data-dir",
             data_dir.to_str().unwrap(),
             "scan",
@@ -1036,10 +1034,75 @@ fn yara_levels_override_in_config_json_applies() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Bad*Wildcard"))
-        .stdout(predicate::str::contains("yara_levels.rules.\"PUA_Remote_Admin_Tool\""))
-        .stdout(predicate::str::contains("SUSPICIOUS"));
+        .stderr(predicate::str::contains("Bad*Wildcard"))
+        .stderr(predicate::str::contains("yara_levels.rules.\"PUA_Remote_Admin_Tool\""))
+        .stdout(predicate::str::contains("SUSPICIOUS"))
+        .stdout(predicate::str::contains("Bad*Wildcard").not());
     let results = scan_json(data_dir.path(), &pua);
     assert_eq!(results[0]["threat_level"], "Suspicious");
     assert_eq!(results[0]["detections"][0]["level_source"], "rule_severity");
+}
+
+#[test]
+fn scan_json_stdout_is_pure_json_and_warnings_go_to_stderr() {
+    let data_dir = setup_data_dir_with_builtin_rules();
+    fs::write(
+        data_dir.path().join("config.json"),
+        r#"{"yara_levels": {"rules": {"Bad*Wildcard": "info"}}}"#,
+    )
+    .unwrap();
+    let file = data_dir.path().join("eicar.com");
+    fs::write(&file, EICAR).unwrap();
+
+    // Default log level (warn): the invalid entry produces a WARN.
+    let output = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--json",
+            file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(parsed[0]["threat_level"], "Malicious");
+    assert!(stderr.contains("WARN"), "{stderr}");
+    assert!(stderr.contains("Bad*Wildcard"), "{stderr}");
+}
+
+#[test]
+fn unparsable_config_json_is_warned_and_its_overrides_are_not_applied() {
+    let data_dir = setup_data_dir_with_builtin_rules();
+    // Trailing comma: not valid JSON.
+    fs::write(
+        data_dir.path().join("config.json"),
+        r#"{"yara_levels": {"rules": {"EICAR_Test_File": "info",}}}"#,
+    )
+    .unwrap();
+    let file = data_dir.path().join("eicar.com");
+    fs::write(&file, EICAR).unwrap();
+
+    let output = sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--json",
+            file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config.json"), "{stderr}");
+    assert!(stderr.contains("not valid JSON"), "{stderr}");
+    assert!(stderr.contains("line 1 column"), "{stderr}");
+    assert!(stderr.contains("yara_levels included, are not applied"), "{stderr}");
+    // Defaults apply: the override did not lower EICAR.
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed[0]["threat_level"], "Malicious");
 }

@@ -497,9 +497,12 @@ async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_new(&cli.log_level)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
+    // Logs go to stderr so that stdout carries only command output (for
+    // example `sd scan --json`).
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
 
     let data_dir = cli.resolve_data_dir()?;
