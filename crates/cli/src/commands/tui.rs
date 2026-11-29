@@ -16,9 +16,20 @@ pub async fn run(opts: prx_sd_tui::TuiOptions, prepare_data_dir: impl FnOnce(&Pa
     if let Err(err) = before_start(&opts, prx_sd_tui::preflight, prepare_data_dir)? {
         exit_with(&err);
     }
-    match prx_sd_tui::run(opts).await {
-        Ok(status) if status.code() == 0 => Ok(()),
-        Ok(status) => std::process::exit(status.code()),
+    finish(prx_sd_tui::run(opts).await)
+}
+
+/// End the process with the TUI's exit code, explicitly, for every outcome
+/// (quit, `Ctrl-C`, a signal, an error). The runtime is never dropped on
+/// this path, so a blocking task still in flight (an SDK call stuck in the
+/// kernel) cannot keep the process alive after the terminal is restored.
+fn finish(result: Result<prx_sd_tui::ExitStatus, prx_sd_tui::TuiError>) -> ! {
+    match result {
+        Ok(status) => {
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            std::process::exit(status.code())
+        }
         Err(err) => exit_with(&err),
     }
 }
@@ -49,8 +60,49 @@ fn exit_with(err: &prx_sd_tui::TuiError) -> ! {
 mod tests {
     use std::cell::Cell;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     use super::*;
+
+    const CHILD: &str = "SD_TUI_FINISH_CHILD";
+
+    /// The process ends when the TUI returns even though a blocking task is
+    /// stuck (as a status call blocked in the kernel would be): the test
+    /// runs itself as a child that starts such a task and calls `finish`;
+    /// returning normally instead would drop the runtime, which waits for
+    /// the task for an hour.
+    #[test]
+    fn process_exits_when_tui_returns_with_blocking_work_in_flight() {
+        if std::env::var_os(CHILD).is_some() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let _stuck = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(3600)));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                finish(Ok(prx_sd_tui::ExitStatus::Signal(15)));
+            });
+        }
+        let name = "commands::tui::tests::process_exits_when_tui_returns_with_blocking_work_in_flight";
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--quiet"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the process did not exit with a blocking task in flight");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(143));
+    }
 
     /// The data directory is prepared only after the terminal checks passed,
     /// and never with `--read-only`.
