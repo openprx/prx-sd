@@ -476,6 +476,44 @@ sd status
 
 ---
 
+## Terminal Interface
+
+### `sd tui`
+
+Open the interactive terminal interface: a full-screen view of the engine for local terminals and SSH sessions. It needs an interactive terminal; with standard input or output redirected, or with `TERM=dumb`, it refuses to start (exit code 2) and names the line-oriented commands that cover the same ground (`sd status`, `sd info`, `sd scan --json`, `sd quarantine list`, `sd update`, `sd adblock stats`). Keys `1` to `8` switch screens, `[` and `]` go to the previous and next screen, `q` quits, `Ctrl-C` quits at once, `Ctrl-L` redraws and `Ctrl-Z` suspends (Unix). This version provides the shell; the screens are filled in by later releases.
+
+```bash
+sd tui
+sd tui --screen quarantine --read-only
+sd tui --theme light --lang zh-CN
+sudo sd tui --data-dir /etc/prx-sd
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--screen <NAME>` | Screen to open first: `status`, `scan`, `quarantine`, `protection`, `signatures`, `network`, `settings`, `logs` | `status` |
+| `--theme <NAME>` | Colour theme: `sublime` (the Monokai palette), `light`, `plain` (no colour). An unknown name falls back to `sublime` with a notice. | `sublime` |
+| `--lang <TAG>` | Language: `en` or `zh-CN`. Other tags fall back to English with a notice. | from the environment |
+| `--no-color` | No colour; same as setting `NO_COLOR` | off |
+| `--ascii` | ASCII borders and markers only (also chosen when the locale is not UTF-8) | off |
+| `--read-only` | Disable every state-changing action, also as root | off |
+
+Language: `--lang`, then `lang` in `tui.json`, then the first non-empty of `LC_ALL`, `LC_MESSAGES` and `LANG`, then the operating system's locale, then English. `zh`, `zh-CN`, `zh-SG` and `zh-Hans` select Simplified Chinese; Traditional Chinese tags (`zh-TW`, `zh-HK`, `zh-MO`, `zh-Hant`) select English.
+
+Colour: `NO_COLOR` (any non-empty value) or `--no-color` wins over everything and selects `plain`; then `--theme`, then `theme` in `tui.json`, then `sublime`. The colour depth is detected from `COLORTERM` (`truecolor` or `24bit`), `WT_SESSION` and `TERM` (`*256color*`); in true-colour and 256-colour mode the theme paints its own background, in 16-colour mode it keeps the terminal's.
+
+Preferences are read from `<data-dir>/tui.json` (optional; this version does not write it):
+
+```json
+{"theme": "sublime", "lang": "zh-CN", "transparent_background": false, "color_depth": "auto"}
+```
+
+`color_depth` is `auto`, `truecolor`, `256` or `16` (useful under tmux with RGB support, which cannot be detected). `transparent_background: true` keeps the terminal's background at every depth. A file that cannot be read is ignored with a notice and left unchanged.
+
+Exit codes: 0 after `q`, 130 after `Ctrl-C`, 128 plus the signal number after `SIGTERM`, `SIGHUP` or `SIGINT`, 2 when it refuses to start, 1 on an error. The terminal is restored in every case.
+
+---
+
 ## Integration
 
 ### `sd install-integration`

@@ -382,6 +382,31 @@ enum Commands {
         #[command(subcommand)]
         action: RuntimeAction,
     },
+    /// Open the interactive terminal interface.
+    Tui {
+        /// Screen to open first.
+        #[arg(long, value_parser = screen_parser())]
+        screen: Option<prx_sd_tui::Screen>,
+        /// ASCII borders and markers only.
+        #[arg(long)]
+        ascii: bool,
+        /// No colour (the `NO_COLOR` environment variable has the same effect).
+        #[arg(long)]
+        no_color: bool,
+        /// Disable every state-changing action.
+        #[arg(long)]
+        read_only: bool,
+        /// Colour theme: sublime (default), light, plain.
+        #[arg(long)]
+        theme: Option<String>,
+        /// Language, for example en or zh-CN (default: from the environment).
+        #[arg(long)]
+        lang: Option<String>,
+        /// Panic after the first frame (checks terminal restoration; debug builds only).
+        #[cfg(debug_assertions)]
+        #[arg(long, hide = true)]
+        debug_panic: bool,
+    },
     /// Start local DNS proxy with adblock + IOC + custom blocklist filtering.
     DnsProxy {
         /// Listen address (default: 127.0.0.1:53).
@@ -394,6 +419,13 @@ enum Commands {
         #[arg(long, default_value = "/tmp/prx-sd-dns.log")]
         log_path: String,
     },
+}
+
+/// Value parser for `sd tui --screen`: the screen names, case-insensitive.
+fn screen_parser() -> impl clap::builder::TypedValueParser<Value = prx_sd_tui::Screen> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(prx_sd_tui::Screen::ALL.map(prx_sd_tui::Screen::name))
+        .map(|name| prx_sd_tui::Screen::from_name(&name).unwrap_or_default())
 }
 
 #[derive(Parser)]
@@ -493,17 +525,20 @@ fn first_run_setup(data_dir: &Path) -> Result<()> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Initialise tracing with the requested log level.
-    let filter = tracing_subscriber::EnvFilter::try_new(&cli.log_level)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // Initialise tracing with the requested log level. Not for the TUI: a log
+    // line on stdout would corrupt the screen while the TUI owns it.
+    if !matches!(cli.command, Commands::Tui { .. }) {
+        let filter = tracing_subscriber::EnvFilter::try_new(&cli.log_level)
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-    // Logs go to stderr so that stdout carries only command output (for
-    // example `sd scan --json`).
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .init();
+        // Logs go to stderr so that stdout carries only command output (for
+        // example `sd scan --json`).
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .init();
+    }
 
     let data_dir = cli.resolve_data_dir()?;
 
@@ -622,5 +657,28 @@ async fn main() -> Result<()> {
             upstream,
             log_path,
         } => commands::dns_proxy::run(&listen, &upstream, &log_path, &data_dir).await,
+        Commands::Tui {
+            screen,
+            ascii,
+            no_color,
+            read_only,
+            theme,
+            lang,
+            #[cfg(debug_assertions)]
+            debug_panic,
+        } => {
+            let mut opts = prx_sd_tui::TuiOptions::new(data_dir);
+            opts.screen = screen;
+            opts.ascii = ascii;
+            opts.no_color = no_color;
+            opts.read_only = read_only;
+            opts.theme = theme;
+            opts.lang = lang;
+            #[cfg(debug_assertions)]
+            {
+                opts.debug_panic = debug_panic;
+            }
+            commands::tui::run(opts).await
+        }
     }
 }

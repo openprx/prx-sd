@@ -22,6 +22,7 @@ pub mod scan_usb;
 pub mod schedule;
 pub mod self_update;
 pub mod status;
+pub mod tui;
 pub mod update;
 pub mod webhook;
 
