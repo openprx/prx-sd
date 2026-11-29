@@ -29,6 +29,33 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # P002 batch 1e design 13.9: path-based std::fs, std::path::Path,
+      # std::os::unix::fs and rustix::fs calls are refused in the modules that
+      # carry #![deny(clippy::disallowed_methods)]. Every configured path must
+      # resolve; clippy only warns about one that does not, so that is checked
+      # here.
+      - name: Path-call check
+        run: |
+          set -o pipefail
+          CLIPPY_CONF_DIR=tools/path-call-check cargo clippy -p prx-sd-safefs -p prx-sd-quarantine --lib --no-deps \
+            -- -A clippy::all -A clippy::pedantic -A clippy::nursery 2>&1 | tee path-call-check.log
+          if grep -q 'does not refer to' path-call-check.log; then
+            echo "unresolved entry in tools/path-call-check/clippy.toml"; exit 1
+          fi
+          for f in crates/safefs/src/lib.rs crates/quarantine/src/target.rs crates/quarantine/src/deny.rs; do
+            grep -q 'deny(clippy::disallowed_methods)' "$f" || { echo "missing: $f"; exit 1; }
+          done
+
+      # P002 batch 1e design 13.8: the race-injection hooks of prx-sd-safefs
+      # are never compiled into a normal build.
+      - name: Hook feature absent from normal builds
+        run: |
+          for p in sd prx-sd-sdk prx-sd-remediation prx-sd-realtime; do
+            cargo tree -p "$p" -e features,normal,build -i prx-sd-safefs 2>/dev/null | grep -q test-hooks \
+              && { echo "test-hooks in $p"; exit 1; }
+          done
+          true
+
       - name: Check compilation
         run: cargo check --workspace
 
@@ -50,8 +77,33 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # P002 batch 1e design 13.8: the descriptor-walk tests that need a
+      # non-root caller (the Linux O_PATH retry) skip themselves as root.
+      - name: Assert tests run as non-root
+        if: runner.os == 'Linux'
+        run: test "$(id -u)" -ne 0
+
       - name: Run tests
         run: cargo test --workspace
+
+  # P002 batch 1e design 13.8: compile check for Windows, where safefs and
+  # quarantine use their path-based fallbacks. Does not hold back merges into
+  # next; release (batch 6) waits for it to be green.
+  windows-check:
+    name: Windows check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check safefs, quarantine and remediation
+        run: cargo check -p prx-sd-safefs -p prx-sd-quarantine -p prx-sd-remediation
+
+      - name: Check the CLI
+        run: cargo check -p sd
 
   build:
     name: Build
