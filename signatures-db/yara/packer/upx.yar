@@ -24,7 +24,7 @@ rule UPX_Modified
         description = "Detects modified UPX (header stripped/altered)"
         author = "prx-sd"
         date = "2026-03-16"
-        severity = "medium"
+        severity = "low"
 
     strings:
         $upx_stub = { 60 BE ?? ?? ?? ?? 8D BE ?? ?? ?? ?? 57 83 CD FF EB 10 }  // UPX decompression stub

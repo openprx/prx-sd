@@ -24,7 +24,7 @@ rule Themida_Packed
         description = "Detects Themida/WinLicense protected executables"
         author = "prx-sd"
         date = "2026-03-16"
-        severity = "medium"
+        severity = "info"
 
     strings:
         $section1 = ".themida"
@@ -43,7 +43,7 @@ rule VMProtect_Packed
         description = "Detects VMProtect packed executables"
         author = "prx-sd"
         date = "2026-03-16"
-        severity = "medium"
+        severity = "info"
 
     strings:
         $vmp0 = ".vmp0"
@@ -102,7 +102,7 @@ rule Enigma_Protector
         description = "Detects Enigma Protector packed executables"
         author = "prx-sd"
         date = "2026-03-16"
-        severity = "medium"
+        severity = "info"
 
     strings:
         $enigma1 = ".enigma1"
