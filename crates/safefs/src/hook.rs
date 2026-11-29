@@ -22,10 +22,18 @@ pub enum Hook {
     /// The walker is about to inspect its `n`th component (counted from 0,
     /// components taken from symbolic link targets included).
     BeforeComponent(usize),
+    /// The walker inspected its `n`th component (same numbering as
+    /// [`Hook::BeforeComponent`]), found a directory, and is about to open
+    /// it: the window between `statat` and `openat`.
+    BeforeOpen(usize),
+    /// Linux only: opening a directory for reading failed with `EACCES`, and
+    /// it is about to be opened again with `O_PATH`.
+    BeforePathRetry,
     /// A restore target was resolved; nothing has been created yet.
     AfterResolve,
-    /// The `n`th missing directory (counted from 0) was created with
-    /// `mkdirat` and has not been opened yet.
+    /// `mkdirat` for the `n`th missing directory (counted from 0) either
+    /// created it or found the name taken (`EEXIST`); the directory has not
+    /// been opened yet.
     AfterMkdir(usize),
     /// The output file was created exclusively; nothing is written yet.
     AfterCreate,

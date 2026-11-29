@@ -321,7 +321,8 @@ pub fn walk(path: &Path, euid: u32) -> Result<Walked, WalkError> {
             Step::Name { name, link } => (name, link),
         };
         let at = physical_of(&names).join(&name);
-        hook(Hook::BeforeComponent(step_no)).map_err(|e| io_at(&at, e))?;
+        let this_step = step_no;
+        hook(Hook::BeforeComponent(this_step)).map_err(|e| io_at(&at, e))?;
         step_no += 1;
         let Some(cur) = chain.last() else {
             return Err(io_at(&at, io::Error::other("walk lost its directory chain")));
@@ -383,6 +384,7 @@ pub fn walk(path: &Path, euid: u32) -> Result<Walked, WalkError> {
                 }
             }
             FileType::Directory => {
+                hook(Hook::BeforeOpen(this_step)).map_err(|e| io_at(&at, e))?;
                 let dir = open_dir_nofollow(cur, &name, euid).map_err(|e| match e {
                     OpenError::Changed => WalkError::Changed { at: at.clone() },
                     OpenError::Io(source) => WalkError::Io { at: at.clone(), source },
@@ -439,12 +441,15 @@ fn dir_flags() -> OFlags {
 fn open_dir_nofollow(parent: &Dir, name: &OsStr, euid: u32) -> Result<Dir, OpenError> {
     let opened = match rustix::fs::openat(parent, name, dir_flags(), Mode::empty()) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        Err(Errno::ACCESS) => rustix::fs::openat(
-            parent,
-            name,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ),
+        Err(Errno::ACCESS) => {
+            hook(Hook::BeforePathRetry).map_err(OpenError::Io)?;
+            rustix::fs::openat(
+                parent,
+                name,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        }
         other => other,
     };
     match opened {
