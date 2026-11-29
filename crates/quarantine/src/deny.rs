@@ -21,12 +21,14 @@ use std::sync::OnceLock;
 use prx_sd_safefs::fsat::FileId;
 
 /// One rule: a location and whether it is denied or an exception.
+#[derive(Debug)]
 struct Rule {
     components: Vec<String>,
     deny: bool,
     identity: Option<FileId>,
 }
 
+#[derive(Debug)]
 pub struct DenyList {
     rules: Vec<Rule>,
 }
@@ -156,6 +158,15 @@ impl DenyList {
         }
         verdict
     }
+
+    /// Whether `id` is the identity of a rule that denies (never of an
+    /// exception). Used for a directory found at a missing name during a
+    /// restore (design 13.4 check 2): phase 1 already allowed the chain
+    /// above it, so only a deny rule at that directory can change the
+    /// verdict.
+    pub fn denies_identity(&self, id: FileId) -> bool {
+        self.rules.iter().any(|r| r.deny && r.identity == Some(id))
+    }
 }
 
 /// The built-in deny list, built on first use.
@@ -229,5 +240,10 @@ mod tests {
         assert!(list.denies_by_identity([root, d]));
         assert!(!list.denies_by_identity([root, d, a]));
         assert!(list.denies_by_identity([root, d, a, g]));
+        // A single identity: deny rules only, never an exception.
+        assert!(list.denies_identity(d));
+        assert!(!list.denies_identity(a));
+        assert!(list.denies_identity(g));
+        assert!(!list.denies_identity(root));
     }
 }

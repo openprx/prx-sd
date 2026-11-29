@@ -339,10 +339,12 @@ fn restore_missing_dir_planted_as_symlink_before_mkdir_is_refused() {
 
 #[test]
 fn restore_missing_dir_planted_as_real_dir_is_used_but_not_owned() {
-    // Design 2.4 phase 2 step 1: a real directory created concurrently at a
-    // missing name (`EEXIST`) is accepted, never chowned and never recorded
-    // for cleanup. The file lands in it; the directory and its other
-    // entries are left exactly as the other party made them.
+    // Design 2.4 phase 2 step 1 and 13.4: a real directory created
+    // concurrently at a missing name (`EEXIST`) that matches the one this
+    // restore would have made (same device, owned by the restoring user,
+    // not writable by group or others) is accepted, never chowned and never
+    // recorded for cleanup. The file lands in it; the directory and its
+    // other entries are left exactly as the other party made them.
     let f = fixture();
     let victim_before = state(&f.victim);
     for fail in [false, true] {
@@ -351,7 +353,7 @@ fn restore_missing_dir_planted_as_real_dir_is_used_but_not_owned() {
         let guard = set_hook(move |point| match point {
             Hook::AfterResolve => {
                 fs::create_dir(&n)?;
-                fs::set_permissions(&n, fs::Permissions::from_mode(0o777))?;
+                fs::set_permissions(&n, fs::Permissions::from_mode(0o700))?;
                 fs::write(n.join("theirs"), b"theirs")
             }
             Hook::AfterCreate if fail => Err(io::Error::other("injected write failure")),
@@ -370,7 +372,7 @@ fn restore_missing_dir_planted_as_real_dir_is_used_but_not_owned() {
             assert_eq!(fs::read(new.join("file")).unwrap(), PAYLOAD);
         }
         // Their directory: still there, mode unchanged, their entry intact.
-        assert_eq!(fs::metadata(&new).unwrap().mode() & 0o7777, 0o777);
+        assert_eq!(fs::metadata(&new).unwrap().mode() & 0o7777, 0o700);
         assert_eq!(fs::read(new.join("theirs")).unwrap(), b"theirs");
         assert_eq!(fs::read_dir(&new).unwrap().count(), if fail { 1 } else { 2 });
     }
@@ -738,4 +740,253 @@ fn root_walk_refuses_symlink_on_nosuid_mount() {
         }
         assert_eq!(snapshot(&f.victim), before);
     }
+}
+
+/// A shared slot a hook fills with the state of what it planted.
+type Slot = std::rc::Rc<std::cell::RefCell<Option<State>>>;
+
+fn restore_with(to: &Path, deny: &DenyList) -> Result<RestoreReport> {
+    let req = Request {
+        euid: fsat::effective_uid(),
+        deny,
+        overwrite: false,
+    };
+    write(resolve(to, &req)?, PAYLOAD)
+}
+
+#[test]
+fn restore_eexist_dir_with_deny_identity_is_refused() {
+    // After resolve, a directory that is a deny-rule location is renamed to
+    // the missing name. It is owned by the test user, `0755` and on the same
+    // device, so only the deny-identity check refuses it.
+    let f = fixture();
+    for below in [PathBuf::from("file"), Path::new("sub").join("file")] {
+        let protected = f.base.join("protected");
+        fs::create_dir(&protected).unwrap();
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(protected.join("canary"), b"canary").unwrap();
+        let deny = DenyList::from_rules(&[(&protected, true)]);
+        let new = f.shared.join("new");
+        let planted: Slot = Slot::default();
+        let (p, n, slot) = (protected, new.clone(), planted.clone());
+        let guard = set_hook(move |point| {
+            if point == Hook::AfterResolve {
+                fs::rename(&p, &n)?;
+                *slot.borrow_mut() = Some(state(&n));
+            }
+            Ok(())
+        });
+        let reason = denial(restore_with(&new.join(&below), &deny));
+        drop(guard);
+        assert_eq!(reason, RestoreDenied::TargetChanged { path: new.clone() });
+        assert_eq!(Some(state(&new)), planted.borrow().clone(), "rule directory unchanged");
+        assert_eq!(fs::read_dir(&new).unwrap().count(), 1, "nothing written into it");
+        fs::remove_dir_all(&new).unwrap();
+    }
+
+    // Control: the same directory without the rule is accepted.
+    let protected = f.base.join("protected");
+    fs::create_dir(&protected).unwrap();
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o755)).unwrap();
+    let new = f.shared.join("new");
+    let (p, n) = (protected, new.clone());
+    let guard = set_hook(move |point| {
+        if point == Hook::AfterResolve {
+            fs::rename(&p, &n)?;
+        }
+        Ok(())
+    });
+    let report = restore_with(&new.join("file"), &DenyList::from_rules(&[])).unwrap();
+    drop(guard);
+    assert_eq!(report.created_dirs, Vec::<PathBuf>::new());
+    assert_eq!(fs::read(new.join("file")).unwrap(), PAYLOAD);
+}
+
+#[test]
+fn restore_eexist_dir_writable_by_others_is_refused() {
+    // After resolve, the attacker plants their own `0777` directory at the
+    // missing name: refused, nothing written into it, not removed.
+    let f = fixture();
+    let victim_before = state(&f.victim);
+    for (i, below) in [PathBuf::from("file"), Path::new("sub").join("file")]
+        .iter()
+        .enumerate()
+    {
+        for mode in [0o777, 0o770, 0o1777] {
+            let new = f.shared.join(format!("new{i}-{mode:o}"));
+            let planted: Slot = Slot::default();
+            let (n, slot) = (new.clone(), planted.clone());
+            let guard = set_hook(move |point| {
+                if point == Hook::AfterResolve {
+                    fs::create_dir(&n)?;
+                    fs::set_permissions(&n, fs::Permissions::from_mode(mode))?;
+                    fs::write(n.join("theirs"), b"theirs")?;
+                    *slot.borrow_mut() = Some(state(&n));
+                }
+                Ok(())
+            });
+            let reason = denial(restore(&new.join(below), false));
+            drop(guard);
+            assert_eq!(reason, RestoreDenied::TargetChanged { path: new.clone() });
+            assert_eq!(Some(state(&new)), planted.borrow().clone(), "{}", new.display());
+            assert_eq!(fs::metadata(&new).unwrap().mode() & 0o7777, mode);
+        }
+    }
+    assert_eq!(state(&f.victim), victim_before);
+}
+
+#[test]
+fn restore_eexist_dir_children_cleaned_but_dir_kept() {
+    // Three missing levels; an acceptable directory is planted at the first
+    // after resolve; the write fails. The two levels this restore created
+    // below it are removed; the planted directory stays, also when it is
+    // empty afterwards (it is not ours, whatever its state).
+    let f = fixture();
+    for with_entry in [false, true] {
+        let new = f.base.join(if with_entry { "new-entry" } else { "new-empty" });
+        let planted: Slot = Slot::default();
+        let (n, slot) = (new.clone(), planted.clone());
+        let guard = set_hook(move |point| match point {
+            Hook::AfterResolve => {
+                fs::create_dir(&n)?;
+                fs::set_permissions(&n, fs::Permissions::from_mode(0o700))?;
+                if with_entry {
+                    fs::write(n.join("theirs"), b"theirs")?;
+                }
+                *slot.borrow_mut() = Some(state(&n));
+                Ok(())
+            }
+            Hook::AfterCreate => Err(io::Error::other("injected write failure")),
+            _ => Ok(()),
+        });
+        let err = restore(&new.join("a").join("b").join("file"), false).unwrap_err();
+        drop(guard);
+        assert!(format!("{err:#}").contains("injected write failure"), "{err:#}");
+        assert!(err.downcast_ref::<RestoreDenied>().is_none());
+        assert!(new.is_dir(), "planted directory kept");
+        assert!(!new.join("a").exists(), "created levels removed");
+        let (entries, mode, uid, _, _) = state(&new);
+        let (planted_entries, planted_mode, planted_uid, _, _) = planted.borrow().clone().unwrap();
+        assert_eq!((entries, mode, uid), (planted_entries, planted_mode, planted_uid));
+    }
+}
+
+#[test]
+fn restore_cleanup_ascent_stops_at_moved_directory() {
+    // Missing `a/b`; the write fails; before cleanup, `a/b` is moved under a
+    // decoy `E/a`. Cleanup removes its file, then finds that the parent of
+    // `b` is no longer the `a` it created and stops: the decoy and `E` stay.
+    let f = fixture();
+    let p = f.base.join("p");
+    fs::create_dir(&p).unwrap();
+    let decoy = p.join("E").join("a");
+    let (pp, d) = (p.clone(), decoy.clone());
+    let guard = set_hook(move |point| {
+        match point {
+            Hook::AfterCreate => return Err(io::Error::other("injected write failure")),
+            Hook::BeforeCleanup => {
+                fs::create_dir_all(&d)?;
+                fs::rename(pp.join("a").join("b"), d.join("b"))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    let err = restore(&p.join("a").join("b").join("file"), false).unwrap_err();
+    drop(guard);
+    assert!(format!("{err:#}").contains("injected write failure"), "{err:#}");
+    assert!(!decoy.join("b").join("file").exists(), "own file removed");
+    assert!(decoy.is_dir(), "decoy E/a kept");
+    assert!(p.join("E").is_dir(), "E kept");
+    // The directory this restore created is left (and logged): the cleanup
+    // could not reach it through a verified parent.
+    assert!(p.join("a").is_dir());
+}
+
+/// Environment marker of a test re-executed in a child process.
+const CHILD_ENV: &str = "PRX_SD_QUARANTINE_TEST_CHILD";
+
+/// Run the ignored test `name` of this module in a child process of this
+/// test binary, so that process-wide settings (descriptor limit, umask)
+/// never reach the harness process; assert that it ran and passed.
+fn run_child(name: &str) {
+    let module = module_path!();
+    let in_crate = module.split_once("::").map_or(module, |(_, rest)| rest);
+    let full = format!("{in_crate}::{name}");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([full.as_str(), "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "child {full} failed:\n{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "child {full} did not run:\n{stdout}\n{stderr}"
+    );
+}
+
+const DEPTH: usize = 300;
+
+#[test]
+fn restore_deep_missing_tree_under_low_fd_limit() {
+    run_child("child_restore_deep_tree_under_low_fd_limit");
+}
+
+#[test]
+#[ignore = "run as a child process by restore_deep_missing_tree_under_low_fd_limit"]
+fn child_restore_deep_tree_under_low_fd_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let limit = 32;
+    let current = getrlimit(Resource::Nofile);
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(limit),
+            maximum: current.maximum,
+        },
+    )
+    .unwrap();
+    let probe: Vec<_> = (0..limit).map_while(|_| File::open("/").ok()).collect();
+    assert!(
+        probe.len() < usize::try_from(limit).unwrap(),
+        "descriptor limit not in force"
+    );
+    drop(probe);
+
+    let f = fixture();
+    let mut deep = f.base.join("d");
+    for _ in 1..DEPTH {
+        deep.push("d");
+    }
+    // 1. Every level missing: all created.
+    let report = restore(&deep.join("file"), false).unwrap();
+    assert_eq!(report.created_dirs.len(), DEPTH);
+    assert_eq!(report.created_dirs.last(), Some(&deep));
+    assert_eq!(fs::read(deep.join("file")).unwrap(), PAYLOAD);
+    // 2. Every level present: walked.
+    let report = restore(&deep.join("file2"), false).unwrap();
+    assert_eq!(report.created_dirs, Vec::<PathBuf>::new());
+    assert_eq!(fs::read(deep.join("file2")).unwrap(), PAYLOAD);
+    // 3. Every level missing and the write fails: all of them removed again.
+    let before = state(&f.base);
+    let mut failing = f.base.join("f");
+    for _ in 1..DEPTH {
+        failing.push("d");
+    }
+    let guard = set_hook(|point| {
+        if point == Hook::AfterCreate {
+            return Err(io::Error::other("injected write failure"));
+        }
+        Ok(())
+    });
+    let err = restore(&failing.join("file"), false).unwrap_err();
+    drop(guard);
+    assert!(format!("{err:#}").contains("injected write failure"), "{err:#}");
+    assert!(!f.base.join("f").exists(), "all created levels removed");
+    assert_eq!(state(&f.base).0, before.0);
 }

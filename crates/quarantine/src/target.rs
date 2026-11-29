@@ -12,15 +12,20 @@
 //!   path, and the check of an existing entry at the target.
 //! - [`write`] acts only relative to the deepest directory descriptor the
 //!   walk returned: missing directories are created with `mkdirat` mode
-//!   `0700` and verified to be the ones this call made; the file is created
+//!   `0700` and verified to be the ones this call made, or, when another
+//!   process created one first, accepted only when it is indistinguishable
+//!   from the one this call would have made (same device, not a deny-list
+//!   identity, owned by the restoring user, not writable by group or others;
+//!   `prx_sd_safefs::fsat::create_missing_dirs`); the file is created
 //!   exclusively with mode `0600` (an overwrite goes through an exclusively
 //!   created temporary file renamed over the target in the same directory);
 //!   nothing is written into a file that has more than one link.
 //!
 //! No path is resolved twice. After a failure, cleanup removes only what this
 //! restore created, each entry only while it is still the object this call
-//! holds a descriptor for, and only relative to the held parent descriptor;
-//! anything else is left in place and logged.
+//! holds a descriptor for, and only relative to a parent reached by an
+//! identity-checked `..`; anything else is left in place and logged. The
+//! number of descriptors held does not depend on the depth of the path.
 //!
 //! Files are owned by the restoring process; owner, group and mode policy
 //! for root follow in batch 1e-3. On other platforms restore is refused
@@ -43,7 +48,7 @@ use std::path::Component;
 #[cfg(unix)]
 use anyhow::{Context, Result};
 #[cfg(unix)]
-use prx_sd_safefs::fsat::{self, Dir, EntryKind, OpenError, WalkError};
+use prx_sd_safefs::fsat::{self, CreateError, CreatePolicy, Created, Dir, EntryKind, WalkError};
 #[cfg(unix)]
 use prx_sd_safefs::hook::{Hook, hook};
 
@@ -203,7 +208,7 @@ pub struct Request<'a> {
 /// deepest existing directory's descriptor; not `Clone`.
 #[cfg(unix)]
 #[derive(Debug)]
-pub struct ResolvedTarget {
+pub struct ResolvedTarget<'a> {
     /// Deepest existing directory on the parent's path.
     dir: Dir,
     /// Physical path of `dir`.
@@ -218,10 +223,12 @@ pub struct ResolvedTarget {
     replaces_existing: bool,
     /// Effective uid the walk ran with.
     euid: u32,
+    /// Deny list, for directories found at a missing name in phase 2.
+    deny: &'a DenyList,
 }
 
 #[cfg(unix)]
-impl ResolvedTarget {
+impl ResolvedTarget<'_> {
     /// The physical path the file will be written to.
     pub fn path(&self) -> &Path {
         &self.path
@@ -244,7 +251,7 @@ fn map_walk_error(err: WalkError) -> anyhow::Error {
 /// Phase 1: validate `to` and resolve it without creating or writing
 /// anything.
 #[cfg(unix)]
-pub fn resolve(to: &Path, req: &Request<'_>) -> Result<ResolvedTarget> {
+pub fn resolve<'a>(to: &Path, req: &Request<'a>) -> Result<ResolvedTarget<'a>> {
     if to.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(denied(RestoreDenied::ParentDirComponent { path: to.to_path_buf() }));
     }
@@ -306,27 +313,13 @@ pub fn resolve(to: &Path, req: &Request<'_>) -> Result<ResolvedTarget> {
         path,
         replaces_existing,
         euid: req.euid,
+        deny: req.deny,
     })
-}
-
-/// Directories reached in phase 2: the deepest existing one first, then one
-/// per missing component.
-#[cfg(unix)]
-struct Progress {
-    dirs: Vec<Dir>,
-    /// Name of `dirs[i + 1]` in `dirs[i]`.
-    names: Vec<OsString>,
-    /// Whether `dirs[i + 1]` was created (and verified) by this restore.
-    ours: Vec<bool>,
-    /// Physical path of `dirs[i + 1]`.
-    paths: Vec<PathBuf>,
-    /// The file this restore created and its name in the last directory.
-    file: Option<(OsString, File)>,
 }
 
 /// Phase 2: create the missing directories and write `data`.
 #[cfg(unix)]
-pub fn write(target: ResolvedTarget, data: &[u8]) -> Result<RestoreReport> {
+pub fn write(target: ResolvedTarget<'_>, data: &[u8]) -> Result<RestoreReport> {
     hook(Hook::AfterResolve).context("restore interrupted after resolving the target")?;
     let ResolvedTarget {
         dir,
@@ -336,77 +329,44 @@ pub fn write(target: ResolvedTarget, data: &[u8]) -> Result<RestoreReport> {
         path,
         replaces_existing,
         euid,
+        deny,
     } = target;
-    let mut progress = Progress {
-        dirs: vec![dir],
-        names: Vec::new(),
-        ours: Vec::new(),
-        paths: Vec::new(),
-        file: None,
-    };
-    let result = write_steps(
-        &mut progress,
-        &physical,
-        &missing,
-        &file_name,
-        &path,
-        replaces_existing,
-        euid,
-        data,
-    );
+
+    // 1. Missing directories (design 2.4 phase 2 step 1, 13.3, 13.4, 13.6):
+    // each one created and verified to be ours, or found at the name and
+    // accepted only when it matches what this call would have created.
+    let denies_identity = |id| deny.denies_identity(id);
+    let policy = CreatePolicy::new(euid, &denies_identity);
+    let created = fsat::create_missing_dirs(dir, &physical, &missing, &policy).map_err(|e| match e {
+        CreateError::Changed { at } => denied(RestoreDenied::TargetChanged { path: at }),
+        CreateError::Io { at, source } => {
+            anyhow::Error::new(source).context(format!("failed to create directory: {}", at.display()))
+        }
+        other => anyhow::Error::new(other),
+    })?;
+
+    let mut file: Option<(OsString, File)> = None;
+    let result = write_file(&created, &mut file, &file_name, &path, replaces_existing, data);
     if result.is_err() {
-        cleanup(progress, &physical);
+        created.cleanup(file.as_ref().map(|(name, f)| (name.as_os_str(), f)));
     }
     result
 }
 
+/// Steps 2 to 7 of phase 2, in the final directory of `created`. The file,
+/// once created, is put into `file` so that the caller can remove it after
+/// a failure.
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn write_steps(
-    progress: &mut Progress,
-    physical: &Path,
-    missing: &[OsString],
+fn write_file(
+    created: &Created,
+    file: &mut Option<(OsString, File)>,
     file_name: &OsStr,
     path: &Path,
     replaces_existing: bool,
-    euid: u32,
     data: &[u8],
 ) -> Result<RestoreReport> {
     let changed = |at: &Path| denied(RestoreDenied::TargetChanged { path: at.to_path_buf() });
-
-    // 1. Missing directories, each verified to be the one this call made.
-    let mut dir_path = physical.to_path_buf();
-    for (i, name) in missing.iter().enumerate() {
-        dir_path.push(name);
-        let parent = last_dir(progress)?;
-        let created = fsat::make_dir(parent, name)
-            .with_context(|| format!("failed to create directory: {}", dir_path.display()))?;
-        hook(Hook::AfterMkdir(i)).with_context(|| format!("failed to create directory: {}", dir_path.display()))?;
-        let opened = if created {
-            fsat::open_made_dir(parent, name, euid)
-        } else {
-            // Created concurrently by someone else: accept a real directory,
-            // but never treat it as ours.
-            fsat::open_existing_dir(parent, name, euid)
-        };
-        let dir = match opened {
-            Ok(dir) => dir,
-            Err(OpenError::Changed) => {
-                tracing::warn!(
-                    path = %dir_path.display(),
-                    "restore: directory replaced between mkdirat and open; refused"
-                );
-                return Err(changed(&dir_path));
-            }
-            Err(OpenError::Io(e)) => {
-                return Err(anyhow::Error::new(e).context(format!("failed to open directory: {}", dir_path.display())));
-            }
-        };
-        progress.dirs.push(dir);
-        progress.names.push(name.clone());
-        progress.ours.push(created);
-        progress.paths.push(dir_path.clone());
-    }
+    let final_dir = created.dir();
 
     // 2. The output file, created exclusively in the final directory.
     let temp_name;
@@ -419,8 +379,7 @@ fn write_steps(
     } else {
         file_name
     };
-    let final_dir = progress.dirs.last().context("restore lost its directory chain")?;
-    let file = match fsat::create_file_exclusive(final_dir, create_name) {
+    let created_file = match fsat::create_file_exclusive(final_dir, create_name) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && !replaces_existing => {
             return Err(denied(RestoreDenied::AlreadyExists {
@@ -432,23 +391,23 @@ fn write_steps(
             return Err(anyhow::Error::new(e).context(format!("failed to create restored file: {}", path.display())));
         }
     };
-    let file = &progress.file.insert((create_name.to_os_string(), file)).1;
+    let out = &file.insert((create_name.to_os_string(), created_file)).1;
     hook(Hook::AfterCreate).with_context(|| format!("failed to write restored file: {}", path.display()))?;
 
     // 3. A second link now means someone is racing; write nothing.
-    let links = fsat::link_count(file).context("failed to stat restored file")?;
+    let links = fsat::link_count(out).context("failed to stat restored file")?;
     if links != 1 {
         tracing::warn!(path = %path.display(), links, "restore: created file gained a link before the write; refused");
         return Err(changed(path));
     }
 
     // 4. Content.
-    let mut writer = file;
+    let mut writer = out;
     writer
         .write_all(data)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| out.sync_all())
         .with_context(|| format!("failed to write restored file: {}", path.display()))?;
-    let meta = file.metadata().context("failed to stat restored file")?;
+    let meta = out.metadata().context("failed to stat restored file")?;
 
     // 5. Overwrite: re-check the entry being replaced, then rename.
     if replaces_existing {
@@ -477,74 +436,20 @@ fn write_steps(
         tracing::warn!(path = %path.display(), error = %e, "restore: directory sync failed");
     }
 
-    let created_dirs = progress
-        .paths
-        .iter()
-        .zip(&progress.ours)
-        .filter(|(_, ours)| **ours)
-        .map(|(p, _)| p.clone())
-        .collect();
-    // Success: nothing left for cleanup.
-    progress.file = None;
+    // 7. Success: nothing left for cleanup.
+    *file = None;
     Ok(RestoreReport {
         path: path.to_path_buf(),
         uid: Some(meta.uid()),
         gid: Some(meta.gid()),
         mode: Some(meta.mode() & 0o7777),
-        created_dirs,
+        created_dirs: created
+            .levels()
+            .iter()
+            .filter(|l| l.ours)
+            .map(|l| l.physical.clone())
+            .collect(),
     })
-}
-
-#[cfg(unix)]
-fn last_dir(progress: &Progress) -> Result<&Dir> {
-    progress.dirs.last().context("restore lost its directory chain")
-}
-
-/// Remove what this restore created, innermost first, each only while it is
-/// still the object held and only relative to its held parent.
-#[cfg(unix)]
-fn cleanup(progress: Progress, physical: &Path) {
-    if let Err(e) = hook(Hook::BeforeCleanup) {
-        tracing::debug!(error = %e, "restore cleanup hook failed");
-    }
-    let Progress {
-        dirs,
-        names,
-        ours,
-        paths,
-        file,
-    } = progress;
-    let final_path = paths.last().map_or(physical, PathBuf::as_path);
-    if let (Some((name, file)), Some(dir)) = (file, dirs.last()) {
-        let shown = final_path.join(&name);
-        let shown = shown.display();
-        match fsat::unlink_if_same(dir, &name, &file) {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::warn!(path = %shown, "restore cleanup: entry is no longer the created file; left in place");
-            }
-            Err(e) => tracing::warn!(path = %shown, error = %e, "restore cleanup: failed to remove created file"),
-        }
-    }
-    let steps = dirs.windows(2).zip(names.iter().zip(ours.iter().zip(paths.iter())));
-    for (pair, (name, (ours, shown))) in steps.rev() {
-        let [parent, child] = pair else { continue };
-        if !*ours {
-            continue;
-        }
-        match fsat::remove_dir_if_same(parent, name, child) {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(
-                path = %shown.display(),
-                "restore cleanup: created directory not empty or replaced; left in place"
-            ),
-            Err(e) => tracing::warn!(
-                path = %shown.display(),
-                error = %e,
-                "restore cleanup: failed to remove created directory"
-            ),
-        }
-    }
 }
 
 #[cfg(test)]

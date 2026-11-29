@@ -43,7 +43,9 @@
 //! A walk keeps the identity and facts of every level ([`DirInfo`]), not its
 //! descriptor: it holds at most three descriptors at any time (`/`, the
 //! current directory, and transiently the one being opened), whatever the
-//! depth of the path. Paths longer than
+//! depth of the path. [`create_missing_dirs`] and the cleanup of what it
+//! created ([`Created::cleanup`]) likewise hold only the current directory,
+//! its parent while ascending, and the caller's file. Paths longer than
 //! `PATH_MAX` work, because only one component at a time reaches the kernel.
 //!
 //! # Residual risk: ACLs (audit P2-3)
@@ -135,6 +137,59 @@ pub const fn untrusted_reason(uid: u32, mode: u32, mount_trusted: bool, euid: u3
 /// the `mkdirat` and the open (audit P2-1).
 pub const fn made_dir_ok(uid: u32, mode: u32, euid: u32, empty: bool) -> bool {
     uid == euid && mode & 0o777 == 0o700 && empty
+}
+
+/// Which property of a directory found at a missing name (`mkdirat` gave
+/// `EEXIST`) differs from the directory this call would have created there
+/// (design 13.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AcceptMismatch {
+    /// Another file system: a mount point appeared at the name.
+    OtherDevice,
+    /// The identity of a location the caller's deny list refuses.
+    DenyIdentity,
+    /// Not owned by the owner a created directory would get.
+    ForeignOwner,
+    /// Writable by group or others.
+    WritableByOthers,
+}
+
+impl AcceptMismatch {
+    /// The name of the failed check, for logs.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::OtherDevice => "other device",
+            Self::DenyIdentity => "deny-list identity",
+            Self::ForeignOwner => "foreign owner",
+            Self::WritableByOthers => "writable by group or others",
+        }
+    }
+}
+
+/// The checks of design 13.4, in order, on a directory found at a missing
+/// name.
+///
+/// Same device as `parent`, not a deny-list identity (`denied`, the
+/// caller's verdict on `dir.id`), owned by `owner`, not writable by group or
+/// others.
+pub const fn accepted_dir_check(
+    parent: &DirInfo,
+    dir: &DirInfo,
+    owner: u32,
+    denied: bool,
+) -> Result<(), AcceptMismatch> {
+    if dir.id.dev != parent.id.dev {
+        Err(AcceptMismatch::OtherDevice)
+    } else if denied {
+        Err(AcceptMismatch::DenyIdentity)
+    } else if dir.uid != owner {
+        Err(AcceptMismatch::ForeignOwner)
+    } else if dir.mode & 0o022 != 0 {
+        Err(AcceptMismatch::WritableByOthers)
+    } else {
+        Ok(())
+    }
 }
 
 /// Identity and facts of one directory, from `fstat` of its descriptor and
@@ -701,6 +756,261 @@ fn dir_is_empty(dir: &Dir) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// What [`create_missing_dirs`] needs to know besides the names.
+pub struct CreatePolicy<'a> {
+    euid: u32,
+    owner: u32,
+    denies_identity: &'a dyn Fn(FileId) -> bool,
+}
+
+impl<'a> CreatePolicy<'a> {
+    /// Directories are created by `euid` and owned by it (batch 1e-2: no
+    /// owner change yet). `denies_identity` says whether a directory
+    /// identity is a location the caller refuses (its deny list).
+    pub const fn new(euid: u32, denies_identity: &'a dyn Fn(FileId) -> bool) -> Self {
+        Self {
+            euid,
+            owner: euid,
+            denies_identity,
+        }
+    }
+}
+
+/// One directory level below the deepest existing directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Level {
+    /// Name in its parent.
+    pub name: OsString,
+    /// Identity of the directory.
+    pub id: FileId,
+    /// Physical path.
+    pub physical: PathBuf,
+    /// Created and verified by this call; `false` for a directory found at
+    /// the name and accepted (design 13.4), which is never removed.
+    pub ours: bool,
+}
+
+/// The result of [`create_missing_dirs`]: the final directory and the levels
+/// below the deepest existing directory, outermost first.
+#[derive(Debug)]
+pub struct Created {
+    dir: Dir,
+    physical: PathBuf,
+    base_id: FileId,
+    base_physical: PathBuf,
+    levels: Vec<Level>,
+    euid: u32,
+}
+
+/// Why [`create_missing_dirs`] stopped. What it created before is already
+/// removed (or logged when it could not be).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CreateError {
+    /// The directory at `at` is not the one this call created or would have
+    /// created: replaced, a link, or a directory found at the name that does
+    /// not pass the checks of design 13.4. It is left as it is.
+    Changed { at: PathBuf },
+    /// Any other error.
+    Io { at: PathBuf, source: io::Error },
+}
+
+impl fmt::Display for CreateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Changed { at } => write!(f, "directory changed while it was being created: {}", at.display()),
+            Self::Io { at, source } => write!(f, "{}: {source}", at.display()),
+        }
+    }
+}
+
+impl std::error::Error for CreateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Changed { .. } => None,
+        }
+    }
+}
+
+/// Create the `missing` directories below `deepest` (physical path
+/// `physical`), one level at a time, holding only the current directory
+/// (design 13.3 item 4).
+///
+/// For each name: `mkdirat` mode `0700`; a directory this call created is
+/// verified with [`open_made_dir`]; a directory found at the name (`EEXIST`)
+/// is opened without following a link and accepted only when it passes
+/// [`accepted_dir_check`] with the policy's owner and deny predicate, and is
+/// never recorded as ours. On any failure the levels created so far are
+/// removed ([`Created::cleanup`]) before the error is returned.
+pub fn create_missing_dirs(
+    deepest: Dir,
+    physical: &Path,
+    missing: &[OsString],
+    policy: &CreatePolicy<'_>,
+) -> Result<Created, CreateError> {
+    let mut created = Created {
+        base_id: deepest.id(),
+        dir: deepest,
+        physical: physical.to_path_buf(),
+        base_physical: physical.to_path_buf(),
+        levels: Vec::new(),
+        euid: policy.euid,
+    };
+    for (i, name) in missing.iter().enumerate() {
+        let at = created.physical.join(name);
+        match create_level(&created.dir, name, i, &at, policy) {
+            Ok((dir, ours)) => {
+                created.levels.push(Level {
+                    name: name.clone(),
+                    id: dir.id(),
+                    physical: at.clone(),
+                    ours,
+                });
+                created.dir = dir;
+                created.physical = at;
+            }
+            Err(e) => {
+                created.cleanup(None);
+                return Err(e);
+            }
+        }
+    }
+    Ok(created)
+}
+
+fn create_level(
+    parent: &Dir,
+    name: &OsStr,
+    index: usize,
+    at: &Path,
+    policy: &CreatePolicy<'_>,
+) -> Result<(Dir, bool), CreateError> {
+    let io = |source| CreateError::Io {
+        at: at.to_path_buf(),
+        source,
+    };
+    let changed = |why: &str| {
+        tracing::warn!(path = %at.display(), check = why, "directory at a missing name refused");
+        CreateError::Changed { at: at.to_path_buf() }
+    };
+    let made = make_dir(parent, name).map_err(io)?;
+    hook(Hook::AfterMkdir(index)).map_err(io)?;
+    if made {
+        return match open_made_dir(parent, name, policy.euid) {
+            Ok(dir) => Ok((dir, true)),
+            Err(OpenError::Changed) => Err(changed("replaced between mkdirat and open")),
+            Err(OpenError::Io(e)) => Err(io(e)),
+        };
+    }
+    let dir = match open_existing_dir(parent, name, policy.euid) {
+        Ok(dir) => dir,
+        Err(OpenError::Changed) => return Err(changed("not a directory")),
+        Err(OpenError::Io(e)) => return Err(io(e)),
+    };
+    let denied = (policy.denies_identity)(dir.id());
+    match accepted_dir_check(&parent.info(), &dir.info(), policy.owner, denied) {
+        Ok(()) => Ok((dir, false)),
+        Err(mismatch) => Err(changed(mismatch.describe())),
+    }
+}
+
+impl Created {
+    /// The final directory (the deepest existing one when nothing was
+    /// missing).
+    pub const fn dir(&self) -> &Dir {
+        &self.dir
+    }
+
+    /// Physical path of [`Self::dir`].
+    pub fn physical(&self) -> &Path {
+        &self.physical
+    }
+
+    /// The levels below the deepest existing directory, outermost first.
+    pub fn levels(&self) -> &[Level] {
+        &self.levels
+    }
+
+    /// Undo after a failure (design 13.3 item 5): remove `file` (its name in
+    /// the final directory and the open file) while the name still refers
+    /// to it, then each level innermost first. The parent of each level is
+    /// reached by reopening `..` and accepted only when its identity is the
+    /// recorded parent; a directory is removed only when it is ours, still
+    /// the held directory and empty. When a parent's identity differs, the
+    /// cleanup stops. Everything not removed is logged at `warn`.
+    pub fn cleanup(self, file: Option<(&OsStr, &File)>) {
+        if let Err(e) = hook(Hook::BeforeCleanup) {
+            tracing::debug!(error = %e, "cleanup hook failed");
+        }
+        let Self {
+            dir,
+            physical,
+            base_id,
+            base_physical,
+            levels,
+            euid,
+        } = self;
+        if let Some((name, file)) = file {
+            let shown = physical.join(name);
+            match unlink_if_same(&dir, name, file) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(path = %shown.display(), "cleanup: entry is no longer the created file; left in place");
+                }
+                Err(e) => tracing::warn!(path = %shown.display(), error = %e, "cleanup: failed to remove created file"),
+            }
+        }
+        let mut child = dir;
+        for (n, level) in levels.iter().enumerate().rev() {
+            let (parent_id, parent_path) = n
+                .checked_sub(1)
+                .and_then(|p| levels.get(p))
+                .map_or((base_id, base_physical.as_path()), |p| (p.id, p.physical.as_path()));
+            if let Err(e) = hook(Hook::CleanupBeforeAscend(n)) {
+                tracing::debug!(error = %e, "cleanup hook failed");
+            }
+            let parent = match open_dir_nofollow(&child, OsStr::new(".."), euid) {
+                Ok(parent) if parent.id() == parent_id => parent,
+                Ok(_) | Err(OpenError::Changed) => {
+                    tracing::warn!(
+                        path = %parent_path.display(),
+                        "cleanup: parent directory is no longer the one walked; stopping"
+                    );
+                    log_left(levels.get(..=n).unwrap_or_default());
+                    return;
+                }
+                Err(OpenError::Io(e)) => {
+                    tracing::warn!(path = %parent_path.display(), error = %e, "cleanup: failed to reopen parent directory; stopping");
+                    log_left(levels.get(..=n).unwrap_or_default());
+                    return;
+                }
+            };
+            if level.ours {
+                match remove_dir_if_same(&parent, &level.name, &child) {
+                    Ok(true) => {}
+                    Ok(false) => tracing::warn!(
+                        path = %level.physical.display(),
+                        "cleanup: created directory not empty or replaced; left in place"
+                    ),
+                    Err(e) => tracing::warn!(
+                        path = %level.physical.display(),
+                        error = %e,
+                        "cleanup: failed to remove created directory"
+                    ),
+                }
+            }
+            child = parent;
+        }
+    }
+}
+
+fn log_left(levels: &[Level]) {
+    for level in levels.iter().filter(|l| l.ours) {
+        tracing::warn!(path = %level.physical.display(), "cleanup: created directory left in place");
+    }
 }
 
 /// What an entry in a directory is, without following a link.

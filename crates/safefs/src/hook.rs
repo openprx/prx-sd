@@ -46,6 +46,9 @@ pub enum Hook {
     /// is the index in the walk's chain of the directory it leaves (`/` is
     /// 0).
     BeforeDotDot(usize),
+    /// Cleanup is about to reopen the parent of the `n`th level created by
+    /// `create_missing_dirs` (counted from 0, outermost first).
+    CleanupBeforeAscend(usize),
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

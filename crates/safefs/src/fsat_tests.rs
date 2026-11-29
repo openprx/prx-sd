@@ -680,6 +680,59 @@ fn walk_dotdot_in_link_target_refuses_moved_parent() {
 }
 
 #[test]
+fn accepted_dir_check_rejects_other_device_deny_identity_foreign_owner_and_group_write() {
+    let parent = DirInfo {
+        id: FileId { dev: 7, ino: 1 },
+        uid: 1000,
+        gid: 1000,
+        mode: 0o40755,
+        mount_trusted: true,
+        trusted: true,
+    };
+    let ok = DirInfo {
+        id: FileId { dev: 7, ino: 2 },
+        uid: 1000,
+        mode: 0o40700,
+        ..parent
+    };
+    assert_eq!(accepted_dir_check(&parent, &ok, 1000, false), Ok(()));
+    assert_eq!(
+        accepted_dir_check(&parent, &DirInfo { mode: 0o40755, ..ok }, 1000, false),
+        Ok(()),
+        "0755 is not writable by others"
+    );
+    // Each property alone.
+    let other_dev = DirInfo {
+        id: FileId { dev: 8, ino: 2 },
+        ..ok
+    };
+    assert_eq!(
+        accepted_dir_check(&parent, &other_dev, 1000, false),
+        Err(AcceptMismatch::OtherDevice)
+    );
+    assert_eq!(
+        accepted_dir_check(&parent, &ok, 1000, true),
+        Err(AcceptMismatch::DenyIdentity)
+    );
+    for uid in [0, 1001, 65534] {
+        assert_eq!(
+            accepted_dir_check(&parent, &DirInfo { uid, ..ok }, 1000, false),
+            Err(AcceptMismatch::ForeignOwner),
+            "{uid}"
+        );
+    }
+    // The owner compared is the policy's, not the caller's (1e-3 plan owner).
+    assert_eq!(accepted_dir_check(&parent, &DirInfo { uid: 0, ..ok }, 0, false), Ok(()));
+    for mode in [0o40770, 0o40707, 0o40777, 0o41777, 0o40720, 0o40702] {
+        assert_eq!(
+            accepted_dir_check(&parent, &DirInfo { mode, ..ok }, 1000, false),
+            Err(AcceptMismatch::WritableByOthers),
+            "{mode:o}"
+        );
+    }
+}
+
+#[test]
 fn walk_symlink_error_carries_reason_owner_target_and_resolution() {
     let (_tmp, base) = base();
     let trusted = host_trusts(&base);
