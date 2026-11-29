@@ -51,8 +51,9 @@ pub struct SdkOptions {
     pub data_dir: PathBuf,
     /// Hosts file that adblock enable and disable edit; `None` for the
     /// system file (`/etc/hosts`, or the Windows equivalent). Set it to keep
-    /// tests away from the real file.
-    #[serde(default)]
+    /// tests away from the real file. Must be absolute. Never read from
+    /// serialised input: a file or a request cannot redirect the edit.
+    #[serde(skip)]
     pub hosts_file: Option<SdkPath>,
 }
 
@@ -144,6 +145,11 @@ impl Sdk {
         }
         if !data_dir.is_absolute() {
             return Err(SdkError::invalid("data_dir", "not an absolute path"));
+        }
+        if let Some(hosts) = &hosts_file {
+            if !hosts.as_path().is_absolute() {
+                return Err(SdkError::invalid("hosts_file", "not an absolute path"));
+            }
         }
         Ok(Self {
             inner: Arc::new(Inner {

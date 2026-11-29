@@ -200,16 +200,13 @@ impl AdblockFilterManager {
 
         // Load or create config
         let config_path = cache_dir.join("adblock_config.json");
-        let config = if config_path.exists() {
-            let data = std::fs::read_to_string(&config_path).context("failed to read adblock config")?;
-            serde_json::from_str(&data).unwrap_or_else(|_| {
-                tracing::warn!("corrupt adblock config, using defaults");
-                AdblockConfig::default()
-            })
+        let config = if std::fs::symlink_metadata(&config_path).is_ok_and(|m| m.is_file()) {
+            read_config(cache_dir)?
         } else {
             let config = AdblockConfig::default();
             let json = serde_json::to_string_pretty(&config).context("failed to serialize adblock config")?;
-            std::fs::write(&config_path, json).ok();
+            // Replaces whatever is there (a link, a special file) instead of following it.
+            write_replacing(&config_path, json.as_bytes()).ok();
             config
         };
 
@@ -236,7 +233,7 @@ impl AdblockFilterManager {
                 tracing::info!(list = %source.name, url = %source.url, "downloading filter list");
                 match download_list(&source.url) {
                     Ok(content) => {
-                        if let Err(e) = std::fs::write(&cached, &content) {
+                        if let Err(e) = write_replacing(&cached, content.as_bytes()) {
                             tracing::warn!(list = %source.name, "failed to cache: {e}");
                         } else {
                             tracing::info!(
@@ -285,7 +282,7 @@ impl AdblockFilterManager {
         // Write last-sync timestamp
         let sync_path = cache_dir.join("last_sync");
         let now = chrono::Utc::now().to_rfc3339();
-        std::fs::write(&sync_path, &now).ok();
+        write_replacing(&sync_path, now.as_bytes()).ok();
 
         Ok(Self {
             engine: Engine::from_filter_set(filter_set, true),
@@ -331,7 +328,8 @@ impl AdblockFilterManager {
             let cached = lists_dir.join(sanitize_filename(&source.name));
             match download_list(&source.url) {
                 Ok(content) => {
-                    std::fs::write(&cached, &content).with_context(|| format!("failed to cache {}", source.name))?;
+                    write_replacing(&cached, content.as_bytes())
+                        .with_context(|| format!("failed to cache {}", source.name))?;
                     downloaded += 1;
                 }
                 Err(e) => {
@@ -345,7 +343,7 @@ impl AdblockFilterManager {
 
         let sync_path = self.cache_dir.join("last_sync");
         let now = chrono::Utc::now().to_rfc3339();
-        std::fs::write(&sync_path, &now).ok();
+        write_replacing(&sync_path, now.as_bytes()).ok();
 
         Ok(downloaded)
     }
@@ -386,7 +384,7 @@ impl AdblockFilterManager {
         let lists_dir = self.cache_dir.join("lists");
         let cached = lists_dir.join(sanitize_filename(name));
         let content = download_list(url)?;
-        std::fs::write(&cached, &content)?;
+        write_replacing(&cached, content.as_bytes())?;
 
         self.rebuild_engine();
 
@@ -447,7 +445,7 @@ impl AdblockFilterManager {
 
     /// Get engine statistics.
     pub fn stats(&self) -> AdblockStats {
-        let sync_time = std::fs::read_to_string(self.cache_dir.join("last_sync")).ok();
+        let sync_time = read_last_sync(&self.cache_dir);
 
         AdblockStats {
             list_count: self.loaded_lists.len(),
@@ -467,7 +465,7 @@ impl AdblockFilterManager {
     fn save_config(&self) -> Result<()> {
         let path = self.cache_dir.join("adblock_config.json");
         let json = serde_json::to_string_pretty(&self.config)?;
-        std::fs::write(&path, json).context("failed to save adblock config")?;
+        write_replacing(&path, json.as_bytes()).context("failed to save adblock config")?;
         Ok(())
     }
 }
@@ -488,11 +486,35 @@ fn sanitize_filename(name: &str) -> String {
     format!("{clean}.txt")
 }
 
+/// A regular file (not a link) younger than `max_age`. A link or special
+/// file is never fresh, so it is replaced by the next download.
 fn is_fresh(path: &Path, max_age: Duration) -> bool {
-    path.exists()
-        && std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .is_ok_and(|modified| SystemTime::now().duration_since(modified).unwrap_or(Duration::MAX) < max_age)
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|modified| SystemTime::now().duration_since(modified).unwrap_or(Duration::MAX) < max_age)
+}
+
+/// Write `bytes` to `path` without following a link at `path`.
+///
+/// The bytes go to a new temporary file in the same directory (create-new,
+/// mode 0600 on Unix), which is flushed and renamed over `path`. An existing
+/// symbolic link or file at `path` is replaced, never written through. On an
+/// error the temporary file is removed and `path` is untouched. Use this for
+/// every write into a directory an unprivileged user can plant links in.
+pub fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent directory"))?;
+    let mut tmp = tempfile::Builder::new().prefix(".prx-sd-").tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Whether a list may be downloaded from `url`: `https`, or plain `http` for
@@ -584,6 +606,15 @@ fn read_cached_list(path: &Path) -> Option<String> {
 fn read_config(cache_dir: &Path) -> Result<AdblockConfig> {
     use std::io::Read;
     let path = cache_dir.join("adblock_config.json");
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            tracing::warn!("adblock config is not a regular file, using defaults");
+            return Ok(AdblockConfig::default());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AdblockConfig::default()),
+        Err(e) => return Err(e).context("failed to read adblock config"),
+    }
     let file = match std::fs::File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AdblockConfig::default()),
@@ -605,12 +636,12 @@ fn read_config(cache_dir: &Path) -> Result<AdblockConfig> {
 
 fn read_last_sync(cache_dir: &Path) -> Option<String> {
     use std::io::Read;
+    let path = cache_dir.join("last_sync");
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
-    std::fs::File::open(cache_dir.join("last_sync"))
-        .ok()?
-        .take(256)
-        .read_to_end(&mut buf)
-        .ok()?;
+    std::fs::File::open(path).ok()?.take(256).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).trim().to_string())
 }
 
@@ -770,5 +801,68 @@ mod tests {
         assert!(!ok("file:///etc/passwd"));
         assert!(download_list("http://example.com/list.txt").is_err());
         assert!(download_list("not a url").is_err());
+    }
+
+    #[test]
+    fn write_replacing_creates_replaces_and_leaves_nothing_behind() {
+        let dir = test_cache_dir();
+        let path = dir.path().join("f");
+        write_replacing(&path, b"one").unwrap();
+        write_replacing(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_replacing_replaces_a_link_without_following_it() {
+        let dir = test_cache_dir();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "keep").unwrap();
+        let dangling = dir.path().join("missing");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for target in [&outside, &dangling] {
+            let link = sub.join("l");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            write_replacing(&link, b"new").unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+            assert_eq!(std::fs::read(&link).unwrap(), b"new");
+            std::fs::remove_file(&link).unwrap();
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        assert!(!dangling.exists());
+    }
+
+    #[test]
+    fn write_replacing_failure_leaves_target_and_no_temporary_file() {
+        let dir = test_cache_dir();
+        // The target is a non-empty directory: the rename must fail.
+        let target = dir.path().join("t");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("x"), "x").unwrap();
+        assert!(write_replacing(&target, b"data").is_err());
+        assert!(target.join("x").is_file());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(write_replacing(Path::new("relative-no-parent"), b"x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_or_special_files_are_neither_fresh_nor_read() {
+        let dir = test_cache_dir();
+        let real = dir.path().join("real");
+        std::fs::write(&real, "||a.example.com^\n").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(is_fresh(&real, Duration::from_secs(60)));
+        assert!(!is_fresh(&link, Duration::from_secs(60)));
+        assert!(read_cached_list(&link).is_none());
+        assert!(read_cached_list(&real).is_some());
     }
 }

@@ -280,7 +280,7 @@ impl Sdk {
             hosts::apply(&hosts_file, |original| hosts::install_block(original, &domains))?;
 
             let flag = dir.join("enabled");
-            std::fs::write(&flag, "true")
+            adblock_filter::write_replacing(&flag, b"true")
                 .map_err(|e| SdkError::io("write the adblock flag", e, Operation::WriteDataDir, Some(&flag)))?;
             Ok(AdblockEnableReport {
                 domains_blocked: domains.len() as u64,

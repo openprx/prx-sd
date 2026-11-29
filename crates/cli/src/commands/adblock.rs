@@ -95,7 +95,7 @@ pub fn run_enable(data_dir: &Path) -> Result<()> {
 
             // Write enabled flag
             let flag = adblock_dir(data_dir).join("enabled");
-            std::fs::write(&flag, "true").ok();
+            prx_sd_realtime::adblock_filter::write_replacing(&flag, b"true").ok();
         }
         Err(e) => {
             eprintln!(

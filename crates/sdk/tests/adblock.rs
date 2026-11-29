@@ -171,12 +171,29 @@ async fn status_on_a_fresh_data_dir_creates_nothing() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
-fn sdk_options_accept_the_old_form_and_round_trip_the_hosts_path() {
+fn sdk_options_never_take_the_hosts_path_from_serialised_input() {
     let old: SdkOptions = serde_json::from_str(r#"{"data_dir":"/x"}"#).unwrap();
     assert!(old.hosts_file.is_none());
+    let injected: SdkOptions = serde_json::from_str(r#"{"data_dir":"/x","hosts_file":"/etc/cron.d/x"}"#).unwrap();
+    assert!(injected.hosts_file.is_none());
     let opts = SdkOptions::new("/x").with_hosts_file("/y/hosts");
-    let back: SdkOptions = serde_json::from_str(&serde_json::to_string(&opts).unwrap()).unwrap();
-    assert_eq!(back, opts);
+    assert!(!serde_json::to_string(&opts).unwrap().contains("hosts"));
+}
+
+#[test]
+fn a_relative_hosts_path_is_refused_at_open() {
+    let opts = SdkOptions::new("/x").with_hosts_file("etc/hosts");
+    let err = Sdk::open(opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::InvalidInput {
+                field: "hosts_file",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 // ---- threading ----------------------------------------------------------
@@ -709,4 +726,127 @@ async fn sync_on_a_fresh_data_dir_creates_the_cache_layout() {
     let report = sdk.adblock_sync().await.unwrap();
     assert_eq!(report.lists_synced, 1);
     assert!(Path::new(&adblock_dir(&sdk).join("lists/Local.txt")).is_file());
+}
+
+// ---- symlinks planted in the adblock directory ----------------------------
+
+#[cfg(unix)]
+mod planted_links {
+    use super::*;
+
+    const OUTSIDE: &[u8] = b"OUTSIDE-ORIGINAL";
+
+    fn is_regular(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+    }
+
+    /// Plant a link at `rel` (inside the adblock directory) pointing to a file
+    /// outside the data directory, run sync and enable, and check that the
+    /// outside file is untouched and the entry is now a regular file.
+    #[allow(clippy::unwrap_used)]
+    async fn run_case(rel: &str, target_exists: bool) {
+        let server = Server::start("||one.example.com^\n");
+        let (tmp, sdk, _hosts) = setup(ORIGINAL_HOSTS);
+        let outside = tmp.path().canonicalize().unwrap().join("outside-target");
+        if target_exists {
+            std::fs::write(&outside, OUTSIDE).unwrap();
+        }
+        let dir = adblock_dir(&sdk);
+        let config_case = rel == "adblock_config.json";
+        if config_case {
+            // Defaults apply when the config is ignored: give every default
+            // list a fresh cache file so nothing is downloaded.
+            std::fs::create_dir_all(dir.join("lists")).unwrap();
+            for name in [
+                "EasyList",
+                "EasyPrivacy",
+                "Peter_Lowe",
+                "CyberHost_Malware",
+                "Fabriziosalmi_Blacklist",
+            ] {
+                write_list(&sdk, name, "||one.example.com^\n");
+            }
+        } else {
+            write_config(&sdk, &[("Local", &server.url())]);
+        }
+        let planted = dir.join(rel);
+        let _ = std::fs::remove_file(&planted);
+        std::os::unix::fs::symlink(&outside, &planted).unwrap();
+
+        if !config_case {
+            sdk.adblock_sync().await.unwrap();
+        }
+        sdk.adblock_enable().await.unwrap();
+
+        if target_exists {
+            assert_eq!(std::fs::read(&outside).unwrap(), OUTSIDE, "{rel}: outside file changed");
+        } else {
+            assert!(!outside.exists(), "{rel}: dangling target was created");
+        }
+        assert!(is_regular(&planted), "{rel}: not replaced by a regular file");
+        assert!(planted.metadata().is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_at_a_list_file_is_replaced_not_followed() {
+        run_case("lists/Local.txt", true).await;
+        run_case("lists/Local.txt", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_at_the_enabled_flag_is_replaced_not_followed() {
+        run_case("enabled", true).await;
+        run_case("enabled", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_at_last_sync_is_replaced_not_followed() {
+        run_case("last_sync", true).await;
+        run_case("last_sync", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_at_the_config_is_replaced_not_followed() {
+        run_case("adblock_config.json", true).await;
+        run_case("adblock_config.json", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn a_link_at_the_config_is_not_read_through() {
+        let (tmp, sdk, _hosts) = setup(ORIGINAL_HOSTS);
+        let outside = tmp.path().canonicalize().unwrap().join("evil-config.json");
+        std::fs::write(
+            &outside,
+            r#"{"sources":[{"name":"Evil","url":"https://evil.invalid/","category":"Ads","enabled":true}],"sync_interval_secs":1,"enabled":true}"#,
+        )
+        .unwrap();
+        let dir = adblock_dir(&sdk);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("adblock_config.json")).unwrap();
+        let status = sdk.adblock_status().await.unwrap();
+        assert!(status.lists.iter().all(|l| l.name != "Evil"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn a_fifo_in_the_adblock_directory_does_not_hang_a_call() {
+        let (_tmp, sdk, _hosts) = setup(ORIGINAL_HOSTS);
+        write_config(&sdk, &[("Local", "https://lists.invalid/l.txt")]);
+        let dir = adblock_dir(&sdk);
+        nix::unistd::mkfifo(&dir.join("last_sync"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        nix::unistd::mkfifo(&dir.join("lists/Local.txt"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), sdk.adblock_status())
+            .await
+            .expect("status hung on a FIFO")
+            .unwrap();
+        assert!(status.last_sync.is_none());
+        assert!(!status.lists.iter().any(|l| l.cached));
+        std::fs::remove_file(dir.join("adblock_config.json")).unwrap();
+        nix::unistd::mkfifo(&dir.join("adblock_config.json"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), sdk.adblock_status())
+            .await
+            .expect("status hung on a FIFO config")
+            .unwrap();
+    }
 }
