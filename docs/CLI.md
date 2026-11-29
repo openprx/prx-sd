@@ -223,7 +223,8 @@ Automatic quarantine (`sd scan --auto-quarantine`, `sd scan-usb --auto-quarantin
 - it is not a regular file (a FIFO, a device, a directory);
 - the path contains `..`;
 - running as root, the file has other hard links and its directory is not owned by the file's owner or can be written by other users (for example a hard link in `/tmp`);
-- it changed or was replaced while it was being quarantined;
+- it changed or was replaced while it was being quarantined (including a change of size while it was read);
+- it is too large to quarantine: larger than the vault can restore (4 GiB minus 16 bytes);
 - the vault's file system would fall below 5 % free space (at most 1 GiB is kept free).
 
 When a quarantined file has other hard links, only the detected name is removed; the output and the log say how many other names remain, and its content stays on disk under them.

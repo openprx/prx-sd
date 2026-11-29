@@ -41,6 +41,9 @@ pub enum Refusal {
     HardLinked,
     /// The vault's file system would fall below the free-space floor.
     VaultFull,
+    /// The file is larger than the quarantine vault can restore; it was left
+    /// in place.
+    TooLarge,
 }
 
 impl fmt::Display for Refusal {
@@ -56,6 +59,7 @@ impl fmt::Display for Refusal {
             Self::TargetChanged => "the target changed during the operation",
             Self::HardLinked => "the file has other hard links",
             Self::VaultFull => "the quarantine vault's file system is full",
+            Self::TooLarge => "the file is too large to quarantine",
         })
     }
 }
@@ -328,6 +332,7 @@ mod tests {
         assert_eq!(serde_json::to_value(Refusal::TargetChanged).unwrap(), "target_changed");
         assert_eq!(serde_json::to_value(Refusal::HardLinked).unwrap(), "hard_linked");
         assert_eq!(serde_json::to_value(Refusal::VaultFull).unwrap(), "vault_full");
+        assert_eq!(serde_json::to_value(Refusal::TooLarge).unwrap(), "too_large");
         assert_eq!(
             serde_json::to_value(Operation::ModifyHostsFile).unwrap(),
             "modify_hosts_file"

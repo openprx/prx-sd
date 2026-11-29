@@ -44,8 +44,11 @@ pub const MAX_META_LEN: u64 = 1 << 20;
 pub const MAX_ENCRYPTED_LEN: u64 = 4 << 30;
 
 /// Length of the AES-GCM authentication tag appended to every ciphertext.
-#[cfg(unix)]
 const TAG_LEN: u64 = 16;
+
+/// Largest source file an add accepts: the largest whose ciphertext a
+/// restore reads back ([`MAX_ENCRYPTED_LEN`] minus the tag).
+pub const MAX_SOURCE_LEN: u64 = MAX_ENCRYPTED_LEN - TAG_LEN;
 
 const fn format_v1() -> u32 {
     1
@@ -134,6 +137,9 @@ pub enum QuarantineDenied {
     /// Writing the entry would leave the vault's file system below its
     /// free-space floor (design 2.7). `path` is the vault directory.
     VaultFull { path: PathBuf, available: u64, needed: u64 },
+    /// The file is larger than a restore can read back ([`MAX_SOURCE_LEN`]);
+    /// nothing was read.
+    SourceTooLarge { path: PathBuf, size: u64, limit: u64 },
 }
 
 impl QuarantineDenied {
@@ -145,7 +151,8 @@ impl QuarantineDenied {
             | Self::NotARegularFile { path }
             | Self::HardLinked { path, .. }
             | Self::SourceChanged { path }
-            | Self::VaultFull { path, .. } => path,
+            | Self::VaultFull { path, .. }
+            | Self::SourceTooLarge { path, .. } => path,
         }
     }
 
@@ -158,6 +165,7 @@ impl QuarantineDenied {
             Self::HardLinked { .. } => "hard_linked",
             Self::SourceChanged { .. } => "source_changed",
             Self::VaultFull { .. } => "vault_full",
+            Self::SourceTooLarge { .. } => "source_too_large",
         }
     }
 }
@@ -197,6 +205,12 @@ impl fmt::Display for QuarantineDenied {
                 f,
                 "not quarantined: the vault's file system would fall below its free-space floor ({available} bytes \
                  available, {needed} needed): {}",
+                path.display()
+            ),
+            Self::SourceTooLarge { path, size, limit } => write!(
+                f,
+                "not quarantined: the file is larger than the vault can restore ({size} bytes, at most {limit}); it \
+                 was left in place: {}",
                 path.display()
             ),
         }
@@ -262,6 +276,23 @@ pub(crate) const fn space_floor(total: u64) -> u64 {
 thread_local! {
     /// Floor used instead of [`space_floor`] by tests on this thread.
     pub(crate) static FLOOR_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Source size limit used instead of [`MAX_SOURCE_LEN`] by tests on this
+    /// thread, so the boundary is tested without gigabyte files.
+    pub(crate) static SOURCE_LIMIT_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The largest source an add accepts ([`MAX_SOURCE_LEN`]).
+#[allow(clippy::missing_const_for_fn)] // reads a thread-local under cfg(test)
+pub(crate) fn source_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = SOURCE_LIMIT_OVERRIDE.with(std::cell::Cell::get) {
+        return limit;
+    }
+    MAX_SOURCE_LEN
 }
 
 #[allow(clippy::missing_const_for_fn)] // reads a thread-local under cfg(test)
@@ -355,7 +386,10 @@ impl Quarantine {
             return Err(denied(QuarantineDenied::ParentDirComponent { path: original_path }));
         }
 
-        let mut source = Source::open(&original_path, options.expect)?;
+        let source = Source::open(&original_path, options.expect)?;
+        // From the size of the opened descriptor, before anything is read or
+        // allocated; checked again below with the exact lengths.
+        self.check_free_space(source.size().saturating_add(TAG_LEN))?;
         let data = source.read_all()?;
         let id = Uuid::new_v4();
 

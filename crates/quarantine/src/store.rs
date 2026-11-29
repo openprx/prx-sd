@@ -31,7 +31,7 @@ use prx_sd_safefs::fsat::{
 use prx_sd_safefs::hook::{Hook, hook};
 use rand::RngCore;
 
-use crate::vault::{QuarantineDenied, SourceAttributes, denied};
+use crate::vault::{QuarantineDenied, SourceAttributes, denied, source_limit};
 
 /// Name of the key file in the vault directory.
 const KEY_NAME: &str = ".key";
@@ -102,7 +102,6 @@ fn create_error(err: CreateError) -> anyhow::Error {
 }
 
 /// The vault directories and key, held for the life of a `Quarantine`.
-#[derive(Debug)]
 pub struct Store {
     path: PathBuf,
     meta_path: PathBuf,
@@ -110,6 +109,15 @@ pub struct Store {
     meta: Dir,
     key: [u8; KEY_LEN],
     trusted: bool,
+}
+
+impl std::fmt::Debug for Store {
+    // Written out so that the key never reaches a log line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Store {
@@ -406,6 +414,7 @@ pub struct Source {
     shown: PathBuf,
     file: File,
     stamp: FileStamp,
+    size: u64,
     attributes: SourceAttributes,
 }
 
@@ -463,6 +472,14 @@ impl Source {
             tracing::debug!(path = ?shown, "quarantine refused: the file is not the one that was scanned");
             return Err(denied(QuarantineDenied::SourceChanged { path: shown }));
         }
+        let limit = source_limit();
+        if meta.len() > limit {
+            return Err(denied(QuarantineDenied::SourceTooLarge {
+                path: shown,
+                size: meta.len(),
+                limit,
+            }));
+        }
         if !hard_link_allowed(euid, meta.uid(), meta.nlink(), &dir.info()) {
             return Err(denied(QuarantineDenied::HardLinked {
                 path: shown,
@@ -481,8 +498,14 @@ impl Source {
             shown,
             file,
             stamp,
+            size: meta.len(),
             attributes,
         })
+    }
+
+    /// Size of the opened file, from its `fstat`.
+    pub const fn size(&self) -> u64 {
+        self.size
     }
 
     /// Physical path of the file.
@@ -496,12 +519,23 @@ impl Source {
         Some(self.attributes)
     }
 
-    /// Step 5: the whole content, from the descriptor.
-    pub fn read_all(&mut self) -> Result<Vec<u8>> {
+    /// Step 5: the whole content, from the descriptor: at most the opened
+    /// size plus one byte is read, and anything other than exactly the
+    /// opened size means the file changed (`SourceChanged`). The buffer grows
+    /// with the bytes read, never from the size alone.
+    pub fn read_all(&self) -> Result<Vec<u8>> {
+        hook(Hook::AddAfterOpen).with_context(|| format!("failed to read file: {}", self.shown.display()))?;
         let mut data = Vec::new();
-        self.file
+        (&self.file)
+            .take(self.size.saturating_add(1))
             .read_to_end(&mut data)
             .with_context(|| format!("failed to read file: {}", self.shown.display()))?;
+        if data.len() as u64 != self.size {
+            tracing::warn!(path = ?self.shown, "quarantine refused: the file changed size while it was read");
+            return Err(denied(QuarantineDenied::SourceChanged {
+                path: self.shown.clone(),
+            }));
+        }
         hook(Hook::AddAfterRead).with_context(|| format!("failed to read file: {}", self.shown.display()))?;
         Ok(data)
     }

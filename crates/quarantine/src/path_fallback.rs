@@ -24,7 +24,7 @@ use prx_sd_safefs::FileStamp;
 use rand::RngCore;
 
 use crate::target::RestoreDenied;
-use crate::vault::{QuarantineDenied, SourceAttributes, denied};
+use crate::vault::{QuarantineDenied, SourceAttributes, denied, source_limit};
 
 const KEY_NAME: &str = ".key";
 const META_NAME: &str = "meta";
@@ -59,11 +59,19 @@ pub struct FreeSpace {
 }
 
 /// The vault directories and key.
-#[derive(Debug)]
 pub struct Store {
     path: PathBuf,
     meta_path: PathBuf,
     key: [u8; KEY_LEN],
+}
+
+impl std::fmt::Debug for Store {
+    // Written out so that the key never reaches a log line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Store {
@@ -224,6 +232,7 @@ fn to_key(data: &[u8], path: &Path) -> Result<[u8; KEY_LEN]> {
 #[derive(Debug)]
 pub struct Source {
     path: PathBuf,
+    size: u64,
 }
 
 impl Source {
@@ -252,8 +261,17 @@ impl Source {
                 path: path.to_path_buf(),
             }));
         }
+        let limit = source_limit();
+        if meta.len() > limit {
+            return Err(denied(QuarantineDenied::SourceTooLarge {
+                path: path.to_path_buf(),
+                size: meta.len(),
+                limit,
+            }));
+        }
         Ok(Self {
             path: path.to_path_buf(),
+            size: meta.len(),
         })
     }
 
@@ -266,8 +284,23 @@ impl Source {
         None
     }
 
-    pub fn read_all(&mut self) -> Result<Vec<u8>> {
-        fs::read(&self.path).with_context(|| format!("failed to read file: {}", self.path.display()))
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// At most the size seen at open plus one byte; any other length is
+    /// `SourceChanged`.
+    pub fn read_all(&self) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        fs::File::open(&self.path)
+            .and_then(|f| f.take(self.size.saturating_add(1)).read_to_end(&mut data))
+            .with_context(|| format!("failed to read file: {}", self.path.display()))?;
+        if data.len() as u64 != self.size {
+            return Err(denied(QuarantineDenied::SourceChanged {
+                path: self.path.clone(),
+            }));
+        }
+        Ok(data)
     }
 
     /// Remove the original by path, after checking it is still a regular

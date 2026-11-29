@@ -271,6 +271,7 @@ fn map_add_error(err: &anyhow::Error, requested: &Path) -> SdkError {
             QuarantineDenied::HardLinked { .. } => Refusal::HardLinked,
             QuarantineDenied::SourceChanged { .. } => Refusal::TargetChanged,
             QuarantineDenied::VaultFull { .. } => Refusal::VaultFull,
+            QuarantineDenied::SourceTooLarge { .. } => Refusal::TooLarge,
             _ => {
                 return SdkError::Engine {
                     context: "failed to quarantine file".to_string(),
@@ -378,7 +379,7 @@ impl Sdk {
     /// link, or a link on its path is in a directory that is not trusted),
     /// [`Refusal::NotARegularFile`], [`Refusal::HardLinked`] (as root, a file
     /// with other links whose owner does not own the parent or whose parent
-    /// others can write), [`Refusal::VaultFull`], and
+    /// others can write), [`Refusal::VaultFull`], [`Refusal::TooLarge`] (larger than a restore can read back), and
     /// [`Refusal::TargetChanged`] when the name no longer refers to the file
     /// that was read (the new entry is removed again and the file left in
     /// place); a missing file is [`SdkError::NotFound`]. Owner, group, mode
@@ -594,6 +595,14 @@ mod tests {
                     path: PathBuf::from("/a/../b"),
                 },
                 Refusal::ParentDirComponent,
+            ),
+            (
+                QuarantineDenied::SourceTooLarge {
+                    path: PathBuf::from("/big"),
+                    size: 5,
+                    limit: 4,
+                },
+                Refusal::TooLarge,
             ),
         ];
         for (denied, expected) in cases {

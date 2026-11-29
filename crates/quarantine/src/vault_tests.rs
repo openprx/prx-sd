@@ -111,6 +111,36 @@ fn watch_read() -> (prx_sd_safefs::hook::HookGuard, std::rc::Rc<std::cell::Cell<
     (guard, read)
 }
 
+/// Resets the source size limit override when dropped.
+struct LimitOverride;
+
+impl LimitOverride {
+    fn set(limit: u64) -> Self {
+        SOURCE_LIMIT_OVERRIDE.with(|l| l.set(Some(limit)));
+        Self
+    }
+}
+
+impl Drop for LimitOverride {
+    fn drop(&mut self) {
+        SOURCE_LIMIT_OVERRIDE.with(|l| l.set(None));
+    }
+}
+
+/// Install a hook that records whether an add got past its open checks
+/// (`AddAfterOpen`) or read its source (`AddAfterRead`).
+fn watch_open_and_read() -> (prx_sd_safefs::hook::HookGuard, std::rc::Rc<std::cell::Cell<bool>>) {
+    let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&reached);
+    let guard = set_hook(move |point| {
+        if matches!(point, Hook::AddAfterOpen | Hook::AddAfterRead) {
+            seen.set(true);
+        }
+        Ok(())
+    });
+    (guard, reached)
+}
+
 /// Resets the free-space floor override when dropped.
 struct FloorOverride;
 
@@ -854,4 +884,124 @@ fn root_add_refuses_root_owned_link_in_sticky_dir() {
     assert_eq!(fs::read(&secret).unwrap(), b"root secret");
     assert!(link.exists());
     assert!(v.list().unwrap().is_empty());
+}
+
+#[test]
+fn add_refuses_sparse_source_above_size_limit_before_reading() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("sparse");
+    let f = fs::File::create(&file).unwrap();
+    f.set_len(4097).unwrap(); // sparse: no data blocks written
+    drop(f);
+    let limit = LimitOverride::set(4096);
+    let (guard, reached) = watch_open_and_read();
+    let err = v.quarantine(&file, "Test.Big").unwrap_err();
+    drop(guard);
+    drop(limit);
+    assert_eq!(
+        denial(&err),
+        QuarantineDenied::SourceTooLarge {
+            path: file.clone(),
+            size: 4097,
+            limit: 4096
+        }
+    );
+    assert!(!reached.get(), "refused before anything was read");
+    assert_eq!(fs::metadata(&file).unwrap().len(), 4097, "the source stays");
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn add_size_limit_boundary() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let at = base.join("at");
+    write(&at, &[b'a'; 100]);
+    let over = base.join("over");
+    write(&over, &[b'o'; 101]);
+    let limit = LimitOverride::set(100);
+    let accepted = v.quarantine(&at, "Test");
+    let refused = v.quarantine(&over, "Test").map_err(|e| denial(&e));
+    drop(limit);
+    accepted.unwrap();
+    assert!(!at.exists(), "a file exactly at the limit is quarantined");
+    assert!(
+        matches!(
+            refused,
+            Err(QuarantineDenied::SourceTooLarge {
+                size: 101,
+                limit: 100,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert!(over.exists());
+    assert_eq!(v.list().unwrap().len(), 1);
+    assert_eq!(
+        MAX_SOURCE_LEN,
+        MAX_ENCRYPTED_LEN - 16,
+        "the real limit is what restore reads back"
+    );
+}
+
+/// Change the source through another handle right after the add opened it.
+fn change_after_open(file: &Path, change: fn(&Path) -> std::io::Result<()>) -> prx_sd_safefs::hook::HookGuard {
+    let f = file.to_path_buf();
+    set_hook(move |point| {
+        if point == Hook::AddAfterOpen {
+            change(&f)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn add_source_grown_before_read_end_is_source_changed() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"original");
+    let guard = change_after_open(&file, |f| {
+        fs::OpenOptions::new().append(true).open(f)?.write_all(b" grown")
+    });
+    let err = v.quarantine(&file, "Test").unwrap_err();
+    drop(guard);
+    assert_eq!(denial(&err), QuarantineDenied::SourceChanged { path: file.clone() });
+    assert_eq!(fs::read(&file).unwrap(), b"original grown");
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn add_source_shrunk_before_read_end_is_source_changed() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"original");
+    let guard = change_after_open(&file, |f| fs::OpenOptions::new().write(true).open(f)?.set_len(3));
+    let err = v.quarantine(&file, "Test").unwrap_err();
+    drop(guard);
+    assert_eq!(denial(&err), QuarantineDenied::SourceChanged { path: file.clone() });
+    assert_eq!(fs::read(&file).unwrap(), b"ori");
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn add_refuses_source_under_missing_parent() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let parent = base.join("a");
+    fs::create_dir(&parent).unwrap();
+    let ancestor_file = parent.join("x");
+    write(&ancestor_file, b"a different file of the same name");
+    let err = v.quarantine(&parent.join("missing").join("x"), "Test").unwrap_err();
+    let not_found = err
+        .chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|e| e.kind() == std::io::ErrorKind::NotFound);
+    assert!(not_found, "{err:#}");
+    assert_eq!(fs::read(&ancestor_file).unwrap(), b"a different file of the same name");
+    assert!(v.list().unwrap().is_empty());
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
 }
