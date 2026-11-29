@@ -1632,3 +1632,46 @@ fn this_source_file_matches_no_rule() {
     let hits = matching_rules(&rules, &source);
     assert!(hits.is_empty(), "this file matches {hits:?}");
 }
+
+/// A minimal 32-bit PE with one section called `name`.
+fn pe_with_section(name: [u8; 8]) -> Vec<u8> {
+    let mut pe = vec![b'M', b'Z'];
+    pe.resize(0x3C, 0);
+    pe.extend_from_slice(&0x40_u32.to_le_bytes());
+    pe.extend_from_slice(b"PE\0\0");
+    // COFF header: i386, one section, no symbols, 0xE0-byte optional header.
+    for half in [0x014C_u16, 1] {
+        pe.extend_from_slice(&half.to_le_bytes());
+    }
+    pe.extend_from_slice(&[0; 12]);
+    for half in [0x00E0_u16, 0x0102] {
+        pe.extend_from_slice(&half.to_le_bytes());
+    }
+    // Optional header: PE32 magic, 16 data directories, the rest zero.
+    let mut optional = vec![0_u8; 0xE0];
+    if let Some(magic) = optional.get_mut(0..2) {
+        magic.copy_from_slice(&0x010B_u16.to_le_bytes());
+    }
+    if let Some(count) = optional.get_mut(92..96) {
+        count.copy_from_slice(&16_u32.to_le_bytes());
+    }
+    pe.extend_from_slice(&optional);
+    // Section header: name, virtual size and address, raw size and offset.
+    pe.extend_from_slice(&name);
+    for word in [0x1000_u32, 0x1000, 0x200, 0x200, 0, 0] {
+        pe.extend_from_slice(&word.to_le_bytes());
+    }
+    pe.extend_from_slice(&[0; 4]);
+    pe.extend_from_slice(&0x6000_0020_u32.to_le_bytes());
+    pe.resize(0x400, 0);
+    pe
+}
+
+#[test]
+fn pecompact_is_found_by_section_name() {
+    let rules = builtin_rules();
+    let packed = matching_rules(&rules, &pe_with_section(*b"PEC2\0\0\0\0"));
+    assert!(packed.contains("PECompact_Packed"), "PEC2 section: {packed:?}");
+    let plain = matching_rules(&rules, &pe_with_section(*b".text\0\0\0"));
+    assert!(plain.is_empty(), ".text section: {plain:?}");
+}
