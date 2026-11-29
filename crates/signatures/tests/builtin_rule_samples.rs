@@ -6,6 +6,8 @@
 //! `part` strips, so this source file itself matches no rule (checked by
 //! `this_source_file_matches_no_rule`).
 
+#![allow(clippy::expect_used, clippy::panic)]
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -65,7 +67,11 @@ const LONG_B64: &str = "<long-b64>";
 
 const POSITIVES: &[Positive] = &[
     // backdoor.yar
-    pos("Backdoor_Reverse_Shell", Header::Text, &["WSASo^cketA", "cmd.e^xe", "CreatePro^cessA"]),
+    pos(
+        "Backdoor_Reverse_Shell",
+        Header::Text,
+        &["WSASo^cketA", "cmd.e^xe", "CreatePro^cessA"],
+    ),
     pos(
         "Backdoor_C2_Communication",
         Header::Text,
@@ -86,7 +92,11 @@ const POSITIVES: &[Positive] = &[
         &["Runtime.getRun^time().exec(", "request.getPara^meter"],
     ),
     pos_single("XPlat_Webshell_Generic", Header::Text, &["@ev^al("]),
-    pos("XPlat_Base64_Payload", Header::Text, &[LONG_B64, "base64_de^code", "ev^al("]),
+    pos(
+        "XPlat_Base64_Payload",
+        Header::Text,
+        &[LONG_B64, "base64_de^code", "ev^al("],
+    ),
     pos("XPlat_Base64_Payload", Header::Text, &["base64 ^-d", "| ba^sh"]),
     pos(
         "XPlat_Credential_Harvester",
@@ -98,8 +108,16 @@ const POSITIVES: &[Positive] = &[
         Header::Text,
         &[".s^sh/id_rsa", ".s^sh/id_ed25519", ".s^sh/known_hosts", ".kube/con^fig"],
     ),
-    pos("XPlat_Credential_Harvester", Header::Text, &["Firefox/Pro^files", "logins.^json"]),
-    pos("XPlat_Data_Exfiltration", Header::Text, &["nsloo^kup", "base^64", "/etc/sha^dow"]),
+    pos(
+        "XPlat_Credential_Harvester",
+        Header::Text,
+        &["Firefox/Pro^files", "logins.^json"],
+    ),
+    pos(
+        "XPlat_Data_Exfiltration",
+        Header::Text,
+        &["nsloo^kup", "base^64", "/etc/sha^dow"],
+    ),
     pos(
         "XPlat_Container_Escape",
         Header::Text,
@@ -110,22 +128,39 @@ const POSITIVES: &[Positive] = &[
             "nsenter ^-t 1",
         ],
     ),
-    pos("XPlat_Container_Escape", Header::Text, &["/var/run/docker.^sock", "--privi^leged"]),
+    pos(
+        "XPlat_Container_Escape",
+        Header::Text,
+        &["/var/run/docker.^sock", "--privi^leged"],
+    ),
     // linux_malware.yar
     pos(
         "Linux_Tsunami_Backdoor",
         Header::Elf,
         &["PRIV^MSG", "JOIN ^#", "NICK^ ", "U^DP", "TSUN^AMI", "GETSP^OOFS"],
     ),
-    pos("Linux_Privilege_Escalation", Header::Elf, &["overl^ayfs", "commit_^creds"]),
+    pos(
+        "Linux_Privilege_Escalation",
+        Header::Elf,
+        &["overl^ayfs", "commit_^creds"],
+    ),
     pos("Linux_Privilege_Escalation", Header::Elf, &["dirty^pipe", "setuid^(0)"]),
-    pos("Linux_Rootkit_Generic", Header::Elf, &["LD_PRE^LOAD", "getden^ts64", "readd^ir"]),
+    pos(
+        "Linux_Rootkit_Generic",
+        Header::Elf,
+        &["LD_PRE^LOAD", "getden^ts64", "readd^ir"],
+    ),
     pos_single("Linux_Webshell_PHP", Header::Text, &["$default_action = 'Files^Man';"]),
     pos_single("Linux_Webshell_PHP", Header::Text, &["<title>W^SO 2.5</title>"]),
     pos(
         "Linux_Log_Cleaner",
         Header::Text,
-        &["/var/log/w^tmp", "/var/log/last^log", "/var/log/b^tmp", "rm -rf /var/l^og/"],
+        &[
+            "/var/log/w^tmp",
+            "/var/log/last^log",
+            "/var/log/b^tmp",
+            "rm -rf /var/l^og/",
+        ],
     ),
     pos(
         "Linux_Persistence_SystemD",
@@ -138,13 +173,21 @@ const POSITIVES: &[Positive] = &[
         Header::Text,
         &["BeaconData^Parse", "BeaconData^Int", "spawnto^_x64"],
     ),
-    pos("Linux_Trojan_Cobalt_Strike_Beacon", Header::Text, &["ihi^hik", "BeaconData^Parse"]),
+    pos(
+        "Linux_Trojan_Cobalt_Strike_Beacon",
+        Header::Text,
+        &["ihi^hik", "BeaconData^Parse"],
+    ),
     pos(
         "Linux_Trojan_RotaJakiro",
         Header::Elf,
         &["/tmp/.X11-^unix/", "/bin/systemd-^daemon", "compress_^data"],
     ),
-    pos("Linux_Trojan_Doki", Header::Elf, &["docker.^sock", "nsen^ter", "dogechain.^info"]),
+    pos(
+        "Linux_Trojan_Doki",
+        Header::Elf,
+        &["docker.^sock", "nsen^ter", "dogechain.^info"],
+    ),
     pos("Linux_Trojan_Kinsing", Header::Text, &["kdevtm^pfsi", "mass^can"]),
     // macos_malware.yar
     pos(
@@ -165,14 +208,30 @@ const POSITIVES: &[Positive] = &[
     pos(
         "macOS_LaunchAgent_Persistence",
         Header::Text,
-        &["/Library/Launch^Agents", "RunAt^Load", "ProgramArgu^ments", "cu^rl ", "launchctl l^oad"],
+        &[
+            "/Library/Launch^Agents",
+            "RunAt^Load",
+            "ProgramArgu^ments",
+            "cu^rl ",
+            "launchctl l^oad",
+        ],
     ),
     pos(
         "macOS_LaunchAgent_Persistence",
         Header::Text,
-        &["/Library/Launch^Agents", "ProgramArgu^ments", "La^bel", "pyt^hon", "bas^e64"],
+        &[
+            "/Library/Launch^Agents",
+            "ProgramArgu^ments",
+            "La^bel",
+            "pyt^hon",
+            "bas^e64",
+        ],
     ),
-    pos("macOS_Keychain_Theft", Header::Text, &["security dump-key^chain", "login.keychain^-db"]),
+    pos(
+        "macOS_Keychain_Theft",
+        Header::Text,
+        &["security dump-key^chain", "login.keychain^-db"],
+    ),
     pos(
         "macOS_Keychain_Theft",
         Header::Text,
@@ -191,7 +250,12 @@ const POSITIVES: &[Positive] = &[
     pos(
         "macOS_Dylib_Injection",
         Header::Text,
-        &["@rp^ath", "method_exchange^Implementations", "class_replace^Method", "NSLink^Module"],
+        &[
+            "@rp^ath",
+            "method_exchange^Implementations",
+            "class_replace^Method",
+            "NSLink^Module",
+        ],
     ),
     pos(
         "macOS_Dylib_Injection",
@@ -201,9 +265,17 @@ const POSITIVES: &[Positive] = &[
     pos(
         "macOS_Gatekeeper_Bypass",
         Header::Text,
-        &["com.apple.quar^antine", "removex^attr", "defaults write com.apple.Launch^Services"],
+        &[
+            "com.apple.quar^antine",
+            "removex^attr",
+            "defaults write com.apple.Launch^Services",
+        ],
     ),
-    pos_single("macOS_Gatekeeper_Bypass", Header::Text, &["xattr -d com.apple.quar^antine"]),
+    pos_single(
+        "macOS_Gatekeeper_Bypass",
+        Header::Text,
+        &["xattr -d com.apple.quar^antine"],
+    ),
     pos("macOS_MachO_Suspicious", Header::MachO, &["UP^X!", "ptr^ace"]),
     // ransomware.yar
     pos(
@@ -223,8 +295,16 @@ const POSITIVES: &[Positive] = &[
         &["VirtualProt^ectEx", "WriteProcess^Memory", "CreateRemote^Thread"],
     ),
     // worm.yar
-    pos("Worm_USB_Propagation", Header::Text, &["autorun^.inf", "DRIVE_REMO^VABLE", "CopyFi^leA"]),
-    pos("Worm_Email_Spreader", Header::Text, &["MAIL F^ROM:", "RCPT ^TO:", "GetAddress^Book"]),
+    pos(
+        "Worm_USB_Propagation",
+        Header::Text,
+        &["autorun^.inf", "DRIVE_REMO^VABLE", "CopyFi^leA"],
+    ),
+    pos(
+        "Worm_Email_Spreader",
+        Header::Text,
+        &["MAIL F^ROM:", "RCPT ^TO:", "GetAddress^Book"],
+    ),
     // upx.yar
     pos("UPX_Packed", Header::Pe, &["UP^X1", "UP^X2"]),
 ];
@@ -248,11 +328,20 @@ const NEGATIVES: &[Negative] = &[
         &[LONG_B64, "base64_de^code", "ev^al("],
     ),
     // XPlat_Credential_Harvester: passwd(1), ssh(1), NSS and XProtect.
-    neg("XPlat_Credential_Harvester", Header::Elf, &["/etc/sha^dow", "/etc/pas^swd"]),
+    neg(
+        "XPlat_Credential_Harvester",
+        Header::Elf,
+        &["/etc/sha^dow", "/etc/pas^swd"],
+    ),
     neg(
         "XPlat_Credential_Harvester",
         Header::MachO,
-        &[".s^sh/id_rsa", ".s^sh/id_ed25519", ".s^sh/id_ecdsa", ".s^sh/known_hosts"],
+        &[
+            ".s^sh/id_rsa",
+            ".s^sh/id_ed25519",
+            ".s^sh/id_ecdsa",
+            ".s^sh/known_hosts",
+        ],
     ),
     neg(
         "XPlat_Credential_Harvester",
@@ -361,7 +450,13 @@ const NEGATIVES: &[Negative] = &[
     neg(
         "Ransomware_File_Encryption_Pattern",
         Header::Pe,
-        &["FindFirst^FileW", "FindNext^FileW", "MoveFile^ExW", "DeleteF^ileW", "Write^File"],
+        &[
+            "FindFirst^FileW",
+            "FindNext^FileW",
+            "MoveFile^ExW",
+            "DeleteF^ileW",
+            "Write^File",
+        ],
     ),
     neg(
         "Ransomware_File_Encryption_Pattern",

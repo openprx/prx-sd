@@ -3,6 +3,8 @@
 //! warnings. Files are found by walking the directory, so a new rule file is
 //! covered without touching this test.
 
+#![allow(clippy::expect_used, clippy::panic)]
+
 use std::path::{Path, PathBuf};
 
 use prx_sd_signatures::YaraEngine;
