@@ -646,4 +646,24 @@ mod tests {
         let missing = dir.path().join("missing.json");
         assert!(load_scan_config(dir.path(), &missing).unwrap().yara_levels.is_empty());
     }
+
+    #[test]
+    fn load_scan_config_reports_an_unparsable_file_to_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        // Trailing comma: a syntax slip must not drop the overrides silently.
+        fs::write(
+            &file,
+            r#"{"vt_api_key": "SECRET", "yara_levels": {"rules": {"R": "info",}}}"#,
+        )
+        .unwrap();
+        match load_scan_config(dir.path(), &file) {
+            Err(SdkError::Corrupt { what, detail }) => {
+                assert_eq!(what, "config.json");
+                assert!(detail.contains("line 1 column"), "{detail}");
+                assert!(!detail.contains("SECRET"), "{detail}");
+            }
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+    }
 }
