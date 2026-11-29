@@ -71,7 +71,13 @@ fn cmd_restore(data_dir: &Path, id: &str, dest: Option<&Path>) -> Result<()> {
         .find(|(eid, _)| eid.to_string().starts_with(id))
         .with_context(|| format!("no quarantine entry matching id '{id}'"))?;
 
-    let restore_to = dest.map_or_else(|| meta.original_path.clone(), std::path::Path::to_path_buf);
+    // The vault refuses relative targets; a relative `--to` is meant relative
+    // to the user's current directory, so resolve it here.
+    let restore_to = match dest {
+        Some(dest) => std::path::absolute(dest)
+            .with_context(|| format!("failed to make restore path absolute: {}", dest.display()))?,
+        None => meta.original_path.clone(),
+    };
 
     // The vault validates the target (system deny list, symbolic links,
     // existing files) and creates missing parent directories safely.

@@ -509,6 +509,59 @@ fn quarantine_full_lifecycle() {
         .stdout(predicate::str::contains("No quarantined files"));
 }
 
+/// 8b. `quarantine restore --to <relative>` resolves against the caller's
+/// current directory (the vault itself refuses relative targets).
+#[test]
+fn quarantine_restore_to_relative_path() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path().to_str().unwrap();
+
+    let malware_content = b"quarantine_relative_restore_unique_123456";
+    let blocklist = data_dir.path().join("rel_mal.txt");
+    fs::write(&blocklist, format!("{} Test.Rel.Trojan\n", sha256_hex(malware_content))).unwrap();
+    sd_cmd()
+        .args(["--data-dir", dd, "import", blocklist.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let malfile = data_dir.path().join("rel_malware.bin");
+    fs::write(&malfile, malware_content).unwrap();
+    sd_cmd()
+        .args(["--data-dir", dd, "scan", "--auto-quarantine", malfile.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let list_output = sd_cmd()
+        .args(["--data-dir", dd, "quarantine", "list"])
+        .output()
+        .unwrap();
+    let list_stdout = String::from_utf8_lossy(&list_output.stdout);
+    let id = list_stdout
+        .lines()
+        .find(|line| line.contains("Test.Rel.Trojan"))
+        .and_then(|line| line.split_whitespace().next())
+        .expect("quarantine entry id")
+        .to_string();
+
+    let work = data_dir.path().join("work");
+    fs::create_dir(&work).unwrap();
+    sd_cmd()
+        .current_dir(&work)
+        .args([
+            "--data-dir",
+            dd,
+            "quarantine",
+            "restore",
+            &id,
+            "--to",
+            "restored_rel.bin",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Restored"));
+    assert_eq!(fs::read(work.join("restored_rel.bin")).unwrap(), malware_content);
+}
+
 /// 9. YARA rule detection: write a custom rule, create matching file, scan.
 #[test]
 fn scan_yara_rule_detection() {
