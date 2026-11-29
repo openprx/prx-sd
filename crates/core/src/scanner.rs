@@ -12,8 +12,9 @@ use walkdir::WalkDir;
 
 use crate::engine::ScanEngine;
 use crate::magic;
-use crate::result::{DetectionType, ScanResult, ThreatLevel};
+use crate::result::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
 use crate::virustotal::VtVerdict;
+use crate::yara_levels;
 
 /// One file scanned by [`ScanEngine::scan_directory_with`].
 #[derive(Debug)]
@@ -86,16 +87,28 @@ impl ScanEngine {
                         threat = %threat_name,
                         "{detections}/{total} VT detections"
                     );
-                    result = ScanResult::detected(
+                    let vt_name = format!("VT:{threat_name}");
+                    let mut vt_detection =
+                        Detection::new(DetectionType::Hash, Severity::High, LevelSource::VirusTotal, &vt_name);
+                    vt_detection.source = Some("virustotal".to_string());
+                    let mut vt_result = ScanResult::detected(
                         &path,
                         ThreatLevel::Malicious,
                         DetectionType::Hash,
-                        format!("VT:{threat_name}"),
+                        vt_name,
                         vec![format!(
                             "VirusTotal: {detections}/{total} engines detected as {threat_name}"
                         )],
                         elapsed_ms(&start),
                     );
+                    // Keep the informational observations of the local scan.
+                    let mut details = std::mem::take(&mut result.details);
+                    details.append(&mut vt_result.details);
+                    vt_result.details = details;
+                    let mut found = std::mem::take(&mut result.detections);
+                    found.push(vt_detection);
+                    vt_result.detections = found;
+                    result = vt_result;
                 }
                 Ok(VtVerdict::RateLimited) => {
                     debug!(path = %path.display(), "VT rate-limited, skipping");
@@ -293,6 +306,12 @@ impl ScanEngine {
         // -- 1. Hash lookup (fast path) -------------------------------------------
         if let Some(threat_name) = self.signatures.hash_lookup(data)? {
             debug!(path = %path.display(), threat = %threat_name, "hash match");
+            let detection = Detection::new(
+                DetectionType::Hash,
+                Severity::High,
+                LevelSource::HashMatch,
+                &threat_name,
+            );
             return Ok(ScanResult::detected(
                 path,
                 ThreatLevel::Malicious,
@@ -300,7 +319,8 @@ impl ScanEngine {
                 &threat_name,
                 vec![format!("hash match: {threat_name}")],
                 elapsed_ms(start),
-            ));
+            )
+            .with_detection(detection));
         }
 
         // -- 2. File-type detection -----------------------------------------------
@@ -312,21 +332,30 @@ impl ScanEngine {
         let parsed_ref = parsed.as_ref().ok();
 
         // -- 4a. YARA matching ----------------------------------------------------
+        // Each match is classified by severity; the YARA sub-result's level is
+        // the highest verdict of its matches. When every match is info, no
+        // sub-result is pushed and the observations go into the final result.
+        let mut observations: Option<(Vec<String>, Vec<Detection>)> = None;
         {
             let yara_start = Instant::now();
             let matches = self.yara.scan(data);
             if !matches.is_empty() {
-                let names: Vec<String> = matches.iter().map(|m| m.name.clone()).collect();
-                let threat = names.first().cloned().unwrap_or_default();
-                let details: Vec<String> = names.iter().map(|n| format!("yara rule: {n}")).collect();
-                sub_results.push(ScanResult::detected(
-                    path,
-                    ThreatLevel::Malicious,
-                    DetectionType::YaraRule,
-                    threat,
-                    details,
-                    elapsed_ms(&yara_start),
-                ));
+                let outcome = yara_levels::classify_matches(&self.level_policy, &matches);
+                match outcome.threat_name {
+                    Some(threat) if outcome.level != ThreatLevel::Clean => {
+                        let mut sub = ScanResult::detected(
+                            path,
+                            outcome.level,
+                            DetectionType::YaraRule,
+                            threat,
+                            outcome.details,
+                            elapsed_ms(&yara_start),
+                        );
+                        sub.detections = outcome.detections;
+                        sub_results.push(sub);
+                    }
+                    _ => observations = Some((outcome.details, outcome.detections)),
+                }
             }
         }
 
@@ -344,25 +373,45 @@ impl ScanEngine {
             let level = ThreatLevel::from_score(heur_result.score);
             if level != ThreatLevel::Clean {
                 let details: Vec<String> = heur_result.findings.iter().map(|f| format!("heuristic: {f}")).collect();
-                sub_results.push(ScanResult::detected(
-                    path,
-                    level,
-                    DetectionType::Heuristic,
-                    format!("Heuristic.Score.{}", heur_result.score),
-                    details,
-                    elapsed_ms(&heur_start),
-                ));
+                let name = format!("Heuristic.Score.{}", heur_result.score);
+                let severity = if level == ThreatLevel::Malicious {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                };
+                let mut detection =
+                    Detection::new(DetectionType::Heuristic, severity, LevelSource::HeuristicScore, &name);
+                detection.score = Some(heur_result.score);
+                sub_results.push(
+                    ScanResult::detected(
+                        path,
+                        level,
+                        DetectionType::Heuristic,
+                        name,
+                        details,
+                        elapsed_ms(&heur_start),
+                    )
+                    .with_detection(detection),
+                );
             }
         }
 
         // -- 5. Aggregate ---------------------------------------------------------
-        if sub_results.is_empty() {
-            Ok(ScanResult::clean(path, elapsed_ms(start)))
+        let mut result = if sub_results.is_empty() {
+            ScanResult::clean(path, elapsed_ms(start))
         } else {
             let mut agg = ScanResult::aggregate(path, &sub_results);
             agg.scan_time_ms = elapsed_ms(start);
-            Ok(agg)
+            agg
+        };
+        // Info-only YARA observations come first, in layer order.
+        if let Some((mut details, mut detections)) = observations {
+            details.append(&mut result.details);
+            result.details = details;
+            detections.append(&mut result.detections);
+            result.detections = detections;
         }
+        Ok(result)
     }
 }
 
@@ -395,7 +444,7 @@ mod tests {
     use super::*;
     use crate::config::ScanConfig;
     use crate::engine::ScanEngine;
-    use crate::result::ThreatLevel;
+    use crate::result::{LevelSource, Severity, ThreatLevel};
     use std::path::PathBuf;
 
     /// Create a minimal `ScanEngine` backed by a temporary directory.
@@ -780,6 +829,169 @@ mod tests {
             .collect();
         let scanned: Vec<PathBuf> = engine.scan_directory(&tree).into_iter().map(|r| r.path).collect();
         assert_eq!(scanned, walked);
+    }
+
+    /// Engine whose YARA directory holds `files` (relative path, content).
+    fn engine_with_rules(files: &[(&str, &str)]) -> (tempfile::TempDir, ScanEngine) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sig_dir = dir.path().join("signatures");
+        let yara_dir = dir.path().join("yara");
+        std::fs::create_dir_all(&sig_dir).expect("create sig dir");
+        for (rel, content) in files {
+            let path = yara_dir.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create rule dir");
+            std::fs::write(path, content).expect("write rule");
+        }
+        std::fs::create_dir_all(&yara_dir).expect("create yara dir");
+        let config = ScanConfig::default()
+            .with_signatures_dir(sig_dir)
+            .with_yara_rules_dir(yara_dir)
+            .with_quarantine_dir(dir.path().join("quarantine"));
+        (dir, ScanEngine::new(config).expect("engine init"))
+    }
+
+    fn rule(name: &str, severity: Option<&str>, marker: &str) -> String {
+        let meta = severity.map_or_else(String::new, |s| format!("meta: severity = \"{s}\""));
+        format!("rule {name} {{ {meta} strings: $m = \"{marker}\" condition: $m }}\n")
+    }
+
+    fn levelled_rules() -> String {
+        [
+            rule("R_info", Some("info"), "MARK_INFO"),
+            rule("R_low", Some("low"), "MARK_LOW"),
+            rule("R_medium", Some("medium"), "MARK_MEDIUM"),
+            rule("R_high", Some("high"), "MARK_HIGH"),
+            rule("R_critical", Some("critical"), "MARK_CRITICAL"),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn info_rule_match_leaves_file_clean_with_observation() {
+        let rules = levelled_rules();
+        let (_dir, engine) = engine_with_rules(&[("packer/levels.yar", &rules)]);
+        let r = engine.scan_bytes(b"..MARK_INFO..", "info_only");
+        assert_eq!(r.threat_level, ThreatLevel::Clean);
+        assert!(!r.is_threat());
+        assert!(!r.permits_automatic_action());
+        assert_eq!(r.detection_type, None);
+        assert_eq!(r.threat_name, None);
+        assert_eq!(r.details, ["yara rule: R_info (info)"]);
+        assert_eq!(r.detections.len(), 1);
+        let d = &r.detections[0];
+        assert_eq!(d.severity, Severity::Info);
+        assert_eq!(d.level_source, LevelSource::RuleSeverity);
+        assert_eq!(d.source.as_deref(), Some("builtin"));
+        assert_eq!(d.namespace.as_deref(), Some("levels"));
+        assert!(!d.capped);
+    }
+
+    #[test]
+    fn low_and_medium_rule_matches_are_suspicious() {
+        let rules = levelled_rules();
+        let (_dir, engine) = engine_with_rules(&[("malware/levels.yar", &rules)]);
+        for (data, name) in [(&b"MARK_LOW"[..], "R_low"), (b"MARK_MEDIUM", "R_medium")] {
+            let r = engine.scan_bytes(data, name);
+            assert_eq!(r.threat_level, ThreatLevel::Suspicious, "{name}");
+            assert_eq!(r.detection_type, Some(DetectionType::YaraRule));
+            assert_eq!(r.threat_name.as_deref(), Some(name));
+            assert!(!r.permits_automatic_action());
+        }
+        // Three suspicious matches do not add up to Malicious.
+        let r = engine.scan_bytes(b"MARK_LOW MARK_MEDIUM MARK_INFO", "several");
+        assert_eq!(r.threat_level, ThreatLevel::Suspicious);
+        assert_eq!(r.detections.len(), 3);
+    }
+
+    #[test]
+    fn high_and_critical_rule_matches_are_malicious() {
+        let rules = levelled_rules();
+        let (_dir, engine) = engine_with_rules(&[("malware/levels.yar", &rules)]);
+        for (data, name) in [(&b"MARK_HIGH"[..], "R_high"), (b"MARK_CRITICAL", "R_critical")] {
+            let r = engine.scan_bytes(data, name);
+            assert_eq!(r.threat_level, ThreatLevel::Malicious, "{name}");
+            assert_eq!(r.threat_name.as_deref(), Some(name));
+            assert!(r.permits_automatic_action());
+        }
+    }
+
+    #[test]
+    fn threat_name_comes_from_highest_severity_match() {
+        let rules = levelled_rules();
+        let (_dir, engine) = engine_with_rules(&[("malware/levels.yar", &rules)]);
+        // YARA-X reports rules in declaration order: R_info comes first.
+        let r = engine.scan_bytes(b"MARK_INFO MARK_LOW MARK_CRITICAL MARK_MEDIUM", "mixed");
+        assert_eq!(r.threat_level, ThreatLevel::Malicious);
+        assert_eq!(r.threat_name.as_deref(), Some("R_critical"));
+        assert_eq!(
+            r.details,
+            [
+                "yara rule: R_critical (critical)",
+                "yara rule: R_medium (medium)",
+                "yara rule: R_low (low)",
+                "yara rule: R_info (info)",
+            ]
+        );
+        let severities: Vec<Severity> = r.detections.iter().map(|d| d.severity).collect();
+        assert_eq!(
+            severities,
+            [Severity::Critical, Severity::Medium, Severity::Low, Severity::Info]
+        );
+    }
+
+    #[test]
+    fn rule_without_meta_in_unknown_source_is_suspicious() {
+        let plain = rule("R_plain", None, "MARK_PLAIN");
+        let (_dir, engine) = engine_with_rules(&[
+            ("some-feed/plain.yar", &plain),
+            ("top_level.yar", &rule("R_top", None, "MARK_TOP")),
+        ]);
+        for (data, source) in [(&b"MARK_PLAIN"[..], "some-feed"), (b"MARK_TOP", "local")] {
+            let r = engine.scan_bytes(data, source);
+            assert_eq!(r.threat_level, ThreatLevel::Suspicious, "{source}");
+            assert_eq!(r.detections[0].level_source, LevelSource::SourceDefault);
+            assert_eq!(r.detections[0].severity, Severity::Medium);
+            assert_eq!(r.detections[0].source.as_deref(), Some(source));
+        }
+    }
+
+    #[test]
+    fn user_override_in_config_lowers_and_is_marked() {
+        let rules = levelled_rules();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let yara_dir = dir.path().join("yara").join("malware");
+        std::fs::create_dir_all(&yara_dir).expect("create");
+        std::fs::write(yara_dir.join("levels.yar"), rules).expect("write");
+        let (levels, warnings) =
+            crate::YaraLevels::from_config_value(&serde_json::json!({ "rules": { "R_critical": "info" } }));
+        assert_eq!(warnings.len(), 0);
+        let mut config = ScanConfig::default()
+            .with_signatures_dir(dir.path().join("signatures"))
+            .with_yara_rules_dir(dir.path().join("yara"))
+            .with_quarantine_dir(dir.path().join("quarantine"));
+        config.yara_levels = levels;
+        let engine = ScanEngine::new(config).expect("engine");
+        let r = engine.scan_bytes(b"MARK_CRITICAL", "overridden");
+        assert_eq!(r.threat_level, ThreatLevel::Clean);
+        assert_eq!(r.detections[0].level_source, LevelSource::UserOverride);
+        assert_eq!(r.details, ["yara rule: R_critical (info)"]);
+    }
+
+    #[test]
+    fn info_observation_is_kept_next_to_a_heuristic_or_hash_result() {
+        let rules = levelled_rules();
+        let (dir, engine) = engine_with_rules(&[("packer/levels.yar", &rules)]);
+        // Hash hit returns early: one hash detection.
+        let data = b"hash-hit MARK_INFO payload";
+        let db = engine.signatures.clone();
+        db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(data), "Test.Hash".to_string())])
+            .expect("import");
+        let r = engine.scan_bytes(data, "hash");
+        assert_eq!(r.threat_level, ThreatLevel::Malicious);
+        assert_eq!(r.detections.len(), 1);
+        assert_eq!(r.detections[0].level_source, LevelSource::HashMatch);
+        assert_eq!(r.detections[0].severity, Severity::High);
+        drop(dir);
     }
 
     #[test]

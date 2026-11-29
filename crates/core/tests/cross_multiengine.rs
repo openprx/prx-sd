@@ -356,6 +356,8 @@ async fn multi_engine_cascade_precedence() {
 
     // Write a YARA rule that also matches the payload (to prove Hash wins).
     let yara_rule = r#"rule CascadeTest {
+    meta:
+        severity = "high"
     strings:
         $m = "CASCADE_MULTIENGINE_YARA_MARKER_2026"
     condition:

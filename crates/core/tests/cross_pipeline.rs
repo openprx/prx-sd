@@ -317,6 +317,7 @@ async fn mixed_threats_batch_scan_graded_response() {
 rule CrossPipelineYaraTest {
     meta:
         description = "Test rule for cross-pipeline batch scenario"
+        severity = "high"
     strings:
         $marker = "CROSS_PIPELINE_YARA_MARKER"
     condition:

@@ -320,6 +320,8 @@ async fn dual_engine_hash_yara_variant_detection() {
 
     // -- Step 4: write YARA rule to yara_dir ----------------------------------
     let yara_rule = r#"rule FamilyDetector {
+    meta:
+        severity = "high"
     strings:
         $m = "__EVIL_FAMILY_MARKER__"
     condition:

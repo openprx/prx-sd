@@ -12,7 +12,8 @@ use anyhow::{Context, Result};
 use prx_sd_signatures::{SignatureDatabase, YaraEngine};
 use serde::{Deserialize, Serialize};
 
-use crate::result::ThreatLevel;
+use crate::result::{LevelSource, Severity, ThreatLevel};
+use crate::yara_levels::{self, LevelPolicy};
 
 /// Maximum size of a single memory region we are willing to scan (16 MB).
 const MAX_REGION_SIZE: u64 = 16 * 1024 * 1024;
@@ -68,6 +69,12 @@ pub struct MemRegionMatch {
     pub permissions: String,
     /// YARA rule name or hash signature name that matched.
     pub rule_name: String,
+    /// Severity of the match (info matches do not raise the process level).
+    #[serde(default)]
+    pub severity: Option<Severity>,
+    /// How the severity was decided.
+    #[serde(default)]
+    pub level_source: Option<LevelSource>,
 }
 
 // ---------------------------------------------------------------------------
@@ -209,9 +216,16 @@ fn process_name(pid: u32) -> String {
 /// Scan all eligible memory regions of a single process.
 ///
 /// Runs both YARA pattern matching and SHA-256 hash lookups on every readable
-/// (non-safe-library) region.
+/// (non-safe-library) region. YARA matches are classified with `levels`
+/// (usually `ScanEngine::level_policy`): info matches are recorded but do not
+/// raise the process level.
 #[allow(clippy::cast_possible_truncation)] // Scan durations will never exceed u64::MAX ms
-pub fn scan_process(pid: u32, yara: &YaraEngine, db: &SignatureDatabase) -> Result<MemScanResult> {
+pub fn scan_process(
+    pid: u32,
+    yara: &YaraEngine,
+    db: &SignatureDatabase,
+    levels: &LevelPolicy,
+) -> Result<MemScanResult> {
     let start = Instant::now();
     let name = process_name(pid);
 
@@ -231,8 +245,8 @@ pub fn scan_process(pid: u32, yara: &YaraEngine, db: &SignatureDatabase) -> Resu
     };
 
     let mut matches: Vec<MemRegionMatch> = Vec::new();
-    let mut worst_level = ThreatLevel::Clean;
-    let mut worst_name: Option<String> = None;
+    // (severity, source, name) of every match, for the process level.
+    let mut ranked: Vec<(Severity, Option<String>, String)> = Vec::new();
 
     for region in &regions {
         let data = match read_region(pid, region.start, region.end) {
@@ -243,16 +257,16 @@ pub fn scan_process(pid: u32, yara: &YaraEngine, db: &SignatureDatabase) -> Resu
         // 1. YARA scan
         let yara_matches = yara.scan(&data);
         for ym in &yara_matches {
+            let class = levels.classify(ym);
             matches.push(MemRegionMatch {
                 region_start: region.start,
                 region_end: region.end,
                 permissions: region.permissions.clone(),
                 rule_name: ym.name.clone(),
+                severity: Some(class.severity),
+                level_source: Some(class.level_source),
             });
-            if worst_level < ThreatLevel::Malicious {
-                worst_level = ThreatLevel::Malicious;
-                worst_name = Some(ym.name.clone());
-            }
+            ranked.push((class.severity, Some(ym.source.clone()), ym.name.clone()));
         }
 
         // 2. Hash lookup
@@ -263,11 +277,10 @@ pub fn scan_process(pid: u32, yara: &YaraEngine, db: &SignatureDatabase) -> Resu
                     region_end: region.end,
                     permissions: region.permissions.clone(),
                     rule_name: sig_name.clone(),
+                    severity: Some(Severity::High),
+                    level_source: Some(LevelSource::HashMatch),
                 });
-                if worst_level < ThreatLevel::Malicious {
-                    worst_level = ThreatLevel::Malicious;
-                    worst_name = Some(sig_name);
-                }
+                ranked.push((Severity::High, None, sig_name));
             }
             Ok(None) => {}
             Err(e) => {
@@ -279,6 +292,12 @@ pub fn scan_process(pid: u32, yara: &YaraEngine, db: &SignatureDatabase) -> Resu
             }
         }
     }
+
+    let (worst_level, worst_name) = yara_levels::fold_region_matches(
+        ranked
+            .iter()
+            .map(|(severity, source, name)| (*severity, source.as_deref(), name.as_str())),
+    );
 
     Ok(MemScanResult {
         pid,
@@ -292,7 +311,7 @@ pub fn scan_process(pid: u32, yara: &YaraEngine, db: &SignatureDatabase) -> Resu
 
 /// Enumerate all numeric directories in `/proc` (i.e. running PIDs) and scan
 /// each process. Processes that cannot be accessed are silently skipped.
-pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase) -> Vec<MemScanResult> {
+pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase, levels: &LevelPolicy) -> Vec<MemScanResult> {
     let entries = match fs::read_dir("/proc") {
         Ok(e) => e,
         Err(e) => {
@@ -311,7 +330,7 @@ pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase) -> Vec<MemS
             continue;
         };
 
-        match scan_process(pid, yara, db) {
+        match scan_process(pid, yara, db, levels) {
             Ok(result) => results.push(result),
             Err(e) => {
                 tracing::debug!(pid, "skipping process: {e}");

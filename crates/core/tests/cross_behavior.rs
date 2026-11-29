@@ -486,10 +486,13 @@ fn dropper_anti_analysis_yara_gen() {
     // ── Phase 6: scan_bytes with sample data ───────────────────────────
     let scan_result = engine.scan_bytes(&sample_data, "dropper_sample.elf");
 
+    // The generated rules carry no `severity` meta and sit directly in the
+    // rules directory (source `local`), so they default to medium: the sample
+    // is reported as Suspicious, never acted on automatically (P008 1s).
     assert_eq!(
         scan_result.threat_level,
-        ThreatLevel::Malicious,
-        "auto-generated YARA rules must detect the sample as Malicious, got: {:?}",
+        ThreatLevel::Suspicious,
+        "auto-generated YARA rules must detect the sample as Suspicious, got: {:?}",
         scan_result.threat_level
     );
     assert_eq!(

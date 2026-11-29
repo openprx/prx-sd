@@ -9,12 +9,15 @@ use colored::Colorize;
 use prx_sd_core::memscan::{self, MemScanResult};
 use prx_sd_core::{ScanConfig, ScanEngine, ThreatLevel};
 
-/// Build a `ScanConfig` rooted in the given data directory.
+/// Build a `ScanConfig` rooted in the given data directory, with the YARA
+/// level overrides of `config.json`.
 fn build_config(data_dir: &Path) -> ScanConfig {
-    ScanConfig::default()
+    let mut config = ScanConfig::default()
         .with_signatures_dir(data_dir.join("signatures"))
         .with_yara_rules_dir(data_dir.join("yara"))
-        .with_quarantine_dir(data_dir.join("quarantine"))
+        .with_quarantine_dir(data_dir.join("quarantine"));
+    super::apply_yara_levels(&mut config, super::read_config_json(data_dir).as_ref());
+    config
 }
 
 /// Run the memory scan command.
@@ -26,12 +29,12 @@ pub fn run(pid: Option<u32>, json: bool, data_dir: &Path) -> Result<()> {
 
     let results: Vec<MemScanResult> = if let Some(pid) = pid {
         eprintln!("Scanning process {pid}...");
-        let result = memscan::scan_process(pid, &engine.yara, &engine.signatures)
+        let result = memscan::scan_process(pid, &engine.yara, &engine.signatures, &engine.level_policy)
             .with_context(|| format!("failed to scan PID {pid}"))?;
         vec![result]
     } else {
         eprintln!("Scanning all processes (requires root)...");
-        memscan::scan_all_processes(&engine.yara, &engine.signatures)
+        memscan::scan_all_processes(&engine.yara, &engine.signatures, &engine.level_policy)
     };
 
     #[allow(clippy::cast_possible_truncation)] // Scan duration won't exceed u64::MAX ms.
@@ -71,12 +74,14 @@ fn print_results(results: &[MemScanResult]) {
         );
 
         for m in &r.matched_regions {
+            let severity = m.severity.map_or_else(String::new, |s| format!(" ({s})"));
             println!(
-                "         0x{:x}-0x{:x} {} -> {}",
+                "         0x{:x}-0x{:x} {} -> {}{}",
                 m.region_start,
                 m.region_end,
                 m.permissions.dimmed(),
                 m.rule_name.red(),
+                severity,
             );
         }
     }

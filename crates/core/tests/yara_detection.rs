@@ -62,6 +62,7 @@ fn setup_engine_with_yara_rule() -> (tempfile::TempDir, ScanEngine) {
 rule TestEvil {
     meta:
         description = "Detects test marker for integration tests"
+        severity = "high"
     strings:
         $s = "EVIL_TEST_MARKER_XYZ"
     condition:

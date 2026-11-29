@@ -64,6 +64,8 @@ fn setup_mixed_engine(tmp: &tempfile::TempDir) -> ScanEngine {
         yara_dir.join("mixed_test.yar"),
         r#"
 rule MixedTestEvil {
+    meta:
+        severity = "high"
     strings:
         $marker = "MIXED_YARA_EVIL_MARKER"
     condition:
@@ -177,6 +179,8 @@ async fn file_matching_both_hash_and_yara_is_malicious() {
         yara_dir.join("dual_test.yar"),
         r#"
 rule DualTestEvil {
+    meta:
+        severity = "high"
     strings:
         $m = "MIXED_YARA_EVIL_MARKER"
     condition:
