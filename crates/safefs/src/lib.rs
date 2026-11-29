@@ -1,0 +1,29 @@
+//! Descriptor-relative file operations for privileged processes.
+//!
+//! A process running as root that writes, renames or deletes a file under a
+//! directory another user can change must not resolve the same path twice:
+//! between two lookups the other user can swap any component they control
+//! for a symbolic link and redirect the second lookup anywhere. This crate
+//! walks a path once, from an open `/`, one component at a time with
+//! directory descriptors, and offers primitives that act relative to the
+//! descriptors that were checked ([`fsat`]).
+//!
+//! Symbolic links on the way are followed only inside a *trusted* directory:
+//! owned by root or by the effective user, not writable by group or others,
+//! and on a file system whose ownership claims are believed (not mounted
+//! `nosuid`, not FUSE, not `MNT_IGNORE_OWNERSHIP` on macOS). Everywhere else,
+//! and whenever the link is dangling, the walk refuses. See [`fsat`] for the
+//! rules and the residual risks.
+//!
+//! Everything here is Unix only. On other platforms the crate is empty and
+//! callers keep their own path-based code.
+//!
+//! The crate contains no `unsafe` code: every system call goes through the
+//! safe API of `rustix`, and descriptors are owned as [`std::fs::File`].
+
+#[cfg(unix)]
+pub mod fsat;
+#[cfg(unix)]
+pub mod hook;
+#[cfg(unix)]
+pub mod mount;

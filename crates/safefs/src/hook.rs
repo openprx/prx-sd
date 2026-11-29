@@ -1,0 +1,93 @@
+//! Race-injection points for deterministic tests.
+//!
+//! Production code calls [`hook`] at fixed points of an operation (before a
+//! path component is inspected, after a directory was created, after a file
+//! was created, ...). In a normal build `hook` is an empty inline function
+//! that returns `Ok(())`.
+//!
+//! With `cfg(test)` in this crate, or with the `test-hooks` feature (enabled
+//! only from the `[dev-dependencies]` of a dependent crate), a test installs
+//! a closure with [`set_hook`]. The closure runs synchronously on the calling
+//! thread at the exact point, so it plays the attacker without sleeps or
+//! threads, and every interleaving is one test. A closure that returns an
+//! error makes the operation fail at that point, which is how tests inject
+//! I/O failures.
+
+use std::io;
+
+/// A point in an operation where a test can intervene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Hook {
+    /// The walker is about to inspect its `n`th component (counted from 0,
+    /// components taken from symbolic link targets included).
+    BeforeComponent(usize),
+    /// A restore target was resolved; nothing has been created yet.
+    AfterResolve,
+    /// The `n`th missing directory (counted from 0) was created with
+    /// `mkdirat` and has not been opened yet.
+    AfterMkdir(usize),
+    /// The output file was created exclusively; nothing is written yet.
+    AfterCreate,
+    /// An overwrite is about to re-check the entry it replaces and rename
+    /// the temporary file over it.
+    BeforeRename,
+    /// A failed operation is about to remove what it created.
+    BeforeCleanup,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+mod imp {
+    use std::cell::RefCell;
+
+    use super::{Hook, io};
+
+    type HookFn = Box<dyn FnMut(Hook) -> io::Result<()>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<HookFn>> = const { RefCell::new(None) };
+    }
+
+    /// Run the hook installed on this thread, if any.
+    pub fn hook(point: Hook) -> io::Result<()> {
+        let taken = HOOK.with(|slot| slot.borrow_mut().take());
+        let Some(mut f) = taken else {
+            return Ok(());
+        };
+        let result = f(point);
+        HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(f);
+            }
+        });
+        result
+    }
+
+    /// Removes the hook of this thread when dropped.
+    #[must_use = "the hook is removed when the guard is dropped"]
+    pub struct HookGuard(());
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    /// Install `f` as the hook of the current thread until the guard drops.
+    pub fn set_hook(f: impl FnMut(Hook) -> io::Result<()> + 'static) -> HookGuard {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+        HookGuard(())
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub use imp::{HookGuard, hook, set_hook};
+
+/// Run the hook installed on this thread, if any. Without `cfg(test)` or the
+/// `test-hooks` feature this does nothing.
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline]
+pub const fn hook(_point: Hook) -> io::Result<()> {
+    Ok(())
+}
