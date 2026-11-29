@@ -1,0 +1,7 @@
+# Allowed lint exemptions in the directories the path-call check covers
+# (P002 batch 1e design 14.7 item 2), read by check-allows.sh.
+# One line per file: <file>\t<count>\t<reason>. A file without a line may
+# carry none. Adding or raising a line is a reviewed change.
+crates/quarantine/src/deny.rs	2	fixed root-owned rule roots, design 2.4 step 3
+crates/safefs/src/ops_fallback.rs	1	non-Unix path fallback, design 2.8
+crates/quarantine/src/path_fallback.rs	1	non-Unix path fallback, design 2.8

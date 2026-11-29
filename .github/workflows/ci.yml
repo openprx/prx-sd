@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main, next]
 
+# Least privilege for the workflow token (P002 batch 1e design 14.7 item 4).
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -42,9 +46,33 @@ jobs:
           if grep -q 'does not refer to' path-call-check.log; then
             echo "unresolved entry in tools/path-call-check/clippy.toml"; exit 1
           fi
-          for f in crates/safefs/src/lib.rs crates/quarantine/src/target.rs crates/quarantine/src/deny.rs; do
+          for f in crates/safefs/src/lib.rs crates/quarantine/src/lib.rs; do
             grep -q 'deny(clippy::disallowed_methods)' "$f" || { echo "missing: $f"; exit 1; }
           done
+
+      # P002 batch 1e design 14.7 item 2: no allow or expect of the lint (or
+      # of clippy::all, clippy::style or warnings) beyond the versioned
+      # exemption list.
+      - name: Path-call check exemptions
+        run: tools/path-call-check/check-allows.sh
+
+      # P002 batch 1e design 13.9 and 14.7 item 3: no tempfile in the normal
+      # dependencies, and no CWD-relative call except the root open.
+      - name: No tempfile in safefs and quarantine
+        run: test "$(cargo tree -p prx-sd-safefs -p prx-sd-quarantine -e normal | grep -c tempfile)" = 0
+
+      - name: CWD only in the root open
+        run: |
+          set -o pipefail
+          found=$(grep -rnw CWD crates/safefs/src crates/quarantine/src | grep -v _tests.rs || true)
+          echo "$found"
+          others=$(echo "$found" | grep -v '^crates/safefs/src/fsat.rs:' || true)
+          import=$(echo "$found" | grep -c '^crates/safefs/src/fsat.rs:[0-9]*:use rustix::fs::{.*CWD.*};$' || true)
+          open=$(echo "$found" | grep -c '^crates/safefs/src/fsat.rs:[0-9]*:[[:space:]]*CWD,$' || true)
+          total=$(echo "$found" | grep -c . || true)
+          if [ -n "$others" ] || [ "$import" != 1 ] || [ "$open" != 1 ] || [ "$total" != 2 ]; then
+            echo "CWD used outside the import and the root open in crates/safefs/src/fsat.rs"; exit 1
+          fi
 
       # P002 batch 1e design 13.8: the race-injection hooks of prx-sd-safefs
       # are never compiled into a normal build.
@@ -104,6 +132,10 @@ jobs:
 
       - name: Check the CLI
         run: cargo check -p sd
+
+      # P002 batch 1e design 14.5 item 2: the path-based vault on Windows.
+      - name: Test the Windows vault fallback
+        run: cargo test -p prx-sd-quarantine --test windows_fallback
 
   build:
     name: Build
