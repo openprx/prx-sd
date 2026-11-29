@@ -273,6 +273,45 @@ mod tests {
         assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
     }
 
+    /// A FIFO already in place is never opened, not even non-blocking (an
+    /// open of the read end would release a writer blocked on it, and on a
+    /// device could have a side effect): a writer thread blocked in `open`
+    /// stays blocked across `load`.
+    #[cfg(unix)]
+    #[test]
+    fn tui_json_fifo_is_not_opened() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        mkfifo(&path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            // Blocks until someone opens the read end.
+            let file = std::fs::OpenOptions::new().write(true).open(&writer_path);
+            let _ = tx.send(());
+            drop(file);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (prefs, err) = load(dir.path());
+        assert_eq!(prefs, Prefs::default());
+        assert_eq!(err.unwrap().problem, PrefsProblem::NotRegular);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
+            "the read end of the FIFO was opened"
+        );
+        // Release the writer.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(&path)
+            .unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        drop(reader);
+        writer.join().unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn tui_json_symlink_is_not_followed() {

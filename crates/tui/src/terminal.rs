@@ -299,9 +299,11 @@ mod tests {
         // The loop finished in time (the guard restored): nothing happens.
         watchdog.active.store(true, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel::<()>();
-        watchdog.arm(Duration::from_millis(50), move || tx.send(()).unwrap());
+        // 500 ms, so that a test thread descheduled on a loaded machine still
+        // clears the flag in time.
+        watchdog.arm(Duration::from_millis(500), move || tx.send(()).unwrap());
         watchdog.active.store(false, Ordering::SeqCst);
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err());
         assert_eq!(*rec.log.lock(), ["restore"]);
     }
 
