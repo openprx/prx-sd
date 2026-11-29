@@ -1,0 +1,475 @@
+//! Messages for the typed values of the SDK (plan 6.10, "SDK values").
+//!
+//! The TUI never shows the SDK's English `Display` text or hints as the
+//! message. Each typed value maps to a catalogue message; free text from the
+//! SDK (paths, engine and I/O details, reasons) is passed as a sanitised,
+//! untranslated argument. The SDK enums are `#[non_exhaustive]`: a variant
+//! this version does not know renders a generic message and logs a warning.
+
+use prx_sd_sdk::{
+    ActionTaken, ConfigLayout, ErrorCode, HealthWarning, JobKind, Operation, Privilege, Refusal, SdkError,
+    ServiceState, Verdict,
+};
+
+use super::{Msg, msg};
+use crate::cli_commands;
+use crate::sanitize::SafeText;
+
+/// A typed value with a message of its own.
+pub trait Localize {
+    fn msg(&self) -> Msg;
+}
+
+/// Generic message for a variant added by a newer SDK.
+fn unknown(kind: &'static str) -> Msg {
+    tracing::warn!(kind, "SDK value without a message in this version");
+    msg::errors_unknown_value()
+}
+
+fn sudo() -> SafeText {
+    SafeText::new(cli_commands::SUDO_TUI)
+}
+
+impl Localize for ErrorCode {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::InvalidInput => msg::errors_error_code_invalid_input(),
+            Self::NotFound => msg::errors_error_code_not_found(),
+            Self::Ambiguous => msg::errors_error_code_ambiguous(),
+            Self::AlreadyExists => msg::errors_error_code_already_exists(),
+            Self::PermissionDenied => msg::errors_error_code_permission_denied(),
+            Self::Refused => msg::errors_error_code_refused(),
+            Self::NotSupported => msg::errors_error_code_not_supported(),
+            Self::Busy => msg::errors_error_code_busy(),
+            Self::Cancelled => msg::errors_error_code_cancelled(),
+            Self::Network => msg::errors_error_code_network(),
+            Self::Integrity => msg::errors_error_code_integrity(),
+            Self::Corrupt => msg::errors_error_code_corrupt(),
+            Self::Io => msg::errors_error_code_io(),
+            Self::Engine => msg::errors_error_code_engine(),
+            _ => {
+                tracing::warn!(code = ?self, "SDK error code without a message in this version");
+                msg::errors_error_code_unknown()
+            }
+        }
+    }
+}
+
+impl Localize for Refusal {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::SystemDirectory => msg::errors_refusal_system_directory(),
+            Self::ParentDirComponent => msg::errors_refusal_parent_dir_component(),
+            Self::Symlink => msg::errors_refusal_symlink(),
+            Self::NotARegularFile => msg::errors_refusal_not_a_regular_file(),
+            Self::ArchiveEntryEscapes => msg::errors_refusal_archive_entry_escapes(),
+            Self::ArchiveEntryLink => msg::errors_refusal_archive_entry_link(),
+            Self::ArchiveTooLarge => msg::errors_refusal_archive_too_large(),
+            _ => unknown("Refusal"),
+        }
+    }
+}
+
+impl Localize for Operation {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::ModifyHostsFile => msg::errors_operation_modify_hosts_file(&sudo()),
+            Self::ReadDataDir => msg::errors_operation_read_data_dir(&sudo()),
+            Self::WriteDataDir => msg::errors_operation_write_data_dir(&sudo()),
+            Self::ReadQuarantine => msg::errors_operation_read_quarantine(&sudo()),
+            Self::WriteQuarantine => msg::errors_operation_write_quarantine(&sudo()),
+            Self::RestoreFile => msg::errors_operation_restore_file(&sudo()),
+            Self::ReadFile => msg::errors_operation_read_file(&sudo()),
+            Self::WatchPath => msg::errors_operation_watch_path(),
+            _ => unknown("Operation"),
+        }
+    }
+}
+
+impl Localize for JobKind {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::Scan => msg::errors_job_kind_scan(),
+            Self::SignatureUpdate => msg::errors_job_kind_signature_update(),
+            Self::AdblockSync => msg::errors_job_kind_adblock_sync(),
+            Self::SessionMonitor => msg::errors_job_kind_session_monitor(),
+            _ => unknown("JobKind"),
+        }
+    }
+}
+
+impl Localize for Privilege {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::Root => msg::errors_privilege_root(),
+            Self::User { .. } => msg::errors_privilege_user(),
+            Self::Unknown => msg::errors_privilege_unknown(),
+            _ => unknown("Privilege"),
+        }
+    }
+}
+
+impl Localize for ServiceState {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::Running { pid, .. } => msg::errors_service_state_running(u64::from(*pid)),
+            Self::StalePidFile { pid } => msg::errors_service_state_stale_pid_file(u64::from(*pid)),
+            Self::NotDetected => msg::errors_service_state_not_detected(),
+            _ => {
+                tracing::warn!("SDK service state without a message in this version");
+                msg::common_header_service_unknown()
+            }
+        }
+    }
+}
+
+impl Localize for Verdict {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::Malicious => msg::common_verdict_malicious(),
+            Self::Suspicious => msg::common_verdict_suspicious(),
+            Self::Clean => msg::common_verdict_clean(),
+        }
+    }
+}
+
+impl Localize for HealthWarning {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::SignaturesNeverUpdated => msg::errors_health_warning_signatures_never_updated(),
+            Self::SignaturesStale { days } => msg::errors_health_warning_signatures_stale(*days),
+            Self::NoYaraRules => msg::errors_health_warning_no_yara_rules(),
+            Self::SignatureDbUnreadable => msg::errors_health_warning_signature_db_unreadable(),
+            Self::ServiceNotDetected => msg::errors_health_warning_service_not_detected(),
+            Self::StalePidFile { pid } => msg::errors_health_warning_stale_pid_file(u64::from(*pid)),
+            Self::DataDirNotWritable => msg::errors_health_warning_data_dir_not_writable(),
+            Self::QuarantineUnreadable => msg::errors_health_warning_quarantine_unreadable(),
+            _ => unknown("HealthWarning"),
+        }
+    }
+}
+
+impl Localize for ConfigLayout {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::Flat => msg::errors_config_layout_flat(),
+            Self::Nested => msg::errors_config_layout_nested(),
+            Self::Mixed => msg::errors_config_layout_mixed(),
+            Self::Absent => msg::errors_config_layout_absent(),
+            _ => unknown("ConfigLayout"),
+        }
+    }
+}
+
+impl Localize for ActionTaken {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::ReportOnly => msg::errors_action_taken_report_only(),
+            Self::Quarantined { quarantine_id } => msg::errors_action_taken_quarantined(&SafeText::new(quarantine_id)),
+            Self::Blocked => msg::errors_action_taken_blocked(),
+            Self::ProcessKilled { pid, name } => {
+                msg::errors_action_taken_process_killed(u64::from(*pid), &SafeText::new(name))
+            }
+            Self::PersistenceCleaned {
+                persistence_type,
+                detail,
+            } => msg::errors_action_taken_persistence_cleaned(&SafeText::new(persistence_type), &SafeText::new(detail)),
+            Self::Deleted => msg::errors_action_taken_deleted(),
+            Self::NetworkIsolated => msg::errors_action_taken_network_isolated(),
+            Self::AddedToBlocklist => msg::errors_action_taken_added_to_blocklist(),
+            Self::Whitelisted => msg::errors_action_taken_whitelisted(),
+            _ => unknown("ActionTaken"),
+        }
+    }
+}
+
+/// Details for the `what` identifiers of `SdkError` (stable identifiers,
+/// plan 6.10); an unknown one is shown untranslated.
+fn subject(what: &'static str, detail: &str) -> Msg {
+    let detail = SafeText::new(detail);
+    match what {
+        "config.json" => msg::errors_subject_config(&detail),
+        "file" => msg::errors_subject_file(&detail),
+        "quarantine entry" => msg::errors_subject_quarantine_entry(&detail),
+        "quarantine" => msg::errors_subject_quarantine(&detail),
+        "signature database" => msg::errors_subject_signature_database(&detail),
+        other => msg::errors_subject(&SafeText::new(other), &detail),
+    }
+}
+
+/// Details for the `field` identifiers of `SdkError::InvalidInput`.
+fn invalid_field(field: &'static str, reason: &str) -> Msg {
+    let reason = SafeText::new(reason);
+    match field {
+        "data_dir" => msg::errors_invalid_data_dir(&reason),
+        "exclude_paths" => msg::errors_invalid_exclude_paths(&reason),
+        "quarantine id" => msg::errors_invalid_quarantine_id(&reason),
+        "restore target" => msg::errors_invalid_restore_target(&reason),
+        other => msg::errors_invalid_field(&SafeText::new(other), &reason),
+    }
+}
+
+fn path_detail(path: &prx_sd_sdk::SdkPath) -> Msg {
+    msg::errors_path(&SafeText::from_path(path.as_path()))
+}
+
+/// An SDK error as a headline (its code) followed by details, each its own
+/// message; the caller joins them.
+pub fn error_parts(err: &SdkError) -> Vec<Msg> {
+    let mut parts = vec![err.code().msg()];
+    match err {
+        SdkError::InvalidInput { field, reason } => parts.push(invalid_field(field, reason)),
+        SdkError::NotFound { what, id } => parts.push(subject(what, id)),
+        SdkError::Ambiguous { prefix, matches, .. } => {
+            parts.push(msg::errors_ambiguous(&SafeText::new(prefix), *matches));
+        }
+        SdkError::AlreadyExists { path } => parts.push(path_detail(path)),
+        SdkError::PermissionDenied { operation, path, .. } => {
+            parts.push(operation.msg());
+            parts.extend(path.as_ref().map(path_detail));
+        }
+        SdkError::Refused { reason, path } => {
+            parts.push(reason.msg());
+            parts.extend(path.as_ref().map(path_detail));
+        }
+        SdkError::NotSupported { what, hint } => parts.push(subject(what, hint)),
+        SdkError::Busy { job } => parts.push(job.msg()),
+        SdkError::Integrity { what, expected, actual } => parts.push(msg::errors_integrity(
+            &SafeText::new(what),
+            &SafeText::new(expected),
+            &SafeText::new(actual),
+        )),
+        SdkError::Corrupt { what, detail } => parts.push(subject(what, detail)),
+        SdkError::Network { .. } | SdkError::Io { .. } | SdkError::Engine { .. } => {
+            // Free text: "context: message", untranslated, as a log line.
+            parts.push(msg::errors_details(&SafeText::new(&err.to_string())));
+        }
+        _ => parts.push(msg::errors_details(&SafeText::new(&err.to_string()))),
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use prx_sd_sdk::SdkPath;
+
+    use super::*;
+    use crate::i18n::{Catalog, Locale, Part};
+
+    /// Every variant of every SDK enum that exists in this version. The SDK
+    /// enums carry no `ALL` constant yet (plan L8), so the list is by hand;
+    /// a batch that adds a variant extends it.
+    fn every_value() -> Vec<(String, Msg)> {
+        let mut out: Vec<(String, Msg)> = Vec::new();
+        let mut add = |name: String, m: Msg| out.push((name, m));
+        for v in [
+            ErrorCode::InvalidInput,
+            ErrorCode::NotFound,
+            ErrorCode::Ambiguous,
+            ErrorCode::AlreadyExists,
+            ErrorCode::PermissionDenied,
+            ErrorCode::Refused,
+            ErrorCode::NotSupported,
+            ErrorCode::Busy,
+            ErrorCode::Cancelled,
+            ErrorCode::Network,
+            ErrorCode::Integrity,
+            ErrorCode::Corrupt,
+            ErrorCode::Io,
+            ErrorCode::Engine,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [
+            Refusal::SystemDirectory,
+            Refusal::ParentDirComponent,
+            Refusal::Symlink,
+            Refusal::NotARegularFile,
+            Refusal::ArchiveEntryEscapes,
+            Refusal::ArchiveEntryLink,
+            Refusal::ArchiveTooLarge,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [
+            Operation::ModifyHostsFile,
+            Operation::ReadDataDir,
+            Operation::WriteDataDir,
+            Operation::ReadQuarantine,
+            Operation::WriteQuarantine,
+            Operation::RestoreFile,
+            Operation::ReadFile,
+            Operation::WatchPath,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [
+            JobKind::Scan,
+            JobKind::SignatureUpdate,
+            JobKind::AdblockSync,
+            JobKind::SessionMonitor,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [Privilege::Root, Privilege::User { uid: 1000 }, Privilege::Unknown] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [
+            ServiceState::Running { pid: 42, since: None },
+            ServiceState::StalePidFile { pid: 42 },
+            ServiceState::NotDetected,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [Verdict::Malicious, Verdict::Suspicious, Verdict::Clean] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [
+            HealthWarning::SignaturesNeverUpdated,
+            HealthWarning::SignaturesStale { days: 12 },
+            HealthWarning::NoYaraRules,
+            HealthWarning::SignatureDbUnreadable,
+            HealthWarning::ServiceNotDetected,
+            HealthWarning::StalePidFile { pid: 7 },
+            HealthWarning::DataDirNotWritable,
+            HealthWarning::QuarantineUnreadable,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [
+            ConfigLayout::Flat,
+            ConfigLayout::Nested,
+            ConfigLayout::Mixed,
+            ConfigLayout::Absent,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [
+            ActionTaken::ReportOnly,
+            ActionTaken::Quarantined {
+                quarantine_id: "q".into(),
+            },
+            ActionTaken::Blocked,
+            ActionTaken::ProcessKilled {
+                pid: 9,
+                name: "n".into(),
+            },
+            ActionTaken::PersistenceCleaned {
+                persistence_type: "cron".into(),
+                detail: "d".into(),
+            },
+            ActionTaken::Deleted,
+            ActionTaken::NetworkIsolated,
+            ActionTaken::AddedToBlocklist,
+            ActionTaken::Whitelisted,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        out
+    }
+
+    #[test]
+    fn every_sdk_value_has_a_message() {
+        let values = every_value();
+        assert_eq!(values.len(), 14 + 7 + 8 + 4 + 3 + 3 + 3 + 8 + 4 + 9);
+        let catalog = Catalog::new();
+        let fallback = msg::errors_unknown_value();
+        let mut ids: Vec<&str> = Vec::new();
+        for (name, m) in &values {
+            assert_ne!(m.id(), fallback.id(), "{name} maps to the fallback");
+            assert_ne!(m.id(), msg::errors_error_code_unknown().id(), "{name}");
+            assert_ne!(m.id(), msg::common_header_service_unknown().id(), "{name}");
+            for locale in Locale::ALL {
+                let parts = catalog.format(locale, m);
+                assert!(
+                    !parts.iter().any(|p| matches!(p, Part::MissingKey(_))),
+                    "{name} {locale:?}"
+                );
+                assert!(!catalog.plain(locale, m).trim().is_empty(), "{name} {locale:?}");
+            }
+            ids.push(m.id());
+        }
+        // One message per variant: no two variants of one enum share a key.
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
+
+        // Every error variant has a headline and details in every locale.
+        let errors = [
+            SdkError::InvalidInput {
+                field: "data_dir",
+                reason: "empty".into(),
+            },
+            SdkError::InvalidInput {
+                field: "\u{1b}[2Jodd",
+                reason: "r".into(),
+            },
+            SdkError::NotFound {
+                what: "quarantine entry",
+                id: "abc".into(),
+            },
+            SdkError::Ambiguous {
+                what: "quarantine entry",
+                prefix: "ab".into(),
+                matches: 2,
+            },
+            SdkError::AlreadyExists {
+                path: SdkPath::from(PathBuf::from("/x\u{1b}")),
+            },
+            SdkError::PermissionDenied {
+                operation: Operation::ModifyHostsFile,
+                path: None,
+                hint: "ignored".into(),
+            },
+            SdkError::Refused {
+                reason: Refusal::Symlink,
+                path: Some(SdkPath::from(PathBuf::from("/l"))),
+            },
+            SdkError::NotSupported {
+                what: "x",
+                hint: "h".into(),
+            },
+            SdkError::Busy { job: JobKind::Scan },
+            SdkError::Cancelled,
+            SdkError::Network {
+                context: "c".into(),
+                message: "m".into(),
+            },
+            SdkError::Integrity {
+                what: "w",
+                expected: "e".into(),
+                actual: "a".into(),
+            },
+            SdkError::Corrupt {
+                what: "config.json",
+                detail: "d".into(),
+            },
+            SdkError::Io {
+                context: "c".into(),
+                source: std::io::Error::other("boom\u{1b}"),
+            },
+            SdkError::Engine {
+                context: "c".into(),
+                message: "m".into(),
+            },
+        ];
+        for err in &errors {
+            let parts = error_parts(err);
+            assert_eq!(parts.first().map(Msg::id), Some(err.code().msg().id()));
+            for locale in Locale::ALL {
+                for m in &parts {
+                    let shown = catalog.plain(locale, m);
+                    assert!(!shown.is_empty(), "{err:?} {locale:?}");
+                    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+                }
+            }
+        }
+        // The hint of the SDK is never the message; the TUI's own text is.
+        let denied = error_parts(&errors[5]);
+        let text = catalog.plain(Locale::En, denied.get(1).unwrap());
+        assert!(text.contains("sudo sd tui") && !text.contains("ignored"), "{text}");
+    }
+}

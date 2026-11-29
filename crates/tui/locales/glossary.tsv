@@ -1,0 +1,45 @@
+# Terminology glossary for TUI translators (plan P002, section 6.10).
+# Extracted from gui/src/i18n/<locale>.ts at commit 193f3a7; an empty cell means
+# the GUI catalogue had no entry. zh-CN comes from the GUI's zh catalogue, checked
+# against docs/zh/. Reference only: nothing reads this file at build or run time.
+term	en	zh-CN	ja	ru	ka	ko	fr	es	de
+scan	Scan	扫描	スキャン	Сканирование	სკანირება				
+quarantine	Quarantine	隔离区	隔離	Карантин	კარანტინი				
+quarantined	Quarantined	已隔离	隔離済み	Карантин	კარანტინში	격리됨	En quarantaine	En cuarentena	Quarantäne
+restore	Restore	恢复	復元	Восстановить	აღდგენა				
+delete-permanently	Delete permanently	永久删除	完全に削除	Удалить навсегда	სამუდამოდ წაშლა				
+original-path	Original Path	原始路径	元のパス	Исходный путь	ორიგინალი გზა				
+threat	Threat	威胁	脅威	Угроза	საფრთხე	위협	Menace	Amenaza	Bedrohung
+threat-name	Threat Name	威胁名称	脅威名	Название угрозы	საფრთხის სახელი				
+malicious	Malicious	恶意	悪意あり	Вредоносно	მავნე				
+suspicious	Suspicious	可疑	疑わしい	Подозрительно	საეჭვო				
+clean	Clean	安全	安全	Чисто	სუფთა				
+signature-database	Signature Database	签名数据库	署名データベース	База сигнатур	ხელმოწერების ბაზა				
+signature-version	Signature Version	签名版本	シグネチャバージョン	Версия сигнатур	ხელმოწერის ვერსია	시그니처 버전	Version des signatures	Versión de firmas	Signaturversion
+hash-signatures	Hash Signatures	哈希签名	ハッシュ署名	Хеш-сигнатуры	ჰეშ ხელმოწერები				
+yara-rules	YARA Rules	YARA 规则	YARAルール	Правила YARA	YARA წესები				
+engine-version	Engine Version	引擎版本	エンジンバージョン	Версия движка	ძრავის ვერსია	엔진 버전	Version du moteur	Versión del motor	Engine-Version
+last-update	Last Update	上次更新	最終更新	Последнее обновление	ბოლო განახლება				
+check-for-updates	Check for Updates	检查更新	更新を確認	Проверить обновления	განახლების შემოწმება				
+real-time-monitoring	Real-time Monitoring	实时监控	リアルタイム監視	Мониторинг в реальном времени	რეალ-დროის მონიტორინგი	실시간 모니터링	Surveillance en temps réel	Monitoreo en tiempo real	Echtzeitüberwachung
+protection	Protection	保护状态	保護状態	Защита	დაცვა	보호 상태	Protection	Protección	Schutz
+protected	Protected	受保护	保護されています	Защищён	დაცულია	보호됨	Protégé	Protegido	Geschützt
+unprotected	Unprotected	未受保护	保護されていません	Не защищён	დაუცველია	보호되지 않음	Non protégé	No protegido	Ungeschützt
+ad-blocking	Adblock	广告拦截	広告ブロック	Блокировка	რეკლამის ბლოკერი	광고 차단	Bloqueur	Bloqueador	Werbeblocker
+ad-and-malware-blocking	Ad & Malware Blocking	广告和恶意软件拦截	広告・マルウェアブロック	Блокировка рекламы и вредоносного ПО	რეკლამისა და მავნე პროგრამების ბლოკირება	광고 및 악성코드 차단	Blocage des publicités et malwares	Bloqueo de anuncios y malware	Werbe- und Malware-Blocker
+filter-rules	Filter Rules	过滤规则	フィルタールール	Правила фильтрации	ფილტრის წესები	필터 규칙	Règles de filtre	Reglas de filtro	Filterregeln
+filter-lists	Filter Lists	过滤列表	フィルターリスト	Списки фильтров	ფილტრის სიები	필터 목록	Listes de filtres	Listas de filtro	Filterlisten
+block-log	Block Log	拦截日志	ブロックログ	Журнал блокировок	ბლოკირების ჟურნალი	차단 로그	Journal de blocage	Registro de bloqueos	Blockierungsprotokoll
+check-domain	Check Domain	检查域名	ドメインを確認	Проверить домен	დომენის შემოწმება	도메인 확인	Vérifier le domaine	Verificar dominio	Domain prüfen
+alert-history	Alert History	警报历史	アラート履歴	История оповещений	შეტყობინებების ისტორია	알림 기록	Historique des alertes	Historial de alertas	Warnungsverlauf
+data-directory	Data Directory	数据目录	データディレクトリ	Каталог данных	მონაცემების დირექტორია				
+exclude-paths	Exclude Paths	排除路径	除外パス	Исключённые пути	გამონაკლისი გზები				
+max-file-size	Max File Size	最大文件大小	最大ファイルサイズ	Макс. размер файла	მაქს. ფაილის ზომა				
+scan-archives	Scan Archives	扫描压缩包	アーカイブスキャン	Сканировать архивы	არქივების სკანირება				
+heuristic-threshold	Heuristic Threshold	启发式阈值	ヒューリスティック閾値	Порог эвристики	ევრისტიკის ზღვარი				
+settings	Settings	设置	設定	Настройки	პარამეტრები				
+language	Language	语言	言語	Язык	ენა				
+theme	Theme	主题	テーマ	Тема	თემა				
+confirm	Confirm	确认	確認	Подтвердить	დადასტურება				
+cancel	Cancel	取消	キャンセル	Отмена	გაუქმება				
+error	Error	错误	エラー	Ошибка	შეცდომა				

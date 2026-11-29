@@ -1,0 +1,127 @@
+# Shell of the terminal UI: header, footer, navigation, refusals and notes.
+# Every message is preceded by a comment that says where it appears and
+# declares each variable as `$name (Number)` or `$name (Text)`.
+
+## Header
+
+# Header, left: product name and version. Keep short.
+# $product (Text) the product name, never translated (PRX-SD)
+# $version (Text) the version number, for example 0.3.0
+common-header-title = { $product } { $version }
+
+# Header, right: shown until the service state is known.
+common-header-service-checking = Service: checking…
+
+# Header, right: the service state could not be read.
+common-header-service-unknown = Service: unknown
+
+# Header badge: the user started the TUI with --read-only. Upper case,
+# at most 10 cells.
+common-badge-read-only = READ-ONLY
+
+## Navigation
+
+# Sidebar and tab row: screen 1. At most 12 cells.
+common-screen-status = Status
+
+# Sidebar and tab row: screen 2. At most 12 cells.
+common-screen-scan = Scan
+
+# Sidebar and tab row: screen 3. At most 12 cells.
+common-screen-quarantine = Quarantine
+
+# Sidebar and tab row: screen 4. At most 12 cells.
+common-screen-protection = Protection
+
+# Sidebar and tab row: screen 5. At most 12 cells.
+common-screen-signatures = Signatures
+
+# Sidebar and tab row: screen 6. At most 12 cells.
+common-screen-network = Network
+
+# Sidebar and tab row: screen 7. At most 12 cells.
+common-screen-settings = Settings
+
+# Sidebar and tab row: screen 8. At most 12 cells.
+common-screen-logs = Logs
+
+# Body of a screen that later versions fill in.
+common-not-available = Not available in this build.
+
+## Footer
+
+# Footer key hint after the keys 1-8: switch screens. One or two words.
+common-hint-screens = Screens
+
+# Footer key hint after the keys [ and ]: previous or next screen.
+common-hint-switch = Previous/next
+
+# Footer key hint after the key q: leave the TUI.
+common-hint-quit = Quit
+
+# Footer status line: label before an error message. Ends with a colon.
+common-status-error-label = Error:
+
+# Footer status line: label before a warning. Ends with a colon.
+common-status-warning-label = Warning:
+
+# Footer status line: space between a label and its message.
+common-gap = { " " }
+
+# Footer status line: joins an error headline and its details.
+common-detail-joiner = { ": " }
+
+## Notes in the status line
+
+# Footer status line: the theme named by --theme or tui.json does not exist.
+# $name (Text) the theme name as given
+common-theme-unknown = Unknown theme { $name }; using the default theme.
+
+# Footer status line: the language named by --lang or tui.json is not
+# available.
+# $tag (Text) the language tag as given
+common-lang-unknown = Language { $tag } is not available; using English.
+
+# Footer status line: tui.json could not be read and was ignored.
+# $path (Text) the full path of tui.json
+# $details (Text) the parser's message, untranslated
+common-prefs-corrupt = Ignored { $path } ({ $details }).
+
+## Whole-screen messages
+
+# Whole screen: the terminal is smaller than the minimum. Must fit in 59
+# columns when wrapped.
+# $width (Number) current terminal width in columns
+# $height (Number) current terminal height in rows
+# $min_width (Number) minimum width
+# $min_height (Number) minimum height
+# $command (Text) a CLI command, never translated (sd status)
+common-too-small = Terminal too small ({ $width }x{ $height }); need at least { $min_width }x{ $min_height }. Resize, or use the CLI: { $command }.
+
+## Refusals and errors printed on the normal screen
+
+# Printed instead of starting: standard input or output is not a terminal.
+# $command (Text) the command itself, never translated (sd tui)
+# $commands (Text) a list of CLI commands, never translated
+common-refusal-no-terminal = { $command } needs an interactive terminal (standard input and output must be a terminal). Use the line-oriented commands instead: { $commands }
+
+# Printed instead of starting: TERM=dumb.
+# $command (Text) the command itself, never translated (sd tui)
+# $commands (Text) a list of CLI commands, never translated
+common-refusal-dumb-terminal = { $command } cannot run on a terminal without cursor control (TERM=dumb). Use the line-oriented commands instead: { $commands }
+
+# Printed after leaving the TUI: the terminal could not be set up or used.
+# $details (Text) the system's message, untranslated
+common-error-terminal = Terminal error: { $details }
+
+## Verdicts
+
+# Verdict word for a malicious file. Upper case in English; the word, not
+# the colour, carries the meaning. At most 12 cells.
+common-verdict-malicious = MALICIOUS
+
+# Verdict word for a suspicious file. At most 12 cells.
+common-verdict-suspicious = SUSPICIOUS
+
+# Verdict word for a clean file. At most 12 cells.
+common-verdict-clean = CLEAN

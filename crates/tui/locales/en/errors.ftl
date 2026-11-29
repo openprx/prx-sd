@@ -1,0 +1,300 @@
+# Messages for the typed values of the SDK: error codes, refusals,
+# operations, jobs, privilege, service state, health warnings, configuration
+# layouts and remediation actions. Free text from the SDK (paths, details)
+# arrives as variables and is never translated.
+
+## Error codes: the headline of every error
+
+# Error headline (status line, dialogs). Short.
+errors-error-code-invalid-input = Invalid input
+
+# Error headline. Short.
+errors-error-code-not-found = Not found
+
+# Error headline: an ID prefix matches several entries. Short.
+errors-error-code-ambiguous = Ambiguous
+
+# Error headline. Short.
+errors-error-code-already-exists = Already exists
+
+# Error headline. Short.
+errors-error-code-permission-denied = Permission denied
+
+# Error headline: the SDK refused an unsafe operation. Short.
+errors-error-code-refused = Refused
+
+# Error headline. Short.
+errors-error-code-not-supported = Not supported
+
+# Error headline: a job of the same kind is running. Short.
+errors-error-code-busy = Already running
+
+# Error headline. Short.
+errors-error-code-cancelled = Cancelled
+
+# Error headline. Short.
+errors-error-code-network = Network error
+
+# Error headline: a checksum did not match. Short.
+errors-error-code-integrity = Integrity check failed
+
+# Error headline: a file in the data directory cannot be parsed. Short.
+errors-error-code-corrupt = Corrupt data
+
+# Error headline. Short.
+errors-error-code-io = Input/output error
+
+# Error headline: the scan engine reported an error. Short.
+errors-error-code-engine = Engine error
+
+# Error headline for an error this version does not know. Short.
+errors-error-code-unknown = Unexpected error
+
+## Error details
+
+# Error details: free text from the system or the engine, untranslated.
+# $details (Text) the message
+errors-details = Details: { $details }
+
+# Error details: the path the error is about.
+# $path (Text) the full path
+errors-path = Path: { $path }
+
+# Error details: an invalid value of a named input field.
+# $field (Text) the field's internal name, untranslated
+# $reason (Text) why it is invalid, untranslated
+errors-invalid-field = { $field }: { $reason }
+
+# Error details: the data directory option is invalid.
+# $reason (Text) why it is invalid, untranslated
+errors-invalid-data-dir = Data directory: { $reason }
+
+# Error details: the exclusion list of the settings is invalid.
+# $reason (Text) why it is invalid, untranslated
+errors-invalid-exclude-paths = Excluded paths: { $reason }
+
+# Error details: a quarantine ID is malformed.
+# $reason (Text) why it is invalid, untranslated
+errors-invalid-quarantine-id = Quarantine ID: { $reason }
+
+# Error details: the restore target is invalid.
+# $reason (Text) why it is invalid, untranslated
+errors-invalid-restore-target = Restore target: { $reason }
+
+# Error details: a subject the SDK names by an internal identifier.
+# $what (Text) the internal identifier, untranslated
+# $detail (Text) the ID, path or message, untranslated
+errors-subject = { $what }: { $detail }
+
+# Error details: about the configuration file.
+# $detail (Text) the ID, path or message, untranslated
+errors-subject-config = Configuration file: { $detail }
+
+# Error details: about a file.
+# $detail (Text) the ID, path or message, untranslated
+errors-subject-file = File: { $detail }
+
+# Error details: about a quarantine entry.
+# $detail (Text) the ID, path or message, untranslated
+errors-subject-quarantine-entry = Quarantine entry: { $detail }
+
+# Error details: about the quarantine vault.
+# $detail (Text) the ID, path or message, untranslated
+errors-subject-quarantine = Quarantine: { $detail }
+
+# Error details: about the signature database.
+# $detail (Text) the ID, path or message, untranslated
+errors-subject-signature-database = Signature database: { $detail }
+
+# Error details: an ID prefix matches several entries.
+# $prefix (Text) the prefix as typed
+# $matches (Number) how many entries it matches
+errors-ambiguous = { $prefix } matches { $matches ->
+    [one] one entry
+   *[other] { $matches } entries
+}
+
+# Error details: a checksum mismatch.
+# $what (Text) what was checked, untranslated identifier
+# $expected (Text) the expected checksum
+# $actual (Text) the actual checksum
+errors-integrity = { $what }: expected { $expected }, found { $actual }
+
+## Refusals
+
+# Refusal: the path lies in a protected system location.
+errors-refusal-system-directory = The path is in a protected system directory
+
+# Refusal: the path contains "..".
+errors-refusal-parent-dir-component = The path contains ".."
+
+# Refusal: the path is or passes through a symbolic link.
+errors-refusal-symlink = The path is a symbolic link
+
+# Refusal: the path is not a regular file.
+errors-refusal-not-a-regular-file = The path is not a regular file
+
+# Refusal: an archive entry would be written outside its target.
+errors-refusal-archive-entry-escapes = An archive entry points outside the target directory
+
+# Refusal: an archive entry is a link or a device.
+errors-refusal-archive-entry-link = An archive entry is a link
+
+# Refusal: an archive is larger than allowed.
+errors-refusal-archive-too-large = The archive is too large
+
+## Operations that need more privilege
+
+# Permission denied: changing the hosts file.
+# $command (Text) a command to run instead, never translated (sudo sd tui)
+errors-operation-modify-hosts-file = Changing the hosts file needs root; run { $command }
+
+# Permission denied: reading the data directory.
+# $command (Text) a command to run instead, never translated
+errors-operation-read-data-dir = The data directory belongs to another user; run as that user or { $command }
+
+# Permission denied: writing the data directory.
+# $command (Text) a command to run instead, never translated
+errors-operation-write-data-dir = The data directory is not writable for this user; run as its owner or { $command }
+
+# Permission denied: reading the quarantine.
+# $command (Text) a command to run instead, never translated
+errors-operation-read-quarantine = The quarantine belongs to another user; run as that user or { $command }
+
+# Permission denied: writing the quarantine.
+# $command (Text) a command to run instead, never translated
+errors-operation-write-quarantine = The quarantine is not writable for this user; run as its owner or { $command }
+
+# Permission denied: writing a restored file.
+# $command (Text) a command to run instead, never translated
+errors-operation-restore-file = The target is not writable for this user; choose another target or run { $command }
+
+# Permission denied: reading a file.
+# $command (Text) a command to run instead, never translated
+errors-operation-read-file = The file is not readable for this user; run { $command } to act on it
+
+# Permission denied: watching a path.
+errors-operation-watch-path = The path is not readable for this user
+
+## Jobs
+
+# Kind of a background job (header indicator, errors). One or two words.
+errors-job-kind-scan = Scan
+
+# Kind of a background job. One or two words.
+errors-job-kind-signature-update = Signature update
+
+# Kind of a background job. One or two words.
+errors-job-kind-adblock-sync = Ad-block list sync
+
+# Kind of a background job. One or two words.
+errors-job-kind-session-monitor = Session monitor
+
+## Privilege badge
+
+# Header badge: running as root. Upper case, at most 8 cells.
+errors-privilege-root = ROOT
+
+# Header badge: running as a normal user. Upper case, at most 8 cells.
+errors-privilege-user = USER
+
+# Header badge: the privilege could not be determined (Windows). Upper
+# case, at most 8 cells.
+errors-privilege-unknown = UNKNOWN
+
+## Service state (header)
+
+# Header: the background service is running.
+# $pid (Number) its process ID
+errors-service-state-running = Service running (PID { $pid })
+
+# Header: a PID file exists but its process is gone.
+# $pid (Number) the process ID in the stale file
+errors-service-state-stale-pid-file = Service: stale PID file (PID { $pid })
+
+# Header: no running service was found.
+errors-service-state-not-detected = Service not detected
+
+## Health warnings (Status screen)
+
+# Health warning: no signature update has been installed.
+errors-health-warning-signatures-never-updated = Signatures have never been updated
+
+# Health warning: the signatures are old.
+# $days (Number) age in days
+errors-health-warning-signatures-stale = { $days ->
+    [one] Signatures are one day old
+   *[other] Signatures are { $days } days old
+}
+
+# Health warning: no YARA rules are installed.
+errors-health-warning-no-yara-rules = No YARA rules installed
+
+# Health warning: the signature database cannot be read.
+errors-health-warning-signature-db-unreadable = The signature database cannot be read
+
+# Health warning: no background service was found.
+errors-health-warning-service-not-detected = No background service detected
+
+# Health warning: a PID file without a process.
+# $pid (Number) the process ID in the stale file
+errors-health-warning-stale-pid-file = Stale service PID file (PID { $pid })
+
+# Health warning: the data directory is not writable.
+errors-health-warning-data-dir-not-writable = The data directory is not writable
+
+# Health warning: the quarantine cannot be read.
+errors-health-warning-quarantine-unreadable = The quarantine cannot be read
+
+## Configuration file layout (Settings screen)
+
+# Settings note: the configuration file keeps settings at top level.
+errors-config-layout-flat = Settings are stored at the top level of the configuration file
+
+# Settings note: settings only in the nested "scan" object.
+errors-config-layout-nested = Settings are stored in the nested "scan" section
+
+# Settings note: both layouts at once.
+errors-config-layout-mixed = Settings are stored in both layouts; the top level wins
+
+# Settings note: there is no configuration file.
+errors-config-layout-absent = No configuration file; defaults apply
+
+## Remediation actions (alert history)
+
+# Alert action: the threat was only reported.
+errors-action-taken-report-only = Reported only
+
+# Alert action: the file was quarantined.
+# $id (Text) the quarantine ID
+errors-action-taken-quarantined = Quarantined ({ $id })
+
+# Alert action: access was blocked.
+errors-action-taken-blocked = Blocked
+
+# Alert action: a process was killed.
+# $pid (Number) the process ID
+# $name (Text) the process name, untranslated
+errors-action-taken-process-killed = Process { $name } (PID { $pid }) killed
+
+# Alert action: a persistence entry was removed.
+# $kind (Text) the persistence type, untranslated
+# $detail (Text) what was removed, untranslated
+errors-action-taken-persistence-cleaned = Persistence removed: { $kind } ({ $detail })
+
+# Alert action: the file was deleted.
+errors-action-taken-deleted = Deleted
+
+# Alert action: the host was isolated from the network.
+errors-action-taken-network-isolated = Network isolated
+
+# Alert action: the file was added to the blocklist.
+errors-action-taken-added-to-blocklist = Added to the blocklist
+
+# Alert action: the file was allowed.
+errors-action-taken-whitelisted = Allowed
+
+## Fallback
+
+# Any SDK value this version does not know (a newer SDK added it).
+errors-unknown-value = Unknown value
