@@ -231,15 +231,9 @@ impl YaraEngine {
 
             compiler.new_namespace(namespace);
 
-            if let Err(e) = compiler.add_source(source.as_str()) {
-                tracing::warn!(
-                    path = %path.display(),
-                    "YARA compilation error (skipping): {e}"
-                );
-                errors += 1;
-                continue;
-            }
-
+            // Record the source before compiling: when a file fails, YARA-X
+            // keeps the rules of that file that compiled before the error, and
+            // their matches must still carry the file's source.
             let source_name = path
                 .strip_prefix(rules_dir)
                 .map_or_else(|_| SOURCE_LOCAL.to_string(), source_of);
@@ -253,6 +247,15 @@ impl YaraEngine {
                 None => {
                     namespace_sources.insert(namespace.to_string(), (source_name, namespace.to_string()));
                 }
+            }
+
+            if let Err(e) = compiler.add_source(source.as_str()) {
+                tracing::warn!(
+                    path = %path.display(),
+                    "YARA compilation error (skipping): {e}"
+                );
+                errors += 1;
+                continue;
             }
 
             tracing::debug!(path = %path.display(), "compiled YARA rule file");
@@ -548,6 +551,28 @@ rule MetaRule {{
         assert!(!is_valid_source_name(&"a".repeat(65)));
         assert!(is_valid_source_name(&"a".repeat(64)));
         assert_eq!(source_of(Path::new(&format!("{}/x.yar", "a".repeat(65)))), "local");
+    }
+
+    #[test]
+    fn rules_kept_from_a_failing_file_carry_its_source() {
+        // The second rule fails (unused pattern); YARA-X keeps the first.
+        let content = format!(
+            "{}\nrule Broken {{ strings: $a = \"x\" $b = \"y\" condition: $a }}\n",
+            marker_rule("Survivor", "PARTIAL_MARK")
+        );
+        let (_dir, engine) = engine_with(&[
+            ("good/ok.yar", &marker_rule("Ok", "OK_MARK")),
+            ("malware/partial.yar", &content),
+        ]);
+        let matches = engine.scan(b"PARTIAL_MARK OK_MARK");
+        let survivor = matches
+            .iter()
+            .find(|m| m.name == "Survivor")
+            .expect("partial rule kept");
+        assert_eq!(
+            (survivor.source.as_str(), survivor.file_stem.as_str()),
+            ("builtin", "partial")
+        );
     }
 
     #[test]
