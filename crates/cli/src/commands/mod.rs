@@ -94,10 +94,86 @@ pub fn apply_yara_levels(config: &mut ScanConfig, doc: Option<&serde_json::Value
     }
 }
 
+/// Open the quarantine vault of `data_dir` once at start (P002 batch 1e
+/// design 2.7). A vault that cannot be opened is logged at `error` with its
+/// path and the reason, and the caller keeps running so detection
+/// continues; as root, a vault that is not root's is logged at `warn`.
+/// Returns whether the vault could be opened.
+pub fn check_vault_at_start(data_dir: &Path) -> bool {
+    let vault_dir = data_dir.join("quarantine");
+    match prx_sd_quarantine::Quarantine::new(vault_dir.clone()) {
+        Ok(vault) => {
+            #[cfg(unix)]
+            if !vault.is_trusted() {
+                tracing::warn!(
+                    path = ?vault.vault_dir(),
+                    "quarantine vault is not root's (owned by another user, writable by others, or on a file \
+                     system whose ownership is not trusted); its owner can read or remove what is quarantined"
+                );
+            }
+            #[cfg(not(unix))]
+            let _ = vault;
+            true
+        }
+        Err(e) => {
+            tracing::error!(
+                path = ?vault_dir,
+                error = %format!("{e:#}"),
+                "quarantine vault cannot be opened; detection continues, but detected files cannot be quarantined"
+            );
+            false
+        }
+    }
+}
+
+/// Text for a failed quarantine of a detected file: the vault's refusal as it
+/// is (it names the file and says it was left in place), or the whole error
+/// chain; and the refusal class when it is a refusal.
+pub fn quarantine_failure(err: &anyhow::Error) -> (String, Option<&'static str>) {
+    err.downcast_ref::<prx_sd_quarantine::QuarantineDenied>().map_or_else(
+        || (format!("quarantine failed: {err:#}"), None),
+        |denied| (denied.to_string(), Some(denied.kind())),
+    )
+}
+
+/// The note printed after a quarantine or delete that left other names of
+/// the file in place (design 14.3); `None` when there are none.
+pub fn other_links_note(other_links: u64) -> Option<String> {
+    (other_links > 0).then(|| format!("{other_links} other names of this file remain; its content is still on disk"))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn vault_check_at_start_reports_unopenable_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where the vault directory should be.
+        std::fs::write(dir.path().join("quarantine"), b"not a directory").unwrap();
+        assert!(!check_vault_at_start(dir.path()));
+        assert!(dir.path().join("quarantine").is_file(), "left as it was");
+        let ok = tempfile::tempdir().unwrap();
+        assert!(check_vault_at_start(ok.path()));
+    }
+
+    #[test]
+    fn quarantine_failure_keeps_refusal_text_and_kind() {
+        let refusal = anyhow::Error::new(prx_sd_quarantine::QuarantineDenied::SourceChanged {
+            path: std::path::PathBuf::from("/x"),
+        })
+        .context("outer context");
+        let (text, kind) = quarantine_failure(&refusal);
+        assert!(text.starts_with("not quarantined: the file changed"), "{text}");
+        assert_eq!(kind, Some("source_changed"));
+        let other = anyhow::anyhow!("disk error").context("failed to write");
+        let (text, kind) = quarantine_failure(&other);
+        assert_eq!(text, "quarantine failed: failed to write: disk error");
+        assert_eq!(kind, None);
+        assert_eq!(other_links_note(0), None);
+        assert!(other_links_note(2).unwrap().starts_with("2 other names"));
+    }
 
     #[test]
     fn unparsable_config_json_warns_with_position_and_no_content() {

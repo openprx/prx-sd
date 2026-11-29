@@ -92,7 +92,11 @@ pub async fn run(
 ) -> Result<()> {
     // Silence unused-variable warnings when ebpf feature is not compiled in.
     #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
-    let _ = (&ebpf_policy, data_dir);
+    let _ = &ebpf_policy;
+
+    // Open the quarantine vault once (P002 batch 1e design 2.7): a failure is
+    // logged with the path and the reason, and monitoring continues.
+    super::check_vault_at_start(data_dir);
 
     // ── eBPF backend (Linux only) ─────────────────────────────────────
     #[cfg(all(target_os = "linux", feature = "ebpf"))]

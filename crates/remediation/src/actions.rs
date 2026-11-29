@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use prx_sd_quarantine::Quarantine;
+use prx_sd_quarantine::{Quarantine, QuarantineDenied};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::PersistenceType;
@@ -121,19 +121,7 @@ impl RemediationEngine {
 
         // 4. Log to audit
         if self.policy.audit_logging {
-            let hostname = get_hostname();
-            let platform = get_platform();
-            let record = ThreatAuditRecord {
-                id: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                file_path: file_path.to_string_lossy().to_string(),
-                threat_name: threat_name.to_string(),
-                threat_level: threat_level.to_string(),
-                detection_type: detection_type.to_string(),
-                actions_taken: results.clone(),
-                platform,
-                hostname,
-            };
+            let record = ThreatAuditRecord::new(file_path, threat_name, threat_level, detection_type, results.clone());
             if let Err(e) = self.audit.log(&record) {
                 tracing::error!(error = %e, "failed to write audit record");
             }
@@ -210,12 +198,26 @@ impl RemediationEngine {
                     quarantine_id: id.to_string(),
                 })
             }
-            Err(e) => RemediationResult::failure(
-                RemediationAction::Quarantined {
-                    quarantine_id: String::new(),
-                },
-                format!("quarantine failed: {e}"),
-            ),
+            Err(e) => {
+                // A refused add leaves the file in place and is never retried
+                // with another method (P002 batch 1e design 2.5).
+                let error = e.downcast_ref::<QuarantineDenied>().map_or_else(
+                    || {
+                        tracing::warn!(path = ?path, threat = threat_name, error = %format!("{e:#}"), "quarantine failed");
+                        format!("quarantine failed: {e:#}")
+                    },
+                    |denied| {
+                        tracing::warn!(path = ?path, threat = threat_name, refusal = denied.kind(), "quarantine refused");
+                        denied.to_string()
+                    },
+                );
+                RemediationResult::failure(
+                    RemediationAction::Quarantined {
+                        quarantine_id: String::new(),
+                    },
+                    error,
+                )
+            }
         }
     }
 
@@ -622,12 +624,12 @@ fn kill_process_platform(pid: u32) -> Result<()> {
 }
 
 /// Get the current hostname.
-fn get_hostname() -> String {
+pub(crate) fn get_hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map_or_else(|_| "unknown".to_string(), |s| s.trim().to_string())
 }
 
 /// Get the current platform string.
-fn get_platform() -> String {
+pub(crate) fn get_platform() -> String {
     if cfg!(target_os = "linux") {
         "linux".to_string()
     } else if cfg!(target_os = "macos") {
@@ -734,6 +736,28 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(matches!(results[0].action, RemediationAction::ReportOnly));
         assert!(results[0].success);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_action_reports_typed_refusal_and_leaves_file() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let engine = create_engine(dir.path());
+        let target = dir.path().join("target.bin");
+        std::fs::write(&target, b"inert").expect("write");
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let result = engine.quarantine_file(&link, "Test");
+        assert!(!result.success);
+        assert!(matches!(result.action, RemediationAction::Quarantined { .. }));
+        let error = result.error.unwrap_or_default();
+        assert!(
+            error.starts_with("not quarantined: symbolic link not followed"),
+            "{error}"
+        );
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert_eq!(std::fs::read(&target).expect("read"), b"inert");
     }
 
     #[test]

@@ -71,7 +71,17 @@ fn auto_quarantine_if_permitted(
     if !(auto_quarantine && result.permits_automatic_action()) {
         return false;
     }
-    quarantine_threat(path, threat_name, data_dir);
+    // Same words as `sd scan --remediate` writes into the audit log.
+    let threat_level = match result.threat_level {
+        ThreatLevel::Malicious => "malicious",
+        ThreatLevel::Suspicious => "suspicious",
+        ThreatLevel::Clean => "clean",
+    };
+    let detection_type = result
+        .detection_type
+        .as_ref()
+        .map_or_else(|| "Unknown".to_string(), |d| format!("{d:?}"));
+    let _ = quarantine_and_audit(path, threat_name, threat_level, &detection_type, data_dir);
     true
 }
 
@@ -288,23 +298,65 @@ async fn auto_update_signatures(data_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Quarantine a detected threat (best-effort).
-fn quarantine_threat(path: &Path, threat_name: &str, data_dir: &Path) {
-    let quarantine_dir = data_dir.join("quarantine");
-    match prx_sd_quarantine::Quarantine::new(quarantine_dir) {
-        Ok(q) => {
-            if let Err(e) = q.quarantine(path, threat_name) {
-                tracing::error!(
-                    path = %path.display(),
-                    error = %e,
-                    "failed to quarantine threat"
-                );
-            } else {
-                tracing::info!(path = %path.display(), threat = threat_name, "threat quarantined");
-            }
+/// Quarantine a detected threat (P002 batch 1e design 2.5).
+///
+/// A refused or failed add leaves the file where it is and nothing falls back
+/// to another method: the refusal is logged at `warn` with the path, the
+/// threat and the refusal class (other failures at `error`), and the threat
+/// is recorded in the audit log with a failed `Quarantined` action, so alert
+/// history shows "detected, not quarantined". Returns the add report, or the
+/// text recorded for the failure.
+fn quarantine_and_audit(
+    path: &Path,
+    threat_name: &str,
+    threat_level: &str,
+    detection_type: &str,
+    data_dir: &Path,
+) -> std::result::Result<prx_sd_quarantine::AddReport, String> {
+    let outcome = prx_sd_quarantine::Quarantine::new(data_dir.join("quarantine"))
+        .context("failed to open quarantine vault")
+        .and_then(|q| q.add(path, threat_name, prx_sd_quarantine::AddOptions::new()));
+    match outcome {
+        Ok(report) => {
+            tracing::info!(path = ?path, id = %report.id, threat = threat_name, "threat quarantined");
+            Ok(report)
         }
         Err(e) => {
-            tracing::error!(error = %e, "failed to open quarantine vault");
+            let (text, refusal) = super::quarantine_failure(&e);
+            if let Some(kind) = refusal {
+                tracing::warn!(
+                    path = ?path,
+                    threat = threat_name,
+                    refusal = kind,
+                    "quarantine refused; file left in place"
+                );
+            } else {
+                tracing::error!(
+                    path = ?path,
+                    threat = threat_name,
+                    error = %text,
+                    "failed to quarantine threat; file left in place"
+                );
+            }
+            let failed = prx_sd_remediation::RemediationResult::failure(
+                prx_sd_remediation::RemediationAction::Quarantined {
+                    quarantine_id: String::new(),
+                },
+                text.clone(),
+            );
+            let record = prx_sd_remediation::ThreatAuditRecord::new(
+                path,
+                threat_name,
+                threat_level,
+                detection_type,
+                vec![failed],
+            );
+            let logged = prx_sd_remediation::audit::AuditLogger::new(data_dir.join("audit"))
+                .and_then(|logger| logger.log(&record));
+            if let Err(e) = logged {
+                tracing::error!(error = %format!("{e:#}"), "failed to write audit record of a refused quarantine");
+            }
+            Err(text)
         }
     }
 }
@@ -335,6 +387,10 @@ pub async fn run(
     let mut engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
 
     println!("{} Scan engine initialized", ">>>".green().bold());
+
+    // 2a. Open the quarantine vault once (design 2.7): a failure is logged and
+    // the daemon keeps running so detection continues.
+    super::check_vault_at_start(data_dir);
 
     // 2b. Optionally start eBPF runtime.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -666,7 +722,7 @@ pub fn create_sd_executor(data_dir: &Path) -> Result<std::sync::Arc<dyn prx_sd_r
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 struct SdActionExecutor {
     scan_engine: prx_sd_core::ScanEngine,
-    quarantine_dir: PathBuf,
+    data_dir: PathBuf,
 }
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -677,7 +733,7 @@ impl SdActionExecutor {
             prx_sd_core::ScanEngine::new(config).context("failed to create eBPF action executor scan engine")?;
         Ok(Self {
             scan_engine,
-            quarantine_dir: data_dir.join("quarantine"),
+            data_dir: data_dir.to_path_buf(),
         })
     }
 }
@@ -783,26 +839,23 @@ impl prx_sd_realtime::ebpf::ActionExecutor for SdActionExecutor {
         path: &Path,
         threat_name: &str,
     ) -> anyhow::Result<prx_sd_realtime::ebpf::ActionResult> {
-        let quarantine = prx_sd_quarantine::Quarantine::new(self.quarantine_dir.clone())?;
-        match quarantine.quarantine(path, threat_name) {
-            Ok(id) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    id = %id,
-                    "quarantined file via policy action"
-                );
+        // The policy matched a path, not a scan: an unbound add (design 14.2
+        // item 5). A refusal is logged and audited like the daemon's.
+        match quarantine_and_audit(path, threat_name, "unknown", "ebpf_policy", &self.data_dir) {
+            Ok(report) => {
+                tracing::warn!(path = ?path, id = %report.id, "quarantined file via policy action");
                 Ok(prx_sd_realtime::ebpf::ActionResult {
                     action: prx_sd_realtime::ebpf::PolicyAction::QuarantinePath,
                     target: path.to_string_lossy().into_owned(),
                     success: true,
-                    detail: format!("quarantined as {id}"),
+                    detail: format!("quarantined as {}", report.id),
                 })
             }
-            Err(e) => Ok(prx_sd_realtime::ebpf::ActionResult {
+            Err(text) => Ok(prx_sd_realtime::ebpf::ActionResult {
                 action: prx_sd_realtime::ebpf::PolicyAction::QuarantinePath,
                 target: path.to_string_lossy().into_owned(),
                 success: false,
-                detail: format!("quarantine failed: {e}"),
+                detail: text,
             }),
         }
     }
@@ -846,5 +899,67 @@ mod tests {
             assert_eq!(tried, !stays, "{name}");
             assert_eq!(path.exists(), stays, "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_quarantine_is_audited_as_failed_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.bin");
+        std::fs::write(&target, b"inert test content").unwrap();
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let result = ScanResult::detected(&link, ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
+
+        assert!(auto_quarantine_if_permitted(
+            true,
+            &result,
+            &link,
+            "Test.Refused",
+            dir.path()
+        ));
+        // The file is left in place.
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"inert test content");
+
+        // One audit record: the threat with a failed Quarantined action.
+        let audit = dir.path().join("audit");
+        let files: Vec<_> = std::fs::read_dir(&audit).unwrap().map(|e| e.unwrap().path()).collect();
+        let [file] = files.as_slice() else {
+            panic!("expected one audit file: {files:?}");
+        };
+        let text = std::fs::read_to_string(file).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let [json] = lines.as_slice() else {
+            panic!("expected one audit record: {lines:?}");
+        };
+        let record: prx_sd_remediation::ThreatAuditRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(record.file_path, link.to_string_lossy());
+        assert_eq!(record.threat_name, "Test.Refused");
+        assert_eq!(record.threat_level, "malicious");
+        let [action] = record.actions_taken.as_slice() else {
+            panic!("expected one action: {:?}", record.actions_taken);
+        };
+        assert!(matches!(
+            action.action,
+            prx_sd_remediation::RemediationAction::Quarantined { .. }
+        ));
+        assert!(!action.success);
+        let error = action.error.clone().unwrap_or_default();
+        assert!(
+            error.starts_with("not quarantined: symbolic link not followed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn successful_auto_quarantine_writes_no_audit_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.bin");
+        std::fs::write(&path, b"inert test content").unwrap();
+        let result = ScanResult::detected(&path, ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
+        assert!(auto_quarantine_if_permitted(true, &result, &path, "T", dir.path()));
+        assert!(!path.exists());
+        assert!(!dir.path().join("audit").exists());
     }
 }

@@ -117,6 +117,30 @@ pub struct ThreatAuditRecord {
     pub hostname: String,
 }
 
+impl ThreatAuditRecord {
+    /// A record, timestamped now on this host, of one threat at `file_path`
+    /// and the actions taken on it.
+    pub fn new(
+        file_path: &std::path::Path,
+        threat_name: &str,
+        threat_level: &str,
+        detection_type: &str,
+        actions_taken: Vec<RemediationResult>,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            file_path: file_path.to_string_lossy().into_owned(),
+            threat_name: threat_name.to_string(),
+            threat_level: threat_level.to_string(),
+            detection_type: detection_type.to_string(),
+            actions_taken,
+            platform: actions::get_platform(),
+            hostname: actions::get_hostname(),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {

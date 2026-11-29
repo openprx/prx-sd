@@ -36,15 +36,15 @@ fn build_config(data_dir: &Path, threads: Option<usize>, exclude: Vec<String>) -
     config
 }
 
-/// Quarantine a single file using the real AES-256-GCM encrypted vault.
-fn quarantine_file(path: &Path, threat_name: &str, data_dir: &Path) -> Result<()> {
+/// Quarantine a single file using the AES-256-GCM encrypted vault. A
+/// refused add leaves the file in place and is not retried with another
+/// method (P002 batch 1e design 2.5).
+fn quarantine_file(path: &Path, threat_name: &str, data_dir: &Path) -> Result<prx_sd_quarantine::AddReport> {
     let vault_dir = data_dir.join("quarantine");
     let quarantine = prx_sd_quarantine::Quarantine::new(vault_dir).context("failed to open quarantine vault")?;
-    let id = quarantine
-        .quarantine(path, threat_name)
-        .with_context(|| format!("failed to quarantine {}", path.display()))?;
-    tracing::info!(id = %id, path = %path.display(), threat = threat_name, "file quarantined");
-    Ok(())
+    let report = quarantine.add(path, threat_name, prx_sd_quarantine::AddOptions::new())?;
+    tracing::info!(id = %report.id, path = ?path, threat = threat_name, "file quarantined");
+    Ok(report)
 }
 
 /// `--auto-quarantine`: quarantine the results that permit an automatic
@@ -64,17 +64,17 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path) -> Vec<PathBuf>
     for r in threats {
         let threat_name = r.threat_name.as_deref().unwrap_or("Unknown");
         match quarantine_file(&r.path, threat_name, data_dir) {
-            Ok(()) => {
+            Ok(report) => {
                 println!("  {} {}", "Quarantined:".red().bold(), r.path.display());
+                if let Some(note) = super::other_links_note(report.other_links) {
+                    println!("    {} {note}", "note:".yellow());
+                }
                 quarantined.push(r.path.clone());
             }
             Err(e) => {
-                eprintln!(
-                    "  {} failed to quarantine {}: {}",
-                    "Error:".red().bold(),
-                    r.path.display(),
-                    e
-                );
+                let (text, refusal) = super::quarantine_failure(&e);
+                let label = if refusal.is_some() { "Refused:" } else { "Error:" };
+                eprintln!("  {} {}: {text}", label.red().bold(), r.path.display());
             }
         }
     }
@@ -347,5 +347,26 @@ mod tests {
         assert!(dir.path().join("info.bin").exists());
         assert!(dir.path().join("suspicious.bin").exists());
         assert!(!dir.path().join("malicious.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_auto_quarantine_leaves_refused_file_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.bin");
+        std::fs::write(&target, b"inert test content").unwrap();
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let results = vec![ScanResult::detected(
+            link.clone(),
+            ThreatLevel::Malicious,
+            DetectionType::YaraRule,
+            "M",
+            vec![],
+            0,
+        )];
+        assert_eq!(quarantine_permitted(&results, dir.path()), Vec::<PathBuf>::new());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"inert test content");
     }
 }
