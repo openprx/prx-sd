@@ -11,11 +11,11 @@ rule UPX_Packed
         $upx_section0 = "UPX0"
         $upx_section1 = "UPX1"
         $upx_section2 = "UPX2"
-        $upx_header = { 55 50 58 21 0D 0A }  // "UPX!\r\n"
+        $upx_header = "UPX!\r\n"
 
     condition:
         uint16(0) == 0x5A4D and  // MZ header
-        ($upx_magic or ($upx_section0 and $upx_section1) or $upx_header)
+        ($upx_magic or 2 of ($upx_section*) or $upx_header)
 }
 
 rule UPX_Modified
