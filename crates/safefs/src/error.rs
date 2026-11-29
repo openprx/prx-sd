@@ -1,7 +1,15 @@
-//! Why a symbolic link was not followed, and what is known about it (all
-//! platforms; P002 batch 1e design 13.2 and 13.5).
+//! Refusals and errors of the public helpers in [`crate::ops`] (all
+//! platforms; P002 batch 1e design 13.2).
+//!
+//! A refusal ([`Denied`]) means a check of this crate decided not to act; an
+//! I/O error ([`OpError::Io`]) means the operating system refused or failed.
+//! Every variant names the path it is about. Paths are physical (symbolic
+//! links on the way resolved) wherever a walk produced them, and as given
+//! for the checks that run before the walk.
 
-use std::path::PathBuf;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// Why a symbolic link was not followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,4 +66,113 @@ pub struct LinkInfo {
     /// remaining components of the request; `None` when a remaining
     /// component came from another link.
     pub resolved: Option<PathBuf>,
+}
+
+/// A refusal by a check of this crate. Nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Denied {
+    /// The path is relative; it would depend on the current directory.
+    RelativePath { path: PathBuf },
+    /// The path contains a `..` component.
+    ParentDirComponent { path: PathBuf },
+    /// A symbolic link on the path, or at the final name, is not followed.
+    Symlink {
+        path: PathBuf,
+        reason: SymlinkReason,
+        link: Option<LinkInfo>,
+    },
+    /// The entry, or a component that must be a directory, is of another
+    /// type.
+    NotARegularFile { path: PathBuf },
+    /// A component changed while it was being opened.
+    Changed { path: PathBuf },
+}
+
+impl Denied {
+    /// The path the refusal is about.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::RelativePath { path }
+            | Self::ParentDirComponent { path }
+            | Self::Symlink { path, .. }
+            | Self::NotARegularFile { path }
+            | Self::Changed { path } => path,
+        }
+    }
+}
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RelativePath { path } => write!(f, "path is not absolute: {}", path.display()),
+            Self::ParentDirComponent { path } => {
+                write!(
+                    f,
+                    "path contains a '..' component, which is not allowed: {}",
+                    path.display()
+                )
+            }
+            Self::Symlink { path, reason, .. } => {
+                write!(
+                    f,
+                    "symbolic link not followed ({}): {}",
+                    reason.describe(),
+                    path.display()
+                )
+            }
+            Self::NotARegularFile { path } => write!(f, "not a regular file: {}", path.display()),
+            Self::Changed { path } => write!(f, "path changed while it was being opened: {}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for Denied {}
+
+/// Error of a helper in [`crate::ops`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum OpError {
+    /// Refused by a check; nothing was changed.
+    Denied(Denied),
+    /// The entry, or a directory on its path, does not exist.
+    NotFound { path: PathBuf },
+    /// Any other error from the operating system.
+    Io { path: PathBuf, source: io::Error },
+}
+
+impl OpError {
+    /// The path the error is about.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Denied(d) => d.path(),
+            Self::NotFound { path } | Self::Io { path, .. } => path,
+        }
+    }
+}
+
+impl fmt::Display for OpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Denied(d) => d.fmt(f),
+            Self::NotFound { path } => write!(f, "not found: {}", path.display()),
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for OpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Denied(d) => Some(d),
+            Self::Io { source, .. } => Some(source),
+            Self::NotFound { .. } => None,
+        }
+    }
+}
+
+impl From<Denied> for OpError {
+    fn from(d: Denied) -> Self {
+        Self::Denied(d)
+    }
 }

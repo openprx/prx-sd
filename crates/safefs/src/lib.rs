@@ -15,9 +15,10 @@
 //! and whenever the link is dangling, the walk refuses. See [`fsat`] for the
 //! rules and the residual risks.
 //!
-//! [`error`] exists on every platform. The walker, the mount check and the
-//! hooks are Unix only; on other platforms the crate holds no operations
-//! yet and callers keep their own path-based code.
+//! [`ops`] and [`error`] exist on every platform: other crates call the
+//! helpers in [`ops`] instead of path-based `std::fs` functions. The walker,
+//! the mount check and the hooks are Unix only; on other platforms [`ops`]
+//! is implemented with path-based calls and is not hardened.
 //!
 //! The crate contains no `unsafe` code: every system call goes through the
 //! safe API of `rustix`, and descriptors are owned as [`std::fs::File`].
@@ -29,3 +30,4 @@ pub mod fsat;
 pub mod hook;
 #[cfg(unix)]
 pub mod mount;
+pub mod ops;

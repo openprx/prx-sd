@@ -1053,6 +1053,24 @@ const fn kind_of(stat: &Stat) -> EntryKind {
     }
 }
 
+/// [`LinkInfo`] for the link `name` in `dir` (physical path `dir_path`),
+/// when it can be read consistently; `resolved` is the target applied to
+/// `dir_path`.
+pub(crate) fn link_info_at(dir: &Dir, dir_path: &Path, name: &OsStr) -> Option<LinkInfo> {
+    let first = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if kind_of(&first) != EntryKind::Symlink {
+        return None;
+    }
+    let names: Vec<OsString> = dir_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    refused_link_info(dir, name, &first, &names, &VecDeque::new())
+}
+
 /// Create `name` in `dir` exclusively, mode `0600` (before the umask),
 /// never following or reusing an existing entry. `AlreadyExists` when the
 /// name is taken by anything, a symbolic link included.
