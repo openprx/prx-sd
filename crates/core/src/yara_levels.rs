@@ -16,16 +16,24 @@
 //! 8. the default of the rule's source (the user's
 //!    `yara_levels.sources.<source>.default`, else [`SOURCE_DEFAULTS`]);
 //! 9. caps, on the result of steps 4-8 only: a low `confidence` meta caps at
-//!    medium, the user's `yara_levels.sources.<source>.max` caps at its value.
+//!    medium, and the source cap caps at its value. The source cap is the
+//!    user's `yara_levels.sources.<source>.max` when set (it replaces the
+//!    shipped cap in both directions), else the shipped cap of the source
+//!    ([`SOURCE_CAPS`], [`FALLBACK_CAP`] for sources not listed there).
 //!
 //! The file verdict stays three-valued ([`Severity::verdict`]): info rules
 //! are observations, low and medium rules are Suspicious, high and critical
 //! rules are Malicious. Several matches do not add up: the YARA verdict is
 //! the highest verdict of its matches.
 //!
+//! The shipped caps keep third-party, community and unknown rule sources in
+//! the "report, never act" tier: a rule from such a source cannot make itself
+//! Malicious (and so quarantinable) by its own metadata; only the user can
+//! lift that, per source (`max`) or per rule (a rule override).
+//!
 //! The shipped tables are data in this module, compiled into the binary, so a
 //! level file downloaded over the unsigned default update path cannot switch
-//! detection off. Rule metadata is untrusted input: every value of every type
+//! detection off or lift a cap. Rule metadata is untrusted input: every value of every type
 //! is handled, and a value that does not normalise falls through to the next
 //! step.
 
@@ -33,7 +41,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 use prx_sd_signatures::YaraMatch;
-use prx_sd_signatures::yara::{RuleMetaValue, SOURCE_BUILTIN, is_valid_source_name};
+use prx_sd_signatures::yara::{RuleMetaValue, SOURCE_BUILTIN, SOURCE_LOCAL, SOURCE_MIXED, is_valid_source_name};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -104,6 +112,76 @@ pub const SOURCE_DEFAULTS: &[ShippedLevel] = &[
 /// report, never act, until the user says otherwise.
 pub const FALLBACK_DEFAULT: Severity = Severity::Medium;
 
+/// A shipped cap: the source, its cap (`None`: not capped), and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShippedCap {
+    /// Source name.
+    pub key: &'static str,
+    /// Highest severity the source's rules get from metadata or default;
+    /// `None` for a source that is not capped.
+    pub max: Option<Severity>,
+    /// One-line reason.
+    pub reason: &'static str,
+}
+
+const fn cap(key: &'static str, max: Option<Severity>, reason: &'static str) -> ShippedCap {
+    ShippedCap { key, max, reason }
+}
+
+/// Shipped cap per source (step 9), design section 12.4.
+///
+/// A source not listed here gets [`FALLBACK_CAP`], so an empty or shortened
+/// table caps more, never less. A user `yara_levels.sources.<source>.max`
+/// replaces the entry.
+pub const SOURCE_CAPS: &[ShippedCap] = &[
+    // Capped rows first, in the order `sd info` lists them.
+    cap(
+        "yara-rules",
+        Some(Severity::Medium),
+        "community collection of mixed quality, mostly without metadata",
+    ),
+    cap(
+        "icewater",
+        Some(Severity::Medium),
+        "machine-generated, not reviewed rule by rule",
+    ),
+    // Owner decision O4b (recommended value).
+    cap(
+        "signature-base",
+        Some(Severity::Medium),
+        "O4b: written for scanners that only report; many generated sample rules",
+    ),
+    cap(
+        SOURCE_MIXED,
+        Some(Severity::Medium),
+        "namespace fed by two sources; its rules cannot be attributed",
+    ),
+    cap(
+        SOURCE_BUILTIN,
+        None,
+        "our own rules, false positives are fixed at the rule",
+    ),
+    cap("eset", None, "vendor-curated family rules"),
+    cap("gcti", None, "vendor-curated family rules"),
+    cap("reversinglabs", None, "vendor-curated family rules"),
+    // Owner decision O4b (recommended value).
+    cap(
+        "elastic",
+        None,
+        "O4b: the vendor's own malware-protection rules, per-rule severity",
+    ),
+    cap(
+        SOURCE_LOCAL,
+        None,
+        "files the user placed directly in the YARA directory",
+    ),
+];
+
+/// Cap of any source not in [`SOURCE_CAPS`]: unknown provenance (a new feed,
+/// a user's own subdirectory) is reported, never acted on, until someone
+/// decides.
+pub const FALLBACK_CAP: Option<Severity> = Some(Severity::Medium);
+
 /// Shipped overrides per rule file (step 3), keyed `"<source>/<file stem>"`.
 pub const SHIPPED_FILE_OVERRIDES: &[ShippedLevel] = &[
     shipped(
@@ -150,6 +228,19 @@ pub const SHIPPED_FILE_OVERRIDES: &[ShippedLevel] = &[
         "yara-rules/MALW_Sqlite",
         Severity::Info,
         "one rule: SQLite data present",
+    ),
+    // Owner decision O5 (default applied): downloaded copies of built-in
+    // files that are not embedded and have not passed the false-positive
+    // gate. Remove each entry when P008 batch 3 replaces the file.
+    shipped(
+        "builtin/macos_malware",
+        Severity::Medium,
+        "O5: downloaded copy, critical rules hit security, codesign, certtool; until P008 batch 3",
+    ),
+    shipped(
+        "builtin/worm",
+        Severity::Medium,
+        "O5: downloaded copy, high rules hit perlbug and perlthanks; until P008 batch 3",
     ),
 ];
 
@@ -421,6 +512,13 @@ impl YaraLevels {
                 ));
                 continue;
             }
+            if name == SOURCE_MIXED {
+                warnings.push(format!(
+                    "yara_levels.sources.{}: mixed cannot be configured; use a rule override; skipped",
+                    quote_key(name)
+                ));
+                continue;
+            }
             let Some(fields) = entry.as_object() else {
                 warnings.push(format!(
                     "yara_levels.sources.{}: not an object; skipped",
@@ -470,6 +568,8 @@ pub struct Classification {
     pub level_source: LevelSource,
     /// A cap (step 9) lowered it.
     pub capped: bool,
+    /// The severity before a cap lowered it; set exactly when `capped`.
+    pub uncapped_severity: Option<Severity>,
 }
 
 /// Shipped tables merged with the user's overrides, ready for lookups.
@@ -500,6 +600,15 @@ fn shipped_file(source: &str, stem: &str) -> Option<Severity> {
         .iter()
         .find(|e| e.key.split_once('/').is_some_and(|(s, f)| s == source && f == stem))
         .map(|e| e.severity)
+}
+
+/// The shipped cap of a source: its [`SOURCE_CAPS`] entry, else
+/// [`FALLBACK_CAP`].
+pub fn shipped_cap(source: &str) -> Option<Severity> {
+    SOURCE_CAPS
+        .iter()
+        .find(|e| e.key == source)
+        .map_or(FALLBACK_CAP, |e| e.max)
 }
 
 /// The shipped default of a source.
@@ -592,6 +701,25 @@ impl LevelPolicy {
                 "YARA level user overrides loaded from yara_levels"
             );
         }
+        let caps = severity_caps(user);
+        let capped = caps
+            .iter()
+            .filter(|c| c.source != OTHER_SOURCES && c.effective_max.is_some())
+            .count();
+        let other = caps
+            .iter()
+            .find(|c| c.source == OTHER_SOURCES)
+            .and_then(|c| c.effective_max)
+            .map_or_else(|| "none".to_string(), |s| s.to_string());
+        tracing::info!("yara_levels: {capped} named sources capped; cap for other sources: {other}");
+        for c in caps.iter().filter(|c| c.raised()) {
+            if let (Some(shipped), Some(user_max)) = (c.shipped_max, c.user_max) {
+                tracing::info!(
+                    "yara_levels: source {} cap raised from {shipped} to {user_max} by config.json",
+                    c.source
+                );
+            }
+        }
         policy
     }
 
@@ -609,6 +737,7 @@ impl LevelPolicy {
             severity,
             level_source,
             capped: false,
+            uncapped_severity: None,
         };
         // Steps 1-3: overrides, taken as stated.
         if let Some(severity) = self.user_rule(&m.source, &m.name) {
@@ -631,23 +760,35 @@ impl LevelPolicy {
             )
         });
 
-        // Step 9: caps.
+        // Step 9: caps, the lowest of the confidence cap and the source cap.
         let uncapped = severity;
         if meta(m, "confidence").is_some_and(confidence_is_low) {
             severity = severity.min(Severity::Medium);
         }
-        if let Some(max) = user_source.and_then(|s| s.max)
+        let shipped_max = shipped_cap(&m.source);
+        if let Some(user_max) = user_source.and_then(|s| s.max) {
+            // The user's max replaces the shipped cap, in both directions.
+            if user_max < severity {
+                severity = user_max;
+                // A user cap that lowers the level is shown as a user override.
+                level_source = LevelSource::UserOverride;
+            } else if shipped_max.is_some_and(|max| max < severity) {
+                // A lifted cap let it through: never silent.
+                level_source = LevelSource::UserOverride;
+            }
+        } else if let Some(max) = shipped_max
             && max < severity
         {
             severity = max;
-            // A user cap that lowers the level is shown as a user override.
-            level_source = LevelSource::UserOverride;
+            level_source = LevelSource::ShippedOverride;
         }
 
+        let capped = severity < uncapped;
         Classification {
             severity,
             level_source,
-            capped: severity < uncapped,
+            capped,
+            uncapped_severity: capped.then_some(uncapped),
         }
     }
 
@@ -658,8 +799,77 @@ impl LevelPolicy {
         d.source = Some(m.source.clone());
         d.namespace = Some(m.namespace.clone());
         d.capped = c.capped;
+        d.uncapped_severity = c.uncapped_severity;
         d
     }
+}
+
+/// Source name standing for every source without its own row in
+/// [`severity_caps`].
+pub const OTHER_SOURCES: &str = "*";
+
+/// The cap of one source, shipped and as configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCap {
+    /// Source name; [`OTHER_SOURCES`] for every source without its own row.
+    pub source: String,
+    /// Shipped cap ([`shipped_cap`]).
+    pub shipped_max: Option<Severity>,
+    /// The user's `yara_levels.sources.<source>.max`.
+    pub user_max: Option<Severity>,
+    /// The cap that applies: the user's max when set, else the shipped one.
+    pub effective_max: Option<Severity>,
+    /// The user's `yara_levels.sources.<source>.default`.
+    pub user_default: Option<Severity>,
+}
+
+impl SourceCap {
+    fn new(source: &str, shipped_max: Option<Severity>, user: Option<&SourceLevels>) -> Self {
+        let user_max = user.and_then(|u| u.max);
+        Self {
+            source: source.to_string(),
+            shipped_max,
+            user_max,
+            effective_max: user_max.or(shipped_max),
+            user_default: user.and_then(|u| u.default),
+        }
+    }
+
+    /// The user's max lets rules exceed the shipped cap.
+    pub fn raised(&self) -> bool {
+        matches!((self.shipped_max, self.user_max), (Some(shipped), Some(user)) if user > shipped)
+    }
+
+    /// The user's max is below the shipped cap, or caps an uncapped source.
+    pub fn lowered(&self) -> bool {
+        match (self.shipped_max, self.user_max) {
+            (Some(shipped), Some(user)) => user < shipped,
+            (None, Some(user)) => user < Severity::Critical,
+            (_, None) => false,
+        }
+    }
+
+    /// The user's default is above the cap that applies, so it is capped.
+    pub fn default_capped(&self) -> bool {
+        matches!((self.user_default, self.effective_max), (Some(default), Some(max)) if default > max)
+    }
+}
+
+/// The caps of every source in [`SOURCE_CAPS`], then of every source the user
+/// configured that is not in it, then [`OTHER_SOURCES`].
+pub fn severity_caps(user: &YaraLevels) -> Vec<SourceCap> {
+    let mut caps: Vec<SourceCap> = SOURCE_CAPS
+        .iter()
+        .map(|e| SourceCap::new(e.key, e.max, user.sources.get(e.key)))
+        .collect();
+    caps.extend(
+        user.sources
+            .iter()
+            .filter(|(name, _)| !SOURCE_CAPS.iter().any(|e| e.key == name.as_str()))
+            .map(|(name, levels)| SourceCap::new(name, shipped_cap(name), Some(levels))),
+    );
+    caps.push(SourceCap::new(OTHER_SOURCES, FALLBACK_CAP, None));
+    caps
 }
 
 /// Order of detections within YARA: severity (highest first), then source
@@ -980,8 +1190,8 @@ mod tests {
             (Severity::Low, LevelSource::RuleSeverity)
         );
         assert_eq!(
-            classify(&p, &m("icewater", "f", "R", &[("score", RuleMetaValue::Integer(90))])),
-            (Severity::High, LevelSource::RuleScore)
+            classify(&p, &m("icewater", "f", "R", &[("score", RuleMetaValue::Integer(70))])),
+            (Severity::Medium, LevelSource::RuleScore)
         );
         // Unusable metadata falls through to the default.
         assert_eq!(
@@ -1111,7 +1321,7 @@ mod tests {
             "sources": {
                 "icewater": { "max": "medium", "default": "high" },
                 "eset": { "max": "low" },
-                "my-rules": { "default": "high" }
+                "local": { "default": "high" }
             }
         }));
         // Metadata capped.
@@ -1122,6 +1332,7 @@ mod tests {
                 severity: Severity::Low,
                 level_source: LevelSource::UserOverride,
                 capped: true,
+                uncapped_severity: Some(Severity::Critical),
             }
         );
         // Default capped (eset shipped default high).
@@ -1135,16 +1346,17 @@ mod tests {
                 severity: Severity::Medium,
                 level_source: LevelSource::UserOverride,
                 capped: true,
+                uncapped_severity: Some(Severity::High),
             }
         );
-        // User default alone.
+        // User default alone (an uncapped source).
         assert_eq!(
-            classify(&p, &m("my-rules", "f", "R", &[])),
+            classify(&p, &m("local", "f", "R", &[])),
             (Severity::High, LevelSource::UserOverride)
         );
         // A user default does not override usable metadata.
         assert_eq!(
-            classify(&p, &m("my-rules", "f", "R", &[("severity", text("low"))])),
+            classify(&p, &m("local", "f", "R", &[("severity", text("low"))])),
             (Severity::Low, LevelSource::RuleSeverity)
         );
         // Below the max: unchanged, not capped.
@@ -1155,6 +1367,7 @@ mod tests {
                 severity: Severity::Info,
                 level_source: LevelSource::RuleSeverity,
                 capped: false,
+                uncapped_severity: None,
             }
         );
         // User rule override is taken as stated.
@@ -1186,6 +1399,7 @@ mod tests {
                     severity: Severity::Medium,
                     level_source: LevelSource::RuleSeverity,
                     capped: true,
+                    uncapped_severity: Some(Severity::Critical),
                 },
                 "{conf:?}"
             );
@@ -1386,5 +1600,489 @@ mod tests {
             ]),
             (ThreatLevel::Malicious, Some("Family".to_string()))
         );
+    }
+    // -----------------------------------------------------------------------
+    // Shipped caps (design section 12, batch 1s-1b).
+    // -----------------------------------------------------------------------
+
+    /// Rule metadata and the severity and level source it states.
+    type MetaCase = (Vec<(&'static str, RuleMetaValue)>, Severity, LevelSource);
+
+    /// The rule metadata forms that would reach Malicious on their own.
+    fn acting_meta() -> Vec<MetaCase> {
+        vec![
+            (
+                vec![("severity", text("critical"))],
+                Severity::Critical,
+                LevelSource::RuleSeverity,
+            ),
+            (
+                vec![("severity", text("test"))],
+                Severity::High,
+                LevelSource::RuleSeverity,
+            ),
+            (
+                vec![("score", RuleMetaValue::Integer(100))],
+                Severity::High,
+                LevelSource::RuleScore,
+            ),
+            (
+                vec![("severity", RuleMetaValue::Integer(90))],
+                Severity::High,
+                LevelSource::RuleSeverity,
+            ),
+            (
+                vec![("threat_level", RuleMetaValue::Integer(10))],
+                Severity::High,
+                LevelSource::RuleThreatLevel,
+            ),
+        ]
+    }
+
+    fn shipped_capped(severity: Severity, uncapped: Severity) -> Classification {
+        Classification {
+            severity,
+            level_source: LevelSource::ShippedOverride,
+            capped: true,
+            uncapped_severity: Some(uncapped),
+        }
+    }
+
+    #[test]
+    fn shipped_cap_limits_low_trust_sources_to_medium() {
+        let p = LevelPolicy::default();
+        for source in ["yara-rules", "icewater", "signature-base"] {
+            for (meta, stated, _) in acting_meta() {
+                let c = p.classify(&m(source, "f", "R", &meta));
+                assert_eq!(c, shipped_capped(Severity::Medium, stated), "{source} {meta:?}");
+                assert_eq!(c.severity.verdict(), ThreatLevel::Suspicious);
+            }
+        }
+        // The detection carries the same fields.
+        let d = p.detection(&m("yara-rules", "f", "R", &[("severity", text("critical"))]));
+        assert_eq!(
+            (d.severity, d.level_source, d.capped, d.uncapped_severity),
+            (
+                Severity::Medium,
+                LevelSource::ShippedOverride,
+                true,
+                Some(Severity::Critical)
+            )
+        );
+        // Medium and below are not touched.
+        for (word, severity) in [
+            ("medium", Severity::Medium),
+            ("low", Severity::Low),
+            ("info", Severity::Info),
+        ] {
+            let c = p.classify(&m("yara-rules", "f", "R", &[("severity", text(word))]));
+            assert_eq!(
+                c,
+                Classification {
+                    severity,
+                    level_source: LevelSource::RuleSeverity,
+                    capped: false,
+                    uncapped_severity: None,
+                },
+                "{word}"
+            );
+        }
+        // A capped match never makes the YARA verdict Malicious.
+        let out = classify_matches(
+            &p,
+            &[
+                m("yara-rules", "f", "A", &[("severity", text("critical"))]),
+                m("signature-base", "g", "B", &[("score", RuleMetaValue::Integer(100))]),
+            ],
+        );
+        assert_eq!(out.level, ThreatLevel::Suspicious);
+        assert_eq!(out.details, ["yara rule: B (medium)", "yara rule: A (medium)"]);
+    }
+
+    #[test]
+    fn shipped_cap_applies_to_unknown_source_and_mixed() {
+        let p = LevelPolicy::default();
+        for source in ["inquest", "my-rules", SOURCE_MIXED] {
+            for (meta, stated, _) in acting_meta() {
+                assert_eq!(
+                    p.classify(&m(source, "f", "R", &meta)),
+                    shipped_capped(Severity::Medium, stated),
+                    "{source} {meta:?}"
+                );
+            }
+        }
+        assert_eq!(shipped_cap("inquest"), Some(Severity::Medium));
+        assert_eq!(shipped_cap(SOURCE_MIXED), Some(Severity::Medium));
+        // A source default above the cap (as a user sets it) is capped too;
+        // `mixed` cannot be configured, so it is shown for an unknown source.
+        let p = user(&json!({ "sources": { "inquest": { "default": "critical" } } }));
+        assert_eq!(
+            p.classify(&m("inquest", "f", "R", &[])),
+            Classification {
+                severity: Severity::Medium,
+                level_source: LevelSource::ShippedOverride,
+                capped: true,
+                uncapped_severity: Some(Severity::Critical),
+            }
+        );
+    }
+
+    #[test]
+    fn shipped_cap_does_not_apply_to_builtin_vendor_elastic_and_local() {
+        let p = LevelPolicy::default();
+        for source in [SOURCE_BUILTIN, "eset", "gcti", "reversinglabs", "elastic", SOURCE_LOCAL] {
+            assert_eq!(shipped_cap(source), None, "{source}");
+            for (meta, stated, level_source) in acting_meta() {
+                assert_eq!(
+                    p.classify(&m(source, "f", "R", &meta)),
+                    Classification {
+                        severity: stated,
+                        level_source,
+                        capped: false,
+                        uncapped_severity: None,
+                    },
+                    "{source} {meta:?}"
+                );
+            }
+        }
+        // Vendor defaults stay high (Malicious).
+        assert_eq!(
+            classify(&p, &m("eset", "f", "R", &[])),
+            (Severity::High, LevelSource::SourceDefault)
+        );
+        // The O5 entries: downloaded, non-embedded built-in files are held
+        // at medium by a shipped file override, not by a cap.
+        for stem in ["macos_malware", "worm"] {
+            let c = p.classify(&m(SOURCE_BUILTIN, stem, "R", &[("severity", text("critical"))]));
+            assert_eq!(
+                c,
+                Classification {
+                    severity: Severity::Medium,
+                    level_source: LevelSource::ShippedOverride,
+                    capped: false,
+                    uncapped_severity: None,
+                },
+                "{stem}"
+            );
+        }
+        // Other built-in files are not affected.
+        assert_eq!(
+            classify(
+                &p,
+                &m(
+                    SOURCE_BUILTIN,
+                    "eicar",
+                    "EICAR_Test_File",
+                    &[("severity", text("test"))]
+                )
+            ),
+            (Severity::High, LevelSource::RuleSeverity)
+        );
+        // Every cap row names a valid source, once.
+        for (i, e) in SOURCE_CAPS.iter().enumerate() {
+            assert!(is_valid_source_name(e.key), "{}", e.key);
+            assert!(!SOURCE_CAPS[..i].iter().any(|o| o.key == e.key), "{}", e.key);
+        }
+    }
+
+    #[test]
+    fn user_source_max_lifts_shipped_cap_and_is_marked_user_override() {
+        let p = user(&json!({
+            "sources": {
+                "yara-rules": { "max": "critical" },
+                "signature-base": { "max": "high" },
+                "inquest": { "max": "critical" }
+            }
+        }));
+        for (meta, stated, _) in acting_meta() {
+            assert_eq!(
+                p.classify(&m("yara-rules", "f", "R", &meta)),
+                Classification {
+                    severity: stated,
+                    level_source: LevelSource::UserOverride,
+                    capped: false,
+                    uncapped_severity: None,
+                },
+                "{meta:?}"
+            );
+        }
+        // Lifted only up to the user's max.
+        assert_eq!(
+            p.classify(&m("signature-base", "f", "R", &[("severity", text("critical"))])),
+            Classification {
+                severity: Severity::High,
+                level_source: LevelSource::UserOverride,
+                capped: true,
+                uncapped_severity: Some(Severity::Critical),
+            }
+        );
+        // An unknown source lifted.
+        assert_eq!(
+            classify(&p, &m("inquest", "f", "R", &[("severity", text("high"))])),
+            (Severity::High, LevelSource::UserOverride)
+        );
+        // Not above the shipped cap: the rule's own level source stays.
+        assert_eq!(
+            p.classify(&m("yara-rules", "f", "R", &[("severity", text("medium"))])),
+            Classification {
+                severity: Severity::Medium,
+                level_source: LevelSource::RuleSeverity,
+                capped: false,
+                uncapped_severity: None,
+            }
+        );
+        // Other capped sources stay capped.
+        assert_eq!(
+            p.classify(&m("icewater", "f", "R", &[("severity", text("critical"))])),
+            shipped_capped(Severity::Medium, Severity::Critical)
+        );
+    }
+
+    #[test]
+    fn user_source_max_can_lower_below_shipped_cap() {
+        let p = user(&json!({ "sources": { "yara-rules": { "max": "low" }, "elastic": { "max": "medium" } } }));
+        assert_eq!(
+            p.classify(&m("yara-rules", "f", "R", &[("severity", text("critical"))])),
+            Classification {
+                severity: Severity::Low,
+                level_source: LevelSource::UserOverride,
+                capped: true,
+                uncapped_severity: Some(Severity::Critical),
+            }
+        );
+        assert_eq!(
+            p.classify(&m("yara-rules", "f", "R", &[("severity", text("medium"))])),
+            Classification {
+                severity: Severity::Low,
+                level_source: LevelSource::UserOverride,
+                capped: true,
+                uncapped_severity: Some(Severity::Medium),
+            }
+        );
+        // An uncapped source capped by the user.
+        assert_eq!(
+            p.classify(&m("elastic", "f", "R", &[("severity", RuleMetaValue::Integer(100))])),
+            Classification {
+                severity: Severity::Medium,
+                level_source: LevelSource::UserOverride,
+                capped: true,
+                uncapped_severity: Some(Severity::High),
+            }
+        );
+    }
+
+    #[test]
+    fn user_default_above_shipped_cap_is_still_capped() {
+        let p = user(&json!({
+            "sources": {
+                "icewater": { "default": "high" },
+                "yara-rules": { "default": "critical" }
+            }
+        }));
+        assert_eq!(
+            p.classify(&m("icewater", "f", "R", &[])),
+            shipped_capped(Severity::Medium, Severity::High)
+        );
+        assert_eq!(
+            p.classify(&m("yara-rules", "f", "R", &[])),
+            shipped_capped(Severity::Medium, Severity::Critical)
+        );
+        // With max raised too, the default applies.
+        let p = user(&json!({ "sources": { "icewater": { "default": "high", "max": "high" } } }));
+        assert_eq!(
+            p.classify(&m("icewater", "f", "R", &[])),
+            Classification {
+                severity: Severity::High,
+                level_source: LevelSource::UserOverride,
+                capped: false,
+                uncapped_severity: None,
+            }
+        );
+    }
+
+    #[test]
+    fn user_rule_override_is_not_capped_by_shipped_cap() {
+        let p = user(&json!({
+            "rules": {
+                "yara-rules:Lifted_Rule": "critical",
+                "Bare_Rule": "high"
+            }
+        }));
+        for (source, rule, severity) in [
+            ("yara-rules", "Lifted_Rule", Severity::Critical),
+            ("yara-rules", "Bare_Rule", Severity::High),
+            (SOURCE_MIXED, "Bare_Rule", Severity::High),
+            ("inquest", "Bare_Rule", Severity::High),
+        ] {
+            assert_eq!(
+                p.classify(&m(source, "f", rule, &[("confidence", text("low"))])),
+                Classification {
+                    severity,
+                    level_source: LevelSource::UserOverride,
+                    capped: false,
+                    uncapped_severity: None,
+                },
+                "{source}:{rule}"
+            );
+        }
+        // The qualified key applies to its source only.
+        assert_eq!(
+            p.classify(&m("icewater", "f", "Lifted_Rule", &[("severity", text("critical"))])),
+            shipped_capped(Severity::Medium, Severity::Critical)
+        );
+        // A user override also lifts an O5 file override.
+        let p = user(&json!({ "rules": { "builtin:macOS_Keychain_Theft": "critical" } }));
+        assert_eq!(
+            classify(
+                &p,
+                &m(
+                    SOURCE_BUILTIN,
+                    "macos_malware",
+                    "macOS_Keychain_Theft",
+                    &[("severity", text("critical"))]
+                )
+            ),
+            (Severity::Critical, LevelSource::UserOverride)
+        );
+    }
+
+    #[test]
+    fn mixed_is_not_a_configurable_source() {
+        let (levels, warnings) = YaraLevels::from_config_value(&json!({
+            "sources": {
+                "mixed": { "max": "critical", "default": "high" },
+                "yara-rules": { "max": "high" }
+            }
+        }));
+        assert!(!levels.sources.contains_key("mixed"));
+        assert!(levels.sources.contains_key("yara-rules"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("\"mixed\"") && warnings[0].contains("use a rule override"),
+            "{}",
+            warnings[0]
+        );
+        // So a mixed namespace stays capped whatever the config says.
+        let p = LevelPolicy::new(&levels);
+        assert_eq!(
+            p.classify(&m(SOURCE_MIXED, "f", "R", &[("severity", text("critical"))])),
+            shipped_capped(Severity::Medium, Severity::Critical)
+        );
+        // Even when the entry is built by hand, bypassing validation.
+        let mut forced = YaraLevels::default();
+        forced.sources.insert(
+            SOURCE_MIXED.to_string(),
+            SourceLevels {
+                default: None,
+                max: Some(Severity::Critical),
+            },
+        );
+        let (from_serde, warnings) = YaraLevels::from_config_value(&serde_json::to_value(&forced).expect("serialise"));
+        assert!(from_serde.sources.is_empty());
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn confidence_and_source_caps_take_the_lower() {
+        // Both at medium: medium; the confidence cap came first, so the
+        // rule's own level source stays.
+        let p = LevelPolicy::default();
+        assert_eq!(
+            p.classify(&m(
+                "yara-rules",
+                "f",
+                "R",
+                &[("severity", text("critical")), ("confidence", text("low"))]
+            )),
+            Classification {
+                severity: Severity::Medium,
+                level_source: LevelSource::RuleSeverity,
+                capped: true,
+                uncapped_severity: Some(Severity::Critical),
+            }
+        );
+        // A lifted source cap does not lift the confidence cap.
+        let p = user(&json!({ "sources": { "yara-rules": { "max": "critical" }, "eset": { "max": "low" } } }));
+        assert_eq!(
+            p.classify(&m(
+                "yara-rules",
+                "f",
+                "R",
+                &[
+                    ("severity", text("critical")),
+                    ("confidence", RuleMetaValue::Integer(10))
+                ]
+            )),
+            Classification {
+                severity: Severity::Medium,
+                level_source: LevelSource::RuleSeverity,
+                capped: true,
+                uncapped_severity: Some(Severity::Critical),
+            }
+        );
+        // A source cap below the confidence cap wins.
+        assert_eq!(
+            p.classify(&m("eset", "f", "R", &[("confidence", text("low"))])),
+            Classification {
+                severity: Severity::Low,
+                level_source: LevelSource::UserOverride,
+                capped: true,
+                uncapped_severity: Some(Severity::High),
+            }
+        );
+    }
+
+    #[test]
+    fn severity_caps_report_shipped_user_and_effective_caps() {
+        let (levels, _) = YaraLevels::from_config_value(&json!({
+            "sources": {
+                "yara-rules": { "max": "critical" },
+                "eset": { "max": "low" },
+                "icewater": { "default": "high" },
+                "inquest": { "max": "high" },
+                "my-rules": { "default": "low" }
+            }
+        }));
+        let caps = severity_caps(&levels);
+        let get = |name: &str| caps.iter().find(|c| c.source == name).cloned().expect(name);
+        let yr = get("yara-rules");
+        assert_eq!(
+            (yr.shipped_max, yr.user_max, yr.effective_max),
+            (
+                Some(Severity::Medium),
+                Some(Severity::Critical),
+                Some(Severity::Critical)
+            )
+        );
+        assert!(yr.raised() && !yr.lowered() && !yr.default_capped());
+        let eset = get("eset");
+        assert_eq!(eset.effective_max, Some(Severity::Low));
+        assert!(eset.lowered() && !eset.raised());
+        let ice = get("icewater");
+        assert!(ice.default_capped() && !ice.raised() && !ice.lowered());
+        let inquest = get("inquest");
+        assert_eq!(inquest.shipped_max, Some(Severity::Medium));
+        assert!(inquest.raised());
+        let mine = get("my-rules");
+        assert!(!mine.raised() && !mine.lowered() && !mine.default_capped());
+        let other = caps.last().expect("other row");
+        assert_eq!(
+            (other.source.as_str(), other.effective_max),
+            (OTHER_SOURCES, Some(Severity::Medium))
+        );
+        // Without a config: the shipped table as it is.
+        let plain = severity_caps(&YaraLevels::default());
+        assert_eq!(plain.len(), SOURCE_CAPS.len() + 1);
+        assert!(
+            plain
+                .iter()
+                .all(|c| c.effective_max == c.shipped_max && !c.raised() && !c.lowered())
+        );
+        let capped: Vec<&str> = plain
+            .iter()
+            .filter(|c| c.shipped_max.is_some())
+            .map(|c| c.source.as_str())
+            .collect();
+        assert_eq!(capped, ["yara-rules", "icewater", "signature-base", "mixed", "*"]);
     }
 }

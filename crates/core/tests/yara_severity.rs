@@ -177,3 +177,100 @@ fn hash_hit_is_malicious_with_hash_match_detection() {
     assert_eq!(r.detections[0].severity, Severity::High);
     assert_eq!(r.detections[0].name, "Test.Hash.Severity");
 }
+
+/// A `critical` rule matching `marker`.
+fn critical_rule(name: &str, marker: &str) -> String {
+    format!("rule {name} {{ meta: severity = \"critical\" strings: $m = \"{marker}\" condition: $m }}")
+}
+
+#[test]
+fn shipped_caps_decide_by_source_directory_in_the_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sig_dir = tmp.path().join("signatures");
+    let yara_dir = tmp.path().join("yara");
+    fs::create_dir_all(&sig_dir).unwrap();
+    for (rel, name, marker) in [
+        (
+            "yara-rules/community.yar",
+            "Community_Critical",
+            "CAP_MARKER_COMMUNITY_41d2",
+        ),
+        ("inquest/feed.yar", "Feed_Critical", "CAP_MARKER_FEED_41d2"),
+        ("eset/family.yar", "Vendor_Critical", "CAP_MARKER_VENDOR_41d2"),
+        // O5: a downloaded built-in file held at medium.
+        (
+            "builtin/macos/macos_malware.yar",
+            "Builtin_Download_Critical",
+            "CAP_MARKER_O5_41d2",
+        ),
+    ] {
+        let path = yara_dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, critical_rule(name, marker)).unwrap();
+    }
+    let config = ScanConfig::default()
+        .with_signatures_dir(sig_dir)
+        .with_yara_rules_dir(yara_dir)
+        .with_quarantine_dir(tmp.path().join("quarantine"))
+        .with_scan_threads(1);
+    let engine = ScanEngine::new(config).unwrap();
+
+    for (marker, source, name, level_source) in [
+        (
+            "CAP_MARKER_COMMUNITY_41d2",
+            "yara-rules",
+            "Community_Critical",
+            LevelSource::ShippedOverride,
+        ),
+        (
+            "CAP_MARKER_FEED_41d2",
+            "inquest",
+            "Feed_Critical",
+            LevelSource::ShippedOverride,
+        ),
+    ] {
+        let r = engine.scan_bytes(marker.as_bytes(), "capped.bin");
+        assert_eq!(r.threat_level, ThreatLevel::Suspicious, "{r:?}");
+        assert!(!r.permits_automatic_action());
+        let d = &r.detections[0];
+        assert_eq!(
+            (
+                d.name.as_str(),
+                d.source.as_deref(),
+                d.severity,
+                d.level_source,
+                d.capped,
+                d.uncapped_severity
+            ),
+            (
+                name,
+                Some(source),
+                Severity::Medium,
+                level_source,
+                true,
+                Some(Severity::Critical)
+            )
+        );
+    }
+
+    let r = engine.scan_bytes(b"CAP_MARKER_VENDOR_41d2", "vendor.bin");
+    assert_eq!(r.threat_level, ThreatLevel::Malicious, "{r:?}");
+    assert!(r.permits_automatic_action());
+    assert_eq!(
+        (
+            r.detections[0].severity,
+            r.detections[0].capped,
+            r.detections[0].uncapped_severity
+        ),
+        (Severity::Critical, false, None)
+    );
+
+    let r = engine.scan_bytes(b"CAP_MARKER_O5_41d2", "o5.bin");
+    assert_eq!(r.threat_level, ThreatLevel::Suspicious, "{r:?}");
+    assert!(!r.permits_automatic_action());
+    let d = &r.detections[0];
+    assert_eq!(
+        (d.source.as_deref(), d.severity, d.level_source, d.capped),
+        (Some("builtin"), Severity::Medium, LevelSource::ShippedOverride, false)
+    );
+}

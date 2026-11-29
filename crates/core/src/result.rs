@@ -148,10 +148,14 @@ pub struct Detection {
     /// Heuristic score.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<u32>,
-    /// A cap (low `confidence` meta, or the user's per-source `max`) lowered
-    /// the severity.
+    /// A cap (low `confidence` meta, the shipped cap of a low-trust source, or
+    /// the user's per-source `max`) lowered the severity.
     #[serde(default)]
     pub capped: bool,
+    /// The severity the rule's metadata or source default gave before a cap
+    /// lowered it; set exactly when `capped` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncapped_severity: Option<Severity>,
 }
 
 impl Detection {
@@ -166,6 +170,7 @@ impl Detection {
             namespace: None,
             score: None,
             capped: false,
+            uncapped_severity: None,
         }
     }
 }
@@ -462,5 +467,52 @@ mod tests {
                 .expect("deserialise");
         assert!(!back.capped);
         assert_eq!(back.source, None);
+    }
+
+    #[test]
+    fn capped_detection_json_carries_uncapped_severity() {
+        let mut d = yara_detection("Community_Critical", Severity::Medium);
+        d.source = Some("yara-rules".into());
+        d.level_source = LevelSource::ShippedOverride;
+        d.capped = true;
+        d.uncapped_severity = Some(Severity::Critical);
+        let v = serde_json::to_value(&d).expect("serialise");
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "layer": "YaraRule",
+                "severity": "medium",
+                "level_source": "shipped_override",
+                "name": "Community_Critical",
+                "source": "yara-rules",
+                "namespace": "ns",
+                "capped": true,
+                "uncapped_severity": "critical"
+            })
+        );
+        let back: Detection = serde_json::from_value(v).expect("deserialise");
+        assert_eq!(back, d);
+        // Not capped: the field is left out.
+        let plain = serde_json::to_value(yara_detection("R", Severity::High)).expect("serialise");
+        assert!(plain.get("uncapped_severity").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn old_detection_json_without_uncapped_severity_deserialises() {
+        // As written by 1s-1: `capped` present, no `uncapped_severity`.
+        let old = r#"{"layer":"YaraRule","severity":"low","level_source":"user_override",
+            "name":"R","source":"eset","namespace":"f","capped":true}"#;
+        let d: Detection = serde_json::from_str(old).expect("old detection JSON");
+        assert!(d.capped);
+        assert_eq!(d.uncapped_severity, None);
+        assert_eq!(d.severity, Severity::Low);
+        // And inside a scan result.
+        let result = format!(
+            r#"{{"path":"/tmp/x","threat_level":"Suspicious","detection_type":"YaraRule",
+            "threat_name":"R","details":[],"scan_time_ms":1,"detections":[{old}]}}"#
+        );
+        let r: ScanResult = serde_json::from_str(&result).expect("old result JSON");
+        assert_eq!(r.detections.len(), 1);
+        assert_eq!(r.detections[0].uncapped_severity, None);
     }
 }
