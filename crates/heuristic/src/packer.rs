@@ -79,12 +79,12 @@ pub fn check_section_names(sections: &[SectionInfo]) -> Option<PackerType> {
         }
 
         // VMProtect: .vmp0, .vmp1, .vmp2
-        if name.starts_with(".vmp") && name.len() == 5 {
-            if let Some(digit) = name.chars().last() {
-                if digit.is_ascii_digit() {
-                    return Some(PackerType::VMProtect);
-                }
-            }
+        if name.starts_with(".vmp")
+            && name.len() == 5
+            && let Some(digit) = name.chars().last()
+            && digit.is_ascii_digit()
+        {
+            return Some(PackerType::VMProtect);
         }
 
         // PECompact: .pec, .pec1, .pec2, pec1, pec2
@@ -184,12 +184,13 @@ pub fn check_entry_point_anomaly(pe: &PeInfo) -> bool {
     // is a standard code section. Without full VA info we use a raw-size
     // heuristic: if the first section is .text and its raw_size is very small
     // relative to the file, something is likely packed.
-    if let Some(first) = pe.sections.first() {
-        if (first.name == ".text" || first.name == ".code") && first.raw_size == 0 {
-            // A .text section with zero raw size is a strong packer indicator —
-            // the real code is unpacked at runtime.
-            return true;
-        }
+    if let Some(first) = pe.sections.first()
+        && (first.name == ".text" || first.name == ".code")
+        && first.raw_size == 0
+    {
+        // A .text section with zero raw size is a strong packer indicator —
+        // the real code is unpacked at runtime.
+        return true;
     }
 
     false

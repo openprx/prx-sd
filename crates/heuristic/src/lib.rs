@@ -263,48 +263,48 @@ impl HeuristicEngine {
         // as legitimate standard library functions (ptrace, execve, getdents,
         // /bin/sh are all normal in libc/glibc). Only flag ELF DYN if there
         // are truly anomalous indicators like packers or no imports.
-        if let Some(elf) = parsed.as_elf() {
-            if elf.elf_type == "DYN" {
-                let has_packer = findings.iter().any(|f| {
-                    matches!(
-                        f,
-                        Finding::PackerDetected(_) | Finding::NoImports | Finding::SelfModifying
-                    )
-                });
-                if !has_packer {
-                    debug!("suppressing findings on ELF shared library (normal APIs)");
-                    findings.clear();
-                }
+        if let Some(elf) = parsed.as_elf()
+            && elf.elf_type == "DYN"
+        {
+            let has_packer = findings.iter().any(|f| {
+                matches!(
+                    f,
+                    Finding::PackerDetected(_) | Finding::NoImports | Finding::SelfModifying
+                )
+            });
+            if !has_packer {
+                debug!("suppressing findings on ELF shared library (normal APIs)");
+                findings.clear();
             }
         }
 
         // ELF EXEC: suppress if findings are only common system strings.
         // Binaries like bash, coreutils naturally contain these strings.
-        if let Some(elf) = parsed.as_elf() {
-            if elf.elf_type == "EXEC" {
-                let generic_apis = [
-                    "/bin/sh",
-                    "/bin/bash",
-                    "socket",
-                    "connect",
-                    "execve",
-                    "ptrace",
-                    "dup2",
-                    "getdents",
-                    "/etc/shadow",
-                    "reverse",
-                    "crontab",
-                    "authorized_keys",
-                ];
-                let has_non_generic = findings.iter().any(|f| match f {
-                    Finding::SuspiciousApi(api) => !generic_apis.iter().any(|g| api.contains(g)),
-                    Finding::HighEntropy(_) | Finding::PackedSection { .. } => false,
-                    _ => true, // Packer, NoImports, etc. are always non-generic
-                });
-                if !has_non_generic {
-                    debug!("suppressing generic system API findings on ELF EXEC");
-                    findings.clear();
-                }
+        if let Some(elf) = parsed.as_elf()
+            && elf.elf_type == "EXEC"
+        {
+            let generic_apis = [
+                "/bin/sh",
+                "/bin/bash",
+                "socket",
+                "connect",
+                "execve",
+                "ptrace",
+                "dup2",
+                "getdents",
+                "/etc/shadow",
+                "reverse",
+                "crontab",
+                "authorized_keys",
+            ];
+            let has_non_generic = findings.iter().any(|f| match f {
+                Finding::SuspiciousApi(api) => !generic_apis.iter().any(|g| api.contains(g)),
+                Finding::HighEntropy(_) | Finding::PackedSection { .. } => false,
+                _ => true, // Packer, NoImports, etc. are always non-generic
+            });
+            if !has_non_generic {
+                debug!("suppressing generic system API findings on ELF EXEC");
+                findings.clear();
             }
         }
 

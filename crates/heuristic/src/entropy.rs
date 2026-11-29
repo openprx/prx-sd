@@ -11,6 +11,7 @@
 /// - 8.0 means the data is maximally random (each byte value equally likely).
 ///
 /// An empty slice returns 0.0.
+#[allow(clippy::suboptimal_flops)] // `mul_add` rounds differently; keep entropy values bit-identical
 pub fn shannon_entropy(data: &[u8]) -> f64 {
     if data.is_empty() {
         return 0.0;
@@ -113,7 +114,7 @@ mod tests {
 
     #[test]
     fn block_entropy_empty() {
-        assert!(block_entropy(&[], 16).is_empty());
+        assert_eq!(block_entropy(&[], 16), [] as [f64; 0]);
     }
 
     #[test]

@@ -308,7 +308,7 @@ mod tests {
         let trace: &[&str] = &[];
         let pred = classifier.classify_from_names(trace);
         assert!(!pred.is_malicious);
-        assert!(pred.matched_patterns.is_empty());
+        assert_eq!(pred.matched_patterns, [] as [String; 0]);
         assert_eq!(pred.score, 0);
     }
 
@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn mining_pool_ports_not_empty() {
-        assert!(!mining_pool_ports().is_empty());
+        assert_ne!(mining_pool_ports(), [] as [u16; 0]);
         assert!(mining_pool_ports().contains(&3333));
     }
 

@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn empty_imports_no_hits() {
-        assert!(check_suspicious_imports(&[]).is_empty());
+        assert_eq!(check_suspicious_imports(&[]), [] as [(ApiCategory, String, u32); 0]);
     }
 
     #[test]

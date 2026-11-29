@@ -219,6 +219,7 @@ impl MlModel {
 /// - Writable code sections
 /// - Packer indicators (UPX sections, zero-size sections)
 #[allow(clippy::indexing_slicing)] // All indices are compile-time constants verified by const assert below
+#[allow(clippy::suboptimal_flops)] // `mul_add` rounds differently; keep scores bit-identical
 fn fallback_pe_score(f: &[f32; PE_FEATURE_DIM]) -> MlPrediction {
     // Compile-time guard: the highest index we access is 58, so the feature
     // dimension must be at least 59.  If PE_FEATURE_DIM is ever reduced below
@@ -291,6 +292,7 @@ fn fallback_pe_score(f: &[f32; PE_FEATURE_DIM]) -> MlPrediction {
 
 /// Simple weighted feature sum for ELF files.
 #[allow(clippy::indexing_slicing)] // All indices are compile-time constants verified by const assert below
+#[allow(clippy::suboptimal_flops)] // `mul_add` rounds differently; keep scores bit-identical
 fn fallback_elf_score(f: &[f32; ELF_FEATURE_DIM]) -> MlPrediction {
     // Compile-time guard: the highest index we access is 43, so the feature
     // dimension must be at least 44.
