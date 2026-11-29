@@ -49,14 +49,14 @@ Several matches do not add up: three `medium` rules still give `Suspicious`. Has
 
 A rule's severity comes from, in this order: a user override in `config.json` (`yara_levels`, see [Configuration](#yara-rule-severity-overrides-yara_levels)); an override compiled into `sd` for known identifier rule sets; the rule's own `severity` meta (`critical`, `high`, `medium`, `low`, `info`; `test` counts as `high`); a numeric `severity` or `score` meta (0-39 `info`, 40-59 `low`, 60-79 `medium`, 80-100 `high`) or `threat_level` (0-10); an informational `category` meta (`info`, `informational`, `hunting`, `capability`, `capabilities`, `packer`, `compiler`) or tag (`PEiD`, `packer`, `PECheck`); otherwise the default of the rule's source directory (see below). Two caps then apply to a level that came from the rule's metadata or the source default, never to an override: a `confidence = "low"` meta caps it at `medium`, and so does the cap of a third-party source (see [Caps for third-party sources](#caps-for-third-party-sources)).
 
-The source of a rule is the first directory under `<data-dir>/yara/` that holds its file (`yara/elastic/x/y.yar` is `elastic`). The built-in rules (`test/`, `malware/`, `packer/`, `pua/` and the downloaded `builtin/` copy) are `builtin`; a file directly in `yara/`, or in a directory whose name is not made of letters, digits, `.`, `_` and `-` (at most 64 characters), is `local`. The default applies only to rules without usable level metadata:
+The source of a rule is the first directory under `<data-dir>/yara/` that holds its file (`yara/elastic/x/y.yar` is `elastic`). The built-in rules (`test/`, `malware/`, `packer/`, `pua/` and the downloaded `builtin/` copy) are `builtin`; a file directly in `yara/` is `local`. A file in a directory whose name is not made of letters, digits, `.`, `_` and `-` (at most 64 characters; for example `My Rules/`, a name with a trailing space, or one with non-ASCII letters) is reported as source `(unattributed)`, which is capped like any unknown source (next section) and cannot be configured. Directory names are compared exactly: `ESET/` is a source of its own, not `eset`. The default applies only to rules without usable level metadata:
 
 | Source | Default severity | Verdict |
 |--------|------------------|---------|
 | `eset`, `gcti`, `reversinglabs` | `high` | `Malicious` |
 | `icewater` | `info` | `Clean` (observation) |
 | `builtin`, `elastic`, `signature-base`, `yara-rules` | `medium` | `Suspicious` |
-| `local`, `mixed` and any other directory | `medium` | `Suspicious` |
+| `local`, `mixed`, `(unattributed)` and any other directory | `medium` | `Suspicious` |
 
 Files of the downloaded `yara-rules` set that only identify packers, compilers, crypto constants, URLs, IP addresses, domains, base64 runs and similar (`peid`, `packer`, `crypto_signatures`, `url`, `domain` and others) are `info` whatever their metadata says, and so is the rule `android_meterpreter`.
 
@@ -70,12 +70,15 @@ Community, generated and unknown rule sets report but never act on their own: a 
 |--------|-----|
 | `yara-rules`, `icewater`, `signature-base` | `medium` |
 | `mixed` (shared namespace, see below) | `medium` |
+| `(unattributed)` (a directory whose name is not a valid source name) | `medium` |
 | any other directory under `yara/` (a new feed, a directory of your own) | `medium` |
 | `builtin`, `eset`, `gcti`, `reversinglabs`, `elastic`, `local` | none |
 
-A capped detection says `"capped": true`, `"level_source": "shipped_override"` and `"uncapped_severity"` with the level the rule declared. Two files of the downloaded built-in copy, `builtin/.../macos_malware.yar` and `builtin/.../worm.yar`, are also held at `medium` (`level_source: shipped_override`) until they pass the false-positive review; this does not affect the rules compiled into `sd`.
+A detection lowered by a cap says `"capped": true` and carries `"uncapped_severity"` with the level the rule declared. Its `level_source` says which cap: `shipped_override` for the built-in cap of the source; `user_override` for a `max` in `config.json`; and the rule's own level source (for example `rule_severity`) when its low `confidence` capped it first. `capped` means "lowered", not "held back from action": after a partial lift (for example `max: "high"` on a source whose rule says `critical`) a detection is `high`, `Malicious` and acted on, and still says `"capped": true`. Two files of the downloaded built-in copy, `builtin/.../macos_malware.yar` and `builtin/.../worm.yar`, are also held at `medium` (`level_source: shipped_override`) until they pass the false-positive review; this does not affect the rules compiled into `sd`.
 
-To let one source act, raise its cap in `config.json` with `"yara_levels": {"sources": {"yara-rules": {"max": "critical"}}}`; to let one rule act, give it a rule override such as `"yara-rules:Some_Rule": "critical"`. Either way, every detection the change lets through says `"level_source": "user_override"`, and `sd info` lists the raised caps. A raised source can trigger the automatic actions you switched on. Raising `default` alone does not lift a cap.
+To let one source act, raise its cap in `config.json` with `"yara_levels": {"sources": {"yara-rules": {"max": "critical"}}}`; to let one rule act, give it a rule override such as `"yara-rules:Some_Rule": "critical"`. Use the `<source>:<rule>` form to raise a rule: a bare `<rule>` key applies to every rule of that name in every source, so it would also raise a rule of the same name in a capped feed. Rules of `mixed` and `(unattributed)` cannot be named by source (a qualified key for `(unattributed)` is rejected as malformed); only a bare key raises them. Either way, every detection the change lets through says `"level_source": "user_override"`, and `sd info` lists the raised caps. A raised source can trigger the automatic actions you switched on. Raising `default` alone does not lift a cap.
+
+**What a cap does not protect against.** Caps are assigned by directory, and `sd update` copies the downloaded `yara/` tree as it is. Whoever publishes or controls the signature download can therefore place rules in uncapped directories (`eset/`, `elastic/`, `builtin/`, the embedded directory names, or directly in `yara/`). The caps stop a careless or over-rated community rule from triggering an automatic action; they do not protect against a compromised signature source. Only signed signature updates address that.
 
 **Shared namespaces.** Rules are compiled with the file name (without extension) as namespace. When files with the same name come from two different source directories (for example `yara/eset/foo.yar` and `yara/icewater/foo.yar`), the namespace is reported as source `mixed` (default `medium`, capped at `medium`), a warning names it at startup, and `<source>:<rule>` keys and `sources.<name>` settings in `yara_levels` do not apply to its rules, nor do the built-in `yara-rules` file overrides; a bare `<rule>` key still does. `sources.mixed` cannot be configured.
 
@@ -271,7 +274,7 @@ sd info
 Shows: version, YARA rule count, the YARA severity caps (and any cap `config.json` raises or lowers), hash signature count, quarantine stats, platform info.
 
 ```
-  YARA severity caps:    medium for yara-rules, icewater, signature-base, mixed, other sources
+  YARA severity caps:    medium for yara-rules, icewater, signature-base, mixed, (unattributed), other sources
                          raised in config.json: yara-rules -> critical
 ```
 
