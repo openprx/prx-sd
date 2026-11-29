@@ -334,10 +334,11 @@ impl Start {
     }
 }
 
-/// A path as text that is safe to print on a terminal: control characters,
-/// escape sequences, bidi controls and bytes that are not UTF-8 are shown as
-/// visible escapes, exactly as the TUI draws them (plan 6.7). For the CLI's
-/// messages printed before the TUI starts.
+/// A path as text that is safe to print on a terminal.
+///
+/// Control characters, escape sequences, bidi controls and bytes that are
+/// not UTF-8 are shown as visible escapes, exactly as the TUI draws them
+/// (plan 6.7). For the CLI's messages printed before the TUI starts.
 pub fn terminal_safe_path(path: &std::path::Path) -> String {
     SafeText::from_path(path).as_display_string()
 }
