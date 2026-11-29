@@ -212,9 +212,9 @@ fn generic_adversarial_buffers_scan_in_bounded_time() {
 
 /// The slowest dense buffer of `size` bytes over `literals` and `FILLERS`,
 /// best of five scans each (the minimum filters out preemption on a shared
-/// host), with a description of its shape.
-fn worst_dense_cost(rules: &yara_x::Rules, literals: &[Vec<u8>], size: usize) -> (f64, String) {
-    let mut worst = (0.0_f64, String::new());
+/// host), with a description of its shape and its repeated unit.
+fn worst_dense_cost(rules: &yara_x::Rules, literals: &[Vec<u8>], size: usize) -> (f64, String, Vec<u8>) {
+    let mut worst = (0.0_f64, String::new(), Vec::new());
     for literal in literals {
         for filler in FILLERS {
             let mut unit = literal.clone();
@@ -229,7 +229,7 @@ fn worst_dense_cost(rules: &yara_x::Rules, literals: &[Vec<u8>], size: usize) ->
                     String::from_utf8_lossy(literal),
                     String::from_utf8_lossy(filler)
                 );
-                worst = (secs, shape);
+                worst = (secs, shape, unit);
             }
         }
     }
@@ -239,7 +239,10 @@ fn worst_dense_cost(rules: &yara_x::Rules, literals: &[Vec<u8>], size: usize) ->
 /// Release-build cost report, one regex at a time: for each regex in the
 /// built-in files, every dense buffer of its literals at 1 MiB, scanned
 /// with a rule that holds only that regex. Prints seconds per MiB for the
-/// worst buffer and fails above `PER_REGEX_BUDGET`. Run by hand:
+/// worst buffer and fails above `PER_REGEX_BUDGET`. Then the ten most
+/// expensive of those buffers are scanned with the full rule set (all
+/// built-in files through the product loader) and must stay within
+/// `FULL_SET_BUDGET`. Run by hand:
 ///
 /// ```text
 /// cargo test --release -p prx-sd-signatures --test builtin_rules_scan_time -- --ignored --nocapture
@@ -249,7 +252,9 @@ fn worst_dense_cost(rules: &yara_x::Rules, literals: &[Vec<u8>], size: usize) ->
 fn per_regex_cost_report() {
     const MIB: usize = 1024 * 1024;
     const PER_REGEX_BUDGET: f64 = 0.1;
+    const FULL_SET_BUDGET: f64 = 0.25;
     let mut over = Vec::new();
+    let mut shapes: Vec<(f64, String, Vec<u8>)> = Vec::new();
     for path in builtin_rule_files() {
         let source = std::fs::read_to_string(&path).expect("read rule file");
         let name = path
@@ -268,8 +273,25 @@ fn per_regex_cost_report() {
                 if worst.0 > PER_REGEX_BUDGET {
                     over.push(format!("{name} ${}: {:.3} s/MiB on {}", p.id, worst.0, worst.1));
                 }
+                shapes.push(worst);
             }
         }
     }
-    assert!(over.is_empty(), "over {PER_REGEX_BUDGET} s/MiB:\n{}", over.join("\n"));
+    shapes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let all = YaraEngine::load_rules(&builtin_yara_dir()).expect("load built-in rules");
+    for (_, shape, unit) in shapes.iter().take(10) {
+        let data = repeated(unit, MIB);
+        let secs = (0..5)
+            .map(|_| {
+                let t = Instant::now();
+                let _ = all.scan(&data);
+                t.elapsed().as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min);
+        println!("fullset\t{secs:.4}\t{shape}");
+        if secs > FULL_SET_BUDGET {
+            over.push(format!("full set: {secs:.3} s/MiB on {shape}"));
+        }
+    }
+    assert!(over.is_empty(), "over budget:\n{}", over.join("\n"));
 }
