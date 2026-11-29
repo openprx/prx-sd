@@ -10,10 +10,12 @@ use std::sync::Arc;
 use anyhow::Result;
 use prx_sd_quarantine::Quarantine;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::PersistenceType;
 use crate::audit::AuditLogger;
 use crate::common::find_processes_using_file;
 use crate::policy::{ActionType, RemediationPolicy};
-use crate::{PersistenceType, RemediationAction, RemediationResult, ThreatAuditRecord};
+use crate::{RemediationAction, RemediationResult, ThreatAuditRecord};
 
 /// Main remediation engine that coordinates all post-detection actions.
 pub struct RemediationEngine {
@@ -219,7 +221,11 @@ impl RemediationEngine {
 
     /// Scan and clean persistence mechanisms referencing this file.
     pub fn clean_persistence(&self, path: &Path) -> Vec<RemediationResult> {
+        // Only the Linux and macOS blocks below push results.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut results = Vec::new();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let results = Vec::new();
 
         #[cfg(target_os = "linux")]
         {
