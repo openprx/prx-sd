@@ -792,6 +792,49 @@ mod tests {
         );
     }
 
+    /// A FIFO already in place is never opened, not even non-blocking: a
+    /// writer thread blocked opening it stays blocked across the read.
+    #[cfg(unix)]
+    #[test]
+    fn small_regular_fifo_is_not_opened() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("prx-sd.pid");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer_path = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let file = fs::OpenOptions::new().write(true).open(&writer_path);
+            let _ = tx.send(());
+            drop(file);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let result = read_small_regular_file(&fifo, PID_FILE_MAX, "PID file");
+        assert!(
+            matches!(
+                result,
+                Err(SdkError::Refused {
+                    reason: Refusal::NotARegularFile,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
+            "the read end of the FIFO was opened"
+        );
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(&fifo)
+            .unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        drop(reader);
+        writer.join().unwrap();
+    }
+
     /// The size is checked on the metadata, before anything is read.
     #[test]
     fn small_regular_size_checked_before_reading() {
