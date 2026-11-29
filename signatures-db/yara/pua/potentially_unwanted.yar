@@ -61,10 +61,12 @@ rule PUA_Remote_Admin_Tool
         severity = "low"
 
     strings:
-        $rat1 = "VNC" nocase
+        $rat1 = "WinVNC" nocase
         $rat2 = "TeamViewer" nocase
         $rat3 = "AnyDesk" nocase
         $rat4 = "RealVNC" nocase
+        $rat5 = "TightVNC" nocase
+        $rat6 = "UltraVNC" nocase
         $hidden1 = "hidden" nocase
         $hidden2 = "stealth" nocase
         $hidden3 = "silent" nocase
@@ -72,6 +74,10 @@ rule PUA_Remote_Admin_Tool
         $svc2 = "StartService"
 
     condition:
+        // A Windows program that installs a named remote-desktop product as
+        // a service and runs it hidden. "VNC" (3 letters, any case) matched
+        // macOS screen sharing, and CreateService is a Windows API.
+        uint16(0) == 0x5A4D and
         (1 of ($rat*)) and (1 of ($hidden*)) and (1 of ($svc*))
 }
 
@@ -89,13 +95,13 @@ rule PUA_Adware_Generic
         $ad3 = "ad_click" nocase
         $ad4 = "track_install" nocase
         $browser1 = "BrowserHelper"
-        $browser2 = "toolbar" nocase
-        $browser3 = "extension" nocase
         $inject1 = "inject" nocase
-        $inject2 = "hook" nocase
         $reg1 = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects" nocase
 
     condition:
-        (2 of ($ad*) and 1 of ($browser*)) or
-        ($reg1 and 1 of ($inject*))
+        // Ad words with a browser helper object, or a BHO registration with
+        // injection. "toolbar", "extension" and "hook" are in dictionaries,
+        // man pages and every browser.
+        (2 of ($ad*) and $browser1) or
+        ($reg1 and $inject1)
 }
