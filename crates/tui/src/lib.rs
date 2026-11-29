@@ -155,14 +155,68 @@ struct RealHost<'a> {
 }
 
 impl event_loop::Host for RealHost<'_> {
-    /// Restore the terminal, stop until `SIGCONT`, re-enter. The stop is
-    /// `SIGSTOP`: `SIGTSTP` is caught by the TUI (see `event_loop::Signals`)
-    /// and would not stop the process.
-    fn suspend(&mut self) -> io::Result<()> {
-        self.guard.suspend()?;
+    /// Restore the terminal, stop until `SIGCONT`, re-enter; only when a
+    /// shell can resume the program (`job_control`), otherwise nothing.
+    ///
+    /// The stop is `SIGSTOP` sent to the whole process group: the group, so
+    /// that a wrapper script in it stops too and the shell gets the terminal
+    /// back; `SIGSTOP`, because `SIGTSTP` is caught by the TUI (see
+    /// `event_loop::Signals`) and would come back as another suspend request
+    /// instead of stopping it.
+    fn suspend(&mut self) -> io::Result<bool> {
         #[cfg(unix)]
-        nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP).map_err(io::Error::from)?;
-        self.guard.resume()
+        {
+            if !job_control(JobIds::current()) {
+                return Ok(false);
+            }
+            self.guard.suspend()?;
+            nix::sys::signal::killpg(nix::unistd::getpgrp(), nix::sys::signal::Signal::SIGSTOP)
+                .map_err(io::Error::from)?;
+            self.guard.resume()?;
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.guard;
+            Ok(false)
+        }
+    }
+}
+
+/// The process's place in its terminal session.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JobIds {
+    pid: i32,
+    /// Session ID; `None` if it cannot be read.
+    sid: Option<i32>,
+    pgid: i32,
+}
+
+#[cfg(unix)]
+impl JobIds {
+    fn current() -> Self {
+        use nix::unistd::{getpgrp, getpid, getsid};
+        Self {
+            pid: getpid().as_raw(),
+            sid: getsid(None).ok().map(nix::unistd::Pid::as_raw),
+            pgid: getpgrp().as_raw(),
+        }
+    }
+}
+
+/// Whether a stop can be undone: the process group is not the session
+/// leader's group. A job-control shell puts each job in a group of its own;
+/// the TUI as session leader (a terminal window started for it,
+/// `ssh -t host sd tui`, `script`) or in the session leader's group has no
+/// shell that could continue it, and the kernel would treat the group as
+/// orphaned. A wrapper script in the same group as the TUI still counts as
+/// job control, which a check of the parent's group alone would get wrong.
+#[cfg(unix)]
+const fn job_control(ids: JobIds) -> bool {
+    match ids.sid {
+        Some(sid) => sid != ids.pid && sid != ids.pgid,
+        None => false,
     }
 }
 
@@ -228,6 +282,19 @@ impl Start {
         self.check_terminal(io::stdin().is_terminal(), io::stdout().is_terminal(), terminal::usable)
     }
 
+    /// The data directory must be an absolute path (the SDK refuses anything
+    /// else); checked before the caller prepares it, so a relative path is
+    /// never created or set up.
+    fn check_data_dir(&self, opts: &TuiOptions) -> Result<(), TuiError> {
+        if opts.data_dir.is_absolute() {
+            Ok(())
+        } else {
+            Err(self.failed(&[msg::common_error_data_dir_relative(&SafeText::from_path(
+                &opts.data_dir,
+            ))]))
+        }
+    }
+
     fn open_sdk(&self, opts: &TuiOptions) -> Result<Sdk, TuiError> {
         Sdk::open(SdkOptions::new(opts.data_dir.clone())).map_err(|e| self.failed(&i18n::sdk::error_parts(&e)))
     }
@@ -267,6 +334,14 @@ impl Start {
     }
 }
 
+/// A path as text that is safe to print on a terminal: control characters,
+/// escape sequences, bidi controls and bytes that are not UTF-8 are shown as
+/// visible escapes, exactly as the TUI draws them (plan 6.7). For the CLI's
+/// messages printed before the TUI starts.
+pub fn terminal_safe_path(path: &std::path::Path) -> String {
+    SafeText::from_path(path).as_display_string()
+}
+
 /// Decide whether `sd tui` can start on this terminal, writing nothing.
 ///
 /// Standard input and output must be terminals, `TERM` must not be `dumb`,
@@ -274,7 +349,9 @@ impl Start {
 /// the caller can run it before any set-up of the data directory. The error
 /// is a translated refusal (exit code 2).
 pub fn preflight(opts: &TuiOptions) -> Result<(), TuiError> {
-    Start::from_process(opts).check_process_terminal()
+    let start = Start::from_process(opts);
+    start.check_process_terminal()?;
+    start.check_data_dir(opts)
 }
 
 /// Run the TUI until the user quits. Checks the terminal first (see
@@ -282,6 +359,7 @@ pub fn preflight(opts: &TuiOptions) -> Result<(), TuiError> {
 pub async fn run(opts: TuiOptions) -> Result<ExitStatus, TuiError> {
     let start = Start::from_process(&opts);
     start.check_process_terminal()?;
+    start.check_data_dir(&opts)?;
     let sdk = start.open_sdk(&opts)?;
     let mut app = start.app(&opts, &sdk);
 
@@ -367,9 +445,27 @@ mod tests {
     struct NoHost;
 
     impl event_loop::Host for NoHost {
-        fn suspend(&mut self) -> io::Result<()> {
-            Ok(())
+        fn suspend(&mut self) -> io::Result<bool> {
+            Ok(true)
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn suspend_only_with_job_control() {
+        let ids = |pid, sid, pgid| JobIds { pid, sid, pgid };
+        // A job of an interactive shell: own group, the shell leads the session.
+        assert!(job_control(ids(200, Some(100), 200)));
+        // A wrapper script started the TUI: same job group, still a job.
+        assert!(job_control(ids(201, Some(100), 200)));
+        // Session leader (terminal window, ssh -t host sd tui, script).
+        assert!(!job_control(ids(100, Some(100), 100)));
+        // In the session leader's group (sh -c started by the terminal).
+        assert!(!job_control(ids(101, Some(100), 100)));
+        // Session unknown.
+        assert!(!job_control(ids(200, None, 200)));
+        // This test process is not suspended by asking.
+        let _ = JobIds::current();
     }
 
     /// Every entry under `root` (the root included) with kind, size and
@@ -509,6 +605,28 @@ mod tests {
         ] {
             set_mode(dir, 0o700);
         }
+    }
+
+    #[test]
+    fn relative_data_dir_is_rejected_before_set_up() {
+        let opts = TuiOptions::new(std::path::PathBuf::from("rel/\u{1b}]0;x\u{7}dir"));
+        let start = Start::new(&opts, setup::Env::default(), None);
+        let err = start.check_data_dir(&opts).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("absolute"), "{err}");
+        assert!(
+            err.to_string().chars().all(|c| !crate::sanitize::is_forbidden(c)),
+            "{err:?}"
+        );
+        let absolute = TuiOptions::new(std::env::temp_dir());
+        assert!(start.check_data_dir(&absolute).is_ok());
+    }
+
+    #[test]
+    fn terminal_safe_path_escapes_controls_and_bidi() {
+        let shown = terminal_safe_path(std::path::Path::new("/h\u{1b}]0;x\u{7}\u{1b}[2J\u{202e}evil"));
+        assert!(shown.chars().all(|c| !crate::sanitize::is_forbidden(c)), "{shown:?}");
+        assert!(shown.contains("\\x1b") && shown.contains("evil"), "{shown}");
     }
 
     #[test]

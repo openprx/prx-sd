@@ -143,6 +143,13 @@ common-prefs-too-large = Ignored { $path }: it is larger than { $max_kib } KiB.
 # $flag (Text) the command-line flag, never translated (--read-only)
 common-data-dir-not-initialised = Data directory { $path } does not exist or is not set up; nothing is created with { $flag }.
 
+# Footer status line: Ctrl-Z or SIGTSTP was ignored because nothing could
+# resume the program (no shell job control, for example a terminal window
+# started for the TUI alone or `ssh -t host sd tui`).
+# $key (Text) the suspend key, never translated (Ctrl-Z)
+# $quit (Text) the quit key, never translated (q)
+common-suspend-unavailable = Suspend ({ $key }) is not available here: no shell job control could resume the program. Press { $quit } to quit.
+
 ## Whole-screen messages
 
 # Whole screen: the terminal is smaller than the minimum. Must fit in 59
@@ -171,6 +178,11 @@ common-refusal-dumb-terminal = { $command } cannot run on a terminal without cur
 # $command (Text) the command itself, never translated (sd tui)
 # $commands (Text) a list of CLI commands, never translated
 common-refusal-unusable-terminal = { $command } cannot use this terminal (its settings cannot be read). Use the line-oriented commands instead: { $commands }
+
+# Printed instead of starting: --data-dir names a relative path; nothing was
+# created.
+# $path (Text) the path as given
+common-error-data-dir-relative = The data directory must be an absolute path: { $path }
 
 # Printed after leaving the TUI: the terminal could not be set up or used.
 # $details (Text) the system's message, untranslated

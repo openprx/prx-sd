@@ -471,6 +471,17 @@ fn prepare_data_dir(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The first-run line that names the data directory. The path is printed
+/// with control characters, escape sequences and bidi controls shown as
+/// visible escapes: it is chosen by whoever named the directory and is
+/// printed on the user's terminal (just before the TUI starts, for `sd tui`).
+fn created_dirs_line(data_dir: &Path) -> String {
+    format!(
+        "  Created data directories at {}",
+        prx_sd_tui::terminal_safe_path(data_dir)
+    )
+}
+
 /// Perform first-run initialization when the data directory is missing
 /// essential subdirectories. This ensures that the engine is usable
 /// immediately after installation, even without a network connection.
@@ -494,7 +505,7 @@ fn first_run_setup(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(&signatures_dir).context("failed to create signatures directory")?;
     std::fs::create_dir_all(&yara_dir).context("failed to create yara directory")?;
     std::fs::create_dir_all(&quarantine_dir).context("failed to create quarantine directory")?;
-    eprintln!("  Created data directories at {}", data_dir.display());
+    eprintln!("{}", created_dirs_line(data_dir));
 
     // 2. Write embedded YARA rules so basic detection works offline.
     embedded_rules::write_embedded_rules(&yara_dir).context("failed to write embedded YARA rules")?;
@@ -689,5 +700,26 @@ async fn main() -> Result<()> {
             }
             commands::tui::run(opts, prepare_data_dir).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_run_line_escapes_hostile_data_dir() {
+        let line = created_dirs_line(Path::new("/tmp/h\u{1b}]0;x\u{7}\u{1b}[2J\u{202e}evil"));
+        assert!(
+            !line
+                .chars()
+                .any(|c| c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c)),
+            "{line:?}"
+        );
+        assert!(line.contains("\\x1b]0;x\\x07") && line.ends_with("evil"), "{line}");
+        assert_eq!(
+            created_dirs_line(Path::new("/home/a/.prx-sd")),
+            "  Created data directories at /home/a/.prx-sd"
+        );
     }
 }

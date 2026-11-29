@@ -24,8 +24,11 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::ExitStatus;
-use crate::app::{App, Effect, Message};
+use crate::app::{App, Effect, Message, StatusKind};
 use crate::i18n::Catalog;
+use crate::i18n::msg;
+use crate::keys;
+use crate::sanitize::SafeText;
 use crate::widgets;
 
 /// Interval of the tick.
@@ -186,8 +189,9 @@ where
 /// Hooks of the loop into the real terminal; replaced in tests.
 pub trait Host: Send {
     /// Leave TUI mode, stop the process until it is continued, re-enter
-    /// (`Ctrl-Z`).
-    fn suspend(&mut self) -> io::Result<()>;
+    /// (`Ctrl-Z`). `Ok(false)` when suspending is not possible here (no job
+    /// control) and nothing was done.
+    fn suspend(&mut self) -> io::Result<bool>;
 }
 
 /// The channels and sources the loop selects over.
@@ -299,10 +303,19 @@ where
                 last_frame = None;
             }
             Effect::Suspend => {
-                host.suspend()?;
-                full_redraw(terminal)?;
+                if host.suspend()? {
+                    full_redraw(terminal)?;
+                    last_frame = None;
+                } else {
+                    app.push_status(
+                        StatusKind::Warning,
+                        vec![msg::common_suspend_unavailable(
+                            &SafeText::new(keys::SUSPEND),
+                            &SafeText::new(keys::QUIT),
+                        )],
+                    );
+                }
                 dirty = true;
-                last_frame = None;
             }
             Effect::Quit(status) => break status,
         }
@@ -353,9 +366,47 @@ mod tests {
     struct NoHost(usize);
 
     impl Host for NoHost {
-        fn suspend(&mut self) -> io::Result<()> {
+        fn suspend(&mut self) -> io::Result<bool> {
             self.0 += 1;
-            Ok(())
+            Ok(true)
+        }
+    }
+
+    /// A terminal without job control.
+    struct NoJobControl;
+
+    impl Host for NoJobControl {
+        fn suspend(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// Without job control, `Ctrl-Z` leaves the TUI running and shows the
+    /// note; the loop continues and quits normally.
+    #[tokio::test]
+    async fn suspend_without_job_control_shows_note_and_continues() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let (sources, ch) = make_sources(8);
+        ch.input
+            .try_send(Input::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char('z'),
+                KeyModifiers::CONTROL,
+            ))))
+            .unwrap();
+        ch.input.try_send(key('2')).unwrap();
+        ch.input.try_send(key('q')).unwrap();
+        let status = run(&mut terminal, &mut NoJobControl, &mut app, &catalog, None, sources)
+            .await
+            .unwrap();
+        assert_eq!(status, ExitStatus::Quit);
+        assert_eq!(app.screen, crate::screen::Screen::Scan);
+        if cfg!(unix) {
+            let note = app.current_status().unwrap();
+            assert_eq!(note.kind, StatusKind::Warning);
+            let text = catalog.plain(Locale::En, note.parts.first().unwrap());
+            assert!(text.contains("Ctrl-Z") && text.contains("job control"), "{text}");
         }
     }
 
