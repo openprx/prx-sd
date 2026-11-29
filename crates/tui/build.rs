@@ -4,7 +4,8 @@
 //!   parse error, naming file, line and column.
 //! - Checks the `en` source catalogue: every message has a translator comment
 //!   that declares each of its variables as `$name (Number)` or
-//!   `$name (Text)`, and uses only the constructs the access layer supports.
+//!   `$name (Text)`. Every locale uses only the constructs the access layer
+//!   supports (no terms, attributes, references or function calls).
 //! - Generates `$OUT_DIR/messages.rs`: one typed function per `en` message
 //!   (`Number` becomes `u64`, `Text` becomes `&SafeText`), so a misspelt key
 //!   or a wrong argument is a compile error and an unused message is a
@@ -86,6 +87,8 @@ fn main() -> Result<(), BuildError> {
         if source.locale == SOURCE_LOCALE {
             messages.extend(check_source_messages(source, &resource)?);
             pseudo.push((source.area.clone(), pseudo_localise(resource)));
+        } else {
+            check_translation_constructs(source, &resource)?;
         }
     }
     if messages.is_empty() {
@@ -247,6 +250,48 @@ fn check_source_messages(source: &Source, resource: &ast::Resource<String>) -> R
     }
     if problems.is_empty() {
         Ok(specs)
+    } else {
+        Err(BuildError(problems))
+    }
+}
+
+/// Check a translation for the constructs the access layer does not support
+/// (terms, attributes, references to messages or terms, function calls),
+/// as `check_source_messages` does for `en`. Comments are not required.
+fn check_translation_constructs(source: &Source, resource: &ast::Resource<String>) -> Result<(), BuildError> {
+    let mut problems = String::new();
+    for entry in &resource.body {
+        match entry {
+            ast::Entry::Message(message) => {
+                let key = &message.id.name;
+                let (line, col) = position_of(source, key);
+                let at = format!("{}:{line}:{col}", source.display);
+                let mut unused = BTreeSet::new();
+                let result = if message.attributes.is_empty() {
+                    message
+                        .value
+                        .as_ref()
+                        .map_or(Ok(()), |value| collect_pattern(value, &mut unused))
+                } else {
+                    Err("attributes are not supported by the catalogue layer".into())
+                };
+                if let Err(problem) = result {
+                    writeln!(problems, "{at}: message `{key}`: {problem}")?;
+                }
+            }
+            ast::Entry::Term(term) => writeln!(
+                problems,
+                "{}: term `-{}`: terms are not supported by the catalogue layer",
+                source.display, term.id.name
+            )?,
+            ast::Entry::Junk { content } => {
+                writeln!(problems, "{}: unparsable content: {content:?}", source.display)?;
+            }
+            ast::Entry::Comment(_) | ast::Entry::GroupComment(_) | ast::Entry::ResourceComment(_) => {}
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
     } else {
         Err(BuildError(problems))
     }
