@@ -181,10 +181,10 @@ fn list_proc_pids() -> std::io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
-        if let Some(name) = entry.file_name().to_str() {
-            if let Ok(pid) = name.parse::<u32>() {
-                pids.push(pid);
-            }
+        if let Some(name) = entry.file_name().to_str()
+            && let Ok(pid) = name.parse::<u32>()
+        {
+            pids.push(pid);
         }
     }
     Ok(pids)
@@ -219,30 +219,30 @@ fn check_kernel_modules() -> Vec<SuspiciousModule> {
 
         // Check taint flags: [OE] means out-of-tree + unsigned.
         // The taint column is typically the last field in /proc/modules.
-        if let Some(taint_field) = fields.last() {
-            if taint_field.contains('O') && taint_field.contains('E') {
-                // Only flag if not already flagged by keyword.
-                let already_flagged = suspicious.iter().any(|s| s.name == *module_name);
-                if !already_flagged {
-                    suspicious.push(SuspiciousModule {
-                        name: (*module_name).to_string(),
-                        reason: "module is out-of-tree and unsigned (taint flags OE)".to_string(),
-                    });
-                }
+        if let Some(taint_field) = fields.last()
+            && taint_field.contains('O')
+            && taint_field.contains('E')
+        {
+            // Only flag if not already flagged by keyword.
+            let already_flagged = suspicious.iter().any(|s| s.name == *module_name);
+            if !already_flagged {
+                suspicious.push(SuspiciousModule {
+                    name: (*module_name).to_string(),
+                    reason: "module is out-of-tree and unsigned (taint flags OE)".to_string(),
+                });
             }
         }
     }
 
     // Check kernel taint status.
-    if let Ok(taint_str) = fs::read_to_string("/proc/sys/kernel/tainted") {
-        if let Ok(taint_val) = taint_str.trim().parse::<u64>() {
-            if taint_val != 0 {
-                suspicious.push(SuspiciousModule {
-                    name: "<kernel>".to_string(),
-                    reason: format!("kernel is tainted (value {taint_val}), may indicate unsigned/out-of-tree modules"),
-                });
-            }
-        }
+    if let Ok(taint_str) = fs::read_to_string("/proc/sys/kernel/tainted")
+        && let Ok(taint_val) = taint_str.trim().parse::<u64>()
+        && taint_val != 0
+    {
+        suspicious.push(SuspiciousModule {
+            name: "<kernel>".to_string(),
+            reason: format!("kernel is tainted (value {taint_val}), may indicate unsigned/out-of-tree modules"),
+        });
     }
 
     suspicious
@@ -259,10 +259,10 @@ fn check_ld_preload() -> Option<String> {
     }
 
     // 2. Check LD_PRELOAD environment variable.
-    if let Ok(val) = std::env::var("LD_PRELOAD") {
-        if !val.is_empty() {
-            return Some(format!("LD_PRELOAD environment variable set: {val}"));
-        }
+    if let Ok(val) = std::env::var("LD_PRELOAD")
+        && !val.is_empty()
+    {
+        return Some(format!("LD_PRELOAD environment variable set: {val}"));
     }
 
     // 3. Check /proc/self/maps for suspicious preloaded libraries.
@@ -335,12 +335,12 @@ fn check_proc_anomalies() -> Vec<ProcAnomaly> {
     }
 
     // 4. Check /proc/sys/kernel/modules_disabled.
-    if let Ok(val) = fs::read_to_string("/proc/sys/kernel/modules_disabled") {
-        if val.trim() == "0" {
-            // modules_disabled=0 means new modules can still be loaded.
-            // This is normal on most systems but noteworthy in a hardened environment.
-            // We only flag this as informational — not suspicious on its own.
-        }
+    if let Ok(val) = fs::read_to_string("/proc/sys/kernel/modules_disabled")
+        && val.trim() == "0"
+    {
+        // modules_disabled=0 means new modules can still be loaded.
+        // This is normal on most systems but noteworthy in a hardened environment.
+        // We only flag this as informational — not suspicious on its own.
     }
 
     anomalies
@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn test_parse_proc_modules_empty() {
         let modules = parse_proc_modules("");
-        assert!(modules.is_empty());
+        assert_eq!(modules, [] as [(String, String); 0]);
     }
 
     #[test]
@@ -424,16 +424,22 @@ mod tests {
         // Save and restore LD_PRELOAD.
         let original = std::env::var("LD_PRELOAD").ok();
 
-        std::env::set_var("LD_PRELOAD", "/tmp/evil.so");
+        // SAFETY: test-only. `set_var` is unsafe because other threads may read the
+        // environment concurrently; no other test in this crate sets LD_PRELOAD, and
+        // the original value is restored below.
+        unsafe { std::env::set_var("LD_PRELOAD", "/tmp/evil.so") };
         let result = check_ld_preload();
         assert!(result.is_some());
         let msg = result.expect("expected Some");
         assert!(msg.contains("/tmp/evil.so"));
 
         // Restore.
-        match original {
-            Some(v) => std::env::set_var("LD_PRELOAD", v),
-            None => std::env::remove_var("LD_PRELOAD"),
+        // SAFETY: test-only, same reasoning as the `set_var` above.
+        unsafe {
+            match original {
+                Some(v) => std::env::set_var("LD_PRELOAD", v),
+                None => std::env::remove_var("LD_PRELOAD"),
+            }
         }
     }
 

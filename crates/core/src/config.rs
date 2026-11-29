@@ -51,9 +51,7 @@ pub struct ScanConfig {
 
 impl Default for ScanConfig {
     fn default() -> Self {
-        let num_cpus = std::thread::available_parallelism()
-            .map(std::num::NonZero::get)
-            .unwrap_or(4);
+        let num_cpus = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
 
         Self {
             max_file_size: 100 * 1024 * 1024, // 100 MiB

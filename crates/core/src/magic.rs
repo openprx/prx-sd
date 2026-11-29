@@ -122,12 +122,11 @@ pub fn detect_magic(data: &[u8]) -> FileType {
     }
 
     // --- tar (POSIX `ustar` magic at byte 257) ---
-    if data.len() >= 265 {
-        if let Some(slice) = data.get(257..262) {
-            if slice == b"ustar" {
-                return FileType::Tar;
-            }
-        }
+    if data.len() >= 265
+        && let Some(slice) = data.get(257..262)
+        && slice == b"ustar"
+    {
+        return FileType::Tar;
     }
 
     // --- Script (shebang) ---

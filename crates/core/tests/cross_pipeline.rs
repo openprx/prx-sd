@@ -542,7 +542,7 @@ async fn scan_remediate_verify_clean_loop() {
     let remaining_files: Vec<_> = fs::read_dir(&scan_dir)
         .expect("read scan dir")
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
         .collect();
     assert_eq!(
         remaining_files.len(),

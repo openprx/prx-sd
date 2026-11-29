@@ -50,42 +50,42 @@ impl ScanEngine {
         let mut result = self.scan_data_inner(&data, &path, &start)?;
 
         // If no local detection and VT is configured, try cloud lookup.
-        if result.threat_level == ThreatLevel::Clean {
-            if let Some(vt) = &self.vt_client {
-                let hash_bytes = prx_sd_signatures::hash::sha256_hash(&data);
-                let sha256_hex = hash_bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
-                    let _ = write!(acc, "{b:02x}");
-                    acc
-                });
-                match vt.lookup_sha256(&sha256_hex).await {
-                    Ok(VtVerdict::Malicious {
-                        threat_name,
-                        detections,
-                        total,
-                    }) => {
-                        debug!(
-                            path = %path.display(),
-                            threat = %threat_name,
-                            "{detections}/{total} VT detections"
-                        );
-                        result = ScanResult::detected(
-                            &path,
-                            ThreatLevel::Malicious,
-                            DetectionType::Hash,
-                            format!("VT:{threat_name}"),
-                            vec![format!(
-                                "VirusTotal: {detections}/{total} engines detected as {threat_name}"
-                            )],
-                            elapsed_ms(&start),
-                        );
-                    }
-                    Ok(VtVerdict::RateLimited) => {
-                        debug!(path = %path.display(), "VT rate-limited, skipping");
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        debug!(path = %path.display(), "VT lookup error: {e}");
-                    }
+        if result.threat_level == ThreatLevel::Clean
+            && let Some(vt) = &self.vt_client
+        {
+            let hash_bytes = prx_sd_signatures::hash::sha256_hash(&data);
+            let sha256_hex = hash_bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
+                let _ = write!(acc, "{b:02x}");
+                acc
+            });
+            match vt.lookup_sha256(&sha256_hex).await {
+                Ok(VtVerdict::Malicious {
+                    threat_name,
+                    detections,
+                    total,
+                }) => {
+                    debug!(
+                        path = %path.display(),
+                        threat = %threat_name,
+                        "{detections}/{total} VT detections"
+                    );
+                    result = ScanResult::detected(
+                        &path,
+                        ThreatLevel::Malicious,
+                        DetectionType::Hash,
+                        format!("VT:{threat_name}"),
+                        vec![format!(
+                            "VirusTotal: {detections}/{total} engines detected as {threat_name}"
+                        )],
+                        elapsed_ms(&start),
+                    );
+                }
+                Ok(VtVerdict::RateLimited) => {
+                    debug!(path = %path.display(), "VT rate-limited, skipping");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(path = %path.display(), "VT lookup error: {e}");
                 }
             }
         }
@@ -451,7 +451,7 @@ mod tests {
         // which contains "excluded_dir" and should match.
         let result = engine.scan_file(&file).await.expect("scan");
         assert_eq!(result.threat_level, ThreatLevel::Clean);
-        assert!(result.details.is_empty());
+        assert_eq!(result.details, [] as [String; 0]);
     }
 
     #[tokio::test]
