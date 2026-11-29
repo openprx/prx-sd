@@ -160,7 +160,10 @@ impl Quarantine {
     ///   refused, and an existing regular file unless `options.overwrite`.
     ///
     /// The write never follows a symbolic link at the target, and nothing is
-    /// written into a created file that has more than one link.
+    /// written into a created file that has more than one link. The parent is
+    /// resolved by path, so a parent swapped with a symbolic link at the right
+    /// moments can still make the file land in another directory; P002 batch
+    /// 1e closes this with directory-descriptor based access.
     pub fn restore_with_options(&self, id: QuarantineId, to: &Path, options: RestoreOptions) -> Result<PathBuf> {
         let resolved = target::resolve(to, options)?;
 

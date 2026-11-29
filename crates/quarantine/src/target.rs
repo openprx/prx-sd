@@ -18,16 +18,23 @@
 //! The write itself never follows a symbolic link at the target: a new file is
 //! opened with create-new semantics (`O_CREAT | O_EXCL`), and an overwrite goes
 //! through a new temporary file in the same directory that is renamed over the
-//! target. Before any byte is written the opened file is checked to be the
-//! entry at the expected path and to have exactly one link.
+//! target. Before any byte is written the parent is checked to resolve to the
+//! validated location again, and the opened file to be the entry at the
+//! expected path with exactly one link.
 //!
-//! Residual race (until directories are walked with `openat` and no-follow per
-//! component): a component swapped for a symbolic link at the right moment can
-//! still make `create_dir` or the create-new open act in another directory, so
-//! an empty file or directory with the requested name can be left there. No
-//! content is ever written to it: the identity and link-count check refuses
-//! the write, including when the stray file is hard-linked back to the target
-//! name.
+//! Known race, closed only by directory-descriptor based access (`openat` with
+//! no-follow per component, P002 batch 1e): every check here resolves the
+//! parent by path, separately from the open. The parent is looked up four
+//! times (the check before the open, the create-new open, the re-check, and
+//! the `lstat` of the identity check). An attacker who controls a directory on
+//! the path and keeps swapping it with a symbolic link to a protected
+//! directory D wins when those lookups see, in order: their directory, D,
+//! their directory, D. The file is then created in D, every check passes, and
+//! the payload is written into D. In the overwrite path the final `rename`
+//! can act inside D in the same way, and `create_dir` can create directories
+//! there. Fewer winning orders leave only an empty file or directory in D.
+//! Before this batch a single swap was enough; the checks narrow the window
+//! but cannot close it.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -352,16 +359,21 @@ enum Opened {
     Elsewhere,
 }
 
-/// Write `data` into `file`, just created at `path`, after checking that no
-/// component was swapped between validation and open.
+/// Write `data` into `file`, just created at `path`, after checking that the
+/// parent was not swapped between validation and open.
 ///
 /// Nothing is written unless the parent still resolves to the validated
 /// location, the entry at `path` is the opened file, and the file has exactly
 /// one link. A hard link would otherwise let a file created in a swapped-in
-/// directory pass the identity check. On refusal, the name at `path` is
-/// unlinked when it is the created file (`Linked`); a file created elsewhere
-/// cannot be located without `openat` and is left empty (`Elsewhere`, or the
-/// other link of `Linked`).
+/// directory pass the identity check. On every refusal the created file is
+/// left in place, empty: deleting it by path would be two lookups an attacker
+/// can steer into another directory, and an empty file protects nothing.
+///
+/// These checks resolve the parent by path, separately from the open, so a
+/// parent alternated between the caller's directory and a protected one at
+/// the right moments still lets the payload land in the protected directory
+/// (see the module documentation). P002 batch 1e closes this with
+/// directory-descriptor based access.
 fn write_opened(target: &ResolvedTarget, mut file: File, path: &Path, data: &[u8]) -> Result<()> {
     let changed = || {
         denied(RestoreDenied::TargetChanged {
@@ -375,9 +387,10 @@ fn write_opened(target: &ResolvedTarget, mut file: File, path: &Path, data: &[u8
     match check_opened(&file, path)? {
         Opened::Ours => {}
         Opened::Linked => {
-            drop(file);
-            tracing::warn!(path = %path.display(), "restored file was hard-linked before the write; refused");
-            remove_if_ours(target, path);
+            tracing::warn!(
+                path = %path.display(),
+                "restored file was hard-linked before the write; refused, left empty file in place"
+            );
             return Err(changed());
         }
         Opened::Elsewhere => {
@@ -421,6 +434,13 @@ fn check_opened(_file: &File, path: &Path) -> Result<Opened> {
 
 /// Best-effort removal of a file this restore created, only while the parent
 /// still resolves to the validated location.
+///
+/// Used only after a failed write, rename or final re-check, never on a path an
+/// attacker can trigger by linking (see `write_opened`). It still deletes by
+/// path: the parent check and `remove_file` are two lookups, so a parent
+/// swapped between them makes this unlink a same-named entry in another
+/// directory. P002 batch 1e replaces it with `unlinkat` on the checked
+/// directory descriptor.
 fn remove_if_ours(target: &ResolvedTarget, path: &Path) {
     if ensure_parent_unchanged(target).is_ok()
         && let Err(e) = fs::remove_file(path)
@@ -683,7 +703,8 @@ mod tests {
                 0,
                 "content written through the link"
             );
-            assert!(fs::symlink_metadata(&name).is_err(), "the planted name is unlinked");
+            assert_eq!(fs::metadata(&name).unwrap().len(), 0, "the planted name stays, empty");
+            fs::remove_file(&name).unwrap();
 
             // Created at the name, linked from elsewhere before the write.
             let file = create_new(&name).unwrap();
@@ -702,7 +723,8 @@ mod tests {
                 0,
                 "content written through the link"
             );
-            assert!(fs::symlink_metadata(&name).is_err(), "the created name is unlinked");
+            assert_eq!(fs::metadata(&name).unwrap().len(), 0, "the created name stays, empty");
+            fs::remove_file(&name).unwrap();
         }
 
         // Control: a file with one link is written.
