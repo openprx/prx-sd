@@ -126,6 +126,19 @@ mod tests {
     }
 
     #[test]
+    fn every_embedded_rule_file_compiles() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_embedded_rules(tmp.path()).expect("write_embedded_rules should succeed");
+
+        let engine = prx_sd_signatures::YaraEngine::load_rules(tmp.path()).expect("load embedded rules");
+        assert_eq!(
+            engine.rule_count(),
+            EMBEDDED_RULES.len(),
+            "YaraEngine::load_rules skipped embedded rule files"
+        );
+    }
+
+    #[test]
     fn write_embedded_rules_creates_files() {
         let tmp = std::env::temp_dir().join("prx-sd-test-embedded");
         let _ = std::fs::remove_dir_all(&tmp);
