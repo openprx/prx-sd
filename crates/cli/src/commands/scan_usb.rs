@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use colored::Colorize;
 
-use prx_sd_core::{ScanConfig, ScanEngine, ScanResult, ThreatLevel};
+use prx_sd_core::{ScanConfig, ScanEngine, ScanResult};
 
 use crate::output;
 
@@ -20,15 +20,12 @@ fn build_config(data_dir: &Path) -> ScanConfig {
         .with_yara_rules_dir(data_dir.join("yara"))
         .with_quarantine_dir(data_dir.join("quarantine"));
 
-    // Load VT API key from config.json if present.
-    let config_path = data_dir.join("config.json");
-    if config_path.exists()
-        && let Ok(content) = std::fs::read_to_string(&config_path)
-        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
-        && let Some(key) = json.get("vt_api_key").and_then(|v| v.as_str())
-    {
+    // Load the VT API key and YARA level overrides from config.json if present.
+    let doc = super::read_config_json(data_dir);
+    if let Some(key) = doc.as_ref().and_then(|d| d.get("vt_api_key")).and_then(|v| v.as_str()) {
         config.vt_api_key = key.to_string();
     }
+    super::apply_yara_levels(&mut config, doc.as_ref());
 
     config
 }
@@ -219,10 +216,7 @@ pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -
 
     // Auto-quarantine malicious files if requested.
     if auto_quarantine {
-        let threats: Vec<&ScanResult> = all_results
-            .iter()
-            .filter(|r| r.threat_level == ThreatLevel::Malicious)
-            .collect();
+        let threats = super::automatic_action_targets(&all_results);
 
         if !threats.is_empty() {
             println!(

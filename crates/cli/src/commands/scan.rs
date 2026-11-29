@@ -26,15 +26,12 @@ fn build_config(data_dir: &Path, threads: Option<usize>, exclude: Vec<String>) -
 
     config.exclude_paths = exclude;
 
-    // Load VT API key from config.json if present.
-    let config_path = data_dir.join("config.json");
-    if config_path.exists()
-        && let Ok(content) = std::fs::read_to_string(&config_path)
-        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
-        && let Some(key) = json.get("vt_api_key").and_then(|v| v.as_str())
-    {
+    // Load the VT API key and YARA level overrides from config.json if present.
+    let doc = super::read_config_json(data_dir);
+    if let Some(key) = doc.as_ref().and_then(|d| d.get("vt_api_key")).and_then(|v| v.as_str()) {
         config.vt_api_key = key.to_string();
     }
+    super::apply_yara_levels(&mut config, doc.as_ref());
 
     config
 }
@@ -265,10 +262,7 @@ pub async fn run(
             eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold());
         }
     } else if auto_quarantine {
-        let threats: Vec<&ScanResult> = results
-            .iter()
-            .filter(|r| r.threat_level == ThreatLevel::Malicious)
-            .collect();
+        let threats = super::automatic_action_targets(&results);
 
         if !threats.is_empty() {
             println!(

@@ -53,12 +53,20 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
     out
 }
 
-/// Create a `ScanConfig` for the real-time monitor.
+/// Create a `ScanConfig` for the real-time monitor, with the YARA level
+/// overrides of `config.json`.
 fn build_config(data_dir: &Path) -> ScanConfig {
-    ScanConfig::default()
+    let mut config = ScanConfig::default()
         .with_signatures_dir(data_dir.join("signatures"))
         .with_yara_rules_dir(data_dir.join("yara"))
-        .with_quarantine_dir(data_dir.join("quarantine"))
+        .with_quarantine_dir(data_dir.join("quarantine"));
+    super::apply_yara_levels(&mut config, super::read_config_json(data_dir).as_ref());
+    config
+}
+
+/// Whether `--block` removes a scanned file on its own (notify path).
+fn should_block(block_mode: bool, result: &prx_sd_core::ScanResult) -> bool {
+    block_mode && result.permits_automatic_action()
 }
 
 pub async fn run(
@@ -290,8 +298,8 @@ pub async fn run(
                                 threat_info,
                             );
 
-                            // In block mode, attempt to remove malicious files immediately.
-                            if block_mode && result.threat_level == ThreatLevel::Malicious {
+                            // In block mode, attempt to remove files whose result permits it.
+                            if should_block(block_mode, &result) {
                                 println!(
                                     "  {} blocking access to {}",
                                     "BLOCKED:".red().bold(),
@@ -545,4 +553,22 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
     .await;
 
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prx_sd_core::{DetectionType, ScanResult, ThreatLevel};
+
+    fn result(level: ThreatLevel) -> ScanResult {
+        ScanResult::detected("/f", level, DetectionType::YaraRule, "R", vec![], 0)
+    }
+
+    #[test]
+    fn block_only_where_the_result_permits_it() {
+        assert!(!should_block(true, &ScanResult::clean("/f", 0)));
+        assert!(!should_block(true, &result(ThreatLevel::Suspicious)));
+        assert!(should_block(true, &result(ThreatLevel::Malicious)));
+        assert!(!should_block(false, &result(ThreatLevel::Malicious)));
+    }
 }

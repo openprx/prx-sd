@@ -846,3 +846,200 @@ fn adblock_log_fifo_does_not_hang_the_command() {
     assert!(status.success());
     adblock_check_blocked(&dir); // assert_cmd timeout fails the test on a hang
 }
+
+// ── YARA rule severity (P008 batch 1s-1) ────────────────────────────────────
+
+const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+/// Data directory with the real built-in rule files that load on this base
+/// (EICAR, packers, PUA), in the layout `write_embedded_rules` uses.
+fn setup_data_dir_with_builtin_rules() -> tempfile::TempDir {
+    let data_dir = setup_data_dir();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../signatures-db/yara");
+    let yara_dir = data_dir.path().join("yara");
+    for rel in [
+        "test/eicar.yar",
+        "packer/common_packers.yar",
+        "pua/potentially_unwanted.yar",
+    ] {
+        let dest = yara_dir.join(rel);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(src.join(rel), dest).unwrap();
+    }
+    data_dir
+}
+
+/// A buffer with an MZ header that satisfies `PECompact_Packed` (info).
+fn pecompact_sample() -> Vec<u8> {
+    let mut data = vec![0u8; 256];
+    data[0] = b'M';
+    data[1] = b'Z';
+    data.extend_from_slice(b"PEC2");
+    data.extend_from_slice(&[0u8; 64]);
+    data
+}
+
+/// Satisfies `PUA_Remote_Admin_Tool` (low).
+const PUA_SAMPLE: &[u8] = b"TeamViewer launcher, silent install, CreateService";
+
+fn scan_json(data_dir: &std::path::Path, target: &std::path::Path) -> Vec<serde_json::Value> {
+    // Log lines go to stdout today; keep them out of the JSON.
+    let output = sd_cmd()
+        .args([
+            "--log-level",
+            "error",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "scan",
+            "--json",
+            target.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    parsed.as_array().unwrap().clone()
+}
+
+#[test]
+fn scan_json_reports_detections_and_info_stays_clean() {
+    let data_dir = setup_data_dir_with_builtin_rules();
+    let file = data_dir.path().join("t64.exe");
+    fs::write(&file, pecompact_sample()).unwrap();
+
+    let results = scan_json(data_dir.path(), &file);
+    assert_eq!(results.len(), 1);
+    let r = &results[0];
+    // Existing fields keep their names and forms.
+    assert_eq!(r["threat_level"], "Clean");
+    assert_eq!(r["detection_type"], serde_json::Value::Null);
+    assert_eq!(r["threat_name"], serde_json::Value::Null);
+    assert_eq!(r["details"], serde_json::json!(["yara rule: PECompact_Packed (info)"]));
+    // The new field.
+    assert_eq!(
+        r["detections"],
+        serde_json::json!([{
+            "layer": "YaraRule",
+            "severity": "info",
+            "level_source": "rule_severity",
+            "name": "PECompact_Packed",
+            "source": "builtin",
+            "namespace": "common_packers",
+            "capped": false
+        }])
+    );
+
+    // EICAR: Malicious, with the rule's severity.
+    let eicar = data_dir.path().join("eicar.com");
+    fs::write(&eicar, EICAR).unwrap();
+    let results = scan_json(data_dir.path(), &eicar);
+    assert_eq!(results[0]["threat_level"], "Malicious");
+    assert_eq!(results[0]["detection_type"], "YaraRule");
+    let detections = results[0]["detections"].as_array().unwrap();
+    assert!(
+        detections
+            .iter()
+            .all(|d| d["severity"] == "high" && d["level_source"] == "rule_severity")
+    );
+
+    // Text output: the info-only file is not listed as a threat, and the
+    // summary counts it as an observation.
+    sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            file.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Observations (info only): 1"))
+        .stdout(predicate::str::contains("PECompact_Packed").not());
+}
+
+#[test]
+fn auto_quarantine_leaves_info_and_suspicious_rule_matches_in_place() {
+    let data_dir = setup_data_dir_with_builtin_rules();
+    let target = data_dir.path().join("targets");
+    fs::create_dir_all(&target).unwrap();
+    let info_file = target.join("w64.exe");
+    let pua_file = target.join("remote_admin.bin");
+    let eicar_file = target.join("eicar.com");
+    fs::write(&info_file, pecompact_sample()).unwrap();
+    fs::write(&pua_file, PUA_SAMPLE).unwrap();
+    fs::write(&eicar_file, EICAR).unwrap();
+
+    sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            "--auto-quarantine",
+            target.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("quarantining 1 malicious file(s)"))
+        .stdout(predicate::str::contains("SUSPICIOUS"))
+        .stdout(predicate::str::contains("PUA_Remote_Admin_Tool"));
+
+    assert!(info_file.exists(), "info-only match must not be quarantined");
+    assert!(pua_file.exists(), "suspicious (low) match must not be quarantined");
+    assert!(!eicar_file.exists(), "EICAR must be quarantined");
+
+    sd_cmd()
+        .args(["--data-dir", data_dir.path().to_str().unwrap(), "quarantine", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("EICAR_Test_File"));
+}
+
+#[test]
+fn yara_levels_override_in_config_json_applies() {
+    let data_dir = setup_data_dir_with_builtin_rules();
+    fs::write(
+        data_dir.path().join("config.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "yara_levels": {
+                "rules": {
+                    "EICAR_Test_File": "info",
+                    "builtin:EICAR_Test_File_Anywhere": "info",
+                    "Bad*Wildcard": "info",
+                    "PUA_Remote_Admin_Tool": "off"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let eicar = data_dir.path().join("eicar.com");
+    fs::write(&eicar, EICAR).unwrap();
+
+    let results = scan_json(data_dir.path(), &eicar);
+    assert_eq!(results[0]["threat_level"], "Clean");
+    let detections = results[0]["detections"].as_array().unwrap();
+    assert_eq!(detections.len(), 2);
+    for d in detections {
+        assert_eq!(d["severity"], "info");
+        assert_eq!(d["level_source"], "user_override");
+    }
+
+    // Invalid entries are skipped, each with a warning; the rule keeps its level.
+    let pua = data_dir.path().join("remote_admin.bin");
+    fs::write(&pua, PUA_SAMPLE).unwrap();
+    sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "scan",
+            pua.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Bad*Wildcard"))
+        .stdout(predicate::str::contains("yara_levels.rules.\"PUA_Remote_Admin_Tool\""))
+        .stdout(predicate::str::contains("SUSPICIOUS"));
+    let results = scan_json(data_dir.path(), &pua);
+    assert_eq!(results[0]["threat_level"], "Suspicious");
+    assert_eq!(results[0]["detections"][0]["level_source"], "rule_severity");
+}

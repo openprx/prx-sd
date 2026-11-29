@@ -1,5 +1,5 @@
 use colored::Colorize;
-use prx_sd_core::{ScanResult, ThreatLevel};
+use prx_sd_core::{ScanResult, Severity, ThreatLevel};
 
 /// Print a single scan result to stdout with optional ANSI colour.
 pub fn print_scan_result(result: &ScanResult, colored: bool) {
@@ -71,7 +71,20 @@ pub fn print_scan_summary(results: &[ScanResult], elapsed_ms: u64) {
     } else {
         println!("  Malicious:     {malicious}");
     }
+    let observations = observation_only_count(results);
+    if observations > 0 {
+        println!("  Observations (info only): {observations}");
+    }
     println!("  Time elapsed:  {}", format_duration(elapsed_ms));
+}
+
+/// Clean results that carry informational detections (for example packer
+/// identifiers): recorded, not threats.
+fn observation_only_count(results: &[ScanResult]) -> usize {
+    results
+        .iter()
+        .filter(|r| r.threat_level == ThreatLevel::Clean && r.detections.iter().any(|d| d.severity == Severity::Info))
+        .count()
 }
 
 /// Print a simple ASCII table to stdout.
@@ -176,6 +189,19 @@ mod tests {
         assert_eq!(format_bytes(1_048_576), "1.00 MB");
         assert_eq!(format_bytes(1_073_741_824), "1.00 GB");
         assert_eq!(format_bytes(1_099_511_627_776), "1.00 TB");
+    }
+
+    #[test]
+    fn observation_only_count_counts_clean_results_with_info() {
+        use prx_sd_core::{Detection, DetectionType, LevelSource};
+        let info = Detection::new(DetectionType::YaraRule, Severity::Info, LevelSource::RuleSeverity, "P");
+        let results = vec![
+            ScanResult::clean("/a", 0),
+            ScanResult::clean("/b", 0).with_detection(info.clone()),
+            ScanResult::detected("/c", ThreatLevel::Suspicious, DetectionType::YaraRule, "S", vec![], 0)
+                .with_detection(info),
+        ];
+        assert_eq!(observation_only_count(&results), 1);
     }
 
     #[test]

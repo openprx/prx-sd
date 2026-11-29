@@ -48,12 +48,20 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
     out
 }
 
-/// Create a `ScanConfig` for the daemon.
+/// Create a `ScanConfig` for the daemon, with the YARA level overrides of
+/// `config.json`.
 fn build_config(data_dir: &Path) -> ScanConfig {
-    ScanConfig::default()
+    let mut config = ScanConfig::default()
         .with_signatures_dir(data_dir.join("signatures"))
         .with_yara_rules_dir(data_dir.join("yara"))
-        .with_quarantine_dir(data_dir.join("quarantine"))
+        .with_quarantine_dir(data_dir.join("quarantine"));
+    super::apply_yara_levels(&mut config, super::read_config_json(data_dir).as_ref());
+    config
+}
+
+/// Whether the daemon quarantines a scanned file on its own.
+fn should_auto_quarantine(auto_quarantine: bool, result: &prx_sd_core::ScanResult) -> bool {
+    auto_quarantine && result.permits_automatic_action()
 }
 
 /// Write PID file to data_dir/prx-sd.pid.
@@ -528,8 +536,8 @@ pub async fn run(
                                     &format!("{}: {}", file_path.display(), threat_name),
                                 );
 
-                                // Auto-quarantine if policy says so and threat is malicious.
-                                if auto_quarantine && result.threat_level == ThreatLevel::Malicious {
+                                // Auto-quarantine if policy says so and the result permits it.
+                                if should_auto_quarantine(auto_quarantine, &result) {
                                     quarantine_threat(file_path, threat_name, &data_dir_owned);
                                 }
                             }
@@ -649,10 +657,7 @@ struct SdActionExecutor {
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 impl SdActionExecutor {
     fn new(data_dir: &Path) -> Result<Self> {
-        let config = prx_sd_core::ScanConfig::default()
-            .with_signatures_dir(data_dir.join("signatures"))
-            .with_yara_rules_dir(data_dir.join("yara"))
-            .with_quarantine_dir(data_dir.join("quarantine"));
+        let config = build_config(data_dir);
         let scan_engine =
             prx_sd_core::ScanEngine::new(config).context("failed to create eBPF action executor scan engine")?;
         Ok(Self {
@@ -785,5 +790,23 @@ impl prx_sd_realtime::ebpf::ActionExecutor for SdActionExecutor {
                 detail: format!("quarantine failed: {e}"),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prx_sd_core::{DetectionType, ScanResult, ThreatLevel};
+
+    fn result(level: ThreatLevel) -> ScanResult {
+        ScanResult::detected("/f", level, DetectionType::YaraRule, "R", vec![], 0)
+    }
+
+    #[test]
+    fn auto_quarantine_only_where_the_result_permits_it() {
+        assert!(!should_auto_quarantine(true, &ScanResult::clean("/f", 0)));
+        assert!(!should_auto_quarantine(true, &result(ThreatLevel::Suspicious)));
+        assert!(should_auto_quarantine(true, &result(ThreatLevel::Malicious)));
+        assert!(!should_auto_quarantine(false, &result(ThreatLevel::Malicious)));
     }
 }
