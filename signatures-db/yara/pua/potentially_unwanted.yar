@@ -11,20 +11,23 @@ rule PUA_Cryptocurrency_Miner
         $pool2 = "stratum+ssl://" nocase
         $pool3 = "pool.minergate" nocase
         $pool4 = "xmrpool" nocase
-        $pool5 = "nicehash" nocase
+        $nicehash = "nicehash" nocase
         $algo1 = "cryptonight" nocase
         $algo2 = "randomx" nocase
         $algo3 = "ethash" nocase
-        $algo4 = "hashrate" nocase
         $miner1 = "xmrig" nocase
         $miner2 = "cpuminer" nocase
         $miner3 = "cgminer" nocase
         $miner4 = "bfgminer" nocase
 
     condition:
+        // A pool address with a mining algorithm, or a miner name with a
+        // pool. "nicehash" and "hashrate" are in wallet and web3 libraries
+        // that Electron applications bundle; nicehash counts only with a
+        // miner name.
         (1 of ($pool*) and 1 of ($algo*)) or
         (2 of ($miner*)) or
-        (1 of ($pool*) and 1 of ($miner*))
+        (1 of ($pool*, $nicehash) and 1 of ($miner*))
 }
 
 rule PUA_HackTool_Mimikatz
@@ -99,9 +102,13 @@ rule PUA_Adware_Generic
         $reg1 = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects" nocase
 
     condition:
-        // Ad words with a browser helper object, or a BHO registration with
-        // injection. "toolbar", "extension" and "hook" are in dictionaries,
-        // man pages and every browser.
-        (2 of ($ad*) and $browser1) or
-        ($reg1 and $inject1)
+        // A Windows program with ad words and a browser helper object, or a
+        // BHO registration with injection. "toolbar", "extension" and
+        // "hook" are dictionary words, and a browser's own resources name
+        // sponsored content and helpers.
+        uint16(0) == 0x5A4D and
+        (
+            (2 of ($ad*) and $browser1) or
+            ($reg1 and $inject1)
+        )
 }
