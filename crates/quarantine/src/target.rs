@@ -231,7 +231,7 @@ impl ResolvedTarget {
 #[cfg(unix)]
 fn map_walk_error(err: WalkError) -> anyhow::Error {
     match err {
-        WalkError::Symlink { at } | WalkError::TooManyLinks { at } => denied(RestoreDenied::Symlink { path: at }),
+        WalkError::Symlink { at, .. } | WalkError::TooManyLinks { at } => denied(RestoreDenied::Symlink { path: at }),
         WalkError::NotADirectory { at } => denied(RestoreDenied::NotARegularFile { path: at }),
         WalkError::Changed { at } => denied(RestoreDenied::TargetChanged { path: at }),
         WalkError::Io { at, source } => {
@@ -274,11 +274,16 @@ pub fn resolve(to: &Path, req: &Request<'_>) -> Result<ResolvedTarget> {
     let mut path = walked.physical.clone();
     path.extend(&walked.missing);
     path.push(&file_name);
-    if req.deny.denies_by_identity(walked.chain.iter().map(Dir::id)) || req.deny.denies_by_name(&path) {
+    if req.deny.denies_by_identity(walked.chain.iter().map(|d| d.id)) || req.deny.denies_by_name(&path) {
         return Err(denied(RestoreDenied::SystemDirectory { path }));
     }
 
-    let (dir, physical, missing) = walked.into_deepest()?;
+    let fsat::Walked {
+        deepest: dir,
+        physical,
+        missing,
+        ..
+    } = walked;
 
     let mut replaces_existing = false;
     if missing.is_empty() {

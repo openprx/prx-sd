@@ -42,6 +42,10 @@ pub enum Hook {
     BeforeRename,
     /// A failed operation is about to remove what it created.
     BeforeCleanup,
+    /// The walker is about to reopen `..` for a `..` in a link target; `n`
+    /// is the index in the walk's chain of the directory it leaves (`/` is
+    /// 0).
+    BeforeDotDot(usize),
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

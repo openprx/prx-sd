@@ -116,12 +116,7 @@ fn denial(result: Result<RestoreReport>) -> RestoreDenied {
 
 /// Whether the host trusts directories under `path` (see the safefs tests).
 fn host_trusts(path: &Path) -> bool {
-    fsat::walk(path, fsat::effective_uid())
-        .unwrap()
-        .chain
-        .last()
-        .unwrap()
-        .trusted()
+    fsat::walk(path, fsat::effective_uid()).unwrap().deepest.trusted()
 }
 
 fn temp_names(dir: &Path) -> Vec<PathBuf> {

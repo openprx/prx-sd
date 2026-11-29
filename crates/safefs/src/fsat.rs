@@ -10,17 +10,22 @@
 //! descriptor from that walk, so a component swapped after it was opened
 //! cannot redirect anything, and no path is ever resolved twice.
 //!
-//! # Rules (binding, P002 batch 1e design section 2.2)
+//! # Rules (binding, P002 batch 1e design sections 2.2 and 13.3)
 //!
 //! - The input is absolute and has no `..` component; `.` is dropped.
 //! - A symbolic link is followed only when the directory holding it is
 //!   *trusted* ([`dir_trusted`]): mount-trusted ([`crate::mount`]), owned by
 //!   root or by the effective user, and not writable by group or others.
-//!   Elsewhere the walk refuses with [`WalkError::Symlink`]. An absolute
-//!   target restarts from the root descriptor, a relative one continues from
-//!   the directory holding the link; `..` in a target goes back to the held
-//!   parent descriptor (never above `/`). At most [`MAX_LINKS`] links are
-//!   followed per walk.
+//!   Elsewhere the walk refuses with [`WalkError::Symlink`], which carries
+//!   the reason and, when they can be read consistently, the link's owner
+//!   and content. An absolute target restarts from the root descriptor, a
+//!   relative one continues from the directory holding the link. At most
+//!   [`MAX_LINKS`] links are followed per walk.
+//! - `..` in a link target (the only upward step) reopens `..` relative to
+//!   the current descriptor and accepts it only when its identity equals the
+//!   recorded parent's; otherwise [`WalkError::Changed`] (the directory
+//!   holding the link was moved after it was walked). It never goes above
+//!   `/`.
 //! - A link whose target, or any component of it, does not exist is refused:
 //!   nothing is ever created through a link.
 //! - Plain descent into a directory that is not trusted is allowed; only
@@ -32,6 +37,14 @@
 //!   example mode `0711` owned by someone else) is opened with `O_PATH`.
 //! - Every decision uses `fstat` of the opened descriptor, never the
 //!   `statat` that preceded the open.
+//!
+//! # Descriptor bound
+//!
+//! A walk keeps the identity and facts of every level ([`DirInfo`]), not its
+//! descriptor: it holds at most three descriptors at any time (`/`, the
+//! current directory, and transiently the one being opened), whatever the
+//! depth of the path. Paths longer than
+//! `PATH_MAX` work, because only one component at a time reaches the kernel.
 //!
 //! # Residual risk: ACLs (audit P2-3)
 //!
@@ -51,6 +64,10 @@
 //!   location, and reports name the path seen at walk time.
 //! - On macOS a search-only directory (`0711` not owned by the caller)
 //!   cannot be walked (`PermissionDenied`); there is no `O_PATH`.
+//! - The identity check of a `..` reopen compares device and inode. If the
+//!   recorded parent was removed and its inode reused in the meantime, the
+//!   walk continues in a directory its creator can write, which the
+//!   confinement property already allows.
 
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -61,10 +78,12 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
+use crate::error::{LinkInfo, SymlinkReason};
 use crate::hook::{Hook, hook};
 use crate::mount::fd_mount_trusted;
 
@@ -92,7 +111,21 @@ impl FileId {
 /// a process with effective uid `euid`: symbolic links in it are followed
 /// only then.
 pub const fn dir_trusted(uid: u32, mode: u32, mount_trusted: bool, euid: u32) -> bool {
-    mount_trusted && (uid == 0 || uid == euid) && mode & 0o022 == 0
+    untrusted_reason(uid, mode, mount_trusted, euid).is_none()
+}
+
+/// Why a directory with these facts is not trusted ([`dir_trusted`]), first
+/// reason that applies; `None` when it is trusted.
+pub const fn untrusted_reason(uid: u32, mode: u32, mount_trusted: bool, euid: u32) -> Option<SymlinkReason> {
+    if !mount_trusted {
+        Some(SymlinkReason::UntrustedMount)
+    } else if uid != 0 && uid != euid {
+        Some(SymlinkReason::UntrustedOwner)
+    } else if mode & 0o022 != 0 {
+        Some(SymlinkReason::WritableByOthers)
+    } else {
+        None
+    }
 }
 
 /// Whether a directory opened right after `mkdirat(.., 0o700)` is the one
@@ -104,16 +137,29 @@ pub const fn made_dir_ok(uid: u32, mode: u32, euid: u32, empty: bool) -> bool {
     uid == euid && mode & 0o777 == 0o700 && empty
 }
 
+/// Identity and facts of one directory, from `fstat` of its descriptor and
+/// the mount check when it was opened. Holds no descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirInfo {
+    /// Device and inode.
+    pub id: FileId,
+    /// Owner.
+    pub uid: u32,
+    /// Group.
+    pub gid: u32,
+    /// `st_mode` (file type bits included).
+    pub mode: u32,
+    /// Whether the file system's ownership claims are believed.
+    pub mount_trusted: bool,
+    /// [`dir_trusted`] for the effective uid of the walk.
+    pub trusted: bool,
+}
+
 /// An open directory with the facts the walk decided on.
 #[derive(Debug)]
 pub struct Dir {
     file: File,
-    id: FileId,
-    uid: u32,
-    gid: u32,
-    mode: u32,
-    mount_trusted: bool,
-    trusted: bool,
+    info: DirInfo,
 }
 
 impl Dir {
@@ -126,44 +172,51 @@ impl Dir {
         let mount_trusted = fd_mount_trusted(&file);
         let (uid, mode) = (meta.uid(), meta.mode());
         Ok(Self {
-            id: FileId::of(&meta),
-            uid,
-            gid: meta.gid(),
-            mode,
-            mount_trusted,
-            trusted: dir_trusted(uid, mode, mount_trusted, euid),
+            info: DirInfo {
+                id: FileId::of(&meta),
+                uid,
+                gid: meta.gid(),
+                mode,
+                mount_trusted,
+                trusted: dir_trusted(uid, mode, mount_trusted, euid),
+            },
             file,
         })
     }
 
+    /// Identity and facts, without the descriptor.
+    pub const fn info(&self) -> DirInfo {
+        self.info
+    }
+
     /// Device and inode.
     pub const fn id(&self) -> FileId {
-        self.id
+        self.info.id
     }
 
     /// Owner.
     pub const fn uid(&self) -> u32 {
-        self.uid
+        self.info.uid
     }
 
     /// Group.
     pub const fn gid(&self) -> u32 {
-        self.gid
+        self.info.gid
     }
 
     /// `st_mode` (file type bits included).
     pub const fn mode(&self) -> u32 {
-        self.mode
+        self.info.mode
     }
 
     /// Whether the file system's ownership claims are believed.
     pub const fn mount_trusted(&self) -> bool {
-        self.mount_trusted
+        self.info.mount_trusted
     }
 
     /// [`dir_trusted`] for the effective uid of the walk.
     pub const fn trusted(&self) -> bool {
-        self.trusted
+        self.info.trusted
     }
 }
 
@@ -176,25 +229,15 @@ impl AsFd for Dir {
 /// The result of a [`walk`].
 #[derive(Debug)]
 pub struct Walked {
-    /// Open directories, `/` first; the last one is the deepest existing
-    /// directory. Never empty.
-    pub chain: Vec<Dir>,
-    /// Physical path of the last element of `chain` (links resolved).
+    /// Identity and facts of every directory the walk ended up on, `/`
+    /// first; the last one is `deepest`. Never empty.
+    pub chain: Vec<DirInfo>,
+    /// The deepest existing directory: the only descriptor the walk returns.
+    pub deepest: Dir,
+    /// Physical path of `deepest` (links resolved).
     pub physical: PathBuf,
-    /// Components below the last element that do not exist, outermost first.
+    /// Components below `deepest` that do not exist, outermost first.
     pub missing: Vec<OsString>,
-}
-
-impl Walked {
-    /// Split into the deepest existing directory, its physical path and the
-    /// missing components.
-    pub fn into_deepest(mut self) -> io::Result<(Dir, PathBuf, Vec<OsString>)> {
-        let deepest = self
-            .chain
-            .pop()
-            .ok_or_else(|| io::Error::other("walk produced no directory"))?;
-        Ok((deepest, self.physical, self.missing))
-    }
 }
 
 /// Why a [`walk`] stopped.
@@ -202,13 +245,20 @@ impl Walked {
 #[non_exhaustive]
 pub enum WalkError {
     /// A symbolic link in a directory that is not trusted, or a dangling
-    /// link. `at` is the physical path of the link.
-    Symlink { at: PathBuf },
+    /// link. `at` is the physical path of the link; `link` holds its owner
+    /// and content when they could be read consistently.
+    Symlink {
+        at: PathBuf,
+        reason: SymlinkReason,
+        link: Option<LinkInfo>,
+    },
     /// A component that must be a directory is something else.
     NotADirectory { at: PathBuf },
     /// More than [`MAX_LINKS`] links, or a loop.
     TooManyLinks { at: PathBuf },
-    /// A component changed between its inspection and its open.
+    /// A component changed between its inspection and its open, or the
+    /// directory holding a link was moved before a `..` in its target was
+    /// taken (`at` is then the recorded parent).
     Changed { at: PathBuf },
     /// Any other error.
     Io { at: PathBuf, source: io::Error },
@@ -218,7 +268,7 @@ impl WalkError {
     /// The path the error is about.
     pub fn at(&self) -> &Path {
         match self {
-            Self::Symlink { at }
+            Self::Symlink { at, .. }
             | Self::NotADirectory { at }
             | Self::TooManyLinks { at }
             | Self::Changed { at }
@@ -230,11 +280,14 @@ impl WalkError {
 impl fmt::Display for WalkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Symlink { at } => write!(
-                f,
-                "symbolic link not followed (in a directory others can change, or dangling): {}",
-                at.display()
-            ),
+            Self::Symlink { at, reason, .. } => {
+                write!(
+                    f,
+                    "symbolic link not followed ({}): {}",
+                    reason.describe(),
+                    at.display()
+                )
+            }
             Self::NotADirectory { at } => write!(f, "not a directory: {}", at.display()),
             Self::TooManyLinks { at } => write!(f, "too many levels of symbolic links: {}", at.display()),
             Self::Changed { at } => write!(f, "path changed while it was being opened: {}", at.display()),
@@ -252,13 +305,28 @@ impl std::error::Error for WalkError {
     }
 }
 
+/// A symbolic link the walk followed: its physical path and its facts.
+struct LinkRef {
+    at: PathBuf,
+    info: Option<LinkInfo>,
+}
+
 /// One component still to walk.
 enum Step {
-    /// A name. `link` is the physical path of the symbolic link whose target
-    /// produced it, `None` for a component of the input.
-    Name { name: OsString, link: Option<PathBuf> },
-    /// `..` from a link target.
-    Up,
+    /// A name. `link` is the symbolic link whose target produced it, `None`
+    /// for a component of the input.
+    Name { name: OsString, link: Option<Rc<LinkRef>> },
+    /// `..` from the target of `link`.
+    Up { link: Rc<LinkRef> },
+}
+
+impl Step {
+    const fn link(&self) -> Option<&Rc<LinkRef>> {
+        match self {
+            Self::Name { link, .. } => link.as_ref(),
+            Self::Up { link } => Some(link),
+        }
+    }
 }
 
 fn invalid(at: &Path, what: &str) -> WalkError {
@@ -272,6 +340,90 @@ fn physical_of(names: &[OsString]) -> PathBuf {
     let mut p = PathBuf::from("/");
     p.extend(names);
     p
+}
+
+fn dangling(link: &LinkRef) -> WalkError {
+    WalkError::Symlink {
+        at: link.at.clone(),
+        reason: SymlinkReason::Dangling,
+        link: link.info.clone(),
+    }
+}
+
+/// Lexical resolution of a link for display (design 13.5): the physical
+/// names of the directory holding it, the target applied (`.` dropped, `..`
+/// popped, never above `/`), then the remaining steps of the walk; `None`
+/// when a remaining step came from another link.
+fn lexical_resolution<'a>(
+    dir_names: &[OsString],
+    target: &Path,
+    rest: impl IntoIterator<Item = &'a Step>,
+) -> Option<PathBuf> {
+    let mut parts: Vec<OsString> = if target.is_absolute() {
+        Vec::new()
+    } else {
+        dir_names.to_vec()
+    };
+    for c in target.components() {
+        match c {
+            Component::Normal(n) => parts.push(n.to_os_string()),
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    for step in rest {
+        match step {
+            Step::Name { name, link: None } => parts.push(name.clone()),
+            Step::Name { link: Some(_), .. } | Step::Up { .. } => return None,
+        }
+    }
+    Some(physical_of(&parts))
+}
+
+/// Read the link `name` in `dir`, whose `statat` was `first`: its content,
+/// and its owner when a second `statat` shows the same identity and owner.
+fn read_link(dir: &Dir, name: &OsStr, first: &Stat) -> io::Result<(PathBuf, Option<u32>)> {
+    let target = rustix::fs::readlinkat(dir, name, Vec::new())?;
+    let target = PathBuf::from(OsStr::from_bytes(target.as_bytes()));
+    let consistent = matches!(
+        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW),
+        Ok(second) if same_file(&second, first) && second.st_uid == first.st_uid
+    );
+    Ok((target, consistent.then_some(first.st_uid)))
+}
+
+/// [`LinkInfo`] for a link that is refused, when it can be read
+/// consistently.
+fn refused_link_info(
+    dir: &Dir,
+    name: &OsStr,
+    first: &Stat,
+    dir_names: &[OsString],
+    rest: &VecDeque<Step>,
+) -> Option<LinkInfo> {
+    match read_link(dir, name, first) {
+        Ok((target, Some(owner))) => Some(LinkInfo {
+            owner,
+            resolved: lexical_resolution(dir_names, &target, rest),
+            target,
+        }),
+        Ok((_, None)) | Err(_) => None,
+    }
+}
+
+/// Open `/`. This is the only path-based open in the crate.
+fn open_root(euid: u32) -> Result<Dir, WalkError> {
+    let root = Path::new("/");
+    let fd = rustix::fs::openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| io_at(root, e.into()))?;
+    Dir::from_file(File::from(fd), euid).map_err(|e| io_at(root, e))
 }
 
 /// Walk `path` from `/` with directory descriptors (see the module rules).
@@ -293,16 +445,12 @@ pub fn walk(path: &Path, euid: u32) -> Result<Walked, WalkError> {
         }
     }
 
-    let root = File::from(
-        rustix::fs::openat(
-            CWD,
-            "/",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| io_at(Path::new("/"), e.into()))?,
-    );
-    let mut chain = vec![Dir::from_file(root, euid).map_err(|e| io_at(Path::new("/"), e))?];
+    // Held for the whole walk, for absolute link targets.
+    let root = open_root(euid)?;
+    // Facts of every level, `/` first; the descriptor only of the current
+    // one (`None`: the current directory is `root`).
+    let mut chain = vec![root.info()];
+    let mut cur: Option<Dir> = None;
     // Physical names of `chain[1..]`.
     let mut names: Vec<OsString> = Vec::new();
     let mut links = 0usize;
@@ -311,10 +459,15 @@ pub fn walk(path: &Path, euid: u32) -> Result<Walked, WalkError> {
 
     while let Some(step) = pending.pop_front() {
         let (name, link) = match step {
-            Step::Up => {
+            Step::Up { .. } => {
                 if chain.len() > 1 {
+                    let up = reopen_parent(cur.as_ref().unwrap_or(&root), &chain, &names, euid)?;
                     chain.pop();
                     names.pop();
+                    if let Some(last) = chain.last_mut() {
+                        *last = up.info();
+                    }
+                    cur = Some(up);
                 }
                 continue;
             }
@@ -324,24 +477,25 @@ pub fn walk(path: &Path, euid: u32) -> Result<Walked, WalkError> {
         let this_step = step_no;
         hook(Hook::BeforeComponent(this_step)).map_err(|e| io_at(&at, e))?;
         step_no += 1;
-        let Some(cur) = chain.last() else {
-            return Err(io_at(&at, io::Error::other("walk lost its directory chain")));
-        };
+        let dir = cur.as_ref().unwrap_or(&root);
 
-        let stat = match rustix::fs::statat(cur, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        let stat = match rustix::fs::statat(dir, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
             Err(Errno::NOENT) => {
                 if let Some(link) = link {
-                    return Err(WalkError::Symlink { at: link });
+                    return Err(dangling(&link));
                 }
                 missing.push(name);
                 for rest in pending {
-                    match rest {
-                        Step::Name { name, link: None } => missing.push(name),
+                    match rest.link() {
                         // Unreachable by construction (link components are
                         // always in front of input components); refuse.
-                        Step::Name { link: Some(link), .. } => return Err(WalkError::Symlink { at: link }),
-                        Step::Up => return Err(WalkError::Symlink { at }),
+                        Some(link) => return Err(dangling(link)),
+                        None => {
+                            if let Step::Name { name, .. } = rest {
+                                missing.push(name);
+                            }
+                        }
                     }
                 }
                 break;
@@ -351,33 +505,42 @@ pub fn walk(path: &Path, euid: u32) -> Result<Walked, WalkError> {
 
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Symlink => {
-                if !cur.trusted() {
-                    return Err(WalkError::Symlink { at });
+                let info = dir.info();
+                if let Some(reason) = untrusted_reason(info.uid, info.mode, info.mount_trusted, euid) {
+                    let link = refused_link_info(dir, &name, &stat, &names, &pending);
+                    return Err(WalkError::Symlink { at, reason, link });
                 }
                 links += 1;
                 if links > MAX_LINKS {
                     return Err(WalkError::TooManyLinks { at });
                 }
-                let target =
-                    rustix::fs::readlinkat(cur, name.as_os_str(), Vec::new()).map_err(|e| io_at(&at, e.into()))?;
-                let target = PathBuf::from(OsStr::from_bytes(target.as_bytes()));
+                let (target, owner) = read_link(dir, &name, &stat).map_err(|e| io_at(&at, e))?;
+                let link = Rc::new(LinkRef {
+                    info: owner.map(|owner| LinkInfo {
+                        owner,
+                        resolved: lexical_resolution(&names, &target, &pending),
+                        target: target.clone(),
+                    }),
+                    at,
+                });
                 if target.as_os_str().is_empty() {
-                    return Err(WalkError::Symlink { at });
+                    return Err(dangling(&link));
                 }
                 let mut steps = Vec::new();
                 for c in target.components() {
                     match c {
                         Component::Normal(n) => steps.push(Step::Name {
                             name: n.to_os_string(),
-                            link: Some(at.clone()),
+                            link: Some(Rc::clone(&link)),
                         }),
-                        Component::ParentDir => steps.push(Step::Up),
+                        Component::ParentDir => steps.push(Step::Up { link: Rc::clone(&link) }),
                         Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
                     }
                 }
                 if target.is_absolute() {
                     chain.truncate(1);
                     names.clear();
+                    cur = None;
                 }
                 for s in steps.into_iter().rev() {
                     pending.push_front(s);
@@ -385,12 +548,14 @@ pub fn walk(path: &Path, euid: u32) -> Result<Walked, WalkError> {
             }
             FileType::Directory => {
                 hook(Hook::BeforeOpen(this_step)).map_err(|e| io_at(&at, e))?;
-                let dir = open_dir_nofollow(cur, &name, euid).map_err(|e| match e {
+                let opened = open_dir_nofollow(dir, &name, euid).map_err(|e| match e {
                     OpenError::Changed => WalkError::Changed { at: at.clone() },
                     OpenError::Io(source) => WalkError::Io { at: at.clone(), source },
                 })?;
-                chain.push(dir);
+                chain.push(opened.info());
                 names.push(name);
+                // The previous current directory is closed here.
+                cur = Some(opened);
             }
             _ => return Err(WalkError::NotADirectory { at }),
         }
@@ -398,9 +563,38 @@ pub fn walk(path: &Path, euid: u32) -> Result<Walked, WalkError> {
 
     Ok(Walked {
         chain,
+        deepest: cur.unwrap_or(root),
         physical: physical_of(&names),
         missing,
     })
+}
+
+/// `..` from `cur`, the last level of `chain`: reopened relative to `cur`
+/// and accepted only when it is the recorded parent (design 13.3 item 2).
+fn reopen_parent(cur: &Dir, chain: &[DirInfo], names: &[OsString], euid: u32) -> Result<Dir, WalkError> {
+    let level = chain.len().saturating_sub(1);
+    let parent_at = physical_of(names.get(..level.saturating_sub(1)).unwrap_or_default());
+    let expected = chain
+        .get(level.saturating_sub(1))
+        .map(|d| d.id)
+        .ok_or_else(|| io_at(&parent_at, io::Error::other("walk lost its directory chain")))?;
+    hook(Hook::BeforeDotDot(level)).map_err(|e| io_at(&parent_at, e))?;
+    let up = open_dir_nofollow(cur, OsStr::new(".."), euid).map_err(|e| match e {
+        OpenError::Changed => WalkError::Changed { at: parent_at.clone() },
+        OpenError::Io(source) => WalkError::Io {
+            at: parent_at.clone(),
+            source,
+        },
+    })?;
+    if up.id() == expected {
+        Ok(up)
+    } else {
+        tracing::warn!(
+            path = %parent_at.display(),
+            "walk: the directory holding a symbolic link was moved; '..' in its target refused"
+        );
+        Err(WalkError::Changed { at: parent_at })
+    }
 }
 
 fn io_at(at: &Path, source: io::Error) -> WalkError {
@@ -489,7 +683,7 @@ pub fn make_dir(parent: &Dir, name: &OsStr) -> io::Result<bool> {
 pub fn open_made_dir(parent: &Dir, name: &OsStr, euid: u32) -> Result<Dir, OpenError> {
     let dir = open_dir_nofollow(parent, name, euid)?;
     let empty = dir_is_empty(&dir).unwrap_or(false);
-    if made_dir_ok(dir.uid, dir.mode, euid, empty) {
+    if made_dir_ok(dir.uid(), dir.mode(), euid, empty) {
         Ok(dir)
     } else {
         Err(OpenError::Changed)
@@ -522,14 +716,18 @@ pub enum EntryKind {
 /// `statat(dir, name, AT_SYMLINK_NOFOLLOW)`, reduced to the entry's kind.
 pub fn entry_kind(dir: &Dir, name: &OsStr) -> io::Result<EntryKind> {
     match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => Ok(match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Symlink => EntryKind::Symlink,
-            FileType::RegularFile => EntryKind::RegularFile,
-            FileType::Directory => EntryKind::Directory,
-            _ => EntryKind::Other,
-        }),
+        Ok(stat) => Ok(kind_of(&stat)),
         Err(Errno::NOENT) => Ok(EntryKind::Missing),
         Err(e) => Err(e.into()),
+    }
+}
+
+const fn kind_of(stat: &Stat) -> EntryKind {
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Symlink => EntryKind::Symlink,
+        FileType::RegularFile => EntryKind::RegularFile,
+        FileType::Directory => EntryKind::Directory,
+        _ => EntryKind::Other,
     }
 }
 

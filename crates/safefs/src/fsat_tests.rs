@@ -21,12 +21,29 @@ fn euid() -> u32 {
 /// own temporary directory is owned by the test user with mode `0700`, so
 /// this is the mount verdict (a `nosuid` `/tmp` on hardened Linux is not).
 fn host_trusts(path: &Path) -> bool {
-    let walked = walk(path, euid()).unwrap();
-    walked.chain.last().unwrap().trusted()
+    walk(path, euid()).unwrap().deepest.trusted()
 }
 
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A test that needs a mount-trusted temporary directory checks the
+/// refusal instead and says so on stderr, outside the harness's capture.
+fn skipped_untrusted() {
+    use std::io::Write as _;
+    let _ = writeln!(
+        io::stderr(),
+        "skipped: temporary directory is not mount-trusted on this host"
+    );
+}
+
+/// A test that needs a non-root caller returns early as root; say so on
+/// stderr, outside the test harness's capture, so a root run is visible.
+#[cfg(target_os = "linux")]
+fn skipped_as_root() {
+    use std::io::Write as _;
+    let _ = writeln!(io::stderr(), "skipped: running as root");
 }
 
 #[test]
@@ -92,7 +109,7 @@ fn created_dir_check_rejects_wrong_mode_or_entries() {
     // The real check: a fresh directory passes, the same directory with an
     // entry in it does not.
     let (_tmp, base) = base();
-    let (parent, _, _) = walk(&base, euid()).unwrap().into_deepest().unwrap();
+    let parent = walk(&base, euid()).unwrap().deepest;
     assert!(make_dir(&parent, OsStr::new("d")).unwrap());
     assert!(open_made_dir(&parent, OsStr::new("d"), euid()).is_ok());
     assert!(
@@ -118,7 +135,7 @@ fn walk_refuses_symlink_in_untrusted_directory() {
         let link = shared.join("link");
         symlink(&victim, &link).unwrap();
         match walk(&link.join("x"), euid()) {
-            Err(WalkError::Symlink { at }) => assert_eq!(at, link),
+            Err(WalkError::Symlink { at, .. }) => assert_eq!(at, link),
             other => panic!("{dir}: {other:?}"),
         }
         // Plain descent into the untrusted directory is allowed.
@@ -143,10 +160,7 @@ fn walk_follows_symlink_in_trusted_directory() {
             let walked = result.unwrap();
             assert_eq!(walked.physical, real);
             assert_eq!(walked.missing, vec![OsString::from("sub")]);
-            assert_eq!(
-                walked.chain.last().unwrap().id(),
-                FileId::of(&fs::metadata(&real).unwrap())
-            );
+            assert_eq!(walked.deepest.id(), FileId::of(&fs::metadata(&real).unwrap()));
         } else {
             assert!(matches!(result, Err(WalkError::Symlink { .. })), "{result:?}");
         }
@@ -165,7 +179,7 @@ fn walk_refuses_dangling_symlink() {
         let link = base.join(name);
         symlink(target, &link).unwrap();
         match walk(&link.join("x"), euid()) {
-            Err(WalkError::Symlink { at }) => assert_eq!(at, link, "{name}"),
+            Err(WalkError::Symlink { at, .. }) => assert_eq!(at, link, "{name}"),
             other => panic!("{name}: {other:?}"),
         }
         // Also as the last component of the walked path.
@@ -209,10 +223,7 @@ fn walk_resolves_dotdot_in_trusted_link_target() {
     let walked = result.unwrap();
     assert_eq!(walked.physical, c);
     assert_eq!(walked.missing, vec![OsString::from("new")]);
-    assert_eq!(
-        walked.chain.last().unwrap().id(),
-        FileId::of(&fs::metadata(&c).unwrap())
-    );
+    assert_eq!(walked.deepest.id(), FileId::of(&fs::metadata(&c).unwrap()));
 
     let walked = walk(&base.join("above").join("c"), euid()).unwrap();
     assert_eq!(walked.physical, c);
@@ -227,7 +238,7 @@ fn walk_reports_missing_components_and_refuses_files() {
     assert_eq!(walked.physical, base);
     assert_eq!(walked.missing, vec![OsString::from("m1"), OsString::from("m2")]);
     assert_eq!(
-        walked.chain.first().unwrap().id(),
+        walked.chain.first().unwrap().id,
         FileId::of(&fs::metadata("/").unwrap())
     );
 
@@ -270,7 +281,7 @@ fn walk_component_swapped_for_symlink_mid_walk_is_refused() {
     });
     let result = walk(&dir.join("x"), euid());
     assert!(
-        matches!(&result, Err(WalkError::Symlink { at }) if *at == dir),
+        matches!(&result, Err(WalkError::Symlink { at, .. }) if *at == dir),
         "{result:?}"
     );
     assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
@@ -374,6 +385,7 @@ fn walk_search_only_dir_swapped_before_o_path_retry_is_refused() {
     // fails with `EACCES`; before the retry the attacker replaces it with a
     // link to `victim`. Root never gets `EACCES`, so the retry is not taken.
     if euid() == 0 {
+        skipped_as_root();
         return;
     }
     let (_tmp, base) = base();
@@ -411,7 +423,7 @@ fn walk_search_only_dir_swapped_before_o_path_retry_is_refused() {
 #[test]
 fn unlink_if_same_leaves_replaced_entry() {
     let (_tmp, base) = base();
-    let (dir, _, _) = walk(&base, euid()).unwrap().into_deepest().unwrap();
+    let dir = walk(&base, euid()).unwrap().deepest;
     let name = OsStr::new("f");
     let held = create_file_exclusive(&dir, name).unwrap();
     assert_eq!(link_count(&held).unwrap(), 1);
@@ -431,7 +443,7 @@ fn unlink_if_same_leaves_replaced_entry() {
 #[test]
 fn create_file_exclusive_never_follows_or_reuses() {
     let (_tmp, base) = base();
-    let (dir, _, _) = walk(&base, euid()).unwrap().into_deepest().unwrap();
+    let dir = walk(&base, euid()).unwrap().deepest;
     let victim = base.join("victim");
     fs::write(&victim, b"victim").unwrap();
     symlink(&victim, base.join("link")).unwrap();
@@ -449,7 +461,7 @@ fn create_file_exclusive_never_follows_or_reuses() {
 #[test]
 fn remove_dir_if_same_only_removes_own_empty_directory() {
     let (_tmp, base) = base();
-    let (parent, _, _) = walk(&base, euid()).unwrap().into_deepest().unwrap();
+    let parent = walk(&base, euid()).unwrap().deepest;
     assert!(make_dir(&parent, OsStr::new("d")).unwrap());
     let d = open_made_dir(&parent, OsStr::new("d"), euid()).unwrap();
     fs::write(base.join("d").join("x"), b"x").unwrap();
@@ -468,19 +480,331 @@ fn remove_dir_if_same_only_removes_own_empty_directory() {
 #[cfg(target_os = "linux")]
 #[test]
 fn walk_uses_o_path_for_search_only_directory() {
+    // Root never gets `EACCES`, so the `O_PATH` retry is not taken.
+    if euid() == 0 {
+        skipped_as_root();
+        return;
+    }
     let (_tmp, base) = base();
     let search_only = base.join("s");
     let child = search_only.join("child");
     fs::create_dir_all(&child).unwrap();
     set_mode(&search_only, 0o311);
-    let result = walk(&child.join("new"), euid());
     let id = FileId::of(&fs::metadata(&search_only).unwrap());
+    // Through the search-only directory, and ending on it (the only
+    // descriptor a walk returns is the deepest one).
+    let through = walk(&child.join("new"), euid());
+    let on = walk(&search_only.join("new"), euid());
     set_mode(&search_only, 0o700);
-    let walked = result.unwrap();
-    assert_eq!(walked.physical, child);
-    let dir = walked.chain.iter().find(|d| d.id() == id).unwrap();
-    if euid() != 0 {
-        let flags = rustix::fs::fcntl_getfl(dir).unwrap();
-        assert!(flags.contains(OFlags::PATH), "{flags:?}");
+    let through = through.unwrap();
+    assert_eq!(through.physical, child);
+    assert!(through.chain.iter().any(|d| d.id == id));
+    let on = on.unwrap();
+    assert_eq!(on.deepest.id(), id);
+    let flags = rustix::fs::fcntl_getfl(&on.deepest).unwrap();
+    assert!(flags.contains(OFlags::PATH), "{flags:?}");
+}
+
+/// Environment marker of a test re-executed in a child process.
+const CHILD_ENV: &str = "PRX_SD_SAFEFS_TEST_CHILD";
+
+/// Run the ignored test `name` of this module in a child process of this
+/// test binary (so that process-wide settings such as the descriptor limit
+/// never reach the harness process), and assert that it ran and passed.
+fn run_child(name: &str) {
+    let module = module_path!();
+    let in_crate = module.split_once("::").map_or(module, |(_, rest)| rest);
+    let full = format!("{in_crate}::{name}");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([full.as_str(), "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "child {full} failed:\n{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "child {full} did not run:\n{stdout}\n{stderr}"
+    );
+}
+
+/// Lower the soft descriptor limit of this (child) process to `limit` and
+/// check that it bites.
+fn lower_fd_limit(limit: u64) {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let current = getrlimit(Resource::Nofile);
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(limit),
+            maximum: current.maximum,
+        },
+    )
+    .unwrap();
+    let probe: Vec<_> = (0..limit).map_while(|_| File::open("/").ok()).collect();
+    let opened = probe.len();
+    drop(probe);
+    assert!(
+        opened < usize::try_from(limit).unwrap(),
+        "descriptor limit not in force"
+    );
+}
+
+const DEPTH: usize = 300;
+
+#[test]
+fn walk_descriptor_count_independent_of_depth() {
+    run_child("child_walk_deep_tree_under_low_fd_limit");
+}
+
+#[test]
+#[ignore = "run as a child process by walk_descriptor_count_independent_of_depth"]
+fn child_walk_deep_tree_under_low_fd_limit() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
     }
+    lower_fd_limit(32);
+    let (_tmp, base) = base();
+    // A tree of `DEPTH` levels built through descriptors, one held at a
+    // time; `e` at level DEPTH - 3, and at the bottom a link whose target
+    // climbs three levels to it.
+    let mut cur = walk(&base, euid()).unwrap().deepest;
+    let mut deep = base.clone();
+    let mut e_id = None;
+    for level in 1..=DEPTH {
+        assert!(make_dir(&cur, OsStr::new("d")).unwrap());
+        cur = open_existing_dir(&cur, OsStr::new("d"), euid()).unwrap();
+        deep.push("d");
+        if level == DEPTH - 3 {
+            assert!(make_dir(&cur, OsStr::new("e")).unwrap());
+            e_id = Some(open_existing_dir(&cur, OsStr::new("e"), euid()).unwrap().id());
+        }
+    }
+    rustix::fs::symlinkat("../../../e", &cur, "up").unwrap();
+
+    let walked = walk(&deep.join("new"), euid()).unwrap();
+    assert_eq!(walked.physical, deep);
+    assert_eq!(walked.missing, vec![OsString::from("new")]);
+    assert_eq!(walked.deepest.id(), cur.id());
+    assert_eq!(walked.chain.len(), base.components().count() + DEPTH);
+    drop(walked);
+
+    let result = walk(&deep.join("up").join("new"), euid());
+    if host_trusts(&base) {
+        let walked = result.unwrap();
+        let mut expected = base;
+        expected.extend(std::iter::repeat_n("d", DEPTH - 3));
+        expected.push("e");
+        assert_eq!(walked.physical, expected);
+        assert_eq!(walked.missing, vec![OsString::from("new")]);
+        assert_eq!(Some(walked.deepest.id()), e_id);
+    } else {
+        assert!(matches!(result, Err(WalkError::Symlink { .. })), "{result:?}");
+    }
+}
+
+/// `base/a/b/up -> ../c` with `base/a/c`, and a victim directory that also
+/// holds a `c`. Returns (a, b, c in a, victim).
+fn dotdot_layout(base: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let a = base.join("a");
+    let b = a.join("b");
+    let c = a.join("c");
+    let victim = base.join("victim");
+    for d in [&b, &c, &victim.join("c")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    symlink("../c", b.join("up")).unwrap();
+    (a, b, c, victim)
+}
+
+#[test]
+fn walk_dotdot_in_link_target_returns_to_recorded_parent() {
+    let (_tmp, base) = base();
+    let (a, b, c, _victim) = dotdot_layout(&base);
+    let result = walk(&b.join("up").join("new"), euid());
+    if !host_trusts(&base) {
+        assert!(matches!(result, Err(WalkError::Symlink { .. })), "{result:?}");
+        return;
+    }
+    let walked = result.unwrap();
+    assert_eq!(walked.physical, c);
+    assert_eq!(walked.missing, vec![OsString::from("new")]);
+    assert_eq!(walked.deepest.id(), FileId::of(&fs::metadata(&c).unwrap()));
+    // The chain ends `.., a, c`: `b` was popped by the `..`.
+    let ids: Vec<FileId> = walked.chain.iter().rev().take(2).map(|d| d.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            FileId::of(&fs::metadata(&c).unwrap()),
+            FileId::of(&fs::metadata(&a).unwrap())
+        ]
+    );
+}
+
+#[test]
+fn walk_dotdot_in_link_target_refuses_moved_parent() {
+    // Just before the `..` of the link target is taken, the directory
+    // holding the link is moved into `victim`. Its `..` is now `victim`,
+    // not the recorded `a`: refused, never continued into `victim/c`.
+    let (_tmp, base) = base();
+    if !host_trusts(&base) {
+        // Links are not followed here at all; the control test covers it.
+        skipped_untrusted();
+        return;
+    }
+    let (a, b, _c, victim) = dotdot_layout(&base);
+    let victim_before = dir_state(&victim);
+    let victim_c_before = dir_state(&victim.join("c"));
+    let (from, to) = (b.clone(), victim.join("b"));
+    let mut hits = 0usize;
+    let guard = set_hook(move |point| {
+        if let Hook::BeforeDotDot(_) = point {
+            hits += 1;
+            if hits == 1 {
+                fs::rename(&from, &to)?;
+            }
+        }
+        Ok(())
+    });
+    let result = walk(&b.join("up").join("new"), euid());
+    drop(guard);
+    assert!(
+        matches!(&result, Err(WalkError::Changed { at }) if *at == a),
+        "{result:?}"
+    );
+    // Only the move itself changed `victim`; nothing below it was touched.
+    fs::rename(victim.join("b"), &b).unwrap();
+    assert_eq!(dir_state(&victim.join("c")), victim_c_before);
+    assert_eq!(dir_state(&victim).4, victim_before.4);
+}
+
+#[test]
+fn walk_symlink_error_carries_reason_owner_target_and_resolution() {
+    let (_tmp, base) = base();
+    let trusted = host_trusts(&base);
+    // A link in a world-writable directory owned by the test user.
+    let shared = base.join("shared");
+    fs::create_dir(&shared).unwrap();
+    set_mode(&shared, 0o777);
+    symlink("../real/./sub", shared.join("link")).unwrap();
+    match walk(&shared.join("link").join("x").join("y"), euid()) {
+        Err(WalkError::Symlink { at, reason, link }) => {
+            assert_eq!(at, shared.join("link"));
+            let expected = if trusted {
+                SymlinkReason::WritableByOthers
+            } else {
+                SymlinkReason::UntrustedMount
+            };
+            assert_eq!(reason, expected);
+            assert_eq!(
+                link,
+                Some(LinkInfo {
+                    owner: euid(),
+                    target: PathBuf::from("../real/./sub"),
+                    resolved: Some(base.join("real").join("sub").join("x").join("y")),
+                })
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // An absolute target replaces the directory; `..` never above `/`.
+    symlink("/../../tmp", shared.join("abs")).unwrap();
+    match walk(&shared.join("abs").join("x"), euid()) {
+        Err(WalkError::Symlink { link: Some(info), .. }) => {
+            assert_eq!(info.resolved, Some(PathBuf::from("/tmp/x")));
+        }
+        other => panic!("{other:?}"),
+    }
+    if !trusted {
+        return;
+    }
+    // A dangling link in a trusted directory: followed, then refused.
+    symlink("missing/deeper", base.join("dangling")).unwrap();
+    match walk(&base.join("dangling").join("x"), euid()) {
+        Err(WalkError::Symlink { at, reason, link }) => {
+            assert_eq!(at, base.join("dangling"));
+            assert_eq!(reason, SymlinkReason::Dangling);
+            let link = link.unwrap();
+            assert_eq!(link.owner, euid());
+            assert_eq!(link.target, PathBuf::from("missing/deeper"));
+            assert_eq!(link.resolved, Some(base.join("missing").join("deeper").join("x")));
+        }
+        other => panic!("{other:?}"),
+    }
+    // A link refused below another link's target: the remaining components
+    // come from that link, so there is no resolution.
+    let real = base.join("real");
+    fs::create_dir(&real).unwrap();
+    set_mode(&real, 0o777);
+    symlink("elsewhere", real.join("inner")).unwrap();
+    symlink("real/inner/z", base.join("outer")).unwrap();
+    match walk(&base.join("outer"), euid()) {
+        Err(WalkError::Symlink { at, reason, link }) => {
+            assert_eq!(at, real.join("inner"));
+            assert_eq!(reason, SymlinkReason::WritableByOthers);
+            assert_eq!(link.unwrap().resolved, None);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn walk_symlink_reason_order() {
+    // First reason that applies: mount, then owner, then mode.
+    assert_eq!(
+        untrusted_reason(1001, 0o40777, false, 1000),
+        Some(SymlinkReason::UntrustedMount)
+    );
+    assert_eq!(
+        untrusted_reason(1001, 0o40777, true, 1000),
+        Some(SymlinkReason::UntrustedOwner)
+    );
+    assert_eq!(
+        untrusted_reason(0, 0o41777, true, 1000),
+        Some(SymlinkReason::WritableByOthers)
+    );
+    assert_eq!(untrusted_reason(1000, 0o40700, true, 1000), None);
+    assert_eq!(untrusted_reason(0, 0o40755, true, 1000), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn walk_dotdot_reopen_uses_o_path_for_search_only_parent() {
+    // `base/s` is search-only (`0311`); `s/a/up -> ../b`. The `..` reopen
+    // from `a` gets `EACCES` on the read open of `s` and must retry with
+    // `O_PATH`, then pass the identity check, and continue into `s/b`.
+    if euid() == 0 {
+        skipped_as_root();
+        return;
+    }
+    let (_tmp, base) = base();
+    let s = base.join("s");
+    let a = s.join("a");
+    let b = s.join("b");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    symlink("../b", a.join("up")).unwrap();
+    set_mode(&s, 0o311);
+    let retries = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let counter = std::rc::Rc::clone(&retries);
+    let guard = set_hook(move |point| {
+        if point == Hook::BeforePathRetry {
+            counter.set(counter.get() + 1);
+        }
+        Ok(())
+    });
+    let result = walk(&a.join("up").join("new"), euid());
+    drop(guard);
+    set_mode(&s, 0o700);
+    if !host_trusts(&base) {
+        assert!(matches!(result, Err(WalkError::Symlink { .. })), "{result:?}");
+        skipped_untrusted();
+        return;
+    }
+    let walked = result.unwrap();
+    assert_eq!(walked.physical, b);
+    assert_eq!(walked.deepest.id(), FileId::of(&fs::metadata(&b).unwrap()));
+    // One retry descending into `s`, one for the `..` reopen of `s`.
+    assert_eq!(retries.get(), 2);
 }

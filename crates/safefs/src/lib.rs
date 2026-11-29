@@ -15,12 +15,14 @@
 //! and whenever the link is dangling, the walk refuses. See [`fsat`] for the
 //! rules and the residual risks.
 //!
-//! Everything here is Unix only. On other platforms the crate is empty and
-//! callers keep their own path-based code.
+//! [`error`] exists on every platform. The walker, the mount check and the
+//! hooks are Unix only; on other platforms the crate holds no operations
+//! yet and callers keep their own path-based code.
 //!
 //! The crate contains no `unsafe` code: every system call goes through the
 //! safe API of `rustix`, and descriptors are owned as [`std::fs::File`].
 
+pub mod error;
 #[cfg(unix)]
 pub mod fsat;
 #[cfg(unix)]
