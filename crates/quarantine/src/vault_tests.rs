@@ -97,6 +97,20 @@ fn dir_info(uid: u32, mode: u32, mount_trusted: bool) -> DirInfo {
     }
 }
 
+/// Install a hook that records whether an add read its source; the stamp
+/// check after the open refuses before anything is read (design 14.2 item 6).
+fn watch_read() -> (prx_sd_safefs::hook::HookGuard, std::rc::Rc<std::cell::Cell<bool>>) {
+    let read = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&read);
+    let guard = set_hook(move |point| {
+        if point == Hook::AddAfterRead {
+            seen.set(true);
+        }
+        Ok(())
+    });
+    (guard, read)
+}
+
 /// Resets the free-space floor override when dropped.
 struct FloorOverride;
 
@@ -534,7 +548,10 @@ fn add_with_expected_stamp_refuses_replaced_file() {
     write(&base.join("x.new"), b"saved later");
     fs::rename(base.join("x.new"), &file).unwrap();
 
+    let (guard, read) = watch_read();
     let err = v.add(&file, "Test", AddOptions::new().expect(scanned)).unwrap_err();
+    drop(guard);
+    assert!(!read.get(), "refused before the file was read");
     assert_eq!(denial(&err), QuarantineDenied::SourceChanged { path: file.clone() });
     assert_eq!(fs::read(&file).unwrap(), b"saved later");
     assert!(v.list().unwrap().is_empty());
@@ -552,7 +569,10 @@ fn add_with_expected_stamp_refuses_rewritten_file() {
     write(&file, b"rewritten in place");
     assert_eq!(stamp(&file).ino, scanned.ino);
 
+    let (guard, read) = watch_read();
     let err = v.add(&file, "Test", AddOptions::new().expect(scanned)).unwrap_err();
+    drop(guard);
+    assert!(!read.get(), "refused before the file was read");
     assert_eq!(denial(&err), QuarantineDenied::SourceChanged { path: file.clone() });
     assert_eq!(fs::read(&file).unwrap(), b"rewritten in place");
     assert!(v.list().unwrap().is_empty());
