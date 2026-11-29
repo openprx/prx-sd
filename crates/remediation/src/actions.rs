@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use prx_sd_quarantine::{Quarantine, QuarantineDenied};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -33,6 +33,11 @@ impl RemediationEngine {
     /// * `audit_dir` - Directory for writing audit log files.
     #[allow(clippy::needless_pass_by_value)]
     pub fn new(policy: RemediationPolicy, quarantine: Arc<Quarantine>, audit_dir: PathBuf) -> Result<Self> {
+        // The blocklist is still written by path into this directory
+        // (pre-existing; follow-up for unit 1e-4). The audit log itself
+        // creates and opens it through descriptors (`AuditLogger::log`).
+        std::fs::create_dir_all(&audit_dir)
+            .with_context(|| format!("failed to create audit log dir: {}", audit_dir.display()))?;
         let audit = AuditLogger::new(audit_dir.clone())?;
         let blocklist_path = audit_dir.join("blocklist.txt");
         Ok(Self {

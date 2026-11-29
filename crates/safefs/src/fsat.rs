@@ -1258,6 +1258,23 @@ pub fn open_file_nofollow(dir: &Dir, name: &OsStr) -> Result<File, OpenFileError
     }
 }
 
+/// Open the entry `name` in `dir` for appending with `O_WRONLY | O_APPEND |
+/// O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`.
+///
+/// A symbolic link at the name is never followed; a FIFO without a reader
+/// fails at once instead of blocking. The caller checks the type, the link
+/// count and the owner on the returned descriptor before writing.
+pub fn open_append_nofollow(dir: &Dir, name: &OsStr) -> Result<File, OpenFileError> {
+    let flags =
+        OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(File::from(fd)),
+        Err(Errno::LOOP) => Err(OpenFileError::Symlink),
+        Err(Errno::NOENT) => Err(OpenFileError::Missing),
+        Err(e) => Err(OpenFileError::Io(e.into())),
+    }
+}
+
 /// `unlinkat(dir, name)` for a name that is not a directory.
 ///
 /// The caller decides beforehand, relative to the same `dir`, that the entry

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 prx-sd-quarantine = { workspace = true }
+prx-sd-safefs = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

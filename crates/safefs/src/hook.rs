@@ -56,6 +56,8 @@ pub enum Hook {
     /// `ops::remove_regular_file` checked the entry and is about to unlink
     /// it.
     RemoveBeforeUnlink,
+    /// A quarantine add opened and checked its source; nothing is read yet.
+    AddAfterOpen,
     /// A quarantine add read the whole source file from its descriptor;
     /// nothing is written to the vault yet.
     AddAfterRead,

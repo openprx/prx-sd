@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
@@ -30,41 +30,96 @@ pub struct AuditSummary {
     pub by_threat_level: HashMap<String, u64>,
 }
 
+/// Why an audit record was not written (P002 batch 1e-2b-1 audit MF-1).
+///
+/// Returned inside the error of [`AuditLogger::log`]; the record is skipped
+/// and nothing is written. Callers log the error and carry on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuditRefused {
+    /// The audit directory or the day file is a symbolic link, or a link on
+    /// the way is in a directory that is not trusted.
+    Symlink { path: PathBuf },
+    /// The audit directory or the day file is of another type (a FIFO, a
+    /// device, ...).
+    NotARegularFile { path: PathBuf },
+    /// The day file has more than one name.
+    HardLinked { path: PathBuf, links: u64 },
+    /// Running as root, the audit directory or the day file is not owned by
+    /// root.
+    ForeignOwner { path: PathBuf, uid: u32 },
+    /// A directory on the way changed while it was being opened.
+    Changed { path: PathBuf },
+}
+
+impl std::fmt::Display for AuditRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symlink { path } => write!(
+                f,
+                "audit record not written: symbolic link not followed: {}",
+                path.display()
+            ),
+            Self::NotARegularFile { path } => {
+                write!(
+                    f,
+                    "audit record not written: not a regular file or directory: {}",
+                    path.display()
+                )
+            }
+            Self::HardLinked { path, links } => {
+                write!(
+                    f,
+                    "audit record not written: the file has {links} names: {}",
+                    path.display()
+                )
+            }
+            Self::ForeignOwner { path, uid } => write!(
+                f,
+                "audit record not written: owned by uid {uid}, not by root: {}",
+                path.display()
+            ),
+            Self::Changed { path } => {
+                write!(
+                    f,
+                    "audit record not written: path changed while it was opened: {}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AuditRefused {}
+
 impl AuditLogger {
     /// Create a new audit logger writing to the given directory.
     ///
-    /// Creates the directory if it does not exist.
-    pub fn new(log_dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&log_dir)
-            .with_context(|| format!("failed to create audit log dir: {}", log_dir.display()))?;
+    /// Creates nothing: [`Self::log`] creates the directory when it writes
+    /// the first record.
+    #[allow(clippy::unnecessary_wraps)] // the signature callers use
+    pub const fn new(log_dir: PathBuf) -> Result<Self> {
         Ok(Self { log_dir })
     }
 
-    /// Write a threat audit record to the date-appropriate log file.
+    /// Append a threat audit record to `audit-YYYY-MM-DD.jsonl`.
     ///
-    /// Appends a single JSON line to `audit-YYYY-MM-DD.jsonl`.
+    /// On Unix the directory is reached with the descriptor walk of
+    /// `prx_sd_safefs` and the file is opened relative to it: the record is
+    /// never written through a symbolic link (at the audit directory, at the
+    /// day file, or in a directory on the way that is not trusted), never
+    /// into a file with more than one name or a file that is not regular,
+    /// and, as root, never into a directory or file not owned by root. In
+    /// those cases nothing is written and the error carries an
+    /// [`AuditRefused`]. A missing directory is created with mode `0700` and
+    /// a missing day file exclusively with mode `0600`.
     pub fn log(&self, record: &ThreatAuditRecord) -> Result<()> {
         let date = record.timestamp.format("%Y-%m-%d");
         let filename = format!("audit-{date}.jsonl");
-        let filepath = self.log_dir.join(filename);
-
-        let json_line = serde_json::to_string(record).context("failed to serialize audit record")?;
-
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&filepath)
-            .with_context(|| format!("failed to open audit log: {}", filepath.display()))?;
-
-        writeln!(file, "{json_line}")
-            .with_context(|| format!("failed to write to audit log: {}", filepath.display()))?;
-
-        tracing::debug!(
-            id = record.id.as_str(),
-            file = %filepath.display(),
-            "wrote audit record"
-        );
-
+        let mut line = serde_json::to_string(record).context("failed to serialize audit record")?;
+        line.push('\n');
+        append_guarded(&self.log_dir, &filename, line.as_bytes())?;
+        tracing::debug!(id = record.id.as_str(), file = ?self.log_dir.join(&filename), "wrote audit record");
         Ok(())
     }
 
@@ -199,6 +254,125 @@ impl AuditLogger {
     }
 }
 
+/// Append `bytes` to `name` in `log_dir` under the rules of
+/// [`AuditLogger::log`] (Unix).
+#[cfg(unix)]
+fn append_guarded(log_dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::MetadataExt;
+
+    use prx_sd_safefs::fsat::{self, CreatePolicy, EntryKind, OpenError, OpenFileError, WalkError};
+
+    let refused = |r: AuditRefused| anyhow::Error::new(r);
+    let euid = fsat::effective_uid();
+    let absolute =
+        std::path::absolute(log_dir).with_context(|| format!("failed to make path absolute: {}", log_dir.display()))?;
+    let (Some(parent), Some(dir_name)) = (absolute.parent(), absolute.file_name()) else {
+        return Err(refused(AuditRefused::NotARegularFile { path: absolute }));
+    };
+    let walked = fsat::walk(parent, euid).map_err(|e| match e {
+        WalkError::Symlink { at, .. } | WalkError::TooManyLinks { at } => refused(AuditRefused::Symlink { path: at }),
+        WalkError::NotADirectory { at } => refused(AuditRefused::NotARegularFile { path: at }),
+        WalkError::Changed { at } => refused(AuditRefused::Changed { path: at }),
+        other => anyhow::Error::new(other).context("failed to open audit log directory"),
+    })?;
+    let never = |_| false;
+    let policy = CreatePolicy::new(euid, &never);
+    let create_error = |e: fsat::CreateError| match e {
+        fsat::CreateError::Changed { at } => refused(AuditRefused::Changed { path: at }),
+        other => anyhow::Error::new(other).context("failed to create audit log directory"),
+    };
+    let parent_dir =
+        fsat::create_missing_dirs(walked.deepest, &walked.physical, &walked.missing, &policy).map_err(create_error)?;
+    let dir_path = parent_dir.physical().join(dir_name);
+    let kind = fsat::entry_kind(parent_dir.dir(), dir_name)
+        .with_context(|| format!("failed to inspect: {}", dir_path.display()))?;
+    let dir = match kind {
+        EntryKind::Missing => {
+            let base = parent_dir
+                .dir()
+                .try_clone()
+                .with_context(|| format!("failed to open: {}", parent_dir.physical().display()))?;
+            fsat::create_missing_dirs(base, parent_dir.physical(), &[dir_name.to_os_string()], &policy)
+                .map_err(create_error)?
+                .into_dir()
+        }
+        EntryKind::Directory => fsat::open_existing_dir(parent_dir.dir(), dir_name, euid).map_err(|e| match e {
+            OpenError::Changed => refused(AuditRefused::Changed { path: dir_path.clone() }),
+            OpenError::Io(source) => {
+                anyhow::Error::new(source).context(format!("failed to open: {}", dir_path.display()))
+            }
+        })?,
+        EntryKind::Symlink => return Err(refused(AuditRefused::Symlink { path: dir_path })),
+        EntryKind::RegularFile | EntryKind::Other => {
+            return Err(refused(AuditRefused::NotARegularFile { path: dir_path }));
+        }
+    };
+    if euid == 0 && dir.uid() != 0 {
+        return Err(refused(AuditRefused::ForeignOwner {
+            path: dir_path,
+            uid: dir.uid(),
+        }));
+    }
+
+    let name = OsStr::new(name);
+    let file_path = dir_path.join(name);
+    let file = match fsat::open_append_nofollow(&dir, name) {
+        Ok(f) => f,
+        Err(OpenFileError::Missing) => match fsat::create_file_exclusive(&dir, name) {
+            Ok(f) => f,
+            // Created by another writer in between: append to it.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => fsat::open_append_nofollow(&dir, name)
+                .map_err(|e| anyhow::anyhow!("failed to open audit log {}: {e}", file_path.display()))?,
+            Err(e) => {
+                return Err(
+                    anyhow::Error::new(e).context(format!("failed to create audit log: {}", file_path.display()))
+                );
+            }
+        },
+        Err(OpenFileError::Symlink) => return Err(refused(AuditRefused::Symlink { path: file_path })),
+        Err(OpenFileError::Io(e)) => {
+            return Err(anyhow::Error::new(e).context(format!("failed to open audit log: {}", file_path.display())));
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat audit log: {}", file_path.display()))?;
+    if !meta.is_file() {
+        return Err(refused(AuditRefused::NotARegularFile { path: file_path }));
+    }
+    if meta.nlink() != 1 {
+        return Err(refused(AuditRefused::HardLinked {
+            path: file_path,
+            links: meta.nlink(),
+        }));
+    }
+    if euid == 0 && meta.uid() != 0 {
+        return Err(refused(AuditRefused::ForeignOwner {
+            path: file_path,
+            uid: meta.uid(),
+        }));
+    }
+    (&file)
+        .write_all(bytes)
+        .with_context(|| format!("failed to write to audit log: {}", file_path.display()))
+}
+
+/// Path-based append on platforms without the descriptor walk (not hardened
+/// against junction or reparse-point swaps, P002 batch 1e design 2.8).
+#[cfg(not(unix))]
+fn append_guarded(log_dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(log_dir).with_context(|| format!("failed to create audit log dir: {}", log_dir.display()))?;
+    let path = log_dir.join(name);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("failed to open audit log: {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("failed to write to audit log: {}", path.display()))
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::items_after_statements)]
 mod tests {
@@ -225,13 +399,14 @@ mod tests {
     }
 
     #[test]
-    fn new_creates_log_directory() {
+    fn new_creates_nothing_and_log_creates_the_directory() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let log_dir = dir.path().join("audit_logs");
+        let logger = AuditLogger::new(log_dir.clone()).expect("create logger");
         assert!(!log_dir.exists());
-
-        let _logger = AuditLogger::new(log_dir.clone()).expect("create logger");
-        assert!(log_dir.exists());
+        logger
+            .log(&make_record("malicious", vec![], "2026-03-15"))
+            .expect("log");
         assert!(log_dir.is_dir());
     }
 
@@ -387,5 +562,175 @@ mod tests {
 
         let summary = logger.summary().expect("summary");
         assert_eq!(summary.total_threats, 2);
+    }
+
+    #[cfg(unix)]
+    mod guarded {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        use std::path::Path;
+
+        use super::*;
+
+        const DAY: &str = "2026-03-15";
+        const DAY_FILE: &str = "audit-2026-03-15.jsonl";
+
+        fn record() -> ThreatAuditRecord {
+            make_record("malicious", vec![], DAY)
+        }
+
+        fn refusal(result: Result<()>) -> AuditRefused {
+            let err = result.expect_err("the record must be skipped");
+            err.downcast_ref::<AuditRefused>()
+                .cloned()
+                .unwrap_or_else(|| panic!("expected an AuditRefused, got: {err:#}"))
+        }
+
+        fn base() -> (tempfile::TempDir, std::path::PathBuf) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().canonicalize().expect("canonicalize");
+            (tmp, path)
+        }
+
+        #[test]
+        fn audit_log_refuses_symlinked_day_file() {
+            let (_tmp, base) = base();
+            let audit = base.join("audit");
+            fs::create_dir(&audit).expect("mkdir");
+            let outside = base.join("victim.txt");
+            fs::write(&outside, b"original line\n").expect("write");
+            std::os::unix::fs::symlink(&outside, audit.join(DAY_FILE)).expect("symlink");
+            let logger = AuditLogger::new(audit.clone()).expect("logger");
+            assert_eq!(
+                refusal(logger.log(&record())),
+                AuditRefused::Symlink {
+                    path: audit.join(DAY_FILE)
+                }
+            );
+            assert_eq!(fs::read(&outside).expect("read"), b"original line\n");
+        }
+
+        #[test]
+        fn audit_log_refuses_symlinked_audit_dir() {
+            let (_tmp, base) = base();
+            let outside = base.join("outside");
+            fs::create_dir(&outside).expect("mkdir");
+            let audit = base.join("audit");
+            std::os::unix::fs::symlink(&outside, &audit).expect("symlink");
+            let logger = AuditLogger::new(audit.clone()).expect("logger");
+            assert_eq!(refusal(logger.log(&record())), AuditRefused::Symlink { path: audit });
+            assert_eq!(fs::read_dir(&outside).expect("read_dir").count(), 0);
+        }
+
+        #[test]
+        fn audit_log_refuses_hard_linked_day_file() {
+            let (_tmp, base) = base();
+            let audit = base.join("audit");
+            fs::create_dir(&audit).expect("mkdir");
+            let other = base.join("other.txt");
+            fs::write(&other, b"original line\n").expect("write");
+            fs::hard_link(&other, audit.join(DAY_FILE)).expect("hard link");
+            let logger = AuditLogger::new(audit.clone()).expect("logger");
+            assert_eq!(
+                refusal(logger.log(&record())),
+                AuditRefused::HardLinked {
+                    path: audit.join(DAY_FILE),
+                    links: 2
+                }
+            );
+            assert_eq!(fs::read(&other).expect("read"), b"original line\n");
+        }
+
+        fn mkfifo(path: &Path) {
+            nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+        }
+
+        #[test]
+        fn audit_log_fifo_day_file_returns_without_blocking() {
+            let (_tmp, base) = base();
+            let audit = base.join("audit");
+            fs::create_dir(&audit).expect("mkdir");
+            let fifo = audit.join(DAY_FILE);
+            mkfifo(&fifo);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (dir, path) = (audit, fifo.clone());
+            std::thread::spawn(move || {
+                let logger = AuditLogger::new(dir).expect("logger");
+                // No reader: the open fails at once.
+                let without_reader = logger.log(&record()).is_err();
+                // With a reader: opened, then refused as not a regular file,
+                // and nothing reaches the reader.
+                let mut reader = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(&path)
+                    .expect("open reader");
+                let with_reader = logger
+                    .log(&record())
+                    .err()
+                    .and_then(|e| e.downcast_ref::<AuditRefused>().cloned());
+                let mut buf = [0u8; 16];
+                let leaked = std::io::Read::read(&mut reader, &mut buf).unwrap_or(0);
+                let _ = tx.send((without_reader, with_reader, leaked));
+            });
+            let (without_reader, with_reader, leaked) = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("log blocked on a FIFO");
+            assert!(without_reader);
+            assert_eq!(with_reader, Some(AuditRefused::NotARegularFile { path: fifo.clone() }));
+            assert_eq!(leaked, 0, "nothing written into the FIFO");
+            assert!(fs::symlink_metadata(&fifo).expect("stat").file_type().is_fifo());
+        }
+
+        #[test]
+        fn audit_log_appends_in_normal_case() {
+            let (_tmp, base) = base();
+            let audit = base.join("data").join("audit");
+            let logger = AuditLogger::new(audit.clone()).expect("logger");
+            logger.log(&record()).expect("first record");
+            logger.log(&record()).expect("second record");
+            let text = fs::read_to_string(audit.join(DAY_FILE)).expect("read");
+            assert_eq!(text.lines().count(), 2);
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(audit.join(DAY_FILE)).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(fs::metadata(&audit).expect("stat").permissions().mode() & 0o777, 0o700);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "needs root"]
+        fn root_audit_log_refuses_foreign_owned_dir_and_file() {
+            assert_eq!(prx_sd_safefs::fsat::effective_uid(), 0, "run as root");
+            let (_tmp, base) = base();
+            // A data directory owned by an unprivileged user, as with a root
+            // daemon on a user's data directory.
+            let data = base.join("data");
+            fs::create_dir(&data).expect("mkdir");
+            std::os::unix::fs::chown(&data, Some(65534), Some(65534)).expect("chown");
+            let audit = data.join("audit");
+            fs::create_dir(&audit).expect("mkdir");
+            std::os::unix::fs::chown(&audit, Some(65534), Some(65534)).expect("chown");
+            let logger = AuditLogger::new(audit.clone()).expect("logger");
+            assert_eq!(
+                refusal(logger.log(&record())),
+                AuditRefused::ForeignOwner {
+                    path: audit.clone(),
+                    uid: 65534
+                }
+            );
+            assert!(!audit.join(DAY_FILE).exists());
+            // A root-owned directory with a day file owned by the user.
+            std::os::unix::fs::chown(&audit, Some(0), Some(0)).expect("chown");
+            fs::write(audit.join(DAY_FILE), b"").expect("write");
+            std::os::unix::fs::chown(audit.join(DAY_FILE), Some(65534), Some(65534)).expect("chown");
+            assert_eq!(
+                refusal(logger.log(&record())),
+                AuditRefused::ForeignOwner {
+                    path: audit.join(DAY_FILE),
+                    uid: 65534
+                }
+            );
+            assert_eq!(fs::read(audit.join(DAY_FILE)).expect("read"), b"");
+        }
     }
 }
