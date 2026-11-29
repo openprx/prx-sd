@@ -10,15 +10,6 @@ use std::path::{Path, PathBuf};
 use prx_sd_signatures::YaraEngine;
 use walkdir::WalkDir;
 
-/// Warnings accepted on purpose, as (file name, warning code). Every other
-/// YARA-X warning fails the test.
-///
-/// `cross_platform.yar` / `slow_pattern`: `XPlat_Base64_Payload` looks for a
-/// run of 200 base64 characters (`$long_b64`), which has no literal atom by
-/// nature. It is a fixed-length class so that a match never extends, and the
-/// rule only fires together with a decode call.
-const ALLOWED_WARNINGS: &[(&str, &str)] = &[("cross_platform.yar", "slow_pattern")];
-
 fn builtin_yara_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../signatures-db/yara")
 }
@@ -54,11 +45,11 @@ fn every_builtin_rule_file_compiles_on_its_own() {
             failures.push(format!("{}: {e}", path.display()));
             continue;
         }
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        // Every warning fails, slow_pattern included: patterns are searched
+        // before conditions are evaluated, so a pattern without a good atom
+        // costs scan time on every file whatever the condition says.
         for w in compiler.warnings() {
-            if !ALLOWED_WARNINGS.contains(&(file_name, w.code())) {
-                failures.push(format!("{}: warning: {w}", path.display()));
-            }
+            failures.push(format!("{}: warning: {w}", path.display()));
         }
         let rules = compiler.build();
         if rules.iter().len() == 0 {
