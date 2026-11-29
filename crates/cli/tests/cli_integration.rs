@@ -1349,6 +1349,35 @@ fn same_critical_rule_under_vendor_source_is_quarantined() {
 }
 
 #[test]
+fn auto_quarantine_leaves_file_matched_by_rule_in_invalid_directory_name() {
+    let long = "a".repeat(65);
+    for dir in ["My Rules", "eset ", "\u{435}set", long.as_str()] {
+        let data_dir = setup_data_dir_with_critical_rule_in(dir);
+        let dd = data_dir.path();
+        let marked = dd.join("marked.bin");
+        fs::write(&marked, CAPPED_MARKER).unwrap();
+        let results = scan_json(dd, &marked);
+        assert_eq!(results[0]["threat_level"], "Suspicious", "{dir:?}");
+        let d = capped_detection(&results);
+        assert_eq!(d["source"], "(unattributed)", "{dir:?}");
+        assert_eq!(d["severity"], "medium", "{dir:?}");
+        assert_eq!(d["capped"], true, "{dir:?}");
+        assert_eq!(d["uncapped_severity"], "critical", "{dir:?}");
+        sd_in(dd)
+            .args(["scan", "--auto-quarantine", marked.to_str().unwrap()])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("SUSPICIOUS"));
+        assert!(marked.exists(), "{dir:?}: must not be quarantined");
+        sd_in(dd)
+            .args(["quarantine", "list"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No quarantined files."));
+    }
+}
+
+#[test]
 fn info_shows_shipped_and_raised_caps() {
     let data_dir = setup_data_dir();
     let dd = data_dir.path();
@@ -1357,7 +1386,7 @@ fn info_shows_shipped_and_raised_caps() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "medium for yara-rules, icewater, signature-base, mixed, other sources",
+            "medium for yara-rules, icewater, signature-base, mixed, (unattributed), other sources",
         ))
         .stdout(predicate::str::contains("YARA severity caps:"))
         .stdout(predicate::str::contains("raised in config.json").not());

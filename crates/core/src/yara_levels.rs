@@ -41,7 +41,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 use prx_sd_signatures::YaraMatch;
-use prx_sd_signatures::yara::{RuleMetaValue, SOURCE_BUILTIN, SOURCE_LOCAL, SOURCE_MIXED, is_valid_source_name};
+use prx_sd_signatures::yara::{
+    RuleMetaValue, SOURCE_BUILTIN, SOURCE_LOCAL, SOURCE_MIXED, SOURCE_UNATTRIBUTED, is_valid_source_name,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -69,7 +71,8 @@ const fn shipped(key: &'static str, severity: Severity, reason: &'static str) ->
 }
 
 /// Default severity of a rule without usable metadata, per source (step 8).
-/// Sources not listed here, `local` and `mixed` get [`FALLBACK_DEFAULT`].
+/// Sources not listed here, `local`, `mixed` and `(unattributed)` get
+/// [`FALLBACK_DEFAULT`].
 pub const SOURCE_DEFAULTS: &[ShippedLevel] = &[
     // Owner decision O1 (recommended value): vendor-curated family rules
     // without a level field by convention.
@@ -155,6 +158,11 @@ pub const SOURCE_CAPS: &[ShippedCap] = &[
         SOURCE_MIXED,
         Some(Severity::Medium),
         "namespace fed by two sources; its rules cannot be attributed",
+    ),
+    cap(
+        SOURCE_UNATTRIBUTED,
+        Some(Severity::Medium),
+        "subdirectory whose name is not a valid source name, or unknown file",
     ),
     cap(
         SOURCE_BUILTIN,
@@ -505,16 +513,16 @@ impl YaraLevels {
             ));
         }
         for (name, entry) in sources.iter().take(MAX_USER_SOURCE_ENTRIES) {
-            if !is_valid_source_name(name) {
+            if name == SOURCE_MIXED || name == SOURCE_UNATTRIBUTED {
                 warnings.push(format!(
-                    "yara_levels.sources: key {} is not a source name; skipped",
+                    "yara_levels.sources.{}: {name} cannot be configured; use a rule override; skipped",
                     quote_key(name)
                 ));
                 continue;
             }
-            if name == SOURCE_MIXED {
+            if !is_valid_source_name(name) {
                 warnings.push(format!(
-                    "yara_levels.sources.{}: mixed cannot be configured; use a rule override; skipped",
+                    "yara_levels.sources: key {} is not a source name; skipped",
                     quote_key(name)
                 ));
                 continue;
@@ -1702,7 +1710,7 @@ mod tests {
     #[test]
     fn shipped_cap_applies_to_unknown_source_and_mixed() {
         let p = LevelPolicy::default();
-        for source in ["inquest", "my-rules", SOURCE_MIXED] {
+        for source in ["inquest", "my-rules", SOURCE_MIXED, SOURCE_UNATTRIBUTED] {
             for (meta, stated, _) in acting_meta() {
                 assert_eq!(
                     p.classify(&m(source, "f", "R", &meta)),
@@ -1713,6 +1721,7 @@ mod tests {
         }
         assert_eq!(shipped_cap("inquest"), Some(Severity::Medium));
         assert_eq!(shipped_cap(SOURCE_MIXED), Some(Severity::Medium));
+        assert_eq!(shipped_cap(SOURCE_UNATTRIBUTED), Some(Severity::Medium));
         // A source default above the cap (as a user sets it) is capped too;
         // `mixed` cannot be configured, so it is shown for an unknown source.
         let p = user(&json!({ "sources": { "inquest": { "default": "critical" } } }));
@@ -1780,7 +1789,7 @@ mod tests {
         );
         // Every cap row names a valid source, once.
         for (i, e) in SOURCE_CAPS.iter().enumerate() {
-            assert!(is_valid_source_name(e.key), "{}", e.key);
+            assert!(is_valid_source_name(e.key) || e.key == SOURCE_UNATTRIBUTED, "{}", e.key);
             assert!(!SOURCE_CAPS[..i].iter().any(|o| o.key == e.key), "{}", e.key);
         }
     }
@@ -1983,6 +1992,34 @@ mod tests {
     }
 
     #[test]
+    fn unattributed_is_capped_and_not_configurable() {
+        let (levels, warnings) = YaraLevels::from_config_value(&json!({
+            "sources": { "(unattributed)": { "max": "critical", "default": "high" } },
+            "rules": { "(unattributed):R": "critical", "Bare_Rule": "high" }
+        }));
+        assert!(levels.sources.is_empty());
+        assert_eq!(levels.rules.len(), 1, "{:?}", levels.rules);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("\"(unattributed)\"") && w.contains("use a rule override")),
+            "{warnings:?}"
+        );
+        let p = LevelPolicy::new(&levels);
+        // Capped like any unknown source.
+        assert_eq!(
+            p.classify(&m(SOURCE_UNATTRIBUTED, "f", "R", &[("severity", text("critical"))])),
+            shipped_capped(Severity::Medium, Severity::Critical)
+        );
+        // A bare rule key is the way to raise one of its rules.
+        assert_eq!(
+            classify(&p, &m(SOURCE_UNATTRIBUTED, "f", "Bare_Rule", &[])),
+            (Severity::High, LevelSource::UserOverride)
+        );
+    }
+
+    #[test]
     fn confidence_and_source_caps_take_the_lower() {
         // Both at medium: medium; the confidence cap came first, so the
         // rule's own level source stays.
@@ -2083,6 +2120,16 @@ mod tests {
             .filter(|c| c.shipped_max.is_some())
             .map(|c| c.source.as_str())
             .collect();
-        assert_eq!(capped, ["yara-rules", "icewater", "signature-base", "mixed", "*"]);
+        assert_eq!(
+            capped,
+            [
+                "yara-rules",
+                "icewater",
+                "signature-base",
+                "mixed",
+                "(unattributed)",
+                "*"
+            ]
+        );
     }
 }

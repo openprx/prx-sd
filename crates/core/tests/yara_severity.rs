@@ -197,6 +197,8 @@ fn shipped_caps_decide_by_source_directory_in_the_engine() {
         ),
         ("inquest/feed.yar", "Feed_Critical", "CAP_MARKER_FEED_41d2"),
         ("eset/family.yar", "Vendor_Critical", "CAP_MARKER_VENDOR_41d2"),
+        // A subdirectory whose name is not a valid source name.
+        ("My Rules/pack.yar", "Invalid_Dir_Critical", "CAP_MARKER_INVALID_41d2"),
         // O5: a downloaded built-in file held at medium.
         (
             "builtin/macos/macos_malware.yar",
@@ -226,6 +228,12 @@ fn shipped_caps_decide_by_source_directory_in_the_engine() {
             "CAP_MARKER_FEED_41d2",
             "inquest",
             "Feed_Critical",
+            LevelSource::ShippedOverride,
+        ),
+        (
+            "CAP_MARKER_INVALID_41d2",
+            "(unattributed)",
+            "Invalid_Dir_Critical",
             LevelSource::ShippedOverride,
         ),
     ] {

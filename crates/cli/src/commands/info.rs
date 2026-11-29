@@ -196,7 +196,7 @@ mod tests {
     fn cap_lines_show_the_shipped_caps() {
         assert_eq!(
             lines(&serde_json::json!({})),
-            ["medium for yara-rules, icewater, signature-base, mixed, other sources"]
+            ["medium for yara-rules, icewater, signature-base, mixed, (unattributed), other sources"]
         );
     }
 
@@ -214,7 +214,7 @@ mod tests {
         assert_eq!(
             out,
             [
-                "medium for yara-rules, icewater, signature-base, mixed, other sources",
+                "medium for yara-rules, icewater, signature-base, mixed, (unattributed), other sources",
                 "raised in config.json: yara-rules -> critical, inquest -> high",
                 "lowered in config.json: eset -> low",
                 "default above cap in config.json: icewater (default high, capped at medium); raise max to lift",

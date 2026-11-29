@@ -33,9 +33,18 @@ pub const MAX_META_TEXT_CHARS: usize = 256;
 /// Most metadata entries copied per match.
 pub const MAX_META_ENTRIES: usize = 16;
 
-/// Source reported for a rule file directly in the rules directory, or in a
-/// directory whose name is not a valid source name.
+/// Source reported for a rule file directly in the rules directory.
 pub const SOURCE_LOCAL: &str = "local";
+
+/// Source reported for a rule file that cannot be attributed to a valid
+/// source name.
+///
+/// That is a file in a subdirectory whose name is not a valid source name
+/// (not UTF-8, longer than 64 bytes, or with characters outside
+/// `[A-Za-z0-9._-]`), or a rule whose file is not known. It is itself not a
+/// valid source name, so it cannot collide with a directory and cannot be
+/// configured in `yara_levels`; the severity policy caps it.
+pub const SOURCE_UNATTRIBUTED: &str = "(unattributed)";
 
 /// Source reported for a namespace fed by rule files of more than one source.
 pub const SOURCE_MIXED: &str = "mixed";
@@ -47,7 +56,8 @@ pub const SOURCE_BUILTIN: &str = "builtin";
 /// are reported as [`SOURCE_BUILTIN`], like the downloaded `builtin/` copy.
 const BUILTIN_DIRS: &[&str] = &["test", "malware", "packer", "pua"];
 
-/// Longest source name kept; longer names are reported as [`SOURCE_LOCAL`].
+/// Longest source name kept; longer names are reported as
+/// [`SOURCE_UNATTRIBUTED`].
 const MAX_SOURCE_LEN: usize = 64;
 
 /// A metadata value of a matching rule.
@@ -87,23 +97,28 @@ pub struct YaraMatch {
     pub meta: Vec<(String, RuleMetaValue)>,
 }
 
-/// Source name of a rule file: the first path component of `rel_path` when
-/// the file sits in a subdirectory, [`SOURCE_LOCAL`] otherwise.
+/// Source name of a rule file: [`SOURCE_LOCAL`] for a file directly in the
+/// rules directory; otherwise the first path component of `rel_path` when it
+/// is a valid source name, else [`SOURCE_UNATTRIBUTED`].
 fn source_of(rel_path: &Path) -> String {
     let mut components = rel_path.components();
     let first = components.next();
     // A file directly in the rules directory has a single component.
     if components.next().is_none() {
-        return SOURCE_LOCAL.to_string();
+        return if matches!(first, Some(Component::Normal(_))) {
+            SOURCE_LOCAL.to_string()
+        } else {
+            SOURCE_UNATTRIBUTED.to_string()
+        };
     }
     let Some(Component::Normal(dir)) = first else {
-        return SOURCE_LOCAL.to_string();
+        return SOURCE_UNATTRIBUTED.to_string();
     };
     let Some(dir) = dir.to_str() else {
-        return SOURCE_LOCAL.to_string();
+        return SOURCE_UNATTRIBUTED.to_string();
     };
     if !is_valid_source_name(dir) {
-        return SOURCE_LOCAL.to_string();
+        return SOURCE_UNATTRIBUTED.to_string();
     }
     if BUILTIN_DIRS.contains(&dir) {
         return SOURCE_BUILTIN.to_string();
@@ -168,7 +183,7 @@ where
 /// Record that a file of `source` feeds `namespace`. Returns the warning to
 /// log when this makes the namespace `mixed`: once per namespace, because
 /// later files find it already mixed. Source names are validated (or
-/// `local`); the namespace is a file stem, quoted with escapes.
+/// reserved); the namespace is a file stem, quoted with escapes.
 fn record_namespace_source(
     namespace_sources: &mut HashMap<String, (String, String)>,
     namespace: &str,
@@ -266,7 +281,7 @@ impl YaraEngine {
             // their matches must still carry the file's source.
             let source_name = path
                 .strip_prefix(rules_dir)
-                .map_or_else(|_| SOURCE_LOCAL.to_string(), source_of);
+                .map_or_else(|_| SOURCE_UNATTRIBUTED.to_string(), source_of);
             if let Some(warning) = record_namespace_source(&mut namespace_sources, namespace, source_name) {
                 tracing::warn!("{warning}");
                 namespace_warnings.push(warning);
@@ -333,7 +348,7 @@ impl YaraEngine {
                     .namespace_sources
                     .get(namespace)
                     .cloned()
-                    .unwrap_or_else(|| (SOURCE_LOCAL.to_string(), namespace.to_string()));
+                    .unwrap_or_else(|| (SOURCE_UNATTRIBUTED.to_string(), namespace.to_string()));
                 YaraMatch {
                     name: rule.identifier().to_string(),
                     namespace: namespace.to_string(),
@@ -567,7 +582,7 @@ rule MetaRule {{
         assert_eq!(source_of_rule("R_elastic"), ("elastic".into(), "y".into()));
         assert_eq!(source_of_rule("R_top"), ("local".into(), "top".into()));
         assert_eq!(source_of_rule("R_packer"), ("builtin".into(), "common_packers".into()));
-        assert_eq!(source_of_rule("R_bad"), ("local".into(), "z".into()));
+        assert_eq!(source_of_rule("R_bad"), (SOURCE_UNATTRIBUTED.into(), "z".into()));
         assert_eq!(source_of_rule("R_test"), ("builtin".into(), "eicar".into()));
     }
 
@@ -581,7 +596,46 @@ rule MetaRule {{
         assert!(!is_valid_source_name("caf\u{e9}"));
         assert!(!is_valid_source_name(&"a".repeat(65)));
         assert!(is_valid_source_name(&"a".repeat(64)));
-        assert_eq!(source_of(Path::new(&format!("{}/x.yar", "a".repeat(65)))), "local");
+        assert_eq!(
+            source_of(Path::new(&format!("{}/x.yar", "a".repeat(65)))),
+            SOURCE_UNATTRIBUTED
+        );
+        // The reserved name cannot be a directory name.
+        assert!(!is_valid_source_name(SOURCE_UNATTRIBUTED));
+    }
+
+    #[test]
+    fn invalid_subdirectory_names_are_unattributed_not_local() {
+        let long = format!("{}/t.yar", "a".repeat(65));
+        for rel in [
+            "My Rules/t.yar",
+            "eset /t.yar",
+            "\u{435}set/t.yar",
+            long.as_str(),
+            "bad dir!/x/y.yar",
+        ] {
+            assert_eq!(source_of(Path::new(rel)), SOURCE_UNATTRIBUTED, "{rel:?}");
+        }
+        // Valid controls keep their names: case is kept, nested directories
+        // take the first component, embedded directories are `builtin`.
+        for (rel, source) in [
+            ("t.yar", SOURCE_LOCAL),
+            ("ESET/t.yar", "ESET"),
+            ("eset/t.yar", "eset"),
+            ("yara-rules/eset/t.yar", "yara-rules"),
+            ("eset/yara-rules/t.yar", "eset"),
+            ("malware/t.yar", SOURCE_BUILTIN),
+            (&"a".repeat(64), SOURCE_LOCAL),
+        ] {
+            assert_eq!(source_of(Path::new(rel)), source, "{rel:?}");
+        }
+        assert_eq!(
+            source_of(Path::new(&format!("{}/t.yar", "a".repeat(64)))),
+            "a".repeat(64)
+        );
+        // Not a plain relative path: never `local`.
+        assert_eq!(source_of(Path::new("/t.yar")), SOURCE_UNATTRIBUTED);
+        assert_eq!(source_of(Path::new("../t.yar")), SOURCE_UNATTRIBUTED);
     }
 
     #[test]
