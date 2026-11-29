@@ -28,7 +28,7 @@ fn setup() -> (tempfile::TempDir, Quarantine, QuarantineId) {
 #[allow(clippy::unwrap_used, clippy::panic)]
 fn denial(vault: &Quarantine, id: QuarantineId, to: &Path, overwrite: bool) -> RestoreDenied {
     let err = vault
-        .restore_with_options(id, to, RestoreOptions { overwrite })
+        .restore_with_options(id, to, RestoreOptions::new().overwrite(overwrite))
         .unwrap_err();
     err.downcast_ref::<RestoreDenied>()
         .cloned()
@@ -112,7 +112,9 @@ fn restore_rejects_dangling_symlink_ancestor() {
     let link = tmp.path().join("dangling");
     symlink(tmp.path().join("does-not-exist"), &link).unwrap();
     let reason = denial(&vault, id, &link.join("x").join("file.bin"), false);
-    assert_eq!(reason, RestoreDenied::Symlink { path: link });
+    // Refusals name the physical path of the link (macOS: `/private/var/...`).
+    let physical_link = tmp.path().canonicalize().unwrap().join("dangling");
+    assert_eq!(reason, RestoreDenied::Symlink { path: physical_link });
 }
 
 #[test]
@@ -124,7 +126,7 @@ fn restore_allows_name_that_only_shares_a_prefix() {
     let written = vault
         .restore_with_options(id, &target, RestoreOptions::default())
         .unwrap();
-    assert_eq!(fs::read(&written).unwrap(), PAYLOAD);
+    assert_eq!(fs::read(&written.path).unwrap(), PAYLOAD);
 }
 
 #[test]
@@ -135,7 +137,7 @@ fn restore_creates_missing_parents() {
         .restore_with_options(id, &target, RestoreOptions::default())
         .unwrap();
     assert_eq!(
-        written,
+        written.path,
         target.parent().unwrap().canonicalize().unwrap().join("file.bin")
     );
     assert_eq!(fs::read(&target).unwrap(), PAYLOAD);
@@ -157,7 +159,7 @@ fn restore_overwrites_existing_file_when_asked() {
     let target = tmp.path().join("existing.bin");
     fs::write(&target, b"old").unwrap();
     vault
-        .restore_with_options(id, &target, RestoreOptions { overwrite: true })
+        .restore_with_options(id, &target, RestoreOptions::new().overwrite(true))
         .unwrap();
     assert_eq!(fs::read(&target).unwrap(), PAYLOAD);
     // No temporary file left behind.

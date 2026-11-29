@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::target::{self, RestoreOptions};
+#[cfg(unix)]
+use crate::target;
+use crate::target::{RestoreOptions, RestoreReport};
 
 /// Unique identifier for a quarantined file.
 pub type QuarantineId = Uuid;
@@ -148,42 +150,59 @@ impl Quarantine {
     ///
     /// Decrypts the file and writes it to `to`, creating missing parent
     /// directories. The quarantine entry is **not** removed; call
-    /// [`Self::delete`] separately if desired. Returns the resolved path the
-    /// file was written to.
+    /// [`Self::delete`] separately if desired. Returns what was written, with
+    /// the physical path of the restored file.
     ///
-    /// The target is validated before anything is decrypted or created; a
-    /// refusal is a [`crate::RestoreDenied`] inside the returned error:
+    /// On Unix the target is resolved once, from `/`, one component at a
+    /// time with directory descriptors, before anything is decrypted or
+    /// created; a refusal is a [`crate::RestoreDenied`] inside the returned
+    /// error:
     /// - relative paths and paths containing `..` components are rejected;
-    /// - the nearest existing ancestor is canonicalised and the result compared
-    ///   with the system deny list by path components;
+    /// - a symbolic link on the path is followed only in a directory owned by
+    ///   root or the caller, not writable by others, on a file system whose
+    ///   ownership is trusted; elsewhere, and when dangling, it is refused;
+    /// - the path as requested, every directory the walk opened (by identity)
+    ///   and the physical path are checked against the system deny list;
     /// - an existing symbolic link or non-regular file at the target is
     ///   refused, and an existing regular file unless `options.overwrite`.
     ///
-    /// The write never follows a symbolic link at the target, and nothing is
-    /// written into a created file that has more than one link. The parent is
-    /// resolved by path, so a parent swapped with a symbolic link at the right
-    /// moments can still make the file land in another directory; P002 batch
-    /// 1e closes this with directory-descriptor based access.
-    pub fn restore_with_options(&self, id: QuarantineId, to: &Path, options: RestoreOptions) -> Result<PathBuf> {
-        let resolved = target::resolve(to, options)?;
+    /// Every create, write and rename then acts relative to the directory
+    /// descriptors of that walk: missing directories are created with mode
+    /// `0700`, the file exclusively with mode `0600`, owned by the restoring
+    /// process. A change detected while writing returns
+    /// [`crate::RestoreDenied::TargetChanged`] after removing only what this
+    /// call created. On other platforms every restore is refused with
+    /// [`crate::RestoreDenied::UnsupportedPlatform`].
+    pub fn restore_with_options(&self, id: QuarantineId, to: &Path, options: RestoreOptions) -> Result<RestoreReport> {
+        #[cfg(unix)]
+        {
+            let request = target::Request {
+                euid: prx_sd_safefs::fsat::effective_uid(),
+                deny: crate::deny::deny_list(),
+                overwrite: options.overwrite,
+            };
+            let resolved = target::resolve(to, &request)?;
 
-        let meta = self.load_meta(id)?;
+            let meta = self.load_meta(id)?;
+            let encrypted_path = self.vault_dir.join(format!("{id}.enc"));
+            let ciphertext = fs::read(&encrypted_path)
+                .with_context(|| format!("failed to read encrypted file: {}", encrypted_path.display()))?;
+            let nonce = Nonce::from(meta.nonce);
+            let cipher = Aes256Gcm::new_from_slice(&self.key).context("failed to create AES-256-GCM cipher")?;
+            let plaintext = cipher
+                .decrypt(&nonce, ciphertext.as_ref())
+                .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
 
-        let encrypted_path = self.vault_dir.join(format!("{id}.enc"));
-        let ciphertext = fs::read(&encrypted_path)
-            .with_context(|| format!("failed to read encrypted file: {}", encrypted_path.display()))?;
-
-        let nonce = Nonce::from(meta.nonce);
-        let cipher = Aes256Gcm::new_from_slice(&self.key).context("failed to create AES-256-GCM cipher")?;
-        let plaintext = cipher
-            .decrypt(&nonce, ciphertext.as_ref())
-            .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
-
-        target::write(&resolved, &plaintext)?;
-
-        let restored = resolved.path().to_path_buf();
-        tracing::info!(id = %id, to = %restored.display(), "file restored from quarantine");
-        Ok(restored)
+            tracing::debug!(id = %id, to = %resolved.path().display(), "restoring from quarantine");
+            let report = target::write(resolved, &plaintext)?;
+            tracing::info!(id = %id, to = %report.path.display(), "file restored from quarantine");
+            Ok(report)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (id, options);
+            Err(crate::path_fallback::restore_refused(to))
+        }
     }
 
     /// Permanently delete a quarantined file and its metadata.

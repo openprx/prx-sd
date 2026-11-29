@@ -285,8 +285,9 @@ fn restore_blocking(dir: &Path, id: QuarantineId, target: RestoreTarget, overwri
         RestoreTarget::Path(path) => path,
     };
     let restored = vault
-        .restore_with_options(id.0, &requested, RestoreOptions { overwrite })
-        .map_err(|e| map_restore_error(&e, &requested))?;
+        .restore_with_options(id.0, &requested, RestoreOptions::new().overwrite(overwrite))
+        .map_err(|e| map_restore_error(&e, &requested))?
+        .path;
     vault.delete(id.0).map_err(|e| SdkError::Io {
         context: format!(
             "restored to {} but failed to remove quarantine entry {id}; a copy is still in the vault",
