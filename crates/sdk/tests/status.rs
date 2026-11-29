@@ -228,6 +228,103 @@ async fn dashboard_survives_unreadable_pid_file() {
     fs::set_permissions(&pid_file, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+/// The PID file is read like any file a user other than the caller may
+/// control (the TUI polls it every 5 s, possibly as root): a FIFO is not
+/// opened and the call returns at once, a symbolic link is not followed and
+/// its target's content does not appear, an oversize file is rejected before
+/// it is read; a regular PID file still works.
+#[cfg(unix)]
+#[tokio::test]
+async fn service_status_pid_file_refuses_fifo_symlink_and_oversize() {
+    use prx_sd_sdk::{Refusal, SdkError};
+
+    let (_tmp, sdk) = common::sdk();
+    let pid_file = sdk.data_paths().pid_file.as_path().to_path_buf();
+    let deadline = std::time::Duration::from_secs(5);
+
+    // FIFO with no writer: returns at once, refused.
+    nix::unistd::mkfifo(&pid_file, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
+    let err = tokio::time::timeout(deadline, sdk.service_status())
+        .await
+        .expect("service_status blocked on a FIFO")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::Refused {
+                reason: Refusal::NotARegularFile,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    fs::remove_file(&pid_file).unwrap();
+
+    // Symbolic link to a file holding a live PID: not followed.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("other.pid");
+    let pid = std::process::id().to_string();
+    fs::write(&target, &pid).unwrap();
+    std::os::unix::fs::symlink(&target, &pid_file).unwrap();
+    let err = tokio::time::timeout(deadline, sdk.service_status())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::Refused {
+                reason: Refusal::Symlink,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(!format!("{err:?} {err}").contains(&pid), "{err:?}");
+    // Symbolic link to /dev/zero: refused without reading.
+    fs::remove_file(&pid_file).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &pid_file).unwrap();
+    let err = tokio::time::timeout(deadline, sdk.service_status())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::Refused {
+                reason: Refusal::Symlink,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    fs::remove_file(&pid_file).unwrap();
+
+    // Oversize (sparse, 1 GiB): rejected from the metadata, at once.
+    let file = fs::File::create(&pid_file).unwrap();
+    file.set_len(1 << 30).unwrap();
+    drop(file);
+    let err = tokio::time::timeout(deadline, sdk.service_status())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, SdkError::Corrupt { .. }), "{err:?}");
+    // 65 bytes is already too large; the dashboard degrades to NotDetected.
+    fs::write(&pid_file, format!("{pid:>65}")).unwrap();
+    assert!(matches!(
+        sdk.service_status().await.unwrap_err(),
+        SdkError::Corrupt { .. }
+    ));
+    assert_eq!(sdk.dashboard().await.unwrap().service.state, ServiceState::NotDetected);
+
+    // A regular PID file still works.
+    fs::write(&pid_file, format!("{pid}\n")).unwrap();
+    assert!(matches!(
+        sdk.service_status().await.unwrap().state,
+        ServiceState::Running { .. }
+    ));
+}
+
 #[tokio::test]
 async fn engine_info_reports_rules_commit_and_database() {
     let (_tmp, sdk) = common::sdk();

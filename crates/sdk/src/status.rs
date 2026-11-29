@@ -10,7 +10,7 @@ use prx_sd_remediation::{PersistenceType, RemediationAction, RemediationResult, 
 use prx_sd_signatures::SignatureDatabase;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Operation, SdkError};
+use crate::error::{Operation, Refusal, SdkError};
 use crate::path::SdkPath;
 use crate::privilege::{Privilege, can_write};
 use crate::quarantine::{QuarantineStats, stats_if_exists};
@@ -337,23 +337,117 @@ fn process_alive(pid: u32) -> bool {
     matches!(kill(Pid::from_raw(raw), None), Ok(()) | Err(Errno::EPERM))
 }
 
+/// Largest PID file accepted. A PID is at most ten decimal digits; 64 bytes
+/// leaves room for a newline and surrounding whitespace, and anything longer
+/// is not a PID file this crate understands.
+const PID_FILE_MAX: u64 = 64;
+
+/// Read a small regular file in the data directory, which a user other than
+/// the caller may control (the TUI polls the PID file every 5 s, possibly as
+/// root). The last component is never followed if it is a symbolic link,
+/// nothing but a regular file is opened in a way that can block or have a
+/// side effect (FIFO, device, terminal), and type and size are checked on
+/// the opened descriptor before any read. `Ok(None)` when the file does not
+/// exist. Returns the bytes and the descriptor's metadata.
+///
+/// Local stand-in for `prx_sd_safefs::ops::read_regular_file` (plan batch
+/// 1e-4), which replaces it and the TUI's `prefs::read_bounded`.
+fn read_small_regular_file(
+    path: &Path,
+    max: u64,
+    what: &'static str,
+) -> Result<Option<(Vec<u8>, fs::Metadata)>, SdkError> {
+    // Look before opening, so that a FIFO or device already in place is
+    // never opened at all.
+    match fs::symlink_metadata(path) {
+        Ok(meta) => check_small_regular(path, &meta, max, what)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(read_error(path, e)),
+    }
+    // The name may have been replaced since: the open and the descriptor
+    // checks hold on their own.
+    read_opened_small_regular(path, max, what)
+}
+
+fn read_error(path: &Path, e: io::Error) -> SdkError {
+    SdkError::io("failed to read file", e, Operation::ReadDataDir, Some(path))
+}
+
+/// Reject anything but a regular file of at most `max` bytes.
+fn check_small_regular(path: &Path, meta: &fs::Metadata, max: u64, what: &'static str) -> Result<(), SdkError> {
+    let refused = |reason| SdkError::Refused {
+        reason,
+        path: Some(SdkPath::from(path)),
+    };
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        Err(refused(Refusal::Symlink))
+    } else if !kind.is_file() {
+        Err(refused(Refusal::NotARegularFile))
+    } else if meta.len() > max {
+        Err(too_large(max, what))
+    } else {
+        Ok(())
+    }
+}
+
+fn too_large(max: u64, what: &'static str) -> SdkError {
+    SdkError::Corrupt {
+        what,
+        detail: format!("larger than {max} bytes"),
+    }
+}
+
+/// Open with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` (Unix), check type and
+/// size with `fstat`, then read at most `max + 1` bytes.
+fn read_opened_small_regular(
+    path: &Path,
+    max: u64,
+    what: &'static str,
+) -> Result<Option<(Vec<u8>, fs::Metadata)>, SdkError> {
+    use std::io::Read as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) => {
+            return Err(SdkError::Refused {
+                reason: Refusal::Symlink,
+                path: Some(SdkPath::from(path)),
+            });
+        }
+        Err(e) => return Err(read_error(path, e)),
+    };
+    let meta = file.metadata().map_err(|e| read_error(path, e))?;
+    check_small_regular(path, &meta, max, what)?;
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| read_error(path, e))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+        return Err(too_large(max, what));
+    }
+    Ok(Some((bytes, meta)))
+}
+
 fn read_service_status(pid_file: &Path) -> Result<ServiceStatus, SdkError> {
     let status = |state| ServiceStatus {
         pid_file: SdkPath::from(pid_file),
         state,
     };
-    let text = match fs::read_to_string(pid_file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(status(ServiceState::NotDetected)),
-        Err(e) => {
-            return Err(SdkError::io(
-                "failed to read PID file",
-                e,
-                Operation::ReadDataDir,
-                Some(pid_file),
-            ));
-        }
+    let Some((bytes, meta)) = read_small_regular_file(pid_file, PID_FILE_MAX, "PID file")? else {
+        return Ok(status(ServiceState::NotDetected));
     };
+    let text = String::from_utf8_lossy(&bytes);
     // PID 0 and values beyond i32 would address process groups or nothing.
     let pid = match text.trim().parse::<u32>() {
         Ok(pid) if pid > 0 && i32::try_from(pid).is_ok() => pid,
@@ -365,10 +459,7 @@ fn read_service_status(pid_file: &Path) -> Result<ServiceStatus, SdkError> {
     #[cfg(unix)]
     {
         if process_alive(pid) {
-            let since = fs::metadata(pid_file)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(DateTime::<Utc>::from);
+            let since = meta.modified().ok().map(DateTime::<Utc>::from);
             Ok(status(ServiceState::Running { pid, since }))
         } else {
             Ok(status(ServiceState::StalePidFile { pid }))
@@ -377,7 +468,7 @@ fn read_service_status(pid_file: &Path) -> Result<ServiceStatus, SdkError> {
     #[cfg(not(unix))]
     {
         // No liveness check on this platform in this version.
-        let _ = pid;
+        let _ = (pid, meta);
         Ok(status(ServiceState::NotDetected))
     }
 }
@@ -634,6 +725,89 @@ impl Sdk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run `f` on a thread; fail if it does not return within 5 s.
+    #[cfg(unix)]
+    fn within_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("did not return in time (blocked)")
+    }
+
+    /// The open never follows a symbolic link (the name may be swapped for a
+    /// link after the `lstat`).
+    #[cfg(unix)]
+    #[test]
+    fn small_regular_open_refuses_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"123").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = read_opened_small_regular(&link, PID_FILE_MAX, "PID file").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SdkError::Refused {
+                    reason: Refusal::Symlink,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// The open does not block on a FIFO, and the descriptor check rejects
+    /// it, and a directory, before any read.
+    #[cfg(unix)]
+    #[test]
+    fn small_regular_open_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
+        let result = within_timeout(move || read_opened_small_regular(&fifo, PID_FILE_MAX, "PID file"));
+        assert!(
+            matches!(
+                result,
+                Err(SdkError::Refused {
+                    reason: Refusal::NotARegularFile,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        let result = read_opened_small_regular(dir.path(), PID_FILE_MAX, "PID file");
+        assert!(
+            matches!(
+                result,
+                Err(SdkError::Refused {
+                    reason: Refusal::NotARegularFile,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// The size is checked on the metadata, before anything is read.
+    #[test]
+    fn small_regular_size_checked_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pid");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(PID_FILE_MAX + 1).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert!(matches!(
+            check_small_regular(&path, &meta, PID_FILE_MAX, "PID file"),
+            Err(SdkError::Corrupt { .. })
+        ));
+        file.set_len(PID_FILE_MAX).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert!(check_small_regular(&path, &meta, PID_FILE_MAX, "PID file").is_ok());
+    }
 
     #[test]
     fn verdict_from_audit_level_is_case_insensitive() {
