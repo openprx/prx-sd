@@ -59,9 +59,20 @@ fn build_config(data_dir: &Path) -> ScanConfig {
     config
 }
 
-/// Whether the daemon quarantines a scanned file on its own.
-fn should_auto_quarantine(auto_quarantine: bool, result: &prx_sd_core::ScanResult) -> bool {
-    auto_quarantine && result.permits_automatic_action()
+/// Auto-quarantine step of the daemon: quarantine `path` when the policy is
+/// on and the result permits an automatic action. Returns whether it tried.
+fn auto_quarantine_if_permitted(
+    auto_quarantine: bool,
+    result: &prx_sd_core::ScanResult,
+    path: &Path,
+    threat_name: &str,
+    data_dir: &Path,
+) -> bool {
+    if !(auto_quarantine && result.permits_automatic_action()) {
+        return false;
+    }
+    quarantine_threat(path, threat_name, data_dir);
+    true
 }
 
 /// Write PID file to data_dir/prx-sd.pid.
@@ -537,9 +548,13 @@ pub async fn run(
                                 );
 
                                 // Auto-quarantine if policy says so and the result permits it.
-                                if should_auto_quarantine(auto_quarantine, &result) {
-                                    quarantine_threat(file_path, threat_name, &data_dir_owned);
-                                }
+                                auto_quarantine_if_permitted(
+                                    auto_quarantine,
+                                    &result,
+                                    file_path,
+                                    threat_name,
+                                    &data_dir_owned,
+                                );
                             }
                         }
                         Err(e) => {
@@ -795,18 +810,41 @@ impl prx_sd_realtime::ebpf::ActionExecutor for SdActionExecutor {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
-    use prx_sd_core::{DetectionType, ScanResult, ThreatLevel};
-
-    fn result(level: ThreatLevel) -> ScanResult {
-        ScanResult::detected("/f", level, DetectionType::YaraRule, "R", vec![], 0)
-    }
+    use prx_sd_core::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
 
     #[test]
-    fn auto_quarantine_only_where_the_result_permits_it() {
-        assert!(!should_auto_quarantine(true, &ScanResult::clean("/f", 0)));
-        assert!(!should_auto_quarantine(true, &result(ThreatLevel::Suspicious)));
-        assert!(should_auto_quarantine(true, &result(ThreatLevel::Malicious)));
-        assert!(!should_auto_quarantine(false, &result(ThreatLevel::Malicious)));
+    fn daemon_auto_quarantine_acts_only_where_the_gate_permits() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = Detection::new(DetectionType::YaraRule, Severity::Info, LevelSource::RuleSeverity, "P");
+        let cases = [
+            ("info.bin", ScanResult::clean("/x", 0).with_detection(info), true, true),
+            (
+                "suspicious.bin",
+                ScanResult::detected("/x", ThreatLevel::Suspicious, DetectionType::YaraRule, "S", vec![], 0),
+                true,
+                true,
+            ),
+            (
+                "malicious_policy_off.bin",
+                ScanResult::detected("/x", ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0),
+                false,
+                true,
+            ),
+            (
+                "malicious.bin",
+                ScanResult::detected("/x", ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0),
+                true,
+                false,
+            ),
+        ];
+        for (name, result, policy, stays) in cases {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"inert test content").unwrap();
+            let tried = auto_quarantine_if_permitted(policy, &result, &path, "T", dir.path());
+            assert_eq!(tried, !stays, "{name}");
+            assert_eq!(path.exists(), stays, "{name}");
+        }
     }
 }

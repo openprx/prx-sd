@@ -47,6 +47,40 @@ fn quarantine_file(path: &Path, threat_name: &str, data_dir: &Path) -> Result<()
     Ok(())
 }
 
+/// `--auto-quarantine`: quarantine the results that permit an automatic
+/// action ([`ScanResult::permits_automatic_action`]) and return the paths
+/// that were quarantined.
+fn quarantine_permitted(results: &[ScanResult], data_dir: &Path) -> Vec<PathBuf> {
+    let threats: Vec<&ScanResult> = results.iter().filter(|r| r.permits_automatic_action()).collect();
+    let mut quarantined = Vec::new();
+    if threats.is_empty() {
+        return quarantined;
+    }
+    println!(
+        "\n{} quarantining {} malicious file(s)...",
+        ">>>".yellow().bold(),
+        threats.len()
+    );
+    for r in threats {
+        let threat_name = r.threat_name.as_deref().unwrap_or("Unknown");
+        match quarantine_file(&r.path, threat_name, data_dir) {
+            Ok(()) => {
+                println!("  {} {}", "Quarantined:".red().bold(), r.path.display());
+                quarantined.push(r.path.clone());
+            }
+            Err(e) => {
+                eprintln!(
+                    "  {} failed to quarantine {}: {}",
+                    "Error:".red().bold(),
+                    r.path.display(),
+                    e
+                );
+            }
+        }
+    }
+    quarantined
+}
+
 /// Run remediation for detected threats.
 async fn remediate_threats(results: &[ScanResult], data_dir: &Path) -> Result<()> {
     let threats: Vec<&ScanResult> = results
@@ -262,32 +296,56 @@ pub async fn run(
             eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold());
         }
     } else if auto_quarantine {
-        let threats = super::automatic_action_targets(&results);
-
-        if !threats.is_empty() {
-            println!(
-                "\n{} quarantining {} malicious file(s)...",
-                ">>>".yellow().bold(),
-                threats.len()
-            );
-            for r in threats {
-                let threat_name = r.threat_name.as_deref().unwrap_or("Unknown");
-                match quarantine_file(&r.path, threat_name, data_dir) {
-                    Ok(()) => {
-                        println!("  {} {}", "Quarantined:".red().bold(), r.path.display());
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "  {} failed to quarantine {}: {}",
-                            "Error:".red().bold(),
-                            r.path.display(),
-                            e
-                        );
-                    }
-                }
-            }
-        }
+        quarantine_permitted(&results, data_dir);
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    use prx_sd_core::{Detection, DetectionType, LevelSource, Severity, ThreatLevel};
+
+    /// Three files on disk and their results: info-only (Clean), Suspicious,
+    /// Malicious.
+    fn three_results(dir: &Path) -> Vec<ScanResult> {
+        let mk = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"inert test content").unwrap();
+            p
+        };
+        let info = Detection::new(DetectionType::YaraRule, Severity::Info, LevelSource::RuleSeverity, "P");
+        vec![
+            ScanResult::clean(mk("info.bin"), 0).with_detection(info),
+            ScanResult::detected(
+                mk("suspicious.bin"),
+                ThreatLevel::Suspicious,
+                DetectionType::YaraRule,
+                "S",
+                vec![],
+                0,
+            ),
+            ScanResult::detected(
+                mk("malicious.bin"),
+                ThreatLevel::Malicious,
+                DetectionType::YaraRule,
+                "M",
+                vec![],
+                0,
+            ),
+        ]
+    }
+
+    #[test]
+    fn scan_auto_quarantine_quarantines_only_what_the_gate_permits() {
+        let dir = tempfile::tempdir().unwrap();
+        let results = three_results(dir.path());
+        let done = quarantine_permitted(&results, dir.path());
+        assert_eq!(done, [dir.path().join("malicious.bin")]);
+        assert!(dir.path().join("info.bin").exists());
+        assert!(dir.path().join("suspicious.bin").exists());
+        assert!(!dir.path().join("malicious.bin").exists());
+    }
 }

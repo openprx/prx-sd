@@ -294,12 +294,19 @@ impl ScanResult {
         self.threat_level != ThreatLevel::Clean
     }
 
-    /// True when an automatic action (quarantine, block, delete, remediation
-    /// beyond reporting) may run for this result without asking the user.
+    /// True when an automatic action (quarantine, block, delete) may run for
+    /// this result without asking the user.
     ///
-    /// Every automatic action on a scan verdict goes through this function.
     /// Today it holds for `Malicious` only, so info rules (Clean) and low or
     /// medium rules (Suspicious) never act on their own.
+    ///
+    /// Used by `sd scan` and `sd scan-usb` `--auto-quarantine`, the daemon's
+    /// auto-quarantine and the `sd monitor --block` deletion on the notify
+    /// path. Not used by `sd scan --remediate`: it passes the verdict word to
+    /// the remediation policy (`remediation_policy.json`), whose default runs
+    /// kill, quarantine, persistence clean-up and blocklisting on Malicious and
+    /// only reports Suspicious. Not used by eBPF policy actions or fanotify
+    /// pre-execution blocking, which do not act on scan verdicts.
     pub fn permits_automatic_action(&self) -> bool {
         self.threat_level == ThreatLevel::Malicious
     }

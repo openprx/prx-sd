@@ -27,7 +27,7 @@ pub mod webhook;
 
 use std::path::Path;
 
-use prx_sd_core::{ScanConfig, ScanResult, YaraLevels};
+use prx_sd_core::{ScanConfig, YaraLevels};
 
 /// Read `config.json` in `data_dir` as JSON. `None` when it is absent or not
 /// valid JSON.
@@ -49,29 +49,10 @@ pub fn apply_yara_levels(config: &mut ScanConfig, doc: Option<&serde_json::Value
     config.yara_levels = levels;
 }
 
-/// The results an automatic action (quarantine, block) may act on without
-/// asking: those for which [`ScanResult::permits_automatic_action`] holds.
-pub fn automatic_action_targets(results: &[ScanResult]) -> Vec<&ScanResult> {
-    results.iter().filter(|r| r.permits_automatic_action()).collect()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
-    use prx_sd_core::{DetectionType, ThreatLevel};
-
-    #[test]
-    fn automatic_action_targets_are_malicious_only() {
-        let results = vec![
-            ScanResult::clean("/c", 0),
-            ScanResult::detected("/s", ThreatLevel::Suspicious, DetectionType::YaraRule, "S", vec![], 0),
-            ScanResult::detected("/m", ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0),
-        ];
-        let targets = automatic_action_targets(&results);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].path, Path::new("/m"));
-    }
 
     #[test]
     fn yara_levels_read_from_config_json() {

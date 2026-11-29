@@ -64,9 +64,22 @@ fn build_config(data_dir: &Path) -> ScanConfig {
     config
 }
 
-/// Whether `--block` removes a scanned file on its own (notify path).
-fn should_block(block_mode: bool, result: &prx_sd_core::ScanResult) -> bool {
-    block_mode && result.permits_automatic_action()
+/// `--block` on the notify path: remove `path` when block mode is on and the
+/// result permits an automatic action. Returns whether it tried.
+fn block_if_permitted(block_mode: bool, result: &prx_sd_core::ScanResult, path: &Path) -> bool {
+    if !(block_mode && result.permits_automatic_action()) {
+        return false;
+    }
+    println!("  {} blocking access to {}", "BLOCKED:".red().bold(), path.display());
+    // Best-effort removal -- true blocking requires fanotify.
+    if let Err(e) = std::fs::remove_file(path) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %e,
+            "could not remove malicious file"
+        );
+    }
+    true
 }
 
 pub async fn run(
@@ -298,22 +311,8 @@ pub async fn run(
                                 threat_info,
                             );
 
-                            // In block mode, attempt to remove files whose result permits it.
-                            if should_block(block_mode, &result) {
-                                println!(
-                                    "  {} blocking access to {}",
-                                    "BLOCKED:".red().bold(),
-                                    file_path.display()
-                                );
-                                // Best-effort removal -- true blocking requires fanotify.
-                                if let Err(e) = std::fs::remove_file(file_path) {
-                                    tracing::warn!(
-                                        path = %file_path.display(),
-                                        error = %e,
-                                        "could not remove malicious file"
-                                    );
-                                }
-                            }
+                            // In block mode, remove files whose result permits it.
+                            block_if_permitted(block_mode, &result, file_path);
                         }
                         Err(e) => {
                             tracing::debug!(
@@ -557,18 +556,31 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
-    use prx_sd_core::{DetectionType, ScanResult, ThreatLevel};
-
-    fn result(level: ThreatLevel) -> ScanResult {
-        ScanResult::detected("/f", level, DetectionType::YaraRule, "R", vec![], 0)
-    }
+    use prx_sd_core::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
 
     #[test]
-    fn block_only_where_the_result_permits_it() {
-        assert!(!should_block(true, &ScanResult::clean("/f", 0)));
-        assert!(!should_block(true, &result(ThreatLevel::Suspicious)));
-        assert!(should_block(true, &result(ThreatLevel::Malicious)));
-        assert!(!should_block(false, &result(ThreatLevel::Malicious)));
+    fn monitor_block_removes_only_where_the_gate_permits() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = Detection::new(DetectionType::YaraRule, Severity::Info, LevelSource::RuleSeverity, "P");
+        let malicious = || ScanResult::detected("/x", ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
+        let cases = [
+            ("info.bin", ScanResult::clean("/x", 0).with_detection(info), true, true),
+            (
+                "suspicious.bin",
+                ScanResult::detected("/x", ThreatLevel::Suspicious, DetectionType::YaraRule, "S", vec![], 0),
+                true,
+                true,
+            ),
+            ("malicious_block_off.bin", malicious(), false, true),
+            ("malicious.bin", malicious(), true, false),
+        ];
+        for (name, result, block, stays) in cases {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"inert test content").unwrap();
+            assert_eq!(block_if_permitted(block, &result, &path), !stays, "{name}");
+            assert_eq!(path.exists(), stays, "{name}");
+        }
     }
 }
