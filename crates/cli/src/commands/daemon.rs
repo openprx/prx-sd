@@ -82,7 +82,7 @@ fn remove_pid_file(data_dir: &Path) {
     }
 }
 
-/// Sanitize a string for safe embedding in AppleScript double-quoted strings.
+/// Sanitize a string for safe embedding in `AppleScript` double-quoted strings.
 ///
 /// Escapes backslashes and double-quotes to prevent command injection when
 /// interpolating user-controlled values into osascript commands.
@@ -121,7 +121,7 @@ fn send_notification(title: &str, body: &str) {
         let _ = std::process::Command::new("osascript")
             .args([
                 "-e",
-                &format!("display notification \"{}\" with title \"{}\"", safe_body, safe_title),
+                &format!("display notification \"{safe_body}\" with title \"{safe_title}\""),
             ])
             .spawn();
     }
@@ -479,20 +479,20 @@ pub async fn run(
                     }
 
                     // 2. Protected directory enforcement.
-                    if let Some(pid) = fe.pid() {
-                        if let ProtectionVerdict::Blocked { ref path, pid: blocked_pid, ref process_name, ref reason } = protected_dirs.check_access(fe.path(), pid) {
-                            tracing::warn!(
-                                pid = blocked_pid,
-                                process = %process_name,
-                                path = %path.display(),
-                                reason = %reason,
-                                "protected directory violation"
-                            );
-                            send_notification(
-                                "PRX-SD: Protected Directory Violation",
-                                &format!("{} (PID {}) tried to modify {}", process_name, blocked_pid, path.display()),
-                            );
-                        }
+                    if let Some(pid) = fe.pid()
+                        && let ProtectionVerdict::Blocked { ref path, pid: blocked_pid, ref process_name, ref reason } = protected_dirs.check_access(fe.path(), pid)
+                    {
+                        tracing::warn!(
+                            pid = blocked_pid,
+                            process = %process_name,
+                            path = %path.display(),
+                            reason = %reason,
+                            "protected directory violation"
+                        );
+                        send_notification(
+                            "PRX-SD: Protected Directory Violation",
+                            &format!("{} (PID {}) tried to modify {}", process_name, blocked_pid, path.display()),
+                        );
                     }
                 }
 

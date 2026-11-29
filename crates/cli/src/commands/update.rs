@@ -123,7 +123,7 @@ async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Re
     let up_to_date = local_sha.as_deref() == Some(remote_sha.as_str());
 
     if up_to_date && !force {
-        println!("\n{} Signatures are up to date.", "OK".green().bold(),);
+        println!("\n{} Signatures are up to date.", "OK".green().bold());
         return Ok(());
     }
 

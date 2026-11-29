@@ -30,8 +30,7 @@ fn is_process_running(pid: u32) -> bool {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .is_ok_and(|s| s.success())
     }
 
     #[cfg(not(unix))]
@@ -124,7 +123,7 @@ pub fn run(data_dir: &Path) -> Result<()> {
                 let path = entry.path();
                 if path.is_file() && !path.to_string_lossy().ends_with(".meta.json") {
                     file_count += 1;
-                    total_size += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    total_size += entry.metadata().map_or(0, |m| m.len());
                 }
             }
         }

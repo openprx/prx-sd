@@ -93,16 +93,16 @@ fn parse_value(s: &str) -> Value {
         return Value::Number(n.into());
     }
     // Try float.
-    if let Ok(n) = s.parse::<f64>() {
-        if let Some(num) = serde_json::Number::from_f64(n) {
-            return Value::Number(num);
-        }
+    if let Ok(n) = s.parse::<f64>()
+        && let Some(num) = serde_json::Number::from_f64(n)
+    {
+        return Value::Number(num);
     }
     // Try JSON array/object.
-    if (s.starts_with('[') && s.ends_with(']')) || (s.starts_with('{') && s.ends_with('}')) {
-        if let Ok(v) = serde_json::from_str::<Value>(s) {
-            return v;
-        }
+    if ((s.starts_with('[') && s.ends_with(']')) || (s.starts_with('{') && s.ends_with('}')))
+        && let Ok(v) = serde_json::from_str::<Value>(s)
+    {
+        return v;
     }
     // Fall back to string.
     Value::String(s.to_string())

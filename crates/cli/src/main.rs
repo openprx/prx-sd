@@ -439,9 +439,7 @@ fn first_run_setup(data_dir: &Path) -> Result<()> {
     // If both signature and YARA directories exist with content, assume
     // setup has already been completed.
     if signatures_dir.exists() && yara_dir.exists() {
-        let has_yara_files = std::fs::read_dir(&yara_dir)
-            .map(|mut entries| entries.next().is_some())
-            .unwrap_or(false);
+        let has_yara_files = std::fs::read_dir(&yara_dir).is_ok_and(|mut entries| entries.next().is_some());
         if has_yara_files {
             return Ok(());
         }

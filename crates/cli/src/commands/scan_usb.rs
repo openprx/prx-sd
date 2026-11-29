@@ -22,14 +22,12 @@ fn build_config(data_dir: &Path) -> ScanConfig {
 
     // Load VT API key from config.json if present.
     let config_path = data_dir.join("config.json");
-    if config_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&config_path) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(key) = json.get("vt_api_key").and_then(|v| v.as_str()) {
-                    config.vt_api_key = key.to_string();
-                }
-            }
-        }
+    if config_path.exists()
+        && let Ok(content) = std::fs::read_to_string(&config_path)
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
+        && let Some(key) = json.get("vt_api_key").and_then(|v| v.as_str())
+    {
+        config.vt_api_key = key.to_string();
     }
 
     config

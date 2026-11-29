@@ -45,32 +45,30 @@ enum Backend {
     TaskScheduler,
 }
 
+#[cfg(target_os = "windows")]
+const fn detect_backend() -> Backend {
+    Backend::TaskScheduler
+}
+
+#[cfg(target_os = "macos")]
+const fn detect_backend() -> Backend {
+    // macOS: prefer launchd (always available), fall back to cron
+    Backend::Launchd
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn detect_backend() -> Backend {
-    #[cfg(target_os = "windows")]
+    // Linux/Unix: prefer systemd if available, fall back to cron
+    if std::process::Command::new("systemctl")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
     {
-        return Backend::TaskScheduler;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        // macOS: prefer launchd (always available), fall back to cron
-        return Backend::Launchd;
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        // Linux/Unix: prefer systemd if available, fall back to cron
-        if std::process::Command::new("systemctl")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            Backend::SystemdTimer
-        } else {
-            Backend::Cron
-        }
+        Backend::SystemdTimer
+    } else {
+        Backend::Cron
     }
 }
 
@@ -146,12 +144,12 @@ fn install_systemd_timer(scan_path: &str, frequency: &str, data_dir: &Path) -> R
         .args(["--user", "daemon-reload"])
         .status();
 
-    if let Ok(s) = reload {
-        if s.success() {
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "enable", "--now", "prx-sd-scan.timer"])
-                .status();
-        }
+    if let Ok(s) = reload
+        && s.success()
+    {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "enable", "--now", "prx-sd-scan.timer"])
+            .status();
     }
 
     println!("{} systemd timer installed", "success:".green().bold());
@@ -234,8 +232,7 @@ fn install_cron_job(scan_path: &str, frequency: &str, data_dir: &Path) -> Result
     let existing = std::process::Command::new("crontab")
         .arg("-l")
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+        .map_or_default(|o| String::from_utf8_lossy(&o.stdout).to_string());
 
     let mut lines: Vec<&str> = existing
         .lines()
@@ -276,8 +273,7 @@ fn remove_cron_job() -> Result<()> {
     let existing = std::process::Command::new("crontab")
         .arg("-l")
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+        .map_or_default(|o| String::from_utf8_lossy(&o.stdout).to_string());
 
     let lines: Vec<&str> = existing
         .lines()
@@ -351,8 +347,8 @@ fn install_launchd_job(scan_path: &str, frequency: &str, data_dir: &Path) -> Res
         "hourly" | "1h" => 3600,
         "4h" => 4 * 3600,
         "12h" => 12 * 3600,
-        "daily" | "24h" => 86400,
         "weekly" | "7d" => 7 * 86400,
+        // "daily" | "24h", and the default for anything else.
         _ => 86400,
     };
 
@@ -400,6 +396,8 @@ fn install_launchd_job(scan_path: &str, frequency: &str, data_dir: &Path) -> Res
 }
 
 #[cfg(target_os = "macos")]
+// Infallible here, but returns `Result` like the other backends dispatched from `run_remove`.
+#[allow(clippy::unnecessary_wraps)]
 fn remove_launchd_job() -> Result<()> {
     let plist_path = launchd_plist_dir().join("dev.prx-sd.scheduled-scan.plist");
     if plist_path.exists() {
@@ -414,6 +412,8 @@ fn remove_launchd_job() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+// Infallible here, but returns `Result` like the other backends dispatched from `run_status`.
+#[allow(clippy::unnecessary_wraps)]
 fn show_launchd_status() -> Result<()> {
     let output = std::process::Command::new("launchctl")
         .args(["list", "dev.prx-sd.scheduled-scan"])

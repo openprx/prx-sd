@@ -237,23 +237,23 @@ pub async fn run(
                     }
 
                     // 2. Protected directory enforcement.
-                    if let Some(pid) = fe.pid() {
-                        if let ProtectionVerdict::Blocked { ref path, pid: blocked_pid, ref process_name, ref reason } = protected_dirs.check_access(fe.path(), pid) {
-                            println!(
-                                "  {} {} (PID {}) tried to modify {}",
-                                "PROTECTED DIR VIOLATION:".red().bold(),
-                                process_name,
-                                blocked_pid,
-                                path.display(),
-                            );
-                            tracing::warn!(
-                                pid = blocked_pid,
-                                process = %process_name,
-                                path = %path.display(),
-                                reason = %reason,
-                                "protected directory violation"
-                            );
-                        }
+                    if let Some(pid) = fe.pid()
+                        && let ProtectionVerdict::Blocked { ref path, pid: blocked_pid, ref process_name, ref reason } = protected_dirs.check_access(fe.path(), pid)
+                    {
+                        println!(
+                            "  {} {} (PID {}) tried to modify {}",
+                            "PROTECTED DIR VIOLATION:".red().bold(),
+                            process_name,
+                            blocked_pid,
+                            path.display(),
+                        );
+                        tracing::warn!(
+                            pid = blocked_pid,
+                            process = %process_name,
+                            path = %path.display(),
+                            reason = %reason,
+                            "protected directory violation"
+                        );
                     }
                 }
 
@@ -279,8 +279,7 @@ pub async fn run(
                             let threat_info = result
                                 .threat_name
                                 .as_deref()
-                                .map(|n| format!(" ({n})"))
-                                .unwrap_or_default();
+                                .map_or_default(|n| format!(" ({n})"));
 
                             println!(
                                 "[{}] {} {} → {}{}",
@@ -404,8 +403,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
                             let threat_info = result
                                 .threat_name
                                 .as_deref()
-                                .map(|n| format!(" ({n})"))
-                                .unwrap_or_default();
+                                .map_or_default(|n| format!(" ({n})"));
                             println!(
                                 "[FANOTIFY] {} {} → {}{}",
                                 chrono::Local::now().format("%H:%M:%S"),

@@ -196,7 +196,7 @@ pub fn run_stats(data_dir: &Path) -> Result<()> {
     // Show log stats
     let log = log_path(data_dir);
     if log.exists() {
-        let count = std::fs::read_to_string(&log).map(|c| c.lines().count()).unwrap_or(0);
+        let count = std::fs::read_to_string(&log).map_or(0, |c| c.lines().count());
         println!("  Blocked log:   {count} entries");
     }
 
@@ -220,7 +220,7 @@ pub fn run_check(url: &str, data_dir: &Path) -> Result<()> {
     let result = mgr.check_url(&full_url, &full_url, "document");
 
     if result.blocked {
-        println!("{} {} → {:?}", "BLOCKED".red().bold(), url, result.category,);
+        println!("{} {} → {:?}", "BLOCKED".red().bold(), url, result.category);
         // Log it
         log_blocked(
             data_dir,
@@ -289,7 +289,7 @@ pub fn run_add(name: &str, url: &str, category: &str, data_dir: &Path) -> Result
 
     let mut mgr = init_manager(data_dir)?;
     let rules = mgr.add_source(name, url, cat)?;
-    println!("{} Added '{}': {} rules loaded", "success:".green().bold(), name, rules,);
+    println!("{} Added '{}': {} rules loaded", "success:".green().bold(), name, rules);
     Ok(())
 }
 

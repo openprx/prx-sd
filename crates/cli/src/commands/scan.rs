@@ -28,14 +28,12 @@ fn build_config(data_dir: &Path, threads: Option<usize>, exclude: Vec<String>) -
 
     // Load VT API key from config.json if present.
     let config_path = data_dir.join("config.json");
-    if config_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&config_path) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(key) = json.get("vt_api_key").and_then(|v| v.as_str()) {
-                    config.vt_api_key = key.to_string();
-                }
-            }
-        }
+    if config_path.exists()
+        && let Ok(content) = std::fs::read_to_string(&config_path)
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
+        && let Some(key) = json.get("vt_api_key").and_then(|v| v.as_str())
+    {
+        config.vt_api_key = key.to_string();
     }
 
     config
@@ -239,7 +237,7 @@ pub async fn run(
         if !results.is_empty() {
             let total_bytes: u64 = results
                 .iter()
-                .map(|r| std::fs::metadata(&r.path).map(|m| m.len()).unwrap_or(0))
+                .map(|r| std::fs::metadata(&r.path).map_or(0, |m| m.len()))
                 .sum();
             #[allow(clippy::cast_precision_loss)] // Acceptable for display stats.
             let mb = total_bytes as f64 / (1024.0 * 1024.0);

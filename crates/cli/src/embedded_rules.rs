@@ -118,11 +118,11 @@ mod tests {
 
     #[test]
     fn embedded_rules_are_non_empty() {
-        assert!(!EICAR_RULE.is_empty());
-        assert!(!RANSOMWARE_RULE.is_empty());
-        assert!(!LINUX_MALWARE_RULE.is_empty());
-        assert!(!CROSS_PLATFORM_RULE.is_empty());
-        assert!(!PACKER_RULE.is_empty());
+        assert_ne!(EICAR_RULE, "");
+        assert_ne!(RANSOMWARE_RULE, "");
+        assert_ne!(LINUX_MALWARE_RULE, "");
+        assert_ne!(CROSS_PLATFORM_RULE, "");
+        assert_ne!(PACKER_RULE, "");
     }
 
     #[test]

@@ -187,11 +187,10 @@ fn html_escape(s: &str) -> String {
 
 /// Write an HTML report to disk.
 pub fn write_report(path: &Path, html: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create directory {}", parent.display()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
     std::fs::write(path, html).with_context(|| format!("failed to write report to {}", path.display()))?;
     Ok(())
