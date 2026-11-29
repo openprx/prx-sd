@@ -47,7 +47,8 @@ impl RemediationEngine {
     /// It checks whitelists, determines the appropriate actions based on
     /// threat level, executes each action in order, and logs everything
     /// to the audit trail.
-    #[allow(clippy::unused_async)]
+    // Public async API kept as is for callers; the body has no `.await` yet.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn handle_threat(
         &self,
         file_path: &Path,

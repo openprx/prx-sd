@@ -146,8 +146,8 @@ mod tests {
         assert!(policy.clean_persistence);
         assert!(!policy.network_isolation);
         assert!(policy.audit_logging);
-        assert!(policy.whitelist_hashes.is_empty());
-        assert!(policy.whitelist_paths.is_empty());
+        assert_eq!(policy.whitelist_hashes, [] as [String; 0]);
+        assert_eq!(policy.whitelist_paths, [] as [String; 0]);
     }
 
     #[test]

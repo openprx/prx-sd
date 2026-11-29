@@ -39,17 +39,17 @@ pub fn clean_crontab(path: &Path) -> Result<Vec<String>> {
 
     for cron_file in &cron_files {
         let cron_path = Path::new(cron_file);
-        if cron_path.exists() {
-            if let Ok(content) = fs::read_to_string(cron_path) {
-                let (cleaned, removed_lines) = remove_matching_lines(&content, &path_str);
-                if !removed_lines.is_empty() {
-                    fs::write(cron_path, cleaned)
-                        .with_context(|| format!("failed to write cleaned crontab: {}", cron_path.display()))?;
-                    for line in &removed_lines {
-                        tracing::info!(file = cron_file, line = line.as_str(), "removed crontab entry");
-                    }
-                    removed.extend(removed_lines);
+        if cron_path.exists()
+            && let Ok(content) = fs::read_to_string(cron_path)
+        {
+            let (cleaned, removed_lines) = remove_matching_lines(&content, &path_str);
+            if !removed_lines.is_empty() {
+                fs::write(cron_path, cleaned)
+                    .with_context(|| format!("failed to write cleaned crontab: {}", cron_path.display()))?;
+                for line in &removed_lines {
+                    tracing::info!(file = cron_file, line = line.as_str(), "removed crontab entry");
                 }
+                removed.extend(removed_lines);
             }
         }
     }
@@ -129,27 +129,27 @@ pub fn clean_systemd_services(path: &Path) -> Result<Vec<String>> {
                     continue;
                 }
 
-                if let Ok(content) = fs::read_to_string(&file_path) {
-                    if content.contains(path_str.as_ref()) {
-                        // Attempt to stop and disable the unit
-                        let _ = std::process::Command::new("systemctl")
-                            .args(["stop", &file_name])
-                            .output();
-                        let _ = std::process::Command::new("systemctl")
-                            .args(["disable", &file_name])
-                            .output();
+                if let Ok(content) = fs::read_to_string(&file_path)
+                    && content.contains(path_str.as_ref())
+                {
+                    // Attempt to stop and disable the unit
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["stop", &file_name])
+                        .output();
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["disable", &file_name])
+                        .output();
 
-                        // Remove the unit file
-                        if let Err(e) = fs::remove_file(&file_path) {
-                            tracing::warn!(
-                                file = %file_path.display(),
-                                error = %e,
-                                "failed to remove systemd unit"
-                            );
-                        } else {
-                            tracing::info!(unit = file_name.as_str(), "removed malicious systemd unit");
-                            cleaned.push(file_name);
-                        }
+                    // Remove the unit file
+                    if let Err(e) = fs::remove_file(&file_path) {
+                        tracing::warn!(
+                            file = %file_path.display(),
+                            error = %e,
+                            "failed to remove systemd unit"
+                        );
+                    } else {
+                        tracing::info!(unit = file_name.as_str(), "removed malicious systemd unit");
+                        cleaned.push(file_name);
                     }
                 }
             }
@@ -174,52 +174,52 @@ pub fn clean_init_scripts(path: &Path) -> Result<Vec<String>> {
 
     // Clean /etc/rc.local
     let rc_local = Path::new("/etc/rc.local");
-    if rc_local.exists() {
-        if let Ok(content) = fs::read_to_string(rc_local) {
-            let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
-            if !removed_lines.is_empty() {
-                fs::write(rc_local, new_content).context("failed to write cleaned /etc/rc.local")?;
-                for line in &removed_lines {
-                    tracing::info!(line = line.as_str(), "removed from /etc/rc.local");
-                }
-                cleaned.extend(removed_lines);
+    if rc_local.exists()
+        && let Ok(content) = fs::read_to_string(rc_local)
+    {
+        let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
+        if !removed_lines.is_empty() {
+            fs::write(rc_local, new_content).context("failed to write cleaned /etc/rc.local")?;
+            for line in &removed_lines {
+                tracing::info!(line = line.as_str(), "removed from /etc/rc.local");
             }
+            cleaned.extend(removed_lines);
         }
     }
 
     // Check /etc/init.d/ for scripts referencing the path
     let init_d = Path::new("/etc/init.d");
-    if init_d.exists() {
-        if let Ok(entries) = fs::read_dir(init_d) {
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    continue;
-                };
-                let file_path = entry.path();
-                if !file_path.is_file() {
-                    continue;
-                }
-                if let Ok(content) = fs::read_to_string(&file_path) {
-                    if content.contains(path_str.as_ref()) {
-                        // Disable the init script
-                        let file_name = file_path
-                            .file_name()
-                            .map_or_else(String::new, |n| n.to_string_lossy().to_string());
-                        let _ = std::process::Command::new("update-rc.d")
-                            .args([&file_name, "disable"])
-                            .output();
-                        if let Err(e) = fs::remove_file(&file_path) {
-                            tracing::warn!(
-                                file = %file_path.display(),
-                                error = %e,
-                                "failed to remove init script"
-                            );
-                        } else {
-                            let desc = format!("removed init script: {file_name}");
-                            tracing::info!("{desc}");
-                            cleaned.push(desc);
-                        }
-                    }
+    if init_d.exists()
+        && let Ok(entries) = fs::read_dir(init_d)
+    {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let file_path = entry.path();
+            if !file_path.is_file() {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&file_path)
+                && content.contains(path_str.as_ref())
+            {
+                // Disable the init script
+                let file_name = file_path
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().to_string());
+                let _ = std::process::Command::new("update-rc.d")
+                    .args([&file_name, "disable"])
+                    .output();
+                if let Err(e) = fs::remove_file(&file_path) {
+                    tracing::warn!(
+                        file = %file_path.display(),
+                        error = %e,
+                        "failed to remove init script"
+                    );
+                } else {
+                    let desc = format!("removed init script: {file_name}");
+                    tracing::info!("{desc}");
+                    cleaned.push(desc);
                 }
             }
         }
@@ -243,47 +243,46 @@ pub fn clean_shell_profiles(path: &Path) -> Result<Vec<String>> {
 
     for pf in &profile_files {
         let pf_path = Path::new(pf);
-        if pf_path.exists() {
-            if let Ok(content) = fs::read_to_string(pf_path) {
-                let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
-                if !removed_lines.is_empty() {
-                    fs::write(pf_path, new_content)
-                        .with_context(|| format!("failed to write: {}", pf_path.display()))?;
-                    for line in &removed_lines {
-                        tracing::info!(file = *pf, line = line.as_str(), "removed from shell profile");
-                    }
-                    cleaned.extend(removed_lines);
+        if pf_path.exists()
+            && let Ok(content) = fs::read_to_string(pf_path)
+        {
+            let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
+            if !removed_lines.is_empty() {
+                fs::write(pf_path, new_content).with_context(|| format!("failed to write: {}", pf_path.display()))?;
+                for line in &removed_lines {
+                    tracing::info!(file = *pf, line = line.as_str(), "removed from shell profile");
                 }
+                cleaned.extend(removed_lines);
             }
         }
     }
 
     // Check /etc/profile.d/
     let profile_d = Path::new("/etc/profile.d");
-    if profile_d.exists() {
-        if let Ok(entries) = fs::read_dir(profile_d) {
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    continue;
-                };
-                let file_path = entry.path();
-                if !file_path.is_file() {
-                    continue;
-                }
-                if let Ok(content) = fs::read_to_string(&file_path) {
-                    if content.contains(path_str.as_ref()) {
-                        if let Err(e) = fs::remove_file(&file_path) {
-                            tracing::warn!(
-                                file = %file_path.display(),
-                                error = %e,
-                                "failed to remove profile.d script"
-                            );
-                        } else {
-                            let desc = format!("removed profile.d script: {}", file_path.display());
-                            tracing::info!("{desc}");
-                            cleaned.push(desc);
-                        }
-                    }
+    if profile_d.exists()
+        && let Ok(entries) = fs::read_dir(profile_d)
+    {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let file_path = entry.path();
+            if !file_path.is_file() {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&file_path)
+                && content.contains(path_str.as_ref())
+            {
+                if let Err(e) = fs::remove_file(&file_path) {
+                    tracing::warn!(
+                        file = %file_path.display(),
+                        error = %e,
+                        "failed to remove profile.d script"
+                    );
+                } else {
+                    let desc = format!("removed profile.d script: {}", file_path.display());
+                    tracing::info!("{desc}");
+                    cleaned.push(desc);
                 }
             }
         }
@@ -303,26 +302,26 @@ pub fn clean_shell_profiles(path: &Path) -> Result<Vec<String>> {
             let user_files = [".bashrc", ".profile", ".bash_profile", ".zshrc"];
             for uf in &user_files {
                 let uf_path = Path::new(home).join(uf);
-                if uf_path.exists() {
-                    if let Ok(content) = fs::read_to_string(&uf_path) {
-                        let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
-                        if !removed_lines.is_empty() {
-                            if let Err(e) = fs::write(&uf_path, new_content) {
-                                tracing::warn!(
+                if uf_path.exists()
+                    && let Ok(content) = fs::read_to_string(&uf_path)
+                {
+                    let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
+                    if !removed_lines.is_empty() {
+                        if let Err(e) = fs::write(&uf_path, new_content) {
+                            tracing::warn!(
+                                file = %uf_path.display(),
+                                error = %e,
+                                "failed to write cleaned profile"
+                            );
+                        } else {
+                            for rl in &removed_lines {
+                                tracing::info!(
                                     file = %uf_path.display(),
-                                    error = %e,
-                                    "failed to write cleaned profile"
+                                    line = rl.as_str(),
+                                    "removed from user profile"
                                 );
-                            } else {
-                                for rl in &removed_lines {
-                                    tracing::info!(
-                                        file = %uf_path.display(),
-                                        line = rl.as_str(),
-                                        "removed from user profile"
-                                    );
-                                }
-                                cleaned.extend(removed_lines);
                             }
+                            cleaned.extend(removed_lines);
                         }
                     }
                 }
@@ -528,19 +527,19 @@ pub fn scan_all_persistence(path: &Path) -> Vec<(PersistenceType, String)> {
     for loc in &cron_locations {
         let loc_path = Path::new(loc);
         if loc_path.is_file() {
-            if let Ok(content) = fs::read_to_string(loc_path) {
-                if content.contains(path_str.as_ref()) {
-                    findings.push((PersistenceType::Crontab, format!("found in {loc}")));
-                }
+            if let Ok(content) = fs::read_to_string(loc_path)
+                && content.contains(path_str.as_ref())
+            {
+                findings.push((PersistenceType::Crontab, format!("found in {loc}")));
             }
-        } else if loc_path.is_dir() {
-            if let Ok(entries) = fs::read_dir(loc_path) {
-                for entry in entries.flatten() {
-                    if let Ok(content) = fs::read_to_string(entry.path()) {
-                        if content.contains(path_str.as_ref()) {
-                            findings.push((PersistenceType::CronJob, format!("found in {}", entry.path().display())));
-                        }
-                    }
+        } else if loc_path.is_dir()
+            && let Ok(entries) = fs::read_dir(loc_path)
+        {
+            for entry in entries.flatten() {
+                if let Ok(content) = fs::read_to_string(entry.path())
+                    && content.contains(path_str.as_ref())
+                {
+                    findings.push((PersistenceType::CronJob, format!("found in {}", entry.path().display())));
                 }
             }
         }
@@ -553,16 +552,16 @@ pub fn scan_all_persistence(path: &Path) -> Vec<(PersistenceType, String)> {
         if let Ok(entries) = fs::read_dir(dir_path) {
             for entry in entries.flatten() {
                 let ep = entry.path();
-                if let Ok(content) = fs::read_to_string(&ep) {
-                    if content.contains(path_str.as_ref()) {
-                        let is_timer = ep.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("timer"));
-                        let ptype = if is_timer {
-                            PersistenceType::SystemdTimer
-                        } else {
-                            PersistenceType::SystemdService
-                        };
-                        findings.push((ptype, format!("found in {}", ep.display())));
-                    }
+                if let Ok(content) = fs::read_to_string(&ep)
+                    && content.contains(path_str.as_ref())
+                {
+                    let is_timer = ep.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("timer"));
+                    let ptype = if is_timer {
+                        PersistenceType::SystemdTimer
+                    } else {
+                        PersistenceType::SystemdService
+                    };
+                    findings.push((ptype, format!("found in {}", ep.display())));
                 }
             }
         }
@@ -572,27 +571,27 @@ pub fn scan_all_persistence(path: &Path) -> Vec<(PersistenceType, String)> {
     let shell_files = ["/etc/profile", "/etc/bash.bashrc"];
     for sf in &shell_files {
         let sf_path = Path::new(sf);
-        if let Ok(content) = fs::read_to_string(sf_path) {
-            if content.contains(path_str.as_ref()) {
-                findings.push((PersistenceType::ShellRc, format!("found in {sf}")));
-            }
+        if let Ok(content) = fs::read_to_string(sf_path)
+            && content.contains(path_str.as_ref())
+        {
+            findings.push((PersistenceType::ShellRc, format!("found in {sf}")));
         }
     }
 
     // Init scripts
     let rc_local = Path::new("/etc/rc.local");
-    if let Ok(content) = fs::read_to_string(rc_local) {
-        if content.contains(path_str.as_ref()) {
-            findings.push((PersistenceType::InitScript, "found in /etc/rc.local".to_string()));
-        }
+    if let Ok(content) = fs::read_to_string(rc_local)
+        && content.contains(path_str.as_ref())
+    {
+        findings.push((PersistenceType::InitScript, "found in /etc/rc.local".to_string()));
     }
 
     // LD_PRELOAD
     let ld_preload = Path::new("/etc/ld.so.preload");
-    if let Ok(content) = fs::read_to_string(ld_preload) {
-        if content.contains(path_str.as_ref()) {
-            findings.push((PersistenceType::LdPreload, "found in /etc/ld.so.preload".to_string()));
-        }
+    if let Ok(content) = fs::read_to_string(ld_preload)
+        && content.contains(path_str.as_ref())
+    {
+        findings.push((PersistenceType::LdPreload, "found in /etc/ld.so.preload".to_string()));
     }
 
     findings

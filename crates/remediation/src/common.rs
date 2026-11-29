@@ -29,7 +29,7 @@ pub fn find_processes_using_file(path: &Path) -> Result<Vec<ProcessInfo>> {
     }
     #[cfg(target_os = "macos")]
     {
-        find_processes_macos(path)
+        Ok(find_processes_macos(path))
     }
     #[cfg(target_os = "windows")]
     {
@@ -41,6 +41,75 @@ pub fn find_processes_using_file(path: &Path) -> Result<Vec<ProcessInfo>> {
         let _ = path;
         Ok(Vec::new())
     }
+}
+
+/// macOS implementation: use `lsof` to find processes using the file.
+#[cfg(target_os = "macos")]
+fn find_processes_macos(path: &Path) -> Vec<ProcessInfo> {
+    use std::process::Command;
+
+    let output = Command::new("lsof").arg("-t").arg("-F").arg("pcun").arg(path).output();
+
+    let output = match output {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!("failed to run lsof: {}", e);
+            return Vec::new();
+        }
+    };
+
+    if !output.status.success() {
+        // lsof returns non-zero when no processes found
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut results = Vec::new();
+    let mut current_pid: Option<u32> = None;
+    let mut current_name = String::new();
+    let mut current_user = String::new();
+    let mut current_cmdline = String::new();
+
+    for line in stdout.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (prefix, value) = line.split_at(1);
+        match prefix {
+            "p" => {
+                // Flush previous entry
+                if let Some(pid) = current_pid {
+                    results.push(ProcessInfo {
+                        pid,
+                        name: std::mem::take(&mut current_name),
+                        cmdline: std::mem::take(&mut current_cmdline),
+                        user: std::mem::take(&mut current_user),
+                    });
+                }
+                current_pid = value.parse().ok();
+            }
+            "c" => {
+                current_name = value.to_string();
+                current_cmdline = value.to_string();
+            }
+            "u" => {
+                current_user = value.to_string();
+            }
+            _ => {}
+        }
+    }
+
+    // Flush last entry
+    if let Some(pid) = current_pid {
+        results.push(ProcessInfo {
+            pid,
+            name: current_name,
+            cmdline: current_cmdline,
+            user: current_user,
+        });
+    }
+
+    results
 }
 
 /// Linux implementation: scan `/proc/*/fd/` and `/proc/*/maps` for references to the file.
@@ -81,11 +150,11 @@ fn find_processes_linux(path: &Path) -> Result<Vec<ProcessInfo>> {
                 let Ok(fd_entry) = fd_entry else {
                     continue;
                 };
-                if let Ok(link_target) = fs::read_link(fd_entry.path()) {
-                    if link_target == target {
-                        found = true;
-                        break;
-                    }
+                if let Ok(link_target) = fs::read_link(fd_entry.path())
+                    && link_target == target
+                {
+                    found = true;
+                    break;
                 }
             }
         }
@@ -93,10 +162,10 @@ fn find_processes_linux(path: &Path) -> Result<Vec<ProcessInfo>> {
         // Check /proc/<pid>/maps for memory-mapped references.
         if !found {
             let maps_path = format!("/proc/{pid}/maps");
-            if let Ok(maps_content) = fs::read_to_string(&maps_path) {
-                if maps_content.contains(target_str.as_ref()) {
-                    found = true;
-                }
+            if let Ok(maps_content) = fs::read_to_string(&maps_path)
+                && maps_content.contains(target_str.as_ref())
+            {
+                found = true;
             }
         }
 
@@ -186,73 +255,4 @@ mod tests {
         assert!(result.is_ok());
         assert!(result.expect("result").is_empty());
     }
-}
-
-/// macOS implementation: use `lsof` to find processes using the file.
-#[cfg(target_os = "macos")]
-fn find_processes_macos(path: &Path) -> Result<Vec<ProcessInfo>> {
-    use std::process::Command;
-
-    let output = Command::new("lsof").arg("-t").arg("-F").arg("pcun").arg(path).output();
-
-    let output = match output {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::warn!("failed to run lsof: {}", e);
-            return Ok(Vec::new());
-        }
-    };
-
-    if !output.status.success() {
-        // lsof returns non-zero when no processes found
-        return Ok(Vec::new());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut results = Vec::new();
-    let mut current_pid: Option<u32> = None;
-    let mut current_name = String::new();
-    let mut current_user = String::new();
-    let mut current_cmdline = String::new();
-
-    for line in stdout.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let (prefix, value) = line.split_at(1);
-        match prefix {
-            "p" => {
-                // Flush previous entry
-                if let Some(pid) = current_pid {
-                    results.push(ProcessInfo {
-                        pid,
-                        name: std::mem::take(&mut current_name),
-                        cmdline: std::mem::take(&mut current_cmdline),
-                        user: std::mem::take(&mut current_user),
-                    });
-                }
-                current_pid = value.parse().ok();
-            }
-            "c" => {
-                current_name = value.to_string();
-                current_cmdline = value.to_string();
-            }
-            "u" => {
-                current_user = value.to_string();
-            }
-            _ => {}
-        }
-    }
-
-    // Flush last entry
-    if let Some(pid) = current_pid {
-        results.push(ProcessInfo {
-            pid,
-            name: current_name,
-            cmdline: current_cmdline,
-            user: current_user,
-        });
-    }
-
-    Ok(results)
 }

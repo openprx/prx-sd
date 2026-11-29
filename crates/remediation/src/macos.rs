@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 
 use crate::PersistenceType;
 
-/// Escape a string for safe embedding in AppleScript double-quoted strings.
+/// Escape a string for safe embedding in `AppleScript` double-quoted strings.
 ///
 /// Prevents command injection when interpolating untrusted values into
 /// osascript commands by escaping backslashes and double-quotes.
@@ -24,13 +24,13 @@ pub fn kill_process(pid: u32) -> Result<()> {
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
 
-    let nix_pid = Pid::from_raw(pid as i32);
-    kill(nix_pid, Signal::SIGKILL).with_context(|| format!("failed to kill process {}", pid))?;
+    let nix_pid = Pid::from_raw(pid.cast_signed());
+    kill(nix_pid, Signal::SIGKILL).with_context(|| format!("failed to kill process {pid}"))?;
     tracing::info!(pid = pid, "killed process via SIGKILL");
     Ok(())
 }
 
-/// Remove LaunchAgent plist files that reference the given path.
+/// Remove `LaunchAgent` plist files that reference the given path.
 ///
 /// Searches ~/Library/LaunchAgents/ and /Library/LaunchAgents/ for plist
 /// files containing the malicious path, unloads them via launchctl, and
@@ -53,25 +53,25 @@ pub fn clean_launch_agents(path: &Path) -> Result<Vec<String>> {
                 if file_path.extension().and_then(|e| e.to_str()) != Some("plist") {
                     continue;
                 }
-                if let Ok(content) = fs::read_to_string(&file_path) {
-                    if content.contains(path_str.as_ref()) {
-                        // Unload the agent
-                        let _ = Command::new("launchctl")
-                            .args(["unload", "-w"])
-                            .arg(&file_path)
-                            .output();
+                if let Ok(content) = fs::read_to_string(&file_path)
+                    && content.contains(path_str.as_ref())
+                {
+                    // Unload the agent
+                    let _ = Command::new("launchctl")
+                        .args(["unload", "-w"])
+                        .arg(&file_path)
+                        .output();
 
-                        if let Err(e) = fs::remove_file(&file_path) {
-                            tracing::warn!(
-                                file = %file_path.display(),
-                                error = %e,
-                                "failed to remove LaunchAgent plist"
-                            );
-                        } else {
-                            let desc = format!("removed LaunchAgent: {}", file_path.display());
-                            tracing::info!("{}", desc);
-                            cleaned.push(desc);
-                        }
+                    if let Err(e) = fs::remove_file(&file_path) {
+                        tracing::warn!(
+                            file = %file_path.display(),
+                            error = %e,
+                            "failed to remove LaunchAgent plist"
+                        );
+                    } else {
+                        let desc = format!("removed LaunchAgent: {}", file_path.display());
+                        tracing::info!("{}", desc);
+                        cleaned.push(desc);
                     }
                 }
             }
@@ -81,7 +81,7 @@ pub fn clean_launch_agents(path: &Path) -> Result<Vec<String>> {
     Ok(cleaned)
 }
 
-/// Remove LaunchDaemon plist files that reference the given path.
+/// Remove `LaunchDaemon` plist files that reference the given path.
 ///
 /// Searches /Library/LaunchDaemons/ and /System/Library/LaunchDaemons/
 /// for plist files containing the malicious path.
@@ -103,25 +103,25 @@ pub fn clean_launch_daemons(path: &Path) -> Result<Vec<String>> {
                 if file_path.extension().and_then(|e| e.to_str()) != Some("plist") {
                     continue;
                 }
-                if let Ok(content) = fs::read_to_string(&file_path) {
-                    if content.contains(path_str.as_ref()) {
-                        // Unload the daemon
-                        let _ = Command::new("launchctl")
-                            .args(["unload", "-w"])
-                            .arg(&file_path)
-                            .output();
+                if let Ok(content) = fs::read_to_string(&file_path)
+                    && content.contains(path_str.as_ref())
+                {
+                    // Unload the daemon
+                    let _ = Command::new("launchctl")
+                        .args(["unload", "-w"])
+                        .arg(&file_path)
+                        .output();
 
-                        if let Err(e) = fs::remove_file(&file_path) {
-                            tracing::warn!(
-                                file = %file_path.display(),
-                                error = %e,
-                                "failed to remove LaunchDaemon plist"
-                            );
-                        } else {
-                            let desc = format!("removed LaunchDaemon: {}", file_path.display());
-                            tracing::info!("{}", desc);
-                            cleaned.push(desc);
-                        }
+                    if let Err(e) = fs::remove_file(&file_path) {
+                        tracing::warn!(
+                            file = %file_path.display(),
+                            error = %e,
+                            "failed to remove LaunchDaemon plist"
+                        );
+                    } else {
+                        let desc = format!("removed LaunchDaemon: {}", file_path.display());
+                        tracing::info!("{}", desc);
+                        cleaned.push(desc);
                     }
                 }
             }
@@ -167,21 +167,17 @@ pub fn clean_login_items(path: &Path) -> Result<Vec<String>> {
             // by getting its path property.
             // Escape item_name to prevent AppleScript injection.
             let safe_name = escape_applescript(item_name);
-            let check_script = format!(
-                "tell application \"System Events\" to get the path of login item \"{}\"",
-                safe_name
-            );
+            let check_script =
+                format!("tell application \"System Events\" to get the path of login item \"{safe_name}\"");
             let check_output = Command::new("osascript").args(["-e", &check_script]).output();
 
             if let Ok(co) = check_output {
                 let item_path = String::from_utf8_lossy(&co.stdout).trim().to_string();
                 if item_path.contains(path_str.as_ref()) {
-                    let delete_script = format!(
-                        "tell application \"System Events\" to delete login item \"{}\"",
-                        safe_name
-                    );
+                    let delete_script =
+                        format!("tell application \"System Events\" to delete login item \"{safe_name}\"");
                     let _ = Command::new("osascript").args(["-e", &delete_script]).output();
-                    let desc = format!("removed login item: {}", item_name);
+                    let desc = format!("removed login item: {item_name}");
                     tracing::info!("{}", desc);
                     cleaned.push(desc);
                 }
@@ -205,15 +201,15 @@ pub fn clean_shell_profiles(path: &Path) -> Result<Vec<String>> {
 
     for sf in &system_files {
         let sf_path = Path::new(sf);
-        if sf_path.exists() {
-            if let Ok(content) = fs::read_to_string(sf_path) {
-                let (new_content, removed) = remove_matching_lines(&content, &path_str);
-                if !removed.is_empty() {
-                    if let Err(e) = fs::write(sf_path, new_content) {
-                        tracing::warn!(file = *sf, error = %e, "failed to clean shell profile");
-                    } else {
-                        cleaned.extend(removed);
-                    }
+        if sf_path.exists()
+            && let Ok(content) = fs::read_to_string(sf_path)
+        {
+            let (new_content, removed) = remove_matching_lines(&content, &path_str);
+            if !removed.is_empty() {
+                if let Err(e) = fs::write(sf_path, new_content) {
+                    tracing::warn!(file = *sf, error = %e, "failed to clean shell profile");
+                } else {
+                    cleaned.extend(removed);
                 }
             }
         }
@@ -224,19 +220,19 @@ pub fn clean_shell_profiles(path: &Path) -> Result<Vec<String>> {
         let user_files = [".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile"];
         for uf in &user_files {
             let uf_path = Path::new(&home).join(uf);
-            if uf_path.exists() {
-                if let Ok(content) = fs::read_to_string(&uf_path) {
-                    let (new_content, removed) = remove_matching_lines(&content, &path_str);
-                    if !removed.is_empty() {
-                        if let Err(e) = fs::write(&uf_path, new_content) {
-                            tracing::warn!(
-                                file = %uf_path.display(),
-                                error = %e,
-                                "failed to clean user profile"
-                            );
-                        } else {
-                            cleaned.extend(removed);
-                        }
+            if uf_path.exists()
+                && let Ok(content) = fs::read_to_string(&uf_path)
+            {
+                let (new_content, removed) = remove_matching_lines(&content, &path_str);
+                if !removed.is_empty() {
+                    if let Err(e) = fs::write(&uf_path, new_content) {
+                        tracing::warn!(
+                            file = %uf_path.display(),
+                            error = %e,
+                            "failed to clean user profile"
+                        );
+                    } else {
+                        cleaned.extend(removed);
                     }
                 }
             }
@@ -278,7 +274,7 @@ pub fn isolate_network_pf() -> Result<()> {
 
     if !result.status.success() {
         let stderr = String::from_utf8_lossy(&result.stderr);
-        anyhow::bail!("pfctl -f failed: {}", stderr);
+        anyhow::bail!("pfctl -f failed: {stderr}");
     }
 
     // Enable pf
@@ -300,7 +296,7 @@ pub fn restore_network_pf() -> Result<()> {
 
         if !result.status.success() {
             let stderr = String::from_utf8_lossy(&result.stderr);
-            anyhow::bail!("pfctl restore failed: {}", stderr);
+            anyhow::bail!("pfctl restore failed: {stderr}");
         }
 
         fs::remove_file(backup_path).ok();
@@ -325,41 +321,41 @@ pub fn scan_all_persistence(path: &Path) -> Vec<(PersistenceType, String)> {
     // LaunchAgents
     let agent_dirs = collect_launch_agent_dirs();
     for dir in &agent_dirs {
-        scan_plist_dir(dir, &path_str, PersistenceType::LaunchAgent, &mut findings);
+        scan_plist_dir(dir, &path_str, &PersistenceType::LaunchAgent, &mut findings);
     }
 
     // LaunchDaemons
     scan_plist_dir(
         "/Library/LaunchDaemons",
         &path_str,
-        PersistenceType::LaunchDaemon,
+        &PersistenceType::LaunchDaemon,
         &mut findings,
     );
 
     // Shell profiles
     let shell_files = ["/etc/profile", "/etc/bashrc", "/etc/zshrc"];
     for sf in &shell_files {
-        if let Ok(content) = fs::read_to_string(sf) {
-            if content.contains(path_str.as_ref()) {
-                findings.push((PersistenceType::ShellRc, format!("found in {}", sf)));
-            }
+        if let Ok(content) = fs::read_to_string(sf)
+            && content.contains(path_str.as_ref())
+        {
+            findings.push((PersistenceType::ShellRc, format!("found in {sf}")));
         }
     }
 
     findings
 }
 
-/// Collect LaunchAgent directories (system and user).
+/// Collect `LaunchAgent` directories (system and user).
 fn collect_launch_agent_dirs() -> Vec<String> {
     let mut dirs = vec!["/Library/LaunchAgents".to_string()];
     if let Ok(home) = std::env::var("HOME") {
-        dirs.push(format!("{}/Library/LaunchAgents", home));
+        dirs.push(format!("{home}/Library/LaunchAgents"));
     }
     dirs
 }
 
 /// Scan a directory of plist files for references to the given pattern.
-fn scan_plist_dir(dir: &str, pattern: &str, ptype: PersistenceType, findings: &mut Vec<(PersistenceType, String)>) {
+fn scan_plist_dir(dir: &str, pattern: &str, ptype: &PersistenceType, findings: &mut Vec<(PersistenceType, String)>) {
     let dir_path = Path::new(dir);
     if !dir_path.exists() {
         return;
@@ -370,10 +366,10 @@ fn scan_plist_dir(dir: &str, pattern: &str, ptype: PersistenceType, findings: &m
             if file_path.extension().and_then(|e| e.to_str()) != Some("plist") {
                 continue;
             }
-            if let Ok(content) = fs::read_to_string(&file_path) {
-                if content.contains(pattern) {
-                    findings.push((ptype.clone(), format!("found in {}", file_path.display())));
-                }
+            if let Ok(content) = fs::read_to_string(&file_path)
+                && content.contains(pattern)
+            {
+                findings.push((ptype.clone(), format!("found in {}", file_path.display())));
             }
         }
     }
