@@ -3,9 +3,77 @@ use std::path::Path;
 use anyhow::Result;
 use colored::Colorize;
 
+use prx_sd_core::yara_levels::{OTHER_SOURCES, SOURCE_CAPS, SourceCap, severity_caps};
 use prx_sd_signatures::SignatureDatabase;
 
 use crate::output;
+
+/// Width of the label column.
+const LABEL_WIDTH: usize = 22;
+
+/// The `YARA severity caps` block (design 12.7): the shipped caps grouped by
+/// level, then what `config.json` changes. Source names come from
+/// `SOURCE_CAPS` or from validated `config.json` keys (`[A-Za-z0-9._-]`), so
+/// they are safe to print.
+fn cap_lines(caps: &[SourceCap]) -> Vec<String> {
+    let name = |c: &SourceCap| {
+        if c.source == OTHER_SOURCES {
+            "other sources".to_string()
+        } else {
+            c.source.clone()
+        }
+    };
+    let shipped_row = |c: &&SourceCap| c.source == OTHER_SOURCES || SOURCE_CAPS.iter().any(|e| e.key == c.source);
+
+    let mut groups: Vec<(prx_sd_core::Severity, Vec<String>)> = Vec::new();
+    for c in caps.iter().filter(shipped_row) {
+        let Some(max) = c.shipped_max else { continue };
+        match groups.iter_mut().find(|(level, _)| *level == max) {
+            Some((_, names)) => names.push(name(c)),
+            None => groups.push((max, vec![name(c)])),
+        }
+    }
+    let first = if groups.is_empty() {
+        "none".to_string()
+    } else {
+        groups
+            .iter()
+            .map(|(level, names)| format!("{level} for {}", names.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut lines = vec![first];
+
+    let changes = |pick: fn(&SourceCap) -> bool| -> Vec<String> {
+        caps.iter()
+            .filter(|c| pick(c))
+            .filter_map(|c| c.user_max.map(|max| format!("{} -> {max}", name(c))))
+            .collect()
+    };
+    let raised = changes(SourceCap::raised);
+    if !raised.is_empty() {
+        lines.push(format!("raised in config.json: {}", raised.join(", ")));
+    }
+    let lowered = changes(SourceCap::lowered);
+    if !lowered.is_empty() {
+        lines.push(format!("lowered in config.json: {}", lowered.join(", ")));
+    }
+    let defaults: Vec<String> = caps
+        .iter()
+        .filter(|c| c.default_capped())
+        .filter_map(|c| match (c.user_default, c.effective_max) {
+            (Some(default), Some(max)) => Some(format!("{} (default {default}, capped at {max})", name(c))),
+            _ => None,
+        })
+        .collect();
+    if !defaults.is_empty() {
+        lines.push(format!(
+            "default above cap in config.json: {}; raise max to lift",
+            defaults.join(", ")
+        ));
+    }
+    lines
+}
 
 #[allow(clippy::unnecessary_wraps)]
 pub fn run(data_dir: &Path) -> Result<()> {
@@ -70,6 +138,13 @@ pub fn run(data_dir: &Path) -> Result<()> {
         println!("  {:<22} {}", "YARA rules:".bold(), "not found".yellow());
     }
 
+    // YARA severity caps: shipped, and as config.json changes them.
+    let levels = super::read_yara_levels(super::read_config_json(data_dir).as_ref()).unwrap_or_default();
+    for (i, line) in cap_lines(&severity_caps(&levels)).iter().enumerate() {
+        let label = if i == 0 { "YARA severity caps:" } else { "" };
+        println!("  {:<LABEL_WIDTH$} {line}", label.bold());
+    }
+
     // Quarantine stats.
     let vault_dir = data_dir.join("quarantine").join("vault");
     if vault_dir.exists() {
@@ -103,4 +178,47 @@ pub fn run(data_dir: &Path) -> Result<()> {
     println!("  {:<22} {}", "Architecture:".bold(), std::env::consts::ARCH);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    use prx_sd_core::YaraLevels;
+
+    fn lines(config: &serde_json::Value) -> Vec<String> {
+        let (levels, warnings) = YaraLevels::from_config_value(config);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        cap_lines(&severity_caps(&levels))
+    }
+
+    #[test]
+    fn cap_lines_show_the_shipped_caps() {
+        assert_eq!(
+            lines(&serde_json::json!({})),
+            ["medium for yara-rules, icewater, signature-base, mixed, other sources"]
+        );
+    }
+
+    #[test]
+    fn cap_lines_show_raised_lowered_and_capped_defaults() {
+        let out = lines(&serde_json::json!({
+            "sources": {
+                "yara-rules": { "max": "critical" },
+                "inquest": { "max": "high" },
+                "eset": { "max": "low" },
+                "icewater": { "default": "high" },
+                "elastic": { "max": "critical" }
+            }
+        }));
+        assert_eq!(
+            out,
+            [
+                "medium for yara-rules, icewater, signature-base, mixed, other sources",
+                "raised in config.json: yara-rules -> critical, inquest -> high",
+                "lowered in config.json: eset -> low",
+                "default above cap in config.json: icewater (default high, capped at medium); raise max to lift",
+            ]
+        );
+    }
 }

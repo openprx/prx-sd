@@ -884,14 +884,8 @@ const PUA_SAMPLE: &[u8] = b"MZ TeamViewer launcher, silent install, CreateServic
 
 fn scan_json(data_dir: &std::path::Path, target: &std::path::Path) -> Vec<serde_json::Value> {
     // Default log level: log lines go to stderr, stdout is the JSON alone.
-    let output = sd_cmd()
-        .args([
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "scan",
-            "--json",
-            target.to_str().unwrap(),
-        ])
+    let output = sd_in(data_dir)
+        .args(["scan", "--json", target.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -1214,4 +1208,184 @@ fn tui_refusal_on_initialised_dir_changes_nothing() {
         sd_tui_refused(data_dir.path(), extra);
         assert_eq!(tree_listing(data_dir.path()), before, "{extra:?}");
     }
+}
+
+// ── Shipped severity caps (P008 batch 1s-1b) ────────────────────────────────
+
+/// `sd` with a temporary `HOME` inside `data_dir`.
+fn sd_in(data_dir: &std::path::Path) -> Command {
+    let home = data_dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let mut cmd = sd_cmd();
+    cmd.env("HOME", &home).args(["--data-dir", data_dir.to_str().unwrap()]);
+    cmd
+}
+
+const CAPPED_MARKER: &str = "CAPPED_SOURCE_MARKER_5be1";
+
+/// Data directory with the built-in rules and a `critical` rule under
+/// `yara/<source>/`.
+fn setup_data_dir_with_critical_rule_in(source: &str) -> tempfile::TempDir {
+    let data_dir = setup_data_dir_with_builtin_rules();
+    let dir = data_dir.path().join("yara").join(source);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("t.yar"),
+        format!(
+            "rule Capped_Source_Critical {{ meta: severity = \"critical\" strings: $m = \"{CAPPED_MARKER}\" condition: $m }}"
+        ),
+    )
+    .unwrap();
+    data_dir
+}
+
+fn write_config(data_dir: &std::path::Path, config: &serde_json::Value) {
+    fs::write(
+        data_dir.join("config.json"),
+        serde_json::to_string_pretty(config).unwrap(),
+    )
+    .unwrap();
+}
+
+fn capped_detection(results: &[serde_json::Value]) -> serde_json::Value {
+    results[0]["detections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "Capped_Source_Critical")
+        .cloned()
+        .unwrap()
+}
+
+#[test]
+fn auto_quarantine_leaves_file_matched_only_by_capped_source() {
+    let data_dir = setup_data_dir_with_critical_rule_in("yara-rules");
+    let dd = data_dir.path();
+    let target = dd.join("targets");
+    fs::create_dir_all(&target).unwrap();
+    let marked = target.join("marked.bin");
+    let eicar = target.join("eicar.com");
+    fs::write(&marked, CAPPED_MARKER).unwrap();
+    fs::write(&eicar, EICAR).unwrap();
+
+    // The JSON fields of the capped detection.
+    let results = scan_json(dd, &marked);
+    assert_eq!(results[0]["threat_level"], "Suspicious");
+    assert_eq!(
+        capped_detection(&results),
+        serde_json::json!({
+            "layer": "YaraRule",
+            "severity": "medium",
+            "level_source": "shipped_override",
+            "name": "Capped_Source_Critical",
+            "source": "yara-rules",
+            "namespace": "t",
+            "capped": true,
+            "uncapped_severity": "critical"
+        })
+    );
+
+    sd_in(dd)
+        .args(["scan", "--auto-quarantine", target.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("quarantining 1 malicious file(s)"))
+        .stdout(predicate::str::contains("SUSPICIOUS"))
+        .stdout(predicate::str::contains("Capped_Source_Critical"));
+    assert!(marked.exists(), "a match by a capped source must not be quarantined");
+    assert!(!eicar.exists(), "EICAR must be quarantined");
+
+    // The user lifts the cap: the file is quarantined, and the lift says so.
+    write_config(
+        dd,
+        &serde_json::json!({ "yara_levels": { "sources": { "yara-rules": { "max": "critical" } } } }),
+    );
+    let results = scan_json(dd, &marked);
+    assert_eq!(results[0]["threat_level"], "Malicious");
+    let d = capped_detection(&results);
+    assert_eq!(d["severity"], "critical");
+    assert_eq!(d["level_source"], "user_override");
+    assert_eq!(d["capped"], false);
+    assert!(d.get("uncapped_severity").is_none(), "{d}");
+
+    let output = sd_in(dd)
+        .args([
+            "--log-level",
+            "info",
+            "scan",
+            "--auto-quarantine",
+            marked.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("yara_levels: source yara-rules cap raised from medium to critical by config.json"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("named sources capped"), "{stderr}");
+    assert!(!marked.exists(), "a lifted source acts again");
+}
+
+#[test]
+fn same_critical_rule_under_vendor_source_is_quarantined() {
+    let data_dir = setup_data_dir_with_critical_rule_in("eset");
+    let dd = data_dir.path();
+    let marked = dd.join("marked.bin");
+    fs::write(&marked, CAPPED_MARKER).unwrap();
+    let results = scan_json(dd, &marked);
+    assert_eq!(results[0]["threat_level"], "Malicious");
+    let d = capped_detection(&results);
+    assert_eq!(
+        (d["severity"].as_str(), d["capped"].as_bool()),
+        (Some("critical"), Some(false))
+    );
+    sd_in(dd)
+        .args(["scan", "--auto-quarantine", marked.to_str().unwrap()])
+        .assert()
+        .success();
+    assert!(!marked.exists(), "a vendor critical rule acts");
+}
+
+#[test]
+fn info_shows_shipped_and_raised_caps() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path();
+    sd_in(dd)
+        .arg("info")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "medium for yara-rules, icewater, signature-base, mixed, other sources",
+        ))
+        .stdout(predicate::str::contains("YARA severity caps:"))
+        .stdout(predicate::str::contains("raised in config.json").not());
+
+    write_config(
+        dd,
+        &serde_json::json!({
+            "yara_levels": {
+                "sources": {
+                    "yara-rules": { "max": "critical" },
+                    "eset": { "max": "low" },
+                    "icewater": { "default": "high" },
+                    "mixed": { "max": "critical" }
+                }
+            }
+        }),
+    );
+    sd_in(dd)
+        .arg("info")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "raised in config.json: yara-rules -> critical",
+        ))
+        .stdout(predicate::str::contains("lowered in config.json: eset -> low"))
+        .stdout(predicate::str::contains(
+            "default above cap in config.json: icewater (default high, capped at medium)",
+        ))
+        .stdout(predicate::str::contains("mixed -> critical").not())
+        .stderr(predicate::str::contains("mixed cannot be configured"));
 }

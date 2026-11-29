@@ -75,17 +75,23 @@ fn parse_config_json(path: &Path, read: std::io::Result<String>) -> (Option<serd
     }
 }
 
-/// Set `config.yara_levels` from the `yara_levels` key of `config.json`.
+/// The `yara_levels` key of `config.json`, or `None` when it is absent.
 /// Invalid entries are skipped, each with a warning in the log.
-pub fn apply_yara_levels(config: &mut ScanConfig, doc: Option<&serde_json::Value>) {
-    let Some(value) = doc.and_then(|d| d.get("yara_levels")) else {
-        return;
-    };
+pub fn read_yara_levels(doc: Option<&serde_json::Value>) -> Option<YaraLevels> {
+    let value = doc.and_then(|d| d.get("yara_levels"))?;
     let (levels, warnings) = YaraLevels::from_config_value(value);
     for warning in &warnings {
         tracing::warn!("config.json: {warning}");
     }
-    config.yara_levels = levels;
+    Some(levels)
+}
+
+/// Set `config.yara_levels` from the `yara_levels` key of `config.json`.
+/// Invalid entries are skipped, each with a warning in the log.
+pub fn apply_yara_levels(config: &mut ScanConfig, doc: Option<&serde_json::Value>) {
+    if let Some(levels) = read_yara_levels(doc) {
+        config.yara_levels = levels;
+    }
 }
 
 #[cfg(test)]
