@@ -1,0 +1,36 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: sidebar
+---
+00 | PRX-SD 9.9.9  /home/user/.prx-sd                                       USER   Service not detected |
+   0-1:text 1-13:accent 13-71:text 71-77:badge 77-100:text
+01 |               ┌ Quarantine ───────────────────────────────────────────────────────────────────────┐|
+   0-17:text 17-27:accent 27-100:text
+02 | 1 Status      │                                                                                   │|
+   0-1:text 1-2:key_hint 2-100:text
+03 | 2 Scan        │ Not available in this build.                                                      │|
+   0-1:text 1-2:key_hint 2-100:text
+04 |▶3 Quarantine  │                                                                                   │|
+   0-15:badge_root 15-100:text
+05 | 4 Protection  │                                                                                   │|
+   0-1:text 1-2:key_hint 2-100:text
+06 | 5 Signatures  │                                                                                   │|
+   0-1:text 1-2:key_hint 2-100:text
+07 | 6 Network     │                                                                                   │|
+   0-1:text 1-2:key_hint 2-100:text
+08 | 7 Settings    │                                                                                   │|
+   0-1:text 1-2:key_hint 2-100:text
+09 | 8 Logs        │                                                                                   │|
+   0-1:text 1-2:key_hint 2-100:text
+10 |               │                                                                                   │|
+   0-100:text
+11 |               │                                                                                   │|
+   0-100:text
+12 |               │                                                                                   │|
+   0-100:text
+13 |               └───────────────────────────────────────────────────────────────────────────────────┘|
+   0-100:text
+14 | 1-8 Screens   [ ] Previous/next   q Quit                                                           |
+   0-1:text 1-4:key_hint 4-15:text 15-18:key_hint 18-35:text 35-36:key_hint 36-100:text
+15 |                                                                                                    |
+   0-100:text

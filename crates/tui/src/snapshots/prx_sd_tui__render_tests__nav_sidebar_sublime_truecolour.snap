@@ -1,0 +1,36 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: sidebar
+---
+00 | PRX-SD 9.9.9  /home/user/.prx-sd                                       USER   Service not detected |
+   0-1:surface_raised 1-13:accent/raised 13-15:surface_raised 15-33:text_muted/raised 33-71:surface_raised 71-77:badge 77-79:surface_raised 79-99:text/raised 99-100:surface_raised
+01 |               ┌ Quarantine ───────────────────────────────────────────────────────────────────────┐|
+   0-15:surface_raised 15-17:border 17-27:accent 27-100:border
+02 | 1 Status      │                                                                                   │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-9:text/raised 9-15:surface_raised 15-16:border 16-99:surface 99-100:border
+03 | 2 Scan        │ Not available in this build.                                                      │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-7:text/raised 7-15:surface_raised 15-16:border 16-17:surface 17-45:text_muted 45-99:surface 99-100:border
+04 |▶3 Quarantine  │                                                                                   │|
+   0-1:selection 1-2:accent/selection 2-15:selection 15-16:border 16-99:surface 99-100:border
+05 | 4 Protection  │                                                                                   │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-13:text/raised 13-15:surface_raised 15-16:border 16-99:surface 99-100:border
+06 | 5 Signatures  │                                                                                   │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-13:text/raised 13-15:surface_raised 15-16:border 16-99:surface 99-100:border
+07 | 6 Network     │                                                                                   │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-10:text/raised 10-15:surface_raised 15-16:border 16-99:surface 99-100:border
+08 | 7 Settings    │                                                                                   │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-11:text/raised 11-15:surface_raised 15-16:border 16-99:surface 99-100:border
+09 | 8 Logs        │                                                                                   │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-7:text/raised 7-15:surface_raised 15-16:border 16-99:surface 99-100:border
+10 |               │                                                                                   │|
+   0-15:surface_raised 15-16:border 16-99:surface 99-100:border
+11 |               │                                                                                   │|
+   0-15:surface_raised 15-16:border 16-99:surface 99-100:border
+12 |               │                                                                                   │|
+   0-15:surface_raised 15-16:border 16-99:surface 99-100:border
+13 |               └───────────────────────────────────────────────────────────────────────────────────┘|
+   0-15:surface_raised 15-100:border
+14 | 1-8 Screens   [ ] Previous/next   q Quit                                                           |
+   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-18:key_hint/raised 18-19:surface_raised 19-32:text_muted/raised 32-35:surface_raised 35-36:key_hint/raised 36-37:surface_raised 37-41:text_muted/raised 41-100:surface_raised
+15 |                                                                                                    |
+   0-100:surface

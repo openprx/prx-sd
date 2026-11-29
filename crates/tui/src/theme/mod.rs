@@ -112,6 +112,34 @@ impl Token {
     }
 }
 
+#[cfg(test)]
+impl Token {
+    /// Minimum contrast of the token's glyphs against the background they are
+    /// drawn on (plan 6.9): AA (4.5:1) for text; 3:1 for borders and other
+    /// non-text marks and for the short bold pink labels (`error`,
+    /// `verdict_malicious`, `badge_root`). `None` for the backgrounds and for
+    /// `text_dim` (disabled items and decoration, exempt like inactive
+    /// controls in WCAG).
+    pub(crate) const fn contrast_target(self) -> Option<f64> {
+        match self {
+            Self::Surface | Self::SurfaceRaised | Self::TextDim => None,
+            Self::Border | Self::BorderFocus | Self::Error | Self::VerdictMalicious | Self::BadgeRoot => Some(3.0),
+            Self::Text
+            | Self::TextMuted
+            | Self::Accent
+            | Self::Selection
+            | Self::KeyHint
+            | Self::VerdictSuspicious
+            | Self::VerdictClean
+            | Self::Warning
+            | Self::Success
+            | Self::Progress
+            | Self::Escape
+            | Self::Badge => Some(4.5),
+        }
+    }
+}
+
 impl Token {
     /// Background tokens: painted only where the theme paints backgrounds.
     const fn is_background(self) -> bool {
@@ -303,6 +331,8 @@ pub enum ThemeName {
 impl ThemeName {
     pub(crate) const DEFAULT: Self = Self::Sublime;
     pub(crate) const ALL: [Self; 3] = [Self::Sublime, Self::Light, Self::Plain];
+    /// The valid names as shown in the unknown-theme note (never translated).
+    pub(crate) const CHOICES: &'static str = "sublime, light, plain";
 
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -534,6 +564,12 @@ pub mod tests {
     }
 
     #[test]
+    fn theme_choices_list_every_theme() {
+        let names: Vec<&str> = ThemeName::ALL.iter().map(|t| t.as_str()).collect();
+        assert_eq!(ThemeName::CHOICES, names.join(", "));
+    }
+
+    #[test]
     fn sublime_is_the_default_theme() {
         assert_eq!(ThemeName::DEFAULT, ThemeName::Sublime);
         assert_eq!(select_theme(false, None, None, None), (ThemeName::Sublime, None));
@@ -641,7 +677,7 @@ pub mod tests {
     }
 
     /// WCAG 2.x relative luminance of an sRGB colour.
-    fn luminance(Rgb(r, g, b): Rgb) -> f64 {
+    pub fn luminance(Rgb(r, g, b): Rgb) -> f64 {
         let lin = |c: u8| {
             let c = f64::from(c) / 255.0;
             if c <= 0.039_28 {
@@ -653,14 +689,24 @@ pub mod tests {
         0.0722f64.mul_add(lin(b), 0.2126f64.mul_add(lin(r), 0.7152 * lin(g)))
     }
 
-    fn contrast(a: Rgb, b: Rgb) -> f64 {
+    pub fn contrast(a: Rgb, b: Rgb) -> f64 {
         let (la, lb) = (luminance(a), luminance(b));
         let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
         (hi + 0.05) / (lo + 0.05)
     }
 
+    /// RGB of a cell colour: truecolour as is, a 256-colour index through the
+    /// xterm palette; `None` for the terminal's own colours.
+    pub fn rgb_of(colour: Color) -> Option<Rgb> {
+        match colour {
+            Color::Rgb(r, g, b) => Some(Rgb(r, g, b)),
+            Color::Indexed(i) if i >= 16 => Some(xterm256(i)),
+            _ => None,
+        }
+    }
+
     /// RGB of an xterm 256-colour index (16 to 255).
-    fn xterm256(idx: u8) -> Rgb {
+    pub fn xterm256(idx: u8) -> Rgb {
         if idx >= 232 {
             let v = 8 + (idx - 232) * 10;
             return Rgb(v, v, v);
@@ -670,33 +716,26 @@ pub mod tests {
         Rgb(level(i / 36), level((i / 6) % 6), level(i % 6))
     }
 
+    /// Every token that the shell does not draw yet still meets its target
+    /// on `surface`, where the screen batches will draw it; the tokens the
+    /// shell draws are measured on what they are drawn on by
+    /// `render_tests::text_tokens_meet_contrast_targets`.
     #[test]
-    fn text_tokens_meet_contrast_targets() {
-        let aa = [
-            Token::Text,
-            Token::TextMuted,
-            Token::Accent,
-            Token::KeyHint,
-            Token::VerdictSuspicious,
-            Token::VerdictClean,
-            Token::Warning,
-            Token::Success,
-            Token::Progress,
-        ];
+    fn every_token_meets_its_target_on_surface() {
         for name in [ThemeName::Sublime, ThemeName::Light] {
             let spec = name.spec();
-            let surface = spec.surface.bg.unwrap();
-            let surface256 = xterm256(spec.surface.bg256.unwrap());
-            for token in aa {
-                let tok = spec.get(token);
-                let ratio = contrast(tok.fg.unwrap(), surface);
-                assert!(ratio >= 4.5, "{name:?} {token:?} truecolour {ratio:.2}");
-                let ratio256 = contrast(xterm256(tok.fg256.unwrap()), surface256);
-                assert!(ratio256 >= 4.5, "{name:?} {token:?} 256 {ratio256:.2}");
-            }
-            // Borders meet the 3:1 non-text minimum in sublime (plan 6.9).
-            if name == ThemeName::Sublime {
-                assert!(contrast(spec.border.fg.unwrap(), surface) >= 3.0);
+            for token in Token::ALL {
+                let (Some(target), Some(fg), Some(fg256)) =
+                    (token.contrast_target(), spec.get(token).fg, spec.get(token).fg256)
+                else {
+                    continue;
+                };
+                let bg = spec.get(token).bg.or(spec.surface.bg).unwrap();
+                let bg256 = spec.get(token).bg256.or(spec.surface.bg256).unwrap();
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= target, "{name:?} {token:?} truecolour {ratio:.2}");
+                let ratio = contrast(xterm256(fg256), xterm256(bg256));
+                assert!(ratio >= target, "{name:?} {token:?} 256 {ratio:.2}");
             }
         }
         // Spot values recorded in the plan.

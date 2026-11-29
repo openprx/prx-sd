@@ -4,8 +4,8 @@ expression: dump
 ---
 00 | PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service not detected |
    0-1:surface_raised 1-13:accent/raised 13-15:surface_raised 15-33:text_muted/raised 33-51:surface_raised 51-57:badge 57-59:surface_raised 59-79:text/raised 79-80:surface_raised
-01 | 1 Status  2  3  4  5  6  7  8                                                  |
-   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-9:accent/raised 9-11:surface_raised 11-12:key_hint/raised 12-14:surface_raised 14-15:key_hint/raised 15-17:surface_raised 17-18:key_hint/raised 18-20:surface_raised 20-21:key_hint/raised 21-23:surface_raised 23-24:key_hint/raised 24-26:surface_raised 26-27:key_hint/raised 27-29:surface_raised 29-30:key_hint/raised 30-80:surface_raised
+01 |▶1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs.  6 Net.  7 Setup  8 Logs           |
+   0-1:selection 1-2:accent/selection 2-9:selection 9-11:surface_raised 11-12:key_hint/raised 12-13:surface_raised 13-17:text/raised 17-19:surface_raised 19-20:key_hint/raised 20-21:surface_raised 21-26:text/raised 26-28:surface_raised 28-29:key_hint/raised 29-30:surface_raised 30-35:text/raised 35-37:surface_raised 37-38:key_hint/raised 38-39:surface_raised 39-44:text/raised 44-46:surface_raised 46-47:key_hint/raised 47-48:surface_raised 48-52:text/raised 52-54:surface_raised 54-55:key_hint/raised 55-56:surface_raised 56-61:text/raised 61-63:surface_raised 63-64:key_hint/raised 64-65:surface_raised 65-69:text/raised 69-80:surface_raised
 02 |┌ Status ──────────────────────────────────────────────────────────────────────┐|
    0-2:border 2-8:accent 8-80:border
 03 |│                                                                              │|
@@ -49,4 +49,4 @@ expression: dump
 22 | 1-8 Screens   [ ] Previous/next   q Quit                                       |
    0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-18:key_hint/raised 18-19:surface_raised 19-32:text_muted/raised 32-35:surface_raised 35-36:key_hint/raised 36-37:surface_raised 37-41:text_muted/raised 41-80:surface_raised
 23 | Error: Permission denied: The data directory belongs to another user; run as t…|
-   0-1:surface_raised 1-7:error/raised 7-8:surface_raised 8-80:text/raised
+   0-1:surface 1-7:error 7-8:surface 8-80:text

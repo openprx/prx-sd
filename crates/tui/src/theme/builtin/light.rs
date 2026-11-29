@@ -18,8 +18,9 @@ pub const THEME: ThemeSpec = ThemeSpec {
     text_muted: TokenSpec::fg(Rgb(0x69, 0x6C, 0x77), 242, Attrs::NONE),
     text_dim: TokenSpec::fg(GREY.0, GREY.1, Attrs::NONE),
     accent: TokenSpec::fg(BLUE.0, BLUE.1, Attrs::NONE),
-    selection: TokenSpec::pair(INK, (Rgb(0xE5, 0xE5, 0xE6), 254), Attrs::NONE),
-    border: TokenSpec::fg(GREY.0, GREY.1, Attrs::NONE),
+    selection: TokenSpec::pair(INK, (Rgb(0xE5, 0xE5, 0xE6), 254), Attrs::BOLD),
+    // Darker than the dim grey so that borders keep 3:1 on white.
+    border: TokenSpec::fg(Rgb(0x8A, 0x8B, 0x91), 245, Attrs::NONE),
     border_focus: TokenSpec::fg(BLUE.0, BLUE.1, Attrs::NONE),
     key_hint: TokenSpec::fg(BLUE.0, BLUE.1, Attrs::BOLD),
     verdict_malicious: TokenSpec::fg(RED.0, RED.1, Attrs::BOLD),

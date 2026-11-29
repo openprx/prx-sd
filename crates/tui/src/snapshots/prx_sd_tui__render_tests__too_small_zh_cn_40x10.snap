@@ -1,0 +1,10 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: "text(&draw(&fixture(Locale::ZhCn, sublime()), 40, 10))"
+---
+                                        
+                                        
+                                        
+ 终端窗口太小（40x10），至少需要        
+ 60x16。请调整窗口大小，或使用命令行    
+ sd status。

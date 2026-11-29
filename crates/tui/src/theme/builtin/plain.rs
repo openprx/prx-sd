@@ -12,7 +12,7 @@ pub const THEME: ThemeSpec = ThemeSpec {
     text_muted: NONE,
     text_dim: TokenSpec::attrs(Attrs::DIM),
     accent: TokenSpec::attrs(Attrs::UNDERLINED),
-    selection: TokenSpec::attrs(Attrs::REVERSED),
+    selection: TokenSpec::attrs(Attrs::BOLD_REVERSED),
     border: NONE,
     border_focus: TokenSpec::attrs(Attrs::BOLD),
     key_hint: TokenSpec::attrs(Attrs::BOLD),

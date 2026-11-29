@@ -5,7 +5,7 @@ use crate::i18n::locale::{LocaleInputs, negotiate};
 use crate::i18n::{Locale, Msg, msg};
 use crate::prefs::{self, Prefs, PrefsError, PrefsProblem};
 use crate::sanitize::SafeText;
-use crate::theme::{Theme, ThemeNote, detect_depth, select_theme};
+use crate::theme::{Theme, ThemeName, ThemeNote, detect_depth, select_theme};
 use crate::{TuiOptions, cli_commands};
 
 /// The environment variables the TUI reads, captured once.
@@ -100,6 +100,22 @@ pub struct Setup {
     pub(crate) notes: Vec<Msg>,
 }
 
+/// The status-line note for an unknown theme name: the name as given
+/// (sanitised), the theme used instead and the valid names.
+pub fn theme_unknown_note(name: &SafeText) -> Msg {
+    msg::common_theme_unknown(
+        name,
+        &SafeText::new(ThemeName::DEFAULT.as_str()),
+        &SafeText::new(ThemeName::CHOICES),
+    )
+}
+
+/// The status-line note for an unknown language tag: the tag as given
+/// (sanitised) and the shipped languages.
+pub fn lang_unknown_note(tag: &SafeText) -> Msg {
+    msg::common_lang_unknown(tag, &SafeText::new(Locale::SHIPPED_TAGS))
+}
+
 /// The status-line note for an ignored `tui.json`.
 fn prefs_note(err: &PrefsError) -> Msg {
     let path = SafeText::from_path(&err.path);
@@ -132,7 +148,7 @@ pub fn resolve(
         os: os_locale,
     });
     if let Some(tag) = unknown_lang {
-        notes.push(msg::common_lang_unknown(&SafeText::new(tag)));
+        notes.push(lang_unknown_note(&SafeText::new(tag)));
     }
     let (name, note) = select_theme(
         opts.no_color,
@@ -142,7 +158,7 @@ pub fn resolve(
     );
     if let Some(ThemeNote::Unknown(name)) = note {
         tracing::warn!(theme = %name.escape_debug(), "unknown theme; using the default");
-        notes.push(msg::common_theme_unknown(&SafeText::new(&name)));
+        notes.push(theme_unknown_note(&SafeText::new(&name)));
     }
     let depth = detect_depth(
         prefs.color_depth,

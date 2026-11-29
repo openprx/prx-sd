@@ -21,6 +21,7 @@ mod setup;
 mod terminal;
 mod theme;
 mod widgets;
+mod wrap;
 
 #[cfg(test)]
 mod render_tests;

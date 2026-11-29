@@ -14,12 +14,15 @@ pub const THEME: ThemeSpec = ThemeSpec {
     surface: TokenSpec::bg(BACKGROUND.0, BACKGROUND.1),
     surface_raised: TokenSpec::bg(Rgb(0x3E, 0x3D, 0x32), 237),
     text: TokenSpec::fg(FOREGROUND.0, FOREGROUND.1, Attrs::NONE),
-    // Derived, not in the canonical palette: the comment grey fails AA.
-    text_muted: TokenSpec::fg(Rgb(0xA5, 0x9F, 0x85), 144, Attrs::NONE),
+    // Derived, not in the canonical palette: the comment grey fails AA. Light
+    // enough for AA on `surface_raised` as well (footer labels, header path).
+    text_muted: TokenSpec::fg(Rgb(0xB3, 0xAD, 0x93), 144, Attrs::NONE),
     text_dim: TokenSpec::fg(COMMENT.0, COMMENT.1, Attrs::NONE),
     accent: TokenSpec::fg(CYAN.0, CYAN.1, Attrs::NONE),
-    selection: TokenSpec::pair(FOREGROUND, (Rgb(0x49, 0x48, 0x3E), 238), Attrs::NONE),
-    border: TokenSpec::fg(COMMENT.0, COMMENT.1, Attrs::NONE),
+    selection: TokenSpec::pair(FOREGROUND, (Rgb(0x49, 0x48, 0x3E), 238), Attrs::BOLD),
+    // The comment grey; index 244 instead of 242 so that the 256-colour
+    // border keeps 3:1 on `surface`.
+    border: TokenSpec::fg(COMMENT.0, 244, Attrs::NONE),
     border_focus: TokenSpec::fg(CYAN.0, CYAN.1, Attrs::NONE),
     key_hint: TokenSpec::fg(CYAN.0, CYAN.1, Attrs::BOLD),
     verdict_malicious: TokenSpec::fg(PINK.0, PINK.1, Attrs::BOLD),

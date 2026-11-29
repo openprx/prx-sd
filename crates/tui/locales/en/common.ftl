@@ -24,26 +24,58 @@ common-badge-read-only = READ-ONLY
 # Sidebar and tab row: screen 1. At most 12 cells.
 common-screen-status = Status
 
+# Compact tab row (terminals narrower than 100 columns): short name of
+# screen 1, used when the full names do not fit. At most 6 cells.
+common-screen-status-short = Status
+
 # Sidebar and tab row: screen 2. At most 12 cells.
 common-screen-scan = Scan
+
+# Compact tab row (terminals narrower than 100 columns): short name of
+# screen 2, used when the full names do not fit. At most 6 cells.
+common-screen-scan-short = Scan
 
 # Sidebar and tab row: screen 3. At most 12 cells.
 common-screen-quarantine = Quarantine
 
+# Compact tab row (terminals narrower than 100 columns): short name of
+# screen 3, used when the full names do not fit. At most 6 cells.
+common-screen-quarantine-short = Quar.
+
 # Sidebar and tab row: screen 4. At most 12 cells.
 common-screen-protection = Protection
+
+# Compact tab row (terminals narrower than 100 columns): short name of
+# screen 4, used when the full names do not fit. At most 6 cells.
+common-screen-protection-short = Prot.
 
 # Sidebar and tab row: screen 5. At most 12 cells.
 common-screen-signatures = Signatures
 
+# Compact tab row (terminals narrower than 100 columns): short name of
+# screen 5, used when the full names do not fit. At most 6 cells.
+common-screen-signatures-short = Sigs.
+
 # Sidebar and tab row: screen 6. At most 12 cells.
 common-screen-network = Network
+
+# Compact tab row (terminals narrower than 100 columns): short name of
+# screen 6, used when the full names do not fit. At most 6 cells.
+common-screen-network-short = Net.
 
 # Sidebar and tab row: screen 7. At most 12 cells.
 common-screen-settings = Settings
 
+# Compact tab row (terminals narrower than 100 columns): short name of
+# screen 7, used when the full names do not fit. At most 6 cells.
+common-screen-settings-short = Setup
+
 # Sidebar and tab row: screen 8. At most 12 cells.
 common-screen-logs = Logs
+
+# Compact tab row (terminals narrower than 100 columns): short name of
+# screen 8, used when the full names do not fit. At most 6 cells.
+common-screen-logs-short = Logs
 
 # Body of a screen that later versions fill in.
 common-not-available = Not available in this build.
@@ -75,12 +107,15 @@ common-detail-joiner = { ": " }
 
 # Footer status line: the theme named by --theme or tui.json does not exist.
 # $name (Text) the theme name as given
-common-theme-unknown = Unknown theme { $name }; using the default theme.
+# $fallback (Text) the theme used instead, never translated (sublime)
+# $choices (Text) the valid theme names, never translated
+common-theme-unknown = Unknown theme "{ $name }"; using { $fallback } (available: { $choices }).
 
 # Footer status line: the language named by --lang or tui.json is not
 # available.
 # $tag (Text) the language tag as given
-common-lang-unknown = Language { $tag } is not available; using English.
+# $choices (Text) the available language tags, never translated
+common-lang-unknown = Language "{ $tag }" is not available; using English (available: { $choices }).
 
 # Footer status line: tui.json could not be read and was ignored.
 # $path (Text) the full path of tui.json

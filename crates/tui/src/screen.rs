@@ -90,6 +90,20 @@ impl Screen {
             Self::Logs => msg::common_screen_logs(),
         }
     }
+
+    /// The screen's short title, for the compact tab row.
+    pub(crate) const fn short_title(self) -> Msg {
+        match self {
+            Self::Status => msg::common_screen_status_short(),
+            Self::Scan => msg::common_screen_scan_short(),
+            Self::Quarantine => msg::common_screen_quarantine_short(),
+            Self::Protection => msg::common_screen_protection_short(),
+            Self::Signatures => msg::common_screen_signatures_short(),
+            Self::Network => msg::common_screen_network_short(),
+            Self::Settings => msg::common_screen_settings_short(),
+            Self::Logs => msg::common_screen_logs_short(),
+        }
+    }
 }
 
 #[cfg(test)]

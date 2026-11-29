@@ -1,0 +1,5 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: header
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd  ROOT   只读   服务：未知

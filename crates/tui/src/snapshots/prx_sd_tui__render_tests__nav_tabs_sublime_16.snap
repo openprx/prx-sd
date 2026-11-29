@@ -1,0 +1,36 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: tabs
+---
+00 | PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service not detected |
+   0-1:text 1-13:accent 13-51:text 51-57:badge 57-80:text
+01 | 1 Status  2 Scan ▶3 Quar.  4 Prot.  5 Sigs.  6 Net.  7 Setup  8 Logs           |
+   0-1:text 1-2:key_hint 2-11:text 11-12:key_hint 12-18:text 18-19:selection 19-20:accent/selection 20-26:selection 26-28:text 28-29:key_hint 29-37:text 37-38:key_hint 38-46:text 46-47:key_hint 47-54:text 54-55:key_hint 55-63:text 63-64:key_hint 64-80:text
+02 |┌ Quarantine ──────────────────────────────────────────────────────────────────┐|
+   0-2:text 2-12:accent 12-80:text
+03 |│                                                                              │|
+   0-80:text
+04 |│ Not available in this build.                                                 │|
+   0-80:text
+05 |│                                                                              │|
+   0-80:text
+06 |│                                                                              │|
+   0-80:text
+07 |│                                                                              │|
+   0-80:text
+08 |│                                                                              │|
+   0-80:text
+09 |│                                                                              │|
+   0-80:text
+10 |│                                                                              │|
+   0-80:text
+11 |│                                                                              │|
+   0-80:text
+12 |│                                                                              │|
+   0-80:text
+13 |└──────────────────────────────────────────────────────────────────────────────┘|
+   0-80:text
+14 | 1-8 Screens   [ ] Previous/next   q Quit                                       |
+   0-1:text 1-4:key_hint 4-15:text 15-18:key_hint 18-35:text 35-36:key_hint 36-80:text
+15 |                                                                                |
+   0-80:text

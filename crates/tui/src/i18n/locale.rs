@@ -16,6 +16,9 @@ pub enum Locale {
 impl Locale {
     /// Every locale of the build, the pseudo-locale included.
     pub(crate) const ALL: [Self; 3] = [Self::En, Self::ZhCn, Self::EnXa];
+    /// The tags of the shipped languages as shown in the unknown-language
+    /// note (never translated; the pseudo-locale is not listed).
+    pub(crate) const SHIPPED_TAGS: &'static str = "en, zh-CN";
 
     /// The BCP 47 tag, as used for the catalogue directory.
     pub(crate) const fn tag(self) -> &'static str {
@@ -115,6 +118,16 @@ pub fn negotiate<'a>(inputs: &LocaleInputs<'a>) -> (Locale, Option<&'a str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shipped_tags_list_every_locale_but_the_pseudo_locale() {
+        let tags: Vec<&str> = Locale::ALL
+            .iter()
+            .filter(|l| **l != Locale::EnXa)
+            .map(|l| l.tag())
+            .collect();
+        assert_eq!(Locale::SHIPPED_TAGS, tags.join(", "));
+    }
 
     #[test]
     fn locale_negotiation_order_and_fallback() {

@@ -476,7 +476,7 @@ pub mod tests {
         let catalog = Catalog::new();
         let hostile = SafeText::new("evil\u{1b}]0;x\u{7}\u{202e}");
         for locale in Locale::ALL {
-            let parts = catalog.format(locale, &msg::common_theme_unknown(&hostile));
+            let parts = catalog.format(locale, &crate::setup::theme_unknown_note(&hostile));
             let spliced: Vec<&SafeText> = parts
                 .iter()
                 .filter_map(|p| match p {
@@ -484,7 +484,9 @@ pub mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(spliced, [&hostile], "{locale:?}");
+            // The hostile name first, then the untranslated theme names.
+            assert_eq!(spliced.first(), Some(&&hostile), "{locale:?}");
+            assert_eq!(spliced.len(), 3, "{locale:?}");
             assert_eq!(hostile.segments().iter().filter(|s| s.is_escape()).count(), 3);
             // No sentinel and no raw control survives in catalogue text.
             for part in &parts {

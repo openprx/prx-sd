@@ -68,7 +68,8 @@ fn text(buffer: &Buffer) -> String {
 }
 
 /// Map a cell's style back to token names through the theme: the token
-/// drawn over `surface`, over `surface_raised` (`/raised`) or alone.
+/// drawn over `surface`, over `surface_raised` (`/raised`), over
+/// `selection` (`/selection`) or alone.
 fn token_of(theme: Theme, cell: &Cell) -> String {
     let key = |c: &Cell| (c.fg, c.bg, c.modifier);
     let want = key(cell);
@@ -103,11 +104,17 @@ fn token_of(theme: Theme, cell: &Cell) -> String {
             .filter(|t| !preferred.contains(t) && *t != Token::Surface && *t != Token::SurfaceRaised),
     );
     order.extend([Token::SurfaceRaised, Token::Surface]);
-    for under in [Some(Token::Surface), Some(Token::SurfaceRaised), None] {
+    for under in [
+        Some(Token::Surface),
+        Some(Token::SurfaceRaised),
+        None,
+        Some(Token::Selection),
+    ] {
         for top in &order {
             if compose(under, *top) == want {
                 return match under {
                     Some(Token::SurfaceRaised) if *top != Token::SurfaceRaised => format!("{}/raised", top.name()),
+                    Some(Token::Selection) if *top != Token::Selection => format!("{}/selection", top.name()),
                     _ => top.name().to_string(),
                 };
             }
@@ -158,7 +165,7 @@ fn shell_snapshots_80x24_en_zh_cn_en_xa_and_120x40_en() {
     busy.screen = Screen::Quarantine;
     busy.push_status(
         StatusKind::Warning,
-        vec![msg::common_theme_unknown(&SafeText::new("nope"))],
+        vec![crate::setup::theme_unknown_note(&SafeText::new("nope"))],
     );
     insta::assert_snapshot!("shell_en_120x40_root_read_only_warning", text(&draw(&busy, 120, 40)));
 }
@@ -196,7 +203,7 @@ fn every_screen_renders_hostile_corpus_without_raw_controls() {
             app.screen = screen;
             app.header.data_dir = hostile.clone();
             app.header.version = hostile.clone();
-            app.push_status(StatusKind::Warning, vec![msg::common_theme_unknown(hostile)]);
+            app.push_status(StatusKind::Warning, vec![crate::setup::theme_unknown_note(hostile)]);
             app.push_status(
                 StatusKind::Error,
                 error_parts(&SdkError::Refused {
@@ -237,9 +244,14 @@ fn too_small_screen_below_60x16() {
             let x = if locale == Locale::EnXa { '\u{1e8b}' } else { 'x' };
             assert!(shown.contains(&format!("60{x}16")), "{locale:?} {w}x{h}:\n{shown}");
             assert!(shown.contains(&format!("{w}{x}{h}")), "{locale:?} {w}x{h}");
-            // The command may wrap at its space, never inside a word.
-            let flat = shown.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(flat.contains(cli_commands::STATUS), "{locale:?} {w}x{h}:\n{shown}");
+            // The command is never split across lines.
+            assert!(shown.contains(cli_commands::STATUS), "{locale:?} {w}x{h}:\n{shown}");
+            // Chinese fills its lines: the first line of the message is not
+            // cut at the first space when more fits.
+            if locale == Locale::ZhCn {
+                let first = shown.lines().find(|l| !l.trim().is_empty()).unwrap().trim_end();
+                assert!(first.width() * 3 >= (usize::from(w) - 2) * 2, "{w}x{h}:\n{shown}");
+            }
         }
         // At the minimum the shell is drawn, with the header and the screen.
         let shown = text(&draw(&app, 60, 16));
@@ -250,6 +262,10 @@ fn too_small_screen_below_60x16() {
         assert!(shown.contains("9.9.9"), "{locale:?}:\n{shown}");
     }
     insta::assert_snapshot!(
+        "too_small_zh_cn_40x10",
+        text(&draw(&fixture(Locale::ZhCn, sublime()), 40, 10))
+    );
+    insta::assert_snapshot!(
         "too_small_en_59x15",
         text(&draw(&fixture(Locale::En, sublime()), 59, 15))
     );
@@ -257,25 +273,133 @@ fn too_small_screen_below_60x16() {
 
 #[test]
 fn compact_layout_below_100_columns() {
+    let catalog = Catalog::new();
     let mut app = fixture(Locale::En, sublime());
     app.screen = Screen::Scan;
-    // Wide: a sidebar, one screen per row.
+    // Wide: a sidebar, one screen per row; the current one marked.
     let wide = rows(&draw(&app, 100, 30));
     assert!(wide.get(2).unwrap().starts_with(" 1 Status"), "{wide:?}");
-    assert!(wide.get(3).unwrap().starts_with(" 2 Scan"), "{wide:?}");
+    assert!(wide.get(3).unwrap().starts_with("\u{25b6}2 Scan"), "{wide:?}");
     // Narrow: a tab row under the header, then the content.
-    for width in [99, 80, 60] {
-        let narrow = rows(&draw(&app, width, 30));
-        let tabs = narrow.get(1).unwrap();
-        for screen in Screen::ALL {
-            assert!(tabs.contains(screen.key()), "{width}: {tabs}");
+    for locale in [Locale::En, Locale::ZhCn, Locale::EnXa] {
+        for current in [Screen::Status, Screen::Quarantine, Screen::Logs] {
+            for width in [99, 80, 70, 60] {
+                let mut app = fixture(locale, sublime());
+                app.screen = current;
+                let narrow = rows(&draw(&app, width, 30));
+                let tabs = narrow.get(1).unwrap();
+                let at = format!("{locale:?} {current:?} {width}: {tabs:?}");
+                assert!(narrow.get(2).unwrap().starts_with('\u{250c}'), "{at}");
+                assert!(tabs.width() <= usize::from(width), "{at}");
+                let label = |s: Screen| -> Option<String> {
+                    let full = catalog.plain(locale, &s.title());
+                    let short = catalog.plain(locale, &s.short_title());
+                    [full, short]
+                        .into_iter()
+                        .find(|l| tabs.contains(&format!("{} {l}", s.key())))
+                };
+                // The current screen is marked and named, and so are its
+                // neighbours.
+                assert!(tabs.contains(&format!("\u{25b6}{}", current.key())), "{at}");
+                for s in [current, current.previous(), current.next()] {
+                    assert!(label(s).is_some(), "{s:?} unnamed in {at}");
+                }
+                // Every number is there; a hidden label shows the marker.
+                for s in Screen::ALL {
+                    assert!(tabs.contains(s.key()), "{at}");
+                    if label(s).is_none() {
+                        assert!(tabs.contains(&format!("{}\u{2026}", s.key())), "{s:?} in {at}");
+                    }
+                }
+                // At 80 columns and more, all eight names in en and zh-CN.
+                if width >= 80 && locale != Locale::EnXa {
+                    for s in Screen::ALL {
+                        assert!(label(s).is_some(), "{s:?} unnamed in {at}");
+                    }
+                }
+            }
         }
-        assert!(tabs.contains("2 Scan"), "{width}: {tabs}");
-        assert!(narrow.get(2).unwrap().starts_with('\u{250c}'), "{width}: {narrow:?}");
     }
-    // At 99 columns English fits every title; at 60 only the active one.
+    // At 99 columns English fits every full title.
     assert!(rows(&draw(&app, 99, 30)).get(1).unwrap().contains("Quarantine"));
-    assert!(!rows(&draw(&app, 60, 30)).get(1).unwrap().contains("Quarantine"));
+}
+
+/// The current screen can be found from the text alone, without styles, in
+/// every theme and depth, in the sidebar and in the tab row, in Unicode and
+/// ASCII mode; its number keeps the key-hint colour.
+#[test]
+fn current_screen_identifiable_without_colour() {
+    let themes = [
+        Theme::new(ThemeName::Sublime, ColorDepth::TrueColor, false),
+        Theme::new(ThemeName::Sublime, ColorDepth::Ansi256, false),
+        Theme::new(ThemeName::Sublime, ColorDepth::Ansi16, false),
+        Theme::new(ThemeName::Light, ColorDepth::TrueColor, false),
+        Theme::new(ThemeName::Light, ColorDepth::Ansi256, false),
+        Theme::new(ThemeName::Plain, ColorDepth::TrueColor, false),
+    ];
+    for theme in themes {
+        for ascii in [false, true] {
+            for (width, nav_row) in [(120u16, None), (80, Some(1usize))] {
+                for current in Screen::ALL {
+                    let mut app = fixture(Locale::En, theme);
+                    app.ascii = ascii;
+                    app.screen = current;
+                    let buffer = draw(&app, width, 30);
+                    let lines = rows(&buffer);
+                    let mark = if ascii { ">" } else { "\u{25b6}" };
+                    let at = format!("{theme:?} ascii={ascii} {width} {current:?}");
+                    // The navigation rows: the tab row, or the sidebar rows 2 to 9.
+                    let nav: Vec<&String> = nav_row.map_or_else(
+                        || lines.iter().skip(2).take(8).collect(),
+                        |row| vec![lines.get(row).unwrap()],
+                    );
+                    let marked: Vec<String> = nav
+                        .iter()
+                        .flat_map(|l| {
+                            l.match_indices(mark)
+                                .map(|(i, _)| l.get(i..).unwrap().chars().nth(1).unwrap().to_string())
+                        })
+                        .collect();
+                    assert_eq!(marked, [current.key().to_string()], "{at}: {nav:?}");
+                    // The number keeps the key-hint foreground and boldness.
+                    let (x, y) = nav_row.map_or_else(
+                        || (1, u16::try_from(2 + current.index()).unwrap()),
+                        |row| {
+                            let line = lines.get(row).unwrap();
+                            let before = line.split(mark).next().unwrap().width();
+                            (u16::try_from(before + 1).unwrap(), u16::try_from(row).unwrap())
+                        },
+                    );
+                    let cell = &buffer[(x, y)];
+                    assert_eq!(cell.symbol(), current.key().to_string(), "{at}");
+                    let hint = theme.style(Token::KeyHint);
+                    assert_eq!(cell.fg, hint.fg.unwrap_or(cell.fg), "{at}");
+                    assert!(cell.modifier.contains(hint.add_modifier), "{at}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn navigation_styles_snapshot_sidebar_and_tabs() {
+    for (name, theme) in [
+        (
+            "sublime_truecolour",
+            Theme::new(ThemeName::Sublime, ColorDepth::TrueColor, false),
+        ),
+        ("sublime_16", Theme::new(ThemeName::Sublime, ColorDepth::Ansi16, false)),
+        ("plain", Theme::new(ThemeName::Plain, ColorDepth::TrueColor, false)),
+    ] {
+        let mut app = fixture(Locale::En, theme);
+        app.screen = Screen::Quarantine;
+        let sidebar = style_dump(theme, &draw(&app, 100, 16));
+        assert!(!sidebar.contains(":?"), "unmapped style in {name}:\n{sidebar}");
+        insta::assert_snapshot!(format!("nav_sidebar_{name}"), sidebar);
+        let tabs = style_dump(theme, &draw(&app, 80, 16));
+        assert!(!tabs.contains(":?"), "unmapped style in {name}:\n{tabs}");
+        insta::assert_snapshot!(format!("nav_tabs_{name}"), tabs);
+    }
 }
 
 #[test]
@@ -330,7 +454,7 @@ fn live_language_switch_rerenders_shell() {
     let mut app = fixture(Locale::En, sublime());
     app.push_status(
         StatusKind::Warning,
-        vec![msg::common_theme_unknown(&SafeText::new("nope"))],
+        vec![crate::setup::theme_unknown_note(&SafeText::new("nope"))],
     );
     let before = text(&draw(&app, 100, 30));
     assert!(
@@ -345,10 +469,13 @@ fn live_language_switch_rerenders_shell() {
 }
 
 /// Words that may appear in ASCII letters in the pseudo-locale: key names,
-/// words of CLI commands, the product name.
+/// words of CLI commands, theme names and language tags, the product name.
 fn ascii_allowlist() -> Vec<String> {
     let mut words: Vec<String> = ["PRX", "SD", "sd"].iter().map(ToString::to_string).collect();
-    for source in keys::ALL.iter().chain(cli_commands::ALL.iter()) {
+    // Theme names and language tags are untranslated arguments of the
+    // unknown-theme and unknown-language notes.
+    let names = [ThemeName::CHOICES, Locale::SHIPPED_TAGS];
+    for source in keys::ALL.iter().chain(cli_commands::ALL.iter()).chain(names.iter()) {
         words.extend(
             source
                 .split(|c: char| !c.is_ascii_alphabetic())
@@ -374,7 +501,7 @@ fn pseudo_locale_shows_no_untranslated_text() {
         app.header.service = ServiceView::Checking;
         app.push_status(
             StatusKind::Warning,
-            vec![msg::common_theme_unknown(&SafeText::new("\u{436}"))],
+            vec![crate::setup::theme_unknown_note(&SafeText::new("\u{436}"))],
         );
         states.push(app.clone());
         app.header.service = ServiceView::Failed;
@@ -500,4 +627,121 @@ fn tui_json_symlink_values_never_reach_the_screen() {
     assert!(!shown.contains("LEAKED"), "{shown}");
     assert!(shown.contains("symbolic link"), "{shown}");
     assert_eq!(std::fs::read(&target).unwrap(), content);
+}
+
+/// Every glyph the shell draws, in `sublime` and `light`, at truecolour and
+/// 256 colours, is measured against the background it is drawn on. The
+/// pairs come from rendering the shell's states (sidebar and tab row, every
+/// current screen, header badges, an escaped path, warning and error status
+/// lines, both locales, the too-small screen), not from a hand-written list;
+/// each glyph's target is that of the tokens its style matches
+/// (`Token::contrast_target`). The table of pairs is a snapshot.
+#[test]
+fn text_tokens_meet_contrast_targets() {
+    use std::collections::BTreeSet;
+
+    use crate::theme::Rgb;
+    use crate::theme::tests::{contrast, rgb_of as rgb};
+
+    let hex = |Rgb(r, g, b): Rgb| format!("#{r:02X}{g:02X}{b:02X}");
+    let mut table = BTreeSet::new();
+    let mut failures = Vec::new();
+    for name in [ThemeName::Sublime, ThemeName::Light] {
+        for depth in [ColorDepth::TrueColor, ColorDepth::Ansi256] {
+            let theme = Theme::new(name, depth, false);
+            let mut states = Vec::new();
+            for locale in [Locale::En, Locale::ZhCn] {
+                for screen in Screen::ALL {
+                    let mut app = fixture(locale, theme);
+                    app.screen = screen;
+                    states.push((app.clone(), 120, 40));
+                    states.push((app, 80, 24));
+                }
+                let mut busy = fixture(locale, theme);
+                busy.read_only = true;
+                busy.header.privilege = Privilege::Root;
+                busy.header.data_dir = SafeText::new("/x\u{1b}y");
+                busy.push_status(StatusKind::Error, error_parts(&SdkError::Cancelled));
+                states.push((busy.clone(), 120, 40));
+                busy.push_status(StatusKind::Warning, vec![msg::common_badge_read_only()]);
+                states.push((busy.clone(), 80, 24));
+                states.push((busy, 50, 12));
+            }
+            for (app, width, height) in states {
+                let buffer = draw(&app, width, height);
+                for cell in buffer.content() {
+                    if cell.symbol().trim().is_empty() {
+                        continue;
+                    }
+                    let (Some(fg), Some(bg)) = (rgb(cell.fg), rgb(cell.bg)) else {
+                        failures.push(format!("{name:?} {depth:?}: glyph {:?} without colour", cell.symbol()));
+                        continue;
+                    };
+                    let matching: Vec<Token> = Token::ALL
+                        .into_iter()
+                        .filter(|t| t.contrast_target().is_some())
+                        .filter(|t| {
+                            let style = theme.style(*t);
+                            style.fg == Some(cell.fg)
+                                && style.bg.is_none_or(|b| b == cell.bg)
+                                && cell.modifier.contains(style.add_modifier)
+                        })
+                        .collect();
+                    let Some(target) = matching.iter().filter_map(|t| t.contrast_target()).reduce(f64::max) else {
+                        failures.push(format!("{name:?} {depth:?}: glyph {:?} of no token", cell.symbol()));
+                        continue;
+                    };
+                    let ratio = contrast(fg, bg);
+                    let tokens: Vec<&str> = matching.iter().map(|t| t.name()).collect();
+                    let row = format!(
+                        "{:<8} {:<10} {:<40} {} on {}  {ratio:>5.2}  >= {target:.1}",
+                        name.as_str(),
+                        format!("{depth:?}"),
+                        tokens.join(","),
+                        hex(fg),
+                        hex(bg)
+                    );
+                    if ratio < target {
+                        failures.push(row.clone());
+                    }
+                    table.insert(row);
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "below target:\n{}", failures.join("\n"));
+    let mut out = String::from(
+        "theme    depth      tokens (fg)                              fg on bg            ratio  target\n",
+    );
+    for row in table {
+        out.push_str(&row);
+        out.push('\n');
+    }
+    insta::assert_snapshot!("contrast_pairs", out);
+}
+
+/// The header keeps the data directory (at least its final component) at
+/// the minimum size with both badges, shortening and then dropping the
+/// service text first.
+#[test]
+fn header_keeps_data_directory_before_service_text() {
+    for locale in [Locale::En, Locale::ZhCn, Locale::EnXa] {
+        let mut app = fixture(locale, sublime());
+        app.header.privilege = Privilege::Root;
+        app.read_only = true;
+        app.header.service = ServiceView::Failed;
+        let header = rows(&draw(&app, 60, 16)).first().unwrap().clone();
+        assert!(header.contains(".prx-sd"), "{locale:?}: {header}");
+        let service = Catalog::new().plain(locale, &app.service_msg());
+        // Either everything fits, or the service text gave way first.
+        if !header.contains("/home/user/.prx-sd") {
+            assert!(!header.contains(&service), "{locale:?}: {header}");
+        }
+        let wide = rows(&draw(&app, 120, 16)).first().unwrap().clone();
+        assert!(
+            wide.contains(&service) && wide.contains("/home/user/.prx-sd"),
+            "{locale:?}: {wide}"
+        );
+        insta::assert_snapshot!(format!("header_60x16_root_read_only_{}", locale.tag()), header);
+    }
 }

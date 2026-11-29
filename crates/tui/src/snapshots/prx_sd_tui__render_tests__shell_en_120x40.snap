@@ -4,7 +4,7 @@ expression: "text(&draw(&en, 120, 40))"
 ---
  PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service not detected 
                ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
- 1 Status      │                                                                                                       │
+▶1 Status      │                                                                                                       │
  2 Scan        │ Not available in this build.                                                                          │
  3 Quarantine  │                                                                                                       │
  4 Protection  │                                                                                                       │

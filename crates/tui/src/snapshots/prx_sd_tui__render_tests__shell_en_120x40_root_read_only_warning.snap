@@ -6,7 +6,7 @@ expression: "text(&draw(&busy, 120, 40))"
                ┌ Quarantine ───────────────────────────────────────────────────────────────────────────────────────────┐
  1 Status      │                                                                                                       │
  2 Scan        │ Not available in this build.                                                                          │
- 3 Quarantine  │                                                                                                       │
+▶3 Quarantine  │                                                                                                       │
  4 Protection  │                                                                                                       │
  5 Signatures  │                                                                                                       │
  6 Network     │                                                                                                       │
@@ -41,4 +41,4 @@ expression: "text(&draw(&busy, 120, 40))"
                │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
  1-8 Screens   [ ] Previous/next   q Quit                                                                               
- Warning: Unknown theme nope; using the default theme.
+ Warning: Unknown theme "nope"; using sublime (available: sublime, light, plain).

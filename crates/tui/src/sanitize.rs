@@ -17,6 +17,10 @@ use unicode_width::UnicodeWidthStr;
 const ELLIPSIS: &str = "\u{2026}";
 /// Truncation marker in ASCII mode.
 const ASCII_ELLIPSIS: &str = "~";
+/// Mark of the current item (screen) in Unicode mode.
+const CURRENT: &str = "\u{25b6}";
+/// Mark of the current item in ASCII mode.
+const ASCII_CURRENT: &str = ">";
 
 /// Text that is safe to draw: every forbidden code point and every byte that
 /// is not UTF-8 has been replaced by a visible escape.
@@ -54,10 +58,19 @@ pub enum Marker {
 }
 
 impl Marker {
-    const fn text(self) -> &'static str {
+    /// The truncation marker (`…` or `~`); also marks a hidden label.
+    pub(crate) const fn text(self) -> &'static str {
         match self {
             Self::Unicode => ELLIPSIS,
             Self::Ascii => ASCII_ELLIPSIS,
+        }
+    }
+
+    /// The mark of the current item (`▶` or `>`), one cell wide.
+    pub(crate) const fn current(self) -> &'static str {
+        match self {
+            Self::Unicode => CURRENT,
+            Self::Ascii => ASCII_CURRENT,
         }
     }
 }
