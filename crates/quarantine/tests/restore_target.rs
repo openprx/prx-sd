@@ -44,6 +44,27 @@ fn restore_rejects_root_ssh() {
 }
 
 #[test]
+fn restore_rejects_relative_path() {
+    let (_tmp, vault, id) = setup();
+    let target = PathBuf::from("restored.bin");
+    let reason = denial(&vault, id, &target, false);
+    assert_eq!(reason, RestoreDenied::RelativePath { path: target.clone() });
+    assert!(!target.exists(), "nothing written relative to the current directory");
+}
+
+#[test]
+fn restore_rejects_root_home() {
+    let (_tmp, vault, id) = setup();
+    for target in ["/root/.bashrc", "/root/notes.txt", "/var/root/.profile"] {
+        let reason = denial(&vault, id, Path::new(target), true);
+        assert!(
+            matches!(reason, RestoreDenied::SystemDirectory { .. }),
+            "{target}: {reason:?}"
+        );
+    }
+}
+
+#[test]
 fn restore_rejects_private_etc() {
     // The canonical macOS location of `/etc`; denied on every Unix.
     let (_tmp, vault, id) = setup();

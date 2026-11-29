@@ -19,8 +19,15 @@
 //! opened with create-new semantics (`O_CREAT | O_EXCL`), and an overwrite goes
 //! through a new temporary file in the same directory that is renamed over the
 //! target. Before any byte is written the opened file is checked to be the
-//! entry at the expected path, which narrows the window between check and write
-//! to what the standard library allows without `openat`.
+//! entry at the expected path and to have exactly one link.
+//!
+//! Residual race (until directories are walked with `openat` and no-follow per
+//! component): a component swapped for a symbolic link at the right moment can
+//! still make `create_dir` or the create-new open act in another directory, so
+//! an empty file or directory with the requested name can be left there. No
+//! content is ever written to it: the identity and link-count check refuses
+//! the write, including when the stray file is hard-linked back to the target
+//! name.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -50,6 +57,9 @@ pub enum RestoreDenied {
     ParentDirComponent { path: PathBuf },
     /// The requested path has no final file name component (for example `/`).
     NoFileName { path: PathBuf },
+    /// The requested path is relative; it would depend on the current
+    /// directory of the restoring process.
+    RelativePath { path: PathBuf },
     /// The resolved path lies in a protected system location.
     SystemDirectory { path: PathBuf },
     /// The target, or an ancestor that had to be resolved, is a symbolic link
@@ -70,6 +80,7 @@ impl RestoreDenied {
         match self {
             Self::ParentDirComponent { path }
             | Self::NoFileName { path }
+            | Self::RelativePath { path }
             | Self::SystemDirectory { path }
             | Self::Symlink { path }
             | Self::NotARegularFile { path }
@@ -88,6 +99,7 @@ impl fmt::Display for RestoreDenied {
                 path.display()
             ),
             Self::NoFileName { path } => write!(f, "restore path has no file name: {}", path.display()),
+            Self::RelativePath { path } => write!(f, "restore path is not absolute: {}", path.display()),
             Self::SystemDirectory { path } => {
                 write!(f, "restoring to system directory is denied: {}", path.display())
             }
@@ -139,8 +151,12 @@ pub fn resolve(to: &Path, options: RestoreOptions) -> Result<ResolvedTarget> {
         return Err(denied(RestoreDenied::ParentDirComponent { path: to.to_path_buf() }));
     }
 
+    if !to.is_absolute() {
+        return Err(denied(RestoreDenied::RelativePath { path: to.to_path_buf() }));
+    }
+    // Normalises `.` components only; the path is already absolute.
     let absolute =
-        std::path::absolute(to).with_context(|| format!("failed to make restore path absolute: {}", to.display()))?;
+        std::path::absolute(to).with_context(|| format!("failed to normalise restore path: {}", to.display()))?;
 
     // Refuse obviously protected paths before touching the filesystem, so a
     // denial never depends on what an unprivileged `lstat` is allowed to see.
@@ -281,25 +297,14 @@ fn create_new(path: &Path) -> io::Result<File> {
 
 fn write_new(target: &ResolvedTarget, data: &[u8]) -> Result<()> {
     let path = &target.path;
-    let mut file = match create_new(path) {
+    let file = match create_new(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             return Err(denied(RestoreDenied::AlreadyExists { path: path.clone() }));
         }
         Err(e) => return Err(e).with_context(|| format!("failed to create restored file: {}", path.display())),
     };
-
-    if let Err(e) = verify_opened(target, &file, path) {
-        tracing::warn!(path = %path.display(), "restore target changed after open; left empty file in place");
-        return Err(e);
-    }
-
-    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
-        drop(file);
-        remove_if_ours(target, path);
-        return Err(e).with_context(|| format!("failed to write restored file: {}", path.display()));
-    }
-    Ok(())
+    write_opened(target, file, path, data)
 }
 
 fn write_replacing(target: &ResolvedTarget, data: &[u8]) -> Result<()> {
@@ -308,17 +313,8 @@ fn write_replacing(target: &ResolvedTarget, data: &[u8]) -> Result<()> {
     temp_name.push(format!(".prx-sd-restore-{}", uuid::Uuid::new_v4().simple()));
     let temp = target.parent.join(temp_name);
 
-    let mut file = create_new(&temp).with_context(|| format!("failed to create temporary file: {}", temp.display()))?;
-    if let Err(e) = verify_opened(target, &file, &temp) {
-        tracing::warn!(path = %temp.display(), "restore target changed after open; left empty file in place");
-        return Err(e);
-    }
-    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
-        drop(file);
-        remove_if_ours(target, &temp);
-        return Err(e).with_context(|| format!("failed to write restored file: {}", temp.display()));
-    }
-    drop(file);
+    let file = create_new(&temp).with_context(|| format!("failed to create temporary file: {}", temp.display()))?;
+    write_opened(target, file, &temp, data)?;
 
     // Re-check the entry being replaced; `rename` replaces a link rather than
     // following it, but a link or directory there now means something changed.
@@ -343,33 +339,84 @@ fn write_replacing(target: &ResolvedTarget, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Check that `file` (just opened at `path`) is the entry at `path` inside the
-/// validated parent, so no component was swapped between check and open.
-fn verify_opened(target: &ResolvedTarget, file: &File, path: &Path) -> Result<()> {
-    ensure_parent_unchanged(target)?;
-    if same_entry(file, path)? {
-        Ok(())
-    } else {
-        Err(denied(RestoreDenied::TargetChanged {
+/// What the entry at a path is, relative to a file this restore just created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// The entry at the path is the created file, and its only link.
+    Ours,
+    /// The entry at the path is the created file, but the file has another
+    /// link: someone hard-linked it, possibly after it was created in a
+    /// swapped-in directory.
+    Linked,
+    /// The entry at the path is not the created file.
+    Elsewhere,
+}
+
+/// Write `data` into `file`, just created at `path`, after checking that no
+/// component was swapped between validation and open.
+///
+/// Nothing is written unless the parent still resolves to the validated
+/// location, the entry at `path` is the opened file, and the file has exactly
+/// one link. A hard link would otherwise let a file created in a swapped-in
+/// directory pass the identity check. On refusal, the name at `path` is
+/// unlinked when it is the created file (`Linked`); a file created elsewhere
+/// cannot be located without `openat` and is left empty (`Elsewhere`, or the
+/// other link of `Linked`).
+fn write_opened(target: &ResolvedTarget, mut file: File, path: &Path, data: &[u8]) -> Result<()> {
+    let changed = || {
+        denied(RestoreDenied::TargetChanged {
             path: target.path.clone(),
-        }))
+        })
+    };
+    if let Err(e) = ensure_parent_unchanged(target) {
+        tracing::warn!(path = %path.display(), "restore target changed after open; left empty file in place");
+        return Err(e);
     }
+    match check_opened(&file, path)? {
+        Opened::Ours => {}
+        Opened::Linked => {
+            drop(file);
+            tracing::warn!(path = %path.display(), "restored file was hard-linked before the write; refused");
+            remove_if_ours(target, path);
+            return Err(changed());
+        }
+        Opened::Elsewhere => {
+            tracing::warn!(path = %path.display(), "restore target changed after open; left empty file in place");
+            return Err(changed());
+        }
+    }
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        remove_if_ours(target, path);
+        return Err(e).with_context(|| format!("failed to write restored file: {}", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
-fn same_entry(file: &File, path: &Path) -> Result<bool> {
+fn check_opened(file: &File, path: &Path) -> Result<Opened> {
     use std::os::unix::fs::MetadataExt;
     let opened = file.metadata().context("failed to stat restored file")?;
     let at_path = fs::symlink_metadata(path).with_context(|| format!("failed to stat: {}", path.display()))?;
-    Ok(opened.dev() == at_path.dev() && opened.ino() == at_path.ino())
+    if opened.dev() != at_path.dev() || opened.ino() != at_path.ino() {
+        Ok(Opened::Elsewhere)
+    } else if opened.nlink() != 1 {
+        Ok(Opened::Linked)
+    } else {
+        Ok(Opened::Ours)
+    }
 }
 
 #[cfg(not(unix))]
-fn same_entry(_file: &File, path: &Path) -> Result<bool> {
-    // No stable file identity in std on this platform; the parent check in
-    // `verify_opened` and create-new semantics are what remains.
+fn check_opened(_file: &File, path: &Path) -> Result<Opened> {
+    // No stable file identity or link count in std on this platform; the
+    // parent check and create-new semantics are what remains.
     let at_path = fs::symlink_metadata(path).with_context(|| format!("failed to stat: {}", path.display()))?;
-    Ok(at_path.is_file())
+    Ok(if at_path.is_file() {
+        Opened::Ours
+    } else {
+        Opened::Elsewhere
+    })
 }
 
 /// Best-effort removal of a file this restore created, only while the parent
@@ -420,8 +467,11 @@ fn rule_paths() -> Vec<(PathBuf, bool)> {
         // Service manager runtime state and cron persistence (Linux).
         "/run/systemd",
         "/var/spool/cron",
-        // Root's SSH credentials.
-        "/root/.ssh",
+        // Root's home: shell start-up files, SSH keys and user units all run
+        // as root (`/var/root` is macOS's, canonically `/private/var/root`).
+        "/root",
+        "/var/root",
+        "/private/var/root",
         // macOS: `/etc`, `/var` and `/tmp` are links into `/private`, and a
         // canonicalised target carries the `/private` form.
         "/System",
@@ -566,8 +616,12 @@ mod tests {
         assert!(!list.denies_by_name(Path::new("/etcetera/x")));
         assert!(!list.denies_by_name(Path::new("/home/etc/x")));
         assert!(list.denies_by_name(Path::new("/root/.ssh/authorized_keys")));
-        assert!(!list.denies_by_name(Path::new("/root/.sshx/authorized_keys")));
-        assert!(!list.denies_by_name(Path::new("/root/notes.txt")));
+        assert!(list.denies_by_name(Path::new("/root/notes.txt")));
+        assert!(list.denies_by_name(Path::new("/root/.bashrc")));
+        assert!(list.denies_by_name(Path::new("/root")));
+        assert!(!list.denies_by_name(Path::new("/rootfs/x")));
+        assert!(!list.denies_by_name(Path::new("/home/root/x")));
+        assert!(list.denies_by_name(Path::new("/var/root/.profile")));
         assert!(list.denies_by_name(Path::new("/run/systemd/system/x.service")));
         assert!(!list.denies_by_name(Path::new("/run/user/1000/x")));
     }
@@ -593,6 +647,81 @@ mod tests {
         let list = deny_list();
         assert!(list.denies_by_name(Path::new("/LIBRARY/x")));
         assert!(list.denies_by_name(Path::new("/private/ETC/x")));
+    }
+
+    /// The P1-1 situation: the file a restore opens ends up with a second
+    /// link, either because it was created in a swapped-in directory and then
+    /// hard-linked back to the target name, or because the created file was
+    /// linked from elsewhere. Both the target name and the overwrite temporary
+    /// name are checked. Nothing may be written.
+    #[cfg(unix)]
+    #[test]
+    fn write_refuses_hard_linked_file_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wanted = tmp.path().join("wanted");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&wanted).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        let target = resolve(&wanted.join("evil.plist"), RestoreOptions::default()).unwrap();
+        let temp_name = target.parent.join(".evil.plist.prx-sd-restore-test");
+
+        for (i, name) in [target.path().to_path_buf(), temp_name].into_iter().enumerate() {
+            // Created in the swapped-in directory, linked back to the name.
+            let stray = elsewhere.join(format!("stray-{i}"));
+            let file = create_new(&stray).unwrap();
+            fs::hard_link(&stray, &name).unwrap();
+            let err = write_opened(&target, file, &name, b"PAYLOAD").unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<RestoreDenied>(),
+                    Some(RestoreDenied::TargetChanged { .. })
+                ),
+                "{err:#}"
+            );
+            assert_eq!(
+                fs::metadata(&stray).unwrap().len(),
+                0,
+                "content written through the link"
+            );
+            assert!(fs::symlink_metadata(&name).is_err(), "the planted name is unlinked");
+
+            // Created at the name, linked from elsewhere before the write.
+            let file = create_new(&name).unwrap();
+            let copy = elsewhere.join(format!("copy-{i}"));
+            fs::hard_link(&name, &copy).unwrap();
+            let err = write_opened(&target, file, &name, b"PAYLOAD").unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<RestoreDenied>(),
+                    Some(RestoreDenied::TargetChanged { .. })
+                ),
+                "{err:#}"
+            );
+            assert_eq!(
+                fs::metadata(&copy).unwrap().len(),
+                0,
+                "content written through the link"
+            );
+            assert!(fs::symlink_metadata(&name).is_err(), "the created name is unlinked");
+        }
+
+        // Control: a file with one link is written.
+        let file = create_new(target.path()).unwrap();
+        write_opened(&target, file, target.path(), b"PAYLOAD").unwrap();
+        assert_eq!(fs::read(target.path()).unwrap(), b"PAYLOAD");
+    }
+
+    #[test]
+    fn resolve_refuses_relative_path_before_touching_the_filesystem() {
+        for rel in ["notes.txt", "sub/notes.txt", "./notes.txt"] {
+            let err = resolve(Path::new(rel), RestoreOptions::default()).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<RestoreDenied>(),
+                Some(&RestoreDenied::RelativePath {
+                    path: PathBuf::from(rel)
+                })
+            );
+        }
     }
 
     #[cfg(unix)]

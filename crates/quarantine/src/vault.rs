@@ -74,7 +74,14 @@ impl Quarantine {
     /// Quarantine a file: encrypt it, store metadata, and delete the original.
     ///
     /// Returns the unique [`QuarantineId`] assigned to the quarantined file.
+    ///
+    /// The original path is recorded as an absolute path (made absolute
+    /// against the current directory without resolving symbolic links), so a
+    /// later restore does not depend on the restoring process's current
+    /// directory.
     pub fn quarantine(&self, path: &Path, threat_name: &str) -> Result<QuarantineId> {
+        let original_path =
+            std::path::absolute(path).with_context(|| format!("failed to make path absolute: {}", path.display()))?;
         let id = Uuid::new_v4();
         let data = fs::read(path).with_context(|| format!("failed to read file: {}", path.display()))?;
 
@@ -103,7 +110,7 @@ impl Quarantine {
 
         // Write metadata.
         let meta = QuarantineMeta {
-            original_path: path.to_path_buf(),
+            original_path,
             threat_name: threat_name.to_string(),
             quarantine_time: Utc::now(),
             sha256,
@@ -146,13 +153,14 @@ impl Quarantine {
     ///
     /// The target is validated before anything is decrypted or created; a
     /// refusal is a [`crate::RestoreDenied`] inside the returned error:
-    /// - paths containing `..` components are rejected;
+    /// - relative paths and paths containing `..` components are rejected;
     /// - the nearest existing ancestor is canonicalised and the result compared
     ///   with the system deny list by path components;
     /// - an existing symbolic link or non-regular file at the target is
     ///   refused, and an existing regular file unless `options.overwrite`.
     ///
-    /// The write never follows a symbolic link at the target.
+    /// The write never follows a symbolic link at the target, and nothing is
+    /// written into a created file that has more than one link.
     pub fn restore_with_options(&self, id: QuarantineId, to: &Path, options: RestoreOptions) -> Result<PathBuf> {
         let resolved = target::resolve(to, options)?;
 
