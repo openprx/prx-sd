@@ -32,6 +32,9 @@ common-detail-joiner = { "：" }
 common-theme-unknown = 未知主题 { $name }，已使用默认主题。
 common-lang-unknown = 语言 { $tag } 不可用，已使用英语。
 common-prefs-corrupt = 已忽略 { $path }（{ $details }）。
+common-prefs-symlink = 已忽略 { $path }：它是符号链接，不会跟随。
+common-prefs-not-regular = 已忽略 { $path }：它不是普通文件。
+common-prefs-too-large = 已忽略 { $path }：文件大于 { $max_kib } KiB。
 
 ## 整屏消息
 

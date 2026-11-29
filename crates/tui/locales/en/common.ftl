@@ -87,6 +87,21 @@ common-lang-unknown = Language { $tag } is not available; using English.
 # $details (Text) the parser's message, untranslated
 common-prefs-corrupt = Ignored { $path } ({ $details }).
 
+# Footer status line: tui.json is a symbolic link, which is not followed, so
+# the file was ignored.
+# $path (Text) the full path of tui.json
+common-prefs-symlink = Ignored { $path }: it is a symbolic link, which is not followed.
+
+# Footer status line: tui.json is not a regular file (a directory, FIFO or
+# device), so it was ignored.
+# $path (Text) the full path of tui.json
+common-prefs-not-regular = Ignored { $path }: it is not a regular file.
+
+# Footer status line: tui.json is too large and was ignored.
+# $path (Text) the full path of tui.json
+# $max_kib (Number) the size limit in KiB
+common-prefs-too-large = Ignored { $path }: it is larger than { $max_kib } KiB.
+
 ## Whole-screen messages
 
 # Whole screen: the terminal is smaller than the minimum. Must fit in 59

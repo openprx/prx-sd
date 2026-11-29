@@ -3,7 +3,7 @@
 
 use crate::i18n::locale::{LocaleInputs, negotiate};
 use crate::i18n::{Locale, Msg, msg};
-use crate::prefs::{Prefs, PrefsError};
+use crate::prefs::{self, Prefs, PrefsError, PrefsProblem};
 use crate::sanitize::SafeText;
 use crate::theme::{Theme, ThemeNote, detect_depth, select_theme};
 use crate::{TuiOptions, cli_commands};
@@ -93,6 +93,17 @@ pub struct Setup {
     pub(crate) notes: Vec<Msg>,
 }
 
+/// The status-line note for an ignored `tui.json`.
+fn prefs_note(err: &PrefsError) -> Msg {
+    let path = SafeText::from_path(&err.path);
+    match &err.problem {
+        PrefsProblem::Symlink => msg::common_prefs_symlink(&path),
+        PrefsProblem::NotRegular => msg::common_prefs_not_regular(&path),
+        PrefsProblem::TooLarge => msg::common_prefs_too_large(&path, prefs::MAX_LEN / 1024),
+        PrefsProblem::Invalid(detail) => msg::common_prefs_corrupt(&path, &SafeText::new(detail)),
+    }
+}
+
 /// Resolve locale, theme and symbols.
 pub fn resolve(
     opts: &TuiOptions,
@@ -103,10 +114,7 @@ pub fn resolve(
 ) -> Setup {
     let mut notes = Vec::new();
     if let Some(err) = prefs_error {
-        notes.push(msg::common_prefs_corrupt(
-            &SafeText::from_path(&err.path),
-            &SafeText::new(&err.detail),
-        ));
+        notes.push(prefs_note(err));
     }
     let (locale, unknown_lang) = negotiate(&LocaleInputs {
         flag: opts.lang.as_deref(),
@@ -202,7 +210,7 @@ mod tests {
         };
         let err = PrefsError {
             path: PathBuf::from("/d/tui.json"),
-            detail: "bad".into(),
+            problem: PrefsProblem::Invalid("bad".into()),
         };
         let setup = resolve(&o, &env, None, &prefs, Some(&err));
         assert_eq!(setup.locale, Locale::En);

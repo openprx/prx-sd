@@ -474,3 +474,30 @@ fn themes_change_style_not_text() {
         }
     }
 }
+
+/// A `tui.json` that is a symbolic link to someone else's JSON file is not
+/// followed: none of its values reach the screen, the status line names the
+/// link, and the target is left as it was.
+#[cfg(unix)]
+#[test]
+fn tui_json_symlink_values_never_reach_the_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("root-only.json");
+    let content = br#"{"theme": "LEAKED-NAME", "lang": "LEAKED-LANG"}"#;
+    std::fs::write(&target, content).unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join(crate::prefs::FILE_NAME)).unwrap();
+
+    let (prefs, err) = crate::prefs::load(dir.path());
+    let opts = crate::TuiOptions::new(dir.path().to_path_buf());
+    let setup = crate::setup::resolve(&opts, &crate::setup::Env::default(), None, &prefs, err.as_ref());
+    assert_eq!(setup.notes.len(), 1);
+    let mut app = fixture(Locale::En, sublime());
+    for note in setup.notes {
+        app.push_status(StatusKind::Warning, vec![note]);
+    }
+    let shown = text(&draw(&app, 200, 40));
+    assert!(!shown.contains("LEAKED"), "{shown}");
+    assert!(shown.contains("symbolic link"), "{shown}");
+    assert_eq!(std::fs::read(&target).unwrap(), content);
+}
