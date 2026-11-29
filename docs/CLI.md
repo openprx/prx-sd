@@ -30,10 +30,58 @@ sd scan /path --report report.html
 | `-r, --recursive <BOOL>` | Recurse into subdirectories | `true` for directories |
 | `--json` | Output results as JSON | |
 | `-t, --threads <NUM>` | Number of scanner threads | CPU count |
-| `--auto-quarantine` | Automatically quarantine malicious files | |
+| `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious` | |
 | `--remediate` | Auto-remediate: kill processes, quarantine, clean persistence | |
 | `-e, --exclude <PATTERN>` | Glob patterns to exclude (repeatable) | |
 | `--report <PATH>` | Export results as self-contained HTML report | |
+
+#### Verdicts and YARA rule severity
+
+Every file gets one of three verdicts: `Clean`, `Suspicious` or `Malicious`. Each matching YARA rule gets a severity, `info`, `low`, `medium`, `high` or `critical`, and the verdict is the highest one any detection gives:
+
+| Rule severity | Verdict | Effect |
+|---------------|---------|--------|
+| `info` | `Clean` | Recorded as an observation (packer, compiler and similar identifiers); not a threat |
+| `low`, `medium` | `Suspicious` | Reported; never acted on automatically |
+| `high`, `critical` | `Malicious` | Reported; `--auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block` act on it |
+
+Several matches do not add up: three `medium` rules still give `Suspicious`. Hash matches and `VirusTotal` hits are `Malicious`; heuristic scores of 60 and above are `Malicious`, 30-59 `Suspicious`, as before.
+
+A rule's severity comes from, in this order: a user override in `config.json` (`yara_levels`, see [Configuration](#yara-rule-severity-overrides-yara_levels)); an override compiled into `sd` for known identifier rule sets; the rule's own `severity` meta (`critical`, `high`, `medium`, `low`, `info`; `test` counts as `high`); a numeric `severity` or `score` meta (0-39 `info`, 40-59 `low`, 60-79 `medium`, 80-100 `high`) or `threat_level` (0-10); an informational `category` meta or tag (`PEiD`, `packer`); otherwise the default of the rule's source directory (the first directory under `yara/`, for example `elastic`; `medium` unless listed otherwise). A `confidence = "low"` meta caps the result at `medium`.
+
+Text output lists the details of each threat with the rule's severity, for example `yara rule: EICAR_Test_File (high)`, and the summary adds `Observations (info only): N` when Clean files carry informational matches.
+
+#### JSON output
+
+`--json` prints an array with one object per file. Each object carries `path`, `threat_level` (`"Clean"`, `"Suspicious"`, `"Malicious"`), `detection_type`, `threat_name`, `details`, `scan_time_ms` and `detections`: every detection of every layer, informational ones included.
+
+```json
+{
+  "path": "/usr/lib/python3/site-packages/pip/_vendor/distlib/t64.exe",
+  "threat_level": "Clean",
+  "detection_type": null,
+  "threat_name": null,
+  "details": ["yara rule: PECompact_Packed (info)"],
+  "scan_time_ms": 4,
+  "detections": [
+    { "layer": "YaraRule", "severity": "info", "level_source": "rule_severity",
+      "name": "PECompact_Packed", "source": "builtin", "namespace": "common_packers", "capped": false }
+  ]
+}
+```
+
+| Detection field | Meaning |
+|-----------------|---------|
+| `layer` | `Hash`, `YaraRule`, `Heuristic` |
+| `severity` | `info`, `low`, `medium`, `high`, `critical` |
+| `level_source` | How the severity was decided: `rule_severity`, `rule_score`, `rule_threat_level`, `rule_category`, `rule_tag`, `source_default`, `shipped_override`, `user_override`, `hash_match`, `heuristic_score`, `virus_total` |
+| `name` | Rule name, hash signature name, `Heuristic.Score.N` or `VT:<name>` |
+| `source` | YARA source directory (`builtin`, `local` for files directly in `yara/`, `mixed`), or `virustotal`; absent for hash and heuristic |
+| `namespace` | YARA namespace (absent for other layers) |
+| `score` | Heuristic score (heuristic layer only) |
+| `capped` | `true` when a cap (low `confidence`, or a `max` in `yara_levels`) lowered the severity |
+
+Results written before this field existed still parse; `detections` is then empty.
 
 ### `sd scan-memory`
 
@@ -61,7 +109,7 @@ sd scan-usb /dev/sdb1 --auto-quarantine
 
 | Option | Description |
 |--------|-------------|
-| `--auto-quarantine` | Automatically quarantine detected threats |
+| `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious` |
 
 ### `sd check-rootkit`
 
@@ -90,7 +138,7 @@ sd monitor /home --daemon
 
 | Option | Description |
 |--------|-------------|
-| `--block` | Block malicious files before access (requires root + fanotify on Linux) |
+| `--block` | Block malicious files before access (requires root + fanotify on Linux). Without fanotify, files whose verdict is `Malicious` are deleted after the scan |
 | `--daemon` | Run as background daemon |
 
 ### `sd daemon [PATHS...]`
@@ -213,6 +261,35 @@ sd config reset
 | `reset` | Reset to default configuration |
 
 Values support JSON types: boolean (`true`/`false`), numbers, `null`, arrays, objects.
+
+### YARA rule severity overrides (`yara_levels`)
+
+The top-level `yara_levels` key in `<data-dir>/config.json` changes the severity of individual YARA rules or of whole rule sources. It is read by `sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monitor`, `sd daemon` and the SDK. Edit the file by hand:
+
+```json
+{
+  "yara_levels": {
+    "rules": {
+      "PECompact_Packed": "info",
+      "signature-base:SUSP_Something": "low",
+      "eset:Some_Family_Rule": "critical"
+    },
+    "sources": {
+      "icewater": { "max": "medium" },
+      "my-rules": { "default": "high" }
+    }
+  }
+}
+```
+
+- `rules`: a rule name, or `<source>:<rule>` for one source only (the qualified key wins). Exact names only; no wildcards or patterns. At most 10,000 entries are read.
+- `sources.<name>.default`: the severity of that source's rules that carry no usable level metadata.
+- `sources.<name>.max`: a cap on the severity that source's rules get from their metadata or the default. There is no `min`. At most 256 source entries are read.
+- Values are exactly `info`, `low`, `medium`, `high` or `critical`. There is no `off` or `clean`: the lowest level is `info`, so an overridden rule stays visible in `details` and JSON.
+- Invalid entries (unknown value, malformed key, unknown field) are skipped one by one with a warning in the log; the rest apply.
+- A detection whose severity a user override decided says `"level_source": "user_override"`.
+
+Lowering a rule to `info` stops `--auto-quarantine`, the daemon and `--block` from acting on it. Keep `config.json` writable only by the account whose scans it configures.
 
 ---
 
