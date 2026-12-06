@@ -61,7 +61,7 @@ sha2 = "0.10"
 md-5 = "0.10"
 aes-gcm = "0.10"
 rand = "0.8"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 
 # Compression
 zstd = "0.13"
@@ -111,7 +111,6 @@ tar = "0.4"
 
 # Web server (update-server)
 axum = "0.8"
-tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 
 # Terminal UI
@@ -139,7 +138,6 @@ prx-sd-safefs = { path = "crates/safefs" }
 prx-sd-remediation = { path = "crates/remediation" }
 prx-sd-sandbox = { path = "crates/sandbox" }
 prx-sd-updater = { path = "crates/updater" }
-prx-sd-plugins = { path = "crates/plugins" }
 prx-sd-sdk = { path = "crates/sdk" }
 prx-sd-tui = { path = "crates/tui" }
 

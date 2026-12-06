@@ -2,6 +2,7 @@
 name = "prx-sd-sdk"
 description = "Front-end API of the PRX-SD antivirus engine"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

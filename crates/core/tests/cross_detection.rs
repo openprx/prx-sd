@@ -40,7 +40,7 @@ use std::fs;
 
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{RngCore, rngs::OsRng};
 
 use prx_sd_core::{DetectionType, ScanConfig, ScanEngine, ThreatLevel};
 use prx_sd_signatures::SignatureDatabase;
@@ -108,7 +108,9 @@ impl TestDirs {
 
 /// Generate an Ed25519 keypair.
 fn generate_keypair() -> (SigningKey, ed25519_dalek::VerifyingKey) {
-    let sk = SigningKey::generate(&mut OsRng);
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let sk = SigningKey::from_bytes(&seed);
     let vk = sk.verifying_key();
     (sk, vk)
 }

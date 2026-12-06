@@ -51,10 +51,12 @@ pub fn sign_payload(key: &SigningKey, data: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
+    use rand::{RngCore, rngs::OsRng};
 
     fn generate_keypair() -> (SigningKey, VerifyingKey) {
-        let signing = SigningKey::generate(&mut OsRng);
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let signing = SigningKey::from_bytes(&seed);
         let verifying = signing.verifying_key();
         (signing, verifying)
     }

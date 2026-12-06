@@ -44,7 +44,9 @@ pub fn load_or_create_keypair(path: &Path) -> Result<(SigningKey, VerifyingKey)>
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Generate a new keypair.
-            let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+            let signing_key = SigningKey::from_bytes(&seed);
             let verifying_key = signing_key.verifying_key();
 
             // Ensure parent directory exists.
