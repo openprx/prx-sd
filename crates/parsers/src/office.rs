@@ -122,7 +122,7 @@ fn parse_ooxml(data: &[u8]) -> Result<OfficeInfo> {
         let Ok(mut file) = archive.by_index(i) else {
             continue;
         };
-        let name = file.name().to_string();
+        let name = crate::zip_entry_name(&file);
         let name_lower = name.to_lowercase();
 
         // VBA macros indicator
@@ -207,7 +207,7 @@ fn detect_ooxml_format(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> OfficeFo
     // Fallback: check for known directory prefixes
     for i in 0..archive.len() {
         if let Ok(file) = archive.by_index(i) {
-            let name = file.name().to_lowercase();
+            let name = crate::zip_entry_name(&file).to_lowercase();
             if name.starts_with("word/") {
                 return OfficeFormat::Docx;
             }
@@ -403,7 +403,7 @@ fn analyze_ooxml_macros(data: &[u8]) -> Result<OfficeAnalysis> {
         let Ok(mut file) = archive.by_index(i) else {
             continue;
         };
-        let name = file.name().to_lowercase();
+        let name = crate::zip_entry_name(&file).to_lowercase();
 
         // Extract vbaProject.bin content for pattern scanning
         if name.contains("vbaproject.bin") {

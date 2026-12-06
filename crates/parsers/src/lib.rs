@@ -209,6 +209,17 @@ pub fn detect_file_type(data: &[u8]) -> FileType {
     FileType::Unknown
 }
 
+/// Name of a ZIP entry as a `String`.
+///
+/// `zip` 9 reports names that are not valid text as an error; fall back to a lossy
+/// decoding of the raw bytes so such entries stay visible to the scanners.
+pub(crate) fn zip_entry_name<R: std::io::Read + ?Sized>(file: &zip::read::ZipFile<'_, R>) -> String {
+    file.name().map_or_else(
+        |_| String::from_utf8_lossy(file.name_raw()).into_owned(),
+        std::borrow::Cow::into_owned,
+    )
+}
+
 /// Check if a ZIP file is an OOXML Office document by looking for
 /// characteristic OOXML entries.
 fn is_ooxml_zip(data: &[u8]) -> bool {
@@ -217,7 +228,7 @@ fn is_ooxml_zip(data: &[u8]) -> bool {
     if let Ok(mut archive) = zip::ZipArchive::new(reader) {
         for i in 0..archive.len().min(20) {
             if let Ok(file) = archive.by_index_raw(i) {
-                let name = file.name().to_lowercase();
+                let name = zip_entry_name(&file).to_lowercase();
                 if name == "[content_types].xml"
                     || name.starts_with("word/")
                     || name.starts_with("xl/")

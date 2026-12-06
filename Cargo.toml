@@ -106,7 +106,7 @@ colored = "2"
 indicatif = "0.17"
 
 # Archive
-zip = "2"
+zip = "9"
 tar = "0.4"
 
 # Web server (update-server)

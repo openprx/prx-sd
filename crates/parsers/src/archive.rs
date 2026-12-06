@@ -105,7 +105,7 @@ fn inspect_zip(data: &[u8]) -> Result<ArchiveInfo> {
         let size = file.size();
         total_uncompressed_size = total_uncompressed_size.saturating_add(size);
         entries.push(ArchiveEntry {
-            path: file.name().to_string(),
+            path: crate::zip_entry_name(&file),
             size,
             is_encrypted,
         });
@@ -131,11 +131,11 @@ fn extract_zip(data: &[u8], max_depth: u32) -> Result<Vec<(String, Vec<u8>)>> {
             continue;
         }
         if file.encrypted() {
-            warn!(name = file.name(), "skipping encrypted zip entry");
+            warn!(name = crate::zip_entry_name(&file), "skipping encrypted zip entry");
             continue;
         }
 
-        let name = file.name().to_string();
+        let name = crate::zip_entry_name(&file);
         let size = file.size();
 
         total_bytes = total_bytes.saturating_add(size);
