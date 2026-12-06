@@ -177,15 +177,7 @@ pub fn fingerprint(
 /// unreadable, larger than [`MAX_SUMMARY_BYTES`], not a summary or of
 /// another format.
 pub fn read_summary(data_dir: &Path) -> Option<YaraSummary> {
-    let path = data_dir.join(SUMMARY_FILE);
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            tracing::debug!(error = %e, "YARA summary unreadable");
-            return None;
-        }
-    };
+    let file = open_summary(data_dir)?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_SUMMARY_BYTES {
         tracing::debug!(len = metadata.len(), "YARA summary not a regular file or too large");
@@ -198,6 +190,42 @@ pub fn read_summary(data_dir: &Path) -> Option<YaraSummary> {
     }
     let summary: YaraSummary = serde_json::from_slice(&bytes).ok()?;
     (summary.format == SUMMARY_FORMAT).then_some(summary)
+}
+
+/// Open the summary file of `data_dir` for reading. On Unix the name is
+/// opened in the resolved directory without following a link and without
+/// blocking, so a link or a FIFO planted at the name cannot redirect or hang
+/// the reader; the caller checks the type on the descriptor.
+#[cfg(unix)]
+fn open_summary(data_dir: &Path) -> Option<std::fs::File> {
+    use prx_sd_safefs::fsat::{self, OpenFileError};
+
+    let resolved = std::fs::canonicalize(data_dir).ok()?;
+    let walked = fsat::walk(&resolved, fsat::effective_uid()).ok()?;
+    if !walked.missing.is_empty() {
+        return None;
+    }
+    match fsat::open_file_nofollow(&walked.deepest, std::ffi::OsStr::new(SUMMARY_FILE)) {
+        Ok(file) => Some(file),
+        Err(OpenFileError::Missing) => None,
+        Err(e) => {
+            tracing::debug!(error = %e, "YARA summary unreadable");
+            None
+        }
+    }
+}
+
+/// Open the summary file of `data_dir` for reading.
+#[cfg(not(unix))]
+fn open_summary(data_dir: &Path) -> Option<std::fs::File> {
+    match std::fs::File::open(data_dir.join(SUMMARY_FILE)) {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::debug!(error = %e, "YARA summary unreadable");
+            None
+        }
+    }
 }
 
 /// The summary of `data_dir` judged against `current_fingerprint` and
@@ -546,6 +574,28 @@ mod tests {
         assert_eq!(read_summary(dirs.path()), None);
         std::fs::write(dirs.path().join(SUMMARY_FILE), b"{not json").unwrap();
         assert_eq!(read_summary(dirs.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn summary_at_a_fifo_or_link_is_not_read() {
+        let dirs = Dirs::new();
+        let written = dirs.write();
+        // A link to a valid summary elsewhere is not followed.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::rename(dirs.path().join(SUMMARY_FILE), elsewhere.path().join(SUMMARY_FILE)).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join(SUMMARY_FILE), dirs.path().join(SUMMARY_FILE)).unwrap();
+        assert_eq!(read_summary(elsewhere.path()), Some(written));
+        assert_eq!(read_summary(dirs.path()), None);
+        // A FIFO at the name neither hangs nor counts.
+        std::fs::remove_file(dirs.path().join(SUMMARY_FILE)).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(dirs.path().join(SUMMARY_FILE))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(read_summary(dirs.path()), None);
+        assert_eq!(dirs.status(), SummaryStatus::Missing);
     }
 
     #[test]
