@@ -745,7 +745,7 @@ pub mod tests {
         );
         assert_eq!(
             en(msg::status_service_row_unverified(7)),
-            "The background service is running but not verified (PID 7)"
+            "Service: running but not verified (PID 7)"
         );
         let zh = |m| catalog.plain(Locale::ZhCn, &m);
         assert_eq!(zh(msg::common_header_service_unverified(7)), "服务：未验证（PID 7）");

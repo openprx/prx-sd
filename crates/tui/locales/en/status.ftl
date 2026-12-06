@@ -35,9 +35,10 @@ status-service-unverified = The background service is running but not verified (
 
 # Status screen, the service row below the health list: a PID file names a
 # live process that is not verified as the background service (the header
-# shows the short form).
+# shows the short form). Keeps the "Service: <state>" pattern of the other
+# service states in this row.
 # $pid (Number) the process ID in the PID file
-status-service-row-unverified = The background service is running but not verified (PID { $pid })
+status-service-row-unverified = Service: running but not verified (PID { $pid })
 
 # Health list: the state of the background service could not be read.
 status-service-unknown = The state of the background service could not be read
