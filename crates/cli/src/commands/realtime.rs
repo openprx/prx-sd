@@ -73,6 +73,7 @@ enum BlockOutcome {
     Removed { other_links: Option<u64> },
     /// Not removed: the file changed while it was scanned, so there is no
     /// identity to bind the delete to (Unix).
+    #[cfg(unix)]
     NoIdentity,
     /// Not removed: refused or failed, with the reason as shown to the user
     /// (never a link target, design 14.4).
@@ -124,6 +125,7 @@ fn block_if_permitted(block_mode: bool, result: &prx_sd_core::ScanResult, path: 
                 );
             }
         }
+        #[cfg(unix)]
         BlockOutcome::NoIdentity => {
             let reason = "no identity for the scanned file (it changed while it was scanned); not removed";
             println!("  {} {}: {reason}", "NOT BLOCKED:".yellow().bold(), path.display());
