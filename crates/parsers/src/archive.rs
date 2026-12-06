@@ -690,7 +690,7 @@ mod tests {
     fn extract_at_zero_depth_returns_empty() {
         let data = make_minimal_zip();
         let result = extract_archive(&data, ArchiveFormat::Zip, 0).expect("should return empty at depth 0");
-        assert!(result.files.is_empty());
+        assert_eq!(result.files, Vec::new());
         assert!(
             !result.is_complete(),
             "nothing was inspected, so the result is incomplete"
