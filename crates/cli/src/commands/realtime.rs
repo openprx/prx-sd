@@ -20,11 +20,6 @@ use crate::MonitorBackend;
 /// stalled.
 pub(super) const HEARTBEAT_TICK: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Start the status socket of the root service (P002 batch 4g), once the
-/// monitor watches. Binds nothing unless the effective uid is 0; a failure is
-/// logged and protection continues without it. The caller stamps the
-/// returned heartbeat from its event loop and drops the beacon on shutdown,
-/// which removes the socket.
 /// Resolves on Ctrl+C or SIGINT, and on Unix also on SIGTERM (the signal a
 /// service manager stops a service with), so that both take the same
 /// shutdown path: the status socket is removed and the PID file deleted.
@@ -51,6 +46,11 @@ pub(super) async fn shutdown_signal() {
     }
 }
 
+/// Start the status socket of the root service (P002 batch 4g), once the
+/// monitor watches. Binds nothing unless the effective uid is 0; a failure is
+/// logged and protection continues without it. The caller stamps the
+/// returned heartbeat from its event loop and drops the beacon on shutdown,
+/// which removes the socket.
 pub(super) async fn start_beacon(
     data_dir: &Path,
     watching: usize,

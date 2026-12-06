@@ -84,12 +84,18 @@ jobs:
           fi
 
       # P002 batch 1e design 13.8, 14.7 item 6: the race-injection hooks of
-      # prx-sd-safefs are never compiled into a normal build.
+      # prx-sd-safefs, and (batch 4g) the status-socket hooks of prx-sd-sdk,
+      # are never compiled into a normal build.
       - name: Hook feature absent from normal builds
         run: |
           for p in sd prx-sd-sdk prx-sd-remediation prx-sd-realtime prx-sd-core; do
             cargo tree -p "$p" -e features,normal,build -i prx-sd-safefs 2>/dev/null | grep -q test-hooks \
               && { echo "test-hooks in $p"; exit 1; }
+          done
+          # P002 batch 4g audit F2: the status-socket test hooks of prx-sd-sdk.
+          for p in sd prx-sd-tui prx-sd-sdk; do
+            cargo tree -p "$p" -e features,normal,build -i prx-sd-sdk 2>/dev/null | grep -q test-hooks \
+              && { echo "prx-sd-sdk test-hooks in $p"; exit 1; }
           done
           true
 

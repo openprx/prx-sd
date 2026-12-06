@@ -70,12 +70,11 @@ pub struct SdkOptions {
     /// defaults (tests). Never read from serialised input.
     #[serde(skip)]
     pub update_limits: UpdateLimits,
-    /// Where the status socket of the root service is probed. Front ends
-    /// keep the default, the fixed system location served by root; tests
-    /// point it at a temporary directory with their own uid. Never read from
-    /// serialised input.
+    /// Where the status socket of the root service is probed: always the
+    /// fixed system location served by root, except in the SDK's own tests
+    /// (feature `test-hooks`). Private, and never read from serialised input.
     #[serde(skip)]
-    pub service_link: ServiceLink,
+    service_link: ServiceLink,
 }
 
 impl SdkOptions {
@@ -113,6 +112,8 @@ impl SdkOptions {
     }
 
     /// Probe the status socket at another location than the system one.
+    /// Tests only (feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
     #[must_use]
     pub fn with_service_link(mut self, link: ServiceLink) -> Self {
         self.service_link = link;

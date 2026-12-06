@@ -7,6 +7,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Lets the SDK's own tests point the status-socket probe and beacon at a
+# temporary directory with their own uid (`ServiceLink::at`,
+# `SdkOptions::with_service_link`, `ServiceBeacon::start_at`). Only ever
+# enabled from the `[dev-dependencies]` entry below; release builds never
+# carry it (checked in CI).
+test-hooks = []
+
 [dependencies]
 prx-sd-core = { workspace = true }
 prx-sd-signatures = { workspace = true }
@@ -32,6 +40,9 @@ walkdir = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["fs", "signal", "user"] }
+
+[dev-dependencies]
+prx-sd-sdk = { path = ".", features = ["test-hooks"] }
 
 [lints]
 workspace = true

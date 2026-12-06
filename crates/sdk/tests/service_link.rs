@@ -446,6 +446,80 @@ async fn service_beacon_ignores_unknown_request_and_bounds_connections() {
     }
 }
 
+/// A beacon dropped after its socket was replaced leaves the new socket in
+/// place (audit F3: the identity check of the removal).
+#[tokio::test]
+async fn service_beacon_drop_removes_only_its_own_socket() {
+    let fx = fixture();
+    let beacon = start_beacon(&own_link(&fx.run), &fx.data).await;
+    let socket = beacon.socket_path().to_path_buf();
+    std::fs::remove_file(&socket).unwrap();
+    let replacement = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    drop(beacon);
+    assert!(
+        std::fs::symlink_metadata(&socket).is_ok(),
+        "the beacon removed a socket it did not bind"
+    );
+    drop(replacement);
+}
+
+/// A connection that sends nothing and never closes loses its slot after
+/// 1 s: the server closes it, and the slots serve probes again (audit F3:
+/// the per-connection deadline).
+#[tokio::test]
+async fn service_beacon_closes_silent_connection_after_one_second() {
+    let fx = fixture();
+    let link = own_link(&fx.run);
+    let beacon = start_beacon(&link, &fx.data).await;
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(UnixStream::connect(beacon.socket_path()).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        system_service(&fx.data, link.clone()).await,
+        untrusted(ServiceProofFailure::BadReply),
+        "all slots should be taken"
+    );
+    // The server closes every silent connection within the deadline, while
+    // the client keeps its end open.
+    let started = Instant::now();
+    for stream in &mut held {
+        assert_eq!(read_all(stream, Duration::from_secs(3)).await, b"");
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        system_service(&fx.data, link).await,
+        SystemService::Verified(_)
+    ));
+    drop(held);
+}
+
+/// A data directory whose path would push the reply over 1 KiB is refused
+/// when the beacon starts, and nothing is bound (audit F3).
+#[tokio::test]
+async fn service_beacon_refuses_reply_over_1_kib_at_start() {
+    let fx = fixture();
+    let mut long = fx.root.clone();
+    while long.as_os_str().len() < 900 {
+        long.push("d".repeat(100));
+    }
+    std::fs::create_dir_all(&long).unwrap();
+    let err = ServiceBeacon::start_at(
+        &own_link(&fx.run),
+        BeaconInfo::new(&long, 1, BeaconBackend::Notify),
+        Heartbeat::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    assert!(!fx.run.join("status.sock").exists());
+}
+
 #[tokio::test]
 async fn health_warns_service_not_verified_for_pid_file_alone() {
     let fx = fixture();

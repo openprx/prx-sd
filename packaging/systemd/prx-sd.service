@@ -6,7 +6,6 @@ Documentation=https://github.com/prx-sd/prx-sd
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/sd monitor /home /tmp /var/tmp --data-dir /etc/prx-sd
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 User=root

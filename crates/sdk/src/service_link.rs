@@ -19,6 +19,7 @@
 //! Unix only. On other platforms the probe reports
 //! [`SystemService::Unsupported`] and no beacon starts.
 
+#[cfg(any(unix, feature = "test-hooks"))]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,14 +27,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+#[cfg(unix)]
+use chrono::DateTime;
+use chrono::Utc;
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
 use crate::status::SystemService;
 #[cfg(unix)]
 use crate::status::{ServiceProof, ServiceProofFailure};
 
-/// File name of the socket inside [`ServiceLink::dir`].
+/// File name of the socket inside the directory of a [`ServiceLink`].
 const SOCKET_NAME: &str = "status.sock";
 /// The only request the beacon answers.
 #[cfg(unix)]
@@ -42,8 +46,11 @@ const REQUEST: &[u8] = b"PRXSD-STATUS 1\n";
 #[cfg(unix)]
 const REQUEST_MAX: u64 = 32;
 /// Most bytes of a reply, newline included.
+#[cfg(unix)]
 const REPLY_MAX: usize = 1024;
+#[cfg(unix)]
 const MAGIC: &str = "prx-sd-status";
+#[cfg(unix)]
 const PROTO: u32 = 1;
 /// Total time the probe may take, from the first `lstat` to the parsed reply.
 #[cfg(unix)]
@@ -60,19 +67,22 @@ const MAX_HEARTBEAT_AGE_SECS: u64 = 30;
 
 /// Where the status socket is and whom it must belong to.
 ///
-/// Front ends keep [`ServiceLink::system`], the default: the fixed system
-/// location, owned by and served by uid 0. Other locations and uids exist so
-/// that tests can run server and probe without root; they are never read
-/// from a file or a request.
+/// Outside the SDK's own tests this is always [`ServiceLink::system`]: the
+/// fixed system location, owned by and served by uid 0. Other locations and
+/// uids exist only with the `test-hooks` feature, which only the SDK's own
+/// dev-dependency enables, so that tests can run server and probe without
+/// root; the fields are private and nothing reads a link from a file or a
+/// request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct ServiceLink {
     /// Directory that holds `status.sock`.
-    pub dir: PathBuf,
+    dir: PathBuf,
     /// Owner the directory and the socket must have.
-    pub owner_uid: u32,
+    #[cfg(unix)]
+    owner_uid: u32,
     /// Uid the kernel must report for the process serving the socket.
-    pub peer_uid: u32,
+    #[cfg(unix)]
+    peer_uid: u32,
 }
 
 impl ServiceLink {
@@ -80,15 +90,26 @@ impl ServiceLink {
     /// macOS (through its physical path `/private/var/run/prx-sd`), owner
     /// and peer uid 0.
     pub fn system() -> Self {
-        Self::at(system_dir(), 0, 0)
+        Self {
+            dir: system_dir(),
+            #[cfg(unix)]
+            owner_uid: 0,
+            #[cfg(unix)]
+            peer_uid: 0,
+        }
     }
 
     /// Another location, with the uids the directory, the socket and the
-    /// serving process must have.
+    /// serving process must have. Tests only (feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
     pub fn at(dir: impl Into<PathBuf>, owner_uid: u32, peer_uid: u32) -> Self {
+        #[cfg(not(unix))]
+        let _ = (owner_uid, peer_uid);
         Self {
             dir: dir.into(),
+            #[cfg(unix)]
             owner_uid,
+            #[cfg(unix)]
             peer_uid,
         }
     }
@@ -135,6 +156,7 @@ impl Heartbeat {
     }
 
     /// Seconds since the last stamp (0 if the clock went back).
+    #[cfg(unix)]
     fn age_secs(&self) -> u64 {
         now_secs().saturating_sub(self.0.load(Ordering::Relaxed))
     }
@@ -193,6 +215,7 @@ impl BeaconInfo {
 }
 
 /// The reply line, on both sides.
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Reply {
     magic: String,
@@ -206,6 +229,7 @@ struct Reply {
     backend: String,
 }
 
+#[cfg(unix)]
 impl Reply {
     /// The line on the wire, newline included; refused above 1 KiB.
     fn encode(&self) -> io::Result<Vec<u8>> {
@@ -244,7 +268,7 @@ impl ServiceBeacon {
                 return None;
             }
             let link = ServiceLink::system();
-            match Self::start_at(&link, info, heartbeat).await {
+            match unix::start(&link, info, heartbeat).await {
                 Ok(beacon) => {
                     tracing::info!(socket = %beacon.socket.display(), "status socket ready");
                     Some(beacon)
@@ -278,7 +302,9 @@ impl ServiceBeacon {
     /// `link.owner_uid` and not writable by group or others
     /// ([`io::ErrorKind::PermissionDenied`] otherwise). A socket that answers
     /// connections belongs to another instance
-    /// ([`io::ErrorKind::AddrInUse`]); any other one is replaced.
+    /// ([`io::ErrorKind::AddrInUse`]); any other one is replaced. Tests only
+    /// (feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
     #[cfg_attr(not(unix), allow(clippy::unused_async))]
     pub async fn start_at(link: &ServiceLink, info: BeaconInfo, heartbeat: Heartbeat) -> io::Result<Self> {
         #[cfg(unix)]

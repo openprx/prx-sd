@@ -300,7 +300,6 @@ Documentation=https://github.com/openprx/prx-sd
 [Service]
 Type=simple
 ExecStart=${BIN_DIR}/sd monitor /home /tmp /var/tmp --data-dir ${DATA_DIR}
-ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=5
 User=root
