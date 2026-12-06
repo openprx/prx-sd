@@ -210,8 +210,8 @@ impl event_loop::Host for RealHost<'_> {
     }
 
     /// `SIGTTIN` with its default action; see [`raise_terminal_stop`].
-    fn stop_for_terminal(&mut self) {
-        raise_terminal_stop();
+    fn stop_for_terminal(&mut self) -> event_loop::Raise {
+        raise_terminal_stop()
     }
 }
 
@@ -237,20 +237,32 @@ fn terminal_state() -> event_loop::TerminalState {
 }
 
 /// Raise `SIGTTIN` on this process, as a background read of the terminal
-/// would (batch 3b audit R2-M1). Nothing in the process handles `SIGTTIN`
-/// (tokio listens only for the signals in `event_loop::Signals`), so the
-/// default action applies: the process stops if a job-control shell owns
-/// its process group, and this returns when it is continued. POSIX, Linux
-/// and XNU discard the stop for a process in an orphaned group, and this
-/// returns at once; so does it when an ancestor left `SIGTTIN` ignored,
-/// which then counts as orphaned (the safe side: the TUI exits rather
-/// than staying on a terminal it does not own).
-fn raise_terminal_stop() {
+/// would (batch 3b audit R2-M1), and tell from the time the raise took
+/// whether it stopped the process (audit R3-F1). Nothing in the process
+/// handles `SIGTTIN` (tokio listens only for the signals in
+/// `event_loop::Signals`), so the default action applies: the process stops
+/// if a job-control shell owns its process group. The stop takes effect
+/// before the raising thread returns to user space, so the call returns
+/// only after the process was continued, which no shell or user does
+/// within [`event_loop::STOP_BOUND`]. POSIX, Linux and XNU discard the stop
+/// for a process in an orphaned group, and the call returns at once; so
+/// does it when an ancestor left `SIGTTIN` ignored or blocked, which then
+/// counts as orphaned (the safe side: the TUI exits rather than staying on
+/// a terminal it does not own). The clock is monotonic, so a change of the
+/// wall clock decides nothing.
+fn raise_terminal_stop() -> event_loop::Raise {
     #[cfg(unix)]
     {
+        let start = std::time::Instant::now();
         if let Err(e) = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTTIN) {
             tracing::warn!(error = %e, "could not raise SIGTTIN");
+            return event_loop::Raise::Discarded;
         }
+        event_loop::Raise::from_elapsed(start.elapsed())
+    }
+    #[cfg(not(unix))]
+    {
+        event_loop::Raise::Discarded
     }
 }
 

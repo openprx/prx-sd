@@ -221,11 +221,46 @@ pub trait Host: Send {
     }
 
     /// Raise `SIGTTIN` on the process, as reading the terminal from the
-    /// background would. With its default action the process stops when a
-    /// job-control shell owns its process group, and this returns once it
-    /// is continued; in an orphaned group the kernel discards the signal
-    /// and this returns at once.
-    fn stop_for_terminal(&mut self) {}
+    /// background would, and say whether it stopped the process. With its
+    /// default action the process stops when a job-control shell owns its
+    /// process group, and the raise returns once it is continued; in an
+    /// orphaned group the kernel discards the signal and the raise returns
+    /// at once. Without a terminal to lose there is nothing to raise, and
+    /// nothing stopped.
+    fn stop_for_terminal(&mut self) -> Raise {
+        Raise::Discarded
+    }
+}
+
+/// The longest a raise of `SIGTTIN` may take and still count as discarded
+/// (batch 3b audit R3-F1). A discarded raise is one system call and returns
+/// in microseconds; a raise that stopped the process returns only after a
+/// shell, a user or another process continued it, which takes far longer.
+/// A raise slowed past the bound by a busy scheduler counts as a stop:
+/// that delays the orphan exit by a tick, never the other way round.
+pub const STOP_BOUND: Duration = Duration::from_millis(20);
+
+/// What a raise of `SIGTTIN` did to the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Raise {
+    /// The process was stopped and then continued: a job-control shell
+    /// owns its process group.
+    Stopped,
+    /// The raise returned at once: the kernel discarded the stop, as it
+    /// does in an orphaned process group (or `SIGTTIN` was ignored or
+    /// blocked, or could not be raised).
+    Discarded,
+}
+
+impl Raise {
+    /// The outcome of a raise that returned after `elapsed`.
+    pub fn from_elapsed(elapsed: Duration) -> Self {
+        if elapsed > STOP_BOUND {
+            Self::Stopped
+        } else {
+            Self::Discarded
+        }
+    }
 }
 
 /// The terminal as seen from this process.
@@ -241,21 +276,29 @@ pub enum TerminalState {
 }
 
 /// The per-tick decision whether the terminal is still the TUI's (batch 3b
-/// audit M3 and R2-M1). The kernel decides whether the process group is
-/// orphaned: in the background the TUI raises `SIGTTIN` on itself
+/// audit M3, R2-M1 and R3-F1). The kernel decides whether the process group
+/// is orphaned: in the background the TUI raises `SIGTTIN` on itself
 /// ([`Host::stop_for_terminal`]). A job-control shell that owns the group
-/// sees the job stop, and continuing it sends `SIGCONT`, which the loop
-/// reports through [`Liveness::continued`]. If the TUI is still in the
-/// background after the raise, and no `SIGCONT` arrived since the previous
-/// tick also found it there, the stop was discarded: the group is orphaned,
-/// and the terminal is lost. One raise per tick, never in a loop; a TUI
-/// continued in the background (`bg`) simply stops again on the next tick,
-/// as a background job reading its terminal does. The loop never ticks
-/// while the TUI is stopped by its own suspend (`Ctrl-Z`).
+/// sees the job stop, and the raise returns only once the job is continued
+/// (`fg` or `bg`); in an orphaned group the kernel discards the stop and the
+/// raise returns at once. The decision is taken from the raise itself
+/// ([`Raise`]), not from the `SIGCONT` that continues the process: that
+/// signal reaches the loop through the signal driver and a channel, and
+/// after a stop longer than a tick the overdue tick can run first (a job
+/// continued with `bg` twice used to exit 129). A `SIGCONT` that does
+/// arrive ([`Liveness::continued`]) still clears the suspicion.
+///
+/// The TUI exits only after two consecutive ticks whose raise was
+/// discarded, with no stop and no `SIGCONT` in between: one discarded raise
+/// (the first tick after losing the foreground, before a shell could act)
+/// never ends it. One raise per tick, never in a loop; a TUI continued in
+/// the background simply stops again on the next tick, as a background job
+/// reading its terminal does. The loop never ticks while the TUI is
+/// stopped by its own suspend (`Ctrl-Z`).
 #[derive(Debug, Default)]
 struct Liveness {
-    /// The previous tick raised `SIGTTIN` and was still in the background
-    /// afterwards, and no `SIGCONT` has arrived since.
+    /// The previous tick found the TUI in the background, its raise was
+    /// discarded, and neither a stop nor a `SIGCONT` has been seen since.
     suspect: bool,
 }
 
@@ -269,18 +312,25 @@ impl Liveness {
                 true
             }
             TerminalState::Background => {
-                host.stop_for_terminal();
+                let raise = host.stop_for_terminal();
                 if host.terminal() != TerminalState::Background {
                     // Stopped, then brought to the foreground (or gone,
                     // which the next tick sees).
                     self.suspect = false;
                     return true;
                 }
-                if self.suspect {
-                    return false;
+                match raise {
+                    // Continued in the background (`bg`): a live job.
+                    Raise::Stopped => {
+                        self.suspect = false;
+                        true
+                    }
+                    Raise::Discarded if self.suspect => false,
+                    Raise::Discarded => {
+                        self.suspect = true;
+                        true
+                    }
                 }
-                self.suspect = true;
-                true
             }
         }
     }
@@ -595,24 +645,24 @@ pub mod tests {
     /// A TUI in the background of its terminal. `owned`: a job-control
     /// shell owns the group, so `SIGTTIN` stops the process and the shell
     /// continues it, in the foreground (`fg`) when `fg` is set, else in
-    /// the background (`bg`), which also sends `SIGCONT`. Otherwise the
-    /// group is orphaned and the kernel discards the stop.
+    /// the background (`bg`). The `SIGCONT` of a `bg` is never delivered to
+    /// the loop here: on a real terminal it can arrive after the next tick
+    /// (batch 3b audit R3-F1), and the decision must not need it.
+    /// Otherwise the group is orphaned and the kernel discards the stop.
     struct Background {
         owned: bool,
         fg: bool,
         foreground: bool,
         stops: usize,
-        cont: Option<mpsc::Sender<SignalEvent>>,
     }
 
     impl Background {
-        fn new(owned: bool, fg: bool, cont: Option<mpsc::Sender<SignalEvent>>) -> Self {
+        const fn new(owned: bool, fg: bool) -> Self {
             Self {
                 owned,
                 fg,
                 foreground: false,
                 stops: 0,
-                cont,
             }
         }
     }
@@ -630,25 +680,24 @@ pub mod tests {
             }
         }
 
-        fn stop_for_terminal(&mut self) {
+        fn stop_for_terminal(&mut self) -> Raise {
             self.stops += 1;
             if self.owned {
                 self.foreground = self.fg;
-                #[cfg(unix)]
-                if let Some(tx) = &self.cont {
-                    tx.try_send(SignalEvent::Continue).unwrap();
-                }
+                Raise::Stopped
+            } else {
+                Raise::Discarded
             }
         }
     }
 
-    /// The orphan decision (batch 3b audit R2-M1): in the background the
-    /// loop raises `SIGTTIN` on the TUI every tick. In an orphaned group
-    /// the stop is discarded, no `SIGCONT` follows, and the second such tick
-    /// ends the TUI with 129. A job of a live shell stops instead: brought
-    /// to the foreground it carries on; continued in the background it
-    /// stops again on every tick and never exits. A foreground TUI never
-    /// raises anything.
+    /// The orphan decision (batch 3b audit R2-M1 and R3-F1): in the
+    /// background the loop raises `SIGTTIN` on the TUI once per tick. In an
+    /// orphaned group the stop is discarded, and the second such tick ends
+    /// the TUI with 129. A job of a live shell stops instead: brought to the
+    /// foreground it carries on; continued in the background (`bg`) it stops
+    /// again on every tick and never exits, even though no `SIGCONT` ever
+    /// reaches the loop. A foreground TUI never raises anything.
     #[tokio::test]
     async fn background_tui_stops_or_exits_when_orphaned() {
         let catalog = Catalog::new();
@@ -656,7 +705,7 @@ pub mod tests {
         let mut app = fixture(Locale::En, sublime());
         // Orphaned: exits 129 after two ticks, having raised SIGTTIN twice.
         let (sources, _ch) = make_sources(4);
-        let mut host = Background::new(false, false, None);
+        let mut host = Background::new(false, false);
         let status = tokio::time::timeout(
             Duration::from_secs(5),
             run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources),
@@ -666,34 +715,30 @@ pub mod tests {
         .unwrap();
         assert_eq!(status.code(), 129);
         assert_eq!(host.stops, 2);
-        // A live shell's job, continued in the background each time: it
-        // stops on every tick and keeps running until it is quit.
-        #[cfg(unix)]
-        {
-            let (mut sources, ch) = make_sources(4);
-            let (signal_tx, signal_rx) = mpsc::channel(64);
-            sources.signals = Some(signal_rx);
-            let mut host = Background::new(true, false, Some(signal_tx));
-            let quit = ch.input.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(TICK * 6).await;
-                let q = crossterm::event::KeyEvent::new(KeyCode::Char('q'), crossterm::event::KeyModifiers::NONE);
-                let _ = quit.send(Input::Event(Event::Key(q))).await;
-            });
-            let status = tokio::time::timeout(
-                Duration::from_secs(5),
-                run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(status, ExitStatus::Quit);
-            assert!(host.stops >= 4, "{}", host.stops);
-            drop(ch);
-        }
+        // A live shell's job, continued in the background each time and
+        // never told so by a `SIGCONT` event: it stops on every tick and
+        // keeps running until it is quit.
+        let (sources, ch) = make_sources(4);
+        let mut host = Background::new(true, false);
+        let quit = ch.input.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(TICK * 6).await;
+            let q = crossterm::event::KeyEvent::new(KeyCode::Char('q'), crossterm::event::KeyModifiers::NONE);
+            let _ = quit.send(Input::Event(Event::Key(q))).await;
+        });
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status, ExitStatus::Quit);
+        assert!(host.stops >= 4, "{}", host.stops);
+        drop(ch);
         // Brought to the foreground by `fg`: one stop, then nothing more.
         let (sources, ch) = make_sources(4);
-        let mut host = Background::new(true, true, None);
+        let mut host = Background::new(true, true);
         let quit = ch.input.clone();
         tokio::spawn(async move {
             tokio::time::sleep(TICK * 4).await;
@@ -706,6 +751,225 @@ pub mod tests {
         assert_eq!(status, ExitStatus::Quit);
         assert_eq!(host.stops, 1);
         drop(ch);
+    }
+
+    /// A background TUI whose raises have the outcomes given, in order.
+    struct Scripted(std::collections::VecDeque<Raise>);
+
+    impl Host for Scripted {
+        fn suspend(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn terminal(&mut self) -> TerminalState {
+            TerminalState::Background
+        }
+
+        fn stop_for_terminal(&mut self) -> Raise {
+            self.0.pop_front().unwrap()
+        }
+    }
+
+    /// The exit needs two consecutive discarded raises with neither a stop
+    /// nor a `SIGCONT` between them; a stop or a `SIGCONT` starts the count
+    /// again (batch 3b audit R3-F1). The bound between a discarded raise
+    /// and a stop is [`STOP_BOUND`], inclusive on the discarded side.
+    #[test]
+    fn orphan_exit_needs_two_discarded_raises_in_a_row() {
+        use Raise::{Discarded as D, Stopped as S};
+        // The ticks' outcomes until the first `false`, for each script.
+        let run = |script: &[Raise], cont_after: Option<usize>| {
+            let mut host = Scripted(script.iter().copied().collect());
+            let mut liveness = Liveness::default();
+            let mut alive = Vec::new();
+            for i in 0..script.len() {
+                let ok = liveness.check(&mut host);
+                alive.push(ok);
+                if !ok {
+                    break;
+                }
+                if cont_after == Some(i) {
+                    liveness.continued();
+                }
+            }
+            alive
+        };
+        assert_eq!(run(&[D, D], None), [true, false]);
+        assert_eq!(run(&[S, D, D], None), [true, true, false]);
+        assert_eq!(run(&[D, S, D, S, D, S], None), [true; 6]);
+        assert_eq!(run(&[S, S, S, S], None), [true; 4]);
+        // A late `SIGCONT` between two discarded raises.
+        assert_eq!(run(&[D, D, D], Some(0)), [true, true, false]);
+        // The bound.
+        assert_eq!(Raise::from_elapsed(Duration::ZERO), D);
+        assert_eq!(Raise::from_elapsed(STOP_BOUND), D);
+        assert_eq!(Raise::from_elapsed(STOP_BOUND + Duration::from_millis(1)), S);
+        assert_eq!(Raise::from_elapsed(Duration::from_secs(3)), S);
+    }
+
+    /// The loop in the background of a terminal, raising `SIGTTIN` through
+    /// the TUI's own [`crate::raise_terminal_stop`]; for the helper
+    /// processes of [`bg_twice_keeps_a_live_job_and_an_orphan_exits`].
+    #[cfg(unix)]
+    struct RaisingBackground {
+        raises: usize,
+    }
+
+    #[cfg(unix)]
+    impl Host for RaisingBackground {
+        fn suspend(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn terminal(&mut self) -> TerminalState {
+            TerminalState::Background
+        }
+
+        fn stop_for_terminal(&mut self) -> Raise {
+            self.raises += 1;
+            crate::raise_terminal_stop()
+        }
+    }
+
+    /// Batch 3b audit R3-F1 with real processes and real signals: the event
+    /// loop runs in a helper process whose terminal is in the background,
+    /// and raises `SIGTTIN` with the TUI's own function.
+    /// - A job of a live group (its own group, whose leader's parent, this
+    ///   test, is in another group of the session) stops with `SIGTTIN`.
+    ///   It is continued in the background three times (`bg`, a bare
+    ///   `SIGCONT`), each time after more than a tick, so that the overdue
+    ///   tick is ready the moment it runs again. It must stop again each
+    ///   time and never exit.
+    /// - In an orphaned group (the group's leader has exited) the raises are
+    ///   discarded, and the loop exits 129 after exactly two of them.
+    ///
+    /// No `SIGCONT` event reaches the loop (`signals` is `None`): the
+    /// decision rests on the raise alone.
+    #[cfg(unix)]
+    #[test]
+    fn bg_twice_keeps_a_live_job_and_an_orphan_exits() {
+        use std::os::unix::process::CommandExt;
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+
+        use nix::sys::signal::{Signal, kill};
+        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+        use nix::unistd::Pid;
+
+        const ROLE: &str = "PRX_SD_TUI_BG_ROLE";
+        const MARK: &str = "PRX_SD_TUI_BG_MARK";
+        const NAME: &str = "event_loop::tests::bg_twice_keeps_a_live_job_and_an_orphan_exits";
+        let helper = |role: &str, mark: &Path| {
+            let input = std::fs::File::open(mark.parent().unwrap().join("input")).unwrap();
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", NAME, "--test-threads=1", "--quiet"])
+                .env(ROLE, role)
+                .env(MARK, mark)
+                .stdin(input)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd
+        };
+        match std::env::var(ROLE).as_deref() {
+            // The orphaned group's leader: starts the loop in its group, exits.
+            Ok("leader") => {
+                let mark = std::env::var_os(MARK).unwrap();
+                let mut member = helper("member", Path::new(&mark));
+                member.process_group(nix::unistd::getpgrp().as_raw());
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the leader exits at once so that the member is reparented and its group orphaned"
+                )]
+                member.spawn().unwrap();
+                return;
+            }
+            // The loop; writes its exit code and the number of raises.
+            Ok(role @ ("member" | "job")) => {
+                let mark = std::env::var_os(MARK).unwrap();
+                if role == "member" {
+                    let leader = nix::unistd::getpgrp();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while nix::unistd::getppid() == leader && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let (code, raises) = runtime.block_on(async {
+                    let catalog = Catalog::new();
+                    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+                    let mut app = fixture(Locale::En, sublime());
+                    // The channels stay open: a closed input would end the
+                    // loop with 129 too.
+                    let (sources, _ch) = make_sources(4);
+                    let mut host = RaisingBackground { raises: 0 };
+                    let status = run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources)
+                        .await
+                        .unwrap();
+                    (status.code(), host.raises)
+                });
+                std::fs::write(mark, format!("{code} {raises}")).unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("input"), b"").unwrap();
+
+        // The live job.
+        let job_mark = dir.path().join("job");
+        let mut job = helper("job", &job_mark);
+        job.process_group(0);
+        #[expect(
+            clippy::zombie_processes,
+            reason = "reaped below with waitpid, which also reports its stops"
+        )]
+        let child = job.spawn().unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
+        let next_stop = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match waitpid(pid, Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG)).unwrap() {
+                    WaitStatus::StillAlive => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the job neither stopped nor exited"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    WaitStatus::Stopped(_, signal) => return signal,
+                    other => panic!(
+                        "the job ended: {other:?}, {:?}",
+                        std::fs::read_to_string(&job_mark).unwrap_or_default()
+                    ),
+                }
+            }
+        };
+        for _ in 0..3 {
+            assert_eq!(next_stop(), Signal::SIGTTIN);
+            std::thread::sleep(TICK * 2);
+            kill(pid, Signal::SIGCONT).unwrap();
+        }
+        // Stopped a fourth time: alive, and still one raise per tick.
+        assert_eq!(next_stop(), Signal::SIGTTIN);
+        kill(pid, Signal::SIGKILL).unwrap();
+        assert!(matches!(
+            waitpid(pid, None).unwrap(),
+            WaitStatus::Signaled(_, Signal::SIGKILL, _)
+        ));
+        assert!(!job_mark.exists(), "{:?}", std::fs::read_to_string(&job_mark));
+
+        // The orphaned group.
+        let orphan_mark = dir.path().join("orphan");
+        let mut leader = helper("leader", &orphan_mark);
+        leader.process_group(0);
+        assert!(leader.spawn().unwrap().wait().unwrap().success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut result = String::new();
+        while result.is_empty() && std::time::Instant::now() < deadline {
+            result = std::fs::read_to_string(&orphan_mark).unwrap_or_default();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(result, "129 2", "an orphaned loop must exit 129 after two raises");
     }
 
     /// A source with call counters.
