@@ -25,10 +25,11 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: sd-linux-x86_64
-          - os: ubuntu-latest
+          # Native arm64 runner: the eBPF build needs aarch64 libelf and zlib
+          # headers, which a cross build from x86_64 does not have (P010 L3a).
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: sd-linux-aarch64
-            cross: true
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact: sd-macos-x86_64
@@ -53,15 +54,18 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Install cross-compilation tools
-        if: matrix.cross
+      # P010 batch L3a: Linux artefacts carry the eBPF back end. The build
+      # script (crates/realtime/build.rs) compiles src/bpf/prxsd.bpf.c with
+      # clang through libbpf-cargo; libbpf-sys needs libelf and zlib headers.
+      # vmlinux.h is vendored, so bpftool and kernel headers are not needed.
+      - name: Install eBPF build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          sudo apt-get install -y clang libelf-dev zlib1g-dev pkg-config make
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} -p sd
+        run: cargo build --release --target ${{ matrix.target }} -p sd ${{ runner.os == 'Linux' && '--features ebpf' || '' }}
 
       - name: Prepare artifact (unix)
         if: runner.os != 'Windows'

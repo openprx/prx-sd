@@ -217,3 +217,39 @@ jobs:
 
       - name: Verify binary runs
         run: ./target/release/sd --version
+
+  # P010 batch L3a: the eBPF back end of prx-sd-realtime. The build script
+  # compiles src/bpf/prxsd.bpf.c with clang through libbpf-cargo; libbpf-sys
+  # needs libelf and zlib headers. vmlinux.h is vendored, so bpftool and
+  # kernel headers are not needed.
+  ebpf-build:
+    name: eBPF build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install eBPF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libelf-dev zlib1g-dev pkg-config make
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ebpf
+
+      # libbpf-cargo formats the generated skeleton with rustfmt.
+      - name: Check
+        run: cargo check -p sd --features ebpf
+
+      - name: Build
+        run: cargo build -p sd --features ebpf
+
+      - name: Verify binary runs
+        run: ./target/debug/sd --version
