@@ -1,3 +1,4 @@
+use prx_sd_safefs::FileStamp;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -205,6 +206,14 @@ pub struct ScanResult {
     /// that do not change the verdict.
     #[serde(default)]
     pub detections: Vec<Detection>,
+    /// Identity of the scanned file (device, inode, size and change time of
+    /// the descriptor that was read, taken before and after the read). A
+    /// delete or quarantine acting on this result refuses when the file at
+    /// the path no longer carries it (P002 batch 1e design 14.2). `None` for
+    /// in-memory scans and archive members, on platforms without a stamp, and
+    /// when the file changed while it was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_stamp: Option<FileStamp>,
 }
 
 impl ScanResult {
@@ -218,6 +227,7 @@ impl ScanResult {
             details: Vec::new(),
             scan_time_ms,
             detections: Vec::new(),
+            file_stamp: None,
         }
     }
 
@@ -238,6 +248,7 @@ impl ScanResult {
             details,
             scan_time_ms,
             detections: Vec::new(),
+            file_stamp: None,
         }
     }
 
@@ -291,6 +302,7 @@ impl ScanResult {
             details,
             scan_time_ms,
             detections,
+            file_stamp: None,
         }
     }
 
@@ -437,6 +449,40 @@ mod tests {
         let r: ScanResult = serde_json::from_str(old).expect("old JSON");
         assert_eq!(r.threat_level, ThreatLevel::Malicious);
         assert_eq!(r.detections.len(), 0);
+    }
+
+    #[test]
+    fn scan_result_json_without_file_stamp_still_parses() {
+        let old = r#"{
+            "path": "/tmp/x",
+            "threat_level": "Clean",
+            "detection_type": null,
+            "threat_name": null,
+            "details": [],
+            "scan_time_ms": 1,
+            "detections": []
+        }"#;
+        let r: ScanResult = serde_json::from_str(old).expect("old JSON");
+        assert_eq!(r.file_stamp, None);
+        // Without a stamp the field is not written; with one it round-trips.
+        let json = serde_json::to_value(&r).expect("serialise");
+        assert!(json.get("file_stamp").is_none(), "{json}");
+        let stamp = FileStamp {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            ctime_sec: 4,
+            ctime_nsec: 5,
+        };
+        let mut with = r;
+        with.file_stamp = Some(stamp);
+        let json = serde_json::to_value(&with).expect("serialise");
+        assert_eq!(
+            json.get("file_stamp"),
+            Some(&serde_json::json!({"dev": 1, "ino": 2, "size": 3, "ctime_sec": 4, "ctime_nsec": 5}))
+        );
+        let back: ScanResult = serde_json::from_value(json).expect("parse");
+        assert_eq!(back.file_stamp, Some(stamp));
     }
 
     #[test]

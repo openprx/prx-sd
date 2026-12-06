@@ -39,6 +39,7 @@ pub mod yara_levels;
 pub use config::ScanConfig;
 pub use engine::ScanEngine;
 pub use magic::{FileType, detect_magic};
+pub use prx_sd_safefs::FileStamp;
 pub use result::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
 pub use scanner::ScannedFile;
 pub use yara_levels::{LevelPolicy, YaraLevels};

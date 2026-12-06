@@ -3895,6 +3895,7 @@ dependencies = [
  "prx-sd-quarantine",
  "prx-sd-realtime",
  "prx-sd-remediation",
+ "prx-sd-safefs",
  "prx-sd-sandbox",
  "prx-sd-signatures",
  "prx-sd-updater",

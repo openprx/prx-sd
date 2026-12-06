@@ -1,11 +1,13 @@
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{File, OpenOptions};
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use prx_sd_safefs::FileStamp;
 use rayon::prelude::*;
 use tracing::{debug, error, warn};
 use walkdir::WalkDir;
@@ -31,11 +33,87 @@ pub struct ScannedFile<'a> {
     pub elapsed_ms: u64,
 }
 
+/// What [`read_for_scan`] got from one file.
+enum FileRead {
+    /// Larger than `max_file_size`, at the open or while it was read: not
+    /// scanned.
+    Oversized { size: u64 },
+    /// The whole content.
+    Data(Vec<u8>),
+}
+
+/// Open `path` for scanning. A symbolic link given directly as a scan target
+/// is followed (scanning its target is legitimate; the directory walk does
+/// not follow links, and a destructive call at a link's name refuses with
+/// `TargetIsLink` whatever the stamp says). On Unix the open is non-blocking,
+/// so a FIFO put at the name after the walk cannot block a scanner thread.
+fn open_for_scan(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called by [`read_for_scan`] right after the open, on this thread.
+    static AFTER_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+}
+
+/// Open `path` once and read it from that descriptor (P002 batch 1e design
+/// 14.2 item 2): the descriptor must be a regular file, the size limit is
+/// checked on its metadata, at most `max_file_size + 1` bytes are read, and
+/// the stamp is taken from the same descriptor before and after the read.
+/// The stamp is `None` when the file changed while it was read.
+fn read_for_scan(path: &Path, max_file_size: u64) -> Result<(FileRead, Option<FileStamp>)> {
+    let file = open_for_scan(path).with_context(|| format!("cannot read {}", path.display()))?;
+    #[cfg(test)]
+    AFTER_OPEN.with(|hook| {
+        if let Some(f) = hook.borrow_mut().as_mut() {
+            f();
+        }
+    });
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("cannot stat {}", path.display()))?;
+    if !metadata.is_file() {
+        anyhow::bail!("not a regular file: {}", path.display());
+    }
+    let before = FileStamp::of(&metadata);
+    let read = if metadata.len() > max_file_size {
+        FileRead::Oversized { size: metadata.len() }
+    } else {
+        let mut data = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+        (&file)
+            .take(max_file_size.saturating_add(1))
+            .read_to_end(&mut data)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        if data.len() as u64 > max_file_size {
+            FileRead::Oversized {
+                size: data.len() as u64,
+            }
+        } else {
+            FileRead::Data(data)
+        }
+    };
+    let after = file.metadata().ok().and_then(|m| FileStamp::of(&m));
+    let stamp = FileStamp::stable(before, after);
+    if stamp.is_none() && before.is_some() {
+        debug!(path = ?path, "file changed while it was scanned; no identity recorded for it");
+    }
+    Ok((read, stamp))
+}
+
 impl ScanEngine {
     /// Scan a single file through the full detection pipeline.
     ///
     /// Pipeline order:
-    /// 1. Read file & check size limits
+    /// 1. Open the file once, check size limits and read it from that
+    ///    descriptor, recording its stamp ([`ScanResult::file_stamp`])
     /// 2. Hash lookup (fast-path: known malware => early return)
     /// 3. Magic-byte file-type detection
     /// 4. Format-specific parsing via `prx_sd_parsers`
@@ -51,19 +129,21 @@ impl ScanEngine {
             return Ok(ScanResult::clean(&path, 0));
         }
 
-        let metadata = fs::metadata(&path).with_context(|| format!("cannot stat {}", path.display()))?;
-
-        if metadata.len() > self.config.max_file_size {
-            debug!(
-                path = %path.display(),
-                size = metadata.len(),
-                limit = self.config.max_file_size,
-                "skipping oversized file"
-            );
-            return Ok(ScanResult::clean(&path, elapsed_ms(&start)));
-        }
-
-        let data = fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let (read, file_stamp) = read_for_scan(&path, self.config.max_file_size)?;
+        let data = match read {
+            FileRead::Oversized { size } => {
+                debug!(
+                    path = %path.display(),
+                    size,
+                    limit = self.config.max_file_size,
+                    "skipping oversized file"
+                );
+                let mut result = ScanResult::clean(&path, elapsed_ms(&start));
+                result.file_stamp = file_stamp;
+                return Ok(result);
+            }
+            FileRead::Data(data) => data,
+        };
 
         let mut result = self.scan_data_inner(&data, &path, &start)?;
 
@@ -120,6 +200,7 @@ impl ScanEngine {
             }
         }
 
+        result.file_stamp = file_stamp;
         Ok(result)
     }
 
@@ -288,15 +369,13 @@ impl ScanEngine {
     fn scan_file_sync(&self, path: &Path) -> Result<ScanResult> {
         let start = Instant::now();
 
-        let metadata = fs::metadata(path).with_context(|| format!("cannot stat {}", path.display()))?;
-
-        if metadata.len() > self.config.max_file_size {
-            return Ok(ScanResult::clean(path, elapsed_ms(&start)));
-        }
-
-        let data = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-
-        self.scan_data_inner(&data, path, &start)
+        let (read, file_stamp) = read_for_scan(path, self.config.max_file_size)?;
+        let mut result = match read {
+            FileRead::Oversized { .. } => ScanResult::clean(path, elapsed_ms(&start)),
+            FileRead::Data(data) => self.scan_data_inner(&data, path, &start)?,
+        };
+        result.file_stamp = file_stamp;
+        Ok(result)
     }
 
     /// Core scanning logic shared by all entry points.
@@ -615,6 +694,103 @@ mod tests {
 
         let result = engine.scan_file(&file).await.expect("scan");
         assert_eq!(result.threat_level, ThreatLevel::Clean);
+    }
+
+    fn stamp_of(path: &Path) -> Option<FileStamp> {
+        FileStamp::of(&std::fs::metadata(path).expect("metadata"))
+    }
+
+    /// Removes the after-open hook of this thread when dropped.
+    struct AfterOpenGuard;
+
+    impl AfterOpenGuard {
+        fn set(f: impl FnMut() + 'static) -> Self {
+            AFTER_OPEN.with(|hook| *hook.borrow_mut() = Some(Box::new(f)));
+            Self
+        }
+    }
+
+    impl Drop for AfterOpenGuard {
+        fn drop(&mut self) {
+            AFTER_OPEN.with(|hook| hook.borrow_mut().take());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_file_records_stamp_of_scanned_file() {
+        let (dir, engine) = setup_test_engine();
+        let file = dir.path().join("scanned.txt");
+        std::fs::write(&file, "inert content that is scanned").expect("write");
+        let result = engine.scan_file(&file).await.expect("scan");
+        assert!(result.file_stamp.is_some());
+        assert_eq!(result.file_stamp, stamp_of(&file));
+
+        // The name is swapped right after the open: the stamp is the one of
+        // the descriptor that was read, never of what the name holds later.
+        let read_ino = stamp_of(&file).expect("stamp").ino;
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "a different file put at the name").expect("write");
+        let (f, o, moved) = (file.clone(), other.clone(), dir.path().join("moved.txt"));
+        let guard = AfterOpenGuard::set(move || {
+            std::fs::rename(&f, &moved).expect("move scanned file away");
+            std::fs::rename(&o, &f).expect("put another file at the name");
+        });
+        let result = engine.scan_file(&file).await.expect("scan");
+        drop(guard);
+        let stamp = result
+            .file_stamp
+            .expect("the descriptor did not change while it was read");
+        assert_eq!(stamp.ino, read_ino, "stamp of the descriptor that was read");
+        assert_ne!(Some(stamp), stamp_of(&file), "not of the file now at the name");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_directory_results_carry_stamps() {
+        let (dir, engine) = setup_test_engine();
+        let scan_dir = dir.path().join("scan_target");
+        std::fs::create_dir_all(scan_dir.join("sub")).expect("create");
+        for name in ["a.txt", "sub/b.txt"] {
+            std::fs::write(scan_dir.join(name), format!("inert {name}")).expect("write");
+        }
+        let results = engine.scan_directory(&scan_dir);
+        assert_eq!(results.len(), 2);
+        for r in &results {
+            assert!(r.file_stamp.is_some(), "{}", r.path.display());
+            assert_eq!(r.file_stamp, stamp_of(&r.path), "{}", r.path.display());
+        }
+    }
+
+    #[test]
+    fn scan_bytes_has_no_stamp() {
+        let (_dir, engine) = setup_test_engine();
+        let result = engine.scan_bytes(b"inert in-memory data", "memory");
+        assert_eq!(result.file_stamp, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_file_fifo_does_not_block() {
+        let (dir, engine) = setup_test_engine();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+            let outcome = runtime.block_on(engine.scan_file(&fifo));
+            let _ = tx.send(outcome.map_err(|e| e.to_string()));
+        });
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("scanning a FIFO blocked (opened without O_NONBLOCK?)");
+        let err = outcome.expect_err("a FIFO is not scanned");
+        assert!(err.starts_with("not a regular file"), "{err}");
+        drop(dir);
     }
 
     #[tokio::test]
