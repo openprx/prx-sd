@@ -117,8 +117,8 @@ pub fn archive<W: Write>(root: &Path, skip: &[PathBuf], out: W) -> io::Result<(R
             };
             let ft = meta.file_type();
             if ft.is_dir() {
-                let h = header(&meta, tar::EntryType::Directory, 0);
-                b.append_data(&mut h.clone(), &r, io::empty())?;
+                let mut h = header(&meta, tar::EntryType::Directory, 0);
+                b.append_data(&mut h, &r, io::empty())?;
                 counts.dirs += 1;
                 subdirs.push(r);
             } else if ft.is_symlink() {
