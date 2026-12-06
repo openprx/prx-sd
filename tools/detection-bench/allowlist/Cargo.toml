@@ -1,0 +1,16 @@
+[package]
+name = "detection-bench-allowlist"
+description = "Detection-quality harness: the one argument allow-list for generated model files (design P010-H 16.2, 16.4)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Design P010-H 4.4: std only; no zip, aes, tar or HTTP code in this package.
+[dependencies]
+
+[lints]
+workspace = true

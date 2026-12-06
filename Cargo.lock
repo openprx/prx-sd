@@ -1522,12 +1522,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "detection-bench-allowlist"
+version = "0.2.3"
+
+[[package]]
 name = "detection-bench-fetch"
 version = "0.2.3"
 
 [[package]]
 name = "detection-bench-scan"
 version = "0.2.3"
+dependencies = [
+ "anyhow",
+ "detection-bench-allowlist",
+ "detection-bench-schema",
+ "detection-bench-selfcheck",
+ "flate2",
+ "lzma-rust2",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "zip",
+ "zstd 0.13.6",
+]
 
 [[package]]
 name = "detection-bench-schema"
@@ -1539,6 +1559,13 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "toml",
+]
+
+[[package]]
+name = "detection-bench-selfcheck"
+version = "0.2.3"
+dependencies = [
+ "rustix 1.1.6",
 ]
 
 [[package]]

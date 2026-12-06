@@ -18,6 +18,8 @@ members = [
     "crates/tui",
     "update-server",
     "tools/detection-bench/schema",
+    "tools/detection-bench/selfcheck",
+    "tools/detection-bench/allowlist",
     "tools/detection-bench/fetch",
     "tools/detection-bench/scan",
     "tools/detection-bench/tool",
