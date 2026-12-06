@@ -252,6 +252,133 @@ mod tests {
         assert!(parse_patterns(b"\n\n").is_err());
     }
 
+    /// `prx_b64_window` of `ops/bench/lib/keyfmt.sh`: the base64 of `off`
+    /// zero bytes and `text`, without the characters the filler or the
+    /// missing tail touch.
+    fn b64_window(text: &[u8], off: usize) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bytes = vec![0u8; off];
+        bytes.extend_from_slice(text);
+        let total = bytes.len();
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let b = |i: usize| u32::from(c.get(i).copied().unwrap_or(0));
+            let n = (b(0) << 16) | (b(1) << 8) | b(2);
+            for shift in [18, 12, 6, 0] {
+                out.push(char::from(A[((n >> shift) & 63) as usize]));
+            }
+        }
+        let lead = match off {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        };
+        let trail = match total % 3 {
+            0 => 0,
+            1 => 3,
+            _ => 2,
+        };
+        out[lead..out.len() - trail].to_owned()
+    }
+
+    /// `prx_leak_patterns` of `ops/bench/lib/keyfmt.sh`.
+    fn leak_patterns(key: &str) -> String {
+        let mut list = vec![key.to_owned()];
+        for off in 0..3 {
+            let p = b64_window(key.as_bytes(), off);
+            list.push(p.clone());
+            list.push(p.replace('+', "-").replace('/', "_"));
+        }
+        let url: String = key
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let lower: String = url
+            .split('%')
+            .enumerate()
+            .map(|(i, part)| {
+                if i == 0 {
+                    part.to_owned()
+                } else {
+                    let (hex, rest) = part.split_at(2.min(part.len()));
+                    format!("%{}{rest}", hex.to_ascii_lowercase())
+                }
+            })
+            .collect();
+        list.push(url);
+        list.push(lower);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = String::new();
+        for p in list {
+            if p.len() >= 8 && seen.insert(p.clone()) {
+                out.push_str(&p);
+                out.push('\n');
+            }
+        }
+        // `pats="$(prx_leak_patterns "$k")"` drops the trailing newline.
+        out.trim_end_matches('\n').to_owned()
+    }
+
+    #[test]
+    fn leak_scan_accepts_check_key_leak_frame_and_matches_literally() {
+        use detection_bench_frame::{Deadlines, FrameType, read_frame};
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        // A dummy key of the default format; never a real one.
+        let key = "DummyLeakKey0123456789abcdefXYZW";
+        let pats = leak_patterns(key);
+        // check-key-leak.sh: printf 'PRXF1 patterns %d\n%s' "${#pats}" "$pats" (LC_ALL=C).
+        let (mut tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        write!(tx, "PRXF1 patterns {}\n{pats}", pats.len()).unwrap();
+        drop(tx);
+        let payload = read_frame(rx.as_fd(), FrameType::Patterns, &Deadlines::default()).unwrap();
+        let patterns = parse_patterns(payload.bytes()).unwrap();
+        assert_eq!(patterns.len(), pats.split('\n').count());
+        assert!(patterns.iter().all(|p| p.len() >= 8));
+
+        let d = tempfile::tempdir().unwrap();
+        // The key base64-encoded inside a longer stream at offset 1, and URL-encoded in a query.
+        let mut prefixed = vec![b'!'];
+        prefixed.extend_from_slice(key.as_bytes());
+        prefixed.extend_from_slice(b" tail");
+        // Full base64 of the stream: the window at offset 0 of the whole
+        // input, padded, is the standard encoding.
+        let mut b64 = b64_window(&prefixed, 0);
+        let rem = prefixed.len() % 3;
+        if rem != 0 {
+            let full = {
+                let mut padded = prefixed.clone();
+                padded.resize(prefixed.len() + (3 - rem), 0);
+                b64_window(&padded, 0)
+            };
+            b64 = full[..full.len() - (3 - rem)].to_owned() + &"=".repeat(3 - rem);
+        }
+        std::fs::write(d.path().join("b64"), format!("data: {b64}\n")).unwrap();
+        std::fs::write(d.path().join("raw"), format!("x={key}&y=1")).unwrap();
+        std::fs::write(d.path().join("clean"), b"nothing to see").unwrap();
+        let r = leak_scan(&[loc("t", d.path(), true)], &patterns).unwrap();
+        assert_eq!(r.results[0].stats.hits, 2, "{}", r.render("matches"));
+        assert!(!r.render("matches").contains(key));
+
+        // Patterns are literal: regex metacharacters in base64 (`+`, `/`)
+        // and others never act as operators.
+        let lit = parse_patterns(b"AAAA+BBB/C.D*").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("regex-meaning"), b"AAAAAAABBB/CxD").unwrap();
+        std::fs::write(d.path().join("other"), b"AAAABBB/C.D").unwrap();
+        let r = leak_scan(&[loc("t", d.path(), true)], &lit).unwrap();
+        assert_eq!(r.results[0].stats.hits, 0);
+        std::fs::write(d.path().join("literal"), b"..AAAA+BBB/C.D*..").unwrap();
+        let r = leak_scan(&[loc("t", d.path(), true)], &lit).unwrap();
+        assert_eq!(r.results[0].stats.hits, 1);
+    }
+
     #[test]
     fn leak_scan_reads_secret_store() {
         // The unit form of the container test: a podman-style file secret

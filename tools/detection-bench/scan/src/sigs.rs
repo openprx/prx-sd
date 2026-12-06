@@ -1,0 +1,270 @@
+//! Unpacking the `prx-sd-signatures` tarball (design 4.4, 9.2 step 3).
+//!
+//! `sigs-fetch` stores the tarball as delivered, `prx-bench-sigs/prxsd/<commit>.tar.gz`,
+//! because the fetcher has no tar or inflate code. The scan step unpacks it
+//! into its own tmpfs (`/data/sigs/<commit>`) before preparing the split
+//! data directories; `/sigs` itself stays read-only.
+//!
+//! The walk is strict and fails closed: every entry must be a directory or
+//! a regular file (the pax global header GitHub writes is skipped); names
+//! must be relative, without `..`, `.`, empty components or NUL; no
+//! duplicates; at most [`MAX_ENTRIES`] entries, [`MAX_FILE`] per file and
+//! [`MAX_TOTAL`] in total. The single top-level directory of a GitHub
+//! tarball is stripped, and only the contract directories `yara/`, `ioc/`
+//! and `hashes/` are written. Files are created with
+//! `O_CREAT|O_EXCL|O_NOFOLLOW` in a directory this step has just made.
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{Mode, OFlags};
+
+pub const MAX_ENTRIES: u64 = 200_000;
+pub const MAX_FILE: u64 = 512 * 1024 * 1024;
+pub const MAX_TOTAL: u64 = 3 * 1024 * 1024 * 1024;
+/// The compressed tarball cap, the same as the fetcher's.
+pub const MAX_TARBALL: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The top-level directories `sd update` reads (the repository contract).
+pub const CONTRACT_DIRS: [&str; 3] = ["yara", "ioc", "hashes"];
+
+/// What the unpack did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Unpacked {
+    pub files: u64,
+    pub bytes: u64,
+    pub skipped_outside_contract: u64,
+}
+
+fn invalid(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// The commit a `<commit>.tar.gz` names.
+pub fn commit_of_tarball(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".tar.gz")?;
+    (name.len() == 40 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(name)
+}
+
+fn components(raw: &[u8], is_dir: bool) -> io::Result<Vec<String>> {
+    if raw.is_empty() || raw.contains(&0) || raw.starts_with(b"/") {
+        return Err(invalid("tar entry name"));
+    }
+    let s = std::str::from_utf8(raw).map_err(|_| invalid("tar entry name"))?;
+    let s = if is_dir { s.strip_suffix('/').unwrap_or(s) } else { s };
+    let parts: Vec<String> = s.split('/').map(str::to_owned).collect();
+    if parts.iter().any(|p| p.is_empty() || p == "." || p == "..") {
+        return Err(invalid("tar entry name"));
+    }
+    Ok(parts)
+}
+
+/// Unpacks a gzip tarball stream into `dest`, which must not exist yet.
+pub fn unpack<R: Read>(tarball: R, dest: &Path) -> io::Result<Unpacked> {
+    std::fs::create_dir(dest)?;
+    let result = unpack_inner(tarball, dest);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    result
+}
+
+fn unpack_inner<R: Read>(tarball: R, dest: &Path) -> io::Result<Unpacked> {
+    let gz = flate2::read::GzDecoder::new(tarball.take(MAX_TARBALL));
+    let mut archive = tar::Archive::new(gz);
+    let mut out = Unpacked::default();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut top: Option<String> = None;
+    let mut entries = 0u64;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let et = entry.header().entry_type();
+        if et.is_pax_global_extensions() {
+            continue;
+        }
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            return Err(invalid("too many tar entries"));
+        }
+        let is_dir = et.is_dir();
+        if !(is_dir || et.is_file()) {
+            return Err(invalid("tar entry is not a file or directory"));
+        }
+        let parts = components(&entry.path_bytes(), is_dir)?;
+        if !names.insert(parts.join("/")) {
+            return Err(invalid("duplicate tar entry"));
+        }
+        // One top-level directory, stripped.
+        let (first, rest) = parts.split_first().ok_or_else(|| invalid("tar entry name"))?;
+        match &top {
+            None => top = Some(first.clone()),
+            Some(t) if t == first => {}
+            Some(_) => return Err(invalid("more than one top-level directory")),
+        }
+        let Some(dir) = rest.first() else { continue };
+        if !CONTRACT_DIRS.contains(&dir.as_str()) {
+            out.skipped_outside_contract += 1;
+            continue;
+        }
+        let rel: PathBuf = rest.iter().collect();
+        let path = dest.join(&rel);
+        if is_dir {
+            std::fs::create_dir_all(&path)?;
+            continue;
+        }
+        let size = entry.size();
+        if size > MAX_FILE {
+            return Err(invalid("tar entry too large"));
+        }
+        out.bytes = out.bytes.saturating_add(size);
+        if out.bytes > MAX_TOTAL {
+            return Err(invalid("tarball too large"));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let fd = rustix::fs::open(
+            &path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        )?;
+        let mut f = File::from(fd);
+        let n = io::copy(&mut (&mut entry).take(MAX_FILE), &mut f)?;
+        if n != size {
+            return Err(invalid("short tar entry"));
+        }
+        f.flush()?;
+        out.files += 1;
+    }
+    if top.is_none() {
+        return Err(invalid("empty tarball"));
+    }
+    Ok(out)
+}
+
+/// Resolves `--sigs`: a directory is used as it is; a `<commit>.tar.gz` is
+/// unpacked once into `<data>/sigs/<commit>`.
+pub fn resolve(sigs: &Path, data: &Path) -> io::Result<PathBuf> {
+    if std::fs::symlink_metadata(sigs)?.is_dir() {
+        return Ok(sigs.to_path_buf());
+    }
+    let commit = commit_of_tarball(sigs).ok_or_else(|| invalid("signature tarball is not <commit>.tar.gz"))?;
+    let root = data.join("sigs");
+    std::fs::create_dir_all(&root)?;
+    let dest = root.join(commit);
+    if dest.is_dir() {
+        return Ok(dest);
+    }
+    let f = rustix::fs::open(sigs, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    unpack(File::from(f), &dest)?;
+    Ok(dest)
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    /// A raw ustar entry, so that entries the `tar` builder refuses can be made.
+    fn raw_entry(out: &mut Vec<u8>, name: &[u8], typeflag: u8, data: &[u8]) {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name);
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[156] = typeflag;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&h);
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+
+    fn gz(entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for (n, ty, d) in entries {
+            raw_entry(&mut t, n, *ty, d);
+        }
+        t.extend_from_slice(&[0u8; 1024]);
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(&t).unwrap();
+        e.finish().unwrap()
+    }
+
+    const TOP: &[u8] = b"prx-sd-signatures-abc/";
+
+    fn good() -> Vec<(&'static [u8], u8, &'static [u8])> {
+        vec![
+            (b"pax_global_header", b'g', b"52 comment=abc\n"),
+            (TOP, b'5', b""),
+            (b"prx-sd-signatures-abc/yara/", b'5', b""),
+            (
+                b"prx-sd-signatures-abc/yara/r.yar",
+                b'0',
+                b"rule R { condition: false }",
+            ),
+            (b"prx-sd-signatures-abc/hashes/sha256/x.txt", b'0', b"00 Name\n"),
+            (b"prx-sd-signatures-abc/README.md", b'0', b"readme"),
+            (b"prx-sd-signatures-abc/sync.sh", b'0', b"#!/bin/sh\n"),
+        ]
+    }
+
+    #[test]
+    fn signature_tarball_unpacks_contract_dirs_only() {
+        let d = tempfile::tempdir().unwrap();
+        let u = unpack(&gz(&good())[..], &d.path().join("out")).unwrap();
+        assert_eq!(u.files, 2);
+        assert_eq!(u.skipped_outside_contract, 2);
+        assert!(d.path().join("out/yara/r.yar").is_file());
+        assert!(d.path().join("out/hashes/sha256/x.txt").is_file());
+        assert!(!d.path().join("out/sync.sh").exists());
+    }
+
+    #[test]
+    fn signature_tarball_refuses_traversal_links_and_specials() {
+        let bad: Vec<(&[u8], u8)> = vec![
+            (b"/etc/passwd", b'0'),
+            (b"prx-sd-signatures-abc/../../escape", b'0'),
+            (b"prx-sd-signatures-abc/yara//x", b'0'),
+            (b"prx-sd-signatures-abc/yara/link", b'2'),
+            (b"prx-sd-signatures-abc/yara/hard", b'1'),
+            (b"prx-sd-signatures-abc/yara/fifo", b'6'),
+            (b"prx-sd-signatures-abc/yara/dev", b'3'),
+            (b"prx-sd-signatures-abc/yara/r.yar", b'0'),
+            (b"other-top/yara/x.yar", b'0'),
+        ];
+        for (name, ty) in bad {
+            let mut e = good();
+            e.push((name, ty, b"x"));
+            let d = tempfile::tempdir().unwrap();
+            let out = d.path().join("out");
+            assert!(unpack(&gz(&e)[..], &out).is_err(), "{}", String::from_utf8_lossy(name));
+            assert!(!out.exists(), "a refused tarball leaves nothing behind");
+        }
+        let d = tempfile::tempdir().unwrap();
+        assert!(unpack(&b"not gzip"[..], &d.path().join("x")).is_err());
+    }
+
+    #[test]
+    fn resolve_unpacks_once_by_commit() {
+        let d = tempfile::tempdir().unwrap();
+        let commit = "a".repeat(40);
+        let tarball = d.path().join(format!("{commit}.tar.gz"));
+        std::fs::write(&tarball, gz(&good())).unwrap();
+        let data = d.path().join("data");
+        let p = resolve(&tarball, &data).unwrap();
+        assert_eq!(p, data.join("sigs").join(&commit));
+        assert_eq!(resolve(&tarball, &data).unwrap(), p);
+        assert_eq!(resolve(&p, &data).unwrap(), p, "a directory is used as it is");
+        let wrong = d.path().join("latest.tar.gz");
+        std::fs::write(&wrong, gz(&good())).unwrap();
+        assert!(resolve(&wrong, &data).is_err());
+    }
+}

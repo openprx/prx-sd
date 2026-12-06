@@ -435,7 +435,14 @@ pub fn collect(c: &Corpus<'_>, engines: &mut dyn Engines) -> Result<Collected> {
                 pending.push(corrupt_obj(ObjectStatus::Corrupt));
                 continue;
             };
-            let out = decrypt::decrypt(c.purpose, d, c.sources, &bytes, &mut store).map_err(|e| anyhow!("{e}"))?;
+            let mut out = decrypt::decrypt(c.purpose, d, c.sources, &bytes, &mut store).map_err(|e| anyhow!("{e}"))?;
+            // A record that names one member of a multi-member archive
+            // (the manifest has one record per member) takes only that one.
+            if let Some(want) = d.member {
+                out.members.retain(|m| m.index == want);
+                out.oversize.retain(|&i| i == want);
+                out.corrupt.retain(|&i| i == want);
+            }
             counters.unencrypted_member += u64::from(out.unencrypted);
             counters.oversize_member += out.oversize.len() as u64;
             counters.corrupt += out.corrupt.len() as u64;
@@ -740,8 +747,18 @@ pub fn finish(
 }
 
 /// The whole run.
-pub fn run(a: &RunArgs) -> Result<RunSummary> {
+pub fn run(args: &RunArgs) -> Result<RunSummary> {
     let started = now();
+    // A signature tarball as delivered by sigs-fetch is unpacked into /data.
+    let mut resolved_args = args.clone();
+    resolved_args.sigs = crate::sigs::resolve(&args.sigs, &args.data).context("signature set")?;
+    if let Some((p, d)) = &args.retro {
+        resolved_args.retro = Some((
+            crate::sigs::resolve(p, &args.data).context("retro signature set")?,
+            d.clone(),
+        ));
+    }
+    let a = &resolved_args;
     let records = load_manifest(&a.meta, &a.snapshot, &a.manifest_sha256)?;
     let sources_text = std::fs::read_to_string(a.meta.join("inbox/sources.toml")).unwrap_or_else(|_| {
         // A clean-only run may start before SOURCES.md is imported; every
