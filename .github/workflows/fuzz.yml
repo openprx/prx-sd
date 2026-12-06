@@ -50,7 +50,9 @@ jobs:
       # libFuzzer limits. parse_macho gets inputs up to 1 MiB so that growth faster
       # than the input length (symbol-name and load-command amplification) shows up
       # as a malloc, RSS or timeout failure; 4 KiB inputs stay far below the limits.
-      FUZZ_LIMITS: ${{ matrix.target == 'parse_macho' && '-max_len=1048576 -rss_limit_mb=2048 -malloc_limit_mb=512 -timeout=10' || '-rss_limit_mb=2048' }}
+      # -len_control=0 lets it try long inputs from the start instead of growing the
+      # length limit slowly (10 minutes otherwise reached only about 62 KB).
+      FUZZ_LIMITS: ${{ matrix.target == 'parse_macho' && '-max_len=1048576 -len_control=0 -rss_limit_mb=2048 -malloc_limit_mb=512 -timeout=10' || '-rss_limit_mb=2048' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

@@ -74,6 +74,9 @@ impl ScoringWeights {
             Finding::PdfCvePattern(_) => 50,
             // PdfThreatScore carries its own value directly
             Finding::PdfThreatScore(s) => *s,
+            // Exactly the Suspicious floor: a partial parse alone is Suspicious, never
+            // Malicious (the P010 E1 port maps it to Incomplete).
+            Finding::StructureTruncated(_) => 30,
         }
     }
 }
@@ -114,6 +117,13 @@ mod tests {
         let (score, level) = aggregate_score(&[]);
         assert_eq!(score, 0);
         assert_eq!(level, ThreatLevel::Clean);
+    }
+
+    #[test]
+    fn structure_truncated_alone_is_exactly_the_suspicious_floor() {
+        let (score, level) = aggregate_score(&[Finding::StructureTruncated("Mach-O".into())]);
+        assert_eq!(score, 30);
+        assert_eq!(level, ThreatLevel::Suspicious);
     }
 
     #[test]

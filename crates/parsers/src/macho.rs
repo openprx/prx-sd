@@ -22,10 +22,14 @@ pub struct MachOInfo {
     /// sections, entropy bytes, import names or their length) or part of the file could
     /// not be read (a fat architecture that failed to parse, a segment that declares more
     /// sections than its load command holds, a symbol table that runs past the end of
-    /// the file). `sections` and `imports` then hold what was read before that point, and
-    /// a section whose entropy was not computed reports 0.0.
+    /// the file). `sections` and `imports` then hold what was read before that point.
     #[serde(default)]
     pub truncated: bool,
+    /// Indices into `sections` of the sections whose entropy was not computed because
+    /// the entropy budget ran out. Their `entropy` field is 0.0 and means nothing; entropy
+    /// checks must leave them out. Non-empty only when `truncated` is set.
+    #[serde(default)]
+    pub entropy_skipped: Vec<usize>,
 }
 
 /// Most load commands read from one file, over all fat architectures. goblin keeps
@@ -199,8 +203,13 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
                     sections: Vec::new(),
                     imports: Vec::new(),
                     truncated: false,
+                    entropy_skipped: Vec::new(),
                 });
                 target.truncated |= arch.truncated;
+                let base = target.sections.len();
+                target
+                    .entropy_skipped
+                    .extend(arch.entropy_skipped.iter().map(|i| base + i));
                 target.sections.extend(arch.sections);
                 for name in arch.imports {
                     if seen_names.insert(name.clone()) {
@@ -236,6 +245,7 @@ struct ArchInfo {
     sections: Vec<SectionInfo>,
     imports: Vec<String>,
     truncated: bool,
+    entropy_skipped: Vec<usize>,
 }
 
 impl ArchInfo {
@@ -247,6 +257,7 @@ impl ArchInfo {
             sections: self.sections,
             imports: self.imports,
             truncated: self.truncated,
+            entropy_skipped: self.entropy_skipped,
         }
     }
 }
@@ -313,6 +324,7 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
         truncated = true;
     }
     let mut sections = Vec::new();
+    let mut entropy_skipped = Vec::new();
     let mut entropy_memo: HashMap<(u32, u64), f64> = HashMap::new();
     'segments: for (segment, &limit) in macho.segments.iter().zip(&plan.section_limits) {
         for item in segment.into_iter().take(limit) {
@@ -337,6 +349,7 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
                 }
                 None => {
                     truncated = true;
+                    entropy_skipped.push(sections.len());
                     0.0
                 }
             };
@@ -367,6 +380,7 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
         sections,
         imports,
         truncated,
+        entropy_skipped,
     })
 }
 
@@ -1238,6 +1252,10 @@ mod tests {
         assert!(computed <= len as u64, "{computed} bytes fed to the entropy pass");
         assert_eq!(data.len() - budget.entropy_bytes, computed as usize);
         assert!(info.truncated);
+        assert_ne!(info.entropy_skipped, [] as [usize; 0]);
+        for (i, section) in info.sections.iter().enumerate() {
+            assert_eq!(info.entropy_skipped.contains(&i), section.entropy == 0.0, "section {i}");
+        }
     }
 
     /// Identical section ranges are read once, so they do not exhaust the budget.
@@ -1254,6 +1272,7 @@ mod tests {
         assert!(info.sections.iter().all(|s| (s.entropy - 8.0).abs() < 1e-9));
         assert_eq!(data.len() - budget.entropy_bytes, len - DATA);
         assert!(!info.truncated);
+        assert_eq!(info.entropy_skipped, [] as [usize; 0]);
     }
 
     /// More load commands than `MAX_LOAD_COMMANDS`: only the first ones are parsed, a
@@ -1325,6 +1344,34 @@ mod tests {
             "{}",
             info.sections[0].entropy
         );
+    }
+
+    /// Skipped-entropy indices of a later architecture point at its sections in the
+    /// merged list.
+    #[test]
+    fn parse_macho_fat_entropy_skipped_indices_follow_the_merged_sections() {
+        let mut first = macho64(&[segment64("__TEXT", 1, &[("__text", 0x800, 256)])], 0x900);
+        for (i, byte) in first[0x800..0x900].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        let (len, base) = (64 * 1024, 0x6000);
+        let specs: Vec<(String, u32, u64)> = (0..8)
+            .map(|i| (format!("s{i}"), (base + i) as u32, (len - base - i) as u64))
+            .collect();
+        let refs: Vec<(&str, u32, u64)> = specs.iter().map(|(n, o, s)| (n.as_str(), *o, *s)).collect();
+        let mut second = macho64(&[segment64("__DATA", refs.len() as u32, &refs)], len);
+        for (i, byte) in second[base..].iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let data = fat(&[(0x1000, &first), (0x2000, &second)], 0x2000 + second.len());
+        let info = parse_macho(&data).expect("well-formed fat binary");
+        assert_eq!(info.sections.len(), 9);
+        assert!(info.truncated);
+        assert_ne!(info.entropy_skipped, [] as [usize; 0]);
+        assert!(!info.entropy_skipped.contains(&0));
+        for (i, section) in info.sections.iter().enumerate() {
+            assert_eq!(info.entropy_skipped.contains(&i), section.entropy == 0.0, "section {i}");
+        }
     }
 
     /// A slice that does not parse marks the result partial; the others are reported.

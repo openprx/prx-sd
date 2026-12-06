@@ -130,6 +130,7 @@ fn make_macho(sections: Vec<SectionInfo>, imports: Vec<String>) -> ParsedFile {
         sections,
         imports,
         truncated: false,
+        entropy_skipped: vec![],
     })
 }
 

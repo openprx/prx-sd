@@ -83,6 +83,12 @@ pub enum Finding {
     PdfCvePattern(String),
     /// PDF threat score from exploit analysis.
     PdfThreatScore(u32),
+    /// The parser stopped at a safety limit or could not read part of the file's
+    /// structure, so the other checks saw only part of it (the value names the format).
+    /// Weighted at the Suspicious floor so a partial parse never reads as Clean, and
+    /// never Malicious on its own. The P010 E1 port maps this finding to the
+    /// `Incomplete` verdict.
+    StructureTruncated(String),
 }
 
 impl std::fmt::Display for Finding {
@@ -127,6 +133,9 @@ impl std::fmt::Display for Finding {
             }
             Self::PdfCvePattern(cve) => write!(f, "PDF CVE pattern: {cve}"),
             Self::PdfThreatScore(s) => write!(f, "PDF threat score: {s}"),
+            Self::StructureTruncated(format) => {
+                write!(f, "{format} structure truncated or malformed")
+            }
         }
     }
 }
@@ -572,8 +581,17 @@ impl HeuristicEngine {
     /// Mach-O-specific heuristic checks (macOS malware detection).
     #[allow(clippy::unused_self)] // Method for future ML model integration
     fn analyze_macho(&self, macho: &prx_sd_parsers::macho::MachOInfo, data: &[u8], findings: &mut Vec<Finding>) {
-        // High-entropy Mach-O sections
-        for section in &macho.sections {
+        // A partial parse must not read as clean (P010: Incomplete is never Clean).
+        if macho.truncated {
+            findings.push(Finding::StructureTruncated("Mach-O".to_string()));
+        }
+
+        // High-entropy Mach-O sections. Sections whose entropy the parser skipped (budget
+        // exhausted) carry no entropy value and are left out.
+        for (index, section) in macho.sections.iter().enumerate() {
+            if macho.entropy_skipped.contains(&index) {
+                continue;
+            }
             if section.entropy > 7.0 && section.raw_size > 512 {
                 findings.push(Finding::PackedSection {
                     name: section.name.clone(),
@@ -984,5 +1002,95 @@ mod tests {
         let parsed = make_pe(vec![], vec![], 0);
         let result = engine.analyze(&[0u8; 10], &parsed);
         assert!(result.score <= 100);
+    }
+
+    fn make_macho(sections: Vec<SectionInfo>, truncated: bool, entropy_skipped: Vec<usize>) -> ParsedFile {
+        ParsedFile::MachO(prx_sd_parsers::macho::MachOInfo {
+            is_64bit: true,
+            cpu_type: "arm64".to_string(),
+            file_type: "execute".to_string(),
+            sections,
+            imports: vec!["_printf".to_string()],
+            truncated,
+            entropy_skipped,
+        })
+    }
+
+    fn high_entropy_section() -> SectionInfo {
+        SectionInfo {
+            name: "__DATA,__packed".to_string(),
+            virtual_size: 4096,
+            raw_size: 4096,
+            entropy: 7.9,
+            characteristics: 0,
+        }
+    }
+
+    /// A truncated Mach-O parse alone is Suspicious (at least 30, below 60), never
+    /// Clean and never Malicious.
+    #[test]
+    fn truncated_macho_alone_is_suspicious_not_malicious() {
+        let parsed = make_macho(vec![], true, vec![]);
+        let result = HeuristicEngine::new().analyze(&[0u8; 256], &parsed);
+        assert!(
+            result
+                .findings
+                .contains(&Finding::StructureTruncated("Mach-O".to_string())),
+            "{:?}",
+            result.findings
+        );
+        assert_eq!(result.findings.len(), 1, "{:?}", result.findings);
+        assert!((30..60).contains(&result.score), "score {}", result.score);
+        assert_eq!(result.threat_level, ThreatLevel::Suspicious);
+    }
+
+    #[test]
+    fn complete_macho_has_no_truncation_finding() {
+        let parsed = make_macho(vec![], false, vec![]);
+        let result = HeuristicEngine::new().analyze(&[0u8; 256], &parsed);
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|f| matches!(f, Finding::StructureTruncated(_))),
+            "{:?}",
+            result.findings
+        );
+        assert_eq!(result.threat_level, ThreatLevel::Clean);
+    }
+
+    /// A section whose entropy the parser skipped is left out of the entropy check; the
+    /// same section with a computed entropy is reported.
+    #[test]
+    fn macho_entropy_skipped_sections_are_left_out() {
+        let skipped = make_macho(vec![high_entropy_section()], true, vec![0]);
+        let result = HeuristicEngine::new().analyze(&[0u8; 256], &skipped);
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|f| matches!(f, Finding::PackedSection { .. })),
+            "{:?}",
+            result.findings
+        );
+
+        let computed = make_macho(vec![high_entropy_section()], false, vec![]);
+        let result = HeuristicEngine::new().analyze(&[0u8; 256], &computed);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| matches!(f, Finding::PackedSection { .. })),
+            "{:?}",
+            result.findings
+        );
+    }
+
+    #[test]
+    fn structure_truncated_display() {
+        assert_eq!(
+            Finding::StructureTruncated("Mach-O".to_string()).to_string(),
+            "Mach-O structure truncated or malformed"
+        );
     }
 }
