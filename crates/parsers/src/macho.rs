@@ -1,6 +1,11 @@
-use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use goblin::mach::{fat, header, load_command as lc, symbols};
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::pe::SectionInfo;
 use crate::shannon_entropy;
@@ -13,54 +18,271 @@ pub struct MachOInfo {
     pub file_type: String,
     pub sections: Vec<SectionInfo>,
     pub imports: Vec<String>,
+    /// `true` when the parse is partial: a safety cap was reached (load commands,
+    /// sections, entropy bytes, import names or their length) or part of the file could
+    /// not be read (a fat architecture that failed to parse, a segment that declares more
+    /// sections than its load command holds, a symbol table that runs past the end of
+    /// the file). `sections` and `imports` then hold what was read before that point, and
+    /// a section whose entropy was not computed reports 0.0.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
-/// Size of the smallest symbol table record (a 32-bit `nlist`).
-const MIN_NLIST_SIZE: usize = 12;
+/// Most load commands read from one file, over all fat architectures. goblin keeps
+/// about 430 bytes of bookkeeping per load command; real binaries have tens of them.
+const MAX_LOAD_COMMANDS: usize = 4096;
+/// Most sections read from one segment. A symbol's `n_sect` is one byte, so an image
+/// addresses at most 255 sections.
+const MAX_SECTIONS_PER_SEGMENT: usize = 255;
+/// Most sections read from one file, over all fat architectures.
+const MAX_SECTIONS: usize = 2048;
+/// Most architectures read from a fat (universal) binary.
+const MAX_FAT_ARCHES: usize = 16;
+/// Longest import name kept, in bytes. A longer name is cut to this length.
+const MAX_IMPORT_NAME_LEN: usize = 1024;
+/// Most distinct import names kept from one file.
+const MAX_IMPORTS: usize = 65_536;
+/// Magic of an `ar` archive, which a fat binary may hold in place of a Mach-O.
+const AR_MAGIC: &[u8] = b"!<arch>\n";
 
-/// Parse a Mach-O file from raw bytes, extracting structural metadata for analysis.
+/// Work and output limits shared by every architecture of one file.
 ///
-/// goblin indexes untrusted offsets in places without a bounds check. Its `imports()`
-/// panics in `mach/imports.rs` (goblin 0.9.3 and 0.10.7) and allocates with counts taken
-/// from the file, so this parser does not call it (see the import walk below). Any other
-/// goblin panic is turned into an error here so a malformed file cannot take the scanner
-/// down. That guard relies on the default `panic = "unwind"`, which every workspace
-/// profile uses today; a profile with `panic = "abort"` would defeat it (the planned scan
-/// worker process, P010 B2, is the stronger isolation).
-pub fn parse_macho(data: &[u8]) -> Result<MachOInfo> {
-    std::panic::catch_unwind(|| parse_macho_inner(data))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("Mach-O parser panicked on malformed input")))
+/// Each field is what is left. The byte budgets start at the file length, so the bytes
+/// fed to the entropy pass and the bytes read for import names are each at most the file
+/// length, and the symbol records read are at most as many as the file can hold, however
+/// many tables the file declares and however they point into each other.
+#[derive(Debug)]
+struct Budget {
+    load_commands: usize,
+    sections: usize,
+    entropy_bytes: usize,
+    symbol_records: usize,
+    name_bytes: usize,
+    imports: usize,
 }
 
-fn parse_macho_inner(data: &[u8]) -> Result<MachOInfo> {
-    use goblin::mach::Mach;
-
-    let mach = Mach::parse(data).context("failed to parse Mach-O file")?;
-
-    match mach {
-        Mach::Binary(macho) => parse_single_macho(&macho, data),
-        Mach::Fat(fat) => {
-            // For fat/universal binaries, parse the first architecture
-            let first = fat
-                .into_iter()
-                .next()
-                .context("empty fat binary")?
-                .context("failed to parse fat binary entry")?;
-            match first {
-                goblin::mach::SingleArch::MachO(macho) => parse_single_macho(&macho, data),
-                goblin::mach::SingleArch::Archive(_) => {
-                    bail!("fat binary contains an archive, not a Mach-O")
-                }
-            }
+impl Budget {
+    const fn new(file_len: usize) -> Self {
+        Self {
+            load_commands: MAX_LOAD_COMMANDS,
+            sections: MAX_SECTIONS,
+            entropy_bytes: file_len,
+            symbol_records: file_len / symbols::SIZEOF_NLIST_32,
+            name_bytes: file_len,
+            imports: MAX_IMPORTS,
         }
     }
 }
 
-#[allow(clippy::unnecessary_wraps)]
-fn parse_single_macho(macho: &goblin::mach::MachO, data: &[u8]) -> Result<MachOInfo> {
-    use goblin::mach::cputype;
+/// Parse a Mach-O file from raw bytes, extracting structural metadata for analysis.
+///
+/// The parse is bounded by the input, not by counts or offsets the file declares:
+///
+/// - The load commands are walked here before goblin sees them. A command with `cmdsize`
+///   below 8, not a multiple of 4, or running past `sizeofcmds`, a segment command
+///   smaller than its fixed part, and a dylib or rpath command whose name is not
+///   NUL-terminated inside the command make the file an error. At most
+///   [`MAX_LOAD_COMMANDS`] commands are handed to goblin (over all architectures).
+/// - A segment yields at most the sections its command holds, at most
+///   [`MAX_SECTIONS_PER_SEGMENT`], and the file at most [`MAX_SECTIONS`].
+/// - The entropy pass reads each distinct section range once and at most the file length
+///   in total.
+/// - Imports are the undefined external symbols of `LC_SYMTAB`, deduplicated, each at
+///   most [`MAX_IMPORT_NAME_LEN`] bytes, at most [`MAX_IMPORTS`] of them. In total at
+///   most `file length / 12` symbol records and the file length of string table are read.
+/// - A fat binary is read architecture by architecture (at most [`MAX_FAT_ARCHES`]),
+///   each against its own slice; imports and sections of all of them are reported.
+///
+/// When any limit cuts the parse short, or part of the file cannot be read, the result
+/// has `truncated` set. It is never reported as complete.
+///
+/// goblin indexes untrusted offsets in places without a bounds check. Its `imports()`
+/// panics in `mach/imports.rs` (goblin 0.9.3 and 0.10.7) and allocates with counts taken
+/// from the file, so this parser does not call it, and its symbol iterator reads each
+/// name to the next NUL anywhere in the file, so imports are read here instead. Any
+/// other goblin panic is turned into an error here so a malformed file cannot take the
+/// scanner down. That guard relies on the default `panic = "unwind"`, which every
+/// workspace profile uses today; a profile with `panic = "abort"` would defeat it (the
+/// planned scan worker process, P010 B2, is the stronger isolation).
+pub fn parse_macho(data: &[u8]) -> Result<MachOInfo> {
+    parse_bounded(data).map(|(info, _)| info)
+}
 
-    let is_64bit = macho.is_64;
+/// [`parse_macho`], also returning what is left of the budget (for the tests).
+fn parse_bounded(data: &[u8]) -> Result<(MachOInfo, Budget)> {
+    catch_unwind(|| {
+        let mut budget = Budget::new(data.len());
+        let info = parse_macho_inner(data, &mut budget)?;
+        Ok((info, budget))
+    })
+    .unwrap_or_else(|_| Err(anyhow!("Mach-O parser panicked on malformed input")))
+}
+
+fn parse_macho_inner(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
+    let magic = data
+        .get(..4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_be_bytes)
+        .context("failed to parse Mach-O file: shorter than its magic number")?;
+    let info = if magic == fat::FAT_MAGIC {
+        parse_fat(data, budget)?
+    } else {
+        let arch = parse_arch_guarded(data, budget).context("failed to parse Mach-O file")?;
+        arch.into_info()
+    };
+
+    if info.truncated {
+        warn!(
+            sections = info.sections.len(),
+            imports = info.imports.len(),
+            "Mach-O parse is partial: a safety limit was reached or part of the file is unreadable"
+        );
+    }
+    debug!(
+        is_64bit = info.is_64bit,
+        cpu_type = %info.cpu_type,
+        file_type = %info.file_type,
+        sections = info.sections.len(),
+        imports = info.imports.len(),
+        truncated = info.truncated,
+        "parsed Mach-O metadata"
+    );
+    Ok(info)
+}
+
+/// Read every architecture of a fat binary within the limits and merge the results.
+///
+/// The header fields come from the first architecture that parses. An architecture that
+/// fails to parse, an archive slice and anything past [`MAX_FAT_ARCHES`] mark the result
+/// partial. Entries that repeat the same slice are read once.
+fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
+    let narches = be_u32(data, 4).context("failed to parse Mach-O file: truncated fat header")?;
+    let narches = usize::try_from(narches).unwrap_or(usize::MAX);
+    let mut truncated = narches > MAX_FAT_ARCHES;
+    let mut merged: Option<MachOInfo> = None;
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut seen_slices: HashSet<(u32, u32)> = HashSet::new();
+    let mut first_error: Option<anyhow::Error> = None;
+    let mut archives = 0usize;
+
+    for index in 0..narches.min(MAX_FAT_ARCHES) {
+        let entry = index
+            .checked_mul(fat::SIZEOF_FAT_ARCH)
+            .and_then(|o| o.checked_add(fat::SIZEOF_FAT_HEADER));
+        let fields = entry.and_then(|e| Some((be_u32(data, e.checked_add(8)?)?, be_u32(data, e.checked_add(12)?)?)));
+        let Some((offset, size)) = fields else {
+            truncated = true;
+            break;
+        };
+        if !seen_slices.insert((offset, size)) {
+            continue;
+        }
+        let Some(slice) = slice_at(data, offset, size) else {
+            truncated = true;
+            continue;
+        };
+        if slice.starts_with(AR_MAGIC) {
+            archives += 1;
+            truncated = true;
+            continue;
+        }
+        if budget.load_commands == 0 {
+            truncated = true;
+            break;
+        }
+        match parse_arch_guarded(slice, budget) {
+            Ok(arch) => {
+                let target = merged.get_or_insert_with(|| MachOInfo {
+                    is_64bit: arch.is_64bit,
+                    cpu_type: arch.cpu_type.clone(),
+                    file_type: arch.file_type.clone(),
+                    sections: Vec::new(),
+                    imports: Vec::new(),
+                    truncated: false,
+                });
+                target.truncated |= arch.truncated;
+                target.sections.extend(arch.sections);
+                for name in arch.imports {
+                    if seen_names.insert(name.clone()) {
+                        target.imports.push(name);
+                    }
+                }
+            }
+            Err(e) => {
+                truncated = true;
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+
+    match merged {
+        Some(mut info) => {
+            info.truncated |= truncated;
+            Ok(info)
+        }
+        None => match first_error {
+            Some(e) => Err(e.context("failed to parse fat binary entry")),
+            None if archives > 0 => bail!("fat binary contains an archive, not a Mach-O"),
+            None => bail!("empty fat binary"),
+        },
+    }
+}
+
+/// What one architecture yields.
+struct ArchInfo {
+    is_64bit: bool,
+    cpu_type: String,
+    file_type: String,
+    sections: Vec<SectionInfo>,
+    imports: Vec<String>,
+    truncated: bool,
+}
+
+impl ArchInfo {
+    fn into_info(self) -> MachOInfo {
+        MachOInfo {
+            is_64bit: self.is_64bit,
+            cpu_type: self.cpu_type,
+            file_type: self.file_type,
+            sections: self.sections,
+            imports: self.imports,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// [`parse_arch`] with a panic turned into an error, so one bad architecture of a fat
+/// binary does not hide the others. The budget holds only counters, so a panic part way
+/// through leaves it consistent (some of it spent).
+fn parse_arch_guarded(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
+    catch_unwind(AssertUnwindSafe(|| parse_arch(slice, budget)))
+        .unwrap_or_else(|_| Err(anyhow!("Mach-O parser panicked on malformed input")))
+}
+
+/// Parse one Mach-O image. `slice` is the whole image: offsets in it are relative to it.
+fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
+    use goblin::mach::{MachO, cputype};
+
+    let plan = plan_load_commands(slice, budget.load_commands)?;
+    budget.load_commands = budget.load_commands.saturating_sub(plan.ncmds);
+    let mut truncated = plan.truncated;
+
+    // When the command count was capped, goblin gets a copy whose header names only the
+    // commands that were checked.
+    let image: Cow<'_, [u8]> = if plan.capped {
+        let mut copy = slice.to_vec();
+        plan.layout
+            .put_u32(&mut copy, 16, u32::try_from(plan.ncmds)?)
+            .context("header too short")?;
+        plan.layout
+            .put_u32(&mut copy, 20, u32::try_from(plan.sizeofcmds)?)
+            .context("header too short")?;
+        Cow::Owned(copy)
+    } else {
+        Cow::Borrowed(slice)
+    };
+
+    let macho = MachO::parse(&image, 0).context("goblin rejected the Mach-O image")?;
 
     let cpu_type = match macho.header.cputype() {
         cputype::CPU_TYPE_X86 => "x86",
@@ -74,94 +296,406 @@ fn parse_single_macho(macho: &goblin::mach::MachO, data: &[u8]) -> Result<MachOI
     .to_string();
 
     let file_type = match macho.header.filetype {
-        goblin::mach::header::MH_OBJECT => "object",
-        goblin::mach::header::MH_EXECUTE => "execute",
-        goblin::mach::header::MH_DYLIB => "dylib",
-        goblin::mach::header::MH_BUNDLE => "bundle",
-        goblin::mach::header::MH_DYLINKER => "dylinker",
-        goblin::mach::header::MH_CORE => "core",
-        goblin::mach::header::MH_PRELOAD => "preload",
+        header::MH_OBJECT => "object",
+        header::MH_EXECUTE => "execute",
+        header::MH_DYLIB => "dylib",
+        header::MH_BUNDLE => "bundle",
+        header::MH_DYLINKER => "dylinker",
+        header::MH_CORE => "core",
+        header::MH_PRELOAD => "preload",
         _ => "unknown",
     }
     .to_string();
 
-    // Sections
-    let sections: Vec<SectionInfo> = macho
-        .segments
-        .iter()
-        .flat_map(|seg| {
-            seg.sections()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(section, _data_bytes)| {
-                    let name = format!(
-                        "{},{}",
-                        std::str::from_utf8(&section.segname)
-                            .unwrap_or("")
-                            .trim_end_matches('\0'),
-                        std::str::from_utf8(&section.sectname)
-                            .unwrap_or("")
-                            .trim_end_matches('\0'),
-                    );
-
-                    #[allow(clippy::cast_possible_truncation)]
-                    let offset = section.offset as usize;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let size = section.size as usize;
-                    let section_data = data.get(offset..offset.saturating_add(size)).unwrap_or(&[]);
-                    let entropy = shannon_entropy(section_data);
-
-                    SectionInfo {
-                        name,
-                        virtual_size: section.size,
-                        raw_size: section.size,
-                        entropy,
-                        characteristics: section.flags,
-                    }
-                })
-        })
-        .collect();
-
-    // Imports (symbols from external dylibs)
-    //
-    // Read from the symbol table (undefined external symbols), not from goblin's
-    // `imports()`: its bind-opcode interpreter grows its result with counts taken from
-    // the file (a 217-byte input requested about 2.5 GB) and indexes segments without a
-    // bounds check. The symbol iterator does not stop on a read error and takes its
-    // length from the header, so the walk is capped by the number of records the file
-    // can hold (`MIN_NLIST_SIZE` bytes each) and ends at the first error.
-    let max_symbols = data.len() / MIN_NLIST_SIZE;
-    let mut imports: Vec<String> = Vec::new();
-    for item in macho.symbols().take(max_symbols) {
-        match item {
-            Ok((name, nlist)) if nlist.is_undefined() && nlist.is_global() && !name.is_empty() => {
-                imports.push(name.to_string());
+    // goblin keeps one segment per LC_SEGMENT / LC_SEGMENT_64, in command order, the same
+    // commands the plan walked.
+    if macho.segments.len() != plan.section_limits.len() {
+        truncated = true;
+    }
+    let mut sections = Vec::new();
+    let mut entropy_memo: HashMap<(u32, u64), f64> = HashMap::new();
+    'segments: for (segment, &limit) in macho.segments.iter().zip(&plan.section_limits) {
+        for item in segment.into_iter().take(limit) {
+            if budget.sections == 0 {
+                truncated = true;
+                break 'segments;
             }
-            Ok(_) => {}
-            Err(_) => break,
+            budget.sections -= 1;
+            let Ok((section, section_data)) = item else {
+                truncated = true;
+                break;
+            };
+            let entropy = match entropy_memo.get(&(section.offset, section.size)) {
+                // Zero-fill sections and ranges outside the image have no bytes.
+                _ if section_data.is_empty() => 0.0,
+                Some(&e) => e,
+                None if section_data.len() <= budget.entropy_bytes => {
+                    budget.entropy_bytes -= section_data.len();
+                    let e = shannon_entropy(section_data);
+                    entropy_memo.insert((section.offset, section.size), e);
+                    e
+                }
+                None => {
+                    truncated = true;
+                    0.0
+                }
+            };
+            sections.push(SectionInfo {
+                name: format!("{},{}", fixed_name(&section.segname), fixed_name(&section.sectname)),
+                virtual_size: section.size,
+                raw_size: section.size,
+                entropy,
+                characteristics: section.flags,
+            });
         }
     }
 
-    debug!(
-        is_64bit,
-        %cpu_type,
-        %file_type,
-        sections = sections.len(),
-        imports = imports.len(),
-        "parsed Mach-O metadata"
-    );
+    // Imports (symbols from external dylibs): the undefined external symbols of the
+    // symbol table. goblin's `imports()` is not used: its bind-opcode interpreter grows
+    // its result with counts taken from the file (a 217-byte input requested about
+    // 2.5 GB) and indexes segments without a bounds check.
+    let mut imports = Vec::new();
+    let mut seen_names = HashSet::new();
+    for symtab in &plan.symtabs {
+        truncated |= read_imports(&image, plan.layout, symtab, budget, &mut seen_names, &mut imports);
+    }
 
-    Ok(MachOInfo {
-        is_64bit,
+    Ok(ArchInfo {
+        is_64bit: macho.is_64,
         cpu_type,
         file_type,
         sections,
         imports,
+        truncated,
     })
 }
 
+/// A 16-byte, NUL-padded name field as text.
+fn fixed_name(field: &[u8; 16]) -> &str {
+    std::str::from_utf8(field).unwrap_or("").trim_end_matches('\0')
+}
+
+/// Word size and byte order of one Mach-O image.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    little_endian: bool,
+    is_64: bool,
+}
+
+impl Layout {
+    const fn from_magic(magic_le: u32) -> Option<Self> {
+        let (little_endian, is_64) = match magic_le {
+            header::MH_MAGIC => (true, false),
+            header::MH_MAGIC_64 => (true, true),
+            header::MH_CIGAM => (false, false),
+            header::MH_CIGAM_64 => (false, true),
+            _ => return None,
+        };
+        Some(Self { little_endian, is_64 })
+    }
+
+    const fn header_size(self) -> usize {
+        if self.is_64 {
+            header::SIZEOF_HEADER_64
+        } else {
+            header::SIZEOF_HEADER_32
+        }
+    }
+
+    const fn segment_command(self) -> u32 {
+        if self.is_64 { lc::LC_SEGMENT_64 } else { lc::LC_SEGMENT }
+    }
+
+    const fn segment_command_size(self) -> usize {
+        if self.is_64 {
+            lc::SIZEOF_SEGMENT_COMMAND_64
+        } else {
+            lc::SIZEOF_SEGMENT_COMMAND_32
+        }
+    }
+
+    /// Offset of `nsects` inside a segment command.
+    const fn nsects_offset(self) -> usize {
+        if self.is_64 { 64 } else { 48 }
+    }
+
+    const fn section_size(self) -> usize {
+        if self.is_64 {
+            lc::SIZEOF_SECTION_64
+        } else {
+            lc::SIZEOF_SECTION_32
+        }
+    }
+
+    const fn nlist_size(self) -> usize {
+        if self.is_64 {
+            symbols::SIZEOF_NLIST_64
+        } else {
+            symbols::SIZEOF_NLIST_32
+        }
+    }
+
+    fn u32_at(self, data: &[u8], offset: usize) -> Option<u32> {
+        let bytes = <[u8; 4]>::try_from(data.get(offset..offset.checked_add(4)?)?).ok()?;
+        Some(if self.little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    }
+
+    fn put_u32(self, data: &mut [u8], offset: usize, value: u32) -> Option<()> {
+        let bytes = if self.little_endian {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        };
+        data.get_mut(offset..offset.checked_add(4)?)?.copy_from_slice(&bytes);
+        Some(())
+    }
+}
+
+/// The fields of an `LC_SYMTAB` command.
+#[derive(Debug, Clone, Copy)]
+struct Symtab {
+    symoff: u32,
+    nsyms: u32,
+    stroff: u32,
+    strsize: u32,
+}
+
+/// The result of walking the load commands of one image.
+#[derive(Debug)]
+struct CommandPlan {
+    layout: Layout,
+    /// Commands to hand to goblin.
+    ncmds: usize,
+    /// Bytes those commands take.
+    sizeofcmds: usize,
+    /// `ncmds` is lower than the header's count.
+    capped: bool,
+    /// Sections to read from each segment command, in command order.
+    section_limits: Vec<usize>,
+    symtabs: Vec<Symtab>,
+    truncated: bool,
+}
+
+/// Walk the load commands of one image with checked arithmetic, before goblin parses
+/// it. goblin 0.9.3 accepts `cmdsize = 0` and then re-reads the same command `ncmds`
+/// times, each time with all its sections; it reads dylib and rpath names to the next
+/// NUL anywhere in the file; and it keeps about 430 bytes per command. This walk rejects
+/// what would make those costs depend on anything but the file length, and caps the
+/// number of commands goblin is given at `max_commands`.
+fn plan_load_commands(slice: &[u8], max_commands: usize) -> Result<CommandPlan> {
+    let magic = slice
+        .get(..4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+        .context("shorter than a Mach-O magic number")?;
+    let layout = Layout::from_magic(magic).with_context(|| format!("bad Mach-O magic {magic:#010x}"))?;
+    let ncmds = layout.u32_at(slice, 16).context("truncated Mach-O header")?;
+    let sizeofcmds = layout.u32_at(slice, 20).context("truncated Mach-O header")?;
+    let ncmds = usize::try_from(ncmds)?;
+    let sizeofcmds = usize::try_from(sizeofcmds)?;
+
+    let start = layout.header_size();
+    let end = start
+        .checked_add(sizeofcmds)
+        .filter(|&end| end <= slice.len())
+        .context("load commands run past the end of the file")?;
+    ensure!(
+        ncmds <= sizeofcmds / 8,
+        "{ncmds} load commands cannot fit in {sizeofcmds} bytes"
+    );
+
+    let take = ncmds.min(max_commands);
+    let mut plan = CommandPlan {
+        layout,
+        ncmds: take,
+        sizeofcmds: 0,
+        capped: take < ncmds,
+        section_limits: Vec::new(),
+        symtabs: Vec::new(),
+        truncated: take < ncmds,
+    };
+    let mut offset = start;
+    for index in 0..take {
+        let cmd = layout.u32_at(slice, offset).filter(|_| offset.saturating_add(8) <= end);
+        let cmdsize = layout
+            .u32_at(slice, offset.saturating_add(4))
+            .filter(|_| offset.saturating_add(8) <= end);
+        let (Some(cmd), Some(cmdsize)) = (cmd, cmdsize) else {
+            bail!("load command {index} runs past sizeofcmds");
+        };
+        let cmdsize = usize::try_from(cmdsize)?;
+        ensure!(cmdsize >= 8, "load command {index} has cmdsize {cmdsize}, below 8");
+        ensure!(
+            cmdsize % 4 == 0,
+            "load command {index} has cmdsize {cmdsize}, not a multiple of 4"
+        );
+        let cmd_end = offset
+            .checked_add(cmdsize)
+            .filter(|&e| e <= end)
+            .with_context(|| format!("load command {index} runs past sizeofcmds"))?;
+        let body = slice.get(offset..cmd_end).context("load command outside the file")?;
+
+        match cmd {
+            lc::LC_SEGMENT | lc::LC_SEGMENT_64 if cmd != layout.segment_command() => {
+                // A segment command of the other word size: goblin keeps a segment for
+                // it but would read its sections with this image's layout. None are read.
+                plan.section_limits.push(0);
+                plan.truncated = true;
+            }
+            lc::LC_SEGMENT | lc::LC_SEGMENT_64 => {
+                let fixed = layout.segment_command_size();
+                ensure!(
+                    cmdsize >= fixed,
+                    "segment command {index} is shorter than {fixed} bytes"
+                );
+                let nsects = layout
+                    .u32_at(body, layout.nsects_offset())
+                    .context("short segment command")?;
+                let nsects = usize::try_from(nsects)?;
+                let fits = (cmdsize - fixed) / layout.section_size();
+                let limit = nsects.min(fits).min(MAX_SECTIONS_PER_SEGMENT);
+                if limit < nsects {
+                    plan.truncated = true;
+                }
+                plan.section_limits.push(limit);
+            }
+            lc::LC_SYMTAB => {
+                let field = |at: usize| layout.u32_at(body, at).context("short LC_SYMTAB command");
+                plan.symtabs.push(Symtab {
+                    symoff: field(8)?,
+                    nsyms: field(12)?,
+                    stroff: field(16)?,
+                    strsize: field(20)?,
+                });
+            }
+            lc::LC_LOAD_DYLIB
+            | lc::LC_ID_DYLIB
+            | lc::LC_LOAD_WEAK_DYLIB
+            | lc::LC_REEXPORT_DYLIB
+            | lc::LC_LAZY_LOAD_DYLIB
+            | lc::LC_LOAD_UPWARD_DYLIB
+            | lc::LC_RPATH => {
+                // goblin reads the name at `offset + name_offset` up to the next NUL.
+                let name_offset = layout.u32_at(body, 8).context("short dylib or rpath command")?;
+                let terminated = usize::try_from(name_offset)
+                    .ok()
+                    .and_then(|at| body.get(at..))
+                    .is_some_and(|name| name.contains(&0));
+                ensure!(
+                    terminated,
+                    "load command {index} has a name that is not NUL-terminated inside it"
+                );
+            }
+            _ => {}
+        }
+        offset = cmd_end;
+    }
+    plan.sizeofcmds = offset - start;
+    Ok(plan)
+}
+
+/// Append the undefined external symbols of one `LC_SYMTAB` to `imports`. Returns
+/// `true` when the walk was cut short or a record or name could not be read in full.
+fn read_imports(
+    image: &[u8],
+    layout: Layout,
+    symtab: &Symtab,
+    budget: &mut Budget,
+    seen_names: &mut HashSet<String>,
+    imports: &mut Vec<String>,
+) -> bool {
+    let mut truncated = false;
+    let nsyms = usize::try_from(symtab.nsyms).unwrap_or(usize::MAX);
+    let symoff = usize::try_from(symtab.symoff).unwrap_or(usize::MAX);
+    let records = image.get(symoff..).unwrap_or(&[]);
+    let available = records.len() / layout.nlist_size();
+    if available < nsyms {
+        truncated = true;
+    }
+
+    let stroff = usize::try_from(symtab.stroff).unwrap_or(usize::MAX);
+    let strsize = usize::try_from(symtab.strsize).unwrap_or(usize::MAX);
+    let rest = image.get(stroff..).unwrap_or(&[]);
+    if rest.len() < strsize {
+        truncated = true;
+    }
+    let strtab = rest.get(..strsize).unwrap_or(rest);
+
+    let mut seen_offsets: HashSet<u32> = HashSet::new();
+    for record in records.chunks_exact(layout.nlist_size()).take(nsyms) {
+        if budget.symbol_records == 0 {
+            return true;
+        }
+        budget.symbol_records -= 1;
+        let Some(strx) = layout.u32_at(record, 0) else {
+            truncated = true;
+            break;
+        };
+        let (Some(&n_type), Some(&n_sect)) = (record.get(4), record.get(5)) else {
+            truncated = true;
+            break;
+        };
+        let undefined = n_sect == symbols::NO_SECT && n_type & symbols::N_TYPE == symbols::N_UNDF;
+        let external = n_type & symbols::N_EXT != 0;
+        if !undefined || !external || !seen_offsets.insert(strx) {
+            continue;
+        }
+        if budget.imports == 0 {
+            return true;
+        }
+        let Some(tail) = usize::try_from(strx).ok().and_then(|at| strtab.get(at..)) else {
+            truncated = true;
+            continue;
+        };
+        let window = tail.get(..=MAX_IMPORT_NAME_LEN).unwrap_or(tail);
+        let nul = window.iter().position(|&b| b == 0);
+        if nul.is_none() {
+            // Longer than the cap, or not NUL-terminated inside the string table.
+            truncated = true;
+        }
+        let name_len = nul.unwrap_or_else(|| window.len().min(MAX_IMPORT_NAME_LEN));
+        let cost = nul.map_or(window.len(), |n| n + 1);
+        let name = window.get(..name_len).unwrap_or(window);
+        if cost > budget.name_bytes {
+            return true;
+        }
+        budget.name_bytes -= cost;
+        if name.is_empty() {
+            continue;
+        }
+        let name = String::from_utf8_lossy(name).into_owned();
+        if seen_names.insert(name.clone()) {
+            imports.push(name);
+            budget.imports -= 1;
+        }
+    }
+    truncated
+}
+
+/// Big-endian `u32` at `offset` (fat headers are always big-endian).
+fn be_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = <[u8; 4]>::try_from(data.get(offset..offset.checked_add(4)?)?).ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+/// `data[offset..offset + size]`, or `None` when it is not inside `data`.
+fn slice_at(data: &[u8], offset: u32, size: u32) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(usize::try_from(size).ok()?)?;
+    data.get(start..end)
+}
+
 #[cfg(test)]
-#[allow(clippy::indexing_slicing, clippy::doc_markdown, clippy::unreadable_literal)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::doc_markdown,
+    clippy::unreadable_literal,
+    clippy::cast_possible_truncation
+)]
 mod tests {
     use super::*;
 
@@ -309,10 +843,11 @@ mod tests {
 
     /// Fuzz reproducer (inert bytes from the `parse_macho` target): bind opcodes
     /// with a huge repeat count made goblin's import interpreter request about
-    /// 2.5 GB from a 217-byte file. Imports now come from the symbol table, so
-    /// memory is bounded by the file length. The test would be killed by the
-    /// out-of-memory guard of the test machine if the allocation came back; it
-    /// also checks the result is small.
+    /// 2.5 GB from a 217-byte file. Imports now come from the symbol table, where
+    /// the number of records read is bounded by the file length (the bytes of the
+    /// names are bounded separately, see the symbol-name tests below). The test
+    /// would be killed by the out-of-memory guard of the test machine if the
+    /// allocation came back; it also checks the result is small.
     #[test]
     fn parse_macho_bind_opcode_reproducer_stays_bounded() {
         const REPRODUCER: [u8; 217] = [
@@ -331,7 +866,496 @@ mod tests {
             0x41,
         ];
         if let Ok(info) = parse_macho(&REPRODUCER) {
-            assert!(info.imports.len() <= REPRODUCER.len() / MIN_NLIST_SIZE);
+            assert!(info.imports.len() <= REPRODUCER.len() / symbols::SIZEOF_NLIST_32);
         }
+    }
+
+    // ── Synthetic image builders (inert data) ──
+
+    fn put32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put64(b: &mut [u8], off: usize, v: u64) {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_be32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    }
+
+    fn put_name(b: &mut [u8], off: usize, name: &str) {
+        b[off..off + name.len()].copy_from_slice(name.as_bytes());
+    }
+
+    /// Where the builders below place section data, symbols and strings.
+    const DATA: usize = 0x1000;
+
+    /// A 64-bit little-endian x86_64 `MH_EXECUTE` image of `len` bytes holding `cmds`.
+    fn macho64(cmds: &[Vec<u8>], len: usize) -> Vec<u8> {
+        let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
+        let mut b = vec![0u8; len.max(32 + sizeofcmds)];
+        put32(&mut b, 0, 0xFEED_FACF);
+        put32(&mut b, 4, 0x0100_0007);
+        put32(&mut b, 8, 3);
+        put32(&mut b, 12, 2);
+        put32(&mut b, 16, cmds.len() as u32);
+        put32(&mut b, 20, sizeofcmds as u32);
+        let mut o = 32;
+        for c in cmds {
+            b[o..o + c.len()].copy_from_slice(c);
+            o += c.len();
+        }
+        b
+    }
+
+    /// An `LC_SEGMENT_64` holding `sections` (name, file offset, size) and declaring
+    /// `nsects` of them.
+    fn segment64(segname: &str, nsects: u32, sections: &[(&str, u32, u64)]) -> Vec<u8> {
+        let mut c = vec![0u8; 72 + 80 * sections.len()];
+        let cmdsize = c.len() as u32;
+        put32(&mut c, 0, 0x19);
+        put32(&mut c, 4, cmdsize);
+        put_name(&mut c, 8, segname);
+        put32(&mut c, 64, nsects);
+        for (i, &(sectname, offset, size)) in sections.iter().enumerate() {
+            let s = 72 + 80 * i;
+            put_name(&mut c, s, sectname);
+            put_name(&mut c, s + 16, segname);
+            put64(&mut c, s + 40, size);
+            put32(&mut c, s + 48, offset);
+        }
+        c
+    }
+
+    fn symtab_cmd(symoff: usize, nsyms: usize, stroff: usize, strsize: usize) -> Vec<u8> {
+        let mut c = vec![0u8; 24];
+        put32(&mut c, 0, 2);
+        put32(&mut c, 4, 24);
+        put32(&mut c, 8, symoff as u32);
+        put32(&mut c, 12, nsyms as u32);
+        put32(&mut c, 16, stroff as u32);
+        put32(&mut c, 20, strsize as u32);
+        c
+    }
+
+    /// A load command with no meaning to the parser (`LC_UUID`), 24 bytes.
+    fn uuid_cmd() -> Vec<u8> {
+        let mut c = vec![0u8; 24];
+        put32(&mut c, 0, 0x1B);
+        put32(&mut c, 4, 24);
+        c
+    }
+
+    const N_UNDF_EXT: u8 = 0x01;
+    const N_SECT_EXT: u8 = 0x0F;
+    const N_UNDF_LOCAL: u8 = 0x00;
+
+    /// A 64-bit image whose symbol table (at `DATA`) holds `syms` (name, n_type,
+    /// n_sect), followed by `extra` load commands.
+    fn image_with_symbols(syms: &[(&str, u8, u8)], extra: &[Vec<u8>]) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let mut records = Vec::new();
+        for &(name, n_type, n_sect) in syms {
+            let strx = strtab
+                .windows(name.len() + 1)
+                .position(|w| &w[..name.len()] == name.as_bytes() && w[name.len()] == 0)
+                .unwrap_or_else(|| {
+                    let at = strtab.len();
+                    strtab.extend_from_slice(name.as_bytes());
+                    strtab.push(0);
+                    at
+                });
+            let mut r = [0u8; 16];
+            put32(&mut r, 0, strx as u32);
+            r[4] = n_type;
+            r[5] = n_sect;
+            records.extend_from_slice(&r);
+        }
+        let stroff = DATA + records.len();
+        let mut cmds = vec![symtab_cmd(DATA, syms.len(), stroff, strtab.len())];
+        cmds.extend_from_slice(extra);
+        let mut b = macho64(&cmds, stroff + strtab.len());
+        b[DATA..stroff].copy_from_slice(&records);
+        b[stroff..].copy_from_slice(&strtab);
+        b
+    }
+
+    /// The M1 shape from the spot check: a 32-bit image with one `LC_SYMTAB` whose
+    /// `k` undefined external records all name the same `l`-byte string.
+    fn symtab_amplification(k: usize, l: usize) -> Vec<u8> {
+        let symoff = 28 + 24;
+        let stroff = symoff + 12 * k;
+        let mut b = vec![0u8; stroff + l + 1];
+        put32(&mut b, 0, 0xFEED_FACE);
+        put32(&mut b, 4, 7);
+        put32(&mut b, 8, 3);
+        put32(&mut b, 12, 2);
+        put32(&mut b, 16, 1);
+        put32(&mut b, 20, 24);
+        put32(&mut b, 28, 2);
+        put32(&mut b, 32, 24);
+        put32(&mut b, 36, symoff as u32);
+        put32(&mut b, 40, k as u32);
+        put32(&mut b, 44, stroff as u32);
+        put32(&mut b, 48, (l + 1) as u32);
+        for i in 0..k {
+            b[symoff + 12 * i + 4] = N_UNDF_EXT;
+        }
+        b[stroff..stroff + l].fill(b'A');
+        b
+    }
+
+    /// The M2 shape from the spot check: a 64-bit image whose `len / 8` load commands
+    /// are one `LC_SEGMENT_64` with cmdsize 0 whose `nsects` section records fill the
+    /// file to EOF, each with size `sect_size` at offset 0.
+    fn section_amplification(len: usize, sect_size: u64) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        let ncmds = len / 8;
+        put32(&mut b, 0, 0xFEED_FACF);
+        put32(&mut b, 4, 0x0100_0007);
+        put32(&mut b, 8, 3);
+        put32(&mut b, 12, 2);
+        put32(&mut b, 16, ncmds as u32);
+        put32(&mut b, 20, (ncmds * 8) as u32);
+        put32(&mut b, 32, 0x19);
+        put32(&mut b, 36, 0);
+        put32(&mut b, 32 + 64, ((len - 104) / 80) as u32);
+        let mut o = 32 + 72;
+        while o + 80 <= len {
+            put64(&mut b, o + 40, sect_size);
+            o += 80;
+        }
+        b
+    }
+
+    /// A fat binary of `len` bytes with one entry per `(offset, image)`.
+    fn fat(arches: &[(usize, &[u8])], len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        put_be32(&mut b, 0, 0xCAFE_BABE);
+        put_be32(&mut b, 4, arches.len() as u32);
+        for (i, &(offset, image)) in arches.iter().enumerate() {
+            let e = 8 + 20 * i;
+            put_be32(&mut b, e, 0x0100_0007);
+            put_be32(&mut b, e + 4, 3);
+            put_be32(&mut b, e + 8, offset as u32);
+            put_be32(&mut b, e + 12, image.len() as u32);
+            put_be32(&mut b, e + 16, 12);
+            b[offset..offset + image.len()].copy_from_slice(image);
+        }
+        b
+    }
+
+    fn import_bytes(info: &MachOInfo) -> usize {
+        info.imports.iter().map(String::len).sum()
+    }
+
+    // ── M3: imports of a well-formed image ──
+
+    /// Undefined external symbols are imports; defined and non-external ones are not,
+    /// and a name listed twice is reported once.
+    #[test]
+    fn parse_macho_reports_undefined_external_symbols_as_imports() {
+        let data = image_with_symbols(
+            &[
+                ("_ptrace", N_UNDF_EXT, 0),
+                ("_main", N_SECT_EXT, 1),
+                ("_local_undef", N_UNDF_LOCAL, 0),
+                ("_dlopen", N_UNDF_EXT, 0),
+                ("_ptrace", N_UNDF_EXT, 0),
+            ],
+            &[],
+        );
+        let info = parse_macho(&data).expect("well-formed image");
+        assert_eq!(info.imports, ["_ptrace", "_dlopen"]);
+        assert!(!info.truncated);
+    }
+
+    /// Sections of a well-formed segment are reported with the entropy of their bytes.
+    #[test]
+    fn parse_macho_reports_sections_with_entropy() {
+        let mut data = macho64(
+            &[segment64(
+                "__TEXT",
+                2,
+                &[("__text", DATA as u32, 256), ("__const", DATA as u32 + 256, 256)],
+            )],
+            DATA + 512,
+        );
+        for (i, byte) in data[DATA..DATA + 256].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        let info = parse_macho(&data).expect("well-formed image");
+        let names: Vec<&str> = info.sections.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["__TEXT,__text", "__TEXT,__const"]);
+        assert!((info.sections[0].entropy - 8.0).abs() < 1e-9);
+        assert!(info.sections[1].entropy.abs() < 1e-9);
+        assert!(!info.truncated);
+    }
+
+    // ── M1: import names are bounded in bytes ──
+
+    /// Spot-check M1: many records naming one long string. a7c6d4b copied the string
+    /// once per record (2000 x 16 KiB = 32 MiB of names from a 40 KiB file). Names are
+    /// now read once per string-table offset and cut at `MAX_IMPORT_NAME_LEN`.
+    #[test]
+    fn parse_macho_symbol_name_amplification_stays_bounded() {
+        let data = symtab_amplification(2000, 16 * 1024);
+        let (info, budget) = parse_bounded(&data).expect("structurally valid image");
+        assert!(
+            import_bytes(&info) <= data.len(),
+            "{} import bytes",
+            import_bytes(&info)
+        );
+        assert_eq!(info.imports.len(), 1);
+        assert_eq!(info.imports[0].len(), MAX_IMPORT_NAME_LEN);
+        assert!(info.truncated, "a cut name must mark the parse partial");
+        assert!(budget.name_bytes <= data.len());
+    }
+
+    /// Records naming distinct offsets inside one long string (each name a suffix of
+    /// it). On a7c6d4b the copied bytes grew as records x string length; the bytes
+    /// read for names are now at most the file length.
+    #[test]
+    fn parse_macho_overlapping_symbol_names_stay_bounded() {
+        let (k, l) = (4000usize, 8 * 1024usize);
+        let mut data = symtab_amplification(k, l);
+        let symoff = 28 + 24;
+        for i in 0..k {
+            put32(&mut data, symoff + 12 * i, i as u32);
+        }
+        let (info, budget) = parse_bounded(&data).expect("structurally valid image");
+        let read = data.len() - budget.name_bytes;
+        assert!(read <= data.len());
+        assert!(
+            import_bytes(&info) <= data.len(),
+            "{} import bytes",
+            import_bytes(&info)
+        );
+        assert!(
+            info.truncated,
+            "running out of the name budget must mark the parse partial"
+        );
+    }
+
+    // ── M2: load commands, sections and entropy are bounded ──
+
+    /// Spot-check M2: a segment command with cmdsize 0, re-read len/8 times by goblin
+    /// with u32::MAX sections each. a7c6d4b returned 415,744 sections for 16 KiB.
+    #[test]
+    fn parse_macho_zero_cmdsize_is_rejected() {
+        let data = section_amplification(16 * 1024, 0);
+        if let Ok(info) = parse_macho(&data) {
+            panic!("accepted with {} sections", info.sections.len());
+        }
+
+        // The same shape with `sizeofcmds` inside the file, so the walk reaches the
+        // command itself.
+        let mut data = section_amplification(16 * 1024, 0);
+        let ncmds = (data.len() - 32) / 8;
+        put32(&mut data, 16, ncmds as u32);
+        put32(&mut data, 20, (ncmds * 8) as u32);
+        match parse_macho(&data) {
+            Err(e) => assert!(format!("{e:#}").contains("cmdsize 0"), "{e:#}"),
+            Ok(info) => panic!("accepted with {} sections", info.sections.len()),
+        }
+    }
+
+    /// Spot-check M2, entropy variant: every section covers the whole file. a7c6d4b
+    /// ran the entropy pass over 8 KiB more than 100,000 times (6.6 s).
+    #[test]
+    fn parse_macho_zero_cmdsize_entropy_shape_is_rejected() {
+        let data = section_amplification(8 * 1024, 8 * 1024);
+        assert!(parse_macho(&data).is_err());
+    }
+
+    #[test]
+    fn parse_macho_misaligned_or_overlong_cmdsize_is_rejected() {
+        let mut misaligned = macho64(&[uuid_cmd()], 256);
+        put32(&mut misaligned, 36, 22);
+        assert!(parse_macho(&misaligned).is_err());
+
+        let mut overlong = macho64(&[uuid_cmd()], 256);
+        put32(&mut overlong, 36, 32);
+        assert!(parse_macho(&overlong).is_err());
+    }
+
+    /// A dylib command whose name has no NUL inside the command: goblin would read the
+    /// name to the next NUL anywhere in the file.
+    #[test]
+    fn parse_macho_unterminated_dylib_name_is_rejected() {
+        let mut cmd = vec![b'A'; 32];
+        put32(&mut cmd, 0, 0xC);
+        put32(&mut cmd, 4, 32);
+        put32(&mut cmd, 8, 24);
+        let mut data = macho64(&[cmd], 4096);
+        data[64..].fill(b'A');
+        assert!(parse_macho(&data).is_err());
+    }
+
+    /// A segment that declares more sections than its command holds yields only the
+    /// ones it holds, and says the parse is partial. a7c6d4b read on past the command
+    /// to the end of the file and then reported none.
+    #[test]
+    fn parse_macho_section_count_is_capped_by_the_command() {
+        let data = macho64(
+            &[segment64(
+                "__TEXT",
+                u32::MAX,
+                &[("__text", DATA as u32, 16), ("__const", DATA as u32, 16)],
+            )],
+            64 * 1024,
+        );
+        let info = parse_macho(&data).expect("structurally valid image");
+        assert_eq!(info.sections.len(), 2);
+        assert!(info.truncated);
+    }
+
+    /// 255 sections over distinct ranges that each run to the end of a 64 KiB file:
+    /// a7c6d4b fed about 10 MiB to the entropy pass. The bytes it reads are now at most
+    /// the file length; sections past that report entropy 0.0 and the parse is partial.
+    #[test]
+    fn parse_macho_entropy_reads_at_most_the_file_length() {
+        let (len, base) = (64 * 1024, 0x6000);
+        let specs: Vec<(String, u32, u64)> = (0..MAX_SECTIONS_PER_SEGMENT)
+            .map(|i| (format!("s{i}"), (base + i) as u32, (len - base - i) as u64))
+            .collect();
+        let refs: Vec<(&str, u32, u64)> = specs.iter().map(|(n, o, s)| (n.as_str(), *o, *s)).collect();
+        let mut data = macho64(&[segment64("__DATA", refs.len() as u32, &refs)], len);
+        assert!(32 + 72 + 80 * refs.len() <= base, "commands overlap the section data");
+        for (i, byte) in data[base..].iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let (info, budget) = parse_bounded(&data).expect("structurally valid image");
+        assert_eq!(info.sections.len(), MAX_SECTIONS_PER_SEGMENT);
+        let computed: u64 = info
+            .sections
+            .iter()
+            .filter(|s| s.entropy > 0.0)
+            .map(|s| s.raw_size)
+            .sum();
+        assert!(computed > 0);
+        assert!(computed <= len as u64, "{computed} bytes fed to the entropy pass");
+        assert_eq!(data.len() - budget.entropy_bytes, computed as usize);
+        assert!(info.truncated);
+    }
+
+    /// Identical section ranges are read once, so they do not exhaust the budget.
+    #[test]
+    fn parse_macho_repeated_section_range_is_read_once() {
+        let len = 8 * 1024;
+        let sections: Vec<(&str, u32, u64)> = (0..40).map(|_| ("__text", DATA as u32, (len - DATA) as u64)).collect();
+        let mut data = macho64(&[segment64("__TEXT", 40, &sections)], len);
+        for (i, byte) in data[DATA..].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        let (info, budget) = parse_bounded(&data).expect("structurally valid image");
+        assert_eq!(info.sections.len(), 40);
+        assert!(info.sections.iter().all(|s| (s.entropy - 8.0).abs() < 1e-9));
+        assert_eq!(data.len() - budget.entropy_bytes, len - DATA);
+        assert!(!info.truncated);
+    }
+
+    /// More load commands than `MAX_LOAD_COMMANDS`: only the first ones are parsed, a
+    /// symbol table after the cap is not read, and the parse is partial.
+    #[test]
+    fn parse_macho_load_command_count_is_capped() {
+        let mut cmds: Vec<Vec<u8>> = (0..MAX_LOAD_COMMANDS + 8).map(|_| uuid_cmd()).collect();
+        cmds.push(symtab_cmd(0, 0, 0, 0));
+        let sizeofcmds = 24 * cmds.len();
+        let data = macho64(&cmds, 32 + sizeofcmds);
+        let info = parse_macho(&data).expect("structurally valid image");
+        assert!(info.truncated);
+
+        let mut under_cap: Vec<Vec<u8>> = (0..16).map(|_| uuid_cmd()).collect();
+        under_cap.push(symtab_cmd(0, 0, 0, 0));
+        let info = parse_macho(&macho64(&under_cap, 1024)).expect("structurally valid image");
+        assert!(!info.truncated);
+    }
+
+    /// Many `LC_SYMTAB` commands naming one symbol table: the records read over all of
+    /// them are at most as many as the file can hold, and the parse is partial.
+    #[test]
+    fn parse_macho_symbol_records_read_at_most_what_the_file_holds() {
+        let nsyms = 2000;
+        let symoff = 0x10000;
+        let stroff = symoff + 16 * nsyms;
+        let cmds: Vec<Vec<u8>> = (0..1000).map(|_| symtab_cmd(symoff, nsyms, stroff, 8)).collect();
+        let mut data = macho64(&cmds, stroff + 8);
+        for i in 0..nsyms {
+            put32(&mut data, symoff + 16 * i, 1);
+            data[symoff + 16 * i + 4] = N_UNDF_EXT;
+        }
+        data[stroff + 1..stroff + 7].copy_from_slice(b"_popen");
+        let (info, budget) = parse_bounded(&data).expect("structurally valid image");
+        let read = data.len() / symbols::SIZEOF_NLIST_32 - budget.symbol_records;
+        assert!(read <= data.len() / symbols::SIZEOF_NLIST_32);
+        assert_eq!(budget.symbol_records, 0);
+        assert_eq!(info.imports, ["_popen"]);
+        assert!(info.truncated);
+    }
+
+    // ── Fat binaries ──
+
+    /// Every architecture is read: a benign first slice does not hide the imports of
+    /// the second. a7c6d4b read only the first.
+    #[test]
+    fn parse_macho_fat_reads_every_architecture() {
+        let benign = macho64(&[], 64);
+        let suspicious = image_with_symbols(&[("_ptrace", N_UNDF_EXT, 0)], &[]);
+        let data = fat(&[(0x1000, &benign), (0x2000, &suspicious)], 0x2000 + suspicious.len());
+        let info = parse_macho(&data).expect("well-formed fat binary");
+        assert_eq!(info.imports, ["_ptrace"]);
+        assert!(!info.truncated);
+    }
+
+    /// Section entropy reads the architecture's own slice. a7c6d4b read the section
+    /// offset from the start of the fat file instead.
+    #[test]
+    fn parse_macho_fat_section_entropy_reads_the_architecture_slice() {
+        let mut image = macho64(&[segment64("__TEXT", 1, &[("__text", 0x800, 256)])], 0x900);
+        for (i, byte) in image[0x800..0x900].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        let data = fat(&[(0x1000, &image)], 0x1000 + image.len());
+        let info = parse_macho(&data).expect("well-formed fat binary");
+        assert_eq!(info.sections.len(), 1);
+        assert!(
+            (info.sections[0].entropy - 8.0).abs() < 1e-9,
+            "{}",
+            info.sections[0].entropy
+        );
+    }
+
+    /// A slice that does not parse marks the result partial; the others are reported.
+    #[test]
+    fn parse_macho_fat_bad_architecture_marks_partial() {
+        let garbage = vec![0xAAu8; 64];
+        let good = image_with_symbols(&[("_dlopen", N_UNDF_EXT, 0)], &[]);
+        let data = fat(&[(0x1000, &garbage), (0x2000, &good)], 0x2000 + good.len());
+        let info = parse_macho(&data).expect("one architecture parses");
+        assert_eq!(info.imports, ["_dlopen"]);
+        assert_eq!(info.cpu_type, "x86_64");
+        assert!(info.truncated);
+    }
+
+    #[test]
+    fn parse_macho_fat_with_only_archives_is_an_error() {
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.resize(64, 0);
+        let data = fat(&[(0x1000, &archive)], 0x1000 + archive.len());
+        assert!(parse_macho(&data).is_err());
+    }
+
+    /// More entries than `MAX_FAT_ARCHES`, all naming the same slice: it is read once
+    /// and the parse is partial.
+    #[test]
+    fn parse_macho_fat_architecture_count_is_capped() {
+        let image = image_with_symbols(&[("_ptrace", N_UNDF_EXT, 0)], &[]);
+        let arches: Vec<(usize, &[u8])> = (0..MAX_FAT_ARCHES + 4).map(|_| (0x1000, image.as_slice())).collect();
+        let data = fat(&arches, 0x1000 + image.len());
+        let info = parse_macho(&data).expect("well-formed fat binary");
+        assert_eq!(info.imports, ["_ptrace"]);
+        assert!(info.truncated);
     }
 }

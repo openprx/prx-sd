@@ -47,6 +47,10 @@ jobs:
       # Linux and macOS, so the two ClamAV targets run without a sanitizer
       # (panics and aborts are still caught). Tracked for batch R3b.
       SANITIZER: ${{ startsWith(matrix.target, 'clamav_') && 'none' || 'address' }}
+      # libFuzzer limits. parse_macho gets inputs up to 1 MiB so that growth faster
+      # than the input length (symbol-name and load-command amplification) shows up
+      # as a malloc, RSS or timeout failure; 4 KiB inputs stay far below the limits.
+      FUZZ_LIMITS: ${{ matrix.target == 'parse_macho' && '-max_len=1048576 -rss_limit_mb=2048 -malloc_limit_mb=512 -timeout=10' || '-rss_limit_mb=2048' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -71,7 +75,8 @@ jobs:
 
       # A crash fails this step only; the workflow is not part of the merge gate.
       - name: Run ${{ matrix.target }}
-        run: cargo +nightly fuzz run -s "$SANITIZER" ${{ matrix.target }} -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048
+        # FUZZ_LIMITS holds several flags and is split on purpose.
+        run: cargo +nightly fuzz run -s "$SANITIZER" ${{ matrix.target }} -- -max_total_time="$FUZZ_SECONDS" $FUZZ_LIMITS
 
       - name: Upload crash reproducers
         if: failure()
