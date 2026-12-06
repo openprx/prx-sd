@@ -13,7 +13,7 @@ use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, Ransomwa
 use notify::{RecursiveMode, Watcher};
 use prx_sd_realtime::liveness::{SourceLiveness, source_liveness};
 use prx_sd_safefs::ops::{self, Expect};
-use prx_sd_sdk::{BeaconBackend, BeaconInfo, Heartbeat, ServiceBeacon};
+use prx_sd_sdk::{BeaconBackend, BeaconInfo, DetectOnlyReason, EnforcementCell, Heartbeat, ServiceBeacon};
 use tokio::sync::mpsc;
 
 use crate::MonitorBackend;
@@ -70,16 +70,39 @@ pub(super) async fn shutdown_signal() {
 /// `source` (4g-F1), so the socket reports the older of the loop and the
 /// source age, and a dead source as stalled. The caller stamps the returned
 /// heartbeat from its event loop and drops the beacon on shutdown, which
-/// removes the socket.
+/// removes the socket. The socket reports `enforcement` as the service's
+/// blocking state (contract A29b).
 pub(super) async fn start_beacon(
     data_dir: &Path,
     watching: u32,
     backend: BeaconBackend,
+    enforcement: EnforcementCell,
     source: SourceLiveness,
 ) -> (Heartbeat, Option<ServiceBeacon>) {
     let heartbeat = Heartbeat::with_source(source);
-    let beacon = ServiceBeacon::start(BeaconInfo::new(data_dir, watching, backend), heartbeat.clone()).await;
+    let info = BeaconInfo::new(data_dir, watching, backend).with_enforcement(enforcement);
+    let beacon = ServiceBeacon::start(info, heartbeat.clone()).await;
     (heartbeat, beacon)
+}
+
+/// What a service without authorisation of program starts reports (notify,
+/// eBPF tracepoints, `sd daemon`): detection only, for ever (contract A29b
+/// C6).
+pub(super) fn detect_only_no_auth_source() -> EnforcementCell {
+    EnforcementCell::detect_only(DetectOnlyReason::NoAuthSource)
+}
+
+/// Why the fanotify back end only detects, until P010 L2 adds the worker
+/// pool its authorisation path needs (contract A29b C6): without `--block`
+/// blocking is off; with it the path checks hashes only and cannot reach a
+/// verdict. It never reports blocking in this version.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) const fn fanotify_detect_only_reason(block_mode: bool) -> DetectOnlyReason {
+    if block_mode {
+        DetectOnlyReason::VerdictUnavailable
+    } else {
+        DetectOnlyReason::BlockOff
+    }
 }
 
 /// Number of watched paths as the status socket reports it.
@@ -316,11 +339,12 @@ impl ServiceGuard {
         data_dir: &Path,
         watching: u32,
         backend: BeaconBackend,
+        enforcement: EnforcementCell,
         source: SourceLiveness,
         pid_file: Option<PathBuf>,
         sidecar: Option<(&'static str, SourceLiveness, bool)>,
     ) -> Result<Self> {
-        let (heartbeat, beacon) = start_beacon(data_dir, watching, backend, source.clone()).await;
+        let (heartbeat, beacon) = start_beacon(data_dir, watching, backend, enforcement, source.clone()).await;
         let mut guard = Self::new(
             heartbeat,
             Some(source),
@@ -742,6 +766,7 @@ pub async fn run(
         data_dir,
         watched_count(&paths),
         BeaconBackend::Notify,
+        detect_only_no_auth_source(),
         source,
         None,
         None,
@@ -958,6 +983,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
         data_dir,
         watched_count(paths),
         BeaconBackend::Fanotify,
+        EnforcementCell::detect_only(fanotify_detect_only_reason(block_mode)),
         source,
         None,
         None,
@@ -1099,6 +1125,7 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
             data_dir,
             ebpf_watching(policy_rules),
             BeaconBackend::Ebpf,
+            detect_only_no_auth_source(),
             source.clone(),
             None,
             None,
@@ -1267,9 +1294,31 @@ mod tests {
             return;
         }
         let (_stamp, source) = source_liveness(false);
-        let (heartbeat, beacon) = start_beacon(dir.path(), 1, BeaconBackend::Notify, source).await;
+        let (heartbeat, beacon) = start_beacon(
+            dir.path(),
+            1,
+            BeaconBackend::Notify,
+            detect_only_no_auth_source(),
+            source,
+        )
+        .await;
         assert!(beacon.is_none());
         heartbeat.stamp();
+    }
+
+    /// No back end reports blocking before P010 L2 (contract A29b C6):
+    /// notify, eBPF and `sd daemon` lack an authorisation source; fanotify
+    /// without `--block` has blocking off, and with it cannot reach a
+    /// verdict yet.
+    #[test]
+    fn enforcement_until_l2_is_detect_only_for_every_back_end() {
+        assert_eq!(
+            detect_only_no_auth_source(),
+            EnforcementCell::detect_only(DetectOnlyReason::NoAuthSource)
+        );
+        assert_ne!(detect_only_no_auth_source(), EnforcementCell::blocking());
+        assert_eq!(fanotify_detect_only_reason(false), DetectOnlyReason::BlockOff);
+        assert_eq!(fanotify_detect_only_reason(true), DetectOnlyReason::VerdictUnavailable);
     }
 
     // ── Service guard (P002 batch 4g-F1) ────────────────────────────────

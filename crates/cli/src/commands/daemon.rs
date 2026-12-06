@@ -465,6 +465,8 @@ pub async fn run(
         data_dir,
         realtime::watched_count(&paths),
         prx_sd_sdk::BeaconBackend::Notify,
+        // No authorisation of program starts: detection only (A29b C6).
+        realtime::detect_only_no_auth_source(),
         source,
         Some(pid_file_path(data_dir)),
         sidecar,

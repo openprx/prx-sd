@@ -120,6 +120,16 @@ pub enum HealthWarning {
     /// service never clears the service health. Added in addition to
     /// [`HealthWarning::ServiceUsesOtherDataDir`] when both apply.
     ServiceWatchesNothing,
+    /// A root service has proved itself, but does not block threats
+    /// (`enforcement` is not [`Enforcement::Blocking`]; contract A29b). Added
+    /// in addition to [`HealthWarning::ServiceUsesOtherDataDir`] and
+    /// [`HealthWarning::ServiceWatchesNothing`] when they apply. `reason` is
+    /// the service's [`ServiceProof::detect_only_reason`], or
+    /// [`DetectOnlyReason::NotReported`] when the service does not report
+    /// its enforcement.
+    ServiceDetectOnly {
+        reason: DetectOnlyReason,
+    },
 }
 
 /// The system service as its status socket shows it (contract A29).
@@ -154,6 +164,84 @@ pub struct ServiceProof {
     pub watching: u32,
     /// Untrusted text: sanitise before display.
     pub backend: String,
+    /// Whether the service blocks threats or only detects them (contract
+    /// A29b). [`Enforcement::Unknown`] when the reply does not say (an older
+    /// service).
+    pub enforcement: Enforcement,
+    /// Why the service only detects: `Some` exactly when `enforcement` is
+    /// [`Enforcement::DetectOnly`], never [`DetectOnlyReason::NotReported`].
+    pub detect_only_reason: Option<DetectOnlyReason>,
+}
+
+/// Whether a verified service blocks threats or only detects them (contract
+/// A29b). Set by the service; the SDK never derives it from the back end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Enforcement {
+    /// The service authorises program starts and blocks known threats.
+    Blocking,
+    /// The service detects threats but does not block them.
+    DetectOnly,
+    /// The service does not say (an older service, or a value this version
+    /// does not know).
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a verified service only detects (contracts A29b C2 and A29c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DetectOnlyReason {
+    /// The monitoring back end has no authorisation of program starts.
+    NoAuthSource,
+    /// Blocking is switched off (`--block` absent).
+    BlockOff,
+    /// No scan worker, or a mandatory engine not loaded, on the
+    /// authorisation path.
+    VerdictUnavailable,
+    /// An in-scope file system could not be watched for program starts.
+    PartialCoverage,
+    /// The scan workers are not confined (scan user or system-call filter
+    /// missing).
+    UnconfinedWorkers,
+    /// Client only: `detect_only` without a reason this version knows.
+    Unspecified,
+    /// Client only: the service does not report its enforcement.
+    NotReported,
+}
+
+impl DetectOnlyReason {
+    /// The reasons a service sends on the wire, in no particular order.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) const WIRE: [Self; 5] = [
+        Self::NoAuthSource,
+        Self::BlockOff,
+        Self::VerdictUnavailable,
+        Self::PartialCoverage,
+        Self::UnconfinedWorkers,
+    ];
+
+    /// The wire value; `None` for the client-only reasons.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) const fn wire(self) -> Option<&'static str> {
+        match self {
+            Self::NoAuthSource => Some("no_auth_source"),
+            Self::BlockOff => Some("block_off"),
+            Self::VerdictUnavailable => Some("verdict_unavailable"),
+            Self::PartialCoverage => Some("partial_coverage"),
+            Self::UnconfinedWorkers => Some("unconfined_workers"),
+            Self::Unspecified | Self::NotReported => None,
+        }
+    }
+
+    /// The reason with this wire value; `None` for anything else, the
+    /// client-only names included.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn from_wire(value: &str) -> Option<Self> {
+        Self::WIRE.into_iter().find(|reason| reason.wire() == Some(value))
+    }
 }
 
 /// Why the status socket was not trusted.
@@ -731,9 +819,10 @@ fn health_of(
     health
 }
 
-/// Service part of the health (contracts A29 and A29a): nothing only when a
-/// root service has proved itself for this data directory and watches at
-/// least one scope, whatever the PID file says.
+/// Service part of the health (contracts A29, A29a and A29b): nothing only
+/// when a root service has proved itself for this data directory, watches at
+/// least one scope and blocks threats, whatever the PID file says. Order
+/// (A29b C4): other data directory, watches nothing, detect only.
 fn service_health(service: &ServiceStatus, health: &mut Vec<HealthWarning>) {
     let untrusted = match &service.system_service {
         SystemService::Verified(proof) => {
@@ -744,6 +833,9 @@ fn service_health(service: &ServiceStatus, health: &mut Vec<HealthWarning>) {
             }
             if proof.watching == 0 {
                 health.push(HealthWarning::ServiceWatchesNothing);
+            }
+            if let Some(reason) = detect_only_reason(proof) {
+                health.push(HealthWarning::ServiceDetectOnly { reason });
             }
             return;
         }
@@ -760,6 +852,18 @@ fn service_health(service: &ServiceStatus, health: &mut Vec<HealthWarning>) {
         }
         ServiceState::NotDetected if untrusted => health.push(HealthWarning::ServiceNotVerified { pid: None }),
         ServiceState::NotDetected => health.push(HealthWarning::ServiceNotDetected),
+    }
+}
+
+/// Why a verified service does not block (contract A29b C4): `None` when it
+/// blocks; its reason, or [`DetectOnlyReason::Unspecified`] without one,
+/// when it only detects; [`DetectOnlyReason::NotReported`] when it does not
+/// say.
+fn detect_only_reason(proof: &ServiceProof) -> Option<DetectOnlyReason> {
+    match proof.enforcement {
+        Enforcement::Blocking => None,
+        Enforcement::DetectOnly => Some(proof.detect_only_reason.unwrap_or(DetectOnlyReason::Unspecified)),
+        Enforcement::Unknown => Some(DetectOnlyReason::NotReported),
     }
 }
 
@@ -787,12 +891,23 @@ impl Sdk {
 
     /// State of the background service: the claim of its PID file and the
     /// proof of the root service's status socket (at most 500 ms). Fails
-    /// when the PID file cannot be read.
+    /// when the PID file cannot be read, unless the service is verified: a
+    /// verified service makes the PID file irrelevant, and an unreadable one
+    /// (a root `sd daemon` writes it with mode 0600) then shows as
+    /// [`ServiceState::NotDetected`] (contract A29b C7).
     pub async fn service_status(&self) -> Result<ServiceStatus, SdkError> {
         let system_service = self.system_service().await;
         let pid_file = self.inner.paths.pid_file.clone();
         let path = pid_file.as_path().to_path_buf();
-        let state = blocking(move || read_service_state(&path)).await?;
+        let verified = matches!(system_service, SystemService::Verified(_));
+        let state = match blocking(move || read_service_state(&path)).await {
+            Ok(state) => state,
+            Err(e) if verified => {
+                tracing::warn!(error = %e, "PID file unreadable; the service is verified through its status socket");
+                ServiceState::NotDetected
+            }
+            Err(e) => return Err(e),
+        };
         Ok(ServiceStatus {
             pid_file,
             state,
@@ -1053,6 +1168,8 @@ mod tests {
             data_dir_matches,
             watching,
             backend: "notify".to_string(),
+            enforcement: Enforcement::Blocking,
+            detect_only_reason: None,
         };
         let proof = |data_dir_matches| watching_proof(data_dir_matches, 1);
         let running = ServiceState::Running { pid: 7, since: None };
@@ -1126,6 +1243,132 @@ mod tests {
         }
     }
 
+    /// A verified proof with the given facts.
+    fn proof_with(
+        data_dir_matches: bool,
+        watching: u32,
+        enforcement: Enforcement,
+        detect_only_reason: Option<DetectOnlyReason>,
+    ) -> ServiceProof {
+        ServiceProof {
+            pid: 812,
+            started_at: Utc::now(),
+            version: "0.0.0".to_string(),
+            data_dir: SdkPath::from(Path::new("/etc/prx-sd")),
+            data_dir_matches,
+            watching,
+            backend: "fanotify".to_string(),
+            enforcement,
+            detect_only_reason,
+        }
+    }
+
+    /// Contract A29b C4, rows V1 to V8 of the plan's matrix: a verified
+    /// service that does not block gets `ServiceDetectOnly` with its reason
+    /// (`NotReported` when it does not say), whatever its data directory and
+    /// scope, after the other service warnings. The whole `health` list is
+    /// compared, with a warning before and one after the service part, so
+    /// the order is asserted too.
+    #[test]
+    fn health_warns_detect_only_for_verified_service() {
+        use DetectOnlyReason as R;
+        use HealthWarning as W;
+        type Row = (&'static str, bool, u32, (Enforcement, Option<R>), Vec<W>);
+        let other = || W::ServiceUsesOtherDataDir {
+            data_dir: SdkPath::from(Path::new("/etc/prx-sd")),
+        };
+        let detect = |reason| W::ServiceDetectOnly { reason };
+        let blocking = (Enforcement::Blocking, None);
+        let unknown = (Enforcement::Unknown, None);
+        let block_off = (Enforcement::DetectOnly, Some(R::BlockOff));
+        let mut rows: Vec<Row> = vec![
+            ("V1", true, 2, blocking, vec![]),
+            ("V2", true, 2, block_off, vec![detect(R::BlockOff)]),
+            ("V3", true, 2, unknown, vec![detect(R::NotReported)]),
+            ("V4", true, 0, blocking, vec![W::ServiceWatchesNothing]),
+            (
+                "V5",
+                true,
+                0,
+                block_off,
+                vec![W::ServiceWatchesNothing, detect(R::BlockOff)],
+            ),
+            (
+                "V5 unknown",
+                true,
+                0,
+                unknown,
+                vec![W::ServiceWatchesNothing, detect(R::NotReported)],
+            ),
+            ("V6", false, 2, blocking, vec![other()]),
+            ("V7", false, 2, block_off, vec![other(), detect(R::BlockOff)]),
+            ("V7 unknown", false, 2, unknown, vec![other(), detect(R::NotReported)]),
+            (
+                "V8 blocking",
+                false,
+                0,
+                blocking,
+                vec![other(), W::ServiceWatchesNothing],
+            ),
+            (
+                "V8 detect only",
+                false,
+                0,
+                (Enforcement::DetectOnly, Some(R::VerdictUnavailable)),
+                vec![other(), W::ServiceWatchesNothing, detect(R::VerdictUnavailable)],
+            ),
+            // `detect_only` without a reason (a proof built by hand; the
+            // probe never gives one).
+            (
+                "V2 no reason",
+                true,
+                2,
+                (Enforcement::DetectOnly, None),
+                vec![detect(R::Unspecified)],
+            ),
+        ];
+        // Every wire reason (A29c included) reaches the warning as is.
+        for reason in DetectOnlyReason::WIRE {
+            rows.push((
+                "V2 wire",
+                true,
+                1,
+                (Enforcement::DetectOnly, Some(reason)),
+                vec![detect(reason)],
+            ));
+        }
+        let probe = EngineProbe {
+            info: EngineInfo {
+                version: String::new(),
+                data_dir: SdkPath::from(Path::new("/etc/prx-sd")),
+                signature_db: None,
+                signatures_commit: Some("abc".to_string()),
+                yara_rule_files: 0,
+                quarantine: None,
+                platform: Platform {
+                    os: String::new(),
+                    arch: String::new(),
+                },
+                privilege: Privilege::Root,
+            },
+            signature_error: None,
+            quarantine_error: None,
+            commit_written: Some(Utc::now()),
+        };
+        for (name, matches, watching, (enforcement, reason), service_part) in rows {
+            let service = ServiceStatus {
+                pid_file: SdkPath::from(Path::new("/etc/prx-sd/prx-sd.pid")),
+                // The PID file is ignored for a verified service.
+                state: ServiceState::StalePidFile { pid: 9 },
+                system_service: SystemService::Verified(proof_with(matches, watching, enforcement, reason)),
+            };
+            let mut expected = vec![W::NoYaraRules];
+            expected.extend(service_part);
+            expected.push(W::DataDirNotWritable);
+            assert_eq!(health_of(&probe, &service, false, Utc::now()), expected, "{name}");
+        }
+    }
+
     #[test]
     fn system_service_serialises_tagged() {
         let json = serde_json::to_value(SystemService::Untrusted {
@@ -1146,5 +1389,30 @@ mod tests {
     fn health_warning_serialises_tagged() {
         let json = serde_json::to_value(HealthWarning::SignaturesStale { days: 9 }).unwrap();
         assert_eq!(json, serde_json::json!({"type": "signatures_stale", "days": 9}));
+        let json = serde_json::to_value(HealthWarning::ServiceDetectOnly {
+            reason: DetectOnlyReason::PartialCoverage,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "service_detect_only", "reason": "partial_coverage"})
+        );
+    }
+
+    /// The wire values of the reasons are their serde names, and only the
+    /// five wire reasons have one.
+    #[test]
+    fn detect_only_reason_wire_values() {
+        for reason in DetectOnlyReason::WIRE {
+            let wire = reason.wire().unwrap();
+            assert_eq!(serde_json::to_value(reason).unwrap(), serde_json::json!(wire));
+            assert_eq!(DetectOnlyReason::from_wire(wire), Some(reason));
+        }
+        for reason in [DetectOnlyReason::Unspecified, DetectOnlyReason::NotReported] {
+            assert_eq!(reason.wire(), None);
+        }
+        for value in ["unspecified", "not_reported", "other", "", "BLOCK_OFF"] {
+            assert_eq!(DetectOnlyReason::from_wire(value), None, "{value}");
+        }
     }
 }

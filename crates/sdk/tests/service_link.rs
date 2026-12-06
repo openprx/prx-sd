@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use prx_sd_sdk::{
-    BeaconBackend, BeaconInfo, HealthWarning, Heartbeat, Sdk, SdkOptions, ServiceBeacon, ServiceLink,
-    ServiceProofFailure, ServiceState, SystemService,
+    BeaconBackend, BeaconInfo, DetectOnlyReason, Enforcement, EnforcementCell, HealthWarning, Heartbeat, Sdk,
+    SdkOptions, ServiceBeacon, ServiceLink, ServiceProof, ServiceProofFailure, ServiceState, SystemService,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -101,6 +101,27 @@ fn good_reply(data_dir: &Path) -> Vec<u8> {
     reply(std::process::id(), data_dir, "prx-sd-status", 1, 0, "0.0.0")
 }
 
+/// A good reply with the fields of `extra` added.
+fn reply_with(data_dir: &Path, extra: &serde_json::Value) -> Vec<u8> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(good_reply(data_dir).strip_suffix(b"\n").unwrap()).unwrap();
+    let object = value.as_object_mut().unwrap();
+    for (key, field) in extra.as_object().unwrap() {
+        object.insert(key.clone(), field.clone());
+    }
+    let mut line = serde_json::to_vec(&value).unwrap();
+    line.push(b'\n');
+    line
+}
+
+/// The proof the probe gives, or a failure naming what it got.
+fn verified(found: SystemService, what: &str) -> ServiceProof {
+    match found {
+        SystemService::Verified(proof) => proof,
+        other => panic!("{what}: expected Verified, got {other:?}"),
+    }
+}
+
 /// A server in this process that reads the request line and writes `bytes`,
 /// at `dir/status.sock` (the directory is created, mode 0700).
 fn fake_server(dir: &Path, bytes: Vec<u8>) -> tokio::task::JoinHandle<()> {
@@ -161,6 +182,9 @@ async fn service_link_round_trip_reports_pid_start_and_data_dir() {
             assert_eq!(proof.watching, 3);
             assert_eq!(proof.backend, "notify");
             assert_eq!(proof.version, env!("CARGO_PKG_VERSION"));
+            // Without `with_enforcement` the beacon fails safe (A29b C5).
+            assert_eq!(proof.enforcement, Enforcement::DetectOnly);
+            assert_eq!(proof.detect_only_reason, Some(DetectOnlyReason::NoAuthSource));
         }
         other => panic!("expected Verified, got {other:?}"),
     }
@@ -520,6 +544,314 @@ async fn service_beacon_refuses_reply_over_1_kib_at_start() {
     assert!(!fx.run.join("status.sock").exists());
 }
 
+/// Contract A29b C3: a reply whose `enforcement` is absent, `null`, a
+/// number, an object or an unknown string is verified with `Unknown` and no
+/// reason, never refused as a bad reply.
+#[tokio::test]
+async fn service_probe_defaults_missing_enforcement_to_unknown() {
+    let fx = fixture();
+    let cases = [
+        ("absent", serde_json::json!({})),
+        ("null", serde_json::json!({"enforcement": null})),
+        ("number", serde_json::json!({"enforcement": 7})),
+        ("object", serde_json::json!({"enforcement": {}})),
+        ("string", serde_json::json!({"enforcement": "maybe"})),
+        (
+            "unknown with a reason",
+            serde_json::json!({"enforcement": "maybe", "detect_only_reason": "block_off"}),
+        ),
+        (
+            "absent with a reason",
+            serde_json::json!({"detect_only_reason": "verdict_unavailable"}),
+        ),
+    ];
+    for (name, extra) in cases {
+        let dir = fx.root.join(name.replace(' ', "_"));
+        let _server = fake_server(&dir, reply_with(&fx.data, &extra));
+        let proof = verified(system_service(&fx.data, own_link(&dir)).await, name);
+        assert_eq!(proof.enforcement, Enforcement::Unknown, "{name}");
+        assert_eq!(proof.detect_only_reason, None, "{name}");
+        // The health says the service does not report it, never nothing.
+        let health = sdk_for(&fx.data, own_link(&dir)).dashboard().await.unwrap().health;
+        assert!(
+            health.contains(&HealthWarning::ServiceDetectOnly {
+                reason: DetectOnlyReason::NotReported
+            }),
+            "{name}: {health:?}"
+        );
+    }
+}
+
+/// Contracts A29b C1 and C3 and A29c: `blocking`, and `detect_only` with
+/// each wire reason, are read as sent; `detect_only` without a known reason
+/// is `Unspecified`; a reason sent with `blocking` is dropped.
+#[tokio::test]
+async fn service_probe_reads_enforcement_and_reason() {
+    use DetectOnlyReason as R;
+    let fx = fixture();
+    let mut cases = vec![
+        (
+            "blocking".to_string(),
+            serde_json::json!({"enforcement": "blocking"}),
+            Enforcement::Blocking,
+            None,
+        ),
+        (
+            "blocking with a reason".to_string(),
+            serde_json::json!({"enforcement": "blocking", "detect_only_reason": "block_off"}),
+            Enforcement::Blocking,
+            None,
+        ),
+        (
+            "detect only without a reason".to_string(),
+            serde_json::json!({"enforcement": "detect_only"}),
+            Enforcement::DetectOnly,
+            Some(R::Unspecified),
+        ),
+    ];
+    for (reason, unknown) in [
+        (serde_json::json!("other"), "other"),
+        (serde_json::json!(null), "null"),
+        (serde_json::json!(3), "number"),
+        (serde_json::json!("not_reported"), "client name"),
+        (serde_json::json!("unspecified"), "client name 2"),
+    ] {
+        cases.push((
+            format!("detect only with reason {unknown}"),
+            serde_json::json!({"enforcement": "detect_only", "detect_only_reason": reason}),
+            Enforcement::DetectOnly,
+            Some(R::Unspecified),
+        ));
+    }
+    for (wire, reason) in [
+        ("no_auth_source", R::NoAuthSource),
+        ("block_off", R::BlockOff),
+        ("verdict_unavailable", R::VerdictUnavailable),
+        ("partial_coverage", R::PartialCoverage),
+        ("unconfined_workers", R::UnconfinedWorkers),
+    ] {
+        cases.push((
+            format!("detect only {wire}"),
+            serde_json::json!({"enforcement": "detect_only", "detect_only_reason": wire}),
+            Enforcement::DetectOnly,
+            Some(reason),
+        ));
+    }
+    for (i, (name, extra, enforcement, reason)) in cases.into_iter().enumerate() {
+        let dir = fx.root.join(format!("case{i}"));
+        let _server = fake_server(&dir, reply_with(&fx.data, &extra));
+        let proof = verified(system_service(&fx.data, own_link(&dir)).await, &name);
+        assert_eq!(proof.enforcement, enforcement, "{name}");
+        assert_eq!(proof.detect_only_reason, reason, "{name}");
+    }
+}
+
+/// Contract A29b C5: the beacon reads its enforcement cell at reply time, so
+/// consecutive probes see each state the service sets, each with its own
+/// reason, and a reply never pairs one state with another's reason, even
+/// while the state flips under the probes.
+#[tokio::test]
+async fn service_beacon_reports_enforcement_changes() {
+    let fx = fixture();
+    let link = own_link(&fx.run);
+    let cell = EnforcementCell::detect_only(DetectOnlyReason::BlockOff);
+    let _beacon = ServiceBeacon::start_at(
+        &link,
+        BeaconInfo::new(&fx.data, 1, BeaconBackend::Fanotify).with_enforcement(cell.clone()),
+        Heartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let state = |proof: &ServiceProof| (proof.enforcement, proof.detect_only_reason);
+    let probe = || async { verified(system_service(&fx.data, link.clone()).await, "probe") };
+
+    assert_eq!(
+        state(&probe().await),
+        (Enforcement::DetectOnly, Some(DetectOnlyReason::BlockOff))
+    );
+    cell.set_detect_only(DetectOnlyReason::VerdictUnavailable);
+    assert_eq!(
+        state(&probe().await),
+        (Enforcement::DetectOnly, Some(DetectOnlyReason::VerdictUnavailable))
+    );
+    cell.set_blocking();
+    assert_eq!(state(&probe().await), (Enforcement::Blocking, None));
+    let health = sdk_for(&fx.data, link.clone()).dashboard().await.unwrap().health;
+    assert!(
+        !health
+            .iter()
+            .any(|w| matches!(w, HealthWarning::ServiceDetectOnly { .. })),
+        "{health:?}"
+    );
+    cell.set_detect_only(DetectOnlyReason::NoAuthSource);
+    assert_eq!(
+        state(&probe().await),
+        (Enforcement::DetectOnly, Some(DetectOnlyReason::NoAuthSource))
+    );
+
+    // Flip as fast as possible while probing: every reply is one whole state.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flipper = {
+        let cell = cell.clone();
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                cell.set_blocking();
+                cell.set_detect_only(DetectOnlyReason::PartialCoverage);
+            }
+        })
+    };
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..50 {
+        let got = state(&probe().await);
+        assert!(
+            got == (Enforcement::Blocking, None)
+                || got == (Enforcement::DetectOnly, Some(DetectOnlyReason::PartialCoverage)),
+            "{got:?}"
+        );
+        seen.insert(got);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flipper.join().unwrap();
+    assert!(!seen.is_empty());
+}
+
+/// Length of the template reply the beacon size-checks at start, for a data
+/// directory path of `path_len` bytes, a start time of `time_len` bytes and,
+/// when `reason` is given, `detect_only` with that reason.
+fn template_len(path_len: usize, time_len: usize, reason: Option<&str>) -> usize {
+    let mut value = serde_json::json!({
+        "magic": "prx-sd-status",
+        "proto": 1,
+        "pid": u32::MAX,
+        "started_at": "t".repeat(time_len),
+        "heartbeat_age_secs": u64::MAX,
+        "version": env!("CARGO_PKG_VERSION"),
+        "data_dir": "d".repeat(path_len),
+        "watching": u32::MAX,
+        "backend": "notify",
+    });
+    if let Some(reason) = reason {
+        let object = value.as_object_mut().unwrap();
+        object.insert("enforcement".into(), serde_json::json!("detect_only"));
+        object.insert("detect_only_reason".into(), serde_json::json!(reason));
+    }
+    serde_json::to_vec(&value).unwrap().len() + 1
+}
+
+/// A directory under `root` whose path is exactly `len` bytes long.
+fn dir_of_len(root: &Path, len: usize) -> PathBuf {
+    let mut path = root.to_path_buf();
+    while path.as_os_str().len() < len {
+        // Each step adds a separator and up to 200 bytes, leaving at least
+        // two bytes for the next step.
+        let left = len - path.as_os_str().len() - 1;
+        let take = if left > 200 { 200.min(left - 2) } else { left };
+        path.push("d".repeat(take));
+    }
+    assert_eq!(path.as_os_str().len(), len);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+/// Contract A29b C5 and A29c: the start-time size check of the reply is
+/// made with `detect_only` and the longest wire reason, computed over every
+/// wire value, so a later change of the cell can never push a reply over
+/// 1 KiB. A data directory whose reply fits without the two fields but not
+/// with them makes the start fail; one that fits with them starts.
+#[tokio::test]
+async fn service_beacon_template_fits_longest_enforcement() {
+    use DetectOnlyReason as R;
+    let fx = fixture();
+    let wire: Vec<String> = [
+        R::NoAuthSource,
+        R::BlockOff,
+        R::VerdictUnavailable,
+        R::PartialCoverage,
+        R::UnconfinedWorkers,
+    ]
+    .into_iter()
+    .map(|reason| serde_json::to_value(reason).unwrap().as_str().unwrap().to_string())
+    .collect();
+    let longest = wire.iter().max_by_key(|w| w.len()).unwrap();
+    // chrono writes the start time with 0, 3, 6 or 9 fractional digits.
+    let (short_time, long_time) = ("2026-12-07T10:00:00Z".len(), "2026-12-07T10:00:00.123456789Z".len());
+
+    // Shortest path whose reply with the fields cannot fit at any time...
+    let too_long = (1..1024)
+        .find(|&len| template_len(len, short_time, Some(longest)) > 1024)
+        .unwrap();
+    // ...while the reply without them fits even at the longest time.
+    assert!(template_len(too_long, long_time, None) <= 1024, "no window");
+    let refused = dir_of_len(&fx.root.join("refused"), too_long);
+    let err = ServiceBeacon::start_at(
+        &own_link(&fx.run),
+        BeaconInfo::new(&refused, 1, BeaconBackend::Notify).with_enforcement(EnforcementCell::blocking()),
+        Heartbeat::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    assert!(!fx.run.join("status.sock").exists());
+
+    // Longest path whose reply with the fields fits at any time: starts, and
+    // answers in every state of the cell.
+    let fits = (1..1024)
+        .rev()
+        .find(|&len| template_len(len, long_time, Some(longest)) <= 1024)
+        .unwrap();
+    let accepted = dir_of_len(&fx.root.join("accepted"), fits);
+    let cell = EnforcementCell::blocking();
+    let link = own_link(&fx.run);
+    let _beacon = ServiceBeacon::start_at(
+        &link,
+        BeaconInfo::new(&accepted, 1, BeaconBackend::Notify).with_enforcement(cell.clone()),
+        Heartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let reasons = [
+        R::NoAuthSource,
+        R::BlockOff,
+        R::VerdictUnavailable,
+        R::PartialCoverage,
+        R::UnconfinedWorkers,
+    ];
+    for reason in reasons {
+        cell.set_detect_only(reason);
+        let proof = verified(system_service(&accepted, link.clone()).await, "accepted");
+        assert_eq!(proof.detect_only_reason, Some(reason));
+    }
+}
+
+/// Contract A29b C7: with a verified service, an unreadable PID file no
+/// longer fails `service_status`; the state is `NotDetected`. Without one it
+/// still fails. Skipped as root, who reads a file of mode 000.
+#[tokio::test]
+async fn service_status_verified_ignores_unreadable_pid_file() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let fx = fixture();
+    let link = own_link(&fx.run);
+    let sdk = sdk_for(&fx.data, link.clone());
+    let pid_file = sdk.data_paths().pid_file.as_path().to_path_buf();
+    std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
+    set_mode(&pid_file, 0o000);
+    assert!(std::fs::read(&pid_file).is_err(), "the PID file is readable");
+
+    let beacon = start_beacon(&link, &fx.data).await;
+    let status = sdk.service_status().await.unwrap();
+    assert!(matches!(status.system_service, SystemService::Verified(_)));
+    assert_eq!(status.state, ServiceState::NotDetected);
+
+    // Without the verified service the unreadable PID file is an error, as
+    // before.
+    drop(beacon);
+    assert!(sdk.service_status().await.is_err());
+    set_mode(&pid_file, 0o600);
+}
+
 #[tokio::test]
 async fn health_warns_service_not_verified_for_pid_file_alone() {
     let fx = fixture();
@@ -795,6 +1127,15 @@ async fn root_beacon_verified_for_root_and_nobody() {
             assert_eq!(proof.pid, sd_pid, "{who}");
             assert_eq!(proof.data_dir.as_path(), data, "{who}");
             assert!(proof.data_dir_matches, "{who}");
+            // Until P010 L2, no back end blocks (A29b C6): notify reports no
+            // authorisation source, fanotify without --block blocking off.
+            assert_eq!(proof.enforcement, Enforcement::DetectOnly, "{who}");
+            let expected = if proof.backend == "fanotify" {
+                DetectOnlyReason::BlockOff
+            } else {
+                DetectOnlyReason::NoAuthSource
+            };
+            assert_eq!(proof.detect_only_reason, Some(expected), "{who}: {proof:?}");
         }
         other => panic!("{who}: expected Verified, got {other:?}\n{}", log_tail(&log)),
     };

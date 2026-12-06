@@ -23,7 +23,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -32,7 +32,7 @@ pub use prx_sd_realtime::liveness::SourceLiveness;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
-use crate::status::SystemService;
+use crate::status::{DetectOnlyReason, Enforcement, SystemService};
 #[cfg(unix)]
 use crate::status::{ServiceProof, ServiceProofFailure};
 
@@ -261,6 +261,93 @@ impl BeaconBackend {
     }
 }
 
+/// Byte of an [`EnforcementCell`]: fixed codes, never enum discriminants, so
+/// that a new reason can never shift a meaning (contract A29c).
+const CODE_BLOCKING: u8 = 0;
+const CODE_NO_AUTH_SOURCE: u8 = 1;
+const CODE_BLOCK_OFF: u8 = 2;
+const CODE_VERDICT_UNAVAILABLE: u8 = 3;
+const CODE_PARTIAL_COVERAGE: u8 = 4;
+const CODE_UNCONFINED_WORKERS: u8 = 5;
+/// `detect_only` without a reason.
+const CODE_DETECT_ONLY: u8 = 6;
+
+/// The byte of `detect_only` with `reason`; the client-only reasons are
+/// stored as `detect_only` without a reason.
+const fn detect_only_code(reason: DetectOnlyReason) -> u8 {
+    match reason {
+        DetectOnlyReason::NoAuthSource => CODE_NO_AUTH_SOURCE,
+        DetectOnlyReason::BlockOff => CODE_BLOCK_OFF,
+        DetectOnlyReason::VerdictUnavailable => CODE_VERDICT_UNAVAILABLE,
+        DetectOnlyReason::PartialCoverage => CODE_PARTIAL_COVERAGE,
+        DetectOnlyReason::UnconfinedWorkers => CODE_UNCONFINED_WORKERS,
+        DetectOnlyReason::Unspecified | DetectOnlyReason::NotReported => CODE_DETECT_ONLY,
+    }
+}
+
+/// The state a byte stands for; a byte outside `0..=6` reads as
+/// `detect_only` without a reason. Never [`Enforcement::Unknown`].
+const fn decode_enforcement(code: u8) -> (Enforcement, Option<DetectOnlyReason>) {
+    let reason = match code {
+        CODE_BLOCKING => return (Enforcement::Blocking, None),
+        CODE_NO_AUTH_SOURCE => Some(DetectOnlyReason::NoAuthSource),
+        CODE_BLOCK_OFF => Some(DetectOnlyReason::BlockOff),
+        CODE_VERDICT_UNAVAILABLE => Some(DetectOnlyReason::VerdictUnavailable),
+        CODE_PARTIAL_COVERAGE => Some(DetectOnlyReason::PartialCoverage),
+        CODE_UNCONFINED_WORKERS => Some(DetectOnlyReason::UnconfinedWorkers),
+        _ => None,
+    };
+    (Enforcement::DetectOnly, reason)
+}
+
+/// Whether the service blocks threats or only detects them, and why.
+///
+/// Contracts A29b C5 and A29c: one byte holds both, so a reply never pairs
+/// one state with another state's reason; the beacon reads it at reply
+/// time. The service sets it; nothing derives it from the back end. Cheap to
+/// clone; clones share the state.
+#[derive(Debug, Clone)]
+pub struct EnforcementCell(Arc<AtomicU8>);
+
+impl EnforcementCell {
+    /// A cell that reports blocking.
+    pub fn blocking() -> Self {
+        Self(Arc::new(AtomicU8::new(CODE_BLOCKING)))
+    }
+
+    /// A cell that reports detection only, for `reason`.
+    /// [`DetectOnlyReason::Unspecified`] and [`DetectOnlyReason::NotReported`]
+    /// are stored as detection only without a reason.
+    pub fn detect_only(reason: DetectOnlyReason) -> Self {
+        Self(Arc::new(AtomicU8::new(detect_only_code(reason))))
+    }
+
+    /// Report blocking from now on.
+    pub fn set_blocking(&self) {
+        self.0.store(CODE_BLOCKING, Ordering::Release);
+    }
+
+    /// Report detection only, for `reason`, from now on.
+    pub fn set_detect_only(&self, reason: DetectOnlyReason) {
+        self.0.store(detect_only_code(reason), Ordering::Release);
+    }
+
+    /// The current state: never [`Enforcement::Unknown`], and a reason only
+    /// with [`Enforcement::DetectOnly`].
+    pub(crate) fn load(&self) -> (Enforcement, Option<DetectOnlyReason>) {
+        decode_enforcement(self.0.load(Ordering::Acquire))
+    }
+}
+
+/// Two cells are equal when they report the same state now.
+impl PartialEq for EnforcementCell {
+    fn eq(&self, other: &Self) -> bool {
+        self.load() == other.load()
+    }
+}
+
+impl Eq for EnforcementCell {}
+
 /// What the beacon reports about the service besides its pid, start time and
 /// heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +358,9 @@ pub struct BeaconInfo {
     /// Number of watched paths.
     pub watching: u32,
     pub backend: BeaconBackend,
+    /// Read at reply time (contract A29b). Default: detection only, no
+    /// authorisation source (fail-safe).
+    pub enforcement: EnforcementCell,
 }
 
 impl BeaconInfo {
@@ -279,7 +369,15 @@ impl BeaconInfo {
             data_dir: data_dir.into(),
             watching,
             backend,
+            enforcement: EnforcementCell::detect_only(DetectOnlyReason::NoAuthSource),
         }
+    }
+
+    /// Report the state of `enforcement` instead of the default.
+    #[must_use]
+    pub fn with_enforcement(mut self, enforcement: EnforcementCell) -> Self {
+        self.enforcement = enforcement;
+        self
     }
 }
 
@@ -296,6 +394,58 @@ struct Reply {
     data_dir: String,
     watching: u32,
     backend: String,
+    /// Contract A29b. Parsed so that it never fails: absent, or anything but
+    /// the two wire strings, is [`Enforcement::Unknown`] (C3).
+    #[serde(default = "unknown_enforcement", deserialize_with = "lenient_enforcement")]
+    enforcement: Enforcement,
+    /// Contract A29b C1 and A29c. Parsed so that it never fails: absent, or
+    /// anything but a known wire string, is `None`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    detect_only_reason: Option<DetectOnlyReason>,
+}
+
+#[cfg(unix)]
+const fn unknown_enforcement() -> Enforcement {
+    Enforcement::Unknown
+}
+
+/// `blocking` and `detect_only` as such; any other JSON value is
+/// [`Enforcement::Unknown`], never an error.
+#[cfg(unix)]
+fn lenient_enforcement<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Enforcement, D::Error> {
+    Ok(match serde_json::Value::deserialize(de)? {
+        serde_json::Value::String(s) if s == "blocking" => Enforcement::Blocking,
+        serde_json::Value::String(s) if s == "detect_only" => Enforcement::DetectOnly,
+        _ => Enforcement::Unknown,
+    })
+}
+
+/// A wire reason as such; any other JSON value is `None`, never an error.
+#[cfg(unix)]
+fn lenient_reason<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<DetectOnlyReason>, D::Error> {
+    Ok(match serde_json::Value::deserialize(de)? {
+        serde_json::Value::String(s) => DetectOnlyReason::from_wire(&s),
+        _ => None,
+    })
+}
+
+/// The reason with the longest wire value, over every wire value (contract
+/// A29c): the reply template is size-checked with it.
+#[cfg(unix)]
+fn longest_wire_reason() -> DetectOnlyReason {
+    DetectOnlyReason::WIRE
+        .into_iter()
+        .fold(DetectOnlyReason::NoAuthSource, |longest, reason| {
+            if reason.wire().map_or(0, str::len) > longest.wire().map_or(0, str::len) {
+                reason
+            } else {
+                longest
+            }
+        })
 }
 
 #[cfg(unix)]
@@ -459,9 +609,9 @@ mod unix {
     use tokio::sync::Semaphore;
 
     use super::{
-        BeaconInfo, CONNECTION_DEADLINE, Heartbeat, MAGIC, MAX_CONNECTIONS, MAX_HEARTBEAT_AGE_SECS, PROBE_DEADLINE,
-        PROTO, REPLY_MAX, REQUEST, REQUEST_MAX, Reply, ServiceBeacon, ServiceLink, ServiceProof, ServiceProofFailure,
-        SystemService,
+        BeaconInfo, CONNECTION_DEADLINE, DetectOnlyReason, Enforcement, EnforcementCell, Heartbeat, MAGIC,
+        MAX_CONNECTIONS, MAX_HEARTBEAT_AGE_SECS, PROBE_DEADLINE, PROTO, REPLY_MAX, REQUEST, REQUEST_MAX, Reply,
+        ServiceBeacon, ServiceLink, ServiceProof, ServiceProofFailure, SystemService, longest_wire_reason,
     };
     use crate::path::SdkPath;
 
@@ -483,12 +633,14 @@ mod unix {
     struct State {
         template: Reply,
         heartbeat: Heartbeat,
+        enforcement: EnforcementCell,
     }
 
     impl State {
         fn reply(&self) -> io::Result<Vec<u8>> {
             let mut reply = self.template.clone();
             reply.heartbeat_age_secs = self.heartbeat.reported_age_secs_at(std::time::Instant::now());
+            (reply.enforcement, reply.detect_only_reason) = self.enforcement.load();
             reply.encode()
         }
     }
@@ -509,8 +661,12 @@ mod unix {
             data_dir,
             watching: u32::MAX,
             backend: info.backend.as_str().to_owned(),
+            // The longest the cell can make it (contract A29b C5).
+            enforcement: Enforcement::DetectOnly,
+            detect_only_reason: Some(longest_wire_reason()),
         };
-        // Refuse at start, not on every request, a reply that cannot fit.
+        // Refuse at start, not on every request, a reply that cannot fit,
+        // whatever the enforcement cell holds later.
         template.encode()?;
         template.pid = std::process::id();
         template.watching = info.watching;
@@ -523,7 +679,11 @@ mod unix {
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o666))?;
         let meta = fs::symlink_metadata(&socket)?;
         let identity = (meta.dev(), meta.ino());
-        let state = Arc::new(State { template, heartbeat });
+        let state = Arc::new(State {
+            template,
+            heartbeat,
+            enforcement: info.enforcement,
+        });
         let task = tokio::spawn(accept_loop(listener, state));
         Ok(ServiceBeacon { socket, identity, task })
     }
@@ -665,6 +825,15 @@ mod unix {
         }
         let ours = tokio::fs::canonicalize(data_dir).await.ok();
         let data_dir_matches = ours.is_some_and(|ours| ours.as_os_str() == std::ffi::OsStr::new(&reply.data_dir));
+        // A reason only with `detect_only`, `Unspecified` when it is missing
+        // there; dropped with any other enforcement (contract A29b C3).
+        let (enforcement, detect_only_reason) = match reply.enforcement {
+            Enforcement::DetectOnly => (
+                Enforcement::DetectOnly,
+                Some(reply.detect_only_reason.unwrap_or(DetectOnlyReason::Unspecified)),
+            ),
+            other => (other, None),
+        };
         SystemService::Verified(ServiceProof {
             pid: reply.pid,
             started_at: reply.started_at,
@@ -673,6 +842,8 @@ mod unix {
             data_dir_matches,
             watching: reply.watching,
             backend: reply.backend,
+            enforcement,
+            detect_only_reason,
         })
     }
 
@@ -698,7 +869,7 @@ mod tests {
 
     use prx_sd_realtime::liveness::source_liveness;
 
-    use super::Heartbeat;
+    use super::{DetectOnlyReason, Enforcement, EnforcementCell, Heartbeat};
 
     const SEC: Duration = Duration::from_secs(1);
 
@@ -777,6 +948,60 @@ mod tests {
         heartbeat.hold(Duration::from_secs(60));
         assert_eq!(heartbeat.loop_age_ms_at(Instant::now() + 59 * SEC), 0);
         assert!(heartbeat.loop_age_ms_at(Instant::now() + 70 * SEC) >= 9_000);
+    }
+
+    /// Contract A29c: each state and reason has its fixed byte, `0` to `6`,
+    /// and round-trips through it; a byte outside the range reads as
+    /// detection only without a reason.
+    #[test]
+    fn enforcement_cell_codes_are_fixed() {
+        let cases = [
+            (0_u8, Enforcement::Blocking, None),
+            (1, Enforcement::DetectOnly, Some(DetectOnlyReason::NoAuthSource)),
+            (2, Enforcement::DetectOnly, Some(DetectOnlyReason::BlockOff)),
+            (3, Enforcement::DetectOnly, Some(DetectOnlyReason::VerdictUnavailable)),
+            (4, Enforcement::DetectOnly, Some(DetectOnlyReason::PartialCoverage)),
+            (5, Enforcement::DetectOnly, Some(DetectOnlyReason::UnconfinedWorkers)),
+            (6, Enforcement::DetectOnly, None),
+        ];
+        for (code, enforcement, reason) in cases {
+            assert_eq!(super::decode_enforcement(code), (enforcement, reason), "byte {code}");
+            let cell = match reason {
+                None if enforcement == Enforcement::Blocking => EnforcementCell::blocking(),
+                None => EnforcementCell::detect_only(DetectOnlyReason::Unspecified),
+                Some(reason) => {
+                    assert_eq!(super::detect_only_code(reason), code, "{reason:?}");
+                    EnforcementCell::detect_only(reason)
+                }
+            };
+            assert_eq!(cell.0.load(std::sync::atomic::Ordering::Acquire), code, "byte {code}");
+            assert_eq!(cell.load(), (enforcement, reason), "byte {code}");
+        }
+        // The client-only reasons are stored as detection only, no reason.
+        for reason in [DetectOnlyReason::Unspecified, DetectOnlyReason::NotReported] {
+            let cell = EnforcementCell::blocking();
+            cell.set_detect_only(reason);
+            assert_eq!(cell.0.load(std::sync::atomic::Ordering::Acquire), 6, "{reason:?}");
+            assert_eq!(cell.load(), (Enforcement::DetectOnly, None));
+        }
+        // Unreachable bytes fail safe: never blocking, never a reason.
+        for code in 7..=u8::MAX {
+            assert_eq!(
+                super::decode_enforcement(code),
+                (Enforcement::DetectOnly, None),
+                "byte {code}"
+            );
+        }
+        // The setters move between states; clones share the state.
+        let cell = EnforcementCell::detect_only(DetectOnlyReason::BlockOff);
+        let clone = cell.clone();
+        cell.set_blocking();
+        assert_eq!(clone.load(), (Enforcement::Blocking, None));
+        clone.set_detect_only(DetectOnlyReason::VerdictUnavailable);
+        assert_eq!(
+            cell.load(),
+            (Enforcement::DetectOnly, Some(DetectOnlyReason::VerdictUnavailable))
+        );
     }
 
     #[test]
