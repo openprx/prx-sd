@@ -126,7 +126,7 @@ unic-langid = "0.9"
 sys-locale = "0.3"
 
 # ML inference (optional, gated behind feature flag)
-tract-onnx = "0.22"
+tract-onnx = "0.23"
 
 # Internal crates
 prx-sd-core = { path = "crates/core" }

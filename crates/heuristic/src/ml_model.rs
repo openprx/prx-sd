@@ -31,10 +31,10 @@ pub struct MlPrediction {
 
 #[cfg(feature = "onnx")]
 mod onnx_backend {
-    use super::*;
+    use super::{Path, Result};
     use tract_onnx::prelude::*;
 
-    pub(super) type OnnxModel = SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
+    pub(super) type OnnxModel = Arc<TypedRunnableModel>;
 
     pub(super) fn load_model(path: &Path, feature_dim: usize) -> Result<OnnxModel> {
         let model = tract_onnx::onnx()
@@ -52,7 +52,10 @@ mod onnx_backend {
     pub(super) fn run_inference(model: &OnnxModel, features: &[f32]) -> Result<f32> {
         let input = tract_ndarray::Array2::from_shape_vec((1, features.len()), features.to_vec())?;
         let result = model.run(tvec!(input.into_tensor().into()))?;
-        let output = result[0].to_array_view::<f32>()?;
+        let output = result
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("model produced no output"))?
+            .to_plain_array_view::<f32>()?;
         // The model is expected to output a single probability value.
         // Handle both [1,1] and [1,2] output shapes.
         let prob = if output.len() >= 2 {
