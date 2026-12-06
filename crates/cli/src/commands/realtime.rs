@@ -1317,10 +1317,13 @@ mod tests {
         let data = root.join("data");
         std::fs::create_dir(&data).unwrap();
         let link = own_link(&root);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let start = |source: SourceLiveness| {
             let link = link.clone();
             let data = data.clone();
+            let calls = std::sync::Arc::clone(&calls);
             move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 ServiceBeacon::start_at(
                     &link,
                     BeaconInfo::new(&data, 0, BeaconBackend::Ebpf),
@@ -1345,6 +1348,9 @@ mod tests {
         let err = started.expect_err("started for a dead source");
         assert!(err.to_string().contains("failed to load or attach"), "{err:#}");
         assert!(!link.socket_path().exists());
+        // A beacon started early and dropped on the error path would remove
+        // its socket again: the start must not have run at all.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         // Ready: the beacon starts.
         let (stamp, source) = source_liveness(true);
@@ -1353,6 +1359,7 @@ mod tests {
             .await
             .unwrap();
         assert!(beacon.socket_path().exists());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
