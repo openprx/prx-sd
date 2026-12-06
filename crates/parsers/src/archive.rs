@@ -2749,6 +2749,18 @@ mod tests {
         ] {
             assert!(names.contains(&ext), "{ext} missing from {names:?}");
         }
+
+        // At the top level no enclosing blob holds a reservation, so each payload pays itself.
+        let ext = extension_tar();
+        for total in [100, 400, 700, 1000, 1300, 2000, 4000] {
+            let result = extract_limited(&ext, ArchiveFormat::Tar, 3, total, 100);
+            let held: usize = result.files.iter().map(|(n, d)| n.len() + d.len()).sum();
+            assert!(held as u64 <= total, "budget {total}: files hold {held} bytes");
+        }
+        let result = extract_limited(&ext, ArchiveFormat::Tar, 3, 400, 100);
+        assert_eq!(file_names(&result), [LONG_LINK]);
+        let reasons: Vec<&str> = result.skipped.iter().map(|s| s.reason.as_str()).collect();
+        assert_eq!(reasons, ["size limit"; 4]);
     }
 
     #[test]
