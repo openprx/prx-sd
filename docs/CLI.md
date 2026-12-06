@@ -459,7 +459,11 @@ A file is read only when it is a regular file of at most 1 MiB; a symbolic link 
 
 #### Network isolation
 
-The `isolate` action (with `network_isolation` set to `true`) drops all traffic except loopback and established connections, with iptables on Linux and pf on macOS. prx-sd does not save the current firewall rules and does not restore them: save them yourself before you enable it (`iptables-save > <file>` as root), and restore them as root with `iptables-restore < <file>`, or `pfctl -f /etc/pf.conf` on macOS.
+The `isolate` action (with `network_isolation` set to `true`) is a partial measure, not a full network cut-off:
+
+- **Linux** uses `iptables` only, so it covers IPv4. It flushes the filter table, accepts loopback and established or related connections, and sets the INPUT, OUTPUT and FORWARD policies to DROP. IPv6 (`ip6tables`) and nftables-only hosts are not restricted. If any `iptables` command fails (for example `iptables` is not installed), the action is reported as failed and names the commands that failed; if only some failed, the host may be partly isolated.
+- **macOS** loads a pf ruleset (`block all`, pass on `lo0`, and `pass out proto tcp from any to any flags S/SA keep state`). That last rule still allows every new outgoing TCP connection, so outbound TCP, including command-and-control and exfiltration traffic, keeps working. New incoming connections, UDP and ICMP are blocked.
+- The current firewall rules are replaced, not backed up, and prx-sd offers no restore. Save them yourself before you enable it (`iptables-save > <file>` as root), and restore them as root with `iptables-restore < <file>`, or `pfctl -f /etc/pf.conf` on macOS.
 
 ---
 

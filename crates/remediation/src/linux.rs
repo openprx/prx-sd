@@ -100,57 +100,73 @@ fn home_dirs(root: &Path) -> BTreeSet<PathBuf> {
 /// yourself before enabling isolation (`iptables-save`).
 pub fn isolate_network_iptables() -> Result<()> {
     tracing::warn!("isolating the network; the current iptables rules are not saved by prx-sd");
-
-    // Flush existing rules
-    let _ = std::process::Command::new("iptables").args(["-F"]).output();
-
-    // Allow loopback
-    let _ = std::process::Command::new("iptables")
-        .args(["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
-        .output();
-    let _ = std::process::Command::new("iptables")
-        .args(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
-        .output();
-
-    // Allow established connections (so we don't kill current SSH)
-    let _ = std::process::Command::new("iptables")
-        .args([
-            "-A",
-            "INPUT",
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "ESTABLISHED,RELATED",
-            "-j",
-            "ACCEPT",
-        ])
-        .output();
-    let _ = std::process::Command::new("iptables")
-        .args([
-            "-A",
-            "OUTPUT",
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "ESTABLISHED,RELATED",
-            "-j",
-            "ACCEPT",
-        ])
-        .output();
-
-    // Drop everything else
-    let _ = std::process::Command::new("iptables")
-        .args(["-P", "INPUT", "DROP"])
-        .output();
-    let _ = std::process::Command::new("iptables")
-        .args(["-P", "OUTPUT", "DROP"])
-        .output();
-    let _ = std::process::Command::new("iptables")
-        .args(["-P", "FORWARD", "DROP"])
-        .output();
-
-    tracing::info!("network isolated via iptables");
+    isolate_with(run_iptables)?;
+    tracing::info!("network isolated via iptables (IPv4 only)");
     Ok(())
+}
+
+/// The iptables invocations of the isolation, in order.
+const ISOLATION_COMMANDS: [&[&str]; 8] = [
+    &["-F"],
+    &["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"],
+    &["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"],
+    &[
+        "-A",
+        "INPUT",
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "ESTABLISHED,RELATED",
+        "-j",
+        "ACCEPT",
+    ],
+    &[
+        "-A",
+        "OUTPUT",
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "ESTABLISHED,RELATED",
+        "-j",
+        "ACCEPT",
+    ],
+    &["-P", "INPUT", "DROP"],
+    &["-P", "OUTPUT", "DROP"],
+    &["-P", "FORWARD", "DROP"],
+];
+
+/// Run one `iptables` command; the error says why it failed.
+fn run_iptables(args: &[&str]) -> std::result::Result<(), String> {
+    let output = std::process::Command::new("iptables")
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run iptables: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!("{}: {}", output.status, stderr.trim()))
+}
+
+/// Run every isolation command through `run` and fail unless all succeeded.
+/// The error names each failed command, and says whether the isolation is
+/// partly in place.
+fn isolate_with(mut run: impl FnMut(&[&str]) -> std::result::Result<(), String>) -> Result<()> {
+    let mut failed = Vec::new();
+    for args in ISOLATION_COMMANDS {
+        if let Err(reason) = run(args) {
+            failed.push(format!("`iptables {}` ({reason})", args.join(" ")));
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let state = if failed.len() == ISOLATION_COMMANDS.len() {
+        "network isolation failed, no iptables command succeeded"
+    } else {
+        "network isolation only partly applied, the host may be partly isolated or may have lost its rules"
+    };
+    anyhow::bail!("{state}; failed: {}", failed.join("; "))
 }
 
 #[cfg(test)]
@@ -276,5 +292,38 @@ mod tests {
             panic!("expected one finding: {findings:?}");
         };
         assert!(matches!(&finding.would_remove, WouldRemove::Line { line: 1, .. }));
+    }
+
+    #[test]
+    fn isolation_reports_failure_when_every_command_fails() {
+        let err = isolate_with(|_| Err("no iptables".to_string())).expect_err("must fail");
+        let text = err.to_string();
+        assert!(text.contains("no iptables command succeeded"), "{text}");
+        assert!(text.contains("`iptables -F`"), "{text}");
+        assert!(text.contains("`iptables -P FORWARD DROP`"), "{text}");
+    }
+
+    #[test]
+    fn isolation_reports_partial_failure_naming_the_command() {
+        let mut calls = 0;
+        let err = isolate_with(|args| {
+            calls += 1;
+            if args.first() == Some(&"-P") && args.get(1) == Some(&"OUTPUT") {
+                Err("exit status: 4".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("must fail");
+        let text = err.to_string();
+        assert_eq!(calls, ISOLATION_COMMANDS.len());
+        assert!(text.contains("partly applied"), "{text}");
+        assert!(text.contains("`iptables -P OUTPUT DROP` (exit status: 4)"), "{text}");
+        assert!(!text.contains("-P INPUT"), "{text}");
+    }
+
+    #[test]
+    fn isolation_succeeds_when_every_command_succeeds() {
+        isolate_with(|_| Ok(())).expect("all commands succeeded");
     }
 }

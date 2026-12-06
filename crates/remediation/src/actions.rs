@@ -264,10 +264,7 @@ impl RemediationEngine {
                     "persistence entry found"
                 );
             }
-            findings
-                .iter()
-                .map(crate::persistence::PersistenceFinding::to_result)
-                .collect()
+            persistence_results(&findings)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -425,6 +422,14 @@ pub const NETWORK_RESTORE_REFUSED: &str = "network restore refused: prx-sd no lo
      as root: iptables-restore < <your saved file> on Linux, pfctl -f /etc/pf.conf on macOS";
 
 /// The persistence entries that reference `path` on this platform.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn persistence_results(findings: &[crate::persistence::PersistenceFinding]) -> Vec<RemediationResult> {
+    findings
+        .iter()
+        .map(crate::persistence::PersistenceFinding::to_result)
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn report_persistence(path: &Path) -> Vec<crate::persistence::PersistenceFinding> {
     crate::linux::report_persistence(Path::new("/"), path)
@@ -823,29 +828,37 @@ mod tests {
         }
     }
 
-    // Linux only: on macOS the action also lists login items with osascript.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn clean_persistence_action_reports_and_never_counts_as_cleaned() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let quarantine = Arc::new(Quarantine::new(dir.path().join("vault")).expect("create quarantine"));
-        let policy = RemediationPolicy {
-            on_malicious: vec![crate::policy::ActionType::CleanPersistence],
-            kill_processes: false,
-            ..RemediationPolicy::default()
-        };
-        let engine = RemediationEngine::new(policy, quarantine, dir.path().join("audit")).expect("create engine");
-        // A path no persistence entry on the test host names.
-        let detected = dir.path().join("prx-sd-report-only-7c1e5b");
-        std::fs::write(&detected, b"inert").expect("write");
-        let results = engine
-            .handle_threat(&detected, None, "Test.Persistence", "malicious", "hash")
-            .await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn clean_persistence_action_reports_and_never_counts_as_cleaned() {
+        use crate::persistence::{PersistenceFinding, WouldRemove};
+        let findings = [
+            PersistenceFinding {
+                persistence_type: crate::PersistenceType::Crontab,
+                would_remove: WouldRemove::Line {
+                    file: PathBuf::from("/etc/crontab"),
+                    line: 2,
+                    text: "* * * * * root /opt/x/dropper".to_string(),
+                },
+            },
+            PersistenceFinding {
+                persistence_type: crate::PersistenceType::LdPreload,
+                would_remove: WouldRemove::File {
+                    file: PathBuf::from("/etc/ld.so.preload"),
+                    line: 1,
+                    text: "/opt/x/dropper.so".to_string(),
+                },
+            },
+        ];
+        // The conversion that `clean_persistence` applies to what it finds.
+        let results = persistence_results(&findings);
+        assert_eq!(results.len(), findings.len(), "{results:?}");
         for result in &results {
-            assert!(!result.success, "{result:?}");
+            assert!(!result.success, "a report-only result counted as cleaned: {result:?}");
             assert!(matches!(result.action, RemediationAction::PersistenceCleaned { .. }));
+            let error = result.error.as_deref().unwrap_or_default();
+            assert!(error.starts_with("reported, not changed"), "{result:?}");
         }
-        assert!(detected.exists());
     }
 
     #[test]

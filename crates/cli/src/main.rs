@@ -231,7 +231,7 @@ enum Commands {
         /// Automatically quarantine detected threats.
         #[arg(long)]
         auto_quarantine: bool,
-        /// Auto-remediate threats (kill process, quarantine, clean persistence).
+        /// Auto-remediate threats (kill process, quarantine, report persistence entries; persistence handling is report-only).
         #[arg(long)]
         remediate: bool,
         /// Glob patterns to exclude from scanning.
