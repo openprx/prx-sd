@@ -24,8 +24,10 @@
 //! links, FIFOs) are not carried over. `yara-local/` is never touched.
 //!
 //! Every step acts relative to directory descriptors and never follows a
-//! symbolic link. The signature database is opened by path (LMDB), after
-//! `signatures` was checked to be a real directory.
+//! symbolic link. The signature database is opened by path (LMDB): the
+//! physical path of the data directory staging holds, after a fresh walk of
+//! it reached the held `signatures/` and, as root, the root rule of
+//! contract A28 passed once more.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -36,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
+use prx_sd_safefs::error::SymlinkReason;
 use prx_sd_safefs::fsat::{self, Dir, EntryKind, OpenError, OpenFileError, WalkError};
 use prx_sd_signatures::SignatureDatabase;
 use sha2::{Digest, Sha256};
@@ -43,7 +46,7 @@ use tokio::sync::mpsc;
 
 use super::archive::{self, Extracted, Targets};
 use super::{InstallStage, UpdateEvent, UpdateOutcome};
-use crate::error::{Operation, Refusal, SdkError};
+use crate::error::{DataDirCause, Operation, Refusal, SdkError};
 use crate::job::{CancelToken, JobKind};
 use crate::path::SdkPath;
 
@@ -174,12 +177,13 @@ fn remove_contents(dir: &Dir, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Owner and mode (`st_mode`, type bits included) of one directory, as the
-/// root rule sees it.
+/// Owner, mode (`st_mode`, type bits included) and mount trust of one
+/// directory, as the root rule sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DirFacts {
     pub uid: u32,
     pub mode: u32,
+    pub mount_trusted: bool,
 }
 
 impl DirFacts {
@@ -187,122 +191,215 @@ impl DirFacts {
         Self {
             uid: info.uid,
             mode: info.mode,
+            mount_trusted: info.mount_trusted,
         }
     }
 }
 
-const WRITABLE_BY_OTHERS: u32 = 0o022;
-const STICKY: u32 = 0o1000;
+/// Owner, mode and link count of `signatures/data.mdb` or
+/// `signatures/lock.mdb`, from `fstat` of a descriptor opened without
+/// following a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DbFileFacts {
+    pub uid: u32,
+    pub mode: u32,
+    pub nlink: u64,
+}
 
-/// The root rule of an update (audit MF-1 and R2-MF-1): when `euid` is 0,
-/// every directory of `chain` (from `/` down to the data directory, or to
-/// its nearest existing ancestor when `data_dir_exists` is false) and every
-/// directory of `children` (`signatures/`, `yara/`, `ioc/` when they exist)
-/// must be owned by root and not writable by group or others. One
-/// exception: an ancestor of the data directory that is sticky (such as
-/// `/tmp`) may be writable by others when the next directory down is owned
-/// by root, since then only root can rename or remove that entry.
-///
-/// With such a chain no one but root can change what the data directory's
-/// path, or `signatures/`, resolves to, so the signature database, which
-/// LMDB opens by path, cannot be redirected.
-///
-/// On failure returns the index of the offending directory in `chain`
-/// followed by `children`, and the refusal: `ForeignOwnedDataDir` with its
-/// owner, or with owner 0 when the directory is root's but writable by
-/// others.
-pub(super) fn root_rule(
-    euid: u32,
-    chain: &[DirFacts],
-    data_dir_exists: bool,
-    children: &[DirFacts],
-) -> Result<(), (usize, Refusal)> {
+/// One entry the root rule judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fact {
+    /// A directory of the physical chain, or `signatures/`, `yara/`, `ioc/`.
+    Dir(DirFacts),
+    /// `data.mdb` or `lock.mdb` in `signatures/`.
+    DbFile(DbFileFacts),
+}
+
+const WRITABLE_BY_OTHERS: u32 = 0o022;
+
+/// The root rule for one directory (contract A28): when `euid` is 0 it must
+/// pass the trust predicate of 1e, `fsat::untrusted_reason` for uid 0 (a
+/// trusted mount, owned by root, not writable by group or others; no sticky
+/// exception). Anything passes for another `euid`.
+pub(super) fn dir_cause(euid: u32, facts: DirFacts) -> Option<DataDirCause> {
     if euid != 0 {
+        return None;
+    }
+    Some(
+        match fsat::untrusted_reason(facts.uid, facts.mode, facts.mount_trusted, 0)? {
+            SymlinkReason::UntrustedMount => DataDirCause::UntrustedMount,
+            SymlinkReason::WritableByOthers => DataDirCause::WritableByOthers,
+            // `UntrustedOwner`, and any reason a later version of the predicate
+            // adds: not root's.
+            _ => DataDirCause::ForeignOwner,
+        },
+    )
+}
+
+/// The root rule for a signature database file (contract A28): when `euid`
+/// is 0 it must be owned by root, not writable by group or others, and have
+/// one link. Anything passes for another `euid`.
+pub(super) const fn db_file_cause(euid: u32, facts: DbFileFacts) -> Option<DataDirCause> {
+    if euid != 0 {
+        None
+    } else if facts.uid != 0 {
+        Some(DataDirCause::ForeignOwner)
+    } else if facts.mode & WRITABLE_BY_OTHERS != 0 {
+        Some(DataDirCause::WritableByOthers)
+    } else if facts.nlink != 1 {
+        Some(DataDirCause::HardLinked)
+    } else {
+        None
+    }
+}
+
+/// The cause of a fact, if any.
+fn fact_cause(euid: u32, fact: Fact) -> Option<(DataDirCause, u32)> {
+    match fact {
+        Fact::Dir(facts) => dir_cause(euid, facts).map(|cause| (cause, facts.uid)),
+        Fact::DbFile(facts) => db_file_cause(euid, facts).map(|cause| (cause, facts.uid)),
+    }
+}
+
+/// The refusal for an entry that fails the root rule.
+fn untrusted(cause: DataDirCause, owner: u32, path: &Path) -> SdkError {
+    SdkError::Refused {
+        reason: Refusal::UntrustedDataDir { cause, owner },
+        path: Some(SdkPath::from(path)),
+    }
+}
+
+/// Visit the entries the root rule judges, in its order, with their
+/// physical paths: the walked chain from `/` (facts from `fstat` of each
+/// descriptor the walk opened); when the data directory exists,
+/// `signatures/`, `yara/` and `ioc/` opened without following a link through
+/// the walk's descriptor; then `data.mdb` and `lock.mdb` in `signatures/`.
+///
+/// Entries are looked up lazily: the visit of an entry returns before
+/// anything below it is opened, so an error of `visit` stops the walk there
+/// and nothing inside an untrusted directory is touched. A symbolic link at
+/// one of the five names is refused here, and so is a database file that is
+/// not a regular file.
+pub(super) fn rule_facts(
+    walked: &fsat::Walked,
+    visit: &mut dyn FnMut(Fact, &Path) -> Result<(), SdkError>,
+) -> Result<(), SdkError> {
+    let mut prefix = PathBuf::from("/");
+    let mut components = walked.physical.components().skip(1);
+    for (i, info) in walked.chain.iter().enumerate() {
+        if i > 0
+            && let Some(component) = components.next()
+        {
+            prefix.push(component);
+        }
+        visit(Fact::Dir(DirFacts::of(info)), &prefix)?;
+    }
+    if !walked.missing.is_empty() {
         return Ok(());
     }
-    let last = chain.len().saturating_sub(1);
-    for (i, facts) in chain.iter().enumerate() {
-        if facts.uid != 0 {
-            return Err((i, Refusal::ForeignOwnedDataDir { owner: facts.uid }));
-        }
-        // A sticky ancestor may be writable by others: the next level is
-        // checked in the next round and must be root's, so it names a
-        // foreign owner there. The data directory itself gets no exception.
-        let is_data_dir = data_dir_exists && i == last;
-        if facts.mode & WRITABLE_BY_OTHERS != 0 && (is_data_dir || facts.mode & STICKY == 0) {
-            return Err((i, Refusal::ForeignOwnedDataDir { owner: 0 }));
+    let euid = fsat::effective_uid();
+    let mut signatures = None;
+    for name in ["signatures", "yara", "ioc"] {
+        let path = walked.physical.join(name);
+        match fsat::entry_kind(&walked.deepest, OsStr::new(name)).map_err(|e| {
+            SdkError::io(
+                "failed to inspect the data directory",
+                e,
+                Operation::ReadDataDir,
+                Some(&path),
+            )
+        })? {
+            EntryKind::Directory => {
+                let dir = fsat::open_existing_dir(&walked.deepest, OsStr::new(name), euid)
+                    .map_err(|e| open_error(e, &path))?;
+                visit(Fact::Dir(DirFacts::of(&dir.info())), &path)?;
+                if name == "signatures" {
+                    signatures = Some((dir, path));
+                }
+            }
+            EntryKind::Symlink => {
+                return Err(SdkError::Refused {
+                    reason: Refusal::Symlink,
+                    path: Some(SdkPath::from(path)),
+                });
+            }
+            // A regular file or another type is left to `check_entry`.
+            EntryKind::Missing | EntryKind::RegularFile | EntryKind::Other => {}
         }
     }
-    for (j, facts) in children.iter().enumerate() {
-        if facts.uid != 0 {
-            return Err((chain.len() + j, Refusal::ForeignOwnedDataDir { owner: facts.uid }));
-        }
-        if facts.mode & WRITABLE_BY_OTHERS != 0 {
-            return Err((chain.len() + j, Refusal::ForeignOwnedDataDir { owner: 0 }));
+    if let Some((signatures, signatures_path)) = signatures {
+        for name in DB_FILES {
+            if let Some(facts) = db_file_facts(&signatures, &signatures_path, name, true)? {
+                visit(Fact::DbFile(facts), &signatures_path.join(name))?;
+            }
         }
     }
     Ok(())
 }
 
-/// The directories the root rule judges, with their paths: the walked chain
-/// (facts from `fstat` of each descriptor the walk opened) and, when the
-/// data directory exists, `signatures/`, `yara/` and `ioc/` opened without
-/// following a link through the walk's descriptor. A symbolic link at one
-/// of those three names is refused here.
-pub(super) fn rule_facts(walked: &fsat::Walked) -> Result<RuleFacts, SdkError> {
-    let chain: Vec<DirFacts> = walked.chain.iter().map(DirFacts::of).collect();
-    let mut paths = Vec::with_capacity(chain.len() + 3);
-    let mut prefix = PathBuf::from("/");
-    paths.push(prefix.clone());
-    for component in walked.physical.components().skip(1) {
-        prefix.push(component);
-        paths.push(prefix.clone());
+/// The files of the signature database (LMDB) in `signatures/`.
+const DB_FILES: [&str; 2] = ["data.mdb", "lock.mdb"];
+
+/// Look at the database file `name` in `signatures` (physical path
+/// `signatures_path`) without following a link: `None` when it is missing; a
+/// link is `Refused { Symlink }`, a directory or any other type `Refused {
+/// NotARegularFile }` (so no device or FIFO is opened). With `open`, a
+/// regular file is opened without following a link and its facts are taken
+/// from `fstat` of that descriptor (it must still be a regular file, else
+/// `Refused { TargetChanged }`); without, the facts are not read.
+fn db_file_facts(
+    signatures: &Dir,
+    signatures_path: &Path,
+    name: &str,
+    open: bool,
+) -> Result<Option<DbFileFacts>, SdkError> {
+    let path = signatures_path.join(name);
+    let refused = |reason| SdkError::Refused {
+        reason,
+        path: Some(SdkPath::from(path.as_path())),
+    };
+    let inspect_error = |e| {
+        SdkError::io(
+            "failed to inspect the signature database",
+            e,
+            Operation::ReadDataDir,
+            Some(&path),
+        )
+    };
+    match fsat::entry_kind(signatures, OsStr::new(name)).map_err(inspect_error)? {
+        EntryKind::Missing => return Ok(None),
+        EntryKind::RegularFile => {}
+        EntryKind::Symlink => return Err(refused(Refusal::Symlink)),
+        EntryKind::Directory | EntryKind::Other => return Err(refused(Refusal::NotARegularFile)),
     }
-    let mut children = Vec::new();
-    if walked.missing.is_empty() {
-        let euid = fsat::effective_uid();
-        for name in ["signatures", "yara", "ioc"] {
-            let path = walked.physical.join(name);
-            match fsat::entry_kind(&walked.deepest, OsStr::new(name)).map_err(|e| {
-                SdkError::io(
-                    "failed to inspect the data directory",
-                    e,
-                    Operation::ReadDataDir,
-                    Some(&path),
-                )
-            })? {
-                EntryKind::Directory => {
-                    let dir = fsat::open_existing_dir(&walked.deepest, OsStr::new(name), euid)
-                        .map_err(|e| open_error(e, &path))?;
-                    children.push(DirFacts::of(&dir.info()));
-                    paths.push(path);
-                }
-                EntryKind::Symlink => {
-                    return Err(SdkError::Refused {
-                        reason: Refusal::Symlink,
-                        path: Some(SdkPath::from(path)),
-                    });
-                }
-                EntryKind::Missing | EntryKind::RegularFile | EntryKind::Other => {}
-            }
-        }
+    if !open {
+        return Ok(None);
     }
-    Ok((chain, children, paths))
+    let file = fsat::open_file_nofollow(signatures, OsStr::new(name)).map_err(|e| match e {
+        OpenFileError::Symlink | OpenFileError::Missing => refused(Refusal::TargetChanged),
+        OpenFileError::Io(e) => inspect_error(e),
+    })?;
+    let meta = file.metadata().map_err(inspect_error)?;
+    if !meta.is_file() {
+        return Err(refused(Refusal::TargetChanged));
+    }
+    Ok(Some(DbFileFacts {
+        uid: meta.uid(),
+        mode: meta.mode(),
+        nlink: meta.nlink(),
+    }))
 }
 
-/// The chain, the children and the path of each, in that order.
-pub(super) type RuleFacts = (Vec<DirFacts>, Vec<DirFacts>, Vec<PathBuf>);
-
-/// Apply [`root_rule`] to a walk; the refusal names the offending
-/// directory.
+/// Apply the root rule to a walk: the first entry that fails, in the order
+/// of [`rule_facts`], is refused with its physical path. Nothing is checked
+/// (nor opened) when `euid` is not 0.
 fn root_rule_on(euid: u32, walked: &fsat::Walked) -> Result<(), SdkError> {
     if euid != 0 {
         return Ok(());
     }
-    let (chain, children, paths) = rule_facts(walked)?;
-    root_rule(euid, &chain, walked.missing.is_empty(), &children).map_err(|(index, reason)| SdkError::Refused {
-        reason,
-        path: paths.get(index).map(|p| SdkPath::from(p.as_path())),
+    rule_facts(walked, &mut |fact, path| match fact_cause(euid, fact) {
+        Some((cause, owner)) => Err(untrusted(cause, owner, path)),
+        None => Ok(()),
     })
 }
 
@@ -495,45 +592,37 @@ fn lock_open_error(e: OpenFileError, lock_path: &Path) -> SdkError {
     }
 }
 
-/// Before LMDB opens `signatures/` by path: the directory the path resolves
-/// to now (a fresh descriptor walk) must be the one held through the data
-/// directory's descriptor (same device and inode), and `data.mdb` and
-/// `lock.mdb` in it must be missing or regular files, never links. LMDB
-/// resolves the path once more itself; that last resolution can only be
-/// changed by someone who can write a directory on the path, which the
-/// root rule excludes for root.
-fn verify_database_dir(held: &Dir, path: &Path) -> Result<(), SdkError> {
-    let changed = || SdkError::Refused {
-        reason: Refusal::TargetChanged,
-        path: Some(SdkPath::from(path)),
-    };
+/// Before LMDB opens `signatures/` by path (`path`, the physical path of the
+/// data directory staging holds, joined with `signatures`), for every user:
+/// the directory the path resolves to now (a fresh descriptor walk) must be
+/// `held`, the one held through the data directory's descriptor (same
+/// device and inode), else `Refused { TargetChanged }`; and `data.mdb` and
+/// `lock.mdb` in it must be missing or regular files (`Refused { Symlink }`,
+/// `Refused { NotARegularFile }`).
+///
+/// When `euid` is 0, the root rule is applied once more on fresh facts
+/// (contract A28, check point (c)): `held` itself, and the owner, mode and
+/// link count of `data.mdb` and `lock.mdb` from `fstat` of descriptors
+/// opened without following a link. LMDB resolves the path once more
+/// itself; with the whole physical chain root's, only root can change what
+/// it resolves to.
+fn verify_database_dir(held: &Dir, path: &Path, euid: u32) -> Result<(), SdkError> {
     let walked = walk_data_dir(path)?;
     if !walked.missing.is_empty() || walked.deepest.id() != held.id() {
-        return Err(changed());
+        return Err(SdkError::Refused {
+            reason: Refusal::TargetChanged,
+            path: Some(SdkPath::from(path)),
+        });
     }
-    for name in ["data.mdb", "lock.mdb"] {
-        let file = path.join(name);
-        match fsat::entry_kind(held, OsStr::new(name)).map_err(|e| {
-            SdkError::io(
-                "failed to inspect the signature database",
-                e,
-                Operation::ReadDataDir,
-                Some(&file),
-            )
-        })? {
-            EntryKind::Missing | EntryKind::RegularFile => {}
-            EntryKind::Symlink => {
-                return Err(SdkError::Refused {
-                    reason: Refusal::Symlink,
-                    path: Some(SdkPath::from(file)),
-                });
-            }
-            EntryKind::Directory | EntryKind::Other => {
-                return Err(SdkError::Refused {
-                    reason: Refusal::NotARegularFile,
-                    path: Some(SdkPath::from(file)),
-                });
-            }
+    let root = euid == 0;
+    if let Some((cause, owner)) = fact_cause(euid, Fact::Dir(DirFacts::of(&held.info()))) {
+        return Err(untrusted(cause, owner, path));
+    }
+    for name in DB_FILES {
+        if let Some(facts) = db_file_facts(held, path, name, root)?
+            && let Some((cause, owner)) = fact_cause(euid, Fact::DbFile(facts))
+        {
+            return Err(untrusted(cause, owner, &path.join(name)));
         }
     }
     Ok(())
@@ -779,7 +868,11 @@ fn import_hash_tree(dir: &Dir, db: &SignatureDatabase, depth: usize) -> Result<u
 
 /// The staging directories of one update.
 pub(super) struct Staging {
-    data_dir: PathBuf,
+    /// Physical path of `data` (the walk's, links resolved): the only path
+    /// the job uses and reports after staging was created.
+    physical: PathBuf,
+    /// The effective uid the root rule decides on.
+    guard_euid: u32,
     data: Dir,
     base: String,
     root: Dir,
@@ -796,13 +889,20 @@ impl Staging {
         OsString::from(format!("{}{suffix}", self.base))
     }
 
+    /// The path the signature database is verified and opened by: the
+    /// physical path of the held data directory, joined with `signatures`.
+    fn database_path(&self) -> PathBuf {
+        self.physical.join("signatures")
+    }
+
     /// Open the data directory, remove leftover staging directories, and
     /// create this update's; returns the staging set and the (empty) file
     /// the archive is downloaded into.
     ///
-    /// Refuses as root unless the data directory passes [`root_rule`] on the
-    /// descriptors of this walk (`guard_euid` is the effective uid the rule
-    /// decides on), and with
+    /// Refuses as root unless the data directory passes the root rule
+    /// ([`rule_facts`], [`dir_cause`], [`db_file_cause`]) on the descriptors
+    /// of this walk (`guard_euid` is the effective uid the rule decides on),
+    /// and with
     /// [`SdkError::Busy`] while another process holds the update lock.
     pub(super) fn create(data_dir: &Path, guard_euid: u32) -> Result<(Self, File), SdkError> {
         let walked = walk_data_dir(data_dir)?;
@@ -813,13 +913,15 @@ impl Staging {
             });
         }
         root_rule_on(guard_euid, &walked)?;
+        let physical = walked.physical;
         let data = walked.deepest;
-        let lock = lock_data_dir(&data, &data_dir.join(LOCK_FILE))?;
+        let lock = lock_data_dir(&data, &physical.join(LOCK_FILE))?;
         remove_leftovers(&data)?;
         let base = format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4().simple());
         let root = make_new_dir(&data, OsStr::new(&base))?;
         let staging = Self {
-            data_dir: data_dir.to_path_buf(),
+            physical,
+            guard_euid,
             yara: make_new_dir(&data, OsStr::new(&format!("{base}-yara")))?,
             ioc: make_new_dir(&data, OsStr::new(&format!("{base}-ioc")))?,
             hashes: make_new_dir(&root, OsStr::new("hashes"))?,
@@ -884,9 +986,9 @@ impl Staging {
     ) -> Result<UpdateOutcome, SdkError> {
         let data = &self.data;
         // Checks that can refuse run before anything changes.
-        let yara_kind = check_entry(data, &self.data_dir, "yara")?;
-        check_entry(data, &self.data_dir, "ioc")?;
-        let signatures_kind = check_entry(data, &self.data_dir, "signatures")?;
+        let yara_kind = check_entry(data, &self.physical, "yara")?;
+        check_entry(data, &self.physical, "ioc")?;
+        let signatures_kind = check_entry(data, &self.physical, "signatures")?;
         let euid = fsat::effective_uid();
         let send = |stage, done| {
             let _ = events.blocking_send(UpdateEvent::Installing { stage, done });
@@ -903,7 +1005,7 @@ impl Staging {
             let record = read_record(signatures.as_ref());
             if yara_kind == EntryKind::Directory {
                 let old = fsat::open_existing_dir(data, OsStr::new("yara"), euid)
-                    .map_err(|e| open_error(e, &self.data_dir.join("yara")))?;
+                    .map_err(|e| open_error(e, &self.physical.join("yara")))?;
                 merge_old(&old, &self.yara, &mut Vec::new(), record.as_ref())?;
             }
             yara_files = count_files(&self.yara, true, 0)?;
@@ -933,8 +1035,8 @@ impl Staging {
         send(InstallStage::Hashes, 0);
         let signatures = ensure_signatures_dir(data)?;
         let hashes_imported = if extracted.has_hashes {
-            let path = self.data_dir.join("signatures");
-            verify_database_dir(&signatures, &path)?;
+            let path = self.database_path();
+            verify_database_dir(&signatures, &path, self.guard_euid)?;
             let db = SignatureDatabase::open(&path).map_err(|e| {
                 SdkError::engine(
                     "failed to open the signature database",
@@ -982,7 +1084,7 @@ mod tests {
             matches!(
                 result,
                 Err(SdkError::Refused {
-                    reason: Refusal::ForeignOwnedDataDir { .. },
+                    reason: Refusal::UntrustedDataDir { .. },
                     ..
                 })
             ),
@@ -995,106 +1097,338 @@ mod tests {
         assert_eq!(names, vec![OsString::from(".update-staging-leftover")]);
     }
 
-    const fn d(uid: u32, mode: u32) -> DirFacts {
-        DirFacts {
+    /// A directory's facts on a trusted mount.
+    const fn d(uid: u32, mode: u32) -> Fact {
+        Fact::Dir(DirFacts {
             uid,
             mode: 0o040_000 | mode,
+            mount_trusted: true,
+        })
+    }
+
+    /// A directory's facts on an untrusted mount.
+    const fn untrusted_mount(uid: u32, mode: u32) -> Fact {
+        Fact::Dir(DirFacts {
+            uid,
+            mode: 0o040_000 | mode,
+            mount_trusted: false,
+        })
+    }
+
+    /// A regular database file's facts.
+    const fn f(uid: u32, mode: u32, nlink: u64) -> DbFileFacts {
+        DbFileFacts {
+            uid,
+            mode: 0o100_000 | mode,
+            nlink,
         }
     }
 
-    /// `/`, `/var`, `/var/lib/prx-sd`: all root's, 0755.
-    const ROOT_CHAIN: [DirFacts; 3] = [d(0, 0o755), d(0, 0o755), d(0, 0o755)];
-    const FOREIGN: Refusal = Refusal::ForeignOwnedDataDir { owner: 1000 };
-    const WRITABLE: Refusal = Refusal::ForeignOwnedDataDir { owner: 0 };
+    /// The first entry that fails, in order, as [`root_rule_on`] reports it:
+    /// its index, the cause and the owner.
+    fn first_failure(euid: u32, facts: &[Fact]) -> Option<(usize, DataDirCause, u32)> {
+        facts
+            .iter()
+            .enumerate()
+            .find_map(|(i, fact)| fact_cause(euid, *fact).map(|(cause, owner)| (i, cause, owner)))
+    }
+
+    /// `/`, `/var`, `/var/lib/prx-sd`: all root's, 0755, trusted.
+    const ROOT_CHAIN: [Fact; 3] = [d(0, 0o755), d(0, 0o755), d(0, 0o755)];
+
+    fn with_root_chain(more: &[Fact]) -> Vec<Fact> {
+        ROOT_CHAIN.iter().chain(more).copied().collect()
+    }
+
+    use DataDirCause::{ForeignOwner, HardLinked, UntrustedMount, WritableByOthers};
 
     #[test]
-    fn root_rule_accepts_a_root_chain_and_any_chain_for_other_users() {
-        let children = [d(0, 0o755), d(0, 0o755), d(0, 0o700)];
-        assert_eq!(root_rule(0, &ROOT_CHAIN, true, &children), Ok(()));
-        let user = [d(0, 0o755), d(1000, 0o777), d(1000, 0o777)];
-        assert_eq!(root_rule(1000, &user, true, &[d(2000, 0o777)]), Ok(()));
+    fn root_rule_accepts_a_trusted_chain_and_anything_for_other_users() {
+        let tree = with_root_chain(&[
+            d(0, 0o755),
+            d(0, 0o755),
+            d(0, 0o700),
+            Fact::DbFile(f(0, 0o600, 1)),
+            Fact::DbFile(f(0, 0o644, 1)),
+        ]);
+        assert_eq!(first_failure(0, &tree), None);
+        let anything = [
+            d(0, 0o755),
+            d(1000, 0o777),
+            d(2000, 0o1777),
+            untrusted_mount(3000, 0o777),
+            Fact::DbFile(f(2000, 0o666, 3)),
+        ];
+        assert_eq!(first_failure(1000, &anything), None);
     }
 
     #[test]
-    fn root_rule_refuses_a_foreign_owned_signatures_directory() {
-        let children = [d(1000, 0o755)];
-        assert_eq!(root_rule(0, &ROOT_CHAIN, true, &children), Err((3, FOREIGN)));
-        let writable = [d(0, 0o755), d(0, 0o775)];
-        assert_eq!(root_rule(0, &ROOT_CHAIN, true, &writable), Err((4, WRITABLE)));
-    }
-
-    #[test]
-    fn root_rule_refuses_a_group_or_other_writable_data_directory() {
-        for mode in [0o775, 0o757, 0o1777] {
-            let chain = [d(0, 0o755), d(0, 0o755), d(0, mode)];
-            assert_eq!(root_rule(0, &chain, true, &[]), Err((2, WRITABLE)), "{mode:o}");
-        }
-    }
-
-    #[test]
-    fn root_rule_refuses_a_foreign_owned_or_writable_parent() {
+    fn root_rule_refuses_a_foreign_owned_directory_with_its_owner() {
         let chain = [d(0, 0o755), d(1000, 0o755), d(0, 0o755)];
-        assert_eq!(root_rule(0, &chain, true, &[]), Err((1, FOREIGN)));
-        let chain = [d(0, 0o755), d(0, 0o775), d(0, 0o755)];
-        assert_eq!(root_rule(0, &chain, true, &[]), Err((1, WRITABLE)));
-        // A missing data directory: the nearest existing ancestor decides.
-        let chain = [d(0, 0o755), d(1000, 0o700)];
-        assert_eq!(root_rule(0, &chain, false, &[]), Err((1, FOREIGN)));
+        assert_eq!(first_failure(0, &chain), Some((1, ForeignOwner, 1000)));
+        // A missing data directory: the nearest existing ancestor is last.
+        assert_eq!(
+            first_failure(0, &[d(0, 0o755), d(1000, 0o700)]),
+            Some((1, ForeignOwner, 1000))
+        );
+        let child = with_root_chain(&[d(0, 0o755), d(1000, 0o755)]);
+        assert_eq!(first_failure(0, &child), Some((4, ForeignOwner, 1000)));
     }
 
     #[test]
-    fn root_rule_accepts_a_sticky_ancestor_only_above_a_root_owned_entry() {
-        let tmp = [d(0, 0o755), d(0, 0o1777), d(0, 0o700), d(0, 0o755)];
-        assert_eq!(root_rule(0, &tmp, true, &[]), Ok(()));
-        let user_below = [d(0, 0o755), d(0, 0o1777), d(1000, 0o700), d(0, 0o755)];
-        assert_eq!(root_rule(0, &user_below, true, &[]), Err((2, FOREIGN)));
-        let not_sticky = [d(0, 0o755), d(0, 0o777), d(0, 0o700), d(0, 0o755)];
-        assert_eq!(root_rule(0, &not_sticky, true, &[]), Err((1, WRITABLE)));
-        // Missing data directory right below a sticky directory: nothing
-        // below exists yet; the staging check sees the created one.
-        assert_eq!(root_rule(0, &[d(0, 0o755), d(0, 0o1777)], false, &[]), Ok(()));
+    fn root_rule_refuses_a_writable_directory_even_when_sticky() {
+        let sticky = [d(0, 0o755), d(0, 0o1777), d(0, 0o755), d(0, 0o755)];
+        assert_eq!(first_failure(0, &sticky), Some((1, WritableByOthers, 0)));
+        // A missing data directory right below a sticky directory.
+        assert_eq!(
+            first_failure(0, &[d(0, 0o755), d(0, 0o1777)]),
+            Some((1, WritableByOthers, 0))
+        );
+        let data_dir = [d(0, 0o755), d(0, 0o755), d(0, 0o775)];
+        assert_eq!(first_failure(0, &data_dir), Some((2, WritableByOthers, 0)));
+        let child = with_root_chain(&[d(0, 0o757)]);
+        assert_eq!(first_failure(0, &child), Some((3, WritableByOthers, 0)));
     }
 
     #[test]
-    fn rule_facts_list_the_chain_and_the_three_children_with_paths() {
+    fn root_rule_refuses_an_untrusted_mount() {
+        let chain = [d(0, 0o755), untrusted_mount(0, 0o755), d(0, 0o755)];
+        assert_eq!(first_failure(0, &chain), Some((1, UntrustedMount, 0)));
+        let child = with_root_chain(&[d(0, 0o755), untrusted_mount(0, 0o755)]);
+        assert_eq!(first_failure(0, &child), Some((4, UntrustedMount, 0)));
+        // Ahead of a foreign owner (and of writable bits) on the same entry.
+        let both = [d(0, 0o755), untrusted_mount(1000, 0o777)];
+        assert_eq!(first_failure(0, &both), Some((1, UntrustedMount, 1000)));
+    }
+
+    #[test]
+    fn root_rule_refuses_database_files_that_are_foreign_writable_or_hard_linked() {
+        assert_eq!(db_file_cause(0, f(1000, 0o644, 1)), Some(ForeignOwner));
+        assert_eq!(db_file_cause(0, f(0, 0o666, 1)), Some(WritableByOthers));
+        assert_eq!(db_file_cause(0, f(0, 0o664, 1)), Some(WritableByOthers));
+        assert_eq!(db_file_cause(0, f(0, 0o644, 2)), Some(HardLinked));
+        assert_eq!(db_file_cause(0, f(0, 0o644, 1)), None);
+        // The cause order within one file.
+        assert_eq!(db_file_cause(0, f(1000, 0o666, 2)), Some(ForeignOwner));
+        assert_eq!(db_file_cause(0, f(0, 0o666, 2)), Some(WritableByOthers));
+        for facts in [f(1000, 0o644, 1), f(0, 0o666, 1), f(0, 0o644, 2), f(2000, 0o666, 5)] {
+            assert_eq!(db_file_cause(1000, facts), None, "{facts:?}");
+        }
+        // After the directories, with the file's owner.
+        let tree = with_root_chain(&[
+            d(0, 0o755),
+            Fact::DbFile(f(0, 0o644, 1)),
+            Fact::DbFile(f(1000, 0o644, 1)),
+        ]);
+        assert_eq!(first_failure(0, &tree), Some((5, ForeignOwner, 1000)));
+    }
+
+    /// `<tmp>/real/data` with `signatures/` (holding `data.mdb` and
+    /// `lock.mdb`), `yara/` and `ioc/`, reached through `<tmp>/u/link`.
+    /// Returns the canonical temporary directory.
+    fn linked_tree(tmp: &tempfile::TempDir) -> PathBuf {
+        let root = tmp.path().canonicalize().unwrap();
+        let data = root.join("real/data");
+        for sub in ["signatures", "yara", "ioc"] {
+            std::fs::create_dir_all(data.join(sub)).unwrap();
+        }
+        std::fs::write(data.join("signatures/data.mdb"), b"").unwrap();
+        std::fs::write(data.join("signatures/lock.mdb"), b"").unwrap();
+        std::fs::create_dir_all(root.join("u")).unwrap();
+        std::os::unix::fs::symlink(&data, root.join("u/link")).unwrap();
+        root
+    }
+
+    #[test]
+    fn rule_facts_use_the_physical_chain_and_carry_mount_trust() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().canonicalize().unwrap().join("data");
-        std::fs::create_dir_all(data.join("signatures")).unwrap();
-        std::fs::create_dir_all(data.join("ioc")).unwrap();
+        let root = linked_tree(&tmp);
+        let data = root.join("real/data");
         std::fs::set_permissions(data.join("signatures"), std::fs::Permissions::from_mode(0o775)).unwrap();
-        let walked = fsat::walk(&data, fsat::effective_uid()).unwrap();
-        let (chain, children, paths) = rule_facts(&walked).unwrap();
-        assert_eq!(paths.len(), chain.len() + children.len());
-        assert_eq!(paths.first().unwrap(), Path::new("/"));
-        assert_eq!(paths.get(chain.len() - 1).unwrap(), &data);
+        let walked = fsat::walk(&root.join("u/link"), fsat::effective_uid()).unwrap();
+        assert_eq!(walked.physical, data);
+        let mut seen: Vec<(Fact, PathBuf)> = Vec::new();
+        rule_facts(&walked, &mut |fact, path| {
+            seen.push((fact, path.to_path_buf()));
+            Ok(())
+        })
+        .unwrap();
+        let chain = walked.chain.len();
+        let paths: Vec<&Path> = seen.iter().map(|(_, p)| p.as_path()).collect();
+        assert_eq!(paths.first().copied(), Some(Path::new("/")));
+        assert_eq!(paths.get(chain - 1).copied(), Some(data.as_path()));
         assert_eq!(
-            paths.get(chain.len()..).unwrap(),
-            &[data.join("signatures"), data.join("ioc")]
+            paths.get(chain..).unwrap(),
+            &[
+                data.join("signatures").as_path(),
+                data.join("yara").as_path(),
+                data.join("ioc").as_path(),
+                data.join("signatures/data.mdb").as_path(),
+                data.join("signatures/lock.mdb").as_path(),
+            ]
         );
-        let meta = std::fs::metadata(data.join("signatures")).unwrap();
-        assert_eq!(
-            children.first().copied(),
-            Some(DirFacts {
-                uid: meta.uid(),
-                mode: meta.mode()
-            })
-        );
-        for (facts, path) in chain.iter().zip(&paths) {
-            let meta = std::fs::metadata(path).unwrap();
-            assert_eq!((facts.uid, facts.mode), (meta.uid(), meta.mode()), "{path:?}");
+        for path in &paths {
+            assert!(!path.starts_with(root.join("u")), "lexical path reported: {path:?}");
         }
-        // A link at one of the three names is refused.
+        for (i, (fact, path)) in seen.iter().enumerate() {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            match fact {
+                Fact::Dir(facts) => {
+                    assert_eq!((facts.uid, facts.mode), (meta.uid(), meta.mode()), "{path:?}");
+                    let info = walked.chain.get(i).copied().unwrap_or_else(|| {
+                        let name = path.file_name().unwrap();
+                        fsat::open_existing_dir(&walked.deepest, name, fsat::effective_uid())
+                            .unwrap()
+                            .info()
+                    });
+                    assert_eq!(facts.mount_trusted, info.mount_trusted, "{path:?}");
+                    assert_eq!((facts.uid, facts.mode), (info.uid, info.mode), "{path:?}");
+                }
+                Fact::DbFile(facts) => {
+                    assert_eq!(
+                        (facts.uid, facts.mode, facts.nlink),
+                        (meta.uid(), meta.mode(), 1),
+                        "{path:?}"
+                    );
+                }
+            }
+        }
+
+        // A link at `ioc` or at a database file is refused.
+        std::fs::remove_file(data.join("signatures/lock.mdb")).unwrap();
+        std::os::unix::fs::symlink(root.join("victim"), data.join("signatures/lock.mdb")).unwrap();
+        let walked = fsat::walk(&data, fsat::effective_uid()).unwrap();
+        let refused = rule_facts(&walked, &mut |_, _| Ok(()));
+        assert!(
+            matches!(&refused, Err(SdkError::Refused { reason: Refusal::Symlink, path: Some(p) })
+                if p.as_path() == data.join("signatures/lock.mdb")),
+            "{refused:?}"
+        );
         std::fs::remove_dir(data.join("ioc")).unwrap();
         std::os::unix::fs::symlink("/", data.join("ioc")).unwrap();
         let walked = fsat::walk(&data, fsat::effective_uid()).unwrap();
-        assert!(matches!(
-            rule_facts(&walked),
+        let refused = rule_facts(&walked, &mut |_, _| Ok(()));
+        assert!(
+            matches!(&refused, Err(SdkError::Refused { reason: Refusal::Symlink, path: Some(p) })
+                if p.as_path() == data.join("ioc")),
+            "{refused:?}"
+        );
+        assert!(!root.join("victim").exists());
+    }
+
+    #[test]
+    fn staging_database_path_is_the_physical_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = linked_tree(&tmp);
+        let (staging, _file) = Staging::create(&root.join("u/link"), fsat::effective_uid()).unwrap();
+        assert_eq!(staging.database_path(), root.join("real/data/signatures"));
+        staging.cleanup();
+    }
+
+    /// A gzip-compressed tarball with only `hashes/`, listing one hash.
+    fn hashes_only_archive() -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, kind: tar::EntryType, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(u64::try_from(data.len()).unwrap());
+            header.set_mode(if kind == tar::EntryType::Directory {
+                0o755
+            } else {
+                0o644
+            });
+            tar.append_data(&mut header, name, data).unwrap();
+        };
+        add("root/", tar::EntryType::Directory, b"");
+        add("root/hashes/", tar::EntryType::Directory, b"");
+        add(
+            "root/hashes/list.txt",
+            tar::EntryType::Regular,
+            b"aa00000000000000000000000000000000000000000000000000000000000002 Test.Swap\n",
+        );
+        let tar = tar.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tar).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn install_after_a_lexical_swap_uses_the_held_physical_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let data = root.join("real/data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(root.join("u/sub")).unwrap();
+        std::os::unix::fs::symlink(&data, root.join("u/sub/link")).unwrap();
+        std::fs::create_dir_all(root.join("victim")).unwrap();
+
+        let (staging, mut file) = Staging::create(&root.join("u/sub/link"), fsat::effective_uid()).unwrap();
+        file.write_all(&hashes_only_archive()).unwrap();
+        drop(file);
+
+        // The lexical path now leads to another tree whose database file is
+        // a link to the victim.
+        std::fs::rename(root.join("u/sub"), root.join("u/moved")).unwrap();
+        std::fs::create_dir_all(root.join("u/sub/link/signatures")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("victim/data.mdb"),
+            root.join("u/sub/link/signatures/data.mdb"),
+        )
+        .unwrap();
+
+        let commit = "3".repeat(40);
+        let (tx, _rx) = mpsc::channel(64);
+        let result = staging.extract_and_install(&commit, 1 << 20, &CancelToken::default(), &tx);
+        staging.cleanup();
+        assert!(
+            matches!(result, Ok(UpdateOutcome::Updated { hashes_imported: 1, .. })),
+            "{result:?}"
+        );
+        assert!(!root.join("victim/data.mdb").exists(), "the victim was created");
+        assert!(data.join("signatures/data.mdb").is_file());
+        assert_eq!(
+            std::fs::read_to_string(data.join("signatures/commit_sha")).unwrap(),
+            commit
+        );
+        assert!(!root.join("u/sub/link/signatures/commit_sha").exists());
+    }
+
+    #[test]
+    fn database_check_judges_signatures_and_its_files_for_root() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().canonicalize().unwrap().join("data");
+        let path = data.join("signatures");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("data.mdb"), b"").unwrap();
+        let real_euid = fsat::effective_uid();
+        if real_euid == 0 {
+            std::os::unix::fs::chown(&path, Some(1000), Some(1000)).unwrap();
+        }
+        let owner = std::fs::metadata(&path).unwrap().uid();
+        let held = fsat::walk(&path, real_euid).unwrap().deepest;
+        let result = verify_database_dir(&held, &path, 0);
+        match &result {
             Err(SdkError::Refused {
-                reason: Refusal::Symlink,
-                ..
-            })
-        ));
+                reason:
+                    Refusal::UntrustedDataDir {
+                        cause: ForeignOwner,
+                        owner: got,
+                    },
+                path: Some(p),
+            }) => {
+                assert_eq!(*got, owner);
+                assert_eq!(p.as_path(), path.as_path());
+            }
+            other => panic!("expected untrusted_data_dir for signatures/, got {other:?}"),
+        }
+        if real_euid != 0 {
+            assert!(verify_database_dir(&held, &path, real_euid).is_ok());
+            // A user's own hard links are not a privilege boundary.
+            std::fs::hard_link(path.join("data.mdb"), data.join("sibling")).unwrap();
+            assert!(verify_database_dir(&held, &path, real_euid).is_ok());
+        }
     }
 
     #[test]
@@ -1104,13 +1438,13 @@ mod tests {
         std::fs::create_dir_all(data.join("signatures")).unwrap();
         let path = data.join("signatures");
         let held = fsat::walk(&path, fsat::effective_uid()).unwrap().deepest;
-        assert!(verify_database_dir(&held, &path).is_ok());
+        assert!(verify_database_dir(&held, &path, fsat::effective_uid()).is_ok());
 
         // Swapped after it was opened: another directory at the path.
         std::fs::rename(&path, data.join("moved")).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert!(matches!(
-            verify_database_dir(&held, &path),
+            verify_database_dir(&held, &path, fsat::effective_uid()),
             Err(SdkError::Refused {
                 reason: Refusal::TargetChanged,
                 ..
@@ -1120,7 +1454,7 @@ mod tests {
         let held = fsat::walk(&path, fsat::effective_uid()).unwrap().deepest;
         std::os::unix::fs::symlink(tmp.path().join("victim"), path.join("data.mdb")).unwrap();
         assert!(matches!(
-            verify_database_dir(&held, &path),
+            verify_database_dir(&held, &path, fsat::effective_uid()),
             Err(SdkError::Refused {
                 reason: Refusal::Symlink,
                 ..
@@ -1129,7 +1463,7 @@ mod tests {
         std::fs::remove_file(path.join("data.mdb")).unwrap();
         std::fs::create_dir(path.join("lock.mdb")).unwrap();
         assert!(matches!(
-            verify_database_dir(&held, &path),
+            verify_database_dir(&held, &path, fsat::effective_uid()),
             Err(SdkError::Refused {
                 reason: Refusal::NotARegularFile,
                 ..

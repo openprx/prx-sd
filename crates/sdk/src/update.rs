@@ -233,6 +233,29 @@ impl Sdk {
     /// refusal and every failure before the install step leaves `yara/` and
     /// `ioc/` as they were.
     ///
+    /// Running as root (effective uid 0), the job refuses with
+    /// [`Refusal::UntrustedDataDir`](crate::Refusal::UntrustedDataDir)
+    /// unless every directory of the data directory's physical path (links
+    /// resolved, from `/` down to it, or to its nearest existing ancestor
+    /// when it does not exist), and `signatures/`, `yara/` and `ioc/` when
+    /// present, is on a trusted mount (not `nosuid`, FUSE or
+    /// ownership-ignoring), owned by root and not writable by group or
+    /// others, with no sticky-directory exception; and `signatures/data.mdb`
+    /// and `signatures/lock.mdb`, when present, are regular files owned by
+    /// root, not writable by group or others, with one link. The error's
+    /// path is the physical path of the first offending entry. The check
+    /// runs before the configuration is read and before any request (so
+    /// `check_only` is refused too), again on the descriptors staging keeps,
+    /// and again right before the signature database is opened.
+    ///
+    /// For every caller, a symbolic link at `signatures/data.mdb` or
+    /// `signatures/lock.mdb` is refused with `Symlink`, another non-regular
+    /// file there with `NotARegularFile`; the signature database is verified
+    /// and opened only through the physical path of the data directory the
+    /// job walked and holds (a path that resolves to another `signatures/`
+    /// by then is refused with `TargetChanged`), and the paths in the job's
+    /// errors are physical paths.
+    ///
     /// A custom [`SignatureSource`] whose URL is neither `https://` nor
     /// loopback `http://` is refused here with [`SdkError::InvalidInput`].
     pub fn start_signature_update(&self, req: UpdateRequest) -> Result<UpdateJob, SdkError> {
@@ -455,19 +478,18 @@ mod tests {
         let result = tokio::time::timeout(std::time::Duration::from_secs(60), job.wait())
             .await
             .unwrap();
-        // The first directory on the path that is not root's (the temporary
-        // directory's tree) is named, with its owner.
+        // The first directory on the path that is not root's alone (in the
+        // temporary directory's tree) is named, with its owner.
         match result {
             Err(SdkError::Refused {
-                reason: crate::Refusal::ForeignOwnedDataDir { owner: got },
+                reason: crate::Refusal::UntrustedDataDir { owner: got, .. },
                 path: Some(path),
             }) => {
                 assert!(data.starts_with(path.as_path()), "{path:?}");
                 let meta = std::fs::metadata(path.as_path()).unwrap();
-                let named_uid = std::os::unix::fs::MetadataExt::uid(&meta);
-                assert!(got == named_uid || got == 0, "{got} vs {named_uid}");
+                assert_eq!(got, std::os::unix::fs::MetadataExt::uid(&meta), "{path:?}");
             }
-            other => panic!("expected ForeignOwnedDataDir, got {other:?}"),
+            other => panic!("expected UntrustedDataDir, got {other:?}"),
         }
         let accepted = tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await;
         assert!(accepted.is_err(), "a request was made");
@@ -496,7 +518,7 @@ mod tests {
         let result = install::check_root_guard(&missing, 0);
         match result {
             Err(SdkError::Refused {
-                reason: crate::Refusal::ForeignOwnedDataDir { .. },
+                reason: crate::Refusal::UntrustedDataDir { .. },
                 path: Some(path),
             }) => assert!(root.starts_with(path.as_path()), "{path:?}"),
             Ok(()) => assert_eq!(prx_sd_safefs::fsat::effective_uid(), 0, "accepted for a non-root tree"),

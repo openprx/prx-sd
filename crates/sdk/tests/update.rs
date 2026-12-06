@@ -17,8 +17,8 @@ use std::time::Duration;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use prx_sd_sdk::{
-    ErrorCode, InstallStage, JobKind, Refusal, SdkError, SdkOptions, SignatureSource, UpdateEvent, UpdateLimits,
-    UpdateOutcome, UpdateRequest,
+    DataDirCause, ErrorCode, InstallStage, JobKind, Refusal, SdkError, SdkOptions, SignatureSource, UpdateEvent,
+    UpdateLimits, UpdateOutcome, UpdateRequest,
 };
 use prx_sd_signatures::SignatureDatabase;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -319,8 +319,27 @@ fn valid_archive() -> Archive {
 /// A data directory with a previous signature set (commit [`LOCAL`]), user
 /// rules in `yara-local/`, and an SDK pointed at `server`.
 fn fixture(server: &Server, limits: Option<UpdateLimits>) -> (tempfile::TempDir, prx_sd_sdk::Sdk, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
+    fixture_in(server, limits, tempfile::tempdir().unwrap())
+}
+
+/// [`fixture`] with the data directory at `<tmp>/data`.
+fn fixture_in(
+    server: &Server,
+    limits: Option<UpdateLimits>,
+    tmp: tempfile::TempDir,
+) -> (tempfile::TempDir, prx_sd_sdk::Sdk, PathBuf) {
     let data = tmp.path().canonicalize().unwrap().join("data");
+    build_data_tree(&data);
+    let mut opts = SdkOptions::new(&data).with_signature_source(server.source());
+    if let Some(limits) = limits {
+        opts = opts.with_update_limits(limits);
+    }
+    let sdk = prx_sd_sdk::Sdk::open(opts).unwrap();
+    (tmp, sdk, data)
+}
+
+/// The previous signature set of [`fixture`] at `data`.
+fn build_data_tree(data: &Path) {
     fs::create_dir_all(data.join("yara/old")).unwrap();
     fs::write(data.join("yara/old.yar"), b"rule old { condition: false }\n").unwrap();
     fs::write(data.join("yara/old/deep.yar"), b"rule deep { condition: false }\n").unwrap();
@@ -330,12 +349,6 @@ fn fixture(server: &Server, limits: Option<UpdateLimits>) -> (tempfile::TempDir,
     fs::write(data.join("yara-local/mine.yar"), b"rule mine { condition: false }\n").unwrap();
     fs::create_dir_all(data.join("signatures")).unwrap();
     fs::write(data.join("signatures/commit_sha"), LOCAL).unwrap();
-    let mut opts = SdkOptions::new(&data).with_signature_source(server.source());
-    if let Some(limits) = limits {
-        opts = opts.with_update_limits(limits);
-    }
-    let sdk = prx_sd_sdk::Sdk::open(opts).unwrap();
-    (tmp, sdk, data)
 }
 
 /// Every entry below `dir`: relative path to file contents, `None` for a
@@ -1316,14 +1329,86 @@ async fn nul_in_an_entry_name_is_corrupt() {
     assert!(matches!(result, Err(SdkError::Corrupt { .. })), "{result:?}");
 }
 
-/// Real root (run in the isolated root container, `--ignored`): root on a
-/// data directory owned by uid 1000, with the audit's planted
-/// `signatures/data.mdb` link, is refused before any request and nothing is
-/// created.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs root: run in the isolated root container"]
-async fn root_update_on_a_user_owned_data_directory_is_refused() {
+// ---------------------------------------------------------------------------
+// Real root (`--ignored`, run in the isolated root container)
+// ---------------------------------------------------------------------------
+
+/// Snake-case name of a trust failure, as the refusal's cause names it.
+fn reason_name(reason: prx_sd_safefs::error::SymlinkReason) -> String {
+    use prx_sd_safefs::error::SymlinkReason;
+    match reason {
+        SymlinkReason::UntrustedMount => "untrusted_mount".to_string(),
+        SymlinkReason::UntrustedOwner => "foreign_owner".to_string(),
+        SymlinkReason::WritableByOthers => "writable_by_others".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// A fresh directory (mode `0755`, owner 0) for one root test, created in
+/// `$PRX_SD_ROOT_TEST_DIR` or, when unset, in `/`; never under `/tmp`, whose
+/// sticky, world-writable directory fails the root rule. Fails loudly when
+/// the base's own chain does not pass the rule (a FUSE or `nosuid` root file
+/// system), so no test passes for the wrong reason.
+fn root_test_base() -> tempfile::TempDir {
     assert_eq!(nix::unistd::geteuid().as_raw(), 0, "run as root");
+    let parent = std::env::var_os("PRX_SD_ROOT_TEST_DIR").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let base = tempfile::Builder::new()
+        .prefix("prx-sd-root-test-")
+        .tempdir_in(&parent)
+        .unwrap();
+    std::os::unix::fs::chown(base.path(), Some(0), Some(0)).unwrap();
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = base.path().canonicalize().unwrap();
+    let walked = prx_sd_safefs::fsat::walk(&path, 0).unwrap();
+    let mut at = PathBuf::from("/");
+    let mut components = walked.physical.components().skip(1);
+    for (i, info) in walked.chain.iter().enumerate() {
+        if i > 0
+            && let Some(component) = components.next()
+        {
+            at.push(component);
+        }
+        if let Some(reason) = prx_sd_safefs::fsat::untrusted_reason(info.uid, info.mode, info.mount_trusted, 0) {
+            panic!(
+                "root test base {} is not a trusted chain for root: {} at {}",
+                path.display(),
+                reason_name(reason),
+                at.display()
+            );
+        }
+    }
+    base
+}
+
+/// Give every directory below and at `dir` mode `0755` and every file mode
+/// `0644` (links untouched), so the tree does not depend on the umask.
+fn normalise_modes(dir: &Path) {
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry.unwrap();
+        let mode = match entry.file_type() {
+            t if t.is_dir() => 0o755,
+            t if t.is_file() => 0o644,
+            _ => continue,
+        };
+        fs::set_permissions(entry.path(), fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+/// [`fixture`] in a fresh [`root_test_base`], every entry root's with modes
+/// `0755` and `0644`.
+fn root_fixture(server: &Server) -> (tempfile::TempDir, prx_sd_sdk::Sdk, PathBuf) {
+    let (base, sdk, data) = fixture_in(server, None, root_test_base());
+    normalise_modes(&data);
+    (base, sdk, data)
+}
+
+/// An SDK on `data_dir`, pointed at `server`.
+fn sdk_on(server: &Server, data_dir: &Path) -> prx_sd_sdk::Sdk {
+    prx_sd_sdk::Sdk::open(SdkOptions::new(data_dir).with_signature_source(server.source())).unwrap()
+}
+
+/// A server with the latest commit [`REMOTE`] and the valid archive.
+async fn valid_server() -> Server {
     let server = Server::start().await;
     server.set(
         "/commits",
@@ -1339,9 +1424,49 @@ async fn root_update_on_a_user_owned_data_directory_is_refused() {
             content_length: true,
         },
     );
-    let (tmp, sdk, data) = fixture(&server, None);
-    let target = tmp.path().canonicalize().unwrap().join("root-created-by-lmdb");
-    std::os::unix::fs::symlink(&target, data.join("signatures/data.mdb")).unwrap();
+    server
+}
+
+/// The result is `UntrustedDataDir` with `cause`, `owner` (when given) and
+/// the physical path `path`.
+fn assert_untrusted(result: &Result<UpdateOutcome, SdkError>, cause: DataDirCause, owner: Option<u32>, path: &Path) {
+    match result {
+        Err(SdkError::Refused {
+            reason:
+                Refusal::UntrustedDataDir {
+                    cause: got,
+                    owner: got_owner,
+                },
+            path: Some(got_path),
+        }) => {
+            assert_eq!(*got, cause, "{result:?}");
+            if let Some(owner) = owner {
+                assert_eq!(*got_owner, owner, "{result:?}");
+            }
+            assert_eq!(got_path.as_path(), path, "{result:?}");
+        }
+        other => panic!(
+            "expected untrusted_data_dir ({cause:?}) at {}, got {other:?}",
+            path.display()
+        ),
+    }
+}
+
+fn assert_no_hits(server: &Server) {
+    assert_eq!(server.hits("/commits"), 0);
+    assert_eq!(server.hits("/tarball.tar.gz"), 0);
+}
+
+/// Root on a data directory owned by uid 1000, with the audit's planted
+/// `signatures/data.mdb` link, is refused before any request and nothing is
+/// created.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_on_a_user_owned_data_directory_is_refused() {
+    let server = valid_server().await;
+    let (base, sdk, data) = root_fixture(&server);
+    let victim = base.path().canonicalize().unwrap().join("victim");
+    std::os::unix::fs::symlink(&victim, data.join("signatures/data.mdb")).unwrap();
     for entry in walkdir::WalkDir::new(&data) {
         let entry = entry.unwrap();
         std::os::unix::fs::lchown(entry.path(), Some(1000), Some(1000)).unwrap();
@@ -1349,35 +1474,19 @@ async fn root_update_on_a_user_owned_data_directory_is_refused() {
     let before = snapshot(&data);
 
     let (_events, result) = run(&sdk, install_req()).await;
-    assert_refused(&result, Refusal::ForeignOwnedDataDir { owner: 1000 });
-    assert_eq!(server.hits("/commits"), 0);
-    assert_eq!(server.hits("/tarball.tar.gz"), 0);
+    assert_untrusted(&result, DataDirCause::ForeignOwner, Some(1000), &data);
+    assert_no_hits(&server);
     assert_eq!(snapshot(&data), before);
-    assert!(!target.exists());
+    assert!(fs::symlink_metadata(&victim).is_err(), "the link target was created");
 }
 
-/// Real root (`--ignored`, root container): a leftover staging directory
-/// owned by another user is not removed by root's update.
+/// A leftover staging directory owned by another user is not removed by
+/// root's update.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root: run in the isolated root container"]
 async fn root_update_keeps_a_leftover_staging_directory_of_another_user() {
-    assert_eq!(nix::unistd::geteuid().as_raw(), 0, "run as root");
-    let server = Server::start().await;
-    server.set(
-        "/commits",
-        Reply::Body {
-            body: commits_json(REMOTE),
-            content_length: true,
-        },
-    );
-    server.set(
-        "/tarball.tar.gz",
-        Reply::Body {
-            body: valid_archive().gzip(),
-            content_length: true,
-        },
-    );
-    let (_tmp, sdk, data) = fixture(&server, None);
+    let server = valid_server().await;
+    let (_base, sdk, data) = root_fixture(&server);
     let foreign = data.join(".update-staging-foreign");
     fs::create_dir(&foreign).unwrap();
     fs::write(foreign.join("f"), b"x").unwrap();
@@ -1388,6 +1497,211 @@ async fn root_update_keeps_a_leftover_staging_directory_of_another_user() {
     run(&sdk, install_req()).await.1.unwrap();
     assert_eq!(fs::read(foreign.join("f")).unwrap(), b"x");
     assert!(!own.exists());
+}
+
+/// A root-owned, trusted tree is updated, and every entry the update
+/// creates is root's.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_on_a_root_owned_tree_installs_root_owned_files() {
+    use std::os::unix::fs::MetadataExt;
+    let server = valid_server().await;
+    let (_base, sdk, data) = root_fixture(&server);
+
+    let (_events, result) = run(&sdk, install_req()).await;
+    assert!(matches!(result, Ok(UpdateOutcome::Updated { .. })), "{result:?}");
+    for entry in walkdir::WalkDir::new(&data) {
+        let entry = entry.unwrap();
+        let meta = fs::symlink_metadata(entry.path()).unwrap();
+        assert_eq!(meta.uid(), 0, "{:?}", entry.path());
+    }
+    for dir in ["yara", "ioc", "signatures"] {
+        let meta = fs::symlink_metadata(data.join(dir)).unwrap();
+        assert!(meta.is_dir(), "{dir}");
+        assert_eq!(meta.mode() & 0o7777, 0o755, "{dir}");
+    }
+    let db = fs::symlink_metadata(data.join("signatures/data.mdb")).unwrap();
+    assert!(db.is_file());
+    assert_eq!(db.nlink(), 1);
+    assert_no_staging(&data);
+}
+
+/// A link in a root-owned directory below a user's directory leads to a
+/// root-owned tree: the physical chain decides, and the update writes only
+/// there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_through_a_trusted_link_below_a_user_directory_is_accepted() {
+    let server = valid_server().await;
+    let base = root_test_base();
+    let root = base.path().canonicalize().unwrap();
+    let data = root.join("real/data");
+    build_data_tree(&data);
+    normalise_modes(&root.join("real"));
+    fs::create_dir_all(root.join("u/sub")).unwrap();
+    normalise_modes(&root.join("u"));
+    std::os::unix::fs::chown(root.join("u"), Some(1000), Some(1000)).unwrap();
+    std::os::unix::fs::symlink(&data, root.join("u/sub/link")).unwrap();
+    let before = snapshot(&root.join("u"));
+
+    let sdk = sdk_on(&server, &root.join("u/sub/link"));
+    let (_events, result) = run(&sdk, install_req()).await;
+    assert!(matches!(result, Ok(UpdateOutcome::Updated { .. })), "{result:?}");
+    assert!(data.join("signatures/data.mdb").is_file());
+    assert_eq!(fs::read_to_string(data.join("signatures/commit_sha")).unwrap(), REMOTE);
+    assert_eq!(snapshot(&root.join("u")), before);
+}
+
+/// A root-owned data directory below a sticky, world-writable directory is
+/// refused: no sticky exception.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_under_a_sticky_directory_is_refused() {
+    let server = valid_server().await;
+    let base = root_test_base();
+    let root = base.path().canonicalize().unwrap();
+    let data = root.join("sticky/data");
+    build_data_tree(&data);
+    normalise_modes(&root.join("sticky"));
+    fs::set_permissions(root.join("sticky"), fs::Permissions::from_mode(0o1777)).unwrap();
+    let before = snapshot(&data);
+
+    let sdk = sdk_on(&server, &data);
+    let (_events, result) = run(&sdk, install_req()).await;
+    assert_untrusted(&result, DataDirCause::WritableByOthers, Some(0), &root.join("sticky"));
+    assert_no_hits(&server);
+    assert_eq!(snapshot(&data), before);
+}
+
+/// Unmounts a test mount when dropped; lazily, so a descriptor a failed
+/// test left open does not keep the mount.
+#[cfg(target_os = "linux")]
+struct Unmount(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for Unmount {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("umount").arg("-l").arg(&self.0).status();
+    }
+}
+
+/// A root-owned data tree on a `nosuid` tmpfs is refused: the mount's
+/// ownership claims are not believed. Needs `CAP_SYS_ADMIN`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_on_a_nosuid_mount_is_refused() {
+    let server = valid_server().await;
+    let base = root_test_base();
+    let root = base.path().canonicalize().unwrap();
+    let mnt = root.join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let status = std::process::Command::new("mount")
+        .args(["-t", "tmpfs", "-o", "nosuid,mode=0755", "tmpfs"])
+        .arg(&mnt)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mount failed: {status}");
+    let _unmount = Unmount(mnt.clone());
+    let data = mnt.join("data");
+    build_data_tree(&data);
+    normalise_modes(&data);
+    let before = snapshot(&data);
+
+    let sdk = sdk_on(&server, &data);
+    let (_events, result) = run(&sdk, install_req()).await;
+    assert_untrusted(&result, DataDirCause::UntrustedMount, None, &mnt);
+    assert_no_hits(&server);
+    assert_eq!(snapshot(&data), before);
+}
+
+/// `signatures/data.mdb` hard-linked to a root file elsewhere is refused
+/// before any request; the other file is unchanged.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_refuses_a_hard_linked_data_mdb() {
+    let server = valid_server().await;
+    let (base, sdk, data) = root_fixture(&server);
+    let victim = base.path().canonicalize().unwrap().join("victim");
+    fs::write(&victim, b"victim bytes").unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&victim, data.join("signatures/data.mdb")).unwrap();
+
+    let (_events, result) = run(&sdk, install_req()).await;
+    assert_untrusted(
+        &result,
+        DataDirCause::HardLinked,
+        Some(0),
+        &data.join("signatures/data.mdb"),
+    );
+    assert_no_hits(&server);
+    assert_eq!(fs::read(&victim).unwrap(), b"victim bytes");
+}
+
+/// A `signatures/data.mdb` owned by another user is refused before any
+/// request.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_refuses_a_user_owned_data_mdb() {
+    let server = valid_server().await;
+    let (_base, sdk, data) = root_fixture(&server);
+    let db = data.join("signatures/data.mdb");
+    fs::write(&db, b"").unwrap();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::chown(&db, Some(1000), Some(1000)).unwrap();
+    let before = snapshot(&data);
+
+    let (_events, result) = run(&sdk, install_req()).await;
+    assert_untrusted(&result, DataDirCause::ForeignOwner, Some(1000), &db);
+    assert_no_hits(&server);
+    assert_eq!(snapshot(&data), before);
+}
+
+/// Audit F-R3-4, as the user on the user's own tree: a planted
+/// `signatures/data.mdb` link is refused right before the database opens,
+/// naming the physical path; the link target is never created and nothing
+/// else changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn planted_data_mdb_symlink_is_refused_before_the_database_opens() {
+    let mut archive = Archive::new();
+    archive.dir(&format!("{ROOT}/hashes/")).file(
+        &format!("{ROOT}/hashes/list.txt"),
+        format!("{LISTED_HASH} Test.Listed\n").as_bytes(),
+    );
+    let server = Server::start().await;
+    server.set(
+        "/commits",
+        Reply::Body {
+            body: commits_json(REMOTE),
+            content_length: true,
+        },
+    );
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Body {
+            body: archive.gzip(),
+            content_length: true,
+        },
+    );
+    let (tmp, sdk, data) = fixture(&server, None);
+    let victim_dir = tmp.path().canonicalize().unwrap().join("victim");
+    fs::create_dir(&victim_dir).unwrap();
+    let victim = victim_dir.join("data.mdb");
+    std::os::unix::fs::symlink(&victim, data.join("signatures/data.mdb")).unwrap();
+    let before = snapshot(&data);
+
+    let (_events, result) = run(&sdk, install_req()).await;
+    match &result {
+        Err(SdkError::Refused {
+            reason: Refusal::Symlink,
+            path: Some(path),
+        }) => assert_eq!(path.as_path(), data.join("signatures/data.mdb").as_path()),
+        other => panic!("expected a symlink refusal for data.mdb, got {other:?}"),
+    }
+    assert_eq!(server.hits("/tarball.tar.gz"), 1);
+    assert!(fs::symlink_metadata(&victim).is_err(), "the link target was created");
+    assert_eq!(snapshot(&data), before, "commit_sha, yara/ or ioc/ changed");
+    assert_no_staging(&data);
 }
 
 // ---------------------------------------------------------------------------
@@ -1460,46 +1774,28 @@ async fn lock_file_that_is_a_directory_is_refused() {
     lock_refused(|lock, _| fs::create_dir(lock).unwrap(), Refusal::NotARegularFile).await;
 }
 
-/// Real root (`--ignored`, root container), the audit's round-2 attack 2: a
-/// root-owned data directory whose `signatures/` belongs to uid 1000 and
-/// holds a planted `data.mdb` link. Refused before any request; the link
-/// target is never created.
+/// The audit's round-2 attack 2: a root-owned data directory whose
+/// `signatures/` belongs to uid 1000 and holds a planted `data.mdb` link.
+/// Refused before any request; the link target is never created.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root: run in the isolated root container"]
 async fn root_update_with_a_user_owned_signatures_directory_is_refused() {
-    assert_eq!(nix::unistd::geteuid().as_raw(), 0, "run as root");
-    let server = Server::start().await;
-    server.set(
-        "/commits",
-        Reply::Body {
-            body: commits_json(REMOTE),
-            content_length: true,
-        },
-    );
-    server.set(
-        "/tarball.tar.gz",
-        Reply::Body {
-            body: valid_archive().gzip(),
-            content_length: true,
-        },
-    );
-    let (tmp, sdk, data) = fixture(&server, None);
-    let victim = tmp.path().canonicalize().unwrap().join("victim");
+    let server = valid_server().await;
+    let (base, sdk, data) = root_fixture(&server);
+    let victim = base.path().canonicalize().unwrap().join("victim");
     std::os::unix::fs::symlink(&victim, data.join("signatures/data.mdb")).unwrap();
     std::os::unix::fs::lchown(data.join("signatures/data.mdb"), Some(1000), Some(1000)).unwrap();
     std::os::unix::fs::lchown(data.join("signatures"), Some(1000), Some(1000)).unwrap();
     let before = snapshot(&data);
 
     let (_events, result) = run(&sdk, install_req()).await;
-    match &result {
-        Err(SdkError::Refused {
-            reason: Refusal::ForeignOwnedDataDir { owner: 1000 },
-            path: Some(path),
-        }) => assert_eq!(path.as_path(), data.join("signatures").as_path()),
-        other => panic!("expected ForeignOwnedDataDir for signatures/, got {other:?}"),
-    }
-    assert_eq!(server.hits("/commits"), 0);
-    assert_eq!(server.hits("/tarball.tar.gz"), 0);
+    assert_untrusted(
+        &result,
+        DataDirCause::ForeignOwner,
+        Some(1000),
+        &data.join("signatures"),
+    );
+    assert_no_hits(&server);
     assert_eq!(snapshot(&data), before);
     assert!(fs::symlink_metadata(&victim).is_err(), "the link target was created");
 }

@@ -52,13 +52,33 @@ pub enum Refusal {
     /// by the vault's single non-root owner (contract A1, A25); `path` is the
     /// vault directory.
     UntrustedVault,
-    /// Running as root, a directory on the data directory's path (from `/`
-    /// down to it, or to its nearest existing ancestor, plus `signatures/`,
-    /// `yara/` and `ioc/`) belongs to another user, `owner`, or is root's
-    /// but writable by group or others (`owner` 0; a sticky ancestor above a
-    /// root-owned entry is accepted). Root does not write into a tree
-    /// another user can change; the error's path is that directory.
-    ForeignOwnedDataDir { owner: u32 },
+    /// Running as root, an entry the signature update relies on is not
+    /// root's alone (contract A28): a directory of the data directory's
+    /// physical path (from `/` down to it, or to its nearest existing
+    /// ancestor), `signatures/`, `yara/` or `ioc/` is on an untrusted mount,
+    /// owned by another user or writable by group or others (no sticky
+    /// exception), or `signatures/data.mdb` or `signatures/lock.mdb` is owned
+    /// by another user, writable by group or others, or has other hard
+    /// links. `owner` is that entry's `st_uid` as reported; the error's path
+    /// is the entry's physical path.
+    UntrustedDataDir { cause: DataDirCause, owner: u32 },
+}
+
+/// Why an entry of the data directory is not trusted for a signature update
+/// as root ([`Refusal::UntrustedDataDir`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DataDirCause {
+    /// On a `nosuid`, FUSE or ownership-ignoring file system, whose ownership
+    /// claims are not believed.
+    UntrustedMount,
+    /// Owned by a user other than root.
+    ForeignOwner,
+    /// Writable by group or others (sticky directories included).
+    WritableByOthers,
+    /// A signature database file with more than one link.
+    HardLinked,
 }
 
 impl fmt::Display for Refusal {
@@ -76,15 +96,19 @@ impl fmt::Display for Refusal {
             Self::VaultFull => "the quarantine vault's file system is full",
             Self::TooLarge => "the file is too large to quarantine",
             Self::UntrustedVault => "the quarantine vault is not root's",
-            Self::ForeignOwnedDataDir { owner: 0 } => {
-                "running as root on a data directory path that other users can write"
-            }
-            Self::ForeignOwnedDataDir { owner } => {
-                return write!(
-                    f,
-                    "running as root on a data directory path that belongs to uid {owner}"
-                );
-            }
+            Self::UntrustedDataDir { cause, owner } => match cause {
+                DataDirCause::ForeignOwner => {
+                    return write!(
+                        f,
+                        "running as root on a data directory path that belongs to uid {owner}"
+                    );
+                }
+                DataDirCause::WritableByOthers => "running as root on a data directory path that other users can write",
+                DataDirCause::UntrustedMount => {
+                    "running as root on a data directory on a file system whose ownership is not trusted"
+                }
+                DataDirCause::HardLinked => "running as root, a signature database file has other hard links",
+            },
         })
     }
 }
@@ -358,10 +382,20 @@ mod tests {
         assert_eq!(serde_json::to_value(Refusal::HardLinked).unwrap(), "hard_linked");
         assert_eq!(serde_json::to_value(Refusal::VaultFull).unwrap(), "vault_full");
         assert_eq!(serde_json::to_value(Refusal::TooLarge).unwrap(), "too_large");
-        let foreign = Refusal::ForeignOwnedDataDir { owner: 1000 };
-        let json = serde_json::to_value(foreign).unwrap();
-        assert_eq!(json, serde_json::json!({"foreign_owned_data_dir": {"owner": 1000}}));
-        assert_eq!(serde_json::from_value::<Refusal>(json).unwrap(), foreign);
+        for (cause, name, owner) in [
+            (DataDirCause::UntrustedMount, "untrusted_mount", 1000),
+            (DataDirCause::ForeignOwner, "foreign_owner", 1000),
+            (DataDirCause::WritableByOthers, "writable_by_others", 0),
+            (DataDirCause::HardLinked, "hard_linked", 0),
+        ] {
+            let refusal = Refusal::UntrustedDataDir { cause, owner };
+            let json = serde_json::to_value(refusal).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"untrusted_data_dir": {"cause": name, "owner": owner}})
+            );
+            assert_eq!(serde_json::from_value::<Refusal>(json).unwrap(), refusal);
+        }
         assert_eq!(
             serde_json::to_value(Refusal::UntrustedVault).unwrap(),
             "untrusted_vault"
@@ -369,6 +403,27 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Operation::ModifyHostsFile).unwrap(),
             "modify_hosts_file"
+        );
+    }
+
+    #[test]
+    fn untrusted_data_dir_display_names_each_cause() {
+        let text = |cause, owner| Refusal::UntrustedDataDir { cause, owner }.to_string();
+        assert_eq!(
+            text(DataDirCause::ForeignOwner, 1000),
+            "running as root on a data directory path that belongs to uid 1000"
+        );
+        assert_eq!(
+            text(DataDirCause::WritableByOthers, 0),
+            "running as root on a data directory path that other users can write"
+        );
+        assert_eq!(
+            text(DataDirCause::UntrustedMount, 0),
+            "running as root on a data directory on a file system whose ownership is not trusted"
+        );
+        assert_eq!(
+            text(DataDirCause::HardLinked, 0),
+            "running as root, a signature database file has other hard links"
         );
     }
 }
