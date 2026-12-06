@@ -1,11 +1,13 @@
 use std::ffi::CString;
-use std::io::Read;
+use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -29,6 +31,8 @@ const FAN_OPEN_PERM: u64 = 0x0001_0000;
 const FAN_CLOSE_WRITE: u64 = 0x0000_0008;
 const FAN_ACCESS_PERM: u64 = 0x0002_0000;
 const FAN_OPEN_EXEC_PERM: u64 = 0x0004_0000;
+/// The kernel's event queue overflowed; such an event carries `FAN_NOFD`.
+const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
 
 const FAN_ALLOW: u32 = 0x01;
 const FAN_DENY: u32 = 0x02;
@@ -96,75 +100,91 @@ fn fd_to_path(fd: i32) -> Option<PathBuf> {
     std::fs::read_link(&link).ok()
 }
 
+/// At most one log line per interval for a repeated condition, with a count
+/// of the lines left out. Lock-free; a process-wide monotonic base.
+struct LogLimiter {
+    /// Milliseconds since `log_base()` of the last line written, plus one
+    /// (0: never).
+    last_ms: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+/// Interval of [`LogLimiter`].
+const LOG_INTERVAL_MS: u64 = 10_000;
+
+fn log_base() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(Instant::now)
+}
+
+impl LogLimiter {
+    const fn new() -> Self {
+        Self {
+            last_ms: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    /// `Some(lines left out since the last one)` when a line may be written
+    /// now, else `None` (and the line is counted as left out).
+    fn allow(&self) -> Option<u64> {
+        let now = u64::try_from(log_base().elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < LOG_INTERVAL_MS {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if self
+            .last_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(self.suppressed.swap(0, Ordering::Relaxed))
+    }
+}
+
+static RESPONSE_ERRORS: LogLimiter = LogLimiter::new();
+
 /// Send a permission response (allow/deny) for a fanotify event.
 ///
-/// Uses `poll` with a 5-second timeout to avoid blocking indefinitely
-/// when the kernel fanotify queue is under pressure.  On timeout the
-/// response defaults to ALLOW so legitimate processes are not blocked.
+/// One `write`, no poll (P002 batch 4g-F1 round 2, M3): a fanotify fd never
+/// reports `POLLOUT`, and a response write does not block. `EINTR` is retried
+/// once; `ENOENT` (the event was already answered, or its waiter was killed)
+/// is logged at debug; any other error at error level, at most once per 10 s.
 fn write_response(fanotify_fd: i32, event_fd: i32, allow: bool) {
     let resp = FanotifyResponse {
         fd: event_fd,
         response: if allow { FAN_ALLOW } else { FAN_DENY },
     };
-
-    // Poll for writability with a 5-second timeout.
-    let mut pfd = libc::pollfd {
-        fd: fanotify_fd,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: pfd is a stack-allocated pollfd with a valid fd from fanotify_init.
-    let poll_ret = unsafe { libc::poll(&raw mut pfd, 1, 5_000) };
-    if poll_ret < 0 {
-        let err = std::io::Error::last_os_error();
-        tracing::error!(event_fd, ?err, "fanotify write_response: poll failed");
-        // Attempt ALLOW as last resort to avoid blocking the process forever.
-        let fallback = FanotifyResponse {
-            fd: event_fd,
-            response: FAN_ALLOW,
-        };
-        // SAFETY: valid fanotify fd and valid repr(C) struct.
-        unsafe {
-            libc::write(
-                fanotify_fd,
-                (&raw const fallback).cast::<libc::c_void>(),
-                std::mem::size_of::<FanotifyResponse>(),
-            );
+    let len = std::mem::size_of::<FanotifyResponse>();
+    let mut retried = false;
+    loop {
+        // SAFETY: fanotify_fd is a valid fanotify fd. resp is a valid repr(C)
+        // struct and the pointer and size are correct for the duration of the
+        // write call.
+        let written = unsafe { libc::write(fanotify_fd, (&raw const resp).cast::<libc::c_void>(), len) };
+        if usize::try_from(written).is_ok_and(|n| n == len) {
+            return;
         }
-        return;
-    }
-    if poll_ret == 0 {
-        tracing::warn!(
-            event_fd,
-            "fanotify write_response: poll timed out (5s), defaulting to ALLOW"
-        );
-        let fallback = FanotifyResponse {
-            fd: event_fd,
-            response: FAN_ALLOW,
-        };
-        // SAFETY: valid fanotify fd and valid repr(C) struct.
-        unsafe {
-            libc::write(
-                fanotify_fd,
-                (&raw const fallback).cast::<libc::c_void>(),
-                std::mem::size_of::<FanotifyResponse>(),
-            );
-        }
-        return;
-    }
-
-    // SAFETY: fanotify_fd is a valid fanotify fd. resp is a valid repr(C) struct
-    // and the pointer and size are correct for the duration of the write call.
-    let written = unsafe {
-        libc::write(
-            fanotify_fd,
-            (&raw const resp).cast::<libc::c_void>(),
-            std::mem::size_of::<FanotifyResponse>(),
-        )
-    };
-    if written < 0 {
         let err = std::io::Error::last_os_error();
-        tracing::error!(event_fd, ?err, "fanotify write_response: write failed");
+        match err.raw_os_error() {
+            Some(libc::EINTR) if !retried => retried = true,
+            Some(libc::ENOENT) => {
+                tracing::debug!(event_fd, "fanotify response: event no longer pending");
+                return;
+            }
+            _ => {
+                if let Some(suppressed) = RESPONSE_ERRORS.allow() {
+                    tracing::error!(event_fd, error = %err, suppressed, "fanotify response write failed");
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -190,15 +210,14 @@ fn process_fanotify_event(
     if is_exec_perm {
         // FAN_OPEN_EXEC_PERM: pre-execution blocking path.
         // Perform synchronous hash check if a checker is available.
-        let allow = hash_checker.is_none_or(|checker| {
-            let malicious = hash_file_from_fd(meta.fd).is_some_and(|digest| checker(&digest));
-            if malicious {
-                tracing::warn!("BLOCKED execution of malicious file: {} (pid={})", path.display(), pid,);
-            }
-            !malicious
-        });
+        let allow =
+            hash_checker.is_none_or(|checker| !hash_file_from_fd(meta.fd).is_some_and(|digest| checker(&digest)));
 
+        // Answer first: a stalled journal must not delay the response.
         write_response(fanotify_fd, meta.fd, allow);
+        if !allow {
+            tracing::warn!("BLOCKED execution of malicious file: {} (pid={})", path.display(), pid);
+        }
 
         let event = FileEvent::Execute { path, pid };
         let _ = tx.try_send(event);
@@ -226,6 +245,12 @@ fn process_fanotify_event(
 ///
 /// Used by the fanotify event loop to perform a synchronous
 /// fast-path check before allowing an execution to proceed.
+///
+/// Contract (P002 batch 4g-F1 round 2, rule S1): it runs on the fanotify
+/// reader thread, the only thread that answers permission events, so it must
+/// not open or execute files and must not wait on other service threads. An
+/// open would raise a permission event that only this thread can answer. Open
+/// what it reads (the signature database) before the monitor starts.
 pub type HashChecker = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 /// Fault the reader loop acts on at its next iteration. Tests only (feature
@@ -237,6 +262,10 @@ pub enum ReaderFault {
     ReadError,
     /// Panic inside the reader thread.
     Panic,
+    /// At the next permission event raised by this process, sleep forever:
+    /// do not answer it and keep the stamp (a wedge, not a death). The `sd`
+    /// binary of a test build arms it with `PRX_SD_TEST_READER_FAULT=hang`.
+    Hang,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -244,11 +273,13 @@ impl ReaderFault {
     const NONE: u8 = 0;
     const READ_ERROR: u8 = 1;
     const PANIC: u8 = 2;
+    const HANG: u8 = 3;
 
     const fn code(self) -> u8 {
         match self {
             Self::ReadError => Self::READ_ERROR,
             Self::Panic => Self::PANIC,
+            Self::Hang => Self::HANG,
         }
     }
 }
@@ -264,15 +295,33 @@ struct ReaderContext {
 /// Act on an injected fault: `true` means leave the loop as on a read error.
 #[cfg(feature = "test-hooks")]
 fn take_injected_fault(fault: &AtomicU8) -> bool {
-    match fault.swap(ReaderFault::NONE, Ordering::AcqRel) {
-        ReaderFault::READ_ERROR => {
-            tracing::error!("fanotify read error: injected fault");
-            true
+    let code = fault.load(Ordering::Acquire);
+    if !matches!(code, ReaderFault::READ_ERROR | ReaderFault::PANIC)
+        || fault
+            .compare_exchange(code, ReaderFault::NONE, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return false;
+    }
+    if code == ReaderFault::READ_ERROR {
+        tracing::error!("fanotify read error: injected fault");
+        return true;
+    }
+    // A test asked for a panic in the reader thread.
+    #[allow(clippy::panic)]
+    {
+        panic!("fanotify reader: injected panic")
+    }
+}
+
+/// The `Hang` fault: never returns, never drops the stamp.
+#[cfg(feature = "test-hooks")]
+fn hang_if_injected(fault: &AtomicU8) {
+    if fault.load(Ordering::Acquire) == ReaderFault::HANG {
+        tracing::error!("fanotify reader: injected hang");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
         }
-        // A test asked for a panic in the reader thread.
-        #[allow(clippy::panic)]
-        ReaderFault::PANIC => panic!("fanotify reader: injected panic"),
-        _ => false,
     }
 }
 
@@ -360,11 +409,69 @@ impl FanotifyMonitor {
     }
 }
 
-/// The reader loop. Stamps the source on every iteration, the idle `EAGAIN`
-/// path included, so an idle reader stays fresh; during an exec hash it does
-/// not stamp until the hash ends.
+/// One event of a batch read from the fanotify fd.
+fn event_at(buf: &[u8], offset: usize, total: usize) -> Option<FanotifyEventMetadata> {
+    if offset + FAN_EVENT_METADATA_LEN > total || total > buf.len() {
+        return None;
+    }
+    // SAFETY: offset + FAN_EVENT_METADATA_LEN <= total <= buf.len(), so the
+    // read stays inside buf. read_unaligned because the byte buffer's natural
+    // alignment is 1 while FanotifyEventMetadata contains u64 fields.
+    let meta = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<FanotifyEventMetadata>()) };
+    if meta.vers != FANOTIFY_METADATA_VERSION {
+        tracing::warn!("unexpected fanotify metadata version: {}", meta.vers);
+        return None;
+    }
+    let event_len = meta.event_len as usize;
+    if event_len < FAN_EVENT_METADATA_LEN || offset + event_len > total {
+        return None;
+    }
+    Some(meta)
+}
+
+/// The events of one batch, in order.
+fn events(buf: &[u8], total: usize) -> impl Iterator<Item = FanotifyEventMetadata> + '_ {
+    let mut offset = 0usize;
+    std::iter::from_fn(move || {
+        let meta = event_at(buf, offset, total)?;
+        offset += meta.event_len as usize;
+        Some(meta)
+    })
+}
+
+const fn is_permission(mask: u64) -> bool {
+    mask & (FAN_OPEN_PERM | FAN_ACCESS_PERM | FAN_OPEN_EXEC_PERM) != 0
+}
+
+/// Close the fd of an event exactly once.
+fn close_event_fd(fd: i32) {
+    // SAFETY: fd is a valid fd provided by the kernel via fanotify for this
+    // event, and every caller closes it exactly once.
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+static OVERFLOW_WARNINGS: LogLimiter = LogLimiter::new();
+
+/// The reader loop.
+///
+/// After each `read` (P002 batch 4g-F1 round 2):
+/// - a pre-pass answers every permission event raised by this process
+///   (`meta.pid` is the thread-group id) with ALLOW, closes its fd and emits
+///   nothing (rule S2): the service's own opens never wait behind other
+///   events and are never scanned again;
+/// - a second pass handles the other events in order and stamps the source
+///   before each one (M4), so the largest healthy gap is one exec hash plus
+///   one response. Queue overflows are counted and warned about at most once
+///   per 10 s; they are not a liveness failure.
+///
+/// The source is also stamped on every iteration, the idle `EAGAIN` path
+/// included. The reader opens no file (rule S1).
 fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &ReaderContext, stamp: &SourceStamp) {
     let mut buf = vec![0u8; 4096 * FAN_EVENT_METADATA_LEN];
+    let own_pid = std::process::id();
+    let mut overflows: u64 = 0;
 
     while context.running.load(Ordering::Relaxed) {
         stamp.stamp();
@@ -390,56 +497,47 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
             tracing::error!("fanotify read error: {}", std::io::Error::last_os_error());
             break;
         }
-
-        let mut offset = 0usize;
         let total = bytes_read.cast_unsigned();
 
-        while offset + FAN_EVENT_METADATA_LEN <= total {
-            // SAFETY: We verified offset + FAN_EVENT_METADATA_LEN <= total,
-            // so the pointer is within the buf bounds. We use
-            // read_unaligned because the buffer is a byte array whose
-            // natural alignment is 1, while FanotifyEventMetadata
-            // contains u64 fields requiring 8-byte alignment. The
-            // kernel typically returns aligned event_len values, but
-            // we do not rely on that assumption.
-            let meta = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<FanotifyEventMetadata>()) };
-
-            if meta.vers != FANOTIFY_METADATA_VERSION {
-                tracing::warn!("unexpected fanotify metadata version: {}", meta.vers);
-                break;
+        // Pre-pass: own-process events first.
+        for meta in events(&buf, total).filter(|m| m.fd >= 0 && m.pid.cast_unsigned() == own_pid) {
+            if is_permission(meta.mask) {
+                #[cfg(feature = "test-hooks")]
+                hang_if_injected(&context.fault);
+                write_response(fanotify_fd, meta.fd, true);
             }
+            close_event_fd(meta.fd);
+        }
 
-            let event_len = meta.event_len as usize;
-            if event_len < FAN_EVENT_METADATA_LEN || offset + event_len > total {
-                break;
-            }
-
-            // Process the event.
-            if meta.fd >= 0 {
-                let pid = meta.pid.cast_unsigned();
-                let mask = meta.mask;
-                let is_exec_perm = (mask & FAN_OPEN_EXEC_PERM) != 0;
-                let is_perm = (mask & FAN_OPEN_PERM) != 0 || (mask & FAN_ACCESS_PERM) != 0 || is_exec_perm;
-
-                process_fanotify_event(
-                    fanotify_fd,
-                    &meta,
-                    pid,
-                    mask,
-                    is_exec_perm,
-                    is_perm,
-                    context.hash_checker.as_ref(),
-                    tx,
-                );
-
-                // SAFETY: meta.fd is a valid fd provided by the kernel
-                // via fanotify for this event. We close it exactly once.
-                unsafe {
-                    libc::close(meta.fd);
+        // Second pass: everything else, one stamp per event.
+        for meta in events(&buf, total) {
+            stamp.stamp();
+            if meta.mask & FAN_Q_OVERFLOW != 0 {
+                overflows = overflows.saturating_add(1);
+                if let Some(suppressed) = OVERFLOW_WARNINGS.allow() {
+                    tracing::warn!(
+                        overflows,
+                        suppressed,
+                        "fanotify event queue overflowed; the kernel allowed events it could not queue"
+                    );
                 }
             }
-
-            offset += event_len;
+            if meta.fd < 0 || meta.pid.cast_unsigned() == own_pid {
+                continue;
+            }
+            let mask = meta.mask;
+            let is_exec_perm = (mask & FAN_OPEN_EXEC_PERM) != 0;
+            process_fanotify_event(
+                fanotify_fd,
+                &meta,
+                meta.pid.cast_unsigned(),
+                mask,
+                is_exec_perm,
+                is_permission(mask),
+                context.hash_checker.as_ref(),
+                tx,
+            );
+            close_event_fd(meta.fd);
         }
     }
 }
@@ -468,6 +566,12 @@ impl FileSystemMonitor for FanotifyMonitor {
 
         self.fanotify_fd = Some(fd);
         self.running.store(true, Ordering::Release);
+
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("PRX_SD_TEST_READER_FAULT").is_some_and(|v| v == "hang") {
+            self.fault.store(ReaderFault::HANG, Ordering::Release);
+            tracing::warn!("fanotify reader: test hook armed (hang)");
+        }
 
         let context = ReaderContext {
             running: self.running.clone(),
@@ -528,23 +632,30 @@ impl Default for FanotifyMonitor {
     }
 }
 
-/// Compute the SHA-256 hash of a file given its fd (via `/proc/self/fd/{fd}`).
+/// Compute the SHA-256 hash of the file behind an event fd.
 ///
-/// Returns `None` if the file cannot be read, exceeds 128 MiB, or takes
-/// longer than 5 seconds (e.g. file on a stalled network mount).
+/// Reads the event fd itself through a `dup` with `pread` from offset 0, and
+/// never reopens the file (P002 batch 4g-F1 round 2, M2): a reopen through
+/// `/proc/self/fd` raises a permission event that only the calling reader
+/// thread could answer. The event fd carries `FMODE_NONOTIFY`, so its reads
+/// raise nothing. Returns `None` if the file cannot be read, exceeds
+/// 128 MiB, or takes longer than 5 seconds (e.g. a stalled network mount).
 fn hash_file_from_fd(fd: i32) -> Option<[u8; 32]> {
     const MAX_HASH_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
     const HASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-    let proc_path = format!("/proc/self/fd/{fd}");
-    let mut file = std::fs::File::open(&proc_path).ok()?;
+    // SAFETY: fd is the event fd the kernel handed over for this event; the
+    // caller keeps it open until the event is processed, which outlives this
+    // borrow. try_clone_to_owned duplicates it (F_DUPFD_CLOEXEC), so the
+    // event fd itself is never closed here.
+    let file = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().ok()?);
     let mut hasher = Sha256::new();
     let mut read_buf = [0u8; 8192];
-    let deadline = std::time::Instant::now() + HASH_TIMEOUT;
+    let deadline = Instant::now() + HASH_TIMEOUT;
     let mut total_read: u64 = 0;
 
     loop {
-        if std::time::Instant::now() > deadline {
+        if Instant::now() > deadline {
             tracing::warn!(fd, "hash_file_from_fd: timed out after 5s");
             return None;
         }
@@ -552,12 +663,12 @@ fn hash_file_from_fd(fd: i32) -> Option<[u8; 32]> {
             tracing::warn!(fd, total_read, "hash_file_from_fd: exceeded 128 MiB limit");
             return None;
         }
-        let n = file.read(&mut read_buf).ok()?;
+        let n = file.read_at(&mut read_buf, total_read).ok()?;
         if n == 0 {
             break;
         }
         total_read += n as u64;
-        // n is bounded by read_buf.len() (8192) from the read() call above.
+        // n is bounded by read_buf.len() (8192) from the read_at() call above.
         if let Some(slice) = read_buf.get(..n) {
             hasher.update(slice);
         }

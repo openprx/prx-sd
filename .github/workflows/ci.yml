@@ -134,6 +134,14 @@ jobs:
             out=$(cargo tree --locked --target all -p "$p" -e features,normal,build) || exit 1
             if printf '%s\n' "$out" | grep -q 'prx-sd-realtime feature "test-hooks"'; then echo "prx-sd-realtime test-hooks in $p"; exit 1; fi
           done
+          # P002 batch 4g-F1 audit F2: the same three checks with every
+          # non-default feature of the binaries on (for example `ebpf`).
+          for p in sd prx-sd-tui; do
+            out=$(cargo tree --locked --target all -p "$p" --all-features -e features,normal,build) || exit 1
+            for hooked in prx-sd-safefs prx-sd-sdk prx-sd-realtime; do
+              if printf '%s\n' "$out" | grep -q "$hooked feature \"test-hooks\""; then echo "$hooked test-hooks in $p (all features)"; exit 1; fi
+            done
+          done
 
       - name: Check compilation
         run: cargo check --workspace

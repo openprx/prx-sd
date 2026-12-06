@@ -455,19 +455,22 @@ pub async fn run(
     // (P002 batch 4g): root only. The guard stamps the heartbeat from the
     // loop below and ends the daemon when the watcher dies (4g-F1); the eBPF
     // sidecar is watched as well, fatal only without --ebpf-fail-open.
-    #[allow(unused_mut)] // mutated only with the eBPF sidecar
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    let sidecar = _ebpf_handle
+        .as_ref()
+        .map(|handle| ("ebpf", handle.pipeline.liveness(), !ebpf_fail_open));
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    let sidecar = None;
     let mut guard = ServiceGuard::start(
         data_dir,
         realtime::watched_count(&paths),
         prx_sd_sdk::BeaconBackend::Notify,
         source,
         Some(pid_file_path(data_dir)),
+        sidecar,
     )
-    .await;
-    #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    if let Some(handle) = &_ebpf_handle {
-        guard.watch_sidecar("ebpf", handle.pipeline.liveness(), !ebpf_fail_open);
-    }
+    .await
+    .inspect_err(|_| remove_pid_file(data_dir))?;
     let shutdown = super::realtime::shutdown_signal();
     tokio::pin!(shutdown);
 

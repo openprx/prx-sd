@@ -10,10 +10,13 @@
 #![cfg(all(target_os = "linux", feature = "test-hooks"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use prx_sd_realtime::FileSystemMonitor;
-use prx_sd_realtime::linux::{FanotifyMonitor, ReaderFault};
+use prx_sd_realtime::linux::{FanotifyMonitor, HashChecker, ReaderFault};
 use prx_sd_realtime::liveness::SourceLiveness;
 
 const DEAD_WITHIN: Duration = Duration::from_secs(1);
@@ -89,4 +92,223 @@ async fn root_fanotify_drop_after_reader_death_releases_opens() {
         .recv_timeout(DEAD_WITHIN)
         .expect("an open on the marked mount still hangs after the drop");
     assert!(opened);
+}
+
+// ── Round 2: no self-wait, prompt answers, per-event stamps ──────────────────
+
+/// Samples `liveness.age_ms()` every 5 ms until dropped; the maximum seen.
+struct AgeSampler {
+    stop: Arc<AtomicBool>,
+    max: Arc<AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AgeSampler {
+    fn start(liveness: &SourceLiveness) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let max = Arc::new(AtomicU64::new(0));
+        let (s, m, l) = (Arc::clone(&stop), Arc::clone(&max), liveness.clone());
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                if let Some(age) = l.age_ms() {
+                    m.fetch_max(age, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self {
+            stop,
+            max,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+        self.max.load(Ordering::SeqCst)
+    }
+}
+
+/// `cat path` in a child process (not this process, so not "own"); its
+/// wall time.
+fn timed_cat(path: &Path) -> Duration {
+    let started = Instant::now();
+    let status = std::process::Command::new("cat")
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    started.elapsed()
+}
+
+/// A copy of `/bin/true` on the marked mount, made executable.
+fn exec_copy(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join("true-copy");
+    std::fs::copy("/bin/true", &path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+async fn started_with(dir: &Path, checker: HashChecker) -> (FanotifyMonitor, SourceLiveness) {
+    let mut monitor = FanotifyMonitor::with_hash_checker(4096, checker);
+    monitor
+        .start(&[dir.to_path_buf()])
+        .await
+        .expect("fanotify start (root needed)");
+    let liveness = monitor.liveness().expect("liveness after start");
+    (monitor, liveness)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify; run in the root container"]
+async fn root_fanotify_open_answered_within_100ms() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("plain.txt");
+    std::fs::write(&file, b"inert").unwrap();
+    let (mut monitor, liveness) = started(dir.path()).await;
+    let sampler = AgeSampler::start(&liveness);
+
+    for i in 0..20 {
+        let took = timed_cat(&file);
+        assert!(took < Duration::from_millis(100), "sequential open {i} took {took:?}");
+    }
+    let file = Arc::new(file);
+    let handles: Vec<_> = (0..10)
+        .map(|_| {
+            let file = Arc::clone(&file);
+            std::thread::spawn(move || timed_cat(&file))
+        })
+        .collect();
+    for (i, h) in handles.into_iter().enumerate() {
+        let took = h.join().unwrap();
+        assert!(took < Duration::from_millis(100), "concurrent open {i} took {took:?}");
+    }
+    let max_age = sampler.finish();
+    assert!(max_age < 1000, "max source age {max_age} ms");
+    assert!(!liveness.is_dead());
+    monitor.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify; run in the root container"]
+async fn root_fanotify_block_exec_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = exec_copy(dir.path());
+    let (mut monitor, liveness) = started_with(dir.path(), Arc::new(|_: &[u8]| false)).await;
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = program.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::process::Command::new(&p).status().map(|s| s.success()));
+    });
+    let ran = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the exec did not complete within 1 s");
+    assert!(ran.unwrap(), "the exec did not exit 0");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!liveness.is_dead());
+    monitor.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify; run in the root container"]
+async fn root_fanotify_block_denies_exec_of_listed_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = exec_copy(dir.path());
+    let (mut monitor, liveness) = started_with(dir.path(), Arc::new(|_: &[u8]| true)).await;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = program.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::process::Command::new(&p).status().map_err(|e| e.raw_os_error()));
+    });
+    let result = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the exec was not answered within 1 s");
+    assert_eq!(
+        result.err(),
+        Some(Some(libc_eperm())),
+        "the exec was not denied with EPERM"
+    );
+    assert!(!liveness.is_dead());
+    monitor.stop().await.unwrap();
+}
+
+const fn libc_eperm() -> i32 {
+    1
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify; run in the root container"]
+async fn root_fanotify_exec_burst_stamps_per_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = Arc::new(exec_copy(dir.path()));
+    let checker: HashChecker = Arc::new(|_: &[u8]| {
+        std::thread::sleep(Duration::from_millis(50));
+        false
+    });
+    let (mut monitor, liveness) = started_with(dir.path(), checker).await;
+    let sampler = AgeSampler::start(&liveness);
+    let started = Instant::now();
+    let handles: Vec<_> = (0..100)
+        .map(|_| {
+            let p = Arc::clone(&program);
+            std::thread::spawn(move || std::process::Command::new(&*p).status().map(|s| s.success()))
+        })
+        .collect();
+    for h in handles {
+        assert!(h.join().unwrap().unwrap(), "an exec failed");
+    }
+    let elapsed = started.elapsed();
+    let max_age = sampler.finish();
+    assert!(elapsed < Duration::from_secs(15), "100 execs took {elapsed:?}");
+    assert!(max_age < 1000, "max source age {max_age} ms during the burst");
+    monitor.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify; run in the root container"]
+async fn fanotify_skips_own_pid_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("own.txt");
+    let child = dir.path().join("child.txt");
+    std::fs::write(&own, b"inert").unwrap();
+    std::fs::write(&child, b"inert").unwrap();
+    let (mut monitor, _liveness) = started(dir.path()).await;
+
+    // Our own open: answered at once, not emitted.
+    let started = Instant::now();
+    drop(std::fs::File::open(&own).unwrap());
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "own open took {:?}",
+        started.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let rx = monitor.event_receiver_mut();
+    while let Ok(event) = rx.try_recv() {
+        assert_ne!(
+            event.path(),
+            own.as_path(),
+            "an own-process event was emitted: {event:?}"
+        );
+    }
+
+    // A child's open is emitted.
+    timed_cat(&child);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut seen = false;
+    while Instant::now() < deadline && !seen {
+        match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            Ok(Some(event)) => seen = event.path() == child.as_path(),
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    assert!(seen, "the child's open was not emitted");
+    monitor.stop().await.unwrap();
 }

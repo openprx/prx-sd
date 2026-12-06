@@ -213,6 +213,9 @@ pub(super) enum SourceFailure {
     /// An idle-stamping source has not stamped for longer than the wedge
     /// bound.
     Wedged { age_ms: u64 },
+    /// The service loop has not stamped for longer than the bound, outside a
+    /// hold (seen only by the watchdog, P002 batch 4g-F1 round 2).
+    LoopStalled { age_ms: u64 },
 }
 
 impl std::fmt::Display for SourceFailure {
@@ -221,6 +224,7 @@ impl std::fmt::Display for SourceFailure {
             Self::Dead => f.write_str("the monitoring source stopped"),
             Self::ChannelClosed => f.write_str("the event channel of the monitoring source closed"),
             Self::Wedged { age_ms } => write!(f, "the monitoring source has not answered for {age_ms} ms"),
+            Self::LoopStalled { age_ms } => write!(f, "the service loop has not run for {age_ms} ms"),
         }
     }
 }
@@ -248,6 +252,12 @@ pub(super) struct ServiceGuard {
     /// Back end named in the failure log.
     backend: &'static str,
     sidecar: Option<Sidecar>,
+    /// What the exit path removes, prepared at start (Unix).
+    #[cfg(unix)]
+    plan: std::sync::Arc<super::watchdog::ExitPlan>,
+    /// The independent watchdog thread; disarmed when the guard drops.
+    #[cfg(unix)]
+    watchdog: Option<super::watchdog::Watchdog>,
 }
 
 /// Resolves when `source` dies; never without a source.
@@ -284,31 +294,101 @@ impl ServiceGuard {
             pid_file,
             backend: backend.as_str(),
             sidecar: None,
+            #[cfg(unix)]
+            plan: std::sync::Arc::new(super::watchdog::ExitPlan {
+                backend: backend.as_str(),
+                socket: None,
+                pid_file: None,
+            }),
+            #[cfg(unix)]
+            watchdog: None,
         }
     }
 
     /// Start the status socket for `source` ([`start_beacon`]) and guard it.
+    /// `sidecar` is `(name, liveness, fatal)` (the daemon's eBPF sidecar).
+    /// On Unix the watchdog thread starts once the beacon has bound; if it
+    /// cannot be spawned, the beacon is dropped and the start fails.
     pub(super) async fn start(
         data_dir: &Path,
         watching: u32,
         backend: BeaconBackend,
         source: SourceLiveness,
         pid_file: Option<PathBuf>,
-    ) -> Self {
+        sidecar: Option<(&'static str, SourceLiveness, bool)>,
+    ) -> Result<Self> {
         let (heartbeat, beacon) = start_beacon(data_dir, watching, backend, source.clone()).await;
-        Self::new(
+        let mut guard = Self::new(
             heartbeat,
             Some(source),
             beacon,
             backend,
             pid_file,
             GuardLimits::default(),
-        )
+        );
+        if let Some((name, liveness, fatal)) = &sidecar {
+            guard.sidecar = Some(Sidecar {
+                name,
+                liveness: liveness.clone(),
+                fatal: *fatal,
+            });
+        }
+        #[cfg(unix)]
+        guard.arm_watchdog(sidecar)?;
+        #[cfg(not(unix))]
+        let _ = sidecar;
+        Ok(guard)
     }
 
-    /// Also watch a second source; its failure ends the service only when
-    /// `fatal`, else it is logged once and no longer watched.
-    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+    /// Prepare the exit plan and spawn the watchdog thread.
+    #[cfg(unix)]
+    fn arm_watchdog(&mut self, sidecar: Option<(&'static str, SourceLiveness, bool)>) -> Result<()> {
+        use super::watchdog::{ExitPlan, WatchView, WatchdogLimits, spawn_watchdog, terminate_on_failure};
+        use prx_sd_realtime::failsafe::ExitUnlink;
+        let Some(source) = self.source.clone() else {
+            return Ok(());
+        };
+        let socket = self.beacon.as_ref().and_then(|beacon| match beacon.exit_unlink() {
+            Ok(unlink) => Some(unlink),
+            Err(e) => {
+                tracing::warn!(error = %e, "status socket cannot be prepared for removal on exit");
+                None
+            }
+        });
+        let pid_file = self.pid_file.as_deref().and_then(|path| match ExitUnlink::new(path) {
+            Ok(unlink) => Some(unlink),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "PID file cannot be prepared for removal on exit");
+                None
+            }
+        });
+        let plan = std::sync::Arc::new(ExitPlan {
+            backend: self.backend,
+            socket,
+            pid_file,
+        });
+        let view = WatchView::new(self.heartbeat.clone(), source, sidecar);
+        match spawn_watchdog(
+            view,
+            std::sync::Arc::clone(&plan),
+            WatchdogLimits::default(),
+            terminate_on_failure,
+        ) {
+            Ok(watchdog) => {
+                self.plan = plan;
+                self.watchdog = Some(watchdog);
+                Ok(())
+            }
+            Err(e) => {
+                drop(self.beacon.take());
+                Err(anyhow::Error::new(e).context("failed to start the service watchdog thread"))
+            }
+        }
+    }
+
+    /// Also watch a second source in the loop; its failure ends the service
+    /// only when `fatal`, else it is logged once and no longer watched.
+    #[cfg(test)]
     pub(super) fn watch_sidecar(&mut self, name: &'static str, liveness: SourceLiveness, fatal: bool) {
         self.sidecar = Some(Sidecar { name, liveness, fatal });
     }
@@ -392,14 +472,26 @@ impl ServiceGuard {
 /// [`ServiceGuard::fail`], then end the process with [`EXIT_SOURCE_FAILED`]
 /// without unwinding: no join on a possibly wedged reader thread is
 /// attempted, and the exit closes the fanotify fd (releasing every held
-/// permission event) and detaches the BPF programs.
+/// permission event) and detaches the BPF programs. On Unix the exit is the
+/// watchdog's own [`super::watchdog::terminate`] (`_exit`, no stdio flush,
+/// no `eprintln!` that could panic on a closed stderr).
 pub(super) fn exit_on_source_failure(mut guard: ServiceGuard, reason: SourceFailure) -> ! {
     guard.fail(reason);
-    eprintln!(
-        "error: {} back end: {reason}; exiting with status {EXIT_SOURCE_FAILED}",
-        guard.backend
-    );
-    std::process::exit(EXIT_SOURCE_FAILED)
+    #[cfg(unix)]
+    {
+        let plan = std::sync::Arc::clone(&guard.plan);
+        super::watchdog::terminate(&plan, guard.backend, reason)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "error: {} back end: {reason}; exiting with status {EXIT_SOURCE_FAILED}",
+            guard.backend
+        );
+        std::process::exit(EXIT_SOURCE_FAILED)
+    }
 }
 
 /// Convert a `notify::Event` into zero or more [`FileEvent`]s.
@@ -527,6 +619,18 @@ fn block_if_permitted(block_mode: bool, result: &prx_sd_core::ScanResult, path: 
     true
 }
 
+/// Back ends `--backend auto` tries, in order (P002 batch 4g-F1 round 2,
+/// audit F3): eBPF first only with a policy, because without one it neither
+/// scans nor acts (and reports `watching: 0`); otherwise fanotify first.
+/// Notify is always last.
+pub(super) const fn auto_backend_order(has_policy: bool) -> &'static [MonitorBackend] {
+    if has_policy {
+        &[MonitorBackend::Ebpf, MonitorBackend::Fanotify, MonitorBackend::Notify]
+    } else {
+        &[MonitorBackend::Fanotify, MonitorBackend::Ebpf, MonitorBackend::Notify]
+    }
+}
+
 pub async fn run(
     paths: Vec<PathBuf>,
     block_mode: bool,
@@ -543,40 +647,49 @@ pub async fn run(
     // logged with the path and the reason, and monitoring continues.
     super::check_vault_at_start(data_dir);
 
-    // ── eBPF backend (Linux only) ─────────────────────────────────────
-    #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    if matches!(backend, MonitorBackend::Ebpf | MonitorBackend::Auto) {
-        if let Some(result) = try_ebpf_monitor(&backend, ebpf_policy.as_deref(), data_dir).await {
-            return result;
-        }
-        // Auto mode: eBPF unavailable, fall through to fanotify backend.
-    }
-
-    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
-    if matches!(backend, MonitorBackend::Ebpf) {
-        anyhow::bail!(
-            "eBPF backend not available. Compile with --features ebpf on Linux, \
-             or use --backend auto"
-        );
-    }
-
-    // ── fanotify backend (Linux only, pre-execution blocking) ─────────
-    #[cfg(target_os = "linux")]
-    if matches!(backend, MonitorBackend::Fanotify | MonitorBackend::Auto) {
-        match try_fanotify_monitor(&paths, block_mode, data_dir).await {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                if matches!(backend, MonitorBackend::Fanotify) {
-                    return Err(e.context("fanotify backend failed (requires CAP_SYS_ADMIN)"));
+    // Try the back ends in order; `--backend auto` falls through to the next
+    // one when a back end is unavailable, an explicit back end fails.
+    let order = match backend {
+        MonitorBackend::Auto => auto_backend_order(ebpf_policy.is_some()),
+        MonitorBackend::Ebpf => &[MonitorBackend::Ebpf],
+        MonitorBackend::Fanotify => &[MonitorBackend::Fanotify],
+        MonitorBackend::Notify => &[MonitorBackend::Notify],
+    };
+    for step in order {
+        match step {
+            // ── eBPF backend (Linux only) ─────────────────────────────
+            MonitorBackend::Ebpf => {
+                #[cfg(all(target_os = "linux", feature = "ebpf"))]
+                if let Some(result) = try_ebpf_monitor(&backend, ebpf_policy.as_deref(), data_dir).await {
+                    return result;
                 }
-                tracing::info!("fanotify unavailable ({e:#}), falling back to notify backend");
+                #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+                if matches!(backend, MonitorBackend::Ebpf) {
+                    anyhow::bail!(
+                        "eBPF backend not available. Compile with --features ebpf on Linux, \
+                         or use --backend auto"
+                    );
+                }
             }
+            // ── fanotify backend (Linux only, pre-execution blocking) ─
+            MonitorBackend::Fanotify => {
+                #[cfg(target_os = "linux")]
+                match try_fanotify_monitor(&paths, block_mode, data_dir).await {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        if matches!(backend, MonitorBackend::Fanotify) {
+                            return Err(e.context("fanotify backend failed (requires CAP_SYS_ADMIN)"));
+                        }
+                        tracing::info!("fanotify unavailable ({e:#}), trying the next back end");
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                if matches!(backend, MonitorBackend::Fanotify) {
+                    anyhow::bail!("fanotify backend is only available on Linux");
+                }
+            }
+            MonitorBackend::Notify | MonitorBackend::Auto => break,
         }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    if matches!(backend, MonitorBackend::Fanotify) {
-        anyhow::bail!("fanotify backend is only available on Linux");
     }
 
     // Warn when block mode falls through to notify (best-effort only).
@@ -622,7 +735,15 @@ pub async fn run(
     // Protected directory enforcer (blocks unauthorised writes to sensitive paths).
     let protected_dirs = ProtectedDirsEnforcer::new(ProtectedDirsConfig::default());
 
-    let mut guard = ServiceGuard::start(data_dir, watched_count(&paths), BeaconBackend::Notify, source, None).await;
+    let mut guard = ServiceGuard::start(
+        data_dir,
+        watched_count(&paths),
+        BeaconBackend::Notify,
+        source,
+        None,
+        None,
+    )
+    .await?;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -830,7 +951,15 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
     let source = monitor
         .liveness()
         .context("fanotify monitor started without a source liveness")?;
-    let mut guard = ServiceGuard::start(data_dir, watched_count(paths), BeaconBackend::Fanotify, source, None).await;
+    let mut guard = ServiceGuard::start(
+        data_dir,
+        watched_count(paths),
+        BeaconBackend::Fanotify,
+        source,
+        None,
+        None,
+    )
+    .await?;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -969,10 +1098,11 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
             BeaconBackend::Ebpf,
             source.clone(),
             None,
+            None,
         )
     })
     .await;
-    let mut guard = match started {
+    let mut guard = match started.and_then(|guard| guard) {
         Ok(guard) => guard,
         Err(e) => {
             drop_detached(pipeline);
@@ -1360,6 +1490,18 @@ mod tests {
             .unwrap();
         assert!(beacon.socket_path().exists());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn auto_backend_order_prefers_fanotify_without_policy() {
+        assert!(matches!(
+            auto_backend_order(false),
+            [MonitorBackend::Fanotify, MonitorBackend::Ebpf, MonitorBackend::Notify]
+        ));
+        assert!(matches!(
+            auto_backend_order(true),
+            [MonitorBackend::Ebpf, MonitorBackend::Fanotify, MonitorBackend::Notify]
+        ));
     }
 
     #[test]

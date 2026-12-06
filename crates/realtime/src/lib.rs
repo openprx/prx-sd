@@ -25,6 +25,8 @@ pub mod adblock_filter;
 pub mod dns_filter;
 pub mod dns_proxy;
 pub mod event;
+#[cfg(unix)]
+pub mod failsafe;
 pub mod ioc_filter;
 pub mod liveness;
 pub mod monitor;

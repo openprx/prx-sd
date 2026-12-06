@@ -200,11 +200,22 @@ impl Heartbeat {
         u64::try_from(now.saturating_duration_since(self.0.base).as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// The hold-aware loop age in milliseconds, without the source (contract
+    /// A29a addendum): 0 during a hold. Lock-free and allocation-free, for
+    /// the service's watchdog thread.
+    pub fn loop_age_ms(&self) -> u64 {
+        self.loop_age_ms_at(Instant::now())
+    }
+
+    fn loop_age_ms_at(&self, now: Instant) -> u64 {
+        self.ms_at(now).saturating_sub(self.0.loop_ms.load(Ordering::Acquire))
+    }
+
     /// Age the beacon reports at `now`, in milliseconds: the older of the
     /// loop age and the source age; `u64::MAX` once the source is dead.
     #[cfg_attr(not(unix), allow(dead_code))]
     fn reported_age_ms_at(&self, now: Instant) -> u64 {
-        let loop_age = self.ms_at(now).saturating_sub(self.0.loop_ms.load(Ordering::Acquire));
+        let loop_age = self.loop_age_ms_at(now);
         let source_age = match &self.0.source {
             None => 0,
             Some(source) if source.is_dead() => return u64::MAX,
@@ -383,6 +394,13 @@ impl ServiceBeacon {
     /// Path of the bound socket.
     pub fn socket_path(&self) -> &Path {
         &self.socket
+    }
+
+    /// The bound socket with its recorded `(dev, ino)`, prepared for removal
+    /// from the service's exit path (contract A29a addendum).
+    #[cfg(unix)]
+    pub fn exit_unlink(&self) -> io::Result<prx_sd_realtime::failsafe::ExitUnlink> {
+        prx_sd_realtime::failsafe::ExitUnlink::with_identity(&self.socket, self.identity)
     }
 }
 
@@ -748,6 +766,17 @@ mod tests {
         heartbeat.hold(Duration::from_secs(60));
         heartbeat.stamp();
         assert!(heartbeat.reported_age_secs_at(Instant::now() + 31 * SEC) >= 31);
+    }
+
+    #[test]
+    fn heartbeat_loop_age_is_hold_aware_and_ignores_source() {
+        let (stamp, source) = source_liveness(true);
+        let heartbeat = Heartbeat::with_source(source);
+        drop(stamp);
+        assert!(heartbeat.loop_age_ms() < 1000);
+        heartbeat.hold(Duration::from_secs(60));
+        assert_eq!(heartbeat.loop_age_ms_at(Instant::now() + 59 * SEC), 0);
+        assert!(heartbeat.loop_age_ms_at(Instant::now() + 70 * SEC) >= 9_000);
     }
 
     #[test]

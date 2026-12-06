@@ -24,6 +24,8 @@ pub mod self_update;
 pub mod status;
 pub mod tui;
 pub mod update;
+#[cfg(unix)]
+pub mod watchdog;
 pub mod webhook;
 
 use std::path::Path;

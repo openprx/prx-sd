@@ -48,6 +48,10 @@ ebpf = ["prx-sd-realtime/ebpf"]
 # The status-socket test hooks (`ServiceBeacon::start_at`, `ServiceLink::at`)
 # for the service guard tests; never in a normal build (checked in CI).
 prx-sd-sdk = { workspace = true, features = ["test-hooks"] }
+# The fanotify reader fault hook (`PRX_SD_TEST_READER_FAULT=hang`) in the `sd`
+# binary that `cargo test -p sd` builds for its root end-to-end test; a plain
+# `cargo build` never carries it (checked in CI).
+prx-sd-realtime = { workspace = true, features = ["test-hooks"] }
 assert_cmd = "2"
 predicates = "3"
 sha2 = { workspace = true }

@@ -2,6 +2,9 @@
 Description=PRX-SD Antivirus Real-time Protection
 After=network.target
 Documentation=https://github.com/prx-sd/prx-sd
+# Restart on exit 70 without a start limit: a failed monitoring source must
+# not leave the host unprotected.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

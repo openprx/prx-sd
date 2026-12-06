@@ -176,7 +176,7 @@ pub enum RuntimeAction {
 /// Monitoring backend selection.
 #[derive(Clone, Debug, Default)]
 pub enum MonitorBackend {
-    /// Automatically pick the best backend (ebpf → fanotify → notify).
+    /// Automatically pick the best backend: fanotify → ebpf → notify, or ebpf first with `--ebpf-policy`.
     #[default]
     Auto,
     /// Cross-platform `notify` crate (inotify on Linux, `FSEvents` on macOS).
