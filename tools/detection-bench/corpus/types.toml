@@ -1,0 +1,160 @@
+# File-type classifier table of the detection-quality harness (design P010-H 8.2).
+#
+# The harness's own classifier, independent of sd's magic.rs. Rules are tried in order; the first match wins.
+# A rule matches when every condition it names holds:
+#   magic     hex bytes that must appear at `offset` (default 0);
+#   contains  hex bytes that must appear within the first `window` bytes (default 4096);
+#   shebang   interpreter base names accepted after "#!" (also through "/usr/bin/env <name>");
+#   extension lower-case extensions of the last lineage segment (clean objects only).
+# An object that matches no rule is "other". The SHA-256 of this file is recorded per run (types_sha256).
+schema = "prx-bench-types/1"
+
+[[rule]]
+bucket = "elf"
+magic = "7f454c46"
+
+[[rule]]
+bucket = "macho"
+magic = "cffaedfe"
+
+[[rule]]
+bucket = "macho"
+magic = "cefaedfe"
+
+[[rule]]
+bucket = "macho"
+magic = "feedfacf"
+
+[[rule]]
+bucket = "macho"
+magic = "feedface"
+
+[[rule]]
+# Universal binary: CAFEBABE followed by a small architecture count (a Java class has a version there).
+bucket = "macho"
+magic = "cafebabe000000"
+
+[[rule]]
+bucket = "pe"
+magic = "4d5a"
+
+[[rule]]
+bucket = "model-gguf"
+magic = "47475546"
+
+[[rule]]
+bucket = "model-npy"
+magic = "934e554d5059"
+
+[[rule]]
+bucket = "office-ole"
+magic = "d0cf11e0a1b11ae1"
+
+[[rule]]
+bucket = "rtf"
+magic = "7b5c727466"
+
+[[rule]]
+bucket = "pdf"
+contains = "25504446"
+window = 1024
+
+[[rule]]
+bucket = "office-ooxml"
+magic = "504b0304"
+contains = "5b436f6e74656e745f54797065735d2e786d6c"
+
+[[rule]]
+# PyTorch zip: a "data.pkl" member near the start.
+bucket = "model-pytorch-zip"
+magic = "504b0304"
+contains = "646174612e706b6c"
+
+[[rule]]
+bucket = "installer"
+magic = "78617221"
+
+[[rule]]
+bucket = "installer"
+magic = "213c617263683e0a64656269616e"
+
+[[rule]]
+bucket = "installer"
+magic = "edabeedb"
+
+[[rule]]
+bucket = "archive"
+magic = "504b0304"
+
+[[rule]]
+bucket = "archive"
+magic = "1f8b"
+
+[[rule]]
+bucket = "archive"
+magic = "fd377a585a00"
+
+[[rule]]
+bucket = "archive"
+magic = "377abcaf271c"
+
+[[rule]]
+bucket = "archive"
+magic = "526172211a07"
+
+[[rule]]
+bucket = "archive"
+magic = "425a68"
+
+[[rule]]
+bucket = "archive"
+magic = "28b52ffd"
+
+[[rule]]
+bucket = "archive"
+magic = "7573746172"
+offset = 257
+
+[[rule]]
+bucket = "model-pickle"
+magic = "8002"
+
+[[rule]]
+bucket = "model-pickle"
+magic = "8003"
+
+[[rule]]
+bucket = "model-pickle"
+magic = "8004"
+
+[[rule]]
+bucket = "model-pickle"
+magic = "8005"
+
+[[rule]]
+bucket = "shell"
+shebang = ["sh", "bash", "dash", "zsh", "ksh", "ash", "busybox"]
+
+[[rule]]
+bucket = "python"
+shebang = ["python", "python2", "python3"]
+
+[[rule]]
+bucket = "javascript"
+shebang = ["node", "nodejs", "deno", "bun"]
+
+[[rule]]
+bucket = "shell"
+extension = ["sh", "bash", "zsh", "ksh"]
+
+[[rule]]
+bucket = "python"
+extension = ["py", "pyw"]
+
+[[rule]]
+bucket = "javascript"
+extension = ["js", "mjs", "cjs", "jse"]
+
+[[rule]]
+bucket = "model-safetensors"
+extension = ["safetensors"]

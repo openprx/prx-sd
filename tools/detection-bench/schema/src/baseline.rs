@@ -7,7 +7,7 @@ use crate::SchemaError;
 use crate::canonical::{Document, check_schema, self_sha256};
 use crate::enums::{Level, Platform};
 use crate::forms::{Id, Label, Lineage, Name};
-use crate::results::{CorpusIdentity, Identity, SplitId};
+use crate::results::{CorpusIdentity, Identity, SplitId, SplitInfo};
 
 /// The schema string of `baseline.json`.
 pub const SCHEMA: &str = "prx-bench-baseline/1";
@@ -84,6 +84,9 @@ pub struct BaselineVerdict {
     pub split: SplitId,
     pub level: Level,
     pub names: Vec<Name>,
+    /// The object's family bucket, for the small-family list of G2b (additive, H1 lane B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<Label>,
 }
 
 /// Throughput summary; rates as integer thousandths (11.3).
@@ -107,6 +110,10 @@ pub struct BaselineFile {
     pub schema: String,
     pub identity: Identity,
     pub corpus: CorpusIdentity,
+    /// The splits of the run and their mechanisms, so `compare` can refuse a
+    /// split-mechanism change (11.4; additive, H1 lane B).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SplitInfo>,
     pub counts: Vec<CountRow>,
     pub fp: Vec<FpEntry>,
     pub fp_totals: Vec<FpTotals>,
@@ -177,6 +184,7 @@ mod tests {
                 clean_snapshot: None,
                 clean_manifest_sha256: None,
             },
+            splits: vec![],
             counts: vec![CountRow {
                 split: all.clone(),
                 dim: Dim::Family,

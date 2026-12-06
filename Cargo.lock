@@ -1552,6 +1552,7 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "toml",
  "zip",
  "zstd 0.13.6",
 ]
@@ -1577,6 +1578,21 @@ dependencies = [
 [[package]]
 name = "detection-bench-tool"
 version = "0.2.3"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "detection-bench-frame",
+ "detection-bench-schema",
+ "detection-bench-selfcheck",
+ "flate2",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "toml",
+]
 
 [[package]]
 name = "difflib"
