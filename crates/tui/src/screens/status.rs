@@ -86,7 +86,7 @@ pub fn overall(app: &App) -> Overall {
         return Overall::NotChecked;
     };
     let worst = dashboard.health.iter().map(severity).max();
-    let service_verified = matches!(app.header.service, ServiceView::Known(ServiceState::Running { .. }));
+    let service_verified = matches!(app.header.service, ServiceView::Verified { .. });
     match worst {
         Some(Severity::Risk) => Overall::AtRisk,
         None if app.status_screen.conditions.is_empty() && service_verified => Overall::Protected,
@@ -105,14 +105,13 @@ fn service_problem(app: &App, dashboard: &Dashboard) -> Option<Msg> {
         )
     });
     match &app.header.service {
-        ServiceView::Known(ServiceState::Running { .. }) | ServiceView::Checking => None,
         ServiceView::Unverified { pid } => Some(msg::status_service_unverified(u64::from(*pid))),
         ServiceView::Failed => Some(msg::status_service_unknown()),
         ServiceView::Known(ServiceState::StalePidFile { pid }) if !reported => {
             Some(HealthWarning::StalePidFile { pid: *pid }.msg())
         }
         ServiceView::Known(_) if !reported => Some(HealthWarning::ServiceNotDetected.msg()),
-        ServiceView::Known(_) => None,
+        ServiceView::Verified { .. } | ServiceView::Checking | ServiceView::Known(_) => None,
     }
 }
 
@@ -632,9 +631,10 @@ pub mod tests {
         assert!(shown.contains("5, then u") && shown.contains("uid 1000"), "{shown}");
     }
 
-    /// The verified service state, running.
+    /// A service verified through its status socket, as only the test fake
+    /// builds it in batch 3b (service verification, interim rule I1).
     fn running() -> ServiceView {
-        ServiceView::Known(ServiceState::Running { pid: 4242, since: None })
+        ServiceView::Verified { pid: 4242, since: None }
     }
 
     /// A PID file that names a live process which could not be verified as
@@ -661,6 +661,8 @@ pub mod tests {
             ServiceView::Checking,
             ServiceView::Known(ServiceState::NotDetected),
             ServiceView::Known(ServiceState::StalePidFile { pid: 9 }),
+            // Never built by the source, and not evidence if it were.
+            ServiceView::Known(ServiceState::Running { pid: 4242, since: None }),
         ] {
             app.header.service = service.clone();
             assert_eq!(overall(&app), Overall::AttentionNeeded, "{service:?}");
@@ -674,6 +676,33 @@ pub mod tests {
         app.header.service = running();
         app.status_screen.dashboard = Load::Loaded(dashboard("", ""));
         assert_eq!(overall(&app), Overall::Protected);
+    }
+
+    /// The round-2 audit input, on every platform: the caller's own PID
+    /// file, mode 0644, holding the test process's own (live) pid, read
+    /// through the real `SdkSource`. A PID file alone never yields
+    /// "protected"; the header says "not verified" (service verification,
+    /// interim rule I4).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_verdict_not_protected_on_pid_file_alone() {
+        use crate::source::Source;
+        let catalog = Catalog::new();
+        let me = std::process::id();
+        let dir = tempfile::tempdir().unwrap();
+        let source = crate::source::tests::sdk_with_pid_file(dir.path(), me, 0o644);
+        let mut app = fixture(Locale::En, sublime());
+        app.header.service = source.service().await.unwrap();
+        // Everything else healthy: no warning, no condition.
+        app.status_screen.dashboard = Load::Loaded(dashboard("", ""));
+        assert_eq!(overall(&app), Overall::AttentionNeeded);
+        let shown = crate::render_tests::render_text(&app, 120, 40);
+        assert!(!shown.contains("PROTECTED"), "{shown}");
+        let header = catalog.plain(Locale::En, &msg::common_header_service_unverified(u64::from(me)));
+        assert!(header.contains("not verified"), "{header}");
+        assert!(shown.contains(&header), "{header} not shown:\n{shown}");
+        let reason = catalog.plain(Locale::En, &msg::status_service_unverified(u64::from(me)));
+        assert!(shown.contains(&reason), "{reason} not shown:\n{shown}");
     }
 
     /// `NO_COLOR` only changes the presentation: on a healthy installation

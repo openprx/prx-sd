@@ -57,9 +57,26 @@ pub enum Message {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceView {
     Checking,
+    /// A state other than running. A PID file never yields a running
+    /// service here: that is [`Self::Unverified`].
     Known(ServiceState),
-    /// A PID file names a live process, but the file or the process is not
-    /// trustworthy (batch 3a audit R3-2); not counted as running.
+    /// The service proved itself through a verified status socket. Built
+    /// only from a verified status socket (batch 4g); in batch 3b only test
+    /// fakes construct it. The only view that counts as running.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "built from the verified status socket of batch 4g; in batch 3b only test fakes construct it"
+        )
+    )]
+    Verified {
+        pid: u32,
+        since: Option<DateTime<Utc>>,
+    },
+    /// A PID file names a live process. Same-user code can write any PID
+    /// file, so this is never evidence (service verification, interim rule
+    /// I2); not counted as running.
     Unverified {
         pid: u32,
     },
@@ -560,7 +577,14 @@ impl App {
     pub(crate) fn service_msg(&self) -> (Msg, Token) {
         match &self.header.service {
             ServiceView::Checking => (msg::common_header_service_checking(), Token::Text),
-            ServiceView::Known(state @ ServiceState::Running { .. }) => (state.msg(), Token::Text),
+            ServiceView::Verified { pid, since } => (
+                ServiceState::Running {
+                    pid: *pid,
+                    since: *since,
+                }
+                .msg(),
+                Token::Text,
+            ),
             ServiceView::Known(state) => (state.msg(), Token::Warning),
             ServiceView::Unverified { pid } => (msg::common_header_service_unverified(u64::from(*pid)), Token::Warning),
             ServiceView::Failed => (msg::common_header_service_unknown(), Token::Warning),
@@ -692,7 +716,7 @@ pub mod tests {
     fn service_messages_update_header_and_status_once() {
         let mut app = fixture(Locale::En, sublime());
         app.header.service = ServiceView::Checking;
-        let running = ServiceView::Known(ServiceState::Running { pid: 7, since: None });
+        let running = ServiceView::Verified { pid: 7, since: None };
         assert_eq!(
             app.handle_message(Message::Service(Ok(running.clone()))),
             Effect::Redraw
@@ -715,10 +739,7 @@ pub mod tests {
         let mut app = fixture(Locale::En, sublime());
         app.push_status(StatusKind::Warning, vec![msg::common_badge_read_only()]);
         for i in 0..10_000u32 {
-            app.handle_message(Message::Service(Ok(ServiceView::Known(ServiceState::Running {
-                pid: i,
-                since: None,
-            }))));
+            app.handle_message(Message::Service(Ok(ServiceView::Verified { pid: i, since: None })));
             app.handle_message(Message::Service(Err(SdkError::Cancelled)));
         }
         assert_eq!(app.status.len(), STATUS_CAPACITY);

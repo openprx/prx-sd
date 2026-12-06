@@ -15,11 +15,10 @@ common-header-service-checking = Service: checking…
 # Header, right: the service state could not be read.
 common-header-service-unknown = Service: unknown
 
-# Header, right: a PID file names a running process, but the file or the
-# process could not be verified as the service's (wrong owner, writable by
-# others, or another program).
+# Header, right: a PID file names a running process. A PID file alone does
+# not prove that the process is the service, so it is shown as not verified.
 # $pid (Number) the process ID in the PID file
-common-header-service-unverified = Service: unverified (PID { $pid })
+common-header-service-unverified = Service: running, not verified (PID { $pid })
 
 # Header, middle: progress of a running background job, after its kind.
 # $percent (Number) 0 to 100

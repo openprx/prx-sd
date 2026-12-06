@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use prx_sd_sdk::{Operation, Privilege, SdkError, SdkPath, ServiceState};
+use prx_sd_sdk::{Operation, Privilege, SdkError, SdkPath};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell};
@@ -616,7 +616,7 @@ fn pseudo_locale_shows_no_untranslated_text() {
             ),
         );
         states.push(app.clone());
-        app.header.service = ServiceView::Known(ServiceState::Running { pid: 42, since: None });
+        app.header.service = ServiceView::Verified { pid: 42, since: None };
         app.header.privilege = Privilege::Unknown;
         states.push(app);
     }
@@ -908,7 +908,7 @@ fn status_app(locale: Locale, theme: Theme, state: &str) -> App {
     .join(",");
     let (health, threats) = match state {
         "protected" => {
-            app.header.service = ServiceView::Known(ServiceState::Running { pid: 4242, since: None });
+            app.header.service = ServiceView::Verified { pid: 4242, since: None };
             (String::new(), String::new())
         }
         "attention" => (r#"{"type": "service_not_detected"}"#.to_string(), threats),

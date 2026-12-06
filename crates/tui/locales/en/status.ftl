@@ -27,11 +27,11 @@ status-health-ok = No problems found.
 # Health list: the state is being read.
 status-loading = Reading the state.
 
-# Health list: a PID file names a live process, but the file or the process
-# could not be verified as the background service's; it is not counted as
+# Health list: a PID file names a live process. A PID file alone does not
+# prove that the process is the background service, so it is not counted as
 # running.
 # $pid (Number) the process ID in the PID file
-status-service-unverified = The background service could not be verified (PID { $pid })
+status-service-unverified = The background service is running, not verified (PID { $pid })
 
 # Health list: the state of the background service could not be read.
 status-service-unknown = The state of the background service could not be read
