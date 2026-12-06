@@ -2,10 +2,11 @@
 //!
 //! Root only (fanotify needs `CAP_SYS_ADMIN`), so every test is ignored and
 //! runs in the root container:
-//! `cargo test -p prx-sd-realtime --test fanotify_liveness -- --ignored --test-threads=1`.
+//! `cargo test -p prx-sd-realtime --test fanotify_liveness -- --ignored`.
 //! The marks cover the whole mount of the temporary directory; point
 //! `TMPDIR` at a mount of its own (a tmpfs) so that a dead reader holds
-//! nothing else, and run the tests one at a time.
+//! nothing else. The tests share that mount, so each one takes a
+//! process-wide lock for its whole run and they are safe in parallel.
 
 #![cfg(all(target_os = "linux", feature = "test-hooks"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -18,6 +19,14 @@ use std::time::{Duration, Instant};
 use prx_sd_realtime::FileSystemMonitor;
 use prx_sd_realtime::linux::{FanotifyMonitor, HashChecker, ReaderFault};
 use prx_sd_realtime::liveness::SourceLiveness;
+
+/// Held for a whole test: every group marks the same mount, so one test's
+/// deny-all or slow group would stall the opens of the others.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
 
 const DEAD_WITHIN: Duration = Duration::from_secs(1);
 
@@ -34,6 +43,7 @@ async fn started(dir: &std::path::Path) -> (FanotifyMonitor, SourceLiveness) {
 #[tokio::test]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn root_fanotify_idle_source_stays_fresh() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let (mut monitor, liveness) = started(dir.path()).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -47,6 +57,7 @@ async fn root_fanotify_idle_source_stays_fresh() {
 #[tokio::test]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn root_fanotify_reader_read_error_marks_source_dead() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let (monitor, liveness) = started(dir.path()).await;
     assert!(!liveness.is_dead());
@@ -60,6 +71,7 @@ async fn root_fanotify_reader_read_error_marks_source_dead() {
 #[tokio::test]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn root_fanotify_reader_panic_marks_source_dead() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let (monitor, liveness) = started(dir.path()).await;
     monitor.inject_reader_fault(ReaderFault::Panic);
@@ -72,6 +84,7 @@ async fn root_fanotify_reader_panic_marks_source_dead() {
 #[tokio::test]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn root_fanotify_drop_after_reader_death_releases_opens() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("probe.txt");
     std::fs::write(&file, b"inert").unwrap();
@@ -167,6 +180,7 @@ async fn started_with(dir: &Path, checker: HashChecker) -> (FanotifyMonitor, Sou
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn root_fanotify_open_answered_within_100ms() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("plain.txt");
     std::fs::write(&file, b"inert").unwrap();
@@ -197,6 +211,7 @@ async fn root_fanotify_open_answered_within_100ms() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn root_fanotify_block_exec_completes() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let program = exec_copy(dir.path());
     let (mut monitor, liveness) = started_with(dir.path(), Arc::new(|_: &[u8]| false)).await;
@@ -218,6 +233,7 @@ async fn root_fanotify_block_exec_completes() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn root_fanotify_block_denies_exec_of_listed_hash() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let program = exec_copy(dir.path());
     let (mut monitor, liveness) = started_with(dir.path(), Arc::new(|_: &[u8]| true)).await;
@@ -245,6 +261,7 @@ const fn libc_eperm() -> i32 {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn root_fanotify_exec_burst_stamps_per_event() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let program = Arc::new(exec_copy(dir.path()));
     let checker: HashChecker = Arc::new(|_: &[u8]| {
@@ -273,6 +290,7 @@ async fn root_fanotify_exec_burst_stamps_per_event() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn fanotify_skips_own_pid_events() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let own = dir.path().join("own.txt");
     let child = dir.path().join("child.txt");
