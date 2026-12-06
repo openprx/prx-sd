@@ -898,6 +898,12 @@ pub mod tests {
             // The orphaned group's leader: starts the loop in its group, exits.
             Ok("leader") => {
                 let mark = std::env::var_os(MARK).unwrap();
+                // A session of its own: the member is reparented to the
+                // nearest subreaper or init, which in a container without an
+                // init (process 1 in the test's session) would keep the group
+                // from being orphaned. The leader is no group leader here, so
+                // setsid succeeds.
+                nix::unistd::setsid().unwrap();
                 let mut member = helper("member", Path::new(&mark));
                 member.process_group(nix::unistd::getpgrp().as_raw());
                 #[expect(
@@ -985,7 +991,7 @@ pub mod tests {
         // The orphaned group.
         let orphan_mark = dir.path().join("orphan");
         let mut leader = helper("leader", &orphan_mark);
-        leader.process_group(0);
+        // Not a group leader, so that it can start a session of its own.
         assert!(leader.spawn().unwrap().wait().unwrap().success());
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut result = String::new();
