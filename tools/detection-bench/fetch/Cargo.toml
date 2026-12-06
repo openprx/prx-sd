@@ -1,0 +1,20 @@
+[package]
+name = "detection-bench-fetch"
+description = "Detection-quality harness: prx-bench-fetch (fetch, clean-fetch, sigs-fetch, header-only ZIP walker)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Design P010-H 4.3 and 4.4: no inflate, no decryption and no tar in this package.
+[[bin]]
+name = "prx-bench-fetch"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

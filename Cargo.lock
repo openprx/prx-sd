@@ -1522,6 +1522,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "detection-bench-fetch"
+version = "0.2.3"
+
+[[package]]
+name = "detection-bench-scan"
+version = "0.2.3"
+
+[[package]]
+name = "detection-bench-schema"
+version = "0.2.3"
+dependencies = [
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
+name = "detection-bench-tool"
+version = "0.2.3"
+
+[[package]]
 name = "difflib"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

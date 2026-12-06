@@ -170,6 +170,17 @@ jobs:
           cargo install cargo-machete --locked
           cargo machete
 
+      # P010 H1 (design P010-H 4.4, M5): the four detection-bench packages keep
+      # their dependencies apart (no archive or decryption code in the fetcher,
+      # no HTTP client in the scan driver or the tool).
+      - name: Detection-bench dependency separation
+        run: tools/detection-bench/check-deps.sh
+
+      # P010 H1 (design P010-H 17.1): no committed file has the SHA-256 of a
+      # corpus object or delivered archive.
+      - name: Detection-bench repository hash check
+        run: tools/detection-bench/check-repo-hashes.sh
+
   test:
     name: Test
     runs-on: ${{ matrix.os }}

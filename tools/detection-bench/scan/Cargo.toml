@@ -1,0 +1,20 @@
+[package]
+name = "detection-bench-scan"
+description = "Detection-quality harness: prx-bench-scan, the scan-step driver (decryption, clean expansion, sd and clamscan)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Design P010-H 4.3 and 4.4: no HTTP client and no prx-sd-* dependency in this package.
+[[bin]]
+name = "prx-bench-scan"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

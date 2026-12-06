@@ -1,0 +1,20 @@
+[package]
+name = "detection-bench-tool"
+description = "Detection-quality harness: prx-bench-tool (import, export, validation, baselines, comparison, retention, sweep)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Design P010-H 4.3 and 4.4: no zip, no aes and no HTTP client in this package.
+[[bin]]
+name = "prx-bench-tool"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

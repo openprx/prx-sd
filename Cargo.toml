@@ -17,6 +17,10 @@ members = [
     "crates/sdk",
     "crates/tui",
     "update-server",
+    "tools/detection-bench/schema",
+    "tools/detection-bench/fetch",
+    "tools/detection-bench/scan",
+    "tools/detection-bench/tool",
 ]
 exclude = ["fuzz"]
 
