@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use prx_sd_sdk::{ErrorCode, Privilege, Sdk, SdkError, SdkOptions, SdkPath};
+use prx_sd_sdk::{ErrorCode, Sdk, SdkError, SdkOptions, SdkPath};
 
 mod common;
 
@@ -67,7 +67,10 @@ async fn capabilities_probe_without_writing() {
     assert!(caps.quarantine_readable);
     assert_eq!(caps.privilege, sdk.privilege());
     #[cfg(unix)]
-    assert!(matches!(caps.privilege, Privilege::Root | Privilege::User { .. }));
+    assert!(matches!(
+        caps.privilege,
+        prx_sd_sdk::Privilege::Root | prx_sd_sdk::Privilege::User { .. }
+    ));
     let after: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
     assert_eq!(before.len(), after.len());
 }

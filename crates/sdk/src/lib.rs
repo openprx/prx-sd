@@ -186,7 +186,7 @@ struct Inner {
     service_link: ServiceLink,
     /// Effective uid the root guard of a signature update decides on, in
     /// place of the real one (unit tests drive the root rule without root).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     guard_euid: parking_lot::Mutex<Option<u32>>,
 }
 
@@ -238,7 +238,7 @@ impl Sdk {
                 #[cfg(unix)]
                 update_limits: update_limits.clamped(),
                 service_link,
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 guard_euid: parking_lot::Mutex::new(None),
             }),
         })

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
-use prx_sd_sdk::{AdblockCategory, AdblockStatus, ErrorCode, Privilege, Refusal, Sdk, SdkError, SdkOptions};
+use prx_sd_sdk::{AdblockCategory, AdblockStatus, ErrorCode, Refusal, Sdk, SdkError, SdkOptions};
 
 const ORIGINAL_HOSTS: &[u8] = b"127.0.0.1 localhost\n::1 localhost\n# my own line\n10.0.0.5 nas.lan\n";
 
@@ -111,8 +111,9 @@ impl Drop for Server {
     }
 }
 
+#[cfg(unix)]
 fn is_root(sdk: &Sdk) -> bool {
-    sdk.privilege() == Privilege::Root
+    sdk.privilege() == prx_sd_sdk::Privilege::Root
 }
 
 // ---- status -------------------------------------------------------------
@@ -544,63 +545,61 @@ async fn enable_without_any_domain_changes_nothing() {
     assert!(!adblock_dir(&sdk).join("enabled").exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::unwrap_used)]
 async fn enable_without_write_access_is_permission_denied_and_writes_no_flag() {
-    if cfg!(unix) {
-        use std::os::unix::fs::PermissionsExt;
-        let server = Server::start(GOOD_LIST);
-        let (_tmp, sdk, hosts) = setup(ORIGINAL_HOSTS);
-        if is_root(&sdk) {
-            // Root passes every access check; the refusal cannot be provoked.
-            return;
-        }
-        write_config(&sdk, &[("Local", &server.url())]);
-        std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o444)).unwrap();
-
-        for call in 0..2 {
-            let err = if call == 0 {
-                sdk.adblock_enable().await.unwrap_err()
-            } else {
-                sdk.adblock_disable().await.unwrap_err()
-            };
-            match &err {
-                SdkError::PermissionDenied { operation, hint, .. } => {
-                    assert_eq!(*operation, prx_sd_sdk::Operation::ModifyHostsFile);
-                    assert_ne!(hint.as_str(), "");
-                }
-                other => panic!("expected PermissionDenied, got {other:?}"),
-            }
-            assert_eq!(err.code(), ErrorCode::PermissionDenied);
-        }
-        assert_eq!(std::fs::read(&hosts).unwrap(), ORIGINAL_HOSTS);
-        assert!(!adblock_dir(&sdk).join("enabled").exists(), "no enabled flag");
-        assert_eq!(server.hits(), 0, "refused before any download");
-        assert!(!sdk.capabilities().await.hosts_file_writable);
+    use std::os::unix::fs::PermissionsExt;
+    let server = Server::start(GOOD_LIST);
+    let (_tmp, sdk, hosts) = setup(ORIGINAL_HOSTS);
+    if is_root(&sdk) {
+        // Root passes every access check; the refusal cannot be provoked.
+        return;
     }
+    write_config(&sdk, &[("Local", &server.url())]);
+    std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    for call in 0..2 {
+        let err = if call == 0 {
+            sdk.adblock_enable().await.unwrap_err()
+        } else {
+            sdk.adblock_disable().await.unwrap_err()
+        };
+        match &err {
+            SdkError::PermissionDenied { operation, hint, .. } => {
+                assert_eq!(*operation, prx_sd_sdk::Operation::ModifyHostsFile);
+                assert_ne!(hint.as_str(), "");
+            }
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+        assert_eq!(err.code(), ErrorCode::PermissionDenied);
+    }
+    assert_eq!(std::fs::read(&hosts).unwrap(), ORIGINAL_HOSTS);
+    assert!(!adblock_dir(&sdk).join("enabled").exists(), "no enabled flag");
+    assert_eq!(server.hits(), 0, "refused before any download");
+    assert!(!sdk.capabilities().await.hosts_file_writable);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::unwrap_used)]
 async fn enable_in_an_unwritable_directory_is_permission_denied() {
-    if cfg!(unix) {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let etc = root.join("etc");
-        std::fs::create_dir(&etc).unwrap();
-        let hosts = etc.join("hosts");
-        std::fs::write(&hosts, ORIGINAL_HOSTS).unwrap();
-        let data = root.join("data");
-        std::fs::create_dir(&data).unwrap();
-        let sdk = Sdk::open(SdkOptions::new(data).with_hosts_file(&hosts)).unwrap();
-        if !is_root(&sdk) {
-            std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let result = sdk.adblock_disable().await;
-            std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(matches!(result, Err(SdkError::PermissionDenied { .. })), "{result:?}");
-            assert_eq!(std::fs::read(&hosts).unwrap(), ORIGINAL_HOSTS);
-        }
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let etc = root.join("etc");
+    std::fs::create_dir(&etc).unwrap();
+    let hosts = etc.join("hosts");
+    std::fs::write(&hosts, ORIGINAL_HOSTS).unwrap();
+    let data = root.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let sdk = Sdk::open(SdkOptions::new(data).with_hosts_file(&hosts)).unwrap();
+    if !is_root(&sdk) {
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = sdk.adblock_disable().await;
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(result, Err(SdkError::PermissionDenied { .. })), "{result:?}");
+        assert_eq!(std::fs::read(&hosts).unwrap(), ORIGINAL_HOSTS);
     }
 }
 
