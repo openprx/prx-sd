@@ -187,8 +187,11 @@ mod tests {
         monitor.stop().await.expect("stop failed");
         assert!(!monitor.running.load(Ordering::Relaxed));
         assert!(monitor.watcher.is_none());
-        // Dropping the watcher drops the handler and with it the stamp.
-        assert!(liveness.is_dead());
+        // Dropping the watcher ends the event thread, which drops the
+        // handler and with it the stamp (inotify: shortly after the drop).
+        timeout(Duration::from_secs(1), liveness.dead())
+            .await
+            .expect("the handler's stamp outlived the watcher");
         assert!(monitor.liveness().is_none());
     }
 

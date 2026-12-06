@@ -32,7 +32,7 @@ pub(super) const SCAN_HOLD: Duration = Duration::from_secs(60);
 pub(super) const RELOAD_HOLD: Duration = Duration::from_secs(120);
 /// How long `sd monitor` and `sd daemon` wait for the eBPF programs to attach
 /// before the status socket starts.
-#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", feature = "ebpf")))]
 pub(super) const SOURCE_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Exit status when the monitoring source dies or wedges (`EX_SOFTWARE`); the
 /// service manager restarts the service.
@@ -102,7 +102,7 @@ pub(super) const fn ebpf_watching(policy_rules: Option<usize>) -> u32 {
 /// Wait up to `timeout` for `source` to report ready (eBPF: programs loaded
 /// and attached, ring buffer built). An error when it does not, naming
 /// whether the reader ended or the wait timed out.
-#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", feature = "ebpf")))]
 pub(super) async fn wait_source_ready(source: &SourceLiveness, timeout: Duration) -> Result<()> {
     if source.ready(timeout).await {
         return Ok(());
@@ -116,7 +116,7 @@ pub(super) async fn wait_source_ready(source: &SourceLiveness, timeout: Duration
 /// Run `start` (which starts the status socket) only once `source` is ready
 /// (P002 batch 4g-F1): a beacon must never report a source that never
 /// attached.
-#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+#[cfg(any(all(test, unix), all(target_os = "linux", feature = "ebpf")))]
 pub(super) async fn when_source_ready<F, Fut>(
     source: &SourceLiveness,
     timeout: Duration,
