@@ -13,7 +13,7 @@ pub mod pdf;
 pub mod pe;
 
 // Re-export primary types for convenience.
-pub use archive::{ArchiveEntry, ArchiveFormat, ArchiveInfo};
+pub use archive::{ArchiveEntry, ArchiveFormat, ArchiveInfo, ExtractionResult, SkippedEntry};
 pub use elf::ElfInfo;
 pub use macho::MachOInfo;
 pub use office::{MacroSuspiciousCall, MacroThreatCategory, OfficeAnalysis, OfficeFormat, OfficeInfo, analyze_office};

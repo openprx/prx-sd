@@ -363,6 +363,75 @@ fn fallback_elf_score(f: &[f32; ELF_FEATURE_DIM]) -> MlPrediction {
 mod tests {
     use super::*;
 
+    /// Protobuf length-delimited field: tag byte (field number < 16), length, payload.
+    #[cfg(feature = "onnx")]
+    fn pb_len(field: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![
+            (field << 3) | 2,
+            u8::try_from(payload.len()).expect("payload under 128 bytes"),
+        ];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Protobuf varint field with a value under 128.
+    #[cfg(feature = "onnx")]
+    fn pb_varint(field: u8, value: u8) -> Vec<u8> {
+        vec![field << 3, value]
+    }
+
+    /// `ValueInfoProto` for a float tensor of shape `[1, dim]`.
+    #[cfg(feature = "onnx")]
+    fn value_info(name: &str, dim: u8) -> Vec<u8> {
+        let dims = [pb_len(1, &pb_varint(1, 1)), pb_len(1, &pb_varint(1, dim))].concat();
+        let tensor = [pb_varint(1, 1), pb_len(2, &dims)].concat(); // elem_type FLOAT, shape
+        let type_proto = pb_len(1, &tensor);
+        [pb_len(1, name.as_bytes()), pb_len(2, &type_proto)].concat()
+    }
+
+    /// Build a minimal ONNX model by hand: `Y = Sigmoid(X)` with `X`, `Y` of shape `[1, dim]`.
+    #[cfg(feature = "onnx")]
+    fn sigmoid_model_bytes(dim: u8) -> Vec<u8> {
+        let node = [pb_len(1, b"X"), pb_len(2, b"Y"), pb_len(4, b"Sigmoid")].concat();
+        let graph = [
+            pb_len(1, &node),
+            pb_len(2, b"sigmoid_graph"),
+            pb_len(11, &value_info("X", dim)),
+            pb_len(12, &value_info("Y", dim)),
+        ]
+        .concat();
+        [
+            pb_varint(1, 8),              // ir_version
+            pb_len(8, &pb_varint(2, 13)), // opset_import: default domain, version 13
+            pb_len(7, &graph),
+        ]
+        .concat()
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn onnx_sigmoid_model_runs_inference() {
+        let dir = std::env::temp_dir().join(format!("prx-sd-onnx-fixture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dim = u8::try_from(PE_FEATURE_DIM).expect("PE_FEATURE_DIM fits in u8");
+        std::fs::write(dir.join("pe_model.onnx"), sigmoid_model_bytes(dim)).expect("write model");
+
+        let model = MlModel::load(&dir).expect("load model dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(model.has_onnx_models(), "PE model should load through tract");
+
+        // Output index 1 is read as the malicious probability: sigmoid(2.0) = 0.880797.
+        let mut features = [0.0f32; PE_FEATURE_DIM];
+        features[1] = 2.0;
+        let prediction = model.predict_pe(&features);
+        assert_eq!(prediction.model_type, "onnx");
+        assert!(
+            (prediction.malicious_probability - 0.880_797).abs() < 1e-4,
+            "got {}",
+            prediction.malicious_probability
+        );
+    }
+
     #[test]
     fn fallback_model_initialises() {
         let model = MlModel::new_fallback();
