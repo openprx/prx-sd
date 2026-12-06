@@ -157,7 +157,8 @@ struct Inner {
     hosts_file: PathBuf,
     /// Source of signature updates.
     signature_source: SignatureSource,
-    /// Size limits of a signature update.
+    /// Size limits of a signature update (the job is Unix-only).
+    #[cfg(unix)]
     update_limits: UpdateLimits,
     /// Effective uid the root guard of a signature update decides on, in
     /// place of the real one (unit tests drive the root rule without root).
@@ -187,6 +188,9 @@ impl Sdk {
             signature_source,
             update_limits,
         } = opts;
+        // The signature update job is Unix-only; nothing reads the limits elsewhere.
+        #[cfg(not(unix))]
+        let _ = update_limits;
         if data_dir.as_os_str().is_empty() {
             return Err(SdkError::invalid("data_dir", "empty"));
         }
@@ -206,6 +210,7 @@ impl Sdk {
                 adblock_lock: tokio::sync::Mutex::new(()),
                 hosts_file: hosts_file.map_or_else(|| privilege::hosts_file().to_path_buf(), SdkPath::into_path_buf),
                 signature_source,
+                #[cfg(unix)]
                 update_limits: update_limits.clamped(),
                 #[cfg(test)]
                 guard_euid: parking_lot::Mutex::new(None),

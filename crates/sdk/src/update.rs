@@ -25,19 +25,23 @@ mod install;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::Sdk;
+#[cfg(unix)]
+use crate::blocking;
 use crate::error::SdkError;
 use crate::job::Job;
 #[cfg(unix)]
 use crate::job::{CancelToken, JobKind};
 use crate::settings::validate_url_field;
-use crate::{Sdk, blocking};
 
 /// GitHub API endpoint for the latest commit on `main` of the public
 /// signature repository.
+#[cfg(unix)]
 const GITHUB_COMMITS_API_URL: &str =
     "https://api.github.com/repos/openprx/prx-sd-signatures/commits?per_page=1&sha=main";
 
 /// Tarball of the `main` branch of the public signature repository.
+#[cfg(unix)]
 const GITHUB_TARBALL_URL: &str = "https://github.com/openprx/prx-sd-signatures/archive/refs/heads/main.tar.gz";
 
 const MIB: u64 = 1024 * 1024;
@@ -186,31 +190,45 @@ impl UpdateLimits {
 pub type UpdateJob = Job<UpdateEvent, UpdateOutcome>;
 
 /// The two endpoints of a source, validated.
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 struct Endpoints {
     commits: String,
     tarball: String,
 }
 
+/// Refuse a custom source whose URLs are neither `https://` nor loopback
+/// `http://`. Runs on every platform, so the input check does not depend on
+/// whether the update job is supported.
+fn validate_source(source: &SignatureSource) -> Result<(), SdkError> {
+    if let SignatureSource::Custom {
+        commits_api_url,
+        tarball_url,
+    } = source
+    {
+        validate_url_field("signature_source", commits_api_url)?;
+        validate_url_field("signature_source", tarball_url)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 impl Endpoints {
     fn of(source: &SignatureSource) -> Result<Self, SdkError> {
-        match source {
-            SignatureSource::GitHubDefault => Ok(Self {
+        validate_source(source)?;
+        Ok(match source {
+            SignatureSource::GitHubDefault => Self {
                 commits: GITHUB_COMMITS_API_URL.to_string(),
                 tarball: GITHUB_TARBALL_URL.to_string(),
-            }),
+            },
             SignatureSource::Custom {
                 commits_api_url,
                 tarball_url,
-            } => {
-                validate_url_field("signature_source", commits_api_url)?;
-                validate_url_field("signature_source", tarball_url)?;
-                Ok(Self {
-                    commits: commits_api_url.clone(),
-                    tarball: tarball_url.clone(),
-                })
-            }
-        }
+            } => Self {
+                commits: commits_api_url.clone(),
+                tarball: tarball_url.clone(),
+            },
+        })
     }
 }
 
@@ -259,12 +277,12 @@ impl Sdk {
     /// A custom [`SignatureSource`] whose URL is neither `https://` nor
     /// loopback `http://` is refused here with [`SdkError::InvalidInput`].
     pub fn start_signature_update(&self, req: UpdateRequest) -> Result<UpdateJob, SdkError> {
-        let endpoints = Endpoints::of(&self.inner.signature_source)?;
-        self.start_update_job(req, endpoints)
+        validate_source(&self.inner.signature_source)?;
+        self.start_update_job(req)
     }
 
     #[cfg(not(unix))]
-    fn start_update_job(&self, _req: UpdateRequest, _endpoints: Endpoints) -> Result<UpdateJob, SdkError> {
+    fn start_update_job(&self, _req: UpdateRequest) -> Result<UpdateJob, SdkError> {
         Err(SdkError::NotSupported {
             what: "signature update",
             hint: "run `sd update`".to_string(),
@@ -272,7 +290,8 @@ impl Sdk {
     }
 
     #[cfg(unix)]
-    fn start_update_job(&self, req: UpdateRequest, endpoints: Endpoints) -> Result<UpdateJob, SdkError> {
+    fn start_update_job(&self, req: UpdateRequest) -> Result<UpdateJob, SdkError> {
+        let endpoints = Endpoints::of(&self.inner.signature_source)?;
         let sdk = self.clone();
         self.inner.jobs.start(
             JobKind::SignatureUpdate,
@@ -594,9 +613,9 @@ mod tests {
             commits_api_url: url.to_string(),
             tarball_url: url.to_string(),
         };
-        assert!(Endpoints::of(&custom("https://example.org/x")).is_ok());
-        assert!(Endpoints::of(&custom("http://127.0.0.1:9/x")).is_ok());
-        assert!(Endpoints::of(&custom("http://[::1]:9/x")).is_ok());
+        assert!(validate_source(&custom("https://example.org/x")).is_ok());
+        assert!(validate_source(&custom("http://127.0.0.1:9/x")).is_ok());
+        assert!(validate_source(&custom("http://[::1]:9/x")).is_ok());
         for bad in [
             "http://example.org/x",
             "http://10.0.0.1/x",
@@ -606,7 +625,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    Endpoints::of(&custom(bad)),
+                    validate_source(&custom(bad)),
                     Err(SdkError::InvalidInput {
                         field: "signature_source",
                         ..
@@ -615,8 +634,27 @@ mod tests {
                 "{bad} accepted"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoints_follow_the_source() {
         let endpoints = Endpoints::of(&SignatureSource::GitHubDefault).unwrap();
         assert!(endpoints.commits.starts_with("https://"));
         assert!(endpoints.tarball.starts_with("https://"));
+        let custom = Endpoints::of(&SignatureSource::Custom {
+            commits_api_url: "http://127.0.0.1:9/c".to_string(),
+            tarball_url: "http://127.0.0.1:9/t".to_string(),
+        })
+        .unwrap();
+        assert_eq!(custom.commits, "http://127.0.0.1:9/c");
+        assert_eq!(custom.tarball, "http://127.0.0.1:9/t");
+        assert!(
+            Endpoints::of(&SignatureSource::Custom {
+                commits_api_url: "http://example.org/c".to_string(),
+                tarball_url: "https://example.org/t".to_string(),
+            })
+            .is_err()
+        );
     }
 }

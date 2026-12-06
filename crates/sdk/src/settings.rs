@@ -289,6 +289,7 @@ fn load(file: &Path) -> Result<Option<Map<String, Value>>, SdkError> {
 /// The `update_server_url` stored in `config.json`, when it is a non-empty
 /// string. A missing file means none; a file that is not a JSON object is
 /// [`SdkError::Corrupt`].
+#[cfg(unix)]
 pub fn configured_update_server_url(file: &Path) -> Result<Option<String>, SdkError> {
     let Some(doc) = load(file)? else {
         return Ok(None);
