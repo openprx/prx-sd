@@ -8,12 +8,16 @@ foreground, and the wrapper starts `sd tui` in the same group. With two
 levels (round 2 of the audit, R2-M1), wrapper 1 starts wrapper 2 and wrapper 2
 starts `sd tui`, all in one group, so the TUI's parent stays in its group.
 After a delay the shell kills wrapper 1 with SIGKILL and takes the foreground
-back, as a shell does when a job dies. Nothing is typed. `sd tui` is now in an orphaned
+back, as a shell does when a job dies.
+
+With levels 0 (the control case) nothing is killed: the shell only takes the
+foreground back, as `bg` leaves a job. The group is not orphaned, so the TUI
+must stop (state T) and stay alive rather than exit. Nothing is typed. `sd tui` is now in an orphaned
 background group; it must end within one second, with status 129 if this
 probe can see it (it cannot wait for a process it did not start, so only the
 time is checked here).
 
-Usage: orphan-probe.py <path to sd> <data dir> [delay seconds] [levels: 1 or 2]
+Usage: orphan-probe.py <path to sd> <data dir> [delay seconds] [levels: 0, 1 or 2]
 Exit status: 0 if `sd tui` ended within one second, 1 otherwise.
 """
 
@@ -57,6 +61,24 @@ def shell(sd, data_dir, delay, levels, report):
     # With two levels the TUI's parent (wrapper 2) is in its group.
     parent = os.popen(f"ps -o ppid= -p {tui}").read().strip()
     parent_in_group = bool(parent) and os.getpgid(int(parent)) == os.getpgid(tui)
+    if levels == 0:
+        os.tcsetpgrp(0, shell_pgid)
+        moved_at = time.monotonic()
+        stopped_after = None
+        while time.monotonic() - moved_at < 2.0:
+            state = os.popen(f"ps -o stat= -p {tui}").read().strip()
+            if stopped_after is None and state.startswith("T"):
+                stopped_after = time.monotonic() - moved_at
+            time.sleep(0.02)
+        alive_after = alive(tui)
+        os.killpg(wrapper, signal.SIGKILL)
+        os.waitpid(wrapper, 0)
+        with open(report, "w") as out:
+            out.write(
+                f"levels=0\ntui_pid={tui}\nalive_before_kill={alive_before}\n"
+                f"stopped_after_s={stopped_after}\nalive_after_2s={alive_after}\n"
+            )
+        return
     os.kill(wrapper, signal.SIGKILL)
     os.waitpid(wrapper, 0)
     os.tcsetpgrp(0, shell_pgid)
@@ -94,8 +116,8 @@ def main():
     data_dir = os.path.abspath(sys.argv[2])
     delay = float(sys.argv[3]) if len(sys.argv) > 3 else 2.0
     levels = int(sys.argv[4]) if len(sys.argv) > 4 else 1
-    if levels not in (1, 2):
-        print("levels must be 1 or 2", file=sys.stderr)
+    if levels not in (0, 1, 2):
+        print("levels must be 0, 1 or 2", file=sys.stderr)
         return 2
     report = os.path.join(data_dir + ".orphan-probe")
     child, master = pty.fork()
@@ -122,6 +144,11 @@ def main():
     os.unlink(report)
     print(text, end="")
     ended = dict(line.split("=", 1) for line in text.split())
+    if levels == 0:
+        ok = ended.get("alive_before_kill") == "True" and ended.get("alive_after_2s") == "True"
+        ok = ok and ended.get("stopped_after_s") not in (None, "None") and float(ended["stopped_after_s"]) <= 1.0
+        print("result=" + ("pass" if ok else "FAIL"))
+        return 0 if ok else 1
     ok = ended.get("alive_before_kill") == "True" and ended.get("ended_after_s") not in (None, "None")
     ok = ok and float(ended["ended_after_s"]) <= 1.0
     # The two-level case only tests R2-M1 when the TUI's parent is in its group.
