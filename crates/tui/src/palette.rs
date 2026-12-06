@@ -493,6 +493,13 @@ mod tests {
         let refresh = rest.iter().position(|id| *id == "status.refresh").unwrap();
         let community = rest.iter().position(|id| *id == "cli.community").unwrap();
         assert!(refresh < community, "{sta:?}");
+        // "re": "Quarantine" matches only as a subsequence and comes first
+        // in the registry; the titles that start with "Re" come before it.
+        let re = query_ids("re", &catalog, Locale::En);
+        assert_eq!(re.first(), Some(&"status.refresh"), "{re:?}");
+        let pos = |id| re.iter().position(|x| *x == id).unwrap();
+        assert!(pos("global.redraw") < pos("global.previous"), "{re:?}");
+        assert!(pos("global.previous") < pos("screen.quarantine"), "{re:?}");
         let ids = query_ids("sig", &catalog, Locale::En);
         assert_eq!(ids.first(), Some(&"screen.signatures"), "{ids:?}");
         let ids = query_ids("refr", &catalog, Locale::En);
