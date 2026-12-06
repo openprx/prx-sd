@@ -67,22 +67,26 @@ fn cmd_list(data_dir: &Path) -> Result<()> {
     }
 
     let headers = &["ID", "Original Path", "Threat", "Date", "Size"];
-    let rows: Vec<Vec<String>> = entries
+    output::print_table(headers, &list_rows(&entries));
+    println!("\n{} quarantined file(s)", entries.len());
+    Ok(())
+}
+
+/// The rows of `sd quarantine list`. The recorded path and threat name come
+/// from the vault's metadata and are shown escaped (audit 1e-3 F-5).
+fn list_rows(entries: &[(prx_sd_quarantine::QuarantineId, prx_sd_quarantine::QuarantineMeta)]) -> Vec<Vec<String>> {
+    entries
         .iter()
         .map(|(id, meta)| {
             vec![
                 id.to_string().chars().take(8).collect::<String>(),
-                meta.original_path.display().to_string(),
-                meta.threat_name.clone(),
+                shown(&meta.original_path),
+                output::untrusted_text(&meta.threat_name),
                 meta.quarantine_time.format("%Y-%m-%dT%H:%M:%S").to_string(),
                 output::format_bytes(meta.file_size),
             ]
         })
-        .collect();
-
-    output::print_table(headers, &rows);
-    println!("\n{} quarantined file(s)", entries.len());
-    Ok(())
+        .collect()
 }
 
 /// The flags of `sd quarantine restore` that answer its questions (design
@@ -816,6 +820,29 @@ mod tests {
         assert!(text.contains(escaped) && !raw(&text), "{text}");
         let text = absolute_target(&evil.join(""), Path::new("/")).unwrap_err().to_string();
         assert!(!raw(&text), "{text}");
+    }
+
+    #[test]
+    fn list_escapes_recorded_path_and_threat_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let q = prx_sd_quarantine::Quarantine::new(base.join("vault")).unwrap();
+        let file = base.join("x\u{1b}[2Jok\u{202e}txt.exe");
+        std::fs::write(&file, b"inert").unwrap();
+        q.quarantine(&file, "Threat\u{1b}[31m\u{202e}").unwrap();
+        let rows = list_rows(&q.list().unwrap());
+        let [row] = rows.as_slice() else {
+            panic!("one row expected: {rows:?}");
+        };
+        let [_, path, threat, ..] = row.as_slice() else {
+            panic!("five columns expected: {row:?}");
+        };
+        assert_eq!(path, &output::untrusted_path(file.as_os_str()));
+        assert!(path.contains(r"x\x1b[2Jok\u{202e}txt.exe"), "{path}");
+        assert_eq!(threat, r"Threat\x1b[31m\u{202e}");
+        for cell in row {
+            assert!(!cell.contains('\u{1b}') && !cell.contains('\u{202e}'), "{cell}");
+        }
     }
 
     #[test]
