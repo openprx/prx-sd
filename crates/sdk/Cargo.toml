@@ -13,12 +13,16 @@ prx-sd-signatures = { workspace = true }
 prx-sd-quarantine = { workspace = true }
 prx-sd-realtime = { workspace = true }
 prx-sd-remediation = { workspace = true }
+prx-sd-safefs = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
 tempfile = "3"
 thiserror = { workspace = true }
 tokio = { workspace = true }

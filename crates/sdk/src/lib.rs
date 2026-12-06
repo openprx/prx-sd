@@ -20,6 +20,7 @@ mod quarantine;
 mod scan;
 mod settings;
 mod status;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,10 +41,11 @@ pub use status::{
     ActionTaken, AlertAction, AlertQuery, AlertRecord, Dashboard, DayCount, EngineInfo, HealthWarning, Platform,
     ServiceState, ServiceStatus, SignatureDbInfo, Verdict,
 };
+pub use update::{InstallStage, SignatureSource, UpdateEvent, UpdateJob, UpdateLimits, UpdateOutcome, UpdateRequest};
 
 /// Options for [`Sdk::open`]; build with [`SdkOptions::new`], or field by
 /// field over [`SdkOptions::default`]. Non-exhaustive because later batches
-/// add options (the signature source).
+/// add options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SdkOptions {
@@ -57,6 +59,15 @@ pub struct SdkOptions {
     /// serialised input: a file or a request cannot redirect the edit.
     #[serde(skip)]
     pub hosts_file: Option<SdkPath>,
+    /// Where signature updates come from. Front ends keep the default (the
+    /// public signatures repository); tests point it at a local server.
+    /// Never read from serialised input.
+    #[serde(skip)]
+    pub signature_source: SignatureSource,
+    /// Size limits of a signature update; they can only be lowered below the
+    /// defaults (tests). Never read from serialised input.
+    #[serde(skip)]
+    pub update_limits: UpdateLimits,
 }
 
 impl SdkOptions {
@@ -65,6 +76,8 @@ impl SdkOptions {
         Self {
             data_dir: data_dir.into(),
             hosts_file: None,
+            signature_source: SignatureSource::default(),
+            update_limits: UpdateLimits::default(),
         }
     }
 
@@ -72,6 +85,21 @@ impl SdkOptions {
     #[must_use]
     pub fn with_hosts_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.hosts_file = Some(SdkPath::from(path.into()));
+        self
+    }
+
+    /// Take signature updates from another source than the public
+    /// repository.
+    #[must_use]
+    pub fn with_signature_source(mut self, source: SignatureSource) -> Self {
+        self.signature_source = source;
+        self
+    }
+
+    /// Lower the size limits of a signature update.
+    #[must_use]
+    pub const fn with_update_limits(mut self, limits: UpdateLimits) -> Self {
+        self.update_limits = limits;
         self
     }
 }
@@ -127,6 +155,10 @@ struct Inner {
     adblock_lock: tokio::sync::Mutex<()>,
     /// Hosts file edited by adblock enable and disable.
     hosts_file: PathBuf,
+    /// Source of signature updates.
+    signature_source: SignatureSource,
+    /// Size limits of a signature update.
+    update_limits: UpdateLimits,
 }
 
 impl std::fmt::Debug for Sdk {
@@ -145,7 +177,12 @@ impl Sdk {
     /// empty or not absolute; a missing directory is reported by the methods
     /// that need it.
     pub fn open(opts: SdkOptions) -> Result<Self, SdkError> {
-        let SdkOptions { data_dir, hosts_file } = opts;
+        let SdkOptions {
+            data_dir,
+            hosts_file,
+            signature_source,
+            update_limits,
+        } = opts;
         if data_dir.as_os_str().is_empty() {
             return Err(SdkError::invalid("data_dir", "empty"));
         }
@@ -164,6 +201,8 @@ impl Sdk {
                 config_lock: tokio::sync::Mutex::new(()),
                 adblock_lock: tokio::sync::Mutex::new(()),
                 hosts_file: hosts_file.map_or_else(|| privilege::hosts_file().to_path_buf(), SdkPath::into_path_buf),
+                signature_source,
+                update_limits: update_limits.clamped(),
             }),
         })
     }

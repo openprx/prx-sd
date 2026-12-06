@@ -286,6 +286,17 @@ fn load(file: &Path) -> Result<Option<Map<String, Value>>, SdkError> {
     }
 }
 
+/// The `update_server_url` stored in `config.json`, when it is a non-empty
+/// string. A missing file means none; a file that is not a JSON object is
+/// [`SdkError::Corrupt`].
+pub fn configured_update_server_url(file: &Path) -> Result<Option<String>, SdkError> {
+    let Some(doc) = load(file)? else {
+        return Ok(None);
+    };
+    let url: Option<String> = typed(&doc, &UPDATE_URL, None);
+    Ok(url.filter(|u| !u.is_empty()))
+}
+
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
@@ -326,31 +337,36 @@ pub fn validate_excludes(excludes: &[String]) -> Result<(), SdkError> {
     Ok(())
 }
 
-fn is_loopback(host: &str) -> bool {
+pub fn is_loopback(host: &str) -> bool {
     let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     bare.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn validate_url(url: &str) -> Result<(), SdkError> {
-    const FIELD: &str = "update_server_url";
+    validate_url_field("update_server_url", url)
+}
+
+/// `https://`, or `http://` for a loopback host; at most 2 048 bytes; no user
+/// information. Errors name `field`.
+pub fn validate_url_field(field: &'static str, url: &str) -> Result<(), SdkError> {
     if url.len() > MAX_URL_LEN {
-        return Err(SdkError::invalid(FIELD, format!("at most {MAX_URL_LEN} bytes")));
+        return Err(SdkError::invalid(field, format!("at most {MAX_URL_LEN} bytes")));
     }
-    let parsed = reqwest::Url::parse(url).map_err(|e| SdkError::invalid(FIELD, e.to_string()))?;
+    let parsed = reqwest::Url::parse(url).map_err(|e| SdkError::invalid(field, e.to_string()))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(SdkError::invalid(FIELD, "must not contain user information"));
+        return Err(SdkError::invalid(field, "must not contain user information"));
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| SdkError::invalid(FIELD, "has no host"))?;
+        .ok_or_else(|| SdkError::invalid(field, "has no host"))?;
     match parsed.scheme() {
         "https" => Ok(()),
         "http" if is_loopback(host) => Ok(()),
         "http" => Err(SdkError::invalid(
-            FIELD,
+            field,
             "plain http is allowed only for loopback hosts",
         )),
-        _ => Err(SdkError::invalid(FIELD, "must use https")),
+        _ => Err(SdkError::invalid(field, "must use https")),
     }
 }
 
