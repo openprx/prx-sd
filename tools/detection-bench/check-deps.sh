@@ -45,6 +45,7 @@ for c in zip aes reqwest hyper ureq; do absent detection-bench-tool "$c"; done
 for c in zip aes tar reqwest hyper ureq; do absent detection-bench-schema "$c"; done
 for c in zip aes tar reqwest hyper ureq h2; do absent detection-bench-selfcheck "$c"; done
 for c in zip aes tar reqwest hyper ureq h2; do absent detection-bench-allowlist "$c"; done
+for c in zip aes tar reqwest hyper ureq; do absent detection-bench-frame "$c"; done
 
 # No prx-sd-* crate in the scan package.
 set +e

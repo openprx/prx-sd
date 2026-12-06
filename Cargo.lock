@@ -1530,6 +1530,13 @@ name = "detection-bench-fetch"
 version = "0.2.3"
 
 [[package]]
+name = "detection-bench-frame"
+version = "0.2.3"
+dependencies = [
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "detection-bench-scan"
 version = "0.2.3"
 dependencies = [
@@ -1553,7 +1560,6 @@ dependencies = [
 name = "detection-bench-schema"
 version = "0.2.3"
 dependencies = [
- "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -7,7 +7,8 @@ harness; the VM and host tooling lives in the workspace under `ops/bench/` and i
 
 | Directory | Package | Binary | Holds | Must not hold |
 |---|---|---|---|---|
-| `schema/` | `detection-bench-schema` | (library) | serde types of every `prx-*` schema, the canonical writer, the string forms, the stdin frame reader | zip, aes, tar, HTTP |
+| `schema/` | `detection-bench-schema` | (library) | serde types of every `prx-*` schema, the canonical writer, the string forms (data only) | zip, aes, tar, HTTP |
+| `frame/` | `detection-bench-frame` | (library) | the one `PRXF1` stdin frame reader (key, patterns, hashes) with read deadlines | zip, aes, tar, HTTP |
 | `fetch/` | `detection-bench-fetch` | `prx-bench-fetch` | `fetch`, `clean-fetch`, `sigs-fetch`, `probe-egress`, the header-only ZIP walker | inflate, decryption, tar |
 | `scan/` | `detection-bench-scan` | `prx-bench-scan` | decryption, clean expansion, the `sd` and `clamscan` drivers | HTTP client, any `prx-sd-*` crate |
 | `tool/` | `detection-bench-tool` | `prx-bench-tool` | import, export, validation, baselines, comparison, retention, sweep, leak scan | zip, aes, HTTP client |

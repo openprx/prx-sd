@@ -1,6 +1,6 @@
 [package]
 name = "detection-bench-schema"
-description = "Detection-quality harness: serde types, canonical writer, string forms and the stdin frame reader"
+description = "Detection-quality harness: serde types, canonical writer and string forms"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -16,9 +16,6 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["std", "event", "stdio"] }
 
 [lints]
 workspace = true

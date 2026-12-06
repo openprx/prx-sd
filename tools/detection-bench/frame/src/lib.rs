@@ -1,4 +1,5 @@
-//! The one stdin frame reader of design 15.2 (R3-F4), with the read deadlines of audit R4-F4.
+//! `detection-bench-frame`: the one stdin frame reader of design 15.2 (R3-F4), with the read deadlines of
+//! audit R4-F4. Unix only; the harness binaries run in Linux containers and the tests also run on macOS.
 //!
 //! A frame is one ASCII header line `PRXF1 <type> <length>\n` followed by exactly `<length>` payload bytes.
 //! The reader:
@@ -11,6 +12,8 @@
 //! Every failure is reported as `frame=bad` and nothing about the payload is printed. The reader works on
 //! the raw descriptor through `poll` and `read`, never through a buffered reader, so no payload byte is held
 //! in a buffer it does not own.
+
+#![cfg(unix)]
 
 use std::fmt;
 use std::os::fd::{AsFd, BorrowedFd};
