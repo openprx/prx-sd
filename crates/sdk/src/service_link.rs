@@ -24,12 +24,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use chrono::DateTime;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+pub use prx_sd_realtime::liveness::SourceLiveness;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +63,8 @@ const MAX_CONNECTIONS: usize = 8;
 /// Oldest heartbeat the probe accepts.
 #[cfg(unix)]
 const MAX_HEARTBEAT_AGE_SECS: u64 = 30;
+/// Longest a [`Heartbeat::hold`] keeps the loop age at 0 (contract A29a).
+const MAX_HOLD: Duration = Duration::from_secs(120);
 
 /// Where the status socket is and whom it must belong to.
 ///
@@ -134,31 +135,92 @@ fn system_dir() -> PathBuf {
     }
 }
 
-/// Liveness stamp of the service's event loop.
+/// Liveness stamp of the service's event loop, bound to its monitoring
+/// source (contracts A29 and A29a).
 ///
-/// The loop stamps it on every iteration and on a 10 s tick; the beacon
-/// reports the age, so a wedged loop behind a live beacon shows as a stale
-/// heartbeat. Cheap to clone.
+/// The loop stamps it on every iteration and on a 10 s tick. The beacon
+/// reports the older of the loop age and the source age, so a wedged loop or
+/// a wedged source behind a live beacon shows as a stale heartbeat, and a
+/// dead source as one that never comes back. Ages are monotonic
+/// ([`Instant`]), never wall time. Cheap to clone.
 #[derive(Debug, Clone)]
-pub struct Heartbeat(Arc<AtomicU64>);
+pub struct Heartbeat(Arc<HeartbeatInner>);
+
+#[derive(Debug)]
+struct HeartbeatInner {
+    /// Creation time; the loop stamp is milliseconds since then.
+    base: Instant,
+    /// Milliseconds since `base` of the last loop stamp; a hold moves it into
+    /// the future.
+    loop_ms: AtomicU64,
+    /// The monitoring source, if bound.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    source: Option<SourceLiveness>,
+}
 
 impl Heartbeat {
-    /// A heartbeat stamped now.
+    /// A heartbeat stamped now, without a source.
     pub fn new() -> Self {
-        let heartbeat = Self(Arc::new(AtomicU64::new(0)));
+        Self::build(None)
+    }
+
+    /// A heartbeat stamped now that also reports the age of `source`
+    /// (contract A29a): a source without idle stamping (notify) adds nothing
+    /// while alive, and a dead source makes the reported age `u64::MAX`.
+    pub fn with_source(source: SourceLiveness) -> Self {
+        Self::build(Some(source))
+    }
+
+    fn build(source: Option<SourceLiveness>) -> Self {
+        let heartbeat = Self(Arc::new(HeartbeatInner {
+            base: Instant::now(),
+            loop_ms: AtomicU64::new(0),
+            source,
+        }));
         heartbeat.stamp();
         heartbeat
     }
 
-    /// Record that the event loop is alive.
+    /// Record that the event loop is alive. Ends a [`hold`](Self::hold).
     pub fn stamp(&self) {
-        self.0.store(now_secs(), Ordering::Relaxed);
+        self.0.loop_ms.store(self.ms_at(Instant::now()), Ordering::Release);
     }
 
-    /// Seconds since the last stamp (0 if the clock went back).
-    #[cfg(unix)]
-    fn age_secs(&self) -> u64 {
-        now_secs().saturating_sub(self.0.load(Ordering::Relaxed))
+    /// Keep the loop age at 0 for `min(lease, 120 s)`, for long work inside
+    /// the loop (a scan, a signature reload); the next [`stamp`](Self::stamp)
+    /// ends it. A work item that hangs shows as stale at most 30 s after the
+    /// hold ran out. A hold never covers the source.
+    pub fn hold(&self, lease: Duration) {
+        let lease = u64::try_from(lease.min(MAX_HOLD).as_millis()).unwrap_or(u64::MAX);
+        let until = self.ms_at(Instant::now()).saturating_add(lease);
+        self.0.loop_ms.store(until, Ordering::Release);
+    }
+
+    fn ms_at(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.0.base).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Age the beacon reports at `now`, in milliseconds: the older of the
+    /// loop age and the source age; `u64::MAX` once the source is dead.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn reported_age_ms_at(&self, now: Instant) -> u64 {
+        let loop_age = self.ms_at(now).saturating_sub(self.0.loop_ms.load(Ordering::Acquire));
+        let source_age = match &self.0.source {
+            None => 0,
+            Some(source) if source.is_dead() => return u64::MAX,
+            Some(source) => source.age_ms_at(now).unwrap_or(0),
+        };
+        loop_age.max(source_age)
+    }
+
+    /// [`reported_age_ms_at`](Self::reported_age_ms_at) in whole seconds;
+    /// `u64::MAX` stays `u64::MAX`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn reported_age_secs_at(&self, now: Instant) -> u64 {
+        match self.reported_age_ms_at(now) {
+            u64::MAX => u64::MAX,
+            ms => ms / 1000,
+        }
     }
 }
 
@@ -166,10 +228,6 @@ impl Default for Heartbeat {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn now_secs() -> u64 {
-    u64::try_from(Utc::now().timestamp()).unwrap_or(0)
 }
 
 /// Monitoring back end the service runs.
@@ -259,7 +317,8 @@ impl ServiceBeacon {
     /// Start the beacon at [`ServiceLink::system`], only when the effective
     /// uid is 0. Every failure is logged and gives `None`: protection
     /// continues without a beacon. A non-root run binds nothing.
-    #[cfg_attr(not(unix), allow(clippy::unused_async))]
+    // Two names for one lint: clippy 1.99 and later call it `unused_async_trait_impl`.
+    #[cfg_attr(not(unix), allow(clippy::unused_async, clippy::unused_async_trait_impl))]
     pub async fn start(info: BeaconInfo, heartbeat: Heartbeat) -> Option<Self> {
         #[cfg(unix)]
         {
@@ -305,7 +364,7 @@ impl ServiceBeacon {
     /// ([`io::ErrorKind::AddrInUse`]); any other one is replaced. Tests only
     /// (feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
-    #[cfg_attr(not(unix), allow(clippy::unused_async))]
+    #[cfg_attr(not(unix), allow(clippy::unused_async, clippy::unused_async_trait_impl))]
     pub async fn start_at(link: &ServiceLink, info: BeaconInfo, heartbeat: Heartbeat) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -411,7 +470,7 @@ mod unix {
     impl State {
         fn reply(&self) -> io::Result<Vec<u8>> {
             let mut reply = self.template.clone();
-            reply.heartbeat_age_secs = self.heartbeat.age_secs();
+            reply.heartbeat_age_secs = self.heartbeat.reported_age_secs_at(std::time::Instant::now());
             reply.encode()
         }
     }
@@ -611,5 +670,97 @@ mod unix {
         }
         let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
         serde_json::from_slice(line).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::time::{Duration, Instant};
+
+    use prx_sd_realtime::liveness::source_liveness;
+
+    use super::Heartbeat;
+
+    const SEC: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn heartbeat_reports_older_of_loop_and_source() {
+        // Source older: stamped, then the loop stamps 1.1 s later.
+        let (stamp, source) = source_liveness(true);
+        let heartbeat = Heartbeat::with_source(source.clone());
+        stamp.stamp();
+        std::thread::sleep(Duration::from_millis(1100));
+        heartbeat.stamp();
+        let now = Instant::now() + 40 * SEC;
+        let source_age = source.age_ms_at(now).unwrap();
+        let loop_only = Heartbeat::new();
+        assert_eq!(heartbeat.reported_age_ms_at(now), source_age);
+        assert!(
+            heartbeat.reported_age_secs_at(now) >= 41,
+            "{}",
+            heartbeat.reported_age_secs_at(now)
+        );
+        assert!(loop_only.reported_age_secs_at(now) <= 40);
+
+        // Loop older: the source stamps after the loop.
+        let (stamp, source) = source_liveness(true);
+        let heartbeat = Heartbeat::with_source(source);
+        std::thread::sleep(Duration::from_millis(1100));
+        stamp.stamp();
+        let now = Instant::now() + 40 * SEC;
+        assert!(heartbeat.reported_age_secs_at(now) >= 41);
+
+        // A death-only source adds nothing while alive.
+        let (_notify_stamp, notify_source) = source_liveness(false);
+        let heartbeat = Heartbeat::with_source(notify_source);
+        assert_eq!(heartbeat.reported_age_secs_at(Instant::now()), 0);
+        assert!(heartbeat.reported_age_secs_at(Instant::now() + 31 * SEC) >= 31);
+        drop(stamp);
+    }
+
+    #[test]
+    fn heartbeat_reports_dead_source_as_max_age() {
+        let (stamp, source) = source_liveness(false);
+        let heartbeat = Heartbeat::with_source(source);
+        assert_eq!(heartbeat.reported_age_secs_at(Instant::now()), 0);
+        drop(stamp);
+        heartbeat.stamp();
+        assert_eq!(heartbeat.reported_age_secs_at(Instant::now()), u64::MAX);
+        assert_eq!(heartbeat.reported_age_ms_at(Instant::now()), u64::MAX);
+    }
+
+    #[test]
+    fn heartbeat_hold_keeps_loop_fresh_and_is_capped() {
+        let heartbeat = Heartbeat::new();
+        heartbeat.hold(Duration::from_secs(60));
+        assert_eq!(heartbeat.reported_age_secs_at(Instant::now() + 59 * SEC), 0);
+        let after = heartbeat.reported_age_secs_at(Instant::now() + 95 * SEC);
+        assert!((34..=35).contains(&after), "{after}");
+
+        // A 10 min hold counts as 120 s.
+        heartbeat.hold(Duration::from_secs(600));
+        assert_eq!(heartbeat.reported_age_secs_at(Instant::now() + 119 * SEC), 0);
+        let capped = heartbeat.reported_age_secs_at(Instant::now() + 150 * SEC);
+        assert!((29..=30).contains(&capped), "{capped}");
+
+        // The next stamp ends the hold.
+        heartbeat.hold(Duration::from_secs(60));
+        heartbeat.stamp();
+        assert!(heartbeat.reported_age_secs_at(Instant::now() + 31 * SEC) >= 31);
+    }
+
+    #[test]
+    fn heartbeat_hold_never_hides_dead_or_stale_source() {
+        // Stale: an idle-stamping source that stopped stamping.
+        let (stamp, source) = source_liveness(true);
+        let heartbeat = Heartbeat::with_source(source);
+        heartbeat.hold(Duration::from_secs(120));
+        assert!(heartbeat.reported_age_secs_at(Instant::now() + 40 * SEC) >= 40);
+
+        // Dead.
+        heartbeat.hold(Duration::from_secs(120));
+        drop(stamp);
+        assert_eq!(heartbeat.reported_age_secs_at(Instant::now()), u64::MAX);
     }
 }

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -10,15 +11,32 @@ use prx_sd_realtime::protected_dirs::{ProtectedDirsConfig, ProtectedDirsEnforcer
 use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, RansomwareVerdict};
 
 use notify::{RecursiveMode, Watcher};
+use prx_sd_realtime::liveness::{SourceLiveness, source_liveness};
 use prx_sd_safefs::ops::{self, Expect};
 use prx_sd_sdk::{BeaconBackend, BeaconInfo, Heartbeat, ServiceBeacon};
+use tokio::sync::mpsc;
 
 use crate::MonitorBackend;
 
 /// Interval at which an idle event loop still stamps its heartbeat (P002
-/// batch 4g); the status socket reports a heartbeat older than 30 s as
-/// stalled.
-pub(super) const HEARTBEAT_TICK: std::time::Duration = std::time::Duration::from_secs(10);
+/// batch 4g) and the service guard checks its sources for wedging (4g-F1);
+/// the status socket reports a heartbeat older than 30 s as stalled.
+pub(super) const HEARTBEAT_TICK: Duration = Duration::from_secs(10);
+/// A source that stamps while idle and has not stamped for longer than this
+/// is wedged: the same bound as the probe's, so the beacon turns stalled and
+/// the guard exits at about the same time (at most one tick later).
+pub(super) const SOURCE_WEDGED: Duration = Duration::from_secs(30);
+/// Hold taken before each inline scan.
+pub(super) const SCAN_HOLD: Duration = Duration::from_secs(60);
+/// Hold taken before a signature reload (`sd daemon`).
+pub(super) const RELOAD_HOLD: Duration = Duration::from_secs(120);
+/// How long `sd monitor` and `sd daemon` wait for the eBPF programs to attach
+/// before the status socket starts.
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+pub(super) const SOURCE_READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Exit status when the monitoring source dies or wedges (`EX_SOFTWARE`); the
+/// service manager restarts the service.
+pub(super) const EXIT_SOURCE_FAILED: i32 = 70;
 
 /// Resolves on Ctrl+C or SIGINT, and on Unix also on SIGTERM (the signal a
 /// service manager stops a service with), so that both take the same
@@ -48,18 +66,340 @@ pub(super) async fn shutdown_signal() {
 
 /// Start the status socket of the root service (P002 batch 4g), once the
 /// monitor watches. Binds nothing unless the effective uid is 0; a failure is
-/// logged and protection continues without it. The caller stamps the
-/// returned heartbeat from its event loop and drops the beacon on shutdown,
-/// which removes the socket.
+/// logged and protection continues without it. The heartbeat is bound to
+/// `source` (4g-F1), so the socket reports the older of the loop and the
+/// source age, and a dead source as stalled. The caller stamps the returned
+/// heartbeat from its event loop and drops the beacon on shutdown, which
+/// removes the socket.
 pub(super) async fn start_beacon(
     data_dir: &Path,
-    watching: usize,
+    watching: u32,
     backend: BeaconBackend,
+    source: SourceLiveness,
 ) -> (Heartbeat, Option<ServiceBeacon>) {
-    let heartbeat = Heartbeat::new();
-    let watching = u32::try_from(watching).unwrap_or(u32::MAX);
+    let heartbeat = Heartbeat::with_source(source);
     let beacon = ServiceBeacon::start(BeaconInfo::new(data_dir, watching, backend), heartbeat.clone()).await;
     (heartbeat, beacon)
+}
+
+/// Number of watched paths as the status socket reports it.
+pub(super) fn watched_count(paths: &[PathBuf]) -> u32 {
+    u32::try_from(paths.len()).unwrap_or(u32::MAX)
+}
+
+/// What the eBPF back end reports as `watching` (P002 batch 4g-F1, owner
+/// item F1-Q1 option A): one scope, the whole system, when a policy with at
+/// least one rule is loaded (the executor is always created with it), else
+/// 0, because without a policy the eBPF monitor neither scans nor acts.
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+pub(super) const fn ebpf_watching(policy_rules: Option<usize>) -> u32 {
+    match policy_rules {
+        Some(rules) if rules > 0 => 1,
+        _ => 0,
+    }
+}
+
+/// Wait up to `timeout` for `source` to report ready (eBPF: programs loaded
+/// and attached, ring buffer built). An error when it does not, naming
+/// whether the reader ended or the wait timed out.
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+pub(super) async fn wait_source_ready(source: &SourceLiveness, timeout: Duration) -> Result<()> {
+    if source.ready(timeout).await {
+        return Ok(());
+    }
+    if source.is_dead() {
+        anyhow::bail!("eBPF programs failed to load or attach (the reader thread ended; see the log)");
+    }
+    anyhow::bail!("eBPF programs not attached within {} s", timeout.as_secs())
+}
+
+/// Run `start` (which starts the status socket) only once `source` is ready
+/// (P002 batch 4g-F1): a beacon must never report a source that never
+/// attached.
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+pub(super) async fn when_source_ready<F, Fut>(
+    source: &SourceLiveness,
+    timeout: Duration,
+    start: F,
+) -> Result<Fut::Output>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future,
+{
+    wait_source_ready(source, timeout).await?;
+    Ok(start().await)
+}
+
+/// Drop `value` on a detached thread. For an eBPF pipeline that did not
+/// become ready: its drop joins the reader thread, which may still sit in
+/// load or attach, and start-up must not wait on it.
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+pub(super) fn drop_detached<T: Send + 'static>(value: T) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("ebpf-teardown".into())
+        .spawn(move || drop(value))
+    {
+        tracing::warn!(error = %e, "could not spawn a thread to tear down the eBPF pipeline");
+    }
+}
+
+/// Start a `notify` watcher on `paths` whose event handler owns the only
+/// sender and a death-only source stamp (P002 batch 4g-F1): when the
+/// `notify` event thread dies and drops the handler, the source is dead and
+/// the receiver closes.
+pub(super) fn watch_with_notify(
+    paths: &[PathBuf],
+) -> Result<(
+    notify::RecommendedWatcher,
+    mpsc::Receiver<notify::Event>,
+    SourceLiveness,
+)> {
+    let (tx, rx) = mpsc::channel::<notify::Event>(4096);
+    let (stamp, source) = source_liveness(false);
+    let mut watcher = notify::recommended_watcher(move |res: std::result::Result<notify::Event, notify::Error>| {
+        let _source = &stamp;
+        match res {
+            Ok(event) => {
+                let _ = tx.blocking_send(event);
+            }
+            Err(e) => {
+                tracing::error!("watcher error: {e}");
+            }
+        }
+    })
+    .context("failed to create file system watcher")?;
+    for p in paths {
+        watcher
+            .watch(p, RecursiveMode::Recursive)
+            .with_context(|| format!("failed to watch: {}", p.display()))?;
+    }
+    Ok((watcher, rx, source))
+}
+
+// ── Service guard (P002 batch 4g-F1) ────────────────────────────────────────
+
+/// Tick and wedge bound of a [`ServiceGuard`]; tests shorten both.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct GuardLimits {
+    pub(super) tick: Duration,
+    pub(super) wedged: Duration,
+}
+
+impl Default for GuardLimits {
+    fn default() -> Self {
+        Self {
+            tick: HEARTBEAT_TICK,
+            wedged: SOURCE_WEDGED,
+        }
+    }
+}
+
+/// What [`ServiceGuard::next`] yields.
+#[derive(Debug)]
+pub(super) enum Step<T> {
+    Event(T),
+    Tick,
+    Failed(SourceFailure),
+}
+
+/// Why the monitoring source counts as failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceFailure {
+    /// The source's stamp was dropped: the reader thread or the event
+    /// handler ended.
+    Dead,
+    /// The event channel closed: every sender is gone.
+    ChannelClosed,
+    /// An idle-stamping source has not stamped for longer than the wedge
+    /// bound.
+    Wedged { age_ms: u64 },
+}
+
+impl std::fmt::Display for SourceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dead => f.write_str("the monitoring source stopped"),
+            Self::ChannelClosed => f.write_str("the event channel of the monitoring source closed"),
+            Self::Wedged { age_ms } => write!(f, "the monitoring source has not answered for {age_ms} ms"),
+        }
+    }
+}
+
+/// A second source the guard watches (the eBPF sidecar of `sd daemon`).
+struct Sidecar {
+    name: &'static str,
+    liveness: SourceLiveness,
+    /// Whether its failure ends the service (`sd daemon` without
+    /// `--ebpf-fail-open`).
+    fatal: bool,
+}
+
+/// The liveness rule of every service loop, in one place (P002 batch 4g-F1):
+/// stamp the loop heartbeat, wake at once on source death or a closed
+/// channel, check wedging on the tick, and on failure drop the status socket
+/// and the PID file before the process exits with [`EXIT_SOURCE_FAILED`].
+pub(super) struct ServiceGuard {
+    heartbeat: Heartbeat,
+    source: Option<SourceLiveness>,
+    beacon: Option<ServiceBeacon>,
+    tick: tokio::time::Interval,
+    limits: GuardLimits,
+    pid_file: Option<PathBuf>,
+    /// Back end named in the failure log.
+    backend: &'static str,
+    sidecar: Option<Sidecar>,
+}
+
+/// Resolves when `source` dies; never without a source.
+async fn dead_or_pending(source: Option<&SourceLiveness>) {
+    match source {
+        Some(source) => source.dead().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Age of an idle-stamping source above `limit`; `None` for death-only
+/// sources and fresh ones.
+fn wedged_age(source: &SourceLiveness, limit: Duration) -> Option<u64> {
+    let limit = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    source.age_ms().filter(|&age| age > limit)
+}
+
+impl ServiceGuard {
+    pub(super) fn new(
+        heartbeat: Heartbeat,
+        source: Option<SourceLiveness>,
+        beacon: Option<ServiceBeacon>,
+        backend: BeaconBackend,
+        pid_file: Option<PathBuf>,
+        limits: GuardLimits,
+    ) -> Self {
+        Self {
+            heartbeat,
+            source,
+            beacon,
+            // The first tick one period from now, not at once.
+            tick: tokio::time::interval_at(tokio::time::Instant::now() + limits.tick, limits.tick),
+            limits,
+            pid_file,
+            backend: backend.as_str(),
+            sidecar: None,
+        }
+    }
+
+    /// Start the status socket for `source` ([`start_beacon`]) and guard it.
+    pub(super) async fn start(
+        data_dir: &Path,
+        watching: u32,
+        backend: BeaconBackend,
+        source: SourceLiveness,
+        pid_file: Option<PathBuf>,
+    ) -> Self {
+        let (heartbeat, beacon) = start_beacon(data_dir, watching, backend, source.clone()).await;
+        Self::new(
+            heartbeat,
+            Some(source),
+            beacon,
+            backend,
+            pid_file,
+            GuardLimits::default(),
+        )
+    }
+
+    /// Also watch a second source; its failure ends the service only when
+    /// `fatal`, else it is logged once and no longer watched.
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+    pub(super) fn watch_sidecar(&mut self, name: &'static str, liveness: SourceLiveness, fatal: bool) {
+        self.sidecar = Some(Sidecar { name, liveness, fatal });
+    }
+
+    /// The next event, tick or failure. Stamps the loop heartbeat, then waits
+    /// (biased, in this order) for source death, an event or a closed channel,
+    /// and the tick; on the tick it checks the sources for wedging.
+    /// Cancel-safe.
+    pub(super) async fn next<T>(&mut self, rx: &mut mpsc::Receiver<T>) -> Step<T> {
+        loop {
+            self.heartbeat.stamp();
+            let source = self.source.clone();
+            let sidecar = self.sidecar.as_ref().map(|s| s.liveness.clone());
+            tokio::select! {
+                biased;
+                () = dead_or_pending(source.as_ref()) => return Step::Failed(SourceFailure::Dead),
+                () = dead_or_pending(sidecar.as_ref()) => {
+                    if let Some(reason) = self.sidecar_failed(SourceFailure::Dead) {
+                        return Step::Failed(reason);
+                    }
+                }
+                event = rx.recv() => {
+                    return event.map_or(Step::Failed(SourceFailure::ChannelClosed), Step::Event);
+                }
+                _ = self.tick.tick() => return self.check_wedged().map_or(Step::Tick, Step::Failed),
+            }
+        }
+    }
+
+    /// Wedge check of the tick: the main source first, then the sidecar.
+    fn check_wedged(&mut self) -> Option<SourceFailure> {
+        if let Some(age_ms) = self.source.as_ref().and_then(|s| wedged_age(s, self.limits.wedged)) {
+            return Some(SourceFailure::Wedged { age_ms });
+        }
+        let age_ms = self
+            .sidecar
+            .as_ref()
+            .and_then(|s| wedged_age(&s.liveness, self.limits.wedged))?;
+        self.sidecar_failed(SourceFailure::Wedged { age_ms })
+    }
+
+    /// A fatal sidecar failure is returned; a non-fatal one is logged and the
+    /// sidecar is no longer watched.
+    fn sidecar_failed(&mut self, reason: SourceFailure) -> Option<SourceFailure> {
+        let sidecar = self.sidecar.take()?;
+        if sidecar.fatal {
+            self.backend = sidecar.name;
+            return Some(reason);
+        }
+        tracing::error!(
+            backend = sidecar.name,
+            cause = %reason,
+            "monitoring source failed; continuing without it (fail-open)"
+        );
+        None
+    }
+
+    /// Keep the loop heartbeat fresh for `min(lease, 120 s)` of long work.
+    pub(super) fn hold(&self, lease: Duration) {
+        self.heartbeat.hold(lease);
+    }
+
+    /// Fail closed: drop the status socket first (the probe then says
+    /// absent), remove the PID file, and log the cause.
+    pub(super) fn fail(&mut self, reason: SourceFailure) {
+        drop(self.beacon.take());
+        if let Some(pid_file) = self.pid_file.take()
+            && let Err(e) = std::fs::remove_file(&pid_file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %pid_file.display(), error = %e, "could not remove the PID file");
+        }
+        tracing::error!(
+            backend = self.backend,
+            cause = %reason,
+            "monitoring source failed; exiting with status {EXIT_SOURCE_FAILED} so that the service manager restarts the service"
+        );
+    }
+}
+
+/// [`ServiceGuard::fail`], then end the process with [`EXIT_SOURCE_FAILED`]
+/// without unwinding: no join on a possibly wedged reader thread is
+/// attempted, and the exit closes the fanotify fd (releasing every held
+/// permission event) and detaches the BPF programs.
+pub(super) fn exit_on_source_failure(mut guard: ServiceGuard, reason: SourceFailure) -> ! {
+    guard.fail(reason);
+    eprintln!(
+        "error: {} back end: {reason}; exiting with status {EXIT_SOURCE_FAILED}",
+        guard.backend
+    );
+    std::process::exit(EXIT_SOURCE_FAILED)
 }
 
 /// Convert a `notify::Event` into zero or more [`FileEvent`]s.
@@ -275,35 +615,14 @@ pub async fn run(
     }
 
     // Use the notify-based cross-platform watcher.
-    // The prx-sd-realtime crate is a placeholder, so we use `notify` directly.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<notify::Event>(4096);
-
-    let mut watcher =
-        notify::recommended_watcher(
-            move |res: std::result::Result<notify::Event, notify::Error>| match res {
-                Ok(event) => {
-                    let _ = tx.blocking_send(event);
-                }
-                Err(e) => {
-                    tracing::error!("watcher error: {e}");
-                }
-            },
-        )
-        .context("failed to create file system watcher")?;
-
-    for p in &paths {
-        watcher
-            .watch(p, RecursiveMode::Recursive)
-            .with_context(|| format!("failed to watch: {}", p.display()))?;
-    }
+    let (watcher, mut rx, source) = watch_with_notify(&paths)?;
 
     // Ransomware behaviour detector (stateful, tracks per-PID sliding windows).
     let mut ransomware_detector = RansomwareDetector::new(RansomwareConfig::default());
     // Protected directory enforcer (blocks unauthorised writes to sensitive paths).
     let protected_dirs = ProtectedDirsEnforcer::new(ProtectedDirsConfig::default());
 
-    let (heartbeat, beacon) = start_beacon(data_dir, paths.len(), BeaconBackend::Notify).await;
-    let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_TICK);
+    let mut guard = ServiceGuard::start(data_dir, watched_count(&paths), BeaconBackend::Notify, source, None).await;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -315,9 +634,13 @@ pub async fn run(
 
     // Event processing loop.
     loop {
-        heartbeat.stamp();
         tokio::select! {
-            Some(event) = rx.recv() => {
+            step = guard.next(&mut rx) => {
+                let event = match step {
+                    Step::Event(event) => event,
+                    Step::Tick => continue,
+                    Step::Failed(reason) => exit_on_source_failure(guard, reason),
+                };
                 // Only scan on file creation, modification, or close-write.
                 let dominated = matches!(
                     event.kind,
@@ -404,6 +727,7 @@ pub async fn run(
                         _ => "WRITE",
                     };
 
+                    guard.hold(SCAN_HOLD);
                     match engine.scan_file(file_path).await {
                         Ok(result) => {
                             let level_str = match result.threat_level {
@@ -439,7 +763,6 @@ pub async fn run(
                     }
                 }
             }
-            _ = heartbeat_tick.tick() => {}
             () = &mut shutdown => {
                 println!("\n{} Shutting down monitor...", ">>>".yellow().bold());
                 break;
@@ -447,7 +770,7 @@ pub async fn run(
         }
     }
 
-    drop(beacon);
+    drop(guard);
     drop(watcher);
     println!("{} Monitor stopped.", ">>>".green().bold());
     Ok(())
@@ -504,21 +827,28 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
         "Ctrl+C".bold()
     );
 
-    let (heartbeat, beacon) = start_beacon(data_dir, paths.len(), BeaconBackend::Fanotify).await;
-    let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_TICK);
+    let source = monitor
+        .liveness()
+        .context("fanotify monitor started without a source liveness")?;
+    let mut guard = ServiceGuard::start(data_dir, watched_count(paths), BeaconBackend::Fanotify, source, None).await;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     // Drain events from the fanotify receiver.
     let rx = monitor.event_receiver_mut();
     loop {
-        heartbeat.stamp();
         tokio::select! {
-            Some(event) = rx.recv() => {
+            step = guard.next(rx) => {
+                let event = match step {
+                    Step::Event(event) => event,
+                    Step::Tick => continue,
+                    Step::Failed(reason) => exit_on_source_failure(guard, reason),
+                };
                 // For fanotify, blocking is handled inside the kernel event loop.
                 // Here we just log the events for visibility.
                 let file_path = event.path();
                 if file_path.is_file() {
+                    guard.hold(SCAN_HOLD);
                     match engine.scan_file(file_path).await {
                         Ok(result) => {
                             let level_str = match result.threat_level {
@@ -552,7 +882,6 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
                     }
                 }
             }
-            _ = heartbeat_tick.tick() => {}
             () = &mut shutdown => {
                 println!("\n{} Shutting down fanotify monitor...", ">>>".yellow().bold());
                 break;
@@ -560,7 +889,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
         }
     }
 
-    drop(beacon);
+    drop(guard);
     monitor.stop().await.ok();
     println!("{} fanotify monitor stopped.", ">>>".green().bold());
     Ok(())
@@ -582,6 +911,7 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
         return None;
     }
 
+    let mut policy_rules = None;
     let pipeline_result = if let Some(path) = policy_path {
         let engine = match ebpf::PolicyEngine::load_from_file(path) {
             Ok(e) => e,
@@ -596,6 +926,7 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
             engine.rule_count(),
             path.display(),
         );
+        policy_rules = Some(engine.rule_count());
 
         let executor: std::sync::Arc<dyn ebpf::ActionExecutor> = match super::daemon::create_sd_executor(data_dir) {
             Ok(e) => e,
@@ -626,66 +957,88 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
         }
     };
 
+    // The programs load and attach in the reader thread: the status socket
+    // starts only once they are attached (P002 batch 4g-F1). The eBPF
+    // pipeline watches the whole system, one scope, and only with a policy
+    // does it scan or act.
+    let source = pipeline.liveness();
+    let started = when_source_ready(&source, SOURCE_READY_TIMEOUT, || {
+        ServiceGuard::start(
+            data_dir,
+            ebpf_watching(policy_rules),
+            BeaconBackend::Ebpf,
+            source.clone(),
+            None,
+        )
+    })
+    .await;
+    let mut guard = match started {
+        Ok(guard) => guard,
+        Err(e) => {
+            drop_detached(pipeline);
+            if matches!(backend, MonitorBackend::Ebpf) {
+                return Some(Err(e.context("failed to start eBPF pipeline")));
+            }
+            tracing::info!("eBPF start failed ({e:#}), falling back to notify backend");
+            return None;
+        }
+    };
+
     println!(
         "{} eBPF pipeline started — streaming events + correlation (Ctrl+C to stop)",
         ">>>".green().bold()
     );
 
-    // The eBPF pipeline watches the whole system, not a list of paths.
-    let (heartbeat, beacon) = start_beacon(data_dir, 0, BeaconBackend::Ebpf).await;
-    let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_TICK);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     // Stream events + alerts until Ctrl+C.
-    let result: Result<()> = async {
-        loop {
-            heartbeat.stamp();
-            tokio::select! {
-                Some(output) = rx.recv() => {
-                    match &output {
-                        ebpf::PipelineOutput::Event(event) => {
-                            println!(
-                                "[{}] {}",
-                                chrono::Local::now().format("%H:%M:%S"),
-                                event,
-                            );
-                        }
-                        ebpf::PipelineOutput::Alert(alert) => {
-                            println!(
-                                "[{}] {}",
-                                chrono::Local::now().format("%H:%M:%S"),
-                                format!("{alert}").red().bold(),
-                            );
-                        }
-                        ebpf::PipelineOutput::Policy(policy_match) => {
-                            println!(
-                                "[{}] {}",
-                                chrono::Local::now().format("%H:%M:%S"),
-                                format!("{policy_match}").yellow().bold(),
-                            );
-                        }
+    loop {
+        tokio::select! {
+            step = guard.next(&mut rx) => {
+                let output = match step {
+                    Step::Event(output) => output,
+                    Step::Tick => continue,
+                    Step::Failed(reason) => exit_on_source_failure(guard, reason),
+                };
+                match &output {
+                    ebpf::PipelineOutput::Event(event) => {
+                        println!(
+                            "[{}] {}",
+                            chrono::Local::now().format("%H:%M:%S"),
+                            event,
+                        );
+                    }
+                    ebpf::PipelineOutput::Alert(alert) => {
+                        println!(
+                            "[{}] {}",
+                            chrono::Local::now().format("%H:%M:%S"),
+                            format!("{alert}").red().bold(),
+                        );
+                    }
+                    ebpf::PipelineOutput::Policy(policy_match) => {
+                        println!(
+                            "[{}] {}",
+                            chrono::Local::now().format("%H:%M:%S"),
+                            format!("{policy_match}").yellow().bold(),
+                        );
                     }
                 }
-                _ = heartbeat_tick.tick() => {}
-                () = &mut shutdown => {
-                    println!("\n{} Shutting down eBPF monitor...", ">>>".yellow().bold());
-                    break;
-                }
+            }
+            () = &mut shutdown => {
+                println!("\n{} Shutting down eBPF monitor...", ">>>".yellow().bold());
+                break;
             }
         }
-
-        drop(beacon);
-        let snap = pipeline.metrics().snapshot();
-        println!();
-        println!("{snap}");
-        pipeline.stop();
-        println!("{} eBPF monitor stopped.", ">>>".green().bold());
-        Ok(())
     }
-    .await;
 
-    Some(result)
+    drop(guard);
+    let snap = pipeline.metrics().snapshot();
+    println!();
+    println!("{snap}");
+    pipeline.stop();
+    println!("{} eBPF monitor stopped.", ">>>".green().bold());
+    Some(Ok(()))
 }
 
 #[cfg(test)]
@@ -780,9 +1133,233 @@ mod tests {
             // root container test of the SDK.
             return;
         }
-        let (heartbeat, beacon) = start_beacon(dir.path(), 1, BeaconBackend::Notify).await;
+        let (_stamp, source) = source_liveness(false);
+        let (heartbeat, beacon) = start_beacon(dir.path(), 1, BeaconBackend::Notify, source).await;
         assert!(beacon.is_none());
         heartbeat.stamp();
+    }
+
+    // ── Service guard (P002 batch 4g-F1) ────────────────────────────────
+
+    const LONG: GuardLimits = GuardLimits {
+        tick: Duration::from_secs(3600),
+        wedged: SOURCE_WEDGED,
+    };
+
+    fn guard_for(source: &SourceLiveness, limits: GuardLimits) -> ServiceGuard {
+        ServiceGuard::new(
+            Heartbeat::with_source(source.clone()),
+            Some(source.clone()),
+            None,
+            BeaconBackend::Notify,
+            None,
+            limits,
+        )
+    }
+
+    /// The first step that is not a tick, within `limit`.
+    async fn first_non_tick<T: std::fmt::Debug>(
+        guard: &mut ServiceGuard,
+        rx: &mut mpsc::Receiver<T>,
+        limit: Duration,
+    ) -> Step<T> {
+        tokio::time::timeout(limit, async {
+            loop {
+                match guard.next(rx).await {
+                    Step::Tick => {}
+                    other => return other,
+                }
+            }
+        })
+        .await
+        .expect("no event or failure in time")
+    }
+
+    #[tokio::test]
+    async fn service_guard_fails_on_dead_source() {
+        let (stamp, source) = source_liveness(true);
+        let mut guard = guard_for(&source, LONG);
+        let (_tx, mut rx) = mpsc::channel::<u8>(1);
+        let killer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(stamp);
+        });
+        let step = first_non_tick(&mut guard, &mut rx, Duration::from_secs(1)).await;
+        assert!(matches!(step, Step::Failed(SourceFailure::Dead)), "{step:?}");
+        killer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_guard_fails_on_closed_channel() {
+        let (_stamp, source) = source_liveness(false);
+        let mut guard = guard_for(&source, LONG);
+        let (tx, mut rx) = mpsc::channel::<u8>(4);
+        tx.send(7).await.unwrap();
+        drop(tx);
+        // Queued events still come first.
+        let step = first_non_tick(&mut guard, &mut rx, Duration::from_secs(1)).await;
+        assert!(matches!(step, Step::Event(7)), "{step:?}");
+        let step = first_non_tick(&mut guard, &mut rx, Duration::from_secs(1)).await;
+        assert!(matches!(step, Step::Failed(SourceFailure::ChannelClosed)), "{step:?}");
+    }
+
+    #[tokio::test]
+    async fn service_guard_fails_on_wedged_source() {
+        let (_stamp, source) = source_liveness(true);
+        let limits = GuardLimits {
+            tick: Duration::from_millis(50),
+            wedged: Duration::from_millis(200),
+        };
+        let mut guard = guard_for(&source, limits);
+        let (_tx, mut rx) = mpsc::channel::<u8>(1);
+        let step = first_non_tick(&mut guard, &mut rx, Duration::from_secs(2)).await;
+        match step {
+            Step::Failed(SourceFailure::Wedged { age_ms }) => assert!(age_ms > 200, "{age_ms}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn service_guard_idle_death_only_source_never_wedges() {
+        let (_stamp, source) = source_liveness(false);
+        let limits = GuardLimits {
+            tick: Duration::from_millis(20),
+            wedged: Duration::from_millis(30),
+        };
+        let mut guard = guard_for(&source, limits);
+        let (_tx, mut rx) = mpsc::channel::<u8>(1);
+        for _ in 0..15 {
+            let step = tokio::time::timeout(Duration::from_secs(1), guard.next(&mut rx))
+                .await
+                .unwrap();
+            assert!(matches!(step, Step::Tick), "{step:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn service_guard_sidecar_is_fatal_only_without_fail_open() {
+        let (_stamp, source) = source_liveness(false);
+        let (_tx, mut rx) = mpsc::channel::<u8>(1);
+
+        // Fail-open: logged, no longer watched, the loop goes on.
+        let mut guard = guard_for(&source, LONG);
+        let (sidecar_stamp, sidecar) = source_liveness(true);
+        guard.watch_sidecar("ebpf", sidecar, false);
+        drop(sidecar_stamp);
+        let step = tokio::time::timeout(Duration::from_millis(200), guard.next(&mut rx)).await;
+        assert!(step.is_err(), "fail-open sidecar death ended the loop: {step:?}");
+        assert!(guard.sidecar.is_none());
+
+        // Fatal: the sidecar's death is the service's failure.
+        let mut guard = guard_for(&source, LONG);
+        let (sidecar_stamp, sidecar) = source_liveness(true);
+        guard.watch_sidecar("ebpf", sidecar, true);
+        drop(sidecar_stamp);
+        let step = first_non_tick(&mut guard, &mut rx, Duration::from_secs(1)).await;
+        assert!(matches!(step, Step::Failed(SourceFailure::Dead)), "{step:?}");
+        assert_eq!(guard.backend, "ebpf");
+    }
+
+    /// A link to a fresh `run` directory owned by and served by this uid.
+    #[cfg(unix)]
+    fn own_link(root: &Path) -> prx_sd_sdk::ServiceLink {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = std::fs::metadata(root).unwrap().uid();
+        prx_sd_sdk::ServiceLink::at(root.join("run"), uid, uid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn service_guard_failure_removes_status_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let data = root.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let pid_file = data.join("prx-sd.pid");
+        std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
+        let link = own_link(&root);
+
+        let (stamp, source) = source_liveness(false);
+        let heartbeat = Heartbeat::with_source(source.clone());
+        let beacon = ServiceBeacon::start_at(
+            &link,
+            BeaconInfo::new(&data, 1, BeaconBackend::Notify),
+            heartbeat.clone(),
+        )
+        .await
+        .unwrap();
+        let socket = beacon.socket_path().to_path_buf();
+        assert!(socket.exists());
+        let mut guard = ServiceGuard::new(
+            heartbeat,
+            Some(source),
+            Some(beacon),
+            BeaconBackend::Notify,
+            Some(pid_file.clone()),
+            LONG,
+        );
+        let (_tx, mut rx) = mpsc::channel::<u8>(1);
+        drop(stamp);
+        let Step::Failed(reason) = first_non_tick(&mut guard, &mut rx, Duration::from_secs(1)).await else {
+            panic!("no failure");
+        };
+        guard.fail(reason);
+        assert!(!socket.exists(), "the status socket survived the failure");
+        assert!(!pid_file.exists(), "the PID file survived the failure");
+        assert!(guard.beacon.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn beacon_not_started_when_source_never_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let data = root.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let link = own_link(&root);
+        let start = |source: SourceLiveness| {
+            let link = link.clone();
+            let data = data.clone();
+            move || async move {
+                ServiceBeacon::start_at(
+                    &link,
+                    BeaconInfo::new(&data, 0, BeaconBackend::Ebpf),
+                    Heartbeat::with_source(source),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Alive but never ready: the start-up error, nothing bound.
+        let (_stamp, source) = source_liveness(true);
+        let started = when_source_ready(&source, Duration::from_millis(100), start(source.clone())).await;
+        let err = started.expect_err("started without ready");
+        assert!(err.to_string().contains("not attached within"), "{err:#}");
+        assert!(!link.socket_path().exists());
+
+        // Dead before ready: the start-up error, nothing bound.
+        let (stamp, source) = source_liveness(true);
+        drop(stamp);
+        let started = when_source_ready(&source, SOURCE_READY_TIMEOUT, start(source.clone())).await;
+        let err = started.expect_err("started for a dead source");
+        assert!(err.to_string().contains("failed to load or attach"), "{err:#}");
+        assert!(!link.socket_path().exists());
+
+        // Ready: the beacon starts.
+        let (stamp, source) = source_liveness(true);
+        stamp.ready();
+        let beacon = when_source_ready(&source, SOURCE_READY_TIMEOUT, start(source.clone()))
+            .await
+            .unwrap();
+        assert!(beacon.socket_path().exists());
+    }
+
+    #[test]
+    fn ebpf_watching_counts_policy_scope() {
+        assert_eq!(ebpf_watching(None), 0);
+        assert_eq!(ebpf_watching(Some(0)), 0);
+        assert_eq!(ebpf_watching(Some(3)), 1);
     }
 
     #[test]

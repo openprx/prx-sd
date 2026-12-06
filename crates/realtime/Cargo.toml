@@ -36,6 +36,14 @@ libbpf-cargo = { version = "0.24", optional = true }
 [features]
 default = []
 ebpf = ["libbpf-rs", "libbpf-cargo", "dep:toml"]
+# Lets the crate's own tests inject faults into the fanotify reader
+# (`FanotifyMonitor::inject_reader_fault`). Only ever enabled from the
+# `[dev-dependencies]` entry below; release builds never carry it (checked in
+# CI).
+test-hooks = []
+
+[dev-dependencies]
+prx-sd-realtime = { path = ".", features = ["test-hooks"] }
 
 [lints]
 workspace = true

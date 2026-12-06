@@ -42,7 +42,7 @@ pub use quarantine::{
     DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions, RestoreReport, RestoreTarget,
 };
 pub use scan::{DetectionKind, FileToken, Finding, ScanEvent, ScanJob, ScanRequest, ScanSummary};
-pub use service_link::{BeaconBackend, BeaconInfo, Heartbeat, ServiceBeacon, ServiceLink};
+pub use service_link::{BeaconBackend, BeaconInfo, Heartbeat, ServiceBeacon, ServiceLink, SourceLiveness};
 pub use settings::{ConfigLayout, SecretUpdate, Settings, SettingsPatch, SettingsSource};
 pub use status::{
     ActionTaken, AlertAction, AlertQuery, AlertRecord, Dashboard, DayCount, EngineInfo, HealthWarning, Platform,

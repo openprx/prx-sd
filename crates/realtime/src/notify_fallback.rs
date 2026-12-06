@@ -8,6 +8,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
 use crate::event::FileEvent;
+use crate::liveness::{SourceLiveness, source_liveness};
 use crate::monitor::FileSystemMonitor;
 
 /// Cross-platform file system monitor using the `notify` crate.
@@ -19,6 +20,9 @@ pub struct NotifyMonitor {
     tx: mpsc::Sender<FileEvent>,
     rx: mpsc::Receiver<FileEvent>,
     running: Arc<AtomicBool>,
+    /// Liveness of the event handler, after `start`: it dies when the
+    /// `notify` event thread drops the handler.
+    liveness: Option<SourceLiveness>,
 }
 
 impl NotifyMonitor {
@@ -30,6 +34,7 @@ impl NotifyMonitor {
             tx,
             rx,
             running: Arc::new(AtomicBool::new(false)),
+            liveness: None,
         }
     }
 
@@ -67,8 +72,12 @@ impl FileSystemMonitor for NotifyMonitor {
 
         let tx = self.tx.clone();
         let running = self.running.clone();
+        // Death-only source: the handler owns the stamp, so the stamp dies
+        // when the event thread drops the handler (P002 batch 4g-F1).
+        let (stamp, liveness) = source_liveness(false);
 
         let mut watcher = notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
+            let _source = &stamp;
             if !running.load(Ordering::Relaxed) {
                 return;
             }
@@ -97,6 +106,7 @@ impl FileSystemMonitor for NotifyMonitor {
 
         self.running.store(true, Ordering::Release);
         self.watcher = Some(watcher);
+        self.liveness = Some(liveness);
 
         tracing::info!("notify monitor started, watching {} path(s)", paths.len());
 
@@ -109,6 +119,7 @@ impl FileSystemMonitor for NotifyMonitor {
         if let Some(watcher) = self.watcher.take() {
             drop(watcher);
         }
+        self.liveness = None;
 
         tracing::info!("notify monitor stopped");
         Ok(())
@@ -116,6 +127,10 @@ impl FileSystemMonitor for NotifyMonitor {
 
     fn event_receiver(&self) -> &mpsc::Receiver<FileEvent> {
         &self.rx
+    }
+
+    fn liveness(&self) -> Option<SourceLiveness> {
+        self.liveness.clone()
     }
 
     fn supports_blocking(&self) -> bool {
@@ -165,10 +180,16 @@ mod tests {
             .expect("start failed");
         assert!(monitor.running.load(Ordering::Relaxed));
         assert!(monitor.watcher.is_some());
+        let liveness = monitor.liveness().expect("liveness after start");
+        assert!(!liveness.is_dead());
+        assert_eq!(liveness.age_ms(), None, "notify is a death-only source");
 
         monitor.stop().await.expect("stop failed");
         assert!(!monitor.running.load(Ordering::Relaxed));
         assert!(monitor.watcher.is_none());
+        // Dropping the watcher drops the handler and with it the stamp.
+        assert!(liveness.is_dead());
+        assert!(monitor.liveness().is_none());
     }
 
     #[tokio::test]

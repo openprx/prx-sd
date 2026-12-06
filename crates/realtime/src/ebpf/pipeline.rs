@@ -163,6 +163,12 @@ impl EbpfPipeline {
         &self.metrics
     }
 
+    /// Liveness of the eBPF reader thread (P002 batch 4g-F1). When the
+    /// reader dies, the pipeline's output channel closes as well.
+    pub fn liveness(&self) -> crate::liveness::SourceLiveness {
+        self.runtime.liveness()
+    }
+
     /// Get a reference to the process cache.
     pub fn cache(&self) -> &ProcessCache {
         &self.cache

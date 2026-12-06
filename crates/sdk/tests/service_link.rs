@@ -600,6 +600,78 @@ async fn health_warns_other_data_dir_for_verified_service() {
     );
 }
 
+/// Contract A29a: once the source's stamp is dropped, the beacon reports
+/// `u64::MAX` and the probe says `Stalled`, however fresh the loop stamp is.
+#[tokio::test]
+async fn heartbeat_reports_dead_source_as_stalled() {
+    let fx = fixture();
+    let link = own_link(&fx.run);
+    let (stamp, source) = prx_sd_realtime::liveness::source_liveness(false);
+    let heartbeat = Heartbeat::with_source(source);
+    let _beacon = ServiceBeacon::start_at(
+        &link,
+        BeaconInfo::new(&fx.data, 1, BeaconBackend::Notify),
+        heartbeat.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        system_service(&fx.data, link.clone()).await,
+        SystemService::Verified(_)
+    ));
+
+    drop(stamp);
+    heartbeat.stamp();
+    assert_eq!(
+        system_service(&fx.data, link.clone()).await,
+        untrusted(ServiceProofFailure::Stalled)
+    );
+    let mut stream = UnixStream::connect(link.socket_path()).await.unwrap();
+    stream.write_all(REQUEST).await.unwrap();
+    let bytes = read_all(&mut stream, Duration::from_secs(2)).await;
+    let reply: serde_json::Value = serde_json::from_slice(bytes.strip_suffix(b"\n").unwrap()).unwrap();
+    assert_eq!(reply.get("heartbeat_age_secs"), Some(&serde_json::json!(u64::MAX)));
+}
+
+/// Contract A29a: a verified service for this data directory that watches
+/// nothing gets `ServiceWatchesNothing`, so the health is not empty.
+#[tokio::test]
+async fn health_warns_service_watches_nothing() {
+    let fx = fixture();
+    let link = own_link(&fx.run);
+    let _beacon = ServiceBeacon::start_at(
+        &link,
+        BeaconInfo::new(&fx.data, 0, BeaconBackend::Ebpf),
+        Heartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let dash = sdk_for(&fx.data, link).dashboard().await.unwrap();
+    match &dash.service.system_service {
+        SystemService::Verified(proof) => {
+            assert!(proof.data_dir_matches);
+            assert_eq!(proof.watching, 0);
+        }
+        other => panic!("expected Verified, got {other:?}"),
+    }
+    assert_ne!(dash.health, Vec::new());
+    assert!(
+        dash.health.contains(&HealthWarning::ServiceWatchesNothing),
+        "{:?}",
+        dash.health
+    );
+    assert!(
+        !dash.health.iter().any(|w| matches!(
+            w,
+            HealthWarning::ServiceNotVerified { .. }
+                | HealthWarning::ServiceNotDetected
+                | HealthWarning::ServiceUsesOtherDataDir { .. }
+        )),
+        "{:?}",
+        dash.health
+    );
+}
+
 /// Set in the child that probes as `nobody`; holds the data directory.
 #[cfg(target_os = "linux")]
 const CHILD_ENV: &str = "PRXSD_BEACON_PROBE_CHILD";

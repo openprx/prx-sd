@@ -3,6 +3,8 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
@@ -11,6 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::event::FileEvent;
+use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 use crate::monitor::FileSystemMonitor;
 
 // ── fanotify constants ──────────────────────────────────────────────────────
@@ -225,6 +228,54 @@ fn process_fanotify_event(
 /// fast-path check before allowing an execution to proceed.
 pub type HashChecker = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
+/// Fault the reader loop acts on at its next iteration. Tests only (feature
+/// `test-hooks`).
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderFault {
+    /// Behave as on a read error other than `EAGAIN`/`EINTR`: leave the loop.
+    ReadError,
+    /// Panic inside the reader thread.
+    Panic,
+}
+
+#[cfg(feature = "test-hooks")]
+impl ReaderFault {
+    const NONE: u8 = 0;
+    const READ_ERROR: u8 = 1;
+    const PANIC: u8 = 2;
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::ReadError => Self::READ_ERROR,
+            Self::Panic => Self::PANIC,
+        }
+    }
+}
+
+/// What the reader thread shares besides the fd and the channel.
+struct ReaderContext {
+    running: Arc<AtomicBool>,
+    hash_checker: Option<HashChecker>,
+    #[cfg(feature = "test-hooks")]
+    fault: Arc<AtomicU8>,
+}
+
+/// Act on an injected fault: `true` means leave the loop as on a read error.
+#[cfg(feature = "test-hooks")]
+fn take_injected_fault(fault: &AtomicU8) -> bool {
+    match fault.swap(ReaderFault::NONE, Ordering::AcqRel) {
+        ReaderFault::READ_ERROR => {
+            tracing::error!("fanotify read error: injected fault");
+            true
+        }
+        // A test asked for a panic in the reader thread.
+        #[allow(clippy::panic)]
+        ReaderFault::PANIC => panic!("fanotify reader: injected panic"),
+        _ => false,
+    }
+}
+
 /// Linux-specific file system monitor using the fanotify API.
 ///
 /// Requires `CAP_SYS_ADMIN` capability or root privileges. Supports blocking
@@ -237,6 +288,10 @@ pub struct FanotifyMonitor {
     running: Arc<AtomicBool>,
     event_loop_handle: Option<std::thread::JoinHandle<()>>,
     hash_checker: Option<HashChecker>,
+    /// Liveness of the reader thread, after `start`.
+    liveness: Option<SourceLiveness>,
+    #[cfg(feature = "test-hooks")]
+    fault: Arc<AtomicU8>,
 }
 
 impl FanotifyMonitor {
@@ -250,6 +305,9 @@ impl FanotifyMonitor {
             running: Arc::new(AtomicBool::new(false)),
             event_loop_handle: None,
             hash_checker: None,
+            liveness: None,
+            #[cfg(feature = "test-hooks")]
+            fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         }
     }
 
@@ -268,6 +326,9 @@ impl FanotifyMonitor {
             running: Arc::new(AtomicBool::new(false)),
             event_loop_handle: None,
             hash_checker: Some(checker),
+            liveness: None,
+            #[cfg(feature = "test-hooks")]
+            fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         }
     }
 
@@ -276,95 +337,110 @@ impl FanotifyMonitor {
         &mut self.rx
     }
 
-    /// Start the event processing loop in a background thread.
+    /// Make the reader loop act on `fault` at its next iteration. Tests only
+    /// (feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub fn inject_reader_fault(&self, fault: ReaderFault) {
+        self.fault.store(fault.code(), Ordering::Release);
+    }
+
+    /// Start the event processing loop in a background thread that owns the
+    /// source stamp: any exit of the loop (read error, panic, stop) marks the
+    /// source dead.
     fn spawn_event_loop(
         fanotify_fd: i32,
         tx: mpsc::Sender<FileEvent>,
-        running: Arc<AtomicBool>,
-        hash_checker: Option<HashChecker>,
-    ) -> Result<std::thread::JoinHandle<()>> {
-        std::thread::Builder::new()
-            .name("fanotify-loop".into())
-            .spawn(move || {
-                let mut buf = vec![0u8; 4096 * FAN_EVENT_METADATA_LEN];
+        context: ReaderContext,
+    ) -> Result<(std::thread::JoinHandle<()>, SourceLiveness)> {
+        spawn_reader("fanotify-loop", true, move |stamp| {
+            run_event_loop(fanotify_fd, &tx, &context, &stamp);
+            tracing::debug!("fanotify event loop exiting");
+        })
+        .context("failed to spawn fanotify event loop thread")
+    }
+}
 
-                while running.load(Ordering::Relaxed) {
-                    // SAFETY: fanotify_fd is a valid fd. buf is a valid mutable buffer
-                    // and buf.len() is its exact capacity.
-                    let bytes_read =
-                        unsafe { libc::read(fanotify_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+/// The reader loop. Stamps the source on every iteration, the idle `EAGAIN`
+/// path included, so an idle reader stays fresh; during an exec hash it does
+/// not stamp until the hash ends.
+fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &ReaderContext, stamp: &SourceStamp) {
+    let mut buf = vec![0u8; 4096 * FAN_EVENT_METADATA_LEN];
 
-                    if bytes_read <= 0 {
-                        if !running.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        // EAGAIN from non-blocking read — sleep briefly.
-                        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                        if errno == libc::EAGAIN || errno == libc::EINTR {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                            continue;
-                        }
-                        tracing::error!("fanotify read error: {}", std::io::Error::last_os_error());
-                        break;
-                    }
+    while context.running.load(Ordering::Relaxed) {
+        stamp.stamp();
+        #[cfg(feature = "test-hooks")]
+        if take_injected_fault(&context.fault) {
+            break;
+        }
 
-                    let mut offset = 0usize;
-                    let total = bytes_read.cast_unsigned();
+        // SAFETY: fanotify_fd is a valid fd. buf is a valid mutable buffer
+        // and buf.len() is its exact capacity.
+        let bytes_read = unsafe { libc::read(fanotify_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
 
-                    while offset + FAN_EVENT_METADATA_LEN <= total {
-                        // SAFETY: We verified offset + FAN_EVENT_METADATA_LEN <= total,
-                        // so the pointer is within the buf bounds. We use
-                        // read_unaligned because the buffer is a byte array whose
-                        // natural alignment is 1, while FanotifyEventMetadata
-                        // contains u64 fields requiring 8-byte alignment. The
-                        // kernel typically returns aligned event_len values, but
-                        // we do not rely on that assumption.
-                        let meta = unsafe {
-                            std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<FanotifyEventMetadata>())
-                        };
+        if bytes_read <= 0 {
+            if !context.running.load(Ordering::Relaxed) {
+                break;
+            }
+            // EAGAIN from non-blocking read — sleep briefly.
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EAGAIN || errno == libc::EINTR {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            tracing::error!("fanotify read error: {}", std::io::Error::last_os_error());
+            break;
+        }
 
-                        if meta.vers != FANOTIFY_METADATA_VERSION {
-                            tracing::warn!("unexpected fanotify metadata version: {}", meta.vers);
-                            break;
-                        }
+        let mut offset = 0usize;
+        let total = bytes_read.cast_unsigned();
 
-                        let event_len = meta.event_len as usize;
-                        if event_len < FAN_EVENT_METADATA_LEN || offset + event_len > total {
-                            break;
-                        }
+        while offset + FAN_EVENT_METADATA_LEN <= total {
+            // SAFETY: We verified offset + FAN_EVENT_METADATA_LEN <= total,
+            // so the pointer is within the buf bounds. We use
+            // read_unaligned because the buffer is a byte array whose
+            // natural alignment is 1, while FanotifyEventMetadata
+            // contains u64 fields requiring 8-byte alignment. The
+            // kernel typically returns aligned event_len values, but
+            // we do not rely on that assumption.
+            let meta = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<FanotifyEventMetadata>()) };
 
-                        // Process the event.
-                        if meta.fd >= 0 {
-                            let pid = meta.pid.cast_unsigned();
-                            let mask = meta.mask;
-                            let is_exec_perm = (mask & FAN_OPEN_EXEC_PERM) != 0;
-                            let is_perm = (mask & FAN_OPEN_PERM) != 0 || (mask & FAN_ACCESS_PERM) != 0 || is_exec_perm;
+            if meta.vers != FANOTIFY_METADATA_VERSION {
+                tracing::warn!("unexpected fanotify metadata version: {}", meta.vers);
+                break;
+            }
 
-                            process_fanotify_event(
-                                fanotify_fd,
-                                &meta,
-                                pid,
-                                mask,
-                                is_exec_perm,
-                                is_perm,
-                                hash_checker.as_ref(),
-                                &tx,
-                            );
+            let event_len = meta.event_len as usize;
+            if event_len < FAN_EVENT_METADATA_LEN || offset + event_len > total {
+                break;
+            }
 
-                            // SAFETY: meta.fd is a valid fd provided by the kernel
-                            // via fanotify for this event. We close it exactly once.
-                            unsafe {
-                                libc::close(meta.fd);
-                            }
-                        }
+            // Process the event.
+            if meta.fd >= 0 {
+                let pid = meta.pid.cast_unsigned();
+                let mask = meta.mask;
+                let is_exec_perm = (mask & FAN_OPEN_EXEC_PERM) != 0;
+                let is_perm = (mask & FAN_OPEN_PERM) != 0 || (mask & FAN_ACCESS_PERM) != 0 || is_exec_perm;
 
-                        offset += event_len;
-                    }
+                process_fanotify_event(
+                    fanotify_fd,
+                    &meta,
+                    pid,
+                    mask,
+                    is_exec_perm,
+                    is_perm,
+                    context.hash_checker.as_ref(),
+                    tx,
+                );
+
+                // SAFETY: meta.fd is a valid fd provided by the kernel
+                // via fanotify for this event. We close it exactly once.
+                unsafe {
+                    libc::close(meta.fd);
                 }
+            }
 
-                tracing::debug!("fanotify event loop exiting");
-            })
-            .context("failed to spawn fanotify event loop thread")
+            offset += event_len;
+        }
     }
 }
 
@@ -393,8 +469,15 @@ impl FileSystemMonitor for FanotifyMonitor {
         self.fanotify_fd = Some(fd);
         self.running.store(true, Ordering::Release);
 
-        let handle = Self::spawn_event_loop(fd, self.tx.clone(), self.running.clone(), self.hash_checker.clone())?;
+        let context = ReaderContext {
+            running: self.running.clone(),
+            hash_checker: self.hash_checker.clone(),
+            #[cfg(feature = "test-hooks")]
+            fault: Arc::clone(&self.fault),
+        };
+        let (handle, liveness) = Self::spawn_event_loop(fd, self.tx.clone(), context)?;
         self.event_loop_handle = Some(handle);
+        self.liveness = Some(liveness);
 
         tracing::info!("fanotify monitor started, watching {} path(s)", paths.len());
 
@@ -432,6 +515,10 @@ impl FileSystemMonitor for FanotifyMonitor {
         if let Some(fd) = self.fanotify_fd {
             write_response(fd, event_fd, allow);
         }
+    }
+
+    fn liveness(&self) -> Option<SourceLiveness> {
+        self.liveness.clone()
     }
 }
 

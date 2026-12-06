@@ -9,7 +9,7 @@ use prx_sd_realtime::event::FileEvent;
 use prx_sd_realtime::protected_dirs::{ProtectedDirsConfig, ProtectedDirsEnforcer, ProtectionVerdict};
 use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, RansomwareVerdict};
 
-use notify::{RecursiveMode, Watcher};
+use super::realtime::{self, ServiceGuard, Step};
 
 /// Convert a `notify::Event` into zero or more [`FileEvent`]s.
 ///
@@ -93,9 +93,14 @@ fn auto_quarantine_if_permitted(
     true
 }
 
+/// Path of the daemon's PID file.
+fn pid_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("prx-sd.pid")
+}
+
 /// Write PID file to data_dir/prx-sd.pid.
 fn write_pid_file(data_dir: &Path) -> Result<()> {
-    let pid_path = data_dir.join("prx-sd.pid");
+    let pid_path = pid_file_path(data_dir);
     let pid = std::process::id();
     std::fs::write(&pid_path, pid.to_string())
         .with_context(|| format!("failed to write PID file: {}", pid_path.display()))?;
@@ -113,7 +118,7 @@ fn write_pid_file(data_dir: &Path) -> Result<()> {
 
 /// Remove PID file on shutdown.
 fn remove_pid_file(data_dir: &Path) {
-    let pid_path = data_dir.join("prx-sd.pid");
+    let pid_path = pid_file_path(data_dir);
     if let Err(e) = std::fs::remove_file(&pid_path) {
         tracing::debug!(error = %e, "could not remove PID file (may already be gone)");
     }
@@ -411,7 +416,7 @@ pub async fn run(
     // 2b. Optionally start eBPF runtime.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     let _ebpf_handle = if ebpf_enabled {
-        match start_ebpf_sidecar(ebpf_policy.as_deref(), data_dir) {
+        match start_ebpf_sidecar(ebpf_policy.as_deref(), data_dir).await {
             Ok(handle) => {
                 println!("{} eBPF runtime attached", ">>>".green().bold());
                 Some(handle)
@@ -441,33 +446,28 @@ pub async fn run(
     }
 
     // 3. Start file system watcher.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<notify::Event>(4096);
-
-    let mut watcher =
-        notify::recommended_watcher(
-            move |res: std::result::Result<notify::Event, notify::Error>| match res {
-                Ok(event) => {
-                    let _ = tx.blocking_send(event);
-                }
-                Err(e) => {
-                    tracing::error!("watcher error: {e}");
-                }
-            },
-        )
-        .context("failed to create file system watcher")?;
-
+    let (watcher, mut rx, source) = realtime::watch_with_notify(&paths)?;
     for p in &paths {
-        watcher
-            .watch(p, RecursiveMode::Recursive)
-            .with_context(|| format!("failed to watch: {}", p.display()))?;
         println!("  {} {}", "Watching:".green(), p.display());
     }
 
     // 3a. Status socket of the root service, now that the watcher is up
-    // (P002 batch 4g): root only; the loop below stamps the heartbeat.
-    let (heartbeat, beacon) =
-        super::realtime::start_beacon(data_dir, paths.len(), prx_sd_sdk::BeaconBackend::Notify).await;
-    let mut heartbeat_tick = tokio::time::interval(super::realtime::HEARTBEAT_TICK);
+    // (P002 batch 4g): root only. The guard stamps the heartbeat from the
+    // loop below and ends the daemon when the watcher dies (4g-F1); the eBPF
+    // sidecar is watched as well, fatal only without --ebpf-fail-open.
+    #[allow(unused_mut)] // mutated only with the eBPF sidecar
+    let mut guard = ServiceGuard::start(
+        data_dir,
+        realtime::watched_count(&paths),
+        prx_sd_sdk::BeaconBackend::Notify,
+        source,
+        Some(pid_file_path(data_dir)),
+    )
+    .await;
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    if let Some(handle) = &_ebpf_handle {
+        guard.watch_sidecar("ebpf", handle.pipeline.liveness(), !ebpf_fail_open);
+    }
     let shutdown = super::realtime::shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -532,10 +532,15 @@ pub async fn run(
     let data_dir_owned = data_dir.to_path_buf();
 
     // 5. Main event loop.
+    let mut updates_open = true;
     loop {
-        heartbeat.stamp();
         tokio::select! {
-            Some(event) = rx.recv() => {
+            step = guard.next(&mut rx) => {
+                let event = match step {
+                    Step::Event(event) => event,
+                    Step::Tick => continue,
+                    Step::Failed(reason) => realtime::exit_on_source_failure(guard, reason),
+                };
                 let dominated = matches!(
                     event.kind,
                     notify::EventKind::Create(_)
@@ -601,6 +606,7 @@ pub async fn run(
                         continue;
                     }
 
+                    guard.hold(realtime::SCAN_HOLD);
                     match engine.scan_file(file_path).await {
                         Ok(result) => {
                             if result.is_threat() {
@@ -649,13 +655,19 @@ pub async fn run(
                     }
                 }
             }
-            Some(_updated) = update_rx.recv() => {
-                tracing::info!("reloading engine signatures after update");
-                if let Err(e) = engine.reload_signatures() {
-                    tracing::error!(error = %e, "failed to reload signatures");
+            update = update_rx.recv(), if updates_open => {
+                if update.is_some() {
+                    tracing::info!("reloading engine signatures after update");
+                    guard.hold(realtime::RELOAD_HOLD);
+                    if let Err(e) = engine.reload_signatures() {
+                        tracing::error!(error = %e, "failed to reload signatures");
+                    }
+                } else {
+                    // The update task ended (it only ends by panicking).
+                    updates_open = false;
+                    tracing::error!("signature update task ended; automatic updates stop until the daemon restarts");
                 }
             }
-            _ = heartbeat_tick.tick() => {}
             () = &mut shutdown => {
                 println!("\n{} Shutting down daemon...", ">>>".yellow().bold());
                 break;
@@ -664,7 +676,7 @@ pub async fn run(
     }
 
     // 6. Graceful shutdown.
-    drop(beacon);
+    drop(guard);
     drop(watcher);
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -684,9 +696,10 @@ struct EbpfHandle {
     pipeline: prx_sd_realtime::ebpf::EbpfPipeline,
 }
 
-/// Start the eBPF pipeline in a background tokio task that logs events + alerts.
+/// Start the eBPF pipeline in a background tokio task that logs events +
+/// alerts, once its programs are attached (P002 batch 4g-F1).
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-fn start_ebpf_sidecar(policy_path: Option<&Path>, data_dir: &Path) -> Result<EbpfHandle> {
+async fn start_ebpf_sidecar(policy_path: Option<&Path>, data_dir: &Path) -> Result<EbpfHandle> {
     use prx_sd_realtime::ebpf;
 
     ebpf::loader::check_capabilities().context("eBPF capability check failed")?;
@@ -711,6 +724,10 @@ fn start_ebpf_sidecar(policy_path: Option<&Path>, data_dir: &Path) -> Result<Ebp
     } else {
         ebpf::EbpfPipeline::start(8192).context("failed to start eBPF pipeline")?
     };
+    if let Err(e) = realtime::wait_source_ready(&pipeline.liveness(), realtime::SOURCE_READY_TIMEOUT).await {
+        realtime::drop_detached(pipeline);
+        return Err(e);
+    }
 
     // Spawn an async task to consume pipeline output and log it.
     tokio::spawn(async move {

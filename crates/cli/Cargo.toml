@@ -45,6 +45,9 @@ default = []
 ebpf = ["prx-sd-realtime/ebpf"]
 
 [dev-dependencies]
+# The status-socket test hooks (`ServiceBeacon::start_at`, `ServiceLink::at`)
+# for the service guard tests; never in a normal build (checked in CI).
+prx-sd-sdk = { workspace = true, features = ["test-hooks"] }
 assert_cmd = "2"
 predicates = "3"
 sha2 = { workspace = true }

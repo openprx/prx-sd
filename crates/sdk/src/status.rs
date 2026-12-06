@@ -115,6 +115,11 @@ pub enum HealthWarning {
     ServiceUsesOtherDataDir {
         data_dir: SdkPath,
     },
+    /// A root service has proved itself, but watches nothing (`watching:
+    /// 0`; for example eBPF without a loaded policy). Contract A29a: such a
+    /// service never clears the service health. Added in addition to
+    /// [`HealthWarning::ServiceUsesOtherDataDir`] when both apply.
+    ServiceWatchesNothing,
 }
 
 /// The system service as its status socket shows it (contract A29).
@@ -726,16 +731,20 @@ fn health_of(
     health
 }
 
-/// Service part of the health (contract A29): nothing only when a root
-/// service has proved itself for this data directory, whatever the PID file
-/// says.
+/// Service part of the health (contracts A29 and A29a): nothing only when a
+/// root service has proved itself for this data directory and watches at
+/// least one scope, whatever the PID file says.
 fn service_health(service: &ServiceStatus, health: &mut Vec<HealthWarning>) {
     let untrusted = match &service.system_service {
-        SystemService::Verified(proof) if proof.data_dir_matches => return,
         SystemService::Verified(proof) => {
-            health.push(HealthWarning::ServiceUsesOtherDataDir {
-                data_dir: proof.data_dir.clone(),
-            });
+            if !proof.data_dir_matches {
+                health.push(HealthWarning::ServiceUsesOtherDataDir {
+                    data_dir: proof.data_dir.clone(),
+                });
+            }
+            if proof.watching == 0 {
+                health.push(HealthWarning::ServiceWatchesNothing);
+            }
             return;
         }
         SystemService::Absent => false,
@@ -1036,15 +1045,16 @@ mod tests {
     /// service.
     #[test]
     fn service_health_needs_verified_matching_service() {
-        let proof = |data_dir_matches| ServiceProof {
+        let watching_proof = |data_dir_matches, watching| ServiceProof {
             pid: 1,
             started_at: Utc::now(),
             version: String::new(),
             data_dir: SdkPath::from(Path::new("/srv")),
             data_dir_matches,
-            watching: 1,
+            watching,
             backend: "notify".to_string(),
         };
+        let proof = |data_dir_matches| watching_proof(data_dir_matches, 1);
         let running = ServiceState::Running { pid: 7, since: None };
         let stale = ServiceState::StalePidFile { pid: 8 };
         let untrusted = SystemService::Untrusted {
@@ -1066,7 +1076,18 @@ mod tests {
             (
                 SystemService::Verified(proof(false)),
                 ServiceState::NotDetected,
-                vec![other],
+                vec![other.clone()],
+            ),
+            // Contract A29a: a service that watches nothing never clears it.
+            (
+                SystemService::Verified(watching_proof(true, 0)),
+                running.clone(),
+                vec![HealthWarning::ServiceWatchesNothing],
+            ),
+            (
+                SystemService::Verified(watching_proof(false, 0)),
+                ServiceState::NotDetected,
+                vec![other, HealthWarning::ServiceWatchesNothing],
             ),
             (SystemService::Absent, running.clone(), vec![not_verified(Some(7))]),
             (

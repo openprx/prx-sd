@@ -3982,6 +3982,7 @@ dependencies = [
  "nix 0.29.0",
  "notify",
  "parking_lot",
+ "prx-sd-realtime",
  "regex",
  "reqwest",
  "serde",

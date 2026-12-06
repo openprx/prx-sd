@@ -10,6 +10,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
 use crate::event::FileEvent;
+use crate::liveness::{SourceLiveness, source_liveness};
 use crate::monitor::FileSystemMonitor;
 
 /// macOS file system monitor using `FSEvents` via the `notify` crate.
@@ -35,6 +36,9 @@ pub struct MacOSMonitor {
     tx: mpsc::Sender<FileEvent>,
     rx: mpsc::Receiver<FileEvent>,
     running: Arc<AtomicBool>,
+    /// Liveness of the event handler, after `start`: it dies when the
+    /// `notify` event thread drops the handler.
+    liveness: Option<SourceLiveness>,
 }
 
 impl MacOSMonitor {
@@ -46,6 +50,7 @@ impl MacOSMonitor {
             tx,
             rx,
             running: Arc::new(AtomicBool::new(false)),
+            liveness: None,
         }
     }
 
@@ -100,8 +105,12 @@ impl FileSystemMonitor for MacOSMonitor {
 
         let tx = self.tx.clone();
         let running = self.running.clone();
+        // Death-only source: the handler owns the stamp, so the stamp dies
+        // when the event thread drops the handler (P002 batch 4g-F1).
+        let (stamp, liveness) = source_liveness(false);
 
         let mut watcher = notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
+            let _source = &stamp;
             if !running.load(Ordering::Relaxed) {
                 return;
             }
@@ -130,6 +139,7 @@ impl FileSystemMonitor for MacOSMonitor {
 
         self.running.store(true, Ordering::Release);
         self.watcher = Some(watcher);
+        self.liveness = Some(liveness);
 
         tracing::info!("macOS FSEvents monitor started, watching {} path(s)", paths.len());
 
@@ -142,6 +152,7 @@ impl FileSystemMonitor for MacOSMonitor {
         if let Some(watcher) = self.watcher.take() {
             drop(watcher);
         }
+        self.liveness = None;
 
         tracing::info!("macOS FSEvents monitor stopped");
         Ok(())
@@ -149,6 +160,10 @@ impl FileSystemMonitor for MacOSMonitor {
 
     fn event_receiver(&self) -> &mpsc::Receiver<FileEvent> {
         &self.rx
+    }
+
+    fn liveness(&self) -> Option<SourceLiveness> {
+        self.liveness.clone()
     }
 
     /// `FSEvents` does not support blocking/pre-access decisions.

@@ -6,6 +6,7 @@
 
 use super::events::{self, RuntimeEvent};
 use super::metrics::EbpfMetrics;
+use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 use anyhow::{Context, Result};
 use libbpf_rs::MapCore;
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
@@ -83,13 +84,18 @@ pub struct EbpfRuntime {
     reader_handle: Option<std::thread::JoinHandle<()>>,
     /// Metrics shared with the reader thread.
     metrics: Arc<EbpfMetrics>,
+    /// Liveness of the reader thread: ready after load, attach and the ring
+    /// buffer build; stamped on every poll; dead when the thread ends.
+    liveness: SourceLiveness,
 }
 
 impl EbpfRuntime {
     /// Load the BPF skeleton, attach all tracepoints, and start the
     /// ring buffer consumer thread.
     ///
-    /// Events are sent to the returned `mpsc::Receiver`.
+    /// Events are sent to the returned `mpsc::Receiver`. Loading and
+    /// attaching happen in the reader thread after this returns; wait for
+    /// [`liveness`](Self::liveness) to become ready before relying on events.
     ///
     /// # Errors
     ///
@@ -105,20 +111,19 @@ impl EbpfRuntime {
         let r = Arc::clone(&running);
         let m = Arc::clone(&metrics);
 
-        let reader_handle = std::thread::Builder::new()
-            .name("ebpf-reader".into())
-            .spawn(move || {
-                if let Err(e) = run_reader(r, tx, m) {
-                    tracing::error!("eBPF reader thread exited with error: {e:#}");
-                }
-            })
-            .context("failed to spawn eBPF reader thread")?;
+        let (reader_handle, liveness) = spawn_reader("ebpf-reader", true, move |stamp| {
+            if let Err(e) = run_reader(&r, &tx, &m, &stamp) {
+                tracing::error!("eBPF reader thread exited with error: {e:#}");
+            }
+        })
+        .context("failed to spawn eBPF reader thread")?;
 
         Ok((
             Self {
                 running,
                 reader_handle: Some(reader_handle),
                 metrics,
+                liveness,
             },
             rx,
         ))
@@ -127,6 +132,11 @@ impl EbpfRuntime {
     /// Get a reference to the shared metrics.
     pub fn metrics(&self) -> &Arc<EbpfMetrics> {
         &self.metrics
+    }
+
+    /// Liveness of the reader thread.
+    pub fn liveness(&self) -> SourceLiveness {
+        self.liveness.clone()
     }
 
     /// Signal the runtime to stop and wait for the reader thread.
@@ -145,7 +155,14 @@ impl Drop for EbpfRuntime {
 }
 
 /// The blocking reader thread: load BPF, attach, poll ring buffer.
-fn run_reader(running: Arc<AtomicBool>, tx: mpsc::Sender<RuntimeEvent>, metrics: Arc<EbpfMetrics>) -> Result<()> {
+/// Reports ready to `stamp` once attached and the ring buffer is built, and
+/// stamps it on every poll iteration.
+fn run_reader(
+    running: &AtomicBool,
+    tx: &mpsc::Sender<RuntimeEvent>,
+    metrics: &Arc<EbpfMetrics>,
+    stamp: &SourceStamp,
+) -> Result<()> {
     tracing::info!("loading eBPF skeleton...");
 
     let builder = PrxsdSkelBuilder::default();
@@ -158,7 +175,7 @@ fn run_reader(running: Arc<AtomicBool>, tx: mpsc::Sender<RuntimeEvent>, metrics:
     tracing::info!("eBPF tracepoints attached successfully");
 
     // Set up ring buffer with callback.
-    let metrics_cb = Arc::clone(&metrics);
+    let metrics_cb = Arc::clone(metrics);
     let tx_cb = tx.clone();
 
     let mut ring_builder = libbpf_rs::RingBufferBuilder::new();
@@ -192,10 +209,12 @@ fn run_reader(running: Arc<AtomicBool>, tx: mpsc::Sender<RuntimeEvent>, metrics:
     let ring = ring_builder.build().context("failed to build ring buffer")?;
 
     tracing::info!("eBPF ring buffer consumer started");
+    stamp.ready();
 
     let mut poll_count: u64 = 0;
 
     while running.load(Ordering::Acquire) {
+        stamp.stamp();
         // Poll with 100ms timeout so we can check the running flag.
         match ring.poll(std::time::Duration::from_millis(100)) {
             Ok(_) => {}
