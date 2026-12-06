@@ -7,5 +7,8 @@ pub mod gen_models;
 pub mod hashstore;
 pub mod lineage;
 pub mod proc;
+pub mod run;
 pub mod sd;
 pub mod selftest_crash;
+pub mod splits;
+pub mod synth;

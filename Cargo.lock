@@ -1541,6 +1541,7 @@ name = "detection-bench-scan"
 version = "0.2.3"
 dependencies = [
  "anyhow",
+ "clap",
  "detection-bench-allowlist",
  "detection-bench-schema",
  "detection-bench-selfcheck",

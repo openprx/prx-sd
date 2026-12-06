@@ -9,7 +9,7 @@ use detection_bench_schema::baseline::{
 use detection_bench_schema::canonical::write_document;
 use detection_bench_schema::enums::{CorpusKind, Level, ObjectStatus};
 use detection_bench_schema::forms::{Date, Id, Label, Name};
-use detection_bench_schema::results::{ObjectRecord, ResultsFile, SplitId};
+use detection_bench_schema::results::{ObjectRecord, ResultsFile, SplitId, SplitMechanism};
 
 use crate::waivers::{Waiver, waived_by};
 
@@ -121,7 +121,13 @@ pub fn derive(results: &ResultsFile, waivers: &[Waiver], today: &Date) -> Result
     let mut acc: BTreeMap<(SplitId, Dim, Label), Acc> = BTreeMap::new();
     for split in &results.splits {
         let all = split.id.as_str() == "all";
+        // The retro split counts only the objects first seen after its
+        // cut-off, which are exactly those scanned in it (design 9.2).
+        let only_scanned = split.mechanism == SplitMechanism::SignaturesCommit;
         for o in &malicious {
+            if only_scanned && !o.verdicts.splits.contains_key(&split.id) {
+                continue;
+            }
             let mut buckets = vec![
                 (Dim::Family, family_bucket(o)),
                 (Dim::FileType, enum_label(&o.file_type)),
@@ -287,6 +293,28 @@ pub(crate) mod tests {
         let all = b.fp_totals.iter().find(|t| t.split.as_str() == "all").unwrap();
         assert_eq!((all.fp_m_files, all.fp_m_distinct), (1, 1));
         assert!(b.fp.iter().any(|f| f.waived_by.is_some()));
+    }
+
+    #[test]
+    fn retro_split_counts_only_scanned_objects() {
+        let mut r = results_fixture();
+        r.splits.push(detection_bench_schema::results::SplitInfo {
+            id: SplitId::new("retro").unwrap(),
+            mechanism: SplitMechanism::SignaturesCommit,
+            cutoff: Some(Date::new("2026-11-08").unwrap()),
+        });
+        let first = r.objects[0].verdicts.splits.values().next().unwrap().clone();
+        r.objects[0]
+            .verdicts
+            .splits
+            .insert(SplitId::new("retro").unwrap(), first);
+        let b = derive(&r, &[], &Date::new("2026-12-09").unwrap()).unwrap();
+        let fam = b
+            .counts
+            .iter()
+            .find(|c| c.split.as_str() == "retro" && c.dim == Dim::Family && c.bucket.as_str() == "mirai")
+            .unwrap();
+        assert_eq!((fam.eligible, fam.detected_strict), (1, 1));
     }
 
     #[test]
