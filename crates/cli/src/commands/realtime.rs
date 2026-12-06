@@ -214,7 +214,9 @@ pub(super) enum SourceFailure {
     /// bound.
     Wedged { age_ms: u64 },
     /// The service loop has not stamped for longer than the bound, outside a
-    /// hold (seen only by the watchdog, P002 batch 4g-F1 round 2).
+    /// hold (seen only by the watchdog, P002 batch 4g-F1 round 2), which
+    /// exists on Unix only.
+    #[cfg(unix)]
     LoopStalled { age_ms: u64 },
 }
 
@@ -224,6 +226,7 @@ impl std::fmt::Display for SourceFailure {
             Self::Dead => f.write_str("the monitoring source stopped"),
             Self::ChannelClosed => f.write_str("the event channel of the monitoring source closed"),
             Self::Wedged { age_ms } => write!(f, "the monitoring source has not answered for {age_ms} ms"),
+            #[cfg(unix)]
             Self::LoopStalled { age_ms } => write!(f, "the service loop has not run for {age_ms} ms"),
         }
     }
