@@ -21,6 +21,7 @@ path = "src/main.rs"
 [dependencies]
 aho-corasick = "1"
 anyhow = { workspace = true }
+clap = { workspace = true }
 detection-bench-schema = { path = "../schema" }
 detection-bench-selfcheck = { path = "../selfcheck" }
 flate2 = { workspace = true }

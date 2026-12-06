@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use detection_bench_schema::baseline::{BaselineFile, Dim};
-use detection_bench_schema::delta::DeltaFile;
+use detection_bench_schema::delta::{DeltaFile, DeltaSide};
 use detection_bench_schema::enums::{Level, ObjectStatus};
 use detection_bench_schema::results::ResultsFile;
 
@@ -145,7 +145,11 @@ pub fn summary(results: &ResultsFile, b: &BaselineFile) -> String {
     }
     out.push('\n');
     for f in &b.fp {
-        let names: Vec<&str> = f.names.iter().map(|n| n.as_str()).collect();
+        let names: Vec<&str> = f
+            .names
+            .iter()
+            .map(detection_bench_schema::forms::Name::as_str)
+            .collect();
         let _ = writeln!(
             out,
             "- {} {:?} {} {} [{}]{}",
@@ -216,18 +220,21 @@ pub fn summary(results: &ResultsFile, b: &BaselineFile) -> String {
 }
 
 /// Renders `delta.md` with its ten fixed sections.
-pub fn delta_md(d: &DeltaFile, base: &BaselineFile, cand: &BaselineFile) -> String {
+pub fn delta_md(d: &DeltaFile) -> String {
     let mut out = String::from("# Detection-quality delta\n\n");
     out.push_str("## 1. Identity\n\n");
+    let commit = |s: Option<&DeltaSide>| s.map_or_else(|| "unknown".to_owned(), |s| s.sd_commit.to_string());
     let _ = writeln!(
         out,
         "- base: sd {} baseline {}",
-        base.identity.sd_commit, d.base_self_sha256
+        commit(d.base.as_ref()),
+        d.base_self_sha256
     );
     let _ = writeln!(
         out,
         "- candidate: sd {} baseline {}",
-        cand.identity.sd_commit, d.candidate_self_sha256
+        commit(d.candidate.as_ref()),
+        d.candidate_self_sha256
     );
     if !d.not_comparable.is_empty() {
         let _ = writeln!(out, "- informational: not comparable ({:?})", d.not_comparable);
@@ -269,19 +276,21 @@ pub fn delta_md(d: &DeltaFile, base: &BaselineFile, cand: &BaselineFile) -> Stri
             let _ = writeln!(out, "- {tag} {} {} {}", c.split.as_str(), c.id, c.name);
         }
     }
-    out.push_str("\n## 8. Robustness\n\n");
-    let rob = |b: &BaselineFile| -> (u64, u64, u64) {
-        b.counts
-            .iter()
-            .filter(|r| r.dim == Dim::FileType)
-            .fold((0, 0, 0), |a, r| (a.0 + r.crash, a.1 + r.timeout, a.2 + r.missing))
-    };
-    let (bc, bt, bm) = rob(base);
-    let (cc, ct, cm) = rob(cand);
-    let _ = writeln!(
-        out,
-        "- base: crash {bc} timeout {bt} missing {bm}\n- candidate: crash {cc} timeout {ct} missing {cm}"
-    );
+    out.push_str("\n## 8. Robustness (split all)\n\n");
+    for (tag, s) in [("base", &d.base), ("candidate", &d.candidate)] {
+        match s {
+            Some(s) => {
+                let _ = writeln!(
+                    out,
+                    "- {tag}: crash {} timeout {} missing {}",
+                    s.crash, s.timeout, s.missing
+                );
+            }
+            None => {
+                let _ = writeln!(out, "- {tag}: not recorded");
+            }
+        }
+    }
     out.push_str("\n## 9. Throughput and RSS\n\n");
     match &d.throughput {
         Some(t) => {
@@ -336,6 +345,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::many_single_char_names)]
     fn summary_and_delta_render_fixed_sections() {
         let r = results_fixture();
         let b = derive(&r, &[], &Date::new("2026-12-09").unwrap()).unwrap();
@@ -355,7 +365,7 @@ mod tests {
             assert!(s.contains(h), "{h}");
         }
         let d = crate::compare::compare(&b, &b);
-        let m = delta_md(&d, &b, &b);
+        let m = delta_md(&d);
         for n in 1..=10 {
             assert!(m.contains(&format!("## {n}. ")), "section {n}");
         }

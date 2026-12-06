@@ -85,7 +85,7 @@ fn layer_of(s: &str) -> Label {
     Label::from_source(mapped)
 }
 
-fn detection_of(raw: RawDetection) -> Detection {
+fn detection_of(raw: &RawDetection) -> Detection {
     Detection {
         layer: layer_of(&raw.layer),
         name: Name::from_source(&raw.name),
@@ -114,7 +114,7 @@ pub fn parse_output(stdout: &[u8], dir: &str) -> Result<Parsed, serde_json::Erro
             out.unmapped += 1;
             continue;
         };
-        let mut detections: Vec<Detection> = r.detections.into_iter().map(detection_of).collect();
+        let mut detections: Vec<Detection> = r.detections.iter().map(detection_of).collect();
         detections.sort();
         out.results.insert(
             hash.to_owned(),
@@ -188,7 +188,7 @@ impl Scanner for SdRunner {
     }
 }
 
-fn status_for(ending: Ending) -> ObjectStatus {
+const fn status_for(ending: Ending) -> ObjectStatus {
     match ending {
         Ending::Signal(_) => ObjectStatus::Crash,
         Ending::Timeout => ObjectStatus::Timeout,
@@ -247,7 +247,7 @@ fn scan_subset<S: Scanner>(
     // Bisect the objects without a trusted result.
     let list: Vec<String> = missing.into_iter().collect();
     let (left, right) = list.split_at(list.len() / 2);
-    for half in [left, right] {
+    for half in <[&[String]; 2]>::from((left, right)) {
         if half.is_empty() {
             continue;
         }

@@ -1544,6 +1544,7 @@ dependencies = [
  "detection-bench-allowlist",
  "detection-bench-schema",
  "detection-bench-selfcheck",
+ "detection-bench-tool",
  "flate2",
  "lzma-rust2",
  "rustix 1.1.6",
@@ -1581,6 +1582,7 @@ version = "0.2.3"
 dependencies = [
  "aho-corasick",
  "anyhow",
+ "clap",
  "detection-bench-frame",
  "detection-bench-schema",
  "detection-bench-selfcheck",

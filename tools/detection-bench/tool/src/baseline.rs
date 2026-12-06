@@ -81,7 +81,7 @@ impl Acc {
         }
     }
 
-    fn row(&self, split: SplitId, dim: Dim, bucket: Label) -> CountRow {
+    const fn row(&self, split: SplitId, dim: Dim, bucket: Label) -> CountRow {
         CountRow {
             split,
             dim,
@@ -256,7 +256,7 @@ pub(crate) mod tests {
         let r = results_fixture();
         let today = Date::new("2026-12-09").unwrap();
         let a = derive_bytes(&r, &[], &today).unwrap();
-        let mut shuffled = r.clone();
+        let mut shuffled = r;
         shuffled.objects.reverse();
         shuffled.splits.reverse();
         let b = derive_bytes(&shuffled, &[], &today).unwrap();

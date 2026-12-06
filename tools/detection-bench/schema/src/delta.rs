@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::SchemaError;
 use crate::baseline::{CountRow, FpEntry};
 use crate::canonical::{Document, check_schema};
-use crate::forms::{Id, Name};
+use crate::forms::{Commit, Id, Name};
 use crate::results::SplitId;
 
 /// The schema string of `delta.json`.
@@ -79,6 +79,17 @@ pub struct Throughput {
 }
 
 /// The whole `delta.json`.
+/// One side of a delta: the `sd` commit and the robustness totals, so that
+/// `delta.md` renders from the delta alone (additive, P010 H1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeltaSide {
+    pub sd_commit: Commit,
+    pub crash: u64,
+    pub timeout: u64,
+    pub missing: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeltaFile {
@@ -94,6 +105,10 @@ pub struct DeltaFile {
     pub detections_lost: Vec<DetectionChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throughput: Option<Throughput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<DeltaSide>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<DeltaSide>,
 }
 
 impl Document for DeltaFile {

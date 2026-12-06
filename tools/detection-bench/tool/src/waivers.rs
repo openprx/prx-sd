@@ -161,6 +161,7 @@ pub fn waived_by(
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -215,7 +216,7 @@ expires = "2027-06-30"
             None
         );
         assert_eq!(
-            waived_by(&w, CorpusKind::Clean, &id, &lin, &[name.clone()], &today),
+            waived_by(&w, CorpusKind::Clean, &id, &lin, std::slice::from_ref(&name), &today),
             Some(name)
         );
     }

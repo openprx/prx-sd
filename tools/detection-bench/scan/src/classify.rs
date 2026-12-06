@@ -123,7 +123,10 @@ impl Classifier {
 /// The interpreter base name of a `#!` line, through `env` if present.
 fn shebang_interpreter(head: &[u8]) -> Option<String> {
     let line = head.strip_prefix(b"#!")?;
-    let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len().min(256));
+    let end = line
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or_else(|| line.len().min(256));
     let line = std::str::from_utf8(line.get(..end)?).ok()?;
     let mut words = line.split_whitespace();
     let first = words.next()?;
@@ -140,7 +143,7 @@ fn shebang_interpreter(head: &[u8]) -> Option<String> {
     Some(format!("{trimmed}{major}"))
 }
 
-/// Maps a source's own type string (MalwareBazaar `file_type`).
+/// Maps a source's own type string (`MalwareBazaar` `file_type`).
 fn from_source_type(s: &str) -> FileType {
     match s {
         "elf" => FileType::Elf,
@@ -180,6 +183,7 @@ pub fn platform(file_type: FileType, tags: &[&str], manifest: Platform) -> Platf
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

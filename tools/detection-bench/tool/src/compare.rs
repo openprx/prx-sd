@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use detection_bench_schema::baseline::{BaselineFile, CountRow, Dim, FpEntry};
 use detection_bench_schema::delta::{
-    CountChange, DeltaFile, DetectionChange, Gate, GateResult, GateStatus, NotComparable, SCHEMA as DELTA_SCHEMA,
-    Throughput,
+    CountChange, DeltaFile, DeltaSide, DetectionChange, Gate, GateResult, GateStatus, NotComparable,
+    SCHEMA as DELTA_SCHEMA, Throughput,
 };
 use detection_bench_schema::enums::Level;
 
@@ -234,12 +234,25 @@ pub fn g3(base: &BaselineFile, cand: &BaselineFile) -> (GateResult, Option<Throu
     )
 }
 
-fn robustness(f: &BaselineFile) -> u64 {
-    f.counts
+/// The `sd` commit and the `crash`, `timeout` and `missing` totals of the
+/// malicious corpus in split `all`.
+pub fn side(f: &BaselineFile) -> DeltaSide {
+    let (crash, timeout, missing) = f
+        .counts
         .iter()
-        .filter(|r| r.dim == Dim::FileType)
-        .map(|r| r.crash + r.timeout + r.missing)
-        .sum()
+        .filter(|r| r.dim == Dim::FileType && r.split.as_str() == "all")
+        .fold((0, 0, 0), |a, r| (a.0 + r.crash, a.1 + r.timeout, a.2 + r.missing));
+    DeltaSide {
+        sd_commit: f.identity.sd_commit.clone(),
+        crash,
+        timeout,
+        missing,
+    }
+}
+
+fn robustness(f: &BaselineFile) -> u64 {
+    let s = side(f);
+    s.crash + s.timeout + s.missing
 }
 
 /// G4: candidate `crash + timeout + missing` ≤ base.
@@ -265,9 +278,9 @@ pub fn compare(base: &BaselineFile, cand: &BaselineFile) -> DeltaFile {
     let nc = not_comparable(base, cand);
     let mut gates = vec![g1(cand)];
     let (g2r, _) = g2(base, cand);
-    let (g2br, _) = g2b(base, cand);
+    let (small_losses, _) = g2b(base, cand);
     let (g3r, throughput) = g3(base, cand);
-    gates.extend([g2r, g2br, g3r, g4(base, cand)]);
+    gates.extend([g2r, small_losses, g3r, g4(base, cand)]);
     if !nc.is_empty() {
         for g in &mut gates {
             g.status = GateStatus::NotApplicable;
@@ -322,6 +335,8 @@ pub fn compare(base: &BaselineFile, cand: &BaselineFile) -> DeltaFile {
         detections_gained: cn.difference(&bn).cloned().collect(),
         detections_lost: bn.difference(&cn).cloned().collect(),
         throughput,
+        base: Some(side(base)),
+        candidate: Some(side(cand)),
     }
 }
 
@@ -381,7 +396,7 @@ mod tests {
                 CorpusKind::Malware,
                 fam,
                 &format!("mb:{fam}{i}"),
-                Default::default(),
+                detection_bench_schema::results::Verdicts::default(),
             );
             o.verdicts = results_fixture().objects[0].verdicts.clone();
             let mut v = detection_bench_schema::results::Verdicts::default();

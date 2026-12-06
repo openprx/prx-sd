@@ -1,0 +1,238 @@
+//! `prx-bench-tool index-names` and the rule-name index (design 11.6).
+//!
+//! The index lists every detection name the pinned signature set and `ClamAV`
+//! database can produce: YARA rule identifiers, hash-file names, and `ClamAV`
+//! signature names. It is written to
+//! `prx-corpus-meta/rule-names/<prxsd-commit>-<clamav-db-version>.txt`, one
+//! name per line, sorted, and only names inside the `name` form (anything
+//! else reaches results as `invalid` anyway). `export` accepts a detection
+//! name only if it is in the index, is `unknown` or `invalid`, or matches a
+//! fixed heuristic pattern.
+
+use std::collections::BTreeSet;
+use std::io::{self, Read};
+use std::path::Path;
+
+use detection_bench_schema::forms::{Name, UNKNOWN};
+
+/// Largest single signature file read (`.yar`, hash list, `ClamAV` member).
+pub const MAX_SIG_FILE: u64 = 512 * 1024 * 1024;
+
+/// The fixed heuristic name patterns of `sd` (`crates/core/src/result.rs`).
+pub fn is_heuristic_name(name: &str) -> bool {
+    name.strip_prefix("Heuristic.Score.")
+        .is_some_and(|n| !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The rule-name index.
+#[derive(Debug, Default, Clone)]
+pub struct NameIndex {
+    names: BTreeSet<String>,
+}
+
+impl NameIndex {
+    pub fn insert(&mut self, raw: &str) {
+        if let Ok(n) = Name::new(raw.trim()) {
+            self.names.insert(n.as_str().to_owned());
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// True if `name` may appear in exported output.
+    pub fn allows(&self, name: &str) -> bool {
+        name == UNKNOWN || name == "invalid" || is_heuristic_name(name) || self.names.contains(name)
+    }
+
+    /// The index file contents.
+    pub fn render(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for n in &self.names {
+            out.extend_from_slice(n.as_bytes());
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// Parses an index file; every line must be in the `name` form.
+    pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "index not UTF-8")?;
+        let mut names = BTreeSet::new();
+        for line in text.lines() {
+            let n = Name::new(line).map_err(|_| "index line outside the name form")?;
+            names.insert(n.as_str().to_owned());
+        }
+        Ok(Self { names })
+    }
+
+    /// Adds the rule identifiers of one YARA source text.
+    pub fn add_yara(&mut self, text: &str) {
+        let mut prev: Option<&str> = None;
+        for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if tok.is_empty() {
+                continue;
+            }
+            if prev == Some("rule")
+                && tok.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && tok.len() <= 128
+            {
+                self.insert(tok);
+            }
+            prev = Some(tok);
+        }
+    }
+
+    /// Adds the names of one hash list (`<hex> <name>` per line, `#` comments).
+    pub fn add_hash_list(&mut self, text: &str) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((_, name)) = line.split_once(char::is_whitespace) {
+                self.insert(name);
+            }
+        }
+    }
+
+    /// Adds the names of one `ClamAV` signature file, by its extension.
+    pub fn add_clamav(&mut self, ext: &str, text: &str) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let name = match ext {
+                // hash:size:name[:flevel]
+                "hdb" | "hsb" | "mdb" | "msb" | "hdu" | "hsu" | "mdu" | "msu" => line.split(':').nth(2),
+                // name:target:offset:sig / name;... / name:...
+                "ndb" | "ndu" | "ldb" | "ldu" | "cdb" | "idb" | "ftm" | "crb" => line.split([':', ';']).next(),
+                _ => None,
+            };
+            if let Some(n) = name {
+                self.insert(n);
+            }
+        }
+    }
+}
+
+fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
+    let f = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    f.take(MAX_SIG_FILE + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_SIG_FILE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "signature file too large"));
+    }
+    Ok(buf)
+}
+
+/// Walks a `prxsd/<commit>` or `prxsd-builtin/<commit>` directory: every
+/// `.yar`/`.yara` file under it and every file under `hashes/`.
+pub fn add_prxsd_dir(index: &mut NameIndex, root: &Path) -> io::Result<u64> {
+    let mut files = 0u64;
+    let mut stack = vec![(root.to_path_buf(), false)];
+    while let Some((dir, in_hashes)) = stack.pop() {
+        for e in std::fs::read_dir(&dir)? {
+            let e = e?;
+            let ft = e.file_type()?;
+            let p = e.path();
+            if ft.is_dir() {
+                let h = in_hashes || e.file_name() == "hashes";
+                stack.push((p, h));
+            } else if ft.is_file() {
+                let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+                if matches!(ext, "yar" | "yara") {
+                    index.add_yara(&String::from_utf8_lossy(&read_capped(&p)?));
+                    files += 1;
+                } else if in_hashes {
+                    index.add_hash_list(&String::from_utf8_lossy(&read_capped(&p)?));
+                    files += 1;
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Reads a `ClamAV` `.cvd`/`.cld` file: a 512-byte header, then a (gzip
+/// compressed for `.cvd`) tar of signature files. Returns the database
+/// version from the header.
+pub fn add_clamav_db(index: &mut NameIndex, path: &Path) -> io::Result<u32> {
+    let bytes = read_capped(path)?;
+    let header = bytes
+        .get(..512)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short cvd"))?;
+    let header = String::from_utf8_lossy(header);
+    let mut fields = header.split(':');
+    if fields.next() != Some("`ClamAV`-VDB") {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a `ClamAV` database"));
+    }
+    let version: u32 = fields
+        .nth(1)
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "cvd version"))?;
+    let body = bytes.get(512..).unwrap_or_default();
+    let reader: Box<dyn Read> = if body.starts_with(&[0x1f, 0x8b]) {
+        Box::new(flate2::read::GzDecoder::new(body))
+    } else {
+        Box::new(body)
+    };
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let name = entry.path()?.to_string_lossy().into_owned();
+        let ext = name.rsplit('.').next().unwrap_or("").to_owned();
+        let mut text = Vec::new();
+        (&mut entry).take(MAX_SIG_FILE).read_to_end(&mut text)?;
+        index.add_clamav(&ext, &String::from_utf8_lossy(&text));
+    }
+    Ok(version)
+}
+
+/// The index file name for a signature commit and `ClamAV` database version.
+pub fn index_file_name(prxsd_commit: &str, db_version: &str) -> Option<String> {
+    let ok = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    (ok(prxsd_commit, 64) && ok(db_version, 16)).then(|| format!("{prxsd_commit}-{db_version}.txt"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_collects_rule_hash_and_clamav_names() {
+        let mut i = NameIndex::default();
+        i.add_yara("import \"pe\"\nprivate rule Helper { condition: true }\nrule Mirai_A : tag { strings: $a = \"rule Fake\" condition: $a }");
+        i.add_hash_list("# comment\nabcdef EICAR-Test-File\n0123 Win.Trojan.Thing\n");
+        i.add_clamav("hdb", "44d88612fea8a8f36de82e1278abb02f:68:Eicar-Test-Signature:73\n");
+        i.add_clamav("ldb", "Win.Trojan.Agent-1;Engine:51-255,Target:1;0;6161\n");
+        for n in [
+            "Helper",
+            "Mirai_A",
+            "EICAR-Test-File",
+            "Win.Trojan.Thing",
+            "Eicar-Test-Signature",
+            "Win.Trojan.Agent-1",
+        ] {
+            assert!(i.allows(n), "{n}");
+        }
+        assert!(i.allows("Heuristic.Score.70"));
+        assert!(i.allows("unknown") && i.allows("invalid"));
+        assert!(!i.allows("Heuristic.Score.x"));
+        assert!(!i.allows("Made.Up"));
+        let again = NameIndex::parse(&i.render()).unwrap();
+        assert_eq!(again.len(), i.len());
+        assert!(NameIndex::parse(b"bad name with spaces\n").is_err());
+        assert_eq!(index_file_name("a1b2", "27000").unwrap(), "a1b2-27000.txt");
+        assert!(index_file_name("../x", "1").is_none());
+    }
+}

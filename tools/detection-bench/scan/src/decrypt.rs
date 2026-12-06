@@ -18,7 +18,7 @@
 
 use std::io::{Cursor, Read};
 
-use detection_bench_schema::enums::{MlUse, Purpose};
+use detection_bench_schema::enums::Purpose;
 use detection_bench_schema::manifest::{Delivery, ManifestRecord};
 use detection_bench_schema::sources::SourcesFile;
 use sha2::{Digest, Sha256};
@@ -74,26 +74,7 @@ pub fn password_for(source: &str) -> Option<&'static [u8]> {
     }
 }
 
-/// Sources whose default is compiled in as `forbidden` and whose relaxation
-/// needs a `consent_ref` (design 5.4).
-fn needs_consent(source: &str) -> bool {
-    matches!(source, "mb" | "mb-daily")
-}
-
-/// True if the delivery may be used for any ML purpose: its own terms and its
-/// source record both say `allowed` (and a consent reference exists where the
-/// source requires one).
-pub fn ml_engine_allowed(delivery: &Delivery, sources: &SourcesFile) -> bool {
-    let source = delivery.source.as_str();
-    let own = delivery.terms.ml_use.permits_ml();
-    let record = sources
-        .get(source)
-        .and_then(|s| s.ml_use)
-        .unwrap_or(MlUse::Unknown)
-        .permits_ml();
-    let consent = !needs_consent(source) || delivery.terms.consent_ref.is_some();
-    own && record && consent
-}
+pub use detection_bench_tool::mlgate::ml_engine_allowed;
 
 /// The purpose gate for one delivery.
 pub fn gate(purpose: Purpose, delivery: &Delivery, sources: &SourcesFile) -> Result<(), DecryptError> {
@@ -232,9 +213,10 @@ pub fn decrypt(
 pub(crate) mod tests {
     use super::*;
     use detection_bench_schema::canonical::hex_lower;
-    use detection_bench_schema::enums::{CorpusKind, HashPublication, Platform};
+    use detection_bench_schema::enums::{CorpusKind, HashPublication, MlUse, Platform};
     use detection_bench_schema::forms::{Id, Label, Lineage, Name, Timestamp};
     use detection_bench_schema::manifest::Terms;
+    use std::fmt::Write as _;
     use std::io::Write;
 
     pub const EICAR: &[u8] = br"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
@@ -278,11 +260,12 @@ pub(crate) mod tests {
             text.push_str("source = []\n");
         }
         for (id, ml) in entries {
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 "[[source]]\nid = \"{id}\"\nenabled = true\nterms_url = \"https://example.invalid/terms\"\nterms_read = \"2026-12-07\"\naccepted_by = \"owner\"\nbenchmark = true\n"
-            ));
+            );
             if let Some(m) = ml {
-                text.push_str(&format!("ml_use = \"{m}\"\n"));
+                let _ = writeln!(text, "ml_use = \"{m}\"");
             }
         }
         SourcesFile::parse(&text).unwrap()
@@ -423,7 +406,7 @@ pub(crate) mod tests {
         let mut store = HashStore::open(dir.path()).unwrap();
         let out = decrypt(Purpose::Benchmark, &d, &sources(&[]), &zip, &mut store).unwrap();
         assert_eq!(out.unencrypted, 1);
-        assert!(out.members.is_empty());
+        assert_eq!(out.members.len(), 0);
         assert_eq!(listing(dir.path()).len(), 0);
     }
 

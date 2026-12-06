@@ -19,6 +19,7 @@ anyhow = { workspace = true }
 detection-bench-allowlist = { path = "../allowlist" }
 detection-bench-schema = { path = "../schema" }
 detection-bench-selfcheck = { path = "../selfcheck" }
+detection-bench-tool = { path = "../tool" }
 flate2 = { workspace = true }
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
 rustix = { workspace = true, features = ["std", "fs", "process"] }
