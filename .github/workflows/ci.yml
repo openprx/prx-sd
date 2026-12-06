@@ -73,10 +73,30 @@ jobs:
       # crate that may depend on tempfile is prx-sd-quarantine.
       - name: No tempfile in safefs and quarantine
         run: |
-          set -o pipefail
-          test "$(cargo tree --target all -p prx-sd-safefs -e normal | grep -c tempfile)" = 0
-          test "$(cargo tree --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin --target x86_64-apple-darwin -p prx-sd-quarantine -e normal | grep -c tempfile)" = 0
-          test "$(cargo tree --target x86_64-pc-windows-msvc -p prx-sd-quarantine -e normal -i tempfile | grep '^[├└]' | grep -vc 'prx-sd-quarantine')" = 0
+          set -eo pipefail
+          # Fail closed: the tree is captured first, so a cargo error stops
+          # the step instead of counting zero.
+          out=$(cargo tree --locked --target all -p prx-sd-safefs -e normal) || exit 1
+          if printf '%s\n' "$out" | grep -q tempfile; then echo "tempfile in prx-sd-safefs"; exit 1; fi
+          out=$(cargo tree --locked --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --target aarch64-apple-darwin --target x86_64-apple-darwin -p prx-sd-quarantine -e normal) || exit 1
+          if printf '%s\n' "$out" | grep -q tempfile; then echo "tempfile in prx-sd-quarantine on a Unix target"; exit 1; fi
+          out=$(cargo tree --locked --target x86_64-pc-windows-msvc -p prx-sd-quarantine -e normal -i tempfile) || exit 1
+          others=$(printf '%s\n' "$out" | grep '^[├└]' | grep -v 'prx-sd-quarantine' || true)
+          if [ -n "$others" ]; then echo "tempfile reached on Windows through a crate other than prx-sd-quarantine:"; echo "$others"; exit 1; fi
+
+      # Outside tests, tempfile may be named in crates/quarantine only in the
+      # Windows key code of path_fallback.rs. Lines of a file from its
+      # top-level `#[cfg(test)]` on, and the `_tests.rs` files, are tests.
+      - name: tempfile only in the Windows key code of quarantine
+        run: |
+          set -eo pipefail
+          found=$(for f in $(find crates/quarantine/src -name '*.rs' ! -name '*_tests.rs' | sort); do
+            awk -v f="$f" '/^#\[cfg\(test\)\]$/ { exit } /tempfile::/ { print f ":" FNR ": " $0 }' "$f"
+          done)
+          echo "$found"
+          others=$(echo "$found" | grep -v '^crates/quarantine/src/path_fallback.rs:' | grep . || true)
+          if [ -n "$others" ]; then echo "tempfile:: used outside path_fallback.rs"; exit 1; fi
+          if [ -z "$found" ]; then echo "expected tempfile:: in path_fallback.rs; update this check"; exit 1; fi
 
       - name: CWD only in the root open
         run: |
@@ -96,16 +116,18 @@ jobs:
       # are never compiled into a normal build.
       - name: Hook feature absent from normal builds
         run: |
+          set -eo pipefail
+          # Fail closed: each tree is captured first (a cargo error stops the
+          # step), then searched for the feature node of the hooked crate.
           for p in sd prx-sd-sdk prx-sd-remediation prx-sd-realtime prx-sd-core; do
-            cargo tree --target all -p "$p" -e features,normal,build -i prx-sd-safefs 2>/dev/null | grep -q test-hooks \
-              && { echo "test-hooks in $p"; exit 1; }
+            out=$(cargo tree --locked --target all -p "$p" -e features,normal,build) || exit 1
+            if printf '%s\n' "$out" | grep -q 'prx-sd-safefs feature "test-hooks"'; then echo "test-hooks in $p"; exit 1; fi
           done
           # P002 batch 4g audit F2: the status-socket test hooks of prx-sd-sdk.
           for p in sd prx-sd-tui prx-sd-sdk; do
-            cargo tree --target all -p "$p" -e features,normal,build -i prx-sd-sdk 2>/dev/null | grep -q test-hooks \
-              && { echo "prx-sd-sdk test-hooks in $p"; exit 1; }
+            out=$(cargo tree --locked --target all -p "$p" -e features,normal,build) || exit 1
+            if printf '%s\n' "$out" | grep -q 'prx-sd-sdk feature "test-hooks"'; then echo "prx-sd-sdk test-hooks in $p"; exit 1; fi
           done
-          true
 
       - name: Check compilation
         run: cargo check --workspace
