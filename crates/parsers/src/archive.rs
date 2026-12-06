@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::io::{self, Cursor, Read};
+use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -46,11 +48,23 @@ pub struct SkippedEntry {
 /// after a tar end-of-archive marker is extracted as an extra file named
 /// `<trailing data after tar end>`.
 ///
-/// Memory is bounded by the extraction budget: file contents, file names and skipped
-/// records all count against it. Names longer than 4096 bytes are cut (and listed in
-/// `skipped`). At most 1000 skipped records are listed; past that, or once the space set
-/// aside for them is used up, one final `<archive>` record states how many more were not
-/// listed.
+/// Tar extension headers (GNU `L` and `K`, pax `x` and `g`) are kept as files under their
+/// own header names and paid from the budget like any entry. In addition, `L` and the pax
+/// `path` record name the next entry, and the pax `size` record frames it, as GNU tar does.
+/// An extension header that declares more than 1 MiB is not read: it gets a skipped record
+/// and the rest of the archive is not read. Non-zero padding after tar entry data is listed
+/// in `skipped`.
+///
+/// Memory is bounded by the extraction budget plus a fixed overhead (one tar extension
+/// header of at most 1 MiB while it is read, and decoder state per nesting level): file
+/// contents, file names and skipped records all count against the budget. Names longer than
+/// 4096 bytes are cut (and listed in `skipped`). At most 1000 skipped records are listed;
+/// past that, or once the space set aside for them is used up, one final `<archive>` record
+/// states how many more were not listed.
+///
+/// At most 1 GiB is decompressed from all gzip streams of one call, nested ones included.
+/// Reaching that limit is a read error on the stream, listed in `skipped` with the reason
+/// ending in `decompression limit reached`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractionResult {
     /// `(path, contents)` pairs. Paths are archive entry names and must never be used as disk paths.
@@ -63,7 +77,8 @@ impl ExtractionResult {
     /// True when every entry was extracted and inspected, that is when `skipped` is empty.
     ///
     /// A scan caller must treat an incomplete extraction as at least Suspicious and never as
-    /// Clean: the skipped entries could hold anything.
+    /// Clean, and list every skipped name and reason: the skipped entries could hold anything.
+    /// A detection in any extracted file wins over that floor as usual.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.skipped.is_empty()
@@ -107,16 +122,32 @@ const TAR_TRAILER_NAME: &str = "<trailing data after tar end>";
 /// Name given to the decompressed content of a plain gzip stream.
 const GZIP_CONTENT_NAME: &str = "decompressed";
 
+/// Largest tar extension header payload (GNU `L` and `K`, pax `x` and `g`) that is read.
+const MAX_EXTENSION_BYTES: u64 = 1024 * 1024;
+
+/// Most bytes decompressed from all gzip streams of one [`extract_archive`] call, nested
+/// streams included.
+const MAX_INFLATE_BYTES: u64 = 1 << 30;
+
+/// Offset of the GNU sparse `isextended` flag in a sparse header.
+const SPARSE_EXTENDED_IN_HEADER: usize = 482;
+
+/// Offset of the GNU sparse `isextended` flag in a sparse extension block.
+const SPARSE_EXTENDED_IN_BLOCK: usize = 504;
+
 /// Extraction budget shared by an archive and everything nested inside it.
 ///
 /// Two pools: `bytes` pays for file contents and file names, `skip_bytes` for skipped
 /// records. The summary record is paid from a reserve taken off the top in [`Budget::new`].
+/// `inflate` is what is left of [`MAX_INFLATE_BYTES`]; every gzip decoder of the call counts
+/// down the same counter.
 struct Budget {
     bytes: u64,
     skip_bytes: u64,
     entries: usize,
     skips_listed: usize,
     skips_unlisted: u64,
+    inflate: Rc<Cell<u64>>,
 }
 
 impl Budget {
@@ -127,13 +158,14 @@ impl Budget {
         Self::with_pools(rest.saturating_sub(skip_bytes), skip_bytes, entries)
     }
 
-    const fn with_pools(bytes: u64, skip_bytes: u64, entries: usize) -> Self {
+    fn with_pools(bytes: u64, skip_bytes: u64, entries: usize) -> Self {
         Self {
             bytes,
             skip_bytes,
             entries,
             skips_listed: 0,
             skips_unlisted: 0,
+            inflate: Rc::new(Cell::new(MAX_INFLATE_BYTES)),
         }
     }
 
@@ -234,7 +266,39 @@ pub fn inspect_archive(data: &[u8], format: ArchiveFormat) -> Result<ArchiveInfo
 /// count are limited across all nesting levels.
 ///
 /// `TarGz` input whose decompressed content does not start with a valid tar header is
-/// extracted as plain gzip. Gzip streams with several members are read to the end.
+/// extracted as plain gzip. Gzip streams with several members are read to the end. At most
+/// 1 GiB is decompressed from all gzip streams of the call, nested ones included; reaching
+/// that limit is a read error listed in `skipped`. Tar extension headers are kept as files
+/// and applied to the next entry; one that declares more than 1 MiB is not read and ends the
+/// walk with a skipped record (see [`ExtractionResult`]).
+///
+/// # Rule for any caller
+///
+/// 1. `!is_complete()` gives the archive a verdict of at least Suspicious, never Clean, and
+///    the report lists every `skipped` name and reason. A detection in any extracted file
+///    wins over that floor as usual.
+/// 2. `Err` means the archive could not be opened, so its contents were not inspected. The
+///    raw bytes are still scanned by the normal pipeline. Whether `Err` itself raises the
+///    verdict to Suspicious is an open decision for that plan (recommended: yes for ZIP, tar
+///    and gzip; 7z returns `Err` because extraction does not exist, and gets an "archive not
+///    supported" observation instead).
+/// 3. Call `extract_archive` once per top-level file. Never call it again on a returned
+///    file: nested archives are already handled under the shared budget, and a second call
+///    would start a fresh budget and inflate cap.
+/// 4. Names in the result are archive data. They are never used as disk paths (any future
+///    writer uses `enclosed_name()`-style sanitising).
+/// 5. Memory: each concurrent call can hold up to 512 MiB + C (section 6, I3). A caller
+///    running extractions on rayon workers bounds the number of concurrent extractions (a
+///    semaphore of 2 is the recommended start) or gets a per-call budget parameter added
+///    first (out of scope here).
+/// 6. CPU: the in-crate cap is 1 GiB of gzip inflation per call (D4). The caller adds no
+///    second limit for that, but it does not retry an archive whose result reports
+///    `decompression limit reached`.
+/// 7. `max_depth` stays small (3 is the value the tests use).
+///
+/// Here C is at most 1 MiB (one tar extension header) plus `max_depth` x 128 KiB (decoder
+/// state and read buffers per nesting level) plus 8 KiB (two pending names); "section 6, I3"
+/// and "D4" refer to `docs/plans/P004-3c-archive-extension-headers-design.md`.
 pub fn extract_archive(data: &[u8], format: ArchiveFormat, max_depth: u32) -> Result<ExtractionResult> {
     let mut budget = Budget::new(MAX_EXTRACTION_BYTES, MAX_EXTRACTION_ENTRIES);
     extract_top_level(data, format, max_depth, &mut budget)
@@ -471,11 +535,13 @@ fn resolve_nested(buf: &[u8], nested_prefix: &str, max_depth: u32, budget: &mut 
 
 // ── TAR ──────────────────────────────────────────────────────────────
 
-/// Parse a tar numeric field: optional leading spaces, octal digits, then NUL or space.
+/// Parse a tar numeric field: optional leading spaces, octal digits, then NUL or space, and
+/// nothing but NULs and spaces after that.
 fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    let mut bytes = field.iter().skip_while(|&&b| b == b' ');
     let mut value: u64 = 0;
     let mut digits = 0_usize;
-    for &b in field.iter().skip_while(|&&b| b == b' ') {
+    for &b in bytes.by_ref() {
         match b {
             b'0'..=b'7' => {
                 value = value.checked_mul(8)?.checked_add(u64::from(b - b'0'))?;
@@ -485,15 +551,28 @@ fn parse_tar_octal(field: &[u8]) -> Option<u64> {
             _ => return None,
         }
     }
-    (digits > 0).then_some(value)
+    let clean_tail = bytes.all(|&b| b == b' ' || b == 0);
+    (digits > 0 && clean_tail).then_some(value)
 }
 
-/// True when `block` starts with a tar header: a correct checksum, and either the ustar
-/// magic or a plausible old-style header (a name and a numeric size).
-fn is_tar_header(block: &[u8]) -> bool {
-    let Some(block) = block.get(..TAR_BLOCK) else {
-        return false;
-    };
+/// Parse a tar size field: base-256 when the first byte has bit 0x80 (a negative value, first
+/// byte 0xff, or one that does not fit in a `u64` is invalid), octal otherwise.
+fn parse_tar_size(field: &[u8]) -> Option<u64> {
+    let (&first, rest) = field.split_first()?;
+    if first & 0x80 == 0 {
+        return parse_tar_octal(field);
+    }
+    if first == 0xff {
+        return None;
+    }
+    rest.iter().try_fold(u64::from(first & 0x7f), |acc, &b| {
+        acc.checked_mul(256)?.checked_add(u64::from(b))
+    })
+}
+
+/// True when the checksum field of the 512-byte header `block` matches the unsigned sum of
+/// its bytes (the checksum field counted as spaces).
+fn tar_checksum_matches(block: &[u8]) -> bool {
     let Some(stored) = block.get(148..156).and_then(parse_tar_octal) else {
         return false;
     };
@@ -508,7 +587,16 @@ fn is_tar_header(block: &[u8]) -> bool {
             }
         })
         .sum();
-    if stored != computed {
+    stored == computed
+}
+
+/// True when `block` starts with a tar header: a correct checksum, and either the ustar
+/// magic or a plausible old-style header (a name and a numeric size).
+fn is_tar_header(block: &[u8]) -> bool {
+    let Some(block) = block.get(..TAR_BLOCK) else {
+        return false;
+    };
+    if !tar_checksum_matches(block) {
         return false;
     }
     let ustar = block.get(257..262).is_some_and(|magic| magic == b"ustar");
@@ -552,86 +640,493 @@ fn extract_tar(data: &[u8], prefix: &str, max_depth: u32, budget: &mut Budget) -
         }
         bail!("not a tar archive: the first header is invalid");
     }
-    extract_tar_stream(Cursor::new(data), prefix, max_depth, budget)
+    Ok(extract_tar_stream(Cursor::new(data), prefix, max_depth, budget))
 }
 
-/// Extract a tar stream whose first header the caller has validated. Data after the
-/// end-of-archive marker is extracted as well (see [`extract_tar_trailer`]).
-fn extract_tar_stream<R: Read>(
-    reader: R,
-    prefix: &str,
-    max_depth: u32,
-    budget: &mut Budget,
-) -> Result<ExtractionResult> {
-    let mut archive = tar::Archive::new(reader);
-    let mut results = ExtractionResult::default();
-    let mut reached_end = true;
+/// Extract a tar stream whose first header the caller has validated.
+///
+/// Headers are walked here rather than by a tar library, so that every byte is accounted
+/// for: extension headers (GNU `L` and `K`, pax `x` and `g`) are kept as files, `L` and pax
+/// `path` name the next entry and pax `size` frames it, as GNU tar does. Every failure after
+/// the first header is a skipped record. Data after the end-of-archive marker is extracted
+/// as well (see [`extract_tar_trailer`]).
+fn extract_tar_stream<R: Read>(reader: R, prefix: &str, max_depth: u32, budget: &mut Budget) -> ExtractionResult {
+    TarWalker {
+        reader,
+        prefix,
+        max_depth,
+        budget,
+        out: ExtractionResult::default(),
+        pending: Pending::default(),
+    }
+    .run()
+}
 
-    for (seen, entry) in archive.entries().context("failed to read tar entries")?.enumerate() {
-        let mut entry = match entry {
-            Ok(entry) => entry,
-            // Nothing has been read yet: let the caller decide.
-            Err(e) if seen == 0 => return Err(e).context("failed to read tar entry"),
-            // The stream cannot be followed past a broken header; report what is lost.
-            Err(e) => {
-                warn!(%e, "tar stream broke, remaining entries not read");
-                let name = results.entry_name(prefix, &format!("#{seen}"), budget);
-                results.skip(
-                    budget,
-                    name,
-                    format!("failed to read tar entry, rest of archive lost: {e}"),
-                );
-                reached_end = false;
+/// Read until `buf` is full or the input ends; returns the number of bytes read.
+fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0_usize;
+    while let Some(rest) = buf.get_mut(filled..) {
+        if rest.is_empty() {
+            break;
+        }
+        match reader.read(rest) {
+            Ok(0) => break,
+            Ok(n) => filled = filled.saturating_add(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// A name taken from an extension header, cut to [`MAX_NAME_BYTES`] when it is stored.
+struct CappedName {
+    text: String,
+    /// Length of the name in the header, in bytes.
+    original_len: usize,
+    /// True when `text` is shorter than the name in the header.
+    cut: bool,
+}
+
+impl CappedName {
+    fn new(raw: &[u8]) -> Self {
+        let kept = raw.get(..MAX_NAME_BYTES).unwrap_or(raw);
+        let mut text = String::from_utf8_lossy(kept).into_owned();
+        let cut = raw.len() > MAX_NAME_BYTES || text.len() > MAX_NAME_BYTES;
+        truncate_on_char_boundary(&mut text, MAX_NAME_BYTES);
+        Self {
+            text,
+            original_len: raw.len(),
+            cut,
+        }
+    }
+}
+
+/// Values from extension headers that apply to the next header that is not an extension
+/// header, and are then cleared.
+#[derive(Default)]
+struct Pending {
+    /// From the latest GNU `L` header.
+    long_name: Option<CappedName>,
+    /// From the latest pax `x` header; wins over `long_name`.
+    pax_path: Option<CappedName>,
+    /// From the latest pax `x` header; frames the entry instead of its size field.
+    size: Option<u64>,
+}
+
+/// The fields of one tar header that the walker uses.
+struct TarHeader {
+    /// Name field, joined to the ustar prefix field when there is one.
+    own_name: String,
+    size: u64,
+    typeflag: u8,
+    /// GNU sparse `isextended` flag.
+    sparse_extended: bool,
+}
+
+/// Bytes of `field` up to the first NUL.
+fn until_nul(field: &[u8]) -> &[u8] {
+    field.split(|&b| b == 0).next().unwrap_or_default()
+}
+
+impl TarHeader {
+    /// `None` when the checksum or the size field is invalid.
+    fn parse(block: &[u8; TAR_BLOCK]) -> Option<Self> {
+        if !tar_checksum_matches(block) {
+            return None;
+        }
+        let size = block.get(124..136).and_then(parse_tar_size)?;
+        let typeflag = block.get(156).copied().unwrap_or(0);
+        let name = until_nul(block.get(..100).unwrap_or_default());
+        let posix = block.get(257..263) == Some(b"ustar\0") && block.get(263..265) == Some(b"00");
+        let prefix = if posix {
+            until_nul(block.get(345..500).unwrap_or_default())
+        } else {
+            &[]
+        };
+        let own_name = if prefix.is_empty() {
+            String::from_utf8_lossy(name).into_owned()
+        } else {
+            format!("{}/{}", String::from_utf8_lossy(prefix), String::from_utf8_lossy(name))
+        };
+        let sparse_extended = block.get(SPARSE_EXTENDED_IN_HEADER).is_some_and(|&b| b != 0);
+        Some(Self {
+            own_name,
+            size,
+            typeflag,
+            sparse_extended,
+        })
+    }
+
+    const fn is_extension(&self) -> bool {
+        matches!(self.typeflag, b'L' | b'K' | b'x' | b'g')
+    }
+}
+
+/// Parse a decimal `u64` made of ASCII digits only.
+fn parse_decimal(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    bytes.iter().try_fold(0_u64, |acc, &b| {
+        if b.is_ascii_digit() {
+            acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+        } else {
+            None
+        }
+    })
+}
+
+/// Split the first pax record `<length> <key>=<value>\n` off `rest`: key, value and the
+/// rest of the payload. The length counts the whole record.
+fn split_pax_record(rest: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let len = usize::try_from(parse_decimal(rest.get(..digits)?)?).ok()?;
+    if len < digits.saturating_add(3) {
+        return None;
+    }
+    let record = rest.get(..len)?;
+    let body = record.get(digits..)?.strip_prefix(b" ")?.strip_suffix(b"\n")?;
+    let eq = body.iter().position(|&b| b == b'=')?;
+    Some((body.get(..eq)?, body.get(eq.saturating_add(1)..)?, rest.get(len..)?))
+}
+
+/// The pax records the walker interprets.
+#[derive(Default)]
+struct PaxRecords<'a> {
+    path: Option<&'a [u8]>,
+    size: Option<u64>,
+    /// A `size` record whose value is not a decimal `u64`.
+    size_invalid: bool,
+    /// The payload is not a well-formed record set; records before the error are kept.
+    malformed: bool,
+}
+
+impl<'a> PaxRecords<'a> {
+    fn parse(payload: &'a [u8]) -> Self {
+        let mut out = Self::default();
+        let mut rest = payload;
+        // Trailing NULs after the last record are allowed.
+        while rest.iter().any(|&b| b != 0) {
+            let Some((key, value, tail)) = split_pax_record(rest) else {
+                out.malformed = true;
                 break;
+            };
+            match key {
+                b"path" => out.path = Some(value),
+                b"size" => match parse_decimal(value) {
+                    Some(size) => out.size = Some(size),
+                    None => out.size_invalid = true,
+                },
+                _ => {}
+            }
+            rest = tail;
+        }
+        out
+    }
+}
+
+/// Whether the walk goes on after a step.
+enum Flow {
+    Continue,
+    Stop,
+}
+
+/// State of one walk over a tar stream.
+struct TarWalker<'a, R> {
+    reader: R,
+    prefix: &'a str,
+    max_depth: u32,
+    budget: &'a mut Budget,
+    out: ExtractionResult,
+    pending: Pending,
+}
+
+impl<R: Read> TarWalker<'_, R> {
+    fn run(mut self) -> ExtractionResult {
+        let mut index: u64 = 0;
+        while matches!(self.step(index), Flow::Continue) {
+            index = index.saturating_add(1);
+        }
+        self.out
+    }
+
+    fn skip(&mut self, name: String, reason: String) {
+        self.out.skip(self.budget, name, reason);
+    }
+
+    /// Record a problem with header `index` itself, named `#index`.
+    fn skip_header(&mut self, index: u64, reason: String) {
+        let name = self.out.entry_name(self.prefix, &format!("#{index}"), self.budget);
+        warn!(%name, %reason, "tar header problem");
+        self.skip(name, reason);
+    }
+
+    /// Read and handle header `index` and whatever belongs to it.
+    fn step(&mut self, index: u64) -> Flow {
+        let mut block = [0_u8; TAR_BLOCK];
+        let n = match read_full(&mut self.reader, &mut block) {
+            Ok(n) => n,
+            Err(e) => {
+                self.skip_header(index, format!("failed to read tar header, rest of archive lost: {e}"));
+                return Flow::Stop;
             }
         };
-        let size = entry.size();
-        let is_dir = entry.header().entry_type().is_dir();
-        if is_dir && size == 0 {
-            continue;
+        if n < TAR_BLOCK {
+            if block.iter().any(|&b| b != 0) {
+                self.skip_header(index, String::from("truncated tar header at end of input"));
+            }
+            return Flow::Stop;
         }
-        let raw_path = entry.path().map_or_default(|p| p.to_string_lossy().to_string());
-        let path = results.entry_name(prefix, &raw_path, budget);
-        if is_dir {
-            warn!(%path, size, "tar directory entry carries data");
-            results.skip(budget, path, String::from("directory entry with data"));
-            continue;
+        if block.iter().all(|&b| b == 0) {
+            extract_tar_trailer(
+                &mut self.reader,
+                self.prefix,
+                self.max_depth,
+                self.budget,
+                &mut self.out,
+            );
+            return Flow::Stop;
         }
+        let Some(header) = TarHeader::parse(&block) else {
+            self.skip_header(index, String::from("invalid tar header, rest of archive lost"));
+            return Flow::Stop;
+        };
+        if header.is_extension() {
+            self.extension(&header)
+        } else {
+            self.entry(&header)
+        }
+    }
 
-        if let Some(reason) = budget.admit(size, path.len()) {
-            warn!(%path, reason, "skipping tar entry over the extraction budget");
-            results.skip(budget, path, reason.to_string());
-            continue;
-        }
-
+    /// Read exactly `size` bytes of data. On a short read or an error the entry is recorded
+    /// and `None` returned; the walk cannot go on.
+    fn read_data(&mut self, name: &str, size: u64) -> Option<Vec<u8>> {
         let mut buf = Vec::with_capacity(prealloc(size));
-        if let Err(e) = (&mut entry).take(budget.bytes.saturating_add(1)).read_to_end(&mut buf) {
-            warn!(%path, %e, "skipping tar entry that failed to read");
-            results.skip(budget, path, format!("failed to read tar entry: {e}"));
-            continue;
+        match (&mut self.reader).take(size).read_to_end(&mut buf) {
+            Err(e) => {
+                warn!(%name, %e, "failed to read tar entry");
+                self.skip(
+                    name.to_owned(),
+                    format!("failed to read tar entry, rest of archive lost: {e}"),
+                );
+                None
+            }
+            Ok(_) if (buf.len() as u64) < size => {
+                warn!(%name, got = buf.len(), size, "tar entry is truncated");
+                self.skip(
+                    name.to_owned(),
+                    format!("tar entry truncated: read {} of {size} bytes", buf.len()),
+                );
+                None
+            }
+            Ok(_) => Some(buf),
         }
-        // The tar reader returns a short read as success when the archive ends inside an entry.
-        if (buf.len() as u64) < size {
-            warn!(%path, got = buf.len(), size, "tar entry is truncated");
-            let reason = format!("tar entry truncated: read {} of {size} bytes", buf.len());
-            results.skip(budget, path, reason);
-            continue;
-        }
-        if buf.len() as u64 > budget.bytes {
-            warn!(%path, "tar entry exceeds the remaining size budget");
-            results.skip(budget, path, String::from("size limit"));
-            continue;
-        }
-        budget.consume(buf.len());
-
-        let nested_prefix = path.clone();
-        results.add_entry(path, buf, &nested_prefix, max_depth, budget);
     }
 
-    if reached_end {
-        extract_tar_trailer(archive.into_inner(), prefix, max_depth, budget, &mut results);
+    /// Read the padding after `size` bytes of entry data and check that it is zero.
+    fn padding(&mut self, name: &str, size: u64) -> Flow {
+        let block = TAR_BLOCK as u64;
+        let len = usize::try_from((block - size % block) % block).unwrap_or(0);
+        let mut buf = [0_u8; TAR_BLOCK];
+        let want = buf.get_mut(..len).unwrap_or_default();
+        let n = match read_full(&mut self.reader, want) {
+            Ok(n) => n,
+            Err(e) => {
+                self.skip(
+                    name.to_owned(),
+                    format!("failed to read tar padding, rest of archive lost: {e}"),
+                );
+                return Flow::Stop;
+            }
+        };
+        if want.get(..n).unwrap_or_default().iter().any(|&b| b != 0) {
+            warn!(%name, "non-zero padding after tar entry");
+            self.skip(name.to_owned(), String::from("non-zero padding after tar entry"));
+        }
+        // Padding missing at the very end of the input is a clean end.
+        if n < len { Flow::Stop } else { Flow::Continue }
     }
-    Ok(results)
+
+    /// Discard `size` bytes of data and the padding after them.
+    fn read_through(&mut self, name: &str, size: u64) -> Flow {
+        match io::copy(&mut (&mut self.reader).take(size), &mut io::sink()) {
+            Ok(n) if n == size => self.padding(name, size),
+            // The input ended inside the entry, which already has its record.
+            Ok(_) => Flow::Stop,
+            Err(e) => {
+                self.skip(
+                    name.to_owned(),
+                    format!("failed to read tar entry, rest of archive lost: {e}"),
+                );
+                Flow::Stop
+            }
+        }
+    }
+
+    /// GNU `L` or `K`, pax `x` or `g`: the payload is kept as a file under the header's own
+    /// name, and `L` and `x` set what applies to the next entry.
+    fn extension(&mut self, header: &TarHeader) -> Flow {
+        let size = header.size;
+        if size == 0 {
+            return Flow::Continue;
+        }
+        let name = self.out.entry_name(self.prefix, &header.own_name, self.budget);
+        if size > MAX_EXTENSION_BYTES {
+            let kind = char::from(header.typeflag);
+            warn!(%name, size, %kind, "tar extension header over the limit");
+            self.skip(
+                name,
+                format!(
+                    "tar extension header '{kind}' of {size} bytes exceeds the {MAX_EXTENSION_BYTES}-byte limit, \
+                     rest of archive not read"
+                ),
+            );
+            return Flow::Stop;
+        }
+        let Some(payload) = self.read_data(&name, size) else {
+            return Flow::Stop;
+        };
+        let after_padding = self.padding(&name, size);
+        let after_records = self.interpret_extension(header.typeflag, &name, &payload);
+
+        if let Some(reason) = self.budget.admit(size, name.len()) {
+            warn!(%name, reason, "skipping tar extension header over the extraction budget");
+            self.skip(name, reason.to_string());
+        } else {
+            self.budget.consume(payload.len());
+            let nested_prefix = name.clone();
+            self.out
+                .add_entry(name, payload, &nested_prefix, self.max_depth, self.budget);
+        }
+        match (after_padding, after_records) {
+            (Flow::Continue, Flow::Continue) => Flow::Continue,
+            _ => Flow::Stop,
+        }
+    }
+
+    /// Apply what an extension payload sets for the next entry and record what is not applied.
+    fn interpret_extension(&mut self, typeflag: u8, name: &str, payload: &[u8]) -> Flow {
+        match typeflag {
+            b'L' => {
+                self.pending.long_name = Some(CappedName::new(until_nul(payload)));
+            }
+            b'x' => {
+                let pax = PaxRecords::parse(payload);
+                if pax.malformed {
+                    self.skip(name.to_owned(), String::from("malformed pax header"));
+                }
+                if pax.size_invalid {
+                    self.skip(
+                        name.to_owned(),
+                        String::from("invalid pax size, rest of archive not read"),
+                    );
+                    return Flow::Stop;
+                }
+                // A later `x` replaces an earlier one.
+                self.pending.pax_path = pax.path.map(CappedName::new);
+                self.pending.size = pax.size;
+            }
+            b'g' => {
+                let pax = PaxRecords::parse(payload);
+                if pax.malformed {
+                    self.skip(name.to_owned(), String::from("malformed pax header"));
+                }
+                if pax.path.is_some() {
+                    self.skip(
+                        name.to_owned(),
+                        String::from("global pax header sets path, not applied"),
+                    );
+                }
+                if pax.size.is_some() || pax.size_invalid {
+                    self.skip(
+                        name.to_owned(),
+                        String::from("global pax header sets size, not applied"),
+                    );
+                }
+            }
+            _ => {}
+        }
+        Flow::Continue
+    }
+
+    /// Full name of the entry: the pending name if there is one, its own name otherwise.
+    fn entry_name(&mut self, header: &TarHeader, pending: &Pending) -> String {
+        let Some(capped) = pending.pax_path.as_ref().or(pending.long_name.as_ref()) else {
+            return self.out.entry_name(self.prefix, &header.own_name, self.budget);
+        };
+        if !capped.cut {
+            return self.out.entry_name(self.prefix, &capped.text, self.budget);
+        }
+        let (mut name, joined_cut) = join_name(self.prefix, &capped.text);
+        if joined_cut.is_none() {
+            truncate_on_char_boundary(&mut name, MAX_NAME_BYTES.saturating_sub(NAME_TRUNCATION_MARKER.len()));
+            name.push_str(NAME_TRUNCATION_MARKER);
+        }
+        let full_len = self
+            .prefix
+            .len()
+            .saturating_add(usize::from(!self.prefix.is_empty()))
+            .saturating_add(capped.original_len);
+        warn!(len = full_len, "archive entry name truncated");
+        self.skip(name.clone(), format!("name truncated, {full_len} bytes"));
+        name
+    }
+
+    /// Read GNU sparse extension blocks until one does not have the `isextended` flag set.
+    /// They are structure and not inspected.
+    fn consume_sparse_blocks(&mut self) -> Result<(), String> {
+        loop {
+            let mut block = [0_u8; TAR_BLOCK];
+            match read_full(&mut self.reader, &mut block) {
+                Ok(TAR_BLOCK) => {
+                    if block.get(SPARSE_EXTENDED_IN_BLOCK).is_none_or(|&b| b == 0) {
+                        return Ok(());
+                    }
+                }
+                Ok(_) => return Err(String::from("truncated GNU sparse header at end of input")),
+                Err(e) => return Err(format!("failed to read GNU sparse header, rest of archive lost: {e}")),
+            }
+        }
+    }
+
+    /// Every header that is not an extension header.
+    fn entry(&mut self, header: &TarHeader) -> Flow {
+        let pending = std::mem::take(&mut self.pending);
+        if header.typeflag == b'S'
+            && header.sparse_extended
+            && let Err(reason) = self.consume_sparse_blocks()
+        {
+            let name = self.entry_name(header, &pending);
+            warn!(%name, %reason, "GNU sparse header unreadable");
+            self.skip(name, reason);
+            return Flow::Stop;
+        }
+        let size = pending.size.unwrap_or(header.size);
+        let file_like = matches!(header.typeflag, b'0' | 0 | b'7' | b'S');
+        if size == 0 && !file_like {
+            // Directories, links, devices and FIFOs without data hold nothing.
+            return Flow::Continue;
+        }
+        let name = self.entry_name(header, &pending);
+        if header.typeflag == b'5' {
+            warn!(%name, size, "tar directory entry carries data");
+            self.skip(name.clone(), String::from("directory entry with data"));
+            return self.read_through(&name, size);
+        }
+        if let Some(reason) = self.budget.admit(size, name.len()) {
+            warn!(%name, reason, "skipping tar entry over the extraction budget");
+            self.skip(name.clone(), reason.to_string());
+            return self.read_through(&name, size);
+        }
+        let Some(buf) = self.read_data(&name, size) else {
+            return Flow::Stop;
+        };
+        self.budget.consume(buf.len());
+        self.out
+            .add_entry(name.clone(), buf, &name, self.max_depth, self.budget);
+        self.padding(&name, size)
+    }
 }
 
 /// Read what follows the tar end-of-archive marker. Zero bytes (padding) are skipped; any
@@ -710,6 +1205,37 @@ fn keep_stream_content(
     }
 }
 
+// ── GZIP inflate cap ─────────────────────────────────────────────────
+
+/// A decompressing reader that counts down a counter shared by every gzip stream of one
+/// extraction. Once the counter is used up, reads fail with "decompression limit reached".
+struct Inflate<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R> Inflate<R> {
+    fn new(inner: R, budget: &Budget) -> Self {
+        Self {
+            inner,
+            left: Rc::clone(&budget.inflate),
+        }
+    }
+}
+
+impl<R: Read> Read for Inflate<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.left.get();
+        if left == 0 {
+            return Err(io::Error::other("decompression limit reached"));
+        }
+        let max = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        let n = self.inner.read(buf.get_mut(..max).unwrap_or_default())?;
+        self.left.set(left.saturating_sub(n as u64));
+        Ok(n)
+    }
+}
+
 // ── TAR.GZ ───────────────────────────────────────────────────────────
 
 fn inspect_targz(data: &[u8]) -> Result<ArchiveInfo> {
@@ -740,11 +1266,16 @@ fn inspect_targz(data: &[u8]) -> Result<ArchiveInfo> {
 /// Gzip that may hold a tar: extracted as a tar only when the decompressed content starts
 /// with a valid tar header, otherwise as plain gzip.
 fn extract_targz(data: &[u8], prefix: &str, max_depth: u32, budget: &mut Budget) -> Result<ExtractionResult> {
-    let mut gz = flate2::read::MultiGzDecoder::new(Cursor::new(data));
+    let mut gz = Inflate::new(flate2::read::MultiGzDecoder::new(Cursor::new(data)), budget);
     let mut head = Vec::with_capacity(TAR_BLOCK);
     let head_read = (&mut gz).take(TAR_BLOCK as u64).read_to_end(&mut head);
     if head_read.is_ok() && is_tar_header(&head) {
-        return extract_tar_stream(Cursor::new(head).chain(gz), prefix, max_depth, budget);
+        return Ok(extract_tar_stream(
+            Cursor::new(head).chain(gz),
+            prefix,
+            max_depth,
+            budget,
+        ));
     }
     debug!("gzip content is not a tar, extracting as plain gzip");
     extract_gzip_stream(gz, head, head_read.err(), prefix, max_depth, budget)
@@ -752,27 +1283,25 @@ fn extract_targz(data: &[u8], prefix: &str, max_depth: u32, budget: &mut Budget)
 
 // ── GZIP (standalone, not tar) ───────────────────────────────────────
 
+/// Report the decompressed length (up to [`MAX_EXTRACTION_BYTES`]) without keeping the
+/// content: it is counted through a fixed buffer.
 fn inspect_gzip(data: &[u8]) -> Result<ArchiveInfo> {
     let gz = flate2::read::MultiGzDecoder::new(Cursor::new(data));
-    let mut limited = gz.take(MAX_EXTRACTION_BYTES);
-    let mut decompressed = Vec::new();
-    limited
-        .read_to_end(&mut decompressed)
-        .context("failed to decompress gzip")?;
+    let size = io::copy(&mut gz.take(MAX_EXTRACTION_BYTES), &mut io::sink()).context("failed to decompress gzip")?;
 
     Ok(ArchiveInfo {
         format: ArchiveFormat::Gzip,
         entries: vec![ArchiveEntry {
             path: String::from(GZIP_CONTENT_NAME),
-            size: decompressed.len() as u64,
+            size,
             is_encrypted: false,
         }],
-        total_uncompressed_size: decompressed.len() as u64,
+        total_uncompressed_size: size,
     })
 }
 
 fn extract_gzip(data: &[u8], prefix: &str, max_depth: u32, budget: &mut Budget) -> Result<ExtractionResult> {
-    let gz = flate2::read::MultiGzDecoder::new(Cursor::new(data));
+    let gz = Inflate::new(flate2::read::MultiGzDecoder::new(Cursor::new(data)), budget);
     extract_gzip_stream(gz, Vec::new(), None, prefix, max_depth, budget)
 }
 
@@ -1775,6 +2304,10 @@ mod tests {
     /// Outer zip with a depth-limited archive first, then nested zip, tar, plain gzip, tar.gz,
     /// an unreadable archive and plain files.
     fn mixed_tree() -> Vec<u8> {
+        build_raw_zip(&mixed_tree_entries())
+    }
+
+    fn mixed_tree_entries() -> Vec<RawEntry> {
         let limited = zip_of(b"inner.zip", &zip_of(b"x.bin", &[3_u8; 2000]));
         let nested = build_raw_zip(&[RawEntry::good(b"n1", &[1_u8; 300]), RawEntry::good(b"n2", &[2_u8; 300])]);
         let tar = build_tar(&[("t1", &[4_u8; 300]), ("t2", &[5_u8; 300])]);
@@ -1793,7 +2326,7 @@ mod tests {
         for i in 0..12 {
             entries.push(RawEntry::good(format!("f{i}").as_bytes(), &[8_u8; 300]));
         }
-        build_raw_zip(&entries)
+        entries
     }
 
     #[test]
@@ -1848,5 +2381,625 @@ mod tests {
         assert_eq!(reasons.len(), 2);
         assert_eq!(reasons[0], "max depth reached");
         assert!(reasons[1].starts_with("nested archive unreadable"));
+    }
+
+    // ── batch 3c: own tar walker, extension headers, inflate cap ──
+
+    #[derive(Clone, Copy)]
+    enum Magic {
+        Gnu,
+        Ustar,
+        Old,
+    }
+
+    fn octal_field(n: u64) -> [u8; 12] {
+        format!("{n:011o}\0").as_bytes().try_into().expect("12 bytes")
+    }
+
+    /// Recompute the checksum of a header after a field was changed.
+    fn reseal(header: &mut [u8; 512]) {
+        header[148..156].fill(b' ');
+        let sum: u64 = header.iter().map(|&b| u64::from(b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    }
+
+    /// A hand-built tar header with a correct checksum.
+    fn raw_tar_header(name: &[u8], typeflag: u8, size_field: [u8; 12], magic: Magic) -> [u8; 512] {
+        let mut h = [0_u8; 512];
+        h[..name.len()].copy_from_slice(name);
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(&size_field);
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[156] = typeflag;
+        match magic {
+            Magic::Gnu => h[257..265].copy_from_slice(b"ustar  \0"),
+            Magic::Ustar => h[257..265].copy_from_slice(b"ustar\x0000"),
+            Magic::Old => {}
+        }
+        reseal(&mut h);
+        h
+    }
+
+    /// `data` followed by zero padding to a whole number of blocks.
+    fn pad(data: &[u8]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        out.resize(data.len().div_ceil(512) * 512, 0);
+        out
+    }
+
+    /// One header of type `typeflag` plus its padded data.
+    fn tar_member(name: &str, typeflag: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = raw_tar_header(name.as_bytes(), typeflag, octal_field(data.len() as u64), Magic::Gnu).to_vec();
+        out.extend(pad(data));
+        out
+    }
+
+    fn regular(name: &str, data: &[u8]) -> Vec<u8> {
+        tar_member(name, b'0', data)
+    }
+
+    const PAX_X: &str = "PaxHeaders/x";
+    const PAX_G: &str = "PaxHeaders/g";
+    const LONG_LINK: &str = "././@LongLink";
+
+    /// A pax record `<len> <key>=<value>\n` with the correct length prefix.
+    fn pax_record(key: &str, value: &[u8]) -> Vec<u8> {
+        let rest = key.len() + value.len() + 3;
+        let mut len = rest + 1;
+        while rest + len.to_string().len() != len {
+            len = rest + len.to_string().len();
+        }
+        let mut out = format!("{len} {key}=").into_bytes();
+        out.extend_from_slice(value);
+        out.push(b'\n');
+        out
+    }
+
+    /// A pax record of exactly `total` bytes.
+    fn pax_record_of_len(key: &str, total: usize) -> Vec<u8> {
+        let value = vec![b'v'; total - total.to_string().len() - 3 - key.len()];
+        let record = pax_record(key, &value);
+        assert_eq!(record.len(), total);
+        record
+    }
+
+    fn tar_of(members: &[Vec<u8>]) -> Vec<u8> {
+        let mut out: Vec<u8> = members.concat();
+        out.extend_from_slice(&[0_u8; 1024]);
+        out
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        count: Rc<Cell<u64>>,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.count.set(self.count.get() + n as u64);
+            Ok(n)
+        }
+    }
+
+    fn extract_tar_ok(data: &[u8]) -> ExtractionResult {
+        extract_archive(data, ArchiveFormat::Tar, 3).expect("tar opens")
+    }
+
+    #[test]
+    fn tar_trailer_refused_by_entry_limit_is_reported() {
+        let mut data = build_tar(&[("a.txt", b"alpha")]);
+        data.extend_from_slice(&[0_u8; 1024]);
+        data.extend_from_slice(b"TRAILER");
+        let result = extract_limited(&data, ArchiveFormat::Tar, 3, 1 << 20, 1);
+        assert_eq!(file_names(&result), ["a.txt"]);
+        assert_eq!(
+            skipped_pairs(&result),
+            [("<trailing data after tar end>", "entry limit")]
+        );
+    }
+
+    #[test]
+    fn tar_trailer_refused_by_byte_budget_is_reported() {
+        let mut data = build_tar(&[("a.txt", b"alpha")]);
+        data.extend_from_slice(&[0_u8; 1024]);
+        data.extend_from_slice(b"TRAILER");
+        let result = extract_limited(&data, ArchiveFormat::Tar, 3, ("a.txt".len() + 5) as u64, 100);
+        assert_eq!(file_names(&result), ["a.txt"]);
+        assert_eq!(skipped_pairs(&result), [(TAR_TRAILER_NAME, "size budget exhausted")]);
+    }
+
+    #[test]
+    fn gzip_content_refused_by_entry_limit_is_reported() {
+        let data = build_raw_zip(&[
+            RawEntry::good(b"ok.txt", b"x"),
+            RawEntry::good(b"p.gz", &make_minimal_gzip(b"payload")),
+        ]);
+        let result = extract_limited(&data, ArchiveFormat::Zip, 3, 1 << 20, 2);
+        assert_eq!(file_names(&result), ["ok.txt"]);
+        assert_eq!(skipped_pairs(&result), [("p.gz/decompressed", "entry limit")]);
+    }
+
+    #[test]
+    fn gzip_content_refused_by_byte_budget_is_reported() {
+        let result = extract_limited(&make_minimal_gzip(b"payload"), ArchiveFormat::Gzip, 3, 4, 100);
+        assert_eq!(result.files, Vec::new());
+        assert_eq!(skipped_pairs(&result), [("decompressed", "size limit")]);
+    }
+
+    #[test]
+    fn pax_x_payload_is_kept_not_dropped() {
+        let payload = pax_record_of_len("SCHILY.xattr.user.p", 3000);
+        let tar = tar_of(&[tar_member(PAX_X, b'x', &payload), regular("a.txt", b"")]);
+        let expected = vec![(PAX_X.to_string(), payload), ("a.txt".to_string(), Vec::new())];
+        let result = extract_tar_ok(&tar);
+        assert_eq!(result.files, expected);
+        assert!(result.is_complete(), "{:?}", result.skipped);
+        let result = extract_archive(&make_minimal_gzip(&tar), ArchiveFormat::TarGz, 3).expect("tar.gz");
+        assert_eq!(result.files, expected);
+        assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn gnu_k_payload_is_kept_not_dropped() {
+        let payload = vec![b'k'; 3000];
+        let tar = tar_of(&[tar_member(LONG_LINK, b'K', &payload), tar_member("link", b'2', b"")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(result.files, vec![(LONG_LINK.to_string(), payload)]);
+        assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn gnu_l_names_next_entry_and_is_kept() {
+        let long = "n".repeat(300);
+        let mut payload = long.clone().into_bytes();
+        payload.push(0);
+        let tar = tar_of(&[tar_member(LONG_LINK, b'L', &payload), regular("ignored", b"payload")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(
+            result.files,
+            vec![(LONG_LINK.to_string(), payload), (long, b"payload".to_vec())]
+        );
+        assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn long_l_name_is_cut_and_reported() {
+        let mut payload = vec![b'n'; 5000];
+        payload.push(0);
+        let tar = tar_of(&[tar_member(LONG_LINK, b'L', &payload), regular("ignored", b"payload")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(result.files.len(), 2);
+        let name = &result.files[1].0;
+        assert!(name.len() <= MAX_NAME_BYTES);
+        assert!(name.ends_with(NAME_TRUNCATION_MARKER));
+        assert_eq!(result.files[1].1, b"payload");
+        assert_eq!(skipped_pairs(&result), [(name.as_str(), "name truncated, 5000 bytes")]);
+    }
+
+    #[test]
+    fn pax_path_overrides_l() {
+        let tar = tar_of(&[
+            tar_member(LONG_LINK, b'L', b"long-a\0"),
+            tar_member(PAX_X, b'x', &pax_record("path", b"long-b")),
+            regular("ignored", b"d"),
+        ]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), [LONG_LINK, PAX_X, "long-b"]);
+        assert_eq!(result.files[0].1, b"long-a\0");
+        assert_eq!(result.files[1].1, pax_record("path", b"long-b"));
+        assert!(result.is_complete());
+    }
+
+    #[test]
+    fn pending_applies_to_one_entry_only() {
+        let tar = tar_of(&[
+            tar_member(PAX_X, b'x', &pax_record("path", b"p")),
+            regular("e1", b"1"),
+            regular("e2", b"2"),
+        ]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), [PAX_X, "p", "e2"]);
+        assert!(result.is_complete());
+    }
+
+    #[test]
+    fn pax_size_frames_the_next_entry() {
+        let data = vec![b'D'; 600];
+        let mut tar = tar_member(PAX_X, b'x', &pax_record("size", b"600"));
+        tar.extend_from_slice(&raw_tar_header(b"e1", b'0', octal_field(0), Magic::Gnu));
+        tar.extend(pad(&data));
+        tar.extend(tar_of(&[regular("b.txt", b"b")]));
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), [PAX_X, "e1", "b.txt"]);
+        assert_eq!(result.files[1].1, data);
+        assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn pax_size_does_not_apply_to_extension_headers() {
+        // The pending size (5) belongs to the regular entry, not to the 20-byte `L` between.
+        let long = b"twenty-byte-name-xx\0";
+        let mut tar = tar_member(PAX_X, b'x', &pax_record("size", b"5"));
+        tar.extend(tar_member(LONG_LINK, b'L', long));
+        tar.extend_from_slice(&raw_tar_header(b"ignored", b'0', octal_field(0), Magic::Gnu));
+        tar.extend(pad(b"12345"));
+        tar.extend_from_slice(&[0_u8; 1024]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), [PAX_X, LONG_LINK, "twenty-byte-name-xx"]);
+        assert_eq!(result.files[1].1, long);
+        assert_eq!(result.files[2].1, b"12345");
+        assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn oversized_extension_header_is_not_read() {
+        for typeflag in *b"LKxg" {
+            let header = raw_tar_header(b"ext", typeflag, octal_field(1 << 30), Magic::Gnu);
+            let count = Rc::new(Cell::new(0));
+            let rest = CountingReader {
+                inner: io::repeat(0x41).take(2 << 30),
+                count: Rc::clone(&count),
+            };
+            let mut budget = Budget::new(MAX_EXTRACTION_BYTES, MAX_EXTRACTION_ENTRIES);
+            let result = extract_tar_stream(Cursor::new(header).chain(rest), "", 3, &mut budget);
+            let kind = char::from(typeflag);
+            assert_eq!(result.files, Vec::new());
+            assert_eq!(
+                skipped_pairs(&result),
+                [(
+                    "ext",
+                    format!(
+                        "tar extension header '{kind}' of 1073741824 bytes exceeds the 1048576-byte limit, \
+                         rest of archive not read"
+                    )
+                    .as_str()
+                )]
+            );
+            assert!(count.get() <= 64 * 1024, "{kind}: read {} bytes", count.get());
+        }
+    }
+
+    #[test]
+    fn extension_header_at_the_limit_is_kept() {
+        let limit = usize::try_from(MAX_EXTENSION_BYTES).expect("small");
+        let mut payload = pax_record("comment", b"abc");
+        payload.resize(limit, 0);
+        let tar = tar_of(&[tar_member(PAX_X, b'x', &payload), regular("a.txt", b"a")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), [PAX_X, "a.txt"]);
+        assert_eq!(result.files[0].1.len(), limit);
+        assert!(result.is_complete(), "{:?}", result.skipped);
+
+        payload.push(0);
+        let tar = tar_of(&[tar_member(PAX_X, b'x', &payload), regular("a.txt", b"a")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(result.files, Vec::new());
+        assert_eq!(result.skipped.len(), 1);
+        assert!(
+            result.skipped[0]
+                .reason
+                .contains("of 1048577 bytes exceeds the 1048576-byte limit"),
+            "{:?}",
+            result.skipped
+        );
+    }
+
+    #[test]
+    fn oversized_pax_header_in_targz() {
+        let mut tar = raw_tar_header(PAX_X.as_bytes(), b'x', octal_field(700 << 20), Magic::Gnu).to_vec();
+        tar.extend_from_slice(&[0_u8; 64 * 1024]);
+        let result = extract_archive(&make_minimal_gzip(&tar), ArchiveFormat::TarGz, 3).expect("tar.gz");
+        assert_eq!(result.files, Vec::new());
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].name, PAX_X);
+        assert!(
+            result.skipped[0].reason.contains("exceeds the 1048576-byte limit"),
+            "{:?}",
+            result.skipped
+        );
+    }
+
+    /// A tar whose `L`, `K`, `x` and `g` payloads are 300 bytes each, then one entry.
+    fn extension_tar() -> Vec<u8> {
+        let mut long = vec![b'l'; 299];
+        long.push(0);
+        tar_of(&[
+            tar_member(LONG_LINK, b'L', &long),
+            tar_member("././@LongLinkK", b'K', &[b'k'; 300]),
+            tar_member(PAX_X, b'x', &pax_record_of_len("comment", 300)),
+            tar_member(PAX_G, b'g', &pax_record_of_len("comment", 300)),
+            regular("ignored", &[9_u8; 50]),
+        ])
+    }
+
+    #[test]
+    fn extension_payloads_are_paid_from_the_budget() {
+        let mut entries = mixed_tree_entries();
+        entries.push(RawEntry::good(b"ext.tar", &extension_tar()));
+        let data = build_raw_zip(&entries);
+        let budgets = [300, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 10_000, 30_000];
+        for total in budgets {
+            let mut budget = Budget::new(total, MAX_EXTRACTION_ENTRIES);
+            let file_pool = budget.bytes;
+            let result = extract_top_level(&data, ArchiveFormat::Zip, 2, &mut budget).expect("opens");
+            assert!(
+                output_bytes(&result) <= total,
+                "budget {total}: holds {} bytes",
+                output_bytes(&result)
+            );
+            let held: usize = result.files.iter().map(|(n, d)| n.len() + d.len()).sum();
+            assert!(
+                held as u64 <= file_pool,
+                "budget {total}: files hold {held} of {file_pool} bytes"
+            );
+        }
+        let mut budget = Budget::new(30_000, MAX_EXTRACTION_ENTRIES);
+        let result = extract_top_level(&data, ArchiveFormat::Zip, 2, &mut budget).expect("opens");
+        let names = file_names(&result);
+        let long = format!("ext.tar/{}", "l".repeat(299));
+        for ext in [
+            "ext.tar/././@LongLink",
+            "ext.tar/././@LongLinkK",
+            "ext.tar/PaxHeaders/x",
+            "ext.tar/PaxHeaders/g",
+            long.as_str(),
+        ] {
+            assert!(names.contains(&ext), "{ext} missing from {names:?}");
+        }
+    }
+
+    #[test]
+    fn global_pax_path_or_size_is_reported() {
+        let tar = tar_of(&[
+            tar_member(PAX_G, b'g', &pax_record("comment", b"abc")),
+            regular("a.txt", b"a"),
+        ]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), [PAX_G, "a.txt"]);
+        assert!(result.is_complete());
+
+        let mut payload = pax_record("path", b"x");
+        payload.extend(pax_record("size", b"7"));
+        let tar = tar_of(&[tar_member(PAX_G, b'g', &payload), regular("a.txt", b"a")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), [PAX_G, "a.txt"]);
+        assert_eq!(
+            skipped_pairs(&result),
+            [
+                (PAX_G, "global pax header sets path, not applied"),
+                (PAX_G, "global pax header sets size, not applied"),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_pax_is_reported_and_kept() {
+        let tar = tar_of(&[tar_member(PAX_X, b'x', b"12 path\n"), regular("a.txt", b"a")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(
+            result.files,
+            vec![
+                (PAX_X.to_string(), b"12 path\n".to_vec()),
+                ("a.txt".to_string(), b"a".to_vec())
+            ]
+        );
+        assert_eq!(skipped_pairs(&result), [(PAX_X, "malformed pax header")]);
+
+        // Records before the error still apply.
+        let mut payload = pax_record("path", b"named");
+        payload.extend_from_slice(b"9 bad\n");
+        let tar = tar_of(&[tar_member(PAX_X, b'x', &payload), regular("a.txt", b"a")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), [PAX_X, "named"]);
+        assert_eq!(skipped_pairs(&result), [(PAX_X, "malformed pax header")]);
+    }
+
+    #[test]
+    fn pax_record_parser_accepts_trailing_nuls_and_rejects_bad_shapes() {
+        let mut payload = pax_record("path", b"p");
+        payload.extend_from_slice(&[0_u8; 7]);
+        let pax = PaxRecords::parse(&payload);
+        assert_eq!(pax.path, Some(&b"p"[..]));
+        assert!(!pax.malformed);
+        for bad in [
+            &b"x path=p\n"[..],
+            b"5 a=b\n",
+            b"11 path=p\n",
+            b"8 path=p",
+            b"9 pathp\n\n",
+            b"12345",
+        ] {
+            assert!(PaxRecords::parse(bad).malformed, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn invalid_pax_size_stops_the_walk() {
+        let payload = pax_record("size", b"12a");
+        let tar = tar_of(&[tar_member(PAX_X, b'x', &payload), regular("a.txt", b"a")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(result.files, vec![(PAX_X.to_string(), payload)]);
+        assert_eq!(
+            skipped_pairs(&result),
+            [(PAX_X, "invalid pax size, rest of archive not read")]
+        );
+    }
+
+    #[test]
+    fn nonzero_padding_is_reported() {
+        let mut first = regular("a.txt", b"alpha");
+        first[512 + 100] = 0x41;
+        let tar = tar_of(&[first, regular("b.txt", b"beta")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), ["a.txt", "b.txt"]);
+        assert_eq!(result.files[0].1, b"alpha");
+        assert_eq!(skipped_pairs(&result), [("a.txt", "non-zero padding after tar entry")]);
+    }
+
+    #[test]
+    fn missing_final_padding_is_a_clean_end() {
+        let tar = build_tar(&[("a.txt", b"alpha"), ("b.txt", b"beta")]);
+        let cut = tar.get(..512 * 3 + 4).expect("cut");
+        let result = extract_tar_ok(cut);
+        assert_eq!(file_names(&result), ["a.txt", "b.txt"]);
+        assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn truncated_header_at_end_is_reported() {
+        let tar = build_tar(&[("a.txt", b"alpha")]);
+        let body = tar.get(..tar.len() - 1024).expect("without end marker");
+
+        let mut data = body.to_vec();
+        data.extend_from_slice(&[0x41; 100]);
+        let result = extract_tar_ok(&data);
+        assert_eq!(file_names(&result), ["a.txt"]);
+        assert_eq!(skipped_pairs(&result), [("#1", "truncated tar header at end of input")]);
+
+        let mut data = body.to_vec();
+        data.extend_from_slice(&[0; 100]);
+        let result = extract_tar_ok(&data);
+        assert_eq!(file_names(&result), ["a.txt"]);
+        assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn base256_size_is_parsed() {
+        let mut size = [0_u8; 12];
+        size[0] = 0x80;
+        size[10] = 0x02;
+        assert_eq!(parse_tar_size(&size), Some(512));
+        let mut negative = [0xff_u8; 12];
+        negative[11] = 0xfe;
+        assert_eq!(parse_tar_size(&negative), None);
+        let mut too_big = [0xff_u8; 12];
+        too_big[0] = 0x81;
+        assert_eq!(parse_tar_size(&too_big), None);
+
+        let data = vec![b'B'; 512];
+        let mut tar = raw_tar_header(b"big.bin", b'0', size, Magic::Gnu).to_vec();
+        tar.extend_from_slice(&data);
+        tar.extend(tar_of(&[regular("b.txt", b"b")]));
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), ["big.bin", "b.txt"]);
+        assert_eq!(result.files[0].1, data);
+        assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn gnu_sparse_extension_blocks_are_consumed() {
+        let mut header = raw_tar_header(b"sparse.bin", b'S', octal_field(512), Magic::Gnu);
+        header[SPARSE_EXTENDED_IN_HEADER] = 1;
+        reseal(&mut header);
+        let mut extension = [0_u8; 512];
+        extension[..24].copy_from_slice(b"00000000000\x0000000001000\0");
+        extension[SPARSE_EXTENDED_IN_BLOCK] = 0;
+        let data = vec![b'S'; 512];
+        let mut tar = header.to_vec();
+        tar.extend_from_slice(&extension);
+        tar.extend_from_slice(&data);
+        tar.extend(tar_of(&[regular("b.txt", b"b")]));
+        let result = extract_tar_ok(&tar);
+        assert_eq!(file_names(&result), ["sparse.bin", "b.txt"]);
+        assert_eq!(result.files[0].1, data);
+        assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn ustar_prefix_field_is_joined_to_the_name() {
+        let mut header = raw_tar_header(b"file.txt", b'0', octal_field(1), Magic::Ustar);
+        header[345..348].copy_from_slice(b"dir");
+        reseal(&mut header);
+        let mut tar = header.to_vec();
+        tar.extend(pad(b"x"));
+        tar.extend_from_slice(&[0_u8; 1024]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(result.files, vec![("dir/file.txt".to_string(), b"x".to_vec())]);
+
+        // An old-style header has no prefix field and no magic.
+        let mut tar = raw_tar_header(b"old.txt", b'0', octal_field(1), Magic::Old).to_vec();
+        tar.extend(pad(b"y"));
+        tar.extend_from_slice(&[0_u8; 1024]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(result.files, vec![("old.txt".to_string(), b"y".to_vec())]);
+    }
+
+    #[test]
+    fn tar_octal_rejects_trailing_garbage() {
+        assert_eq!(parse_tar_octal(b"1 2\0"), None);
+        assert_eq!(parse_tar_octal(b"0000644 \0"), Some(420));
+        assert_eq!(parse_tar_octal(b"0000644\0\0"), Some(420));
+        assert_eq!(parse_tar_octal(b"  644 "), Some(420));
+        assert_eq!(parse_tar_octal(b"    \0"), None);
+    }
+
+    #[test]
+    fn inflate_cap_stops_a_gzip_bomb() {
+        let zeros = vec![0_u8; 4 << 20];
+        let gz = make_minimal_gzip(&zeros);
+        let mut budget = Budget::new(MAX_EXTRACTION_BYTES, MAX_EXTRACTION_ENTRIES);
+        budget.inflate.set(64 * 1024);
+        let result = extract_top_level(&gz, ArchiveFormat::Gzip, 3, &mut budget).expect("gzip");
+        assert_eq!(
+            skipped_pairs(&result),
+            [(
+                "decompressed",
+                "read error after 65536 bytes: decompression limit reached"
+            )]
+        );
+        assert!(!result.is_complete());
+
+        let mut tar = raw_tar_header(b"bomb.bin", b'0', octal_field(4 << 20), Magic::Gnu).to_vec();
+        tar.extend_from_slice(&zeros);
+        let mut budget = Budget::new(MAX_EXTRACTION_BYTES, MAX_EXTRACTION_ENTRIES);
+        budget.inflate.set(64 * 1024);
+        let result = extract_top_level(&make_minimal_gzip(&tar), ArchiveFormat::TarGz, 3, &mut budget).expect("tgz");
+        assert_eq!(result.files, Vec::new());
+        assert_eq!(
+            skipped_pairs(&result),
+            [(
+                "bomb.bin",
+                "failed to read tar entry, rest of archive lost: decompression limit reached"
+            )]
+        );
+        assert!(!result.is_complete());
+    }
+
+    #[test]
+    fn inflate_cap_is_shared_by_nested_streams() {
+        let member = make_minimal_gzip(&[b'A'; 40 * 1024]);
+        let data = build_raw_zip(&[
+            RawEntry::good(b"a.gz", &member),
+            RawEntry::good(b"b.gz", &member),
+            RawEntry::good(b"c.gz", &member),
+        ]);
+        let mut budget = Budget::new(MAX_EXTRACTION_BYTES, MAX_EXTRACTION_ENTRIES);
+        budget.inflate.set(100 * 1024);
+        let result = extract_top_level(&data, ArchiveFormat::Zip, 3, &mut budget).expect("zip");
+        assert_eq!(
+            file_names(&result),
+            ["a.gz/decompressed", "b.gz/decompressed", "c.gz/decompressed"]
+        );
+        assert_eq!(result.files[2].1.len(), 20 * 1024);
+        assert_eq!(
+            skipped_pairs(&result),
+            [(
+                "c.gz/decompressed",
+                "read error after 20480 bytes: decompression limit reached"
+            )]
+        );
+    }
+
+    #[test]
+    fn inspect_gzip_does_not_buffer() {
+        // The length is counted through a fixed buffer (see `inspect_gzip`); there is no
+        // allocation hook in a unit test, so this checks the reported size.
+        let data = make_minimal_gzip(&vec![0_u8; 8 << 20]);
+        let info = inspect_archive(&data, ArchiveFormat::Gzip).expect("inspect");
+        assert_eq!(info.total_uncompressed_size, 8 << 20);
+        assert_eq!(info.entries[0].size, 8 << 20);
     }
 }
