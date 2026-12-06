@@ -45,8 +45,7 @@ The following are in scope for security reports:
 PRX-SD is designed with security in mind:
 
 - **Quarantine:** AES-256-GCM authenticated encryption
-- **Updates:** Ed25519 signature verification for all signature packages
-- **Sandboxing:** Process isolation via ptrace, seccomp, and namespaces
+- **Updates:** Ed25519 signature verification applies only to the self-hosted update-server path (`update_server_url`). The default `sd update` path downloads the signatures repository tarball over TLS without a signature check; signed packages are planned.
 - **No unsafe without justification:** All `unsafe` blocks require `// SAFETY:` documentation
 - **No `unwrap` in production:** All error paths are explicitly handled
 - **Parameterized queries:** No SQL injection vectors
