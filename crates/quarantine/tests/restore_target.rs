@@ -11,7 +11,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use prx_sd_quarantine::{Quarantine, QuarantineId, RestoreDenied, RestoreOptions};
+use prx_sd_quarantine::{Quarantine, QuarantineId, RestoreDenied, RestoreOptions, RestoreTo};
 
 const PAYLOAD: &[u8] = b"quarantined payload";
 
@@ -28,7 +28,7 @@ fn setup() -> (tempfile::TempDir, Quarantine, QuarantineId) {
 #[allow(clippy::unwrap_used, clippy::panic)]
 fn denial(vault: &Quarantine, id: QuarantineId, to: &Path, overwrite: bool) -> RestoreDenied {
     let err = vault
-        .restore_with_options(id, to, RestoreOptions::new().overwrite(overwrite))
+        .restore_with_options(id, RestoreTo::Path(to), RestoreOptions::new().overwrite(overwrite))
         .unwrap_err();
     err.downcast_ref::<RestoreDenied>()
         .cloned()
@@ -114,7 +114,10 @@ fn restore_rejects_dangling_symlink_ancestor() {
     let reason = denial(&vault, id, &link.join("x").join("file.bin"), false);
     // Refusals name the physical path of the link (macOS: `/private/var/...`).
     let physical_link = tmp.path().canonicalize().unwrap().join("dangling");
-    assert_eq!(reason, RestoreDenied::Symlink { path: physical_link });
+    assert!(
+        matches!(&reason, RestoreDenied::Symlink { path, .. } if *path == physical_link),
+        "{reason:?}"
+    );
 }
 
 #[test]
@@ -124,7 +127,7 @@ fn restore_allows_name_that_only_shares_a_prefix() {
     let (tmp, vault, id) = setup();
     let target = tmp.path().join("etcetera").join("file.bin");
     let written = vault
-        .restore_with_options(id, &target, RestoreOptions::default())
+        .restore_with_options(id, RestoreTo::Path(&target), RestoreOptions::default())
         .unwrap();
     assert_eq!(fs::read(&written.path).unwrap(), PAYLOAD);
 }
@@ -134,7 +137,7 @@ fn restore_creates_missing_parents() {
     let (tmp, vault, id) = setup();
     let target = tmp.path().join("a").join("b").join("c").join("file.bin");
     let written = vault
-        .restore_with_options(id, &target, RestoreOptions::default())
+        .restore_with_options(id, RestoreTo::Path(&target), RestoreOptions::default())
         .unwrap();
     assert_eq!(
         written.path,
@@ -159,7 +162,7 @@ fn restore_overwrites_existing_file_when_asked() {
     let target = tmp.path().join("existing.bin");
     fs::write(&target, b"old").unwrap();
     vault
-        .restore_with_options(id, &target, RestoreOptions::new().overwrite(true))
+        .restore_with_options(id, RestoreTo::Path(&target), RestoreOptions::new().overwrite(true))
         .unwrap();
     assert_eq!(fs::read(&target).unwrap(), PAYLOAD);
     // No temporary file left behind.

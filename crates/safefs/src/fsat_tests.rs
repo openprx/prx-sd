@@ -3,7 +3,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
 use crate::hook::set_hook;
-use crate::mount::{MountFacts, linux_fs_type_is_fuse, macos_fstypename_is_fuse, mount_trusted};
+use crate::mount::{
+    MountFacts, linux_fs_type_is_fuse, linux_fs_type_is_network, macos_fstypename_is_fuse, macos_fstypename_is_network,
+    mount_trusted,
+};
 
 /// A temporary directory and its physical path (no links on the way, so
 /// walks below it depend only on what the test creates).
@@ -77,6 +80,39 @@ fn mount_trust_refuses_nosuid_fuse_and_ignored_ownership() {
     for name in [b"apfs".as_slice(), b"hfs", b"msdos", b"", b"nfs"] {
         assert!(!macos_fstypename_is_fuse(name), "{name:?}");
     }
+}
+
+/// Design 13.7 row 6: the network fact only words `OwnershipNotApplied`;
+/// it never changes the trust verdict.
+#[test]
+fn mount_facts_network_types() {
+    // Linux `f_type`: NFS, SMB, CIFS, SMB2, in the integer widths of the
+    // architectures (CIFS and SMB2 are above i32::MAX).
+    for t in [0x6969_i64, 0x517B, 0xFF53_4D42, 0xFE53_4D42] {
+        assert!(linux_fs_type_is_network(t), "{t:#x}");
+    }
+    assert!(linux_fs_type_is_network(0x6969_u32));
+    assert!(linux_fs_type_is_network(0xFF53_4D42_u32));
+    for t in [0xEF53_i64, 0x0102_1994, 0x6573_5546, 0x9123_683E, -1] {
+        assert!(!linux_fs_type_is_network(t), "{t:#x}");
+    }
+    // A signed 32-bit `f_type` cannot hold CIFS: it counts as not network.
+    assert!(!linux_fs_type_is_network(i32::MIN));
+
+    // macOS `f_fstypename`, exact names.
+    for name in [b"nfs".as_slice(), b"smbfs", b"afpfs", b"webdav"] {
+        assert!(macos_fstypename_is_network(name), "{name:?}");
+    }
+    for name in [b"apfs".as_slice(), b"hfs", b"msdos", b"", b"macfuse", b"nfsx", b"smb"] {
+        assert!(!macos_fstypename_is_network(name), "{name:?}");
+    }
+
+    // Informational only.
+    let network = MountFacts {
+        network: true,
+        ..MountFacts::default()
+    };
+    assert!(mount_trusted(&network));
 }
 
 #[test]

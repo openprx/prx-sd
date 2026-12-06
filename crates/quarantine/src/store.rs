@@ -31,7 +31,7 @@ use prx_sd_safefs::fsat::{
 use prx_sd_safefs::hook::{Hook, hook};
 use rand::RngCore;
 
-use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened};
+use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened, short_key_error};
 
 /// Name of the key file in the vault directory.
 const KEY_NAME: &str = ".key";
@@ -327,6 +327,33 @@ impl Store {
         }
     }
 
+    /// Names in the vault directory that are valid UTF-8, read through its
+    /// descriptor.
+    pub fn vault_names(&self) -> Result<Vec<String>> {
+        let names = fsat::list_names(&self.vault)
+            .with_context(|| format!("failed to read vault directory: {}", self.path.display()))?;
+        Ok(names.into_iter().filter_map(|n| n.into_string().ok()).collect())
+    }
+
+    /// Unlink `name` in `area` only when it is a regular file (inspected
+    /// without following a link, relative to the held directory). Returns
+    /// whether it was removed; a missing name, a link or another type is
+    /// left and gives `false`.
+    pub fn remove_regular(&self, area: Area, name: &str) -> Result<bool> {
+        let name = OsString::from(name);
+        let dir = self.dir(area);
+        let shown = self.shown(area, &name);
+        let facts = fsat::entry_facts(dir, &name).with_context(|| format!("failed to inspect: {}", shown.display()))?;
+        if !facts.is_some_and(|f| f.kind == EntryKind::RegularFile) {
+            return Ok(false);
+        }
+        match fsat::unlink_file(dir, &name) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("failed to delete: {}", shown.display()))),
+        }
+    }
+
     /// Names in the metadata directory that are valid UTF-8, read through
     /// its descriptor.
     pub fn meta_names(&self) -> Result<Vec<String>> {
@@ -413,8 +440,14 @@ fn read_capped(dir: &Dir, name: &OsStr, shown: &Path, cap: u64) -> Result<(Vec<u
     Ok((data, meta))
 }
 
-/// Read the key, or create it exclusively when it does not exist. Returns
-/// the key and its owner.
+/// Read the key, or create it when it does not exist (design 15.4): the 32
+/// random bytes go into a temporary file created exclusively with mode
+/// `0600` under a constant-length random name, which is synced and then
+/// linked to `.key` with `linkat` relative to the vault descriptor, so a
+/// crash never leaves a short key. `EEXIST` from the link means another
+/// process won: its key is read. The temporary name is always unlinked
+/// again (only while it is still the file this call created). Returns the
+/// key and its owner.
 fn load_or_create_key(vault: &Dir, vault_path: &Path) -> Result<([u8; KEY_LEN], u32)> {
     let name = OsStr::new(KEY_NAME);
     let shown = vault_path.join(name);
@@ -424,29 +457,34 @@ fn load_or_create_key(vault: &Dir, vault_path: &Path) -> Result<([u8; KEY_LEN], 
     }
     let mut key = [0u8; KEY_LEN];
     OsRng.fill_bytes(&mut key);
-    let file = match fsat::create_file_exclusive(vault, name) {
-        Ok(f) => f,
-        // Another process created it between the read and the create.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return read_key(vault, name, &shown),
-        Err(e) => return Err(anyhow::Error::new(e).context(format!("failed to create vault key: {}", shown.display()))),
-    };
+    let temp = OsString::from(format!(".key.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let temp_shown = vault_path.join(&temp);
+    let file = fsat::create_file_exclusive(vault, &temp)
+        .with_context(|| format!("failed to create vault key: {}", temp_shown.display()))?;
     let written = hook(Hook::AfterCreate)
         .and_then(|()| (&file).write_all(&key))
         .and_then(|()| file.sync_all())
         .and_then(|()| file.metadata());
-    match written {
+    let linked = written.and_then(|meta| {
+        hook(Hook::BeforeLink)?;
+        fsat::link_within(vault, &temp, name).map(|()| meta)
+    });
+    match fsat::unlink_if_same(vault, &temp, &file) {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(path = ?temp_shown, "temporary vault key is no longer the created file; left"),
+        Err(e) => tracing::warn!(path = ?temp_shown, error = %e, "failed to remove temporary vault key"),
+    }
+    match linked {
         Ok(meta) => {
+            if let Err(e) = fsat::sync_dir(vault) {
+                tracing::warn!(path = ?vault_path, error = %e, "vault directory sync failed");
+            }
             tracing::info!(path = ?shown, "generated new vault encryption key");
             Ok((key, meta.uid()))
         }
-        Err(e) => {
-            match fsat::unlink_if_same(vault, name, &file) {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!(path = ?shown, "vault key is no longer the created file; left"),
-                Err(e) => tracing::warn!(path = ?shown, error = %e, "failed to remove partly written vault key"),
-            }
-            Err(anyhow::Error::new(e).context(format!("failed to write vault key: {}", shown.display())))
-        }
+        // Another process linked its key first.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_key(vault, name, &shown),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("failed to write vault key: {}", shown.display()))),
     }
 }
 
@@ -458,13 +496,10 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 
 fn read_key(vault: &Dir, name: &OsStr, shown: &Path) -> Result<([u8; KEY_LEN], u32)> {
     let (data, meta) = read_capped(vault, name, shown, KEY_LEN as u64)?;
-    let key: [u8; KEY_LEN] = data.as_slice().try_into().map_err(|_| {
-        anyhow::anyhow!(
-            "invalid vault key length: expected {KEY_LEN} bytes, got {}: {}",
-            data.len(),
-            shown.display()
-        )
-    })?;
+    let key: [u8; KEY_LEN] = data
+        .as_slice()
+        .try_into()
+        .map_err(|_| short_key_error(data.len(), shown))?;
     tracing::debug!("loaded existing vault key");
     Ok((key, meta.uid()))
 }

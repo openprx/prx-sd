@@ -804,7 +804,9 @@ fn quarantine_restore_round_trip_on_descriptors() {
     write(&file, b"round trip");
     let id = v.quarantine(&file, "Test.RoundTrip").unwrap();
     assert!(!file.exists());
-    let report = v.restore_with_options(id, &file, RestoreOptions::new()).unwrap();
+    let report = v
+        .restore_with_options(id, RestoreTo::Path(&file), RestoreOptions::new())
+        .unwrap();
     assert_eq!(report.path, file);
     assert_eq!(fs::read(&file).unwrap(), b"round trip");
     // A second vault value on the same directory reads the same key.
@@ -1308,4 +1310,240 @@ fn root_add_into_mixed_owner_vault_refuses_all() {
     );
     assert_eq!(fs::read(&own).unwrap(), b"the directory owner's file");
     assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+// ---- Batch 1e-3: vault key (design 15.4), add stages (15.5), orphans ----
+
+/// Temporary key names in `vault_dir` (none when it does not exist).
+fn key_temps(vault_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(vault_dir) else {
+        return Vec::new();
+    };
+    entries
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(".key.tmp-"))
+        .collect()
+}
+
+#[test]
+fn vault_key_created_through_temporary_link() {
+    let (_tmp, base) = base();
+    let vault_dir = base.join("vault");
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (dir, s) = (vault_dir.clone(), seen.clone());
+    let guard = set_hook(move |point| {
+        if point == Hook::BeforeLink {
+            // The key is complete in the temporary file and not yet at `.key`.
+            let temps = key_temps(&dir);
+            let temp = dir.join(temps.first().unwrap());
+            let meta = fs::metadata(&temp).unwrap();
+            *s.borrow_mut() = Some((temps, meta.len(), meta.mode() & 0o777, dir.join(".key").exists()));
+        }
+        Ok(())
+    });
+    let v = Quarantine::new(vault_dir.clone()).unwrap();
+    drop(guard);
+    let (temps, len, mode, key_existed) = seen.borrow_mut().take().expect("BeforeLink reached");
+    let [temp] = temps.as_slice() else {
+        panic!("one temporary key expected: {temps:?}");
+    };
+    assert_eq!(temp.len(), ".key.tmp-".len() + 32, "{temps:?}");
+    assert_eq!((len, mode, key_existed), (32, 0o600, false));
+    assert_eq!(key_temps(&vault_dir), Vec::<String>::new(), "temporary name removed");
+    let key = fs::metadata(vault_dir.join(".key")).unwrap();
+    assert_eq!((key.len(), key.mode() & 0o777, key.nlink()), (32, 0o600, 1));
+    // The key in memory is the key on disk: a second vault reads the entry.
+    let file = base.join("x");
+    write(&file, b"keyed");
+    let id = v.quarantine(&file, "Test").unwrap();
+    let again = Quarantine::new(vault_dir).unwrap();
+    again.restore(id, &file).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"keyed");
+
+    // A write that fails after the exclusive create leaves no `.key` and no
+    // temporary file (design 15.4).
+    let failed_dir = base.join("failed");
+    fs::create_dir_all(failed_dir.join("meta")).unwrap();
+    fs::set_permissions(&failed_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(failed_dir.join("meta"), fs::Permissions::from_mode(0o700)).unwrap();
+    let guard = set_hook(|point| {
+        if point == Hook::AfterCreate {
+            return Err(std::io::Error::other("injected key write failure"));
+        }
+        Ok(())
+    });
+    assert!(Quarantine::new(failed_dir.clone()).is_err());
+    drop(guard);
+    assert!(!failed_dir.join(".key").exists(), "no partial key");
+    assert!(failed_dir.is_dir(), "the existing vault directory is kept");
+    assert_eq!(key_temps(&failed_dir), Vec::<String>::new(), "temporary key removed");
+}
+
+#[test]
+fn vault_key_race_reads_winner() {
+    let (_tmp, base) = base();
+    let vault_dir = base.join("vault");
+    // Another process links its key between our temporary write and link.
+    let winner = Quarantine::new(base.join("winner")).unwrap();
+    let winner_key = fs::read(base.join("winner").join(".key")).unwrap();
+    let (dir, k) = (vault_dir.clone(), winner_key.clone());
+    let guard = set_hook(move |point| {
+        if point == Hook::BeforeLink {
+            fs::write(dir.join(".key"), &k)?;
+            fs::set_permissions(dir.join(".key"), fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    });
+    let v = Quarantine::new(vault_dir.clone()).unwrap();
+    drop(guard);
+    assert_eq!(
+        fs::read(vault_dir.join(".key")).unwrap(),
+        winner_key,
+        "the winner's key is kept"
+    );
+    assert_eq!(key_temps(&vault_dir), Vec::<String>::new(), "temporary name removed");
+    // The loser uses the winner's key: an entry it writes is readable with it.
+    let file = base.join("x");
+    write(&file, b"raced");
+    let id = v.quarantine(&file, "Test").unwrap();
+    fs::copy(
+        vault_dir.join(format!("{id}.enc")),
+        base.join("winner").join(format!("{id}.enc")),
+    )
+    .unwrap();
+    fs::copy(
+        vault_dir.join("meta").join(format!("{id}.json")),
+        base.join("winner").join("meta").join(format!("{id}.json")),
+    )
+    .unwrap();
+    winner.restore(id, &file).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"raced");
+}
+
+#[test]
+fn vault_key_short_error_names_recovery() {
+    let (_tmp, base) = base();
+    let vault_dir = base.join("vault");
+    drop(Quarantine::new(vault_dir.clone()).unwrap());
+    fs::write(vault_dir.join(".key"), [7u8; 16]).unwrap();
+    let Err(err) = Quarantine::new(vault_dir.clone()) else {
+        panic!("a short key must be refused");
+    };
+    let err = format!("{err:#}");
+    assert!(err.contains("expected 32 bytes, got 16"), "{err}");
+    assert!(err.contains(&vault_dir.join(".key").display().to_string()), "{err}");
+    assert!(err.contains("`sd quarantine list` is empty"), "{err}");
+    assert!(err.contains("remove this file and the key is created again"), "{err}");
+    assert!(err.contains("restore it from a backup"), "{err}");
+    assert_eq!(
+        fs::read(vault_dir.join(".key")).unwrap(),
+        [7u8; 16],
+        "never regenerated"
+    );
+}
+
+#[test]
+fn add_refuses_trailing_separator_before_resolving() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("t");
+    write(&file, b"kept");
+    for given in [format!("{}/", file.display()), format!("{}/.", file.display())] {
+        let err = v.quarantine(Path::new(&given), "Test").unwrap_err();
+        assert_eq!(
+            denial(&err),
+            QuarantineDenied::NotARegularFile {
+                path: PathBuf::from(&given)
+            }
+        );
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"kept");
+}
+
+#[test]
+fn add_errors_carry_their_stage() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    // Source: a missing file.
+    let err = v.quarantine(&base.join("missing"), "Test").unwrap_err();
+    assert_eq!(err.downcast_ref::<AddStage>(), Some(&AddStage::ReadSource), "{err:#}");
+    let file = base.join("x");
+    write(&file, b"inert");
+    let fail_at = |at: Hook| {
+        set_hook(move |point| {
+            if point == at {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            Ok(())
+        })
+    };
+    for (at, stage) in [
+        (Hook::AddAfterRead, AddStage::ReadSource),
+        (Hook::AddBeforeUnlink, AddStage::RemoveOriginal),
+    ] {
+        let guard = fail_at(at);
+        let err = v.quarantine(&file, "Test").unwrap_err();
+        drop(guard);
+        assert_eq!(err.downcast_ref::<AddStage>(), Some(&stage), "{at:?}: {err:#}");
+        assert_eq!(fs::read(&file).unwrap(), b"inert");
+        assert_eq!(
+            vault_files(v.vault_dir()),
+            Vec::<String>::new(),
+            "{at:?}: entry rolled back"
+        );
+    }
+    // Vault: `meta/` not writable (skipped as root, who may write anyway).
+    if prx_sd_safefs::fsat::effective_uid() == 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: the vault write stage needs a non-root user"
+        );
+    } else {
+        let meta = v.vault_dir().join("meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o500)).unwrap();
+        let err = v.quarantine(&file, "Test").unwrap_err();
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.downcast_ref::<AddStage>(), Some(&AddStage::WriteVault), "{err:#}");
+        assert_eq!(fs::read(&file).unwrap(), b"inert");
+    }
+    // A refusal carries no stage.
+    let err = v.quarantine(&base, "Test").unwrap_err();
+    assert!(err.downcast_ref::<QuarantineDenied>().is_some());
+    assert_eq!(err.downcast_ref::<AddStage>(), None);
+}
+
+#[test]
+fn orphaned_files_counted_and_removed() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"kept entry");
+    let kept = v.quarantine(&file, "Test").unwrap();
+    let orphan = QuarantineId::new_v4();
+    let vault_dir = v.vault_dir().to_path_buf();
+    write(&vault_dir.join(format!("{orphan}.enc")), b"ciphertext");
+    // Not orphans: other names, upper-case UUIDs, a link, a directory.
+    write(&vault_dir.join("notes.enc"), b"x");
+    write(
+        &vault_dir.join(format!("{}.enc", QuarantineId::new_v4().to_string().to_uppercase())),
+        b"x",
+    );
+    symlink(
+        base.join("elsewhere"),
+        vault_dir.join(format!("{}.enc", QuarantineId::new_v4())),
+    )
+    .unwrap();
+    let dir_id = QuarantineId::new_v4();
+    fs::create_dir(vault_dir.join(format!("{dir_id}.enc"))).unwrap();
+    assert_eq!(
+        v.stats().unwrap().orphaned_files,
+        3,
+        "link and directory names count, but are not removed"
+    );
+    assert_eq!(v.delete_orphaned_files().unwrap(), 1);
+    assert!(!vault_dir.join(format!("{orphan}.enc")).exists());
+    assert!(vault_dir.join(format!("{kept}.enc")).exists());
+    assert!(vault_dir.join("notes.enc").exists());
+    assert!(vault_dir.join(format!("{dir_id}.enc")).is_dir());
+    assert_eq!(v.list().unwrap().len(), 1);
 }

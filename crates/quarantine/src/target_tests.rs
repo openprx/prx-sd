@@ -94,12 +94,22 @@ fn step_of(path: &Path) -> usize {
     path.components().count() - 2
 }
 
-fn request(overwrite: bool) -> Request<'static> {
+/// A request as the vault builds it for an explicit path, from a trusted
+/// vault, without a record.
+fn request_with(deny: &DenyList, options: RestoreOptions) -> Request<'_> {
     Request {
         euid: fsat::effective_uid(),
-        deny: deny_list(),
-        overwrite,
+        deny,
+        options,
+        original: false,
+        vault_trusted: true,
+        vault_path: Path::new("/nonexistent-vault"),
+        record: None,
     }
+}
+
+fn request(overwrite: bool) -> Request<'static> {
+    request_with(deny_list(), RestoreOptions::new().overwrite(overwrite))
 }
 
 fn restore(to: &Path, overwrite: bool) -> Result<RestoreReport> {
@@ -470,7 +480,10 @@ fn restore_target_planted_after_resolve_is_refused() {
     });
     let reason = denial(restore(&existing, true));
     drop(guard);
-    assert_eq!(reason, RestoreDenied::Symlink { path: existing.clone() });
+    assert!(
+        matches!(&reason, RestoreDenied::Symlink { path, reason: SymlinkReason::TargetIsLink, .. } if *path == existing),
+        "{reason:?}"
+    );
     assert!(fs::symlink_metadata(&existing).unwrap().file_type().is_symlink());
     assert_eq!(temp_names(&f.shared), Vec::<PathBuf>::new(), "temporary file removed");
     assert_eq!(snapshot(&f.victim), before);
@@ -631,11 +644,7 @@ fn restore_deny_identity_through_trusted_symlink() {
     let link = f.base.join("link");
     symlink(&protected, &link).unwrap();
     let deny = DenyList::from_rules(&[(&alias, true)]);
-    let req = Request {
-        euid: fsat::effective_uid(),
-        deny: &deny,
-        overwrite: false,
-    };
+    let req = request_with(&deny, RestoreOptions::new());
     for to in [link.join("file"), link.join("sub").join("file")] {
         let reason = resolve(&to, &req).map(|_| ()).unwrap_err();
         let reason = reason.downcast_ref::<RestoreDenied>().unwrap();
@@ -732,11 +741,24 @@ fn root_walk_refuses_symlink_on_nosuid_mount() {
         let to = d.join("link").join("file");
         let result = restore(&to, false);
         if *follows {
-            // Control: same layout on a mount without nosuid follows.
-            assert_eq!(result.unwrap().path, f.victim.join("file"));
+            // Control: same layout on a mount without nosuid follows; the
+            // root-owned victim directory needs its confirmation (design 4.3).
+            let RestoreDenied::RootOwnedDirectory { confirm, .. } = denial(result) else {
+                panic!("expected the root-owned directory question first");
+            };
+            let req = request_with(deny_list(), RestoreOptions::new().confirm_root_owned_directory(confirm));
+            let report = write(resolve(&to, &req).unwrap(), PAYLOAD).unwrap();
+            assert_eq!(report.path, f.victim.join("file"));
             fs::remove_file(f.victim.join("file")).unwrap();
         } else {
-            assert_eq!(denial(result), RestoreDenied::Symlink { path: d.join("link") });
+            let reason = denial(result);
+            assert!(
+                matches!(
+                    &reason,
+                    RestoreDenied::Symlink { path, reason: SymlinkReason::UntrustedMount, .. } if *path == d.join("link")
+                ),
+                "{reason:?}"
+            );
         }
         assert_eq!(snapshot(&f.victim), before);
     }
@@ -746,11 +768,7 @@ fn root_walk_refuses_symlink_on_nosuid_mount() {
 type Slot = std::rc::Rc<std::cell::RefCell<Option<State>>>;
 
 fn restore_with(to: &Path, deny: &DenyList) -> Result<RestoreReport> {
-    let req = Request {
-        euid: fsat::effective_uid(),
-        deny,
-        overwrite: false,
-    };
+    let req = request_with(deny, RestoreOptions::new());
     write(resolve(to, &req)?, PAYLOAD)
 }
 
@@ -1014,4 +1032,678 @@ fn child_restore_under_umask_0277() {
         assert_eq!(fs::metadata(dir).unwrap().mode() & 0o7777, 0o700, "{}", dir.display());
     }
     assert_eq!(fs::read(&report.path).unwrap(), PAYLOAD);
+}
+
+// ---- Batch 1e-3: owner, mode and root policy (design 4.2, 4.3, 13.4, 13.7) ----
+
+fn record(uid: u32, gid: u32, mode: u32) -> SourceAttributes {
+    SourceAttributes {
+        uid,
+        gid,
+        mode,
+        mtime: None,
+    }
+}
+
+fn dir_info(uid: u32, gid: u32, mode: u32, mount_trusted: bool) -> DirInfo {
+    DirInfo {
+        id: fsat::FileId { dev: 7, ino: 42 },
+        uid,
+        gid,
+        mode: 0o040_000 | mode,
+        mount_trusted,
+        trusted: true,
+    }
+}
+
+const DEEPEST: &str = "/home/user/dir";
+const VAULT: &str = "/home/user/.prx-sd/quarantine";
+
+/// The root policy for a request with the given facts (`euid` 0 unless a
+/// test says otherwise).
+fn policy(
+    deepest: &DirInfo,
+    record: Option<&SourceAttributes>,
+    original: bool,
+    vault_trusted: bool,
+    options: &RestoreOptions,
+) -> Result<OwnerPlan, RestoreDenied> {
+    plan_owner(&PolicyInput {
+        euid: 0,
+        deepest,
+        deepest_path: Path::new(DEEPEST),
+        vault_trusted,
+        vault_path: Path::new(VAULT),
+        record,
+        original,
+        options,
+    })
+}
+
+#[test]
+fn restore_mode_strips_setid_sticky_and_other_write() {
+    // Pure rule: every special bit and other-write go, whatever the group.
+    let rec = record(1000, 100, 0o7777);
+    assert_eq!(final_mode(Some(&rec), 100), 0o775);
+    assert_eq!(final_mode(Some(&rec), 200), 0o755);
+    assert_eq!(final_mode(Some(&record(1000, 100, 0o4755)), 100), 0o755);
+    assert_eq!(final_mode(Some(&record(1000, 100, 0o2646)), 100), 0o644);
+    // Real restore: the bits recorded are not the bits written.
+    let f = fixture();
+    let req = Request {
+        record: Some(record(fsat::effective_uid(), 0, 0o7777)),
+        ..request(false)
+    };
+    let report = write(resolve(&f.base.join("m.bin"), &req).unwrap(), PAYLOAD).unwrap();
+    let mode = fs::metadata(&report.path).unwrap().mode() & 0o7777;
+    assert_eq!(
+        mode & 0o7002,
+        0,
+        "setuid, setgid, sticky and other-write stripped: {mode:o}"
+    );
+    assert_eq!(report.mode, Some(mode));
+}
+
+#[test]
+fn restore_mode_keeps_group_write_only_for_recorded_group() {
+    let rec = record(1000, 100, 0o664);
+    assert_eq!(final_mode(Some(&rec), 100), 0o664, "recorded group keeps group-write");
+    assert_eq!(final_mode(Some(&rec), 101), 0o644, "another group loses it");
+    // Real restore into a directory whose group is the recorded one.
+    let f = fixture();
+    let gid = fs::metadata(&f.base).unwrap().gid();
+    for rec_gid in [gid, gid.wrapping_add(1)] {
+        let to = f.base.join(format!("g{rec_gid}"));
+        let req = Request {
+            record: Some(record(fsat::effective_uid(), rec_gid, 0o664)),
+            ..request(false)
+        };
+        let report = write(resolve(&to, &req).unwrap(), PAYLOAD).unwrap();
+        // The file's group is the directory's (BSD) or the process's (Linux).
+        let file_gid = fs::metadata(&report.path).unwrap().gid();
+        let expected = if file_gid == rec_gid { 0o664 } else { 0o644 };
+        assert_eq!(
+            fs::metadata(&report.path).unwrap().mode() & 0o7777,
+            expected,
+            "recorded gid {rec_gid}"
+        );
+    }
+}
+
+#[test]
+fn root_policy_refuses_owner_change_for_unreadable_record() {
+    let d = dir_info(1000, 1000, 0o755, true);
+    let rec = record(0, 0, 0o600);
+    let err = policy(&d, Some(&rec), false, true, &RestoreOptions::new()).unwrap_err();
+    let RestoreDenied::OwnerChange {
+        path,
+        from,
+        to,
+        recorded_mode,
+        reason,
+        confirm,
+    } = err
+    else {
+        panic!("expected OwnerChange, got {err:?}");
+    };
+    assert_eq!(path, PathBuf::from(DEEPEST));
+    assert_eq!((from, to, recorded_mode), (Some(0), 1000, Some(0o600)));
+    assert_eq!(reason, OwnerChangeReason::NotReadable);
+    assert_eq!(
+        confirm,
+        OwnerChangeConfirmation {
+            dev: 7,
+            ino: 42,
+            to_uid: 1000
+        }
+    );
+    // With the token: the plan gives the file to the directory's owner.
+    let plan = policy(
+        &d,
+        Some(&rec),
+        false,
+        true,
+        &RestoreOptions::new().confirm_owner_change(confirm),
+    )
+    .unwrap();
+    assert_eq!(plan.chown, Some((1000, 1000)));
+    // Readable by others, or already the new owner's: no confirmation.
+    for ok in [record(0, 0, 0o644), record(1000, 1000, 0o600)] {
+        assert!(
+            policy(&d, Some(&ok), false, true, &RestoreOptions::new()).is_ok(),
+            "{ok:?}"
+        );
+    }
+}
+
+#[test]
+fn root_policy_owner_change_for_missing_record() {
+    let d = dir_info(1000, 1000, 0o755, true);
+    let err = policy(&d, None, false, true, &RestoreOptions::new()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RestoreDenied::OwnerChange {
+                reason: OwnerChangeReason::NoRecord,
+                from: None,
+                recorded_mode: None,
+                to: 1000,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    // Into a root-owned sticky directory the file stays root's: no change.
+    let sticky = dir_info(0, 0, 0o1777, true);
+    assert!(policy(&sticky, None, false, true, &RestoreOptions::new()).is_ok());
+}
+
+#[test]
+fn root_policy_owner_change_on_untrusted_mount() {
+    // Untrusted mount, record not world-readable: confirmation needed, and
+    // the plan never carries a `fchown`.
+    for d in [dir_info(1000, 1000, 0o755, false), dir_info(0, 0, 0o755, false)] {
+        for rec in [None, Some(record(0, 0, 0o640))] {
+            let err = policy(&d, rec.as_ref(), false, true, &RestoreOptions::new()).unwrap_err();
+            let RestoreDenied::OwnerChange { reason, confirm, .. } = err else {
+                panic!("expected OwnerChange, got {err:?}");
+            };
+            assert_eq!(reason, OwnerChangeReason::UntrustedMount);
+            let plan = policy(
+                &d,
+                rec.as_ref(),
+                false,
+                true,
+                &RestoreOptions::new().confirm_owner_change(confirm),
+            )
+            .unwrap();
+            assert_eq!(plan.chown, None, "no fchown on an untrusted mount");
+            assert_eq!(plan.dir_owner, 0, "created directories stay root's");
+        }
+        // World-readable record: anyone could read it already.
+        let plan = policy(&d, Some(&record(0, 0, 0o644)), false, true, &RestoreOptions::new()).unwrap();
+        assert_eq!(plan.chown, None);
+    }
+}
+
+#[test]
+fn root_policy_ignores_confirmation_for_other_directory() {
+    let d = dir_info(0, 0, 0o755, true);
+    let RestoreDenied::RootOwnedDirectory { confirm, .. } =
+        policy(&d, None, false, true, &RestoreOptions::new()).unwrap_err()
+    else {
+        panic!("expected RootOwnedDirectory");
+    };
+    for other in [DirConfirmation { dev: 8, ino: 42 }, DirConfirmation { dev: 7, ino: 43 }] {
+        let err = policy(
+            &d,
+            None,
+            false,
+            true,
+            &RestoreOptions::new().confirm_root_owned_directory(other),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RestoreDenied::RootOwnedDirectory { .. }), "{err:?}");
+    }
+    assert!(
+        policy(
+            &d,
+            None,
+            false,
+            true,
+            &RestoreOptions::new().confirm_root_owned_directory(confirm)
+        )
+        .is_ok()
+    );
+    // Owner change: the token binds dev, ino and the new owner.
+    let user = dir_info(1000, 1000, 0o755, true);
+    let base = OwnerChangeConfirmation {
+        dev: 7,
+        ino: 42,
+        to_uid: 1000,
+    };
+    for other in [
+        OwnerChangeConfirmation { dev: 8, ..base },
+        OwnerChangeConfirmation { ino: 43, ..base },
+        OwnerChangeConfirmation { to_uid: 1001, ..base },
+    ] {
+        let err = policy(
+            &user,
+            None,
+            false,
+            true,
+            &RestoreOptions::new().confirm_owner_change(other),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RestoreDenied::OwnerChange { .. }), "{err:?}");
+    }
+    assert!(
+        policy(
+            &user,
+            None,
+            false,
+            true,
+            &RestoreOptions::new().confirm_owner_change(base)
+        )
+        .is_ok()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn restore_sets_macos_quarantine_xattr() {
+    let f = fixture();
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let report = restore(&f.base.join("x.bin"), false).unwrap();
+    let out = std::process::Command::new("/usr/bin/xattr")
+        .args(["-p", "com.apple.quarantine"])
+        .arg(&report.path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let value = String::from_utf8(out.stdout).unwrap();
+    let parts: Vec<&str> = value.trim_end().split(';').collect();
+    let [flags, hex, agent, rest] = parts.as_slice() else {
+        panic!("four fields expected: {value:?}");
+    };
+    assert_eq!(*flags, "0081");
+    let secs = u64::from_str_radix(hex, 16).unwrap();
+    assert_eq!(*hex, format!("{secs:x}"), "lowercase hex");
+    assert!(secs >= before && secs <= before + 60, "{secs} vs {before}");
+    assert_eq!(*agent, "prx-sd");
+    assert_eq!(*rest, "");
+}
+
+#[test]
+fn restore_old_entry_uses_0600() {
+    let f = fixture();
+    let report = restore(&f.base.join("old.bin"), false).unwrap();
+    assert_eq!(fs::metadata(&report.path).unwrap().mode() & 0o7777, 0o600);
+    assert_eq!(report.mode, Some(0o600));
+}
+
+#[test]
+fn restore_applies_recorded_mtime() {
+    let f = fixture();
+    let mtime = chrono::DateTime::from_timestamp(1_500_000_000, 123_000_000).unwrap();
+    let req = Request {
+        record: Some(SourceAttributes {
+            mtime: Some(mtime),
+            ..record(fsat::effective_uid(), 0, 0o644)
+        }),
+        ..request(false)
+    };
+    let report = write(resolve(&f.base.join("t.bin"), &req).unwrap(), PAYLOAD).unwrap();
+    let meta = fs::metadata(&report.path).unwrap();
+    assert_eq!(meta.mtime(), 1_500_000_000);
+    assert_eq!(meta.mtime_nsec(), 123_000_000);
+}
+
+#[test]
+fn restore_created_dirs_are_0700() {
+    let f = fixture();
+    let report = restore(&f.base.join("c1").join("c2").join("file"), false).unwrap();
+    assert_eq!(
+        report.created_dirs,
+        vec![f.base.join("c1"), f.base.join("c1").join("c2")]
+    );
+    for dir in &report.created_dirs {
+        let meta = fs::metadata(dir).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o700, "{}", dir.display());
+        assert_eq!(meta.uid(), fsat::effective_uid());
+    }
+}
+
+#[test]
+fn user_restore_does_not_chown() {
+    let euid = fsat::effective_uid();
+    if euid == 0 {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"skipped: runs as a non-root user\n");
+        return;
+    }
+    // Pure: whatever the directory and record, a non-root plan has no chown.
+    let d = dir_info(4242, 4242, 0o755, true);
+    let plan = plan_owner(&PolicyInput {
+        euid,
+        deepest: &d,
+        deepest_path: Path::new(DEEPEST),
+        vault_trusted: false,
+        vault_path: Path::new(VAULT),
+        record: Some(&record(0, 0, 0o600)),
+        original: true,
+        options: &RestoreOptions::new(),
+    })
+    .unwrap();
+    assert_eq!(
+        plan,
+        OwnerPlan {
+            dir_owner: euid,
+            chown: None
+        }
+    );
+    let f = fixture();
+    let report = restore(&f.base.join("d").join("u.bin"), false).unwrap();
+    assert_eq!(report.uid, Some(euid));
+    assert_eq!(fs::metadata(f.base.join("d")).unwrap().uid(), euid);
+}
+
+#[test]
+fn root_policy_refuses_root_owned_directory_without_option() {
+    let d = dir_info(0, 0, 0o755, true);
+    let err = policy(&d, Some(&record(0, 0, 0o600)), false, true, &RestoreOptions::new()).unwrap_err();
+    assert_eq!(
+        err,
+        RestoreDenied::RootOwnedDirectory {
+            path: PathBuf::from(DEEPEST),
+            confirm: DirConfirmation { dev: 7, ino: 42 },
+        }
+    );
+    let plan = policy(
+        &d,
+        Some(&record(0, 0, 0o600)),
+        false,
+        true,
+        &RestoreOptions::new().confirm_root_owned_directory(DirConfirmation { dev: 7, ino: 42 }),
+    )
+    .unwrap();
+    assert_eq!(plan.chown, Some((0, 0)));
+    // A root-owned directory on an untrusted mount is not "root-owned" in
+    // this sense (its owner is not believed).
+    let untrusted = dir_info(0, 0, 0o755, false);
+    assert!(!matches!(
+        policy(
+            &untrusted,
+            Some(&record(0, 0, 0o644)),
+            false,
+            true,
+            &RestoreOptions::new()
+        ),
+        Err(RestoreDenied::RootOwnedDirectory { .. })
+    ));
+}
+
+#[test]
+fn root_policy_allows_sticky_world_writable_directory() {
+    let d = dir_info(0, 0, 0o1777, true);
+    let plan = policy(&d, Some(&record(0, 0, 0o600)), false, true, &RestoreOptions::new()).unwrap();
+    assert_eq!(
+        plan,
+        OwnerPlan {
+            dir_owner: 0,
+            chown: Some((0, 0))
+        }
+    );
+    // World-writable without sticky, or sticky without world-write: refused.
+    for mode in [0o777, 0o1755] {
+        let err = policy(&dir_info(0, 0, mode, true), None, false, true, &RestoreOptions::new()).unwrap_err();
+        assert!(
+            matches!(err, RestoreDenied::RootOwnedDirectory { .. }),
+            "{mode:o}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn root_policy_owner_is_directory_owner() {
+    let d = dir_info(1000, 20, 0o755, true);
+    let plan = policy(
+        &d,
+        Some(&record(1000, 1000, 0o600)),
+        false,
+        true,
+        &RestoreOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan,
+        OwnerPlan {
+            dir_owner: 1000,
+            chown: Some((1000, 20))
+        }
+    );
+    // Root sticky directory: root owns the file, group from the directory.
+    let sticky = dir_info(0, 50, 0o1777, true);
+    let plan = policy(
+        &sticky,
+        Some(&record(1000, 1000, 0o600)),
+        false,
+        true,
+        &RestoreOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(plan.chown, Some((0, 50)));
+}
+
+#[test]
+fn root_policy_refuses_original_from_untrusted_vault() {
+    let d = dir_info(1000, 1000, 0o755, true);
+    let rec = record(1000, 1000, 0o644);
+    let err = policy(&d, Some(&rec), true, false, &RestoreOptions::new()).unwrap_err();
+    assert_eq!(
+        err,
+        RestoreDenied::UntrustedVault {
+            path: PathBuf::from(VAULT)
+        }
+    );
+    // No token unlocks it.
+    let all = RestoreOptions::new()
+        .confirm_root_owned_directory(DirConfirmation { dev: 7, ino: 42 })
+        .confirm_owner_change(OwnerChangeConfirmation {
+            dev: 7,
+            ino: 42,
+            to_uid: 1000,
+        });
+    assert!(matches!(
+        policy(&d, Some(&rec), true, false, &all),
+        Err(RestoreDenied::UntrustedVault { .. })
+    ));
+    // From root's own vault the original path is fine.
+    assert!(policy(&d, Some(&rec), true, true, &RestoreOptions::new()).is_ok());
+}
+
+#[test]
+fn root_policy_allows_explicit_path_from_untrusted_vault() {
+    let d = dir_info(1000, 1000, 0o755, true);
+    let plan = policy(
+        &d,
+        Some(&record(1000, 1000, 0o644)),
+        false,
+        false,
+        &RestoreOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(plan.chown, Some((1000, 1000)));
+}
+
+#[test]
+fn root_policy_accepted_dir_must_match_plan_owner() {
+    // A directory planted at a missing name, owned by the walking user, is
+    // accepted only when the plan's owner is that user (13.4 check 3).
+    let euid = fsat::effective_uid();
+    let f = fixture();
+    let parent = f.base.join("p");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    let plant = |n: PathBuf| {
+        set_hook(move |point| {
+            if point == Hook::BeforeMkdir(0) {
+                fs::create_dir(&n)?;
+                fs::set_permissions(&n, fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(())
+        })
+    };
+    let deny = DenyList::from_rules(&[]);
+    let denies = |id| deny.denies_identity(id);
+    let run = |owner: Option<u32>| {
+        let walked = fsat::walk(&parent, euid).unwrap();
+        let mut policy = CreatePolicy::new(euid, &denies);
+        if let Some(uid) = owner {
+            policy = policy.with_owner(uid, 0);
+        }
+        assert_eq!(policy.owner(), owner.unwrap_or(euid));
+        fsat::create_missing_dirs(walked.deepest, &walked.physical, &[OsString::from("n")], &policy)
+    };
+
+    let guard = plant(parent.join("n"));
+    let result = run(Some(euid.wrapping_add(1)));
+    drop(guard);
+    assert!(
+        matches!(result, Err(CreateError::Changed { .. })),
+        "{:?}",
+        result.map(|_| ())
+    );
+    assert!(parent.join("n").is_dir(), "the planted directory is left");
+    fs::remove_dir(parent.join("n")).unwrap();
+
+    // Control: plan owner = the walking user, the same plant is accepted.
+    let guard = plant(parent.join("n"));
+    let result = run(None);
+    drop(guard);
+    let created = result.unwrap();
+    assert!(created.levels().iter().all(|l| !l.ours));
+}
+
+#[test]
+fn restore_symlink_refusal_suggests_resolved_path_for_own_link() {
+    let f = fixture();
+    let real = f.base.join("dest-q7");
+    fs::create_dir(&real).unwrap();
+    // Own link in a world-writable directory: not followed, but suggested.
+    let link = f.shared.join("mine");
+    symlink(&real, &link).unwrap();
+    let reason = denial(restore(&link.join("file"), false));
+    let RestoreDenied::Symlink {
+        path,
+        reason,
+        link_owner,
+        link_target,
+        suggested,
+    } = reason
+    else {
+        panic!("expected Symlink, got {reason:?}");
+    };
+    assert_eq!(path, link);
+    assert_eq!(reason, SymlinkReason::WritableByOthers);
+    assert_eq!(link_owner, Some(fsat::effective_uid()));
+    assert_eq!(link_target, Some(real.clone()));
+    assert_eq!(
+        suggested,
+        Some(real.join("file")),
+        "the file's path under the resolved link"
+    );
+    assert!(!real.join("file").exists());
+    // The Display text names neither the target nor the suggestion.
+    let info = LinkInfo {
+        owner: 0,
+        target: real.clone(),
+        resolved: Some(real),
+    };
+    let text = symlink_refusal(link, SymlinkReason::WritableByOthers, Some(info), 0).to_string();
+    assert!(!text.contains("dest-q7"), "{text}");
+}
+
+#[test]
+fn restore_symlink_refusal_has_no_suggestion_for_foreign_link() {
+    let link = LinkInfo {
+        owner: 1000,
+        target: PathBuf::from("/tmp/elsewhere"),
+        resolved: Some(PathBuf::from("/tmp/elsewhere")),
+    };
+    for euid in [0, 1001] {
+        let r = symlink_refusal(
+            PathBuf::from("/s/l"),
+            SymlinkReason::WritableByOthers,
+            Some(link.clone()),
+            euid,
+        );
+        assert!(
+            matches!(
+                &r,
+                RestoreDenied::Symlink {
+                    suggested: None,
+                    link_owner: Some(1000),
+                    link_target: Some(_),
+                    ..
+                }
+            ),
+            "euid {euid}: {r:?}"
+        );
+    }
+    let own = symlink_refusal(PathBuf::from("/s/l"), SymlinkReason::WritableByOthers, Some(link), 1000);
+    assert!(matches!(own, RestoreDenied::Symlink { suggested: Some(_), .. }));
+    assert!(suggestion_allowed(0, 0));
+    assert!(!suggestion_allowed(0, 1000));
+}
+
+#[test]
+fn restore_overwrite_temp_name_length_is_constant() {
+    for _ in 0..8 {
+        let name = temp_name();
+        assert_eq!(name.len(), 48, "{name:?}");
+        assert!(name.to_str().unwrap().starts_with(".prx-sd-restore-"));
+    }
+    // A long target name does not lengthen the temporary name.
+    let f = fixture();
+    let long = f.base.join("n".repeat(200));
+    fs::write(&long, b"old").unwrap();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (dir, s) = (f.base.clone(), seen.clone());
+    let base = f.base;
+    let guard = set_hook(move |point| {
+        if point == Hook::AfterCreate {
+            s.borrow_mut().extend(temp_names(&dir));
+        }
+        Ok(())
+    });
+    restore(&long, true).unwrap();
+    drop(guard);
+    let seen = seen.borrow();
+    let [temp] = seen.as_slice() else {
+        panic!("one temporary file expected: {seen:?}");
+    };
+    assert_eq!(temp.file_name().unwrap().len(), 48);
+    assert_eq!(temp.parent(), Some(base.as_path()));
+    assert_eq!(fs::read(&long).unwrap(), PAYLOAD);
+}
+
+#[test]
+fn restore_overwrite_report_verifies_renamed_entry() {
+    let f = fixture();
+    let target = f.base.join("over");
+    fs::write(&target, b"old").unwrap();
+    let t = target.clone();
+    let guard = set_hook(move |point| {
+        if point == Hook::AfterRename {
+            fs::remove_file(&t)?;
+            fs::write(&t, b"theirs")?;
+        }
+        Ok(())
+    });
+    let reason = denial(restore(&target, true));
+    drop(guard);
+    assert_eq!(reason, RestoreDenied::TargetChanged { path: target.clone() });
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"theirs",
+        "the entry that is not ours is left"
+    );
+}
+
+#[test]
+fn ownership_not_applied_needs_root_network_fs_and_foreign_owner() {
+    use prx_sd_safefs::fsat::ownership_not_applied as n;
+    assert!(
+        n(0, 65534, 0o700, true, true),
+        "root, squashed owner, empty 0700, network"
+    );
+    assert!(!n(1000, 65534, 0o700, true, true), "not root");
+    assert!(!n(0, 0, 0o700, true, true), "owner applied");
+    assert!(!n(0, 65534, 0o700, true, false), "not a network file system");
+    assert!(!n(0, 65534, 0o700, false, true), "not empty");
+    assert!(!n(0, 65534, 0o750, true, true), "group bits");
+    assert!(!n(0, 65534, 0o701, true, true), "other bits");
 }

@@ -20,6 +20,11 @@
 //! `suid` and macOS volumes mounted with ownership ignored. An error from
 //! either call makes the directory untrusted (fail closed). Both calls work
 //! on Linux `O_PATH` descriptors.
+//!
+//! [`MountFacts::network`] (NFS, SMB, CIFS, AFP, `WebDAV`) is informational
+//! only: it does not change [`mount_trusted`]. A restore uses it to word the
+//! refusal when a network file system did not apply the owner root asked for
+//! (for example NFS with `root_squash`; P002 batch 1e design 13.7 row 6).
 
 use std::io;
 use std::os::fd::AsFd;
@@ -29,6 +34,7 @@ use rustix::fs::StatVfsMountFlags;
 
 /// What the mount check found for one directory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent facts of one mount, each a flag in the kernel
 pub struct MountFacts {
     /// Mounted `nosuid`.
     pub nosuid: bool,
@@ -38,6 +44,10 @@ pub struct MountFacts {
     /// macOS `MNT_IGNORE_OWNERSHIP` (the "Ignore ownership on this volume"
     /// setting, `noowners`).
     pub ignore_ownership: bool,
+    /// A network file system (Linux `f_type` NFS, SMB, CIFS or SMB2; macOS
+    /// `f_fstypename` `nfs`, `smbfs`, `afpfs` or `webdav`). Informational
+    /// only: not part of [`mount_trusted`].
+    pub network: bool,
 }
 
 /// Whether the ownership a file system with these facts reports is believed.
@@ -65,6 +75,24 @@ pub fn macos_fstypename_is_fuse(name: &[u8]) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
+/// Linux `statfs.f_type` values of network file systems, from
+/// `<linux/magic.h>` and the kernel's SMB client: `NFS_SUPER_MAGIC`,
+/// `SMB_SUPER_MAGIC`, `CIFS_SUPER_MAGIC`, `SMB2_SUPER_MAGIC`.
+pub const LINUX_NETWORK_FS_TYPES: [u64; 4] = [0x6969, 0x517B, 0xFF53_4D42, 0xFE53_4D42];
+
+/// Whether a Linux `statfs.f_type` value names a network file system. A value
+/// that does not convert to `u64` counts as not network (the fact only words
+/// a refusal; it never makes anything trusted).
+pub fn linux_fs_type_is_network<T: TryInto<u64>>(f_type: T) -> bool {
+    f_type.try_into().is_ok_and(|t| LINUX_NETWORK_FS_TYPES.contains(&t))
+}
+
+/// Whether a macOS `statfs.f_fstypename` (the bytes before the first NUL)
+/// names a network file system.
+pub fn macos_fstypename_is_network(name: &[u8]) -> bool {
+    [b"nfs".as_slice(), b"smbfs", b"afpfs", b"webdav"].contains(&name)
+}
+
 /// `MNT_IGNORE_OWNERSHIP` from macOS `<sys/mount.h>` (same value as
 /// `MNT_UNKNOWNPERMISSIONS`).
 pub const MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
@@ -79,6 +107,7 @@ pub fn mount_facts<Fd: AsFd>(fd: Fd) -> io::Result<MountFacts> {
         nosuid: vfs.f_flag.contains(StatVfsMountFlags::NOSUID),
         fuse: linux_fs_type_is_fuse(fs.f_type),
         ignore_ownership: false,
+        network: linux_fs_type_is_network(fs.f_type),
     })
 }
 
@@ -98,6 +127,7 @@ pub fn mount_facts<Fd: AsFd>(fd: Fd) -> io::Result<MountFacts> {
         nosuid: vfs.f_flag.contains(StatVfsMountFlags::NOSUID),
         fuse: macos_fstypename_is_fuse(&name),
         ignore_ownership: fs.f_flags & MNT_IGNORE_OWNERSHIP != 0,
+        network: macos_fstypename_is_network(&name),
     })
 }
 
@@ -109,6 +139,12 @@ pub fn mount_facts<Fd: AsFd>(_fd: Fd) -> io::Result<MountFacts> {
         io::ErrorKind::Unsupported,
         "mount trust is not implemented on this platform",
     ))
+}
+
+/// Whether `fd` is on a network file system ([`MountFacts::network`]);
+/// `false` when the facts cannot be read.
+pub fn fd_on_network_fs<Fd: AsFd>(fd: Fd) -> bool {
+    mount_facts(fd).is_ok_and(|facts| facts.network)
 }
 
 /// The trust verdict for `fd`: [`mount_trusted`] of its facts, `false` when

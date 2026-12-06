@@ -13,9 +13,18 @@
 //!   also changes on `chmod`, `chown`, extended attribute and link-count
 //!   changes, each of which then refuses the call (fails safe).
 //!
-//! Not detected: a rewrite with the same size inside the file system's
-//! `ctime` granularity (1 s on FAT and HFS+; nanoseconds on ext4, XFS, btrfs
-//! and APFS).
+//! Not detected (accepted residual, design 14.2 item 7 as corrected after
+//! the 1e-2b-2 audit, F-2): an in-place rewrite of identical size that lands
+//! in the same `ctime` tick as the stamp. The effective resolution is not the
+//! on-disk field width: 1 s on FAT and HFS+; one coarse-clock tick (1 to
+//! 10 ms) on every Linux file system before kernel 6.13, ext4 included,
+//! although the field holds nanoseconds; the fine-grained clock only on Linux
+//! 6.13 and later with multigrain timestamps (ext4, XFS, btrfs, tmpfs), once
+//! the previous value has been queried, and on APFS. Writes through a shared
+//! writable `mmap` that already existed update `ctime` lazily, so such a
+//! rewrite can stay invisible for longer than one tick. Both cases need a
+//! process that can write the file, which can replace its content directly
+//! anyway.
 
 /// Device, inode, size and change time of a file, as `std` reports them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

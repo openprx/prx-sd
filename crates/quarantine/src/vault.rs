@@ -30,7 +30,7 @@ use crate::path_fallback::{Area, Source, Store};
 use crate::store::{Area, Source, Store};
 #[cfg(unix)]
 use crate::target;
-use crate::target::{RestoreOptions, RestoreReport};
+use crate::target::{RestoreOptions, RestoreReport, RestoreTo};
 
 /// Unique identifier for a quarantined file.
 pub type QuarantineId = Uuid;
@@ -106,6 +106,59 @@ pub struct QuarantineStats {
     pub count: usize,
     /// Total size of all original files (before encryption).
     pub total_size: u64,
+    /// Encrypted files without metadata (`<uuid>.enc` left by a crash
+    /// between the two writes of an add; design 15.4).
+    #[serde(default)]
+    pub orphaned_files: u64,
+}
+
+/// The stage of an add at which a non-refusal error happened (design 15.5).
+///
+/// Attached as context so that front ends can map a permission error to the
+/// operation that needed it. Recover it with
+/// `err.downcast_ref::<AddStage>()`; refusals ([`QuarantineDenied`]) carry
+/// no stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AddStage {
+    /// Walking to the file, opening it or reading it.
+    ReadSource,
+    /// Writing into the vault (free space, `<id>.enc`, `meta/<id>.json`).
+    WriteVault,
+    /// Removing the original after the entry was written; the entry was
+    /// removed again and nothing was quarantined.
+    RemoveOriginal,
+}
+
+impl fmt::Display for AddStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ReadSource => "reading the file to quarantine",
+            Self::WriteVault => "writing the quarantine vault",
+            Self::RemoveOriginal => {
+                "removing the original from its directory (the new entry was removed again; nothing was quarantined)"
+            }
+        })
+    }
+}
+
+/// Attach `stage` to an add error that is not a refusal.
+fn at_stage(stage: AddStage) -> impl FnOnce(anyhow::Error) -> anyhow::Error {
+    move |e| {
+        if e.downcast_ref::<QuarantineDenied>().is_some() {
+            e
+        } else {
+            e.context(stage)
+        }
+    }
+}
+
+/// Whether `name` in the vault directory is an encrypted entry file:
+/// a canonical (lowercase, hyphenated) UUID followed by `.enc`.
+fn enc_entry_id(name: &str) -> Option<QuarantineId> {
+    let stem = name.strip_suffix(".enc")?;
+    let id = stem.parse::<QuarantineId>().ok()?;
+    (id.hyphenated().to_string() == stem).then_some(id)
 }
 
 /// An add refused by the vault's own checks (design 7.1). Nothing was
@@ -258,6 +311,18 @@ impl fmt::Display for QuarantineDenied {
 
 impl std::error::Error for QuarantineDenied {}
 
+/// The error for an existing vault key of the wrong length (design 15.4):
+/// never regenerated silently, because existing entries would become
+/// undecryptable; the text names the recovery step.
+pub(crate) fn short_key_error(len: usize, shown: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "invalid vault key length: expected 32 bytes, got {len}: {}. If the vault holds no entries (`sd \
+         quarantine list` is empty), remove this file and the key is created again; otherwise restore it from a \
+         backup.",
+        shown.display()
+    )
+}
+
 pub(crate) fn denied(reason: QuarantineDenied) -> anyhow::Error {
     anyhow::Error::new(reason)
 }
@@ -295,7 +360,10 @@ impl AddOptions {
         self
     }
 
-    /// Quarantine only the file that carries `stamp`, when there is one.
+    /// Set the expected stamp to `stamp`: with `Some`, quarantine only the
+    /// file that carries it; `expect_if(None)` clears a stamp set earlier
+    /// with [`Self::expect`], so the add becomes unbound (design 15.3,
+    /// accepted deviation). Callers pass `ScanResult::file_stamp` unchanged.
     #[must_use]
     pub const fn expect_if(mut self, stamp: Option<FileStamp>) -> Self {
         self.expect = stamp;
@@ -546,21 +614,29 @@ impl Quarantine {
     /// falls back to a path-based read, copy or delete. On other platforms
     /// the same steps run with path-based calls (design 2.8).
     pub fn add(&self, path: &Path, threat_name: &str, options: AddOptions) -> Result<AddReport> {
+        // A trailing separator or `/.` names a directory (audit 1e-2b-2 F-1).
+        if prx_sd_safefs::ops::ends_in_separator(path) {
+            return Err(denied(QuarantineDenied::NotARegularFile {
+                path: path.to_path_buf(),
+            }));
+        }
         let original_path = prx_sd_safefs::ops::make_absolute(path)
-            .with_context(|| format!("failed to make path absolute: {}", path.display()))?;
+            .with_context(|| format!("failed to make path absolute: {}", path.display()))
+            .map_err(at_stage(AddStage::ReadSource))?;
         if original_path.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(denied(QuarantineDenied::ParentDirComponent { path: original_path }));
         }
 
         let limit = effective_limit(options.max_len, source_limit());
-        let source = Source::open(&original_path, options.expect, limit)?;
+        let source = Source::open(&original_path, options.expect, limit).map_err(at_stage(AddStage::ReadSource))?;
         #[cfg(unix)]
         self.check_root_add(&source)?;
         // From the size of the opened descriptor, before anything is read or
         // allocated; checked again below with the exact lengths.
-        self.check_free_space(source.size().saturating_add(TAG_LEN))?;
+        self.check_free_space(source.size().saturating_add(TAG_LEN))
+            .map_err(at_stage(AddStage::WriteVault))?;
         let mut buffer = reserve_add_buffer(source.size(), source.path())?;
-        source.read_into(&mut buffer)?;
+        source.read_into(&mut buffer).map_err(at_stage(AddStage::ReadSource))?;
         let id = Uuid::new_v4();
 
         let mut hasher = Sha256::new();
@@ -591,14 +667,18 @@ impl Quarantine {
         };
         let meta_json = serde_json::to_vec_pretty(&meta).context("failed to serialize quarantine metadata")?;
 
-        self.check_free_space(ciphertext.len() as u64 + meta_json.len() as u64)?;
+        self.check_free_space(ciphertext.len() as u64 + meta_json.len() as u64)
+            .map_err(at_stage(AddStage::WriteVault))?;
 
-        let enc = self.store.create(Area::Vault, &format!("{id}.enc"), &ciphertext)?;
+        let enc = self
+            .store
+            .create(Area::Vault, &format!("{id}.enc"), &ciphertext)
+            .map_err(at_stage(AddStage::WriteVault))?;
         let meta_file = match self.store.create(Area::Meta, &format!("{id}.json"), &meta_json) {
             Ok(f) => f,
             Err(e) => {
                 self.store.discard(&enc);
-                return Err(e);
+                return Err(at_stage(AddStage::WriteVault)(e));
             }
         };
         self.store.sync_dirs();
@@ -610,7 +690,7 @@ impl Quarantine {
                 self.store.discard(&meta_file);
                 self.store.discard(&enc);
                 self.store.sync_dirs();
-                return Err(e);
+                return Err(at_stage(AddStage::RemoveOriginal)(e));
             }
         };
 
@@ -667,53 +747,61 @@ impl Quarantine {
 
     /// Restore a quarantined file to the specified path without overwriting.
     ///
-    /// Same as [`Self::restore_with_options`] with default options: an
-    /// existing file at `to` is refused.
+    /// Same as [`Self::restore_with_options`] with [`RestoreTo::Path`] and
+    /// default options: an existing file at `to` is refused.
     pub fn restore(&self, id: QuarantineId, to: &Path) -> Result<()> {
-        self.restore_with_options(id, to, RestoreOptions::default()).map(|_| ())
+        self.restore_with_options(id, RestoreTo::Path(to), RestoreOptions::default())
+            .map(|_| ())
     }
 
-    /// Restore a quarantined file to the specified path.
+    /// Restore a quarantined file to its recorded original path or to `to`.
     ///
-    /// Decrypts the file and writes it to `to`, creating missing parent
-    /// directories. The quarantine entry is **not** removed; call
-    /// [`Self::delete`] separately if desired. Returns what was written, with
-    /// the physical path of the restored file.
+    /// Decrypts the file and writes it, creating missing parent directories.
+    /// The quarantine entry is **not** removed; call [`Self::delete`]
+    /// separately if desired. Returns what was written, with the physical
+    /// path of the restored file and its owner, group and mode.
     ///
-    /// On Unix the target is resolved once, from `/`, one component at a
-    /// time with directory descriptors, before anything is decrypted or
-    /// created; a refusal is a [`crate::RestoreDenied`] inside the returned
-    /// error:
+    /// On Unix the metadata is read first (relative to the held vault
+    /// directories, with `O_NOFOLLOW | O_NONBLOCK`, as a regular file within
+    /// its size cap); an entry written by a newer metadata format is refused
+    /// ([`crate::RestoreDenied::UnsupportedFormat`]). The target is then
+    /// resolved once, from `/`, one component at a time with directory
+    /// descriptors, before anything is decrypted or created; a refusal is a
+    /// [`crate::RestoreDenied`] inside the returned error:
     /// - relative paths and paths containing `..` components are rejected;
     /// - a symbolic link on the path is followed only in a directory owned by
     ///   root or the caller, not writable by others, on a file system whose
-    ///   ownership is trusted; elsewhere, and when dangling, it is refused;
+    ///   ownership is trusted; elsewhere, and when dangling, it is refused,
+    ///   with the link's facts;
     /// - the path as requested, every directory the walk opened (by identity)
     ///   and the physical path are checked against the system deny list;
+    /// - as root (design 4.3): the original path from a vault that is not
+    ///   root's is refused; a root-owned deepest directory that is not sticky
+    ///   and world-writable needs `options.root_owned_directory`; an owner
+    ///   change to a user who could not read the file before, or on a file
+    ///   system whose ownership is not trusted, needs `options.owner_change`;
+    ///   a token that does not match the current directory is ignored;
     /// - an existing symbolic link or non-regular file at the target is
-    ///   refused, and an existing regular file unless `options.overwrite`;
-    /// - an entry written by a newer metadata format is refused
-    ///   ([`crate::RestoreDenied::UnsupportedFormat`]).
+    ///   refused, and an existing regular file unless `options.overwrite`.
     ///
-    /// The metadata and the encrypted file are read relative to the held
-    /// vault directories, with `O_NOFOLLOW | O_NONBLOCK`, as regular files
-    /// within their size caps. Every create, write and rename then acts
-    /// relative to the directory descriptors of the walk: missing
-    /// directories are created with mode `0700`, the file exclusively with
-    /// mode `0600`, owned by the restoring process. A change detected while
-    /// writing returns [`crate::RestoreDenied::TargetChanged`] after removing
-    /// only what this call created. On other platforms every restore is
-    /// refused with [`crate::RestoreDenied::UnsupportedPlatform`].
-    pub fn restore_with_options(&self, id: QuarantineId, to: &Path, options: RestoreOptions) -> Result<RestoreReport> {
+    /// Every create, write and rename then acts relative to the directory
+    /// descriptors of the walk: missing directories are created with mode
+    /// `0700`, the file exclusively with mode `0600`; as root both are then
+    /// given the planned owner and group; the file gets its final mode
+    /// (design 4.2), the recorded modification time and, on macOS,
+    /// `com.apple.quarantine`. A change detected while writing returns
+    /// [`crate::RestoreDenied::TargetChanged`] after removing only what this
+    /// call created. On other platforms every restore is refused with
+    /// [`crate::RestoreDenied::UnsupportedPlatform`] before the metadata is
+    /// read.
+    pub fn restore_with_options(
+        &self,
+        id: QuarantineId,
+        to: RestoreTo<'_>,
+        options: RestoreOptions,
+    ) -> Result<RestoreReport> {
         #[cfg(unix)]
         {
-            let request = target::Request {
-                euid: prx_sd_safefs::fsat::effective_uid(),
-                deny: crate::deny::deny_list(),
-                overwrite: options.overwrite,
-            };
-            let resolved = target::resolve(to, &request)?;
-
             let meta = self.load_meta(id)?;
             if meta.format_version > META_FORMAT_VERSION {
                 return Err(anyhow::Error::new(crate::RestoreDenied::UnsupportedFormat {
@@ -721,6 +809,21 @@ impl Quarantine {
                     version: meta.format_version,
                 }));
             }
+            let (target_path, original) = match to {
+                RestoreTo::Original => (meta.original_path.as_path(), true),
+                RestoreTo::Path(path) => (path, false),
+            };
+            let request = target::Request {
+                euid: prx_sd_safefs::fsat::effective_uid(),
+                deny: crate::deny::deny_list(),
+                options,
+                original,
+                vault_trusted: self.store.trusted(),
+                vault_path: self.store.path(),
+                record: meta.source,
+            };
+            let resolved = target::resolve(target_path, &request)?;
+
             let cap = meta.file_size.saturating_add(TAG_LEN).min(MAX_ENCRYPTED_LEN);
             // One buffer, decrypted in place (design 15.2 item 1).
             let mut plaintext = self.store.read(Area::Vault, &format!("{id}.enc"), cap)?;
@@ -738,7 +841,11 @@ impl Quarantine {
         #[cfg(not(unix))]
         {
             let _ = (id, options);
-            Err(crate::path_fallback::restore_refused(to))
+            let shown = match to {
+                RestoreTo::Path(path) => path,
+                RestoreTo::Original => self.store.path(),
+            };
+            Err(crate::path_fallback::restore_refused(shown))
         }
     }
 
@@ -781,7 +888,45 @@ impl Quarantine {
         let entries = self.list()?;
         let count = entries.len();
         let total_size: u64 = entries.iter().map(|(_, m)| m.file_size).sum();
-        Ok(QuarantineStats { count, total_size })
+        let orphaned_files = self.orphaned_files()?.len() as u64;
+        Ok(QuarantineStats {
+            count,
+            total_size,
+            orphaned_files,
+        })
+    }
+
+    /// Encrypted entry files without metadata (design 15.4): names in the
+    /// vault directory, read through its descriptor, that are a canonical
+    /// UUID followed by `.enc` and have no `meta/<uuid>.json`. Left by a
+    /// crash between the two writes of an add; nothing removes them
+    /// automatically.
+    pub fn orphaned_files(&self) -> Result<Vec<QuarantineId>> {
+        let with_meta: std::collections::HashSet<String> = self.store.meta_names()?.into_iter().collect();
+        let mut orphans: Vec<QuarantineId> = self
+            .store
+            .vault_names()?
+            .iter()
+            .filter_map(|name| enc_entry_id(name))
+            .filter(|id| !with_meta.contains(&format!("{id}.json")))
+            .collect();
+        orphans.sort_unstable();
+        Ok(orphans)
+    }
+
+    /// Remove the encrypted entry files without metadata (design 15.4), each
+    /// relative to the held vault directory and only while its name is a
+    /// regular file (a link or another type is left). Returns how many were
+    /// removed.
+    pub fn delete_orphaned_files(&self) -> Result<u64> {
+        let mut removed = 0u64;
+        for id in self.orphaned_files()? {
+            if self.store.remove_regular(Area::Vault, &format!("{id}.enc"))? {
+                tracing::info!(id = %id, "orphaned quarantine file removed");
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Load metadata for a specific quarantine ID.

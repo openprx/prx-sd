@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use super::{Expect, Removed, make_absolute_from, remove_regular_file};
+use super::{Expect, Removed, make_absolute, make_absolute_from, remove_regular_file};
 use crate::error::{Denied, OpError, SymlinkReason};
 use crate::hook::{Hook, set_hook};
 use crate::stamp::FileStamp;
@@ -318,6 +318,36 @@ fn make_absolute_pops_only_leading_parent_dirs() {
         denied(remove_regular_file(&kept, ANY)),
         Denied::ParentDirComponent { path: kept.clone() }
     );
+}
+
+/// Audit 1e-2b-2 F-1: a relative path ending in a separator or `/.` used to
+/// come back from `make_absolute` as the plain file name, so the 14.6
+/// refusal held only for absolute input.
+#[test]
+fn make_absolute_keeps_trailing_separator_refusal() {
+    let (_tmp, base) = base();
+    let file = base.join("x");
+    fs::write(&file, b"keep").unwrap();
+    for given in ["x/", "x/.", "./x/", "x//", "x/./"] {
+        assert_eq!(
+            denied(make_absolute(Path::new(given))),
+            Denied::NotARegularFile {
+                path: PathBuf::from(given)
+            },
+            "{given}"
+        );
+    }
+    let mut absolute = file.clone().into_os_string();
+    absolute.push("/");
+    assert_eq!(
+        denied(make_absolute(Path::new(&absolute))),
+        Denied::NotARegularFile {
+            path: PathBuf::from(&absolute)
+        }
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"keep");
+    assert_eq!(make_absolute(Path::new("/w/x")).unwrap(), Path::new("/w/x"));
+    assert!(make_absolute(Path::new("x")).unwrap().ends_with("x"));
 }
 
 #[test]

@@ -24,7 +24,7 @@ use prx_sd_safefs::FileStamp;
 use rand::RngCore;
 
 use crate::target::RestoreDenied;
-use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened};
+use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened, short_key_error};
 
 const KEY_NAME: &str = ".key";
 const META_NAME: &str = "meta";
@@ -157,16 +157,41 @@ impl Store {
         }
     }
 
-    pub fn meta_names(&self) -> Result<Vec<String>> {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&self.meta_path).context("failed to read meta directory")? {
-            let entry = entry.context("failed to read directory entry")?;
-            if let Ok(name) = entry.file_name().into_string() {
-                names.push(name);
-            }
-        }
-        Ok(names)
+    pub fn vault_names(&self) -> Result<Vec<String>> {
+        names_in(&self.path)
     }
+
+    /// Remove `name` in `area` only when it is a regular file (not followed
+    /// when it is a link). Returns whether it was removed.
+    pub fn remove_regular(&self, area: Area, name: &str) -> Result<bool> {
+        let path = self.file(area, name);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("failed to inspect: {}", path.display()))),
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("failed to delete: {}", path.display()))),
+        }
+    }
+
+    pub fn meta_names(&self) -> Result<Vec<String>> {
+        names_in(&self.meta_path)
+    }
+}
+
+fn names_in(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("failed to read directory: {}", dir.display()))? {
+        let entry = entry.context("failed to read directory entry")?;
+        if let Ok(name) = entry.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
@@ -197,6 +222,8 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Read the key, or create it through a temporary file linked into place
+/// with `std::fs::hard_link` (design 15.4; path-based, not hardened).
 fn load_or_create_key(path: &Path) -> Result<[u8; KEY_LEN]> {
     match read_capped(path, KEY_LEN as u64) {
         Ok(data) => return to_key(&data, path),
@@ -208,29 +235,30 @@ fn load_or_create_key(path: &Path) -> Result<[u8; KEY_LEN]> {
     }
     let mut key = [0u8; KEY_LEN];
     OsRng.fill_bytes(&mut key);
-    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(mut file) => {
-            if let Err(e) = file.write_all(&key).and_then(|()| file.sync_all()) {
-                drop(file);
-                let _ = fs::remove_file(path);
-                return Err(anyhow::Error::new(e).context(format!("failed to write vault key: {}", path.display())));
-            }
+    let temp = path.with_file_name(format!(".key.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(&key).and_then(|()| file.sync_all()));
+    let linked = written.and_then(|()| fs::hard_link(&temp, path));
+    if let Err(e) = fs::remove_file(&temp)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = ?temp, error = %e, "failed to remove temporary vault key");
+    }
+    match linked {
+        Ok(()) => {
             tracing::info!("generated new vault encryption key");
             Ok(key)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => to_key(&read_capped(path, KEY_LEN as u64)?, path),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("failed to create vault key: {}", path.display()))),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("failed to write vault key: {}", path.display()))),
     }
 }
 
 fn to_key(data: &[u8], path: &Path) -> Result<[u8; KEY_LEN]> {
-    data.try_into().map_err(|_| {
-        anyhow::anyhow!(
-            "invalid vault key length: expected {KEY_LEN} bytes, got {}: {}",
-            data.len(),
-            path.display()
-        )
-    })
+    data.try_into().map_err(|_| short_key_error(data.len(), path))
 }
 
 /// A file being quarantined, by path.

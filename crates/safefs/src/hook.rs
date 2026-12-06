@@ -44,6 +44,12 @@ pub enum Hook {
     /// An overwrite is about to re-check the entry it replaces and rename
     /// the temporary file over it.
     BeforeRename,
+    /// An overwrite renamed the temporary file over the target and is about
+    /// to check that the entry at the name is the file it wrote.
+    AfterRename,
+    /// A temporary file was written and is about to be linked to its final
+    /// name with `linkat` (the vault key, design 15.4).
+    BeforeLink,
     /// A failed operation is about to remove what it created.
     BeforeCleanup,
     /// The walker is about to reopen `..` for a `..` in a link target; `n`

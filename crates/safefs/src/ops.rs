@@ -72,7 +72,19 @@ pub fn remove_regular_file(path: &Path, expect: Expect) -> Result<Removed, OpErr
 /// because the kernel's `..` of a physical directory is its physical parent.
 /// A `..` after a normal component is kept, so the helpers then refuse it:
 /// that component may be a symbolic link and cannot be popped lexically.
+///
+/// A path whose raw bytes end in a separator or in a separator followed by
+/// `.` ([`ends_in_separator`]) is refused with [`Denied::NotARegularFile`]
+/// as given, relative or absolute: it names a directory, and rebuilding a
+/// relative path from its components would drop that ending (audit 1e-2b-2
+/// F-1, design 14.6).
 pub fn make_absolute(path: &Path) -> Result<PathBuf, OpError> {
+    if ends_in_separator(path) {
+        return Err(Denied::NotARegularFile {
+            path: path.to_path_buf(),
+        }
+        .into());
+    }
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
@@ -85,6 +97,10 @@ pub fn make_absolute(path: &Path) -> Result<PathBuf, OpError> {
 
 /// [`make_absolute`] against the given working directory `cwd` (absolute,
 /// physical).
+///
+/// The path is rebuilt from its components, so a trailing
+/// separator or `/.` is not kept: callers check [`ends_in_separator`] first,
+/// as [`make_absolute`] does.
 pub fn make_absolute_from(path: &Path, cwd: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
@@ -108,7 +124,7 @@ pub fn make_absolute_from(path: &Path, cwd: &Path) -> PathBuf {
 /// Whether the raw bytes of `path` end in a separator or in a separator
 /// followed by `.` (design 14.6): such a path names a directory, not the
 /// file `std` would reduce it to.
-fn ends_in_separator(path: &Path) -> bool {
+pub fn ends_in_separator(path: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
     let is_sep = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
     match bytes {

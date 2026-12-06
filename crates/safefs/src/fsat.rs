@@ -87,7 +87,7 @@ use rustix::io::Errno;
 
 use crate::error::{LinkInfo, SymlinkReason};
 use crate::hook::{Hook, hook};
-use crate::mount::fd_mount_trusted;
+use crate::mount::{fd_mount_trusted, fd_on_network_fs};
 use crate::stamp::FileStamp;
 
 /// Most symbolic links one walk follows.
@@ -142,6 +142,20 @@ pub const fn untrusted_reason(uid: u32, mode: u32, mount_trusted: bool, euid: u3
 #[allow(clippy::verbose_bit_mask)] // the group and other bits, spelled as the design states them
 pub const fn made_dir_ok(uid: u32, mode: u32, euid: u32, empty: bool) -> bool {
     uid == euid && mode & 0o077 == 0 && empty
+}
+
+/// Whether a directory root just created belongs to a file system that did
+/// not apply root's ownership.
+///
+/// That is: running as root, the directory is empty and without group or
+/// other bits, but owned by another uid, and its parent is on a network
+/// file system (NFS with `root_squash` and similar; design 13.7 row 6).
+/// Only then the refusal
+/// is [`CreateError::OwnershipNotApplied`]; anywhere else a foreign owner
+/// means the directory was replaced ([`CreateError::Changed`]).
+#[allow(clippy::verbose_bit_mask)] // the group and other bits, spelled as the design states them
+pub const fn ownership_not_applied(euid: u32, uid: u32, mode: u32, empty: bool, parent_network: bool) -> bool {
+    euid == 0 && uid != euid && mode & 0o077 == 0 && empty && parent_network
 }
 
 /// Which property of a directory found at a missing name (`mkdirat` gave
@@ -752,18 +766,47 @@ pub fn make_dir(parent: &Dir, name: &OsStr) -> io::Result<bool> {
 /// `O_PATH` descriptor on Linux) cannot be proven ours and fails the same
 /// way (design 13.6 item 2).
 pub fn open_made_dir(parent: &Dir, name: &OsStr, euid: u32) -> Result<Dir, OpenError> {
-    let dir = open_dir_nofollow(parent, name, euid)?;
+    verify_made_dir(parent, name, euid).map_err(|e| match e {
+        MadeDirError::Changed | MadeDirError::ForeignOwner => OpenError::Changed,
+        MadeDirError::Io(e) => OpenError::Io(e),
+    })
+}
+
+/// Why [`verify_made_dir`] did not accept a directory.
+enum MadeDirError {
+    /// Not the directory this process created.
+    Changed,
+    /// Empty and without group or other bits, as created, but owned by
+    /// another uid: for root, possibly a file system that did not apply its
+    /// ownership ([`ownership_not_applied`]).
+    ForeignOwner,
+    /// Any other error.
+    Io(io::Error),
+}
+
+/// [`open_made_dir`], telling a foreign owner on an otherwise unchanged
+/// directory apart (design 13.7 row 6).
+fn verify_made_dir(parent: &Dir, name: &OsStr, euid: u32) -> Result<Dir, MadeDirError> {
+    let dir = open_dir_nofollow(parent, name, euid).map_err(|e| match e {
+        OpenError::Changed => MadeDirError::Changed,
+        OpenError::Io(e) => MadeDirError::Io(e),
+    })?;
     let empty = dir_is_empty(&dir).unwrap_or(false);
     if !made_dir_ok(dir.uid(), dir.mode(), euid, empty) {
-        return Err(OpenError::Changed);
+        // The network check is the caller's: it needs the parent.
+        return Err(if ownership_not_applied(euid, dir.uid(), dir.mode(), empty, true) {
+            MadeDirError::ForeignOwner
+        } else {
+            MadeDirError::Changed
+        });
     }
     if dir.mode() & 0o777 == 0o700 {
         return Ok(dir);
     }
     if rustix::fs::fchmod(&dir, Mode::RWXU).is_err() {
-        return Err(OpenError::Changed);
+        return Err(MadeDirError::Changed);
     }
-    Dir::from_file(dir.file, euid).map_err(OpenError::Io)
+    Dir::from_file(dir.file, euid).map_err(MadeDirError::Io)
 }
 
 /// Whether the directory holds nothing but `.` and `..`.
@@ -783,19 +826,38 @@ fn dir_is_empty(dir: &Dir) -> io::Result<bool> {
 pub struct CreatePolicy<'a> {
     euid: u32,
     owner: u32,
+    chown: Option<(u32, u32)>,
     denies_identity: &'a dyn Fn(FileId) -> bool,
 }
 
 impl<'a> CreatePolicy<'a> {
-    /// Directories are created by `euid` and owned by it (batch 1e-2: no
-    /// owner change yet). `denies_identity` says whether a directory
-    /// identity is a location the caller refuses (its deny list).
+    /// Directories are created by `euid` and stay owned by it.
+    /// `denies_identity` says whether a directory identity is a location the
+    /// caller refuses (its deny list).
     pub const fn new(euid: u32, denies_identity: &'a dyn Fn(FileId) -> bool) -> Self {
         Self {
             euid,
             owner: euid,
+            chown: None,
             denies_identity,
         }
+    }
+
+    /// Give every directory this call creates the owner `uid` and group
+    /// `gid` (`fchown` on its descriptor after it was verified), and accept
+    /// a directory found at a missing name only when it is owned by `uid`
+    /// (design 13.4 check 3 with the planned owner; 4.2).
+    #[must_use]
+    pub const fn with_owner(mut self, uid: u32, gid: u32) -> Self {
+        self.owner = uid;
+        self.chown = Some((uid, gid));
+        self
+    }
+
+    /// The owner a directory this call creates ends up with, which is also
+    /// the owner a directory found at a missing name must have.
+    pub const fn owner(&self) -> u32 {
+        self.owner
     }
 }
 
@@ -834,6 +896,12 @@ pub enum CreateError {
     /// created: replaced, a link, or a directory found at the name that does
     /// not pass the checks of design 13.4. It is left as it is.
     Changed { at: PathBuf },
+    /// Running as root, the file system did not apply the owner this call
+    /// asked for: a directory it created is owned by another uid on a
+    /// network file system (left in place, it cannot be proven ours), or
+    /// `fchown` of a created directory failed with `EPERM` or `EINVAL`
+    /// (removed again). `at` is that directory (design 13.7 row 6).
+    OwnershipNotApplied { at: PathBuf },
     /// Any other error.
     Io { at: PathBuf, source: io::Error },
 }
@@ -842,6 +910,11 @@ impl fmt::Display for CreateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Changed { at } => write!(f, "directory changed while it was being created: {}", at.display()),
+            Self::OwnershipNotApplied { at } => write!(
+                f,
+                "the file system did not apply the requested owner to a created directory: {}",
+                at.display()
+            ),
             Self::Io { at, source } => write!(f, "{}: {source}", at.display()),
         }
     }
@@ -851,9 +924,19 @@ impl std::error::Error for CreateError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Changed { .. } => None,
+            Self::Changed { .. } | Self::OwnershipNotApplied { .. } => None,
         }
     }
+}
+
+/// Whether an error from `fchown` or `fchmod` means the file system refused
+/// to apply the owner or mode (`EPERM`, `EINVAL`: NFS `root_squash`, FAT,
+/// some SMB servers; design 4.2, 13.7 row 6).
+pub fn ownership_refused(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error().map(Errno::from_raw_os_error),
+        Some(Errno::PERM | Errno::INVAL)
+    )
 }
 
 /// Create the `missing` directories below `deepest` (physical path
@@ -861,11 +944,13 @@ impl std::error::Error for CreateError {
 /// (design 13.3 item 4).
 ///
 /// For each name: `mkdirat` mode `0700`; a directory this call created is
-/// verified with [`open_made_dir`]; a directory found at the name (`EEXIST`)
-/// is opened without following a link and accepted only when it passes
+/// verified with [`open_made_dir`] and, when the policy names an owner
+/// ([`CreatePolicy::with_owner`]), given that owner and group with `fchown`
+/// on its descriptor; a directory found at the name (`EEXIST`) is opened
+/// without following a link and accepted only when it passes
 /// [`accepted_dir_check`] with the policy's owner and deny predicate, and is
-/// never recorded as ours. On any failure the levels created so far are
-/// removed ([`Created::cleanup`]) before the error is returned.
+/// never recorded as ours nor changed. On any failure the levels created so
+/// far are removed ([`Created::cleanup`]) before the error is returned.
 pub fn create_missing_dirs(
     deepest: Dir,
     physical: &Path,
@@ -898,8 +983,35 @@ pub fn create_missing_dirs(
                 return Err(e);
             }
         }
+        if let (Some((uid, gid)), Some(Level { ours: true, .. })) = (policy.chown, created.levels.last())
+            && let Err(e) = give_owner(&mut created.dir, uid, gid, policy.euid)
+        {
+            {
+                let at = created.physical.clone();
+                created.cleanup(None);
+                return Err(if ownership_refused(&e) {
+                    tracing::warn!(path = ?at, error = %e, "created directory: the file system refused the owner");
+                    CreateError::OwnershipNotApplied { at }
+                } else {
+                    CreateError::Io { at, source: e }
+                });
+            }
+        }
     }
     Ok(created)
+}
+
+/// `fchown` of a directory this call created and verified, then its facts
+/// taken again from `fstat`.
+fn give_owner(dir: &mut Dir, uid: u32, gid: u32, euid: u32) -> io::Result<()> {
+    rustix::fs::fchown(
+        &*dir,
+        Some(rustix::fs::Uid::from_raw(uid)),
+        Some(rustix::fs::Gid::from_raw(gid)),
+    )?;
+    let file = dir.file.try_clone()?;
+    *dir = Dir::from_file(file, euid)?;
+    Ok(())
 }
 
 fn create_level(
@@ -921,10 +1033,19 @@ fn create_level(
     let made = make_dir(parent, name).map_err(io)?;
     hook(Hook::AfterMkdir(index)).map_err(io)?;
     if made {
-        return match open_made_dir(parent, name, policy.euid) {
+        return match verify_made_dir(parent, name, policy.euid) {
             Ok(dir) => Ok((dir, true)),
-            Err(OpenError::Changed) => Err(changed("replaced between mkdirat and open")),
-            Err(OpenError::Io(e)) => Err(io(e)),
+            Err(MadeDirError::ForeignOwner) if fd_on_network_fs(parent) => {
+                tracing::warn!(
+                    path = ?at,
+                    "created directory is owned by another user on a network file system (root_squash?); left in place"
+                );
+                Err(CreateError::OwnershipNotApplied { at: at.to_path_buf() })
+            }
+            Err(MadeDirError::Changed | MadeDirError::ForeignOwner) => {
+                Err(changed("replaced between mkdirat and open"))
+            }
+            Err(MadeDirError::Io(e)) => Err(io(e)),
         };
     }
     let dir = match open_existing_dir(parent, name, policy.euid) {
@@ -1071,7 +1192,7 @@ const fn kind_of(stat: &Stat) -> EntryKind {
 /// [`LinkInfo`] for the link `name` in `dir` (physical path `dir_path`),
 /// when it can be read consistently; `resolved` is the target applied to
 /// `dir_path`.
-pub(crate) fn link_info_at(dir: &Dir, dir_path: &Path, name: &OsStr) -> Option<LinkInfo> {
+pub fn link_info_at(dir: &Dir, dir_path: &Path, name: &OsStr) -> Option<LinkInfo> {
     let first = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
     if kind_of(&first) != EntryKind::Symlink {
         return None;
@@ -1140,6 +1261,20 @@ pub fn remove_dir_if_same(parent: &Dir, name: &OsStr, held: &Dir) -> io::Result<
 /// `renameat(dir, from, dir, to)`: both names in the same held directory.
 pub fn rename_within(dir: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
     rustix::fs::renameat(dir, from, dir, to).map_err(io::Error::from)
+}
+
+/// `linkat(dir, from, dir, to, 0)`: a second name `to` for the entry `from`,
+/// both in the same held directory, without following a link at `from`.
+/// `AlreadyExists` when `to` is taken by anything.
+pub fn link_within(dir: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    rustix::fs::linkat(dir, from, dir, to, AtFlags::empty()).map_err(io::Error::from)
+}
+
+/// Set the extended attribute `name` to `value` on an open file
+/// (`fsetxattr`; design 4.2, `com.apple.quarantine` on restored files).
+#[cfg(target_os = "macos")]
+pub fn set_xattr(file: &File, name: &str, value: &[u8]) -> io::Result<()> {
+    rustix::fs::fsetxattr(file, name, value, rustix::fs::XattrFlags::empty()).map_err(io::Error::from)
 }
 
 /// `fsync` of a directory through a descriptor opened relative to it (works

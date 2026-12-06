@@ -26,8 +26,11 @@ pub mod vault;
 
 pub use prx_sd_safefs::FileStamp;
 pub use restore::{batch_delete, batch_restore, cleanup_expired};
-pub use target::{RestoreDenied, RestoreOptions, RestoreReport};
+pub use target::{
+    DirConfirmation, OwnerChangeConfirmation, OwnerChangeReason, RestoreDenied, RestoreOptions, RestoreReport,
+    RestoreStage, RestoreTo, final_mode, suggestion_allowed,
+};
 pub use vault::{
-    AddOptions, AddReport, META_FORMAT_VERSION, Quarantine, QuarantineDenied, QuarantineId, QuarantineMeta,
+    AddOptions, AddReport, AddStage, META_FORMAT_VERSION, Quarantine, QuarantineDenied, QuarantineId, QuarantineMeta,
     QuarantineStats, SourceAttributes,
 };

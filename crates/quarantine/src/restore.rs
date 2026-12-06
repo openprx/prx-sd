@@ -1,24 +1,21 @@
 use anyhow::Result;
 use chrono::Utc;
 
+use crate::target::{RestoreOptions, RestoreTo};
 use crate::vault::{Quarantine, QuarantineId};
 
 /// Restore multiple quarantined files to their original paths.
 ///
-/// Each file is restored independently; failures for one file do not
-/// prevent restoration of the others. Returns one `Result` per ID.
+/// Each file is restored independently with [`RestoreTo::Original`] and
+/// default options (so as root from a vault that is not root's every one is
+/// refused, design 4.3 rule 1); failures for one file do not prevent
+/// restoration of the others. Returns one `Result` per ID.
 pub fn batch_restore(quarantine: &Quarantine, ids: &[QuarantineId]) -> Vec<Result<()>> {
     ids.iter()
         .map(|id| {
-            // Load metadata to determine original path.
-            let entries = quarantine.list()?;
-            let meta = entries
-                .iter()
-                .find(|(entry_id, _)| entry_id == id)
-                .map(|(_, m)| m.clone())
-                .ok_or_else(|| anyhow::anyhow!("quarantine entry not found: {id}"))?;
-
-            quarantine.restore(*id, &meta.original_path)
+            quarantine
+                .restore_with_options(*id, RestoreTo::Original, RestoreOptions::default())
+                .map(|_| ())
         })
         .collect()
 }
