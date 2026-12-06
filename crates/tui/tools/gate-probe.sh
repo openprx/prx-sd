@@ -16,11 +16,20 @@
 # probe is missed, mixed or unknown, an entry has no probe, or a finding is
 # stray; 2 the probe does not compile, a configured path does not resolve, or
 # clippy reported nothing from the probe file. Run from the repository root.
+#
+# The parsing below expects clippy's plain short format, whatever the
+# environment: CI sets CARGO_TERM_COLOR=always, which wraps "error" in
+# colour codes, and RUSTFLAGS=-D warnings, which turns warnings into errors
+# (both levels are matched). Colour is turned off, any colour code that is
+# still printed is removed, and the C locale fixes the text tools.
 set -euo pipefail
+export CARGO_TERM_COLOR=never LC_ALL=C
+unset CLICOLOR_FORCE
 
 probe_file=crates/tui/src/gate_probe.rs
 config=crates/tui/clippy.toml
-out=$(cargo clippy -p prx-sd-tui --lib --message-format=short -- --cfg gate_probe 2>&1 || true)
+out=$(cargo clippy --color never -p prx-sd-tui --lib --message-format=short -- --cfg gate_probe 2>&1 || true)
+out=$(printf '%s\n' "$out" | sed -E $'s/\x1b\\[[0-9;]*m//g')
 
 if printf '%s\n' "$out" | grep -q 'does not refer to'; then
     printf '%s\n' "$out" | grep 'does not refer to' >&2
