@@ -1535,12 +1535,16 @@ fn orphaned_files_counted_and_removed() {
     .unwrap();
     let dir_id = QuarantineId::new_v4();
     fs::create_dir(vault_dir.join(format!("{dir_id}.enc"))).unwrap();
+    // Counted exactly as removed (audit 1e-3 F-4): the link and the
+    // directory are neither.
+    assert_eq!(v.stats().unwrap().orphaned_files, 1);
+    assert_eq!(v.orphaned_files().unwrap(), vec![orphan]);
+    assert_eq!(v.delete_orphaned_files().unwrap(), 1);
     assert_eq!(
         v.stats().unwrap().orphaned_files,
-        3,
-        "link and directory names count, but are not removed"
+        0,
+        "nothing the note promises is left"
     );
-    assert_eq!(v.delete_orphaned_files().unwrap(), 1);
     assert!(!vault_dir.join(format!("{orphan}.enc")).exists());
     assert!(vault_dir.join(format!("{kept}.enc")).exists());
     assert!(vault_dir.join("notes.enc").exists());

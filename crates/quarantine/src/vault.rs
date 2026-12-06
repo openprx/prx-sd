@@ -106,8 +106,9 @@ pub struct QuarantineStats {
     pub count: usize,
     /// Total size of all original files (before encryption).
     pub total_size: u64,
-    /// Encrypted files without metadata (`<uuid>.enc` left by a crash
-    /// between the two writes of an add; design 15.4).
+    /// Encrypted files without metadata (regular `<uuid>.enc` files left by
+    /// a crash between the two writes of an add, as removed by
+    /// [`Quarantine::delete_orphaned_files`]; design 15.4).
     #[serde(default)]
     pub orphaned_files: u64,
 }
@@ -896,20 +897,21 @@ impl Quarantine {
         })
     }
 
-    /// Encrypted entry files without metadata (design 15.4): names in the
-    /// vault directory, read through its descriptor, that are a canonical
-    /// UUID followed by `.enc` and have no `meta/<uuid>.json`. Left by a
-    /// crash between the two writes of an add; nothing removes them
-    /// automatically.
+    /// Encrypted entry files without metadata (design 15.4): regular files
+    /// in the vault directory, read and inspected through its descriptor,
+    /// whose name is a canonical UUID followed by `.enc` and that have no
+    /// `meta/<uuid>.json`. Left by a crash between the two writes of an add;
+    /// nothing removes them automatically. Exactly what
+    /// [`Self::delete_orphaned_files`] removes (a link or a directory with
+    /// such a name is neither counted nor removed; audit 1e-3 F-4).
     pub fn orphaned_files(&self) -> Result<Vec<QuarantineId>> {
         let with_meta: std::collections::HashSet<String> = self.store.meta_names()?.into_iter().collect();
-        let mut orphans: Vec<QuarantineId> = self
-            .store
-            .vault_names()?
-            .iter()
-            .filter_map(|name| enc_entry_id(name))
-            .filter(|id| !with_meta.contains(&format!("{id}.json")))
-            .collect();
+        let mut orphans = Vec::new();
+        for id in self.store.vault_names()?.iter().filter_map(|name| enc_entry_id(name)) {
+            if !with_meta.contains(&format!("{id}.json")) && self.store.is_regular(Area::Vault, &format!("{id}.enc"))? {
+                orphans.push(id);
+            }
+        }
         orphans.sort_unstable();
         Ok(orphans)
     }

@@ -335,6 +335,15 @@ impl Store {
         Ok(names.into_iter().filter_map(|n| n.into_string().ok()).collect())
     }
 
+    /// Whether `name` in `area` is a regular file, inspected without
+    /// following a link, relative to the held directory.
+    pub fn is_regular(&self, area: Area, name: &str) -> Result<bool> {
+        let name = OsString::from(name);
+        let facts = fsat::entry_facts(self.dir(area), &name)
+            .with_context(|| format!("failed to inspect: {}", self.shown(area, &name).display()))?;
+        Ok(facts.is_some_and(|f| f.kind == EntryKind::RegularFile))
+    }
+
     /// Unlink `name` in `area` only when it is a regular file (inspected
     /// without following a link, relative to the held directory). Returns
     /// whether it was removed; a missing name, a link or another type is

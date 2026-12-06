@@ -161,6 +161,17 @@ impl Store {
         names_in(&self.path)
     }
 
+    /// Whether `name` in `area` is a regular file (not followed when it is
+    /// a link).
+    pub fn is_regular(&self, area: Area, name: &str) -> Result<bool> {
+        let path = self.file(area, name);
+        match fs::symlink_metadata(&path) {
+            Ok(m) => Ok(m.is_file()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("failed to inspect: {}", path.display()))),
+        }
+    }
+
     /// Remove `name` in `area` only when it is a regular file (not followed
     /// when it is a link). Returns whether it was removed.
     pub fn remove_regular(&self, area: Area, name: &str) -> Result<bool> {
