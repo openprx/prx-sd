@@ -311,6 +311,10 @@ SyslogIdentifier=prx-sd
 # Security hardening
 ProtectSystem=strict
 ReadWritePaths=${DATA_DIR} /tmp /var/tmp
+# Status socket of the service (/run/prx-sd/status.sock): ProtectSystem=strict
+# makes /run read-only, so systemd creates the directory, owned by root.
+RuntimeDirectory=prx-sd
+RuntimeDirectoryMode=0755
 ProtectHome=read-only
 NoNewPrivileges=false
 PrivateTmp=false

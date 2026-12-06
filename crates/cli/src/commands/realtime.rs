@@ -25,6 +25,32 @@ pub(super) const HEARTBEAT_TICK: std::time::Duration = std::time::Duration::from
 /// logged and protection continues without it. The caller stamps the
 /// returned heartbeat from its event loop and drops the beacon on shutdown,
 /// which removes the socket.
+/// Resolves on Ctrl+C or SIGINT, and on Unix also on SIGTERM (the signal a
+/// service manager stops a service with), so that both take the same
+/// shutdown path: the status socket is removed and the PID file deleted.
+/// Create it once, before the event loop, so no signal between two loop
+/// iterations is missed.
+pub(super) async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal as unix_signal};
+        match unix_signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                return;
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot listen for SIGTERM; only Ctrl+C stops the monitor"),
+        }
+    }
+    if let Err(e) = signal::ctrl_c().await {
+        tracing::error!(error = %e, "cannot listen for Ctrl+C");
+        std::future::pending::<()>().await;
+    }
+}
+
 pub(super) async fn start_beacon(
     data_dir: &Path,
     watching: usize,
@@ -278,6 +304,8 @@ pub async fn run(
 
     let (heartbeat, beacon) = start_beacon(data_dir, paths.len(), BeaconBackend::Notify).await;
     let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_TICK);
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
 
     println!(
         "\n{} Monitoring active. Press {} to stop.\n",
@@ -412,7 +440,7 @@ pub async fn run(
                 }
             }
             _ = heartbeat_tick.tick() => {}
-            _ = signal::ctrl_c() => {
+            () = &mut shutdown => {
                 println!("\n{} Shutting down monitor...", ">>>".yellow().bold());
                 break;
             }
@@ -478,6 +506,8 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
 
     let (heartbeat, beacon) = start_beacon(data_dir, paths.len(), BeaconBackend::Fanotify).await;
     let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_TICK);
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
 
     // Drain events from the fanotify receiver.
     let rx = monitor.event_receiver_mut();
@@ -523,7 +553,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
                 }
             }
             _ = heartbeat_tick.tick() => {}
-            _ = signal::ctrl_c() => {
+            () = &mut shutdown => {
                 println!("\n{} Shutting down fanotify monitor...", ">>>".yellow().bold());
                 break;
             }
@@ -604,6 +634,8 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
     // The eBPF pipeline watches the whole system, not a list of paths.
     let (heartbeat, beacon) = start_beacon(data_dir, 0, BeaconBackend::Ebpf).await;
     let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_TICK);
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
 
     // Stream events + alerts until Ctrl+C.
     let result: Result<()> = async {
@@ -636,7 +668,7 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
                     }
                 }
                 _ = heartbeat_tick.tick() => {}
-                _ = signal::ctrl_c() => {
+                () = &mut shutdown => {
                     println!("\n{} Shutting down eBPF monitor...", ">>>".yellow().bold());
                     break;
                 }

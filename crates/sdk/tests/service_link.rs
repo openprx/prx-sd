@@ -530,25 +530,83 @@ async fn health_warns_other_data_dir_for_verified_service() {
 #[cfg(target_os = "linux")]
 const CHILD_ENV: &str = "PRXSD_BEACON_PROBE_CHILD";
 
-/// Root container only (`podman run --rm --user 0:0`, worktree read-only,
-/// target directory and `TMPDIR` inside the container): the real `sd
-/// monitor` as root on a temporary data directory, then the probe of the
-/// system location as root and, through `setpriv`, as `nobody`.
+/// Kills and reaps a child process on every exit path, so that a failing
+/// assertion never leaves `sd` running (and holding the output pipe open).
+#[cfg(target_os = "linux")]
+struct Reaped(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Wait for the child to exit, at most `limit`.
+#[cfg(target_os = "linux")]
+fn wait_with_deadline(child: &mut Reaped, limit: Duration, what: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "{what} did not exit within {limit:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The last lines of a log file, for failure messages.
+#[cfg(target_os = "linux")]
+fn log_tail(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines
+        .iter()
+        .skip(lines.len().saturating_sub(40))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Root container only: the real `sd monitor` as root on a temporary data
+/// directory, then the probe of the system location as root and, through
+/// `setpriv`, as `nobody`; finally SIGTERM, which must take the shutdown
+/// path and remove the socket.
 ///
-/// Needs the `sd` binary: `PRXSD_SD_BIN`, or `sd` in the target directory
-/// (`cargo build -p sd` first). The test binary and the temporary directory
-/// must be readable and executable by `nobody`.
+/// Prerequisites:
+/// - a Linux container run as root (`podman run --rm --user 0:0`), with the
+///   worktree read-only and the target directory and `TMPDIR` inside the
+///   container; `--cap-add SYS_ADMIN` lets `sd monitor` use fanotify, without
+///   it the monitor falls back to notify (both are accepted);
+/// - nothing else serving `/run/prx-sd/status.sock`;
+/// - the `sd` binary: `PRXSD_SD_BIN`, or `debug/sd` in the target directory
+///   (`cargo build -p sd` first);
+/// - `setpriv` (util-linux) on `PATH`;
+/// - the test binary, its directories and `TMPDIR` readable and searchable by
+///   `nobody` (uid and gid 65534), since the second probe re-runs this test
+///   binary as `nobody`.
+///
+/// Every wait has a deadline and `sd` is killed on every exit path; its
+/// stderr goes to `sd.log` in the temporary directory and is quoted in
+/// failure messages.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "needs root and the sd binary: run in the root container"]
 async fn root_beacon_verified_for_root_and_nobody() {
+    use std::io::Write as _;
+
     if let Some(data) = std::env::var_os(CHILD_ENV) {
         // The child: probe as whoever this is and report.
         let found = system_service(Path::new(&data), ServiceLink::system()).await;
-        println!("SYSTEM_SERVICE={}", serde_json::to_string(&found).unwrap());
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "SYSTEM_SERVICE={}", serde_json::to_string(&found).unwrap()).unwrap();
+        out.flush().unwrap();
         return;
     }
     assert!(nix::unistd::geteuid().is_root(), "run as root");
+    let socket = ServiceLink::system().socket_path();
+    assert!(!socket.exists(), "{} already exists", socket.display());
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -559,22 +617,30 @@ async fn root_beacon_verified_for_root_and_nobody() {
         std::fs::create_dir(dir).unwrap();
         set_mode(dir, 0o755);
     }
+    let log = root.join("sd.log");
 
-    let mut sd = std::process::Command::new(sd_binary())
-        .arg("--data-dir")
-        .arg(&data)
-        .arg("monitor")
-        .arg(&watched)
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let sd_pid = sd.id();
+    let mut sd = Reaped(
+        std::process::Command::new(sd_binary())
+            .arg("--data-dir")
+            .arg(&data)
+            .args(["--log-level", "info", "monitor"])
+            .arg(&watched)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let sd_pid = sd.0.id();
 
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let as_root = loop {
         let found = system_service(&data, ServiceLink::system()).await;
         if matches!(found, SystemService::Verified(_)) || Instant::now() > deadline {
             break found;
+        }
+        if let Some(status) = sd.0.try_wait().unwrap() {
+            panic!("sd exited early with {status:?}:\n{}", log_tail(&log));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
@@ -584,42 +650,46 @@ async fn root_beacon_verified_for_root_and_nobody() {
             assert_eq!(proof.data_dir.as_path(), data, "{who}");
             assert!(proof.data_dir_matches, "{who}");
         }
-        other => panic!("{who}: expected Verified, got {other:?}"),
+        other => panic!("{who}: expected Verified, got {other:?}\n{}", log_tail(&log)),
     };
     check(&as_root, "root");
 
-    let child = std::process::Command::new("setpriv")
-        .args(["--reuid", "65534", "--regid", "65534", "--clear-groups"])
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "root_beacon_verified_for_root_and_nobody",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_ENV, &data)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&child.stdout);
+    let child_out = root.join("nobody.out");
+    let mut child = Reaped(
+        std::process::Command::new("setpriv")
+            .args(["--reuid", "65534", "--regid", "65534", "--clear-groups"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "root_beacon_verified_for_root_and_nobody",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, &data)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(&child_out).unwrap())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let status = wait_with_deadline(&mut child, Duration::from_secs(60), "the nobody probe");
+    let stdout = std::fs::read_to_string(&child_out).unwrap_or_default();
     let line = stdout
         .lines()
-        .find_map(|l| l.strip_prefix("SYSTEM_SERVICE="))
-        .unwrap_or_else(|| {
-            panic!(
-                "no report from the nobody probe: {stdout} {}",
-                String::from_utf8_lossy(&child.stderr)
-            )
-        });
+        // libtest may print "test <name> ... " on the same line first.
+        .find_map(|l| l.split_once("SYSTEM_SERVICE=").map(|(_, report)| report))
+        .unwrap_or_else(|| panic!("no report from the nobody probe ({status:?}): {stdout}"));
     let as_nobody: SystemService = serde_json::from_str(line).unwrap();
     check(&as_nobody, "nobody");
 
-    // The existing signal path removes the socket.
+    // SIGTERM, as a service manager stops the service, takes the shutdown
+    // path and removes the socket.
     let pid = nix::unistd::Pid::from_raw(i32::try_from(sd_pid).unwrap());
-    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
-    let status = sd.wait().unwrap();
-    assert!(status.success(), "{status:?}");
-    assert!(!ServiceLink::system().socket_path().exists());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    let status = wait_with_deadline(&mut sd, Duration::from_secs(30), "sd after SIGTERM");
+    assert!(status.success(), "{status:?}\n{}", log_tail(&log));
+    assert!(!socket.exists(), "the socket survived SIGTERM");
 }
 
 #[cfg(target_os = "linux")]

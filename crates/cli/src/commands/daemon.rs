@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use colored::Colorize;
-use tokio::signal;
 
 use prx_sd_core::{ScanConfig, ScanEngine, ThreatLevel};
 use prx_sd_realtime::event::FileEvent;
@@ -469,6 +468,8 @@ pub async fn run(
     let (heartbeat, beacon) =
         super::realtime::start_beacon(data_dir, paths.len(), prx_sd_sdk::BeaconBackend::Notify).await;
     let mut heartbeat_tick = tokio::time::interval(super::realtime::HEARTBEAT_TICK);
+    let shutdown = super::realtime::shutdown_signal();
+    tokio::pin!(shutdown);
 
     // 4. Spawn signature update task.
     let update_data_dir = data_dir.to_path_buf();
@@ -655,7 +656,7 @@ pub async fn run(
                 }
             }
             _ = heartbeat_tick.tick() => {}
-            _ = signal::ctrl_c() => {
+            () = &mut shutdown => {
                 println!("\n{} Shutting down daemon...", ">>>".yellow().bold());
                 break;
             }
