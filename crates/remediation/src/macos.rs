@@ -1,15 +1,19 @@
 //! macOS-specific remediation actions.
 //!
-//! Provides functions for killing processes, cleaning LaunchAgent/LaunchDaemon
-//! plists, login items, shell profiles, and network isolation via the pf firewall.
+//! Provides functions for killing processes, reporting `LaunchAgent` and
+//! `LaunchDaemon` plists, login items and shell profile lines that name a
+//! detected file, and network isolation via the pf firewall.
+//!
+//! The persistence functions only report (P010 decision L0-D1, see
+//! [`crate::persistence`]): nothing is written, removed, unloaded or deleted.
 
-use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
 use crate::PersistenceType;
+use crate::persistence::{PersistenceFinding, Scan, WouldRemove};
 
 /// Escape a string for safe embedding in `AppleScript` double-quoted strings.
 ///
@@ -30,248 +34,120 @@ pub fn kill_process(pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Remove `LaunchAgent` plist files that reference the given path.
+/// Report the persistence entries that name `path`; nothing is changed.
 ///
-/// Searches ~/Library/LaunchAgents/ and /Library/LaunchAgents/ for plist
-/// files containing the malicious path, unloads them via launchctl, and
-/// removes the plist files.
-/// Returns a list of removed plist file paths.
-pub fn clean_launch_agents(path: &Path) -> Result<Vec<String>> {
-    let path_str = path.to_string_lossy();
-    let mut cleaned = Vec::new();
+/// These are the entries the old cleanup would have removed: whole plists in `/Library/LaunchAgents`,
+/// `~/Library/LaunchAgents` and `/Library/LaunchDaemons`, and lines of
+/// `/etc/profile`, `/etc/bashrc`, `/etc/zshrc` and the user's `.bashrc`,
+/// `.bash_profile`, `.profile`, `.zshrc` and `.zprofile`.
+///
+/// `root` is the directory the absolute system paths are taken under (`/` in
+/// production); `home` is the user's home directory, if any.
+pub fn report_persistence(root: &Path, home: Option<&Path>, path: &Path) -> Vec<PersistenceFinding> {
+    let pattern = path.to_string_lossy();
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    let mut scan = Scan::new(&pattern);
 
-    let dirs = collect_launch_agent_dirs();
-
-    for dir in &dirs {
-        let dir_path = Path::new(dir);
-        if !dir_path.exists() {
-            continue;
+    let plist = |ptype: PersistenceType| {
+        move |name: &std::ffi::OsStr| {
+            (Path::new(name).extension().and_then(|e| e.to_str()) == Some("plist")).then(|| ptype.clone())
         }
-        if let Ok(entries) = fs::read_dir(dir_path) {
-            for entry in entries.flatten() {
-                let file_path = entry.path();
-                if file_path.extension().and_then(|e| e.to_str()) != Some("plist") {
-                    continue;
-                }
-                if let Ok(content) = fs::read_to_string(&file_path)
-                    && content.contains(path_str.as_ref())
-                {
-                    // Unload the agent
-                    let _ = Command::new("launchctl")
-                        .args(["unload", "-w"])
-                        .arg(&file_path)
-                        .output();
+    };
+    scan.files_in_dir(&at("/Library/LaunchAgents"), plist(PersistenceType::LaunchAgent));
+    if let Some(home) = home {
+        scan.files_in_dir(&home.join("Library/LaunchAgents"), plist(PersistenceType::LaunchAgent));
+    }
+    scan.files_in_dir(&at("/Library/LaunchDaemons"), plist(PersistenceType::LaunchDaemon));
 
-                    if let Err(e) = fs::remove_file(&file_path) {
-                        tracing::warn!(
-                            file = %file_path.display(),
-                            error = %e,
-                            "failed to remove LaunchAgent plist"
-                        );
-                    } else {
-                        let desc = format!("removed LaunchAgent: {}", file_path.display());
-                        tracing::info!("{}", desc);
-                        cleaned.push(desc);
-                    }
-                }
-            }
+    for file in ["/etc/profile", "/etc/bashrc", "/etc/zshrc"] {
+        scan.lines(&at(file), &PersistenceType::ShellRc);
+    }
+    if let Some(home) = home {
+        for name in [".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile"] {
+            scan.lines(&home.join(name), &PersistenceType::ShellRc);
         }
     }
 
-    Ok(cleaned)
+    scan.finish()
 }
 
-/// Remove `LaunchDaemon` plist files that reference the given path.
-///
-/// Searches /Library/LaunchDaemons/ and /System/Library/LaunchDaemons/
-/// for plist files containing the malicious path.
-/// Returns a list of removed plist file paths.
-pub fn clean_launch_daemons(path: &Path) -> Result<Vec<String>> {
+/// Report the login items whose path contains `path`, read with `osascript`.
+/// No login item is deleted.
+pub fn report_login_items(path: &Path) -> Vec<PersistenceFinding> {
     let path_str = path.to_string_lossy();
-    let mut cleaned = Vec::new();
+    let mut scan = Scan::new(&path_str);
 
-    let dirs = ["/Library/LaunchDaemons"];
-
-    for dir in &dirs {
-        let dir_path = Path::new(dir);
-        if !dir_path.exists() {
-            continue;
-        }
-        if let Ok(entries) = fs::read_dir(dir_path) {
-            for entry in entries.flatten() {
-                let file_path = entry.path();
-                if file_path.extension().and_then(|e| e.to_str()) != Some("plist") {
-                    continue;
-                }
-                if let Ok(content) = fs::read_to_string(&file_path)
-                    && content.contains(path_str.as_ref())
-                {
-                    // Unload the daemon
-                    let _ = Command::new("launchctl")
-                        .args(["unload", "-w"])
-                        .arg(&file_path)
-                        .output();
-
-                    if let Err(e) = fs::remove_file(&file_path) {
-                        tracing::warn!(
-                            file = %file_path.display(),
-                            error = %e,
-                            "failed to remove LaunchDaemon plist"
-                        );
-                    } else {
-                        let desc = format!("removed LaunchDaemon: {}", file_path.display());
-                        tracing::info!("{}", desc);
-                        cleaned.push(desc);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(cleaned)
-}
-
-/// Remove login items that reference the given path.
-///
-/// Uses `osascript` to list and remove login items referencing the path.
-/// Returns a list of removed items.
-pub fn clean_login_items(path: &Path) -> Result<Vec<String>> {
-    let path_str = path.to_string_lossy();
-    let mut cleaned = Vec::new();
-
-    // List login items via osascript
-    let output = Command::new("osascript")
+    let output = match Command::new("osascript")
         .args([
             "-e",
             "tell application \"System Events\" to get the name of every login item",
         ])
-        .output();
-
-    let output = match output {
+        .output()
+    {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!("failed to list login items: {}", e);
-            return Ok(cleaned);
+            return Vec::new();
         }
     };
+    if !output.status.success() || path_str.is_empty() {
+        return Vec::new();
+    }
 
-    if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // Items are comma-separated
-        for item_name in stdout.split(',') {
-            let item_name = item_name.trim();
-            if item_name.is_empty() {
-                continue;
-            }
-            // Check if this item references the malicious path
-            // by getting its path property.
-            // Escape item_name to prevent AppleScript injection.
-            let safe_name = escape_applescript(item_name);
-            let check_script =
-                format!("tell application \"System Events\" to get the path of login item \"{safe_name}\"");
-            let check_output = Command::new("osascript").args(["-e", &check_script]).output();
-
-            if let Ok(co) = check_output {
-                let item_path = String::from_utf8_lossy(&co.stdout).trim().to_string();
-                if item_path.contains(path_str.as_ref()) {
-                    let delete_script =
-                        format!("tell application \"System Events\" to delete login item \"{safe_name}\"");
-                    let _ = Command::new("osascript").args(["-e", &delete_script]).output();
-                    let desc = format!("removed login item: {item_name}");
-                    tracing::info!("{}", desc);
-                    cleaned.push(desc);
-                }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Items are comma-separated.
+    for item_name in stdout.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        // Escape item_name to prevent AppleScript injection.
+        let safe_name = escape_applescript(item_name);
+        let check_script = format!("tell application \"System Events\" to get the path of login item \"{safe_name}\"");
+        if let Ok(co) = Command::new("osascript").args(["-e", &check_script]).output() {
+            let item_path = String::from_utf8_lossy(&co.stdout).trim().to_string();
+            if item_path.contains(path_str.as_ref()) {
+                scan.push(PersistenceFinding {
+                    persistence_type: PersistenceType::LoginItem,
+                    would_remove: WouldRemove::LoginItem {
+                        name: item_name.to_string(),
+                        path: item_path,
+                    },
+                });
             }
         }
     }
 
-    Ok(cleaned)
+    scan.finish()
 }
 
-/// Clean shell profiles on macOS.
+/// Network isolation via pf firewall: loads a restrictive ruleset that
+/// blocks all traffic except loopback and outgoing TCP connections it keeps
+/// state for.
 ///
-/// Scans common shell configuration files for lines referencing the malicious path.
-/// Returns a list of removed entries.
-pub fn clean_shell_profiles(path: &Path) -> Result<Vec<String>> {
-    let path_str = path.to_string_lossy();
-    let mut cleaned = Vec::new();
-
-    // System-wide profiles
-    let system_files = ["/etc/profile", "/etc/bashrc", "/etc/zshrc"];
-
-    for sf in &system_files {
-        let sf_path = Path::new(sf);
-        if sf_path.exists()
-            && let Ok(content) = fs::read_to_string(sf_path)
-        {
-            let (new_content, removed) = remove_matching_lines(&content, &path_str);
-            if !removed.is_empty() {
-                if let Err(e) = fs::write(sf_path, new_content) {
-                    tracing::warn!(file = *sf, error = %e, "failed to clean shell profile");
-                } else {
-                    cleaned.extend(removed);
-                }
-            }
-        }
-    }
-
-    // User profiles
-    if let Ok(home) = std::env::var("HOME") {
-        let user_files = [".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile"];
-        for uf in &user_files {
-            let uf_path = Path::new(&home).join(uf);
-            if uf_path.exists()
-                && let Ok(content) = fs::read_to_string(&uf_path)
-            {
-                let (new_content, removed) = remove_matching_lines(&content, &path_str);
-                if !removed.is_empty() {
-                    if let Err(e) = fs::write(&uf_path, new_content) {
-                        tracing::warn!(
-                            file = %uf_path.display(),
-                            error = %e,
-                            "failed to clean user profile"
-                        );
-                    } else {
-                        cleaned.extend(removed);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(cleaned)
-}
-
-/// Network isolation via pf firewall.
-///
-/// Saves the current pf rules, then activates a restrictive ruleset
-/// that blocks all traffic except loopback and established connections.
+/// The ruleset is passed to `pfctl` on standard input, and the current rules
+/// are not saved: both used to be fixed files under `/tmp`, which any local
+/// user could plant or redirect, and the backup was loaded back as root on
+/// restore (P010 decision L0-D1). The system ruleset is restored with
+/// `pfctl -f /etc/pf.conf`.
 pub fn isolate_network_pf() -> Result<()> {
-    // Save current pf rules
-    let output = Command::new("pfctl")
-        .args(["-sr"])
-        .output()
-        .context("failed to run pfctl -sr")?;
+    tracing::warn!("isolating the network; the current pf rules are not saved by prx-sd");
 
-    if output.status.success() {
-        fs::write("/tmp/prx-sd-pf-backup.rules", &output.stdout).context("failed to save pf backup")?;
-        tracing::info!("saved pf rules to /tmp/prx-sd-pf-backup.rules");
-    }
-
-    // Write isolation rules
     let isolation_rules = "# prx-sd network isolation\n\
         block all\n\
         pass on lo0 all\n\
         pass out proto tcp from any to any flags S/SA keep state\n";
 
-    fs::write("/tmp/prx-sd-pf-isolation.rules", isolation_rules).context("failed to write pf isolation rules")?;
-
-    // Load isolation rules
-    let result = Command::new("pfctl")
-        .args(["-f", "/tmp/prx-sd-pf-isolation.rules"])
-        .output()
-        .context("failed to load pf isolation rules")?;
-
+    let mut child = Command::new("pfctl")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to run pfctl")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(isolation_rules.as_bytes())
+            .context("failed to write pf isolation rules to pfctl")?;
+    }
+    let result = child.wait_with_output().context("failed to load pf isolation rules")?;
     if !result.status.success() {
         let stderr = String::from_utf8_lossy(&result.stderr);
         anyhow::bail!("pfctl -f failed: {stderr}");
@@ -284,114 +160,67 @@ pub fn isolate_network_pf() -> Result<()> {
     Ok(())
 }
 
-/// Restore network rules from the backup saved during isolation.
-pub fn restore_network_pf() -> Result<()> {
-    let backup_path = Path::new("/tmp/prx-sd-pf-backup.rules");
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::persistence::test_support::{snapshot, write};
 
-    if backup_path.exists() {
-        let result = Command::new("pfctl")
-            .args(["-f", "/tmp/prx-sd-pf-backup.rules"])
-            .output()
-            .context("failed to restore pf rules")?;
+    const DETECTED: &str = "/Users/Shared/evil/agent";
 
-        if !result.status.success() {
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            anyhow::bail!("pfctl restore failed: {stderr}");
-        }
+    #[test]
+    fn report_lists_file_and_line_and_changes_nothing() {
+        let tree = tempfile::tempdir().expect("tempdir");
+        let root = tree.path().join("root");
+        let home = tree.path().join("home");
+        let agent = home.join("Library/LaunchAgents/com.evil.plist");
+        write(&agent, &format!("<plist>\n<string>{DETECTED}</string>\n</plist>\n"));
+        write(&root.join("Library/LaunchDaemons/com.fine.plist"), "<plist></plist>\n");
+        write(&root.join("Library/LaunchDaemons/notes.txt"), DETECTED);
+        write(&root.join("etc/zshrc"), &format!("setopt x\n{DETECTED} &\n"));
+        write(&home.join(".zprofile"), &format!("{DETECTED}\n"));
+        let before = (snapshot(&root), snapshot(&home));
 
-        fs::remove_file(backup_path).ok();
-        fs::remove_file("/tmp/prx-sd-pf-isolation.rules").ok();
-        tracing::info!("network restored from pf backup");
-    } else {
-        // No backup, just disable pf
-        let _ = Command::new("pfctl").args(["-d"]).output();
-        tracing::info!("pf disabled (no backup found)");
+        let findings = report_persistence(&root, Some(&home), Path::new(DETECTED));
+
+        assert_eq!((snapshot(&root), snapshot(&home)), before, "the report changed a file");
+        let details: Vec<String> = findings.iter().map(PersistenceFinding::detail).collect();
+        let expected = [
+            format!(
+                "reported, not changed: would remove file {} (line 2: <string>{DETECTED}</string>)",
+                agent.display()
+            ),
+            format!(
+                "reported, not changed: would remove line 2 of {}: {DETECTED} &",
+                root.join("etc/zshrc").display()
+            ),
+            format!(
+                "reported, not changed: would remove line 1 of {}: {DETECTED}",
+                home.join(".zprofile").display()
+            ),
+        ];
+        assert_eq!(details, expected);
+        assert!(matches!(findings[0].persistence_type, PersistenceType::LaunchAgent));
     }
 
-    Ok(())
-}
+    #[test]
+    fn symlink_planted_at_rc_path_is_not_followed() {
+        let tree = tempfile::tempdir().expect("tempdir");
+        let root = tree.path().join("root");
+        let home = tree.path().join("home");
+        let outside = tree.path().join("outside");
+        let target = outside.join("sudoers");
+        write(&target, &format!("keep me\n{DETECTED}\n"));
+        std::fs::create_dir_all(root.join("etc")).expect("mkdir");
+        std::fs::create_dir_all(home.join("Library/LaunchAgents")).expect("mkdir");
+        std::os::unix::fs::symlink(&target, home.join(".zshrc")).expect("symlink");
+        std::os::unix::fs::symlink(&target, root.join("etc/profile")).expect("symlink");
+        std::os::unix::fs::symlink(&target, home.join("Library/LaunchAgents/x.plist")).expect("symlink");
+        let before = (snapshot(&root), snapshot(&home), snapshot(&outside));
 
-/// Scan all macOS persistence mechanisms for references to the given path.
-///
-/// Returns a list of `(PersistenceType, detail)` tuples for each finding.
-pub fn scan_all_persistence(path: &Path) -> Vec<(PersistenceType, String)> {
-    let path_str = path.to_string_lossy();
-    let mut findings = Vec::new();
+        let findings = report_persistence(&root, Some(&home), Path::new(DETECTED));
 
-    // LaunchAgents
-    let agent_dirs = collect_launch_agent_dirs();
-    for dir in &agent_dirs {
-        scan_plist_dir(dir, &path_str, &PersistenceType::LaunchAgent, &mut findings);
+        assert!(findings.is_empty(), "a link was followed: {findings:?}");
+        assert_eq!((snapshot(&root), snapshot(&home), snapshot(&outside)), before);
     }
-
-    // LaunchDaemons
-    scan_plist_dir(
-        "/Library/LaunchDaemons",
-        &path_str,
-        &PersistenceType::LaunchDaemon,
-        &mut findings,
-    );
-
-    // Shell profiles
-    let shell_files = ["/etc/profile", "/etc/bashrc", "/etc/zshrc"];
-    for sf in &shell_files {
-        if let Ok(content) = fs::read_to_string(sf)
-            && content.contains(path_str.as_ref())
-        {
-            findings.push((PersistenceType::ShellRc, format!("found in {sf}")));
-        }
-    }
-
-    findings
-}
-
-/// Collect `LaunchAgent` directories (system and user).
-fn collect_launch_agent_dirs() -> Vec<String> {
-    let mut dirs = vec!["/Library/LaunchAgents".to_string()];
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.push(format!("{home}/Library/LaunchAgents"));
-    }
-    dirs
-}
-
-/// Scan a directory of plist files for references to the given pattern.
-fn scan_plist_dir(dir: &str, pattern: &str, ptype: &PersistenceType, findings: &mut Vec<(PersistenceType, String)>) {
-    let dir_path = Path::new(dir);
-    if !dir_path.exists() {
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(dir_path) {
-        for entry in entries.flatten() {
-            let file_path = entry.path();
-            if file_path.extension().and_then(|e| e.to_str()) != Some("plist") {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(&file_path)
-                && content.contains(pattern)
-            {
-                findings.push((ptype.clone(), format!("found in {}", file_path.display())));
-            }
-        }
-    }
-}
-
-/// Remove lines from text that contain the given pattern.
-fn remove_matching_lines(content: &str, pattern: &str) -> (String, Vec<String>) {
-    let mut kept = Vec::new();
-    let mut removed = Vec::new();
-
-    for line in content.lines() {
-        if line.contains(pattern) {
-            removed.push(line.to_string());
-        } else {
-            kept.push(line);
-        }
-    }
-
-    let mut result = kept.join("\n");
-    if content.ends_with('\n') {
-        result.push('\n');
-    }
-
-    (result, removed)
 }

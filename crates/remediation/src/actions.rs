@@ -11,8 +11,6 @@ use anyhow::{Context, Result};
 use prx_sd_quarantine::{AddOptions, FileStamp, Quarantine, QuarantineDenied};
 use prx_sd_safefs::ops::{self, Expect};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::PersistenceType;
 use crate::audit::AuditLogger;
 use crate::common::find_processes_using_file;
 use crate::policy::{ActionType, RemediationPolicy};
@@ -249,239 +247,34 @@ impl RemediationEngine {
         }
     }
 
-    /// Scan and clean persistence mechanisms referencing this file.
+    /// Report the persistence entries that reference this file. Report-only
+    /// (P010 decision L0-D1): each entry the cleanup would have removed comes
+    /// back as a `PersistenceCleaned` result that did not succeed, whose
+    /// detail names the exact file and line and starts with "reported, not
+    /// changed"; nothing is written, removed or disabled.
+    #[allow(clippy::unused_self)]
     pub fn clean_persistence(&self, path: &Path) -> Vec<RemediationResult> {
-        // Only the Linux and macOS blocks below push results.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let mut results = Vec::new();
+        {
+            let findings = report_persistence(path);
+            for finding in &findings {
+                tracing::warn!(
+                    persistence_type = ?finding.persistence_type,
+                    detail = finding.detail().as_str(),
+                    "persistence entry found"
+                );
+            }
+            findings
+                .iter()
+                .map(crate::persistence::PersistenceFinding::to_result)
+                .collect()
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let results = Vec::new();
-
-        #[cfg(target_os = "linux")]
         {
-            let findings = crate::linux::scan_all_persistence(path);
-            for (ptype, detail) in &findings {
-                tracing::info!(
-                    persistence_type = ?ptype,
-                    detail = detail.as_str(),
-                    "found persistence mechanism"
-                );
-            }
-
-            // Clean crontab
-            match crate::linux::clean_crontab(path) {
-                Ok(removed) => {
-                    for entry in removed {
-                        results.push(RemediationResult::success(RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::Crontab,
-                            detail: entry,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    results.push(RemediationResult::failure(
-                        RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::Crontab,
-                            detail: String::new(),
-                        },
-                        format!("{e}"),
-                    ));
-                }
-            }
-
-            // Clean systemd
-            match crate::linux::clean_systemd_services(path) {
-                Ok(removed) => {
-                    for entry in removed {
-                        results.push(RemediationResult::success(RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::SystemdService,
-                            detail: entry,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    results.push(RemediationResult::failure(
-                        RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::SystemdService,
-                            detail: String::new(),
-                        },
-                        format!("{e}"),
-                    ));
-                }
-            }
-
-            // Clean init scripts
-            match crate::linux::clean_init_scripts(path) {
-                Ok(removed) => {
-                    for entry in removed {
-                        results.push(RemediationResult::success(RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::InitScript,
-                            detail: entry,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    results.push(RemediationResult::failure(
-                        RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::InitScript,
-                            detail: String::new(),
-                        },
-                        format!("{e}"),
-                    ));
-                }
-            }
-
-            // Clean shell profiles
-            match crate::linux::clean_shell_profiles(path) {
-                Ok(removed) => {
-                    for entry in removed {
-                        results.push(RemediationResult::success(RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::BashProfile,
-                            detail: entry,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    results.push(RemediationResult::failure(
-                        RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::BashProfile,
-                            detail: String::new(),
-                        },
-                        format!("{e}"),
-                    ));
-                }
-            }
-
-            // Clean LD_PRELOAD
-            match crate::linux::clean_ld_preload(path) {
-                Ok(removed) => {
-                    for entry in removed {
-                        results.push(RemediationResult::success(RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::LdPreload,
-                            detail: entry,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    results.push(RemediationResult::failure(
-                        RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::LdPreload,
-                            detail: String::new(),
-                        },
-                        format!("{e}"),
-                    ));
-                }
-            }
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            let findings = crate::macos::scan_all_persistence(path);
-            for (ptype, detail) in &findings {
-                tracing::info!(
-                    persistence_type = ?ptype,
-                    detail = detail.as_str(),
-                    "found persistence mechanism"
-                );
-            }
-
-            // Clean LaunchAgents
-            match crate::macos::clean_launch_agents(path) {
-                Ok(removed) => {
-                    for entry in removed {
-                        results.push(RemediationResult::success(RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::LaunchAgent,
-                            detail: entry,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    results.push(RemediationResult::failure(
-                        RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::LaunchAgent,
-                            detail: String::new(),
-                        },
-                        format!("{e}"),
-                    ));
-                }
-            }
-
-            // Clean LaunchDaemons
-            match crate::macos::clean_launch_daemons(path) {
-                Ok(removed) => {
-                    for entry in removed {
-                        results.push(RemediationResult::success(RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::LaunchDaemon,
-                            detail: entry,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    results.push(RemediationResult::failure(
-                        RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::LaunchDaemon,
-                            detail: String::new(),
-                        },
-                        format!("{e}"),
-                    ));
-                }
-            }
-
-            // Clean login items
-            match crate::macos::clean_login_items(path) {
-                Ok(removed) => {
-                    for entry in removed {
-                        results.push(RemediationResult::success(RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::LoginItem,
-                            detail: entry,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    results.push(RemediationResult::failure(
-                        RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::LoginItem,
-                            detail: String::new(),
-                        },
-                        format!("{e}"),
-                    ));
-                }
-            }
-
-            // Clean shell profiles
-            match crate::macos::clean_shell_profiles(path) {
-                Ok(removed) => {
-                    for entry in removed {
-                        results.push(RemediationResult::success(RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::ShellRc,
-                            detail: entry,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    results.push(RemediationResult::failure(
-                        RemediationAction::PersistenceCleaned {
-                            persistence_type: PersistenceType::ShellRc,
-                            detail: String::new(),
-                        },
-                        format!("{e}"),
-                    ));
-                }
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
+            // Windows persistence reporting is not implemented.
             let _ = path;
-            // Windows persistence cleaning not yet implemented
+            Vec::new()
         }
-
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            let _ = path;
-        }
-
-        results
     }
 
     /// Block network access (emergency isolation).
@@ -516,40 +309,16 @@ impl RemediationEngine {
         }
     }
 
-    /// Restore network after isolation.
+    /// Restore network after isolation: refused (P010 decision L0-D1).
+    ///
+    /// The restore used to read a backup from a fixed file under `/tmp` and
+    /// apply it as root, so any local user who created that file first
+    /// decided root's firewall rules. Isolation no longer writes a backup,
+    /// and this call changes nothing.
+    #[allow(clippy::unused_self)]
     pub fn restore_network(&self) -> RemediationResult {
-        #[cfg(target_os = "linux")]
-        {
-            match crate::linux::restore_network_iptables() {
-                Ok(()) => RemediationResult::success(RemediationAction::ReportOnly),
-                Err(e) => {
-                    RemediationResult::failure(RemediationAction::ReportOnly, format!("network restore failed: {e}"))
-                }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            match crate::macos::restore_network_pf() {
-                Ok(()) => RemediationResult::success(RemediationAction::ReportOnly),
-                Err(e) => {
-                    RemediationResult::failure(RemediationAction::ReportOnly, format!("network restore failed: {e}"))
-                }
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            RemediationResult::failure(
-                RemediationAction::ReportOnly,
-                "Windows network restore not yet implemented".to_string(),
-            )
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            RemediationResult::failure(
-                RemediationAction::ReportOnly,
-                "network restore not supported on this platform".to_string(),
-            )
-        }
+        tracing::warn!("{NETWORK_RESTORE_REFUSED}");
+        RemediationResult::failure(RemediationAction::ReportOnly, NETWORK_RESTORE_REFUSED.to_string())
     }
 
     /// Add the file's SHA-256 hash to the local blocklist.
@@ -648,6 +417,27 @@ impl RemediationEngine {
             }
         }
     }
+}
+
+/// Why [`RemediationEngine::restore_network`] refuses.
+pub const NETWORK_RESTORE_REFUSED: &str = "network restore refused: prx-sd no longer keeps a firewall backup (it was \
+     a fixed file under /tmp that any local user could plant); nothing was changed. Restore your own saved rules \
+     as root: iptables-restore < <your saved file> on Linux, pfctl -f /etc/pf.conf on macOS";
+
+/// The persistence entries that reference `path` on this platform.
+#[cfg(target_os = "linux")]
+fn report_persistence(path: &Path) -> Vec<crate::persistence::PersistenceFinding> {
+    crate::linux::report_persistence(Path::new("/"), path)
+}
+
+/// The persistence entries that reference `path` on this platform, for the
+/// user in `HOME`.
+#[cfg(target_os = "macos")]
+fn report_persistence(path: &Path) -> Vec<crate::persistence::PersistenceFinding> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut findings = crate::macos::report_persistence(Path::new("/"), home.as_deref(), path);
+    findings.extend(crate::macos::report_login_items(path));
+    findings
 }
 
 /// Compute the SHA-256 hash of a file, returning None if the file can't be read.
@@ -1007,6 +797,55 @@ mod tests {
             hash.unwrap(),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn restore_network_refuses_and_reads_no_backup() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let engine = create_engine(dir.path());
+        let result = engine.restore_network();
+        assert!(!result.success);
+        assert!(matches!(result.action, RemediationAction::ReportOnly));
+        assert_eq!(result.error.as_deref(), Some(NETWORK_RESTORE_REFUSED));
+    }
+
+    #[test]
+    fn remediation_sources_name_no_fixed_tmp_file() {
+        // Split so that this test does not match itself.
+        let needle = concat!("/tmp", "/prx-sd");
+        for (name, source) in [
+            ("actions.rs", include_str!("actions.rs")),
+            ("linux.rs", include_str!("linux.rs")),
+            ("macos.rs", include_str!("macos.rs")),
+            ("persistence.rs", include_str!("persistence.rs")),
+        ] {
+            assert!(!source.contains(needle), "{name} names a fixed file under /tmp");
+        }
+    }
+
+    // Linux only: on macOS the action also lists login items with osascript.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clean_persistence_action_reports_and_never_counts_as_cleaned() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let quarantine = Arc::new(Quarantine::new(dir.path().join("vault")).expect("create quarantine"));
+        let policy = RemediationPolicy {
+            on_malicious: vec![crate::policy::ActionType::CleanPersistence],
+            kill_processes: false,
+            ..RemediationPolicy::default()
+        };
+        let engine = RemediationEngine::new(policy, quarantine, dir.path().join("audit")).expect("create engine");
+        // A path no persistence entry on the test host names.
+        let detected = dir.path().join("prx-sd-report-only-7c1e5b");
+        std::fs::write(&detected, b"inert").expect("write");
+        let results = engine
+            .handle_threat(&detected, None, "Test.Persistence", "malicious", "hash")
+            .await;
+        for result in &results {
+            assert!(!result.success, "{result:?}");
+            assert!(matches!(result.action, RemediationAction::PersistenceCleaned { .. }));
+        }
+        assert!(detected.exists());
     }
 
     #[test]

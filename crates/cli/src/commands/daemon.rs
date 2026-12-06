@@ -746,11 +746,10 @@ pub fn create_sd_executor(data_dir: &Path) -> Result<std::sync::Arc<dyn prx_sd_r
 }
 
 /// Concrete [`ActionExecutor`] for the `sd` CLI that uses the real scan
-/// engine, quarantine vault, and process management APIs.
+/// engine. Kill and quarantine requests are reported, not executed.
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 struct SdActionExecutor {
     scan_engine: prx_sd_core::ScanEngine,
-    data_dir: PathBuf,
 }
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -759,10 +758,7 @@ impl SdActionExecutor {
         let config = build_config(data_dir);
         let scan_engine =
             prx_sd_core::ScanEngine::new(config).context("failed to create eBPF action executor scan engine")?;
-        Ok(Self {
-            scan_engine,
-            data_dir: data_dir.to_path_buf(),
-        })
+        Ok(Self { scan_engine })
     }
 }
 
@@ -802,92 +798,29 @@ impl prx_sd_realtime::ebpf::ActionExecutor for SdActionExecutor {
         })
     }
 
+    /// Not executed (P010 decision L0-D1): a policy match carries no scan
+    /// verdict, and a bare PID can be reused by another process. Reported
+    /// only; the dispatcher does not call this either.
     async fn kill_process(&self, pid: u32) -> anyhow::Result<prx_sd_realtime::ebpf::ActionResult> {
-        use nix::sys::signal::{self, Signal};
-        use nix::unistd::Pid;
-
-        // Safety guards: refuse to kill system-critical or own process.
-        if pid == 0 {
-            return Ok(prx_sd_realtime::ebpf::ActionResult {
-                action: prx_sd_realtime::ebpf::PolicyAction::KillProcess,
-                target: pid.to_string(),
-                success: false,
-                detail: "refusing to kill PID 0 (process group broadcast)".to_string(),
-            });
-        }
-        if pid == 1 {
-            return Ok(prx_sd_realtime::ebpf::ActionResult {
-                action: prx_sd_realtime::ebpf::PolicyAction::KillProcess,
-                target: pid.to_string(),
-                success: false,
-                detail: "refusing to kill PID 1 (init/systemd)".to_string(),
-            });
-        }
-        if pid == std::process::id() {
-            return Ok(prx_sd_realtime::ebpf::ActionResult {
-                action: prx_sd_realtime::ebpf::PolicyAction::KillProcess,
-                target: pid.to_string(),
-                success: false,
-                detail: "refusing to kill own PID".to_string(),
-            });
-        }
-        // Verify the process comm matches the event (basic TOCTOU mitigation).
-        let proc_comm_path = format!("/proc/{pid}/comm");
-        if std::fs::read_to_string(&proc_comm_path).is_err() {
-            return Ok(prx_sd_realtime::ebpf::ActionResult {
-                action: prx_sd_realtime::ebpf::PolicyAction::KillProcess,
-                target: pid.to_string(),
-                success: false,
-                detail: format!("PID {pid} no longer exists, skipping kill"),
-            });
-        }
-
-        let nix_pid = Pid::from_raw(i32::try_from(pid).map_err(|_| anyhow::anyhow!("PID {pid} out of i32 range"))?);
-        match signal::kill(nix_pid, Signal::SIGKILL) {
-            Ok(()) => {
-                tracing::warn!(pid, "killed process via policy action");
-                Ok(prx_sd_realtime::ebpf::ActionResult {
-                    action: prx_sd_realtime::ebpf::PolicyAction::KillProcess,
-                    target: pid.to_string(),
-                    success: true,
-                    detail: format!("sent SIGKILL to PID {pid}"),
-                })
-            }
-            Err(e) => Ok(prx_sd_realtime::ebpf::ActionResult {
-                action: prx_sd_realtime::ebpf::PolicyAction::KillProcess,
-                target: pid.to_string(),
-                success: false,
-                detail: format!("kill failed: {e}"),
-            }),
-        }
+        tracing::warn!(pid, "{}", prx_sd_realtime::ebpf::AUTOMATIC_ACTION_DISABLED);
+        Ok(prx_sd_realtime::ebpf::not_executed(
+            prx_sd_realtime::ebpf::PolicyAction::KillProcess,
+            pid.to_string(),
+        ))
     }
 
+    /// Not executed (P010 decision L0-D1): the policy matched a path, not a
+    /// scan verdict. Reported only; the dispatcher does not call this either.
     async fn quarantine_path(
         &self,
         path: &Path,
         threat_name: &str,
     ) -> anyhow::Result<prx_sd_realtime::ebpf::ActionResult> {
-        // The policy matched a path, not a scan: an unbound add (design 14.2
-        // item 5), limited to the scan size limit (design 15.2 item 2). A
-        // refusal is logged and audited like the daemon's.
-        let options = prx_sd_quarantine::AddOptions::new().max_len(self.scan_engine.config().max_file_size);
-        match quarantine_and_audit(path, threat_name, "unknown", "ebpf_policy", &self.data_dir, options) {
-            Ok(report) => {
-                tracing::warn!(path = ?path, id = %report.id, "quarantined file via policy action");
-                Ok(prx_sd_realtime::ebpf::ActionResult {
-                    action: prx_sd_realtime::ebpf::PolicyAction::QuarantinePath,
-                    target: path.to_string_lossy().into_owned(),
-                    success: true,
-                    detail: format!("quarantined as {}", report.id),
-                })
-            }
-            Err(text) => Ok(prx_sd_realtime::ebpf::ActionResult {
-                action: prx_sd_realtime::ebpf::PolicyAction::QuarantinePath,
-                target: path.to_string_lossy().into_owned(),
-                success: false,
-                detail: text,
-            }),
-        }
+        tracing::warn!(path = ?path, rule = threat_name, "{}", prx_sd_realtime::ebpf::AUTOMATIC_ACTION_DISABLED);
+        Ok(prx_sd_realtime::ebpf::not_executed(
+            prx_sd_realtime::ebpf::PolicyAction::QuarantinePath,
+            path.to_string_lossy().into_owned(),
+        ))
     }
 }
 
@@ -896,6 +829,39 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use prx_sd_core::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
+
+    /// eBPF policy actions do not execute: a live process survives a
+    /// `kill_process` request and a file stays in place on `quarantine_path`
+    /// (P010 decision L0-D1).
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    #[tokio::test]
+    async fn ebpf_policy_kill_and_quarantine_do_not_execute() {
+        use prx_sd_realtime::ebpf::{AUTOMATIC_ACTION_DISABLED, PolicyAction};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("signatures")).unwrap();
+        std::fs::create_dir_all(dir.path().join("yara")).unwrap();
+        let executor = create_sd_executor(dir.path()).unwrap();
+
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let result = executor.kill_process(child.id()).await.unwrap();
+        assert_eq!(result.action, PolicyAction::KillProcess);
+        assert!(!result.success);
+        assert_eq!(result.detail, AUTOMATIC_ACTION_DISABLED);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(child.try_wait().unwrap().is_none(), "the process was killed");
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let file = dir.path().join("matched.bin");
+        std::fs::write(&file, b"inert test content").unwrap();
+        let result = executor.quarantine_path(&file, "rule").await.unwrap();
+        assert_eq!(result.action, PolicyAction::QuarantinePath);
+        assert!(!result.success);
+        assert_eq!(result.detail, AUTOMATIC_ACTION_DISABLED);
+        assert_eq!(std::fs::read(&file).unwrap(), b"inert test content");
+        assert!(!dir.path().join("quarantine").exists());
+    }
 
     /// The default scan size limit (`ScanConfig::default().max_file_size`).
     const LIMIT: u64 = 100 * 1024 * 1024;

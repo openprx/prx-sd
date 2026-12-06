@@ -7,6 +7,12 @@
 //! 2. Applies backpressure via a bounded channel
 //! 3. Delegates execution to an [`ActionExecutor`] trait implementor
 //!
+//! `KillProcess` and `QuarantinePath` are not executed (P010 decision
+//! L0-D1): a policy match carries no scan verdict, and a bare PID can be
+//! reused. The dispatcher logs and reports them only
+//! ([`AUTOMATIC_ACTION_DISABLED`]) until those actions are bound to a
+//! verdict.
+//!
 //! # Architecture
 //!
 //! ```text
@@ -50,6 +56,22 @@ impl fmt::Display for ActionResult {
     }
 }
 
+/// Why `KillProcess` and `QuarantinePath` from a policy match are not
+/// executed.
+pub const AUTOMATIC_ACTION_DISABLED: &str = "not executed: automatic kill_process and quarantine_path from eBPF \
+     policy rules are disabled (a policy match carries no scan verdict); the match is reported only";
+
+/// The result reported for a `KillProcess` or `QuarantinePath` request that
+/// was not executed.
+pub fn not_executed(action: PolicyAction, target: String) -> ActionResult {
+    ActionResult {
+        action,
+        target,
+        success: false,
+        detail: AUTOMATIC_ACTION_DISABLED.to_string(),
+    }
+}
+
 // ── Action executor trait ──────────────────────────────────────────────
 
 /// Trait for executing policy actions.
@@ -64,10 +86,12 @@ pub trait ActionExecutor: Send + Sync {
     /// Scan a process's memory for threats.
     async fn scan_memory(&self, pid: u32) -> anyhow::Result<ActionResult>;
 
-    /// Kill a process by PID.
+    /// Kill a process by PID. Never called by [`ActionDispatcher`]
+    /// ([`AUTOMATIC_ACTION_DISABLED`]).
     async fn kill_process(&self, pid: u32) -> anyhow::Result<ActionResult>;
 
-    /// Quarantine a file path.
+    /// Quarantine a file path. Never called by [`ActionDispatcher`]
+    /// ([`AUTOMATIC_ACTION_DISABLED`]).
     async fn quarantine_path(&self, path: &Path, threat_name: &str) -> anyhow::Result<ActionResult>;
 }
 
@@ -360,17 +384,22 @@ impl ActionDispatcher {
                 }
             }
             PolicyAction::TriggerMemoryScan => self.executor.scan_memory(request.pid).await,
-            PolicyAction::KillProcess => self.executor.kill_process(request.pid).await,
-            PolicyAction::QuarantinePath => {
-                if let Some(ref path) = request.path {
-                    self.executor.quarantine_path(path, &request.rule_id).await
-                } else {
-                    tracing::warn!(
-                        rule_id = %request.rule_id,
-                        "QuarantinePath: no path available"
-                    );
-                    return;
-                }
+            PolicyAction::KillProcess | PolicyAction::QuarantinePath => {
+                // Report only: never handed to the executor (module docs).
+                let target = request
+                    .path
+                    .as_ref()
+                    .map_or_else(|| request.pid.to_string(), |p| p.to_string_lossy().into_owned());
+                tracing::warn!(
+                    rule_id = %request.rule_id,
+                    action = %request.action,
+                    severity = ?request.severity,
+                    pid = request.pid,
+                    path = ?request.path,
+                    "POLICY ACTION {}",
+                    not_executed(request.action, target),
+                );
+                return;
             }
         };
 
@@ -664,7 +693,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_dispatcher_executes_kill() {
+    async fn test_dispatcher_does_not_execute_kill() {
         let executor = Arc::new(MockExecutor::new());
         let metrics = Arc::new(EbpfMetrics::new());
         let config = DispatcherConfig::default();
@@ -674,16 +703,16 @@ mod tests {
         let handle = tokio::spawn(dispatcher.run());
 
         let m = make_policy_match(vec![PolicyAction::KillProcess], None);
-        sender.send_match(&m);
+        assert_eq!(sender.send_match(&m), 1);
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(sender);
         handle.await.unwrap();
 
-        assert_eq!(executor.kill_count.load(Ordering::Relaxed), 1);
+        assert_eq!(executor.kill_count.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
-    async fn test_dispatcher_executes_quarantine() {
+    async fn test_dispatcher_does_not_execute_quarantine() {
         let executor = Arc::new(MockExecutor::new());
         let metrics = Arc::new(EbpfMetrics::new());
         let config = DispatcherConfig::default();
@@ -693,12 +722,49 @@ mod tests {
         let handle = tokio::spawn(dispatcher.run());
 
         let m = make_policy_match(vec![PolicyAction::QuarantinePath], Some("/tmp/malware.bin"));
+        assert_eq!(sender.send_match(&m), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(sender);
+        handle.await.unwrap();
+
+        assert_eq!(executor.quarantine_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_dispatcher_runs_scans_but_not_kill_or_quarantine_of_one_match() {
+        let executor = Arc::new(MockExecutor::new());
+        let metrics = Arc::new(EbpfMetrics::new());
+        let config = DispatcherConfig::default();
+
+        let (sender, dispatcher) = ActionDispatcher::new(Arc::clone(&executor) as _, Arc::clone(&metrics), config);
+
+        let handle = tokio::spawn(dispatcher.run());
+
+        let m = make_policy_match(
+            vec![
+                PolicyAction::Alert,
+                PolicyAction::TriggerFileScan,
+                PolicyAction::KillProcess,
+                PolicyAction::QuarantinePath,
+            ],
+            Some("/tmp/evil"),
+        );
         sender.send_match(&m);
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(sender);
         handle.await.unwrap();
 
-        assert_eq!(executor.quarantine_count.load(Ordering::Relaxed), 1);
+        assert_eq!(executor.scan_count.load(Ordering::Relaxed), 1);
+        assert_eq!(executor.kill_count.load(Ordering::Relaxed), 0);
+        assert_eq!(executor.quarantine_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_not_executed_result_reports_failure() {
+        let r = not_executed(PolicyAction::KillProcess, "42".to_string());
+        assert!(!r.success);
+        assert_eq!(r.detail, AUTOMATIC_ACTION_DISABLED);
+        assert!(format!("{r}").starts_with("[FAILED] kill_process on 42: not executed"));
     }
 
     #[tokio::test]

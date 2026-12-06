@@ -31,7 +31,7 @@ sd scan /path --report report.html
 | `--json` | Output results as JSON | |
 | `-t, --threads <NUM>` | Number of scanner threads | CPU count |
 | `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious` | |
-| `--remediate` | Auto-remediate: kill processes, quarantine, clean persistence | |
+| `--remediate` | Auto-remediate: kill processes, quarantine, report persistence entries (report-only, see [Remediation Policy](#remediation-policy)) | |
 | `-e, --exclude <PATTERN>` | Glob patterns to exclude (repeatable) | |
 | `--report <PATH>` | Export results as self-contained HTML report | |
 
@@ -182,6 +182,7 @@ sd monitor /home --daemon
 |--------|-------------|
 | `--block` | Block malicious files before access (requires root + fanotify on Linux). Without fanotify, files whose verdict is `Malicious` are deleted after the scan, only while the file at the path is still the one that was scanned; a file that was replaced, modified or changed while it was scanned is left in place and the output says why (`NOT BLOCKED:`). When the deleted file has other hard links, the output says how many names remain |
 | `--daemon` | Run as background daemon |
+| `--ebpf-policy <FILE>` | eBPF policy TOML with runtime response rules (Linux, build with the `ebpf` feature); see [eBPF policy actions](#ebpf-policy-actions) |
 
 ### `sd daemon [PATHS...]`
 
@@ -195,8 +196,13 @@ sd daemon /home /tmp --update-hours 2
 | Option | Description | Default |
 |--------|-------------|---------|
 | `--update-hours <NUM>` | Signature update check interval in hours | `4` |
+| `--ebpf-policy <FILE>` | eBPF policy TOML with runtime response rules (with `--ebpf`); see [eBPF policy actions](#ebpf-policy-actions) | |
 
 Default monitored paths: `/home`, `/tmp`.
+
+### eBPF policy actions
+
+A rule of an eBPF policy file runs its `alert`, `trigger_file_scan` and `trigger_memory_scan` actions. Its `kill_process` and `quarantine_path` actions are not executed: a policy match carries no scan verdict, and a process named only by its PID can have been replaced by another one. Each such action is logged as `POLICY ACTION [FAILED] kill_process on <pid>: not executed: ...` (or `quarantine_path on <path>`); no process is signalled and no file is moved.
 
 ### Status socket
 
@@ -436,9 +442,24 @@ sd policy reset
 | `on_malicious` | Actions for malicious threats | Comma-separated: `report`, `quarantine`, `block`, `kill`, `clean`, `delete`, `isolate`, `blocklist` |
 | `on_suspicious` | Actions for suspicious threats | Same as above |
 | `kill_processes` | Kill associated processes | `true` / `false` |
-| `clean_persistence` | Clean persistence mechanisms | `true` / `false` |
-| `network_isolation` | Isolate network connections | `true` / `false` |
+| `clean_persistence` | Report persistence entries that name the detected file (report-only: nothing is changed) | `true` / `false` |
+| `network_isolation` | Isolate network connections (the current firewall rules are not saved) | `true` / `false` |
 | `audit_logging` | Log all actions to audit trail | `true` / `false` |
+
+#### Persistence entries are reported, not changed
+
+The `clean` action (`clean_persistence`) lists the persistence entries that name the detected file and changes nothing. On Linux it reads `/etc/crontab`, `/etc/cron.d/*`, `/var/spool/cron/crontabs/*`, systemd units and timers in `/etc/systemd/system` and `/usr/lib/systemd/system`, `/etc/rc.local`, `/etc/init.d/*`, `/etc/profile`, `/etc/bash.bashrc`, `/etc/environment`, `/etc/profile.d/*`, `/etc/ld.so.preload`, and every user's `.bashrc`, `.profile`, `.bash_profile` and `.zshrc`; on macOS the launch agent and daemon plists, `/etc/profile`, `/etc/bashrc`, `/etc/zshrc`, the user's shell profiles and the login items. Each entry is printed as a failed `PersistenceCleaned` action whose detail names the exact file and line, for example:
+
+```
+[FAIL] PersistenceCleaned { persistence_type: Crontab, detail: "reported, not changed: would remove line 2 of /etc/crontab: * * * * * root /opt/x/dropper" }
+      reported, not changed: persistence cleanup is report-only; remove the entry by hand
+```
+
+A file is read only when it is a regular file of at most 1 MiB; a symbolic link at a profile, crontab or unit path is not followed. Remove the listed entries by hand. A matching line is any line that contains the detected path.
+
+#### Network isolation
+
+The `isolate` action (with `network_isolation` set to `true`) drops all traffic except loopback and established connections, with iptables on Linux and pf on macOS. prx-sd does not save the current firewall rules and does not restore them: save them yourself before you enable it (`iptables-save > <file>` as root), and restore them as root with `iptables-restore < <file>`, or `pfctl -f /etc/pf.conf` on macOS.
 
 ---
 

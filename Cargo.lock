@@ -4828,7 +4828,6 @@ dependencies = [
  "flate2",
  "indicatif",
  "lettre",
- "nix 0.29.0",
  "notify",
  "predicates",
  "prx-sd-core",

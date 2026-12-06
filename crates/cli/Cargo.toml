@@ -40,9 +40,6 @@ flate2 = { workspace = true }
 tar = { workspace = true }
 tempfile = "3"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.29", features = ["signal"] }
-
 [features]
 default = []
 ebpf = ["prx-sd-realtime/ebpf"]

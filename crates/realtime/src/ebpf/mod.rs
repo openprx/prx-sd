@@ -18,7 +18,10 @@ pub mod pipeline;
 pub mod policy;
 pub mod state;
 
-pub use actions::{ActionDispatcher, ActionExecutor, ActionResult, ActionSender, DispatcherConfig};
+pub use actions::{
+    AUTOMATIC_ACTION_DISABLED, ActionDispatcher, ActionExecutor, ActionResult, ActionSender, DispatcherConfig,
+    not_executed,
+};
 pub use correlate::{AlertRule, AlertSeverity, CorrelationAlert, Correlator};
 pub use events::{RuntimeEvent, RuntimeEventKind};
 pub use loader::EbpfRuntime;

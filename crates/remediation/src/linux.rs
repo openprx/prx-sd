@@ -1,15 +1,20 @@
 //! Linux-specific remediation actions.
 //!
-//! Provides functions for killing processes via signals, cleaning various
-//! persistence mechanisms (crontab, systemd, init scripts, shell profiles,
-//! `authorized_keys`, `LD_PRELOAD`), and network isolation via iptables.
+//! Provides functions for killing processes via signals, reporting
+//! persistence entries (crontab, systemd, init scripts, shell profiles,
+//! `LD_PRELOAD`) that name a detected file, and network isolation via
+//! iptables.
+//!
+//! The persistence functions only report (P010 decision L0-D1, see
+//! [`crate::persistence`]): nothing is written, removed or disabled.
 
-use std::fs;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::PersistenceType;
+use crate::persistence::{PersistenceFinding, Scan, read_text};
 
 /// Kill a process by PID using SIGKILL.
 pub fn kill_process(pid: u32) -> Result<()> {
@@ -23,401 +28,78 @@ pub fn kill_process(pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Find and remove crontab entries referencing the given path.
+/// Report the persistence entries that name `path`; nothing is changed.
 ///
-/// Scans both the user crontab (via `crontab -l`) and system crontab files
-/// in `/etc/cron.d/`, `/etc/crontab`, and `/var/spool/cron/crontabs/`.
-/// Returns a list of removed entries.
-#[allow(clippy::excessive_nesting)]
-pub fn clean_crontab(path: &Path) -> Result<Vec<String>> {
-    let path_str = path.to_string_lossy();
-    let mut removed = Vec::new();
+/// These are the entries the old cleanup would have removed: lines of `/etc/crontab`, `/etc/cron.d/*`,
+/// `/var/spool/cron/crontabs/*`, `/etc/rc.local`, `/etc/profile`,
+/// `/etc/bash.bashrc`, `/etc/environment`, `/etc/ld.so.preload` and every
+/// user's `.bashrc`, `.profile`, `.bash_profile` and `.zshrc`; whole
+/// systemd units and timers, `/etc/init.d/*` scripts and `/etc/profile.d/*`
+/// files.
+///
+/// `root` is the directory the absolute system paths are taken under: `/`
+/// in production, a test tree in tests.
+pub fn report_persistence(root: &Path, path: &Path) -> Vec<PersistenceFinding> {
+    let pattern = path.to_string_lossy();
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    let mut scan = Scan::new(&pattern);
 
-    // Clean system crontab files
-    let cron_dirs = ["/etc/cron.d", "/var/spool/cron/crontabs"];
-    let cron_files = ["/etc/crontab"];
+    scan.lines(&at("/etc/crontab"), &PersistenceType::Crontab);
+    for dir in ["/etc/cron.d", "/var/spool/cron/crontabs"] {
+        scan.lines_in_dir(&at(dir), &PersistenceType::Crontab);
+    }
 
-    for cron_file in &cron_files {
-        let cron_path = Path::new(cron_file);
-        if cron_path.exists()
-            && let Ok(content) = fs::read_to_string(cron_path)
-        {
-            let (cleaned, removed_lines) = remove_matching_lines(&content, &path_str);
-            if !removed_lines.is_empty() {
-                fs::write(cron_path, cleaned)
-                    .with_context(|| format!("failed to write cleaned crontab: {}", cron_path.display()))?;
-                for line in &removed_lines {
-                    tracing::info!(file = cron_file, line = line.as_str(), "removed crontab entry");
-                }
-                removed.extend(removed_lines);
+    for dir in ["/etc/systemd/system", "/usr/lib/systemd/system"] {
+        scan.files_in_dir(&at(dir), |name| {
+            match Path::new(name).extension().and_then(|e| e.to_str()) {
+                Some(ext) if ext.eq_ignore_ascii_case("service") => Some(PersistenceType::SystemdService),
+                Some(ext) if ext.eq_ignore_ascii_case("timer") => Some(PersistenceType::SystemdTimer),
+                _ => None,
             }
+        });
+    }
+
+    scan.lines(&at("/etc/rc.local"), &PersistenceType::InitScript);
+    scan.files_in_dir(&at("/etc/init.d"), |_| Some(PersistenceType::InitScript));
+
+    for file in ["/etc/profile", "/etc/bash.bashrc", "/etc/environment"] {
+        scan.lines(&at(file), &PersistenceType::BashProfile);
+    }
+    scan.files_in_dir(&at("/etc/profile.d"), |_| Some(PersistenceType::BashProfile));
+    for home in home_dirs(root) {
+        for name in [".bashrc", ".profile", ".bash_profile", ".zshrc"] {
+            scan.lines(&home.join(name), &PersistenceType::BashProfile);
         }
     }
 
-    for dir in &cron_dirs {
-        let dir_path = Path::new(dir);
-        if !dir_path.exists() {
-            continue;
-        }
-        if let Ok(entries) = fs::read_dir(dir_path) {
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    continue;
-                };
-                let file_path = entry.path();
-                if !file_path.is_file() {
-                    continue;
-                }
-                if let Ok(content) = fs::read_to_string(&file_path) {
-                    let (cleaned, removed_lines) = remove_matching_lines(&content, &path_str);
-                    if !removed_lines.is_empty() {
-                        fs::write(&file_path, cleaned)
-                            .with_context(|| format!("failed to write cleaned cron file: {}", file_path.display()))?;
-                        for line in &removed_lines {
-                            tracing::info!(
-                                file = %file_path.display(),
-                                line = line.as_str(),
-                                "removed cron entry"
-                            );
-                        }
-                        removed.extend(removed_lines);
-                    }
-                }
-            }
-        }
-    }
+    scan.lines(&at("/etc/ld.so.preload"), &PersistenceType::LdPreload);
 
-    Ok(removed)
+    scan.finish()
 }
 
-/// Find and disable systemd services referencing the given path.
-///
-/// Scans `/etc/systemd/system/` and `/usr/lib/systemd/system/` for `.service`
-/// and `.timer` unit files that reference the malicious path.
-/// Disables and masks the unit, then removes it.
-/// Returns a list of cleaned unit names.
-#[allow(clippy::excessive_nesting)]
-pub fn clean_systemd_services(path: &Path) -> Result<Vec<String>> {
-    let path_str = path.to_string_lossy();
-    let mut cleaned = Vec::new();
-
-    let systemd_dirs = ["/etc/systemd/system", "/usr/lib/systemd/system"];
-
-    for dir in &systemd_dirs {
-        let dir_path = Path::new(dir);
-        if !dir_path.exists() {
-            continue;
-        }
-        if let Ok(entries) = fs::read_dir(dir_path) {
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    continue;
-                };
-                let file_path = entry.path();
-                let file_name = file_path
-                    .file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().to_string());
-
-                // Only check .service and .timer files
-                let is_service = std::path::Path::new(&file_name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("service"));
-                let is_timer = std::path::Path::new(&file_name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("timer"));
-                if !is_service && !is_timer {
-                    continue;
-                }
-
-                if let Ok(content) = fs::read_to_string(&file_path)
-                    && content.contains(path_str.as_ref())
-                {
-                    // Attempt to stop and disable the unit
-                    let _ = std::process::Command::new("systemctl")
-                        .args(["stop", &file_name])
-                        .output();
-                    let _ = std::process::Command::new("systemctl")
-                        .args(["disable", &file_name])
-                        .output();
-
-                    // Remove the unit file
-                    if let Err(e) = fs::remove_file(&file_path) {
-                        tracing::warn!(
-                            file = %file_path.display(),
-                            error = %e,
-                            "failed to remove systemd unit"
-                        );
-                    } else {
-                        tracing::info!(unit = file_name.as_str(), "removed malicious systemd unit");
-                        cleaned.push(file_name);
-                    }
-                }
-            }
-        }
-    }
-
-    // Reload systemd if we removed anything
-    if !cleaned.is_empty() {
-        let _ = std::process::Command::new("systemctl").arg("daemon-reload").output();
-    }
-
-    Ok(cleaned)
+/// The distinct absolute home directories in `root`'s `/etc/passwd`, taken
+/// under `root`.
+fn home_dirs(root: &Path) -> BTreeSet<PathBuf> {
+    let Some(passwd) = read_text(&root.join("etc/passwd")) else {
+        return BTreeSet::new();
+    };
+    passwd
+        .lines()
+        .filter_map(|line| line.split(':').nth(5))
+        .filter(|home| home.starts_with('/'))
+        .map(|home| root.join(home.trim_start_matches('/')))
+        .collect()
 }
 
-/// Remove malicious entries from init scripts (/etc/rc.local and /etc/init.d/).
+/// Network isolation via iptables: drops all traffic except loopback and
+/// established connections.
 ///
-/// Returns a list of descriptions of what was cleaned.
-#[allow(clippy::excessive_nesting)]
-pub fn clean_init_scripts(path: &Path) -> Result<Vec<String>> {
-    let path_str = path.to_string_lossy();
-    let mut cleaned = Vec::new();
-
-    // Clean /etc/rc.local
-    let rc_local = Path::new("/etc/rc.local");
-    if rc_local.exists()
-        && let Ok(content) = fs::read_to_string(rc_local)
-    {
-        let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
-        if !removed_lines.is_empty() {
-            fs::write(rc_local, new_content).context("failed to write cleaned /etc/rc.local")?;
-            for line in &removed_lines {
-                tracing::info!(line = line.as_str(), "removed from /etc/rc.local");
-            }
-            cleaned.extend(removed_lines);
-        }
-    }
-
-    // Check /etc/init.d/ for scripts referencing the path
-    let init_d = Path::new("/etc/init.d");
-    if init_d.exists()
-        && let Ok(entries) = fs::read_dir(init_d)
-    {
-        for entry in entries {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let file_path = entry.path();
-            if !file_path.is_file() {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(&file_path)
-                && content.contains(path_str.as_ref())
-            {
-                // Disable the init script
-                let file_name = file_path
-                    .file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().to_string());
-                let _ = std::process::Command::new("update-rc.d")
-                    .args([&file_name, "disable"])
-                    .output();
-                if let Err(e) = fs::remove_file(&file_path) {
-                    tracing::warn!(
-                        file = %file_path.display(),
-                        error = %e,
-                        "failed to remove init script"
-                    );
-                } else {
-                    let desc = format!("removed init script: {file_name}");
-                    tracing::info!("{desc}");
-                    cleaned.push(desc);
-                }
-            }
-        }
-    }
-
-    Ok(cleaned)
-}
-
-/// Remove malicious entries from shell profile files.
-///
-/// Scans `~/.bashrc`, `~/.profile`, `~/.bash_profile`, `/etc/profile`,
-/// and /etc/profile.d/*.sh for lines referencing the malicious path.
-/// Returns a list of removed entries.
-#[allow(clippy::excessive_nesting)]
-pub fn clean_shell_profiles(path: &Path) -> Result<Vec<String>> {
-    let path_str = path.to_string_lossy();
-    let mut cleaned = Vec::new();
-
-    // User profile files - check for all users via /etc/passwd
-    let profile_files = ["/etc/profile", "/etc/bash.bashrc", "/etc/environment"];
-
-    for pf in &profile_files {
-        let pf_path = Path::new(pf);
-        if pf_path.exists()
-            && let Ok(content) = fs::read_to_string(pf_path)
-        {
-            let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
-            if !removed_lines.is_empty() {
-                fs::write(pf_path, new_content).with_context(|| format!("failed to write: {}", pf_path.display()))?;
-                for line in &removed_lines {
-                    tracing::info!(file = *pf, line = line.as_str(), "removed from shell profile");
-                }
-                cleaned.extend(removed_lines);
-            }
-        }
-    }
-
-    // Check /etc/profile.d/
-    let profile_d = Path::new("/etc/profile.d");
-    if profile_d.exists()
-        && let Ok(entries) = fs::read_dir(profile_d)
-    {
-        for entry in entries {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let file_path = entry.path();
-            if !file_path.is_file() {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(&file_path)
-                && content.contains(path_str.as_ref())
-            {
-                if let Err(e) = fs::remove_file(&file_path) {
-                    tracing::warn!(
-                        file = %file_path.display(),
-                        error = %e,
-                        "failed to remove profile.d script"
-                    );
-                } else {
-                    let desc = format!("removed profile.d script: {}", file_path.display());
-                    tracing::info!("{desc}");
-                    cleaned.push(desc);
-                }
-            }
-        }
-    }
-
-    // Scan home directories
-    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
-        for line in passwd.lines() {
-            let parts: Vec<&str> = line.split(':').collect();
-            let Some(home) = parts.get(5) else {
-                continue;
-            };
-            if home.is_empty() || !Path::new(home).exists() {
-                continue;
-            }
-
-            let user_files = [".bashrc", ".profile", ".bash_profile", ".zshrc"];
-            for uf in &user_files {
-                let uf_path = Path::new(home).join(uf);
-                if uf_path.exists()
-                    && let Ok(content) = fs::read_to_string(&uf_path)
-                {
-                    let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
-                    if !removed_lines.is_empty() {
-                        if let Err(e) = fs::write(&uf_path, new_content) {
-                            tracing::warn!(
-                                file = %uf_path.display(),
-                                error = %e,
-                                "failed to write cleaned profile"
-                            );
-                        } else {
-                            for rl in &removed_lines {
-                                tracing::info!(
-                                    file = %uf_path.display(),
-                                    line = rl.as_str(),
-                                    "removed from user profile"
-                                );
-                            }
-                            cleaned.extend(removed_lines);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(cleaned)
-}
-
-/// Remove entries from `~/.ssh/authorized_keys` that match a suspicious pattern.
-///
-/// This searches all users' `authorized_keys` files for lines containing the
-/// given pattern and removes them.
-/// Returns a list of removed key descriptions.
-#[allow(clippy::excessive_nesting)]
-pub fn clean_authorized_keys(suspicious_pattern: &str) -> Result<Vec<String>> {
-    let mut cleaned = Vec::new();
-
-    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
-        for line in passwd.lines() {
-            let parts: Vec<&str> = line.split(':').collect();
-            let Some(home) = parts.get(5) else {
-                continue;
-            };
-            let ak_path = Path::new(home).join(".ssh/authorized_keys");
-
-            if !ak_path.exists() {
-                continue;
-            }
-
-            if let Ok(content) = fs::read_to_string(&ak_path) {
-                let (new_content, removed_lines) = remove_matching_lines(&content, suspicious_pattern);
-                if !removed_lines.is_empty() {
-                    if let Err(e) = fs::write(&ak_path, new_content) {
-                        tracing::warn!(
-                            file = %ak_path.display(),
-                            error = %e,
-                            "failed to write cleaned authorized_keys"
-                        );
-                    } else {
-                        for rl in &removed_lines {
-                            tracing::info!(
-                                file = %ak_path.display(),
-                                "removed authorized_keys entry: {}",
-                                rl
-                            );
-                        }
-                        cleaned.extend(removed_lines);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(cleaned)
-}
-
-/// Remove `LD_PRELOAD` entries from `/etc/ld.so.preload` that reference the path.
-///
-/// Returns a list of removed entries.
-pub fn clean_ld_preload(path: &Path) -> Result<Vec<String>> {
-    let path_str = path.to_string_lossy();
-    let preload_path = Path::new("/etc/ld.so.preload");
-
-    if !preload_path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let content = fs::read_to_string(preload_path).context("failed to read /etc/ld.so.preload")?;
-    let (new_content, removed_lines) = remove_matching_lines(&content, &path_str);
-
-    if !removed_lines.is_empty() {
-        fs::write(preload_path, new_content).context("failed to write cleaned /etc/ld.so.preload")?;
-        for line in &removed_lines {
-            tracing::info!(line = line.as_str(), "removed from /etc/ld.so.preload");
-        }
-    }
-
-    Ok(removed_lines)
-}
-
-/// Network isolation via iptables.
-///
-/// Saves the current iptables rules to `/tmp/prx-sd-iptables-backup.rules`,
-/// then drops all traffic except loopback.
+/// The current rules are not saved: the backup used to be written to a fixed
+/// file under `/tmp`, which any local user could plant or redirect, and was
+/// read back as root on restore (P010 decision L0-D1). Save the rules
+/// yourself before enabling isolation (`iptables-save`).
 pub fn isolate_network_iptables() -> Result<()> {
-    // Save current rules
-    let output = std::process::Command::new("iptables-save")
-        .output()
-        .context("failed to run iptables-save")?;
-
-    if output.status.success() {
-        fs::write("/tmp/prx-sd-iptables-backup.rules", &output.stdout).context("failed to save iptables backup")?;
-        tracing::info!("saved iptables rules to /tmp/prx-sd-iptables-backup.rules");
-    }
+    tracing::warn!("isolating the network; the current iptables rules are not saved by prx-sd");
 
     // Flush existing rules
     let _ = std::process::Command::new("iptables").args(["-F"]).output();
@@ -471,151 +153,128 @@ pub fn isolate_network_iptables() -> Result<()> {
     Ok(())
 }
 
-/// Restore network rules from the backup saved during isolation.
-pub fn restore_network_iptables() -> Result<()> {
-    let backup_path = Path::new("/tmp/prx-sd-iptables-backup.rules");
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::persistence::WouldRemove;
+    use crate::persistence::test_support::{snapshot, write};
 
-    if backup_path.exists() {
-        let rules = fs::read_to_string(backup_path).context("failed to read iptables backup")?;
-        let mut child = std::process::Command::new("iptables-restore")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .context("failed to run iptables-restore")?;
+    const DETECTED: &str = "/opt/evil/dropper";
 
-        if let Some(stdin) = child.stdin.as_mut() {
-            use std::io::Write;
-            stdin
-                .write_all(rules.as_bytes())
-                .context("failed to write to iptables-restore stdin")?;
-        }
+    #[test]
+    fn report_lists_file_and_line_and_changes_nothing() {
+        let tree = tempfile::tempdir().expect("tempdir");
+        let root = tree.path();
+        let home = root.join("home/alice");
+        write(
+            &root.join("etc/crontab"),
+            &format!("SHELL=/bin/sh\n* * * * * root {DETECTED} --x\n"),
+        );
+        write(
+            &root.join("etc/cron.d/job"),
+            &format!("# job\n\n@reboot root {DETECTED}\n"),
+        );
+        write(
+            &root.join("etc/systemd/system/evil.service"),
+            &format!("[Service]\nExecStart={DETECTED}\n"),
+        );
+        write(
+            &root.join("etc/systemd/system/fine.service"),
+            "[Service]\nExecStart=/usr/bin/true\n",
+        );
+        write(&root.join("etc/systemd/system/notes.txt"), DETECTED);
+        write(
+            &root.join("etc/rc.local"),
+            &format!("#!/bin/sh\n{DETECTED} &\nexit 0\n"),
+        );
+        write(&root.join("etc/profile.d/x.sh"), &format!("export X=1\n{DETECTED}\n"));
+        write(&root.join("etc/ld.so.preload"), &format!("{DETECTED}.so\n"));
+        write(
+            &root.join("etc/passwd"),
+            "alice:x:1000:1000::/home/alice:/bin/sh\nbob:x:1001:1001::/home/alice:/bin/sh\n",
+        );
+        write(&home.join(".bashrc"), &format!("alias ll='ls -l'\n({DETECTED} &)\n"));
+        let before = snapshot(root);
 
-        let status = child.wait().context("failed to wait for iptables-restore")?;
-        if !status.success() {
-            anyhow::bail!("iptables-restore exited with status: {status}");
-        }
+        let findings = report_persistence(root, Path::new(DETECTED));
 
-        fs::remove_file(backup_path).ok();
-        tracing::info!("network restored from iptables backup");
-    } else {
-        // No backup, just flush and set ACCEPT policy
-        let _ = std::process::Command::new("iptables").args(["-F"]).output();
-        let _ = std::process::Command::new("iptables")
-            .args(["-P", "INPUT", "ACCEPT"])
-            .output();
-        let _ = std::process::Command::new("iptables")
-            .args(["-P", "OUTPUT", "ACCEPT"])
-            .output();
-        let _ = std::process::Command::new("iptables")
-            .args(["-P", "FORWARD", "ACCEPT"])
-            .output();
-        tracing::info!("network restored to default ACCEPT policy (no backup found)");
+        assert_eq!(snapshot(root), before, "the report changed a file");
+        let details: Vec<String> = findings.iter().map(PersistenceFinding::detail).collect();
+        let expected = [
+            format!(
+                "reported, not changed: would remove line 2 of {}: * * * * * root {DETECTED} --x",
+                root.join("etc/crontab").display()
+            ),
+            format!(
+                "reported, not changed: would remove line 3 of {}: @reboot root {DETECTED}",
+                root.join("etc/cron.d/job").display()
+            ),
+            format!(
+                "reported, not changed: would remove file {} (line 2: ExecStart={DETECTED})",
+                root.join("etc/systemd/system/evil.service").display()
+            ),
+            format!(
+                "reported, not changed: would remove line 2 of {}: {DETECTED} &",
+                root.join("etc/rc.local").display()
+            ),
+            format!(
+                "reported, not changed: would remove file {} (line 2: {DETECTED})",
+                root.join("etc/profile.d/x.sh").display()
+            ),
+            format!(
+                "reported, not changed: would remove line 2 of {}: ({DETECTED} &)",
+                home.join(".bashrc").display()
+            ),
+            format!(
+                "reported, not changed: would remove line 1 of {}: {DETECTED}.so",
+                root.join("etc/ld.so.preload").display()
+            ),
+        ];
+        assert_eq!(details, expected);
+        assert!(matches!(findings[2].persistence_type, PersistenceType::SystemdService));
+        assert!(matches!(findings[6].persistence_type, PersistenceType::LdPreload));
     }
 
-    Ok(())
-}
+    #[test]
+    fn symlink_planted_at_rc_path_is_not_followed() {
+        let tree = tempfile::tempdir().expect("tempdir");
+        let root = tree.path().join("root");
+        let outside = tree.path().join("outside");
+        // A file the attacker wants root to rewrite, naming the detected path.
+        let target = outside.join("shadow");
+        write(&target, &format!("keep me\n{DETECTED}\n"));
+        write(&root.join("etc/passwd"), "alice:x:1000:1000::/home/alice:/bin/sh\n");
+        std::fs::create_dir_all(root.join("home/alice")).expect("mkdir");
+        std::fs::create_dir_all(root.join("etc/cron.d")).expect("mkdir");
+        std::os::unix::fs::symlink(&target, root.join("home/alice/.bashrc")).expect("symlink");
+        std::os::unix::fs::symlink(&target, root.join("etc/profile")).expect("symlink");
+        std::os::unix::fs::symlink(&target, root.join("etc/cron.d/job")).expect("symlink");
+        let before = (snapshot(&root), snapshot(&outside));
 
-/// Scan all Linux persistence mechanisms for references to the given path.
-///
-/// Returns a list of `(PersistenceType, detail)` tuples for each match found.
-#[allow(clippy::excessive_nesting)]
-pub fn scan_all_persistence(path: &Path) -> Vec<(PersistenceType, String)> {
-    let path_str = path.to_string_lossy();
-    let mut findings = Vec::new();
+        let findings = report_persistence(&root, Path::new(DETECTED));
 
-    // Crontab entries
-    let cron_locations = ["/etc/crontab", "/var/spool/cron/crontabs", "/etc/cron.d"];
-    for loc in &cron_locations {
-        let loc_path = Path::new(loc);
-        if loc_path.is_file() {
-            if let Ok(content) = fs::read_to_string(loc_path)
-                && content.contains(path_str.as_ref())
-            {
-                findings.push((PersistenceType::Crontab, format!("found in {loc}")));
-            }
-        } else if loc_path.is_dir()
-            && let Ok(entries) = fs::read_dir(loc_path)
-        {
-            for entry in entries.flatten() {
-                if let Ok(content) = fs::read_to_string(entry.path())
-                    && content.contains(path_str.as_ref())
-                {
-                    findings.push((PersistenceType::CronJob, format!("found in {}", entry.path().display())));
-                }
-            }
-        }
+        assert!(findings.is_empty(), "a link was followed: {findings:?}");
+        assert_eq!((snapshot(&root), snapshot(&outside)), before);
+        assert!(
+            std::fs::symlink_metadata(root.join("home/alice/.bashrc"))
+                .expect("lstat")
+                .file_type()
+                .is_symlink()
+        );
     }
 
-    // Systemd services and timers
-    let systemd_dirs = ["/etc/systemd/system", "/usr/lib/systemd/system"];
-    for dir in &systemd_dirs {
-        let dir_path = Path::new(dir);
-        if let Ok(entries) = fs::read_dir(dir_path) {
-            for entry in entries.flatten() {
-                let ep = entry.path();
-                if let Ok(content) = fs::read_to_string(&ep)
-                    && content.contains(path_str.as_ref())
-                {
-                    let is_timer = ep.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("timer"));
-                    let ptype = if is_timer {
-                        PersistenceType::SystemdTimer
-                    } else {
-                        PersistenceType::SystemdService
-                    };
-                    findings.push((ptype, format!("found in {}", ep.display())));
-                }
-            }
-        }
+    #[test]
+    fn fifo_at_rc_path_does_not_block_the_report() {
+        let tree = tempfile::tempdir().expect("tempdir");
+        let root = tree.path();
+        std::fs::create_dir_all(root.join("etc")).expect("mkdir");
+        nix::unistd::mkfifo(&root.join("etc/rc.local"), nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+        write(&root.join("etc/profile"), &format!("{DETECTED}\n"));
+        let findings = report_persistence(root, Path::new(DETECTED));
+        let [finding] = findings.as_slice() else {
+            panic!("expected one finding: {findings:?}");
+        };
+        assert!(matches!(&finding.would_remove, WouldRemove::Line { line: 1, .. }));
     }
-
-    // Shell profiles
-    let shell_files = ["/etc/profile", "/etc/bash.bashrc"];
-    for sf in &shell_files {
-        let sf_path = Path::new(sf);
-        if let Ok(content) = fs::read_to_string(sf_path)
-            && content.contains(path_str.as_ref())
-        {
-            findings.push((PersistenceType::ShellRc, format!("found in {sf}")));
-        }
-    }
-
-    // Init scripts
-    let rc_local = Path::new("/etc/rc.local");
-    if let Ok(content) = fs::read_to_string(rc_local)
-        && content.contains(path_str.as_ref())
-    {
-        findings.push((PersistenceType::InitScript, "found in /etc/rc.local".to_string()));
-    }
-
-    // LD_PRELOAD
-    let ld_preload = Path::new("/etc/ld.so.preload");
-    if let Ok(content) = fs::read_to_string(ld_preload)
-        && content.contains(path_str.as_ref())
-    {
-        findings.push((PersistenceType::LdPreload, "found in /etc/ld.so.preload".to_string()));
-    }
-
-    findings
-}
-
-/// Remove lines from text that contain the given pattern.
-/// Returns the cleaned text and a list of removed lines.
-fn remove_matching_lines(content: &str, pattern: &str) -> (String, Vec<String>) {
-    let mut kept = Vec::new();
-    let mut removed = Vec::new();
-
-    for line in content.lines() {
-        if line.contains(pattern) {
-            removed.push(line.to_string());
-        } else {
-            kept.push(line);
-        }
-    }
-
-    let mut result = kept.join("\n");
-    // Preserve trailing newline if original had one
-    if content.ends_with('\n') {
-        result.push('\n');
-    }
-
-    (result, removed)
 }
