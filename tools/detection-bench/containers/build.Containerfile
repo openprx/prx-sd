@@ -6,6 +6,7 @@ FROM docker.io/library/rust@sha256:6757e19ce30d85d3a0bcbdcbdd629812e31e1ccc6e19a
 RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261201T000000Z bookworm main\n' \
         > /etc/apt/sources.list \
     && rm -f /etc/apt/sources.list.d/* \
+    && printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/80retries \
     && apt-get update \
     && apt-get install -y --no-install-recommends musl-tools \
     && rm -rf /var/lib/apt/lists/* \

@@ -4,7 +4,8 @@
 #   <file list> | tools/detection-bench/containers/check-image-files.sh --image tool|fetch|scan
 #
 # The file list is one path per line on stdin, as `podman image mount` + `find`, or `tar -t` of a
-# `podman export`, prints it (a leading "./" or "/" is ignored). The check fails if any forbidden tool is
+# `podman export`, prints it (a leading "./" or "/" is ignored; directories end in "/", as `tar -t`
+# prints them, and are never matched as tools). The check fails if any forbidden tool is
 # present anywhere: sh, bash, dash, perl, python3, awk, busybox, tar, gzip, unzip, 7z, and for the fetch
 # image also git, curl and wget. The scratch images (tool, fetch) must hold nothing beyond their allow-list.
 # Output: counts and the offending base names only.
@@ -32,10 +33,13 @@ total=0 bad=0 extra=0
 while IFS= read -r line || [ -n "$line" ]; do
 	p="${line#./}"
 	p="${p#/}"
+	is_dir=no
+	case "$p" in */) is_dir=yes ;; esac
 	p="${p%/}"
 	[ -n "$p" ] || continue
 	total=$((total + 1))
 	base="${p##*/}"
+	[ "$is_dir" = yes ] && base=""
 	for f in "${forbidden[@]}"; do
 		if [ "$base" = "$f" ] || [[ $base == "$f".* && $base != *.so* && $f != "sh" ]]; then
 			bad=$((bad + 1))

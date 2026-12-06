@@ -8,6 +8,7 @@ FROM docker.io/library/debian@sha256:2c7d65beae867ab7d97e2dac88cd42dc17224fe1bc8
 RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261201T000000Z bookworm main\n' \
         > /etc/apt/sources.list \
     && rm -f /etc/apt/sources.list.d/* \
+    && printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/80retries \
     && apt-get update \
     && apt-get install -y --no-install-recommends clamav \
     && rm -rf /var/lib/apt/lists/*
