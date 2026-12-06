@@ -1648,7 +1648,7 @@ fn restore_overwrite_temp_name_length_is_constant() {
     }
     // A long target name does not lengthen the temporary name.
     let f = fixture();
-    let long = f.base.join("n".repeat(200));
+    let long = f.base.join("n".repeat(250));
     fs::write(&long, b"old").unwrap();
     let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let (dir, s) = (f.base.clone(), seen.clone());

@@ -390,4 +390,63 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"inert test content");
     }
+
+    /// One malicious result for a new file `name` holding `content`, with the
+    /// stamp of the file as the scan saw it.
+    fn stamped_result(dir: &Path, name: &str, content: &[u8]) -> ScanResult {
+        let p = dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        let mut r = ScanResult::detected(
+            p.clone(),
+            ThreatLevel::Malicious,
+            DetectionType::YaraRule,
+            "M",
+            vec![],
+            0,
+        );
+        r.file_stamp = prx_sd_core::FileStamp::of(&std::fs::symlink_metadata(&p).unwrap());
+        r
+    }
+
+    // Stamps exist on Unix only (`FileStamp::of` is `None` elsewhere).
+    #[cfg(unix)]
+    #[test]
+    fn scan_auto_quarantine_refuses_file_rewritten_after_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = stamped_result(dir.path(), "m.bin", b"inert test content");
+        assert!(result.file_stamp.is_some());
+        // Rewritten after the scan: another length, so the stamp differs.
+        std::fs::write(&result.path, b"rewritten after the scan, longer").unwrap();
+        assert_eq!(
+            quarantine_permitted(std::slice::from_ref(&result), dir.path(), LIMIT),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            std::fs::read(&result.path).unwrap(),
+            b"rewritten after the scan, longer"
+        );
+        // Control: the same result for an unchanged file is quarantined.
+        let unchanged = stamped_result(dir.path(), "u.bin", b"inert test content");
+        assert_eq!(
+            quarantine_permitted(std::slice::from_ref(&unchanged), dir.path(), LIMIT),
+            std::slice::from_ref(&unchanged.path)
+        );
+        assert!(!unchanged.path.exists());
+    }
+
+    #[test]
+    fn scan_auto_quarantine_max_len_refuses_larger_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = stamped_result(dir.path(), "big.bin", b"inert test content");
+        assert_eq!(
+            quarantine_permitted(std::slice::from_ref(&result), dir.path(), 10),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(std::fs::read(&result.path).unwrap(), b"inert test content");
+        // Control: a limit of the file's size accepts it.
+        assert_eq!(
+            quarantine_permitted(std::slice::from_ref(&result), dir.path(), 18),
+            [result.path]
+        );
+    }
 }

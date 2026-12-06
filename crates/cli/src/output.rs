@@ -177,6 +177,57 @@ pub fn format_duration(ms: u64) -> String {
     }
 }
 
+/// Whether `c` is shown as an escape by [`untrusted_path`]: C0, DEL and C1
+/// controls, the bidirectional controls, the invisible format characters
+/// and the tag characters (plan 6.7, design 14.4).
+const fn is_hidden_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// An attacker-influenced path (a link target, a suggested path) for
+/// terminal output (design 14.4): wrapped in double quotes; `"` and `\`
+/// escaped with a backslash; controls below U+00A0 as `\x1b`, the other
+/// hidden characters of [`is_hidden_char`] as `\u{202e}`; bytes that are
+/// not valid UTF-8 as `\xNN`.
+pub fn untrusted_path(path: &std::ffi::OsStr) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("\"");
+    for chunk in path.as_encoded_bytes().utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if is_hidden_char(c) && u32::from(c) < 0xa0 => {
+                    let _ = write!(out, "\\x{:02x}", u32::from(c));
+                }
+                c if is_hidden_char(c) => {
+                    let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+                }
+                c => out.push(c),
+            }
+        }
+        for b in chunk.invalid() {
+            let _ = write!(out, "\\x{b:02x}");
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +261,48 @@ mod tests {
         assert_eq!(format_duration(1_500), "1.50 s");
         assert_eq!(format_duration(90_000), "1m 30s");
         assert_eq!(format_duration(3_660_000), "1h 1m");
+    }
+
+    #[test]
+    fn untrusted_path_escapes_controls_bidi_and_invalid_bytes() {
+        use std::ffi::OsStr;
+        let show = |s: &str| untrusted_path(OsStr::new(s));
+        assert_eq!(show("/tmp/plain dir/x.txt"), r#""/tmp/plain dir/x.txt""#);
+        assert_eq!(show("a\u{1b}[2Jb"), r#""a\x1b[2Jb""#);
+        assert_eq!(show("new\nline\ttab\u{7f}\u{85}"), r#""new\x0aline\x09tab\x7f\x85""#);
+        assert_eq!(show("evil\u{202e}txt.exe"), r#""evil\u{202e}txt.exe""#);
+        for c in [
+            '\u{61c}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{ad}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{e0001}',
+            '\u{e007f}',
+        ] {
+            let shown = show(&format!("a{c}b"));
+            assert_eq!(shown, format!("\"a\\u{{{:x}}}b\"", u32::from(c)), "{c:?}");
+        }
+        assert_eq!(show(r#"q"uote\back"#), r#""q\"uote\\back""#);
+        // Visible non-ASCII stays as it is.
+        assert_eq!(show("/home/用户/é"), "\"/home/用户/é\"");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = OsStr::from_bytes(b"bad\xff\xfename");
+            assert_eq!(untrusted_path(raw), r#""bad\xff\xfename""#);
+        }
     }
 }

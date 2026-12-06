@@ -214,6 +214,7 @@ Manage the encrypted quarantine vault (AES-256-GCM).
 sd quarantine list
 sd quarantine restore <ID>
 sd quarantine restore <ID> --to /safe/path
+sd quarantine restore <ID> --to /safe/path --overwrite --yes
 sd quarantine delete <ID>
 sd quarantine delete-all --yes
 sd quarantine stats
@@ -222,10 +223,10 @@ sd quarantine stats
 | Subcommand | Description |
 |------------|-------------|
 | `list` | List all quarantined files |
-| `restore <ID>` | Restore a quarantined file (`--to <PATH>` for alternate location) |
+| `restore <ID>` | Restore a quarantined file (`--to <PATH>` for alternate location; see below for `--overwrite`, `--yes`, `--allow-root-owned-directory`, `--allow-owner-change`) |
 | `delete <ID>` | Permanently delete a quarantined file |
-| `delete-all` | Delete all quarantined files (`--yes` to skip confirmation) |
-| `stats` | Show quarantine statistics |
+| `delete-all` | Delete all quarantined files and orphaned encrypted files (`--yes` to skip confirmation) |
+| `stats` | Show quarantine statistics, including orphaned encrypted files |
 
 #### When a detected file is not quarantined
 
@@ -243,7 +244,52 @@ Automatic quarantine (`sd scan --auto-quarantine`, `sd scan-usb --auto-quarantin
 
 When a quarantined file has other hard links, only the detected name is removed; the output and the log say how many other names remain, and its content stays on disk under them.
 
-The vault directory is created with mode `0700` and its key with mode `0600`. `sd daemon` and `sd monitor` open the vault once at start and log an error naming the path when it cannot be opened (for example when the data directory path runs through a symbolic link in a directory other users can write); detection continues. Running as root, they also log an error when the vault is not root's, naming which files will still be quarantined into it. On Windows, quarantine uses path-based file operations that are not hardened against junction or reparse-point swaps.
+#### Restoring a file
+
+```bash
+sd quarantine restore <ID> [--to PATH] [--overwrite] [--yes] [--allow-root-owned-directory] [--allow-owner-change]
+```
+
+| Flag | Effect |
+|------|--------|
+| `--to PATH` | Restore to `PATH` instead of the recorded original path. A relative path is resolved against the current directory; only leading `..` components are resolved (`../x`, `../../y/z`), and a path with `..` after a directory name (`a/../b`) is refused: give an absolute path without '..'. A path ending in `/` names a directory and is refused. |
+| `--overwrite` | Replace an existing regular file at the target. Without it, an existing target is refused with a message naming `--overwrite`. With it, `sd` asks "Replace existing file <path>? [y/N]" first. A symbolic link or a non-regular file at the target is never replaced. |
+| `--yes` | Answers yes to the overwrite question only. It never answers the two root questions below. Without a terminal, `--overwrite` needs `--yes`. |
+| `--allow-root-owned-directory` | Running as root, restore into a directory owned by root without asking. |
+| `--allow-owner-change` | Running as root, give the restored file to the target directory's owner without asking, even when that user could not read it before. |
+
+On success `sd` prints `OK Restored <id> -> <path> (owner <uid>, mode 0644)` with the physical path, owner and mode of the restored file. The entry is then removed from the vault.
+
+How the file is written:
+
+- The target is resolved once, one directory at a time from `/`, and every write happens relative to the directories found. Missing directories are created with mode `0700`; the file is created with mode `0600`, written, and only then given its owner and final mode.
+- The final mode is the recorded mode with setuid, setgid, sticky and other-write removed, and with group-write removed unless the file keeps its recorded group. Entries quarantined before this version have no recorded mode and restore with mode `0600`: executables lose their execute bit.
+- The recorded modification time is restored. Extended attributes, ACLs and security labels are not recorded and not restored. On macOS the restored file gets `com.apple.quarantine`, so Gatekeeper checks a restored executable before its first launch; on Linux it gets the directory's default SELinux or AppArmor context.
+- Running as a normal user, the file and the created directories belong to you. Running as root, they get the owner and group of the deepest existing directory on the target's path (root for a confirmed root-owned directory and for sticky world-writable directories such as `/tmp`).
+- `--overwrite` replaces the file through a new file and a rename: the replaced file's owner, mode and other hard links are not kept, and replacing a file needs write access to its directory, not only to the file.
+
+Questions asked only when running as root (each is answered by its own flag; without a terminal and without the flag the restore fails naming the flag). An answer applies only to the directory the question named: if that directory is replaced before the restore, the question is asked again.
+
+- The directory is owned by root (for example `/opt`, `/srv`, `/var/lib`): "<dir> is owned by root. Restoring a file detected as malicious there can affect the whole system. Continue? [y/N]" (`--allow-root-owned-directory`).
+- The file would belong to a user who could not read it before: "The restored file will belong to uid <to>. It was owned by uid <from> with mode <mode>, so uid <to> could not read it before. Give it to uid <to>? [y/N]"; for an entry without a recorded owner: "No owner was recorded for this entry (quarantined before this version). The restored file will belong to uid <to>, who may not have been able to read it. Continue? [y/N]" (`--allow-owner-change`).
+- The directory is on a removable, FUSE or `nosuid` file system, whose ownership is not trusted: "<dir> is on a removable, FUSE or nosuid file system whose ownership cannot be trusted; anyone with access to it may read the restored file. Continue? [y/N]" (`--allow-owner-change`). No owner is set on such a file system.
+- Running as root, a restore to the recorded original path from a vault that is not root's is refused: "This vault is not owned by root, so its recorded original path cannot be trusted. Restore with an explicit --to PATH you have checked." Its owner could have forged that path; `sd quarantine list` still shows it, as recorded data.
+
+A restore is refused, and nothing is written, when:
+
+- the target is in a protected system location (`/etc`, `/usr`, `/bin`, `/root`, `/System`, `/Library` and others), whatever is confirmed;
+- a symbolic link on the path is in a directory owned by someone other than root or you ("which belongs to uid N"), in a directory other users can write to (also your own group-writable directory and links directly in `/tmp`), or on a removable, FUSE, network or `nosuid` file system: it is not followed. The message names the link and where it points. When the link is your own (for root: root's), it also suggests `--to` with the resolved path; check it before using it. Restore with `--to` and the real path;
+- a symbolic link on the path is dangling (nothing is created through a symbolic link: create the directory or restore with `--to` the real path), or there are more than 40 links or a loop;
+- the target itself is a symbolic link: a restore never writes through a link;
+- on macOS, the path passes through a directory you can enter but not list (for example `~/Public/Drop Box`): restore to a directory you can read, then move the file;
+- running as root on a network file system that does not apply root's ownership (NFS with `root_squash`, some SMB servers, FAT): "the file system did not apply the owner root asked for". An empty directory may be left. Restore to a local file system and move the file as its owner;
+- the target or a directory on its path changed while restoring (another process modified it): nothing was restored, the file is still in quarantine; check the directory and try again.
+
+A umask that removes your own read or search permission makes restore fail (the created directory cannot be verified); use a umask such as 022 or 077.
+
+Platforms: the check of `nosuid`, FUSE and removable file systems exists on Linux and macOS. On other Unix systems every directory is treated as untrusted: no symbolic link is followed on the path, and as root every restore asks the ownership question (`--allow-owner-change`). On 32-bit Linux some file system types (btrfs, CIFS, SMB2) are treated the same way. Restore is not available on Windows in this version; the file stays in the vault.
+
+The vault directory is created with mode `0700` and its key with mode `0600`; a new key is written to a temporary file and linked into place, so a crash never leaves a partial key. If the key has the wrong length, `sd` refuses to use it and does not replace it: when `sd quarantine list` is empty, remove the key file and it is created again; otherwise restore it from a backup. A crash between the two writes of a quarantine can leave an encrypted file without metadata; `sd quarantine stats` counts such orphaned files and `sd quarantine delete-all` removes them. `sd daemon` and `sd monitor` open the vault once at start and log an error naming the path when it cannot be opened (for example when the data directory path runs through a symbolic link in a directory other users can write); detection continues. Running as root, they also log an error when the vault is not root's, naming which files will still be quarantined into it. On Windows, quarantine uses path-based file operations that are not hardened against junction or reparse-point swaps.
 
 ---
 

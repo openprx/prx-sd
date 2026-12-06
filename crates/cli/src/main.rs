@@ -21,6 +21,21 @@ pub enum QuarantineAction {
         /// Restore to an alternate path instead of the original location.
         #[arg(long)]
         to: Option<PathBuf>,
+        /// Replace an existing file at the target (asks first unless --yes).
+        #[arg(long)]
+        overwrite: bool,
+        /// Answer yes to the question before replacing an existing file
+        /// (only that question).
+        #[arg(long)]
+        yes: bool,
+        /// Running as root, restore into a root-owned directory without asking
+        /// (only the directory the first attempt resolved).
+        #[arg(long)]
+        allow_root_owned_directory: bool,
+        /// Running as root, give the restored file to the target directory's
+        /// owner without asking, even when that user could not read it before.
+        #[arg(long)]
+        allow_owner_change: bool,
     },
     /// Permanently delete a quarantined file.
     Delete {

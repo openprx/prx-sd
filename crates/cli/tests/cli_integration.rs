@@ -616,6 +616,122 @@ fn quarantine_restore_to_relative_path() {
     assert_eq!(fs::read(work.join("restored_rel.bin")).unwrap(), malware_content);
 }
 
+/// Quarantine `content` through `import` and `scan --auto-quarantine` and
+/// return the entry id prefix shown by `quarantine list`.
+fn quarantine_through_scan(data_dir: &tempfile::TempDir, content: &[u8], name: &str) -> String {
+    let dd = data_dir.path().to_str().unwrap();
+    let blocklist = data_dir.path().join(format!("{name}.txt"));
+    fs::write(&blocklist, format!("{} {name}\n", sha256_hex(content))).unwrap();
+    sd_cmd()
+        .args(["--data-dir", dd, "import", blocklist.to_str().unwrap()])
+        .assert()
+        .success();
+    let file = data_dir.path().join(format!("{name}.bin"));
+    fs::write(&file, content).unwrap();
+    sd_cmd()
+        .args(["--data-dir", dd, "scan", "--auto-quarantine", file.to_str().unwrap()])
+        .assert()
+        .success();
+    let list = sd_cmd()
+        .args(["--data-dir", dd, "quarantine", "list"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .find(|line| line.contains(name))
+        .and_then(|line| line.split_whitespace().next())
+        .expect("quarantine entry id")
+        .to_string()
+}
+
+/// 8c. An existing target without `--overwrite`: refused, naming the flag.
+#[test]
+fn quarantine_restore_existing_target_names_overwrite_flag() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path().to_str().unwrap();
+    let id = quarantine_through_scan(&data_dir, b"restore_existing_target_unique_7c1", "Test.Exist.One");
+    let target = data_dir.path().join("existing.txt");
+    fs::write(&target, b"keep me").unwrap();
+    sd_cmd()
+        .write_stdin("y\n")
+        .args([
+            "--data-dir",
+            dd,
+            "quarantine",
+            "restore",
+            &id,
+            "--to",
+            target.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "already exists. Use --overwrite to replace it.",
+        ));
+    assert_eq!(fs::read(&target).unwrap(), b"keep me");
+}
+
+/// 8d. `--overwrite --yes` replaces the existing file without asking.
+#[test]
+fn quarantine_restore_overwrite_with_yes_replaces() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path().to_str().unwrap();
+    let content = b"restore_overwrite_yes_unique_9d2";
+    let id = quarantine_through_scan(&data_dir, content, "Test.Exist.Two");
+    let target = data_dir.path().join("existing.txt");
+    fs::write(&target, b"old").unwrap();
+    sd_cmd()
+        .write_stdin("")
+        .args([
+            "--data-dir",
+            dd,
+            "quarantine",
+            "restore",
+            &id,
+            "--to",
+            target.to_str().unwrap(),
+            "--overwrite",
+            "--yes",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Restored").and(predicate::str::contains(", mode 0")));
+    assert_eq!(fs::read(&target).unwrap(), content);
+}
+
+/// 8e. `--overwrite` without a terminal and without `--yes`: refused.
+#[test]
+fn quarantine_restore_overwrite_without_tty_or_yes_refuses() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path().to_str().unwrap();
+    let id = quarantine_through_scan(&data_dir, b"restore_overwrite_no_tty_unique_4e3", "Test.Exist.Three");
+    let target = data_dir.path().join("existing.txt");
+    fs::write(&target, b"keep me").unwrap();
+    // Standard input is a pipe, not a terminal; an answer on it is not read.
+    sd_cmd()
+        .write_stdin("y\n")
+        .args([
+            "--data-dir",
+            dd,
+            "quarantine",
+            "restore",
+            &id,
+            "--to",
+            target.to_str().unwrap(),
+            "--overwrite",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("run on a terminal or add --yes"));
+    assert_eq!(fs::read(&target).unwrap(), b"keep me");
+    // The entry is still in the vault.
+    sd_cmd()
+        .args(["--data-dir", dd, "quarantine", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Test.Exist.Three"));
+}
+
 /// 9. YARA rule detection: write a custom rule, create matching file, scan.
 #[test]
 fn scan_yara_rule_detection() {

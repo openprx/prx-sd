@@ -967,6 +967,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<Confirmation>(json).unwrap(), c);
     }
 
+    #[cfg(unix)] // a real restore; refused on other platforms
     #[test]
     fn restore_report_carries_mode() {
         let mut vault = prx_sd_quarantine::RestoreReport::clone(&sample_vault_report());
@@ -980,6 +981,7 @@ mod tests {
         assert_eq!(json.get("mode"), Some(&serde_json::json!(0o640)));
     }
 
+    #[cfg(unix)] // a real restore; refused on other platforms
     fn sample_vault_report() -> prx_sd_quarantine::RestoreReport {
         // Built through a real restore: the type is non-exhaustive.
         let tmp = tempfile::tempdir().unwrap();
