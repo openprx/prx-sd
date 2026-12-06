@@ -11,6 +11,7 @@
 pub mod clean;
 pub mod egress;
 pub mod env;
+pub mod fat;
 pub mod http;
 pub mod keyfmt;
 pub mod logging;

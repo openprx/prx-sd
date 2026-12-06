@@ -3,20 +3,23 @@
 //! Runs inside a built fat distro image with `--network=none` and only
 //! `prx-corpus-clean` mounted read-write at `/clean`. It writes a tar of the
 //! image's own file system to `/clean/objects/<aa>/<sha256>` and a record
-//! `/clean/rootfs/<sha256>.json` with the image reference given on the
-//! command line, for the clean manifest. Excluded: `/proc`, `/sys`, `/dev`,
+//! `/clean/rootfs/<sha256>.json` (schema `prx-bench-rootfs/1`, in the
+//! schema crate) with the image reference given on the command line, the
+//! counts and the paths that could not be read, for the clean manifest. Excluded: `/proc`, `/sys`, `/dev`,
 //! `/run`, `/tmp`, `/clean` and the tool's own binary. Only regular files,
 //! directories and symbolic links are archived; special files are counted
 //! and skipped. The tar is deterministic: sorted names, mtime 0.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use detection_bench_schema::canonical::hex_lower;
+use detection_bench_schema::canonical::{hex_lower, write_document};
+use detection_bench_schema::forms::{Id, Lineage, Timestamp};
+use detection_bench_schema::rootfs::{MAX_UNREADABLE_PATHS, RootfsRecord, SCHEMA, valid_fat_image_ref};
 use rustix::fs::{AtFlags, Mode, OFlags};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 /// Directories never archived.
@@ -31,20 +34,23 @@ pub struct RootfsCounts {
     pub skipped_specials: u64,
     pub unreadable: u64,
     pub bytes: u64,
+    /// Absolute paths (inside the image) of the unreadable entries that
+    /// have a name; a directory entry that failed to list has none.
+    pub unreadable_paths: Vec<Vec<u8>>,
+}
+
+impl RootfsCounts {
+    fn unreadable_at(&mut self, rel: &Path) {
+        self.unreadable += 1;
+        let mut p = b"/".to_vec();
+        p.extend_from_slice(rel.as_os_str().as_bytes());
+        self.unreadable_paths.push(p);
+    }
 }
 
 /// Validates `--image-ref`: `fat-<name>@sha256:<64 hex>`.
 pub fn valid_image_ref(s: &str) -> bool {
-    let Some((name, digest)) = s.split_once("@sha256:") else {
-        return false;
-    };
-    name.strip_prefix("fat-").is_some_and(|n| {
-        !n.is_empty()
-            && n.len() <= 32
-            && n.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    }) && digest.len() == 64
-        && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    valid_fat_image_ref(s)
 }
 
 struct HashWriter<W> {
@@ -90,7 +96,7 @@ pub fn archive<W: Write>(root: &Path, skip: &[PathBuf], out: W) -> io::Result<(R
     while let Some(rel) = stack.pop() {
         let dir = root.join(&rel);
         let Ok(rd) = std::fs::read_dir(&dir) else {
-            counts.unreadable += 1;
+            counts.unreadable_at(&rel);
             continue;
         };
         let mut names = Vec::new();
@@ -112,7 +118,7 @@ pub fn archive<W: Write>(root: &Path, skip: &[PathBuf], out: W) -> io::Result<(R
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&full) else {
-                counts.unreadable += 1;
+                counts.unreadable_at(&r);
                 continue;
             };
             let ft = meta.file_type();
@@ -133,7 +139,7 @@ pub fn archive<W: Write>(root: &Path, skip: &[PathBuf], out: W) -> io::Result<(R
                     Mode::empty(),
                 );
                 let Ok(fd) = fd else {
-                    counts.unreadable += 1;
+                    counts.unreadable_at(&r);
                     continue;
                 };
                 let f = File::from(fd);
@@ -156,12 +162,32 @@ pub fn archive<W: Write>(root: &Path, skip: &[PathBuf], out: W) -> io::Result<(R
     Ok((counts, hex_lower(&w.hasher.finalize()), w.n))
 }
 
-#[derive(Serialize)]
-struct RootfsRecord<'a> {
-    schema: &'static str,
-    image_ref: &'a str,
-    sha256: &'a str,
-    size: u64,
+/// The record of one snapshot: every unreadable path that fits the
+/// `lineage` form, sorted, at most [`MAX_UNREADABLE_PATHS`]; the rest are
+/// only counted.
+pub fn record(image_ref: &str, sha: &str, size: u64, counts: &RootfsCounts, now: i64) -> io::Result<RootfsRecord> {
+    let bad = |_| io::Error::new(io::ErrorKind::InvalidData, "rootfs record");
+    let mut paths: Vec<Lineage> = counts
+        .unreadable_paths
+        .iter()
+        .filter_map(|p| Lineage::encode(p).ok())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths.truncate(MAX_UNREADABLE_PATHS);
+    Ok(RootfsRecord {
+        schema: SCHEMA.to_owned(),
+        image_ref: Lineage::new(image_ref).map_err(bad)?,
+        sha256: Id::new(sha).map_err(bad)?,
+        size,
+        created_at: Timestamp::from_unix(now),
+        files: counts.files,
+        dirs: counts.dirs,
+        links: counts.links,
+        skipped_specials: counts.skipped_specials,
+        unreadable: counts.unreadable,
+        unreadable_paths: paths,
+    })
 }
 
 /// Runs the snapshot: `/` to `clean`.
@@ -209,14 +235,11 @@ pub fn snapshot(root: &Path, clean: &Path, image_ref: &str, own_binary: &Path) -
     }
     let target = format!("objects/{prefix}/{sha}");
     rustix::fs::renameat(&dir, part.as_str(), &dir, target.as_str())?;
-    let record = RootfsRecord {
-        schema: "prx-bench-rootfs/1",
-        image_ref,
-        sha256: &sha,
-        size,
-    };
-    let mut json = serde_json::to_vec(&record).map_err(io::Error::other)?;
-    json.push(b'\n');
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let mut rec = record(image_ref, &sha, size, &counts, now)?;
+    let json = write_document(&mut rec).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "rootfs record"))?;
     let name = format!("rootfs/{sha}.json");
     let fd = rustix::fs::openat(
         &dir,
@@ -282,5 +305,63 @@ mod tests {
         assert!(clean.join(format!("objects/{}/{sha}", &sha[..2])).is_file());
         assert!(clean.join(format!("rootfs/{sha}.json")).is_file());
         assert!(snapshot(&root, &clean, "debian:latest", &own).is_err());
+        let rec: RootfsRecord = detection_bench_schema::canonical::parse_document(
+            &std::fs::read(clean.join(format!("rootfs/{sha}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((rec.sha256.as_str(), rec.files, rec.unreadable), (sha.as_str(), 2, 0));
+    }
+
+    #[test]
+    fn snapshot_rootfs_records_unreadable_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(root.join("root/.ssh")).unwrap();
+        std::fs::write(root.join("etc/shadow"), b"x").unwrap();
+        std::fs::write(root.join("etc/os-release"), b"ID=debian\n").unwrap();
+        std::fs::set_permissions(root.join("etc/shadow"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(root.join("root/.ssh"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let clean = d.path().join("cleanvol");
+        std::fs::create_dir(&clean).unwrap();
+        let own = root.join("none");
+        let result = snapshot(&root, &clean, &format!("fat-debian@sha256:{}", "a".repeat(64)), &own);
+        std::fs::set_permissions(root.join("root/.ssh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (c, sha) = result.unwrap();
+        if rustix::process::geteuid().is_root() {
+            // Root reads everything; the permission case cannot be shown here.
+            assert_eq!(c.unreadable, 0);
+            return;
+        }
+        assert_eq!(c.unreadable, 2);
+        let rec: RootfsRecord = detection_bench_schema::canonical::parse_document(
+            &std::fs::read(clean.join(format!("rootfs/{sha}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec.unreadable, 2);
+        let paths: Vec<Vec<u8>> = rec.unreadable_paths.iter().map(Lineage::decode).collect();
+        assert_eq!(paths, vec![b"/etc/shadow".to_vec(), b"/root/.ssh".to_vec()]);
+    }
+
+    #[test]
+    fn rootfs_record_caps_listed_paths_and_keeps_the_count() {
+        let mut c = RootfsCounts::default();
+        for i in 0..(MAX_UNREADABLE_PATHS + 10) {
+            c.unreadable_at(Path::new(&format!("var/lib/p{i:05}")));
+        }
+        // Too long for the lineage form: counted, not listed.
+        c.unreadable_at(Path::new(&"x".repeat(2000)));
+        let mut r = record(
+            &format!("fat-debian@sha256:{}", "a".repeat(64)),
+            &"b".repeat(64),
+            1,
+            &c,
+            0,
+        )
+        .unwrap();
+        assert_eq!(r.unreadable, MAX_UNREADABLE_PATHS as u64 + 11);
+        assert_eq!(r.unreadable_paths.len(), MAX_UNREADABLE_PATHS);
+        assert!(write_document(&mut r).is_ok());
     }
 }

@@ -13,11 +13,16 @@
 //! tarball is stripped, and only the contract directories `yara/`, `ioc/`
 //! and `hashes/` are written. Files are created with
 //! `O_CREAT|O_EXCL|O_NOFOLLOW` in a directory this step has just made.
+//!
+//! `/data` is a tmpfs shared with the split data directories. Running out
+//! of space (`ENOSPC`) at any point removes the partial tree and reports
+//! [`SigsError::Space`], printed as `sigs=refused reason=space`.
 
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::{error, fmt};
 
 use rustix::fs::{Mode, OFlags};
 
@@ -36,6 +41,43 @@ pub struct Unpacked {
     pub files: u64,
     pub bytes: u64,
     pub skipped_outside_contract: u64,
+}
+
+/// Why a signature set could not be prepared.
+#[derive(Debug)]
+pub enum SigsError {
+    /// The unpack ran out of space in `/data`; nothing was left behind.
+    Space,
+    /// The tarball or its path was refused, or another I/O error.
+    Refused(io::Error),
+}
+
+impl fmt::Display for SigsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Space => f.write_str("sigs=refused reason=space"),
+            Self::Refused(e) => write!(f, "sigs=refused reason=invalid ({})", e.kind()),
+        }
+    }
+}
+
+impl error::Error for SigsError {}
+
+/// True for "no space left on device".
+pub fn is_space(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::StorageFull || e.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error())
+}
+
+impl From<io::Error> for SigsError {
+    fn from(e: io::Error) -> Self {
+        if is_space(&e) { Self::Space } else { Self::Refused(e) }
+    }
+}
+
+impl From<rustix::io::Errno> for SigsError {
+    fn from(e: rustix::io::Errno) -> Self {
+        io::Error::from(e).into()
+    }
 }
 
 fn invalid(what: &'static str) -> io::Error {
@@ -61,17 +103,34 @@ fn components(raw: &[u8], is_dir: bool) -> io::Result<Vec<String>> {
     Ok(parts)
 }
 
-/// Unpacks a gzip tarball stream into `dest`, which must not exist yet.
-pub fn unpack<R: Read>(tarball: R, dest: &Path) -> io::Result<Unpacked> {
+/// Opens one output file of the unpack.
+type Create<'a> = dyn FnMut(&Path) -> io::Result<Box<dyn Write>> + 'a;
+
+fn create_file(path: &Path) -> io::Result<Box<dyn Write>> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )?;
+    Ok(Box::new(File::from(fd)))
+}
+
+/// Unpacks a gzip tarball stream into `dest`, which must not exist yet. On
+/// any failure, `ENOSPC` included, `dest` is removed.
+pub fn unpack<R: Read>(tarball: R, dest: &Path) -> Result<Unpacked, SigsError> {
+    unpack_with(tarball, dest, &mut create_file)
+}
+
+fn unpack_with<R: Read>(tarball: R, dest: &Path, create: &mut Create<'_>) -> Result<Unpacked, SigsError> {
     std::fs::create_dir(dest)?;
-    let result = unpack_inner(tarball, dest);
+    let result = unpack_inner(tarball, dest, create);
     if result.is_err() {
         let _ = std::fs::remove_dir_all(dest);
     }
-    result
+    Ok(result?)
 }
 
-fn unpack_inner<R: Read>(tarball: R, dest: &Path) -> io::Result<Unpacked> {
+fn unpack_inner<R: Read>(tarball: R, dest: &Path, create: &mut Create<'_>) -> io::Result<Unpacked> {
     let gz = flate2::read::GzDecoder::new(tarball.take(MAX_TARBALL));
     let mut archive = tar::Archive::new(gz);
     let mut out = Unpacked::default();
@@ -125,12 +184,7 @@ fn unpack_inner<R: Read>(tarball: R, dest: &Path) -> io::Result<Unpacked> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let fd = rustix::fs::open(
-            &path,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o644),
-        )?;
-        let mut f = File::from(fd);
+        let mut f = create(&path)?;
         let n = io::copy(&mut (&mut entry).take(MAX_FILE), &mut f)?;
         if n != size {
             return Err(invalid("short tar entry"));
@@ -146,7 +200,7 @@ fn unpack_inner<R: Read>(tarball: R, dest: &Path) -> io::Result<Unpacked> {
 
 /// Resolves `--sigs`: a directory is used as it is; a `<commit>.tar.gz` is
 /// unpacked once into `<data>/sigs/<commit>`.
-pub fn resolve(sigs: &Path, data: &Path) -> io::Result<PathBuf> {
+pub fn resolve(sigs: &Path, data: &Path) -> Result<PathBuf, SigsError> {
     if std::fs::symlink_metadata(sigs)?.is_dir() {
         return Ok(sigs.to_path_buf());
     }
@@ -250,6 +304,61 @@ mod tests {
         }
         let d = tempfile::tempdir().unwrap();
         assert!(unpack(&b"not gzip"[..], &d.path().join("x")).is_err());
+    }
+
+    /// Writes to the real file until `left` bytes are used up, then fails
+    /// like a full tmpfs.
+    struct Full {
+        f: File,
+        left: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Write for Full {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let left = self.left.get();
+            if left == 0 {
+                return Err(io::Error::from_raw_os_error(rustix::io::Errno::NOSPC.raw_os_error()));
+            }
+            let n = buf.len().min(left);
+            self.left.set(left - n);
+            self.f.write(&buf[..n])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.f.flush()
+        }
+    }
+
+    #[test]
+    fn signature_unpack_out_of_space_leaves_nothing_and_reports_space() {
+        let mut e = good();
+        e.push((b"prx-sd-signatures-abc/yara/big.yar", b'0', &[b'x'; 4096]));
+        let tarball = gz(&e);
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("out");
+        // Space for the first file and part of the second.
+        let left = std::rc::Rc::new(std::cell::Cell::new(40));
+        let mut create = |p: &Path| -> io::Result<Box<dyn Write>> {
+            Ok(Box::new(Full {
+                f: File::create_new(p)?,
+                left: left.clone(),
+            }))
+        };
+        let err = unpack_with(&tarball[..], &out, &mut create).unwrap_err();
+        assert!(matches!(err, SigsError::Space));
+        assert_eq!(err.to_string(), "sigs=refused reason=space");
+        assert!(!out.exists(), "no partial tree");
+        // Through anyhow context, as run() reports it.
+        let wrapped = anyhow::Error::new(err).context("signature set");
+        assert!(
+            wrapped
+                .chain()
+                .any(|c| matches!(c.downcast_ref::<SigsError>(), Some(SigsError::Space)))
+        );
+        // Any other failure is not reported as space.
+        let other = unpack(&b"not gzip"[..], &d.path().join("y")).unwrap_err();
+        assert!(matches!(other, SigsError::Refused(_)));
+        assert!(is_space(&io::Error::from(io::ErrorKind::StorageFull)));
     }
 
     #[test]

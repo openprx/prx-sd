@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use detection_bench_schema::enums::Purpose;
 use detection_bench_schema::forms::{Commit, Date, Digest, Id, Label, Name};
 
-use detection_bench_scan::{gen_models, run, selftest_crash, synth};
+use detection_bench_scan::{gen_models, run, selftest_crash, sigs, synth};
 
 #[derive(Parser)]
 #[command(name = "prx-bench-scan", about = "Detection-quality harness scanner (P010-H)")]
@@ -120,6 +120,10 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
+            if let Some(s) = e.chain().find_map(|c| c.downcast_ref::<sigs::SigsError>()) {
+                // The fixed status line of a refused signature set.
+                println!("{s}");
+            }
             eprintln!("prx-bench-scan: {e:#}");
             ExitCode::from(2)
         }

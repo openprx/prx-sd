@@ -159,8 +159,9 @@ pub fn collect(run: &Path) -> Result<Files, ExportError> {
 pub struct Known {
     /// Object and delivered SHA-256 of the run's sealed manifests.
     pub ids: BTreeSet<String>,
-    /// Lineage roots (encoded `source_ref`) of the clean manifest.
-    pub clean_roots: BTreeSet<String>,
+    /// Lineage roots of the clean manifest: each `source_ref`, decoded
+    /// with the schema's `Lineage` form to its raw bytes.
+    pub clean_roots: BTreeSet<Vec<u8>>,
 }
 
 impl Known {
@@ -172,7 +173,7 @@ impl Known {
             for d in &r.deliveries {
                 self.ids.insert(d.delivered_sha256.as_str().to_owned());
                 if r.corpus_kind == CorpusKind::Clean || r.corpus_kind == CorpusKind::ModelClean {
-                    self.clean_roots.insert(d.source_ref.as_str().to_owned());
+                    self.clean_roots.insert(d.source_ref.decode());
                 }
             }
         }
@@ -193,7 +194,10 @@ impl Known {
     /// True if the object is accounted for: its id is in a manifest (or the
     /// run's validated `resolved.jsonl`), or, for a clean object expanded
     /// from a package or image, its lineage descends from a clean manifest
-    /// delivery.
+    /// delivery: the decoded lineage is `<root>!/<member path>` for a root
+    /// of the clean manifest. The comparison is on raw bytes, so an escape
+    /// sequence that a name happens to contain (a literal `%21/`) is never
+    /// taken for the separator.
     pub fn accounts_for(&self, id: &str, kind: CorpusKind, lineage: &Lineage) -> bool {
         if self.ids.contains(id) {
             return true;
@@ -201,9 +205,11 @@ impl Known {
         if !matches!(kind, CorpusKind::Clean | CorpusKind::ModelClean) {
             return false;
         }
-        let l = lineage.as_str();
-        l.match_indices("%21/")
-            .any(|(i, _)| l.get(..i).is_some_and(|root| self.clean_roots.contains(root)))
+        let raw = lineage.decode();
+        raw.windows(2)
+            .enumerate()
+            .filter(|(_, w)| *w == b"!/")
+            .any(|(i, _)| raw.get(..i).is_some_and(|root| self.clean_roots.contains(root)))
     }
 }
 
@@ -830,6 +836,29 @@ mod tests {
         std::fs::remove_file(e.run.join("baseline.json")).unwrap();
         std::fs::remove_file(e.run.join("summary.md")).unwrap();
         assert_eq!(export(&e.run, &e.meta, None), Err(ExportError::NameNotInIndex));
+    }
+
+    #[test]
+    fn export_lineage_check_parses_the_form_not_the_escape_text() {
+        let id = Id::new("f".repeat(64)).unwrap();
+        let other = "1".repeat(64);
+        let mut k = Known::default();
+        // A clean delivery whose own name contains the literal sequence `%21/`
+        // (stored as `pkg%2521/x`) and one plain root.
+        k.add_manifest(&[
+            record(&id, CorpusKind::Clean, Lineage::encode(b"pkg%21/x").unwrap().as_str()),
+            record(&Id::new("2".repeat(64)).unwrap(), CorpusKind::Clean, "c"),
+        ]);
+        let ok = |raw: &[u8]| k.accounts_for(&other, CorpusKind::Clean, &Lineage::encode(raw).unwrap());
+        assert!(ok(b"pkg%21/x!/usr/bin/ls"), "descends from the root named with %21/");
+        assert!(ok(b"c!/dir%21/evil"), "a member name containing %21/");
+        assert!(ok(b"c!/a!/b"), "nested members");
+        // Text that only looks like the separator once encoded is not a root.
+        assert!(!ok(b"pkg!/x!/usr/bin/ls"), "pkg is not a clean root");
+        assert!(!ok(b"pkg%21/x"), "the root itself is not a member");
+        assert!(!ok(b"c%21/a"), "a literal %21/ is not the separator");
+        assert!(!ok(b"cc!/a"));
+        assert!(!k.accounts_for(&other, CorpusKind::Malware, &Lineage::encode(b"c!/a").unwrap()));
     }
 
     #[test]

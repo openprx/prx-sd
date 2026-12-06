@@ -2,7 +2,7 @@
 //!
 //! - [`forms`]: the allowed string forms of every `prx-bench*` schema (11.1);
 //! - [`canonical`]: the canonical JSON writer (sorted keys, two-space indentation, no floats);
-//! - [`manifest`], [`resolved`], [`results`], [`model`], [`baseline`], [`delta`]: the file schemas;
+//! - [`manifest`], [`resolved`], [`results`], [`model`], [`baseline`], [`delta`], [`rootfs`]: the file schemas;
 //! - [`sources`]: the fixed schema of the `SOURCES.md` front matter.
 //!
 //! This package is data only: no I/O, no archive, decryption or HTTP code (4.3), so every harness binary may
@@ -18,6 +18,7 @@ pub mod manifest;
 pub mod model;
 pub mod resolved;
 pub mod results;
+pub mod rootfs;
 pub mod sources;
 
 pub use error::SchemaError;

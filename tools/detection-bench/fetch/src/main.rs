@@ -4,7 +4,7 @@
 //! stderr for the modes without a meta volume. Paths default to the container mount points of `run-step.sh`.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,6 +77,12 @@ enum Cmd {
         meta: PathBuf,
         #[arg(long, value_parser = label)]
         base: Option<Label>,
+        /// Clean volume holding `rootfs/<sha256>.json` records; required with `--fat-image`.
+        #[arg(long)]
+        clean: Option<PathBuf>,
+        /// A fat image to seal, `fat-<name>@sha256:<digest>`; repeated. Its rootfs record must be valid.
+        #[arg(long = "fat-image")]
+        fat_images: Vec<String>,
     },
     /// Fetch pinned clean objects from `inbox/<pins>.toml`.
     CleanFetch {
@@ -269,8 +275,23 @@ impl detection_bench_fetch::env::Sleeper for Clocked {
     }
 }
 
-fn cmd_seal(meta: &Meta, snapshot: &Label, base: Option<&Label>) -> Result<(), Fail> {
+fn cmd_seal(
+    meta: &Meta,
+    snapshot: &Label,
+    base: Option<&Label>,
+    clean: Option<&Path>,
+    fat_images: &[String],
+) -> Result<(), Fail> {
     let mut states = meta.states_of(snapshot)?;
+    match (clean, fat_images.is_empty()) {
+        (Some(c), false) => {
+            let st = detection_bench_fetch::fat::fat_state(c, snapshot, fat_images, &meta.sources()?)?;
+            say(&format!("fat_images={}", st.records.len()));
+            states.push(st);
+        }
+        (None, true) => {}
+        _ => return Err(Fail("error=clean_and_fat_image_go_together".to_owned(), 2)),
+    }
     if let Some(b) = base {
         let mut records = meta.sealed_records(b)?;
         let resolved = meta.apply_resolved(&mut records)?;
@@ -381,9 +402,17 @@ fn run(cli: Cli) -> Result<(), Fail> {
                 )
             })
         }
-        Cmd::Seal { snapshot, meta, base } => {
+        Cmd::Seal {
+            snapshot,
+            meta,
+            base,
+            clean,
+            fat_images,
+        } => {
             let meta = Meta::new(meta);
-            with_meta_log(&meta, || cmd_seal(&meta, &snapshot, base.as_ref()))
+            with_meta_log(&meta, || {
+                cmd_seal(&meta, &snapshot, base.as_ref(), clean.as_deref(), &fat_images)
+            })
         }
         Cmd::CleanFetch {
             pins,
