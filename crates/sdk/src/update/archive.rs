@@ -358,6 +358,28 @@ mod tests {
     }
 
     #[test]
+    fn write_file_refuses_an_entry_shorter_than_its_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = fsat::walk(&tmp.path().canonicalize().unwrap(), fsat::effective_uid())
+            .unwrap()
+            .deepest;
+        let no_read_error = |e: &io::Error| corrupt(e.to_string());
+        let mut short = &b"abc"[..];
+        let result = write_file(&dir, &OsString::from("f"), &mut short, 10, false, &no_read_error);
+        assert!(matches!(result, Err(SdkError::Corrupt { .. })), "{result:?}");
+        let mut exact = &b"abc"[..];
+        let digest = write_file(&dir, &OsString::from("g"), &mut exact, 3, true, &no_read_error).unwrap();
+        assert_eq!(
+            digest.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        // A second entry with the same name is refused, not overwritten.
+        let mut again = &b"abc"[..];
+        let result = write_file(&dir, &OsString::from("g"), &mut again, 3, false, &no_read_error);
+        assert!(matches!(result, Err(SdkError::Corrupt { .. })), "{result:?}");
+    }
+
+    #[test]
     fn hex_is_lowercase() {
         assert_eq!(hex(&[0x00, 0xab, 0xff]), "00abff");
     }
