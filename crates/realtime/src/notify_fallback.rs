@@ -229,6 +229,44 @@ mod tests {
         monitor.stop().await.expect("stop failed");
     }
 
+    fn ev(kind: EventKind, paths: &[&str]) -> Event {
+        let mut e = Event::new(kind);
+        for p in paths {
+            e = e.add_path(PathBuf::from(p));
+        }
+        e
+    }
+
+    #[test]
+    fn test_convert_event_mapping() {
+        use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind, RenameMode};
+
+        let created = NotifyMonitor::convert_event(ev(EventKind::Create(CreateKind::File), &["/a"]));
+        assert!(matches!(created.as_slice(), [FileEvent::Create { path }] if path == &PathBuf::from("/a")));
+
+        let modified = NotifyMonitor::convert_event(ev(EventKind::Modify(ModifyKind::Any), &["/a"]));
+        assert!(matches!(modified.as_slice(), [FileEvent::Modify { .. }]));
+
+        // Renames are reported as Modify for every path involved (none lost).
+        let renamed = NotifyMonitor::convert_event(ev(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &["/from", "/to"],
+        ));
+        assert_eq!(renamed.len(), 2);
+        assert!(renamed.iter().all(|e| matches!(e, FileEvent::Modify { .. })));
+
+        let removed = NotifyMonitor::convert_event(ev(EventKind::Remove(RemoveKind::File), &["/a"]));
+        assert!(matches!(removed.as_slice(), [FileEvent::Delete { .. }]));
+
+        let closed = NotifyMonitor::convert_event(ev(EventKind::Access(AccessKind::Close(AccessMode::Write)), &["/a"]));
+        assert!(matches!(closed.as_slice(), [FileEvent::CloseWrite { .. }]));
+
+        let opened = NotifyMonitor::convert_event(ev(EventKind::Access(AccessKind::Open(AccessMode::Any)), &["/a"]));
+        assert!(matches!(opened.as_slice(), [FileEvent::Open { pid: 0, .. }]));
+
+        assert!(NotifyMonitor::convert_event(ev(EventKind::Other, &["/a"])).is_empty());
+    }
+
     #[test]
     fn test_default_creates_with_4096_capacity() {
         let monitor = NotifyMonitor::default();

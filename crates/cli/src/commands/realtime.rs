@@ -587,4 +587,33 @@ mod tests {
             assert_eq!(path.exists(), stays, "{name}");
         }
     }
+
+    #[test]
+    fn notify_events_map_to_file_events() {
+        use notify::EventKind;
+        use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind, RenameMode};
+        let ev = |kind, paths: &[&str]| {
+            let mut e = notify::Event::new(kind);
+            for p in paths {
+                e = e.add_path(std::path::PathBuf::from(p));
+            }
+            e
+        };
+        let created = notify_to_file_events(&ev(EventKind::Create(CreateKind::File), &["/a"]));
+        assert!(matches!(created.as_slice(), [FileEvent::Create { .. }]));
+        let modified = notify_to_file_events(&ev(EventKind::Modify(ModifyKind::Any), &["/a"]));
+        assert!(matches!(modified.as_slice(), [FileEvent::Modify { .. }]));
+        let renamed = notify_to_file_events(&ev(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &["/f", "/t"],
+        ));
+        assert!(matches!(renamed.as_slice(), [FileEvent::Rename { from, to, .. }]
+            if from == &std::path::PathBuf::from("/f") && to == &std::path::PathBuf::from("/t")));
+        let renamed_from = notify_to_file_events(&ev(EventKind::Modify(ModifyKind::Name(RenameMode::From)), &["/f"]));
+        assert!(matches!(renamed_from.as_slice(), [FileEvent::Modify { .. }]));
+        let removed = notify_to_file_events(&ev(EventKind::Remove(RemoveKind::File), &["/a"]));
+        assert!(matches!(removed.as_slice(), [FileEvent::Delete { .. }]));
+        let closed = notify_to_file_events(&ev(EventKind::Access(AccessKind::Close(AccessMode::Write)), &["/a"]));
+        assert!(matches!(closed.as_slice(), [FileEvent::CloseWrite { .. }]));
+    }
 }
