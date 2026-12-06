@@ -491,7 +491,7 @@ async fn quarantine_finding_refuses_replaced_file() {
     fs::rename(&saved, &file).unwrap();
     let err = sdk.quarantine_finding(&finding).await.unwrap_err();
     match err {
-        SdkError::Refused { reason, path } => {
+        SdkError::Refused { reason, path, .. } => {
             assert_eq!(reason, prx_sd_sdk::Refusal::TargetChanged);
             assert_eq!(path.unwrap().as_path(), file);
         }

@@ -1438,6 +1438,7 @@ fn assert_untrusted(result: &Result<UpdateOutcome, SdkError>, cause: DataDirCaus
                     owner: got_owner,
                 },
             path: Some(got_path),
+            ..
         }) => {
             assert_eq!(*got, cause, "{result:?}");
             if let Some(owner) = owner {
@@ -1695,6 +1696,7 @@ async fn planted_data_mdb_symlink_is_refused_before_the_database_opens() {
         Err(SdkError::Refused {
             reason: Refusal::Symlink,
             path: Some(path),
+            ..
         }) => assert_eq!(path.as_path(), data.join("signatures/data.mdb").as_path()),
         other => panic!("expected a symlink refusal for data.mdb, got {other:?}"),
     }
@@ -1740,6 +1742,7 @@ async fn lock_refused(plant: impl FnOnce(&Path, &Path), want: Refusal) {
         Err(SdkError::Refused {
             reason,
             path: Some(path),
+            ..
         }) => {
             assert_eq!(*reason, want, "{result:?}");
             assert_eq!(path.as_path(), lock.as_path());

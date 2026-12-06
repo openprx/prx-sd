@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::Path;
 
-use prx_sd_sdk::RestoreTarget;
+use prx_sd_sdk::{RestoreOptions, RestoreTarget};
 
 mod common;
 
@@ -28,7 +28,7 @@ async fn quarantine_add_stores_absolute_path() {
 
     // The restore lands at the recorded path, whatever the current directory.
     std::env::set_current_dir(common::data_dir(&sdk)).unwrap();
-    sdk.quarantine_restore(id, RestoreTarget::Original, false)
+    sdk.quarantine_restore(id, RestoreTarget::Original, RestoreOptions::new())
         .await
         .unwrap();
     assert_eq!(fs::read(dir.join("relative.bin")).unwrap(), b"payload");

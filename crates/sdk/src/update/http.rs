@@ -178,6 +178,7 @@ const fn too_large() -> SdkError {
     SdkError::Refused {
         reason: Refusal::ArchiveTooLarge,
         path: None,
+        detail: None,
     }
 }
 

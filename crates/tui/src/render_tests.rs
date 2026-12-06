@@ -271,6 +271,7 @@ fn every_screen_renders_hostile_corpus_without_raw_controls() {
                     &SdkError::Refused {
                         reason: prx_sd_sdk::Refusal::Symlink,
                         path: Some(SdkPath::from(raw_path.clone())),
+                    detail: None,
                     },
                     &hint(),
                 ),
@@ -611,6 +612,7 @@ fn pseudo_locale_shows_no_untranslated_text() {
                     path: Some(SdkPath::from(
                         Path::new("/\u{436}/\u{436}-1.\u{436}\u{436}").to_path_buf(),
                     )),
+                    detail: None,
                 },
                 &hint(),
             ),

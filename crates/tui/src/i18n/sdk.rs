@@ -243,7 +243,7 @@ pub fn error_parts(err: &SdkError, ctx: &HintContext) -> Vec<Msg> {
             parts.extend(operation_parts(*operation, ctx));
             parts.extend(path.as_ref().map(path_detail));
         }
-        SdkError::Refused { reason, path } => {
+        SdkError::Refused { reason, path, .. } => {
             parts.push(reason.msg());
             parts.extend(path.as_ref().map(path_detail));
         }
@@ -449,6 +449,7 @@ mod tests {
             SdkError::Refused {
                 reason: Refusal::Symlink,
                 path: Some(SdkPath::from(PathBuf::from("/l"))),
+                detail: None,
             },
             SdkError::NotSupported {
                 what: "x",

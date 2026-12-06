@@ -7,11 +7,16 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use prx_sd_quarantine::{AddOptions, Quarantine, QuarantineDenied, QuarantineMeta, RestoreDenied, RestoreOptions};
+use prx_sd_quarantine::{
+    AddOptions, AddStage, Quarantine, QuarantineDenied, QuarantineMeta, RestoreDenied, RestoreStage, RestoreTo,
+};
+use prx_sd_safefs::error::{Denied, OpError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::error::{ErrorDto, Operation, Refusal, SdkError};
+use crate::error::{
+    Confirmation, DirConfirmation, ErrorDto, Operation, OwnerChangeConfirmation, Refusal, RefusalDetail, SdkError,
+};
 use crate::path::SdkPath;
 use crate::scan::Finding;
 use crate::settings::load_scan_config;
@@ -84,6 +89,97 @@ pub struct QuarantineEntry {
 pub struct QuarantineStats {
     pub count: u64,
     pub total_size: u64,
+    /// Encrypted files in the vault without metadata, left by a crash
+    /// between the two writes of an add; [`Sdk::quarantine_delete_all`]
+    /// removes them (contract A26).
+    #[serde(default)]
+    pub orphaned_files: u64,
+}
+
+/// Options of [`Sdk::quarantine_restore`] (contract A2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RestoreOptions {
+    /// Replace an existing regular file at the target.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// The token of a [`Confirmation::RootOwnedDirectory`], unchanged.
+    #[serde(default)]
+    pub root_owned_directory: Option<DirConfirmation>,
+    /// The token of a [`Confirmation::OwnerChange`], unchanged.
+    #[serde(default)]
+    pub owner_change: Option<OwnerChangeConfirmation>,
+}
+
+impl RestoreOptions {
+    /// Refuse an existing target, no confirmation.
+    pub const fn new() -> Self {
+        Self {
+            overwrite: false,
+            root_owned_directory: None,
+            owner_change: None,
+        }
+    }
+
+    /// Replace an existing regular file at the target when `yes`.
+    #[must_use]
+    pub const fn overwrite(mut self, yes: bool) -> Self {
+        self.overwrite = yes;
+        self
+    }
+
+    /// Pass back the token of a [`Confirmation::RootOwnedDirectory`].
+    #[must_use]
+    pub const fn confirm_root_owned_directory(mut self, token: DirConfirmation) -> Self {
+        self.root_owned_directory = Some(token);
+        self
+    }
+
+    /// Pass back the token of a [`Confirmation::OwnerChange`].
+    #[must_use]
+    pub const fn confirm_owner_change(mut self, token: OwnerChangeConfirmation) -> Self {
+        self.owner_change = Some(token);
+        self
+    }
+
+    const fn to_vault(self) -> prx_sd_quarantine::RestoreOptions {
+        let mut options = prx_sd_quarantine::RestoreOptions::new().overwrite(self.overwrite);
+        if let Some(token) = self.root_owned_directory {
+            options = options.confirm_root_owned_directory(token);
+        }
+        if let Some(token) = self.owner_change {
+            options = options.confirm_owner_change(token);
+        }
+        options
+    }
+}
+
+/// What a successful restore wrote (contract A2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RestoreReport {
+    /// Physical path of the restored file.
+    pub path: SdkPath,
+    /// Owner of the restored file.
+    pub uid: Option<u32>,
+    /// Group of the restored file.
+    pub gid: Option<u32>,
+    /// Permission bits of the restored file (`st_mode & 0o7777`).
+    pub mode: Option<u32>,
+    /// Directories the restore created, outermost first.
+    pub created_dirs: Vec<SdkPath>,
+}
+
+impl From<prx_sd_quarantine::RestoreReport> for RestoreReport {
+    fn from(r: prx_sd_quarantine::RestoreReport) -> Self {
+        Self {
+            path: SdkPath::from(r.path),
+            uid: r.uid,
+            gid: r.gid,
+            mode: r.mode,
+            created_dirs: r.created_dirs.into_iter().map(SdkPath::from).collect(),
+        }
+    }
 }
 
 /// Where a restore writes the file.
@@ -229,19 +325,64 @@ fn resolve_in(entries: &[(Uuid, QuarantineMeta)], input: &str) -> Result<Quarant
 
 fn map_restore_error(err: &anyhow::Error, requested: &Path) -> SdkError {
     let Some(denied) = err.downcast_ref::<RestoreDenied>() else {
-        return SdkError::engine("failed to restore", err, Operation::RestoreFile, Some(requested));
+        // A permission error names the directory it happened in (design 7.3,
+        // 13.7 rows 3 and 4a; contract A14).
+        return match err.downcast_ref::<RestoreStage>() {
+            Some(RestoreStage::ReplaceFile { dir }) => {
+                SdkError::engine("failed to restore", err, Operation::ReplaceFile, Some(dir))
+            }
+            Some(RestoreStage::Resolve { dir }) => {
+                SdkError::engine("failed to restore", err, Operation::RestoreFile, Some(dir))
+            }
+            _ => SdkError::engine("failed to restore", err, Operation::RestoreFile, Some(requested)),
+        };
     };
     let path = Some(SdkPath::from(denied.path()));
-    let refused = |reason| SdkError::Refused {
-        reason,
-        path: path.clone(),
-    };
+    let refused = |reason| SdkError::refused(reason, path.clone());
     match denied {
         RestoreDenied::ParentDirComponent { .. } => refused(Refusal::ParentDirComponent),
         RestoreDenied::SystemDirectory { .. } => refused(Refusal::SystemDirectory),
-        RestoreDenied::Symlink { .. } => refused(Refusal::Symlink),
+        RestoreDenied::Symlink {
+            reason,
+            link_owner,
+            link_target,
+            suggested,
+            ..
+        } => SdkError::Refused {
+            reason: Refusal::Symlink,
+            path: path.clone(),
+            detail: Some(RefusalDetail::Symlink {
+                reason: (*reason).into(),
+                link_owner: *link_owner,
+                link_target: link_target.as_deref().map(SdkPath::from),
+                suggested_path: suggested.as_deref().map(SdkPath::from),
+            }),
+        },
         RestoreDenied::TargetChanged { .. } => refused(Refusal::TargetChanged),
         RestoreDenied::NotARegularFile { .. } => refused(Refusal::NotARegularFile),
+        RestoreDenied::UntrustedVault { .. } => refused(Refusal::UntrustedVault),
+        RestoreDenied::OwnershipNotApplied { .. } => refused(Refusal::OwnershipNotApplied),
+        RestoreDenied::RootOwnedDirectory { path, confirm } => SdkError::NeedsConfirmation {
+            confirmation: Confirmation::RootOwnedDirectory { token: *confirm },
+            path: SdkPath::from(path.as_path()),
+        },
+        RestoreDenied::OwnerChange {
+            path,
+            from,
+            to,
+            recorded_mode,
+            reason,
+            confirm,
+        } => SdkError::NeedsConfirmation {
+            confirmation: Confirmation::OwnerChange {
+                from: *from,
+                to: *to,
+                recorded_mode: *recorded_mode,
+                reason: *reason,
+                token: *confirm,
+            },
+            path: SdkPath::from(path.as_path()),
+        },
         RestoreDenied::AlreadyExists { path } => SdkError::AlreadyExists {
             path: SdkPath::from(path.as_path()),
         },
@@ -263,8 +404,8 @@ fn map_restore_error(err: &anyhow::Error, requested: &Path) -> SdkError {
     }
 }
 
-/// Map an error of `Quarantine::add` (design 7.3, contract A4).
-fn map_add_error(err: &anyhow::Error, requested: &Path) -> SdkError {
+/// Map an error of `Quarantine::add` (design 7.3, 15.5; contract A4, A26).
+fn map_add_error(err: &anyhow::Error, requested: &Path, vault_dir: &Path) -> SdkError {
     if let Some(denied) = err.downcast_ref::<QuarantineDenied>() {
         let reason = match denied {
             QuarantineDenied::ParentDirComponent { .. } => Refusal::ParentDirComponent,
@@ -282,9 +423,17 @@ fn map_add_error(err: &anyhow::Error, requested: &Path) -> SdkError {
                 };
             }
         };
+        let detail = match denied {
+            QuarantineDenied::SourceTooLarge { size, limit, .. } => Some(RefusalDetail::TooLarge {
+                size: *size,
+                limit: *limit,
+            }),
+            _ => None,
+        };
         return SdkError::Refused {
             reason,
             path: Some(SdkPath::from(denied.path())),
+            detail,
         };
     }
     let not_found = err
@@ -297,7 +446,12 @@ fn map_add_error(err: &anyhow::Error, requested: &Path) -> SdkError {
             id: requested.to_string_lossy().into_owned(),
         };
     }
-    SdkError::engine("failed to quarantine file", err, Operation::ReadFile, Some(requested))
+    let (operation, path) = match err.downcast_ref::<AddStage>() {
+        Some(AddStage::WriteVault) => (Operation::WriteQuarantine, vault_dir),
+        Some(AddStage::RemoveOriginal) => (Operation::RemoveFile, requested),
+        _ => (Operation::ReadFile, requested),
+    };
+    SdkError::engine("failed to quarantine file", err, operation, Some(path))
 }
 
 fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -> Result<QuarantineId, SdkError> {
@@ -305,8 +459,20 @@ fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOptions)
     // so the stored original path never depends on a later process's current
     // directory. Every other check runs in the vault on descriptors (contract
     // A4); a refused add never falls back to a path-based operation.
-    let absolute = std::path::absolute(path)
-        .map_err(|e| SdkError::io("failed to make path absolute", e, Operation::ReadFile, Some(path)))?;
+    // `ops::make_absolute` keeps a trailing separator refused and pops only
+    // leading `..` against the physical current directory (audit 1e-2b-2
+    // F-1); its refusals map like the vault's.
+    let absolute = prx_sd_safefs::ops::make_absolute(path).map_err(|e| match e {
+        OpError::Denied(Denied::NotARegularFile { .. }) => {
+            SdkError::refused(Refusal::NotARegularFile, Some(SdkPath::from(path)))
+        }
+        other => SdkError::engine(
+            "failed to make path absolute",
+            &anyhow::Error::new(other),
+            Operation::ReadFile,
+            Some(path),
+        ),
+    })?;
     let vault = Quarantine::new(dir.to_path_buf()).map_err(|e| {
         SdkError::engine(
             "failed to open quarantine vault",
@@ -318,27 +484,33 @@ fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOptions)
     vault
         .add(&absolute, threat_name, options)
         .map(|report| QuarantineId(report.id))
-        .map_err(|e| map_add_error(&e, &absolute))
+        .map_err(|e| map_add_error(&e, &absolute, dir))
 }
 
-fn restore_blocking(dir: &Path, id: QuarantineId, target: RestoreTarget, overwrite: bool) -> Result<SdkPath, SdkError> {
+fn restore_blocking(
+    dir: &Path,
+    id: QuarantineId,
+    target: &RestoreTarget,
+    options: RestoreOptions,
+) -> Result<RestoreReport, SdkError> {
     let (vault, meta) = open_with_entry(dir, id)?;
-    let requested = match target {
-        RestoreTarget::Original => meta.original_path,
-        RestoreTarget::Path(path) => path,
+    // The vault reads the recorded original path itself, so that as root it
+    // can refuse it from a vault that is not root's (design 4.3 rule 1).
+    let (to, requested) = match target {
+        RestoreTarget::Original => (RestoreTo::Original, meta.original_path),
+        RestoreTarget::Path(path) => (RestoreTo::Path(path), path.clone()),
     };
-    let restored = vault
-        .restore_with_options(id.0, &requested, RestoreOptions::new().overwrite(overwrite))
-        .map_err(|e| map_restore_error(&e, &requested))?
-        .path;
+    let report = vault
+        .restore_with_options(id.0, to, options.to_vault())
+        .map_err(|e| map_restore_error(&e, &requested))?;
     vault.delete(id.0).map_err(|e| SdkError::Io {
         context: format!(
             "restored to {} but failed to remove quarantine entry {id}; a copy is still in the vault",
-            restored.display()
+            report.path.display()
         ),
         source: io::Error::other(format!("{e:#}")),
     })?;
-    Ok(SdkPath::from(restored))
+    Ok(RestoreReport::from(report))
 }
 
 impl Sdk {
@@ -362,7 +534,7 @@ impl Sdk {
     /// Count and total size of the quarantined files.
     pub async fn quarantine_stats(&self) -> Result<QuarantineStats, SdkError> {
         let dir = self.quarantine_dir();
-        blocking(move || Ok(stats_of(&list_existing(&dir)?))).await
+        blocking(move || Ok(stats_if_exists(&dir)?.unwrap_or_default())).await
     }
 
     /// Resolve a full UUID or a prefix of at least four hexadecimal digits.
@@ -422,30 +594,37 @@ impl Sdk {
         .await
     }
 
-    /// Restore an entry and remove it from the vault. Returns the physical
-    /// path the file was written to.
+    /// Restore an entry and remove it from the vault (contract A2, A3).
     ///
     /// The target is resolved once, component by component from `/` with
     /// directory descriptors; a symbolic link is followed only in a trusted
-    /// directory ([`Refusal::Symlink`]). Refuses a relative target, including
-    /// a relative original path from old metadata ([`SdkError::InvalidInput`]),
-    /// a target with a `..` component, a target in a system directory, a
-    /// symbolic link or non-regular file at the target, and an existing file
-    /// unless `overwrite` is set ([`SdkError::AlreadyExists`]), all before
-    /// anything is decrypted or created. Creates missing parent directories
-    /// with mode `0700` and the file with mode `0600`. A race detected while
-    /// writing returns [`Refusal::TargetChanged`]; only what this call created
-    /// is removed and the entry stays in the vault. On Windows every restore
-    /// returns [`SdkError::NotSupported`]. If the entry cannot be removed
-    /// after the restore, returns [`SdkError::Io`] naming the restored path.
+    /// directory ([`Refusal::Symlink`], with [`RefusalDetail::Symlink`]).
+    /// Refuses a relative target, including a relative original path from
+    /// old metadata ([`SdkError::InvalidInput`]), a target with a `..`
+    /// component, a target in a system directory, a symbolic link or
+    /// non-regular file at the target, and an existing file unless
+    /// `options.overwrite` is set ([`SdkError::AlreadyExists`]), all before
+    /// anything is decrypted or created. As root: the original path from a
+    /// vault that is not root's is [`Refusal::UntrustedVault`] (retry with an
+    /// explicit path; never prefill the recorded one), and a root-owned
+    /// directory or an owner change is [`SdkError::NeedsConfirmation`] until
+    /// its token is passed back in `options`. Missing parent directories are
+    /// created with mode `0700`, the file `0600` and then (as root) given the
+    /// deepest existing directory's owner and group and its final mode:
+    /// the recorded mode masked with `0o775` or `0o755`, `0600` without a
+    /// record. A race detected while writing returns
+    /// [`Refusal::TargetChanged`]; only what this call created is removed and
+    /// the entry stays in the vault. On Windows every restore returns
+    /// [`SdkError::NotSupported`]. If the entry cannot be removed after the
+    /// restore, returns [`SdkError::Io`] naming the restored path.
     pub async fn quarantine_restore(
         &self,
         id: QuarantineId,
         target: RestoreTarget,
-        overwrite: bool,
-    ) -> Result<SdkPath, SdkError> {
+        options: RestoreOptions,
+    ) -> Result<RestoreReport, SdkError> {
         let dir = self.quarantine_dir();
-        blocking(move || restore_blocking(&dir, id, target, overwrite)).await
+        blocking(move || restore_blocking(&dir, id, &target, options)).await
     }
 
     /// Permanently delete one entry.
@@ -460,7 +639,9 @@ impl Sdk {
         .await
     }
 
-    /// Permanently delete every entry, continuing past individual failures.
+    /// Permanently delete every entry, continuing past individual failures,
+    /// and the encrypted files without metadata (counted in `deleted`,
+    /// contract A26).
     pub async fn quarantine_delete_all(&self) -> Result<DeleteAllReport, SdkError> {
         let dir = self.quarantine_dir();
         blocking(move || {
@@ -481,6 +662,14 @@ impl Sdk {
                     }
                 }
             }
+            report.deleted += vault.delete_orphaned_files().map_err(|e| {
+                SdkError::engine(
+                    "failed to remove orphaned quarantine files",
+                    &e,
+                    Operation::WriteQuarantine,
+                    Some(&dir),
+                )
+            })?;
             Ok(report)
         })
         .await
@@ -491,6 +680,7 @@ pub fn stats_of(entries: &[(Uuid, QuarantineMeta)]) -> QuarantineStats {
     QuarantineStats {
         count: u64::try_from(entries.len()).unwrap_or(u64::MAX),
         total_size: entries.iter().map(|(_, m)| m.file_size).sum(),
+        orphaned_files: 0,
     }
 }
 
@@ -499,10 +689,14 @@ pub fn stats_if_exists(dir: &Path) -> Result<Option<QuarantineStats>, SdkError> 
     match open_existing(dir)? {
         None if probe(dir, Operation::ReadQuarantine)?.is_none() => Ok(None),
         None => Ok(Some(QuarantineStats::default())),
-        Some(vault) => vault
-            .list()
-            .map(|entries| Some(stats_of(&entries)))
-            .map_err(|e| SdkError::engine("failed to list quarantine", &e, Operation::ReadQuarantine, Some(dir))),
+        Some(vault) => {
+            let read = |e: anyhow::Error| {
+                SdkError::engine("failed to list quarantine", &e, Operation::ReadQuarantine, Some(dir))
+            };
+            let mut stats = stats_of(&vault.list().map_err(read)?);
+            stats.orphaned_files = u64::try_from(vault.orphaned_files().map_err(read)?.len()).unwrap_or(u64::MAX);
+            Ok(Some(stats))
+        }
     }
 }
 
@@ -559,11 +753,16 @@ mod tests {
             SdkError::Refused {
                 reason: Refusal::TargetChanged,
                 path,
+                detail: None,
             } => assert_eq!(path, Some(SdkPath::from(Path::new("/home/u/new")))),
             other => panic!("{other:?}"),
         }
         let link = anyhow::Error::new(RestoreDenied::Symlink {
             path: PathBuf::from("/tmp/l"),
+            reason: prx_sd_safefs::error::SymlinkReason::Dangling,
+            link_owner: None,
+            link_target: None,
+            suggested: None,
         });
         assert!(matches!(
             map_restore_error(&link, requested),
@@ -638,8 +837,8 @@ mod tests {
         ];
         for (denied, expected) in cases {
             let path = SdkPath::from(denied.path());
-            match map_add_error(&anyhow::Error::new(denied), requested) {
-                SdkError::Refused { reason, path: got } => {
+            match map_add_error(&anyhow::Error::new(denied), requested, Path::new("/v")) {
+                SdkError::Refused { reason, path: got, .. } => {
                     assert_eq!(reason, expected);
                     assert_eq!(got, Some(path));
                 }
@@ -648,13 +847,13 @@ mod tests {
         }
         let missing = anyhow::Error::new(io::Error::from(io::ErrorKind::NotFound)).context("not found: /home/u/x");
         assert!(matches!(
-            map_add_error(&missing, requested),
+            map_add_error(&missing, requested, Path::new("/v")),
             SdkError::NotFound { what: "file", .. }
         ));
         let denied_io =
             anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied)).context("failed to open file");
         assert!(matches!(
-            map_add_error(&denied_io, requested),
+            map_add_error(&denied_io, requested, Path::new("/v")),
             SdkError::PermissionDenied {
                 operation: Operation::ReadFile,
                 ..
@@ -670,8 +869,8 @@ mod tests {
             source_uid: 0,
             vault_uid: Some(1000),
         };
-        match map_add_error(&anyhow::Error::new(denied), Path::new("/root/x")) {
-            SdkError::Refused { reason, path } => {
+        match map_add_error(&anyhow::Error::new(denied), Path::new("/root/x"), Path::new("/v")) {
+            SdkError::Refused { reason, path, .. } => {
                 assert_eq!(reason, Refusal::UntrustedVault);
                 assert_eq!(path, Some(SdkPath::from(Path::new("/home/u/.prx-sd/quarantine"))));
             }
@@ -717,6 +916,267 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&RestoreTarget::Original).unwrap(),
             r#""original""#
+        );
+    }
+
+    #[test]
+    fn restore_options_serde_roundtrip() {
+        let options = RestoreOptions::new()
+            .overwrite(true)
+            .confirm_root_owned_directory(DirConfirmation { dev: 1, ino: 2 })
+            .confirm_owner_change(OwnerChangeConfirmation {
+                dev: 1,
+                ino: 2,
+                to_uid: 1000,
+            });
+        let json = serde_json::to_value(options).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "overwrite": true,
+                "root_owned_directory": {"dev": 1, "ino": 2},
+                "owner_change": {"dev": 1, "ino": 2, "to_uid": 1000},
+            })
+        );
+        assert_eq!(serde_json::from_value::<RestoreOptions>(json).unwrap(), options);
+        // Missing fields take their defaults.
+        assert_eq!(
+            serde_json::from_str::<RestoreOptions>("{}").unwrap(),
+            RestoreOptions::default()
+        );
+        // The vault options carry every field.
+        let vault = options.to_vault();
+        assert!(vault.overwrite);
+        assert_eq!(vault.root_owned_directory, options.root_owned_directory);
+        assert_eq!(vault.owner_change, options.owner_change);
+        // A confirmation serialises with its type tag.
+        let c = Confirmation::OwnerChange {
+            from: Some(0),
+            to: 1000,
+            recorded_mode: Some(0o600),
+            reason: crate::error::OwnerChangeReason::NotReadable,
+            token: OwnerChangeConfirmation {
+                dev: 1,
+                ino: 2,
+                to_uid: 1000,
+            },
+        };
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json.get("type"), Some(&serde_json::json!("owner_change")));
+        assert_eq!(json.get("reason"), Some(&serde_json::json!("not_readable")));
+        assert_eq!(serde_json::from_value::<Confirmation>(json).unwrap(), c);
+    }
+
+    #[test]
+    fn restore_report_carries_mode() {
+        let mut vault = prx_sd_quarantine::RestoreReport::clone(&sample_vault_report());
+        vault.mode = Some(0o640);
+        let report = RestoreReport::from(vault);
+        assert_eq!(report.mode, Some(0o640));
+        assert_eq!((report.uid, report.gid), (Some(1000), Some(20)));
+        assert_eq!(report.path, SdkPath::from(Path::new("/home/u/x")));
+        assert_eq!(report.created_dirs, vec![SdkPath::from(Path::new("/home/u/d"))]);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json.get("mode"), Some(&serde_json::json!(0o640)));
+    }
+
+    fn sample_vault_report() -> prx_sd_quarantine::RestoreReport {
+        // Built through a real restore: the type is non-exhaustive.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let vault = Quarantine::new(base.join("vault")).unwrap();
+        let file = base.join("x");
+        fs::write(&file, b"inert").unwrap();
+        let id = vault.quarantine(&file, "Test").unwrap();
+        let to = base.join("d").join("x");
+        let mut report = vault
+            .restore_with_options(id, RestoreTo::Path(&to), prx_sd_quarantine::RestoreOptions::new())
+            .unwrap();
+        report.path = PathBuf::from("/home/u/x");
+        report.uid = Some(1000);
+        report.gid = Some(20);
+        report.created_dirs = vec![PathBuf::from("/home/u/d")];
+        report
+    }
+
+    #[test]
+    fn restore_symlink_refusal_carries_detail() {
+        let err = anyhow::Error::new(RestoreDenied::Symlink {
+            path: PathBuf::from("/tmp/shared/l"),
+            reason: prx_sd_safefs::error::SymlinkReason::WritableByOthers,
+            link_owner: Some(1000),
+            link_target: Some(PathBuf::from("../real")),
+            suggested: Some(PathBuf::from("/tmp/real")),
+        });
+        let mapped = map_restore_error(&err, Path::new("/tmp/shared/l/x"));
+        let dto = mapped.to_dto();
+        let SdkError::Refused {
+            reason: Refusal::Symlink,
+            path,
+            detail: Some(detail),
+        } = mapped
+        else {
+            panic!("expected a symlink refusal with detail");
+        };
+        assert_eq!(path, Some(SdkPath::from(Path::new("/tmp/shared/l"))));
+        assert_eq!(
+            detail,
+            RefusalDetail::Symlink {
+                reason: crate::error::SymlinkReason::WritableByOthers,
+                link_owner: Some(1000),
+                link_target: Some(SdkPath::from(Path::new("../real"))),
+                suggested_path: Some(SdkPath::from(Path::new("/tmp/real"))),
+            }
+        );
+        assert_eq!(dto.detail, Some(detail));
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json.pointer("/detail/type"), Some(&serde_json::json!("symlink")));
+        assert_eq!(
+            json.pointer("/detail/reason"),
+            Some(&serde_json::json!("writable_by_others"))
+        );
+        // The message carries neither the target nor the suggestion.
+        assert!(!dto.message.contains("real"), "{}", dto.message);
+    }
+
+    #[test]
+    fn restore_error_maps_ownership_not_applied() {
+        let err = anyhow::Error::new(RestoreDenied::OwnershipNotApplied {
+            path: PathBuf::from("/nfs/home/u"),
+        });
+        let mapped = map_restore_error(&err, Path::new("/nfs/home/u/x"));
+        assert!(matches!(
+            &mapped,
+            SdkError::Refused { reason: Refusal::OwnershipNotApplied, path: Some(p), detail: None }
+                if *p == SdkPath::from(Path::new("/nfs/home/u"))
+        ));
+        assert_eq!(
+            serde_json::to_value(Refusal::OwnershipNotApplied).unwrap(),
+            "ownership_not_applied"
+        );
+        // Confirmations become `NeedsConfirmation` with the token.
+        let token = DirConfirmation { dev: 3, ino: 4 };
+        let root = anyhow::Error::new(RestoreDenied::RootOwnedDirectory {
+            path: PathBuf::from("/etc/app"),
+            confirm: token,
+        });
+        let mapped = map_restore_error(&root, Path::new("/etc/app/x"));
+        assert_eq!(mapped.code(), crate::ErrorCode::NeedsConfirmation);
+        assert_eq!(
+            mapped.to_dto().confirmation,
+            Some(Confirmation::RootOwnedDirectory { token })
+        );
+        let vault = anyhow::Error::new(RestoreDenied::UntrustedVault {
+            path: PathBuf::from("/home/u/.prx-sd/quarantine"),
+        });
+        assert!(matches!(
+            map_restore_error(&vault, Path::new("/etc/passwd")),
+            SdkError::Refused {
+                reason: Refusal::UntrustedVault,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn replace_permission_denied_maps_to_replace_file() {
+        let err =
+            anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied)).context(RestoreStage::ReplaceFile {
+                dir: PathBuf::from("/srv/shared"),
+            });
+        match map_restore_error(&err, Path::new("/srv/shared/x")) {
+            SdkError::PermissionDenied { operation, path, hint } => {
+                assert_eq!(operation, Operation::ReplaceFile);
+                assert_eq!(path, Some(SdkPath::from(Path::new("/srv/shared"))));
+                assert!(hint.contains("write access to its directory"), "{hint}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(serde_json::to_value(Operation::ReplaceFile).unwrap(), "replace_file");
+        // Without a stage it stays `RestoreFile` on the requested path.
+        let plain = anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(matches!(
+            map_restore_error(&plain, Path::new("/x")),
+            SdkError::PermissionDenied {
+                operation: Operation::RestoreFile,
+                ..
+            }
+        ));
+    }
+
+    fn denied_at(stage: AddStage) -> anyhow::Error {
+        anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied)).context(stage)
+    }
+
+    #[test]
+    fn add_permission_error_in_vault_maps_to_write_quarantine() {
+        match map_add_error(
+            &denied_at(AddStage::WriteVault),
+            Path::new("/home/u/x"),
+            Path::new("/v"),
+        ) {
+            SdkError::PermissionDenied { operation, path, .. } => {
+                assert_eq!(operation, Operation::WriteQuarantine);
+                assert_eq!(path, Some(SdkPath::from(Path::new("/v"))));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_permission_error_on_source_maps_to_read_file() {
+        match map_add_error(
+            &denied_at(AddStage::ReadSource),
+            Path::new("/home/u/x"),
+            Path::new("/v"),
+        ) {
+            SdkError::PermissionDenied { operation, path, .. } => {
+                assert_eq!(operation, Operation::ReadFile);
+                assert_eq!(path, Some(SdkPath::from(Path::new("/home/u/x"))));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_permission_error_on_unlink_maps_to_remove_file() {
+        match map_add_error(
+            &denied_at(AddStage::RemoveOriginal),
+            Path::new("/home/u/x"),
+            Path::new("/v"),
+        ) {
+            SdkError::PermissionDenied { operation, path, hint } => {
+                assert_eq!(operation, Operation::RemoveFile);
+                assert_eq!(path, Some(SdkPath::from(Path::new("/home/u/x"))));
+                assert_eq!(
+                    hint,
+                    "the file's directory is not writable by this user; the file was not quarantined"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(serde_json::to_value(Operation::RemoveFile).unwrap(), "remove_file");
+    }
+
+    #[test]
+    fn too_large_refusal_carries_size_and_limit() {
+        let denied = QuarantineDenied::SourceTooLarge {
+            path: PathBuf::from("/big"),
+            size: 5_000,
+            limit: 4_096,
+        };
+        let mapped = map_add_error(&anyhow::Error::new(denied), Path::new("/big"), Path::new("/v"));
+        assert_eq!(
+            mapped.to_dto().detail,
+            Some(RefusalDetail::TooLarge {
+                size: 5_000,
+                limit: 4_096
+            })
+        );
+        let json = serde_json::to_value(mapped.to_dto()).unwrap();
+        assert_eq!(
+            json.get("detail"),
+            Some(&serde_json::json!({"type": "too_large", "size": 5000, "limit": 4096}))
         );
     }
 }

@@ -6,6 +6,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub use prx_sd_quarantine::{DirConfirmation, OwnerChangeConfirmation, OwnerChangeReason};
+
 use crate::job::JobKind;
 use crate::path::SdkPath;
 
@@ -62,6 +64,108 @@ pub enum Refusal {
     /// links. `owner` is that entry's `st_uid` as reported; the error's path
     /// is the entry's physical path.
     UntrustedDataDir { cause: DataDirCause, owner: u32 },
+    /// Running as root, the file system did not apply the owner or mode a
+    /// restore set (for example NFS with `root_squash`); nothing was
+    /// restored and an empty directory may be left; `path` is the directory
+    /// (contract A14).
+    OwnershipNotApplied,
+}
+
+/// Why a symbolic link was not followed (contract A14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SymlinkReason {
+    /// The link's directory is on a file system whose ownership is not
+    /// trusted.
+    UntrustedMount,
+    /// The link's directory is owned by someone other than root or the
+    /// caller.
+    UntrustedOwner,
+    /// The link's directory is writable by someone other than its owner.
+    WritableByOthers,
+    /// The link points to nothing.
+    Dangling,
+    /// Too many links, or a loop.
+    TooManyLinks,
+    /// The target itself is a link.
+    TargetIsLink,
+}
+
+impl From<prx_sd_safefs::error::SymlinkReason> for SymlinkReason {
+    fn from(r: prx_sd_safefs::error::SymlinkReason) -> Self {
+        use prx_sd_safefs::error::SymlinkReason as S;
+        match r {
+            S::UntrustedMount => Self::UntrustedMount,
+            S::WritableByOthers => Self::WritableByOthers,
+            S::Dangling => Self::Dangling,
+            S::TooManyLinks => Self::TooManyLinks,
+            S::TargetIsLink => Self::TargetIsLink,
+            // `UntrustedOwner`, and any reason added to safefs later: the
+            // link is not followed because its directory is not trusted.
+            _ => Self::UntrustedOwner,
+        }
+    }
+}
+
+/// Facts that come with some refusals (contract A14, A26); `None` for
+/// every other refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RefusalDetail {
+    /// A symbolic link that was not followed.
+    Symlink {
+        reason: SymlinkReason,
+        /// Uid owning the link, when it could be read consistently.
+        link_owner: Option<u32>,
+        /// Raw link content. Untrusted text: sanitise before display.
+        link_target: Option<SdkPath>,
+        /// Lexical resolution, present only when the link is owned by the
+        /// caller's effective uid. A display aid: offer it as an explicit
+        /// action, never prefill it.
+        suggested_path: Option<SdkPath>,
+    },
+    /// The file is larger than the add accepts (bytes).
+    TooLarge { size: u64, limit: u64 },
+}
+
+/// What a restore needs confirmed before it goes ahead (contract A1).
+///
+/// The token is opaque: pass it back unchanged in the matching
+/// [`crate::RestoreOptions`] field; one that no longer matches is ignored
+/// and the same refusal returns with a fresh token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Confirmation {
+    /// Running as root, the target's deepest existing directory is owned by
+    /// root (sticky world-writable directories excepted).
+    RootOwnedDirectory { token: DirConfirmation },
+    /// Running as root, the restored file would belong to a user who could
+    /// not read it before, or the directory's ownership is not trusted.
+    OwnerChange {
+        from: Option<u32>,
+        to: u32,
+        recorded_mode: Option<u32>,
+        reason: OwnerChangeReason,
+        token: OwnerChangeConfirmation,
+    },
+}
+
+impl fmt::Display for Confirmation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RootOwnedDirectory { .. } => f.write_str("the directory is owned by root"),
+            Self::OwnerChange { to, reason, .. } => match reason {
+                OwnerChangeReason::NotReadable => write!(f, "the file would belong to uid {to}, who could not read it"),
+                OwnerChangeReason::NoRecord => write!(f, "the file would belong to uid {to}; no owner was recorded"),
+                OwnerChangeReason::UntrustedMount => {
+                    f.write_str("the directory is on a file system whose ownership is not trusted")
+                }
+            },
+        }
+    }
 }
 
 /// Why an entry of the data directory is not trusted for a signature update
@@ -109,6 +213,7 @@ impl fmt::Display for Refusal {
                 }
                 DataDirCause::HardLinked => "running as root, a signature database file has other hard links",
             },
+            Self::OwnershipNotApplied => "the file system did not apply the owner or mode",
         })
     }
 }
@@ -126,6 +231,13 @@ pub enum Operation {
     RestoreFile,
     ReadFile,
     WatchPath,
+    /// An overwrite could not create its replacement file: the caller cannot
+    /// write the target's directory; `path` is the directory (contract A14).
+    ReplaceFile,
+    /// An add could not remove the original from its directory; the new entry
+    /// was removed again and nothing was quarantined; `path` is the file
+    /// (contract A26).
+    RemoveFile,
 }
 
 impl Operation {
@@ -139,6 +251,11 @@ impl Operation {
             Self::RestoreFile => "the target is not writable for this user; choose another target or run `sudo sd tui`",
             Self::ReadFile => "the file is not readable for this user; run `sudo sd tui` to act on it",
             Self::WatchPath => "the path is not readable for this user",
+            Self::ReplaceFile => {
+                "replacing a file needs write access to its directory, not only to the file; choose another target or \
+                 run `sudo sd tui`"
+            }
+            Self::RemoveFile => "the file's directory is not writable by this user; the file was not quarantined",
         }
         .to_string()
     }
@@ -155,6 +272,8 @@ impl fmt::Display for Operation {
             Self::RestoreFile => "restore the file",
             Self::ReadFile => "read the file",
             Self::WatchPath => "watch the path",
+            Self::ReplaceFile => "replace the file",
+            Self::RemoveFile => "remove the file",
         })
     }
 }
@@ -185,7 +304,13 @@ pub enum SdkError {
         hint: String,
     },
     #[error("refused ({reason}){}", fmt_path(path.as_ref()))]
-    Refused { reason: Refusal, path: Option<SdkPath> },
+    Refused {
+        reason: Refusal,
+        path: Option<SdkPath>,
+        detail: Option<RefusalDetail>,
+    },
+    #[error("needs confirmation ({confirmation}): {}", path.to_string_lossy())]
+    NeedsConfirmation { confirmation: Confirmation, path: SdkPath },
     #[error("{what} is not supported: {hint}")]
     NotSupported { what: &'static str, hint: String },
     #[error("a {job} job is already running")]
@@ -227,6 +352,7 @@ pub enum ErrorCode {
     AlreadyExists,
     PermissionDenied,
     Refused,
+    NeedsConfirmation,
     NotSupported,
     Busy,
     Cancelled,
@@ -247,6 +373,10 @@ pub struct ErrorDto {
     pub message: String,
     pub path: Option<SdkPath>,
     pub hint: Option<String>,
+    /// The confirmation a [`SdkError::NeedsConfirmation`] asks for.
+    pub confirmation: Option<Confirmation>,
+    /// The detail of a [`SdkError::Refused`].
+    pub detail: Option<RefusalDetail>,
 }
 
 impl SdkError {
@@ -259,6 +389,7 @@ impl SdkError {
             Self::AlreadyExists { .. } => ErrorCode::AlreadyExists,
             Self::PermissionDenied { .. } => ErrorCode::PermissionDenied,
             Self::Refused { .. } => ErrorCode::Refused,
+            Self::NeedsConfirmation { .. } => ErrorCode::NeedsConfirmation,
             Self::NotSupported { .. } => ErrorCode::NotSupported,
             Self::Busy { .. } => ErrorCode::Busy,
             Self::Cancelled => ErrorCode::Cancelled,
@@ -273,17 +404,36 @@ impl SdkError {
     /// The serialisable form of this error.
     pub fn to_dto(&self) -> ErrorDto {
         let (path, hint) = match self {
-            Self::AlreadyExists { path } => (Some(path.clone()), None),
+            Self::AlreadyExists { path } | Self::NeedsConfirmation { path, .. } => (Some(path.clone()), None),
             Self::PermissionDenied { path, hint, .. } => (path.clone(), Some(hint.clone())),
             Self::Refused { path, .. } => (path.clone(), None),
             Self::NotSupported { hint, .. } => (None, Some(hint.clone())),
             _ => (None, None),
+        };
+        let confirmation = match self {
+            Self::NeedsConfirmation { confirmation, .. } => Some(confirmation.clone()),
+            _ => None,
+        };
+        let detail = match self {
+            Self::Refused { detail, .. } => detail.clone(),
+            _ => None,
         };
         ErrorDto {
             code: self.code(),
             message: self.to_string(),
             path,
             hint,
+            confirmation,
+            detail,
+        }
+    }
+
+    /// A refusal without detail.
+    pub(crate) const fn refused(reason: Refusal, path: Option<SdkPath>) -> Self {
+        Self::Refused {
+            reason,
+            path,
+            detail: None,
         }
     }
 

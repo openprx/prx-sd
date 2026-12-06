@@ -503,6 +503,7 @@ mod tests {
             Err(SdkError::Refused {
                 reason: crate::Refusal::UntrustedDataDir { owner: got, .. },
                 path: Some(path),
+                ..
             }) => {
                 assert!(data.starts_with(path.as_path()), "{path:?}");
                 let meta = std::fs::metadata(path.as_path()).unwrap();
@@ -539,6 +540,7 @@ mod tests {
             Err(SdkError::Refused {
                 reason: crate::Refusal::UntrustedDataDir { .. },
                 path: Some(path),
+                ..
             }) => assert!(root.starts_with(path.as_path()), "{path:?}"),
             Ok(()) => assert_eq!(prx_sd_safefs::fsat::effective_uid(), 0, "accepted for a non-root tree"),
             other => panic!("unexpected {other:?}"),

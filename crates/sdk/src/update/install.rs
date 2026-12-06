@@ -80,6 +80,7 @@ fn open_error(e: OpenError, path: &Path) -> SdkError {
         OpenError::Changed => SdkError::Refused {
             reason: Refusal::TargetChanged,
             path: Some(SdkPath::from(path)),
+            detail: None,
         },
         OpenError::Io(e) => SdkError::io(
             "failed to open a directory in the data directory",
@@ -104,6 +105,7 @@ fn set_dir_mode(parent: &Dir, name: &OsStr, dir: &Dir, mode: u32) -> Result<(), 
         OpenFileError::Symlink | OpenFileError::Missing => SdkError::Refused {
             reason: Refusal::TargetChanged,
             path: None,
+            detail: None,
         },
     })?;
     let meta = file.metadata().map_err(write_error)?;
@@ -111,6 +113,7 @@ fn set_dir_mode(parent: &Dir, name: &OsStr, dir: &Dir, mode: u32) -> Result<(), 
         return Err(SdkError::Refused {
             reason: Refusal::TargetChanged,
             path: None,
+            detail: None,
         });
     }
     set_file_mode(&file, mode)
@@ -266,6 +269,7 @@ fn untrusted(cause: DataDirCause, owner: u32, path: &Path) -> SdkError {
     SdkError::Refused {
         reason: Refusal::UntrustedDataDir { cause, owner },
         path: Some(SdkPath::from(path)),
+        detail: None,
     }
 }
 
@@ -321,6 +325,7 @@ pub(super) fn rule_facts(
                 return Err(SdkError::Refused {
                     reason: Refusal::Symlink,
                     path: Some(SdkPath::from(path)),
+                    detail: None,
                 });
             }
             // A regular file or another type is left to `check_entry`.
@@ -357,6 +362,7 @@ fn db_file_facts(
     let refused = |reason| SdkError::Refused {
         reason,
         path: Some(SdkPath::from(path.as_path())),
+        detail: None,
     };
     let inspect_error = |e| {
         SdkError::io(
@@ -419,10 +425,12 @@ fn walk_data_dir(data_dir: &Path) -> Result<fsat::Walked, SdkError> {
         WalkError::Symlink { at, .. } => SdkError::Refused {
             reason: Refusal::Symlink,
             path: Some(SdkPath::from(at)),
+            detail: None,
         },
         WalkError::Changed { at } => SdkError::Refused {
             reason: Refusal::TargetChanged,
             path: Some(SdkPath::from(at)),
+            detail: None,
         },
         WalkError::Io { at, source } => SdkError::io(
             "failed to open the data directory",
@@ -515,6 +523,7 @@ fn check_entry(data: &Dir, data_dir: &Path, name: &str) -> Result<EntryKind, Sdk
         EntryKind::Symlink => Err(SdkError::Refused {
             reason: Refusal::Symlink,
             path: Some(SdkPath::from(path)),
+            detail: None,
         }),
         EntryKind::RegularFile | EntryKind::Other => Err(SdkError::Corrupt {
             what: "data directory",
@@ -559,6 +568,7 @@ fn lock_data_dir(data: &Dir, lock_path: &Path) -> Result<Flock<File>, SdkError> 
         return Err(SdkError::Refused {
             reason: Refusal::NotARegularFile,
             path: Some(SdkPath::from(lock_path)),
+            detail: None,
         });
     }
     Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| {
@@ -578,10 +588,12 @@ fn lock_open_error(e: OpenFileError, lock_path: &Path) -> SdkError {
         OpenFileError::Symlink => SdkError::Refused {
             reason: Refusal::Symlink,
             path,
+            detail: None,
         },
         OpenFileError::Missing => SdkError::Refused {
             reason: Refusal::TargetChanged,
             path,
+            detail: None,
         },
         OpenFileError::Io(e) => SdkError::io(
             "failed to take the update lock",
@@ -612,6 +624,7 @@ fn verify_database_dir(held: &Dir, path: &Path, euid: u32) -> Result<(), SdkErro
         return Err(SdkError::Refused {
             reason: Refusal::TargetChanged,
             path: Some(SdkPath::from(path)),
+            detail: None,
         });
     }
     let root = euid == 0;
@@ -957,6 +970,7 @@ impl Staging {
             OpenFileError::Symlink | OpenFileError::Missing => SdkError::Refused {
                 reason: Refusal::TargetChanged,
                 path: None,
+                detail: None,
             },
         })?;
         let targets = Targets {
@@ -1301,7 +1315,7 @@ mod tests {
         let walked = fsat::walk(&data, fsat::effective_uid()).unwrap();
         let refused = rule_facts(&walked, &mut |_, _| Ok(()));
         assert!(
-            matches!(&refused, Err(SdkError::Refused { reason: Refusal::Symlink, path: Some(p) })
+            matches!(&refused, Err(SdkError::Refused { reason: Refusal::Symlink, path: Some(p), .. })
                 if p.as_path() == data.join("signatures/lock.mdb")),
             "{refused:?}"
         );
@@ -1310,7 +1324,7 @@ mod tests {
         let walked = fsat::walk(&data, fsat::effective_uid()).unwrap();
         let refused = rule_facts(&walked, &mut |_, _| Ok(()));
         assert!(
-            matches!(&refused, Err(SdkError::Refused { reason: Refusal::Symlink, path: Some(p) })
+            matches!(&refused, Err(SdkError::Refused { reason: Refusal::Symlink, path: Some(p), .. })
                 if p.as_path() == data.join("ioc")),
             "{refused:?}"
         );
@@ -1417,6 +1431,7 @@ mod tests {
                         owner: got,
                     },
                 path: Some(p),
+                ..
             }) => {
                 assert_eq!(*got, owner);
                 assert_eq!(p.as_path(), path.as_path());

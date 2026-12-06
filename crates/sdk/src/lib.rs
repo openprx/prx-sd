@@ -31,11 +31,16 @@ use serde::{Deserialize, Serialize};
 pub use adblock::{
     AdblockCategory, AdblockEnableReport, AdblockLogEntry, AdblockStatus, AdblockSyncReport, AdblockVerdict, FilterList,
 };
-pub use error::{DataDirCause, ErrorCode, ErrorDto, Operation, Refusal, SdkError};
+pub use error::{
+    Confirmation, DataDirCause, DirConfirmation, ErrorCode, ErrorDto, Operation, OwnerChangeConfirmation,
+    OwnerChangeReason, Refusal, RefusalDetail, SdkError, SymlinkReason,
+};
 pub use job::{CancelToken, EVENT_CAPACITY, Job, JobId, JobKind};
 pub use path::SdkPath;
 pub use privilege::{Capabilities, Privilege};
-pub use quarantine::{DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreTarget};
+pub use quarantine::{
+    DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions, RestoreReport, RestoreTarget,
+};
 pub use scan::{DetectionKind, FileToken, Finding, ScanEvent, ScanJob, ScanRequest, ScanSummary};
 pub use service_link::{BeaconBackend, BeaconInfo, Heartbeat, ServiceBeacon, ServiceLink};
 pub use settings::{ConfigLayout, SecretUpdate, Settings, SettingsPatch, SettingsSource};

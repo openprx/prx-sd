@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
-use prx_sd_sdk::{QuarantineId, Refusal, RestoreTarget, Sdk, SdkError};
+use prx_sd_sdk::{QuarantineId, Refusal, RestoreOptions, RestoreTarget, Sdk, SdkError};
 
 mod common;
 
@@ -71,7 +71,7 @@ async fn restore_refuses_existing_target_without_overwrite() {
     common::write(&target, b"keep");
 
     let err = sdk
-        .quarantine_restore(id, RestoreTarget::Path(target.clone()), false)
+        .quarantine_restore(id, RestoreTarget::Path(target.clone()), RestoreOptions::new())
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::AlreadyExists { .. }), "{err:?}");
@@ -79,10 +79,14 @@ async fn restore_refuses_existing_target_without_overwrite() {
     assert_eq!(sdk.quarantine_list().await.unwrap().len(), 1, "entry must stay");
 
     let written = sdk
-        .quarantine_restore(id, RestoreTarget::Path(target.clone()), true)
+        .quarantine_restore(
+            id,
+            RestoreTarget::Path(target.clone()),
+            RestoreOptions::new().overwrite(true),
+        )
         .await
         .unwrap();
-    assert_eq!(fs::read(written.as_path()).unwrap(), PAYLOAD);
+    assert_eq!(fs::read(written.path.as_path()).unwrap(), PAYLOAD);
 }
 
 #[tokio::test]
@@ -91,7 +95,7 @@ async fn restore_refuses_parent_dir_component() {
     let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
     let target = tmp.path().join("sub").join("..").join("escape.bin");
     let err = sdk
-        .quarantine_restore(id, RestoreTarget::Path(target.clone()), false)
+        .quarantine_restore(id, RestoreTarget::Path(target.clone()), RestoreOptions::new())
         .await
         .unwrap_err();
     assert!(
@@ -114,7 +118,11 @@ async fn restore_refuses_system_directory() {
     let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
     for target in ["/etc/passwd", "/private/etc/passwd", "/root/.ssh/authorized_keys"] {
         let err = sdk
-            .quarantine_restore(id, RestoreTarget::Path(PathBuf::from(target)), true)
+            .quarantine_restore(
+                id,
+                RestoreTarget::Path(PathBuf::from(target)),
+                RestoreOptions::new().overwrite(true),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -137,7 +145,11 @@ async fn restore_refuses_relative_target_and_relative_original_path() {
     let (id, original) = add(&sdk, tmp.path(), "a.bin").await;
 
     let err = sdk
-        .quarantine_restore(id, RestoreTarget::Path(PathBuf::from("restored.bin")), false)
+        .quarantine_restore(
+            id,
+            RestoreTarget::Path(PathBuf::from("restored.bin")),
+            RestoreOptions::new(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -165,7 +177,7 @@ async fn restore_refuses_relative_target_and_relative_original_path() {
         .insert("original_path".to_string(), serde_json::json!("relative/a.bin"));
     fs::write(&meta_file, meta.to_string()).unwrap();
     let err = sdk
-        .quarantine_restore(id, RestoreTarget::Original, false)
+        .quarantine_restore(id, RestoreTarget::Original, RestoreOptions::new())
         .await
         .unwrap_err();
     assert!(
@@ -188,17 +200,18 @@ async fn restore_deletes_entry_after_success() {
     let (tmp, sdk) = common::sdk();
     let (id, original) = add(&sdk, tmp.path(), "a.bin").await;
     let written = sdk
-        .quarantine_restore(id, RestoreTarget::Original, false)
+        .quarantine_restore(id, RestoreTarget::Original, RestoreOptions::new())
         .await
         .unwrap();
     assert_eq!(
-        written.as_path(),
+        written.path.as_path(),
         original.parent().unwrap().canonicalize().unwrap().join("a.bin")
     );
     assert_eq!(fs::read(&original).unwrap(), PAYLOAD);
     assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
     assert!(matches!(
-        sdk.quarantine_restore(id, RestoreTarget::Original, false).await,
+        sdk.quarantine_restore(id, RestoreTarget::Original, RestoreOptions::new())
+            .await,
         Err(SdkError::NotFound { .. })
     ));
 }
@@ -208,7 +221,7 @@ async fn restore_creates_missing_parent_directories() {
     let (tmp, sdk) = common::sdk();
     let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
     let target = tmp.path().join("x").join("y").join("z.bin");
-    sdk.quarantine_restore(id, RestoreTarget::Path(target.clone()), false)
+    sdk.quarantine_restore(id, RestoreTarget::Path(target.clone()), RestoreOptions::new())
         .await
         .unwrap();
     assert_eq!(fs::read(&target).unwrap(), PAYLOAD);
@@ -236,7 +249,11 @@ async fn restore_refuses_symlink_in_world_writable_parent() {
         shared.join("link").join("new").join("x.bin"),
     ] {
         let err = sdk
-            .quarantine_restore(id, RestoreTarget::Path(target.clone()), true)
+            .quarantine_restore(
+                id,
+                RestoreTarget::Path(target.clone()),
+                RestoreOptions::new().overwrite(true),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -256,10 +273,10 @@ async fn restore_refuses_symlink_in_world_writable_parent() {
 
     // Plain descent into the same directory works.
     let written = sdk
-        .quarantine_restore(id, RestoreTarget::Path(shared.join("x.bin")), false)
+        .quarantine_restore(id, RestoreTarget::Path(shared.join("x.bin")), RestoreOptions::new())
         .await
         .unwrap();
-    assert_eq!(fs::read(written.as_path()).unwrap(), PAYLOAD);
+    assert_eq!(fs::read(written.path.as_path()).unwrap(), PAYLOAD);
 }
 
 #[tokio::test]
@@ -408,4 +425,66 @@ async fn delete_and_delete_all() {
     assert_eq!(report.deleted, 2);
     assert_eq!(report.failed.len(), 0);
     assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
+}
+
+/// Plant an encrypted entry file without metadata in the vault (a crash
+/// between the two writes of an add, design 15.4).
+#[allow(clippy::unwrap_used)]
+fn plant_orphan(sdk: &Sdk) -> PathBuf {
+    let vault = sdk.data_paths().quarantine.as_path().to_path_buf();
+    let orphan = vault.join(format!("{}.enc", uuid::Uuid::new_v4().hyphenated()));
+    common::write(&orphan, b"ciphertext without metadata");
+    orphan
+}
+
+#[tokio::test]
+async fn stats_counts_orphan_enc_files() {
+    let (tmp, sdk) = common::sdk();
+    let (_id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    plant_orphan(&sdk);
+    plant_orphan(&sdk);
+    let stats = sdk.quarantine_stats().await.unwrap();
+    assert_eq!((stats.count, stats.orphaned_files), (1, 2));
+    assert_eq!(
+        sdk.engine_info().await.unwrap().quarantine.map(|s| s.orphaned_files),
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn delete_all_removes_orphan_enc_files() {
+    let (tmp, sdk) = common::sdk();
+    let (_id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    let orphan = plant_orphan(&sdk);
+    let report = sdk.quarantine_delete_all().await.unwrap();
+    assert_eq!(report.deleted, 2, "the entry and the orphan");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(!orphan.exists());
+    let stats = sdk.quarantine_stats().await.unwrap();
+    assert_eq!((stats.count, stats.orphaned_files), (0, 0));
+}
+
+#[tokio::test]
+async fn delete_all_leaves_non_uuid_names() {
+    let (tmp, sdk) = common::sdk();
+    let (_id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    let vault = sdk.data_paths().quarantine.as_path().to_path_buf();
+    let kept = [
+        vault.join("notes.enc"),
+        vault.join(format!("{}.enc", uuid::Uuid::new_v4().simple())),
+        vault.join(format!(
+            "{}.enc",
+            uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase()
+        )),
+        vault.join(format!("{}.enc.bak", uuid::Uuid::new_v4().hyphenated())),
+    ];
+    for name in &kept {
+        common::write(name, b"not an entry");
+    }
+    let report = sdk.quarantine_delete_all().await.unwrap();
+    assert_eq!(report.deleted, 1);
+    for name in &kept {
+        assert!(name.exists(), "{} was removed", name.display());
+    }
+    assert!(vault.join(".key").exists(), "the key is kept");
 }

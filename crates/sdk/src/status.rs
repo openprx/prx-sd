@@ -458,6 +458,7 @@ fn check_small_regular(path: &Path, meta: &fs::Metadata, max: u64, what: &'stati
     let refused = |reason| SdkError::Refused {
         reason,
         path: Some(SdkPath::from(path)),
+        detail: None,
     };
     let kind = meta.file_type();
     if kind.is_symlink() {
@@ -503,6 +504,7 @@ fn read_opened_small_regular(
             return Err(SdkError::Refused {
                 reason: Refusal::Symlink,
                 path: Some(SdkPath::from(path)),
+                detail: None,
             });
         }
         Err(e) => return Err(read_error(path, e)),

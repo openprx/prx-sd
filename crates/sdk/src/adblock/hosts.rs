@@ -101,12 +101,14 @@ fn inspect(path: &Path) -> Result<Metadata, SdkError> {
         return Err(SdkError::Refused {
             reason: Refusal::Symlink,
             path: Some(path.into()),
+            detail: None,
         });
     }
     if !meta.is_file() {
         return Err(SdkError::Refused {
             reason: Refusal::NotARegularFile,
             path: Some(path.into()),
+            detail: None,
         });
     }
     Ok(meta)
@@ -191,6 +193,7 @@ pub(super) fn apply(path: &Path, transform: impl FnOnce(&[u8]) -> Vec<u8>) -> Re
         return Err(SdkError::Refused {
             reason: Refusal::NotARegularFile,
             path: Some(path.into()),
+            detail: None,
         });
     }
     let mut original = Vec::new();

@@ -98,6 +98,7 @@ fn refused(reason: Refusal, name: &Path) -> SdkError {
     SdkError::Refused {
         reason,
         path: Some(SdkPath::from(name)),
+        detail: None,
     }
 }
 
@@ -172,6 +173,7 @@ pub(super) fn extract(
             SdkError::Refused {
                 reason: Refusal::ArchiveTooLarge,
                 path: None,
+                detail: None,
             }
         } else {
             corrupt(e.to_string())
@@ -199,6 +201,7 @@ pub(super) fn extract(
             return Err(SdkError::Refused {
                 reason: Refusal::ArchiveTooLarge,
                 path: Some(SdkPath::from(name.as_path())),
+                detail: None,
             });
         }
 
