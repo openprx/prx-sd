@@ -300,6 +300,25 @@ errors-health-warning-service-detect-only-partial-coverage = The protection serv
 # confinement.
 errors-health-warning-service-detect-only-unconfined-workers = The protection service does not block threats because its scan processes are not isolated (no scan user or system-call filter)
 
+# Health warning: rule files failed to compile in the last engine build.
+# $count (Number) how many rule files failed
+errors-health-warning-yara-rule-files-failed = { $count ->
+    [one] One YARA rule file failed to load
+   *[other] { $count } YARA rule files failed to load
+}
+
+# Health warning: the YARA rule counts were taken before the rule files or
+# the program last changed.
+errors-health-warning-yara-counts-stale = The YARA rule counts are out of date
+
+# Health warning: the YARA rules have not been counted yet (no scan since
+# install).
+errors-health-warning-yara-counts-missing = The YARA rules have not been counted yet
+
+# Health warning: the data directory can be changed by another user, so
+# only the built-in rules load and automatic actions are off.
+errors-health-warning-data-dir-untrusted = The data directory is not trusted: only built-in rules load and automatic actions are off
+
 ## Why the service could not be verified (after "Service: not verified")
 
 # The socket's directory is not owned by root or can be written by others.

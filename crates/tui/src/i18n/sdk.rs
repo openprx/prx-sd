@@ -167,6 +167,10 @@ impl Localize for HealthWarning {
             }
             Self::ServiceWatchesNothing => msg::errors_health_warning_service_watches_nothing(),
             Self::ServiceDetectOnly { reason } => reason.msg(),
+            Self::YaraRuleFilesFailed { count } => msg::errors_health_warning_yara_rule_files_failed(*count),
+            Self::YaraCountsStale => msg::errors_health_warning_yara_counts_stale(),
+            Self::YaraCountsMissing => msg::errors_health_warning_yara_counts_missing(),
+            Self::DataDirUntrusted => msg::errors_health_warning_data_dir_untrusted(),
             _ => unknown("HealthWarning"),
         }
     }
@@ -417,6 +421,10 @@ mod tests {
                 data_dir: SdkPath::from(PathBuf::from("/etc/prx-sd")),
             },
             HealthWarning::ServiceWatchesNothing,
+            HealthWarning::YaraRuleFilesFailed { count: 3 },
+            HealthWarning::YaraCountsStale,
+            HealthWarning::YaraCountsMissing,
+            HealthWarning::DataDirUntrusted,
         ] {
             add(format!("{v:?}"), v.msg());
         }
@@ -486,7 +494,7 @@ mod tests {
     #[test]
     fn every_sdk_value_has_a_message() {
         let values = every_value();
-        assert_eq!(values.len(), 14 + 7 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 9);
+        assert_eq!(values.len(), 14 + 7 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9);
         // A reason's own message is its health line.
         for reason in ALL_REASONS {
             assert_eq!(

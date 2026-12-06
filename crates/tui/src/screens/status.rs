@@ -46,14 +46,16 @@ pub enum Severity {
 const STALE_RISK_DAYS: u64 = 30;
 
 /// The severity of a warning. Without current signatures or rules the
-/// engine misses threats (risk); the rest needs attention, the service
+/// engine misses threats (risk), as it does when an untrusted data directory
+/// limits it to the built-in rules; the rest needs attention, the service
 /// warnings (`ServiceNotVerified`, `ServiceUsesOtherDataDir`,
 /// `ServiceWatchesNothing`, `ServiceDetectOnly`) included.
 pub const fn severity(warning: &HealthWarning) -> Severity {
     match warning {
-        HealthWarning::SignaturesNeverUpdated | HealthWarning::SignatureDbUnreadable | HealthWarning::NoYaraRules => {
-            Severity::Risk
-        }
+        HealthWarning::SignaturesNeverUpdated
+        | HealthWarning::SignatureDbUnreadable
+        | HealthWarning::NoYaraRules
+        | HealthWarning::DataDirUntrusted => Severity::Risk,
         HealthWarning::SignaturesStale { days } if *days >= STALE_RISK_DAYS => Severity::Risk,
         _ => Severity::Attention,
     }
@@ -83,7 +85,11 @@ pub fn fix(warning: &HealthWarning, app: &App) -> Option<Fix> {
         HealthWarning::ServiceUsesOtherDataDir { data_dir } => {
             Some(Fix::Hint(msg::status_fix_run(&run_on_dir(app, data_dir.as_path()))))
         }
-        HealthWarning::DataDirNotWritable | HealthWarning::QuarantineUnreadable => {
+        // The failed files are listed with the rules on the Signatures screen.
+        HealthWarning::YaraRuleFilesFailed { .. } => Some(Fix::Keys("5", None)),
+        // Every engine build counts the rules; a scan builds one.
+        HealthWarning::YaraCountsStale | HealthWarning::YaraCountsMissing => Some(Fix::Keys("2", None)),
+        HealthWarning::DataDirNotWritable | HealthWarning::QuarantineUnreadable | HealthWarning::DataDirUntrusted => {
             Some(Fix::Hint(owner_hint(&app.hint)))
         }
         _ => None,
@@ -797,8 +803,13 @@ pub mod tests {
             HealthWarning::SignatureDbUnreadable,
             HealthWarning::ServiceNotDetected,
             HealthWarning::StalePidFile { pid: 7 },
+            HealthWarning::YaraRuleFilesFailed { count: 1 },
+            HealthWarning::YaraRuleFilesFailed { count: 3 },
+            HealthWarning::YaraCountsStale,
+            HealthWarning::YaraCountsMissing,
             HealthWarning::DataDirNotWritable,
             HealthWarning::QuarantineUnreadable,
+            HealthWarning::DataDirUntrusted,
         ];
         let expected_fix = [
             Some(Fix::Keys("5", Some("u"))),
@@ -808,6 +819,10 @@ pub mod tests {
             Some(Fix::Keys("5", Some("u"))),
             Some(Fix::Keys("4", None)),
             Some(Fix::Keys("4", None)),
+            Some(Fix::Keys("5", None)),
+            Some(Fix::Keys("5", None)),
+            Some(Fix::Keys("2", None)),
+            Some(Fix::Keys("2", None)),
         ];
         for (i, warning) in all.iter().enumerate() {
             for locale in Locale::ALL {
@@ -845,13 +860,15 @@ pub mod tests {
         app.status_screen.dashboard = Load::Loaded(dashboard(
             r#"{"type":"signatures_never_updated"},{"type":"signatures_stale","days":12},{"type":"no_yara_rules"},
                {"type":"signature_db_unreadable"},{"type":"service_not_detected"},{"type":"stale_pid_file","pid":7},
-               {"type":"data_dir_not_writable"},{"type":"quarantine_unreadable"}"#,
+               {"type":"yara_rule_files_failed","count":1},{"type":"yara_rule_files_failed","count":3},
+               {"type":"yara_counts_stale"},{"type":"yara_counts_missing"},
+               {"type":"data_dir_not_writable"},{"type":"quarantine_unreadable"},{"type":"data_dir_untrusted"}"#,
             "",
         ));
         // The dashboard's service part is drawn while the first service
         // check is pending; after it, the live view's part replaces it.
         app.header.service = ServiceView::Checking;
-        let shown = crate::render_tests::render_text(&app, 140, 50);
+        let shown = crate::render_tests::render_text(&app, 140, 60);
         for warning in &all {
             if matches!(warning, HealthWarning::SignaturesStale { days: 40 }) {
                 continue;
@@ -860,6 +877,22 @@ pub mod tests {
             assert!(shown.contains(&text), "{text} not shown:\n{shown}");
         }
         assert!(shown.contains("5, then u") && shown.contains("uid 1000"), "{shown}");
+        // The new YARA warnings carry their keys: 5 for failed rule files,
+        // 2 (a scan recounts) for stale or missing counts.
+        for (warning, keys) in [
+            ("One YARA rule file failed to load", "press 5"),
+            ("3 YARA rule files failed to load", "press 5"),
+            ("The YARA rule counts are out of date", "press 2"),
+            ("The YARA rules have not been counted yet", "press 2"),
+        ] {
+            let line = shown
+                .lines()
+                .find(|l| l.contains(warning))
+                .unwrap_or_else(|| panic!("{warning}:\n{shown}"));
+            assert!(line.contains(keys), "{line}");
+        }
+        assert_eq!(severity(&HealthWarning::DataDirUntrusted), Severity::Risk);
+        assert_eq!(severity(&HealthWarning::YaraCountsMissing), Severity::Attention);
     }
 
     /// The health warnings of the service part as the SDK reports them, by

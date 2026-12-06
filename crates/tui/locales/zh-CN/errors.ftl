@@ -104,6 +104,11 @@ errors-health-warning-service-detect-only-not-reported = 防护服务未报告�
 errors-health-warning-service-detect-only-partial-coverage = 防护服务无法在所有位置拦截威胁，因为部分文件系统上无法监视程序启动
 errors-health-warning-service-detect-only-unconfined-workers = 防护服务不拦截威胁，因为扫描进程未被隔离（缺少扫描用户或系统调用过滤）
 
+errors-health-warning-yara-rule-files-failed = 有 { $count } 个 YARA 规则文件加载失败
+errors-health-warning-yara-counts-stale = YARA 规则统计已过时
+errors-health-warning-yara-counts-missing = 尚未统计 YARA 规则
+errors-health-warning-data-dir-untrusted = 数据目录不受信任：仅加载内置规则，自动操作已关闭
+
 ## 无法验证服务的原因
 
 errors-service-proof-failure-directory-not-trusted = 其套接字目录不属于 root，或可被他人写入

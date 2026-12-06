@@ -151,7 +151,8 @@ async fn dashboard_counts_threat_records_by_day() {
     assert_eq!(dash.service.state, ServiceState::NotDetected);
     assert!(dash.health.contains(&HealthWarning::ServiceNotDetected));
     assert!(dash.health.contains(&HealthWarning::SignaturesNeverUpdated));
-    assert!(dash.health.contains(&HealthWarning::NoYaraRules));
+    // The built-in rules compile in every engine build.
+    assert!(!dash.health.contains(&HealthWarning::NoYaraRules));
     assert!(!dash.health.contains(&HealthWarning::DataDirNotWritable));
 }
 
@@ -425,6 +426,44 @@ async fn engine_info_carries_every_skip_counter() {
         (1, 2, 3, 4)
     );
     assert!(!yara.stale);
+}
+
+#[tokio::test]
+async fn fresh_data_dir_with_builtin_rules_has_no_no_yara_rules_warning() {
+    let (_tmp, sdk) = common::sdk();
+    // Nothing on disk, no summary yet: the built-in set is counted.
+    assert_eq!(sdk.engine_info().await.unwrap().yara_rule_files, 0);
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(!health.contains(&HealthWarning::NoYaraRules), "{health:?}");
+    // After an engine build: the compiled counts of both sets.
+    sdk.warm_up().await.unwrap();
+    assert!(sdk.engine_info().await.unwrap().yara.unwrap().compiled_rules > 0);
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(!health.contains(&HealthWarning::NoYaraRules), "{health:?}");
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn health_warns_when_no_rule_compiled() {
+    use prx_sd_signatures::summary::{self, PRODUCT_VERSION, YaraSummary};
+    let (_tmp, sdk) = common::sdk();
+    let dd = common::data_dir(&sdk);
+    // Rule files on disk do not count; the loader's compiled count does.
+    let yara = sdk.data_paths().yara.as_path().to_path_buf();
+    fs::create_dir_all(&yara).unwrap();
+    fs::write(yara.join("broken.yar"), "rule {").unwrap();
+    let fingerprint = summary::fingerprint(
+        PRODUCT_VERSION,
+        prx_sd_signatures::EMBEDDED_RULE_FILES,
+        Some(&dd.join("yara")),
+        Some(&dd.join("yara-local")),
+    );
+    let mut report = prx_sd_signatures::YaraLoadReport::default();
+    report.failed_count = 1;
+    assert!(summary::write_summary(&dd, true, &YaraSummary::new(report, fingerprint)).unwrap());
+    assert_eq!(sdk.engine_info().await.unwrap().yara_rule_files, 1);
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(health.contains(&HealthWarning::NoYaraRules), "{health:?}");
 }
 
 #[tokio::test]

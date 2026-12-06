@@ -207,6 +207,9 @@ pub enum HealthWarning {
     SignaturesStale {
         days: u64,
     },
+    /// No YARA rule would be compiled: the last engine build compiled none
+    /// in either rule set (built-in and disk). Before any engine build the
+    /// built-in rule set, which every build compiles, is counted.
     NoYaraRules,
     SignatureDbUnreadable,
     ServiceNotDetected,
@@ -937,9 +940,6 @@ fn health_of(
             health.push(HealthWarning::SignaturesStale { days });
         }
     }
-    if probe.info.yara_rule_files == 0 {
-        health.push(HealthWarning::NoYaraRules);
-    }
     yara_health(probe, &mut health);
     service_health(service, &mut health);
     if !data_dir_writable {
@@ -951,9 +951,18 @@ fn health_of(
     health
 }
 
-/// YARA part of the health (P008 batch 2 design 6.4): failed rule files,
-/// stale or missing counts, an untrusted data directory.
+/// YARA part of the health (P008 batch 2 design 6.4): no compiled rules,
+/// failed rule files, stale or missing counts, an untrusted data directory.
 fn yara_health(probe: &EngineProbe, health: &mut Vec<HealthWarning>) {
+    // Compiled rules of both sets, from the loader's report in the summary;
+    // without a summary, the built-in set every engine build compiles.
+    let compiled_rules = probe.info.yara.as_ref().map_or_else(
+        || summary::builtin_only_report(EMBEDDED_RULE_FILES).compiled_rules,
+        |info| info.compiled_rules,
+    );
+    if compiled_rules == 0 {
+        health.push(HealthWarning::NoYaraRules);
+    }
     if !probe.data_dir_trusted {
         health.push(HealthWarning::DataDirUntrusted);
     }
@@ -1504,7 +1513,11 @@ mod tests {
                     arch: String::new(),
                 },
                 privilege: Privilege::Root,
-                yara: Some(YaraRulesInfo::from_report(&YaraLoadReport::default(), Utc::now(), false)),
+                yara: Some(YaraRulesInfo::from_report(
+                    &YaraLoadReport::default(),
+                    Utc::now(),
+                    false,
+                )),
             },
             signature_error: None,
             quarantine_error: None,
