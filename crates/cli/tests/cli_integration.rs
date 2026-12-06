@@ -1138,7 +1138,7 @@ fn scan_json_reports_detections_and_info_stays_clean() {
             "level_source": "rule_severity",
             "name": "PECompact_Packed",
             "source": "builtin",
-            "namespace": "common_packers",
+            "namespace": "builtin/packer/common_packers",
             "capped": false
         }])
     );
@@ -1324,7 +1324,9 @@ fn unparsable_config_json_is_warned_and_its_overrides_are_not_applied() {
 }
 
 #[test]
-fn mixed_namespace_warning_is_logged_once_on_stderr() {
+fn same_stem_in_two_directories_loads_without_mixed_warning() {
+    // Namespaces are relative paths (P008 batch 2 design 5.3): two files
+    // named `shared.yar` under different sources no longer share one.
     let data_dir = setup_data_dir();
     let yara_dir = data_dir.path().join("yara");
     for (dir, rule) in [("eset", "Mixed_One"), ("icewater", "Mixed_Two")] {
@@ -1335,29 +1337,36 @@ fn mixed_namespace_warning_is_logged_once_on_stderr() {
         )
         .unwrap();
     }
-    let file = data_dir.path().join("clean.txt");
-    fs::write(&file, "nothing to see").unwrap();
+    let file = data_dir.path().join("marked.txt");
+    fs::write(&file, "Mixed_One_MARKER Mixed_Two_MARKER").unwrap();
 
-    let output = sd_cmd()
-        .args([
-            "--data-dir",
-            data_dir.path().to_str().unwrap(),
-            "scan",
-            file.to_str().unwrap(),
-        ])
+    let output = sd_in(data_dir.path())
+        .args(["scan", "--json", file.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stderr.matches("is fed by rule files of sources").count(), 1, "{stderr}");
-    assert!(stderr.contains("WARN"), "{stderr}");
-    assert!(stderr.contains("\"shared\""), "{stderr}");
-    assert!(
-        stderr.contains("\"eset\"") && stderr.contains("\"icewater\""),
-        "{stderr}"
+    assert!(!stderr.contains("is fed by rule files of sources"), "{stderr}");
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut seen: Vec<(String, String)> = parsed[0]["detections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["namespace"].as_str().unwrap().to_string(),
+                d["source"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("eset/shared".to_string(), "eset".to_string()),
+            ("icewater/shared".to_string(), "icewater".to_string())
+        ]
     );
-    assert!(!stdout.contains("is fed by rule files"), "{stdout}");
 }
 
 // ── sd tui: no writes before the terminal checks, none with --read-only ──
@@ -1501,7 +1510,7 @@ fn auto_quarantine_leaves_file_matched_only_by_capped_source() {
             "level_source": "shipped_override",
             "name": "Capped_Source_Critical",
             "source": "yara-rules",
-            "namespace": "t",
+            "namespace": "yara-rules/t",
             "capped": true,
             "uncapped_severity": "critical"
         })
@@ -1639,4 +1648,265 @@ fn info_shows_shipped_and_raised_caps() {
         ))
         .stdout(predicate::str::contains("mixed -> critical").not())
         .stderr(predicate::str::contains("mixed cannot be configured"));
+}
+
+// ── Built-in rules from the binary, counts, untrusted data directory (P008 batch 2b) ──
+
+/// Every file under `root` with a YARA rule extension.
+fn rule_files_under(root: &std::path::Path) -> Vec<String> {
+    tree_listing(root).into_iter().filter(|l| l.contains(".yar")).collect()
+}
+
+#[test]
+fn first_run_writes_no_rule_files() {
+    let parent = tempfile::tempdir().unwrap();
+    let dd = parent.path().join("fresh");
+    let output = sd_in(&dd).arg("info").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    for sub in ["signatures", "yara", "yara-local", "quarantine"] {
+        assert!(dd.join(sub).is_dir(), "{sub}");
+    }
+    assert!(dd.join("config.json").is_file());
+    assert_eq!(rule_files_under(&dd), Vec::<String>::new());
+    // The built-in rules still detect, from memory (a prefix keeps the
+    // embedded hash list from matching first).
+    let file = parent.path().join("eicar.txt");
+    fs::write(&file, [&b"prefix "[..], EICAR].concat()).unwrap();
+    let results = scan_json(&dd, &file);
+    assert!(
+        results[0]["detections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["namespace"] == "builtin/test/eicar"),
+        "{results:?}"
+    );
+    assert_eq!(rule_files_under(&dd), Vec::<String>::new());
+}
+
+#[test]
+fn first_run_runs_once() {
+    let parent = tempfile::tempdir().unwrap();
+    let dd = parent.path().join("d");
+    let first = sd_in(&dd).arg("info").output().unwrap();
+    assert!(String::from_utf8_lossy(&first.stderr).contains("Welcome"));
+    // Done once config.json and signatures/ exist, even with an empty yara/.
+    let second = sd_in(&dd).arg("info").output().unwrap();
+    assert!(second.status.success());
+    assert!(
+        !String::from_utf8_lossy(&second.stderr).contains("Welcome"),
+        "{second:?}"
+    );
+}
+
+/// `sd info` (text) in `dd`, with `extra` flags.
+fn info_text(dd: &std::path::Path, extra: &[&str]) -> String {
+    let output = sd_in(dd).arg("info").args(extra).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// `sd info --json` in `dd`.
+fn info_json(dd: &std::path::Path) -> serde_json::Value {
+    let output = sd_in(dd).args(["info", "--json"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn info_reports_compiled_and_failed_counts() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path();
+    let elastic = dd.join("yara/elastic");
+    fs::create_dir_all(&elastic).unwrap();
+    fs::write(
+        elastic.join("good.yar"),
+        "rule Good_One { strings: $m = \"GOOD_MARK\" condition: $m }",
+    )
+    .unwrap();
+    fs::write(
+        elastic.join("bad.yar"),
+        "rule Bad_One { strings: $a = \"x\" $b = \"y\" condition: $a }",
+    )
+    .unwrap();
+    // Not yet counted.
+    assert!(info_text(dd, &[]).contains("not yet counted"), "{}", info_text(dd, &[]));
+    assert_eq!(info_json(dd)["yara"], serde_json::Value::Null);
+
+    // Built-in 5 + stub.yar + good.yar compile; bad.yar fails.
+    let text = info_text(dd, &["--refresh"]);
+    assert!(text.contains("rules in 7 files (5 built-in)"), "{text}");
+    assert!(text.contains("(advisory)"), "{text}");
+    assert!(text.contains("YARA rule failures:"), "{text}");
+    assert!(text.contains("1 file(s)"), "{text}");
+    assert!(text.contains("yara/elastic/bad.yar: "), "{text}");
+
+    let json = info_json(dd);
+    for key in [
+        "version",
+        "data_dir",
+        "signature_db",
+        "signatures_commit",
+        "yara_rule_files",
+        "yara",
+        "quarantine",
+        "platform",
+    ] {
+        assert!(json.get(key).is_some(), "{key}: {json}");
+    }
+    assert_eq!(json["yara_rule_files"], 3);
+    assert_eq!(json["yara"]["compiled_files"], 7);
+    assert_eq!(json["yara"]["embedded_files"], 5);
+    assert_eq!(json["yara"]["failed_count"], 1);
+    assert_eq!(json["yara"]["failed_files"][0]["path"], "yara/elastic/bad.yar");
+    assert_eq!(json["yara"]["stale"], false);
+    assert_eq!(json["yara"]["untrusted_data_dir"], false);
+    // Audit F-d: the O5 holds are listed.
+    let holds: Vec<&str> = json["yara_severity_holds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["file"].as_str())
+        .collect();
+    assert_eq!(holds, ["builtin/macos_malware", "builtin/worm"]);
+}
+
+#[test]
+fn info_lists_superseded_and_legacy_paths() {
+    let data_dir = setup_data_dir_with_builtin_rules();
+    let dd = data_dir.path();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../signatures-db/yara");
+    fs::create_dir_all(dd.join("yara/builtin")).unwrap();
+    fs::copy(src.join("test/eicar.yar"), dd.join("yara/builtin/eicar.yar")).unwrap();
+    let text = info_text(dd, &["--refresh"]);
+    assert!(text.contains("Superseded:"), "{text}");
+    assert!(text.contains("builtin/eicar.yar"), "{text}");
+    assert!(text.contains("Legacy copies:"), "{text}");
+    assert!(text.contains("packer/common_packers.yar"), "{text}");
+    assert!(text.contains("test/eicar.yar"), "{text}");
+    assert!(text.contains("safe to delete"), "{text}");
+}
+
+#[test]
+fn info_marks_stale_summary() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path();
+    // Any scan writes the counts.
+    let file = dd.join("clean.txt");
+    fs::write(&file, "clean").unwrap();
+    scan_json(dd, &file);
+    assert!(dd.join("yara-summary.json").is_file());
+    let text = info_text(dd, &[]);
+    assert!(text.contains("counted ") && !text.contains("changed since"), "{text}");
+    // A rule file added to yara-local/ makes them stale.
+    fs::create_dir_all(dd.join("yara-local")).unwrap();
+    fs::write(dd.join("yara-local/mine.yar"), "rule Mine { condition: false }").unwrap();
+    let text = info_text(dd, &[]);
+    assert!(text.contains("rule files changed since (advisory)"), "{text}");
+    assert_eq!(info_json(dd)["yara"]["stale"], true);
+}
+
+#[test]
+fn info_refresh_rewrites_summary() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path();
+    info_text(dd, &["--refresh"]);
+    let before = info_json(dd)["yara"]["compiled_files"].clone();
+    assert_eq!(before, 6);
+    fs::create_dir_all(dd.join("yara-local")).unwrap();
+    fs::write(dd.join("yara-local/mine.yar"), "rule Mine { condition: false }").unwrap();
+    let text = info_text(dd, &["--refresh"]);
+    assert!(!text.contains("changed since"), "{text}");
+    let json = info_json(dd);
+    assert_eq!(json["yara"]["compiled_files"], 7);
+    assert_eq!(json["yara"]["stale"], false);
+}
+
+/// A data directory writable by group and others: not trusted (design 4.4).
+#[cfg(unix)]
+fn untrusted_data_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data_dir = setup_data_dir();
+    let elastic = data_dir.path().join("yara/elastic");
+    fs::create_dir_all(&elastic).unwrap();
+    fs::write(
+        elastic.join("planted.yar"),
+        "rule Planted_Rule { meta: severity = \"critical\" strings: $m = \"PLANTED_MARK\" condition: $m }",
+    )
+    .unwrap();
+    fs::set_permissions(data_dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    data_dir
+}
+
+#[cfg(unix)]
+const UNTRUSTED_MESSAGE: &str = "is not trusted for this user; automatic actions are off. Run as its owner, or pass \
+                                 --data-dir with a directory owned by you";
+
+#[cfg(unix)]
+#[test]
+fn auto_quarantine_refused_for_untrusted_data_dir() {
+    let data_dir = untrusted_data_dir();
+    let dd = data_dir.path();
+    let file = dd.join("eicar.com");
+    fs::write(&file, EICAR).unwrap();
+    let path = file.to_str().unwrap();
+    for args in [
+        &["scan", "--auto-quarantine", path][..],
+        &["scan", "--remediate", path][..],
+        &["scan-usb", "--auto-quarantine"][..],
+        &["monitor", "--block", path][..],
+    ] {
+        let output = sd_in(dd).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(UNTRUSTED_MESSAGE), "{args:?}: {stderr}");
+        assert!(file.exists(), "{args:?}");
+    }
+    // A plain scan reports, report-only, with the built-in rules only and
+    // no counts written.
+    let output = sd_in(dd).args(["scan", "--json", path]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let results: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(results[0]["threat_level"], "Malicious");
+    assert_eq!(results[0]["report_only"], true);
+    let planted = dd.join("planted.txt");
+    fs::write(&planted, "PLANTED_MARK").unwrap();
+    let results = scan_json(dd, &planted);
+    assert_eq!(results[0]["threat_level"], "Clean", "{results:?}");
+    let text = sd_in(dd).args(["scan", path]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains("Rules from untrusted data directory not loaded"),
+        "{text:?}"
+    );
+    assert!(!dd.join("yara-summary.json").exists());
+    // sd info says so too, and --refresh writes nothing.
+    let info = info_text(dd, &["--refresh"]);
+    assert!(
+        info.contains("Rules from untrusted data directory not loaded"),
+        "{info}"
+    );
+    assert_eq!(info_json(dd)["yara"]["untrusted_data_dir"], true);
+    assert!(!dd.join("yara-summary.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn update_refused_for_untrusted_data_dir() {
+    let data_dir = untrusted_data_dir();
+    let dd = data_dir.path();
+    let before = tree_listing(dd);
+    for args in [&["update"][..], &["update", "--server-url", "http://127.0.0.1:9"][..]] {
+        let output = sd_in(dd).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(UNTRUSTED_MESSAGE),
+            "{output:?}"
+        );
+    }
+    // Only the HOME directory sd_in creates is new.
+    let outside_home = |l: &String| !l.contains("\"home");
+    assert_eq!(
+        tree_listing(dd).iter().filter(|l| outside_home(l)).count(),
+        before.iter().filter(|l| outside_home(l)).count()
+    );
 }

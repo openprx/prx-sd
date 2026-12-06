@@ -80,6 +80,8 @@ heed = { version = "0.20", default-features = false }
 
 # YARA
 yara-x = "1.25"
+# Same version as the parser yara-x itself pins (rule definition digests).
+yara-x-parser = "=1.25.0"
 
 # WASM plugin host (same major as the wasmtime YARA-X pulls in)
 wasmtime = { version = "48.0.11", default-features = false, features = ["cranelift", "runtime", "std", "anyhow"] }

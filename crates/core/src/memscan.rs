@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use prx_sd_signatures::{SignatureDatabase, YaraEngine};
+use prx_sd_signatures::{ScanLimits, SignatureDatabase, YaraEngine, YaraScanStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::result::{LevelSource, Severity, ThreatLevel};
@@ -255,7 +255,11 @@ pub fn scan_process(
         };
 
         // 1. YARA scan
-        let yara_matches = yara.scan(&data);
+        let scan = yara.scan(&data, &ScanLimits::default());
+        for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
+            tracing::warn!(pid, region_start = region.start, tier = ?tier.tier, status = ?tier.status, "YARA rule set scan of memory region incomplete");
+        }
+        let yara_matches = scan.matches();
         for ym in &yara_matches {
             let class = levels.classify(ym);
             matches.push(MemRegionMatch {

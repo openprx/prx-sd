@@ -488,14 +488,20 @@ impl Sdk {
         let file = self.inner.paths.config_file.as_path().to_path_buf();
         let engine = blocking(move || {
             let config = load_scan_config(&data_dir, &file)?;
-            ScanEngine::new(config).map_err(|e| {
+            let engine = ScanEngine::new(config).map_err(|e| {
                 SdkError::engine(
                     "failed to load the scan engine",
                     &e,
                     Operation::ReadDataDir,
                     Some(&data_dir),
                 )
-            })
+            })?;
+            // The advisory YARA summary of this build (P008 batch 2 design
+            // 6.2); written only into a trusted data directory this user owns.
+            if let Err(e) = engine.write_yara_summary() {
+                tracing::warn!(error = %e, "failed to write the YARA summary");
+            }
+            Ok(engine)
         })
         .await?;
         *slot = Some((generation, engine.clone()));

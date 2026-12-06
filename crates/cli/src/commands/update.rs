@@ -3,6 +3,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
+use prx_sd_core::{DataDirTrust, ScanEngine};
+use prx_sd_signatures::embedded::EMBEDDED_RULE_FILES;
+use prx_sd_signatures::summary::{self, PRODUCT_VERSION, SummaryStatus};
 use serde::Deserialize;
 
 /// GitHub repository that hosts the signature database.
@@ -52,10 +55,8 @@ fn write_local_commit(data_dir: &Path, sha: &str) -> Result<()> {
 /// Load config to get a potentially user-overridden server URL.
 /// If a custom `update_server_url` is configured, return it; otherwise `None`
 /// to use the default GitHub-based mechanism.
-fn load_custom_server_url(data_dir: &Path) -> Option<String> {
-    let config_path = data_dir.join("config.json");
-    let data = std::fs::read_to_string(config_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&data).ok()?;
+fn load_custom_server_url(trust: &DataDirTrust) -> Option<String> {
+    let val = super::read_config_json(trust)?;
     val.get("update_server_url")
         .and_then(|v| v.as_str())
         .map(std::string::ToString::to_string)
@@ -70,15 +71,56 @@ fn build_client() -> Result<reqwest::Client> {
         .context("failed to build HTTP client")
 }
 
+/// After an update, build an engine once and write the YARA counts (P008
+/// batch 2 design 6.2), unless the counts already match the rule files as
+/// they are now (nothing was installed that changes them).
+fn refresh_yara_summary(data_dir: &Path, trust: &DataDirTrust) {
+    let fingerprint = summary::fingerprint(
+        PRODUCT_VERSION,
+        EMBEDDED_RULE_FILES,
+        Some(&data_dir.join("yara")),
+        Some(&data_dir.join("yara-local")),
+    );
+    if matches!(
+        summary::summary_status(data_dir, &fingerprint, PRODUCT_VERSION),
+        SummaryStatus::Current(_)
+    ) {
+        return;
+    }
+    println!("{} Counting YARA rules...", ">>>".cyan().bold());
+    let mut config = super::data_dir_config(data_dir);
+    super::apply_yara_levels(&mut config, super::read_config_json(trust).as_ref());
+    match ScanEngine::new(config) {
+        Ok(engine) => {
+            super::write_yara_summary(&engine);
+            let report = engine.yara.load_report();
+            println!(
+                "  {} rules in {} files ({} failed)",
+                report.compiled_rules, report.compiled_files, report.failed_count
+            );
+        }
+        Err(e) => eprintln!("  {} failed to count YARA rules: {e:#}", "warning:".yellow()),
+    }
+}
+
 pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data_dir: &Path) -> Result<()> {
+    // An untrusted data directory is never updated (audit N2): as root with a
+    // user's data directory, nothing is written into it.
+    let trust = DataDirTrust::assess(data_dir);
+    super::refuse_automatic_actions_if_untrusted(&trust, true);
+
     // If a custom server URL is provided (CLI flag or config), use the legacy
     // update-server protocol. Otherwise, use GitHub-based updates.
-    let custom_url = server_url.or_else(|| load_custom_server_url(data_dir));
-    if let Some(url) = custom_url {
-        return run_legacy_server(check_only, force, &url, data_dir).await;
+    let custom_url = server_url.or_else(|| load_custom_server_url(&trust));
+    let result = if let Some(url) = custom_url {
+        run_legacy_server(check_only, force, &url, data_dir).await
+    } else {
+        run_github_update(check_only, force, data_dir).await
+    };
+    if result.is_ok() && !check_only {
+        refresh_yara_summary(data_dir, &trust);
     }
-
-    run_github_update(check_only, force, data_dir).await
+    result
 }
 
 /// Update signatures from the GitHub `prx-sd-signatures` repository.
@@ -475,4 +517,40 @@ fn write_local_version(data_dir: &Path, version: u64) -> Result<()> {
     std::fs::create_dir_all(&sig_dir)?;
     std::fs::write(sig_dir.join("version"), version.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn update_writes_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("signatures")).unwrap();
+        std::fs::create_dir_all(dir.path().join("yara/elastic")).unwrap();
+        std::fs::write(
+            dir.path().join("yara/elastic/u.yar"),
+            "rule Update_Rule { strings: $m = \"UPDATE_MARK\" condition: $m }",
+        )
+        .unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        refresh_yara_summary(dir.path(), &trust);
+        let written = summary::read_summary(dir.path()).unwrap();
+        assert_eq!(written.report.compiled_files, 6);
+        // Unchanged rule files: the counts are current, nothing is rebuilt.
+        refresh_yara_summary(dir.path(), &trust);
+        assert_eq!(
+            summary::read_summary(dir.path()).unwrap().written_at,
+            written.written_at
+        );
+        // A newly installed file makes them stale and they are rewritten.
+        std::fs::write(
+            dir.path().join("yara/elastic/v.yar"),
+            "rule Update_Rule_2 { strings: $m = \"UPDATE_MARK_2\" condition: $m }",
+        )
+        .unwrap();
+        refresh_yara_summary(dir.path(), &trust);
+        assert_eq!(summary::read_summary(dir.path()).unwrap().report.compiled_files, 7);
+    }
 }

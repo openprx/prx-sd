@@ -7,16 +7,18 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 
 use prx_sd_core::memscan::{self, MemScanResult};
-use prx_sd_core::{ScanConfig, ScanEngine, ThreatLevel};
+use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ThreatLevel};
 
 /// Build a `ScanConfig` rooted in the given data directory, with the YARA
 /// level overrides of `config.json`.
+/// `config.json` is read only when the data directory is trusted (P008
+/// batch 2 design 5.5).
 fn build_config(data_dir: &Path) -> ScanConfig {
-    let mut config = ScanConfig::default()
-        .with_signatures_dir(data_dir.join("signatures"))
-        .with_yara_rules_dir(data_dir.join("yara"))
-        .with_quarantine_dir(data_dir.join("quarantine"));
-    super::apply_yara_levels(&mut config, super::read_config_json(data_dir).as_ref());
+    let mut config = super::data_dir_config(data_dir);
+    super::apply_yara_levels(
+        &mut config,
+        super::read_config_json(&DataDirTrust::assess(data_dir)).as_ref(),
+    );
     config
 }
 
@@ -24,6 +26,7 @@ fn build_config(data_dir: &Path) -> ScanConfig {
 pub fn run(pid: Option<u32>, json: bool, data_dir: &Path) -> Result<()> {
     let config = build_config(data_dir);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
+    super::write_yara_summary(&engine);
 
     let start = Instant::now();
 

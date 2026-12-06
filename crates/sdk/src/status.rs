@@ -5,9 +5,12 @@ use std::io;
 use std::path::Path;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use prx_sd_core::DataDirTrust;
 use prx_sd_remediation::audit::AuditLogger;
 use prx_sd_remediation::{PersistenceType, RemediationAction, RemediationResult, ThreatAuditRecord};
-use prx_sd_signatures::SignatureDatabase;
+use prx_sd_signatures::embedded::EMBEDDED_RULE_FILES;
+use prx_sd_signatures::summary::{self, PRODUCT_VERSION, SummaryStatus};
+use prx_sd_signatures::{SignatureDatabase, YaraLoadReport};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Operation, Refusal, SdkError};
@@ -78,10 +81,119 @@ pub struct EngineInfo {
     pub signatures_commit: Option<String>,
     /// `.yar` and `.yara` files under `yara/`.
     pub yara_rule_files: u64,
+    /// What the last engine build loaded, from the advisory summary
+    /// `yara-summary.json` (P008 batch 2 design 6.3); `None` when it has not
+    /// been counted yet. For an untrusted data directory: the built-in rules
+    /// only, with `untrusted_data_dir` set.
+    pub yara: Option<YaraRulesInfo>,
     /// `None` when the vault directory does not exist.
     pub quarantine: Option<QuarantineStats>,
     pub platform: Platform,
     pub privilege: Privilege,
+}
+
+/// Most failed rule files [`YaraRulesInfo::failed_files`] lists.
+pub const MAX_FAILED_RULE_FILES_INFO: usize = 20;
+
+/// A rule file that failed to load. Untrusted text: sanitise before
+/// display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FailedRuleFileInfo {
+    /// Root label and relative path (`yara/elastic/x.yar`).
+    pub path: String,
+    /// First line of the error.
+    pub error: String,
+}
+
+/// YARA rule counts of the last engine build (P008 batch 2 design 6.4).
+///
+/// The numbers come from `yara-summary.json`, an **advisory** file in a
+/// directory its owner can write: they are hints for display, never a basis
+/// for a decision, and every string in them is untrusted text that must be
+/// sanitised before display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct YaraRulesInfo {
+    pub compiled_rules: u64,
+    pub compiled_files: u64,
+    pub embedded_files: u64,
+    pub failed_count: u64,
+    /// The first [`MAX_FAILED_RULE_FILES_INFO`] failed files. Untrusted text.
+    pub failed_files: Vec<FailedRuleFileInfo>,
+    /// Repository copies of built-in files that were not compiled. Untrusted
+    /// text.
+    pub superseded_files: Vec<String>,
+    /// Ignored copies first-run setup used to write ("safe to delete").
+    /// Untrusted text.
+    pub legacy_files_ignored: Vec<String>,
+    pub legacy_files_modified: u64,
+    pub index_files_skipped: u64,
+    pub symlinks_skipped: u64,
+    pub untrusted_dirs_skipped: u64,
+    /// Rules from the data directory were not loaded: it is not trusted for
+    /// this user.
+    pub untrusted_data_dir: bool,
+    /// When the numbers were taken.
+    pub counted_at: DateTime<Utc>,
+    /// Rule files or the product version changed since the numbers were
+    /// taken.
+    pub stale: bool,
+}
+
+impl YaraRulesInfo {
+    /// The counts of `report`, taken at `counted_at`.
+    pub fn from_report(report: &YaraLoadReport, counted_at: DateTime<Utc>, stale: bool) -> Self {
+        Self {
+            compiled_rules: report.compiled_rules,
+            compiled_files: report.compiled_files,
+            embedded_files: report.embedded_files,
+            failed_count: report.failed_count,
+            failed_files: report
+                .failed_files
+                .iter()
+                .take(MAX_FAILED_RULE_FILES_INFO)
+                .map(|f| FailedRuleFileInfo {
+                    path: f.path.clone(),
+                    error: f.error.clone(),
+                })
+                .collect(),
+            superseded_files: report.superseded_files.clone(),
+            legacy_files_ignored: report.legacy_files_ignored.clone(),
+            legacy_files_modified: report.legacy_files_modified,
+            index_files_skipped: report.index_files_skipped,
+            symlinks_skipped: report.symlinks_skipped,
+            untrusted_dirs_skipped: report.untrusted_dirs_skipped,
+            untrusted_data_dir: report.untrusted_data_dir,
+            counted_at,
+            stale,
+        }
+    }
+}
+
+/// The YARA counts of `data_dir` as the SDK shows them, without compiling
+/// and without writing (design 6.4).
+///
+/// For a trusted directory, the advisory
+/// summary judged against the fingerprint of the rule files as they are now
+/// (`None` when not yet counted); for an untrusted one, the built-in rules
+/// only, which is all an engine there loads.
+pub fn yara_rules_info(data_dir: &Path, trust: &DataDirTrust) -> Option<YaraRulesInfo> {
+    if !trust.is_trusted() {
+        let report = summary::builtin_only_report(EMBEDDED_RULE_FILES);
+        return Some(YaraRulesInfo::from_report(&report, Utc::now(), false));
+    }
+    let fingerprint = summary::fingerprint(
+        PRODUCT_VERSION,
+        EMBEDDED_RULE_FILES,
+        Some(&data_dir.join("yara")),
+        Some(&data_dir.join("yara-local")),
+    );
+    match summary::summary_status(data_dir, &fingerprint, PRODUCT_VERSION) {
+        SummaryStatus::Current(s) => Some(YaraRulesInfo::from_report(&s.report, s.written_at, false)),
+        SummaryStatus::Stale(s) => Some(YaraRulesInfo::from_report(&s.report, s.written_at, true)),
+        _ => None,
+    }
 }
 
 /// Condition the status screen should point out.
@@ -130,6 +242,19 @@ pub enum HealthWarning {
     ServiceDetectOnly {
         reason: DetectOnlyReason,
     },
+    /// Rule files failed to load in the last engine build (advisory count).
+    YaraRuleFilesFailed {
+        count: u64,
+    },
+    /// The YARA counts were taken before the rule files or the product
+    /// version last changed.
+    YaraCountsStale,
+    /// The YARA counts have not been taken yet (no engine build since
+    /// install, or the summary is unreadable).
+    YaraCountsMissing,
+    /// The data directory is not trusted for this user: only the built-in
+    /// rules load, `config.json` is not read and automatic actions are off.
+    DataDirUntrusted,
 }
 
 /// The system service as its status socket shows it (contract A29).
@@ -398,6 +523,8 @@ struct EngineProbe {
     quarantine_error: Option<SdkError>,
     /// Modification time of `signatures/commit_sha`.
     commit_written: Option<DateTime<Utc>>,
+    /// The data directory is trusted for this user (design 4.4).
+    data_dir_trusted: bool,
 }
 
 fn signature_db_info(dir: &Path) -> Result<Option<SignatureDbInfo>, SdkError> {
@@ -469,6 +596,8 @@ fn probe_engine(paths: &DataPaths, privilege: Privilege) -> EngineProbe {
         Err(e) => (None, Some(e)),
     };
     let (signatures_commit, commit_written) = read_commit(paths.signatures.as_path());
+    let trust = DataDirTrust::assess(paths.data_dir.as_path());
+    let yara = yara_rules_info(paths.data_dir.as_path(), &trust);
     EngineProbe {
         info: EngineInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -476,6 +605,7 @@ fn probe_engine(paths: &DataPaths, privilege: Privilege) -> EngineProbe {
             signature_db,
             signatures_commit,
             yara_rule_files: count_yara_files(paths.yara.as_path()),
+            yara,
             quarantine,
             platform: Platform {
                 os: std::env::consts::OS.to_string(),
@@ -486,6 +616,7 @@ fn probe_engine(paths: &DataPaths, privilege: Privilege) -> EngineProbe {
         signature_error,
         quarantine_error,
         commit_written,
+        data_dir_trusted: trust.is_trusted(),
     }
 }
 
@@ -809,6 +940,7 @@ fn health_of(
     if probe.info.yara_rule_files == 0 {
         health.push(HealthWarning::NoYaraRules);
     }
+    yara_health(probe, &mut health);
     service_health(service, &mut health);
     if !data_dir_writable {
         health.push(HealthWarning::DataDirNotWritable);
@@ -817,6 +949,27 @@ fn health_of(
         health.push(HealthWarning::QuarantineUnreadable);
     }
     health
+}
+
+/// YARA part of the health (P008 batch 2 design 6.4): failed rule files,
+/// stale or missing counts, an untrusted data directory.
+fn yara_health(probe: &EngineProbe, health: &mut Vec<HealthWarning>) {
+    if !probe.data_dir_trusted {
+        health.push(HealthWarning::DataDirUntrusted);
+    }
+    match &probe.info.yara {
+        None => health.push(HealthWarning::YaraCountsMissing),
+        Some(info) => {
+            if info.failed_count > 0 {
+                health.push(HealthWarning::YaraRuleFilesFailed {
+                    count: info.failed_count,
+                });
+            }
+            if info.stale {
+                health.push(HealthWarning::YaraCountsStale);
+            }
+        }
+    }
 }
 
 /// Service part of the health (contracts A29, A29a and A29b): nothing only
@@ -874,8 +1027,9 @@ impl Sdk {
         crate::service_link::probe(&self.inner.service_link, self.inner.paths.data_dir.as_path()).await
     }
 
-    /// Engine version, signature database, rule files, quarantine summary.
-    /// Never creates the vault.
+    /// Engine version, signature database, rule files and the advisory YARA
+    /// counts, quarantine summary. Never creates the vault, never compiles
+    /// rules and never writes the YARA summary.
     pub async fn engine_info(&self) -> Result<EngineInfo, SdkError> {
         let paths = self.inner.paths.clone();
         let privilege = self.privilege();
@@ -1350,10 +1504,12 @@ mod tests {
                     arch: String::new(),
                 },
                 privilege: Privilege::Root,
+                yara: Some(YaraRulesInfo::from_report(&YaraLoadReport::default(), Utc::now(), false)),
             },
             signature_error: None,
             quarantine_error: None,
             commit_written: Some(Utc::now()),
+            data_dir_trusted: true,
         };
         for (name, matches, watching, (enforcement, reason), service_part) in rows {
             let service = ServiceStatus {

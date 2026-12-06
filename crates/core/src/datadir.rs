@@ -1,0 +1,320 @@
+//! Trust of the data directory (P008 batch 2 design 4.4 and 5.5).
+//!
+//! A data directory is *trusted* for the running process when nobody but
+//! the effective user (or root) can change what lies in it:
+//!
+//! - Unix: the canonical directory passes `prx_sd_safefs::fsat::dir_trusted`
+//!   on an opened descriptor (owner root or the effective user, not writable
+//!   by group or others, on a mount whose ownership is believed), and every
+//!   ancestor up to `/` is owned by root or the effective user and is either
+//!   not writable by group or others or has the sticky bit set.
+//! - Windows: the canonical directory lies inside the effective user's
+//!   profile directory (compared case-insensitively, component by component)
+//!   and is not a reparse point.
+//!
+//! When the data directory is not trusted (for example `sudo sd scan` on
+//! macOS, which keeps the user's `HOME`), the engine compiles only the
+//! built-in rules, `config.json` is not read for scan configuration, and the
+//! engine is report-only (design 5.5).
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+/// Why a data directory is not trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UntrustedReason {
+    /// It does not exist or cannot be resolved or opened.
+    Unavailable,
+    /// Owned by someone other than root and the effective user.
+    ForeignOwner,
+    /// Writable by group or others.
+    WritableByOthers,
+    /// On a mount whose ownership claims are not believed (`nosuid`, FUSE,
+    /// ownership ignored).
+    UntrustedMount,
+    /// An ancestor is owned by another user, or writable by group or others
+    /// without the sticky bit.
+    UntrustedAncestor,
+    /// Windows: outside the effective user's profile directory.
+    OutsideProfile,
+    /// Windows: a reparse point (link or junction).
+    ReparsePoint,
+}
+
+impl UntrustedReason {
+    /// A short description for logs and output.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Unavailable => "it cannot be opened",
+            Self::ForeignOwner => "it is owned by another user",
+            Self::WritableByOthers => "it is writable by group or others",
+            Self::UntrustedMount => "its file system does not enforce ownership",
+            Self::UntrustedAncestor => "a directory above it can be changed by another user",
+            Self::OutsideProfile => "it is outside your profile directory",
+            Self::ReparsePoint => "it is a link or junction",
+        }
+    }
+}
+
+/// The trust decision for one data directory, made once per engine build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDirTrust {
+    /// The directory as the caller named it.
+    given: PathBuf,
+    /// The canonical location, when it could be resolved.
+    canonical: Option<PathBuf>,
+    /// `None` when trusted.
+    reason: Option<UntrustedReason>,
+    /// Owner of the directory (Unix), from the opened descriptor.
+    owner: Option<u32>,
+}
+
+/// Whether an ancestor of the data directory with this owner and mode is
+/// acceptable for a process with effective uid `euid`.
+///
+/// Owned by root or
+/// `euid`, and not writable by group or others unless the sticky bit is set
+/// (a sticky world-writable directory such as `/tmp` does not let others
+/// replace an entry they do not own).
+#[allow(clippy::verbose_bit_mask)] // the group and other write bits, spelled as the design states them
+pub const fn ancestor_trusted(uid: u32, mode: u32, euid: u32) -> bool {
+    (uid == 0 || uid == euid) && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+}
+
+impl DataDirTrust {
+    /// Decide trust of `dir` for this process.
+    pub fn assess(dir: &Path) -> Self {
+        let (canonical, verdict) = std::fs::canonicalize(dir).map_or_else(
+            |_| (None, Err(UntrustedReason::Unavailable)),
+            |canonical| {
+                let verdict = assess_canonical(&canonical);
+                (Some(canonical), verdict)
+            },
+        );
+        let (reason, owner) = match verdict {
+            Ok(owner) => (None, owner),
+            Err(reason) => (Some(reason), None),
+        };
+        Self {
+            given: dir.to_path_buf(),
+            canonical,
+            reason,
+            owner,
+        }
+    }
+
+    /// Log the one warning of design 5.5 when the directory is not trusted.
+    pub fn warn_if_untrusted(&self) {
+        if let Some(reason) = self.reason {
+            tracing::warn!(
+                data_dir = ?self.given,
+                "data directory not trusted for this user ({}): rules from untrusted data directory not loaded, \
+                 config.json not read, automatic actions off",
+                reason.describe()
+            );
+        }
+    }
+
+    /// Whether the data directory is trusted.
+    pub const fn is_trusted(&self) -> bool {
+        self.reason.is_none()
+    }
+
+    /// Why it is not trusted; `None` when trusted.
+    pub const fn reason(&self) -> Option<UntrustedReason> {
+        self.reason
+    }
+
+    /// The directory as the caller named it.
+    pub fn given(&self) -> &Path {
+        &self.given
+    }
+
+    /// The canonical location, when it could be resolved.
+    pub fn canonical(&self) -> Option<&Path> {
+        self.canonical.as_deref()
+    }
+
+    /// Owner uid of a trusted directory (Unix); `None` elsewhere or when
+    /// not trusted.
+    pub const fn owner(&self) -> Option<u32> {
+        self.owner
+    }
+
+    /// The text of `<data_dir>/config.json` for scan configuration, read
+    /// only when the data directory is trusted (design 5.5). `None` when it
+    /// is not trusted; `Some(Err(NotFound))` when trusted and absent.
+    pub fn read_config_json(&self) -> Option<io::Result<String>> {
+        if !self.is_trusted() {
+            tracing::debug!(data_dir = ?self.given, "config.json of an untrusted data directory not read");
+            return None;
+        }
+        let dir = self.canonical.as_deref().unwrap_or(&self.given);
+        Some(std::fs::read_to_string(dir.join("config.json")))
+    }
+}
+
+/// The refusal of automatic actions for an untrusted data directory (design
+/// 5.5). Control characters in the path are shown as escapes.
+pub fn untrusted_data_dir_message(dir: &Path) -> String {
+    let shown: String = dir
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    format!(
+        "Data directory {shown} is not trusted for this user; automatic actions are off. Run as its owner, or pass \
+         --data-dir with a directory owned by you"
+    )
+}
+
+/// Trust of a canonical directory: `Ok(owner)` when trusted.
+#[cfg(unix)]
+fn assess_canonical(canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
+    use prx_sd_safefs::error::SymlinkReason;
+    use prx_sd_safefs::fsat;
+
+    let euid = fsat::effective_uid();
+    let walked = fsat::walk(canonical, euid).map_err(|_| UntrustedReason::Unavailable)?;
+    if !walked.missing.is_empty() {
+        return Err(UntrustedReason::Unavailable);
+    }
+    let dir = walked.deepest.info();
+    if let Some(reason) = fsat::untrusted_reason(dir.uid, dir.mode, dir.mount_trusted, euid) {
+        return Err(match reason {
+            SymlinkReason::UntrustedMount => UntrustedReason::UntrustedMount,
+            SymlinkReason::UntrustedOwner => UntrustedReason::ForeignOwner,
+            _ => UntrustedReason::WritableByOthers,
+        });
+    }
+    if let Some((_, ancestors)) = walked.chain.split_last()
+        && ancestors.iter().any(|a| !ancestor_trusted(a.uid, a.mode, euid))
+    {
+        return Err(UntrustedReason::UntrustedAncestor);
+    }
+    Ok(Some(dir.uid))
+}
+
+/// Trust of a canonical directory: `Ok(None)` when trusted.
+#[cfg(windows)]
+fn assess_canonical(canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    let metadata = std::fs::symlink_metadata(canonical).map_err(|_| UntrustedReason::Unavailable)?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(UntrustedReason::ReparsePoint);
+    }
+    let profile = std::env::var_os("USERPROFILE")
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .ok_or(UntrustedReason::OutsideProfile)?;
+    if within_case_insensitive(canonical, &profile) {
+        Ok(None)
+    } else {
+        Err(UntrustedReason::OutsideProfile)
+    }
+}
+
+/// Trust of a canonical directory on platforms without either check: never
+/// trusted (fail closed).
+#[cfg(not(any(unix, windows)))]
+fn assess_canonical(_canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
+    Err(UntrustedReason::Unavailable)
+}
+
+/// Whether `path` lies inside `base`, comparing components
+/// case-insensitively (Windows paths).
+#[cfg(any(windows, test))]
+fn within_case_insensitive(path: &Path, base: &Path) -> bool {
+    let lower = |c: std::path::Component<'_>| c.as_os_str().to_string_lossy().to_lowercase();
+    let mut path = path.components();
+    base.components()
+        .all(|b| path.next().is_some_and(|p| lower(p) == lower(b)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ancestor_rule_needs_owner_and_no_foreign_write_unless_sticky() {
+        assert!(ancestor_trusted(0, 0o40755, 501));
+        assert!(ancestor_trusted(501, 0o40700, 501));
+        assert!(ancestor_trusted(0, 0o41777, 501), "sticky /tmp");
+        assert!(!ancestor_trusted(0, 0o40777, 501), "world-writable without sticky");
+        assert!(!ancestor_trusted(0, 0o40775, 501), "group-writable");
+        assert!(!ancestor_trusted(502, 0o40755, 501), "another user's directory");
+        assert!(!ancestor_trusted(501, 0o40755, 0), "a user's directory for root");
+    }
+
+    #[test]
+    fn temporary_data_dir_is_trusted_and_config_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        assert!(trust.is_trusted(), "{trust:?}");
+        assert_eq!(trust.read_config_json().unwrap().unwrap(), "{}");
+    }
+
+    #[test]
+    fn missing_data_dir_is_untrusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = DataDirTrust::assess(&dir.path().join("absent"));
+        assert_eq!(trust.reason(), Some(UntrustedReason::Unavailable));
+        assert!(trust.read_config_json().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_data_dir_is_untrusted_and_config_not_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        assert_eq!(trust.reason(), Some(UntrustedReason::WritableByOthers));
+        assert!(trust.read_config_json().is_none());
+        // Below a world-writable directory without the sticky bit.
+        let inner = dir.path().join("d");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            DataDirTrust::assess(&inner).reason(),
+            Some(UntrustedReason::UntrustedAncestor)
+        );
+    }
+
+    #[test]
+    fn message_names_the_directory_and_escapes_control_characters() {
+        let m = untrusted_data_dir_message(Path::new("/home/a/.prx-sd"));
+        assert_eq!(
+            m,
+            "Data directory /home/a/.prx-sd is not trusted for this user; automatic actions are off. Run as its \
+             owner, or pass --data-dir with a directory owned by you"
+        );
+        let m = untrusted_data_dir_message(Path::new("/tmp/x\u{1b}[2J"));
+        assert!(!m.chars().any(char::is_control), "{m:?}");
+    }
+
+    #[test]
+    fn case_insensitive_containment() {
+        assert!(within_case_insensitive(
+            Path::new("/Users/A/.prx-sd"),
+            Path::new("/users/a")
+        ));
+        assert!(!within_case_insensitive(Path::new("/users/ab"), Path::new("/users/a")));
+        assert!(!within_case_insensitive(Path::new("/users"), Path::new("/users/a")));
+    }
+}

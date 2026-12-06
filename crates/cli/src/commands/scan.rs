@@ -7,18 +7,17 @@ use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use walkdir::WalkDir;
 
-use prx_sd_core::{ScanConfig, ScanEngine, ScanResult, ThreatLevel};
+use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ScanResult, ThreatLevel};
 use prx_sd_remediation::actions::RemediationEngine;
 use prx_sd_remediation::policy::RemediationPolicy;
 
 use crate::output;
 
-/// Build a `ScanConfig` rooted in the given data directory.
-fn build_config(data_dir: &Path, threads: Option<usize>, exclude: Vec<String>) -> ScanConfig {
-    let mut config = ScanConfig::default()
-        .with_signatures_dir(data_dir.join("signatures"))
-        .with_yara_rules_dir(data_dir.join("yara"))
-        .with_quarantine_dir(data_dir.join("quarantine"));
+/// Build a `ScanConfig` rooted in the given data directory; `config.json`
+/// is read only when `trust` says the directory is trusted (P008 batch 2
+/// design 5.5).
+fn build_config(data_dir: &Path, trust: &DataDirTrust, threads: Option<usize>, exclude: Vec<String>) -> ScanConfig {
+    let mut config = super::data_dir_config(data_dir);
 
     if let Some(t) = threads {
         config = config.with_scan_threads(t);
@@ -27,7 +26,7 @@ fn build_config(data_dir: &Path, threads: Option<usize>, exclude: Vec<String>) -
     config.exclude_paths = exclude;
 
     // Load the VT API key and YARA level overrides from config.json if present.
-    let doc = super::read_config_json(data_dir);
+    let doc = super::read_config_json(trust);
     if let Some(key) = doc.as_ref().and_then(|d| d.get("vt_api_key")).and_then(|v| v.as_str()) {
         config.vt_api_key = key.to_string();
     }
@@ -100,6 +99,8 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
     let threats: Vec<&ScanResult> = results
         .iter()
         .filter(|r| r.threat_level == ThreatLevel::Malicious || r.threat_level == ThreatLevel::Suspicious)
+        // A report-only result never leads to an action (design 5.5).
+        .filter(|r| !r.report_only)
         .collect();
 
     if threats.is_empty() {
@@ -184,8 +185,13 @@ pub async fn run(
     report: Option<PathBuf>,
     data_dir: &Path,
 ) -> Result<()> {
-    let config = build_config(data_dir, threads, exclude);
+    // Trust of the data directory first (design 5.5): automatic actions are
+    // refused for an untrusted one, and its config.json is not read.
+    let trust = DataDirTrust::assess(data_dir);
+    super::refuse_automatic_actions_if_untrusted(&trust, auto_quarantine || remediate);
+    let config = build_config(data_dir, &trust, threads, exclude);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
+    super::write_yara_summary(&engine);
 
     let start = Instant::now();
 
@@ -281,6 +287,9 @@ pub async fn run(
         }
         println!();
         output::print_scan_summary(&results, elapsed_ms);
+        if engine.report_only() {
+            println!("  {}", super::UNTRUSTED_RULES_LINE.yellow());
+        }
 
         // Print scan speed statistics.
         if !results.is_empty() {

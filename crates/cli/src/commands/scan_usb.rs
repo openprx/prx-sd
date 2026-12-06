@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use colored::Colorize;
 
-use prx_sd_core::{ScanConfig, ScanEngine, ScanResult};
+use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ScanResult};
 
 use crate::output;
 
@@ -13,15 +13,14 @@ const MOUNT_RETRIES: u32 = 3;
 /// Delay between mount-check retries.
 const MOUNT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Build a `ScanConfig` rooted in the given data directory.
-fn build_config(data_dir: &Path) -> ScanConfig {
-    let mut config = ScanConfig::default()
-        .with_signatures_dir(data_dir.join("signatures"))
-        .with_yara_rules_dir(data_dir.join("yara"))
-        .with_quarantine_dir(data_dir.join("quarantine"));
+/// Build a `ScanConfig` rooted in the given data directory; `config.json`
+/// is read only when `trust` says the directory is trusted (P008 batch 2
+/// design 5.5).
+fn build_config(data_dir: &Path, trust: &DataDirTrust) -> ScanConfig {
+    let mut config = super::data_dir_config(data_dir);
 
     // Load the VT API key and YARA level overrides from config.json if present.
-    let doc = super::read_config_json(data_dir);
+    let doc = super::read_config_json(trust);
     if let Some(key) = doc.as_ref().and_then(|d| d.get("vt_api_key")).and_then(|v| v.as_str()) {
         config.vt_api_key = key.to_string();
     }
@@ -185,8 +184,11 @@ fn scan_mount(mount_path: &Path, engine: &ScanEngine) -> Vec<ScanResult> {
 /// and scan it. When `device` is `None`, we discover all mounted USB devices
 /// and scan each one.
 pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -> Result<()> {
-    let config = build_config(data_dir);
+    let trust = DataDirTrust::assess(data_dir);
+    super::refuse_automatic_actions_if_untrusted(&trust, auto_quarantine);
+    let config = build_config(data_dir, &trust);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
+    super::write_yara_summary(&engine);
 
     let mounts: Vec<(String, PathBuf)> = if let Some(dev) = device {
         // Try to find where the specified device is mounted, retrying a few

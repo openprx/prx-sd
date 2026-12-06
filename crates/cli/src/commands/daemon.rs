@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use colored::Colorize;
 
-use prx_sd_core::{ScanConfig, ScanEngine, ThreatLevel};
+use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ThreatLevel};
 use prx_sd_realtime::event::FileEvent;
 use prx_sd_realtime::protected_dirs::{ProtectedDirsConfig, ProtectedDirsEnforcer, ProtectionVerdict};
 use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, RansomwareVerdict};
@@ -49,14 +49,29 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
 
 /// Create a `ScanConfig` for the daemon, with the YARA level overrides of
 /// `config.json`.
+/// `config.json` is read only when the data directory is trusted (P008
+/// batch 2 design 5.5).
 fn build_config(data_dir: &Path) -> ScanConfig {
-    let mut config = ScanConfig::default()
-        .with_signatures_dir(data_dir.join("signatures"))
-        .with_yara_rules_dir(data_dir.join("yara"))
-        .with_quarantine_dir(data_dir.join("quarantine"));
-    super::apply_yara_levels(&mut config, super::read_config_json(data_dir).as_ref());
+    let mut config = super::data_dir_config(data_dir);
+    super::apply_yara_levels(
+        &mut config,
+        super::read_config_json(&DataDirTrust::assess(data_dir)).as_ref(),
+    );
     config
 }
+
+/// The daemon's automatic-action settings from `config.json`, read only for
+/// a trusted data directory (P008 batch 2 design 5.5): `None` for an
+/// untrusted one, so the daemon runs without automatic actions.
+fn trusted_config(data_dir: &Path) -> Option<serde_json::Value> {
+    super::read_config_json(&DataDirTrust::assess(data_dir))
+}
+
+/// The start-up line of a daemon whose data directory is not trusted
+/// (design 5.5, audit N5): what is off and what stays on.
+const UNTRUSTED_DAEMON_LINE: &str = "data directory not trusted for this user: the daemon runs without automatic \
+     actions (no auto-quarantine or remediation from scan results; scan results are report-only); eBPF policy \
+     actions are unchanged because they are driven by root's --ebpf-policy file, not by the data directory";
 
 /// Auto-quarantine step of the daemon: quarantine `path` when the policy is
 /// on and the result permits an automatic action. Returns whether it tried.
@@ -203,6 +218,14 @@ async fn auto_update_signatures(data_dir: &Path) -> Result<bool> {
         payload_url: String,
     }
 
+    // An untrusted data directory is never updated (audit N2), and its
+    // config.json is not read.
+    let trust = DataDirTrust::assess(data_dir);
+    if !trust.is_trusted() {
+        tracing::debug!("data directory not trusted; daemon auto-update skipped");
+        return Ok(false);
+    }
+
     let sig_dir = data_dir.join("signatures");
     std::fs::create_dir_all(&sig_dir)?;
 
@@ -216,16 +239,11 @@ async fn auto_update_signatures(data_dir: &Path) -> Result<bool> {
     // Read server URL from config. If not configured, skip auto-update
     // (users should run `sd update` manually or set up a custom server).
     let server_url = {
-        let config_path = data_dir.join("config.json");
-        if let Some(url) = std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
-            .and_then(|val| {
-                val.get("update_server_url")
-                    .and_then(|v| v.as_str())
-                    .map(std::string::ToString::to_string)
-            })
-        {
+        if let Some(url) = super::read_config_json(&trust).and_then(|val| {
+            val.get("update_server_url")
+                .and_then(|v| v.as_str())
+                .map(std::string::ToString::to_string)
+        }) {
             url
         } else {
             tracing::debug!("no custom update_server_url configured, skipping daemon auto-update");
@@ -406,6 +424,10 @@ pub async fn run(
     // 2. Initialize scan engine.
     let config = build_config(data_dir);
     let mut engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
+    super::write_yara_summary(&engine);
+    if engine.report_only() {
+        tracing::warn!("{UNTRUSTED_DAEMON_LINE}");
+    }
 
     println!("{} Scan engine initialized", ">>>".green().bold());
 
@@ -508,11 +530,8 @@ pub async fn run(
     });
 
     // Read auto-quarantine policy from config.
-    let auto_quarantine = {
-        let config_path = data_dir.join("config.json");
-        std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+    let auto_quarantine = !engine.report_only() && {
+        trusted_config(data_dir)
             .and_then(|val| {
                 val.get("quarantine")
                     .and_then(|q| q.get("auto_quarantine"))
@@ -666,6 +685,8 @@ pub async fn run(
                     guard.hold(realtime::RELOAD_HOLD);
                     if let Err(e) = engine.reload_signatures() {
                         tracing::error!(error = %e, "failed to reload signatures");
+                    } else {
+                        super::write_yara_summary(&engine);
                     }
                 } else {
                     // The update task ended (it only ends by panicking).

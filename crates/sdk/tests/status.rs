@@ -367,3 +367,147 @@ async fn engine_info_reports_rules_commit_and_database() {
     assert!(!dash.health.contains(&HealthWarning::SignaturesNeverUpdated));
     assert!(!dash.health.contains(&HealthWarning::NoYaraRules));
 }
+
+// ── YARA counts (P008 batch 2b) ─────────────────────────────────────────────
+
+const SUMMARY_FILE: &str = "yara-summary.json";
+
+#[tokio::test]
+async fn engine_info_reports_rule_summary() {
+    let (_tmp, sdk) = common::sdk();
+    assert_eq!(sdk.engine_info().await.unwrap().yara, None);
+    // The cached engine build writes the counts.
+    sdk.warm_up().await.unwrap();
+    let yara = sdk.engine_info().await.unwrap().yara.unwrap();
+    assert_eq!((yara.compiled_files, yara.embedded_files, yara.failed_count), (5, 5, 0));
+    assert!(yara.compiled_rules >= 5);
+    assert!(!yara.stale && !yara.untrusted_data_dir);
+    assert!((Utc::now() - yara.counted_at).num_minutes() < 5);
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn engine_info_carries_every_skip_counter() {
+    use prx_sd_signatures::summary::{self, PRODUCT_VERSION, YaraSummary};
+    let (_tmp, sdk) = common::sdk();
+    let dd = common::data_dir(&sdk);
+    let fingerprint = summary::fingerprint(
+        PRODUCT_VERSION,
+        prx_sd_signatures::EMBEDDED_RULE_FILES,
+        Some(&dd.join("yara")),
+        Some(&dd.join("yara-local")),
+    );
+    let mut report = prx_sd_signatures::YaraLoadReport::default();
+    report.compiled_rules = 11;
+    report.compiled_files = 9;
+    report.embedded_files = 5;
+    report.superseded_files = vec!["builtin/eicar.yar".to_string()];
+    report.legacy_files_ignored = vec!["test/eicar.yar".to_string()];
+    report.legacy_files_modified = 1;
+    report.index_files_skipped = 2;
+    report.symlinks_skipped = 3;
+    report.untrusted_dirs_skipped = 4;
+    assert!(summary::write_summary(&dd, true, &YaraSummary::new(report, fingerprint)).unwrap());
+    let yara = sdk.engine_info().await.unwrap().yara.unwrap();
+    assert_eq!(
+        (yara.compiled_rules, yara.compiled_files, yara.embedded_files),
+        (11, 9, 5)
+    );
+    assert_eq!(yara.superseded_files, ["builtin/eicar.yar"]);
+    assert_eq!(yara.legacy_files_ignored, ["test/eicar.yar"]);
+    assert_eq!(
+        (
+            yara.legacy_files_modified,
+            yara.index_files_skipped,
+            yara.symlinks_skipped,
+            yara.untrusted_dirs_skipped
+        ),
+        (1, 2, 3, 4)
+    );
+    assert!(!yara.stale);
+}
+
+#[tokio::test]
+async fn health_warns_on_failed_rule_files() {
+    let (_tmp, sdk) = common::sdk();
+    let yara = sdk.data_paths().yara.as_path().to_path_buf();
+    fs::create_dir_all(yara.join("elastic")).unwrap();
+    fs::write(
+        yara.join("elastic").join("bad.yar"),
+        "rule Bad { strings: $a = \"x\" $b = \"y\" condition: $a }",
+    )
+    .unwrap();
+    sdk.warm_up().await.unwrap();
+    let info = sdk.engine_info().await.unwrap().yara.unwrap();
+    assert_eq!(info.failed_count, 1);
+    assert_eq!(
+        info.failed_files.first().map(|f| f.path.as_str()),
+        Some("yara/elastic/bad.yar")
+    );
+    let dash = sdk.dashboard().await.unwrap();
+    assert!(
+        dash.health.contains(&HealthWarning::YaraRuleFilesFailed { count: 1 }),
+        "{:?}",
+        dash.health
+    );
+}
+
+#[tokio::test]
+async fn health_warns_on_stale_or_missing_counts() {
+    let (_tmp, sdk) = common::sdk();
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(health.contains(&HealthWarning::YaraCountsMissing), "{health:?}");
+    sdk.warm_up().await.unwrap();
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(!health.contains(&HealthWarning::YaraCountsMissing), "{health:?}");
+    assert!(!health.contains(&HealthWarning::YaraCountsStale), "{health:?}");
+    let local = common::data_dir(&sdk).join("yara-local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("mine.yar"), "rule Mine { condition: false }").unwrap();
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(health.contains(&HealthWarning::YaraCountsStale), "{health:?}");
+    assert!(sdk.engine_info().await.unwrap().yara.unwrap().stale);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn health_warns_on_untrusted_data_dir() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, sdk) = common::sdk();
+    let dd = common::data_dir(&sdk);
+    fs::write(
+        dd.join("config.json"),
+        r#"{"exclude_paths": ["/"], "yara_levels": {"rules": {"R": "info"}}}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let dash = sdk.dashboard().await.unwrap();
+    assert!(
+        dash.health.contains(&HealthWarning::DataDirUntrusted),
+        "{:?}",
+        dash.health
+    );
+    let yara = sdk.engine_info().await.unwrap().yara.unwrap();
+    assert!(yara.untrusted_data_dir);
+    assert_eq!((yara.compiled_files, yara.embedded_files), (5, 5));
+    // The engine built for it writes no counts.
+    sdk.warm_up().await.unwrap();
+    assert!(!dd.join(SUMMARY_FILE).exists());
+}
+
+#[tokio::test]
+async fn engine_info_never_writes_summary() {
+    let (_tmp, sdk) = common::sdk();
+    let dd = common::data_dir(&sdk);
+    sdk.engine_info().await.unwrap();
+    sdk.dashboard().await.unwrap();
+    assert!(!dd.join(SUMMARY_FILE).exists());
+    // A stale summary is reported, not rewritten.
+    sdk.warm_up().await.unwrap();
+    let before = fs::read(dd.join(SUMMARY_FILE)).unwrap();
+    fs::create_dir_all(dd.join("yara-local")).unwrap();
+    fs::write(dd.join("yara-local").join("x.yar"), "rule X { condition: false }").unwrap();
+    sdk.engine_info().await.unwrap();
+    sdk.dashboard().await.unwrap();
+    assert_eq!(fs::read(dd.join(SUMMARY_FILE)).unwrap(), before);
+}

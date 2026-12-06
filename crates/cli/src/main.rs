@@ -281,8 +281,16 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Display engine version, signature database status, and system info.
-    Info,
+    /// Display engine version, signature database status, YARA rule counts and system info.
+    Info {
+        /// Print one JSON object instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Build the scan engine once and write the YARA counts
+        /// (`yara-summary.json`) before showing them.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Import hash signatures from a blocklist file into the signature database.
     Import {
         /// Path to the blocklist file (one "`hex_hash` `malware_name`" per line).
@@ -497,36 +505,44 @@ fn created_dirs_line(data_dir: &Path) -> String {
     )
 }
 
+/// Whether first-run setup has been done for `data_dir`: `config.json` and
+/// `signatures/` exist.
+fn setup_done(data_dir: &Path) -> bool {
+    data_dir.join("config.json").exists() && data_dir.join("signatures").exists()
+}
+
 /// Perform first-run initialization when the data directory is missing
-/// essential subdirectories. This ensures that the engine is usable
-/// immediately after installation, even without a network connection.
+/// essential parts. This ensures that the engine is usable immediately after
+/// installation, even without a network connection: the built-in YARA rules
+/// are compiled from the binary, so no rule file is written (P008 batch 2
+/// design 5.7). Setup counts as done when `config.json` and `signatures/`
+/// exist.
 fn first_run_setup(data_dir: &Path) -> Result<()> {
     let signatures_dir = data_dir.join("signatures");
     let yara_dir = data_dir.join("yara");
+    let yara_local_dir = data_dir.join("yara-local");
     let quarantine_dir = data_dir.join("quarantine");
+    let config_path = data_dir.join("config.json");
 
-    // If both signature and YARA directories exist with content, assume
-    // setup has already been completed.
-    if signatures_dir.exists() && yara_dir.exists() {
-        let has_yara_files = std::fs::read_dir(&yara_dir).is_ok_and(|mut entries| entries.next().is_some());
-        if has_yara_files {
-            return Ok(());
-        }
+    if setup_done(data_dir) {
+        return Ok(());
     }
 
     eprintln!("Welcome to PRX-SD! Setting up for first use...");
 
-    // 1. Create directory structure.
-    std::fs::create_dir_all(&signatures_dir).context("failed to create signatures directory")?;
-    std::fs::create_dir_all(&yara_dir).context("failed to create yara directory")?;
-    std::fs::create_dir_all(&quarantine_dir).context("failed to create quarantine directory")?;
+    // 1. Create directory structure; `yara-local/` is the user's own rule
+    //    directory, never written by an update.
+    for (name, dir) in [
+        ("signatures", &signatures_dir),
+        ("yara", &yara_dir),
+        ("yara-local", &yara_local_dir),
+        ("quarantine", &quarantine_dir),
+    ] {
+        std::fs::create_dir_all(dir).with_context(|| format!("failed to create {name} directory"))?;
+    }
     eprintln!("{}", created_dirs_line(data_dir));
 
-    // 2. Write embedded YARA rules so basic detection works offline.
-    embedded_rules::write_embedded_rules(&yara_dir).context("failed to write embedded YARA rules")?;
-    eprintln!("  Installed built-in detection rules");
-
-    // 3. Import embedded hash signatures (EICAR, WannaCry, etc.) into LMDB.
+    // 2. Import embedded hash signatures (EICAR, WannaCry, etc.) into LMDB.
     match embedded_rules::import_embedded_hashes(&signatures_dir) {
         Ok(0) => {} // already populated or empty
         Ok(n) => eprintln!("  Imported {n} built-in hash signatures"),
@@ -534,7 +550,6 @@ fn first_run_setup(data_dir: &Path) -> Result<()> {
     }
 
     // 3. Create default configuration if none exists.
-    let config_path = data_dir.join("config.json");
     if !config_path.exists() {
         let config = prx_sd_core::ScanConfig::default()
             .with_signatures_dir(signatures_dir)
@@ -622,7 +637,7 @@ async fn main() -> Result<()> {
             server_url,
         } => commands::update::run(check_only, force, server_url, &data_dir).await,
         Commands::Config { action } => commands::config::run(action, &data_dir),
-        Commands::Info => commands::info::run(&data_dir),
+        Commands::Info { json, refresh } => commands::info::run(&data_dir, json, refresh),
         Commands::Import { path } => commands::import::run(&path, &data_dir),
         Commands::ImportClamav { paths } => commands::import_clamav::run(&paths, &data_dir),
         Commands::Schedule { action } => match action {

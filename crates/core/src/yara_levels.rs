@@ -399,6 +399,18 @@ impl<'de> Deserialize<'de> for YaraLevels {
 
 /// A key quoted for a warning: at most [`MAX_KEY_IN_WARNING`] characters,
 /// control characters escaped.
+/// The shipped source name that `name` matches only when case is ignored
+/// (audit F-e): source names are case-sensitive, so such an entry configures
+/// a different, usually non-existent source.
+fn case_only_match(name: &str) -> Option<&'static str> {
+    SOURCE_CAPS
+        .iter()
+        .map(|c| c.key)
+        .chain(SOURCE_DEFAULTS.iter().map(|d| d.key))
+        .chain([SOURCE_LOCAL, SOURCE_BUILTIN, SOURCE_MIXED])
+        .find(|known| *known != name && known.eq_ignore_ascii_case(name))
+}
+
 fn quote_key(key: &str) -> String {
     let head: String = key.chars().take(MAX_KEY_IN_WARNING).collect();
     if head.len() < key.len() {
@@ -526,6 +538,13 @@ impl YaraLevels {
                     quote_key(name)
                 ));
                 continue;
+            }
+            if let Some(known) = case_only_match(name) {
+                warnings.push(format!(
+                    "yara_levels.sources.{}: differs from source {known:?} only by case; source names are \
+                     case-sensitive, so it does not apply to {known:?}",
+                    quote_key(name)
+                ));
             }
             let Some(fields) = entry.as_object() else {
                 warnings.push(format!(
@@ -679,6 +698,13 @@ fn from_metadata(m: &YaraMatch) -> Option<(Severity, LevelSource)> {
     None
 }
 
+/// Whether a cap lowers anything: a cap at `critical` (for example a user
+/// `max: critical` on an uncapped source) does not, so it is not counted as
+/// a cap (audit F-e).
+const fn lowers(max: Option<Severity>) -> bool {
+    matches!(max, Some(m) if !matches!(m, Severity::Critical))
+}
+
 impl LevelPolicy {
     /// Merge the shipped tables with the user's overrides.
     pub fn new(user: &YaraLevels) -> Self {
@@ -712,12 +738,13 @@ impl LevelPolicy {
         let caps = severity_caps(user);
         let capped = caps
             .iter()
-            .filter(|c| c.source != OTHER_SOURCES && c.effective_max.is_some())
+            .filter(|c| c.source != OTHER_SOURCES && lowers(c.effective_max))
             .count();
         let other = caps
             .iter()
             .find(|c| c.source == OTHER_SOURCES)
             .and_then(|c| c.effective_max)
+            .filter(|max| lowers(Some(*max)))
             .map_or_else(|| "none".to_string(), |s| s.to_string());
         tracing::info!("yara_levels: {capped} named sources capped; cap for other sources: {other}");
         for c in caps.iter().filter(|c| c.raised()) {
@@ -2131,5 +2158,35 @@ mod tests {
                 "*"
             ]
         );
+    }
+
+    #[test]
+    fn case_only_source_name_is_warned_and_does_not_apply() {
+        let (levels, warnings) = YaraLevels::from_config_value(&json!({
+            "sources": { "Mixed": { "max": "critical" }, "ESET": { "default": "low" }, "eset": { "max": "high" } }
+        }));
+        let case: Vec<&String> = warnings.iter().filter(|w| w.contains("only by case")).collect();
+        assert_eq!(case.len(), 2, "{warnings:?}");
+        assert!(
+            case.iter().any(|w| w.contains("\"Mixed\"") && w.contains("\"mixed\"")),
+            "{case:?}"
+        );
+        assert!(
+            case.iter().any(|w| w.contains("\"ESET\"") && w.contains("\"eset\"")),
+            "{case:?}"
+        );
+        // The entries are kept under their own (other) name: `mixed` stays capped.
+        assert!(levels.sources.contains_key("Mixed"));
+        let caps = severity_caps(&levels);
+        let mixed = caps.iter().find(|c| c.source == SOURCE_MIXED).unwrap();
+        assert_eq!(mixed.effective_max, Some(Severity::Medium));
+    }
+
+    #[test]
+    fn cap_at_critical_is_not_counted_as_a_cap() {
+        assert!(lowers(Some(Severity::Medium)));
+        assert!(lowers(Some(Severity::High)));
+        assert!(!lowers(Some(Severity::Critical)));
+        assert!(!lowers(None));
     }
 }

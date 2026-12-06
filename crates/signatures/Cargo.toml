@@ -18,6 +18,11 @@ flate2 = { workspace = true }
 tar = { workspace = true }
 tokio = { workspace = true }
 yara-x = { workspace = true }
+yara-x-parser = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+prx-sd-safefs = { workspace = true }
 
 [package.metadata.cargo-machete]
 ignored = ["md-5"]  # imported as `md5` (crate rename), used in hash.rs

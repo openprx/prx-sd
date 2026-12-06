@@ -435,7 +435,14 @@ async fn unreadable_file_is_reported_as_file_error() {
 async fn engine_load_failure_fails_the_job() {
     let (_tmp, sdk, target) = fixture(None);
     write(&target.join("x.txt"), b"x");
-    fs::remove_dir(sdk.data_paths().yara.as_path()).unwrap();
+    // A missing yara/ is no longer an error (P008 batch 2 design 5.2): the
+    // built-in rules compile from the binary. An unopenable signature
+    // database still fails the engine build.
+    let signatures = sdk.data_paths().signatures.as_path().to_path_buf();
+    if signatures.exists() {
+        fs::remove_dir_all(&signatures).unwrap();
+    }
+    write(&signatures, b"not a database directory");
     let mut job = sdk.start_scan(request(&[&target])).unwrap();
     assert!(tokio::time::timeout(LIMIT, job.next_event()).await.unwrap().is_none());
     let err = job.wait().await.unwrap_err();

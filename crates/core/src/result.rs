@@ -214,6 +214,11 @@ pub struct ScanResult {
     /// when the file changed while it was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_stamp: Option<FileStamp>,
+    /// Produced by a report-only engine, whose data directory is not trusted
+    /// for the running user (P008 batch 2 design 5.5): the verdict is
+    /// reported, but no automatic action may follow from it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_only: bool,
 }
 
 impl ScanResult {
@@ -228,6 +233,7 @@ impl ScanResult {
             scan_time_ms,
             detections: Vec::new(),
             file_stamp: None,
+            report_only: false,
         }
     }
 
@@ -249,6 +255,7 @@ impl ScanResult {
             scan_time_ms,
             detections: Vec::new(),
             file_stamp: None,
+            report_only: false,
         }
     }
 
@@ -303,6 +310,7 @@ impl ScanResult {
             scan_time_ms,
             detections,
             file_stamp: None,
+            report_only: results.iter().any(|r| r.report_only),
         }
     }
 
@@ -324,8 +332,11 @@ impl ScanResult {
     /// kill, quarantine, persistence clean-up and blocklisting on Malicious and
     /// only reports Suspicious. Not used by eBPF policy actions or fanotify
     /// pre-execution blocking, which do not act on scan verdicts.
+    ///
+    /// Never true for a result of a report-only engine
+    /// ([`ScanResult::report_only`]).
     pub fn permits_automatic_action(&self) -> bool {
-        self.threat_level == ThreatLevel::Malicious
+        self.threat_level == ThreatLevel::Malicious && !self.report_only
     }
 }
 

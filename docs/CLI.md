@@ -30,8 +30,8 @@ sd scan /path --report report.html
 | `-r, --recursive <BOOL>` | Recurse into subdirectories | `true` for directories |
 | `--json` | Output results as JSON | |
 | `-t, --threads <NUM>` | Number of scanner threads | CPU count |
-| `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious` | |
-| `--remediate` | Auto-remediate: kill processes, quarantine, report persistence entries (report-only, see [Remediation Policy](#remediation-policy)) | |
+| `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious`; refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) | |
+| `--remediate` | Auto-remediate: kill processes, quarantine, report persistence entries (report-only, see [Remediation Policy](#remediation-policy)); refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) | |
 | `-e, --exclude <PATTERN>` | Glob patterns to exclude (repeatable) | |
 | `--report <PATH>` | Export results as self-contained HTML report | |
 
@@ -57,7 +57,7 @@ Several matches do not add up: three `medium` rules still give `Suspicious`. Has
 
 A rule's severity comes from, in this order: a user override in `config.json` (`yara_levels`, see [Configuration](#yara-rule-severity-overrides-yara_levels)); an override compiled into `sd` for known identifier rule sets; the rule's own `severity` meta (`critical`, `high`, `medium`, `low`, `info`; `test` counts as `high`); a numeric `severity` or `score` meta (0-39 `info`, 40-59 `low`, 60-79 `medium`, 80-100 `high`) or `threat_level` (0-10); an informational `category` meta (`info`, `informational`, `hunting`, `capability`, `capabilities`, `packer`, `compiler`) or tag (`PEiD`, `packer`, `PECheck`); otherwise the default of the rule's source directory (see below). Two caps then apply to a level that came from the rule's metadata or the source default, never to an override: a `confidence = "low"` meta caps it at `medium`, and so does the cap of a third-party source (see [Caps for third-party sources](#caps-for-third-party-sources)).
 
-The source of a rule is the first directory under `<data-dir>/yara/` that holds its file (`yara/elastic/x/y.yar` is `elastic`). The built-in rules (`test/`, `malware/`, `packer/`, `pua/` and the downloaded `builtin/` copy) are `builtin`; a file directly in `yara/` is `local`. A file in a directory whose name is not made of letters, digits, `.`, `_` and `-` (at most 64 characters; for example `My Rules/`, a name with a trailing space, or one with non-ASCII letters) is reported as source `(unattributed)`, which is capped like any unknown source (next section) and cannot be configured. Directory names are compared exactly: `ESET/` is a source of its own, not `eset`. The default applies only to rules without usable level metadata:
+The source of a rule is the first directory under `<data-dir>/yara/` that holds its file (`yara/elastic/x/y.yar` is `elastic`). The built-in rules compiled into `sd` (see [Where rules come from](#where-rules-come-from)), files under `test/`, `malware/`, `packer/`, `pua/` and the downloaded `builtin/` directory are `builtin`; a file directly in `yara/`, and every file under `<data-dir>/yara-local/`, is `local`. A file in a directory whose name is not made of letters, digits, `.`, `_` and `-` (at most 64 characters; for example `My Rules/`, a name with a trailing space, or one with non-ASCII letters) is reported as source `(unattributed)`, which is capped like any unknown source (next section) and cannot be configured. Directory names are compared exactly: `ESET/` is a source of its own, not `eset`. The default applies only to rules without usable level metadata:
 
 | Source | Default severity | Verdict |
 |--------|------------------|---------|
@@ -68,7 +68,7 @@ The source of a rule is the first directory under `<data-dir>/yara/` that holds 
 
 Files of the downloaded `yara-rules` set that only identify packers, compilers, crypto constants, URLs, IP addresses, domains, base64 runs and similar (`peid`, `packer`, `crypto_signatures`, `url`, `domain` and others) are `info` whatever their metadata says, and so is the rule `android_meterpreter`.
 
-**Change for your own rules.** A rule without a `severity` (or `score`) meta that you put in `yara/` yourself was `Malicious` before this version. It is now `medium`, so the file is reported as `Suspicious`, and `--auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block` no longer act on it. To keep the old behaviour, give the rule a level, for example `severity = "high"` in its `meta:` block. Files directly in `yara/` (source `local`) may instead get a default in `config.json`: `"yara_levels": {"sources": {"local": {"default": "high"}}}`. A file you put in `test/`, `malware/`, `packer/` or `pua/` counts as `builtin`, so its setting is `sources.builtin.default`. A directory of your own is a third-party source and is capped at `medium` (next section): set both its `default` and its `max`, for example `"my-rules": {"default": "high", "max": "critical"}`.
+**Change for your own rules.** A rule without a `severity` (or `score`) meta that you put in `yara/` yourself was `Malicious` before this version. It is now `medium`, so the file is reported as `Suspicious`, and `--auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block` no longer act on it. To keep the old behaviour, give the rule a level, for example `severity = "high"` in its `meta:` block. Your own rules belong in `<data-dir>/yara-local/` (source `local`; no update ever writes there). Files there and files directly in `yara/` (source `local`) may instead get a default in `config.json`: `"yara_levels": {"sources": {"local": {"default": "high"}}}`. A file you put in `test/`, `malware/`, `packer/` or `pua/` counts as `builtin`, so its setting is `sources.builtin.default`. A directory of your own is a third-party source and is capped at `medium` (next section): set both its `default` and its `max`, for example `"my-rules": {"default": "high", "max": "critical"}`.
 
 #### Caps for third-party sources
 
@@ -88,7 +88,25 @@ To let one source act, raise its cap in `config.json` with `"yara_levels": {"sou
 
 **What a cap does not protect against.** Caps are assigned by directory, and `sd update` copies the downloaded `yara/` tree as it is. Whoever publishes or controls the signature download can therefore place rules in uncapped directories (`eset/`, `elastic/`, `builtin/`, the embedded directory names, or directly in `yara/`). The caps stop a careless or over-rated community rule from triggering an automatic action; they do not protect against a compromised signature source. Only signed signature updates address that.
 
-**Shared namespaces.** Rules are compiled with the file name (without extension) as namespace. When files with the same name come from two different source directories (for example `yara/eset/foo.yar` and `yara/icewater/foo.yar`), the namespace is reported as source `mixed` (default `medium`, capped at `medium`), a warning names it at startup, and `<source>:<rule>` keys and `sources.<name>` settings in `yara_levels` do not apply to its rules, nor do the built-in `yara-rules` file overrides; a bare `<rule>` key still does. `sources.mixed` cannot be configured.
+**Namespaces.** Each rule file is compiled in its own namespace, its path without extension: `yara/eset/foo.yar` is `eset/foo`, `yara-local/mine/x.yar` is `local/mine/x`, and a built-in file is `builtin/<path>` (for example `builtin/test/eicar`). Files with the same name in different directories (`yara/eset/foo.yar` and `yara/icewater/foo.yar`) therefore load side by side, each with its own source. The source `mixed` (default `medium`, capped at `medium`) remains only as the fail-safe for a namespace fed by two sources, which a normal load no longer produces; `sources.mixed` cannot be configured. Source names in `yara_levels.sources` are case-sensitive: a key that differs from a known source only by case (`Mixed`, `ESET`) is kept as a source of its own and logged with a warning.
+
+#### Where rules come from
+
+- **Built-in rules.** The built-in rule files (`test/eicar.yar`, `malware/ransomware.yar`, `malware/linux_malware.yar`, `malware/cross_platform.yar`, `packer/common_packers.yar`) are compiled from the `sd` binary itself, as a separate rule set; first-run setup writes no rule file. They load even when `yara/` is missing, and a downloaded file with a built-in rule's name and source never changes that rule's reported detection.
+- **`<data-dir>/yara/`.** The downloaded rule set (`sd update`). Its copies of the built-in files (`builtin/eicar.yar`, `builtin/windows/ransomware.yar`, `builtin/linux/linux_malware.yar`, `builtin/cross-platform/cross_platform.yar`, `builtin/common_packers.yar`) are not compiled: the compiled-in version supersedes them. Copies that earlier versions of first-run setup wrote (`test/eicar.yar`, `malware/*.yar`, `packer/common_packers.yar` directly under `yara/`) are ignored; they are safe to delete, and `sd info` lists them. An edited copy is ignored as well, with one warning: put your own rules in `yara-local/`.
+- **`<data-dir>/yara-local/`.** Your own rules, source `local`, loaded after `yara/`, never written by an update.
+
+`include` statements are not allowed: a file that only holds includes (an index file) is skipped and counted, any other file with an include fails and is listed by `sd info`. Symbolic links are never followed, and a directory that another user can change (owned by someone else, or writable by group or others) is skipped with everything below it. A file that fails to compile is skipped; the others still load.
+
+#### Untrusted data directory
+
+The data directory is trusted when only you (or root) can change it: on Unix it and every directory above it are owned by root or by you, and none is writable by group or others unless it has the sticky bit (as `/tmp` has); on Windows it lies inside your profile directory and is not a link or junction. When it is not trusted, for example `sudo sd scan` on macOS, which keeps your `HOME`, or a `--data-dir` that others can write:
+
+- only the built-in rules are compiled; `yara/` and `yara-local/` are not read;
+- `config.json` is not read for scan settings (`yara_levels`, `vt_api_key` and the others): defaults apply;
+- results are reported but never acted on: each JSON result carries `"report_only": true`, and `--auto-quarantine`, `--remediate`, `sd scan-usb --auto-quarantine`, `sd monitor --block` and `sd update` are refused before anything runs, with exit code 2 and `Data directory <D> is not trusted for this user; automatic actions are off. Run as its owner, or pass --data-dir with a directory owned by you`;
+- `sd daemon` runs without automatic actions and logs it (the [eBPF policy actions](#ebpf-policy-actions) are unaffected: they come from root's own `--ebpf-policy` file, not from the data directory);
+- no YARA counts are written, and the scan summary and `sd info` say `Rules from untrusted data directory not loaded`.
 
 Text output lists the details of each threat with the rule's severity, for example `yara rule: EICAR_Test_File (high)`, and the summary adds `Observations (info only): N` when Clean files carry informational matches.
 
@@ -106,7 +124,7 @@ Text output lists the details of each threat with the rule's severity, for examp
   "scan_time_ms": 4,
   "detections": [
     { "layer": "YaraRule", "severity": "info", "level_source": "rule_severity",
-      "name": "PECompact_Packed", "source": "builtin", "namespace": "common_packers", "capped": false }
+      "name": "PECompact_Packed", "source": "builtin", "namespace": "builtin/packer/common_packers", "capped": false }
   ]
 }
 ```
@@ -118,12 +136,12 @@ Text output lists the details of each threat with the rule's severity, for examp
 | `level_source` | How the severity was decided: `rule_severity`, `rule_score`, `rule_threat_level`, `rule_category`, `rule_tag`, `source_default`, `shipped_override`, `user_override`, `hash_match`, `heuristic_score`, `virus_total` |
 | `name` | Rule name, hash signature name, `Heuristic.Score.N` or `VT:<name>` |
 | `source` | YARA source directory (`builtin`, `local` for files directly in `yara/`, `mixed`), or `virustotal`; absent for hash and heuristic |
-| `namespace` | YARA namespace (absent for other layers) |
+| `namespace` | YARA namespace: the rule file's path without extension (`elastic/x/y`, `local/mine`, `builtin/test/eicar`); absent for other layers |
 | `score` | Heuristic score (heuristic layer only) |
 | `capped` | `true` when a cap (low `confidence`, the cap of a third-party source, or a `max` in `yara_levels`) lowered the severity |
 | `uncapped_severity` | The severity before the cap; present only when `capped` is `true` |
 
-Results written before this field existed still parse; `detections` is then empty.
+Results written before this field existed still parse; `detections` is then empty. A result of a scan with an [untrusted data directory](#untrusted-data-directory) also carries `"report_only": true`; the field is absent otherwise.
 
 ### `sd scan-memory`
 
@@ -151,7 +169,7 @@ sd scan-usb /dev/sdb1 --auto-quarantine
 
 | Option | Description |
 |--------|-------------|
-| `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious` |
+| `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious`; refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) |
 
 ### `sd check-rootkit`
 
@@ -180,7 +198,7 @@ sd monitor /home --daemon
 
 | Option | Description |
 |--------|-------------|
-| `--block` | Block malicious files before access (requires root + fanotify on Linux). Without fanotify, files whose verdict is `Malicious` are deleted after the scan, only while the file at the path is still the one that was scanned; a file that was replaced, modified or changed while it was scanned is left in place and the output says why (`NOT BLOCKED:`). When the deleted file has other hard links, the output says how many names remain |
+| `--block` | Block malicious files before access (requires root + fanotify on Linux). Without fanotify, files whose verdict is `Malicious` are deleted after the scan, only while the file at the path is still the one that was scanned; a file that was replaced, modified or changed while it was scanned is left in place and the output says why (`NOT BLOCKED:`). When the deleted file has other hard links, the output says how many names remain. Refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) |
 | `--daemon` | Run as background daemon |
 | `--ebpf-policy <FILE>` | eBPF policy TOML with runtime response rules (Linux, build with the `ebpf` feature); see [eBPF policy actions](#ebpf-policy-actions) |
 
@@ -199,6 +217,8 @@ sd daemon /home /tmp --update-hours 2
 | `--ebpf-policy <FILE>` | eBPF policy TOML with runtime response rules (with `--ebpf`); see [eBPF policy actions](#ebpf-policy-actions) | |
 
 Default monitored paths: `/home`, `/tmp`.
+
+With an [untrusted data directory](#untrusted-data-directory) the daemon reports detections but takes no automatic action, does not read `config.json` (so no auto-quarantine and no update server) and logs that at start.
 
 ### eBPF policy actions
 
@@ -318,6 +338,8 @@ sd update --server-url https://custom-server.example.com
 | `--force` | Force re-download even if already up to date |
 | `--server-url <URL>` | Override the update server URL |
 
+`sd update` refuses an [untrusted data directory](#untrusted-data-directory) (exit code 2) and writes nothing into it. The update copies the downloaded `yara/` and `ioc/` trees; it never writes `yara-local/`. After an update that changed the rule files, it builds the scan engine once and writes the YARA counts that `sd info` shows.
+
 ### `sd import <PATH>`
 
 Import hash signatures from a blocklist file.
@@ -347,18 +369,35 @@ Supported formats: `.cvd`, `.cld`, `.hdb`, `.hsb`.
 
 ### `sd info`
 
-Display engine version, signature database status, and system information.
+Display engine version, signature database status, YARA rule counts and system information.
 
 ```bash
 sd info
+sd info --refresh
+sd info --json
 ```
 
-Shows: version, YARA rule count, the YARA severity caps (and any cap `config.json` raises or lowers), hash signature count, quarantine stats, platform info.
+| Option | Description |
+|--------|-------------|
+| `--refresh` | Build the scan engine once (this compiles every rule and can take tens of seconds) and write the YARA counts before showing them |
+| `--json` | Print one JSON object instead of text |
+
+Shows: version, hash signature count, the YARA rule counts, the YARA severity caps (and any cap `config.json` raises or lowers), quarantine stats, platform info. The exit code is 0 in every case.
 
 ```
+  YARA rules:            38412 rules in 1204 files (5 built-in)
+                         counted 2026-12-07 10:00:00 UTC (advisory)
+  YARA rule failures:    2 file(s)
+                         yara/yara-rules/broken.yar: error[E009]: unknown identifier `$x`
+  Superseded:            builtin/eicar.yar (repository copies of built-in files, not compiled)
+  Legacy copies:         test/eicar.yar, packer/common_packers.yar (ignored, safe to delete; put your own rules in yara-local/)
   YARA severity caps:    medium for yara-rules, icewater, signature-base, mixed, (unattributed), other sources
                          raised in config.json: yara-rules -> critical
 ```
+
+**YARA counts.** `sd info` does not compile the rules. It shows the counts of the last engine build, which every scan, `sd monitor`, `sd daemon`, `sd scan-memory`, `sd update` and `sd info --refresh` write to `<data-dir>/yara-summary.json`: compiled rules and files (and how many are built in), the files that failed with their first error line (the first five; `--json` has the first twenty), superseded and legacy copies, skipped index files, links and untrusted directories. The counts are **advisory**: the file lies in your data directory, so anything running as you could change it, and nothing but this display depends on it. When rule files or the `sd` version changed since, the time line reads `as of <time>; rule files changed since`; before any engine build it reads `not yet counted; run `sd info --refresh` or any scan`. Only a process for which the data directory is trusted and that owns it writes the file. With an [untrusted data directory](#untrusted-data-directory) the counts are those of the built-in rules and the line `Rules from untrusted data directory not loaded` follows.
+
+**`--json`** prints one object with `version`, `data_dir`, `signature_db` (`version`, `sha256_count`, `md5_count`, `last_update`, or `null`), `signatures_commit`, `yara_rule_files` (rule files on disk under `yara/`), `yara` (the counts: `compiled_rules`, `compiled_files`, `embedded_files`, `failed_count`, `failed_files` with `path` and `error`, `superseded_files`, `legacy_files_ignored`, `legacy_files_modified`, `index_files_skipped`, `symlinks_skipped`, `untrusted_dirs_skipped`, `untrusted_data_dir`, `counted_at`, `stale`; `null` when not yet counted), `yara_severity_holds` (the shipped level holds on downloaded copies of built-in files, with `file`, `severity` and `reason`), `quarantine` (`count`, `total_size`, or `null`) and `platform` (`os`, `arch`). Strings from rule files are shown with control characters replaced.
 
 ---
 

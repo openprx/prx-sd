@@ -1,28 +1,11 @@
-//! Embedded YARA rules that ship with the binary.
+//! Embedded hash signatures that ship with the binary.
 //!
-//! These rules are compiled into the `sd` binary via `include_str!` so that
-//! basic detection works even before the user downloads the full signature
-//! database. Only a small, curated set of high-value rules is embedded to
-//! keep binary size reasonable.
-
-use std::path::Path;
+//! The built-in YARA rules are compiled from the binary by the engine
+//! (`prx_sd_signatures::embedded`, P008 batch 2 design 5.1); no rule file is
+//! written to the data directory. This module keeps the embedded SHA-256
+//! blocklist, imported into an empty signature database on first run.
 
 use anyhow::{Context, Result};
-
-/// EICAR antivirus test file detection rule.
-pub const EICAR_RULE: &str = include_str!("../../../signatures-db/yara/test/eicar.yar");
-
-/// Generic ransomware detection rules.
-pub const RANSOMWARE_RULE: &str = include_str!("../../../signatures-db/yara/malware/ransomware.yar");
-
-/// Linux-specific malware detection rules.
-pub const LINUX_MALWARE_RULE: &str = include_str!("../../../signatures-db/yara/malware/linux_malware.yar");
-
-/// Cross-platform malware detection rules.
-pub const CROSS_PLATFORM_RULE: &str = include_str!("../../../signatures-db/yara/malware/cross_platform.yar");
-
-/// Common packer detection rules.
-pub const PACKER_RULE: &str = include_str!("../../../signatures-db/yara/packer/common_packers.yar");
 
 /// Embedded SHA-256 hash blocklist (compiled into binary).
 /// Format: `hex_hash` `malware_name` per line.
@@ -77,97 +60,23 @@ fn decode_hex(s: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// All embedded rules paired with their relative output paths.
-const EMBEDDED_RULES: &[(&str, &str)] = &[
-    (EICAR_RULE, "test/eicar.yar"),
-    (RANSOMWARE_RULE, "malware/ransomware.yar"),
-    (LINUX_MALWARE_RULE, "malware/linux_malware.yar"),
-    (CROSS_PLATFORM_RULE, "malware/cross_platform.yar"),
-    (PACKER_RULE, "packer/common_packers.yar"),
-];
-
-/// Write all embedded YARA rules to `yara_dir`, creating subdirectories as
-/// needed. Existing files are **not** overwritten, so user modifications or
-/// downloaded updates take precedence.
-pub fn write_embedded_rules(yara_dir: &Path) -> Result<()> {
-    for (content, rel_path) in EMBEDDED_RULES {
-        let dest = yara_dir.join(rel_path);
-
-        // Skip if the rule file already exists on disk.
-        if dest.exists() {
-            continue;
-        }
-
-        // Ensure the parent directory exists.
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create directory {}", parent.display()))?;
-        }
-
-        std::fs::write(&dest, content)
-            .with_context(|| format!("failed to write embedded rule to {}", dest.display()))?;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]
-    fn embedded_rules_are_non_empty() {
-        assert_ne!(EICAR_RULE, "");
-        assert_ne!(RANSOMWARE_RULE, "");
-        assert_ne!(LINUX_MALWARE_RULE, "");
-        assert_ne!(CROSS_PLATFORM_RULE, "");
-        assert_ne!(PACKER_RULE, "");
-    }
-
-    #[test]
-    fn every_embedded_rule_file_compiles() {
+    fn embedded_hashes_import_once() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        write_embedded_rules(tmp.path()).expect("write_embedded_rules should succeed");
-
-        let engine = prx_sd_signatures::YaraEngine::load_rules(tmp.path()).expect("load embedded rules");
-        assert_eq!(
-            engine.rule_count(),
-            EMBEDDED_RULES.len(),
-            "YaraEngine::load_rules skipped embedded rule files"
-        );
+        let imported = import_embedded_hashes(tmp.path()).expect("import");
+        assert!(imported > 0);
+        assert_eq!(import_embedded_hashes(tmp.path()).expect("import again"), 0);
     }
 
     #[test]
-    fn write_embedded_rules_creates_files() {
-        let tmp = std::env::temp_dir().join("prx-sd-test-embedded");
-        let _ = std::fs::remove_dir_all(&tmp);
-
-        write_embedded_rules(&tmp).expect("write_embedded_rules should succeed");
-
-        assert!(tmp.join("test/eicar.yar").exists());
-        assert!(tmp.join("malware/ransomware.yar").exists());
-        assert!(tmp.join("malware/linux_malware.yar").exists());
-        assert!(tmp.join("malware/cross_platform.yar").exists());
-        assert!(tmp.join("packer/common_packers.yar").exists());
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn write_embedded_rules_does_not_overwrite() {
-        let tmp = std::env::temp_dir().join("prx-sd-test-no-overwrite");
-        let _ = std::fs::remove_dir_all(&tmp);
-
-        let eicar_path = tmp.join("test/eicar.yar");
-        std::fs::create_dir_all(eicar_path.parent().expect("has parent")).expect("create dir");
-        std::fs::write(&eicar_path, "custom rule").expect("write custom");
-
-        write_embedded_rules(&tmp).expect("write_embedded_rules should succeed");
-
-        let content = std::fs::read_to_string(&eicar_path).expect("read");
-        assert_eq!(content, "custom rule");
-
-        let _ = std::fs::remove_dir_all(&tmp);
+    fn decode_hex_rejects_odd_and_non_hex() {
+        assert_eq!(decode_hex("4d5a").expect("hex"), vec![0x4d, 0x5a]);
+        assert!(decode_hex("4d5").is_err());
+        assert!(decode_hex("zz").is_err());
     }
 }

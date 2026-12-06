@@ -55,6 +55,27 @@ pub struct ScanConfig {
     /// [`YaraLevels::from_config_value`].
     #[serde(default, skip_serializing_if = "YaraLevels::is_empty")]
     pub yara_levels: YaraLevels,
+
+    /// The data directory this configuration was built for (P008 batch 2).
+    /// When set, [`crate::ScanEngine::new`] decides its trust: an untrusted
+    /// data directory gets the built-in rules only and a report-only engine.
+    /// Not read from or written to `config.json`.
+    #[serde(skip)]
+    pub product_data_dir: Option<PathBuf>,
+
+    /// The user's own rule directory, `<data_dir>/yara-local` (P008 batch 2
+    /// design 5.6). Not read from or written to `config.json`.
+    #[serde(skip)]
+    pub yara_local_dir: Option<PathBuf>,
+
+    /// Compile the built-in rules (set 1). Code only, for tests; not in
+    /// `config.json`; default `true`.
+    #[serde(skip, default = "default_true")]
+    pub builtin_rules: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for ScanConfig {
@@ -74,6 +95,9 @@ impl Default for ScanConfig {
             quarantine_dir: PathBuf::from("/var/lib/prx-sd/quarantine"),
             vt_api_key: String::new(),
             yara_levels: YaraLevels::default(),
+            product_data_dir: None,
+            yara_local_dir: None,
+            builtin_rules: true,
         }
     }
 }
@@ -130,6 +154,20 @@ impl ScanConfig {
     #[must_use]
     pub fn with_quarantine_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.quarantine_dir = dir.into();
+        self
+    }
+
+    /// Builder-style setter for every location of a data directory:
+    /// `signatures/`, `yara/`, `yara-local/` and `quarantine/` below
+    /// `data_dir`, and [`ScanConfig::product_data_dir`] itself.
+    #[must_use]
+    pub fn with_product_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir = data_dir.into();
+        self.signatures_dir = data_dir.join("signatures");
+        self.yara_rules_dir = data_dir.join("yara");
+        self.yara_local_dir = Some(data_dir.join("yara-local"));
+        self.quarantine_dir = data_dir.join("quarantine");
+        self.product_data_dir = Some(data_dir);
         self
     }
 
@@ -221,6 +259,29 @@ mod tests {
         assert_eq!(cfg.max_file_size, 50 * 1024 * 1024);
         assert_eq!(cfg.scan_threads, 2);
         assert_eq!(cfg.heuristic_threshold, 80);
+    }
+
+    #[test]
+    fn data_dir_fields_are_code_only() {
+        let cfg = ScanConfig::default().with_product_data_dir("/data/d");
+        assert_eq!(cfg.product_data_dir.as_deref(), Some(std::path::Path::new("/data/d")));
+        assert_eq!(cfg.yara_rules_dir, PathBuf::from("/data/d/yara"));
+        assert_eq!(cfg.yara_local_dir, Some(PathBuf::from("/data/d/yara-local")));
+        assert_eq!(cfg.signatures_dir, PathBuf::from("/data/d/signatures"));
+        assert_eq!(cfg.quarantine_dir, PathBuf::from("/data/d/quarantine"));
+        assert!(cfg.builtin_rules);
+        let v = serde_json::to_value(&cfg).unwrap();
+        for key in ["product_data_dir", "yara_local_dir", "builtin_rules"] {
+            assert!(v.get(key).is_none(), "{key}");
+        }
+        // A config.json cannot set them.
+        let mut doc = v;
+        let obj = doc.as_object_mut().unwrap();
+        obj.insert("product_data_dir".into(), serde_json::json!("/elsewhere"));
+        obj.insert("builtin_rules".into(), serde_json::json!(false));
+        let read: ScanConfig = serde_json::from_value(doc).unwrap();
+        assert!(read.product_data_dir.is_none());
+        assert!(read.builtin_rules);
     }
 
     #[test]

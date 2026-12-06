@@ -5,15 +5,26 @@
 //! Signature management crate for prx-sd.
 //!
 //! Provides hash computation, an LMDB-backed signature database, YARA rule
-//! scanning (stub), parsers for `ClamAV` signature formats (CVD, NDB, LDB,
+//! scanning with the built-in rules compiled from the binary, the advisory
+//! YARA load summary, parsers for `ClamAV` signature formats (CVD, NDB, LDB,
 //! HDB, HSB), and a `ClamAV` CVD importer.
 
 pub mod clamav;
 pub mod database;
+pub mod embedded;
 pub mod formats;
 pub mod hash;
+pub mod rule_digest;
+pub mod rule_walk;
+pub mod summary;
 pub mod yara;
 
 pub use clamav::{ClamavImportStats, import_cvd, import_cvd_bytes, import_hash_file};
 pub use database::{DbStats, SignatureDatabase};
-pub use yara::{YaraEngine, YaraMatch};
+pub use embedded::{EMBEDDED_RULE_FILES, EmbeddedRuleFile};
+pub use rule_walk::FileIdentity;
+pub use summary::{SummaryStatus, YaraSummary};
+pub use yara::{
+    FailedRuleFile, RuleIdentity, RuleTier, ScanLimits, TierScan, YaraEngine, YaraLoadReport, YaraMatch, YaraRoots,
+    YaraScan, YaraScanStatus,
+};

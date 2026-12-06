@@ -48,8 +48,8 @@ pub use service_link::{
 pub use settings::{ConfigLayout, SecretUpdate, Settings, SettingsPatch, SettingsSource};
 pub use status::{
     ActionTaken, AlertAction, AlertQuery, AlertRecord, Dashboard, DayCount, DetectOnlyReason, Enforcement, EngineInfo,
-    HealthWarning, Platform, ServiceProof, ServiceProofFailure, ServiceState, ServiceStatus, SignatureDbInfo,
-    SystemService, Verdict,
+    FailedRuleFileInfo, HealthWarning, MAX_FAILED_RULE_FILES_INFO, Platform, ServiceProof, ServiceProofFailure,
+    ServiceState, ServiceStatus, SignatureDbInfo, SystemService, Verdict, YaraRulesInfo, yara_rules_info,
 };
 pub use update::{InstallStage, SignatureSource, UpdateEvent, UpdateJob, UpdateLimits, UpdateOutcome, UpdateRequest};
 

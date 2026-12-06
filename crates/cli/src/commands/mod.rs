@@ -30,19 +30,59 @@ pub mod webhook;
 
 use std::path::Path;
 
-use prx_sd_core::{ScanConfig, YaraLevels};
+use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, YaraLevels, untrusted_data_dir_message};
 
-/// Read `config.json` in `data_dir` as JSON. `None` when it is absent; also
+/// Read `config.json` of the data directory as JSON, only when the data
+/// directory is trusted for this user (P008 batch 2 design 5.5): the trust
+/// decision comes first, so an untrusted directory's `config.json` is never
+/// read for scan configuration. `None` when untrusted or absent; also
 /// `None`, with a warning in the log, when it cannot be read or parsed, so a
 /// syntax slip never drops the settings (`yara_levels` included) silently.
-pub fn read_config_json(data_dir: &Path) -> Option<serde_json::Value> {
-    let path = data_dir.join("config.json");
-    let (doc, warning) = parse_config_json(&path, std::fs::read_to_string(&path));
+pub fn read_config_json(trust: &DataDirTrust) -> Option<serde_json::Value> {
+    let read = trust.read_config_json()?;
+    let path = trust.given().join("config.json");
+    let (doc, warning) = parse_config_json(&path, read);
     if let Some(warning) = warning {
         tracing::warn!("{warning}");
     }
     doc
 }
+
+/// The scan configuration of `data_dir` before `config.json`: its
+/// locations, and the data directory itself, whose trust the engine decides
+/// (design 5.5).
+pub fn data_dir_config(data_dir: &Path) -> ScanConfig {
+    ScanConfig::default().with_product_data_dir(data_dir)
+}
+
+/// The refusal of the automatic actions `requested` names (for example
+/// `--auto-quarantine`) when the data directory is not trusted (design
+/// 5.5); `None` when nothing is refused.
+pub fn automatic_action_refusal(trust: &DataDirTrust, requested: bool) -> Option<String> {
+    (requested && !trust.is_trusted()).then(|| untrusted_data_dir_message(trust.given()))
+}
+
+/// Refuse up front, with exit status 2, when automatic actions are
+/// requested for an untrusted data directory (design 5.5).
+pub fn refuse_automatic_actions_if_untrusted(trust: &DataDirTrust, requested: bool) {
+    if let Some(message) = automatic_action_refusal(trust, requested) {
+        eprintln!("Error: {message}");
+        std::process::exit(2);
+    }
+}
+
+/// Write the advisory YARA summary of a freshly built engine (design 6.3);
+/// the engine writes only into a trusted data directory it owns. A failure
+/// is logged and changes nothing else.
+pub fn write_yara_summary(engine: &ScanEngine) {
+    match engine.write_yara_summary() {
+        Ok(written) => tracing::debug!(written, "YARA summary"),
+        Err(e) => tracing::warn!(error = %e, "failed to write the YARA summary"),
+    }
+}
+
+/// The line shown when the data directory is not trusted (design 5.5).
+pub const UNTRUSTED_RULES_LINE: &str = "Rules from untrusted data directory not loaded";
 
 /// The document and, when it is present but unusable, the warning to log.
 /// The warning names the file and the error position only; no file content
@@ -256,16 +296,48 @@ mod tests {
             r#"{"yara_levels": {"rules": {"R": "info", "Bad*": "info"}}}"#,
         )
         .unwrap();
-        let doc = read_config_json(dir.path());
+        let doc = read_config_json(&DataDirTrust::assess(dir.path()));
         let mut config = ScanConfig::default();
         apply_yara_levels(&mut config, doc.as_ref());
         assert_eq!(config.yara_levels.rules.len(), 1);
 
         // Absent file or key: nothing set.
         let mut config = ScanConfig::default();
-        apply_yara_levels(&mut config, read_config_json(&dir.path().join("missing")).as_ref());
+        apply_yara_levels(
+            &mut config,
+            read_config_json(&DataDirTrust::assess(&dir.path().join("missing"))).as_ref(),
+        );
         assert!(config.yara_levels.is_empty());
         apply_yara_levels(&mut config, Some(&serde_json::json!({})));
         assert!(config.yara_levels.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_data_dir_config_json_not_read_and_actions_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"yara_levels": {"rules": {"R": "info"}}, "vt_api_key": "k"}"#,
+        )
+        .unwrap();
+        let trusted = DataDirTrust::assess(dir.path());
+        assert!(read_config_json(&trusted).is_some());
+        assert_eq!(automatic_action_refusal(&trusted, true), None);
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let untrusted = DataDirTrust::assess(dir.path());
+        assert_eq!(read_config_json(&untrusted), None);
+        let mut config = data_dir_config(dir.path());
+        apply_yara_levels(&mut config, read_config_json(&untrusted).as_ref());
+        assert!(config.yara_levels.is_empty());
+        assert_eq!(automatic_action_refusal(&untrusted, false), None);
+        let refusal = automatic_action_refusal(&untrusted, true).unwrap();
+        assert!(refusal.starts_with("Data directory "), "{refusal}");
+        assert!(
+            refusal.ends_with("pass --data-dir with a directory owned by you"),
+            "{refusal}"
+        );
     }
 }

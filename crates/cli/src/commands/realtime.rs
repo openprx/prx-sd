@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use tokio::signal;
 
-use prx_sd_core::{FileStamp, ScanConfig, ScanEngine, ThreatLevel};
+use prx_sd_core::{DataDirTrust, FileStamp, ScanConfig, ScanEngine, ThreatLevel};
 use prx_sd_realtime::event::FileEvent;
 use prx_sd_realtime::protected_dirs::{ProtectedDirsConfig, ProtectedDirsEnforcer, ProtectionVerdict};
 use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, RansomwareVerdict};
@@ -563,12 +563,14 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
 
 /// Create a `ScanConfig` for the real-time monitor, with the YARA level
 /// overrides of `config.json`.
+/// `config.json` is read only when the data directory is trusted (P008
+/// batch 2 design 5.5).
 fn build_config(data_dir: &Path) -> ScanConfig {
-    let mut config = ScanConfig::default()
-        .with_signatures_dir(data_dir.join("signatures"))
-        .with_yara_rules_dir(data_dir.join("yara"))
-        .with_quarantine_dir(data_dir.join("quarantine"));
-    super::apply_yara_levels(&mut config, super::read_config_json(data_dir).as_ref());
+    let mut config = super::data_dir_config(data_dir);
+    super::apply_yara_levels(
+        &mut config,
+        super::read_config_json(&DataDirTrust::assess(data_dir)).as_ref(),
+    );
     config
 }
 
@@ -670,6 +672,11 @@ pub async fn run(
     #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
     let _ = &ebpf_policy;
 
+    // `--block` is refused up front for an untrusted data directory (P008
+    // batch 2 design 5.5): its hash database and rules must not delete or
+    // block files. The engines built below are report-only there as well.
+    super::refuse_automatic_actions_if_untrusted(&DataDirTrust::assess(data_dir), block_mode);
+
     // Open the quarantine vault once (P002 batch 1e design 2.7): a failure is
     // logged with the path and the reason, and monitoring continues.
     super::check_vault_at_start(data_dir);
@@ -730,6 +737,7 @@ pub async fn run(
     // ── notify backend (default / fallback) ───────────────────────────
     let config = build_config(data_dir);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
+    super::write_yara_summary(&engine);
 
     println!(
         "{} Starting real-time monitor on {} path(s)",
@@ -936,6 +944,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
 
     let config = build_config(data_dir);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
+    super::write_yara_summary(&engine);
 
     // When block_mode is enabled, set up a hash checker for pre-execution blocking.
     let mut monitor = if block_mode {

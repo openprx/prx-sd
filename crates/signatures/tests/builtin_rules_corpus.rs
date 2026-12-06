@@ -43,8 +43,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use prx_sd_signatures::YaraEngine;
 use prx_sd_signatures::yara::RuleMetaValue;
+use prx_sd_signatures::{ScanLimits, YaraEngine};
 use walkdir::WalkDir;
 
 /// The product's default `max_file_size` (`ScanConfig`), 100 MiB.
@@ -112,7 +112,7 @@ impl Walk<'_> {
                 continue;
             };
             let t = Instant::now();
-            let matches = self.engine.scan(&data);
+            let matches = self.engine.scan(&data, &ScanLimits::default()).matches();
             let secs = t.elapsed().as_secs_f64();
             self.scanned.fetch_add(1, Ordering::Relaxed);
             if secs > 1.0 {

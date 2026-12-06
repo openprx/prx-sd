@@ -1,16 +1,27 @@
 //! YARA-X integration for rule-based malware detection.
 //!
-//! Uses the `yara-x` crate (a pure-Rust YARA implementation) to compile
-//! and scan binary data against YARA rules. Rules are loaded from `.yar`
-//! and `.yara` files in a given directory.
+//! Uses the `yara-x` crate (a pure-Rust YARA implementation) to compile and
+//! scan data against YARA rules in two rule sets (P008 batch 2 design 5 and
+//! 7.2): set 1, the built-in rules compiled from the binary
+//! ([`crate::embedded`]), and set 2, the `.yar`, `.yara` and `.rule` files
+//! under the data directory's `yara/` and `yara-local/`. The namespace of a
+//! rule is the path of its file relative to its root, without extension
+//! (`builtin/test/eicar`, `elastic/Windows_Trojan_X`, `local/my_rules`), so
+//! files with the same name in two directories never collide. Includes are
+//! disabled in both sets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
-use tracing::instrument;
-use walkdir::WalkDir;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::embedded::EmbeddedRuleFile;
+use crate::rule_digest::parse_rule_source;
+use crate::rule_walk::{self, FileIdentity, RuleFile, WalkSkips};
 
 /// Metadata keys copied from a matching rule into [`YaraMatch::meta`].
 /// Everything else in the rule's `meta:` block is dropped.
@@ -47,13 +58,18 @@ pub const SOURCE_LOCAL: &str = "local";
 pub const SOURCE_UNATTRIBUTED: &str = "(unattributed)";
 
 /// Source reported for a namespace fed by rule files of more than one source.
+///
+/// With namespaces from relative paths (design 5.2) a namespace is fed by
+/// one directory, so this no longer arises from a normal load; it is kept as
+/// the fail-safe attribution should two sources ever share a namespace.
 pub const SOURCE_MIXED: &str = "mixed";
 
 /// Source reported for the built-in rules.
 pub const SOURCE_BUILTIN: &str = "builtin";
 
-/// Directories that `write_embedded_rules` uses for the built-in rules; they
-/// are reported as [`SOURCE_BUILTIN`], like the downloaded `builtin/` copy.
+/// Directories first-run setup used to write the built-in rules into; files
+/// under them in `yara/` are reported as [`SOURCE_BUILTIN`], like the
+/// downloaded `builtin/` copy (P008 1s design 4.4).
 const BUILTIN_DIRS: &[&str] = &["test", "malware", "packer", "pua"];
 
 /// Longest source name kept; longer names are reported as
@@ -82,7 +98,9 @@ pub enum RuleMetaValue {
 pub struct YaraMatch {
     /// The rule identifier that matched.
     pub name: String,
-    /// The namespace of the matched rule (typically the file it came from).
+    /// The namespace of the matched rule: the path of its file relative to
+    /// its root, without extension, `builtin/` or `local/` prefixed for the
+    /// built-in rules and `yara-local/`.
     pub namespace: String,
     /// Tags attached to the matched rule.
     pub tags: Vec<String>,
@@ -124,13 +142,6 @@ fn source_of(rel_path: &Path) -> String {
         return SOURCE_BUILTIN.to_string();
     }
     dir.to_string()
-}
-
-/// Source name of the rule file at `path` under `rules_dir`; a path outside
-/// `rules_dir` is [`SOURCE_UNATTRIBUTED`], never `local`.
-fn source_under(rules_dir: &Path, path: &Path) -> String {
-    path.strip_prefix(rules_dir)
-        .map_or_else(|_| SOURCE_UNATTRIBUTED.to_string(), source_of)
 }
 
 /// `[A-Za-z0-9._-]{1,64}`.
@@ -187,17 +198,19 @@ where
     out
 }
 
-/// Record that a file of `source` feeds `namespace`. Returns the warning to
-/// log when this makes the namespace `mixed`: once per namespace, because
-/// later files find it already mixed. Source names are validated (or
-/// reserved); the namespace is a file stem, quoted with escapes.
+/// Record that a file of `source` (with stem `file_stem`) feeds
+/// `namespace`. Returns the warning to log when this makes the namespace
+/// `mixed`: once per namespace, because later files find it already mixed.
+/// Source names are validated (or reserved); the namespace comes from a file
+/// path, quoted with escapes.
 fn record_namespace_source(
     namespace_sources: &mut HashMap<String, (String, String)>,
     namespace: &str,
     source: String,
+    file_stem: &str,
 ) -> Option<String> {
     let Some((existing, _)) = namespace_sources.get_mut(namespace) else {
-        namespace_sources.insert(namespace.to_string(), (source, namespace.to_string()));
+        namespace_sources.insert(namespace.to_string(), (source, file_stem.to_string()));
         return None;
     };
     if *existing == source || existing == SOURCE_MIXED {
@@ -213,139 +226,239 @@ fn record_namespace_source(
     Some(warning)
 }
 
-/// YARA rule scanning engine backed by `yara-x`.
+/// Most failed files listed in a [`YaraLoadReport`]; all are counted.
+pub const MAX_FAILED_FILES: usize = 100;
+
+/// Longest error text kept per failed file, in characters.
+pub const MAX_FAILED_ERROR_CHARS: usize = 256;
+
+/// Label of the managed rule root (`<data_dir>/yara`) in reported paths.
+pub const ROOT_MANAGED: &str = "yara";
+
+/// Label of the user rule root (`<data_dir>/yara-local`) in reported paths.
+pub const ROOT_LOCAL: &str = "yara-local";
+
+/// Prefix of the namespaces of the built-in rules (set 1).
+pub const NAMESPACE_BUILTIN_PREFIX: &str = "builtin/";
+
+/// Prefix of the namespaces of the rules in `yara-local/`.
+pub const NAMESPACE_LOCAL_PREFIX: &str = "local/";
+
+/// The rule roots and the built-in files [`YaraEngine::load`] compiles
+/// (design 5.2).
+#[derive(Debug, Clone, Copy)]
+pub struct YaraRoots<'a> {
+    /// The managed root, `<data_dir>/yara`; `None` when the data directory
+    /// is not trusted.
+    pub managed: Option<&'a Path>,
+    /// The user root, `<data_dir>/yara-local`; `None` when the data
+    /// directory is not trusted.
+    pub local: Option<&'a Path>,
+    /// The built-in rule files (set 1).
+    pub embedded: &'a [EmbeddedRuleFile],
+    /// The data directory is not trusted: only set 1 is compiled, whatever
+    /// `managed` and `local` say.
+    pub untrusted_data_dir: bool,
+}
+
+/// A rule file that failed to load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FailedRuleFile {
+    /// Root label and relative path (`yara/elastic/x.yar`,
+    /// `yara-local/x.yar`, `builtin:test/eicar.yar`).
+    pub path: String,
+    /// First line of the error, at most [`MAX_FAILED_ERROR_CHARS`]
+    /// characters, control characters replaced.
+    pub error: String,
+}
+
+/// What one engine build loaded and skipped (design 5.7, 6.1).
 ///
-/// Compiles all `.yar`/`.yara` rule files from a directory into an optimized
-/// rule set and scans binary data against them.
-pub struct YaraEngine {
-    /// Number of rule files that were successfully compiled.
-    rule_count: usize,
-    /// Compiled YARA-X rules, shared via `Arc` so the engine is cheaply cloneable.
-    compiled_rules: Option<Arc<yara_x::Rules>>,
+/// Paths and errors come from file names and rule text that may be
+/// third-party: sanitise before display ([`YaraLoadReport::sanitized`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct YaraLoadReport {
+    /// The data directory was not trusted: only the built-in rules loaded.
+    pub untrusted_data_dir: bool,
+    /// Built-in rule files given to the build.
+    pub embedded_files: u64,
+    /// Rule files that compiled, built-in files included.
+    pub compiled_files: u64,
+    /// Rules in both compiled sets.
+    pub compiled_rules: u64,
+    /// Rule files that failed (could not be read, or did not compile).
+    pub failed_count: u64,
+    /// The first [`MAX_FAILED_FILES`] failed files.
+    pub failed_files: Vec<FailedRuleFile>,
+    /// Paths, relative to `yara/`, of repository copies of built-in files
+    /// that were not compiled (design 5.3).
+    pub superseded_files: Vec<String>,
+    /// Paths, relative to `yara/`, of copies first-run setup used to write,
+    /// ignored (design 5.2).
+    pub legacy_files_ignored: Vec<String>,
+    /// Ignored legacy copies whose content differs from the built-in file.
+    pub legacy_files_modified: u64,
+    /// Files holding only `include` statements, skipped.
+    pub index_files_skipped: u64,
+    /// Symbolic links below a rule root (and a root that is a link), never
+    /// followed.
+    pub symlinks_skipped: u64,
+    /// Directories skipped because they are not trusted for this user,
+    /// each with everything below it.
+    pub untrusted_dirs_skipped: u64,
+}
+
+impl YaraLoadReport {
+    /// A copy with every string made safe to display
+    /// ([`crate::summary::display_text`]).
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let clean = |v: &[String]| v.iter().map(|s| crate::summary::display_text(s)).collect();
+        Self {
+            failed_files: self
+                .failed_files
+                .iter()
+                .map(|f| FailedRuleFile {
+                    path: crate::summary::display_text(&f.path),
+                    error: crate::summary::display_text(&f.error),
+                })
+                .collect(),
+            superseded_files: clean(&self.superseded_files),
+            legacy_files_ignored: clean(&self.legacy_files_ignored),
+            ..self.clone()
+        }
+    }
+}
+
+/// Identity of a compiled rule: its source, namespace and identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct RuleIdentity {
+    pub source: String,
+    pub namespace: String,
+    pub rule: String,
+}
+
+/// The two compiled rule sets (design 7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RuleTier {
+    /// Set 1: the built-in rules compiled from the binary.
+    Builtin,
+    /// Set 2: everything loaded from `yara/` and `yara-local/`.
+    Disk,
+}
+
+/// How the scan of one tier ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum YaraScanStatus {
+    /// The scan finished.
+    Complete,
+    /// The scan hit its time limit; its matches are lost.
+    TimedOut { limit_secs: u64 },
+    /// The scan failed; the YARA-X message is for logs only.
+    Failed { error: String },
+}
+
+/// The scan of one tier.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct TierScan {
+    pub tier: RuleTier,
+    /// Empty unless the status is [`YaraScanStatus::Complete`].
+    pub matches: Vec<YaraMatch>,
+    pub status: YaraScanStatus,
+}
+
+/// The scan of every tier, tier 1 first.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct YaraScan {
+    pub tiers: Vec<TierScan>,
+}
+
+impl YaraScan {
+    /// The matches of every tier, tier 1 first. A disk match with the same
+    /// (source, rule identifier) as a built-in match is left out, so the
+    /// built-in match is reported once (design 5.3).
+    pub fn matches(&self) -> Vec<YaraMatch> {
+        let builtin: HashSet<(&str, &str)> = self
+            .tiers
+            .iter()
+            .filter(|t| t.tier == RuleTier::Builtin)
+            .flat_map(|t| t.matches.iter().map(|m| (m.source.as_str(), m.name.as_str())))
+            .collect();
+        let mut out = Vec::new();
+        for tier in &self.tiers {
+            for m in &tier.matches {
+                if tier.tier == RuleTier::Builtin || !builtin.contains(&(m.source.as_str(), m.name.as_str())) {
+                    out.push(m.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Time limits per tier; `None` scans without a limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScanLimits {
+    pub builtin: Option<Duration>,
+    pub disk: Option<Duration>,
+}
+
+/// One compiled rule set and the attribution of its namespaces.
+struct RuleSet {
+    rules: Arc<yara_x::Rules>,
     /// Namespace to (source, file stem) of the rule files compiled into it.
     /// A namespace fed by files of two sources has source [`SOURCE_MIXED`];
     /// its file stem is the first file's.
     namespace_sources: HashMap<String, (String, String)>,
-    /// Warnings of this load about namespaces fed by two sources, one per
-    /// namespace, in the order they were found (also logged at `warn`).
-    namespace_warnings: Vec<String>,
 }
 
-impl YaraEngine {
-    /// Load and compile all `.yar`/`.yara` rule files from `rules_dir` (recursively).
-    ///
-    /// Rules that fail to compile are logged and skipped — a single bad rule
-    /// does not prevent the rest from loading.
-    #[instrument(skip_all, fields(rules_dir = %rules_dir.display()))]
-    pub fn load_rules(rules_dir: &Path) -> Result<Self> {
-        if !rules_dir.is_dir() {
-            anyhow::bail!("YARA rules directory does not exist: {}", rules_dir.display());
-        }
-
-        let mut compiler = yara_x::Compiler::new();
-        let mut count = 0usize;
-        let mut errors = 0usize;
-        let mut namespace_sources: HashMap<String, (String, String)> = HashMap::new();
-        let mut namespace_warnings: Vec<String> = Vec::new();
-
-        for entry in WalkDir::new(rules_dir)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(std::result::Result::ok)
-        {
-            let path = entry.path();
-            // Use entry.file_type() (lstat) rather than path.is_file() (stat)
-            // to avoid following symlinks that could escape the rules directory.
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            if entry.path_is_symlink() {
-                tracing::debug!(path = %path.display(), "skipping symlinked YARA rule file");
-                continue;
-            }
-
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
-            if ext != "yar" && ext != "yara" && ext != "rule" {
-                continue;
-            }
-
-            let source = match std::fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), "failed to read YARA rule: {e}");
-                    errors += 1;
-                    continue;
-                }
-            };
-
-            // Use filename stem as namespace to avoid rule name collisions.
-            let namespace = path.file_stem().and_then(|s| s.to_str()).unwrap_or("default");
-
-            compiler.new_namespace(namespace);
-
-            // Record the source before compiling: when a file fails, YARA-X
-            // keeps the rules of that file that compiled before the error, and
-            // their matches must still carry the file's source.
-            let source_name = source_under(rules_dir, path);
-            if let Some(warning) = record_namespace_source(&mut namespace_sources, namespace, source_name) {
-                tracing::warn!("{warning}");
-                namespace_warnings.push(warning);
-            }
-
-            if let Err(e) = compiler.add_source(source.as_str()) {
-                tracing::warn!(
-                    path = %path.display(),
-                    "YARA compilation error (skipping): {e}"
-                );
-                errors += 1;
-                continue;
-            }
-
-            tracing::debug!(path = %path.display(), "compiled YARA rule file");
-            count += 1;
-        }
-
-        let compiled_rules = if count > 0 {
-            let rules = compiler.build();
-            Some(Arc::new(rules))
-        } else {
-            None
-        };
-
-        if errors > 0 {
-            tracing::warn!(errors, "some YARA rule files failed to compile");
-        }
-        tracing::info!(compiled = count, skipped = errors, "YARA-X engine ready");
-
-        Ok(Self {
-            rule_count: count,
-            compiled_rules,
-            namespace_sources,
-            namespace_warnings,
-        })
+impl RuleSet {
+    /// (source, file stem) of a namespace; a namespace no loaded file fed is
+    /// [`SOURCE_UNATTRIBUTED`], never `local`.
+    fn namespace_source(&self, namespace: &str) -> (String, String) {
+        self.namespace_sources
+            .get(namespace)
+            .cloned()
+            .unwrap_or_else(|| (SOURCE_UNATTRIBUTED.to_string(), namespace.to_string()))
     }
 
-    /// Scan binary data against all loaded YARA rules.
-    ///
-    /// Returns a list of `YaraMatch` for each rule that matched.
-    #[instrument(skip_all, fields(data_len = data.len(), rules = self.rule_count))]
-    pub fn scan(&self, data: &[u8]) -> Vec<YaraMatch> {
-        let Some(rules) = &self.compiled_rules else {
-            return Vec::new();
-        };
-
-        let mut scanner = yara_x::Scanner::new(rules);
+    fn scan(&self, tier: RuleTier, data: &[u8], limit: Option<Duration>) -> TierScan {
+        let mut scanner = yara_x::Scanner::new(&self.rules);
+        if let Some(limit) = limit {
+            scanner.set_timeout(limit);
+        }
         let results = match scanner.scan(data) {
-            Ok(r) => r,
+            Ok(results) => results,
+            Err(yara_x::ScanError::Timeout) => {
+                let limit_secs = limit.map_or(0, |l| l.as_secs() + u64::from(l.subsec_nanos() > 0));
+                tracing::debug!(?tier, limit_secs, "YARA-X scan hit its time limit");
+                return TierScan {
+                    tier,
+                    matches: Vec::new(),
+                    status: YaraScanStatus::TimedOut { limit_secs },
+                };
+            }
             Err(e) => {
-                tracing::warn!("YARA-X scan error: {e}");
-                return Vec::new();
+                tracing::debug!(?tier, "YARA-X scan error: {e}");
+                return TierScan {
+                    tier,
+                    matches: Vec::new(),
+                    status: YaraScanStatus::Failed { error: e.to_string() },
+                };
             }
         };
-
         // Metadata is read only for matching rules, so the cost is
         // proportional to the number of matches.
-        results
+        let matches = results
             .matching_rules()
             .map(|rule| {
                 let namespace = rule.namespace();
@@ -359,16 +472,402 @@ impl YaraEngine {
                     meta: allowlisted_meta(rule.metadata()),
                 }
             })
-            .collect()
+            .collect();
+        TierScan {
+            tier,
+            matches,
+            status: YaraScanStatus::Complete,
+        }
+    }
+}
+
+/// A rule set being compiled.
+struct SetBuilder {
+    compiler: yara_x::Compiler<'static>,
+    compiled_files: usize,
+    namespace_sources: HashMap<String, (String, String)>,
+}
+
+impl SetBuilder {
+    fn new() -> Self {
+        let mut compiler = yara_x::Compiler::new();
+        // Design 5.4: no file can pull in another file's text.
+        compiler.enable_includes(false);
+        Self {
+            compiler,
+            compiled_files: 0,
+            namespace_sources: HashMap::new(),
+        }
     }
 
-    /// (source, file stem) of a namespace; a namespace no loaded file fed is
-    /// [`SOURCE_UNATTRIBUTED`], never `local`.
-    fn namespace_source(&self, namespace: &str) -> (String, String) {
-        self.namespace_sources
-            .get(namespace)
-            .cloned()
-            .unwrap_or_else(|| (SOURCE_UNATTRIBUTED.to_string(), namespace.to_string()))
+    /// The compiled set, or `None` when no file compiled.
+    fn finish(self) -> Option<RuleSet> {
+        (self.compiled_files > 0).then(|| RuleSet {
+            rules: Arc::new(self.compiler.build()),
+            namespace_sources: self.namespace_sources,
+        })
+    }
+}
+
+/// Which root a disk file comes from.
+#[derive(Clone, Copy)]
+enum RootKind<'a> {
+    /// `<data_dir>/yara`: legacy copies and superseded repository copies of
+    /// `embedded` are not compiled.
+    Managed { embedded: &'a [EmbeddedRuleFile] },
+    /// `<data_dir>/yara-local`: source `local`, namespaces `local/...`.
+    Local,
+    /// A directory given to [`YaraEngine::load_rules`]: every rule file.
+    Plain,
+}
+
+impl RootKind<'_> {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Managed { .. } | Self::Plain => ROOT_MANAGED,
+            Self::Local => ROOT_LOCAL,
+        }
+    }
+}
+
+/// One rule file to compile.
+struct RuleSource<'a> {
+    /// Root label and relative path, for the report.
+    shown: String,
+    namespace: String,
+    source: String,
+    file_stem: String,
+    bytes: &'a [u8],
+    /// `None` for a built-in file.
+    identity: Option<FileIdentity>,
+}
+
+/// `rel` with `/` separators, converted lossily.
+fn slash_path(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `rel` (with `/` separators) without its extension.
+fn without_extension(rel: &str) -> &str {
+    match rel.rfind('.') {
+        Some(dot) if !rel.get(dot..).is_some_and(|ext| ext.contains('/')) => rel.get(..dot).unwrap_or(rel),
+        _ => rel,
+    }
+}
+
+/// File stem of `rel` (with `/` separators).
+fn file_stem_of(rel: &str) -> String {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    without_extension(name).to_string()
+}
+
+/// First line of `error`, control characters replaced, cut to
+/// [`MAX_FAILED_ERROR_CHARS`] characters.
+fn first_error_line(error: &str) -> String {
+    let line = error.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    crate::summary::display_text(line)
+        .chars()
+        .take(MAX_FAILED_ERROR_CHARS)
+        .collect()
+}
+
+/// State of one load.
+#[derive(Default)]
+struct Loader {
+    report: YaraLoadReport,
+    namespace_warnings: Vec<String>,
+    compiled_identities: HashSet<FileIdentity>,
+    by_sha256: HashMap<[u8; 32], Vec<RuleIdentity>>,
+    /// `None` marks two compiled definitions of one identity that differ.
+    digests: HashMap<RuleIdentity, Option<[u8; 32]>>,
+}
+
+impl Loader {
+    fn fail(&mut self, shown: &str, error: &str) {
+        tracing::warn!(path = ?shown, "YARA rule file not loaded: {}", first_error_line(error));
+        self.report.failed_count += 1;
+        if self.report.failed_files.len() < MAX_FAILED_FILES {
+            self.report.failed_files.push(FailedRuleFile {
+                path: crate::summary::display_text(shown),
+                error: first_error_line(error),
+            });
+        }
+    }
+
+    /// Compile one file into `set` and record what the self-match cap needs
+    /// (design 4.7): identity, SHA-256, rule identities and digests, all
+    /// from `file.bytes`, the buffer that was compiled (design N9).
+    fn compile(&mut self, set: &mut SetBuilder, file: &RuleSource<'_>) {
+        set.compiler.new_namespace(&file.namespace);
+        // Recorded before compiling: when a file fails, YARA-X keeps the
+        // rules of that file that compiled before the error, and their
+        // matches must still carry the file's source.
+        if let Some(warning) = record_namespace_source(
+            &mut set.namespace_sources,
+            &file.namespace,
+            file.source.clone(),
+            &file.file_stem,
+        ) {
+            tracing::warn!("{warning}");
+            self.namespace_warnings.push(warning);
+        }
+        if let Err(e) = set.compiler.add_source(file.bytes) {
+            self.fail(&file.shown, &e.to_string());
+            return;
+        }
+        tracing::debug!(path = ?file.shown, "compiled YARA rule file");
+        set.compiled_files += 1;
+        self.report.compiled_files += 1;
+        if let Some(identity) = file.identity {
+            self.compiled_identities.insert(identity);
+        }
+        let parsed = parse_rule_source(file.bytes);
+        let sha256: [u8; 32] = Sha256::digest(file.bytes).into();
+        let defined = self.by_sha256.entry(sha256).or_default();
+        for definition in &parsed.definitions {
+            let identity = RuleIdentity {
+                source: file.source.clone(),
+                namespace: file.namespace.clone(),
+                rule: definition.identifier.clone(),
+            };
+            if !defined.contains(&identity) {
+                defined.push(identity.clone());
+            }
+            self.digests
+                .entry(identity)
+                .and_modify(|d| {
+                    if *d != Some(definition.digest) {
+                        *d = None;
+                    }
+                })
+                .or_insert(Some(definition.digest));
+        }
+    }
+
+    fn load_embedded(&mut self, files: &[EmbeddedRuleFile]) -> Option<RuleSet> {
+        let mut set = SetBuilder::new();
+        for file in files {
+            self.compile(
+                &mut set,
+                &RuleSource {
+                    shown: format!("{SOURCE_BUILTIN}:{}", file.rel_path),
+                    namespace: format!("{NAMESPACE_BUILTIN_PREFIX}{}", without_extension(file.rel_path)),
+                    source: file.source.to_string(),
+                    file_stem: file_stem_of(file.rel_path),
+                    bytes: file.content.as_bytes(),
+                    identity: None,
+                },
+            );
+        }
+        set.finish()
+    }
+
+    fn load_root(&mut self, set: &mut SetBuilder, root: &Path, kind: RootKind<'_>) {
+        let mut skips = WalkSkips::default();
+        let walked = rule_walk::walk(root, &mut skips, &mut |rel, file| self.visit(set, kind, rel, file));
+        if let Err(e) = walked {
+            self.fail(kind.label(), &format!("cannot open the rule directory: {e}"));
+        }
+        self.report.symlinks_skipped += skips.symlinks;
+        self.report.untrusted_dirs_skipped += skips.untrusted_dirs;
+    }
+
+    fn visit(&mut self, set: &mut SetBuilder, kind: RootKind<'_>, rel_path: &Path, file: &RuleFile<'_>) {
+        let rel = slash_path(rel_path);
+        let shown = format!("{}/{rel}", kind.label());
+        if let RootKind::Managed { embedded } = kind {
+            if let Some(builtin) = embedded.iter().find(|e| e.rel_path == rel) {
+                let same = file.read().is_ok_and(|(bytes, _)| bytes == builtin.content.as_bytes());
+                if !same {
+                    self.report.legacy_files_modified += 1;
+                }
+                tracing::info!(path = ?shown, modified = !same, "legacy copy of a built-in rule file ignored");
+                self.report.legacy_files_ignored.push(rel);
+                return;
+            }
+            if embedded.iter().any(|e| e.supersedes == rel) {
+                tracing::info!(path = ?shown, "repository copy of a built-in rule file superseded");
+                self.report.superseded_files.push(rel);
+                return;
+            }
+        }
+        let (bytes, identity) = match file.read() {
+            Ok(read) => read,
+            Err(e) => {
+                self.fail(&shown, &format!("cannot read: {e}"));
+                return;
+            }
+        };
+        if parse_rule_source(&bytes).is_index_only() {
+            tracing::debug!(path = ?shown, "index file (includes only) skipped");
+            self.report.index_files_skipped += 1;
+            return;
+        }
+        let (namespace, source) = match kind {
+            RootKind::Local => (
+                format!("{NAMESPACE_LOCAL_PREFIX}{}", without_extension(&rel)),
+                SOURCE_LOCAL.to_string(),
+            ),
+            RootKind::Managed { .. } | RootKind::Plain => (without_extension(&rel).to_string(), source_of(rel_path)),
+        };
+        self.compile(
+            set,
+            &RuleSource {
+                shown,
+                namespace,
+                source,
+                file_stem: file_stem_of(&rel),
+                bytes: &bytes,
+                identity: Some(identity),
+            },
+        );
+    }
+
+    fn finish(mut self, builtin: Option<RuleSet>, disk: Option<RuleSet>) -> YaraEngine {
+        let count = |set: &Option<RuleSet>| set.as_ref().map_or(0, |s| s.rules.iter().len());
+        self.report.compiled_rules = u64::try_from(count(&builtin) + count(&disk)).unwrap_or(u64::MAX);
+        if self.report.legacy_files_modified > 0 {
+            tracing::warn!(
+                modified = self.report.legacy_files_modified,
+                "legacy copies of built-in rule files in yara/ differ from the built-in rules; they are ignored \
+                 (put your own rules in yara-local/)"
+            );
+        }
+        if self.report.failed_count > 0 {
+            tracing::warn!(failed = self.report.failed_count, "some YARA rule files failed to load");
+        }
+        tracing::info!(
+            compiled_files = self.report.compiled_files,
+            compiled_rules = self.report.compiled_rules,
+            failed = self.report.failed_count,
+            "YARA-X engine ready"
+        );
+        YaraEngine {
+            rule_count: usize::try_from(self.report.compiled_files).unwrap_or(usize::MAX),
+            builtin,
+            disk,
+            report: self.report,
+            namespace_warnings: self.namespace_warnings,
+            compiled_identities: self.compiled_identities,
+            by_sha256: self.by_sha256,
+            digests: self.digests,
+        }
+    }
+}
+
+/// YARA rule scanning engine backed by `yara-x`: two compiled rule sets,
+/// the built-in rules (set 1) and the rules on disk (set 2), scanned one
+/// after the other (design 5.2, 7.2).
+pub struct YaraEngine {
+    /// Number of rule files that compiled, built-in files included.
+    rule_count: usize,
+    /// Set 1, shared via `Arc` so the engine is cheap to share.
+    builtin: Option<RuleSet>,
+    /// Set 2.
+    disk: Option<RuleSet>,
+    report: YaraLoadReport,
+    /// Warnings of this load about namespaces fed by two sources, one per
+    /// namespace, in the order they were found (also logged at `warn`).
+    namespace_warnings: Vec<String>,
+    compiled_identities: HashSet<FileIdentity>,
+    by_sha256: HashMap<[u8; 32], Vec<RuleIdentity>>,
+    digests: HashMap<RuleIdentity, Option<[u8; 32]>>,
+}
+
+impl YaraEngine {
+    /// Compile the built-in rules (set 1) and, unless the data directory is
+    /// not trusted, the rules under `roots.managed` and `roots.local`
+    /// (set 2), both with includes disabled (design 5.2-5.5).
+    ///
+    /// A missing root is not an error, and a file that fails is counted and
+    /// skipped; the result is in [`YaraEngine::load_report`].
+    pub fn load(roots: &YaraRoots<'_>) -> Result<Self> {
+        let mut loader = Loader::default();
+        loader.report.untrusted_data_dir = roots.untrusted_data_dir;
+        loader.report.embedded_files = u64::try_from(roots.embedded.len()).unwrap_or(u64::MAX);
+        let builtin = loader.load_embedded(roots.embedded);
+        let disk = if roots.untrusted_data_dir {
+            tracing::debug!("data directory not trusted: only the built-in rules are compiled");
+            None
+        } else {
+            let mut set = SetBuilder::new();
+            if let Some(managed) = roots.managed {
+                loader.load_root(
+                    &mut set,
+                    managed,
+                    RootKind::Managed {
+                        embedded: roots.embedded,
+                    },
+                );
+            }
+            if let Some(local) = roots.local {
+                loader.load_root(&mut set, local, RootKind::Local);
+            }
+            set.finish()
+        };
+        Ok(loader.finish(builtin, disk))
+    }
+
+    /// Load and compile every rule file under `rules_dir` (recursively) as
+    /// set 2, without the built-in rules and without the legacy and
+    /// supersede rules that relate a data directory to them (for tests and
+    /// tools). Fails when `rules_dir` is not a directory.
+    pub fn load_rules(rules_dir: &Path) -> Result<Self> {
+        if !rules_dir.is_dir() {
+            anyhow::bail!("YARA rules directory does not exist: {}", rules_dir.display());
+        }
+        let mut loader = Loader::default();
+        let mut set = SetBuilder::new();
+        loader.load_root(&mut set, rules_dir, RootKind::Plain);
+        Ok(loader.finish(None, set.finish()))
+    }
+
+    /// Scan `data` with each tier in turn, tier 1 first, each with its own
+    /// scanner and limit.
+    pub fn scan(&self, data: &[u8], limits: &ScanLimits) -> YaraScan {
+        let mut tiers = Vec::with_capacity(2);
+        if let Some(set) = &self.builtin {
+            tiers.push(set.scan(RuleTier::Builtin, data, limits.builtin));
+        }
+        if let Some(set) = &self.disk {
+            tiers.push(set.scan(RuleTier::Disk, data, limits.disk));
+        }
+        YaraScan { tiers }
+    }
+
+    /// What the build that made this engine loaded and skipped.
+    pub const fn load_report(&self) -> &YaraLoadReport {
+        &self.report
+    }
+
+    /// Whether a file with this identity was compiled by this build (design
+    /// 4.3 R1 (a)).
+    pub fn compiled_file_by_identity(&self, id: &FileIdentity) -> bool {
+        self.compiled_identities.contains(id)
+    }
+
+    /// The definition digest of a compiled rule (design 4.7); `None` when no
+    /// compiled file defines it, or when two compiled files define it
+    /// differently under the same identity.
+    pub fn rule_definition_digest(&self, source: &str, namespace: &str, rule: &str) -> Option<[u8; 32]> {
+        self.digests
+            .get(&RuleIdentity {
+                source: source.to_string(),
+                namespace: namespace.to_string(),
+                rule: rule.to_string(),
+            })
+            .copied()
+            .flatten()
+    }
+
+    /// The rules defined by the compiled files whose content has this
+    /// SHA-256, each with its source and namespace (design 4.7 fast path,
+    /// audit N1).
+    pub fn compiled_file_by_sha256(&self, sha256: &[u8; 32]) -> Option<&[RuleIdentity]> {
+        self.by_sha256.get(sha256).map(Vec::as_slice)
     }
 
     /// Warnings of the load that built this engine about namespaces fed by
@@ -378,16 +877,70 @@ impl YaraEngine {
         &self.namespace_warnings
     }
 
-    /// Return the number of successfully compiled YARA rule files.
+    /// Return the number of successfully compiled YARA rule files, built-in
+    /// files included.
     pub const fn rule_count(&self) -> usize {
         self.rule_count
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::embedded::EMBEDDED_RULE_FILES;
+
+    const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+    fn scan(engine: &YaraEngine, data: &[u8]) -> Vec<YaraMatch> {
+        engine.scan(data, &ScanLimits::default()).matches()
+    }
+
+    fn write_files(root: &Path, files: &[(&str, &str)]) {
+        for (rel, content) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    /// Load `files` (relative path, content) into a fresh rules directory.
+    fn engine_with(files: &[(&str, &str)]) -> (tempfile::TempDir, YaraEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(dir.path(), files);
+        let engine = YaraEngine::load_rules(dir.path()).unwrap();
+        (dir, engine)
+    }
+
+    /// A data directory with `yara/` and `yara-local/` holding `managed`
+    /// and `local`, loaded with the built-in rules.
+    fn data_dir_engine(managed: &[(&str, &str)], local: &[(&str, &str)]) -> (tempfile::TempDir, YaraEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        let (yara, yara_local) = (dir.path().join("yara"), dir.path().join("yara-local"));
+        std::fs::create_dir_all(&yara).unwrap();
+        std::fs::create_dir_all(&yara_local).unwrap();
+        write_files(&yara, managed);
+        write_files(&yara_local, local);
+        let engine = YaraEngine::load(&YaraRoots {
+            managed: Some(&yara),
+            local: Some(&yara_local),
+            embedded: EMBEDDED_RULE_FILES,
+            untrusted_data_dir: false,
+        })
+        .unwrap();
+        (dir, engine)
+    }
+
+    fn marker_rule(name: &str, marker: &str) -> String {
+        format!("rule {name} {{ strings: $m = \"{marker}\" condition: $m }}")
+    }
+
+    fn find<'a>(matches: &'a [YaraMatch], name: &str) -> &'a YaraMatch {
+        matches
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("no match {name}"))
+    }
 
     #[test]
     fn test_load_empty_dir() {
@@ -404,8 +957,6 @@ mod tests {
 
     #[test]
     fn test_load_with_yar_files() {
-        let dir = tempfile::tempdir().unwrap();
-
         let rule_content = r#"
 rule TestRule : tag1 tag2 {
     meta:
@@ -416,12 +967,12 @@ rule TestRule : tag1 tag2 {
         $s1
 }
 "#;
-        std::fs::write(dir.path().join("test.yar"), rule_content).unwrap();
-        std::fs::write(dir.path().join("another.yara"), rule_content).unwrap();
         // Non-YARA file should be ignored.
-        std::fs::write(dir.path().join("readme.txt"), "not a rule").unwrap();
-
-        let engine = YaraEngine::load_rules(dir.path()).unwrap();
+        let (_dir, engine) = engine_with(&[
+            ("test.yar", rule_content),
+            ("another.yara", rule_content),
+            ("readme.txt", "not a rule"),
+        ]);
         assert_eq!(engine.rule_count(), 2);
     }
 
@@ -429,14 +980,17 @@ rule TestRule : tag1 tag2 {
     fn test_scan_returns_empty_for_clean_data() {
         let dir = tempfile::tempdir().unwrap();
         let engine = YaraEngine::load_rules(dir.path()).unwrap();
-        let matches = engine.scan(b"some binary data");
-        assert!(matches.is_empty());
+        assert!(scan(&engine, b"some binary data").is_empty());
+        assert!(
+            engine
+                .scan(b"some binary data", &ScanLimits::default())
+                .tiers
+                .is_empty()
+        );
     }
 
     #[test]
     fn test_scan_detects_matching_rule() {
-        let dir = tempfile::tempdir().unwrap();
-
         let rule_content = r#"
 rule TestMalware : test {
     meta:
@@ -447,17 +1001,10 @@ rule TestMalware : test {
         $evil
 }
 "#;
-        std::fs::write(dir.path().join("test.yar"), rule_content).unwrap();
-
-        let engine = YaraEngine::load_rules(dir.path()).unwrap();
+        let (_dir, engine) = engine_with(&[("test.yar", rule_content)]);
         assert_eq!(engine.rule_count(), 1);
-
-        // Should NOT match clean data.
-        let matches = engine.scan(b"this is clean data");
-        assert!(matches.is_empty());
-
-        // Should match data containing the marker.
-        let matches = engine.scan(b"prefix EVIL_PAYLOAD_MARKER suffix");
+        assert!(scan(&engine, b"this is clean data").is_empty());
+        let matches = scan(&engine, b"prefix EVIL_PAYLOAD_MARKER suffix");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].name, "TestMalware");
         assert_eq!(matches[0].tags, vec!["test"]);
@@ -465,46 +1012,16 @@ rule TestMalware : test {
 
     #[test]
     fn test_bad_rule_skipped_gracefully() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Valid rule.
-        let good_rule = r#"
-rule GoodRule {
-    strings:
-        $s = "good"
-    condition:
-        $s
-}
-"#;
-        // Invalid YARA syntax.
-        let bad_rule = "this is not a valid yara rule {{{";
-
-        std::fs::write(dir.path().join("good.yar"), good_rule).unwrap();
-        std::fs::write(dir.path().join("bad.yar"), bad_rule).unwrap();
-
-        let engine = YaraEngine::load_rules(dir.path()).unwrap();
-        // Only the good rule should compile successfully.
+        let good_rule = "rule GoodRule { strings: $s = \"good\" condition: $s }";
+        let (_dir, engine) = engine_with(&[
+            ("good.yar", good_rule),
+            ("bad.yar", "this is not a valid yara rule {{{"),
+        ]);
         assert_eq!(engine.rule_count(), 1);
-
-        let matches = engine.scan(b"this contains good marker");
+        let matches = scan(&engine, b"this contains good marker");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].name, "GoodRule");
-    }
-
-    /// Load `files` (relative path, content) into a fresh rules directory.
-    fn engine_with(files: &[(&str, &str)]) -> (tempfile::TempDir, YaraEngine) {
-        let dir = tempfile::tempdir().unwrap();
-        for (rel, content) in files {
-            let path = dir.path().join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
-        }
-        let engine = YaraEngine::load_rules(dir.path()).unwrap();
-        (dir, engine)
-    }
-
-    fn marker_rule(name: &str, marker: &str) -> String {
-        format!("rule {name} {{ strings: $m = \"{marker}\" condition: $m }}")
+        assert_eq!(engine.load_report().failed_count, 1);
     }
 
     #[test]
@@ -530,7 +1047,7 @@ rule MetaRule {{
 "#
         );
         let (_dir, engine) = engine_with(&[("local.yar", &rule)]);
-        let matches = engine.scan(b"..META_MARKER_1..");
+        let matches = scan(&engine, b"..META_MARKER_1..");
         assert_eq!(matches.len(), 1);
         let meta = &matches[0].meta;
         let get = |k: &str| meta.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
@@ -540,14 +1057,11 @@ rule MetaRule {{
         assert_eq!(get("score"), Some(RuleMetaValue::Integer(70)));
         assert_eq!(get("confidence"), Some(RuleMetaValue::Float(0.5)));
         assert_eq!(get("malware"), Some(RuleMetaValue::Bool(true)));
-        // Not allow-listed.
         assert_eq!(get("author"), None);
-        // Byte string converted lossily.
         assert_eq!(
             get("category"),
             Some(RuleMetaValue::Text("abc\u{fffd}\u{fffd}def".into()))
         );
-        // Text cut at 256 characters.
         assert_eq!(
             get("description"),
             Some(RuleMetaValue::Text("x".repeat(MAX_META_TEXT_CHARS)))
@@ -557,13 +1071,10 @@ rule MetaRule {{
 
     #[test]
     fn meta_text_cut_respects_character_boundaries() {
-        // Multi-byte characters: cut by characters, never inside one.
         let s = "\u{e9}".repeat(300);
         assert_eq!(cut_text(&s).chars().count(), MAX_META_TEXT_CHARS);
         let bytes = "\u{1f600}".repeat(300).into_bytes();
-        let cut = cut_bytes(&bytes);
-        assert_eq!(cut, "\u{1f600}".repeat(MAX_META_TEXT_CHARS));
-        // Invalid bytes still give at most 256 characters.
+        assert_eq!(cut_bytes(&bytes), "\u{1f600}".repeat(MAX_META_TEXT_CHARS));
         assert_eq!(cut_bytes(&[0xff; 5000]).chars().count(), MAX_META_TEXT_CHARS);
         assert_eq!(cut_bytes(b""), "");
     }
@@ -580,13 +1091,13 @@ rule MetaRule {{
         ];
         let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
         let (_dir, engine) = engine_with(&refs);
-        let matches = engine.scan(b"SRC_MARK_A SRC_MARK_B SRC_MARK_C SRC_MARK_D SRC_MARK_E SRC_MARK_F");
+        let matches = scan(
+            &engine,
+            b"SRC_MARK_A SRC_MARK_B SRC_MARK_C SRC_MARK_D SRC_MARK_E SRC_MARK_F",
+        );
         let source_of_rule = |name: &str| {
-            matches
-                .iter()
-                .find(|m| m.name == name)
-                .map(|m| (m.source.clone(), m.file_stem.clone()))
-                .unwrap()
+            let m = find(&matches, name);
+            (m.source.clone(), m.file_stem.clone())
         };
         assert_eq!(source_of_rule("R_builtin"), ("builtin".into(), "a".into()));
         assert_eq!(source_of_rule("R_elastic"), ("elastic".into(), "y".into()));
@@ -610,7 +1121,6 @@ rule MetaRule {{
             source_of(Path::new(&format!("{}/x.yar", "a".repeat(65)))),
             SOURCE_UNATTRIBUTED
         );
-        // The reserved name cannot be a directory name.
         assert!(!is_valid_source_name(SOURCE_UNATTRIBUTED));
     }
 
@@ -626,8 +1136,6 @@ rule MetaRule {{
         ] {
             assert_eq!(source_of(Path::new(rel)), SOURCE_UNATTRIBUTED, "{rel:?}");
         }
-        // Valid controls keep their names: case is kept, nested directories
-        // take the first component, embedded directories are `builtin`.
         for (rel, source) in [
             ("t.yar", SOURCE_LOCAL),
             ("ESET/t.yar", "ESET"),
@@ -643,28 +1151,23 @@ rule MetaRule {{
             source_of(Path::new(&format!("{}/t.yar", "a".repeat(64)))),
             "a".repeat(64)
         );
-        // Not a plain relative path: never `local`.
         assert_eq!(source_of(Path::new("/t.yar")), SOURCE_UNATTRIBUTED);
         assert_eq!(source_of(Path::new("../t.yar")), SOURCE_UNATTRIBUTED);
-        // A directory name that is not UTF-8.
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
             let rel = Path::new(std::ffi::OsStr::from_bytes(b"\xffset/t.yar"));
             assert_eq!(source_of(rel), SOURCE_UNATTRIBUTED);
         }
-        // The defensive fallbacks are not `local` either.
-        let root = Path::new("/data/yara");
-        assert_eq!(source_under(root, Path::new("/data/yara/t.yar")), SOURCE_LOCAL);
-        assert_eq!(source_under(root, Path::new("/data/yara/eset/t.yar")), "eset");
-        assert_eq!(source_under(root, Path::new("/elsewhere/t.yar")), SOURCE_UNATTRIBUTED);
+        // A namespace no loaded file fed is not `local` either.
         let (_dir, engine) = engine_with(&[("eset/known.yar", &marker_rule("Known", "KNOWN_MARK"))]);
+        let set = engine.disk.as_ref().unwrap();
         assert_eq!(
-            engine.namespace_source("known"),
+            set.namespace_source("eset/known"),
             ("eset".to_string(), "known".to_string())
         );
         assert_eq!(
-            engine.namespace_source("unknown"),
+            set.namespace_source("unknown"),
             (SOURCE_UNATTRIBUTED.to_string(), "unknown".to_string())
         );
     }
@@ -680,11 +1183,8 @@ rule MetaRule {{
             ("good/ok.yar", &marker_rule("Ok", "OK_MARK")),
             ("malware/partial.yar", &content),
         ]);
-        let matches = engine.scan(b"PARTIAL_MARK OK_MARK");
-        let survivor = matches
-            .iter()
-            .find(|m| m.name == "Survivor")
-            .expect("partial rule kept");
+        let matches = scan(&engine, b"PARTIAL_MARK OK_MARK");
+        let survivor = find(&matches, "Survivor");
         assert_eq!(
             (survivor.source.as_str(), survivor.file_stem.as_str()),
             ("builtin", "partial")
@@ -692,78 +1192,486 @@ rule MetaRule {{
     }
 
     #[test]
-    fn mixed_namespace_is_warned_once_with_both_sources() {
-        let dir = tempfile::tempdir().unwrap();
-        for (rel, name) in [
-            ("eset/shared.yar", "A1"),
-            ("icewater/shared.yar", "A2"),
-            ("third/shared.yar", "A3"),
-        ] {
-            let path = dir.path().join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, marker_rule(name, &format!("MARK_{name}"))).unwrap();
-        }
-        let engine = YaraEngine::load_rules(dir.path()).unwrap();
-        let warnings = engine.namespace_warnings();
-        assert_eq!(warnings.len(), 1, "{warnings:#?}");
-        let w = &warnings[0];
-        assert!(w.contains("\"shared\""), "{w}");
-        // Walk order decides which source comes first; exactly two are named.
-        let named = ["\"eset\"", "\"icewater\"", "\"third\""]
-            .into_iter()
-            .filter(|s| w.contains(s))
-            .count();
-        assert_eq!(named, 2, "{w}");
-        assert!(w.contains("mixed") && w.contains("do not apply"), "{w}");
-
-        // A second load warns again (per load, not per process).
-        let again = YaraEngine::load_rules(dir.path()).unwrap();
-        assert_eq!(again.namespace_warnings().len(), 1);
-
-        // One source only: no warning.
-        let single = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(single.path().join("eset")).unwrap();
-        std::fs::write(single.path().join("eset/a.yar"), marker_rule("B1", "MARK_B1")).unwrap();
-        std::fs::write(single.path().join("eset/b.yar"), marker_rule("B2", "MARK_B2")).unwrap();
-        let engine = YaraEngine::load_rules(single.path()).unwrap();
-        assert_eq!(engine.namespace_warnings().len(), 0);
-    }
-
-    #[test]
     fn namespace_warning_is_decided_once_and_escaped() {
         let mut map = HashMap::new();
         let ns = "evil\u{1b}[31m";
-        assert_eq!(record_namespace_source(&mut map, ns, "eset".into()), None);
-        assert_eq!(record_namespace_source(&mut map, ns, "eset".into()), None);
-        let w = record_namespace_source(&mut map, ns, "icewater".into()).unwrap();
+        assert_eq!(record_namespace_source(&mut map, ns, "eset".into(), "s"), None);
+        assert_eq!(record_namespace_source(&mut map, ns, "eset".into(), "s"), None);
+        let w = record_namespace_source(&mut map, ns, "icewater".into(), "s").unwrap();
         assert!(!w.contains('\u{1b}'), "{w}");
         assert!(w.contains("\\u{1b}"), "{w}");
         assert!(w.contains("\"eset\"") && w.contains("\"icewater\""), "{w}");
-        // Already mixed: no second warning, whatever the next source is.
-        assert_eq!(record_namespace_source(&mut map, ns, "third".into()), None);
-        assert_eq!(record_namespace_source(&mut map, ns, "eset".into()), None);
+        assert_eq!(record_namespace_source(&mut map, ns, "third".into(), "s"), None);
+        assert_eq!(record_namespace_source(&mut map, ns, "eset".into(), "s"), None);
         assert_eq!(map.get(ns).map(|(s, _)| s.as_str()), Some(SOURCE_MIXED));
+        assert_eq!(map.get(ns).map(|(_, f)| f.as_str()), Some("s"));
+    }
+
+    // ---- P008 batch 2b (design 8.2) ---------------------------------------
+
+    #[test]
+    fn embedded_rules_load_without_files_on_disk() {
+        let engine = YaraEngine::load(&YaraRoots {
+            managed: None,
+            local: None,
+            embedded: EMBEDDED_RULE_FILES,
+            untrusted_data_dir: false,
+        })
+        .unwrap();
+        let eicar = find(&scan(&engine, EICAR), "EICAR_Test_File").clone();
+        assert_eq!(eicar.namespace, "builtin/test/eicar");
+        assert_eq!(eicar.source, SOURCE_BUILTIN);
+        assert_eq!(eicar.file_stem, "eicar");
+        assert_eq!(engine.load_report().embedded_files, 5);
     }
 
     #[test]
-    fn namespace_fed_by_two_sources_is_mixed() {
-        let files = [
-            ("eset/shared.yar", marker_rule("R_one", "NS_MARK_1")),
-            ("icewater/shared.yar", marker_rule("R_two", "NS_MARK_2")),
-            ("eset/alone.yar", marker_rule("R_three", "NS_MARK_3")),
-        ];
-        let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
-        let (_dir, engine) = engine_with(&refs);
-        assert_eq!(engine.rule_count(), 3);
-        let matches = engine.scan(b"NS_MARK_1 NS_MARK_2 NS_MARK_3");
-        assert_eq!(matches.len(), 3);
-        for m in &matches {
-            if m.namespace == "shared" {
-                assert_eq!(m.source, "mixed", "rule {}", m.name);
-                assert_eq!(m.file_stem, "shared");
-            } else {
-                assert_eq!(m.source, "eset");
-            }
+    fn every_embedded_rule_file_compiles() {
+        let engine = YaraEngine::load(&YaraRoots {
+            managed: None,
+            local: None,
+            embedded: EMBEDDED_RULE_FILES,
+            untrusted_data_dir: false,
+        })
+        .unwrap();
+        let report = engine.load_report();
+        assert_eq!(report.failed_files, Vec::new(), "embedded rule files failed");
+        assert_eq!(engine.rule_count(), EMBEDDED_RULE_FILES.len());
+        assert_eq!(report.compiled_files, 5);
+        assert!(report.compiled_rules >= 5, "{report:?}");
+    }
+
+    #[test]
+    fn namespace_is_relative_path() {
+        let (_dir, engine) = data_dir_engine(
+            &[("elastic/sub/Windows_X.yar", &marker_rule("R_e", "NS_MARK_E"))],
+            &[("mine/rules.yara", &marker_rule("R_l", "NS_MARK_L"))],
+        );
+        let matches = scan(&engine, b"NS_MARK_E NS_MARK_L");
+        assert_eq!(find(&matches, "R_e").namespace, "elastic/sub/Windows_X");
+        assert_eq!(find(&matches, "R_l").namespace, "local/mine/rules");
+    }
+
+    #[test]
+    fn same_stem_in_two_directories_both_load() {
+        let (_dir, engine) = data_dir_engine(
+            &[
+                ("eset/shared.yar", &marker_rule("Same_Name", "STEM_MARK_1")),
+                ("icewater/shared.yar", &marker_rule("Same_Name", "STEM_MARK_2")),
+            ],
+            &[],
+        );
+        let report = engine.load_report();
+        assert_eq!(report.failed_count, 0, "{:?}", report.failed_files);
+        assert_eq!(engine.namespace_warnings(), Vec::<String>::new());
+        let matches = scan(&engine, b"STEM_MARK_1 STEM_MARK_2");
+        let mut got: Vec<(String, String)> = matches
+            .iter()
+            .filter(|m| m.name == "Same_Name")
+            .map(|m| (m.namespace.clone(), m.source.clone()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("eset/shared".to_string(), "eset".to_string()),
+                ("icewater/shared".to_string(), "icewater".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn downloaded_copy_of_embedded_file_is_superseded() {
+        // A copy with a rule that is not in the embedded file: were the
+        // copy compiled, the rule would match.
+        let copy = format!(
+            "{}\n{}",
+            EMBEDDED_RULE_FILES[0].content,
+            marker_rule("Only_In_Copy", "SUPERSEDE_MARK")
+        );
+        let (_dir, engine) = data_dir_engine(&[("builtin/eicar.yar", &copy)], &[]);
+        assert_eq!(engine.load_report().superseded_files, ["builtin/eicar.yar"]);
+        assert!(scan(&engine, b"SUPERSEDE_MARK").is_empty());
+        // EICAR still detected, from the embedded set only.
+        let matches = scan(&engine, EICAR);
+        assert_eq!(matches.iter().filter(|m| m.name == "EICAR_Test_File").count(), 1);
+        assert_eq!(find(&matches, "EICAR_Test_File").namespace, "builtin/test/eicar");
+    }
+
+    #[test]
+    fn downloaded_builtin_extra_file_loads() {
+        let (_dir, engine) = data_dir_engine(
+            &[
+                (
+                    "builtin/macos/macos_malware.yar",
+                    &marker_rule("Extra_Mac", "EXTRA_MARK_1"),
+                ),
+                ("builtin/upx.yar", &marker_rule("Extra_Upx", "EXTRA_MARK_2")),
+            ],
+            &[],
+        );
+        assert_eq!(engine.load_report().superseded_files, Vec::<String>::new());
+        let matches = scan(&engine, b"EXTRA_MARK_1 EXTRA_MARK_2");
+        assert_eq!(find(&matches, "Extra_Mac").source, SOURCE_BUILTIN);
+        assert_eq!(find(&matches, "Extra_Mac").namespace, "builtin/macos/macos_malware");
+        assert_eq!(find(&matches, "Extra_Upx").source, SOURCE_BUILTIN);
+    }
+
+    #[test]
+    fn file_with_superseded_stem_elsewhere_loads() {
+        let (_dir, engine) = data_dir_engine(
+            &[
+                (
+                    "builtin/macos/ransomware.yar",
+                    &marker_rule("Mac_Ransom", "STEM_ELSEWHERE_1"),
+                ),
+                ("elastic/eicar.yar", &marker_rule("Elastic_Eicar", "STEM_ELSEWHERE_2")),
+            ],
+            &[],
+        );
+        assert_eq!(engine.load_report().superseded_files, Vec::<String>::new());
+        let matches = scan(&engine, b"STEM_ELSEWHERE_1 STEM_ELSEWHERE_2");
+        assert_eq!(find(&matches, "Mac_Ransom").namespace, "builtin/macos/ransomware");
+        assert_eq!(find(&matches, "Elastic_Eicar").namespace, "elastic/eicar");
+    }
+
+    #[test]
+    fn legacy_copies_are_ignored() {
+        let legacy: Vec<(&str, &str)> = EMBEDDED_RULE_FILES.iter().map(|f| (f.rel_path, f.content)).collect();
+        let (_dir, engine) = data_dir_engine(&legacy, &[]);
+        let report = engine.load_report();
+        let mut ignored = report.legacy_files_ignored.clone();
+        ignored.sort();
+        let mut expected: Vec<String> = EMBEDDED_RULE_FILES.iter().map(|f| f.rel_path.to_string()).collect();
+        expected.sort();
+        assert_eq!(ignored, expected);
+        assert_eq!(report.legacy_files_modified, 0);
+        assert_eq!(report.failed_count, 0, "{:?}", report.failed_files);
+        // Only the embedded set compiled; no duplicate EICAR match.
+        assert_eq!(engine.rule_count(), 5);
+        assert!(engine.disk.is_none());
+        let matches = scan(&engine, EICAR);
+        assert_eq!(matches.iter().filter(|m| m.name == "EICAR_Test_File").count(), 1);
+    }
+
+    #[test]
+    fn legacy_path_rule_does_not_apply_to_yara_local() {
+        let (_dir, engine) = data_dir_engine(&[], &[("test/eicar.yar", &marker_rule("Local_Test", "LOCAL_LEGACY"))]);
+        assert_eq!(engine.load_report().legacy_files_ignored, Vec::<String>::new());
+        let matches = scan(&engine, b"LOCAL_LEGACY");
+        assert_eq!(find(&matches, "Local_Test").namespace, "local/test/eicar");
+        assert_eq!(find(&matches, "Local_Test").source, SOURCE_LOCAL);
+    }
+
+    #[test]
+    fn modified_legacy_copy_is_ignored_and_reported() {
+        let (_dir, engine) = data_dir_engine(
+            &[
+                ("malware/ransomware.yar", &marker_rule("Edited", "EDITED_LEGACY")),
+                ("test/eicar.yar", EMBEDDED_RULE_FILES[0].content),
+            ],
+            &[],
+        );
+        let report = engine.load_report();
+        assert_eq!(report.legacy_files_ignored.len(), 2);
+        assert_eq!(report.legacy_files_modified, 1);
+        assert!(scan(&engine, b"EDITED_LEGACY").is_empty());
+    }
+
+    #[test]
+    fn duplicate_rule_identity_keeps_builtin_match() {
+        // A downloaded rule with the built-in identity (source builtin,
+        // EICAR_Test_File) but other metadata.
+        let forged = r#"
+rule EICAR_Test_File {
+    meta:
+        severity = "info"
+        description = "downloaded copy"
+    strings:
+        $e = "EICAR-STANDARD-ANTIVIRUS-TEST-FILE"
+    condition:
+        $e
+}
+"#;
+        let (_dir, engine) = data_dir_engine(&[("builtin/other/eicar_copy.yar", forged)], &[]);
+        let full = engine.scan(EICAR, &ScanLimits::default());
+        // Both sets matched...
+        assert!(
+            full.tiers[1].matches.iter().any(|m| m.name == "EICAR_Test_File"),
+            "{:?}",
+            full.tiers
+        );
+        // ...and the built-in match is the one reported, once.
+        let matches = full.matches();
+        let eicar: Vec<_> = matches.iter().filter(|m| m.name == "EICAR_Test_File").collect();
+        assert_eq!(eicar.len(), 1);
+        assert_eq!(eicar[0].namespace, "builtin/test/eicar");
+        assert!(
+            eicar[0]
+                .meta
+                .contains(&("severity".to_string(), RuleMetaValue::Text("test".into()))),
+            "{:?}",
+            eicar[0].meta
+        );
+        // A disk rule with another source is not deduplicated.
+        let (_dir, engine) = data_dir_engine(&[("elastic/eicar.yar", forged)], &[]);
+        let names: Vec<_> = scan(&engine, EICAR)
+            .into_iter()
+            .filter(|m| m.name == "EICAR_Test_File")
+            .map(|m| m.source)
+            .collect();
+        assert_eq!(names, ["builtin", "elastic"]);
+    }
+
+    #[test]
+    fn include_statements_are_rejected() {
+        // An include by absolute path: with includes enabled it would pull
+        // the target's text into the includer's namespace.
+        let target_dir = tempfile::tempdir().unwrap();
+        let target = target_dir.path().join("target.yar");
+        std::fs::write(&target, marker_rule("Included_Target", "INCLUDE_MARK")).unwrap();
+        let includer = format!(
+            "include \"{}\"\n{}",
+            target.display().to_string().replace('\\', "/"),
+            marker_rule("Includer", "INCLUDER_MARK")
+        );
+        let (_dir, engine) = data_dir_engine(&[("inc/includer.yar", &includer)], &[]);
+        let report = engine.load_report();
+        assert_eq!(report.failed_count, 1, "{report:?}");
+        assert_eq!(report.failed_files[0].path, "yara/inc/includer.yar");
+        assert!(
+            report.failed_files[0].error.contains("include statements not allowed"),
+            "{report:?}"
+        );
+        assert!(
+            scan(&engine, b"INCLUDE_MARK")
+                .iter()
+                .all(|m| m.name != "Included_Target"),
+            "included text was compiled"
+        );
+    }
+
+    #[test]
+    fn index_only_file_is_skipped_not_failed() {
+        let (_dir, engine) = data_dir_engine(
+            &[
+                ("yara-rules/a.yar", &marker_rule("A", "INDEX_MARK")),
+                ("yara-rules/all_index.yar", "include \"./a.yar\"\ninclude \"./b.yar\"\n"),
+            ],
+            &[],
+        );
+        let report = engine.load_report();
+        assert_eq!(report.index_files_skipped, 1);
+        assert_eq!(report.failed_count, 0, "{report:?}");
+        assert_eq!(scan(&engine, b"INDEX_MARK").len(), 1);
+    }
+
+    #[test]
+    fn load_report_lists_failed_files_with_first_error_line() {
+        let broken = "rule Broken { strings: $a = \"x\" $b = \"y\" condition: $a }";
+        let mut files: Vec<(String, String)> = (0..105)
+            .map(|i| (format!("bad/f{i:03}.yar"), broken.to_string()))
+            .collect();
+        files.push(("bad/\u{1b}[31mevil.yar".to_string(), broken.to_string()));
+        let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+        let (_dir, engine) = data_dir_engine(&refs, &[]);
+        let report = engine.load_report();
+        assert_eq!(report.failed_count, 106);
+        assert_eq!(report.failed_files.len(), MAX_FAILED_FILES);
+        let first = &report.failed_files[0];
+        assert!(first.path.starts_with("yara/bad/"), "{first:?}");
+        assert!(!first.error.contains('\n'), "{first:?}");
+        assert!(first.error.chars().count() <= MAX_FAILED_ERROR_CHARS);
+        assert!(first.error.contains("unused"), "{first:?}");
+        for f in &report.failed_files {
+            assert!(!f.path.chars().any(char::is_control), "{f:?}");
+            assert!(!f.error.chars().any(char::is_control), "{f:?}");
         }
+        assert_eq!(
+            first_error_line(&format!("e\u{7}rr {}\nsecond line", "y".repeat(400)))
+                .chars()
+                .count(),
+            MAX_FAILED_ERROR_CHARS
+        );
+    }
+
+    #[test]
+    fn local_root_rules_have_source_local() {
+        let (_dir, engine) = data_dir_engine(
+            &[],
+            &[
+                ("top.yar", &marker_rule("L_top", "LOCAL_MARK_1")),
+                ("eset/nested.yar", &marker_rule("L_nested", "LOCAL_MARK_2")),
+            ],
+        );
+        let matches = scan(&engine, b"LOCAL_MARK_1 LOCAL_MARK_2");
+        for name in ["L_top", "L_nested"] {
+            assert_eq!(find(&matches, name).source, SOURCE_LOCAL, "{name}");
+        }
+        assert_eq!(find(&matches, "L_nested").namespace, "local/eset/nested");
+    }
+
+    #[test]
+    fn missing_roots_still_load_embedded() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = YaraEngine::load(&YaraRoots {
+            managed: Some(&dir.path().join("yara")),
+            local: Some(&dir.path().join("yara-local")),
+            embedded: EMBEDDED_RULE_FILES,
+            untrusted_data_dir: false,
+        })
+        .unwrap();
+        assert_eq!(engine.rule_count(), 5);
+        assert_eq!(engine.load_report().failed_count, 0);
+        assert!(!scan(&engine, EICAR).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rule_files_below_untrusted_dir_are_skipped_and_counted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, _) = data_dir_engine(&[], &[]);
+        let yara = dir.path().join("yara");
+        write_files(
+            &yara,
+            &[
+                ("open/x.yar", &marker_rule("Below_Open", "UNTRUSTED_MARK_1")),
+                ("open/deeper/y.yar", &marker_rule("Below_Open_Deep", "UNTRUSTED_MARK_2")),
+                ("closed/z.yar", &marker_rule("Below_Closed", "UNTRUSTED_MARK_3")),
+            ],
+        );
+        std::fs::set_permissions(yara.join("open"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let engine = YaraEngine::load(&YaraRoots {
+            managed: Some(&yara),
+            local: None,
+            embedded: &[],
+            untrusted_data_dir: false,
+        })
+        .unwrap();
+        let report = engine.load_report();
+        assert_eq!(report.untrusted_dirs_skipped, 1);
+        let names: Vec<String> = scan(&engine, b"UNTRUSTED_MARK_1 UNTRUSTED_MARK_2 UNTRUSTED_MARK_3")
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(names, ["Below_Closed"]);
+        // A rule root that is itself writable by others loads nothing.
+        std::fs::set_permissions(&yara, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let engine = YaraEngine::load_rules(&yara).unwrap();
+        assert_eq!(engine.rule_count(), 0);
+        assert_eq!(engine.load_report().untrusted_dirs_skipped, 1);
+    }
+
+    #[test]
+    fn untrusted_data_dir_loads_builtin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yara, yara_local) = (dir.path().join("yara"), dir.path().join("yara-local"));
+        write_files(&yara, &[("elastic/a.yar", &marker_rule("Disk_Rule", "UNTRUSTED_DD_1"))]);
+        write_files(&yara_local, &[("b.yar", &marker_rule("Local_Rule", "UNTRUSTED_DD_2"))]);
+        // Even when roots are passed, an untrusted data directory loads
+        // only the built-in set.
+        let engine = YaraEngine::load(&YaraRoots {
+            managed: Some(&yara),
+            local: Some(&yara_local),
+            embedded: EMBEDDED_RULE_FILES,
+            untrusted_data_dir: true,
+        })
+        .unwrap();
+        let report = engine.load_report();
+        assert!(report.untrusted_data_dir);
+        assert_eq!(report.compiled_files, 5);
+        assert!(engine.disk.is_none());
+        assert!(scan(&engine, b"UNTRUSTED_DD_1 UNTRUSTED_DD_2").is_empty());
+        assert!(!scan(&engine, EICAR).is_empty());
+    }
+
+    #[test]
+    fn definition_digests_recorded_for_compiled_rules() {
+        let rule = marker_rule("Digest_Rule", "DIGEST_MARK");
+        let (dir, engine) = data_dir_engine(&[("elastic/d.yar", &rule)], &[("d.yar", &rule)]);
+        let parsed = parse_rule_source(rule.as_bytes());
+        let expected = parsed.definitions[0].digest;
+        assert_eq!(
+            engine.rule_definition_digest("elastic", "elastic/d", "Digest_Rule"),
+            Some(expected)
+        );
+        assert_eq!(
+            engine.rule_definition_digest("local", "local/d", "Digest_Rule"),
+            Some(expected)
+        );
+        assert_eq!(
+            engine.rule_definition_digest("elastic", "elastic/x", "Digest_Rule"),
+            None
+        );
+        // Built-in rules have digests too.
+        assert!(
+            engine
+                .rule_definition_digest(SOURCE_BUILTIN, "builtin/test/eicar", "EICAR_Test_File")
+                .is_some()
+        );
+        // Identity of the compiled file, as the descriptor read saw it.
+        let meta = std::fs::metadata(dir.path().join("yara/elastic/d.yar")).unwrap();
+        assert!(engine.compiled_file_by_identity(&FileIdentity::of(&meta)));
+        let other = std::fs::metadata(dir.path()).unwrap();
+        assert!(!engine.compiled_file_by_identity(&FileIdentity::of(&other)));
+    }
+
+    #[test]
+    fn compiled_file_by_sha256_returns_namespaced_identities() {
+        // Audit N1: the fast path is bound to source, namespace and rule.
+        let rule = marker_rule("Linux_Reverse_Shell", "N1_MARK");
+        let (_dir, engine) = data_dir_engine(&[], &[("x.yar", &rule)]);
+        let sha: [u8; 32] = Sha256::digest(rule.as_bytes()).into();
+        let ids = engine.compiled_file_by_sha256(&sha).unwrap();
+        assert_eq!(
+            ids,
+            [RuleIdentity {
+                source: SOURCE_LOCAL.to_string(),
+                namespace: "local/x".to_string(),
+                rule: "Linux_Reverse_Shell".to_string(),
+            }]
+        );
+        let embedded_sha: [u8; 32] = Sha256::digest(EMBEDDED_RULE_FILES[0].content.as_bytes()).into();
+        let builtin = engine.compiled_file_by_sha256(&embedded_sha).unwrap();
+        assert!(
+            builtin
+                .iter()
+                .all(|id| id.source == SOURCE_BUILTIN && id.namespace == "builtin/test/eicar")
+        );
+        assert!(engine.compiled_file_by_sha256(&[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn two_rule_sets_scan_in_tier_order() {
+        let (_dir, engine) = data_dir_engine(&[("elastic/t.yar", &marker_rule("Disk_Tier", "TIER_MARK"))], &[]);
+        let mut data = EICAR.to_vec();
+        data.extend_from_slice(b" TIER_MARK");
+        let result = engine.scan(&data, &ScanLimits::default());
+        let tiers: Vec<RuleTier> = result.tiers.iter().map(|t| t.tier).collect();
+        assert_eq!(tiers, [RuleTier::Builtin, RuleTier::Disk]);
+        assert!(result.tiers.iter().all(|t| t.status == YaraScanStatus::Complete));
+        assert!(result.tiers[0].matches.iter().any(|m| m.name == "EICAR_Test_File"));
+        assert!(result.tiers[0].matches.iter().all(|m| m.source == SOURCE_BUILTIN));
+        assert_eq!(result.tiers[1].matches.len(), 1);
+        let names: Vec<String> = result.matches().into_iter().map(|m| m.name).collect();
+        assert_eq!(names.last().map(String::as_str), Some("Disk_Tier"));
+    }
+
+    #[test]
+    fn scan_limit_reports_timed_out_tier() {
+        // The slow regex shape of design 2.1, on inert repeated text.
+        let slow = r"rule Slow { strings: $r = /echo\s[^\n]{0,120}>\s*[^\s]*release_agent/ condition: $r }";
+        let (_dir, engine) = engine_with(&[("slow.yar", slow)]);
+        let data = b">release_agent".repeat(256 * 1024 / 14);
+        let start = std::time::Instant::now();
+        let limits = ScanLimits {
+            builtin: None,
+            disk: Some(Duration::from_secs(1)),
+        };
+        let result = engine.scan(&data, &limits);
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+        assert_eq!(result.tiers.len(), 1);
+        assert_eq!(result.tiers[0].status, YaraScanStatus::TimedOut { limit_secs: 1 });
+        assert!(result.tiers[0].matches.is_empty());
     }
 }

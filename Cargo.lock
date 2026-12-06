@@ -4074,7 +4074,9 @@ dependencies = [
  "flate2",
  "heed",
  "md-5 0.10.6",
+ "prx-sd-safefs",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -4082,6 +4084,7 @@ dependencies = [
  "tracing",
  "walkdir",
  "yara-x",
+ "yara-x-parser",
 ]
 
 [[package]]

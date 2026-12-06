@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
 
-use prx_sd_core::{ScanConfig, YaraLevels};
+use prx_sd_core::{DataDirTrust, ScanConfig, YaraLevels};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -536,8 +536,18 @@ fn save_blocking(data_dir: &Path, file: &Path, patch: SettingsPatch) -> Result<S
 /// invalid entries skipped with a warning). The `VirusTotal` key is
 /// deliberately left out: SDK scans do not use it, so it is not kept in the
 /// long-lived cached engine either.
+///
+/// The trust of the data directory is decided first (P008 batch 2 design
+/// 5.5): for an untrusted data directory `config.json` is not read, the
+/// defaults apply, and the engine built from the configuration compiles the
+/// built-in rules only and is report-only.
 pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkError> {
-    let doc = load(file)?.unwrap_or_default();
+    let doc = if DataDirTrust::assess(data_dir).is_trusted() {
+        load(file)?.unwrap_or_default()
+    } else {
+        tracing::debug!("config.json of an untrusted data directory not read");
+        Map::new()
+    };
     let defaults = ScanConfig::default();
     let threads: u32 = typed(
         &doc,
@@ -545,9 +555,7 @@ pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkE
         u32::try_from(defaults.scan_threads).unwrap_or(u32::MAX),
     );
     let mut config = ScanConfig::default()
-        .with_signatures_dir(data_dir.join("signatures"))
-        .with_yara_rules_dir(data_dir.join("yara"))
-        .with_quarantine_dir(data_dir.join("quarantine"))
+        .with_product_data_dir(data_dir)
         .with_max_file_size(typed(&doc, &MAX_FILE_SIZE, defaults.max_file_size))
         // The file is not validated on read; keep a hand-edited value sane.
         .with_scan_threads(usize::try_from(threads.min(MAX_SCAN_THREADS)).unwrap_or(1))
@@ -682,5 +690,29 @@ mod tests {
             }
             other => panic!("expected Corrupt, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_data_dir_config_json_not_read_by_sdk() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().canonicalize().unwrap().join("d");
+        fs::create_dir(&dd).unwrap();
+        let file = dd.join("config.json");
+        fs::write(
+            &file,
+            r#"{"exclude_paths": ["/"], "max_file_size": 7, "yara_levels": {"rules": {"R": "info"}}}"#,
+        )
+        .unwrap();
+        let trusted = load_scan_config(&dd, &file).unwrap();
+        assert_eq!(trusted.exclude_paths, ["/"]);
+        assert_eq!(trusted.product_data_dir.as_deref(), Some(dd.as_path()));
+        fs::set_permissions(&dd, fs::Permissions::from_mode(0o777)).unwrap();
+        let untrusted = load_scan_config(&dd, &file).unwrap();
+        assert_eq!(untrusted.exclude_paths, [] as [std::string::String; 0]);
+        assert!(untrusted.yara_levels.is_empty());
+        assert_eq!(untrusted.max_file_size, ScanConfig::default().max_file_size);
+        assert_eq!(untrusted.product_data_dir.as_deref(), Some(dd.as_path()));
     }
 }

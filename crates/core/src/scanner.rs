@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use prx_sd_safefs::FileStamp;
+use prx_sd_signatures::{ScanLimits, YaraScanStatus};
 use rayon::prelude::*;
 use tracing::{debug, error, warn};
 use walkdir::WalkDir;
@@ -201,6 +202,7 @@ impl ScanEngine {
         }
 
         result.file_stamp = file_stamp;
+        result.report_only = self.report_only();
         Ok(result)
     }
 
@@ -378,8 +380,17 @@ impl ScanEngine {
         Ok(result)
     }
 
-    /// Core scanning logic shared by all entry points.
+    /// Core scanning logic shared by all entry points: the detection layers,
+    /// then the report-only mark of an engine whose data directory is not
+    /// trusted (P008 batch 2 design 5.5).
     fn scan_data_inner(&self, data: &[u8], path: &Path, start: &Instant) -> Result<ScanResult> {
+        let mut result = self.scan_layers(data, path, start)?;
+        result.report_only = self.report_only();
+        Ok(result)
+    }
+
+    /// The detection layers: hash, YARA, heuristics.
+    fn scan_layers(&self, data: &[u8], path: &Path, start: &Instant) -> Result<ScanResult> {
         let mut sub_results: Vec<ScanResult> = Vec::with_capacity(3);
 
         // -- 1. Hash lookup (fast path) -------------------------------------------
@@ -417,7 +428,11 @@ impl ScanEngine {
         let mut observations: Option<(Vec<String>, Vec<Detection>)> = None;
         {
             let yara_start = Instant::now();
-            let matches = self.yara.scan(data);
+            let scan = self.yara.scan(data, &ScanLimits::default());
+            for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
+                warn!(path = %path.display(), tier = ?tier.tier, status = ?tier.status, "YARA rule set scan incomplete");
+            }
+            let matches = scan.matches();
             if !matches.is_empty() {
                 let outcome = yara_levels::classify_matches(&self.level_policy, &matches);
                 match outcome.threat_name {
@@ -1058,7 +1073,7 @@ mod tests {
         assert_eq!(d.severity, Severity::Info);
         assert_eq!(d.level_source, LevelSource::RuleSeverity);
         assert_eq!(d.source.as_deref(), Some("builtin"));
-        assert_eq!(d.namespace.as_deref(), Some("levels"));
+        assert_eq!(d.namespace.as_deref(), Some("packer/levels"));
         assert!(!d.capped);
     }
 

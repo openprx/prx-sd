@@ -31,7 +31,7 @@ mod rule_source;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use prx_sd_signatures::YaraEngine;
+use prx_sd_signatures::{ScanLimits, YaraEngine};
 use rule_source::{Kind, builtin_rule_files, builtin_yara_dir, parse_rules, regex_literals, text_bytes};
 
 /// Size of each per-literal buffer.
@@ -200,7 +200,7 @@ fn generic_adversarial_buffers_scan_in_bounded_time() {
     let mut failures = Vec::new();
     for (name, data) in &buffers {
         let t = Instant::now();
-        let _ = all.scan(data);
+        let _ = all.scan(data, &ScanLimits::default());
         let secs = t.elapsed().as_secs_f64();
         println!("{name}: {secs:.3}s");
         if secs > BOUND.as_secs_f64() {
@@ -284,7 +284,7 @@ fn per_regex_cost_report() {
         let secs = (0..5)
             .map(|_| {
                 let t = Instant::now();
-                let _ = all.scan(&data);
+                let _ = all.scan(&data, &ScanLimits::default());
                 t.elapsed().as_secs_f64()
             })
             .fold(f64::INFINITY, f64::min);
