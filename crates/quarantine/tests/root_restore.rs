@@ -159,6 +159,72 @@ fn root_restore_from_user_owned_vault_refuses_original() {
         .unwrap();
 }
 
+/// Rewrite the recorded original path of `id`, as the vault's owner could.
+fn forge_original(vault_dir: &Path, id: QuarantineId, original: &Path) {
+    let meta = vault_dir.join("meta").join(format!("{id}.json"));
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    value["original_path"] = serde_json::Value::String(original.to_str().unwrap().to_string());
+    fs::write(&meta, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+/// Give the vault, its metadata directory and their files to `uid`.
+fn hand_vault_to(vault_dir: &Path, uid: u32) {
+    for entry in [vault_dir.to_path_buf(), vault_dir.join("meta")] {
+        for e in fs::read_dir(&entry).unwrap() {
+            chown(e.unwrap().path(), Some(uid), Some(uid)).unwrap();
+        }
+        chown(&entry, Some(uid), Some(uid)).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs root"]
+fn root_restore_forged_original_from_user_owned_vault_is_only_untrusted_vault() {
+    // Audit 1e-3 M-1: the forged path is never walked, so the refusal is
+    // `UntrustedVault` whatever the path runs through, and its text names
+    // neither the path nor a link target.
+    let f = fixture();
+    let id = add(&f, &f.base.join("orig").join("s.txt"), 0o644);
+    let real = f.base.join("real-target");
+    dir(&real, NOBODY, 0o755);
+    let u = f.base.join("u");
+    dir(&u, NOBODY, 0o755);
+    std::os::unix::fs::symlink(&real, u.join("l")).unwrap();
+    std::os::unix::fs::lchown(u.join("l"), Some(NOBODY), Some(NOBODY)).unwrap();
+    let file = f.base.join("plain-file");
+    fs::write(&file, b"x").unwrap();
+    let vault_dir = f.vault.vault_dir().to_path_buf();
+    let forged = [
+        u.join("l").join("s.txt"),
+        file.join("s.txt"),
+        PathBuf::from("/etc/forged-by-owner"),
+    ];
+    for original in &forged {
+        forge_original(&vault_dir, id, original);
+        hand_vault_to(&vault_dir, NOBODY);
+        let vault = Quarantine::new(vault_dir.clone()).unwrap();
+        let err = vault
+            .restore_with_options(id, RestoreTo::Original, RestoreOptions::new().overwrite(true))
+            .unwrap_err();
+        let reason = err.downcast_ref::<RestoreDenied>().cloned();
+        assert_eq!(
+            reason,
+            Some(RestoreDenied::UntrustedVault {
+                path: vault_dir.clone()
+            }),
+            "{}",
+            original.display()
+        );
+        let text = format!("{err:#}");
+        for needle in ["s.txt", "real-target", "plain-file", "forged-by-owner", "/u/l"] {
+            assert!(!text.contains(needle), "{needle} in {text}");
+        }
+        // Back to root for the next forgery.
+        hand_vault_to(&vault_dir, 0);
+    }
+    assert!(!real.join("s.txt").exists());
+}
+
 #[test]
 #[ignore = "needs root"]
 fn root_restore_original_into_squatted_dir_needs_confirmation() {

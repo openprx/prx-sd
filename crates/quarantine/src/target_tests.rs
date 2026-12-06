@@ -1505,6 +1505,69 @@ fn root_policy_refuses_original_from_untrusted_vault() {
 }
 
 #[test]
+fn resolve_applies_untrusted_vault_before_reading_the_original_path() {
+    // Audit 1e-3 M-1: as root, a forged original path from a vault that is
+    // not root's gives `UntrustedVault` and nothing else, whatever it runs
+    // through. `euid` 0 is injected; the walk would refuse each of these
+    // paths with a refusal that names it.
+    let f = fixture();
+    let real = f.base.join("real-target-m1");
+    fs::create_dir(&real).unwrap();
+    // A directory owned by this (non-root) user is not trusted for root.
+    let user_dir = f.base.join("u-m1");
+    fs::create_dir(&user_dir).unwrap();
+    symlink(&real, user_dir.join("l")).unwrap();
+    let file = f.base.join("file-m1");
+    fs::write(&file, b"x").unwrap();
+    let forged = [
+        user_dir.join("l").join("s.txt"),
+        file.join("s.txt"),
+        PathBuf::from("/etc/forged-m1"),
+        f.shared.join("missing-m1").join("s.txt"),
+        PathBuf::from("relative-m1/s.txt"),
+        PathBuf::from("/tmp/a/../forged-m1"),
+    ];
+    for to in &forged {
+        let req = Request {
+            euid: 0,
+            deny: deny_list(),
+            options: RestoreOptions::new().overwrite(true),
+            original: true,
+            vault_trusted: false,
+            vault_path: Path::new(VAULT),
+            record: Some(record(1000, 1000, 0o644)),
+        };
+        let err = resolve(to, &req).unwrap_err();
+        let reason = err.downcast_ref::<RestoreDenied>().cloned();
+        assert_eq!(
+            reason,
+            Some(RestoreDenied::UntrustedVault {
+                path: PathBuf::from(VAULT)
+            }),
+            "{}",
+            to.display()
+        );
+        let text = format!("{err:#}");
+        assert!(!text.contains("m1"), "{text}");
+        assert!(!text.contains("real-target"), "{text}");
+        // The same request from root's own vault reaches the path.
+        let trusted = Request {
+            vault_trusted: true,
+            ..req
+        };
+        assert!(
+            !matches!(
+                resolve(to, &trusted).map_err(|e| e.downcast_ref::<RestoreDenied>().cloned()),
+                Err(Some(RestoreDenied::UntrustedVault { .. }))
+            ),
+            "{}",
+            to.display()
+        );
+    }
+    assert!(!real.join("s.txt").exists());
+}
+
+#[test]
 fn root_policy_allows_explicit_path_from_untrusted_vault() {
     let d = dir_info(1000, 1000, 0o755, true);
     let plan = policy(

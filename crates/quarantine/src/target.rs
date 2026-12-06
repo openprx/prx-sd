@@ -480,6 +480,21 @@ pub struct PolicyInput<'a> {
     pub options: &'a RestoreOptions,
 }
 
+/// Rule 1 of the root policy (design 4.3): running as root, the recorded
+/// original path from a vault that is not root's is refused with
+/// [`RestoreDenied::UntrustedVault`], which names only the vault. It depends
+/// on the request type and the vault's trust alone, so [`resolve`] applies it
+/// before anything reads or walks that path (audit 1e-3 M-1).
+#[cfg(unix)]
+pub fn untrusted_vault(euid: u32, original: bool, vault_trusted: bool, vault_path: &Path) -> Result<(), RestoreDenied> {
+    if euid == 0 && original && !vault_trusted {
+        return Err(RestoreDenied::UntrustedVault {
+            path: vault_path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
 /// The root policy of design 4.3 and the owner plan of 4.2.
 ///
 /// Non-root: no owner change, directories owned by the caller. Root:
@@ -499,11 +514,8 @@ pub fn plan_owner(input: &PolicyInput<'_>) -> Result<OwnerPlan, RestoreDenied> {
             chown: None,
         });
     }
-    if input.original && !input.vault_trusted {
-        return Err(RestoreDenied::UntrustedVault {
-            path: input.vault_path.to_path_buf(),
-        });
-    }
+    // Second guard: `resolve` has already applied rule 1 before the walk.
+    untrusted_vault(euid, input.original, input.vault_trusted, input.vault_path)?;
     let d = input.deepest;
     let (dev, ino) = (d.id.dev, d.id.ino);
     let sticky_world_writable = d.mode & 0o1002 == 0o1002;
@@ -637,6 +649,9 @@ fn target_is_link(dir: &Dir, dir_path: &Path, name: &OsStr, euid: u32) -> Restor
 /// anything; apply the deny list and the root policy.
 #[cfg(unix)]
 pub fn resolve<'a>(to: &Path, req: &Request<'a>) -> Result<ResolvedTarget<'a>> {
+    // Rule 1 first: a forged original path is neither checked, matched
+    // against the deny list nor walked, so no refusal can name it.
+    untrusted_vault(req.euid, req.original, req.vault_trusted, req.vault_path).map_err(denied)?;
     if to.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(denied(RestoreDenied::ParentDirComponent { path: to.to_path_buf() }));
     }
