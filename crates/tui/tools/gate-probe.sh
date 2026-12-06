@@ -78,10 +78,12 @@ awk -v probe_file="$probe_file" -v config="$config" '
                 else other = other " " fk[j] ":" fp[j]
             }
             probed[pk[i] " " pp[i]] = 1
-            if (!((pk[i] " " pp[i]) in entry)) { printf "UNKNOWN  %-36s expects %s %s, not in %s\n", name[i], pk[i], pp[i], config; bad = 1 }
-            else if (hit == 0) { printf "MISSED   %-36s expects %s %s\n", name[i], pk[i], pp[i]; bad = 1 }
-            else if (other != "") { printf "MIXED    %-36s expects %s %s, also:%s\n", name[i], pk[i], pp[i], other; bad = 1 }
-            else printf "caught   %-36s %s %s\n", name[i], pk[i], pp[i]
+            ok = 1
+            if (!((pk[i] " " pp[i]) in entry)) { printf "UNKNOWN  %-36s expects %s %s, not in %s\n", name[i], pk[i], pp[i], config; ok = 0 }
+            if (hit == 0) { printf "MISSED   %-36s expects %s %s\n", name[i], pk[i], pp[i]; ok = 0 }
+            if (other != "") { printf "MIXED    %-36s expects %s %s, also:%s\n", name[i], pk[i], pp[i], other; ok = 0 }
+            if (ok) printf "caught   %-36s %s %s\n", name[i], pk[i], pp[i]
+            else bad = 1
         }
         for (j = 1; j <= n; j++) if (!(j in used)) { printf "STRAY    line %d: %s %s outside any probe\n", fl[j], fk[j], fp[j]; bad = 1 }
         for (i = 1; i <= e; i++) {
