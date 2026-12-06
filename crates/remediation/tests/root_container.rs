@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -193,80 +193,137 @@ async fn root_persistence_cleanup_reports_and_changes_nothing() {
     let _ = std::fs::remove_file(victim_profile);
 }
 
-#[test]
-#[ignore = "root only: run in the isolated Linux container"]
-fn root_restore_ignores_planted_tmp_rules() {
-    if !in_root_container() {
-        return;
-    }
+/// The fixed `/tmp` names the old isolation and restore wrote and read.
+const OLD_TMP_RULES: [&str; 3] = [
+    "/tmp/prx-sd-iptables-backup.rules",
+    "/tmp/prx-sd-pf-backup.rules",
+    "/tmp/prx-sd-pf-isolation.rules",
+];
+
+/// How a local user pre-creates one of the fixed names.
+#[derive(Debug, Clone, Copy)]
+enum Planted {
+    /// A ruleset that opens everything, owned by the user.
+    UserFile,
+    /// A link to a root file, for root to overwrite or load.
+    SymlinkToRootFile,
+    /// A FIFO: any open of it for reading or writing blocks, so a run that
+    /// opens the name at all does not finish in time.
+    Fifo,
+}
+
+/// Plant every old name as `kind`, run `op` with a time limit, and check
+/// that it finished, left every planted name and the link targets as they
+/// were, added or removed no name under `/tmp`, and did not change the
+/// firewall rules when `rules_must_stay` is set.
+fn planted_names_are_never_touched(kind: Planted, rules_must_stay: bool, op: fn(&RemediationEngine) -> bool) {
     let work = tempfile::tempdir().unwrap();
-    // What a local user plants for root to load: a ruleset that opens
-    // everything.
-    let planted = Path::new("/tmp/prx-sd-iptables-backup.rules");
-    let _ = std::fs::remove_file(planted);
-    write(planted, "*filter\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n");
-    std::os::unix::fs::chown(planted, Some(1000), Some(1000)).unwrap();
-    let planted_pf = Path::new("/tmp/prx-sd-pf-backup.rules");
-    let _ = std::fs::remove_file(planted_pf);
-    write(planted_pf, "pass all\n");
-    let before = snapshot(&[planted, planted_pf]);
+    let victim = Path::new("/etc/prx-sd-hotfix-victim.rules");
+    write(victim, "*filter\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n");
+    for name in OLD_TMP_RULES {
+        let path = Path::new(name);
+        let _ = std::fs::remove_file(path);
+        match kind {
+            Planted::UserFile => {
+                write(
+                    path,
+                    "*filter\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\npass all\n",
+                );
+                std::os::unix::fs::chown(path, Some(1000), Some(1000)).unwrap();
+            }
+            Planted::SymlinkToRootFile => {
+                std::os::unix::fs::symlink(victim, path).unwrap();
+                std::os::unix::fs::lchown(path, Some(1000), Some(1000)).unwrap();
+            }
+            Planted::Fifo => {
+                nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o666)).unwrap();
+                std::os::unix::fs::chown(path, Some(1000), Some(1000)).unwrap();
+            }
+        }
+    }
+    let watched: Vec<&Path> = OLD_TMP_RULES.iter().map(Path::new).chain([victim]).collect();
+    let before = snapshot(&watched);
+    let names_before = tmp_names();
     let rules_before = iptables_rules();
 
-    let result = engine(work.path(), vec![]).restore_network();
+    let engine = engine(work.path(), vec![]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(op(&engine));
+    });
+    let outcome = rx.recv_timeout(std::time::Duration::from_secs(20));
 
-    assert!(!result.success);
-    assert_eq!(result.error.as_deref(), Some(NETWORK_RESTORE_REFUSED));
+    let after = snapshot(&watched);
+    let names_after = tmp_names();
+    if outcome.is_err() {
+        // Release an open blocked on a planted FIFO (O_RDWR opens both
+        // ends), so the test process can exit after the failure below.
+        for name in OLD_TMP_RULES {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+                .open(name);
+        }
+    }
+    for name in OLD_TMP_RULES {
+        let _ = std::fs::remove_file(name);
+    }
+    let _ = std::fs::remove_file(victim);
+
+    let ok = outcome.unwrap_or_else(|_| panic!("{kind:?}: the run opened a planted name and blocked"));
+    assert!(ok, "{kind:?}: unexpected result");
+    assert_eq!(after, before, "{kind:?}: a planted name or its link target changed");
     assert_eq!(
-        snapshot(&[planted, planted_pf]),
-        before,
-        "a planted rules file was touched"
+        names_after, names_before,
+        "{kind:?}: a name under /tmp was added or removed"
     );
-    assert_eq!(iptables_rules(), rules_before, "the firewall rules changed");
-    let _ = std::fs::remove_file(planted);
-    let _ = std::fs::remove_file(planted_pf);
+    if rules_must_stay {
+        assert_eq!(iptables_rules(), rules_before, "{kind:?}: the firewall rules changed");
+    }
+}
+
+/// Restore refuses with its message.
+fn restore_refuses(engine: &RemediationEngine) -> bool {
+    let result = engine.restore_network();
+    !result.success && result.error.as_deref() == Some(NETWORK_RESTORE_REFUSED)
+}
+
+/// Isolation succeeds; when iptables runs here, its policy is then DROP,
+/// and it is reset to ACCEPT for the next run.
+fn isolate_succeeds(engine: &RemediationEngine) -> bool {
+    let result = engine.isolate_network();
+    let isolated = result.success && matches!(result.action, RemediationAction::NetworkIsolated);
+    let applied = iptables_rules().is_none_or(|rules| rules.contains("-P OUTPUT DROP"));
+    if iptables_rules().is_some() {
+        for chain in ["INPUT", "OUTPUT", "FORWARD"] {
+            let _ = Command::new("iptables").args(["-P", chain, "ACCEPT"]).status();
+        }
+        let _ = Command::new("iptables").arg("-F").status();
+    } else {
+        let _ = writeln!(std::io::stderr(), "iptables not available: only the /tmp checks ran");
+    }
+    isolated && applied
 }
 
 #[test]
 #[ignore = "root only: run in the isolated Linux container"]
-fn root_isolation_writes_nothing_under_tmp() {
+fn root_restore_never_reads_or_writes_planted_tmp_rules() {
     if !in_root_container() {
         return;
     }
-    let work = tempfile::tempdir().unwrap();
-    // The old backup write followed a link planted at its fixed name.
-    let victim = Path::new("/etc/prx-sd-hotfix-victim");
-    write(victim, "untouched\n");
-    let planted = Path::new("/tmp/prx-sd-iptables-backup.rules");
-    let _ = std::fs::remove_file(planted);
-    std::os::unix::fs::symlink(victim, planted).unwrap();
-    let names_before = tmp_names();
-    let watched_before = snapshot(&[victim, planted]);
-    let has_iptables = iptables_rules().is_some();
-
-    let result = engine(work.path(), vec![]).isolate_network();
-
-    assert!(result.success, "{result:?}");
-    assert!(matches!(result.action, RemediationAction::NetworkIsolated));
-    assert_eq!(
-        tmp_names(),
-        names_before,
-        "isolation created or removed a name under /tmp"
-    );
-    assert_eq!(
-        snapshot(&[victim, planted]),
-        watched_before,
-        "a planted link was followed"
-    );
-    if has_iptables {
-        let rules = iptables_rules().unwrap();
-        assert!(rules.contains("-P OUTPUT DROP"), "isolation did not run: {rules}");
-        for chain in ["INPUT", "OUTPUT", "FORWARD"] {
-            Command::new("iptables").args(["-P", chain, "ACCEPT"]).status().unwrap();
-        }
-        Command::new("iptables").arg("-F").status().unwrap();
-    } else {
-        let _ = writeln!(std::io::stderr(), "iptables not available: only the /tmp checks ran");
+    for kind in [Planted::UserFile, Planted::SymlinkToRootFile, Planted::Fifo] {
+        planted_names_are_never_touched(kind, true, restore_refuses);
     }
-    let _ = std::fs::remove_file(planted);
-    let _ = std::fs::remove_file(victim);
+}
+
+#[test]
+#[ignore = "root only: run in the isolated Linux container"]
+fn root_isolation_never_reads_or_writes_planted_tmp_rules() {
+    if !in_root_container() {
+        return;
+    }
+    for kind in [Planted::UserFile, Planted::SymlinkToRootFile, Planted::Fifo] {
+        planted_names_are_never_touched(kind, false, isolate_succeeds);
+    }
 }
