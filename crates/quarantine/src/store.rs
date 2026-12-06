@@ -405,6 +405,24 @@ fn read_key(vault: &Dir, name: &OsStr, shown: &Path) -> Result<([u8; KEY_LEN], u
     Ok((key, meta.uid()))
 }
 
+/// The bounded read of step 5: at most `size + 1` bytes from `reader`, so a
+/// file that grows while it is read is never pulled into memory beyond that,
+/// and any length other than exactly `size` is `SourceChanged` for `shown`.
+pub fn read_opened(reader: impl Read, size: u64, shown: &Path) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    reader
+        .take(size.saturating_add(1))
+        .read_to_end(&mut data)
+        .with_context(|| format!("failed to read file: {}", shown.display()))?;
+    if data.len() as u64 != size {
+        tracing::warn!(path = ?shown, "quarantine refused: the file changed size while it was read");
+        return Err(denied(QuarantineDenied::SourceChanged {
+            path: shown.to_path_buf(),
+        }));
+    }
+    Ok(data)
+}
+
 /// A file being quarantined: its parent's descriptor from the walk, its
 /// name, and the descriptor it is read from (design 2.5 steps 2 to 5, 7).
 #[derive(Debug)]
@@ -525,17 +543,7 @@ impl Source {
     /// with the bytes read, never from the size alone.
     pub fn read_all(&self) -> Result<Vec<u8>> {
         hook(Hook::AddAfterOpen).with_context(|| format!("failed to read file: {}", self.shown.display()))?;
-        let mut data = Vec::new();
-        (&self.file)
-            .take(self.size.saturating_add(1))
-            .read_to_end(&mut data)
-            .with_context(|| format!("failed to read file: {}", self.shown.display()))?;
-        if data.len() as u64 != self.size {
-            tracing::warn!(path = ?self.shown, "quarantine refused: the file changed size while it was read");
-            return Err(denied(QuarantineDenied::SourceChanged {
-                path: self.shown.clone(),
-            }));
-        }
+        let data = read_opened(&self.file, self.size, &self.shown)?;
         hook(Hook::AddAfterRead).with_context(|| format!("failed to read file: {}", self.shown.display()))?;
         Ok(data)
     }

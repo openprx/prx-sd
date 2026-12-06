@@ -987,6 +987,45 @@ fn add_source_shrunk_before_read_end_is_source_changed() {
     assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
 }
 
+/// An endless source (a file that keeps growing while it is read) that counts
+/// what it hands out and fails once a reader goes far past any sane bound, so
+/// a missing bound shows up as a failure instead of an endless read.
+struct EndlessSource {
+    served: u64,
+}
+
+impl EndlessSource {
+    const GIVE_UP: u64 = 1 << 20;
+}
+
+impl std::io::Read for EndlessSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.served >= Self::GIVE_UP {
+            return Err(std::io::Error::other("read went past the bound"));
+        }
+        let n = std::io::repeat(0x41).read(buf)?;
+        self.served += n as u64;
+        Ok(n)
+    }
+}
+
+/// Audit R2-MF-1: the add reads at most the opened size plus one byte, so a
+/// source grown during the read is refused without being read into memory.
+#[test]
+fn add_read_of_growing_source_stops_after_size_plus_one() {
+    let shown = Path::new("/vault-test/growing");
+    let size = 8;
+    let mut source = EndlessSource { served: 0 };
+    let err = crate::store::read_opened(&mut source, size, shown).unwrap_err();
+    assert_eq!(
+        denial(&err),
+        QuarantineDenied::SourceChanged {
+            path: shown.to_path_buf()
+        }
+    );
+    assert_eq!(source.served, size + 1, "the read must stop after size + 1 bytes");
+}
+
 #[test]
 fn add_refuses_source_under_missing_parent() {
     let (_tmp, base) = base();
