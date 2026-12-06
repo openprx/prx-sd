@@ -205,22 +205,53 @@ impl event_loop::Host for RealHost<'_> {
 
     /// The terminal is gone when its settings can no longer be read: after
     /// a hang-up the descriptor fails with `EIO` (batch 3a audit R3-1). It
-    /// is lost as well when the TUI runs in an orphaned background process
-    /// group: no shell is left that could bring it back to the foreground,
-    /// and the terminal belongs to someone else (batch 3b audit M3). This
-    /// runs between key presses, never while suspended.
-    fn terminal_alive(&mut self) -> bool {
-        #[cfg(unix)]
-        {
-            use nix::errno::Errno;
-            match nix::sys::termios::tcgetattr(io::stdin()) {
-                Ok(_) => !orphaned_background(&JobPlace::current()),
-                Err(e) => !matches!(e, Errno::EIO | Errno::ENOTTY | Errno::EBADF | Errno::ENXIO),
-            }
+    /// is in the background when another process group holds its
+    /// foreground.
+    fn terminal(&mut self) -> event_loop::TerminalState {
+        terminal_state()
+    }
+
+    /// `SIGTTIN` with its default action; see [`raise_terminal_stop`].
+    fn stop_for_terminal(&mut self) {
+        raise_terminal_stop();
+    }
+}
+
+/// Where the terminal stands for this process.
+fn terminal_state() -> event_loop::TerminalState {
+    use event_loop::TerminalState;
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        match nix::sys::termios::tcgetattr(io::stdin()) {
+            Ok(_) => match nix::unistd::tcgetpgrp(io::stdin()) {
+                Ok(foreground) if foreground != nix::unistd::getpgrp() => TerminalState::Background,
+                _ => TerminalState::Foreground,
+            },
+            Err(Errno::EIO | Errno::ENOTTY | Errno::EBADF | Errno::ENXIO) => TerminalState::Gone,
+            Err(_) => TerminalState::Foreground,
         }
-        #[cfg(not(unix))]
-        {
-            true
+    }
+    #[cfg(not(unix))]
+    {
+        TerminalState::Foreground
+    }
+}
+
+/// Raise `SIGTTIN` on this process, as a background read of the terminal
+/// would (batch 3b audit R2-M1). Nothing in the process handles `SIGTTIN`
+/// (tokio listens only for the signals in `event_loop::Signals`), so the
+/// default action applies: the process stops if a job-control shell owns
+/// its process group, and this returns when it is continued. POSIX, Linux
+/// and XNU discard the stop for a process in an orphaned group, and this
+/// returns at once; so does it when an ancestor left `SIGTTIN` ignored,
+/// which then counts as orphaned (the safe side: the TUI exits rather
+/// than staying on a terminal it does not own).
+fn raise_terminal_stop() {
+    #[cfg(unix)]
+    {
+        if let Err(e) = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTTIN) {
+            tracing::warn!(error = %e, "could not raise SIGTTIN");
         }
     }
 }
@@ -245,53 +276,6 @@ impl JobIds {
             pgid: getpgrp().as_raw(),
         }
     }
-}
-
-/// Where the process stands relative to its terminal and its parent.
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct JobPlace {
-    ids: JobIds,
-    /// The terminal's foreground process group; `None` if unknown.
-    foreground: Option<i32>,
-    /// Process group and session of the parent; `None` if unknown (a
-    /// parent in another session may refuse `getsid`).
-    parent_pgid: Option<i32>,
-    parent_sid: Option<i32>,
-}
-
-#[cfg(unix)]
-impl JobPlace {
-    fn current() -> Self {
-        use nix::unistd::{getpgid, getppid, getsid, tcgetpgrp};
-        let parent = getppid();
-        Self {
-            ids: JobIds::current(),
-            foreground: tcgetpgrp(io::stdin()).ok().map(nix::unistd::Pid::as_raw),
-            parent_pgid: getpgid(Some(parent)).ok().map(nix::unistd::Pid::as_raw),
-            parent_sid: getsid(Some(parent)).ok().map(nix::unistd::Pid::as_raw),
-        }
-    }
-}
-
-/// Whether the TUI is in the background of its terminal and its process
-/// group is orphaned: its parent is neither in the same session and another
-/// group (a shell that could continue it with `fg`), nor in the TUI's own
-/// group (a wrapper script, whose own parent may be that shell and is not
-/// checked). A parent that died leaves the TUI to `init` or a subreaper in
-/// another session. In the foreground, or with the foreground unknown, the
-/// TUI is never treated as orphaned.
-#[cfg(unix)]
-fn orphaned_background(place: &JobPlace) -> bool {
-    let background = place.foreground.is_some_and(|fg| fg != place.ids.pgid);
-    if !background {
-        return false;
-    }
-    let parent_in_group = place.parent_pgid == Some(place.ids.pgid);
-    let parent_is_job_control = place.parent_pgid.is_some_and(|g| g != place.ids.pgid)
-        && place.parent_sid.is_some()
-        && place.parent_sid == place.ids.sid;
-    !parent_in_group && !parent_is_job_control
 }
 
 /// Whether a stop can be undone: the process group is not the session
@@ -665,40 +649,112 @@ mod tests {
         let _ = JobIds::current();
     }
 
-    /// The orphan check of batch 3b audit M3: in the background with no
-    /// shell left (the wrapper that held the foreground was killed and the
-    /// TUI was reparented), the terminal is lost; in the foreground, as a
-    /// shell's background job, or under a live wrapper, it is not.
+    /// The kernel's orphan test that the TUI relies on (batch 3b audit
+    /// R2-M1), with the function the TUI calls: in a process group with a
+    /// member whose parent is in another group of the session, `SIGTTIN`
+    /// stops the process; in an orphaned group (two levels: the group's
+    /// leader has exited, its member was reparented) the stop is discarded
+    /// and the process carries on. Runs this test binary as the helper
+    /// processes.
+    #[cfg(unix)]
     #[test]
-    fn orphaned_background_group_loses_the_terminal() {
-        let ids = JobIds {
-            pid: 300,
-            sid: Some(100),
-            pgid: 300,
+    fn sigttin_stops_a_job_and_is_discarded_in_an_orphaned_group() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const ROLE: &str = "PRX_SD_TUI_SIGTTIN_ROLE";
+        const MARK: &str = "PRX_SD_TUI_SIGTTIN_MARK";
+        const NAME: &str = "tests::sigttin_stops_a_job_and_is_discarded_in_an_orphaned_group";
+        // Standard input of the helpers: a regular file, which is no
+        // terminal on every platform (`ENOTTY`).
+        let input = |mark: &Path| std::fs::File::open(Path::new(&mark).parent().unwrap().join("input")).unwrap();
+        let helper = |role: &str, mark: &Path| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", NAME, "--test-threads=1", "--quiet"])
+                .env(ROLE, role)
+                .env(MARK, mark)
+                .stdin(input(mark))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd
         };
-        let place = |foreground, parent_pgid, parent_sid| JobPlace {
-            ids,
-            foreground,
-            parent_pgid,
-            parent_sid,
+        match std::env::var(ROLE).as_deref() {
+            // The group's leader: starts the member in its own group, exits.
+            Ok("leader") => {
+                let mark = std::env::var_os(MARK).unwrap();
+                let mut member = helper("member", Path::new(&mark));
+                member.process_group(nix::unistd::getpgrp().as_raw());
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the leader exits at once so that the member is reparented and its group orphaned"
+                )]
+                member.spawn().unwrap();
+                return;
+            }
+            // The member: waits until the leader is gone, raises SIGTTIN,
+            // and marks that it carried on.
+            Ok("member" | "job") => {
+                let mark = std::env::var_os(MARK).unwrap();
+                if std::env::var(ROLE).as_deref() == Ok("member") {
+                    // The leader's pid is the group's id.
+                    let leader = nix::unistd::getpgrp();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while nix::unistd::getppid() == leader && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                // Through the TUI's own host, so that unwiring either call
+                // fails this test. Standard input is a regular file here:
+                // no terminal.
+                let guard = TerminalGuard::inert();
+                let mut host = RealHost { guard: &guard };
+                let state = event_loop::Host::terminal(&mut host);
+                event_loop::Host::stop_for_terminal(&mut host);
+                std::fs::write(mark, format!("{state:?}")).unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("input"), b"").unwrap();
+        let wait_for = |path: &Path, limit: Duration| {
+            let deadline = std::time::Instant::now() + limit;
+            while std::time::Instant::now() < deadline {
+                if path.exists() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
         };
-        // The auditor's case: reparented to init (own session 1), the shell
-        // (group 100) holds the foreground again.
-        assert!(orphaned_background(&place(Some(100), Some(1), Some(1))));
-        // Reparented to a subreaper in another session.
-        assert!(orphaned_background(&place(Some(100), Some(50), Some(50))));
-        // The parent's session could not be read: not the shell's session.
-        assert!(orphaned_background(&place(Some(100), Some(50), None)));
-        // In the foreground: never orphaned, whatever the parent.
-        assert!(!orphaned_background(&place(Some(300), Some(1), Some(1))));
-        // The foreground is unknown: not treated as orphaned.
-        assert!(!orphaned_background(&place(None, Some(1), Some(1))));
-        // A background job of a live shell (same session, another group).
-        assert!(!orphaned_background(&place(Some(100), Some(100), Some(100))));
-        // Under a live wrapper script in the TUI's own group.
-        assert!(!orphaned_background(&place(Some(100), Some(300), Some(100))));
-        // This test process can be probed.
-        let _ = JobPlace::current();
+        // A job: its own group, whose leader's parent (this test) is in
+        // another group of the session. SIGTTIN stops it.
+        let job_mark = dir.path().join("job");
+        let mut job = helper("job", &job_mark);
+        job.process_group(0);
+        let mut child = job.spawn().unwrap();
+        let stopped = !wait_for(&job_mark, Duration::from_secs(1));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(stopped, "SIGTTIN did not stop a job of a live group");
+        // Orphaned: the leader exits, the member carries on past SIGTTIN.
+        let orphan_mark = dir.path().join("orphan");
+        let mut leader = helper("leader", &orphan_mark);
+        leader.process_group(0);
+        let status = leader.spawn().unwrap().wait().unwrap();
+        assert!(status.success());
+        assert!(
+            wait_for(&orphan_mark, Duration::from_secs(10)),
+            "SIGTTIN stopped a process of an orphaned group"
+        );
+        // Written after the file appears; read it once it is complete.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut state = String::new();
+        while state.is_empty() && std::time::Instant::now() < deadline {
+            state = std::fs::read_to_string(&orphan_mark).unwrap_or_default();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state, "Gone", "a process without a terminal saw one");
     }
 
     /// Every entry under `root` (the root included) with kind, size and

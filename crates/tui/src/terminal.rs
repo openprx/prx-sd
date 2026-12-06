@@ -227,6 +227,31 @@ impl TerminalGuard {
         result
     }
 
+    /// A guard that is not in TUI mode and whose terminal operations do
+    /// nothing, for tests of the code around it.
+    #[cfg(test)]
+    pub(crate) fn inert() -> Self {
+        struct Inert;
+        impl TerminalOps for Inert {
+            fn enter(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn restore(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        Self {
+            shared: Arc::new(Shared {
+                ops: Arc::new(Inert),
+                active: Mutex::new(false),
+                fired: AtomicBool::new(false),
+                done: AtomicBool::new(true),
+            }),
+            panicked: Arc::new(PanicSignal::default()),
+            previous_hook: Arc::new(|_| {}),
+        }
+    }
+
     /// The panic signal raised by the hook.
     pub(crate) fn panic_signal(&self) -> Arc<PanicSignal> {
         Arc::clone(&self.panicked)

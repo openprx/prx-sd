@@ -4,14 +4,16 @@ background of its terminal (plan P002, batch 3b security audit M3).
 
 Under a new pseudo-terminal, the child plays the shell: it leads the session,
 starts a wrapper in a process group of its own, gives that group the
-foreground, and the wrapper starts `sd tui` in the same group. After a delay
-the shell kills the wrapper with SIGKILL and takes the foreground back, as a
-shell does when a job dies. Nothing is typed. `sd tui` is now in an orphaned
+foreground, and the wrapper starts `sd tui` in the same group. With two
+levels (round 2 of the audit, R2-M1), wrapper 1 starts wrapper 2 and wrapper 2
+starts `sd tui`, all in one group, so the TUI's parent stays in its group.
+After a delay the shell kills wrapper 1 with SIGKILL and takes the foreground
+back, as a shell does when a job dies. Nothing is typed. `sd tui` is now in an orphaned
 background group; it must end within one second, with status 129 if this
 probe can see it (it cannot wait for a process it did not start, so only the
 time is checked here).
 
-Usage: orphan-probe.py <path to sd> <data dir> [delay seconds]
+Usage: orphan-probe.py <path to sd> <data dir> [delay seconds] [levels: 1 or 2]
 Exit status: 0 if `sd tui` ended within one second, 1 otherwise.
 """
 
@@ -23,7 +25,7 @@ import sys
 import time
 
 
-def shell(sd, data_dir, delay, report):
+def shell(sd, data_dir, delay, levels, report):
     signal.signal(signal.SIGTTOU, signal.SIG_IGN)
     shell_pgid = os.getpgrp()
     pid_pipe = os.pipe()
@@ -32,6 +34,12 @@ def shell(sd, data_dir, delay, report):
         os.setpgid(0, 0)
         os.tcsetpgrp(0, os.getpgrp())
         signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+        if levels == 2:
+            inner = os.fork()
+            if inner != 0:
+                # Wrapper 1: waits for wrapper 2.
+                os.waitpid(inner, 0)
+                os._exit(0)
         tui = os.fork()
         if tui == 0:
             os.execv(sd, [sd, "--data-dir", data_dir, "tui", "--read-only"])
@@ -46,6 +54,9 @@ def shell(sd, data_dir, delay, report):
     tui = int(os.read(pid_pipe[0], 64).decode().strip())
     time.sleep(delay)
     alive_before = alive(tui)
+    # With two levels the TUI's parent (wrapper 2) is in its group.
+    parent = os.popen(f"ps -o ppid= -p {tui}").read().strip()
+    parent_in_group = bool(parent) and os.getpgid(int(parent)) == os.getpgid(tui)
     os.kill(wrapper, signal.SIGKILL)
     os.waitpid(wrapper, 0)
     os.tcsetpgrp(0, shell_pgid)
@@ -59,7 +70,10 @@ def shell(sd, data_dir, delay, report):
     if ended_after is None:
         os.kill(tui, signal.SIGKILL)
     with open(report, "w") as out:
-        out.write(f"tui_pid={tui}\nalive_before_kill={alive_before}\nended_after_s={ended_after}\n")
+        out.write(
+            f"levels={levels}\ntui_pid={tui}\ntui_parent_in_group={parent_in_group}\n"
+            f"alive_before_kill={alive_before}\nended_after_s={ended_after}\n"
+        )
 
 
 def alive(pid):
@@ -79,11 +93,15 @@ def main():
     sd = os.path.abspath(sys.argv[1])
     data_dir = os.path.abspath(sys.argv[2])
     delay = float(sys.argv[3]) if len(sys.argv) > 3 else 2.0
+    levels = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+    if levels not in (1, 2):
+        print("levels must be 1 or 2", file=sys.stderr)
+        return 2
     report = os.path.join(data_dir + ".orphan-probe")
     child, master = pty.fork()
     if child == 0:
         try:
-            shell(sd, data_dir, delay, report)
+            shell(sd, data_dir, delay, levels, report)
         finally:
             os._exit(0)
     # Keep the terminal drained so the TUI never blocks on a write.
@@ -106,6 +124,8 @@ def main():
     ended = dict(line.split("=", 1) for line in text.split())
     ok = ended.get("alive_before_kill") == "True" and ended.get("ended_after_s") not in (None, "None")
     ok = ok and float(ended["ended_after_s"]) <= 1.0
+    # The two-level case only tests R2-M1 when the TUI's parent is in its group.
+    ok = ok and (levels == 1 or ended.get("tui_parent_in_group") == "True")
     print("result=" + ("pass" if ok else "FAIL"))
     return 0 if ok else 1
 

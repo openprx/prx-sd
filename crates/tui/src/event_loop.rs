@@ -213,10 +213,81 @@ pub trait Host: Send {
     /// control) and nothing was done.
     fn suspend(&mut self) -> io::Result<bool>;
 
-    /// Whether the terminal is still there; checked every tick. A hung-up
-    /// terminal can leave the input stream silent instead of ending it.
-    fn terminal_alive(&mut self) -> bool {
-        true
+    /// Where the terminal stands for this process; checked every tick. A
+    /// hung-up terminal can leave the input stream silent instead of
+    /// ending it.
+    fn terminal(&mut self) -> TerminalState {
+        TerminalState::Foreground
+    }
+
+    /// Raise `SIGTTIN` on the process, as reading the terminal from the
+    /// background would. With its default action the process stops when a
+    /// job-control shell owns its process group, and this returns once it
+    /// is continued; in an orphaned group the kernel discards the signal
+    /// and this returns at once.
+    fn stop_for_terminal(&mut self) {}
+}
+
+/// The terminal as seen from this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalState {
+    /// Hung up or closed.
+    Gone,
+    /// The process group holds the terminal's foreground (or the
+    /// foreground could not be read).
+    Foreground,
+    /// Another process group holds the foreground.
+    Background,
+}
+
+/// The per-tick decision whether the terminal is still the TUI's (batch 3b
+/// audit M3 and R2-M1). The kernel decides whether the process group is
+/// orphaned: in the background the TUI raises `SIGTTIN` on itself
+/// ([`Host::stop_for_terminal`]). A job-control shell that owns the group
+/// sees the job stop, and continuing it sends `SIGCONT`, which the loop
+/// reports through [`Liveness::continued`]. If the TUI is still in the
+/// background after the raise, and no `SIGCONT` arrived since the previous
+/// tick also found it there, the stop was discarded: the group is orphaned,
+/// and the terminal is lost. One raise per tick, never in a loop; a TUI
+/// continued in the background (`bg`) simply stops again on the next tick,
+/// as a background job reading its terminal does. The loop never ticks
+/// while the TUI is stopped by its own suspend (`Ctrl-Z`).
+#[derive(Debug, Default)]
+struct Liveness {
+    /// The previous tick raised `SIGTTIN` and was still in the background
+    /// afterwards, and no `SIGCONT` has arrived since.
+    suspect: bool,
+}
+
+impl Liveness {
+    /// Whether the terminal is still the TUI's.
+    fn check(&mut self, host: &mut impl Host) -> bool {
+        match host.terminal() {
+            TerminalState::Gone => false,
+            TerminalState::Foreground => {
+                self.suspect = false;
+                true
+            }
+            TerminalState::Background => {
+                host.stop_for_terminal();
+                if host.terminal() != TerminalState::Background {
+                    // Stopped, then brought to the foreground (or gone,
+                    // which the next tick sees).
+                    self.suspect = false;
+                    return true;
+                }
+                if self.suspect {
+                    return false;
+                }
+                self.suspect = true;
+                true
+            }
+        }
+    }
+
+    /// `SIGCONT` arrived: the stop was not discarded.
+    const fn continued(&mut self) {
+        self.suspect = false;
     }
 }
 
@@ -317,6 +388,7 @@ where
     let mut last_frame: Option<Instant> = None;
     let mut log_generation = app.logs.buffer.generation();
     let panicked = sources.panicked.clone();
+    let mut liveness = Liveness::default();
 
     let status = loop {
         log_status(app, catalog);
@@ -339,7 +411,13 @@ where
                 Err(e) if e.is_panic() => return Err(panic_error()),
                 _ => Effect::None,
             },
-            signal = next_signal(&mut sources.signals) => signal_effect(signal),
+            signal = next_signal(&mut sources.signals) => {
+                #[cfg(unix)]
+                if signal == SignalEvent::Continue {
+                    liveness.continued();
+                }
+                signal_effect(signal)
+            }
             input = sources.input.recv() => match input {
                 Some(Input::Event(Event::Key(key))) => app.handle_key(key, catalog),
                 Some(Input::Event(Event::Paste(text))) => app.handle_paste(&text),
@@ -365,7 +443,7 @@ where
             }),
             _ = tick.tick() => {
                 ticks = ticks.wrapping_add(1);
-                if host.terminal_alive() {
+                if liveness.check(host) {
                     let due = !service_pending && ticks.is_multiple_of(SERVICE_REFRESH_TICKS);
                     if let Some(source) = source.filter(|_| due) {
                         spawn_service(&mut tasks, source, &sources.message_tx);
@@ -513,10 +591,130 @@ pub mod tests {
             Ok(false)
         }
 
-        fn terminal_alive(&mut self) -> bool {
+        fn terminal(&mut self) -> TerminalState {
             self.alive = self.alive.saturating_sub(1);
-            self.alive > 0
+            if self.alive > 0 {
+                TerminalState::Foreground
+            } else {
+                TerminalState::Gone
+            }
         }
+    }
+
+    /// A TUI in the background of its terminal. `owned`: a job-control
+    /// shell owns the group, so `SIGTTIN` stops the process and the shell
+    /// continues it, in the foreground (`fg`) when `fg` is set, else in
+    /// the background (`bg`), which also sends `SIGCONT`. Otherwise the
+    /// group is orphaned and the kernel discards the stop.
+    struct Background {
+        owned: bool,
+        fg: bool,
+        foreground: bool,
+        stops: usize,
+        cont: Option<mpsc::Sender<SignalEvent>>,
+    }
+
+    impl Background {
+        fn new(owned: bool, fg: bool, cont: Option<mpsc::Sender<SignalEvent>>) -> Self {
+            Self {
+                owned,
+                fg,
+                foreground: false,
+                stops: 0,
+                cont,
+            }
+        }
+    }
+
+    impl Host for Background {
+        fn suspend(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn terminal(&mut self) -> TerminalState {
+            if self.foreground {
+                TerminalState::Foreground
+            } else {
+                TerminalState::Background
+            }
+        }
+
+        fn stop_for_terminal(&mut self) {
+            self.stops += 1;
+            if self.owned {
+                self.foreground = self.fg;
+                #[cfg(unix)]
+                if let Some(tx) = &self.cont {
+                    tx.try_send(SignalEvent::Continue).unwrap();
+                }
+            }
+        }
+    }
+
+    /// The orphan decision (batch 3b audit R2-M1): in the background the
+    /// loop raises `SIGTTIN` on the TUI every tick. In an orphaned group
+    /// the stop is discarded, no `SIGCONT` follows, and the second such tick
+    /// ends the TUI with 129. A job of a live shell stops instead: brought
+    /// to the foreground it carries on; continued in the background it
+    /// stops again on every tick and never exits. A foreground TUI never
+    /// raises anything.
+    #[tokio::test]
+    async fn background_tui_stops_or_exits_when_orphaned() {
+        let catalog = Catalog::new();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = fixture(Locale::En, sublime());
+        // Orphaned: exits 129 after two ticks, having raised SIGTTIN twice.
+        let (sources, _ch) = make_sources(4);
+        let mut host = Background::new(false, false, None);
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status.code(), 129);
+        assert_eq!(host.stops, 2);
+        // A live shell's job, continued in the background each time: it
+        // stops on every tick and keeps running until it is quit.
+        #[cfg(unix)]
+        {
+            let (mut sources, ch) = make_sources(4);
+            let (signal_tx, signal_rx) = mpsc::channel(64);
+            sources.signals = Some(signal_rx);
+            let mut host = Background::new(true, false, Some(signal_tx));
+            let quit = ch.input.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(TICK * 6).await;
+                let q = crossterm::event::KeyEvent::new(KeyCode::Char('q'), crossterm::event::KeyModifiers::NONE);
+                let _ = quit.send(Input::Event(Event::Key(q))).await;
+            });
+            let status = tokio::time::timeout(
+                Duration::from_secs(5),
+                run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(status, ExitStatus::Quit);
+            assert!(host.stops >= 4, "{}", host.stops);
+            drop(ch);
+        }
+        // Brought to the foreground by `fg`: one stop, then nothing more.
+        let (sources, ch) = make_sources(4);
+        let mut host = Background::new(true, true, None);
+        let quit = ch.input.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(TICK * 4).await;
+            let q = crossterm::event::KeyEvent::new(KeyCode::Char('q'), crossterm::event::KeyModifiers::NONE);
+            let _ = quit.send(Input::Event(Event::Key(q))).await;
+        });
+        let status = run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources)
+            .await
+            .unwrap();
+        assert_eq!(status, ExitStatus::Quit);
+        assert_eq!(host.stops, 1);
+        drop(ch);
     }
 
     /// A source with call counters.
