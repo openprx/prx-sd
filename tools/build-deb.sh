@@ -24,7 +24,7 @@ err()  { echo -e "\033[1;31m[ERR ]\033[0m $*"; exit 1; }
 # ─── 1. Build release binary ────────────────────────────────────────────────
 log "Building PRX-SD v${VERSION} (release)..."
 cd "$PROJECT_DIR"
-cargo build --release --bin sd 2>&1 | tail -3
+cargo build --release --bin sd --features ebpf 2>&1 | tail -3
 
 BINARY="$PROJECT_DIR/target/release/sd"
 if [[ ! -f "$BINARY" ]]; then
@@ -78,6 +78,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Sylvode <info@sylvode.org>
+Depends: libelf1t64 | libelf1, zlib1g
 Homepage: https://github.com/prx-sd/prx-sd
 Description: Open-source Rust antivirus engine
  PRX-SD is a fast, modular antivirus engine written in Rust. Features:

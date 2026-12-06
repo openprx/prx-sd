@@ -10,6 +10,8 @@ Source0:        https://github.com/openprx/prx-sd/releases/download/v%{version}/
 
 # Pre-built binary — no build requirements
 AutoReqProv:    no
+# The ebpf build links libelf and zlib dynamically.
+Requires:       elfutils-libelf, zlib
 
 %description
 PRX-SD is a fast, modular antivirus engine written in Rust. Features include

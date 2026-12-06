@@ -30,7 +30,7 @@ err()  { echo -e "\033[1;31m[ERR ]\033[0m $*"; exit 1; }
 # ─── 1. Build release binary ────────────────────────────────────────────────
 log "Building PRX-SD v${VERSION} (release)..."
 cd "$PROJECT_DIR"
-cargo build --release --bin sd 2>&1 | tail -3
+cargo build --release --bin sd --features ebpf 2>&1 | tail -3
 
 BINARY="$PROJECT_DIR/target/release/sd"
 if [[ ! -f "$BINARY" ]]; then
@@ -50,6 +50,15 @@ mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 # ─── 3. Copy binary ─────────────────────────────────────────────────────────
 cp "$BINARY" "$APPDIR/usr/bin/sd"
 chmod 755 "$APPDIR/usr/bin/sd"
+
+# The ebpf build links libelf and zlib dynamically: bundle every shared library
+# except the glibc and compiler runtime set.
+mkdir -p "$APPDIR/usr/lib"
+for lib in $(ldd "$APPDIR/usr/bin/sd" | awk '/=> \//{print $3}' \
+    | grep -Ev '/(libc|libm|libdl|libpthread|librt|libgcc_s|ld-linux[^/]*)\.so'); do
+    cp -L "$lib" "$APPDIR/usr/lib/"
+done
+[[ -e "$APPDIR/usr/lib/libelf.so.1" ]] || err "libelf.so.1 was not bundled"
 
 # ─── 4. Copy signatures ─────────────────────────────────────────────────────
 if [[ -d "$PROJECT_DIR/signatures-db/yara" ]]; then
@@ -80,6 +89,9 @@ cat > "$APPDIR/AppRun" << 'APPRUN_EOF'
 #
 
 SELF_DIR="$(dirname "$(readlink -f "$0")")"
+
+# Bundled shared libraries (libelf, zlib).
+export LD_LIBRARY_PATH="$SELF_DIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # Let sd know where bundled data lives.
 export PRX_SD_DATA_DIR="${PRX_SD_DATA_DIR:-$SELF_DIR/usr/share/prx-sd}"

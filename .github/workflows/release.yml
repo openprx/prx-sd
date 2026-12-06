@@ -167,6 +167,7 @@ jobs:
           Architecture: ${ARCH}
           Installed-Size: ${INSTALLED_SIZE}
           Maintainer: Sylvode <info@sylvode.org>
+          Depends: libelf1t64 | libelf1, zlib1g
           Homepage: https://github.com/openprx/prx-sd
           Description: Open-source Rust antivirus engine
            PRX-SD is a fast, modular antivirus engine written in Rust. Features:
@@ -236,6 +237,8 @@ jobs:
           URL:            https://github.com/openprx/prx-sd
           Source0:        sd-linux-${RPM_ARCH}
           AutoReqProv:    no
+          # The ebpf build links libelf and zlib dynamically (P010 L3a).
+          Requires:       elfutils-libelf, zlib
           BuildArch:      ${RPM_ARCH}
 
           %description
@@ -292,6 +295,15 @@ jobs:
           cp binary/${{ matrix.artifact }} "$APPDIR/usr/bin/sd"
           chmod 755 "$APPDIR/usr/bin/sd"
 
+          # The ebpf build links libelf and zlib dynamically (P010 L3a): bundle
+          # every shared library except the glibc and compiler runtime set.
+          mkdir -p "$APPDIR/usr/lib"
+          for lib in $(ldd "$APPDIR/usr/bin/sd" | awk '/=> \//{print $3}' \
+            | grep -Ev '/(libc|libm|libdl|libpthread|librt|libgcc_s|ld-linux[^/]*)\.so'); do
+            cp -L "$lib" "$APPDIR/usr/lib/"
+          done
+          test -e "$APPDIR/usr/lib/libelf.so.1"
+
           # Signatures
           cp -r signatures-db/yara "$APPDIR/usr/share/prx-sd/signatures-db/" 2>/dev/null || true
           cp -r signatures-db/hashes "$APPDIR/usr/share/prx-sd/signatures-db/" 2>/dev/null || true
@@ -306,6 +318,7 @@ jobs:
           cat > "$APPDIR/AppRun" << 'APPRUN_EOF'
           #!/usr/bin/env bash
           SELF_DIR="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="$SELF_DIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PRX_SD_DATA_DIR="${PRX_SD_DATA_DIR:-$SELF_DIR/usr/share/prx-sd}"
           export PRX_SD_SIGNATURES_DIR="${PRX_SD_SIGNATURES_DIR:-$SELF_DIR/usr/share/prx-sd/signatures-db}"
           exec "$SELF_DIR/usr/bin/sd" "$@"
