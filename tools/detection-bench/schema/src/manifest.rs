@@ -90,9 +90,11 @@ pub struct ManifestRecord {
 }
 
 impl ManifestRecord {
-    /// The record's sort key in a manifest: its first delivered hash.
-    pub fn sort_key(&self) -> &str {
-        self.deliveries.first().map_or("", |d| d.delivered_sha256.as_str())
+    /// The record's sort key in a manifest: its first delivered hash and member index.
+    pub fn sort_key(&self) -> (&str, Option<u32>) {
+        self.deliveries
+            .first()
+            .map_or(("", None), |d| (d.delivered_sha256.as_str(), d.member))
     }
 }
 
@@ -140,19 +142,20 @@ impl Document for ManifestRecord {
     }
 }
 
-/// Writes a whole manifest: records canonicalised and sorted by their first delivered hash, one line each.
+/// Writes a whole manifest: records canonicalised and sorted by their first delivery, one line each.
 pub fn write_manifest(records: &mut [ManifestRecord]) -> Result<Vec<u8>, SchemaError> {
     for r in records.iter_mut() {
         r.canonicalize();
     }
-    records.sort_by(|a, b| a.sort_key().cmp(b.sort_key()));
+    records.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
     let mut out = Vec::new();
-    let mut prev: Option<String> = None;
+    if records
+        .windows(2)
+        .any(|w| matches!(w, [a, b] if a.sort_key() == b.sort_key()))
+    {
+        return Err(SchemaError::Invalid("two records share a first delivery"));
+    }
     for r in records.iter_mut() {
-        if prev.as_deref() == Some(r.sort_key()) {
-            return Err(SchemaError::Invalid("two records share a first delivery"));
-        }
-        prev = Some(r.sort_key().to_owned());
         out.extend_from_slice(&write_line(r)?);
     }
     Ok(out)

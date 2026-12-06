@@ -1528,6 +1528,24 @@ version = "0.2.3"
 [[package]]
 name = "detection-bench-fetch"
 version = "0.2.3"
+dependencies = [
+ "clap",
+ "detection-bench-frame",
+ "detection-bench-schema",
+ "parking_lot",
+ "percent-encoding",
+ "reqwest",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "zip",
+]
 
 [[package]]
 name = "detection-bench-frame"

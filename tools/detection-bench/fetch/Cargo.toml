@@ -9,12 +9,31 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
-# Design P010-H 4.3 and 4.4: no inflate, no decryption and no tar in this package.
+# Design P010-H 4.3 and 4.4: no inflate, no decryption and no tar in this package. `zip` is allowed only
+# under [dev-dependencies], to build the AES fixtures of the walker tests; check-deps.sh checks both.
 [[bin]]
 name = "prx-bench-fetch"
 path = "src/main.rs"
 
 [dependencies]
+clap = { workspace = true }
+detection-bench-frame = { path = "../frame" }
+detection-bench-schema = { path = "../schema" }
+parking_lot = { workspace = true }
+percent-encoding = "2.3.2"
+reqwest = { workspace = true }
+rustix = { workspace = true, features = ["std", "fs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+zip = { workspace = true, default-features = false, features = ["aes-crypto"] }
 
 [lints]
 workspace = true
