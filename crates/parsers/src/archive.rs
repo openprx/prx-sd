@@ -41,19 +41,75 @@ pub struct SkippedEntry {
 
 /// Result of [`extract_archive`]: the extracted files plus the entries that were skipped.
 ///
-/// One unreadable entry never aborts the extraction of the others; it is listed in
-/// `skipped` so callers can treat the archive as partially scanned.
+/// One unreadable entry never aborts the extraction of the others. Every entry ends up
+/// either in `files` or in `skipped` with a reason; nothing is dropped silently.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractionResult {
     /// `(path, contents)` pairs. Paths are archive entry names and must never be used as disk paths.
     pub files: Vec<(String, Vec<u8>)>,
-    /// Entries that could not be extracted.
+    /// Entries that could not be extracted, or whose contents were not inspected.
     pub skipped: Vec<SkippedEntry>,
+}
+
+impl ExtractionResult {
+    /// True when every entry was extracted and inspected, that is when `skipped` is empty.
+    ///
+    /// A scan caller must treat an incomplete extraction as at least Suspicious and never as
+    /// Clean: the skipped entries could hold anything.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.skipped.is_empty()
+    }
 }
 
 /// Maximum total bytes we will buffer during recursive extraction to prevent
 /// zip-bomb style resource exhaustion.
 const MAX_EXTRACTION_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+/// Maximum number of file entries extracted in total, across all nesting levels.
+const MAX_EXTRACTION_ENTRIES: usize = 10_000;
+
+/// Largest buffer reserved up front for one entry, whatever size its header declares.
+const MAX_PREALLOC_BYTES: u64 = 1024 * 1024;
+
+/// Extraction budget shared by an archive and everything nested inside it.
+struct Budget {
+    bytes: u64,
+    entries: usize,
+}
+
+impl Budget {
+    const fn new(bytes: u64, entries: usize) -> Self {
+        Self { bytes, entries }
+    }
+
+    /// Reserve one entry of declared size `size`. Returns the skip reason when it does not fit.
+    const fn admit(&mut self, size: u64) -> Option<&'static str> {
+        if self.entries == 0 {
+            return Some("entry limit");
+        }
+        if self.bytes == 0 {
+            return Some("size budget exhausted");
+        }
+        if size > self.bytes {
+            return Some("size limit");
+        }
+        self.entries = self.entries.saturating_sub(1);
+        None
+    }
+
+    const fn consume(&mut self, len: usize) {
+        self.bytes = self.bytes.saturating_sub(len as u64);
+    }
+
+    const fn refund(&mut self, len: usize) {
+        self.bytes = self.bytes.saturating_add(len as u64);
+    }
+}
+
+fn prealloc(size: u64) -> usize {
+    usize::try_from(size.min(MAX_PREALLOC_BYTES)).unwrap_or(0)
+}
 
 /// Inspect an archive and return metadata about its entries without fully
 /// extracting the contents.
@@ -69,17 +125,36 @@ pub fn inspect_archive(data: &[u8], format: ArchiveFormat) -> Result<ArchiveInfo
 
 /// Recursively extract files from an archive up to `max_depth` levels of
 /// nesting. Returns the extracted `(path, contents)` pairs and the skipped entries.
+///
+/// A nested archive that would need more than `max_depth` levels is kept as a plain file and
+/// listed in `skipped`. The total size and entry count are limited across all nesting levels.
 pub fn extract_archive(data: &[u8], format: ArchiveFormat, max_depth: u32) -> Result<ExtractionResult> {
+    let mut budget = Budget::new(MAX_EXTRACTION_BYTES, MAX_EXTRACTION_ENTRIES);
+    extract_with_budget(data, format, max_depth, &mut budget)
+}
+
+fn extract_with_budget(
+    data: &[u8],
+    format: ArchiveFormat,
+    max_depth: u32,
+    budget: &mut Budget,
+) -> Result<ExtractionResult> {
     if max_depth == 0 {
-        debug!("max recursion depth reached, skipping nested extraction");
-        return Ok(ExtractionResult::default());
+        debug!("max recursion depth reached, skipping extraction");
+        return Ok(ExtractionResult {
+            files: Vec::new(),
+            skipped: vec![SkippedEntry {
+                name: String::from("<archive>"),
+                reason: String::from("max depth reached"),
+            }],
+        });
     }
 
     match format {
-        ArchiveFormat::Zip => extract_zip(data, max_depth),
-        ArchiveFormat::Tar => extract_tar(data, max_depth),
-        ArchiveFormat::TarGz => extract_targz(data, max_depth),
-        ArchiveFormat::Gzip => extract_gzip(data, max_depth),
+        ArchiveFormat::Zip => extract_zip(data, max_depth, budget),
+        ArchiveFormat::Tar => extract_tar(data, max_depth, budget),
+        ArchiveFormat::TarGz => extract_targz(data, max_depth, budget),
+        ArchiveFormat::Gzip => extract_gzip(data, max_depth, budget),
         ArchiveFormat::SevenZip => {
             bail!("7z extraction is not yet implemented")
         }
@@ -139,26 +214,22 @@ fn inspect_zip(data: &[u8]) -> Result<ArchiveInfo> {
     })
 }
 
-fn extract_zip(data: &[u8], max_depth: u32) -> Result<ExtractionResult> {
+fn extract_zip(data: &[u8], max_depth: u32, budget: &mut Budget) -> Result<ExtractionResult> {
     let reader = Cursor::new(data);
     let mut archive = zip::ZipArchive::new(reader).context("failed to open zip archive")?;
     let mut out = ExtractionResult::default();
-    let mut total_bytes: u64 = 0;
 
     for i in 0..archive.len() {
         // Read the raw header name first so a skipped entry can still be reported by name.
         let raw_name = archive
             .by_index_raw(i)
             .map_or_else(|_| format!("#{i}"), |raw| crate::zip_entry_name(&raw));
+        // Encrypted entries fail here too ("Password required") and are reported as skipped.
         let mut file = match archive.by_index(i) {
             Ok(file) => file,
             Err(e) => {
-                let name = raw_name;
-                warn!(%name, %e, "skipping unreadable zip entry");
-                out.skipped.push(SkippedEntry {
-                    name,
-                    reason: format!("failed to read zip entry: {e}"),
-                });
+                warn!(name = %raw_name, %e, "skipping unreadable zip entry");
+                out.skip(raw_name, format!("failed to read zip entry: {e}"));
                 continue;
             }
         };
@@ -166,52 +237,61 @@ fn extract_zip(data: &[u8], max_depth: u32) -> Result<ExtractionResult> {
         if file.is_dir() {
             continue;
         }
-        if file.encrypted() {
-            warn!(name = crate::zip_entry_name(&file), "skipping encrypted zip entry");
-            continue;
-        }
 
         let name = crate::zip_entry_name(&file);
         let size = file.size();
 
-        total_bytes = total_bytes.saturating_add(size);
-        if total_bytes > MAX_EXTRACTION_BYTES {
-            warn!("extraction size limit reached, stopping");
-            break;
-        }
-
-        #[allow(clippy::cast_possible_truncation)]
-        let mut buf = Vec::with_capacity(size as usize);
-        if let Err(e) = file.read_to_end(&mut buf) {
-            warn!(%name, %e, "skipping zip entry that failed to decompress");
-            out.skipped.push(SkippedEntry {
-                name,
-                reason: format!("failed to decompress zip entry: {e}"),
-            });
+        if let Some(reason) = budget.admit(size) {
+            warn!(%name, reason, "skipping zip entry over the extraction budget");
+            out.skip(name, reason.to_string());
             continue;
         }
 
-        // Attempt recursive extraction of nested archives
-        if let Some(nested_fmt) = detect_archive_format(&buf) {
-            debug!(%name, ?nested_fmt, "recursively extracting nested archive");
-            match extract_archive(&buf, nested_fmt, max_depth - 1) {
-                Ok(nested) => {
-                    out.merge_nested(&name, nested);
-                    continue;
-                }
-                Err(e) => {
-                    debug!(%name, %e, "nested extraction failed, treating as plain file");
-                }
-            }
+        let mut buf = Vec::with_capacity(prealloc(size));
+        let read = (&mut file).take(budget.bytes.saturating_add(1)).read_to_end(&mut buf);
+        if let Err(e) = read {
+            warn!(%name, %e, "skipping zip entry that failed to decompress");
+            out.skip(name, format!("failed to decompress zip entry: {e}"));
+            continue;
         }
+        if buf.len() as u64 > budget.bytes {
+            warn!(%name, "zip entry exceeds the remaining size budget");
+            out.skip(name, String::from("size limit"));
+            continue;
+        }
+        budget.consume(buf.len());
 
-        out.files.push((name, buf));
+        out.add_entry(name, buf, max_depth, budget);
     }
 
     Ok(out)
 }
 
 impl ExtractionResult {
+    fn skip(&mut self, name: String, reason: String) {
+        self.skipped.push(SkippedEntry { name, reason });
+    }
+
+    /// Add one extracted entry. A nested archive is extracted recursively; one that cannot be
+    /// (depth limit, unreadable) is kept as a plain file and also listed in `skipped`.
+    fn add_entry(&mut self, name: String, buf: Vec<u8>, max_depth: u32, budget: &mut Budget) {
+        match resolve_nested(&buf, max_depth, budget) {
+            Nested::Extracted(nested) => {
+                budget.refund(buf.len());
+                self.merge_nested(&name, nested);
+            }
+            Nested::NotArchive => self.files.push((name, buf)),
+            Nested::DepthLimited => {
+                self.skip(name.clone(), String::from("max depth reached"));
+                self.files.push((name, buf));
+            }
+            Nested::Unreadable(e) => {
+                self.skip(name.clone(), format!("nested archive unreadable: {e}"));
+                self.files.push((name, buf));
+            }
+        }
+    }
+
     /// Add the result of a nested archive, prefixing every path with the outer entry name.
     fn merge_nested(&mut self, prefix: &str, nested: Self) {
         for (path, data) in nested.files {
@@ -223,6 +303,37 @@ impl ExtractionResult {
                 reason: skipped.reason,
             });
         }
+    }
+}
+
+/// What an extracted entry turned out to be.
+enum Nested {
+    NotArchive,
+    /// An archive, but extracting it would exceed the depth limit.
+    DepthLimited,
+    Extracted(ExtractionResult),
+    Unreadable(String),
+}
+
+/// `max_depth` is the depth of the archive that holds `buf`; the nested archive gets one less.
+fn resolve_nested(buf: &[u8], max_depth: u32, budget: &mut Budget) -> Nested {
+    let Some(format) = detect_archive_format(buf) else {
+        return Nested::NotArchive;
+    };
+    if max_depth <= 1 {
+        return Nested::DepthLimited;
+    }
+    debug!(?format, "recursively extracting nested archive");
+    match extract_with_budget(buf, format, max_depth - 1, budget) {
+        Ok(nested) => Nested::Extracted(nested),
+        // Gzip magic is detected as TarGz; plain gzip content is not a tar, so fall back.
+        Err(_) if format == ArchiveFormat::TarGz => {
+            match extract_with_budget(buf, ArchiveFormat::Gzip, max_depth - 1, budget) {
+                Ok(nested) => Nested::Extracted(nested),
+                Err(e) => Nested::Unreadable(format!("{e:#}")),
+            }
+        }
+        Err(e) => Nested::Unreadable(format!("{e:#}")),
     }
 }
 
@@ -253,17 +364,29 @@ fn inspect_tar(data: &[u8]) -> Result<ArchiveInfo> {
     })
 }
 
-fn extract_tar(data: &[u8], max_depth: u32) -> Result<ExtractionResult> {
-    extract_tar_from_reader(Cursor::new(data), max_depth)
+fn extract_tar(data: &[u8], max_depth: u32, budget: &mut Budget) -> Result<ExtractionResult> {
+    extract_tar_from_reader(Cursor::new(data), max_depth, budget)
 }
 
-fn extract_tar_from_reader<R: Read>(reader: R, max_depth: u32) -> Result<ExtractionResult> {
+fn extract_tar_from_reader<R: Read>(reader: R, max_depth: u32, budget: &mut Budget) -> Result<ExtractionResult> {
     let mut archive = tar::Archive::new(reader);
     let mut results = ExtractionResult::default();
-    let mut total_bytes: u64 = 0;
 
-    for entry in archive.entries().context("failed to read tar entries")? {
-        let mut entry = entry.context("failed to read tar entry")?;
+    for (seen, entry) in archive.entries().context("failed to read tar entries")?.enumerate() {
+        let mut entry = match entry {
+            Ok(entry) => entry,
+            // Not a tar at all: let the caller decide (for example fall back to plain gzip).
+            Err(e) if seen == 0 => return Err(e).context("failed to read tar entry"),
+            // The stream cannot be followed past a broken header; report what is lost.
+            Err(e) => {
+                warn!(%e, "tar stream broke, remaining entries not read");
+                results.skip(
+                    format!("#{seen}"),
+                    format!("failed to read tar entry, rest of archive lost: {e}"),
+                );
+                break;
+            }
+        };
         let path = entry.path().map_or_default(|p| p.to_string_lossy().to_string());
 
         if entry.header().entry_type().is_dir() {
@@ -271,32 +394,32 @@ fn extract_tar_from_reader<R: Read>(reader: R, max_depth: u32) -> Result<Extract
         }
 
         let size = entry.size();
-        total_bytes = total_bytes.saturating_add(size);
-        if total_bytes > MAX_EXTRACTION_BYTES {
-            warn!("extraction size limit reached, stopping");
-            break;
+        if let Some(reason) = budget.admit(size) {
+            warn!(%path, reason, "skipping tar entry over the extraction budget");
+            results.skip(path, reason.to_string());
+            continue;
         }
 
-        #[allow(clippy::cast_possible_truncation)]
-        let mut buf = Vec::with_capacity(size as usize);
-        entry
-            .read_to_end(&mut buf)
-            .with_context(|| format!("failed to read tar entry: {path}"))?;
-
-        if let Some(nested_fmt) = detect_archive_format(&buf) {
-            debug!(%path, ?nested_fmt, "recursively extracting nested archive");
-            match extract_archive(&buf, nested_fmt, max_depth - 1) {
-                Ok(nested) => {
-                    results.merge_nested(&path, nested);
-                    continue;
-                }
-                Err(e) => {
-                    debug!(%path, %e, "nested extraction failed, treating as plain file");
-                }
-            }
+        let mut buf = Vec::with_capacity(prealloc(size));
+        if let Err(e) = (&mut entry).take(budget.bytes.saturating_add(1)).read_to_end(&mut buf) {
+            warn!(%path, %e, "skipping tar entry that failed to read");
+            results.skip(path, format!("failed to read tar entry: {e}"));
+            continue;
         }
+        // The tar reader returns a short read as success when the archive ends inside an entry.
+        if (buf.len() as u64) < size {
+            warn!(%path, got = buf.len(), size, "tar entry is truncated");
+            results.skip(path, format!("tar entry truncated: read {} of {size} bytes", buf.len()));
+            continue;
+        }
+        if buf.len() as u64 > budget.bytes {
+            warn!(%path, "tar entry exceeds the remaining size budget");
+            results.skip(path, String::from("size limit"));
+            continue;
+        }
+        budget.consume(buf.len());
 
-        results.files.push((path, buf));
+        results.add_entry(path, buf, max_depth, budget);
     }
 
     Ok(results)
@@ -329,9 +452,9 @@ fn inspect_targz(data: &[u8]) -> Result<ArchiveInfo> {
     })
 }
 
-fn extract_targz(data: &[u8], max_depth: u32) -> Result<ExtractionResult> {
+fn extract_targz(data: &[u8], max_depth: u32, budget: &mut Budget) -> Result<ExtractionResult> {
     let gz = flate2::read::GzDecoder::new(Cursor::new(data));
-    extract_tar_from_reader(gz, max_depth)
+    extract_tar_from_reader(gz, max_depth, budget)
 }
 
 // ── GZIP (standalone, not tar) ───────────────────────────────────────
@@ -355,29 +478,49 @@ fn inspect_gzip(data: &[u8]) -> Result<ArchiveInfo> {
     })
 }
 
-fn extract_gzip(data: &[u8], max_depth: u32) -> Result<ExtractionResult> {
+fn extract_gzip(data: &[u8], max_depth: u32, budget: &mut Budget) -> Result<ExtractionResult> {
     let gz = flate2::read::GzDecoder::new(Cursor::new(data));
-    let mut limited = gz.take(MAX_EXTRACTION_BYTES);
+    let limit = budget.bytes;
     let mut decompressed = Vec::new();
-    limited
+    gz.take(limit.saturating_add(1))
         .read_to_end(&mut decompressed)
         .context("failed to decompress gzip")?;
 
-    // Check if the decompressed content is itself an archive
-    if let Some(nested_fmt) = detect_archive_format(&decompressed) {
-        debug!(?nested_fmt, "gzip content is a nested archive");
-        match extract_archive(&decompressed, nested_fmt, max_depth - 1) {
-            Ok(nested) => return Ok(nested),
-            Err(e) => {
-                debug!(%e, "nested extraction of gzip content failed");
+    let mut out = ExtractionResult::default();
+    let truncated = decompressed.len() as u64 > limit;
+    if truncated {
+        decompressed.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        out.skip(String::from("decompressed"), String::from("truncated at size limit"));
+    }
+    budget.consume(decompressed.len());
+
+    // Check if the decompressed content is itself an archive (not when it was cut short).
+    if !truncated {
+        let name = String::from("decompressed");
+        return match resolve_nested(&decompressed, max_depth, budget) {
+            Nested::Extracted(nested) => {
+                budget.refund(decompressed.len());
+                Ok(nested)
             }
-        }
+            Nested::NotArchive => {
+                out.files.push((name, decompressed));
+                Ok(out)
+            }
+            Nested::DepthLimited => {
+                out.skip(name.clone(), String::from("max depth reached"));
+                out.files.push((name, decompressed));
+                Ok(out)
+            }
+            Nested::Unreadable(e) => {
+                out.skip(name.clone(), format!("nested archive unreadable: {e}"));
+                out.files.push((name, decompressed));
+                Ok(out)
+            }
+        };
     }
 
-    Ok(ExtractionResult {
-        files: vec![("decompressed".to_string(), decompressed)],
-        skipped: Vec::new(),
-    })
+    out.files.push((String::from("decompressed"), decompressed));
+    Ok(out)
 }
 
 // ── 7Z (stub) ────────────────────────────────────────────────────────
@@ -547,7 +690,12 @@ mod tests {
     fn extract_at_zero_depth_returns_empty() {
         let data = make_minimal_zip();
         let result = extract_archive(&data, ArchiveFormat::Zip, 0).expect("should return empty at depth 0");
-        assert_eq!(result, ExtractionResult::default());
+        assert!(result.files.is_empty());
+        assert!(
+            !result.is_complete(),
+            "nothing was inspected, so the result is incomplete"
+        );
+        assert_eq!(result.skipped[0].reason, "max depth reached");
     }
 
     #[test]
@@ -806,5 +954,257 @@ mod tests {
         assert_eq!(result.files[0].0, "bad\u{a0}\u{25a0}name.txt");
         assert_eq!(result.files[0].1, b"data");
         assert_eq!(result.skipped, Vec::new());
+    }
+
+    // ── limits, nesting and completeness (inert synthetic bytes) ──
+
+    fn zip_of(name: &[u8], data: &[u8]) -> Vec<u8> {
+        build_raw_zip(&[RawEntry::good(name, data)])
+    }
+
+    fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *data).expect("append tar entry");
+        }
+        builder.into_inner().expect("finish tar")
+    }
+
+    fn extract_limited(data: &[u8], format: ArchiveFormat, depth: u32, bytes: u64, entries: usize) -> ExtractionResult {
+        extract_with_budget(data, format, depth, &mut Budget::new(bytes, entries)).expect("archive opens")
+    }
+
+    fn skipped_pairs(result: &ExtractionResult) -> Vec<(&str, &str)> {
+        result
+            .skipped
+            .iter()
+            .map(|s| (s.name.as_str(), s.reason.as_str()))
+            .collect()
+    }
+
+    fn file_names(result: &ExtractionResult) -> Vec<&str> {
+        result.files.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    #[test]
+    fn is_complete_reflects_skipped() {
+        assert!(ExtractionResult::default().is_complete());
+        let mut bad = RawEntry::good(b"bad.txt", b"payload");
+        bad.crc ^= 1;
+        assert!(extract_zip_ok(&build_raw_zip(&[RawEntry::good(b"a", b"x")])).is_complete());
+        assert!(!extract_zip_ok(&build_raw_zip(&[bad])).is_complete());
+    }
+
+    #[test]
+    fn nested_zip_bad_entry_is_reported_with_outer_prefix() {
+        let mut bad = RawEntry::good(b"bad.txt", b"payload");
+        bad.crc ^= 1;
+        let inner = build_raw_zip(&[RawEntry::good(b"ok.txt", b"fine"), bad]);
+        let outer = zip_of(b"inner.zip", &inner);
+        let result = extract_zip_ok(&outer);
+        assert_eq!(result.files, vec![("inner.zip/ok.txt".to_string(), b"fine".to_vec())]);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].name, "inner.zip/bad.txt");
+        assert!(!result.is_complete());
+    }
+
+    #[test]
+    fn nested_zip_in_tar_bad_entry_is_reported_with_outer_prefix() {
+        let mut bad = RawEntry::good(b"bad.txt", b"payload");
+        bad.crc ^= 1;
+        let inner = build_raw_zip(&[RawEntry::good(b"ok.txt", b"fine"), bad]);
+        let tar = build_tar(&[("inner.zip", &inner)]);
+        let result = extract_archive(&tar, ArchiveFormat::Tar, 3).expect("tar opens");
+        assert_eq!(result.files, vec![("inner.zip/ok.txt".to_string(), b"fine".to_vec())]);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].name, "inner.zip/bad.txt");
+    }
+
+    #[test]
+    fn zip_encrypted_entry_is_skipped_while_others_extract() {
+        let mut enc = RawEntry::good(b"enc.exe", b"secret");
+        enc.flags = 1; // general-purpose bit 0: encrypted
+        let data = build_raw_zip(&[
+            RawEntry::good(b"first.txt", b"one"),
+            enc,
+            RawEntry::good(b"last.txt", b"two"),
+        ]);
+        let result = extract_zip_ok(&data);
+        assert_eq!(file_names(&result), ["first.txt", "last.txt"]);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].name, "enc.exe");
+        assert!(result.skipped[0].reason.contains("failed to read zip entry"));
+    }
+
+    #[test]
+    fn zip_huge_declared_size_is_skipped_and_later_entries_still_extract() {
+        let mut huge = RawEntry::good(b"huge.bin", b"x");
+        huge.declared_size = 0x2600_0000; // 608 MiB, over the 512 MiB budget
+        let data = build_raw_zip(&[huge, RawEntry::good(b"evil.exe", b"MZ-inert")]);
+        let result = extract_zip_ok(&data);
+        assert_eq!(result.files, vec![("evil.exe".to_string(), b"MZ-inert".to_vec())]);
+        assert_eq!(skipped_pairs(&result), [("huge.bin", "size limit")]);
+        assert!(!result.is_complete());
+    }
+
+    #[test]
+    fn zip_size_budget_exhausted_reports_every_remaining_entry() {
+        let data = build_raw_zip(&[
+            RawEntry::good(b"a.bin", &[1u8; 10]),
+            RawEntry::good(b"b.bin", b"b"),
+            RawEntry::good(b"c.bin", b"c"),
+        ]);
+        let result = extract_limited(&data, ArchiveFormat::Zip, 3, 10, 100);
+        assert_eq!(file_names(&result), ["a.bin"]);
+        assert_eq!(
+            skipped_pairs(&result),
+            [("b.bin", "size budget exhausted"), ("c.bin", "size budget exhausted")]
+        );
+    }
+
+    #[test]
+    fn tar_oversized_entry_is_skipped_and_later_entries_still_extract() {
+        let tar = build_tar(&[("big.bin", &[9u8; 200]), ("evil.exe", b"MZ-inert")]);
+        let result = extract_limited(&tar, ArchiveFormat::Tar, 3, 100, 100);
+        assert_eq!(result.files, vec![("evil.exe".to_string(), b"MZ-inert".to_vec())]);
+        assert_eq!(skipped_pairs(&result), [("big.bin", "size limit")]);
+    }
+
+    #[test]
+    fn tar_size_budget_exhausted_reports_every_remaining_entry() {
+        let tar = build_tar(&[("a", &[1u8; 10]), ("b", b"b"), ("c", b"c")]);
+        let result = extract_limited(&tar, ArchiveFormat::Tar, 3, 10, 100);
+        assert_eq!(file_names(&result), ["a"]);
+        assert_eq!(
+            skipped_pairs(&result),
+            [("b", "size budget exhausted"), ("c", "size budget exhausted")]
+        );
+    }
+
+    #[test]
+    fn size_budget_is_shared_across_nesting_levels() {
+        let big = [5u8; 400];
+        let outer = build_raw_zip(&[
+            RawEntry::good(b"inner1.zip", &zip_of(b"big.bin", &big)),
+            RawEntry::good(b"inner2.zip", &zip_of(b"big.bin", &big)),
+        ]);
+        // Each inner archive alone fits in 1000 bytes; both together do not.
+        let result = extract_limited(&outer, ArchiveFormat::Zip, 3, 1000, 100);
+        assert_eq!(file_names(&result), ["inner1.zip/big.bin"]);
+        assert_eq!(skipped_pairs(&result), [("inner2.zip/big.bin", "size limit")]);
+    }
+
+    #[test]
+    fn entry_limit_applies_across_nesting_levels_and_reports_the_rest() {
+        let inner = build_raw_zip(&[RawEntry::good(b"i1", b"1"), RawEntry::good(b"i2", b"2")]);
+        let outer = build_raw_zip(&[
+            RawEntry::good(b"inner.zip", &inner),
+            RawEntry::good(b"o2", b"x"),
+            RawEntry::good(b"o3", b"y"),
+        ]);
+        // Entries: inner.zip (1), i1 (2), i2 (3), then o2 and o3 are over the limit of 3.
+        let result = extract_limited(&outer, ArchiveFormat::Zip, 3, 1 << 20, 3);
+        assert_eq!(file_names(&result), ["inner.zip/i1", "inner.zip/i2"]);
+        assert_eq!(skipped_pairs(&result), [("o2", "entry limit"), ("o3", "entry limit")]);
+    }
+
+    #[test]
+    fn nested_zip_at_max_depth_is_kept_as_file_and_reported() {
+        let inner = zip_of(b"evil.exe", b"MZ-inert");
+        let middle = zip_of(b"inner.zip", &inner);
+        let outer = zip_of(b"mid.zip", &middle);
+
+        // Depth 2 opens outer and middle; inner is kept as raw bytes and not inspected.
+        let result = extract_archive(&outer, ArchiveFormat::Zip, 2).expect("opens");
+        assert_eq!(result.files, vec![("mid.zip/inner.zip".to_string(), inner)]);
+        assert_eq!(skipped_pairs(&result), [("mid.zip/inner.zip", "max depth reached")]);
+        assert!(!result.is_complete());
+
+        // Depth 3 reaches evil.exe and the result is complete.
+        let result = extract_archive(&outer, ArchiveFormat::Zip, 3).expect("opens");
+        assert_eq!(
+            result.files,
+            vec![("mid.zip/inner.zip/evil.exe".to_string(), b"MZ-inert".to_vec())]
+        );
+        assert!(result.is_complete());
+    }
+
+    #[test]
+    fn nested_zip_at_max_depth_in_tar_is_kept_as_file_and_reported() {
+        let inner = zip_of(b"evil.exe", b"MZ-inert");
+        let tar = build_tar(&[("inner.zip", &inner)]);
+        let result = extract_archive(&tar, ArchiveFormat::Tar, 1).expect("opens");
+        assert_eq!(result.files, vec![("inner.zip".to_string(), inner)]);
+        assert_eq!(skipped_pairs(&result), [("inner.zip", "max depth reached")]);
+    }
+
+    #[test]
+    fn unreadable_nested_archive_is_kept_as_file_and_reported() {
+        let inner = zip_of(b"a.txt", b"alpha");
+        let broken = inner.get(..inner.len() - 10).expect("cut").to_vec();
+        let outer = zip_of(b"broken.zip", &broken);
+        let result = extract_zip_ok(&outer);
+        assert_eq!(result.files, vec![("broken.zip".to_string(), broken)]);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].name, "broken.zip");
+        assert!(result.skipped[0].reason.starts_with("nested archive unreadable"));
+    }
+
+    #[test]
+    fn gzip_of_plain_content_inside_zip_is_extracted_without_a_skip() {
+        let gz = make_minimal_gzip(b"plain text, not a tar");
+        let result = extract_zip_ok(&zip_of(b"note.gz", &gz));
+        assert_eq!(
+            result.files,
+            vec![("note.gz/decompressed".to_string(), b"plain text, not a tar".to_vec())]
+        );
+        assert!(result.is_complete());
+    }
+
+    #[test]
+    fn tar_unreadable_entry_is_skipped_and_earlier_entries_survive() {
+        let tar = build_tar(&[("a.txt", b"alpha"), ("b.bin", &[7u8; 2000]), ("c.txt", b"gamma")]);
+        // Cut inside b.bin's data: a.txt is complete, b.bin and c.txt are not.
+        let cut = tar.windows(5).position(|w| w == b"alpha").expect("a data") + 512 + 600;
+        let truncated = tar.get(..cut).expect("cut");
+        let result = extract_archive(truncated, ArchiveFormat::Tar, 3).expect("opens");
+        assert_eq!(result.files, vec![("a.txt".to_string(), b"alpha".to_vec())]);
+        assert!(
+            result.skipped.iter().any(|s| s.name == "b.bin"),
+            "skipped: {:?}",
+            result.skipped
+        );
+        assert!(!result.is_complete());
+    }
+
+    #[test]
+    fn tar_broken_header_after_good_entries_is_reported_not_fatal() {
+        let mut tar = build_tar(&[("a.txt", b"alpha"), ("b.txt", b"beta")]);
+        // Corrupt the second header's checksum field.
+        let second = 512 * 2;
+        tar.get_mut(second + 148..second + 156)
+            .expect("checksum field")
+            .copy_from_slice(b"zzzzzzz\0");
+        let result = extract_archive(&tar, ArchiveFormat::Tar, 3).expect("opens");
+        assert_eq!(result.files, vec![("a.txt".to_string(), b"alpha".to_vec())]);
+        assert_eq!(result.skipped.len(), 1);
+        assert!(!result.is_complete());
+    }
+
+    #[test]
+    fn gzip_cut_at_size_limit_is_reported() {
+        let data = make_minimal_gzip(&[b'A'; 1000]);
+        let result = extract_limited(&data, ArchiveFormat::Gzip, 3, 100, 100);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].1.len(), 100);
+        assert_eq!(skipped_pairs(&result), [("decompressed", "truncated at size limit")]);
+        // Exactly at the limit is not truncation.
+        let result = extract_limited(&data, ArchiveFormat::Gzip, 3, 1000, 100);
+        assert_eq!(result.files[0].1.len(), 1000);
+        assert!(result.is_complete());
     }
 }
