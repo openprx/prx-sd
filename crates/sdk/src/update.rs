@@ -259,6 +259,23 @@ impl Sdk {
     }
 }
 
+#[cfg(unix)]
+impl Sdk {
+    /// The effective uid the root rule of an update decides on: the real
+    /// one, or the one a unit test injected.
+    #[cfg(test)]
+    fn guard_euid(&self) -> u32 {
+        let injected = *self.inner.guard_euid.lock();
+        injected.unwrap_or_else(prx_sd_safefs::fsat::effective_uid)
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)] // the unit-test variant reads the injected uid from `self`
+    fn guard_euid(&self) -> u32 {
+        prx_sd_safefs::fsat::effective_uid()
+    }
+}
+
 /// Run `fut` unless the job is cancelled first.
 #[cfg(unix)]
 async fn unless_cancelled<T>(
@@ -281,6 +298,14 @@ async fn run(
     cancel: CancelToken,
 ) -> Result<UpdateOutcome, SdkError> {
     let _ = events.send(UpdateEvent::Checking).await;
+
+    // Root rule first: nothing is read from a foreign-owned data directory
+    // and no request is made before it.
+    let guard_euid = sdk.guard_euid();
+    {
+        let data_dir = sdk.inner.paths.data_dir.as_path().to_path_buf();
+        blocking(move || install::check_root_guard(&data_dir, guard_euid)).await?;
+    }
 
     let config = sdk.inner.paths.config_file.as_path().to_path_buf();
     if blocking(move || crate::settings::configured_update_server_url(&config))
@@ -329,7 +354,7 @@ async fn run(
     }
 
     let limits = sdk.inner.update_limits;
-    let (staging, archive_file) = blocking(move || install::Staging::create(&data_dir)).await?;
+    let (staging, archive_file) = blocking(move || install::Staging::create(&data_dir, guard_euid)).await?;
     let downloaded = http::download(
         &client,
         &endpoints.tarball,
@@ -367,6 +392,123 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every entry below `dir`, links not followed: relative path and file
+    /// contents (`None` for a directory, the target for a link).
+    #[cfg(unix)]
+    fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+        walkdir::WalkDir::new(dir)
+            .min_depth(1)
+            .sort_by_file_name()
+            .into_iter()
+            .map(|e| {
+                let e = e.unwrap();
+                let ft = e.file_type();
+                let value = if ft.is_symlink() {
+                    Some(
+                        std::fs::read_link(e.path())
+                            .unwrap()
+                            .into_os_string()
+                            .into_encoded_bytes(),
+                    )
+                } else if ft.is_file() {
+                    Some(std::fs::read(e.path()).unwrap())
+                } else {
+                    None
+                };
+                (e.path().strip_prefix(dir).unwrap().to_path_buf(), value)
+            })
+            .collect()
+    }
+
+    /// MF-1 with an injected effective uid of 0 (the rule only; every file
+    /// operation still runs as the real user): a data directory owned by
+    /// another user is refused before any request, and nothing changes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn root_on_a_user_owned_data_directory_is_refused_before_any_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir_all(data.join("signatures")).unwrap();
+        std::fs::create_dir_all(data.join("yara")).unwrap();
+        std::fs::write(data.join("signatures/commit_sha"), "2".repeat(40)).unwrap();
+        // The audit's planted link: LMDB would create its target.
+        let target = tmp.path().canonicalize().unwrap().join("victim-data.mdb");
+        std::os::unix::fs::symlink(&target, data.join("signatures/data.mdb")).unwrap();
+        if prx_sd_safefs::fsat::effective_uid() == 0 {
+            // Run as root (container): give the tree to a user.
+            for p in [&data, &data.join("signatures"), &data.join("yara")] {
+                std::os::unix::fs::chown(p, Some(1000), Some(1000)).unwrap();
+            }
+        }
+        let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&data).unwrap());
+        let source = SignatureSource::Custom {
+            commits_api_url: format!("{base}/commits"),
+            tarball_url: format!("{base}/tarball.tar.gz"),
+        };
+        let sdk = Sdk::open(crate::SdkOptions::new(&data).with_signature_source(source)).unwrap();
+        *sdk.inner.guard_euid.lock() = Some(0);
+        let before = snapshot(&data);
+
+        let job = sdk.start_signature_update(UpdateRequest::default()).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(60), job.wait())
+            .await
+            .unwrap();
+        match result {
+            Err(SdkError::Refused {
+                reason: crate::Refusal::ForeignOwnedDataDir { owner: got },
+                path: Some(path),
+            }) => {
+                assert_eq!(got, owner);
+                assert_eq!(path.as_path(), data.as_path());
+            }
+            other => panic!("expected ForeignOwnedDataDir, got {other:?}"),
+        }
+        let accepted = tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await;
+        assert!(accepted.is_err(), "a request was made");
+        assert_eq!(snapshot(&data), before);
+        assert!(!target.exists());
+
+        // The same data directory without the injected uid updates as usual
+        // up to the network (here: nothing listens any more).
+        drop(listener);
+        *sdk.inner.guard_euid.lock() = None;
+        let job = sdk.start_signature_update(UpdateRequest::default()).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(60), job.wait())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(SdkError::Network { .. })), "{result:?}");
+    }
+
+    /// The nearest existing ancestor decides when the data directory does
+    /// not exist yet.
+    #[cfg(unix)]
+    #[test]
+    fn root_guard_uses_the_nearest_existing_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let missing = root.join("not/yet");
+        let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&root).unwrap());
+        let result = install::check_root_guard(&missing, 0);
+        if owner == 0 {
+            assert!(result.is_ok());
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(SdkError::Refused {
+                        reason: crate::Refusal::ForeignOwnedDataDir { owner: o },
+                        ..
+                    }) if o == owner
+                ),
+                "{result:?}"
+            );
+        }
+        assert!(install::check_root_guard(&missing, 1000).is_ok());
+        assert!(!root.join("not").exists());
+    }
 
     #[test]
     fn limits_are_never_raised_above_the_defaults() {

@@ -37,9 +37,13 @@ use crate::error::{Refusal, SdkError};
 use crate::job::CancelToken;
 use crate::path::SdkPath;
 
-/// Bytes charged per entry on top of its size (one tar header block), so
-/// that an archive of many empty entries is bounded by the unpacked cap too.
-const ENTRY_OVERHEAD: u64 = 512;
+/// Bytes charged per extracted entry on top of its size, so that an archive
+/// of many empty entries (inodes, directory entries, the install record) is
+/// bounded by the unpacked cap. Two tar blocks: more than the one header
+/// block each entry occupies in the stream, so this charge, not the stream
+/// cap, is the bound on the number of entries, and it refuses naming the
+/// entry before the stream cap is reached.
+const ENTRY_OVERHEAD: u64 = 1024;
 
 /// The staging directories the three installed trees are extracted into.
 pub(super) struct Targets<'a> {
@@ -112,6 +116,9 @@ fn checked_components(name: &Path) -> Result<Vec<OsString>, SdkError> {
     }
     if parts.is_empty() {
         return Err(corrupt("an entry has an empty name"));
+    }
+    if name.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(corrupt("an entry name contains a NUL byte"));
     }
     Ok(parts)
 }
@@ -311,6 +318,19 @@ mod tests {
         assert!(matches!(
             checked_components(Path::new(".")),
             Err(SdkError::Corrupt { .. })
+        ));
+        // NUL is reported as a corrupt archive, not as an I/O error; `..`
+        // still escapes first.
+        assert!(matches!(
+            checked_components(Path::new("root/yara/a\0b.yar")),
+            Err(SdkError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            checked_components(Path::new("root/../a\0b")),
+            Err(SdkError::Refused {
+                reason: Refusal::ArchiveEntryEscapes,
+                ..
+            })
         ));
     }
 

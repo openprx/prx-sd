@@ -44,6 +44,8 @@ enum Reply {
     Body { body: Vec<u8>, content_length: bool },
     /// A redirect to `location`.
     Redirect(String),
+    /// 200 with `Transfer-Encoding: chunked` (no length), 64 KiB chunks.
+    Chunked(Vec<u8>),
     /// Headers with a length, part of the body, then silence.
     Stall { prefix: Vec<u8>, total: u64 },
 }
@@ -135,6 +137,17 @@ async fn serve(
             };
             let _ = sock.write_all(head.as_bytes()).await;
             sock.write_all(&body).await
+        }
+        Some(Reply::Chunked(body)) => {
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                .await;
+            for chunk in body.chunks(64 * 1024) {
+                let _ = sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await;
+                let _ = sock.write_all(chunk).await;
+                let _ = sock.write_all(b"\r\n").await;
+            }
+            sock.write_all(b"0\r\n\r\n").await
         }
         Some(Reply::Redirect(location)) => {
             let head =
@@ -326,7 +339,9 @@ fn fixture(server: &Server, limits: Option<UpdateLimits>) -> (tempfile::TempDir,
 }
 
 /// Every entry below `dir`: relative path to file contents, `None` for a
-/// directory, the link target for a symbolic link.
+/// directory, the link target for a symbolic link. The update's lock file
+/// (`.update.lock`, empty, created on the first install attempt and kept,
+/// because removing a lock file races with the next locker) is left out.
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     if !dir.exists() {
@@ -335,6 +350,10 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     for entry in walkdir::WalkDir::new(dir).min_depth(1).sort_by_file_name() {
         let entry = entry.unwrap();
         let rel = entry.path().strip_prefix(dir).unwrap().to_path_buf();
+        if rel == Path::new(".update.lock") {
+            assert_eq!(fs::read(entry.path()).unwrap(), b"", "the lock file holds data");
+            continue;
+        }
         let ft = entry.file_type();
         let value = if ft.is_symlink() {
             Some(
@@ -599,6 +618,7 @@ async fn check_only_changes_nothing_on_disk() {
         }
     );
     assert_eq!(snapshot(&data), before);
+    assert!(!data.join(".update.lock").exists(), "a check took the update lock");
     assert_eq!(server.hits("/tarball.tar.gz"), 0);
 }
 
@@ -1086,4 +1106,285 @@ async fn one_update_at_a_time_and_cancel_during_download_cleans_up() {
     );
     let (_events, result) = run(&sdk, install_req()).await;
     assert!(matches!(result.unwrap(), UpdateOutcome::UpToDate { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 (security audit 2026-12-06)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hard_linked_user_file_in_yara_is_not_carried_over() {
+    let server = Server::start().await;
+    server.set(
+        "/commits",
+        Reply::Body {
+            body: commits_json(REMOTE),
+            content_length: true,
+        },
+    );
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Body {
+            body: valid_archive().gzip(),
+            content_length: true,
+        },
+    );
+    let (tmp, sdk, data) = fixture(&server, None);
+    let outside = tmp.path().canonicalize().unwrap().join("outside-secret");
+    fs::write(&outside, b"secret, not a rule\n").unwrap();
+    fs::hard_link(&outside, data.join("yara/linked.yar")).unwrap();
+
+    run(&sdk, install_req()).await.1.unwrap();
+    assert!(
+        !data.join("yara/linked.yar").exists(),
+        "a hard-linked file was copied by content"
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"secret, not a rule\n");
+    // Single-link files of the user are still carried over.
+    assert!(data.join("yara/old.yar").is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_empty_entries_are_refused_by_the_per_entry_charge() {
+    let mut a = Archive::new();
+    a.dir(&format!("{ROOT}/yara/"));
+    for i in 0..400 {
+        a.file(&format!("{ROOT}/yara/e{i}.yar"), b"");
+    }
+    let limits = UpdateLimits::new(64 * 1024 * 1024, 128 * 1024);
+    let result = refused_update(a.gzip(), Some(limits)).await;
+    assert_refused(&result, Refusal::ArchiveTooLarge);
+    // The per-entry charge refuses, naming an entry; the stream cap would
+    // refuse later without a name.
+    match result {
+        Err(SdkError::Refused { path: Some(path), .. }) => {
+            assert!(path.as_path().starts_with(format!("{ROOT}/yara")), "{path:?}");
+        }
+        other => panic!("expected a refusal naming an entry, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_process_update_is_busy_while_one_runs() {
+    let server = Server::start().await;
+    server.set(
+        "/commits",
+        Reply::Body {
+            body: commits_json(REMOTE),
+            content_length: true,
+        },
+    );
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Stall {
+            prefix: vec![0x1f; 100],
+            total: 1_000_000,
+        },
+    );
+    let (_tmp, first, data) = fixture(&server, None);
+    // A second `Sdk` on the same data directory stands in for a second
+    // process: the job slots are per `Sdk`, the lock is on the directory.
+    let second = prx_sd_sdk::Sdk::open(SdkOptions::new(&data).with_signature_source(server.source())).unwrap();
+
+    let mut job = first.start_signature_update(install_req()).unwrap();
+    tokio::time::timeout(LIMIT, async {
+        while let Some(event) = job.next_event().await {
+            if matches!(event, UpdateEvent::Downloading { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let staging = staging_leftovers(&data);
+    assert_eq!(staging.len(), 3, "{staging:?}");
+
+    let (_events, result) = run(&second, install_req()).await;
+    assert!(
+        matches!(
+            result,
+            Err(SdkError::Busy {
+                job: JobKind::SignatureUpdate
+            })
+        ),
+        "{result:?}"
+    );
+    // The running update's staging directories were not taken for leftovers.
+    assert_eq!(staging_leftovers(&data), staging);
+
+    job.cancel();
+    let result = tokio::time::timeout(LIMIT, job.wait()).await.unwrap();
+    assert!(matches!(result, Err(SdkError::Cancelled)), "{result:?}");
+
+    // The lock is released with the first job.
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Body {
+            body: valid_archive().gzip(),
+            content_length: true,
+        },
+    );
+    let (_events, result) = run(&second, install_req()).await;
+    assert!(matches!(result.unwrap(), UpdateOutcome::Updated { .. }));
+    assert_no_staging(&data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_without_yara_ioc_or_hashes_is_corrupt() {
+    let mut a = Archive::new();
+    a.file(&format!("{ROOT}/README.md"), b"nothing to install\n");
+    let result = refused_update(a.gzip(), None).await;
+    assert!(matches!(result, Err(SdkError::Corrupt { .. })), "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_response_over_the_cap_without_length_is_refused() {
+    let server = Server::start().await;
+    // Valid JSON (the up-to-date commit) padded past 1 MiB, sent chunked.
+    let mut body = commits_json(LOCAL);
+    body.extend(std::iter::repeat_n(b' ', 1024 * 1024 + 1));
+    server.set("/commits", Reply::Chunked(body));
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Body {
+            body: valid_archive().gzip(),
+            content_length: true,
+        },
+    );
+    let (_tmp, sdk, data) = fixture(&server, None);
+    let before = snapshot(&data);
+    let (_events, result) = run(&sdk, install_req()).await;
+    assert!(matches!(result, Err(SdkError::Network { .. })), "{result:?}");
+    assert_eq!(server.hits("/tarball.tar.gz"), 0);
+    assert_eq!(snapshot(&data), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_during_extraction_stops_before_installing() {
+    // Many entries, then one that would be refused: an extraction that does
+    // not stop at the cancel reaches it and fails as `ArchiveEntryLink`.
+    let mut a = valid_archive();
+    a.dir(&format!("{ROOT}/yara/many/"));
+    for i in 0..8000 {
+        a.file(&format!("{ROOT}/yara/many/r{i}.yar"), b"rule r { condition: false }\n");
+    }
+    a.link(&format!("{ROOT}/yara/last.yar"), tar::EntryType::Symlink, "/etc/passwd");
+    let server = Server::start().await;
+    server.set(
+        "/commits",
+        Reply::Body {
+            body: commits_json(REMOTE),
+            content_length: true,
+        },
+    );
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Body {
+            body: a.gzip(),
+            content_length: true,
+        },
+    );
+    let (_tmp, sdk, data) = fixture(&server, None);
+    let before = snapshot(&data);
+
+    let mut job = sdk.start_signature_update(install_req()).unwrap();
+    let mut events = Vec::new();
+    let result = tokio::time::timeout(LIMIT, async {
+        while let Some(event) = job.next_event().await {
+            if event == UpdateEvent::Extracting {
+                job.cancel();
+            }
+            events.push(event);
+        }
+        job.wait().await
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(SdkError::Cancelled)), "{result:?}");
+    assert!(events.contains(&UpdateEvent::Extracting));
+    assert!(!events.iter().any(|e| matches!(e, UpdateEvent::Installing { .. })));
+    assert_eq!(snapshot(&data), before);
+    assert_no_staging(&data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nul_in_an_entry_name_is_corrupt() {
+    let mut a = valid_archive();
+    a.pax_path(format!("{ROOT}/yara/a\0b.yar").as_bytes(), b"x");
+    let result = refused_update(a.gzip(), None).await;
+    assert!(matches!(result, Err(SdkError::Corrupt { .. })), "{result:?}");
+}
+
+/// Real root (run in the isolated root container, `--ignored`): root on a
+/// data directory owned by uid 1000, with the audit's planted
+/// `signatures/data.mdb` link, is refused before any request and nothing is
+/// created.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_on_a_user_owned_data_directory_is_refused() {
+    assert_eq!(nix::unistd::geteuid().as_raw(), 0, "run as root");
+    let server = Server::start().await;
+    server.set(
+        "/commits",
+        Reply::Body {
+            body: commits_json(REMOTE),
+            content_length: true,
+        },
+    );
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Body {
+            body: valid_archive().gzip(),
+            content_length: true,
+        },
+    );
+    let (tmp, sdk, data) = fixture(&server, None);
+    let target = tmp.path().canonicalize().unwrap().join("root-created-by-lmdb");
+    std::os::unix::fs::symlink(&target, data.join("signatures/data.mdb")).unwrap();
+    for entry in walkdir::WalkDir::new(&data) {
+        let entry = entry.unwrap();
+        std::os::unix::fs::lchown(entry.path(), Some(1000), Some(1000)).unwrap();
+    }
+    let before = snapshot(&data);
+
+    let (_events, result) = run(&sdk, install_req()).await;
+    assert_refused(&result, Refusal::ForeignOwnedDataDir { owner: 1000 });
+    assert_eq!(server.hits("/commits"), 0);
+    assert_eq!(server.hits("/tarball.tar.gz"), 0);
+    assert_eq!(snapshot(&data), before);
+    assert!(!target.exists());
+}
+
+/// Real root (`--ignored`, root container): a leftover staging directory
+/// owned by another user is not removed by root's update.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_keeps_a_leftover_staging_directory_of_another_user() {
+    assert_eq!(nix::unistd::geteuid().as_raw(), 0, "run as root");
+    let server = Server::start().await;
+    server.set(
+        "/commits",
+        Reply::Body {
+            body: commits_json(REMOTE),
+            content_length: true,
+        },
+    );
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Body {
+            body: valid_archive().gzip(),
+            content_length: true,
+        },
+    );
+    let (_tmp, sdk, data) = fixture(&server, None);
+    let foreign = data.join(".update-staging-foreign");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("f"), b"x").unwrap();
+    std::os::unix::fs::lchown(&foreign, Some(1000), Some(1000)).unwrap();
+    let own = data.join(".update-staging-own");
+    fs::create_dir(&own).unwrap();
+
+    run(&sdk, install_req()).await.1.unwrap();
+    assert_eq!(fs::read(foreign.join("f")).unwrap(), b"x");
+    assert!(!own.exists());
 }

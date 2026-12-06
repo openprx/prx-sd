@@ -159,6 +159,10 @@ struct Inner {
     signature_source: SignatureSource,
     /// Size limits of a signature update.
     update_limits: UpdateLimits,
+    /// Effective uid the root guard of a signature update decides on, in
+    /// place of the real one (unit tests drive the root rule without root).
+    #[cfg(test)]
+    guard_euid: parking_lot::Mutex<Option<u32>>,
 }
 
 impl std::fmt::Debug for Sdk {
@@ -203,6 +207,8 @@ impl Sdk {
                 hosts_file: hosts_file.map_or_else(|| privilege::hosts_file().to_path_buf(), SdkPath::into_path_buf),
                 signature_source,
                 update_limits: update_limits.clamped(),
+                #[cfg(test)]
+                guard_euid: parking_lot::Mutex::new(None),
             }),
         })
     }

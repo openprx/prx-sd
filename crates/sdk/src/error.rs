@@ -52,10 +52,17 @@ pub enum Refusal {
     /// by the vault's single non-root owner (contract A1, A25); `path` is the
     /// vault directory.
     UntrustedVault,
+    /// Running as root, the data directory (or, when it does not exist, its
+    /// nearest existing ancestor) belongs to another user, `owner`. Root does
+    /// not write into a tree another user controls; run as that user.
+    ForeignOwnedDataDir { owner: u32 },
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::ForeignOwnedDataDir { owner } = self {
+            return write!(f, "running as root on a data directory that belongs to uid {owner}");
+        }
         f.write_str(match self {
             Self::SystemDirectory => "system directory",
             Self::ParentDirComponent => "path contains '..'",
@@ -69,6 +76,7 @@ impl fmt::Display for Refusal {
             Self::VaultFull => "the quarantine vault's file system is full",
             Self::TooLarge => "the file is too large to quarantine",
             Self::UntrustedVault => "the quarantine vault is not root's",
+            Self::ForeignOwnedDataDir { .. } => "running as root on a data directory that belongs to another user",
         })
     }
 }
@@ -342,6 +350,10 @@ mod tests {
         assert_eq!(serde_json::to_value(Refusal::HardLinked).unwrap(), "hard_linked");
         assert_eq!(serde_json::to_value(Refusal::VaultFull).unwrap(), "vault_full");
         assert_eq!(serde_json::to_value(Refusal::TooLarge).unwrap(), "too_large");
+        let foreign = Refusal::ForeignOwnedDataDir { owner: 1000 };
+        let json = serde_json::to_value(foreign).unwrap();
+        assert_eq!(json, serde_json::json!({"foreign_owned_data_dir": {"owner": 1000}}));
+        assert_eq!(serde_json::from_value::<Refusal>(json).unwrap(), foreign);
         assert_eq!(
             serde_json::to_value(Refusal::UntrustedVault).unwrap(),
             "untrusted_vault"

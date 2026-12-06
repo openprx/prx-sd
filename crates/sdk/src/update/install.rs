@@ -31,9 +31,11 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use prx_sd_safefs::fsat::{self, Dir, EntryKind, OpenError, OpenFileError, WalkError};
 use prx_sd_signatures::SignatureDatabase;
 use sha2::{Digest, Sha256};
@@ -42,7 +44,7 @@ use tokio::sync::mpsc;
 use super::archive::{self, Extracted, Targets};
 use super::{InstallStage, UpdateEvent, UpdateOutcome};
 use crate::error::{Operation, Refusal, SdkError};
-use crate::job::CancelToken;
+use crate::job::{CancelToken, JobKind};
 use crate::path::SdkPath;
 
 /// Prefix of every staging directory; leftovers with it are removed by the
@@ -60,6 +62,8 @@ const MAX_REMOVE_DEPTH: usize = 64;
 const COMMIT_FILE: &str = "commit_sha";
 const RECORD_FILE: &str = "yara-installed.json";
 const ARCHIVE_FILE: &str = "archive.tar.gz";
+/// Lock file of the update, directly in the data directory.
+pub(super) const LOCK_FILE: &str = ".update.lock";
 const MAX_COMMIT_FILE: u64 = 256;
 const MAX_RECORD_FILE: u64 = 64 * 1024 * 1024;
 
@@ -170,9 +174,38 @@ fn remove_contents(dir: &Dir, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Open the data directory with a descriptor walk from `/`.
-fn open_data_dir(data_dir: &Path) -> Result<Dir, SdkError> {
-    let walked = fsat::walk(data_dir, fsat::effective_uid()).map_err(|e| match e {
+/// Whether the root rule allows an update (MF-1): a process whose effective
+/// uid is 0 writes only into a data directory owned by root. `owner` is the
+/// owner of the data directory, or of its nearest existing ancestor.
+pub(super) const fn root_guard(euid: u32, owner: u32) -> Result<(), Refusal> {
+    if euid == 0 && owner != 0 {
+        Err(Refusal::ForeignOwnedDataDir { owner })
+    } else {
+        Ok(())
+    }
+}
+
+fn root_guard_at(euid: u32, dir: &Dir, path: &Path) -> Result<(), SdkError> {
+    root_guard(euid, dir.uid()).map_err(|reason| SdkError::Refused {
+        reason,
+        path: Some(SdkPath::from(path)),
+    })
+}
+
+/// The root rule at job start, before anything else touches the data
+/// directory or the network: the owner of the data directory, or of its
+/// nearest existing ancestor, from a descriptor walk. Nothing is checked
+/// (nor read) when `euid` is not 0.
+pub(super) fn check_root_guard(data_dir: &Path, euid: u32) -> Result<(), SdkError> {
+    if euid != 0 {
+        return Ok(());
+    }
+    let walked = walk_data_dir(data_dir)?;
+    root_guard_at(euid, &walked.deepest, &walked.physical)
+}
+
+fn walk_data_dir(data_dir: &Path) -> Result<fsat::Walked, SdkError> {
+    fsat::walk(data_dir, fsat::effective_uid()).map_err(|e| match e {
         WalkError::Symlink { at, .. } => SdkError::Refused {
             reason: Refusal::Symlink,
             path: Some(SdkPath::from(at)),
@@ -191,7 +224,12 @@ fn open_data_dir(data_dir: &Path) -> Result<Dir, SdkError> {
             context: "failed to open the data directory".to_string(),
             source: io::Error::other(format!("{other:?}")),
         },
-    })?;
+    })
+}
+
+/// Open the data directory with a descriptor walk from `/`.
+fn open_data_dir(data_dir: &Path) -> Result<Dir, SdkError> {
+    let walked = walk_data_dir(data_dir)?;
     if !walked.missing.is_empty() {
         return Err(SdkError::NotFound {
             what: "data directory",
@@ -294,6 +332,54 @@ fn ensure_signatures_dir(data: &Dir) -> Result<Dir, SdkError> {
     ensure_dirs(data, &parts)
 }
 
+/// Take the exclusive update lock: [`LOCK_FILE`] in the data directory,
+/// opened (or created) without following a link, `flock` without waiting.
+/// Another process's update holds it for its whole install path, so its
+/// staging directories are never taken for leftovers.
+fn lock_data_dir(data: &Dir) -> Result<Flock<File>, SdkError> {
+    let name = OsStr::new(LOCK_FILE);
+    let file = match fsat::open_file_nofollow(data, name) {
+        Ok(file) => file,
+        Err(OpenFileError::Missing) => match fsat::create_file_exclusive(data, name) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                fsat::open_file_nofollow(data, name).map_err(lock_open_error)?
+            }
+            Err(e) => return Err(write_error(e)),
+        },
+        Err(e) => return Err(lock_open_error(e)),
+    };
+    if !file.metadata().map_err(write_error)?.is_file() {
+        return Err(SdkError::Refused {
+            reason: Refusal::NotARegularFile,
+            path: None,
+        });
+    }
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| {
+        if errno == Errno::EWOULDBLOCK {
+            SdkError::Busy {
+                job: JobKind::SignatureUpdate,
+            }
+        } else {
+            write_error(errno.into())
+        }
+    })
+}
+
+fn lock_open_error(e: OpenFileError) -> SdkError {
+    match e {
+        OpenFileError::Symlink => SdkError::Refused {
+            reason: Refusal::Symlink,
+            path: None,
+        },
+        OpenFileError::Missing => SdkError::Refused {
+            reason: Refusal::TargetChanged,
+            path: None,
+        },
+        OpenFileError::Io(e) => write_error(e),
+    }
+}
+
 /// Remove leftover staging directories: only directories (opened without
 /// following a link) owned by the effective user.
 fn remove_leftovers(data: &Dir) -> Result<(), SdkError> {
@@ -354,6 +440,14 @@ fn sha256_of(mut file: &File) -> io::Result<String> {
     Ok(archive::hex(&hasher.finalize()))
 }
 
+/// Whether a file of the old `yara/` tree is copied into the new one: only
+/// a regular file with a single link, owned by the effective user. A hard
+/// link to a file elsewhere (another user's, or a system file) is never
+/// copied by content.
+const fn carry_over_allowed(is_file: bool, nlink: u64, uid: u32, euid: u32) -> bool {
+    is_file && nlink == 1 && uid == euid
+}
+
 /// Carry the files of the old `yara/` tree into the new one (see the module
 /// documentation). `rel` is the path of `old` below `yara/`.
 fn merge_old(
@@ -405,7 +499,10 @@ fn merge_entry(
                 return Ok(());
             };
             let meta = file.metadata().map_err(write_error)?;
-            if !meta.is_file() {
+            if !carry_over_allowed(meta.is_file(), meta.nlink(), meta.uid(), euid) {
+                tracing::warn!(
+                    "an old yara file that is not a regular file with one link owned by this user is not carried over"
+                );
                 return Ok(());
             }
             let recorded = archive::joined(rel).and_then(|key| record.and_then(|r| r.get(&key)));
@@ -530,6 +627,9 @@ pub(super) struct Staging {
     yara: Dir,
     ioc: Dir,
     hashes: Dir,
+    /// Exclusive lock on [`LOCK_FILE`], held until the staging set is
+    /// dropped (after the cleanup).
+    _lock: Flock<File>,
 }
 
 impl Staging {
@@ -540,8 +640,14 @@ impl Staging {
     /// Open the data directory, remove leftover staging directories, and
     /// create this update's; returns the staging set and the (empty) file
     /// the archive is downloaded into.
-    pub(super) fn create(data_dir: &Path) -> Result<(Self, File), SdkError> {
+    ///
+    /// Refuses as root on a data directory owned by another user
+    /// (`guard_euid` is the effective uid the rule decides on), and with
+    /// [`SdkError::Busy`] while another process holds the update lock.
+    pub(super) fn create(data_dir: &Path, guard_euid: u32) -> Result<(Self, File), SdkError> {
         let data = open_data_dir(data_dir)?;
+        root_guard_at(guard_euid, &data, data_dir)?;
+        let lock = lock_data_dir(&data)?;
         remove_leftovers(&data)?;
         let base = format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4().simple());
         let root = make_new_dir(&data, OsStr::new(&base))?;
@@ -553,6 +659,7 @@ impl Staging {
             data,
             base,
             root,
+            _lock: lock,
         };
         let file = fsat::create_file_exclusive(&staging.root, OsStr::new(ARCHIVE_FILE)).map_err(write_error)?;
         Ok((staging, file))
@@ -591,6 +698,12 @@ impl Staging {
         let extracted = archive::extract(archive, &targets, max_unpacked, cancel)?;
         if cancel.is_cancelled() {
             return Err(SdkError::Cancelled);
+        }
+        if !(extracted.has_yara || extracted.has_ioc || extracted.has_hashes) {
+            return Err(SdkError::Corrupt {
+                what: "signature archive",
+                detail: "the archive has none of yara/, ioc/ and hashes/ under its root".to_string(),
+            });
         }
         self.install(commit, &extracted, events)
     }
@@ -685,6 +798,50 @@ impl Staging {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The second root check, on the descriptor `Staging::create` holds:
+    /// refused before the lock file, leftovers or staging are touched.
+    #[test]
+    fn staging_refuses_root_on_a_user_owned_data_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir_all(data.join(".update-staging-leftover")).unwrap();
+        if fsat::effective_uid() == 0 {
+            std::os::unix::fs::chown(&data, Some(1000), Some(1000)).unwrap();
+        }
+        let result = Staging::create(&data, 0);
+        assert!(
+            matches!(
+                result,
+                Err(SdkError::Refused {
+                    reason: Refusal::ForeignOwnedDataDir { .. },
+                    ..
+                })
+            ),
+            "refusal expected"
+        );
+        let names: Vec<_> = std::fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![OsString::from(".update-staging-leftover")]);
+    }
+
+    #[test]
+    fn root_writes_only_into_a_root_owned_data_directory() {
+        assert_eq!(root_guard(0, 0), Ok(()));
+        assert_eq!(root_guard(1000, 1000), Ok(()));
+        assert_eq!(root_guard(1000, 0), Ok(()));
+        assert_eq!(root_guard(0, 1000), Err(Refusal::ForeignOwnedDataDir { owner: 1000 }));
+    }
+
+    #[test]
+    fn only_single_link_files_of_the_user_are_carried_over() {
+        assert!(carry_over_allowed(true, 1, 1000, 1000));
+        assert!(!carry_over_allowed(true, 2, 1000, 1000));
+        assert!(!carry_over_allowed(true, 1, 0, 1000));
+        assert!(!carry_over_allowed(false, 1, 1000, 1000));
+    }
 
     #[test]
     fn hash_lines_parse_like_sd_update() {
