@@ -205,34 +205,30 @@ impl event_loop::Host for RealHost<'_> {
     /// a hang-up the descriptor fails with `EIO` (batch 3a audit R3-1). It
     /// is in the background when another process group holds its
     /// foreground.
+    #[cfg(unix)]
     fn terminal(&mut self) -> event_loop::TerminalState {
         terminal_state()
     }
 
     /// `SIGTTIN` with its default action; see [`raise_terminal_stop`].
+    #[cfg(unix)]
     fn stop_for_terminal(&mut self) -> event_loop::Raise {
         raise_terminal_stop()
     }
 }
 
 /// Where the terminal stands for this process.
+#[cfg(unix)]
 fn terminal_state() -> event_loop::TerminalState {
     use event_loop::TerminalState;
-    #[cfg(unix)]
-    {
-        use nix::errno::Errno;
-        match nix::sys::termios::tcgetattr(io::stdin()) {
-            Ok(_) => match nix::unistd::tcgetpgrp(io::stdin()) {
-                Ok(foreground) if foreground != nix::unistd::getpgrp() => TerminalState::Background,
-                _ => TerminalState::Foreground,
-            },
-            Err(Errno::EIO | Errno::ENOTTY | Errno::EBADF | Errno::ENXIO) => TerminalState::Gone,
-            Err(_) => TerminalState::Foreground,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        TerminalState::Foreground
+    use nix::errno::Errno;
+    match nix::sys::termios::tcgetattr(io::stdin()) {
+        Ok(_) => match nix::unistd::tcgetpgrp(io::stdin()) {
+            Ok(foreground) if foreground != nix::unistd::getpgrp() => TerminalState::Background,
+            _ => TerminalState::Foreground,
+        },
+        Err(Errno::EIO | Errno::ENOTTY | Errno::EBADF | Errno::ENXIO) => TerminalState::Gone,
+        Err(_) => TerminalState::Foreground,
     }
 }
 
@@ -250,20 +246,14 @@ fn terminal_state() -> event_loop::TerminalState {
 /// counts as orphaned (the safe side: the TUI exits rather than staying on
 /// a terminal it does not own). The clock is monotonic, so a change of the
 /// wall clock decides nothing.
+#[cfg(unix)]
 fn raise_terminal_stop() -> event_loop::Raise {
-    #[cfg(unix)]
-    {
-        let start = std::time::Instant::now();
-        if let Err(e) = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTTIN) {
-            tracing::warn!(error = %e, "could not raise SIGTTIN");
-            return event_loop::Raise::Discarded;
-        }
-        event_loop::Raise::from_elapsed(start.elapsed())
+    let start = std::time::Instant::now();
+    if let Err(e) = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTTIN) {
+        tracing::warn!(error = %e, "could not raise SIGTTIN");
+        return event_loop::Raise::Discarded;
     }
-    #[cfg(not(unix))]
-    {
-        event_loop::Raise::Discarded
-    }
+    event_loop::Raise::from_elapsed(start.elapsed())
 }
 
 /// The process's place in its terminal session.

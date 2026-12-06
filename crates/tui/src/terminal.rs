@@ -252,7 +252,8 @@ impl TerminalGuard {
         Ok(())
     }
 
-    /// Leave TUI mode (before a suspend).
+    /// Leave TUI mode (before a suspend; job control is Unix only).
+    #[cfg(unix)]
     pub(crate) fn suspend(&self) -> io::Result<()> {
         self.shared.restore()
     }
@@ -446,12 +447,14 @@ mod tests {
         rec.log.lock().clear();
 
         // Suspend and resume (Ctrl-Z) restore and re-enter.
+        #[cfg(unix)]
         {
             let guard = TerminalGuard::enter(rec.clone(), grace, no_exit()).unwrap();
             guard.suspend().unwrap();
             guard.suspend().unwrap();
             guard.resume().unwrap();
         }
+        #[cfg(unix)]
         assert_eq!(*rec.log.lock(), ["enter", "restore", "enter", "restore"]);
 
         // Entering fails: undone, error returned, hook removed.
@@ -559,6 +562,7 @@ mod tests {
     /// A resume racing the watchdog: once the watchdog has fired (and
     /// restored), a resume after `SIGCONT` does not enter TUI mode again
     /// (batch 3a audit R2-4 b).
+    #[cfg(unix)]
     #[test]
     fn resume_after_watchdog_fired_does_not_reenter() {
         let rec = Arc::new(Recorder::default());

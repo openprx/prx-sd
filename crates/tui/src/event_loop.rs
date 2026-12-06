@@ -215,7 +215,9 @@ pub trait Host: Send {
 
     /// Where the terminal stands for this process; checked every tick. A
     /// hung-up terminal can leave the input stream silent instead of
-    /// ending it.
+    /// ending it. Unix only: there is no foreground process group to lose
+    /// elsewhere, and the console's end closes the input.
+    #[cfg(unix)]
     fn terminal(&mut self) -> TerminalState {
         TerminalState::Foreground
     }
@@ -227,6 +229,7 @@ pub trait Host: Send {
     /// orphaned group the kernel discards the signal and the raise returns
     /// at once. Without a terminal to lose there is nothing to raise, and
     /// nothing stopped.
+    #[cfg(unix)]
     fn stop_for_terminal(&mut self) -> Raise {
         Raise::Discarded
     }
@@ -238,9 +241,11 @@ pub trait Host: Send {
 /// shell, a user or another process continued it, which takes far longer.
 /// A raise slowed past the bound by a busy scheduler counts as a stop:
 /// that delays the orphan exit by a tick, never the other way round.
+#[cfg(unix)]
 pub const STOP_BOUND: Duration = Duration::from_millis(20);
 
 /// What a raise of `SIGTTIN` did to the process.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Raise {
     /// The process was stopped and then continued: a job-control shell
@@ -252,6 +257,7 @@ pub enum Raise {
     Discarded,
 }
 
+#[cfg(unix)]
 impl Raise {
     /// The outcome of a raise that returned after `elapsed`.
     pub fn from_elapsed(elapsed: Duration) -> Self {
@@ -264,6 +270,7 @@ impl Raise {
 }
 
 /// The terminal as seen from this process.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalState {
     /// Hung up or closed.
@@ -294,7 +301,9 @@ pub enum TerminalState {
 /// never ends it. One raise per tick, never in a loop; a TUI continued in
 /// the background simply stops again on the next tick, as a background job
 /// reading its terminal does. The loop never ticks while the TUI is
-/// stopped by its own suspend (`Ctrl-Z`).
+/// stopped by its own suspend (`Ctrl-Z`). Unix only, as are job control
+/// and process groups.
+#[cfg(unix)]
 #[derive(Debug, Default)]
 struct Liveness {
     /// The previous tick found the TUI in the background, its raise was
@@ -302,6 +311,7 @@ struct Liveness {
     suspect: bool,
 }
 
+#[cfg(unix)]
 impl Liveness {
     /// Whether the terminal is still the TUI's.
     fn check(&mut self, host: &mut impl Host) -> bool {
@@ -438,6 +448,7 @@ where
     let mut last_frame: Option<Instant> = None;
     let mut log_generation = app.logs.buffer.generation();
     let panicked = sources.panicked.clone();
+    #[cfg(unix)]
     let mut liveness = Liveness::default();
 
     let status = loop {
@@ -493,7 +504,11 @@ where
             }),
             _ = tick.tick() => {
                 ticks = ticks.wrapping_add(1);
-                if liveness.check(host) {
+                #[cfg(unix)]
+                let live = liveness.check(host);
+                #[cfg(not(unix))]
+                let live = true;
+                if live {
                     let due = !service_pending && ticks.is_multiple_of(SERVICE_REFRESH_TICKS);
                     if let Some(source) = source.filter(|_| due) {
                         spawn_service(&mut tasks, source, &sources.message_tx);
@@ -623,10 +638,12 @@ pub mod tests {
     }
 
     /// A terminal that is gone after `alive` ticks.
+    #[cfg(unix)]
     struct DyingTerminal {
         alive: usize,
     }
 
+    #[cfg(unix)]
     impl Host for DyingTerminal {
         fn suspend(&mut self) -> io::Result<bool> {
             Ok(false)
@@ -649,6 +666,7 @@ pub mod tests {
     /// the loop here: on a real terminal it can arrive after the next tick
     /// (batch 3b audit R3-F1), and the decision must not need it.
     /// Otherwise the group is orphaned and the kernel discards the stop.
+    #[cfg(unix)]
     struct Background {
         owned: bool,
         fg: bool,
@@ -656,6 +674,7 @@ pub mod tests {
         stops: usize,
     }
 
+    #[cfg(unix)]
     impl Background {
         const fn new(owned: bool, fg: bool) -> Self {
             Self {
@@ -667,6 +686,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Host for Background {
         fn suspend(&mut self) -> io::Result<bool> {
             Ok(false)
@@ -698,6 +718,7 @@ pub mod tests {
     /// foreground it carries on; continued in the background (`bg`) it stops
     /// again on every tick and never exits, even though no `SIGCONT` ever
     /// reaches the loop. A foreground TUI never raises anything.
+    #[cfg(unix)]
     #[tokio::test]
     async fn background_tui_stops_or_exits_when_orphaned() {
         let catalog = Catalog::new();
@@ -754,8 +775,10 @@ pub mod tests {
     }
 
     /// A background TUI whose raises have the outcomes given, in order.
+    #[cfg(unix)]
     struct Scripted(std::collections::VecDeque<Raise>);
 
+    #[cfg(unix)]
     impl Host for Scripted {
         fn suspend(&mut self) -> io::Result<bool> {
             Ok(false)
@@ -774,6 +797,7 @@ pub mod tests {
     /// nor a `SIGCONT` between them; a stop or a `SIGCONT` starts the count
     /// again (batch 3b audit R3-F1). The bound between a discarded raise
     /// and a stop is [`STOP_BOUND`], inclusive on the discarded side.
+    #[cfg(unix)]
     #[test]
     fn orphan_exit_needs_two_discarded_raises_in_a_row() {
         use Raise::{Discarded as D, Stopped as S};
@@ -1181,22 +1205,25 @@ pub mod tests {
                 .is_err()
         );
         // A hung-up terminal whose input stays silent: the tick notices.
-        let (sources, _ch) = make_sources(4);
-        let status = tokio::time::timeout(
-            Duration::from_secs(5),
-            run(
-                &mut terminal,
-                &mut DyingTerminal { alive: 2 },
-                &mut app,
-                &catalog,
-                NONE,
-                sources,
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(status.code(), 129);
+        #[cfg(unix)]
+        {
+            let (sources, _ch) = make_sources(4);
+            let status = tokio::time::timeout(
+                Duration::from_secs(5),
+                run(
+                    &mut terminal,
+                    &mut DyingTerminal { alive: 2 },
+                    &mut app,
+                    &catalog,
+                    NONE,
+                    sources,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(status.code(), 129);
+        }
     }
 
     /// A background task that panics ends the TUI with an error, which the
