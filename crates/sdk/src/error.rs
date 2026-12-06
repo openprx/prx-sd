@@ -52,17 +52,17 @@ pub enum Refusal {
     /// by the vault's single non-root owner (contract A1, A25); `path` is the
     /// vault directory.
     UntrustedVault,
-    /// Running as root, the data directory (or, when it does not exist, its
-    /// nearest existing ancestor) belongs to another user, `owner`. Root does
-    /// not write into a tree another user controls; run as that user.
+    /// Running as root, a directory on the data directory's path (from `/`
+    /// down to it, or to its nearest existing ancestor, plus `signatures/`,
+    /// `yara/` and `ioc/`) belongs to another user, `owner`, or is root's
+    /// but writable by group or others (`owner` 0; a sticky ancestor above a
+    /// root-owned entry is accepted). Root does not write into a tree
+    /// another user can change; the error's path is that directory.
     ForeignOwnedDataDir { owner: u32 },
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::ForeignOwnedDataDir { owner } = self {
-            return write!(f, "running as root on a data directory that belongs to uid {owner}");
-        }
         f.write_str(match self {
             Self::SystemDirectory => "system directory",
             Self::ParentDirComponent => "path contains '..'",
@@ -76,7 +76,15 @@ impl fmt::Display for Refusal {
             Self::VaultFull => "the quarantine vault's file system is full",
             Self::TooLarge => "the file is too large to quarantine",
             Self::UntrustedVault => "the quarantine vault is not root's",
-            Self::ForeignOwnedDataDir { .. } => "running as root on a data directory that belongs to another user",
+            Self::ForeignOwnedDataDir { owner: 0 } => {
+                "running as root on a data directory path that other users can write"
+            }
+            Self::ForeignOwnedDataDir { owner } => {
+                return write!(
+                    f,
+                    "running as root on a data directory path that belongs to uid {owner}"
+                );
+            }
         })
     }
 }

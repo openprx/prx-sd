@@ -174,34 +174,147 @@ fn remove_contents(dir: &Dir, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether the root rule allows an update (MF-1): a process whose effective
-/// uid is 0 writes only into a data directory owned by root. `owner` is the
-/// owner of the data directory, or of its nearest existing ancestor.
-pub(super) const fn root_guard(euid: u32, owner: u32) -> Result<(), Refusal> {
-    if euid == 0 && owner != 0 {
-        Err(Refusal::ForeignOwnedDataDir { owner })
-    } else {
-        Ok(())
+/// Owner and mode (`st_mode`, type bits included) of one directory, as the
+/// root rule sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirFacts {
+    pub uid: u32,
+    pub mode: u32,
+}
+
+impl DirFacts {
+    const fn of(info: &fsat::DirInfo) -> Self {
+        Self {
+            uid: info.uid,
+            mode: info.mode,
+        }
     }
 }
 
-fn root_guard_at(euid: u32, dir: &Dir, path: &Path) -> Result<(), SdkError> {
-    root_guard(euid, dir.uid()).map_err(|reason| SdkError::Refused {
+const WRITABLE_BY_OTHERS: u32 = 0o022;
+const STICKY: u32 = 0o1000;
+
+/// The root rule of an update (audit MF-1 and R2-MF-1): when `euid` is 0,
+/// every directory of `chain` (from `/` down to the data directory, or to
+/// its nearest existing ancestor when `data_dir_exists` is false) and every
+/// directory of `children` (`signatures/`, `yara/`, `ioc/` when they exist)
+/// must be owned by root and not writable by group or others. One
+/// exception: an ancestor of the data directory that is sticky (such as
+/// `/tmp`) may be writable by others when the next directory down is owned
+/// by root, since then only root can rename or remove that entry.
+///
+/// With such a chain no one but root can change what the data directory's
+/// path, or `signatures/`, resolves to, so the signature database, which
+/// LMDB opens by path, cannot be redirected.
+///
+/// On failure returns the index of the offending directory in `chain`
+/// followed by `children`, and the refusal: `ForeignOwnedDataDir` with its
+/// owner, or with owner 0 when the directory is root's but writable by
+/// others.
+pub(super) fn root_rule(
+    euid: u32,
+    chain: &[DirFacts],
+    data_dir_exists: bool,
+    children: &[DirFacts],
+) -> Result<(), (usize, Refusal)> {
+    if euid != 0 {
+        return Ok(());
+    }
+    let last = chain.len().saturating_sub(1);
+    for (i, facts) in chain.iter().enumerate() {
+        if facts.uid != 0 {
+            return Err((i, Refusal::ForeignOwnedDataDir { owner: facts.uid }));
+        }
+        // A sticky ancestor may be writable by others: the next level is
+        // checked in the next round and must be root's, so it names a
+        // foreign owner there. The data directory itself gets no exception.
+        let is_data_dir = data_dir_exists && i == last;
+        if facts.mode & WRITABLE_BY_OTHERS != 0 && (is_data_dir || facts.mode & STICKY == 0) {
+            return Err((i, Refusal::ForeignOwnedDataDir { owner: 0 }));
+        }
+    }
+    for (j, facts) in children.iter().enumerate() {
+        if facts.uid != 0 {
+            return Err((chain.len() + j, Refusal::ForeignOwnedDataDir { owner: facts.uid }));
+        }
+        if facts.mode & WRITABLE_BY_OTHERS != 0 {
+            return Err((chain.len() + j, Refusal::ForeignOwnedDataDir { owner: 0 }));
+        }
+    }
+    Ok(())
+}
+
+/// The directories the root rule judges, with their paths: the walked chain
+/// (facts from `fstat` of each descriptor the walk opened) and, when the
+/// data directory exists, `signatures/`, `yara/` and `ioc/` opened without
+/// following a link through the walk's descriptor. A symbolic link at one
+/// of those three names is refused here.
+pub(super) fn rule_facts(walked: &fsat::Walked) -> Result<RuleFacts, SdkError> {
+    let chain: Vec<DirFacts> = walked.chain.iter().map(DirFacts::of).collect();
+    let mut paths = Vec::with_capacity(chain.len() + 3);
+    let mut prefix = PathBuf::from("/");
+    paths.push(prefix.clone());
+    for component in walked.physical.components().skip(1) {
+        prefix.push(component);
+        paths.push(prefix.clone());
+    }
+    let mut children = Vec::new();
+    if walked.missing.is_empty() {
+        let euid = fsat::effective_uid();
+        for name in ["signatures", "yara", "ioc"] {
+            let path = walked.physical.join(name);
+            match fsat::entry_kind(&walked.deepest, OsStr::new(name)).map_err(|e| {
+                SdkError::io(
+                    "failed to inspect the data directory",
+                    e,
+                    Operation::ReadDataDir,
+                    Some(&path),
+                )
+            })? {
+                EntryKind::Directory => {
+                    let dir = fsat::open_existing_dir(&walked.deepest, OsStr::new(name), euid)
+                        .map_err(|e| open_error(e, &path))?;
+                    children.push(DirFacts::of(&dir.info()));
+                    paths.push(path);
+                }
+                EntryKind::Symlink => {
+                    return Err(SdkError::Refused {
+                        reason: Refusal::Symlink,
+                        path: Some(SdkPath::from(path)),
+                    });
+                }
+                EntryKind::Missing | EntryKind::RegularFile | EntryKind::Other => {}
+            }
+        }
+    }
+    Ok((chain, children, paths))
+}
+
+/// The chain, the children and the path of each, in that order.
+pub(super) type RuleFacts = (Vec<DirFacts>, Vec<DirFacts>, Vec<PathBuf>);
+
+/// Apply [`root_rule`] to a walk; the refusal names the offending
+/// directory.
+fn root_rule_on(euid: u32, walked: &fsat::Walked) -> Result<(), SdkError> {
+    if euid != 0 {
+        return Ok(());
+    }
+    let (chain, children, paths) = rule_facts(walked)?;
+    root_rule(euid, &chain, walked.missing.is_empty(), &children).map_err(|(index, reason)| SdkError::Refused {
         reason,
-        path: Some(SdkPath::from(path)),
+        path: paths.get(index).map(|p| SdkPath::from(p.as_path())),
     })
 }
 
 /// The root rule at job start, before anything else touches the data
-/// directory or the network: the owner of the data directory, or of its
-/// nearest existing ancestor, from a descriptor walk. Nothing is checked
-/// (nor read) when `euid` is not 0.
+/// directory or the network. Nothing is checked (nor read) when `euid` is
+/// not 0.
 pub(super) fn check_root_guard(data_dir: &Path, euid: u32) -> Result<(), SdkError> {
     if euid != 0 {
         return Ok(());
     }
     let walked = walk_data_dir(data_dir)?;
-    root_guard_at(euid, &walked.deepest, &walked.physical)
+    root_rule_on(euid, &walked)
 }
 
 fn walk_data_dir(data_dir: &Path) -> Result<fsat::Walked, SdkError> {
@@ -225,18 +338,6 @@ fn walk_data_dir(data_dir: &Path) -> Result<fsat::Walked, SdkError> {
             source: io::Error::other(format!("{other:?}")),
         },
     })
-}
-
-/// Open the data directory with a descriptor walk from `/`.
-fn open_data_dir(data_dir: &Path) -> Result<Dir, SdkError> {
-    let walked = walk_data_dir(data_dir)?;
-    if !walked.missing.is_empty() {
-        return Err(SdkError::NotFound {
-            what: "data directory",
-            id: data_dir.to_string_lossy().into_owned(),
-        });
-    }
-    Ok(walked.deepest)
 }
 
 /// Read a small regular file `name` in `dir` without following a link;
@@ -336,23 +437,31 @@ fn ensure_signatures_dir(data: &Dir) -> Result<Dir, SdkError> {
 /// opened (or created) without following a link, `flock` without waiting.
 /// Another process's update holds it for its whole install path, so its
 /// staging directories are never taken for leftovers.
-fn lock_data_dir(data: &Dir) -> Result<Flock<File>, SdkError> {
+fn lock_data_dir(data: &Dir, lock_path: &Path) -> Result<Flock<File>, SdkError> {
     let name = OsStr::new(LOCK_FILE);
+    let lock_error = |e: io::Error| {
+        SdkError::io(
+            "failed to take the update lock",
+            e,
+            Operation::WriteDataDir,
+            Some(lock_path),
+        )
+    };
     let file = match fsat::open_file_nofollow(data, name) {
         Ok(file) => file,
         Err(OpenFileError::Missing) => match fsat::create_file_exclusive(data, name) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                fsat::open_file_nofollow(data, name).map_err(lock_open_error)?
+                fsat::open_file_nofollow(data, name).map_err(|e| lock_open_error(e, lock_path))?
             }
-            Err(e) => return Err(write_error(e)),
+            Err(e) => return Err(lock_error(e)),
         },
-        Err(e) => return Err(lock_open_error(e)),
+        Err(e) => return Err(lock_open_error(e, lock_path)),
     };
-    if !file.metadata().map_err(write_error)?.is_file() {
+    if !file.metadata().map_err(lock_error)?.is_file() {
         return Err(SdkError::Refused {
             reason: Refusal::NotARegularFile,
-            path: None,
+            path: Some(SdkPath::from(lock_path)),
         });
     }
     Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| {
@@ -361,23 +470,73 @@ fn lock_data_dir(data: &Dir) -> Result<Flock<File>, SdkError> {
                 job: JobKind::SignatureUpdate,
             }
         } else {
-            write_error(errno.into())
+            lock_error(errno.into())
         }
     })
 }
 
-fn lock_open_error(e: OpenFileError) -> SdkError {
+fn lock_open_error(e: OpenFileError, lock_path: &Path) -> SdkError {
+    let path = Some(SdkPath::from(lock_path));
     match e {
         OpenFileError::Symlink => SdkError::Refused {
             reason: Refusal::Symlink,
-            path: None,
+            path,
         },
         OpenFileError::Missing => SdkError::Refused {
             reason: Refusal::TargetChanged,
-            path: None,
+            path,
         },
-        OpenFileError::Io(e) => write_error(e),
+        OpenFileError::Io(e) => SdkError::io(
+            "failed to take the update lock",
+            e,
+            Operation::WriteDataDir,
+            Some(lock_path),
+        ),
     }
+}
+
+/// Before LMDB opens `signatures/` by path: the directory the path resolves
+/// to now (a fresh descriptor walk) must be the one held through the data
+/// directory's descriptor (same device and inode), and `data.mdb` and
+/// `lock.mdb` in it must be missing or regular files, never links. LMDB
+/// resolves the path once more itself; that last resolution can only be
+/// changed by someone who can write a directory on the path, which the
+/// root rule excludes for root.
+fn verify_database_dir(held: &Dir, path: &Path) -> Result<(), SdkError> {
+    let changed = || SdkError::Refused {
+        reason: Refusal::TargetChanged,
+        path: Some(SdkPath::from(path)),
+    };
+    let walked = walk_data_dir(path)?;
+    if !walked.missing.is_empty() || walked.deepest.id() != held.id() {
+        return Err(changed());
+    }
+    for name in ["data.mdb", "lock.mdb"] {
+        let file = path.join(name);
+        match fsat::entry_kind(held, OsStr::new(name)).map_err(|e| {
+            SdkError::io(
+                "failed to inspect the signature database",
+                e,
+                Operation::ReadDataDir,
+                Some(&file),
+            )
+        })? {
+            EntryKind::Missing | EntryKind::RegularFile => {}
+            EntryKind::Symlink => {
+                return Err(SdkError::Refused {
+                    reason: Refusal::Symlink,
+                    path: Some(SdkPath::from(file)),
+                });
+            }
+            EntryKind::Directory | EntryKind::Other => {
+                return Err(SdkError::Refused {
+                    reason: Refusal::NotARegularFile,
+                    path: Some(SdkPath::from(file)),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Remove leftover staging directories: only directories (opened without
@@ -641,13 +800,21 @@ impl Staging {
     /// create this update's; returns the staging set and the (empty) file
     /// the archive is downloaded into.
     ///
-    /// Refuses as root on a data directory owned by another user
-    /// (`guard_euid` is the effective uid the rule decides on), and with
+    /// Refuses as root unless the data directory passes [`root_rule`] on the
+    /// descriptors of this walk (`guard_euid` is the effective uid the rule
+    /// decides on), and with
     /// [`SdkError::Busy`] while another process holds the update lock.
     pub(super) fn create(data_dir: &Path, guard_euid: u32) -> Result<(Self, File), SdkError> {
-        let data = open_data_dir(data_dir)?;
-        root_guard_at(guard_euid, &data, data_dir)?;
-        let lock = lock_data_dir(&data)?;
+        let walked = walk_data_dir(data_dir)?;
+        if !walked.missing.is_empty() {
+            return Err(SdkError::NotFound {
+                what: "data directory",
+                id: data_dir.to_string_lossy().into_owned(),
+            });
+        }
+        root_rule_on(guard_euid, &walked)?;
+        let data = walked.deepest;
+        let lock = lock_data_dir(&data, &data_dir.join(LOCK_FILE))?;
         remove_leftovers(&data)?;
         let base = format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4().simple());
         let root = make_new_dir(&data, OsStr::new(&base))?;
@@ -767,6 +934,7 @@ impl Staging {
         let signatures = ensure_signatures_dir(data)?;
         let hashes_imported = if extracted.has_hashes {
             let path = self.data_dir.join("signatures");
+            verify_database_dir(&signatures, &path)?;
             let db = SignatureDatabase::open(&path).map_err(|e| {
                 SdkError::engine(
                     "failed to open the signature database",
@@ -827,12 +995,147 @@ mod tests {
         assert_eq!(names, vec![OsString::from(".update-staging-leftover")]);
     }
 
+    const fn d(uid: u32, mode: u32) -> DirFacts {
+        DirFacts {
+            uid,
+            mode: 0o040_000 | mode,
+        }
+    }
+
+    /// `/`, `/var`, `/var/lib/prx-sd`: all root's, 0755.
+    const ROOT_CHAIN: [DirFacts; 3] = [d(0, 0o755), d(0, 0o755), d(0, 0o755)];
+    const FOREIGN: Refusal = Refusal::ForeignOwnedDataDir { owner: 1000 };
+    const WRITABLE: Refusal = Refusal::ForeignOwnedDataDir { owner: 0 };
+
     #[test]
-    fn root_writes_only_into_a_root_owned_data_directory() {
-        assert_eq!(root_guard(0, 0), Ok(()));
-        assert_eq!(root_guard(1000, 1000), Ok(()));
-        assert_eq!(root_guard(1000, 0), Ok(()));
-        assert_eq!(root_guard(0, 1000), Err(Refusal::ForeignOwnedDataDir { owner: 1000 }));
+    fn root_rule_accepts_a_root_chain_and_any_chain_for_other_users() {
+        let children = [d(0, 0o755), d(0, 0o755), d(0, 0o700)];
+        assert_eq!(root_rule(0, &ROOT_CHAIN, true, &children), Ok(()));
+        let user = [d(0, 0o755), d(1000, 0o777), d(1000, 0o777)];
+        assert_eq!(root_rule(1000, &user, true, &[d(2000, 0o777)]), Ok(()));
+    }
+
+    #[test]
+    fn root_rule_refuses_a_foreign_owned_signatures_directory() {
+        let children = [d(1000, 0o755)];
+        assert_eq!(root_rule(0, &ROOT_CHAIN, true, &children), Err((3, FOREIGN)));
+        let writable = [d(0, 0o755), d(0, 0o775)];
+        assert_eq!(root_rule(0, &ROOT_CHAIN, true, &writable), Err((4, WRITABLE)));
+    }
+
+    #[test]
+    fn root_rule_refuses_a_group_or_other_writable_data_directory() {
+        for mode in [0o775, 0o757, 0o1777] {
+            let chain = [d(0, 0o755), d(0, 0o755), d(0, mode)];
+            assert_eq!(root_rule(0, &chain, true, &[]), Err((2, WRITABLE)), "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn root_rule_refuses_a_foreign_owned_or_writable_parent() {
+        let chain = [d(0, 0o755), d(1000, 0o755), d(0, 0o755)];
+        assert_eq!(root_rule(0, &chain, true, &[]), Err((1, FOREIGN)));
+        let chain = [d(0, 0o755), d(0, 0o775), d(0, 0o755)];
+        assert_eq!(root_rule(0, &chain, true, &[]), Err((1, WRITABLE)));
+        // A missing data directory: the nearest existing ancestor decides.
+        let chain = [d(0, 0o755), d(1000, 0o700)];
+        assert_eq!(root_rule(0, &chain, false, &[]), Err((1, FOREIGN)));
+    }
+
+    #[test]
+    fn root_rule_accepts_a_sticky_ancestor_only_above_a_root_owned_entry() {
+        let tmp = [d(0, 0o755), d(0, 0o1777), d(0, 0o700), d(0, 0o755)];
+        assert_eq!(root_rule(0, &tmp, true, &[]), Ok(()));
+        let user_below = [d(0, 0o755), d(0, 0o1777), d(1000, 0o700), d(0, 0o755)];
+        assert_eq!(root_rule(0, &user_below, true, &[]), Err((2, FOREIGN)));
+        let not_sticky = [d(0, 0o755), d(0, 0o777), d(0, 0o700), d(0, 0o755)];
+        assert_eq!(root_rule(0, &not_sticky, true, &[]), Err((1, WRITABLE)));
+        // Missing data directory right below a sticky directory: nothing
+        // below exists yet; the staging check sees the created one.
+        assert_eq!(root_rule(0, &[d(0, 0o755), d(0, 0o1777)], false, &[]), Ok(()));
+    }
+
+    #[test]
+    fn rule_facts_list_the_chain_and_the_three_children_with_paths() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir_all(data.join("signatures")).unwrap();
+        std::fs::create_dir_all(data.join("ioc")).unwrap();
+        std::fs::set_permissions(data.join("signatures"), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let walked = fsat::walk(&data, fsat::effective_uid()).unwrap();
+        let (chain, children, paths) = rule_facts(&walked).unwrap();
+        assert_eq!(paths.len(), chain.len() + children.len());
+        assert_eq!(paths.first().unwrap(), Path::new("/"));
+        assert_eq!(paths.get(chain.len() - 1).unwrap(), &data);
+        assert_eq!(
+            paths.get(chain.len()..).unwrap(),
+            &[data.join("signatures"), data.join("ioc")]
+        );
+        let meta = std::fs::metadata(data.join("signatures")).unwrap();
+        assert_eq!(
+            children.first().copied(),
+            Some(DirFacts {
+                uid: meta.uid(),
+                mode: meta.mode()
+            })
+        );
+        for (facts, path) in chain.iter().zip(&paths) {
+            let meta = std::fs::metadata(path).unwrap();
+            assert_eq!((facts.uid, facts.mode), (meta.uid(), meta.mode()), "{path:?}");
+        }
+        // A link at one of the three names is refused.
+        std::fs::remove_dir(data.join("ioc")).unwrap();
+        std::os::unix::fs::symlink("/", data.join("ioc")).unwrap();
+        let walked = fsat::walk(&data, fsat::effective_uid()).unwrap();
+        assert!(matches!(
+            rule_facts(&walked),
+            Err(SdkError::Refused {
+                reason: Refusal::Symlink,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn database_dir_must_be_the_held_one_and_hold_no_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir_all(data.join("signatures")).unwrap();
+        let path = data.join("signatures");
+        let held = fsat::walk(&path, fsat::effective_uid()).unwrap().deepest;
+        assert!(verify_database_dir(&held, &path).is_ok());
+
+        // Swapped after it was opened: another directory at the path.
+        std::fs::rename(&path, data.join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            verify_database_dir(&held, &path),
+            Err(SdkError::Refused {
+                reason: Refusal::TargetChanged,
+                ..
+            })
+        ));
+
+        let held = fsat::walk(&path, fsat::effective_uid()).unwrap().deepest;
+        std::os::unix::fs::symlink(tmp.path().join("victim"), path.join("data.mdb")).unwrap();
+        assert!(matches!(
+            verify_database_dir(&held, &path),
+            Err(SdkError::Refused {
+                reason: Refusal::Symlink,
+                ..
+            })
+        ));
+        std::fs::remove_file(path.join("data.mdb")).unwrap();
+        std::fs::create_dir(path.join("lock.mdb")).unwrap();
+        assert!(matches!(
+            verify_database_dir(&held, &path),
+            Err(SdkError::Refused {
+                reason: Refusal::NotARegularFile,
+                ..
+            })
+        ));
+        assert!(!tmp.path().join("victim").exists());
     }
 
     #[test]

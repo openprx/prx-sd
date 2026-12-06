@@ -341,7 +341,8 @@ fn fixture(server: &Server, limits: Option<UpdateLimits>) -> (tempfile::TempDir,
 /// Every entry below `dir`: relative path to file contents, `None` for a
 /// directory, the link target for a symbolic link. The update's lock file
 /// (`.update.lock`, empty, created on the first install attempt and kept,
-/// because removing a lock file races with the next locker) is left out.
+/// because removing a lock file races with the next locker) is left out
+/// when it is a regular file; anything else at that name is listed.
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     if !dir.exists() {
@@ -350,7 +351,7 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     for entry in walkdir::WalkDir::new(dir).min_depth(1).sort_by_file_name() {
         let entry = entry.unwrap();
         let rel = entry.path().strip_prefix(dir).unwrap().to_path_buf();
-        if rel == Path::new(".update.lock") {
+        if rel == Path::new(".update.lock") && entry.file_type().is_file() {
             assert_eq!(fs::read(entry.path()).unwrap(), b"", "the lock file holds data");
             continue;
         }
@@ -1387,4 +1388,118 @@ async fn root_update_keeps_a_leftover_staging_directory_of_another_user() {
     run(&sdk, install_req()).await.1.unwrap();
     assert_eq!(fs::read(foreign.join("f")).unwrap(), b"x");
     assert!(!own.exists());
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 (security audit 2026-12-06, round 2)
+// ---------------------------------------------------------------------------
+
+/// Run an update against a data directory whose `.update.lock` was replaced
+/// by `plant`; it must be refused at once with `want`, naming the lock file,
+/// with nothing changed.
+async fn lock_refused(plant: impl FnOnce(&Path, &Path), want: Refusal) {
+    let server = Server::start().await;
+    server.set(
+        "/commits",
+        Reply::Body {
+            body: commits_json(REMOTE),
+            content_length: true,
+        },
+    );
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Body {
+            body: valid_archive().gzip(),
+            content_length: true,
+        },
+    );
+    let (tmp, sdk, data) = fixture(&server, None);
+    let lock = data.join(".update.lock");
+    plant(&lock, tmp.path());
+    let before = snapshot(&data);
+    let started = std::time::Instant::now();
+    let (_events, result) = tokio::time::timeout(Duration::from_secs(20), run(&sdk, install_req()))
+        .await
+        .expect("the update blocked on the lock file");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    match &result {
+        Err(SdkError::Refused {
+            reason,
+            path: Some(path),
+        }) => {
+            assert_eq!(*reason, want, "{result:?}");
+            assert_eq!(path.as_path(), lock.as_path());
+        }
+        other => panic!("expected a refusal naming the lock file, got {other:?}"),
+    }
+    assert_eq!(snapshot(&data), before);
+    assert_eq!(server.hits("/tarball.tar.gz"), 0);
+    assert_no_staging(&data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_file_that_is_a_symlink_is_refused() {
+    lock_refused(
+        |lock, tmp| std::os::unix::fs::symlink(tmp.join("lock-target"), lock).unwrap(),
+        Refusal::Symlink,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_file_that_is_a_fifo_is_refused_without_blocking() {
+    lock_refused(
+        |lock, _| nix::unistd::mkfifo(lock, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap(),
+        Refusal::NotARegularFile,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_file_that_is_a_directory_is_refused() {
+    lock_refused(|lock, _| fs::create_dir(lock).unwrap(), Refusal::NotARegularFile).await;
+}
+
+/// Real root (`--ignored`, root container), the audit's round-2 attack 2: a
+/// root-owned data directory whose `signatures/` belongs to uid 1000 and
+/// holds a planted `data.mdb` link. Refused before any request; the link
+/// target is never created.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: run in the isolated root container"]
+async fn root_update_with_a_user_owned_signatures_directory_is_refused() {
+    assert_eq!(nix::unistd::geteuid().as_raw(), 0, "run as root");
+    let server = Server::start().await;
+    server.set(
+        "/commits",
+        Reply::Body {
+            body: commits_json(REMOTE),
+            content_length: true,
+        },
+    );
+    server.set(
+        "/tarball.tar.gz",
+        Reply::Body {
+            body: valid_archive().gzip(),
+            content_length: true,
+        },
+    );
+    let (tmp, sdk, data) = fixture(&server, None);
+    let victim = tmp.path().canonicalize().unwrap().join("victim");
+    std::os::unix::fs::symlink(&victim, data.join("signatures/data.mdb")).unwrap();
+    std::os::unix::fs::lchown(data.join("signatures/data.mdb"), Some(1000), Some(1000)).unwrap();
+    std::os::unix::fs::lchown(data.join("signatures"), Some(1000), Some(1000)).unwrap();
+    let before = snapshot(&data);
+
+    let (_events, result) = run(&sdk, install_req()).await;
+    match &result {
+        Err(SdkError::Refused {
+            reason: Refusal::ForeignOwnedDataDir { owner: 1000 },
+            path: Some(path),
+        }) => assert_eq!(path.as_path(), data.join("signatures").as_path()),
+        other => panic!("expected ForeignOwnedDataDir for signatures/, got {other:?}"),
+    }
+    assert_eq!(server.hits("/commits"), 0);
+    assert_eq!(server.hits("/tarball.tar.gz"), 0);
+    assert_eq!(snapshot(&data), before);
+    assert!(fs::symlink_metadata(&victim).is_err(), "the link target was created");
 }

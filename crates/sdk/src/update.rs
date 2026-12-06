@@ -443,7 +443,6 @@ mod tests {
                 std::os::unix::fs::chown(p, Some(1000), Some(1000)).unwrap();
             }
         }
-        let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&data).unwrap());
         let source = SignatureSource::Custom {
             commits_api_url: format!("{base}/commits"),
             tarball_url: format!("{base}/tarball.tar.gz"),
@@ -456,13 +455,17 @@ mod tests {
         let result = tokio::time::timeout(std::time::Duration::from_secs(60), job.wait())
             .await
             .unwrap();
+        // The first directory on the path that is not root's (the temporary
+        // directory's tree) is named, with its owner.
         match result {
             Err(SdkError::Refused {
                 reason: crate::Refusal::ForeignOwnedDataDir { owner: got },
                 path: Some(path),
             }) => {
-                assert_eq!(got, owner);
-                assert_eq!(path.as_path(), data.as_path());
+                assert!(data.starts_with(path.as_path()), "{path:?}");
+                let meta = std::fs::metadata(path.as_path()).unwrap();
+                let named_uid = std::os::unix::fs::MetadataExt::uid(&meta);
+                assert!(got == named_uid || got == 0, "{got} vs {named_uid}");
             }
             other => panic!("expected ForeignOwnedDataDir, got {other:?}"),
         }
@@ -490,21 +493,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let missing = root.join("not/yet");
-        let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&root).unwrap());
         let result = install::check_root_guard(&missing, 0);
-        if owner == 0 {
-            assert!(result.is_ok());
-        } else {
-            assert!(
-                matches!(
-                    result,
-                    Err(SdkError::Refused {
-                        reason: crate::Refusal::ForeignOwnedDataDir { owner: o },
-                        ..
-                    }) if o == owner
-                ),
-                "{result:?}"
-            );
+        match result {
+            Err(SdkError::Refused {
+                reason: crate::Refusal::ForeignOwnedDataDir { .. },
+                path: Some(path),
+            }) => assert!(root.starts_with(path.as_path()), "{path:?}"),
+            Ok(()) => assert_eq!(prx_sd_safefs::fsat::effective_uid(), 0, "accepted for a non-root tree"),
+            other => panic!("unexpected {other:?}"),
         }
         assert!(install::check_root_guard(&missing, 1000).is_ok());
         assert!(!root.join("not").exists());
