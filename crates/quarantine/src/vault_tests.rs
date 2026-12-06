@@ -1727,15 +1727,27 @@ fn vault_key_reader_gives_up_after_budget() {
     let vault_dir = empty_vault(&base);
     write(&vault_dir.join(".key"), b"");
     let before = fs::metadata(vault_dir.join(".key")).unwrap().ino();
+    let (guard, points) = key_hook(|_| Ok(()));
     let started = std::time::Instant::now();
     let Err(err) = Quarantine::new(vault_dir.clone()) else {
         panic!("a key that stays empty must be refused");
     };
     let elapsed = started.elapsed();
+    drop(guard);
     let text = format!("{err:#}");
     assert!(text.contains("expected 32 bytes, got 0"), "{text}");
     assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+    // The schedule (10/20/40/80 ms, then 100 ms up to 1 s) is 13 retries; the
+    // count is exact whatever the load. The time bound is only a backstop
+    // against an unbounded retry, wide enough for a loaded CI runner.
+    let retries: Vec<Hook> = points
+        .borrow()
+        .iter()
+        .copied()
+        .filter(|p| matches!(p, Hook::KeyShortRetry(_)))
+        .collect();
+    assert_eq!(retries, (0..13).map(Hook::KeyShortRetry).collect::<Vec<_>>());
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     let after = fs::metadata(vault_dir.join(".key")).unwrap();
     assert_eq!((after.len(), after.ino()), (0, before), "the file is unchanged");
 }
