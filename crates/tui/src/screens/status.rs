@@ -534,7 +534,11 @@ pub mod tests {
                 "platform": {{"os": "linux", "arch": "x86_64"}},
                 "privilege": {{"type": "user", "uid": 1000}}
             }},
-            "service": {{"pid_file": "/home/user/.prx-sd/prx-sd.pid", "state": {{"type": "not_detected"}}}},
+            "service": {{
+                "pid_file": "/home/user/.prx-sd/prx-sd.pid",
+                "state": {{"type": "not_detected"}},
+                "system_service": {{"type": "absent"}}
+            }},
             "recent_threats": [{threats}],
             "threat_records_by_day": [
                 {{"date": "2026-11-27", "count": 0}}, {{"date": "2026-11-28", "count": 2}},
