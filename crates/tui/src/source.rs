@@ -1,11 +1,11 @@
 //! Where the event loop gets its data: the SDK in the real TUI, fakes in
 //! tests. A PID file is never evidence that the service runs: same-user
-//! code can write any PID file (service verification, interim rule I2 and
-//! I3; batch 3b audit F3).
+//! code can write any PID file; only the root service's status socket
+//! verifies it (batch 4g).
 
 use std::future::Future;
 
-use prx_sd_sdk::{Capabilities, Dashboard, Sdk, SdkError, ServiceState};
+use prx_sd_sdk::{Capabilities, Dashboard, Sdk, SdkError, ServiceState, ServiceStatus, SystemService};
 
 use crate::app::ServiceView;
 
@@ -34,7 +34,7 @@ impl SdkSource {
 impl Source for SdkSource {
     async fn service(&self) -> Result<ServiceView, SdkError> {
         let status = self.sdk.service_status().await?;
-        Ok(service_view(status.state))
+        Ok(service_view(&status))
     }
 
     async fn dashboard(&self) -> Result<Dashboard, SdkError> {
@@ -46,14 +46,27 @@ impl Source for SdkSource {
     }
 }
 
-/// The view of a service state read from the PID file: a live PID is
-/// running, not verified, whatever the file's owner, mode or process.
-/// [`ServiceView::Verified`] comes only from a verified status socket
-/// (batch 4g), never from here.
-pub const fn service_view(state: ServiceState) -> ServiceView {
-    match state {
-        ServiceState::Running { pid, .. } => ServiceView::Unverified { pid },
-        state => ServiceView::Known(state),
+/// The view of a service status (plan batch 4g TUI part, "Service view"):
+/// [`ServiceView::Verified`] only from a verified status socket, whatever
+/// the PID file says; otherwise the PID file adds its pid when it names a
+/// live process, which is never evidence.
+pub fn service_view(status: &ServiceStatus) -> ServiceView {
+    let running = match status.state {
+        ServiceState::Running { pid, .. } => Some(pid),
+        _ => None,
+    };
+    match &status.system_service {
+        SystemService::Verified(proof) => ServiceView::Verified(proof.clone()),
+        SystemService::Untrusted { reason } => ServiceView::Untrusted {
+            reason: *reason,
+            pid: running,
+        },
+        SystemService::Unsupported => ServiceView::Unsupported { pid: running },
+        // Absent, or a kind this version does not know: the PID file alone.
+        _ => running.map_or_else(
+            || ServiceView::Known(status.state.clone()),
+            |pid| ServiceView::Unverified { pid },
+        ),
     }
 }
 
@@ -92,18 +105,5 @@ pub mod tests {
                 "mode {mode:o}"
             );
         }
-        // Other states pass through.
-        assert_eq!(
-            service_view(ServiceState::NotDetected),
-            ServiceView::Known(ServiceState::NotDetected)
-        );
-        assert_eq!(
-            service_view(ServiceState::StalePidFile { pid: 9 }),
-            ServiceView::Known(ServiceState::StalePidFile { pid: 9 })
-        );
-        assert_eq!(
-            service_view(ServiceState::Running { pid: me, since: None }),
-            ServiceView::Unverified { pid: me }
-        );
     }
 }

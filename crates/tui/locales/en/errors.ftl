@@ -255,6 +255,88 @@ errors-health-warning-data-dir-not-writable = The data directory is not writable
 # Health warning: the quarantine cannot be read.
 errors-health-warning-quarantine-unreadable = The quarantine cannot be read
 
+# Health warning: a PID file names a live process, but no protection service
+# proved itself through its status socket. A PID file alone does not prove
+# that the process is the background service.
+# $pid (Number) the process ID in the PID file
+errors-health-warning-service-not-verified = The background service is running but not verified (PID { $pid })
+
+# Health warning: a status socket exists but failed a check, or cannot be
+# checked on this platform, and no PID file names a running process.
+errors-health-warning-service-not-verified-no-pid = The background service could not be verified
+
+# Health warning: the verified protection service keeps its data in another
+# directory than this TUI.
+# $dir (Text) the service's data directory, never translated
+errors-health-warning-service-uses-other-data-dir = The protection service uses another data directory: { $dir }
+
+# Health warning: the verified protection service watches nothing.
+errors-health-warning-service-watches-nothing = The protection service watches no folders or file systems
+
+# Health warning, protection mode: the service's monitoring back end cannot
+# authorise program starts, so it cannot block.
+errors-health-warning-service-detect-only-no-auth-source = The protection service detects threats, but its monitoring back end cannot block them
+
+# Health warning, protection mode: blocking is switched off in the service.
+errors-health-warning-service-detect-only-block-off = The protection service detects threats, but blocking is switched off
+
+# Health warning, protection mode: the service cannot decide in time, so it
+# does not block.
+errors-health-warning-service-detect-only-verdict-unavailable = The protection service cannot block threats now: scan workers or required engines are unavailable
+
+# Health warning, protection mode: the service does not block and gives a
+# reason this version does not know.
+errors-health-warning-service-detect-only-unspecified = The protection service detects threats but does not block them
+
+# Health warning, protection mode: the service does not report whether it
+# blocks (an older version); a restart after an upgrade fixes it.
+errors-health-warning-service-detect-only-not-reported = The protection service does not report whether it blocks threats; restart it after upgrading
+
+# Health warning, protection mode: some file systems could not be watched
+# for program starts.
+errors-health-warning-service-detect-only-partial-coverage = The protection service cannot block threats everywhere: some file systems could not be watched for program starts
+
+# Health warning, protection mode: the scan workers run without their
+# confinement.
+errors-health-warning-service-detect-only-unconfined-workers = The protection service does not block threats: its scan workers are not confined (scan user or system-call filter missing)
+
+## Why the service could not be verified (after "Service: not verified")
+
+# The socket's directory is not owned by root or can be written by others.
+errors-service-proof-failure-directory-not-trusted = its socket directory is not root's, or others can write to it
+
+# The socket is not a socket owned by root.
+errors-service-proof-failure-socket-not-trusted = its status socket is not a socket owned by root
+
+# The socket could not be connected to.
+errors-service-proof-failure-connect-failed = its status socket cannot be reached
+
+# The process answering on the socket is not root.
+errors-service-proof-failure-peer-not-root = the process answering is not root
+
+# The reply names another process than the one that answered.
+errors-service-proof-failure-peer-pid-mismatch = the reply names a different process
+
+# No reply within the deadline.
+errors-service-proof-failure-timeout = it did not answer in time
+
+# The reply is not a valid status reply.
+errors-service-proof-failure-bad-reply = it sent an invalid status reply
+
+# The service has not run its loop or heard from its monitor for over 30 s.
+errors-service-proof-failure-stalled = it has not responded for more than 30 seconds
+
+## Protection mode of the verified service (Status screen, after "Protection mode:")
+
+# The service blocks threats.
+errors-enforcement-blocking = blocking
+
+# The service detects threats only.
+errors-enforcement-detect-only = detect only
+
+# The service does not report it.
+errors-enforcement-unknown = not reported
+
 ## Configuration file layout (Settings screen)
 
 # Settings note: the configuration file keeps settings at top level.

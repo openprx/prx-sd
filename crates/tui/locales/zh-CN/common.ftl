@@ -4,6 +4,13 @@ common-header-title = { $product } { $version }
 common-header-service-checking = 服务：检查中…
 common-header-service-unknown = 服务：未知
 common-header-service-unverified = 服务：未验证（PID { $pid }）
+common-header-service-blocking = 服务：拦截中（PID { $pid }）
+common-header-service-detect-only = 服务：仅检测（PID { $pid }）
+common-header-service-enforcement-unknown = 服务：未报告是否拦截（PID { $pid }）
+common-header-service-other-data-dir = 服务：使用其他数据目录（PID { $pid }）
+common-header-service-watches-nothing = 服务：未监视任何范围（PID { $pid }）
+common-header-service-not-verified = 服务：未验证
+common-header-service-unsupported = 服务：无法验证
 common-job-progress = { $percent }%
 common-badge-read-only = 只读
 

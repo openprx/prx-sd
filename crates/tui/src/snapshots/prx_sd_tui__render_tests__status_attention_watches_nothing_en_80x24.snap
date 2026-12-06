@@ -1,0 +1,27 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: shown
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd   USER   Service: watching nothing (PID 4242) 
+ ▶1 Status  2 Scan  3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Settings  8 Logs  
+┌ Status ──────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ ATTENTION NEEDED                                                             │
+│                                                                              │
+│ Health                                                                       │
+│   ! The protection service watches no folders or file systems: press 4       │
+│                                                                              │
+│ Service: running (PID 4242, fanotify)                                        │
+│ Protection mode: blocking   Watching: 0   Version: 0.2.3                     │
+│ Data directory writable: yes   Hosts file writable: no                       │
+│ Signatures: version 7, 1200 SHA-256 and 300 MD5 hashes                       │
+│ Updated: 2026-11-20 08:00 (14 days ago)                                      │
+│ YARA rule files: 38   Commit: 0123456789a…                                   │
+│ Quarantine: 3 files, 1.5 MiB   Ad blocking: off                              │
+│ Threats per day: ▁▃▁█▂▁▅  0 2 0 5 1 0 3                                      │
+│                                                                              │
+│ Recent threats                                                               │
+│   2026-12-03 09:30  MALICIOUS  Trojan.GenericKD  /home/user…/invoice.pdf.exe │
+│   2026-12-03 09:30  SUSPICIOUS  Suspicious.Miner  /home/user/s…ipts/miner.sh │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit

@@ -7,8 +7,8 @@
 //! this version does not know renders a generic message and logs a warning.
 
 use prx_sd_sdk::{
-    ActionTaken, ConfigLayout, ErrorCode, HealthWarning, JobKind, Operation, Privilege, Refusal, SdkError,
-    ServiceState, Verdict,
+    ActionTaken, ConfigLayout, DetectOnlyReason, Enforcement, ErrorCode, HealthWarning, JobKind, Operation, Privilege,
+    Refusal, SdkError, ServiceProofFailure, ServiceState, Verdict,
 };
 
 use super::{Msg, msg};
@@ -158,7 +158,61 @@ impl Localize for HealthWarning {
             Self::StalePidFile { pid } => msg::errors_health_warning_stale_pid_file(u64::from(*pid)),
             Self::DataDirNotWritable => msg::errors_health_warning_data_dir_not_writable(),
             Self::QuarantineUnreadable => msg::errors_health_warning_quarantine_unreadable(),
+            Self::ServiceNotVerified { pid: Some(pid) } => {
+                msg::errors_health_warning_service_not_verified(u64::from(*pid))
+            }
+            Self::ServiceNotVerified { pid: None } => msg::errors_health_warning_service_not_verified_no_pid(),
+            Self::ServiceUsesOtherDataDir { data_dir } => {
+                msg::errors_health_warning_service_uses_other_data_dir(&SafeText::from_path(data_dir.as_path()))
+            }
+            Self::ServiceWatchesNothing => msg::errors_health_warning_service_watches_nothing(),
+            Self::ServiceDetectOnly { reason } => reason.msg(),
             _ => unknown("HealthWarning"),
+        }
+    }
+}
+
+/// The health line of a service that only detects, for its reason (the
+/// reason has no message of its own).
+impl Localize for DetectOnlyReason {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::NoAuthSource => msg::errors_health_warning_service_detect_only_no_auth_source(),
+            Self::BlockOff => msg::errors_health_warning_service_detect_only_block_off(),
+            Self::VerdictUnavailable => msg::errors_health_warning_service_detect_only_verdict_unavailable(),
+            Self::PartialCoverage => msg::errors_health_warning_service_detect_only_partial_coverage(),
+            Self::UnconfinedWorkers => msg::errors_health_warning_service_detect_only_unconfined_workers(),
+            Self::NotReported => msg::errors_health_warning_service_detect_only_not_reported(),
+            // `Unspecified`, and a reason a newer SDK adds: the generic line,
+            // which still says the service does not block.
+            _ => msg::errors_health_warning_service_detect_only_unspecified(),
+        }
+    }
+}
+
+impl Localize for Enforcement {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::Blocking => msg::errors_enforcement_blocking(),
+            Self::DetectOnly => msg::errors_enforcement_detect_only(),
+            // `Unknown`, and a value a newer SDK adds: never "blocking".
+            _ => msg::errors_enforcement_unknown(),
+        }
+    }
+}
+
+impl Localize for ServiceProofFailure {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::DirectoryNotTrusted => msg::errors_service_proof_failure_directory_not_trusted(),
+            Self::SocketNotTrusted => msg::errors_service_proof_failure_socket_not_trusted(),
+            Self::ConnectFailed => msg::errors_service_proof_failure_connect_failed(),
+            Self::PeerNotRoot => msg::errors_service_proof_failure_peer_not_root(),
+            Self::PeerPidMismatch => msg::errors_service_proof_failure_peer_pid_mismatch(),
+            Self::Timeout => msg::errors_service_proof_failure_timeout(),
+            Self::BadReply => msg::errors_service_proof_failure_bad_reply(),
+            Self::Stalled => msg::errors_service_proof_failure_stalled(),
+            _ => unknown("ServiceProofFailure"),
         }
     }
 }
@@ -357,7 +411,33 @@ mod tests {
             HealthWarning::StalePidFile { pid: 7 },
             HealthWarning::DataDirNotWritable,
             HealthWarning::QuarantineUnreadable,
+            HealthWarning::ServiceNotVerified { pid: Some(7) },
+            HealthWarning::ServiceNotVerified { pid: None },
+            HealthWarning::ServiceUsesOtherDataDir {
+                data_dir: SdkPath::from(PathBuf::from("/etc/prx-sd")),
+            },
+            HealthWarning::ServiceWatchesNothing,
         ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        // Every reason, as the health line it gives: the five wire values
+        // (A29c included) and the two the client derives.
+        for reason in ALL_REASONS {
+            add(format!("{reason:?}"), HealthWarning::ServiceDetectOnly { reason }.msg());
+        }
+        for v in [
+            ServiceProofFailure::DirectoryNotTrusted,
+            ServiceProofFailure::SocketNotTrusted,
+            ServiceProofFailure::ConnectFailed,
+            ServiceProofFailure::PeerNotRoot,
+            ServiceProofFailure::PeerPidMismatch,
+            ServiceProofFailure::Timeout,
+            ServiceProofFailure::BadReply,
+            ServiceProofFailure::Stalled,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [Enforcement::Blocking, Enforcement::DetectOnly, Enforcement::Unknown] {
             add(format!("{v:?}"), v.msg());
         }
         for v in [
@@ -392,11 +472,37 @@ mod tests {
         out
     }
 
+    /// Every `DetectOnlyReason` of this version.
+    const ALL_REASONS: [DetectOnlyReason; 7] = [
+        DetectOnlyReason::NoAuthSource,
+        DetectOnlyReason::BlockOff,
+        DetectOnlyReason::VerdictUnavailable,
+        DetectOnlyReason::PartialCoverage,
+        DetectOnlyReason::UnconfinedWorkers,
+        DetectOnlyReason::Unspecified,
+        DetectOnlyReason::NotReported,
+    ];
+
     #[test]
     fn every_sdk_value_has_a_message() {
         let values = every_value();
-        assert_eq!(values.len(), 14 + 7 + 8 + 4 + 3 + 3 + 3 + 8 + 4 + 9);
+        assert_eq!(values.len(), 14 + 7 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 9);
+        // A reason's own message is its health line.
+        for reason in ALL_REASONS {
+            assert_eq!(
+                reason.msg(),
+                HealthWarning::ServiceDetectOnly { reason }.msg(),
+                "{reason:?}"
+            );
+        }
+        // The service's data directory is drawn safely.
         let catalog = Catalog::new();
+        let hostile = HealthWarning::ServiceUsesOtherDataDir {
+            data_dir: SdkPath::from(PathBuf::from("/etc/\u{1b}]0;x\u{7}")),
+        };
+        for locale in Locale::ALL {
+            assert!(!catalog.plain(locale, &hostile.msg()).contains('\u{1b}'), "{locale:?}");
+        }
         let fallback = msg::errors_unknown_value();
         let mut ids: Vec<&str> = Vec::new();
         for (name, m) in &values {

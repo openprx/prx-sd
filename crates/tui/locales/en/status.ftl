@@ -16,6 +16,11 @@ status-overall-at-risk = AT RISK
 # Overall: the state has not been read (yet, or not allowed).
 status-overall-not-checked = NOT CHECKED
 
+# Overall: a verified protection service watches this data directory and
+# detects threats, but does not block them; nothing else needs attention.
+# Must read clearly weaker than PROTECTED.
+status-overall-monitoring = MONITORING (DETECT ONLY)
+
 ## Health
 
 # Heading of the health list.
@@ -27,12 +32,6 @@ status-health-ok = No problems found.
 # Health list: the state is being read.
 status-loading = Reading the state.
 
-# Health list: a PID file names a live process. A PID file alone does not
-# prove that the process is the background service, so it is not counted as
-# running.
-# $pid (Number) the process ID in the PID file
-status-service-unverified = The background service is running but not verified (PID { $pid })
-
 # Status screen, the service row below the health list: a PID file names a
 # live process that is not verified as the background service (the header
 # shows the short form). Keeps the "Service: <state>" pattern of the other
@@ -42,6 +41,32 @@ status-service-row-unverified = Service: running but not verified (PID { $pid })
 
 # Health list: the state of the background service could not be read.
 status-service-unknown = The state of the background service could not be read
+
+# Status screen, the service row below the health list: the protection
+# service proved itself through its status socket.
+# $pid (Number) its process ID
+# $backend (Text) its monitoring back end, never translated (fanotify, notify, ebpf)
+status-service-row-verified = Service: running (PID { $pid }, { $backend })
+
+# Status screen, second service row: label before the protection mode
+# (blocking, detect only, not reported). Ends with a colon and a space.
+status-service-mode-label = Protection mode:{ " " }
+
+# Status screen, second service row: label before the number of watched
+# folders or file systems. Ends with a colon and a space.
+status-service-watching-label = Watching:{ " " }
+
+# Status screen, second service row: label before the service's version.
+# Ends with a colon and a space.
+status-service-version-label = Version:{ " " }
+
+# Status screen, the service row: a status socket exists but failed a check;
+# the reason follows after the joiner.
+status-service-row-untrusted = Service: not verified
+
+# Status screen, the service row: this platform has no status socket, so the
+# service cannot be verified.
+status-service-row-unsupported = Service: cannot be verified on this platform
 
 # Health list: the state could not be read; the error follows.
 status-dashboard-failed = The state could not be read
@@ -91,6 +116,10 @@ status-fix-keys = press { $screen }
 # $screen (Text) the screen key, never translated (5)
 # $key (Text) the action key, never translated (u)
 status-fix-keys-then = press { $screen }, then { $key }
+
+# Fix: run a command (another TUI on the service's data directory).
+# $command (Text) the command, never translated (sd tui --data-dir /etc/prx-sd)
+status-fix-run = run { $command }
 
 ## Signatures and rules
 

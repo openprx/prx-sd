@@ -35,6 +35,21 @@ pub fn nearest_owner(path: &Path) -> Option<u32> {
     }
 }
 
+/// The owner uid of `path` itself, from one `lstat` (a link is not
+/// followed); `None` when it cannot be examined (or off Unix).
+pub fn path_owner(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).ok().map(|m| m.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// The effective uid; `None` off Unix.
 #[cfg_attr(unix, expect(clippy::unnecessary_wraps, reason = "None off Unix"))]
 pub fn effective_uid() -> Option<u32> {

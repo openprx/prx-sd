@@ -582,6 +582,8 @@ fn pseudo_locale_shows_no_untranslated_text() {
         "sh",
         "MiB",
         "cli",
+        // The verified service's back end (batch 4g).
+        "fanotify",
     ];
     // CLI commands are never translated either; a narrow palette cuts them.
     let data: Vec<&str> = data
@@ -618,13 +620,13 @@ fn pseudo_locale_shows_no_untranslated_text() {
             ),
         );
         states.push(app.clone());
-        app.header.service = ServiceView::Verified { pid: 42, since: None };
+        app.header.service = crate::app::tests::blocking_service();
         app.header.privilege = Privilege::Unknown;
         states.push(app);
     }
     // The views of batch 3b: Status in every state, Help (scrolled through)
     // and the palette (with CLI-only entries).
-    for state in ["protected", "attention", "at_risk"] {
+    for state in ["protected", "attention", "at_risk"].into_iter().chain(STATES_4G) {
         states.push(status_app(Locale::EnXa, sublime(), state));
     }
     for offset in [0, 15, 30, 45] {
@@ -887,9 +889,22 @@ fn header_keeps_data_directory_before_service_text() {
     }
 }
 
-/// The Status screen in one of its three overall states, with a fixed
-/// clock so that ages are stable.
+/// The Status screen states added by batch 4g (TUI part), rows of the
+/// plan's matrix: V2, V3, V6, V4, N3 with `Stalled`, N9.
+const STATES_4G: [&str; 6] = [
+    "monitoring_block_off",
+    "monitoring_not_reported",
+    "attention_other_data_dir",
+    "attention_watches_nothing",
+    "attention_untrusted_stalled",
+    "attention_unsupported",
+];
+
+/// The Status screen in one of its overall states (batch 3b: `protected`,
+/// `attention`, `at_risk`; batch 4g: [`STATES_4G`]), with a fixed clock so
+/// that ages are stable.
 fn status_app(locale: Locale, theme: Theme, state: &str) -> App {
+    use crate::app::tests::{blocking_service, verified};
     use crate::screens::status::tests::{dashboard, threat};
     let mut app = fixture(locale, theme);
     app.status_screen.loaded_at = Some("2026-12-04T12:00:00Z".parse().unwrap());
@@ -908,12 +923,55 @@ fn status_app(locale: Locale, theme: Theme, state: &str) -> App {
         threat("/home/user/scripts/miner.sh", "Suspicious.Miner", "suspicious"),
     ]
     .join(",");
+    let not_verified = r#"{"type": "service_not_verified", "pid": null}"#;
     let (health, threats) = match state {
         "protected" => {
-            app.header.service = ServiceView::Verified { pid: 4242, since: None };
+            app.header.service = blocking_service();
             (String::new(), String::new())
         }
         "attention" => (r#"{"type": "service_not_detected"}"#.to_string(), threats),
+        "monitoring_block_off" => {
+            app.header.service = verified(true, 2, "detect_only", Some("block_off"));
+            (
+                r#"{"type": "service_detect_only", "reason": "block_off"}"#.to_string(),
+                threats,
+            )
+        }
+        "monitoring_not_reported" => {
+            app.header.service = verified(true, 2, "unknown", None);
+            (
+                r#"{"type": "service_detect_only", "reason": "not_reported"}"#.to_string(),
+                threats,
+            )
+        }
+        "attention_other_data_dir" => {
+            app.header.service = verified(false, 2, "blocking", None);
+            // On a host with /etc/prx-sd, owned by root: the note is left out.
+            app.status_screen.system_note = Some(msg::common_system_data_dir(
+                &SafeText::new(crate::cli_commands::SYSTEM_DATA_DIR),
+                &crate::owner::sudo_tui_command(&SafeText::new(crate::cli_commands::SYSTEM_DATA_DIR)),
+            ));
+            app.status_screen.service_dir_owner = Some(("/etc/prx-sd".into(), Some(0)));
+            (
+                r#"{"type": "service_uses_other_data_dir", "data_dir": "/etc/prx-sd"}"#.to_string(),
+                threats,
+            )
+        }
+        "attention_watches_nothing" => {
+            app.header.service = verified(true, 0, "blocking", None);
+            (r#"{"type": "service_watches_nothing"}"#.to_string(), threats)
+        }
+        "attention_untrusted_stalled" => {
+            app.header.service = ServiceView::Untrusted {
+                reason: prx_sd_sdk::ServiceProofFailure::Stalled,
+                pid: None,
+            };
+            (not_verified.to_string(), threats)
+        }
+        "attention_unsupported" => {
+            app.header.service = ServiceView::Unsupported { pid: None };
+            (not_verified.to_string(), threats)
+        }
         _ => (
             r#"{"type": "signatures_never_updated"}, {"type": "no_yara_rules"}, {"type": "data_dir_not_writable"}"#
                 .to_string(),
@@ -989,6 +1047,64 @@ fn batch_3b_view_snapshots() {
     assert!(first("protected").contains("PROTECTED"));
     assert!(first("attention").contains("ATTENTION NEEDED"));
     assert!(first("at_risk").contains("AT RISK"));
+}
+
+/// The Status screen states of batch 4g (TUI part) in `en` and `zh-CN` at
+/// 80x24, MONITORING with blocking off also in `en-XA` and at 120x40, and
+/// the header at 60x16 for V2 and V6. PROTECTED appears only in the
+/// fake-driven `status_protected` snapshots.
+#[test]
+fn batch_4g_status_snapshots() {
+    let catalog = Catalog::new();
+    for locale in [Locale::En, Locale::ZhCn, Locale::EnXa] {
+        let tag = locale.tag().replace('-', "_").to_lowercase();
+        for state in STATES_4G {
+            let app = status_app(locale, sublime(), state);
+            let mut sizes = vec![];
+            if locale != Locale::EnXa || state == "monitoring_block_off" {
+                sizes.push((80, 24));
+            }
+            if locale == Locale::En && state == "monitoring_block_off" {
+                sizes.push((120, 40));
+            }
+            for (w, h) in sizes {
+                let shown = text(&draw(&app, w, h));
+                let verdict = if state.starts_with("monitoring") {
+                    msg::status_overall_monitoring()
+                } else {
+                    msg::status_overall_attention()
+                };
+                assert!(
+                    shown.contains(&catalog.plain(locale, &verdict)),
+                    "{state}:
+{shown}"
+                );
+                assert!(
+                    !shown.contains(&catalog.plain(locale, &msg::status_overall_protected())),
+                    "{state}:
+{shown}"
+                );
+                insta::assert_snapshot!(format!("status_{state}_{tag}_{w}x{h}"), shown);
+            }
+        }
+    }
+    for locale in [Locale::En, Locale::ZhCn] {
+        for state in ["monitoring_block_off", "attention_other_data_dir"] {
+            let app = status_app(locale, sublime(), state);
+            let header = rows(&draw(&app, 60, 16)).first().unwrap().clone();
+            assert!(header.contains(".prx-sd"), "{locale:?}: {header}");
+            insta::assert_snapshot!(format!("header_60x16_{state}_{}", locale.tag()), header);
+        }
+    }
+    // The MONITORING verdict is drawn in the accent token, distinct from
+    // the PROTECTED verdict's.
+    let app = status_app(Locale::En, sublime(), "monitoring_block_off");
+    let rendered = Rendered {
+        text: render_text(&app, 80, 24),
+        buffer: draw(&app, 80, 24),
+        theme: sublime(),
+    };
+    assert!(rendered.drawn_in("MONITORING (DETECT ONLY)", Token::Accent));
 }
 
 /// The Status screen's styles in `sublime` at truecolour.

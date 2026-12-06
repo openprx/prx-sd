@@ -11,7 +11,10 @@ use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use crossterm::event::{KeyEvent, KeyEventKind};
-use prx_sd_sdk::{Capabilities, Dashboard, JobKind, Privilege, SdkError, ServiceState};
+use prx_sd_sdk::{
+    Capabilities, Dashboard, Enforcement, HealthWarning, JobKind, Privilege, SdkError, ServiceProof,
+    ServiceProofFailure, ServiceState,
+};
 
 use crate::ExitStatus;
 use crate::i18n::sdk::{Localize, error_parts};
@@ -53,34 +56,64 @@ pub enum Message {
     Capabilities(Capabilities),
 }
 
-/// The service state shown in the header.
+/// The service state shown in the header and judged by the verdict (plan
+/// batch 4g TUI part, "Service view"). Built by `source::service_view`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceView {
     Checking,
-    /// A state other than running. A PID file never yields a running
-    /// service here: that is [`Self::Unverified`].
+    /// No status socket; the PID file says stale or not detected (never
+    /// running: that is [`Self::Unverified`]).
     Known(ServiceState),
-    /// The service proved itself through a verified status socket. Built
-    /// only from a verified status socket (batch 4g); in batch 3b only test
-    /// fakes construct it. The only view that counts as running.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "built from the verified status socket of batch 4g; in batch 3b only test fakes construct it"
-        )
-    )]
-    Verified {
-        pid: u32,
-        since: Option<DateTime<Utc>>,
-    },
-    /// A PID file names a live process. Same-user code can write any PID
-    /// file, so this is never evidence (service verification, interim rule
-    /// I2); not counted as running.
+    /// A root service proved itself through its status socket. Only from
+    /// `SystemService::Verified`; the PID file is ignored. The only view
+    /// that can count as running.
+    Verified(ServiceProof),
+    /// No status socket; the PID file names a live process. Same-user code
+    /// can write any PID file, so this is never evidence.
     Unverified {
         pid: u32,
     },
+    /// The status socket is there but failed a check; `pid` when the PID
+    /// file says running.
+    Untrusted {
+        reason: ServiceProofFailure,
+        pid: Option<u32>,
+    },
+    /// No status socket on this platform; `pid` when the PID file says
+    /// running.
+    Unsupported {
+        pid: Option<u32>,
+    },
+    /// `Sdk::service_status` failed.
     Failed,
+}
+
+impl ServiceView {
+    /// The proof of a verified service for this data directory that watches
+    /// at least one scope ("good" in the verdict rule), whatever its
+    /// enforcement.
+    pub const fn good(&self) -> Option<&ServiceProof> {
+        match self {
+            Self::Verified(proof) if proof.data_dir_matches && proof.watching >= 1 => Some(proof),
+            _ => None,
+        }
+    }
+
+    /// A good service that blocks threats: the only service state that
+    /// allows PROTECTED.
+    pub fn good_and_blocking(&self) -> bool {
+        self.good()
+            .is_some_and(|proof| proof.enforcement == Enforcement::Blocking)
+    }
+
+    /// The service's data directory when the service is verified for
+    /// another one.
+    fn other_data_dir(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Verified(proof) if !proof.data_dir_matches => Some(proof.data_dir.as_path()),
+            _ => None,
+        }
+    }
 }
 
 /// Severity of a status message.
@@ -241,6 +274,14 @@ pub struct StatusScreen {
     /// When the dashboard arrived (ages are computed from it, so drawing
     /// stays a pure function of the state).
     pub(crate) loaded_at: Option<DateTime<Utc>>,
+    /// The note that the system service keeps its data in `/etc/prx-sd`;
+    /// not shown while the health already names the service's other data
+    /// directory.
+    pub(crate) system_note: Option<Msg>,
+    /// Owner of the data directory of a service verified for another one,
+    /// read with one `lstat` when that directory first appears (so drawing
+    /// stays a pure function of the state): the directory and its owner.
+    pub(crate) service_dir_owner: Option<(std::path::PathBuf, Option<u32>)>,
     /// Offset of local time, for the dates shown.
     pub(crate) utc_offset: FixedOffset,
     pub(crate) offset: usize,
@@ -254,10 +295,33 @@ impl StatusScreen {
             capabilities: None,
             conditions: Vec::new(),
             notes: Vec::new(),
+            system_note: None,
+            service_dir_owner: None,
             loaded_at: None,
             utc_offset,
             offset: 0,
         }
+    }
+
+    /// The service's other data directory, from the health or, when the
+    /// health does not name one, from the service view.
+    pub(crate) fn other_service_dir<'a>(&'a self, service: &'a ServiceView) -> Option<&'a std::path::Path> {
+        let from_health = match &self.dashboard {
+            Load::Loaded(d) => d.health.iter().find_map(|w| match w {
+                HealthWarning::ServiceUsesOtherDataDir { data_dir } => Some(data_dir.as_path()),
+                _ => None,
+            }),
+            _ => None,
+        };
+        from_health.or_else(|| service.other_data_dir())
+    }
+
+    /// The owner of `dir`, if [`Self::service_dir_owner`] holds it.
+    pub(crate) fn owner_of(&self, dir: &std::path::Path) -> Option<u32> {
+        self.service_dir_owner
+            .as_ref()
+            .filter(|(known, _)| known == dir)
+            .and_then(|(_, owner)| *owner)
     }
 }
 
@@ -569,25 +633,60 @@ impl App {
                 self.status_screen.capabilities = Some(capabilities);
             }
         }
+        self.refresh_service_dir_owner();
         Effect::Redraw
     }
 
+    /// Read the owner of the service's other data directory (one `lstat`)
+    /// when that directory changes; forget it when there is none.
+    pub(crate) fn refresh_service_dir_owner(&mut self) {
+        let Some(dir) = self.status_screen.other_service_dir(&self.header.service) else {
+            self.status_screen.service_dir_owner = None;
+            return;
+        };
+        if self
+            .status_screen
+            .service_dir_owner
+            .as_ref()
+            .is_some_and(|(known, _)| known == dir)
+        {
+            return;
+        }
+        let owner = crate::owner::path_owner(dir);
+        self.status_screen.service_dir_owner = Some((dir.to_path_buf(), owner));
+    }
+
     /// The header's service text and its style (P3-1: warning style when the
-    /// service is not running or not verified).
+    /// service is not running, not verified, or does not block). For a
+    /// verified service the first that applies: another data directory,
+    /// watching nothing, then its protection mode.
     pub(crate) fn service_msg(&self) -> (Msg, Token) {
+        let warn = |m: Msg| (m, Token::Warning);
         match &self.header.service {
             ServiceView::Checking => (msg::common_header_service_checking(), Token::Text),
-            ServiceView::Verified { pid, since } => (
-                ServiceState::Running {
-                    pid: *pid,
-                    since: *since,
+            ServiceView::Verified(proof) => {
+                let pid = u64::from(proof.pid);
+                if !proof.data_dir_matches {
+                    warn(msg::common_header_service_other_data_dir(pid))
+                } else if proof.watching == 0 {
+                    warn(msg::common_header_service_watches_nothing(pid))
+                } else {
+                    match proof.enforcement {
+                        Enforcement::Blocking => (msg::common_header_service_blocking(pid), Token::Text),
+                        Enforcement::DetectOnly => warn(msg::common_header_service_detect_only(pid)),
+                        _ => warn(msg::common_header_service_enforcement_unknown(pid)),
+                    }
                 }
-                .msg(),
-                Token::Text,
-            ),
-            ServiceView::Known(state) => (state.msg(), Token::Warning),
-            ServiceView::Unverified { pid } => (msg::common_header_service_unverified(u64::from(*pid)), Token::Warning),
-            ServiceView::Failed => (msg::common_header_service_unknown(), Token::Warning),
+            }
+            ServiceView::Known(state) => warn(state.msg()),
+            ServiceView::Unverified { pid }
+            | ServiceView::Untrusted { pid: Some(pid), .. }
+            | ServiceView::Unsupported { pid: Some(pid) } => {
+                warn(msg::common_header_service_unverified(u64::from(*pid)))
+            }
+            ServiceView::Untrusted { pid: None, .. } => warn(msg::common_header_service_not_verified()),
+            ServiceView::Unsupported { pid: None } => warn(msg::common_header_service_unsupported()),
+            ServiceView::Failed => warn(msg::common_header_service_unknown()),
         }
     }
 }
@@ -666,6 +765,37 @@ pub mod tests {
         Theme::new(ThemeName::Sublime, ColorDepth::TrueColor, false)
     }
 
+    /// The proof of a verified service, PID 4242 on fanotify, from JSON
+    /// (the SDK type is non-exhaustive): for this data directory when
+    /// `matches`, else for `/etc/prx-sd`; `enforcement` and `reason` as on
+    /// the wire (`reason` only with `detect_only`).
+    pub fn proof(matches: bool, watching: u32, enforcement: &str, reason: Option<&str>) -> ServiceProof {
+        let data_dir = if matches { "/home/user/.prx-sd" } else { "/etc/prx-sd" };
+        serde_json::from_value(serde_json::json!({
+            "pid": 4242,
+            "started_at": "2026-12-04T08:00:00Z",
+            "version": "0.2.3",
+            "data_dir": data_dir,
+            "data_dir_matches": matches,
+            "watching": watching,
+            "backend": "fanotify",
+            "enforcement": enforcement,
+            "detect_only_reason": reason,
+        }))
+        .unwrap()
+    }
+
+    /// [`proof`] as the service view.
+    pub fn verified(matches: bool, watching: u32, enforcement: &str, reason: Option<&str>) -> ServiceView {
+        ServiceView::Verified(proof(matches, watching, enforcement, reason))
+    }
+
+    /// Row V1 of the plan's matrix: verified, this data directory, two
+    /// scopes, blocking. Only the test fakes build it in this version.
+    pub fn blocking_service() -> ServiceView {
+        verified(true, 2, "blocking", None)
+    }
+
     pub fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
@@ -716,7 +846,7 @@ pub mod tests {
     fn service_messages_update_header_and_status_once() {
         let mut app = fixture(Locale::En, sublime());
         app.header.service = ServiceView::Checking;
-        let running = ServiceView::Verified { pid: 7, since: None };
+        let running = blocking_service();
         assert_eq!(
             app.handle_message(Message::Service(Ok(running.clone()))),
             Effect::Redraw
@@ -739,7 +869,9 @@ pub mod tests {
         let mut app = fixture(Locale::En, sublime());
         app.push_status(StatusKind::Warning, vec![msg::common_badge_read_only()]);
         for i in 0..10_000u32 {
-            app.handle_message(Message::Service(Ok(ServiceView::Verified { pid: i, since: None })));
+            let mut proof = proof(true, 1, "detect_only", Some("block_off"));
+            proof.pid = i;
+            app.handle_message(Message::Service(Ok(ServiceView::Verified(proof))));
             app.handle_message(Message::Service(Err(SdkError::Cancelled)));
         }
         assert_eq!(app.status.len(), STATUS_CAPACITY);
@@ -866,6 +998,101 @@ pub mod tests {
         assert_eq!(app.focus, Some(1));
         app.handle_key(press(KeyCode::Esc), &catalog);
         assert_eq!(app.focus, None);
+    }
+
+    /// The header for every service view (batch 4g TUI part, "What the
+    /// screen renders"): for a verified service the first that applies of
+    /// other data directory, watching nothing and the protection mode; only
+    /// blocking is drawn in the plain text style.
+    #[test]
+    fn header_service_text_for_every_view() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let cases = [
+            (blocking_service(), "Service: blocking (PID 4242)", Token::Text),
+            (
+                verified(true, 2, "detect_only", Some("block_off")),
+                "Service: detect only (PID 4242)",
+                Token::Warning,
+            ),
+            (
+                verified(true, 2, "unknown", None),
+                "Service: blocking not reported (PID 4242)",
+                Token::Warning,
+            ),
+            (
+                verified(true, 0, "blocking", None),
+                "Service: watching nothing (PID 4242)",
+                Token::Warning,
+            ),
+            (
+                verified(false, 0, "blocking", None),
+                "Service: other data directory (PID 4242)",
+                Token::Warning,
+            ),
+            (
+                ServiceView::Untrusted {
+                    reason: ServiceProofFailure::Stalled,
+                    pid: Some(9),
+                },
+                "Service: not verified (PID 9)",
+                Token::Warning,
+            ),
+            (
+                ServiceView::Untrusted {
+                    reason: ServiceProofFailure::Stalled,
+                    pid: None,
+                },
+                "Service: not verified",
+                Token::Warning,
+            ),
+            (
+                ServiceView::Unsupported { pid: Some(9) },
+                "Service: not verified (PID 9)",
+                Token::Warning,
+            ),
+            (
+                ServiceView::Unsupported { pid: None },
+                "Service: cannot be verified",
+                Token::Warning,
+            ),
+            (
+                ServiceView::Unverified { pid: 9 },
+                "Service: not verified (PID 9)",
+                Token::Warning,
+            ),
+            (
+                ServiceView::Known(ServiceState::NotDetected),
+                "Service: not running",
+                Token::Warning,
+            ),
+            (ServiceView::Checking, "Service: checking…", Token::Text),
+            (ServiceView::Failed, "Service: unknown", Token::Warning),
+        ];
+        for (view, text, token) in cases {
+            app.header.service = view.clone();
+            let (m, t) = app.service_msg();
+            assert_eq!(catalog.plain(Locale::En, &m), text, "{view:?}");
+            assert_eq!(t, token, "{view:?}");
+        }
+    }
+
+    /// The owner of a service's other data directory is read once, when the
+    /// directory first appears, and forgotten when there is none.
+    #[cfg(unix)]
+    #[test]
+    fn service_dir_owner_read_once_per_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fixture(Locale::En, sublime());
+        let mut p = proof(false, 1, "blocking", None);
+        p.data_dir = prx_sd_sdk::SdkPath::from(dir.path());
+        app.handle_message(Message::Service(Ok(ServiceView::Verified(p))));
+        let own = std::fs::symlink_metadata(dir.path()).unwrap().uid();
+        assert_eq!(app.status_screen.owner_of(dir.path()), Some(own));
+        assert_eq!(app.status_screen.owner_of(Path::new("/elsewhere")), None);
+        app.handle_message(Message::Service(Ok(blocking_service())));
+        assert_eq!(app.status_screen.service_dir_owner, None);
     }
 
     #[test]

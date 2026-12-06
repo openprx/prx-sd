@@ -2,7 +2,7 @@
 source: crates/tui/src/render_tests.rs
 expression: "text(&draw(app, *w, *h))"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                                                    USER   Service: running (PID 4242) 
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                   USER   Service: blocking (PID 4242) 
                ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
 ▶1 Status      │                                                                                                       │
  2 Scan        │ PROTECTED                                                                                             │
@@ -10,8 +10,9 @@ expression: "text(&draw(app, *w, *h))"
  4 Protection  │ Health                                                                                                │
  5 Signatures  │   No problems found.                                                                                  │
  6 Network     │                                                                                                       │
- 7 Settings    │ Service: running (PID 4242)                                                                           │
- 8 Logs        │ Data directory writable: yes   Hosts file writable: no                                                │
+ 7 Settings    │ Service: running (PID 4242, fanotify)                                                                 │
+ 8 Logs        │ Protection mode: blocking   Watching: 2   Version: 0.2.3                                              │
+               │ Data directory writable: yes   Hosts file writable: no                                                │
                │ Signatures: version 7, 1200 SHA-256 and 300 MD5 hashes                                                │
                │ Updated: 2026-11-20 08:00 (14 days ago)                                                               │
                │ YARA rule files: 38   Commit: 0123456789a…                                                            │
@@ -20,7 +21,6 @@ expression: "text(&draw(app, *w, *h))"
                │                                                                                                       │
                │ Recent threats                                                                                        │
                │   No threats recorded.                                                                                │
-               │                                                                                                       │
                │                                                                                                       │
                │                                                                                                       │
                │                                                                                                       │

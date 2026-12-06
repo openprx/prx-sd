@@ -92,6 +92,34 @@ errors-health-warning-service-not-detected = 未检测到后台服务
 errors-health-warning-stale-pid-file = 服务 PID 文件已失效（PID { $pid }）
 errors-health-warning-data-dir-not-writable = 数据目录不可写
 errors-health-warning-quarantine-unreadable = 无法读取隔离区
+errors-health-warning-service-not-verified = 后台服务运行中，未验证（PID { $pid }）
+errors-health-warning-service-not-verified-no-pid = 无法验证后台服务
+errors-health-warning-service-uses-other-data-dir = 防护服务使用另一个数据目录：{ $dir }
+errors-health-warning-service-watches-nothing = 防护服务未监视任何文件夹或文件系统
+errors-health-warning-service-detect-only-no-auth-source = 防护服务能检测威胁，但其监控后端无法拦截
+errors-health-warning-service-detect-only-block-off = 防护服务能检测威胁，但拦截已关闭
+errors-health-warning-service-detect-only-verdict-unavailable = 防护服务目前无法拦截威胁：扫描工作进程或必需引擎不可用
+errors-health-warning-service-detect-only-unspecified = 防护服务能检测威胁，但不拦截
+errors-health-warning-service-detect-only-not-reported = 防护服务未报告是否拦截威胁；升级后请重启该服务
+errors-health-warning-service-detect-only-partial-coverage = 防护服务无法在所有位置拦截威胁：部分文件系统无法监视程序启动
+errors-health-warning-service-detect-only-unconfined-workers = 防护服务未拦截威胁：扫描工作进程未受限制（缺少扫描用户或系统调用过滤）
+
+## 无法验证服务的原因
+
+errors-service-proof-failure-directory-not-trusted = 其套接字目录不属于 root，或可被他人写入
+errors-service-proof-failure-socket-not-trusted = 其状态套接字不是 root 拥有的套接字
+errors-service-proof-failure-connect-failed = 无法连接其状态套接字
+errors-service-proof-failure-peer-not-root = 应答的进程不是 root
+errors-service-proof-failure-peer-pid-mismatch = 应答中的进程与实际进程不符
+errors-service-proof-failure-timeout = 未及时应答
+errors-service-proof-failure-bad-reply = 返回了无效的状态应答
+errors-service-proof-failure-stalled = 已超过 30 秒无响应
+
+## 已验证服务的防护模式
+
+errors-enforcement-blocking = 拦截
+errors-enforcement-detect-only = 仅检测
+errors-enforcement-unknown = 未报告
 
 ## 配置文件布局
 

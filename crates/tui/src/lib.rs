@@ -451,7 +451,7 @@ impl Start {
                     cli_commands::SYSTEM_DATA_DIR
                 ))
             };
-            app.status_screen.notes.push(msg::common_system_data_dir(
+            app.status_screen.system_note = Some(msg::common_system_data_dir(
                 &SafeText::new(cli_commands::SYSTEM_DATA_DIR),
                 &command,
             ));

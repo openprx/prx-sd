@@ -22,6 +22,36 @@ common-header-service-unknown = Service: unknown
 # $pid (Number) the process ID in the PID file
 common-header-service-unverified = Service: not verified (PID { $pid })
 
+# Header, right: the verified protection service blocks threats.
+# $pid (Number) its process ID
+common-header-service-blocking = Service: blocking (PID { $pid })
+
+# Header, right: the verified protection service detects threats but does
+# not block them.
+# $pid (Number) its process ID
+common-header-service-detect-only = Service: detect only (PID { $pid })
+
+# Header, right: the verified protection service does not report whether it
+# blocks threats (an older version).
+# $pid (Number) its process ID
+common-header-service-enforcement-unknown = Service: blocking not reported (PID { $pid })
+
+# Header, right: the verified protection service uses another data
+# directory than this TUI.
+# $pid (Number) its process ID
+common-header-service-other-data-dir = Service: other data directory (PID { $pid })
+
+# Header, right: the verified protection service watches nothing.
+# $pid (Number) its process ID
+common-header-service-watches-nothing = Service: watching nothing (PID { $pid })
+
+# Header, right: a status socket exists but failed a check, and no PID file
+# names a running process.
+common-header-service-not-verified = Service: not verified
+
+# Header, right: this platform has no status socket.
+common-header-service-unsupported = Service: cannot be verified
+
 # Header, middle: progress of a running background job, after its kind.
 # $percent (Number) 0 to 100
 common-job-progress = { $percent }%
