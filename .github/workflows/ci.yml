@@ -77,11 +77,11 @@ jobs:
             echo "CWD used outside the import and the root open in crates/safefs/src/fsat.rs"; exit 1
           fi
 
-      # P002 batch 1e design 13.8: the race-injection hooks of prx-sd-safefs
-      # are never compiled into a normal build.
+      # P002 batch 1e design 13.8, 14.7 item 6: the race-injection hooks of
+      # prx-sd-safefs are never compiled into a normal build.
       - name: Hook feature absent from normal builds
         run: |
-          for p in sd prx-sd-sdk prx-sd-remediation prx-sd-realtime; do
+          for p in sd prx-sd-sdk prx-sd-remediation prx-sd-realtime prx-sd-core; do
             cargo tree -p "$p" -e features,normal,build -i prx-sd-safefs 2>/dev/null | grep -q test-hooks \
               && { echo "test-hooks in $p"; exit 1; }
           done
@@ -147,6 +147,14 @@ jobs:
       # P002 batch 1e design 14.5 item 2: the path-based vault on Windows.
       - name: Test the Windows vault fallback
         run: cargo test -p prx-sd-quarantine --test windows_fallback
+
+      # P002 batch 1e design 14.5 item 3: the path-based ops fallback and the
+      # remediation delete action on Windows.
+      - name: Test the Windows safefs fallback
+        run: cargo test -p prx-sd-safefs
+
+      - name: Test the remediation delete action on Windows
+        run: cargo test -p prx-sd-remediation --lib delete_action_
 
   build:
     name: Build

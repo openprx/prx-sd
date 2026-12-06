@@ -35,6 +35,14 @@ sd scan /path --report report.html
 | `-e, --exclude <PATTERN>` | Glob patterns to exclude (repeatable) | |
 | `--report <PATH>` | Export results as self-contained HTML report | |
 
+With `--json`, each result of a file scanned on Unix carries a `file_stamp` object (`dev`, `ino`, `size`, `ctime_sec`, `ctime_nsec`): the identity of the scanned file, used to refuse acting on a file that changed after the scan. It is absent on Windows, for archive members, and when the file changed while it was read.
+
+#### Acting on the file that was scanned
+
+`--remediate`, `--auto-quarantine`, `sd scan-usb --auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block` act only on the file that was scanned. If the file at the path was replaced or modified after the scan (an editor's save, a package update, a download that finished later), the delete or quarantine is refused, the file is left where it is, and the output says why ("is not the one that was scanned"). On Unix, a `Delete` action of `--remediate` and `sd monitor --block` also refuse a file that changed while it was scanned ("no identity for the scanned file"); scan it again. A relative path is resolved against the current directory before the delete. Automatic quarantine also refuses a file larger than the scan size limit (`max_file_size`): such a file has grown since it was scanned.
+
+When a deleted file has other hard links, only the detected name is removed and the output says so, for example `[OK] Deleted (2 other names of this file remain; its content is still on disk)`.
+
 #### Verdicts and YARA rule severity
 
 Every file gets one of three verdicts: `Clean`, `Suspicious` or `Malicious`. Each matching YARA rule gets a severity, `info`, `low`, `medium`, `high` or `critical`, and the verdict is the highest one any detection gives:
@@ -172,7 +180,7 @@ sd monitor /home --daemon
 
 | Option | Description |
 |--------|-------------|
-| `--block` | Block malicious files before access (requires root + fanotify on Linux). Without fanotify, files whose verdict is `Malicious` are deleted after the scan |
+| `--block` | Block malicious files before access (requires root + fanotify on Linux). Without fanotify, files whose verdict is `Malicious` are deleted after the scan, only while the file at the path is still the one that was scanned; a file that was replaced, modified or changed while it was scanned is left in place and the output says why (`NOT BLOCKED:`). When the deleted file has other hard links, the output says how many names remain |
 | `--daemon` | Run as background daemon |
 
 ### `sd daemon [PATHS...]`
@@ -224,12 +232,14 @@ Automatic quarantine (`sd scan --auto-quarantine`, `sd scan-usb --auto-quarantin
 - the path contains `..`;
 - running as root, the file has other hard links and its directory is not owned by the file's owner or can be written by other users (for example a hard link in `/tmp`);
 - it changed or was replaced while it was being quarantined (including a change of size while it was read);
-- it is too large to quarantine: larger than the vault can restore (4 GiB minus 16 bytes);
+- it is not the file that was scanned: it was replaced or modified after the scan;
+- it is too large to quarantine: larger than the vault can restore (4 GiB minus 16 bytes), or, for automatic quarantine, larger than the scan size limit (`max_file_size`);
+- running as root, the vault is not root's (for example a root service pointed at a user's data directory), and the file is not owned by the vault's single owner; a vault with mixed owners, or one other users can write, accepts no file from root;
 - the vault's file system would fall below 5 % free space (at most 1 GiB is kept free).
 
 When a quarantined file has other hard links, only the detected name is removed; the output and the log say how many other names remain, and its content stays on disk under them.
 
-The vault directory is created with mode `0700` and its key with mode `0600`. `sd daemon` and `sd monitor` open the vault once at start and log an error naming the path when it cannot be opened (for example when the data directory path runs through a symbolic link in a directory other users can write); detection continues. On Windows, quarantine uses path-based file operations that are not hardened against junction or reparse-point swaps.
+The vault directory is created with mode `0700` and its key with mode `0600`. `sd daemon` and `sd monitor` open the vault once at start and log an error naming the path when it cannot be opened (for example when the data directory path runs through a symbolic link in a directory other users can write); detection continues. Running as root, they also log an error when the vault is not root's, naming which files will still be quarantined into it. On Windows, quarantine uses path-based file operations that are not hardened against junction or reparse-point swaps.
 
 ---
 
