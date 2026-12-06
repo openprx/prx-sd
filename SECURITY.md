@@ -8,6 +8,8 @@ If you discover a security vulnerability in PRX-SD, please report it responsibly
 
 Instead, please email: **info@sylvode.org**
 
+You may also use GitHub private vulnerability reporting: open the repository's Security tab and choose "Report a vulnerability", or go to <https://github.com/openprx/prx-sd/security/advisories/new>.
+
 Include:
 - Description of the vulnerability
 - Steps to reproduce
@@ -35,9 +37,8 @@ The following are in scope for security reports:
 
 | Version | Supported |
 |---------|-----------|
-| Latest release | Yes |
-| Previous release | Security fixes only |
-| Older versions | No |
+| 0.2.x (latest release line, on `main`) | Yes |
+| Older release lines | No |
 
 ## Security Design
 
