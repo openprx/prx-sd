@@ -152,7 +152,13 @@ async fn apt_full_chain_detect_quarantine_remediate_audit() {
 
     // 4. Handle the threat (file must still exist for hash computation).
     let results = rem_engine
-        .handle_threat(&malicious_path, threat_name, "malicious", "hash")
+        .handle_threat(
+            &malicious_path,
+            scan_result.file_stamp,
+            threat_name,
+            "malicious",
+            "hash",
+        )
         .await;
 
     // 5. Assertions on remediation results.
@@ -269,7 +275,7 @@ async fn false_positive_whitelist_skips_remediation() {
 
     // 4. Handle the threat -- should be whitelisted.
     let results = rem_engine
-        .handle_threat(&file_path, threat_name, "malicious", "hash")
+        .handle_threat(&file_path, scan_result.file_stamp, threat_name, "malicious", "hash")
         .await;
 
     // 5. Expect exactly one result: Whitelisted.
@@ -400,7 +406,7 @@ rule CrossPipelineYaraTest {
             None => "unknown",
         };
         rem_engine
-            .handle_threat(&result.path, name, "malicious", det_type)
+            .handle_threat(&result.path, result.file_stamp, name, "malicious", det_type)
             .await;
     }
 

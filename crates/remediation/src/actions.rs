@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use prx_sd_quarantine::{Quarantine, QuarantineDenied};
+use prx_sd_quarantine::{AddOptions, FileStamp, Quarantine, QuarantineDenied};
+use prx_sd_safefs::ops::{self, Expect};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::PersistenceType;
@@ -23,6 +24,7 @@ pub struct RemediationEngine {
     quarantine: Arc<Quarantine>,
     audit: AuditLogger,
     blocklist_path: PathBuf,
+    quarantine_max_len: Option<u64>,
 }
 
 impl RemediationEngine {
@@ -45,7 +47,18 @@ impl RemediationEngine {
             quarantine,
             audit,
             blocklist_path,
+            quarantine_max_len: None,
         })
+    }
+
+    /// Accept no file larger than `max_len` bytes for the `Quarantine`
+    /// action (P002 batch 1e design 15.2 item 2). Callers that act on a scan
+    /// result pass the `max_file_size` of the scan configuration: a detected
+    /// file larger than that has grown since it was scanned.
+    #[must_use]
+    pub const fn with_quarantine_max_len(mut self, max_len: u64) -> Self {
+        self.quarantine_max_len = Some(max_len);
+        self
     }
 
     /// Execute the full remediation pipeline for a detected threat.
@@ -54,6 +67,12 @@ impl RemediationEngine {
     /// It checks whitelists, determines the appropriate actions based on
     /// threat level, executes each action in order, and logs everything
     /// to the audit trail.
+    ///
+    /// `file_stamp` is the identity of the file that was scanned
+    /// (`ScanResult::file_stamp`): `Delete` and `Quarantine` act only on the
+    /// file that still carries it (P002 batch 1e design 14.2). On Unix a
+    /// `Delete` without a stamp is refused; a `Quarantine` without one adds
+    /// whatever regular file is at the path.
     // Public async API kept as is for callers; the body has no `.await` yet.
     // Clippy 1.100 also reports this inherent method under
     // `unused_async_trait_impl`, although that lint's documentation describes
@@ -62,6 +81,7 @@ impl RemediationEngine {
     pub async fn handle_threat(
         &self,
         file_path: &Path,
+        file_stamp: Option<FileStamp>,
         threat_name: &str,
         threat_level: &str,
         detection_type: &str,
@@ -102,7 +122,7 @@ impl RemediationEngine {
                         continue;
                     }
                 }
-                ActionType::Quarantine => self.quarantine_file(file_path, threat_name),
+                ActionType::Quarantine => self.quarantine_file(file_path, file_stamp, threat_name),
                 ActionType::CleanPersistence => {
                     if self.policy.clean_persistence {
                         let persistence_results = self.clean_persistence(file_path);
@@ -110,7 +130,7 @@ impl RemediationEngine {
                     }
                     continue;
                 }
-                ActionType::Delete => self.delete_file(file_path),
+                ActionType::Delete => self.delete_file(file_path, file_stamp),
                 ActionType::Block => RemediationResult::success(RemediationAction::Blocked),
                 ActionType::NetworkIsolate => {
                     if self.policy.network_isolation {
@@ -190,18 +210,21 @@ impl RemediationEngine {
         last_result
     }
 
-    /// Move the file to encrypted quarantine.
-    pub fn quarantine_file(&self, path: &Path, threat_name: &str) -> RemediationResult {
-        match self.quarantine.quarantine(path, threat_name) {
-            Ok(id) => {
-                tracing::info!(
-                    path = %path.display(),
-                    quarantine_id = %id,
-                    "file quarantined"
-                );
+    /// Move the file to encrypted quarantine: with `file_stamp`, only the
+    /// file that still carries it (design 14.2 item 6), and never a file
+    /// larger than [`Self::with_quarantine_max_len`] allows.
+    pub fn quarantine_file(&self, path: &Path, file_stamp: Option<FileStamp>, threat_name: &str) -> RemediationResult {
+        let mut options = AddOptions::new().expect_if(file_stamp);
+        if let Some(max_len) = self.quarantine_max_len {
+            options = options.max_len(max_len);
+        }
+        match self.quarantine.add(path, threat_name, options) {
+            Ok(report) => {
+                tracing::info!(path = ?path, quarantine_id = %report.id, "file quarantined");
                 RemediationResult::success(RemediationAction::Quarantined {
-                    quarantine_id: id.to_string(),
+                    quarantine_id: report.id.to_string(),
                 })
+                .with_other_links(Some(report.other_links))
             }
             Err(e) => {
                 // A refused add leaves the file in place and is never retried
@@ -585,15 +608,44 @@ impl RemediationEngine {
         Ok(())
     }
 
-    /// Permanently delete a file.
+    /// Permanently delete the scanned file (design 14.2 items 4 and 5, 14.3,
+    /// 14.6): the path is made absolute against the physical working
+    /// directory, then removed with `prx_sd_safefs::ops::remove_regular_file`
+    /// only while it still carries `file_stamp`. On Unix a missing stamp (the
+    /// file changed while it was scanned) refuses the delete. A symbolic link
+    /// at the path is never followed.
     #[allow(clippy::unused_self)]
-    fn delete_file(&self, path: &Path) -> RemediationResult {
-        match std::fs::remove_file(path) {
-            Ok(()) => {
-                tracing::info!(path = %path.display(), "file permanently deleted");
-                RemediationResult::success(RemediationAction::Deleted)
+    fn delete_file(&self, path: &Path, file_stamp: Option<FileStamp>) -> RemediationResult {
+        #[cfg(unix)]
+        let Some(stamp) = file_stamp else {
+            tracing::warn!(path = ?path, "file not deleted: no identity for the scanned file");
+            return RemediationResult::failure(
+                RemediationAction::Deleted,
+                "no identity for the scanned file (it changed while it was scanned); not deleted".to_string(),
+            );
+        };
+        #[cfg(unix)]
+        let expect = Expect::Stamp(stamp);
+        // No stamp exists on this platform (path fallback, unhardened, design 2.8).
+        #[cfg(not(unix))]
+        let expect = file_stamp.map_or(Expect::AnyRegularFile, Expect::Stamp);
+        let removed = ops::make_absolute(path).and_then(|absolute| ops::remove_regular_file(&absolute, expect));
+        match removed {
+            Ok(removed) => {
+                tracing::info!(path = ?removed.path, "file permanently deleted");
+                if let Some(n) = removed.other_links.filter(|&n| n > 0) {
+                    tracing::warn!(
+                        path = ?removed.path,
+                        other_links = n,
+                        "deleted one name of a file that has other names; its content is still on disk under them"
+                    );
+                }
+                RemediationResult::success(RemediationAction::Deleted).with_other_links(removed.other_links)
             }
-            Err(e) => RemediationResult::failure(RemediationAction::Deleted, format!("failed to delete: {e}")),
+            Err(e) => {
+                tracing::warn!(path = ?path, error = %e, "file not deleted");
+                RemediationResult::failure(RemediationAction::Deleted, format!("failed to delete: {e}"))
+            }
         }
     }
 }
@@ -681,7 +733,7 @@ mod tests {
         let engine = RemediationEngine::new(policy, quarantine, audit_dir).expect("create engine");
 
         let results = engine
-            .handle_threat(Path::new("/safe/dir/file.txt"), "TestThreat", "malicious", "hash")
+            .handle_threat(Path::new("/safe/dir/file.txt"), None, "TestThreat", "malicious", "hash")
             .await;
 
         assert_eq!(results.len(), 1);
@@ -713,7 +765,7 @@ mod tests {
         let engine = RemediationEngine::new(policy, quarantine, audit_dir).expect("create engine");
 
         let results = engine
-            .handle_threat(&malware_path, "TestMalware", "malicious", "hash")
+            .handle_threat(&malware_path, None, "TestMalware", "malicious", "hash")
             .await;
 
         assert!(results.len() >= 2);
@@ -735,7 +787,7 @@ mod tests {
         let engine = RemediationEngine::new(policy, quarantine, audit_dir).expect("create engine");
 
         let results = engine
-            .handle_threat(&suspicious_file, "SuspiciousThreat", "suspicious", "heuristic")
+            .handle_threat(&suspicious_file, None, "SuspiciousThreat", "suspicious", "heuristic")
             .await;
 
         assert_eq!(results.len(), 1);
@@ -753,7 +805,7 @@ mod tests {
         let link = dir.path().join("link.bin");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
 
-        let result = engine.quarantine_file(&link, "Test");
+        let result = engine.quarantine_file(&link, None, "Test");
         assert!(!result.success);
         assert!(matches!(result.action, RemediationAction::Quarantined { .. }));
         let error = result.error.unwrap_or_default();
@@ -763,6 +815,152 @@ mod tests {
         );
         assert!(std::fs::symlink_metadata(&link).is_ok());
         assert_eq!(std::fs::read(&target).expect("read"), b"inert");
+    }
+
+    /// An engine whose only action on Malicious is `Delete`.
+    fn delete_engine(dir: &std::path::Path) -> RemediationEngine {
+        let quarantine = Arc::new(Quarantine::new(dir.join("vault")).expect("create quarantine"));
+        let policy = RemediationPolicy {
+            on_malicious: vec![crate::policy::ActionType::Delete],
+            kill_processes: false,
+            clean_persistence: false,
+            ..RemediationPolicy::default()
+        };
+        RemediationEngine::new(policy, quarantine, dir.join("audit")).expect("create engine")
+    }
+
+    async fn delete_with(engine: &RemediationEngine, path: &Path, stamp: Option<FileStamp>) -> RemediationResult {
+        let results = engine
+            .handle_threat(path, stamp, "Test.Delete", "malicious", "hash")
+            .await;
+        let [result] = results.as_slice() else {
+            panic!("expected one action: {results:?}");
+        };
+        assert!(matches!(result.action, RemediationAction::Deleted));
+        result.clone()
+    }
+
+    fn scanned_stamp(path: &Path) -> Option<FileStamp> {
+        FileStamp::of(&std::fs::metadata(path).expect("metadata"))
+    }
+
+    #[tokio::test]
+    async fn delete_action_with_matching_stamp_deletes() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let engine = delete_engine(dir.path());
+        let file = dir.path().join("detected.bin");
+        std::fs::write(&file, b"inert detected content").expect("write");
+        let result = delete_with(&engine, &file, scanned_stamp(&file)).await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.other_links, None);
+        assert!(std::fs::symlink_metadata(&file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_action_refuses_file_replaced_after_scan() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let engine = delete_engine(dir.path());
+        let file = dir.path().join("detected.bin");
+        std::fs::write(&file, b"inert detected content").expect("write");
+        let stamp = scanned_stamp(&file);
+        // An atomic save puts a clean file at the name after the scan.
+        let saved = dir.path().join("saved.tmp");
+        std::fs::write(&saved, b"clean data saved after the scan").expect("write");
+        std::fs::rename(&saved, &file).expect("rename");
+        let result = delete_with(&engine, &file, stamp).await;
+        assert!(!result.success);
+        let error = result.error.unwrap_or_default();
+        assert!(error.contains("is not the one that was scanned"), "{error}");
+        assert_eq!(std::fs::read(&file).expect("read"), b"clean data saved after the scan");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_action_without_stamp_is_refused_on_unix() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let engine = delete_engine(dir.path());
+        let file = dir.path().join("detected.bin");
+        std::fs::write(&file, b"inert detected content").expect("write");
+        let result = delete_with(&engine, &file, None).await;
+        assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("no identity for the scanned file (it changed while it was scanned); not deleted")
+        );
+        assert!(file.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_action_does_not_follow_symlink() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let engine = delete_engine(dir.path());
+        let target = dir.path().join("SECRET-TARGET-7f3a");
+        std::fs::write(&target, b"the link's target").expect("write");
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink("SECRET-TARGET-7f3a", &link).expect("symlink");
+        // A scan of the link reads its target, so the stamp is the target's.
+        let result = delete_with(&engine, &link, scanned_stamp(&target)).await;
+        assert!(!result.success);
+        let error = result.error.unwrap_or_default();
+        assert!(error.contains("symbolic link not followed"), "{error}");
+        assert!(!error.contains("SECRET-TARGET-7f3a"), "{error}");
+        assert!(std::fs::symlink_metadata(&link).expect("link").file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).expect("read"), b"the link's target");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_action_reports_other_links() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let engine = delete_engine(dir.path());
+        let file = dir.path().join("detected.bin");
+        std::fs::write(&file, b"inert shared content").expect("write");
+        let other = dir.path().join("other-name.bin");
+        std::fs::hard_link(&file, &other).expect("hard link");
+        let result = delete_with(&engine, &file, scanned_stamp(&file)).await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.other_links, Some(1));
+        assert!(std::fs::symlink_metadata(&file).is_err());
+        assert_eq!(std::fs::read(&other).expect("read"), b"inert shared content");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_action_binds_stamp_and_scan_size_limit() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let engine = create_engine(dir.path()).with_quarantine_max_len(10);
+        let file = dir.path().join("detected.bin");
+        std::fs::write(&file, b"eleven byte").expect("write");
+        let result = engine.quarantine_file(&file, scanned_stamp(&file), "Test");
+        assert!(!result.success);
+        let error = result.error.unwrap_or_default();
+        assert!(
+            error.contains("larger than this add accepts (11 bytes, at most 10)"),
+            "{error}"
+        );
+        assert!(file.exists());
+
+        let engine = create_engine(dir.path());
+        let stamp = scanned_stamp(&file);
+        std::fs::write(&file, b"rewritten after the scan").expect("write");
+        let result = engine.quarantine_file(&file, stamp, "Test");
+        assert!(!result.success);
+        assert!(
+            result
+                .error
+                .unwrap_or_default()
+                .contains("is not the one that was scanned")
+        );
+        assert!(file.exists());
+
+        let other = dir.path().join("other-name.bin");
+        std::fs::hard_link(&file, &other).expect("hard link");
+        let result = engine.quarantine_file(&file, scanned_stamp(&file), "Test");
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.other_links, Some(1));
+        assert!(!file.exists());
     }
 
     #[test]

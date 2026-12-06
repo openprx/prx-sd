@@ -94,22 +94,42 @@ pub fn apply_yara_levels(config: &mut ScanConfig, doc: Option<&serde_json::Value
     }
 }
 
+/// The start-up log line for a root process whose vault is not root's
+/// (P002 batch 1e design 15.3): what root will still quarantine into it.
+#[cfg(unix)]
+pub fn untrusted_vault_message(vault: &Path, single_owner: Option<u32>) -> String {
+    // Quoted with escapes, so control characters in the path cannot forge log lines.
+    let shown = vault.display().to_string();
+    single_owner.map_or_else(
+        || {
+            format!(
+                "quarantine vault {shown:?} is not root's and has no single owner; as root no file will be \
+                 quarantined into it"
+            )
+        },
+        |uid| {
+            format!(
+                "quarantine vault {shown:?} is not root's (owner uid {uid}); as root only files owned by uid {uid} \
+                 are quarantined into it, others are detected and left in place"
+            )
+        },
+    )
+}
+
 /// Open the quarantine vault of `data_dir` once at start (P002 batch 1e
 /// design 2.7). A vault that cannot be opened is logged at `error` with its
 /// path and the reason, and the caller keeps running so detection
-/// continues; as root, a vault that is not root's is logged at `warn`.
+/// continues; as root, a vault that is not root's is logged at `error` with
+/// what root will still quarantine into it (design 15.3).
 /// Returns whether the vault could be opened.
 pub fn check_vault_at_start(data_dir: &Path) -> bool {
     let vault_dir = data_dir.join("quarantine");
     match prx_sd_quarantine::Quarantine::new(vault_dir.clone()) {
         Ok(vault) => {
+            // `is_trusted` is false only for a root process (design 2.7).
             #[cfg(unix)]
             if !vault.is_trusted() {
-                tracing::warn!(
-                    path = ?vault.vault_dir(),
-                    "quarantine vault is not root's (owned by another user, writable by others, or on a file \
-                     system whose ownership is not trusted); its owner can read or remove what is quarantined"
-                );
+                tracing::error!("{}", untrusted_vault_message(vault.vault_dir(), vault.single_owner()));
             }
             #[cfg(not(unix))]
             let _ = vault;
@@ -156,6 +176,24 @@ mod tests {
         assert!(dir.path().join("quarantine").is_file(), "left as it was");
         let ok = tempfile::tempdir().unwrap();
         assert!(check_vault_at_start(ok.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_vault_message_names_what_root_still_quarantines() {
+        let vault = Path::new("/home/u/.prx-sd/quarantine");
+        assert_eq!(
+            untrusted_vault_message(vault, Some(1000)),
+            "quarantine vault \"/home/u/.prx-sd/quarantine\" is not root's (owner uid 1000); as root only files \
+             owned by uid 1000 are quarantined into it, others are detected and left in place"
+        );
+        assert_eq!(
+            untrusted_vault_message(vault, None),
+            "quarantine vault \"/home/u/.prx-sd/quarantine\" is not root's and has no single owner; as root no \
+             file will be quarantined into it"
+        );
+        // Control characters in the path cannot forge log lines.
+        assert!(!untrusted_vault_message(Path::new("/x/\u{1b}[31m"), None).contains('\u{1b}'));
     }
 
     #[test]

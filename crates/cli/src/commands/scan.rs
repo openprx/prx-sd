@@ -36,21 +36,33 @@ fn build_config(data_dir: &Path, threads: Option<usize>, exclude: Vec<String>) -
     config
 }
 
-/// Quarantine a single file using the AES-256-GCM encrypted vault. A
-/// refused add leaves the file in place and is not retried with another
-/// method (P002 batch 1e design 2.5).
-fn quarantine_file(path: &Path, threat_name: &str, data_dir: &Path) -> Result<prx_sd_quarantine::AddReport> {
+/// Quarantine the scanned file of `result` using the AES-256-GCM encrypted
+/// vault: only while the file at its path still carries the scan's stamp
+/// (design 14.2 item 6), and at most `max_len` bytes, the scan
+/// configuration's `max_file_size` (design 15.2 item 2). A refused add leaves
+/// the file in place and is not retried with another method (design 2.5).
+fn quarantine_file(
+    result: &ScanResult,
+    threat_name: &str,
+    data_dir: &Path,
+    max_len: u64,
+) -> Result<prx_sd_quarantine::AddReport> {
+    let path = result.path.as_path();
     let vault_dir = data_dir.join("quarantine");
     let quarantine = prx_sd_quarantine::Quarantine::new(vault_dir).context("failed to open quarantine vault")?;
-    let report = quarantine.add(path, threat_name, prx_sd_quarantine::AddOptions::new())?;
+    let options = prx_sd_quarantine::AddOptions::new()
+        .expect_if(result.file_stamp)
+        .max_len(max_len);
+    let report = quarantine.add(path, threat_name, options)?;
     tracing::info!(id = %report.id, path = ?path, threat = threat_name, "file quarantined");
     Ok(report)
 }
 
 /// `--auto-quarantine`: quarantine the results that permit an automatic
 /// action ([`ScanResult::permits_automatic_action`]) and return the paths
-/// that were quarantined.
-fn quarantine_permitted(results: &[ScanResult], data_dir: &Path) -> Vec<PathBuf> {
+/// that were quarantined. `max_len` is the scan configuration's
+/// `max_file_size`.
+fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64) -> Vec<PathBuf> {
     let threats: Vec<&ScanResult> = results.iter().filter(|r| r.permits_automatic_action()).collect();
     let mut quarantined = Vec::new();
     if threats.is_empty() {
@@ -63,7 +75,7 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path) -> Vec<PathBuf>
     );
     for r in threats {
         let threat_name = r.threat_name.as_deref().unwrap_or("Unknown");
-        match quarantine_file(&r.path, threat_name, data_dir) {
+        match quarantine_file(r, threat_name, data_dir, max_len) {
             Ok(report) => {
                 println!("  {} {}", "Quarantined:".red().bold(), r.path.display());
                 if let Some(note) = super::other_links_note(report.other_links) {
@@ -81,8 +93,10 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path) -> Vec<PathBuf>
     quarantined
 }
 
-/// Run remediation for detected threats.
-async fn remediate_threats(results: &[ScanResult], data_dir: &Path) -> Result<()> {
+/// Run remediation for detected threats. Each action is bound to the scanned
+/// file (`ScanResult::file_stamp`, design 14.2); a quarantine accepts at most
+/// `max_len` bytes, the scan configuration's `max_file_size` (design 15.2).
+async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64) -> Result<()> {
     let threats: Vec<&ScanResult> = results
         .iter()
         .filter(|r| r.threat_level == ThreatLevel::Malicious || r.threat_level == ThreatLevel::Suspicious)
@@ -108,8 +122,9 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path) -> Result<()
         Arc::new(prx_sd_quarantine::Quarantine::new(vault_dir).context("failed to open quarantine vault")?);
 
     let audit_dir = data_dir.join("audit");
-    let engine =
-        RemediationEngine::new(policy, quarantine, audit_dir).context("failed to initialise remediation engine")?;
+    let engine = RemediationEngine::new(policy, quarantine, audit_dir)
+        .context("failed to initialise remediation engine")?
+        .with_quarantine_max_len(max_len);
 
     println!("\n{} remediating {} threat(s)...", ">>>".yellow().bold(), threats.len());
 
@@ -126,7 +141,7 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path) -> Result<()
             .map_or_else(|| "Unknown".to_string(), |d| format!("{d:?}"));
 
         let actions = engine
-            .handle_threat(&r.path, threat_name, threat_level, &detection_type)
+            .handle_threat(&r.path, r.file_stamp, threat_name, threat_level, &detection_type)
             .await;
 
         // Print remediation results.
@@ -137,7 +152,10 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path) -> Result<()
             } else {
                 "FAIL".red().bold()
             };
-            println!("    [{}] {:?}", status, action_result.action);
+            match action_result.other_links.and_then(super::other_links_note) {
+                Some(note) => println!("    [{}] {:?} ({note})", status, action_result.action),
+                None => println!("    [{}] {:?}", status, action_result.action),
+            }
             if let Some(err) = &action_result.error {
                 eprintln!("      {}", err.as_str().red());
             }
@@ -292,11 +310,11 @@ pub async fn run(
     // Remediation (--remediate) takes precedence over --auto-quarantine
     // since remediation already includes quarantine in its default policy.
     if remediate {
-        if let Err(e) = remediate_threats(&results, data_dir).await {
+        if let Err(e) = remediate_threats(&results, data_dir, engine.config().max_file_size).await {
             eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold());
         }
     } else if auto_quarantine {
-        quarantine_permitted(&results, data_dir);
+        quarantine_permitted(&results, data_dir, engine.config().max_file_size);
     }
 
     Ok(())
@@ -307,6 +325,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use prx_sd_core::{Detection, DetectionType, LevelSource, Severity, ThreatLevel};
+
+    /// The default scan size limit (`ScanConfig::default().max_file_size`).
+    const LIMIT: u64 = 100 * 1024 * 1024;
 
     /// Three files on disk and their results: info-only (Clean), Suspicious,
     /// Malicious.
@@ -342,7 +363,7 @@ mod tests {
     fn scan_auto_quarantine_quarantines_only_what_the_gate_permits() {
         let dir = tempfile::tempdir().unwrap();
         let results = three_results(dir.path());
-        let done = quarantine_permitted(&results, dir.path());
+        let done = quarantine_permitted(&results, dir.path(), LIMIT);
         assert_eq!(done, [dir.path().join("malicious.bin")]);
         assert!(dir.path().join("info.bin").exists());
         assert!(dir.path().join("suspicious.bin").exists());
@@ -365,7 +386,7 @@ mod tests {
             vec![],
             0,
         )];
-        assert_eq!(quarantine_permitted(&results, dir.path()), Vec::<PathBuf>::new());
+        assert_eq!(quarantine_permitted(&results, dir.path(), LIMIT), Vec::<PathBuf>::new());
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"inert test content");
     }

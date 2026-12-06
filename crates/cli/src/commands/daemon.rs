@@ -61,12 +61,18 @@ fn build_config(data_dir: &Path) -> ScanConfig {
 
 /// Auto-quarantine step of the daemon: quarantine `path` when the policy is
 /// on and the result permits an automatic action. Returns whether it tried.
+///
+/// The add is bound to the scanned file (`result.file_stamp`, design 14.2
+/// item 6) and accepts no file larger than `max_len`, the scan
+/// configuration's `max_file_size` (design 15.2 item 2): a detected file
+/// larger than that has grown since it was scanned.
 fn auto_quarantine_if_permitted(
     auto_quarantine: bool,
     result: &prx_sd_core::ScanResult,
     path: &Path,
     threat_name: &str,
     data_dir: &Path,
+    max_len: u64,
 ) -> bool {
     if !(auto_quarantine && result.permits_automatic_action()) {
         return false;
@@ -81,7 +87,10 @@ fn auto_quarantine_if_permitted(
         .detection_type
         .as_ref()
         .map_or_else(|| "Unknown".to_string(), |d| format!("{d:?}"));
-    let _ = quarantine_and_audit(path, threat_name, threat_level, &detection_type, data_dir);
+    let options = prx_sd_quarantine::AddOptions::new()
+        .expect_if(result.file_stamp)
+        .max_len(max_len);
+    let _ = quarantine_and_audit(path, threat_name, threat_level, &detection_type, data_dir, options);
     true
 }
 
@@ -312,13 +321,21 @@ fn quarantine_and_audit(
     threat_level: &str,
     detection_type: &str,
     data_dir: &Path,
+    options: prx_sd_quarantine::AddOptions,
 ) -> std::result::Result<prx_sd_quarantine::AddReport, String> {
     let outcome = prx_sd_quarantine::Quarantine::new(data_dir.join("quarantine"))
         .context("failed to open quarantine vault")
-        .and_then(|q| q.add(path, threat_name, prx_sd_quarantine::AddOptions::new()));
+        .and_then(|q| q.add(path, threat_name, options));
     match outcome {
         Ok(report) => {
             tracing::info!(path = ?path, id = %report.id, threat = threat_name, "threat quarantined");
+            if report.other_links > 0 {
+                tracing::warn!(
+                    path = ?path,
+                    other_links = report.other_links,
+                    "quarantined one name of a file that has other names; its content is still on disk under them"
+                );
+            }
             Ok(report)
         }
         Err(e) => {
@@ -610,6 +627,7 @@ pub async fn run(
                                     file_path,
                                     threat_name,
                                     &data_dir_owned,
+                                    engine.config().max_file_size,
                                 );
                             }
                         }
@@ -840,8 +858,10 @@ impl prx_sd_realtime::ebpf::ActionExecutor for SdActionExecutor {
         threat_name: &str,
     ) -> anyhow::Result<prx_sd_realtime::ebpf::ActionResult> {
         // The policy matched a path, not a scan: an unbound add (design 14.2
-        // item 5). A refusal is logged and audited like the daemon's.
-        match quarantine_and_audit(path, threat_name, "unknown", "ebpf_policy", &self.data_dir) {
+        // item 5), limited to the scan size limit (design 15.2 item 2). A
+        // refusal is logged and audited like the daemon's.
+        let options = prx_sd_quarantine::AddOptions::new().max_len(self.scan_engine.config().max_file_size);
+        match quarantine_and_audit(path, threat_name, "unknown", "ebpf_policy", &self.data_dir, options) {
             Ok(report) => {
                 tracing::warn!(path = ?path, id = %report.id, "quarantined file via policy action");
                 Ok(prx_sd_realtime::ebpf::ActionResult {
@@ -866,6 +886,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use prx_sd_core::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
+
+    /// The default scan size limit (`ScanConfig::default().max_file_size`).
+    const LIMIT: u64 = 100 * 1024 * 1024;
 
     #[test]
     fn daemon_auto_quarantine_acts_only_where_the_gate_permits() {
@@ -895,7 +918,7 @@ mod tests {
         for (name, result, policy, stays) in cases {
             let path = dir.path().join(name);
             std::fs::write(&path, b"inert test content").unwrap();
-            let tried = auto_quarantine_if_permitted(policy, &result, &path, "T", dir.path());
+            let tried = auto_quarantine_if_permitted(policy, &result, &path, "T", dir.path(), LIMIT);
             assert_eq!(tried, !stays, "{name}");
             assert_eq!(path.exists(), stays, "{name}");
         }
@@ -916,7 +939,8 @@ mod tests {
             &result,
             &link,
             "Test.Refused",
-            dir.path()
+            dir.path(),
+            LIMIT
         ));
         // The file is left in place.
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
@@ -958,8 +982,72 @@ mod tests {
         let path = dir.path().join("m.bin");
         std::fs::write(&path, b"inert test content").unwrap();
         let result = ScanResult::detected(&path, ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
-        assert!(auto_quarantine_if_permitted(true, &result, &path, "T", dir.path()));
+        assert!(auto_quarantine_if_permitted(
+            true,
+            &result,
+            &path,
+            "T",
+            dir.path(),
+            LIMIT
+        ));
         assert!(!path.exists());
         assert!(!dir.path().join("audit").exists());
+    }
+
+    /// One audit record expected in `data_dir`; its single action.
+    fn only_audited_action(data_dir: &Path) -> prx_sd_remediation::RemediationResult {
+        let audit = data_dir.join("audit");
+        let files: Vec<_> = std::fs::read_dir(&audit).unwrap().map(|e| e.unwrap().path()).collect();
+        let [file] = files.as_slice() else {
+            panic!("expected one audit file: {files:?}");
+        };
+        let text = std::fs::read_to_string(file).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let [json] = lines.as_slice() else {
+            panic!("expected one audit record: {lines:?}");
+        };
+        let record: prx_sd_remediation::ThreatAuditRecord = serde_json::from_str(json).unwrap();
+        let [action] = record.actions_taken.as_slice() else {
+            panic!("expected one action: {:?}", record.actions_taken);
+        };
+        action.clone()
+    }
+
+    #[test]
+    fn daemon_auto_quarantine_passes_scan_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grown.bin");
+        std::fs::write(&path, b"inert content longer than the scan limit").unwrap();
+        let result = ScanResult::detected(&path, ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
+        // The scan configuration's max_file_size is below the file's size.
+        assert!(auto_quarantine_if_permitted(true, &result, &path, "T", dir.path(), 10));
+        assert!(path.exists(), "left in place");
+        let action = only_audited_action(dir.path());
+        assert!(!action.success);
+        let error = action.error.unwrap_or_default();
+        assert!(error.contains("larger than this add accepts"), "{error}");
+        assert!(error.contains("at most 10)"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_auto_quarantine_passes_scan_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.bin");
+        std::fs::write(&path, b"inert test content").unwrap();
+        let mut result = ScanResult::detected(&path, ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
+        result.file_stamp = prx_sd_core::FileStamp::of(&std::fs::metadata(&path).unwrap());
+        std::fs::write(&path, b"rewritten after the scan").unwrap();
+        assert!(auto_quarantine_if_permitted(
+            true,
+            &result,
+            &path,
+            "T",
+            dir.path(),
+            LIMIT
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"rewritten after the scan");
+        let error = only_audited_action(dir.path()).error.unwrap_or_default();
+        assert!(error.contains("is not the one that was scanned"), "{error}");
     }
 }

@@ -4,12 +4,13 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use tokio::signal;
 
-use prx_sd_core::{ScanConfig, ScanEngine, ThreatLevel};
+use prx_sd_core::{FileStamp, ScanConfig, ScanEngine, ThreatLevel};
 use prx_sd_realtime::event::FileEvent;
 use prx_sd_realtime::protected_dirs::{ProtectedDirsConfig, ProtectedDirsEnforcer, ProtectionVerdict};
 use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, RansomwareVerdict};
 
 use notify::{RecursiveMode, Watcher};
+use prx_sd_safefs::ops::{self, Expect};
 
 use crate::MonitorBackend;
 
@@ -64,20 +65,74 @@ fn build_config(data_dir: &Path) -> ScanConfig {
     config
 }
 
+/// What `--block` did with one detected file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BlockOutcome {
+    /// Removed; how many other names of the file remain (`None` where link
+    /// counts are not available).
+    Removed { other_links: Option<u64> },
+    /// Not removed: the file changed while it was scanned, so there is no
+    /// identity to bind the delete to (Unix).
+    NoIdentity,
+    /// Not removed: refused or failed, with the reason as shown to the user
+    /// (never a link target, design 14.4).
+    NotRemoved(String),
+}
+
+/// Remove the detected file for `--block` (P002 batch 1e design 14.2 items 4
+/// and 5, 14.3, 14.6): the path is made absolute against the physical working
+/// directory and removed only while it still carries `stamp`, the identity of
+/// the scanned file. On Unix a missing stamp refuses; a symbolic link at the
+/// path is never followed.
+fn block_file(path: &Path, stamp: Option<FileStamp>) -> BlockOutcome {
+    #[cfg(unix)]
+    let Some(stamp) = stamp else {
+        return BlockOutcome::NoIdentity;
+    };
+    #[cfg(unix)]
+    let expect = Expect::Stamp(stamp);
+    // No stamp exists on this platform (path fallback, unhardened, design 2.8).
+    #[cfg(not(unix))]
+    let expect = stamp.map_or(Expect::AnyRegularFile, Expect::Stamp);
+    match ops::make_absolute(path).and_then(|absolute| ops::remove_regular_file(&absolute, expect)) {
+        Ok(removed) => BlockOutcome::Removed {
+            other_links: removed.other_links,
+        },
+        Err(e) => BlockOutcome::NotRemoved(e.to_string()),
+    }
+}
+
 /// `--block` on the notify path: remove `path` when block mode is on and the
-/// result permits an automatic action. Returns whether it tried.
+/// result permits an automatic action, only if it is still the file that was
+/// scanned ([`block_file`]). Returns whether it tried.
 fn block_if_permitted(block_mode: bool, result: &prx_sd_core::ScanResult, path: &Path) -> bool {
     if !(block_mode && result.permits_automatic_action()) {
         return false;
     }
-    println!("  {} blocking access to {}", "BLOCKED:".red().bold(), path.display());
     // Best-effort removal -- true blocking requires fanotify.
-    if let Err(e) = std::fs::remove_file(path) {
-        tracing::warn!(
-            path = %path.display(),
-            error = %e,
-            "could not remove malicious file"
-        );
+    match block_file(path, result.file_stamp) {
+        BlockOutcome::Removed { other_links } => {
+            println!("  {} removed {}", "BLOCKED:".red().bold(), path.display());
+            if let Some(n) = other_links.filter(|&n| n > 0) {
+                if let Some(note) = super::other_links_note(n) {
+                    println!("    {} {note}", "note:".yellow());
+                }
+                tracing::warn!(
+                    path = ?path,
+                    other_links = n,
+                    "removed one name of a file that has other names; its content is still on disk under them"
+                );
+            }
+        }
+        BlockOutcome::NoIdentity => {
+            let reason = "no identity for the scanned file (it changed while it was scanned); not removed";
+            println!("  {} {}: {reason}", "NOT BLOCKED:".yellow().bold(), path.display());
+            tracing::warn!(path = ?path, "--block: {reason}");
+        }
+        BlockOutcome::NotRemoved(reason) => {
+            println!("  {} {}: {reason}", "NOT BLOCKED:".yellow().bold(), path.display());
+            tracing::warn!(path = ?path, error = %reason, "--block: could not remove malicious file");
+        }
     }
     true
 }
@@ -580,12 +635,62 @@ mod tests {
             ("malicious_block_off.bin", malicious(), false, true),
             ("malicious.bin", malicious(), true, false),
         ];
-        for (name, result, block, stays) in cases {
+        for (name, mut result, block, stays) in cases {
             let path = dir.path().join(name);
             std::fs::write(&path, b"inert test content").unwrap();
+            result.file_stamp = stamp_of(&path);
             assert_eq!(block_if_permitted(block, &result, &path), !stays, "{name}");
             assert_eq!(path.exists(), stays, "{name}");
         }
+    }
+
+    fn stamp_of(path: &Path) -> Option<FileStamp> {
+        FileStamp::of(&std::fs::metadata(path).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn block_file_refuses_without_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("detected.bin");
+        std::fs::write(&path, b"inert test content").unwrap();
+        assert_eq!(block_file(&path, None), BlockOutcome::NoIdentity);
+        assert!(path.exists());
+        // Through the gate as well: tried, the file stays.
+        let result = ScanResult::detected(&path, ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
+        assert!(block_if_permitted(true, &result, &path));
+        assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn block_file_refuses_replaced_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("detected.bin");
+        std::fs::write(&path, b"inert test content").unwrap();
+        let stamp = stamp_of(&path);
+        let saved = dir.path().join("saved.tmp");
+        std::fs::write(&saved, b"clean data saved after the scan").unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+        match block_file(&path, stamp) {
+            BlockOutcome::NotRemoved(reason) => {
+                assert!(reason.contains("is not the one that was scanned"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"clean data saved after the scan");
+    }
+
+    #[test]
+    fn block_file_with_matching_stamp_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("detected.bin");
+        std::fs::write(&path, b"inert test content").unwrap();
+        let outcome = block_file(&path, stamp_of(&path));
+        assert!(matches!(outcome, BlockOutcome::Removed { .. }), "{outcome:?}");
+        #[cfg(unix)]
+        assert_eq!(outcome, BlockOutcome::Removed { other_links: Some(0) });
+        assert!(!path.exists());
     }
 
     #[test]

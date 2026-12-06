@@ -15,6 +15,7 @@ prx-sd-core = { workspace = true }
 prx-sd-signatures = { workspace = true }
 prx-sd-quarantine = { workspace = true }
 prx-sd-remediation = { workspace = true }
+prx-sd-safefs = { workspace = true }
 prx-sd-updater = { workspace = true }
 prx-sd-realtime = { workspace = true }
 prx-sd-tui = { workspace = true }

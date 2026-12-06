@@ -314,6 +314,60 @@ fn scan_with_json_output_contains_threat() {
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["threat_level"], "Malicious");
     assert_eq!(arr[0]["threat_name"], "Test.JSON.Mal");
+    // The identity of the scanned file (P002 batch 1e design 14.2 item 3).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(&malfile).unwrap();
+        assert_eq!(arr[0]["file_stamp"]["ino"], meta.ino());
+        assert_eq!(arr[0]["file_stamp"]["size"], meta.size());
+    }
+}
+
+/// P002 batch 1e design 14.6: `sd scan <relative dir> --remediate` with a
+/// `Delete` policy deletes the detected file; the relative result path is
+/// made absolute against the physical working directory before the delete.
+#[test]
+fn scan_remediate_relative_path_deletes_detected_file() {
+    let data_dir = setup_data_dir();
+    let blocklist = data_dir.path().join("eicar_hash.txt");
+    fs::write(&blocklist, format!("{} Test.EICAR.Relative\n", sha256_hex(EICAR))).unwrap();
+    sd_cmd()
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "import",
+            blocklist.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let policy = serde_json::json!({
+        "on_malicious": ["Delete"],
+        "on_suspicious": ["Report"],
+        "whitelist_hashes": [],
+        "whitelist_paths": [],
+        "kill_processes": false,
+        "clean_persistence": false,
+        "network_isolation": false,
+        "audit_logging": true
+    });
+    fs::write(data_dir.path().join("remediation_policy.json"), policy.to_string()).unwrap();
+
+    let work = data_dir.path().join("work");
+    let detected = work.join("rel").join("dir").join("eicar.com");
+    fs::create_dir_all(detected.parent().unwrap()).unwrap();
+    fs::write(&detected, EICAR).unwrap();
+    let data = data_dir.path().canonicalize().unwrap();
+
+    sd_cmd()
+        .current_dir(&work)
+        .args(["--data-dir", data.to_str().unwrap(), "scan", "rel/dir", "--remediate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Test.EICAR.Relative"))
+        .stdout(predicate::str::contains("Deleted"))
+        .stdout(predicate::str::contains("FAIL").not());
+    assert!(!detected.exists(), "the detected file is deleted");
 }
 
 /// 4. Scan a directory and generate an HTML report via --report.

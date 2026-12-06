@@ -77,6 +77,12 @@ pub struct RemediationResult {
     pub error: Option<String>,
     pub timestamp: chrono::DateTime<chrono::Utc>,
     pub requires_reboot: bool,
+    /// On a successful `Deleted` or `Quarantined` action: how many other
+    /// names the file still has, when there are any (P002 batch 1e design
+    /// 14.3). The action succeeded, but the content is still on disk under
+    /// those names. `None` otherwise and in records written before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_links: Option<u64>,
 }
 
 impl RemediationResult {
@@ -88,6 +94,7 @@ impl RemediationResult {
             error: None,
             timestamp: chrono::Utc::now(),
             requires_reboot: false,
+            other_links: None,
         }
     }
 
@@ -99,7 +106,16 @@ impl RemediationResult {
             error: Some(error),
             timestamp: chrono::Utc::now(),
             requires_reboot: false,
+            other_links: None,
         }
+    }
+
+    /// Builder: record `other_links` other names of the file, when there are
+    /// any (`Some(n)` with `n > 0` only).
+    #[must_use]
+    pub fn with_other_links(mut self, other_links: Option<u64>) -> Self {
+        self.other_links = other_links.filter(|&n| n > 0);
+        self
     }
 }
 
@@ -231,6 +247,27 @@ mod tests {
         assert!(deserialized.actions_taken[0].success);
         assert!(!deserialized.actions_taken[1].success);
         assert_eq!(deserialized.actions_taken[1].error.as_deref(), Some("no such process"));
+    }
+
+    #[test]
+    fn remediation_result_other_links_is_additive_json() {
+        let plain = RemediationResult::success(RemediationAction::Deleted);
+        let json = serde_json::to_value(&plain).expect("serialize");
+        assert!(json.get("other_links").is_none(), "{json}");
+        let old = r#"{"action":"Deleted","success":true,"error":null,
+            "timestamp":"2026-01-01T00:00:00Z","requires_reboot":false}"#;
+        let parsed: RemediationResult = serde_json::from_str(old).expect("old record");
+        assert_eq!(parsed.other_links, None);
+        let linked = RemediationResult::success(RemediationAction::Deleted).with_other_links(Some(2));
+        let back: RemediationResult =
+            serde_json::from_value(serde_json::to_value(&linked).expect("serialize")).expect("parse");
+        assert_eq!(back.other_links, Some(2));
+        assert_eq!(
+            RemediationResult::success(RemediationAction::Deleted)
+                .with_other_links(Some(0))
+                .other_links,
+            None
+        );
     }
 
     #[test]
