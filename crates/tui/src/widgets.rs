@@ -1,20 +1,20 @@
-//! Rendering of the shell: header, navigation, content, footer and the
-//! too-small screen. A pure function of the state ([`render`]).
+//! Rendering of the shell: header, navigation, content, footer, modals and
+//! the too-small screen. A pure function of the state ([`render`]).
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::symbols::border;
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::Block;
 
-use crate::app::{App, StatusKind};
-use crate::i18n::render::{Painter, Run};
+use crate::app::{App, Modal, StatusKind};
+use crate::i18n::render::{Painted, Painter, Run};
 use crate::i18n::sdk::Localize;
-use crate::i18n::{Catalog, msg};
-use crate::sanitize::SafeText;
+use crate::i18n::{Catalog, Msg, msg};
+use crate::registry::{NEVER_DROPPED, footer_hints};
+use crate::sanitize::{Marker, SafeText};
 use crate::screen::Screen;
 use crate::theme::Token;
-use crate::{cli_commands, keys, wrap};
+use crate::{cli_commands, dialog, help, palette, screens, wrap};
 
 /// Minimum terminal size (plan 6.5).
 pub const MIN_WIDTH: u16 = 60;
@@ -37,6 +37,23 @@ const ASCII_BORDER: border::Set<'static> = border::Set {
     horizontal_bottom: "-",
 };
 
+/// The border set for the symbol mode.
+pub const fn border_set(ascii: bool) -> border::Set<'static> {
+    if ascii { ASCII_BORDER } else { border::PLAIN }
+}
+
+/// A rectangle of at most `width` x `height` centred in `area`.
+pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
 /// Draw the whole frame.
 pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
     let p = Painter::new(catalog, app.locale, app.theme, app.ascii);
@@ -46,10 +63,16 @@ pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
         render_too_small(&p, frame, area);
         return;
     }
-    let [header, body, footer] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(2)]).areas(area);
+    let status_rows = status_lines(app, &p, usize::from(area.width));
+    let footer_height = 1 + u16::try_from(status_rows.len().max(1)).unwrap_or(1);
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(footer_height),
+    ])
+    .areas(area);
     render_header(app, &p, frame, header);
-    render_footer(app, &p, frame, footer);
+    render_footer(app, &p, frame, footer, status_rows);
     let content = if area.width >= WIDE {
         let width = sidebar_width(&p);
         let [side, content] = Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(body);
@@ -61,6 +84,12 @@ pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
         content
     };
     render_content(app, &p, frame, content);
+    match &app.modal {
+        Modal::None => {}
+        Modal::Palette(state) => palette::render(app, state, &p, frame, body),
+        Modal::Help { offset } => help::render(app, *offset, &p, frame, body),
+        Modal::Confirm(confirm) => dialog::render(app, confirm, &p, frame, body),
+    }
 }
 
 fn width_of(area: Rect) -> usize {
@@ -74,6 +103,7 @@ fn render_too_small(p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
         u64::from(MIN_WIDTH),
         u64::from(MIN_HEIGHT),
         &SafeText::new(cli_commands::STATUS),
+        &SafeText::new(crate::keys::QUIT),
     );
     let inner = Rect {
         x: area.x.saturating_add(1),
@@ -82,33 +112,27 @@ fn render_too_small(p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
         height: area.height.saturating_sub(area.height / 3),
     };
     // Wrapped here, not by the paragraph: Chinese breaks between characters
-    // and the command stays on one line.
-    let text: String = p
-        .text(&message)
-        .0
-        .segments()
+    // and the command stays on one line; escapes keep their style.
+    let (text, missing) = p.text(&message);
+    let token = if missing { Token::TextDim } else { Token::Text };
+    let lines: Vec<Painted> = wrap::wrap(&text, &cli_commands::KEEP_WHOLE, usize::from(inner.width))
         .iter()
-        .map(crate::sanitize::Segment::text)
+        .map(|line| p.safe_line(line, token))
         .collect();
-    let lines: Vec<Line<'static>> = wrap::wrap(&text, &[cli_commands::STATUS], usize::from(inner.width))
-        .iter()
-        .map(|line| Line::from(p.safe(&SafeText::new(line), Token::Text)))
-        .collect();
-    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    frame.render_widget(p.paragraph(lines), inner);
 }
 
-/// Shortest width the data directory keeps in the header before the
-/// service text is dropped (enough for the final path component in most
-/// cases; longer names are middle-truncated).
-const HEADER_DIR_MIN: usize = 16;
 /// Narrowest end-truncated service text worth showing.
 const HEADER_SERVICE_MIN: usize = 4;
+/// Narrowest data directory kept when its final component is very short.
+const HEADER_DIR_MIN: usize = 8;
 
-/// Header: product and version, the data directory, the badges and the
-/// service state. When space runs out the service text is shortened and then
-/// dropped before the data directory, which is never dropped while it can
-/// keep a few cells (plan 6.4: which installation is managed is a security
-/// fact).
+/// Header: product and version, the data directory, the job indicators,
+/// the badges and the service state. When space runs out the priority is
+/// badges, then at least the final component of the data directory
+/// (middle-truncated), then the job indicators, then the service text
+/// (end-truncated); the directory is never dropped (batch 3a UI review
+/// P2-4).
 fn render_header(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
     let raised = Token::SurfaceRaised;
     frame.render_widget(Block::new().style(p.theme().style(raised)), area);
@@ -120,72 +144,187 @@ fn render_header(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) 
         Token::Badge
     };
     let mut badges = Vec::new();
-    badges.extend(badge(p, &privilege.msg(), badge_token));
+    badges.extend(badge(p, &[privilege.msg()], badge_token));
     if app.read_only {
         badges.push(Run::Pad(1, raised));
-        badges.extend(badge(p, &msg::common_badge_read_only(), Token::Badge));
+        badges.extend(badge(p, &[msg::common_badge_read_only()], Token::BadgeReadOnly));
     }
-    let (service, _) = p.text(&app.service_msg());
+    let (service_msg, service_token) = app.service_msg();
+    let (service, _) = p.text(&service_msg);
 
     let title_run = p.run(&title, Token::Accent);
     let width = width_of(area);
-    let badges_width: usize = badges.iter().map(run_width).sum();
-    let left_fixed = 1 + run_width(&title_run) + 2;
-    // Cells for the data directory, the gap before the service and the
-    // service text, after the trailing pad.
-    let free = width.saturating_sub(left_fixed + badges_width + 1);
-    let dir_full = app.header.data_dir.width();
-    let service_full = service.width();
-    let (dir_budget, service_budget) = if dir_full + 1 + 2 + service_full <= free {
-        (dir_full, service_full)
-    } else {
-        let dir = dir_full
-            .min(free.saturating_sub(1 + 2 + service_full).max(HEADER_DIR_MIN))
-            .min(free);
-        let service = free.saturating_sub(dir + 1 + 2);
-        if service >= HEADER_SERVICE_MIN.min(service_full) && service > 0 {
-            (dir, service)
-        } else {
-            (dir_full.min(free.saturating_sub(1)), 0)
+    let badges_width: usize = badges.iter().map(Run::width).sum();
+    let left_fixed = 1 + title_run.width() + 2;
+    let mut free = width.saturating_sub(left_fixed + badges_width + 1);
+    let dir = &app.header.data_dir;
+    let dir_full = dir.width();
+    // The final component, its separator and the truncation marker.
+    let dir_min = dir_full
+        .min((dir.last_component_width() + 2).max(HEADER_DIR_MIN))
+        .min(free);
+    free -= dir_min;
+    // Job indicators, whole or not at all, in order.
+    let mut jobs: Vec<Run> = Vec::new();
+    for (i, job) in app.jobs.iter().enumerate() {
+        let focused = app.focus == Some(i);
+        let token = if focused { Token::Selection } else { Token::Badge };
+        let mut parts = vec![job.kind.msg()];
+        if let Some(percent) = job.progress {
+            parts.push(msg::common_job_progress(u64::from(percent)));
         }
+        let mut runs = Vec::new();
+        if focused {
+            runs.push(Run::Text(SafeText::new(p.marker().current()), token));
+        }
+        runs.extend(badge(p, &parts, token));
+        let w: usize = runs.iter().map(Run::width).sum::<usize>() + 1;
+        if w > free {
+            break;
+        }
+        free -= w;
+        jobs.push(Run::Pad(1, raised));
+        jobs.extend(runs);
+    }
+    // The data directory grows before the service text does, as long as
+    // the service keeps its minimum (batch 3a UI review P2-4).
+    let service_full = service.width();
+    let service_floor = if service_full > 0 {
+        2 + HEADER_SERVICE_MIN.min(service_full)
+    } else {
+        0
     };
+    let dir_extra = (dir_full - dir_min).min(free.saturating_sub(service_floor));
+    free -= dir_extra;
+    let service_budget = if free >= service_floor && service_full > 0 {
+        service_full.min(free - 2)
+    } else {
+        0
+    };
+    free -= if service_budget > 0 { service_budget + 2 } else { 0 };
+    let dir_budget = dir_min + dir_extra + (dir_full - dir_min - dir_extra).min(free);
 
     let mut runs = vec![Run::Pad(1, raised), title_run, Run::Pad(2, raised)];
     let mut used = left_fixed;
     if dir_budget > 0 {
-        let dir = app.header.data_dir.truncate_middle(dir_budget, p.marker());
+        let dir = dir.truncate_middle(dir_budget, p.marker());
         used += dir.width();
         runs.push(Run::Text(dir, Token::TextMuted));
     }
-    let mut right = badges;
+    let mut right = jobs;
+    right.push(Run::Pad(1, raised));
+    right.extend(badges);
     if service_budget > 0 {
         right.push(Run::Pad(2, raised));
-        right.push(Run::Text(service.truncate_end(service_budget, p.marker()), Token::Text));
+        right.push(Run::Text(
+            service.truncate_end(service_budget, p.marker()),
+            service_token,
+        ));
     }
     right.push(Run::Pad(1, raised));
-    let right_width: usize = right.iter().map(run_width).sum();
+    let right_width: usize = right.iter().map(Run::width).sum();
     if used + right_width <= width {
         runs.push(Run::Pad(width - used - right_width, raised));
     }
     runs.extend(right);
-    frame.render_widget(Paragraph::new(Line::from(p.fit(runs, width))), area);
+    frame.render_widget(p.paragraph(vec![p.fit(runs, width)]), area);
 }
 
-/// A badge: the word with one padding cell on each side, in the badge style.
-fn badge(p: &Painter<'_>, word: &crate::i18n::Msg, token: Token) -> [Run; 3] {
-    [Run::Pad(1, token), p.run(word, token), Run::Pad(1, token)]
-}
-
-fn run_width(run: &Run) -> usize {
-    match run {
-        Run::Text(text, _) => text.width(),
-        Run::Pad(n, _) => *n,
+/// A badge: the words with one padding cell on each side, in the badge
+/// style.
+fn badge(p: &Painter<'_>, words: &[Msg], token: Token) -> Vec<Run> {
+    let mut runs = vec![Run::Pad(1, token)];
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            runs.push(Run::Pad(1, token));
+        }
+        runs.push(p.run(word, token));
     }
+    runs.push(Run::Pad(1, token));
+    runs
 }
 
-/// Footer: key hints on the raised surface, then the status line on the
-/// base surface (where the bold error label keeps its 3:1 contrast).
-fn render_footer(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
+/// The status line (batch 3a UI review P2-2 and R2-P1-1): the label, the
+/// message with its reason first, and `+N` when more messages are queued.
+/// A message that does not fit wraps to a second row; paths inside it are
+/// middle-truncated first so that the reason stays visible. Empty when
+/// there is no message.
+fn status_lines(app: &App, p: &Painter<'_>, width: usize) -> Vec<Painted> {
+    let Some(status) = app.status.current() else {
+        return Vec::new();
+    };
+    let (label, token) = match status.kind {
+        StatusKind::Info => (msg::common_status_info_label(), Token::Accent),
+        StatusKind::Warning => (msg::common_status_warning_label(), Token::Warning),
+        StatusKind::Error => (msg::common_status_error_label(), Token::Error),
+    };
+    let (label, _) = p.text(&label);
+    let (gap, _) = p.text(&msg::common_gap());
+    let more = app.status.more();
+    let suffix = if more > 0 {
+        let mut s = gap.clone();
+        s.append(
+            &p.text(&msg::common_status_more(u64::try_from(more).unwrap_or(u64::MAX)))
+                .0,
+        );
+        s
+    } else {
+        SafeText::default()
+    };
+    let prefix = 1 + label.width() + gap.width();
+    let room = width.saturating_sub(prefix + suffix.width() + 1).max(1);
+    let joined = |path_max: Option<usize>| -> SafeText {
+        let mut text = SafeText::default();
+        for (i, part) in status.parts.iter().enumerate() {
+            if i > 0 {
+                text.append(&p.text(&msg::common_detail_joiner()).0);
+            }
+            let part = path_max.map_or_else(|| part.clone(), |max| part.shorten_paths(max, p.marker()));
+            text.append(&p.text(&part).0);
+        }
+        text
+    };
+    let mut text = joined(None);
+    for max in [48, 32, 20, 12] {
+        if wrap::wrap(&text, &cli_commands::KEEP_WHOLE, room).len() <= 2 {
+            break;
+        }
+        text = joined(Some(max));
+    }
+    let mut rows = wrap::wrap(&text, &cli_commands::KEEP_WHOLE, room);
+    if rows.len() > 2 {
+        rows.truncate(2);
+        if let Some(last) = rows.get_mut(1) {
+            let mut cut = last.clone();
+            cut.append(&SafeText::new(p.marker().text()));
+            *last = cut.truncate_end(room, p.marker());
+        }
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let mut runs = if i == 0 {
+                vec![
+                    Run::Pad(1, Token::Surface),
+                    Run::Text(label.clone(), token),
+                    Run::Text(gap.clone(), Token::Surface),
+                ]
+            } else {
+                vec![Run::Pad(prefix, Token::Surface)]
+            };
+            runs.push(Run::Text(row, Token::Text));
+            if i == 0 && more > 0 {
+                runs.push(Run::Text(suffix.clone(), Token::TextMuted));
+            }
+            p.fit(runs, width)
+        })
+        .collect()
+}
+
+/// Footer: the registry's key hints on the raised surface, dropped from the
+/// least important (`? Help` and `q Quit` never), then the status line on
+/// the base surface (where the bold error label keeps its 3:1 contrast).
+fn render_footer(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect, status: Vec<Painted>) {
     let raised = Token::SurfaceRaised;
     let hints_row = Rect {
         height: area.height.min(1),
@@ -193,42 +332,55 @@ fn render_footer(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) 
     };
     frame.render_widget(Block::new().style(p.theme().style(raised)), hints_row);
     let width = width_of(area);
-    let mut hints = vec![Run::Pad(1, raised)];
-    for (i, (key, label)) in [
-        (keys::SCREENS, msg::common_hint_screens()),
-        (keys::PREV_NEXT, msg::common_hint_switch()),
-        (keys::QUIT, msg::common_hint_quit()),
-    ]
-    .iter()
-    .enumerate()
-    {
-        if i > 0 {
-            hints.push(Run::Pad(3, raised));
-        }
-        hints.push(Run::Text(SafeText::new(key), Token::KeyHint));
-        hints.push(Run::Pad(1, raised));
-        hints.push(p.run(label, Token::TextMuted));
-    }
-    let mut lines = vec![Line::from(p.fit(hints, width))];
-    if let Some(status) = app.current_status() {
-        let (label, token) = match status.kind {
-            StatusKind::Warning => (msg::common_status_warning_label(), Token::Warning),
-            StatusKind::Error => (msg::common_status_error_label(), Token::Error),
-        };
+    let hint_runs = |hint: &crate::registry::FooterHint| -> Vec<Run> {
+        let dim = hint.unavailable.is_some();
         let mut runs = vec![
-            Run::Pad(1, Token::Surface),
-            p.run(&label, token),
-            p.run(&msg::common_gap(), Token::Surface),
+            Run::Text(
+                SafeText::new(hint.key),
+                if dim { Token::TextDim } else { Token::KeyHint },
+            ),
+            Run::Pad(1, raised),
+            p.run(&hint.label, if dim { Token::TextDim } else { Token::TextMuted }),
         ];
-        for (i, part) in status.parts.iter().enumerate() {
-            if i > 0 {
-                runs.push(p.run(&msg::common_detail_joiner(), Token::Text));
-            }
-            runs.push(p.run(part, Token::Text));
+        if let Some(reason) = &hint.unavailable {
+            runs.push(Run::Pad(1, raised));
+            runs.push(p.run(&msg::common_hint_reason(&p.text(reason).0), Token::TextDim));
         }
-        lines.push(Line::from(p.fit(runs, width)));
+        runs
+    };
+    let mut hints = footer_hints(app);
+    loop {
+        let total: usize = hints
+            .iter()
+            .map(|h| hint_runs(h).iter().map(Run::width).sum::<usize>() + 3)
+            .sum::<usize>()
+            + 1;
+        if total <= width + 3 {
+            break;
+        }
+        // Drop the least important hint that may be dropped (the last of
+        // the highest priority number).
+        let Some(worst) = hints
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.priority != NEVER_DROPPED)
+            .max_by_key(|(i, h)| (h.priority, *i))
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        hints.remove(worst);
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+    let mut runs = vec![Run::Pad(1, raised)];
+    for (i, hint) in hints.iter().enumerate() {
+        if i > 0 {
+            runs.push(Run::Pad(3, raised));
+        }
+        runs.extend(hint_runs(hint));
+    }
+    let mut lines = vec![p.fit(runs, width)];
+    lines.extend(status);
+    frame.render_widget(p.paragraph(lines), area);
 }
 
 /// Sidebar width: the widest title plus the key and padding.
@@ -245,7 +397,7 @@ fn render_sidebar(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
     let raised = Token::SurfaceRaised;
     frame.render_widget(Block::new().style(p.theme().style(raised)), area);
     let width = width_of(area);
-    let mut lines = vec![Line::from(Vec::<Span<'static>>::new())];
+    let mut lines = vec![Painted::default()];
     for (row, screen) in (1u16..).zip(Screen::ALL) {
         let active = screen == app.screen;
         let (lead, pad, text) = if active {
@@ -267,11 +419,11 @@ fn render_sidebar(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
             Run::Pad(1, pad),
             p.run(&screen.title(), text),
         ];
-        let used: usize = runs.iter().map(run_width).sum();
+        let used: usize = runs.iter().map(Run::width).sum();
         runs.push(Run::Pad(width.saturating_sub(used), pad));
-        lines.push(Line::from(p.fit(runs, width)));
+        lines.push(p.fit(runs, width));
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+    frame.render_widget(p.paragraph(lines), area);
 }
 
 /// Label of each tab in the compact row: `Some(label)` shown, `None` hidden
@@ -280,24 +432,41 @@ fn render_sidebar(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
 /// Full titles if all fit, else short titles; if those do not fit either,
 /// labels are hidden one by one, farthest from the current screen first.
 /// The current screen and its neighbours keep their labels.
-fn tab_labels(current: Screen, full: &[SafeText], short: &[SafeText], width: usize) -> Vec<Option<SafeText>> {
+fn tab_labels(
+    current: Screen,
+    full: &[SafeText],
+    short: &[SafeText],
+    width: usize,
+    marker: Marker,
+) -> Vec<Option<SafeText>> {
     let row_width = |labels: &[Option<SafeText>]| -> usize {
-        // Each tab: mark or space, number, then a space and the label or the
-        // one-cell hidden marker; one space between tabs.
-        let tabs: usize = labels.iter().map(|l| 2 + l.as_ref().map_or(1, |t| 1 + t.width())).sum();
-        tabs + labels.len().saturating_sub(1)
+        // Each tab: a two-cell gap holding the mark or spaces, the number,
+        // then a space and the label or the one-cell hidden marker.
+        labels
+            .iter()
+            .map(|l| 3 + l.as_ref().map_or(1, |t| 1 + t.width()))
+            .sum::<usize>()
     };
     let all = |titles: &[SafeText]| titles.iter().cloned().map(Some).collect::<Vec<_>>();
     let mut labels = all(full);
     if row_width(&labels) <= width {
         return labels;
     }
-    labels = all(short);
+    // Full names where they fit, short names elsewhere, farthest first.
     let n = Screen::ALL.len();
     let here = current.index();
     let mut order: Vec<usize> = (0..n).collect();
     // Farthest first (cyclic distance, as `[` and `]` wrap around).
     order.sort_by_key(|&i| std::cmp::Reverse(i.abs_diff(here).min(n - i.abs_diff(here))));
+    for &i in &order {
+        if row_width(&labels) <= width {
+            return labels;
+        }
+        if let (Some(label), Some(s)) = (labels.get_mut(i), short.get(i)) {
+            *label = Some(s.clone());
+        }
+    }
+    labels = all(short);
     for i in order {
         if row_width(&labels) <= width {
             break;
@@ -307,32 +476,48 @@ fn tab_labels(current: Screen, full: &[SafeText], short: &[SafeText], width: usi
             *label = None;
         }
     }
+    // Still too wide (long translations): cut the neighbours' labels at the
+    // end, evenly, never the current one's.
+    let excess = row_width(&labels).saturating_sub(width);
+    if excess > 0 {
+        let neighbours = [current.previous().index(), current.next().index()];
+        let mut left = excess;
+        for (k, i) in neighbours.iter().enumerate() {
+            let share = if k == 0 { excess.div_ceil(2) } else { left };
+            if let Some(Some(label)) = labels.get_mut(*i) {
+                let keep = label.width().saturating_sub(share).max(2);
+                let cut = label.width().saturating_sub(keep);
+                *label = label.truncate_end(keep, marker);
+                left = left.saturating_sub(cut);
+            }
+        }
+    }
     labels
 }
 
-/// Compact tab row (below 100 columns). The current tab carries the
-/// current-item mark and the bold selection style on a selection background;
-/// every number keeps the key-hint style; a hidden label shows the marker.
+/// Compact tab row (below 100 columns). Each tab sits behind a constant
+/// two-cell gap that holds the current-item mark for the current tab
+/// (batch 3a UI review R2-P2-1); the current tab carries the bold
+/// selection style on a selection background; every number keeps the
+/// key-hint style; a hidden label shows the marker.
 fn render_tabs(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
     let raised = Token::SurfaceRaised;
     frame.render_widget(Block::new().style(p.theme().style(raised)), area);
     let width = width_of(area);
     let full: Vec<SafeText> = Screen::ALL.iter().map(|s| p.text(&s.title()).0).collect();
     let short: Vec<SafeText> = Screen::ALL.iter().map(|s| p.text(&s.short_title()).0).collect();
-    let labels = tab_labels(app.screen, &full, &short, width);
+    let labels = tab_labels(app.screen, &full, &short, width, p.marker());
     let mut runs = Vec::new();
     let mut x = 0usize;
     for (screen, label) in Screen::ALL.iter().zip(labels) {
-        if !runs.is_empty() {
-            runs.push(Run::Pad(1, raised));
-            x += 1;
-        }
         let active = *screen == app.screen;
         let (pad, text) = if active {
             (Token::Selection, Token::Selection)
         } else {
             (raised, Token::Text)
         };
+        runs.push(Run::Pad(1, raised));
+        x += 1;
         let mut tab = vec![
             if active {
                 Run::Text(SafeText::new(p.marker().current()), Token::Selection)
@@ -348,7 +533,7 @@ fn render_tabs(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
             }
             None => tab.push(Run::Text(SafeText::new(p.marker().text()), Token::TextMuted)),
         }
-        let tab_width: usize = tab.iter().map(run_width).sum();
+        let tab_width: usize = tab.iter().map(Run::width).sum();
         if active {
             let tab_area = Rect {
                 x: area.x.saturating_add(u16::try_from(x).unwrap_or(u16::MAX)),
@@ -361,19 +546,21 @@ fn render_tabs(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
         x += tab_width;
         runs.extend(tab);
     }
-    frame.render_widget(Paragraph::new(Line::from(p.fit(runs, width))), area);
+    frame.render_widget(p.paragraph(vec![p.fit(runs, width)]), area);
 }
 
 fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
-    let mut title = vec![p.pad(1, Token::Surface)];
-    title.extend(p.msg(&app.screen.title(), Token::Accent));
-    title.push(p.pad(1, Token::Surface));
-    let mut block = Block::bordered()
-        .border_style(p.theme().style(Token::Border))
-        .title(Line::from(title));
-    if app.ascii {
-        block = block.border_set(ASCII_BORDER);
-    }
+    let title = p.fit(
+        vec![
+            Run::Pad(1, Token::Surface),
+            p.run(&app.screen.title(), Token::Accent),
+            Run::Pad(1, Token::Surface),
+        ],
+        width_of(area),
+    );
+    let block = p
+        .titled(Block::bordered().border_style(p.theme().style(Token::Border)), title)
+        .border_set(border_set(app.ascii));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let body = Rect {
@@ -382,8 +569,21 @@ fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
         width: inner.width.saturating_sub(2),
         height: inner.height.saturating_sub(1),
     };
-    let text = p.line(&msg::common_not_available(), Token::TextMuted);
-    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), body);
+    match app.screen {
+        Screen::Status => screens::status::render(app, p, frame, body),
+        Screen::Logs => screens::logs::render(app, p, frame, body),
+        screen => {
+            // The placeholder names the screen's CLI equivalent (batch 3a UI
+            // review P3-3) and wraps.
+            let command = cli_commands::screen_command(screen);
+            let (text, _) = p.text(&msg::common_not_available(&SafeText::new(command)));
+            let lines: Vec<Painted> = wrap::wrap(&text, &[command], width_of(body))
+                .iter()
+                .map(|l| p.safe_line(l, Token::TextMuted))
+                .collect();
+            frame.render_widget(p.paragraph(lines), body);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -399,7 +599,7 @@ mod tests {
             .map(|i| SafeText::new(&format!("{i}-label-that-is-long")))
             .collect();
         for current in Screen::ALL {
-            let labels = tab_labels(current, &long, &long, 30);
+            let labels = tab_labels(current, &long, &long, 30, Marker::Unicode);
             for screen in Screen::ALL {
                 let kept = labels.get(screen.index()).unwrap().is_some();
                 let near = screen == current || screen == current.previous() || screen == current.next();
@@ -408,6 +608,16 @@ mod tests {
         }
         // Wide enough: every full label.
         let full: Vec<SafeText> = (0..8).map(|i| SafeText::new(&format!("Name{i}"))).collect();
-        assert!(tab_labels(Screen::Scan, &full, &full, 200).iter().all(Option::is_some));
+        assert!(
+            tab_labels(Screen::Scan, &full, &full, 200, Marker::Unicode)
+                .iter()
+                .all(Option::is_some)
+        );
+        // In between: full names near the current screen, short ones far
+        // away (batch 3a UI review R2-P2-1: "Network" in full where it fits).
+        let short: Vec<SafeText> = (0..8).map(|i| SafeText::new(&format!("S{i}"))).collect();
+        let labels = tab_labels(Screen::Network, &full, &short, 70, Marker::Unicode);
+        assert_eq!(labels.get(5).cloned().flatten(), Some(SafeText::new("Name5")));
+        assert!(labels.iter().flatten().any(|l| l.width() == 2));
     }
 }

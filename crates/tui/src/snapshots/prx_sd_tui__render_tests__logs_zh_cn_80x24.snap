@@ -1,0 +1,27 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: "text(&draw(app, *w, *h))"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                       普通用户   服务：未运行 
+  1 状态  2 扫描  3 隔离区  4 防护  5 特征库  6 网络  7 设置 ▶8 日志            
+┌ 日志 ────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ 级别：信息 及以上   跟随中   保留 4 条，已丢弃 0 条                          │
+│                                                                              │
+│ 12:00:00 信息 sd_tui terminal UI started                                     │
+│ 12:00:01 警告 sd_tui::status tui.json ignored: it is a symbolic link         │
+│ 12:00:02 错误 prx_sd_sdk dashboard failed: permission denied                 │
+│ 12:00:03 信息 sd_tui name with \x1b]0;title\x07 escapes                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-8 切换页面   : 命令   [ ] 上一个/下一个   l 级别   f 跟随   ? 帮助   q 退出

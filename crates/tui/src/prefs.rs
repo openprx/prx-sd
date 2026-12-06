@@ -43,10 +43,16 @@ pub enum PrefsProblem {
     NotRegular,
     /// The file is larger than [`MAX_LEN`].
     TooLarge,
-    /// The file could not be read or parsed. Untranslated detail: the
-    /// system's or the parser's message, or the offending key; never a value
-    /// from the file.
-    Invalid(String),
+    /// The file could not be read (the system's message goes to the log).
+    Unreadable,
+    /// Not valid JSON, or the file ends too early (`eof`), at a line and
+    /// column (batch 3a UI review R2-P2-3; the parser's English text goes to
+    /// the log only).
+    Json { eof: bool, line: u64, column: u64 },
+    /// A key has a value of the wrong kind or an unknown value; the key is
+    /// one of the fixed names below, never text from the file. `"(root)"`
+    /// when the file is not a JSON object.
+    Value(&'static str),
 }
 
 /// `tui.json` was ignored.
@@ -64,10 +70,11 @@ pub fn load(data_dir: &Path) -> (Prefs, Option<PrefsError>) {
         Ok(None) => return (Prefs::default(), None),
         Ok(Some(bytes)) => match parse(&bytes) {
             Ok(prefs) => return (prefs, None),
-            Err(detail) => PrefsProblem::Invalid(detail),
+            Err(problem) => problem,
         },
         Err(problem) => problem,
     };
+    tracing::warn!(path = %path.display(), problem = ?problem, "tui.json ignored");
     (Prefs::default(), Some(PrefsError { path, problem }))
 }
 
@@ -82,7 +89,7 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, PrefsProblem> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => check_type(&meta)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(PrefsProblem::Invalid(e.to_string())),
+        Err(e) => return Err(unreadable(&e)),
     }
     // The name may have been replaced since: the open does not follow a
     // link, does not block and does not take a controlling terminal, and the
@@ -129,44 +136,56 @@ fn open_problem(e: &std::io::Error) -> PrefsProblem {
     if e.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
         return PrefsProblem::Symlink;
     }
-    PrefsProblem::Invalid(e.to_string())
+    unreadable(e)
+}
+
+/// An I/O error, logged with the system's message.
+fn unreadable(e: &std::io::Error) -> PrefsProblem {
+    tracing::warn!(error = %e, "tui.json could not be read");
+    PrefsProblem::Unreadable
 }
 
 /// Check the opened file's type and size with `fstat`, then read it.
 fn read_opened(file: File) -> Result<Vec<u8>, PrefsProblem> {
-    let meta = file.metadata().map_err(|e| PrefsProblem::Invalid(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| unreadable(&e))?;
     check_type(&meta)?;
     let mut bytes = Vec::new();
     file.take(MAX_LEN + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| PrefsProblem::Invalid(e.to_string()))?;
+        .map_err(|e| unreadable(&e))?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_LEN {
         return Err(PrefsProblem::TooLarge);
     }
     Ok(bytes)
 }
 
-fn parse(bytes: &[u8]) -> Result<Prefs, String> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+fn parse(bytes: &[u8]) -> Result<Prefs, PrefsProblem> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| {
+        tracing::warn!(error = %e, "tui.json is not valid JSON");
+        PrefsProblem::Json {
+            eof: e.is_eof(),
+            line: u64::try_from(e.line()).unwrap_or(u64::MAX),
+            column: u64::try_from(e.column()).unwrap_or(u64::MAX),
+        }
+    })?;
     let Value::Object(map) = value else {
-        return Err("not a JSON object".into());
+        return Err(PrefsProblem::Value("(root)"));
     };
-    let string = |key: &str| -> Result<Option<String>, String> {
+    let string = |key: &'static str| -> Result<Option<String>, PrefsProblem> {
         match map.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(_) => Err(format!("\"{key}\" must be a string")),
+            Some(_) => Err(PrefsProblem::Value(key)),
         }
     };
     let transparent_background = match map.get("transparent_background") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(_) => return Err("\"transparent_background\" must be true or false".into()),
+        Some(_) => return Err(PrefsProblem::Value("transparent_background")),
     };
     let color_depth = match string("color_depth")? {
         None => DepthPref::Auto,
-        Some(v) => DepthPref::parse(&v)
-            .ok_or_else(|| "\"color_depth\" must be \"auto\", \"truecolor\", \"256\" or \"16\"".to_string())?,
+        Some(v) => DepthPref::parse(&v).ok_or(PrefsProblem::Value("color_depth"))?,
     };
     Ok(Prefs {
         theme: string("theme")?,
@@ -192,23 +211,25 @@ mod tests {
         assert_eq!(load(dir.path()), (Prefs::default(), None));
         assert!(!path.exists());
 
-        for corrupt in [
-            &b"{not json"[..],
-            b"[1, 2]",
-            b"{\"theme\": 3}",
-            b"{\"transparent_background\": \"yes\"}",
-            b"{\"color_depth\": \"24\"}",
-            b"\xff\xfe",
+        let json = |eof, line, column| PrefsProblem::Json { eof, line, column };
+        for (corrupt, problem) in [
+            (&b"{not json"[..], json(false, 1, 2)),
+            (b"{\"theme\": ", json(true, 1, 10)),
+            (b"[1, 2]", PrefsProblem::Value("(root)")),
+            (b"{\"theme\": 3}", PrefsProblem::Value("theme")),
+            (
+                b"{\"transparent_background\": \"yes\"}",
+                PrefsProblem::Value("transparent_background"),
+            ),
+            (b"{\"color_depth\": \"24\"}", PrefsProblem::Value("color_depth")),
+            (b"\xff\xfe", json(false, 1, 1)),
         ] {
             std::fs::write(&path, corrupt).unwrap();
             let (prefs, err) = load(dir.path());
             assert_eq!(prefs, Prefs::default(), "{corrupt:?}");
             let err = err.unwrap();
             assert_eq!(err.path, path);
-            assert!(
-                matches!(&err.problem, PrefsProblem::Invalid(d) if !d.is_empty()),
-                "{corrupt:?}"
-            );
+            assert_eq!(err.problem, problem, "{corrupt:?}");
             // Not overwritten.
             assert_eq!(std::fs::read(&path).unwrap(), corrupt);
         }

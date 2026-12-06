@@ -62,6 +62,7 @@ impl Screen {
     }
 
     /// The screen of a number key.
+    #[cfg(test)]
     pub(crate) fn from_key(c: char) -> Option<Self> {
         Self::ALL.into_iter().find(|s| s.key() == c)
     }

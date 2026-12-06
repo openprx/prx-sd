@@ -698,7 +698,9 @@ async fn main() -> Result<()> {
             {
                 opts.debug_panic = debug_panic;
             }
-            commands::tui::run(opts, prepare_data_dir).await
+            commands::tui::run(opts, prepare_data_dir)
+                .await
+                .map(|never| match never {})
         }
     }
 }

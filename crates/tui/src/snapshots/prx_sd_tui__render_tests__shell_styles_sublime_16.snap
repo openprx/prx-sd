@@ -2,26 +2,26 @@
 source: crates/tui/src/render_tests.rs
 expression: dump
 ---
-00 | PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service not detected |
-   0-1:text 1-13:accent 13-51:text 51-57:badge 57-80:text
-01 |▶1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs.  6 Net.  7 Setup  8 Logs           |
-   0-1:selection 1-2:accent/selection 2-9:selection 9-11:text 11-12:key_hint 12-19:text 19-20:key_hint 20-28:text 28-29:key_hint 29-37:text 37-38:key_hint 38-46:text 46-47:key_hint 47-54:text 54-55:key_hint 55-63:text 63-64:key_hint 64-80:text
+00 | PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running |
+   0-1:text 1-13:accent 13-51:text 51-57:badge 57-59:text 59-79:key_hint 79-80:text
+01 | ▶1 Status  2 Scan  3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Settings  8 Logs  |
+   0-1:text 1-10:selection 10-12:text 12-13:key_hint 13-20:text 20-21:key_hint 21-34:text 34-35:key_hint 35-43:text 43-44:key_hint 44-52:text 52-53:key_hint 53-60:text 60-61:key_hint 61-72:text 72-73:key_hint 73-80:text
 02 |┌ Status ──────────────────────────────────────────────────────────────────────┐|
    0-2:text 2-8:accent 8-80:text
 03 |│                                                                              │|
    0-80:text
-04 |│ Not available in this build.                                                 │|
-   0-80:text
+04 |│ NOT CHECKED                                                                  │|
+   0-2:text 2-13:key_hint 13-80:text
 05 |│                                                                              │|
    0-80:text
-06 |│                                                                              │|
-   0-80:text
-07 |│                                                                              │|
+06 |│ Health                                                                       │|
+   0-2:text 2-8:accent 8-80:text
+07 |│   Reading the state.                                                         │|
    0-80:text
 08 |│                                                                              │|
    0-80:text
-09 |│                                                                              │|
-   0-80:text
+09 |│ Service: not running                                                         │|
+   0-2:text 2-22:key_hint 22-80:text
 10 |│                                                                              │|
    0-80:text
 11 |│                                                                              │|
@@ -42,11 +42,11 @@ expression: dump
    0-80:text
 19 |│                                                                              │|
    0-80:text
-20 |│                                                                              │|
+20 |└──────────────────────────────────────────────────────────────────────────────┘|
    0-80:text
-21 |└──────────────────────────────────────────────────────────────────────────────┘|
-   0-80:text
-22 | 1-8 Screens   [ ] Previous/next   q Quit                                       |
-   0-1:text 1-4:key_hint 4-15:text 15-18:key_hint 18-35:text 35-36:key_hint 36-80:text
-23 | Error: Permission denied: The data directory belongs to another user; run as t…|
+21 | 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit         |
+   0-1:text 1-4:key_hint 4-15:text 15-16:key_hint 16-28:text 28-31:key_hint 31-44:text 44-45:key_hint 45-56:text 56-57:key_hint 57-65:text 65-66:key_hint 66-80:text
+22 | Error: Permission denied: The data directory belongs to another user: run      |
    0-1:text 1-7:error 7-80:text
+23 |        sd tui as its owner (uid 1000)                                          |
+   0-80:text

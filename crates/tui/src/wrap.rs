@@ -7,6 +7,8 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::sanitize::SafeText;
+
 /// Closing punctuation that must not start a line.
 fn is_closing(g: &str) -> bool {
     matches!(
@@ -113,41 +115,77 @@ fn units<'a>(text: &'a str, keep: &[&str]) -> Vec<&'a str> {
     merged.into_iter().filter_map(|(a, b)| text.get(a..b)).collect()
 }
 
-/// Wrap `text` into lines of at most `width` cells. Spans in `keep` stay on
-/// one line (a span wider than `width` gets a line of its own and is cut by
-/// the renderer). Spaces at a break are dropped.
-pub fn wrap(text: &str, keep: &[&str], width: usize) -> Vec<String> {
+/// Wrap safe text into lines of at most `width` cells. Spans in `keep`
+/// stay on one line (a span wider than `width` gets a line of its own and is
+/// cut by the renderer); an escape is never split and keeps its style.
+/// Spaces at a break are dropped.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "splits sanitised segments into lines without flattening: escapes stay escapes"
+)]
+pub fn wrap(text: &SafeText, keep: &[&str], width: usize) -> Vec<SafeText> {
     let mut lines = Vec::new();
-    let mut line = String::new();
+    let mut line = SafeText::default();
     let mut used = 0;
-    for unit in units(text, keep) {
-        let w = unit.width();
-        if unit == " " {
-            if used > 0 && used < width {
-                line.push(' ');
-                used += 1;
+    for seg in text.segments() {
+        let pieces = if seg.is_escape() {
+            vec![seg.text()]
+        } else {
+            units(seg.text(), keep)
+        };
+        for unit in pieces {
+            if !seg.is_escape() && unit == " " {
+                if used > 0 && used < width {
+                    line.push_unit(" ", false);
+                    used += 1;
+                }
+                continue;
             }
-            continue;
+            let w = unit.width();
+            if used + w > width && used > 0 {
+                line.trim_end_spaces();
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push_unit(unit, seg.is_escape());
+            used += w;
         }
-        if used + w > width && used > 0 {
-            let trimmed = line.trim_end().to_string();
-            lines.push(trimmed);
-            line.clear();
-            used = 0;
-        }
-        line.push_str(unit);
-        used += w;
     }
-    let trimmed = line.trim_end();
-    if !trimmed.is_empty() {
-        lines.push(trimmed.to_string());
+    line.trim_end_spaces();
+    if line.width() > 0 {
+        lines.push(line);
     }
     lines
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests compare the visible text")]
 mod tests {
     use super::*;
+
+    fn wrap(text: &str, keep: &[&str], width: usize) -> Vec<String> {
+        super::wrap(&SafeText::new(text), keep, width)
+            .iter()
+            .map(SafeText::as_display_string)
+            .collect()
+    }
+
+    /// An escape is one unit and keeps its escape segment.
+    #[test]
+    fn wrap_keeps_escapes_whole_and_styled() {
+        let lines = super::wrap(&SafeText::new("abc \u{1b}[2J tail"), &[], 6);
+        let escapes: Vec<_> = lines
+            .iter()
+            .flat_map(|l| {
+                l.segments()
+                    .iter()
+                    .filter(|s| s.is_escape())
+                    .map(|s| s.text().to_string())
+            })
+            .collect();
+        assert_eq!(escapes, ["\\x1b"]);
+        assert!(lines.iter().all(|l| l.width() <= 6));
+    }
 
     #[test]
     fn wrap_breaks_han_between_characters_and_keeps_commands_whole() {

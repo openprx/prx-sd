@@ -149,32 +149,41 @@ errors-refusal-archive-too-large = The archive is too large
 # $command (Text) a command to run instead, never translated (sudo sd tui)
 errors-operation-modify-hosts-file = Changing the hosts file needs root; run { $command }
 
-# Permission denied: reading the data directory.
-# $command (Text) a command to run instead, never translated
-errors-operation-read-data-dir = The data directory belongs to another user; run as that user or { $command }
+# Permission denied: reading the data directory. A hint follows.
+errors-operation-read-data-dir = The data directory belongs to another user
 
-# Permission denied: writing the data directory.
-# $command (Text) a command to run instead, never translated
-errors-operation-write-data-dir = The data directory is not writable for this user; run as its owner or { $command }
+# Permission denied: writing the data directory. A hint follows.
+errors-operation-write-data-dir = The data directory is not writable for this user
 
-# Permission denied: reading the quarantine.
-# $command (Text) a command to run instead, never translated
-errors-operation-read-quarantine = The quarantine belongs to another user; run as that user or { $command }
+# Permission denied: reading the quarantine. A hint follows.
+errors-operation-read-quarantine = The quarantine belongs to another user
 
-# Permission denied: writing the quarantine.
-# $command (Text) a command to run instead, never translated
-errors-operation-write-quarantine = The quarantine is not writable for this user; run as its owner or { $command }
+# Permission denied: writing the quarantine. A hint follows.
+errors-operation-write-quarantine = The quarantine is not writable for this user
 
-# Permission denied: writing a restored file.
-# $command (Text) a command to run instead, never translated
-errors-operation-restore-file = The target is not writable for this user; choose another target or run { $command }
+# Permission denied: writing a restored file. A hint follows.
+errors-operation-restore-file = The restore target is not writable for this user
 
 # Permission denied: reading a file.
-# $command (Text) a command to run instead, never translated
-errors-operation-read-file = The file is not readable for this user; run { $command } to act on it
+errors-operation-read-file = The file is not readable for this user
 
 # Permission denied: watching a path.
 errors-operation-watch-path = The path is not readable for this user
+
+## What to do about a permission problem in the data directory
+
+# Hint after a permission problem: root owns the data directory.
+# $command (Text) the command to run, never translated (sudo sd tui --data-dir /path)
+errors-hint-root-owned = run { $command }
+
+# Hint after a permission problem: another user owns the data directory.
+# $command (Text) the command to run, never translated (sd tui)
+# $uid (Number) the owner's user ID
+errors-hint-owner = run { $command } as its owner (uid { $uid })
+
+# Hint after a permission problem: the owner could not be determined.
+# $command (Text) the command to run, never translated (sd tui)
+errors-hint-owner-unknown = run { $command } as the owner of the data directory
 
 ## Jobs
 
@@ -206,14 +215,14 @@ errors-privilege-unknown = UNKNOWN
 
 # Header: the background service is running.
 # $pid (Number) its process ID
-errors-service-state-running = Service running (PID { $pid })
+errors-service-state-running = Service: running (PID { $pid })
 
 # Header: a PID file exists but its process is gone.
 # $pid (Number) the process ID in the stale file
 errors-service-state-stale-pid-file = Service: stale PID file (PID { $pid })
 
 # Header: no running service was found.
-errors-service-state-not-detected = Service not detected
+errors-service-state-not-detected = Service: not running
 
 ## Health warnings (Status screen)
 

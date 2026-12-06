@@ -1,0 +1,16 @@
+help-title = 帮助
+help-footer = { $scroll } 滚动 · { $close } 关闭
+help-section-screen = 当前页面
+help-section-global = 所有页面
+help-section-movement = 移动
+help-section-jobs = 运行中的任务
+help-section-cli = 命令行
+help-no-screen-actions = 此页面没有专用按键。
+help-ctrl-c-any-input-method = 无论使用哪种输入法，按 { $key } 都会立即退出。
+help-move-focus = 移动焦点
+help-move-rows = 在行之间移动
+help-move-pages = 按页移动
+help-move-ends = 转到第一行或最后一行
+help-move-enter = 打开或执行所选项
+help-move-esc = 关闭对话框或消息
+help-cli-screen = 以文本形式查看相同信息

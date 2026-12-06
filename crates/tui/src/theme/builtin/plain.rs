@@ -26,4 +26,5 @@ pub const THEME: ThemeSpec = ThemeSpec {
     escape: TokenSpec::attrs(Attrs::REVERSED),
     badge_root: TokenSpec::attrs(Attrs::BOLD_REVERSED),
     badge: TokenSpec::attrs(Attrs::REVERSED),
+    badge_read_only: TokenSpec::attrs(Attrs::BOLD_REVERSED),
 };

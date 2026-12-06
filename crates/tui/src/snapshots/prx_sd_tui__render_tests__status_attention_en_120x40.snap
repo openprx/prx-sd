@@ -1,0 +1,43 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: "text(&draw(app, *w, *h))"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+               ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
+▶1 Status      │                                                                                                       │
+ 2 Scan        │ ATTENTION NEEDED                                                                                      │
+ 3 Quarantine  │                                                                                                       │
+ 4 Protection  │ Health                                                                                                │
+ 5 Signatures  │   ! No background service detected: press 4                                                           │
+ 6 Network     │                                                                                                       │
+ 7 Settings    │ Service: not running                                                                                  │
+ 8 Logs        │ Data directory writable: yes   Hosts file writable: no                                                │
+               │ Signatures: version 7, 1200 SHA-256 and 300 MD5 hashes                                                │
+               │ Updated: 2026-11-20 08:00 (14 days ago)                                                               │
+               │ YARA rule files: 38   Commit: 0123456789a…                                                            │
+               │ Quarantine: 3 files, 1.5 MiB   Ad blocking: off                                                       │
+               │ Threats per day: ▁▃▁█▂▁▅  0 2 0 5 1 0 3                                                               │
+               │                                                                                                       │
+               │ Recent threats                                                                                        │
+               │   2026-12-03 09:30  MALICIOUS  Trojan.GenericKD  /home/user/Downloads/invoice.pdf.exe                 │
+               │   2026-12-03 09:30  SUSPICIOUS  Suspicious.Miner  /home/user/scripts/miner.sh                         │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit

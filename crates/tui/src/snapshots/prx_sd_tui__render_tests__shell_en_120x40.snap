@@ -2,15 +2,15 @@
 source: crates/tui/src/render_tests.rs
 expression: "text(&draw(&en, 120, 40))"
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service not detected 
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
                ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
 ▶1 Status      │                                                                                                       │
- 2 Scan        │ Not available in this build.                                                                          │
+ 2 Scan        │ NOT CHECKED                                                                                           │
  3 Quarantine  │                                                                                                       │
- 4 Protection  │                                                                                                       │
- 5 Signatures  │                                                                                                       │
+ 4 Protection  │ Health                                                                                                │
+ 5 Signatures  │   Reading the state.                                                                                  │
  6 Network     │                                                                                                       │
- 7 Settings    │                                                                                                       │
+ 7 Settings    │ Service: not running                                                                                  │
  8 Logs        │                                                                                                       │
                │                                                                                                       │
                │                                                                                                       │
@@ -40,4 +40,4 @@ expression: "text(&draw(&en, 120, 40))"
                │                                                                                                       │
                │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   [ ] Previous/next   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit

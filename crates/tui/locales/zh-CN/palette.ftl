@@ -1,0 +1,69 @@
+## 页脚分组
+
+palette-global-screens-hint = 切换页面
+palette-global-switch-hint = 上一个/下一个
+
+## 全局操作
+
+palette-global-palette-title = 命令面板
+palette-global-palette-hint = 命令
+palette-global-previous-title = 上一个页面
+palette-global-next-title = 下一个页面
+palette-global-dismiss-title = 关闭消息
+palette-global-dismiss-hint = 关闭
+palette-global-help-title = 帮助：按键与命令
+palette-global-help-hint = 帮助
+palette-global-quit-title = 退出
+palette-global-quit-hint = 退出
+palette-global-quit-now-title = 立即退出
+palette-global-redraw-title = 重绘屏幕
+palette-global-suspend-title = 挂起并返回 shell
+
+## 页面操作
+
+palette-status-refresh-title = 刷新状态
+palette-status-refresh-hint = 刷新
+palette-logs-level-title = 切换日志级别筛选
+palette-logs-level-hint = 级别
+palette-logs-follow-title = 跟随最新记录
+palette-logs-follow-hint = 跟随
+
+## 运行中的任务
+
+palette-job-scan-title = 转到正在运行的扫描
+palette-job-signature-update-title = 转到正在运行的特征库更新
+palette-job-adblock-sync-title = 转到正在运行的广告拦截列表同步
+palette-job-session-monitor-title = 转到会话监控
+
+## 不可用的原因
+
+palette-reason-read-only = 只读模式
+palette-reason-not-on-this-platform = 此平台不支持
+palette-reason-no-message = 没有消息
+palette-reason-no-scan = 没有正在运行的扫描
+palette-reason-no-signature-update = 没有正在运行的特征库更新
+palette-reason-no-adblock-sync = 没有正在运行的广告拦截同步
+palette-reason-no-session-monitor = 会话监控未运行
+
+## 仅命令行提供的命令
+
+palette-cli-scan-memory-title = 扫描进程内存
+palette-cli-check-rootkit-title = 检查 rootkit
+palette-cli-scan-usb-title = 扫描 USB 设备
+palette-cli-schedule-title = 定时扫描
+palette-cli-webhook-title = Webhook 警报
+palette-cli-email-alert-title = 邮件警报
+palette-cli-policy-title = 响应策略
+palette-cli-import-title = 导入哈希列表
+palette-cli-import-clamav-title = 导入 ClamAV 数据库
+palette-cli-report-title = 报告
+palette-cli-community-title = 社区威胁共享
+palette-cli-dns-proxy-title = DNS 代理
+palette-cli-run = 请在 shell 中运行 { $command }
+palette-cli-only = 命令行：{ $command }
+
+## 面板
+
+palette-title = 命令
+palette-filter-placeholder = 输入以筛选
+palette-no-match = 没有匹配的命令

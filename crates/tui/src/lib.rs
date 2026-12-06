@@ -11,13 +11,24 @@
 
 mod app;
 mod cli_commands;
+mod dialog;
 mod event_loop;
+mod help;
 mod i18n;
 mod keys;
+mod log;
+mod owner;
+mod palette;
 mod prefs;
+mod registry;
 mod sanitize;
+#[allow(clippy::unreadable_literal, reason = "generated table of code point ranges")]
+mod sanitize_tables;
 mod screen;
+mod screens;
 mod setup;
+mod sgr;
+mod source;
 mod terminal;
 mod theme;
 mod widgets;
@@ -37,16 +48,23 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
+pub use owner::root_guard_owner;
 pub use screen::Screen;
 
-use crate::app::{App, Header, ServiceView, StatusKind};
+use crate::app::{App, Header, LogsView, Modal, ServiceView, StatusKind, StatusQueue, StatusScreen};
 use crate::i18n::{Catalog, Locale, Msg, msg};
+use crate::log::{LogBuffer, LogLayer};
+use crate::owner::HintContext;
 use crate::sanitize::SafeText;
+use crate::sgr::SgrWriter;
+use crate::source::SdkSource;
 use crate::terminal::{Crossterm, TerminalGuard};
 
 /// How long the loop may take to finish after `Ctrl-C` or a terminating
 /// signal before the watchdog restores the terminal and ends the process.
 const GRACE: Duration = Duration::from_secs(2);
+/// Exit code after a panic anywhere in the TUI (plan 6.8).
+const PANIC_EXIT_CODE: i32 = 1;
 
 /// Options of `sd tui`. Build with [`TuiOptions::new`] and set the fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -181,6 +199,23 @@ impl event_loop::Host for RealHost<'_> {
             Ok(false)
         }
     }
+
+    /// The terminal is gone when its settings can no longer be read: after
+    /// a hang-up the descriptor fails with `EIO` (batch 3a audit R3-1).
+    fn terminal_alive(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            use nix::errno::Errno;
+            match nix::sys::termios::tcgetattr(io::stdin()) {
+                Ok(_) => true,
+                Err(e) => !matches!(e, Errno::EIO | Errno::ENOTTY | Errno::EBADF | Errno::ENXIO),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
 }
 
 /// The process's place in its terminal session.
@@ -296,13 +331,23 @@ impl Start {
     }
 
     fn open_sdk(&self, opts: &TuiOptions) -> Result<Sdk, TuiError> {
-        Sdk::open(SdkOptions::new(opts.data_dir.clone())).map_err(|e| self.failed(&i18n::sdk::error_parts(&e)))
+        let ctx = HintContext {
+            data_dir: SafeText::from_path(&opts.data_dir),
+            owner: owner::nearest_owner(&opts.data_dir),
+        };
+        Sdk::open(SdkOptions::new(opts.data_dir.clone())).map_err(|e| self.failed(&i18n::sdk::error_parts(&e, &ctx)))
     }
 
     /// The initial state. With `--read-only`, a data directory that does not
-    /// exist or is not set up is reported in the status line; nothing is
-    /// created.
-    fn app(&self, opts: &TuiOptions, sdk: &Sdk) -> App {
+    /// exist or is not set up is reported in the status line and on the
+    /// Status screen; nothing is created. As root on a data directory another
+    /// user owns, the CLI skipped its set-up (`root_guard_owner`) and the
+    /// TUI says so. The poll gate decides whether the Status screen may call
+    /// `Sdk::dashboard`.
+    fn app(&self, opts: &TuiOptions, sdk: &Sdk, logs: Arc<LogBuffer>, facts: &HostFacts) -> App {
+        let data_dir = SafeText::from_path(&opts.data_dir);
+        let gate = owner::poll_gate(opts.read_only, facts.euid, facts.owner);
+        let utc_offset = *chrono::Local::now().offset();
         let mut app = App {
             screen: opts.screen.unwrap_or_default(),
             locale: self.setup.locale,
@@ -311,26 +356,88 @@ impl Start {
             read_only: opts.read_only,
             header: Header {
                 version: SafeText::new(env!("CARGO_PKG_VERSION")),
-                data_dir: SafeText::from_path(&opts.data_dir),
+                data_dir: data_dir.clone(),
                 privilege: sdk.privilege(),
                 service: ServiceView::Checking,
             },
-            status: Vec::new(),
+            status: StatusQueue::default(),
+            modal: Modal::None,
+            jobs: Vec::new(),
+            focus: None,
+            status_screen: StatusScreen::new(gate, utc_offset),
+            logs: LogsView::new(logs),
+            hint: HintContext {
+                data_dir,
+                owner: facts.owner,
+            },
         };
         for note in &self.setup.notes {
             app.push_status(StatusKind::Warning, vec![note.clone()]);
         }
+        let mut conditions = Vec::new();
         let paths = sdk.data_paths();
         if opts.read_only && !(paths.signatures.as_path().is_dir() && paths.yara.as_path().is_dir()) {
-            app.push_status(
-                StatusKind::Warning,
-                vec![msg::common_data_dir_not_initialised(
-                    &SafeText::from_path(&opts.data_dir),
-                    &SafeText::new(cli_commands::READ_ONLY_FLAG),
-                )],
-            );
+            conditions.push(msg::common_data_dir_not_initialised(&SafeText::new(
+                cli_commands::READ_ONLY_FLAG,
+            )));
+        }
+        if !opts.read_only
+            && let Some(uid) = owner::root_guard(facts.euid, facts.owner)
+        {
+            conditions.push(msg::common_root_guard_skipped(
+                u64::from(uid),
+                &SafeText::new(cli_commands::TUI),
+            ));
+        }
+        for condition in &conditions {
+            app.push_status(StatusKind::Warning, vec![condition.clone()]);
+        }
+        if self.setup.colour_locked {
+            conditions.push(msg::common_no_color_theme_locked());
+        }
+        app.status_screen.conditions = conditions;
+        if facts.system_dir {
+            let command = if facts.system_dir_owner == Some(0) {
+                owner::sudo_tui_command(&SafeText::new(cli_commands::SYSTEM_DATA_DIR))
+            } else {
+                SafeText::new(&format!(
+                    "{} {} {}",
+                    cli_commands::TUI,
+                    cli_commands::DATA_DIR_FLAG,
+                    cli_commands::SYSTEM_DATA_DIR
+                ))
+            };
+            app.status_screen.notes.push(msg::common_system_data_dir(
+                &SafeText::new(cli_commands::SYSTEM_DATA_DIR),
+                &command,
+            ));
         }
         app
+    }
+}
+
+/// Facts about the host that decide the guards, read with `lstat` only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct HostFacts {
+    euid: Option<u32>,
+    /// Owner of the data directory or its nearest existing ancestor.
+    owner: Option<u32>,
+    /// `/etc/prx-sd` exists and is not the data directory.
+    system_dir: bool,
+    /// Owner of `/etc/prx-sd`, when it exists.
+    system_dir_owner: Option<u32>,
+}
+
+impl HostFacts {
+    fn probe(data_dir: &std::path::Path) -> Self {
+        let system = std::path::Path::new(cli_commands::SYSTEM_DATA_DIR);
+        let system_dir = cfg!(unix) && data_dir != system && system.is_dir();
+        Self {
+            euid: owner::effective_uid(),
+            owner: owner::nearest_owner(data_dir),
+            system_dir,
+            system_dir_owner: if system_dir { owner::nearest_owner(system) } else { None },
+        }
     }
 }
 
@@ -339,6 +446,10 @@ impl Start {
 /// Control characters, escape sequences, bidi controls and bytes that are
 /// not UTF-8 are shown as visible escapes, exactly as the TUI draws them
 /// (plan 6.7). For the CLI's messages printed before the TUI starts.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "plain text for the CLI's messages on the normal screen, never handed to a widget"
+)]
 pub fn terminal_safe_path(path: &std::path::Path) -> String {
     SafeText::from_path(path).as_display_string()
 }
@@ -358,19 +469,38 @@ pub fn preflight(opts: &TuiOptions) -> Result<(), TuiError> {
 /// Run the TUI until the user quits. Checks the terminal first (see
 /// [`preflight`]). Writes nothing to the data directory itself.
 pub async fn run(opts: TuiOptions) -> Result<ExitStatus, TuiError> {
+    let logs = LogBuffer::new(log::CAPACITY);
+    install_log_layer(&logs);
     let start = Start::from_process(&opts);
     start.check_process_terminal()?;
     start.check_data_dir(&opts)?;
     let sdk = start.open_sdk(&opts)?;
-    let mut app = start.app(&opts, &sdk);
+    let mut app = start.app(&opts, &sdk, logs, &HostFacts::probe(&opts.data_dir));
 
     let terminal_error = |e: &io::Error| start.failed(&[msg::common_error_terminal(&SafeText::new(&e.to_string()))]);
     let signals = event_loop::Signals::new().map_err(|e| terminal_error(&e))?;
-    let guard = TerminalGuard::enter(Arc::new(Crossterm)).map_err(|e| terminal_error(&e))?;
+    let guard = TerminalGuard::enter(
+        Arc::new(Crossterm),
+        GRACE,
+        Arc::new(|| std::process::exit(PANIC_EXIT_CODE)),
+    )
+    .map_err(|e| terminal_error(&e))?;
     let result = run_entered(&opts, &guard, &mut app, &start.catalog, &sdk, signals).await;
-    let restored = guard.suspend();
+    let restored = guard.finish();
     drop(guard);
     final_status(result, restored).map_err(|e| terminal_error(&e))
+}
+
+/// Send the process's `tracing` records (`INFO` and above) to the Logs
+/// screen's ring buffer. The CLI installs no subscriber for `sd tui`, so
+/// nothing is printed while the TUI owns the terminal.
+fn install_log_layer(logs: &Arc<LogBuffer>) {
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt;
+    let layer = LogLayer::new(Arc::clone(logs)).with_filter(tracing_subscriber::filter::LevelFilter::INFO);
+    // Fails only when the embedding program installed a subscriber first;
+    // the Logs screen then stays empty.
+    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer));
 }
 
 /// The part of [`run`] that owns the terminal.
@@ -382,7 +512,7 @@ async fn run_entered(
     sdk: &Sdk,
     signals: event_loop::Signals,
 ) -> io::Result<ExitStatus> {
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(SgrWriter::new(io::stdout())))?;
     #[cfg(debug_assertions)]
     if opts.debug_panic {
         terminal.draw(|frame| widgets::render(app, catalog, frame))?;
@@ -416,8 +546,18 @@ async fn run_entered(
         messages,
         message_tx,
         signals: Some(signal_rx),
+        panicked: Some(guard.panic_signal()),
     };
-    let result = event_loop::run(&mut terminal, &mut RealHost { guard }, app, catalog, Some(sdk), sources).await;
+    let source = SdkSource::new(sdk.clone());
+    let result = event_loop::run(
+        &mut terminal,
+        &mut RealHost { guard },
+        app,
+        catalog,
+        Some(&source),
+        sources,
+    )
+    .await;
     reader.abort();
     forwarder.abort();
     result
@@ -510,7 +650,9 @@ mod tests {
         let start = Start::new(&opts, env, None);
         start.check_terminal(true, true, || true).unwrap();
         let sdk = start.open_sdk(&opts).unwrap();
-        let mut app = start.app(&opts, &sdk);
+        let facts = HostFacts::probe(data_dir);
+        let mut app = start.app(&opts, &sdk, LogBuffer::new(log::CAPACITY), &facts);
+        assert_eq!(app.status_screen.gate, Some(owner::Gate::ReadOnly));
         let (input_tx, input) = mpsc::channel(4);
         let (_interrupt_tx, interrupt) = mpsc::channel(1);
         let (message_tx, messages) = mpsc::channel::<Message>(4);
@@ -520,7 +662,9 @@ mod tests {
             messages,
             message_tx,
             signals: None,
+            panicked: None,
         };
+        let source = SdkSource::new(sdk.clone());
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let quit = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -538,7 +682,7 @@ mod tests {
             &mut NoHost,
             &mut app,
             &start.catalog,
-            Some(&sdk),
+            Some(&source),
             sources,
         )
         .await
@@ -579,20 +723,11 @@ mod tests {
 
         let before = listing(parent.path());
         let notes = run_read_only(&missing).await;
-        assert!(
-            notes.iter().any(|n| n.contains("does not exist or is not set up")),
-            "{notes:?}"
-        );
+        assert!(notes.iter().any(|n| n.contains("not set up")), "{notes:?}");
         let notes = run_read_only(&empty).await;
-        assert!(
-            notes.iter().any(|n| n.contains("does not exist or is not set up")),
-            "{notes:?}"
-        );
+        assert!(notes.iter().any(|n| n.contains("not set up")), "{notes:?}");
         let notes = run_read_only(&initialised).await;
-        assert!(
-            !notes.iter().any(|n| n.contains("does not exist or is not set up")),
-            "{notes:?}"
-        );
+        assert!(!notes.iter().any(|n| n.contains("not set up")), "{notes:?}");
         assert!(!missing.exists());
         assert_eq!(listing(parent.path()), before);
 

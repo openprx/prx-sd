@@ -21,48 +21,27 @@ pub enum Token {
     Accent,
     Selection,
     Border,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "defined by every theme; first drawn by the screen batches")
-    )]
     BorderFocus,
     KeyHint,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "defined by every theme; first drawn by the screen batches")
-    )]
     VerdictMalicious,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "defined by every theme; first drawn by the screen batches")
-    )]
     VerdictSuspicious,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "defined by every theme; first drawn by the screen batches")
-    )]
     VerdictClean,
     Warning,
     Error,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "defined by every theme; first drawn by the screen batches")
-    )]
     Success,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "defined by every theme; first drawn by the screen batches")
-    )]
     Progress,
     Escape,
     BadgeRoot,
     Badge,
+    /// The `READ-ONLY` badge: distinct from `USER` (batch 3a UI review
+    /// R2-P2-4).
+    BadgeReadOnly,
 }
 
 #[cfg(test)]
 impl Token {
     /// Every token, in declaration order.
-    pub(crate) const ALL: [Self; 20] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::Surface,
         Self::SurfaceRaised,
         Self::Text,
@@ -83,6 +62,7 @@ impl Token {
         Self::Escape,
         Self::BadgeRoot,
         Self::Badge,
+        Self::BadgeReadOnly,
     ];
 
     /// The token's name as written in the plan and in style snapshots.
@@ -108,6 +88,7 @@ impl Token {
             Self::Escape => "escape",
             Self::BadgeRoot => "badge_root",
             Self::Badge => "badge",
+            Self::BadgeReadOnly => "badge_read_only",
         }
     }
 }
@@ -135,7 +116,8 @@ impl Token {
             | Self::Success
             | Self::Progress
             | Self::Escape
-            | Self::Badge => Some(4.5),
+            | Self::Badge
+            | Self::BadgeReadOnly => Some(4.5),
         }
     }
 }
@@ -291,6 +273,7 @@ pub struct ThemeSpec {
     pub(crate) escape: TokenSpec,
     pub(crate) badge_root: TokenSpec,
     pub(crate) badge: TokenSpec,
+    pub(crate) badge_read_only: TokenSpec,
 }
 
 impl ThemeSpec {
@@ -316,6 +299,7 @@ impl ThemeSpec {
             Token::Escape => &self.escape,
             Token::BadgeRoot => &self.badge_root,
             Token::Badge => &self.badge,
+            Token::BadgeReadOnly => &self.badge_read_only,
         }
     }
 }

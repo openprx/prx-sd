@@ -8,6 +8,7 @@ light    Ansi256    accent,border_focus                      #005FAF on #FFFFFF 
 light    Ansi256    accent,border_focus,key_hint             #005FAF on #E4E4E4   5.07  >= 4.5
 light    Ansi256    accent,border_focus,key_hint             #005FAF on #EEEEEE   5.56  >= 4.5
 light    Ansi256    badge                                    #FFFFFF on #005FAF   6.45  >= 4.5
+light    Ansi256    badge_read_only                          #FFFFFF on #875F00   5.73  >= 4.5
 light    Ansi256    badge_root                               #FFFFFF on #AF005F   7.03  >= 3.0
 light    Ansi256    border                                   #8A8A8A on #FFFFFF   3.45  >= 3.0
 light    Ansi256    escape                                   #FFFFFF on #AF5F00   4.71  >= 4.5
@@ -17,12 +18,14 @@ light    Ansi256    text,selection                           #3A3A3A on #E4E4E4 
 light    Ansi256    text_muted                               #6C6C6C on #EEEEEE   4.53  >= 4.5
 light    Ansi256    text_muted                               #6C6C6C on #FFFFFF   5.25  >= 4.5
 light    Ansi256    verdict_malicious,error                  #AF005F on #FFFFFF   7.03  >= 3.0
+light    Ansi256    warning                                  #875F00 on #EEEEEE   4.94  >= 4.5
 light    Ansi256    warning                                  #875F00 on #FFFFFF   5.73  >= 4.5
 light    TrueColor  accent,border_focus                      #0E6BA8 on #F5F5F5   5.22  >= 4.5
 light    TrueColor  accent,border_focus                      #0E6BA8 on #FFFFFF   5.70  >= 4.5
 light    TrueColor  accent,border_focus,key_hint             #0E6BA8 on #E5E5E6   4.52  >= 4.5
 light    TrueColor  accent,border_focus,key_hint             #0E6BA8 on #F5F5F5   5.22  >= 4.5
 light    TrueColor  badge                                    #FFFFFF on #0E6BA8   5.70  >= 4.5
+light    TrueColor  badge_read_only                          #FFFFFF on #7A6000   6.00  >= 4.5
 light    TrueColor  badge_root                               #FFFFFF on #C7254E   5.52  >= 3.0
 light    TrueColor  border                                   #8A8B91 on #FFFFFF   3.40  >= 3.0
 light    TrueColor  escape                                   #FFFFFF on #A04F00   5.81  >= 4.5
@@ -32,12 +35,14 @@ light    TrueColor  text,selection                           #383A42 on #E5E5E6 
 light    TrueColor  text_muted                               #696C77 on #F5F5F5   4.80  >= 4.5
 light    TrueColor  text_muted                               #696C77 on #FFFFFF   5.23  >= 4.5
 light    TrueColor  verdict_malicious,error                  #C7254E on #FFFFFF   5.52  >= 3.0
+light    TrueColor  warning                                  #7A6000 on #F5F5F5   5.50  >= 4.5
 light    TrueColor  warning                                  #7A6000 on #FFFFFF   6.00  >= 4.5
 sublime  Ansi256    accent,border_focus                      #5FD7FF on #262626   9.12  >= 4.5
 sublime  Ansi256    accent,border_focus                      #5FD7FF on #3A3A3A   6.85  >= 4.5
 sublime  Ansi256    accent,border_focus,key_hint             #5FD7FF on #3A3A3A   6.85  >= 4.5
 sublime  Ansi256    accent,border_focus,key_hint             #5FD7FF on #444444   5.87  >= 4.5
 sublime  Ansi256    badge                                    #262626 on #5FD7FF   9.12  >= 4.5
+sublime  Ansi256    badge_read_only                          #262626 on #D7D787  10.06  >= 4.5
 sublime  Ansi256    badge_root                               #262626 on #FF005F   3.90  >= 3.0
 sublime  Ansi256    border                                   #808080 on #262626   3.83  >= 3.0
 sublime  Ansi256    escape                                   #262626 on #FF8700   6.28  >= 4.5
@@ -48,11 +53,13 @@ sublime  Ansi256    text_muted                               #AFAF87 on #262626 
 sublime  Ansi256    text_muted                               #AFAF87 on #3A3A3A   5.04  >= 4.5
 sublime  Ansi256    verdict_malicious,error                  #FF005F on #262626   3.90  >= 3.0
 sublime  Ansi256    warning                                  #D7D787 on #262626  10.06  >= 4.5
+sublime  Ansi256    warning                                  #D7D787 on #3A3A3A   7.56  >= 4.5
 sublime  TrueColor  accent,border_focus                      #66D9EF on #272822   9.01  >= 4.5
 sublime  TrueColor  accent,border_focus                      #66D9EF on #3E3D32   6.64  >= 4.5
 sublime  TrueColor  accent,border_focus,key_hint             #66D9EF on #3E3D32   6.64  >= 4.5
 sublime  TrueColor  accent,border_focus,key_hint             #66D9EF on #49483E   5.59  >= 4.5
 sublime  TrueColor  badge                                    #272822 on #66D9EF   9.01  >= 4.5
+sublime  TrueColor  badge_read_only                          #272822 on #E6DB74  10.44  >= 4.5
 sublime  TrueColor  badge_root                               #272822 on #F92672   3.93  >= 3.0
 sublime  TrueColor  border                                   #75715E on #272822   3.03  >= 3.0
 sublime  TrueColor  escape                                   #272822 on #FD971F   6.81  >= 4.5
@@ -63,3 +70,4 @@ sublime  TrueColor  text_muted                               #B3AD93 on #272822 
 sublime  TrueColor  text_muted                               #B3AD93 on #3E3D32   4.86  >= 4.5
 sublime  TrueColor  verdict_malicious,error                  #F92672 on #272822   3.93  >= 3.0
 sublime  TrueColor  warning                                  #E6DB74 on #272822  10.44  >= 4.5
+sublime  TrueColor  warning                                  #E6DB74 on #3E3D32   7.69  >= 4.5

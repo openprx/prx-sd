@@ -2,17 +2,17 @@
 
 errors-error-code-invalid-input = 输入无效
 errors-error-code-not-found = 未找到
-errors-error-code-ambiguous = 不唯一
+errors-error-code-ambiguous = 匹配不唯一
 errors-error-code-already-exists = 已存在
 errors-error-code-permission-denied = 权限不足
-errors-error-code-refused = 已拒绝
+errors-error-code-refused = 操作被拒绝
 errors-error-code-not-supported = 不支持
 errors-error-code-busy = 已在运行
 errors-error-code-cancelled = 已取消
 errors-error-code-network = 网络错误
 errors-error-code-integrity = 完整性校验失败
 errors-error-code-corrupt = 数据已损坏
-errors-error-code-io = 输入/输出错误
+errors-error-code-io = 读写错误
 errors-error-code-engine = 引擎错误
 errors-error-code-unknown = 意外错误
 
@@ -30,7 +30,7 @@ errors-subject-config = 配置文件：{ $detail }
 errors-subject-file = 文件：{ $detail }
 errors-subject-quarantine-entry = 隔离条目：{ $detail }
 errors-subject-quarantine = 隔离区：{ $detail }
-errors-subject-signature-database = 签名数据库：{ $detail }
+errors-subject-signature-database = 特征库：{ $detail }
 errors-ambiguous = { $prefix } 匹配 { $matches ->
    *[other] { $matches } 个条目
 }
@@ -39,7 +39,7 @@ errors-integrity = { $what }：应为 { $expected }，实际为 { $actual }
 ## 拒绝原因
 
 errors-refusal-system-directory = 该路径位于受保护的系统目录中
-errors-refusal-parent-dir-component = 该路径包含 “..”
+errors-refusal-parent-dir-component = 该路径包含“..”
 errors-refusal-symlink = 该路径是符号链接
 errors-refusal-not-a-regular-file = 该路径不是普通文件
 errors-refusal-archive-entry-escapes = 压缩包中的条目指向目标目录之外
@@ -49,18 +49,24 @@ errors-refusal-archive-too-large = 压缩包过大
 ## 需要更高权限的操作
 
 errors-operation-modify-hosts-file = 修改 hosts 文件需要 root 权限；请运行 { $command }
-errors-operation-read-data-dir = 数据目录属于其他用户；请以该用户身份运行，或运行 { $command }
-errors-operation-write-data-dir = 当前用户无法写入数据目录；请以其所有者身份运行，或运行 { $command }
-errors-operation-read-quarantine = 隔离区属于其他用户；请以该用户身份运行，或运行 { $command }
-errors-operation-write-quarantine = 当前用户无法写入隔离区；请以其所有者身份运行，或运行 { $command }
-errors-operation-restore-file = 当前用户无法写入目标位置；请选择其他目标，或运行 { $command }
-errors-operation-read-file = 当前用户无法读取该文件；请运行 { $command } 后再操作
+errors-operation-read-data-dir = 数据目录属于其他用户
+errors-operation-write-data-dir = 当前用户无法写入数据目录
+errors-operation-read-quarantine = 隔离区属于其他用户
+errors-operation-write-quarantine = 当前用户无法写入隔离区
+errors-operation-restore-file = 当前用户无法写入恢复目标
+errors-operation-read-file = 当前用户无法读取该文件
 errors-operation-watch-path = 当前用户无法读取该路径
+
+## 数据目录权限问题的处理办法
+
+errors-hint-root-owned = 请运行 { $command }
+errors-hint-owner = 请以其所有者（uid { $uid }）身份运行 { $command }
+errors-hint-owner-unknown = 请以数据目录所有者的身份运行 { $command }
 
 ## 任务
 
 errors-job-kind-scan = 扫描
-errors-job-kind-signature-update = 签名更新
+errors-job-kind-signature-update = 特征库更新
 errors-job-kind-adblock-sync = 广告拦截列表同步
 errors-job-kind-session-monitor = 会话监控
 
@@ -72,16 +78,16 @@ errors-privilege-unknown = 未知
 
 ## 服务状态
 
-errors-service-state-running = 服务运行中（PID { $pid }）
+errors-service-state-running = 服务：运行中（PID { $pid }）
 errors-service-state-stale-pid-file = 服务：PID 文件已失效（PID { $pid }）
-errors-service-state-not-detected = 未检测到服务
+errors-service-state-not-detected = 服务：未运行
 
 ## 健康警告
 
-errors-health-warning-signatures-never-updated = 签名从未更新
-errors-health-warning-signatures-stale = 签名已有 { $days } 天未更新
+errors-health-warning-signatures-never-updated = 特征库从未更新
+errors-health-warning-signatures-stale = 特征库已有 { $days } 天未更新
 errors-health-warning-no-yara-rules = 未安装 YARA 规则
-errors-health-warning-signature-db-unreadable = 无法读取签名数据库
+errors-health-warning-signature-db-unreadable = 无法读取特征库
 errors-health-warning-service-not-detected = 未检测到后台服务
 errors-health-warning-stale-pid-file = 服务 PID 文件已失效（PID { $pid }）
 errors-health-warning-data-dir-not-writable = 数据目录不可写
@@ -90,7 +96,7 @@ errors-health-warning-quarantine-unreadable = 无法读取隔离区
 ## 配置文件布局
 
 errors-config-layout-flat = 设置保存在配置文件的顶层
-errors-config-layout-nested = 设置保存在嵌套的 “scan” 部分中
+errors-config-layout-nested = 设置保存在嵌套的“scan”部分中
 errors-config-layout-mixed = 两种布局中都有设置；以顶层为准
 errors-config-layout-absent = 没有配置文件；使用默认值
 
@@ -102,7 +108,7 @@ errors-action-taken-blocked = 已阻止
 errors-action-taken-process-killed = 已终止进程 { $name }（PID { $pid }）
 errors-action-taken-persistence-cleaned = 已清除持久化项：{ $kind }（{ $detail }）
 errors-action-taken-deleted = 已删除
-errors-action-taken-network-isolated = 已隔离网络
+errors-action-taken-network-isolated = 已断开网络
 errors-action-taken-added-to-blocklist = 已加入阻止列表
 errors-action-taken-whitelisted = 已允许
 

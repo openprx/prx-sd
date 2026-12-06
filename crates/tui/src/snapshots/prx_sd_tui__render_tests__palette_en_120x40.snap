@@ -1,0 +1,43 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: "text(&draw(app, *w, *h))"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+               ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
+▶1 Status      │      ┌ Commands ────────────────────────────────────────────────────────────────┐                     │
+ 2 Scan        │ NOT C│ : Type to filter                                                         │                     │
+ 3 Quarantine  │      │                                                                          │                     │
+ 4 Protection  │ Healt│▶ Status                                                                1 │                     │
+ 5 Signatures  │   Rea│  Scan                                                                  2 │                     │
+ 6 Network     │      │  Quarantine                                                            3 │                     │
+ 7 Settings    │ Servi│  Protection                                                            4 │                     │
+ 8 Logs        │      │  Signatures                                                            5 │                     │
+               │      │  Network                                                               6 │                     │
+               │      │  Settings                                                              7 │                     │
+               │      │  Logs                                                                  8 │                     │
+               │      │  Command palette                                                       : │                     │
+               │      │  Previous screen                                                       [ │                     │
+               │      │  Next screen                                                           ] │                     │
+               │      │  Refresh the status                                                    r │                     │
+               │      │  Change the log level filter                                           l │                     │
+               │      │  Follow new records                                                    f │                     │
+               │      │  Dismiss message                                              no message │                     │
+               │      │  Help: keys and commands                                               ? │                     │
+               │      │  Quit                                                                  q │                     │
+               │      │  Quit now                                                         Ctrl-C │                     │
+               │      │  Redraw the screen                                                Ctrl-L │                     │
+               │      │  Suspend to the shell                                             Ctrl-Z │                     │
+               │      │  Go to the running scan                                  no scan running │                     │
+               │      │  Go to the running signature update          no signature update running │                     │
+               │      │  Go to the running ad-block list sync           no ad-block sync running │                     │
+               │      │  Go to the session monitor                   session monitor not running │                     │
+               │      │  Scan process memory                                 CLI: sd scan-memory │                     │
+               │      │  Check for rootkits                                CLI: sd check-rootkit │                     │
+               │      │  Scan a USB device                                      CLI: sd scan-usb │                     │
+               │      │  Scheduled scans                                 CLI: sd schedule status │                     │
+               │      │  Webhook alerts                                     CLI: sd webhook list │                     │
+               │      │  Email alerts                              CLI: sd email-alert configure │                     │
+               │      │  Response policy                                     CLI: sd policy show │                     │
+               │      └──────────────────────────────────────────────────────────────────────────┘                     │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit

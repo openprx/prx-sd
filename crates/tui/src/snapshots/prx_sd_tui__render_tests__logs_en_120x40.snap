@@ -1,0 +1,43 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: "text(&draw(app, *w, *h))"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+               ┌ Logs ─────────────────────────────────────────────────────────────────────────────────────────────────┐
+ 1 Status      │                                                                                                       │
+ 2 Scan        │ Level INFO and above   Following   4 kept, 0 dropped                                                  │
+ 3 Quarantine  │                                                                                                       │
+ 4 Protection  │ 12:00:00 INFO  sd_tui terminal UI started                                                             │
+ 5 Signatures  │ 12:00:01 WARN  sd_tui::status tui.json ignored: it is a symbolic link                                 │
+ 6 Network     │ 12:00:02 ERROR prx_sd_sdk dashboard failed: permission denied                                         │
+ 7 Settings    │ 12:00:03 INFO  sd_tui name with \x1b]0;title\x07 escapes                                              │
+▶8 Logs        │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   l Level   f Follow   ? Help   q Quit

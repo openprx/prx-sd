@@ -2,15 +2,15 @@
 source: crates/tui/src/render_tests.rs
 expression: tabs
 ---
-00 | PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service not detected |
-   0-1:text 1-13:accent 13-51:text 51-57:badge 57-80:text
-01 | 1 Status  2 Scan ▶3 Quar.  4 Prot.  5 Sigs.  6 Net.  7 Setup  8 Logs           |
-   0-1:text 1-2:key_hint 2-11:text 11-12:key_hint 12-18:text 18-19:selection 19-20:accent/selection 20-26:selection 26-28:text 28-29:key_hint 29-37:text 37-38:key_hint 38-46:text 46-47:key_hint 47-54:text 54-55:key_hint 55-63:text 63-64:key_hint 64-80:text
+00 | PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running |
+   0-1:text 1-13:accent 13-51:text 51-57:badge 57-59:text 59-79:key_hint 79-80:text
+01 |  1 Status  2 Scan ▶3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    |
+   0-2:text 2-3:key_hint 3-12:text 12-13:key_hint 13-19:text 19-32:selection 32-34:text 34-35:key_hint 35-43:text 43-44:key_hint 44-52:text 52-53:key_hint 53-60:text 60-61:key_hint 61-70:text 70-71:key_hint 71-80:text
 02 |┌ Quarantine ──────────────────────────────────────────────────────────────────┐|
    0-2:text 2-12:accent 12-80:text
 03 |│                                                                              │|
    0-80:text
-04 |│ Not available in this build.                                                 │|
+04 |│ Not available in this build yet; use sd quarantine list.                     │|
    0-80:text
 05 |│                                                                              │|
    0-80:text
@@ -30,7 +30,7 @@ expression: tabs
    0-80:text
 13 |└──────────────────────────────────────────────────────────────────────────────┘|
    0-80:text
-14 | 1-8 Screens   [ ] Previous/next   q Quit                                       |
-   0-1:text 1-4:key_hint 4-15:text 15-18:key_hint 18-35:text 35-36:key_hint 36-80:text
+14 | 1-8 Screens   : Commands   [ ] Prev/next   ? Help   q Quit                     |
+   0-1:text 1-4:key_hint 4-15:text 15-16:key_hint 16-28:text 28-31:key_hint 31-44:text 44-45:key_hint 45-53:text 53-54:key_hint 54-80:text
 15 |                                                                                |
    0-80:text

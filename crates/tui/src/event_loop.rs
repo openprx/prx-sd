@@ -10,13 +10,20 @@
 //! dedicated channel that the loop polls first, so it is handled before any
 //! queued work, and it arms a watchdog that ends the process if the loop
 //! does not finish.
+//!
+//! The loop joins its background tasks: a task that panics ends the TUI
+//! with an error (exit code 1), as does a panic in any other thread, which
+//! the panic hook signals (batch 3a audit P2-5). The end of the terminal
+//! input, an input error, or a terminal that is gone (checked every tick)
+//! ends the TUI too, so a lost terminal never leaves it spinning (batch 3a
+//! audit R3-1).
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::{Stream, StreamExt};
-use prx_sd_sdk::Sdk;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType};
 use tokio::sync::mpsc;
@@ -24,11 +31,13 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::ExitStatus;
-use crate::app::{App, Effect, Message, StatusKind};
-use crate::i18n::Catalog;
-use crate::i18n::msg;
+use crate::app::{App, Effect, Load, Message, Status, StatusKind};
+use crate::i18n::{Catalog, Locale, msg};
 use crate::keys;
 use crate::sanitize::SafeText;
+use crate::screen::Screen;
+use crate::source::Source;
+use crate::terminal::PanicSignal;
 use crate::widgets;
 
 /// Interval of the tick.
@@ -203,7 +212,16 @@ pub trait Host: Send {
     /// (`Ctrl-Z`). `Ok(false)` when suspending is not possible here (no job
     /// control) and nothing was done.
     fn suspend(&mut self) -> io::Result<bool>;
+
+    /// Whether the terminal is still there; checked every tick. A hung-up
+    /// terminal can leave the input stream silent instead of ending it.
+    fn terminal_alive(&mut self) -> bool {
+        true
+    }
 }
+
+/// The exit status when the terminal is gone: as for `SIGHUP` (129).
+const HANGUP: ExitStatus = ExitStatus::Signal(1);
 
 /// The channels and sources the loop selects over.
 pub struct Sources {
@@ -214,6 +232,39 @@ pub struct Sources {
     /// Signals forwarded by [`forward_signals`]; `None` in tests that do
     /// not send any.
     pub(crate) signals: Option<mpsc::Receiver<SignalEvent>>,
+    /// Raised by the panic hook when any thread panics.
+    pub(crate) panicked: Option<Arc<PanicSignal>>,
+}
+
+/// A panic signalled by the hook, or never.
+async fn next_panic(panicked: Option<&PanicSignal>) {
+    match panicked {
+        Some(signal) => signal.raised().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The error that ends the TUI after a panic (exit code 1).
+fn panic_error() -> io::Error {
+    io::Error::other("a task of the terminal UI panicked")
+}
+
+/// Log the status messages not yet logged, in English (everything in the
+/// status line also goes to the Logs screen; batch 3a UI review P2-2).
+fn log_status(app: &mut App, catalog: &Catalog) {
+    for Status { kind, parts } in app.status.take_unlogged() {
+        let joiner = catalog.plain(Locale::En, &msg::common_detail_joiner());
+        let text = parts
+            .iter()
+            .map(|m| catalog.plain(Locale::En, m))
+            .collect::<Vec<_>>()
+            .join(&joiner);
+        match kind {
+            StatusKind::Info => tracing::info!(target: "sd_tui::status", "{text}"),
+            StatusKind::Warning => tracing::warn!(target: "sd_tui::status", "{text}"),
+            StatusKind::Error => tracing::error!(target: "sd_tui::status", "{text}"),
+        }
+    }
 }
 
 /// What the loop does for a signal: end with `128 + signal`, suspend like
@@ -239,13 +290,14 @@ async fn next_signal(signals: &mut Option<mpsc::Receiver<SignalEvent>>) -> Signa
     }
 }
 
-/// Run until the user quits, a signal arrives or the input ends.
-pub async fn run<B: Backend>(
+/// Run until the user quits, a signal arrives, the input ends or a task
+/// panics.
+pub async fn run<B: Backend, S: Source>(
     terminal: &mut Terminal<B>,
     host: &mut impl Host,
     app: &mut App,
     catalog: &Catalog,
-    sdk: Option<&Sdk>,
+    source: Option<&S>,
     mut sources: Sources,
 ) -> io::Result<ExitStatus>
 where
@@ -255,13 +307,19 @@ where
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ticks: u32 = 0;
-    let mut service_pending = sdk
-        .inspect(|sdk| spawn_service_status(&mut tasks, sdk, &sources.message_tx))
-        .is_some();
+    let mut service_pending = false;
+    if let Some(source) = source {
+        spawn_service(&mut tasks, source, &sources.message_tx);
+        service_pending = true;
+        spawn_status(&mut tasks, app, source, &sources.message_tx);
+    }
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
+    let mut log_generation = app.logs.buffer.generation();
+    let panicked = sources.panicked.clone();
 
     let status = loop {
+        log_status(app, catalog);
         if dirty {
             let due = last_frame.map_or_else(Instant::now, |t| t + FRAME);
             if due <= Instant::now() {
@@ -276,18 +334,28 @@ where
         let effect = tokio::select! {
             biased;
             _ = sources.interrupt.recv() => Effect::Quit(ExitStatus::Interrupted),
+            () = next_panic(panicked.as_deref()) => return Err(panic_error()),
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => match joined {
+                Err(e) if e.is_panic() => return Err(panic_error()),
+                _ => Effect::None,
+            },
             signal = next_signal(&mut sources.signals) => signal_effect(signal),
             input = sources.input.recv() => match input {
-                Some(Input::Event(Event::Key(key))) => app.handle_key(key),
-                Some(Input::Event(Event::Resize(_, _))) => Effect::Redraw,
+                Some(Input::Event(Event::Key(key))) => app.handle_key(key, catalog),
+                Some(Input::Event(Event::Paste(text))) => app.handle_paste(&text),
+                // Drawn in this turn of the loop (batch 3a UI review R2-P2-7).
+                Some(Input::Event(Event::Resize(_, _))) => {
+                    last_frame = None;
+                    Effect::Redraw
+                }
                 Some(Input::Event(_)) => Effect::None,
                 Some(Input::Closed(err)) => {
                     if let Some(e) = err {
                         return Err(e);
                     }
-                    Effect::Quit(ExitStatus::Quit)
+                    Effect::Quit(HANGUP)
                 }
-                None => Effect::Quit(ExitStatus::Quit),
+                None => Effect::Quit(HANGUP),
             },
             message = sources.messages.recv() => message.map_or(Effect::None, |message| {
                 if matches!(message, Message::Service(_)) {
@@ -297,12 +365,22 @@ where
             }),
             _ = tick.tick() => {
                 ticks = ticks.wrapping_add(1);
-                let due = !service_pending && ticks.is_multiple_of(SERVICE_REFRESH_TICKS);
-                if let Some(sdk) = sdk.filter(|_| due) {
-                    spawn_service_status(&mut tasks, sdk, &sources.message_tx);
-                    service_pending = true;
+                if host.terminal_alive() {
+                    let due = !service_pending && ticks.is_multiple_of(SERVICE_REFRESH_TICKS);
+                    if let Some(source) = source.filter(|_| due) {
+                        spawn_service(&mut tasks, source, &sources.message_tx);
+                        service_pending = true;
+                    }
+                    let generation = app.logs.buffer.generation();
+                    if generation != log_generation && app.screen == Screen::Logs {
+                        log_generation = generation;
+                        Effect::Redraw
+                    } else {
+                        Effect::None
+                    }
+                } else {
+                    Effect::Quit(HANGUP)
                 }
-                Effect::None
             }
             () = tokio::time::sleep_until(next_frame), if dirty => Effect::None,
         };
@@ -313,6 +391,14 @@ where
                 full_redraw(terminal)?;
                 dirty = true;
                 last_frame = None;
+            }
+            Effect::Refresh => {
+                if let Some(source) = source {
+                    spawn_service(&mut tasks, source, &sources.message_tx);
+                    service_pending = true;
+                    spawn_status(&mut tasks, app, source, &sources.message_tx);
+                }
+                dirty = true;
             }
             Effect::Suspend => {
                 if host.suspend()? {
@@ -332,6 +418,7 @@ where
             Effect::Quit(status) => break status,
         }
     };
+    log_status(app, catalog);
     // Cancel everything still running before the terminal is restored.
     tasks.abort_all();
     Ok(status)
@@ -354,26 +441,49 @@ where
     Ok(())
 }
 
-fn spawn_service_status(tasks: &mut JoinSet<()>, sdk: &Sdk, tx: &mpsc::Sender<Message>) {
-    let sdk = sdk.clone();
+fn spawn_service<S: Source>(tasks: &mut JoinSet<()>, source: &S, tx: &mpsc::Sender<Message>) {
+    let source = source.clone();
     let tx = tx.clone();
     tasks.spawn(async move {
-        let result = sdk.service_status().await.map(|s| s.state);
+        let result = source.service().await;
         let _ = tx.send(Message::Service(result)).await;
     });
 }
 
+/// Fetch the capabilities and, when the poll gate allows it, the dashboard.
+fn spawn_status<S: Source>(tasks: &mut JoinSet<()>, app: &mut App, source: &S, tx: &mpsc::Sender<Message>) {
+    let caps_source = source.clone();
+    let caps_tx = tx.clone();
+    tasks.spawn(async move {
+        let caps = caps_source.capabilities().await;
+        let _ = caps_tx.send(Message::Capabilities(caps)).await;
+    });
+    if app.status_screen.gate.is_some() {
+        return;
+    }
+    if !matches!(app.status_screen.dashboard, Load::Loaded(_)) {
+        app.status_screen.dashboard = Load::Loading;
+    }
+    let source = source.clone();
+    let tx = tx.clone();
+    tasks.spawn(async move {
+        let result = source.dashboard().await.map(Box::new);
+        let _ = tx.send(Message::Dashboard(result)).await;
+    });
+}
+
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
+pub mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use prx_sd_sdk::ServiceState;
+    use prx_sd_sdk::{Capabilities, Dashboard, Privilege, SdkError, ServiceState};
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::app::ServiceView;
     use crate::app::tests::{fixture, sublime};
     use crate::i18n::Locale;
+    use crate::owner::{Gate, poll_gate};
 
     struct NoHost(usize);
 
@@ -393,6 +503,68 @@ mod tests {
         }
     }
 
+    /// A terminal that is gone after `alive` ticks.
+    struct DyingTerminal {
+        alive: usize,
+    }
+
+    impl Host for DyingTerminal {
+        fn suspend(&mut self) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn terminal_alive(&mut self) -> bool {
+            self.alive = self.alive.saturating_sub(1);
+            self.alive > 0
+        }
+    }
+
+    /// A source with call counters.
+    #[derive(Clone, Default)]
+    pub struct FakeSource {
+        pub service: Arc<AtomicUsize>,
+        pub dashboard: Arc<AtomicUsize>,
+        pub capabilities: Arc<AtomicUsize>,
+        pub panic_in_service: bool,
+    }
+
+    fn boom() {
+        panic!("background task panicked on purpose");
+    }
+
+    impl Source for FakeSource {
+        fn service(&self) -> impl Future<Output = Result<ServiceView, SdkError>> + Send {
+            let this = self.clone();
+            async move {
+                this.service.fetch_add(1, Ordering::SeqCst);
+                if this.panic_in_service {
+                    boom();
+                }
+                Ok(ServiceView::Known(ServiceState::NotDetected))
+            }
+        }
+
+        fn dashboard(&self) -> impl Future<Output = Result<Dashboard, SdkError>> + Send {
+            self.dashboard.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(*crate::screens::status::tests::dashboard("", "")))
+        }
+
+        fn capabilities(&self) -> impl Future<Output = Capabilities> + Send {
+            self.capabilities.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(
+                serde_json::from_value(serde_json::json!({
+                    "privilege": {"type": "root"},
+                    "data_dir_writable": true,
+                    "quarantine_readable": true,
+                    "hosts_file_writable": true
+                }))
+                .unwrap(),
+            )
+        }
+    }
+
+    const NONE: Option<&FakeSource> = None;
+
     /// Without job control, `Ctrl-Z` leaves the TUI running and shows the
     /// note; the loop continues and quits normally.
     #[tokio::test]
@@ -409,7 +581,7 @@ mod tests {
             .unwrap();
         ch.input.try_send(key('2')).unwrap();
         ch.input.try_send(key('q')).unwrap();
-        let status = run(&mut terminal, &mut NoJobControl, &mut app, &catalog, None, sources)
+        let status = run(&mut terminal, &mut NoJobControl, &mut app, &catalog, NONE, sources)
             .await
             .unwrap();
         assert_eq!(status, ExitStatus::Quit);
@@ -422,13 +594,13 @@ mod tests {
         }
     }
 
-    struct Channels {
-        input: mpsc::Sender<Input>,
-        interrupt: mpsc::Sender<()>,
-        messages: mpsc::Sender<Message>,
+    pub struct Channels {
+        pub input: mpsc::Sender<Input>,
+        pub interrupt: mpsc::Sender<()>,
+        pub messages: mpsc::Sender<Message>,
     }
 
-    fn make_sources(capacity: usize) -> (Sources, Channels) {
+    pub fn make_sources(capacity: usize) -> (Sources, Channels) {
         let (input_tx, input) = mpsc::channel(capacity);
         let (interrupt_tx, interrupt) = mpsc::channel(1);
         let (message_tx, messages) = mpsc::channel(capacity);
@@ -439,6 +611,7 @@ mod tests {
                 messages,
                 message_tx: message_tx.clone(),
                 signals: None,
+                panicked: None,
             },
             Channels {
                 input: input_tx,
@@ -462,13 +635,13 @@ mod tests {
         for _ in 0..5_000 {
             ch.input.try_send(key(']')).unwrap();
             ch.messages
-                .try_send(Message::Service(Ok(ServiceState::NotDetected)))
+                .try_send(Message::Service(Ok(ServiceView::Known(ServiceState::NotDetected))))
                 .unwrap();
         }
         ch.interrupt.try_send(()).unwrap();
         let status = tokio::time::timeout(
             Duration::from_secs(5),
-            run(&mut terminal, &mut NoHost(0), &mut app, &catalog, None, sources),
+            run(&mut terminal, &mut NoHost(0), &mut app, &catalog, NONE, sources),
         )
         .await
         .unwrap()
@@ -514,20 +687,192 @@ mod tests {
             .unwrap();
         ch.input.try_send(Input::Event(Event::Resize(90, 20))).unwrap();
         ch.input.try_send(key('q')).unwrap();
-        let status = run(&mut terminal, &mut host, &mut app, &catalog, None, sources)
+        let status = run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources)
             .await
             .unwrap();
         assert_eq!(status, ExitStatus::Quit);
         assert_eq!(app.screen, crate::screen::Screen::Scan);
         assert_eq!(host.0, usize::from(cfg!(unix)));
-        // Closed input ends the loop too.
+        drop(ch.messages);
+    }
+
+    /// The end of the terminal input, an input error, or a terminal that is
+    /// gone ends the TUI instead of leaving it spinning (batch 3a audit
+    /// R3-1): end of input and a dead terminal exit as `SIGHUP` (129), an
+    /// input error as an error (1).
+    #[tokio::test]
+    async fn input_eof_or_hangup_ends_tui() {
+        let catalog = Catalog::new();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = fixture(Locale::En, sublime());
+        // End of input (the reader task sends Closed(None) and ends).
         let (sources, ch) = make_sources(4);
-        drop(ch.input);
-        let status = run(&mut terminal, &mut host, &mut app, &catalog, None, sources)
+        ch.input.try_send(Input::Closed(None)).unwrap();
+        let status = run(&mut terminal, &mut NoHost(0), &mut app, &catalog, NONE, sources)
             .await
             .unwrap();
-        assert_eq!(status, ExitStatus::Quit);
-        drop(ch.messages);
+        assert_eq!(status.code(), 129);
+        // The reader is gone without a word.
+        let (sources, ch) = make_sources(4);
+        drop(ch.input);
+        let status = run(&mut terminal, &mut NoHost(0), &mut app, &catalog, NONE, sources)
+            .await
+            .unwrap();
+        assert_eq!(status.code(), 129);
+        // An input error.
+        let (sources, ch) = make_sources(4);
+        ch.input.try_send(Input::Closed(Some(io::Error::other("EIO")))).unwrap();
+        assert!(
+            run(&mut terminal, &mut NoHost(0), &mut app, &catalog, NONE, sources)
+                .await
+                .is_err()
+        );
+        // A hung-up terminal whose input stays silent: the tick notices.
+        let (sources, _ch) = make_sources(4);
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(
+                &mut terminal,
+                &mut DyingTerminal { alive: 2 },
+                &mut app,
+                &catalog,
+                NONE,
+                sources,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status.code(), 129);
+    }
+
+    /// A background task that panics ends the TUI with an error, which the
+    /// caller turns into exit code 1; so does a panic signalled by the hook
+    /// from any other thread (batch 3a audit P2-5).
+    #[tokio::test]
+    async fn panic_in_background_task_ends_tui_with_exit_1() {
+        let catalog = Catalog::new();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = fixture(Locale::En, sublime());
+        let source = FakeSource {
+            panic_in_service: true,
+            ..FakeSource::default()
+        };
+        let (sources, _ch) = make_sources(4);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(
+                &mut terminal,
+                &mut NoHost(0),
+                &mut app,
+                &catalog,
+                Some(&source),
+                sources,
+            ),
+        )
+        .await
+        .unwrap();
+        let err = result.unwrap_err();
+        // `run` (lib.rs) maps an error of the loop to a failure: exit code 1.
+        let exit = crate::final_status(Err(err), Ok(())).map_err(|e| crate::TuiError {
+            kind: crate::TuiErrorKind::Failed,
+            message: e.to_string(),
+        });
+        assert_eq!(exit.unwrap_err().exit_code(), 1);
+
+        // The hook's signal (a panic in a thread the loop does not own).
+        let signal = Arc::new(PanicSignal::default());
+        let (mut sources, _ch) = make_sources(4);
+        sources.panicked = Some(Arc::clone(&signal));
+        let raiser = Arc::clone(&signal);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            raiser.raise();
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&mut terminal, &mut NoHost(0), &mut app, &catalog, NONE, sources),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+    }
+
+    /// A resize is drawn in the same turn of the loop that received it
+    /// (batch 3a UI review R2-P2-7), not after the frame interval.
+    #[tokio::test]
+    async fn resize_renders_in_the_same_turn() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let (sources, ch) = make_sources(32);
+        let started = Instant::now();
+        // Many resizes in a row, each drawn at once, then quit.
+        for _ in 0..20 {
+            ch.input.try_send(Input::Event(Event::Resize(80, 24))).unwrap();
+        }
+        ch.input.try_send(key('q')).unwrap();
+        run(&mut terminal, &mut NoHost(0), &mut app, &catalog, NONE, sources)
+            .await
+            .unwrap();
+        // Twenty frames at the 33 ms limit would take 660 ms.
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// As root on a data directory another user owns, the Status screen
+    /// never calls `Sdk::dashboard` (neither at start nor on refresh); it
+    /// shows the service state and the reason (batch 3a audit round 3 gate).
+    #[tokio::test]
+    async fn status_screen_as_root_on_foreign_dir_does_not_poll_dashboard() {
+        let catalog = Catalog::new();
+        for (gate, expect_dashboard) in [(poll_gate(false, Some(0), Some(1000)), false), (None, true)] {
+            let mut app = fixture(Locale::En, sublime());
+            app.header.privilege = Privilege::Root;
+            app.status_screen.gate = gate;
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            let source = FakeSource::default();
+            let (sources, ch) = make_sources(8);
+            let caps = Arc::clone(&source.capabilities);
+            let driver = async move {
+                // Start-up fetch, then a refresh with `r`; wait for both.
+                while caps.load(Ordering::SeqCst) < 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                ch.input.send(key('r')).await.unwrap();
+                while caps.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                ch.input.send(key('q')).await.unwrap();
+                ch
+            };
+            let mut host = NoHost(0);
+            let (result, _ch) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    run(&mut terminal, &mut host, &mut app, &catalog, Some(&source), sources),
+                    driver
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap(), ExitStatus::Quit);
+            let calls = source.dashboard.load(Ordering::SeqCst);
+            if expect_dashboard {
+                assert_eq!(calls, 2);
+                assert!(matches!(app.status_screen.dashboard, Load::Loaded(_)));
+            } else {
+                assert_eq!(calls, 0, "dashboard polled on a foreign directory");
+                assert!(matches!(app.status_screen.dashboard, Load::NotLoaded));
+                assert_eq!(app.status_screen.gate, Some(Gate::ForeignOwner { owner: 1000 }));
+                let shown = crate::render_tests::render_text(&app, 100, 30);
+                assert!(shown.contains("uid 1000"), "{shown}");
+            }
+            assert!(source.service.load(Ordering::SeqCst) >= 1);
+        }
     }
 
     /// A terminating signal arms the watchdog before it is queued for the
@@ -585,7 +930,7 @@ mod tests {
         let mut host = NoHost(0);
         let status = tokio::time::timeout(
             Duration::from_secs(5),
-            run(&mut terminal, &mut host, &mut app, &catalog, None, sources),
+            run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources),
         )
         .await
         .unwrap()

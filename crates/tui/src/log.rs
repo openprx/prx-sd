@@ -1,0 +1,278 @@
+//! The session log behind the Logs screen (plan 6.2, screen 8): a `tracing`
+//! layer that keeps the records of this session in a bounded ring buffer.
+//!
+//! Log records carry attacker-influenced text (paths, threat names, SDK
+//! error details). Every field is formatted into a bounded buffer, cut to
+//! [`MAX_RAW_BYTES`] and sanitised before it is stored, so the buffer holds
+//! only [`SafeText`] and at most [`CAPACITY`] records; the oldest record is
+//! dropped first and the drops are counted. Records below `INFO` are not
+//! kept.
+
+use std::collections::VecDeque;
+use std::fmt::{self, Write as _};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::Mutex;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context;
+
+use crate::sanitize::{MAX_RAW_BYTES, SafeText};
+
+/// Records kept (plan 6.2: 2 000 lines).
+pub const CAPACITY: usize = 2000;
+
+/// Severity of a record, as filtered on the Logs screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    const fn of(level: Level) -> Option<Self> {
+        match level {
+            Level::ERROR => Some(Self::Error),
+            Level::WARN => Some(Self::Warn),
+            Level::INFO => Some(Self::Info),
+            _ => None,
+        }
+    }
+
+    /// The next filter of the `l` key: info, warn, error, info.
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::Info => Self::Warn,
+            Self::Warn => Self::Error,
+            Self::Error => Self::Info,
+        }
+    }
+}
+
+/// One record, sanitised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogRecord {
+    /// Local time of day, `HH:MM:SS`.
+    pub(crate) time: SafeText,
+    pub(crate) level: LogLevel,
+    pub(crate) target: SafeText,
+    /// The message followed by the other fields as `name=value`.
+    pub(crate) message: SafeText,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    records: VecDeque<LogRecord>,
+    dropped: u64,
+}
+
+/// The ring buffer, shared by the layer and the Logs screen.
+#[derive(Debug)]
+pub struct LogBuffer {
+    capacity: usize,
+    inner: Mutex<Inner>,
+    /// Bumped on every record, so the loop redraws the Logs screen only
+    /// when something arrived.
+    generation: AtomicU64,
+}
+
+impl LogBuffer {
+    pub(crate) fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            capacity,
+            inner: Mutex::new(Inner::default()),
+            generation: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn push(&self, record: LogRecord) {
+        let mut inner = self.inner.lock();
+        while inner.records.len() >= self.capacity.max(1) {
+            inner.records.pop_front();
+            inner.dropped = inner.dropped.saturating_add(1);
+        }
+        inner.records.push_back(record);
+        drop(inner);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Run `f` over the records at or above `level`, oldest first, and the
+    /// number of records dropped so far.
+    pub(crate) fn with_records<T>(&self, level: LogLevel, f: impl FnOnce(&[&LogRecord], u64) -> T) -> T {
+        let inner = self.inner.lock();
+        let records: Vec<&LogRecord> = inner.records.iter().filter(|r| r.level >= level).collect();
+        f(&records, inner.dropped)
+    }
+}
+
+/// The `tracing` layer that feeds a [`LogBuffer`].
+#[derive(Debug, Clone)]
+pub struct LogLayer {
+    buffer: Arc<LogBuffer>,
+}
+
+impl LogLayer {
+    pub(crate) const fn new(buffer: Arc<LogBuffer>) -> Self {
+        Self { buffer }
+    }
+}
+
+/// A `fmt::Write` that keeps at most `cap` bytes and drops the rest, so a
+/// huge field never becomes a huge allocation.
+struct Bounded {
+    text: String,
+    cap: usize,
+}
+
+impl Bounded {
+    /// One byte more than [`MAX_RAW_BYTES`] is kept, so the sanitiser's cut
+    /// (and its marker) applies when the input was longer.
+    const fn new() -> Self {
+        Self {
+            text: String::new(),
+            cap: MAX_RAW_BYTES + 4,
+        }
+    }
+}
+
+impl fmt::Write for Bounded {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let room = self.cap.saturating_sub(self.text.len());
+        if room == 0 {
+            return Ok(());
+        }
+        let mut end = s.len().min(room);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(s.get(..end).unwrap_or_default());
+        Ok(())
+    }
+}
+
+/// Collects the message and the other fields of an event.
+struct Collect {
+    message: Bounded,
+    fields: Bounded,
+}
+
+impl Collect {
+    fn field(&mut self, field: &Field) -> &mut Bounded {
+        if field.name() == "message" {
+            &mut self.message
+        } else {
+            let _ = write!(self.fields, " {}=", field.name());
+            &mut self.fields
+        }
+    }
+}
+
+impl Visit for Collect {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        let _ = self.field(field).write_str(value);
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let _ = write!(self.field(field), "{value:?}");
+    }
+}
+
+impl<S: Subscriber> Layer<S> for LogLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        let Some(level) = LogLevel::of(*meta.level()) else {
+            return;
+        };
+        let mut collect = Collect {
+            message: Bounded::new(),
+            fields: Bounded::new(),
+        };
+        event.record(&mut collect);
+        let mut text = collect.message;
+        let _ = text.write_str(&collect.fields.text);
+        self.buffer.push(LogRecord {
+            time: SafeText::new(&chrono::Local::now().format("%H:%M:%S").to_string()),
+            level,
+            target: SafeText::new_capped(meta.target()),
+            message: SafeText::new_capped(&text.text),
+        });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests compare the visible text")]
+mod tests {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::*;
+    use crate::sanitize::{Segment, is_forbidden};
+
+    /// Every record is sanitised and bounded, the ring buffer keeps at most
+    /// its capacity (oldest dropped and counted), and debug records are not
+    /// kept (batch 3b acceptance; plan 6.7 bounds).
+    #[test]
+    fn log_layer_sanitises_and_bounds_ring_buffer() {
+        let buffer = LogBuffer::new(CAPACITY);
+        let subscriber = tracing_subscriber::registry().with(LogLayer::new(Arc::clone(&buffer)));
+        let flood = "\u{1b}".repeat(1 << 20);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!("not kept");
+            tracing::trace!("not kept");
+            for i in 0..(CAPACITY + 500) {
+                tracing::info!(n = i, "record");
+            }
+            tracing::warn!(path = "/tmp/\u{1b}]52;c;AAAA\u{7}x", "osc 52 \u{1b}[2J clear");
+            tracing::error!(name = %"invoice\u{202e}fdp.exe", "bidi");
+            tracing::warn!(detail = %flood, "flood");
+            tracing::warn!("{flood}");
+        });
+        buffer.with_records(LogLevel::Info, |records, dropped| {
+            assert_eq!(records.len(), CAPACITY);
+            assert_eq!(dropped, 504);
+            for record in records {
+                for text in [&record.time, &record.target, &record.message] {
+                    for seg in text.segments() {
+                        assert!(seg.is_escape() || !seg.text().chars().any(is_forbidden), "{seg:?}");
+                    }
+                }
+            }
+            let last: Vec<&&LogRecord> = records.iter().rev().take(4).collect();
+            // Both floods are cut before sanitising: at most the cap plus the
+            // marker, not a million escapes.
+            for record in last.iter().take(2) {
+                assert!(
+                    record.message.segments().len() <= MAX_RAW_BYTES + 2,
+                    "{}",
+                    record.message.segments().len()
+                );
+                assert!(record.message.as_display_string().len() < 5 * MAX_RAW_BYTES);
+                assert!(record.message.segments().last().is_some_and(Segment::is_escape));
+            }
+            let bidi = last.get(2).unwrap();
+            assert_eq!(bidi.level, LogLevel::Error);
+            assert!(bidi.message.as_display_string().contains("invoice\\u{202e}fdp.exe"));
+            let osc = last.get(3).unwrap();
+            assert!(
+                osc.message
+                    .as_display_string()
+                    .starts_with("osc 52 \\x1b[2J clear path=/tmp/\\x1b]52;c;AAAA\\x07x")
+            );
+        });
+        buffer.with_records(LogLevel::Error, |records, _| assert_eq!(records.len(), 1));
+        assert!(buffer.generation() >= u64::try_from(CAPACITY).unwrap());
+    }
+
+    #[test]
+    fn level_filter_cycles() {
+        assert_eq!(LogLevel::Info.next(), LogLevel::Warn);
+        assert_eq!(LogLevel::Warn.next(), LogLevel::Error);
+        assert_eq!(LogLevel::Error.next(), LogLevel::Info);
+    }
+}

@@ -2,26 +2,26 @@
 source: crates/tui/src/render_tests.rs
 expression: dump
 ---
-00 | PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service not detected |
-   0-1:surface_raised 1-13:accent/raised 13-15:surface_raised 15-33:text_muted/raised 33-51:surface_raised 51-57:badge 57-59:surface_raised 59-79:text/raised 79-80:surface_raised
-01 |▶1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs.  6 Net.  7 Setup  8 Logs           |
-   0-1:selection 1-2:accent/selection 2-9:selection 9-11:surface_raised 11-12:key_hint/raised 12-13:surface_raised 13-17:text/raised 17-19:surface_raised 19-20:key_hint/raised 20-21:surface_raised 21-26:text/raised 26-28:surface_raised 28-29:key_hint/raised 29-30:surface_raised 30-35:text/raised 35-37:surface_raised 37-38:key_hint/raised 38-39:surface_raised 39-44:text/raised 44-46:surface_raised 46-47:key_hint/raised 47-48:surface_raised 48-52:text/raised 52-54:surface_raised 54-55:key_hint/raised 55-56:surface_raised 56-61:text/raised 61-63:surface_raised 63-64:key_hint/raised 64-65:surface_raised 65-69:text/raised 69-80:surface_raised
+00 | PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running |
+   0-1:surface_raised 1-13:accent/raised 13-15:surface_raised 15-33:text_muted/raised 33-51:surface_raised 51-57:badge 57-59:surface_raised 59-79:warning/raised 79-80:surface_raised
+01 | ▶1 Status  2 Scan  3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Settings  8 Logs  |
+   0-1:surface_raised 1-2:selection 2-3:accent/selection 3-10:selection 10-12:surface_raised 12-13:key_hint/raised 13-14:surface_raised 14-18:text/raised 18-20:surface_raised 20-21:key_hint/raised 21-22:surface_raised 22-32:text/raised 32-34:surface_raised 34-35:key_hint/raised 35-36:surface_raised 36-41:text/raised 41-43:surface_raised 43-44:key_hint/raised 44-45:surface_raised 45-50:text/raised 50-52:surface_raised 52-53:key_hint/raised 53-54:surface_raised 54-58:text/raised 58-60:surface_raised 60-61:key_hint/raised 61-62:surface_raised 62-70:text/raised 70-72:surface_raised 72-73:key_hint/raised 73-74:surface_raised 74-78:text/raised 78-80:surface_raised
 02 |┌ Status ──────────────────────────────────────────────────────────────────────┐|
    0-2:border 2-8:accent 8-80:border
 03 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
-04 |│ Not available in this build.                                                 │|
-   0-1:border 1-2:surface 2-30:text_muted 30-79:surface 79-80:border
+04 |│ NOT CHECKED                                                                  │|
+   0-1:border 1-2:surface 2-13:warning 13-79:surface 79-80:border
 05 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
-06 |│                                                                              │|
-   0-1:border 1-79:surface 79-80:border
-07 |│                                                                              │|
-   0-1:border 1-79:surface 79-80:border
+06 |│ Health                                                                       │|
+   0-1:border 1-2:surface 2-8:accent 8-79:surface 79-80:border
+07 |│   Reading the state.                                                         │|
+   0-1:border 1-4:surface 4-22:text_muted 22-79:surface 79-80:border
 08 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
-09 |│                                                                              │|
-   0-1:border 1-79:surface 79-80:border
+09 |│ Service: not running                                                         │|
+   0-1:border 1-2:surface 2-22:warning 22-79:surface 79-80:border
 10 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
 11 |│                                                                              │|
@@ -42,11 +42,11 @@ expression: dump
    0-1:border 1-79:surface 79-80:border
 19 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
-20 |│                                                                              │|
-   0-1:border 1-79:surface 79-80:border
-21 |└──────────────────────────────────────────────────────────────────────────────┘|
+20 |└──────────────────────────────────────────────────────────────────────────────┘|
    0-80:border
-22 | 1-8 Screens   [ ] Previous/next   q Quit                                       |
-   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-18:key_hint/raised 18-19:surface_raised 19-32:text_muted/raised 32-35:surface_raised 35-36:key_hint/raised 36-37:surface_raised 37-41:text_muted/raised 41-80:surface_raised
-23 | Error: Permission denied: The data directory belongs to another user; run as t…|
-   0-1:surface 1-7:error 7-8:surface 8-80:text
+21 | 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit         |
+   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-16:key_hint/raised 16-17:surface_raised 17-25:text_muted/raised 25-28:surface_raised 28-31:key_hint/raised 31-32:surface_raised 32-41:text_muted/raised 41-44:surface_raised 44-45:key_hint/raised 45-46:surface_raised 46-53:text_muted/raised 53-56:surface_raised 56-57:key_hint/raised 57-58:surface_raised 58-62:text_muted/raised 62-65:surface_raised 65-66:key_hint/raised 66-67:surface_raised 67-71:text_muted/raised 71-80:surface_raised
+22 | Error: Permission denied: The data directory belongs to another user: run      |
+   0-1:surface 1-7:error 7-8:surface 8-74:text 74-80:surface
+23 |        sd tui as its owner (uid 1000)                                          |
+   0-8:surface 8-38:text 38-80:surface

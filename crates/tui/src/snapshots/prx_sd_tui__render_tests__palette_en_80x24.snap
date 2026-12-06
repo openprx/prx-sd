@@ -1,0 +1,27 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: "text(&draw(app, *w, *h))"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+ ▶1 Status  2 Scan  3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Settings  8 Logs  
+┌ ┌ Commands ────────────────────────────────────────────────────────────────┐─┐
+│ │ : Type to filter                                                         │ │
+│ │                                                                          │ │
+│ │▶ Status                                                                1 │ │
+│ │  Scan                                                                  2 │ │
+│ │  Quarantine                                                            3 │ │
+│ │  Protection                                                            4 │ │
+│ │  Signatures                                                            5 │ │
+│ │  Network                                                               6 │ │
+│ │  Settings                                                              7 │ │
+│ │  Logs                                                                  8 │ │
+│ │  Command palette                                                       : │ │
+│ │  Previous screen                                                       [ │ │
+│ │  Next screen                                                           ] │ │
+│ │  Refresh the status                                                    r │ │
+│ │  Change the log level filter                                           l │ │
+│ │  Follow new records                                                    f │ │
+│ │  Dismiss message                                              no message │ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit

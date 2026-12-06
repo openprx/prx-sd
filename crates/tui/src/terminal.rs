@@ -4,16 +4,21 @@
 //!
 //! The panic hook is installed before the terminal is touched. It restores
 //! the terminal first and then hands the panic to the previous hook, so the
-//! message is printed on the normal screen. A watchdog thread restores the
-//! terminal and ends the process if the event loop does not finish soon after
-//! `Ctrl-C` or a terminating signal, so both work even when the loop is
-//! stuck.
+//! message is printed on the normal screen, raises the panic signal for the
+//! event loop and arms the watchdog. A watchdog thread restores the terminal
+//! and ends the process if the main path has not finished restoring soon
+//! after `Ctrl-C`, a terminating signal or a panic, so all of them work even
+//! when the loop is stuck or its own restore blocks. Entering and restoring
+//! are serialised behind one lock, and nothing re-enters once the watchdog
+//! has fired.
 
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
@@ -67,118 +72,215 @@ pub const fn usable() -> bool {
 
 type Hook = Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
 
+/// How long the watchdog waits for the terminal to be restored. A restore
+/// can block (the stdout lock is held by a write stalled on a dead SSH
+/// connection); the process ends regardless.
+const RESTORE_BOUND: Duration = Duration::from_secs(1);
+
+/// Raised by the panic hook when any thread panics while the TUI runs; the
+/// event loop waits on it and ends the TUI with exit code 1 (plan 6.8).
+#[derive(Debug, Default)]
+pub struct PanicSignal {
+    raised: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl PanicSignal {
+    /// Record a panic and wake the loop.
+    pub(crate) fn raise(&self) {
+        self.raised.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    /// Whether a panic was recorded.
+    pub(crate) fn is_raised(&self) -> bool {
+        self.raised.load(Ordering::SeqCst)
+    }
+
+    /// Wait until a panic is recorded.
+    pub(crate) async fn raised(&self) {
+        while !self.is_raised() {
+            self.notify.notified().await;
+        }
+    }
+}
+
+/// State shared by the guard, the panic hook and the watchdog.
+struct Shared {
+    ops: Arc<dyn TerminalOps>,
+    /// Whether the terminal is in TUI mode. The lock serialises entering and
+    /// restoring, so the terminal is restored exactly once and an enter can
+    /// never land after a restore by another thread.
+    active: Mutex<bool>,
+    /// The watchdog has restored the terminal and is ending the process; the
+    /// terminal is never entered again.
+    fired: AtomicBool,
+    /// The main path has finished restoring the terminal for good; the
+    /// watchdog then does nothing.
+    done: AtomicBool,
+}
+
+impl Shared {
+    /// Restore if in TUI mode, under the lock.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the terminal is restored while the lock is held"
+    )]
+    fn restore(&self) -> io::Result<()> {
+        let mut active = self.active.lock();
+        if *active {
+            *active = false;
+            self.ops.restore()
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Owns the terminal while the TUI runs.
 pub struct TerminalGuard {
-    ops: Arc<dyn TerminalOps>,
-    /// Whether the terminal is in TUI mode (shared with the panic hook and
-    /// the watchdog, so the terminal is restored exactly once).
-    active: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    panicked: Arc<PanicSignal>,
     previous_hook: Hook,
 }
 
 impl TerminalGuard {
     /// Install the panic hook, then enter TUI mode. If entering fails, what
     /// was done is undone and the hook is removed.
-    pub(crate) fn enter(ops: Arc<dyn TerminalOps>) -> io::Result<Self> {
+    ///
+    /// The hook restores the terminal (waiting at most [`RESTORE_BOUND`] for
+    /// the lock), hands the panic to the previous hook, raises the panic
+    /// signal for the loop and arms the watchdog with `on_panic`, so that a
+    /// panic in any thread ends the process even if the loop never notices.
+    pub(crate) fn enter(
+        ops: Arc<dyn TerminalOps>,
+        grace: Duration,
+        on_panic: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
         let previous_hook: Hook = Arc::from(std::panic::take_hook());
-        let active = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared {
+            ops,
+            active: Mutex::new(false),
+            fired: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        });
+        let panicked = Arc::new(PanicSignal::default());
         {
-            let ops = Arc::clone(&ops);
-            let active = Arc::clone(&active);
+            let shared = Arc::clone(&shared);
+            let panicked = Arc::clone(&panicked);
             let previous = Arc::clone(&previous_hook);
             std::panic::set_hook(Box::new(move |info| {
-                if active.swap(false, Ordering::SeqCst) {
-                    let _ = ops.restore();
+                if let Some(mut active) = shared.active.try_lock_for(RESTORE_BOUND)
+                    && *active
+                {
+                    *active = false;
+                    let _ = shared.ops.restore();
                 }
                 previous(info);
+                panicked.raise();
+                let on_panic = Arc::clone(&on_panic);
+                Watchdog {
+                    shared: Arc::clone(&shared),
+                }
+                .arm(grace, move || on_panic());
             }));
         }
         let guard = Self {
-            ops,
-            active,
+            shared,
+            panicked,
             previous_hook,
         };
         guard.resume()?;
         Ok(guard)
     }
 
-    /// Enter TUI mode again (after a suspend).
+    /// Enter TUI mode again (after a suspend). Does nothing once the
+    /// watchdog has fired: the process is ending and the terminal stays
+    /// restored.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the terminal is entered while the lock is held"
+    )]
     pub(crate) fn resume(&self) -> io::Result<()> {
-        self.active.store(true, Ordering::SeqCst);
-        if let Err(e) = self.ops.enter() {
-            self.suspend_quietly();
+        let mut active = self.shared.active.lock();
+        if self.shared.fired.load(Ordering::SeqCst) || *active {
+            return Ok(());
+        }
+        if let Err(e) = self.shared.ops.enter() {
+            let _ = self.shared.ops.restore();
             return Err(e);
         }
+        *active = true;
         Ok(())
     }
 
-    /// Leave TUI mode (before a suspend, or on exit).
+    /// Leave TUI mode (before a suspend).
     pub(crate) fn suspend(&self) -> io::Result<()> {
-        if self.active.swap(false, Ordering::SeqCst) {
-            self.ops.restore()
-        } else {
-            Ok(())
-        }
+        self.shared.restore()
     }
 
-    fn suspend_quietly(&self) {
-        if let Err(e) = self.suspend() {
-            tracing::warn!(error = %e, "terminal restore failed");
-        }
+    /// Leave TUI mode for good and tell the watchdog that the main path has
+    /// finished restoring.
+    pub(crate) fn finish(&self) -> io::Result<()> {
+        let result = self.shared.restore();
+        self.shared.done.store(true, Ordering::SeqCst);
+        result
     }
 
-    /// A handle for the `Ctrl-C` watchdog.
+    /// The panic signal raised by the hook.
+    pub(crate) fn panic_signal(&self) -> Arc<PanicSignal> {
+        Arc::clone(&self.panicked)
+    }
+
+    /// A handle for the watchdog.
     pub(crate) fn watchdog(&self) -> Watchdog {
         Watchdog {
-            ops: Arc::clone(&self.ops),
-            active: Arc::clone(&self.active),
+            shared: Arc::clone(&self.shared),
         }
     }
 }
 
-/// Restores the terminal and runs an action if the event loop has not
-/// finished in time after `Ctrl-C` or a terminating signal.
+/// Restores the terminal and runs an action if the main path has not
+/// finished restoring in time after `Ctrl-C`, a terminating signal or a
+/// panic.
 #[derive(Clone)]
 pub struct Watchdog {
-    ops: Arc<dyn TerminalOps>,
-    active: Arc<AtomicBool>,
+    shared: Arc<Shared>,
 }
 
 impl Watchdog {
-    /// Unless the guard has restored the terminal within `timeout`, restore
-    /// it and run `on_expire` (on a thread of its own, independent of the
-    /// async runtime). `on_expire` runs even when the restore blocks, after
-    /// at most `RESTORE_BOUND`.
+    /// Unless the main path has finished restoring within `timeout`, restore
+    /// the terminal and run `on_expire` (on a thread of its own, independent
+    /// of the async runtime). The decision rests on the "done" flag, not on
+    /// whether the terminal is still in TUI mode, so a main-path restore that
+    /// blocks does not stop the watchdog; `on_expire` runs after at most
+    /// [`RESTORE_BOUND`] more, whether or not the restore completed.
     pub(crate) fn arm(&self, timeout: Duration, on_expire: impl FnOnce() + Send + 'static) {
-        let ops = Arc::clone(&self.ops);
-        let active = Arc::clone(&self.active);
+        let shared = Arc::clone(&self.shared);
         let spawned = std::thread::Builder::new()
             .name("sd-tui-watchdog".into())
             .spawn(move || {
                 std::thread::sleep(timeout);
-                if active.swap(false, Ordering::SeqCst) {
-                    restore_bounded(ops, RESTORE_BOUND);
-                    on_expire();
+                if shared.done.load(Ordering::SeqCst) {
+                    return;
                 }
+                shared.fired.store(true, Ordering::SeqCst);
+                restore_bounded(shared, RESTORE_BOUND);
+                on_expire();
             });
         if let Err(e) = spawned {
-            tracing::warn!(error = %e, "could not start the Ctrl-C watchdog");
+            tracing::warn!(error = %e, "could not start the watchdog");
         }
     }
 }
 
-/// How long the watchdog waits for the terminal to be restored. A restore
-/// can block (the stdout lock is held by a write stalled on a dead SSH
-/// connection); the process ends regardless.
-const RESTORE_BOUND: Duration = Duration::from_secs(1);
-
 /// Restore the terminal on a thread of its own and wait at most `bound`.
-fn restore_bounded(ops: Arc<dyn TerminalOps>, bound: Duration) {
+fn restore_bounded(shared: Arc<Shared>, bound: Duration) {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("sd-tui-restore".into())
         .spawn(move || {
-            let _ = ops.restore();
+            let _ = shared.restore();
             let _ = tx.send(());
         });
     if spawned.is_ok() {
@@ -188,7 +290,9 @@ fn restore_bounded(ops: Arc<dyn TerminalOps>, bound: Duration) {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        self.suspend_quietly();
+        if let Err(e) = self.finish() {
+            tracing::warn!(error = %e, "terminal restore failed");
+        }
         // Put the previous hook back. Not while unwinding: the hook functions
         // panic on a panicking thread, and the installed hook only forwards
         // to the previous one once the terminal is restored.
@@ -204,8 +308,6 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
-
-    use parking_lot::Mutex;
 
     use super::*;
 
@@ -231,29 +333,48 @@ mod tests {
         }
     }
 
+    /// The panic action of tests: nothing (the process must not exit).
+    fn no_exit() -> Arc<dyn Fn() + Send + Sync> {
+        Arc::new(|| {})
+    }
+
+    fn shared(ops: Arc<dyn TerminalOps>, active: bool) -> Arc<Shared> {
+        Arc::new(Shared {
+            ops,
+            active: Mutex::new(active),
+            fired: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        })
+    }
+
     /// One test, because panic hooks are global to the process.
     #[test]
     fn guard_restores_on_drop_error_and_panic_before_previous_hook() {
         let rec = Arc::new(Recorder::default());
         let hook_log = Arc::clone(&rec);
         std::panic::set_hook(Box::new(move |_| hook_log.log.lock().push("previous hook")));
+        let grace = Duration::from_secs(3600);
 
         // Normal drop.
         {
-            let _guard = TerminalGuard::enter(rec.clone()).unwrap();
+            let _guard = TerminalGuard::enter(rec.clone(), grace, no_exit()).unwrap();
         }
         assert_eq!(*rec.log.lock(), ["enter", "restore"]);
         rec.log.lock().clear();
 
         // Panic while the guard is alive: restore first, then the previous
-        // hook; the drop during unwinding does not restore twice.
+        // hook, then the panic signal; the drop during unwinding does not
+        // restore twice.
         let ops = rec.clone();
+        let (tx, rx) = mpsc::channel();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = TerminalGuard::enter(ops).unwrap();
+            let guard = TerminalGuard::enter(ops, grace, no_exit()).unwrap();
+            tx.send(guard.panic_signal()).unwrap();
             std::panic::panic_any("boom");
         }));
         assert!(result.is_err());
         assert_eq!(*rec.log.lock(), ["enter", "restore", "previous hook"]);
+        assert!(rx.recv().unwrap().is_raised());
         rec.log.lock().clear();
 
         // After the guard is gone the previous hook is in place again.
@@ -263,7 +384,7 @@ mod tests {
 
         // Suspend and resume (Ctrl-Z) restore and re-enter.
         {
-            let guard = TerminalGuard::enter(rec.clone()).unwrap();
+            let guard = TerminalGuard::enter(rec.clone(), grace, no_exit()).unwrap();
             guard.suspend().unwrap();
             guard.suspend().unwrap();
             guard.resume().unwrap();
@@ -275,7 +396,7 @@ mod tests {
             fail_enter: true,
             ..Recorder::default()
         });
-        assert!(TerminalGuard::enter(failing.clone()).is_err());
+        assert!(TerminalGuard::enter(failing.clone(), grace, no_exit()).is_err());
         assert_eq!(*failing.log.lock(), ["enter", "restore"]);
         rec.log.lock().clear();
         let _ = std::panic::catch_unwind(|| std::panic::panic_any("after failure"));
@@ -288,21 +409,24 @@ mod tests {
     fn watchdog_restores_and_fires_only_when_the_loop_hangs() {
         let rec = Arc::new(Recorder::default());
         let watchdog = Watchdog {
-            ops: rec.clone(),
-            active: Arc::new(AtomicBool::new(true)),
+            shared: shared(rec.clone(), true),
         };
         let (tx, rx) = mpsc::channel();
         watchdog.arm(Duration::from_millis(10), move || tx.send(()).unwrap());
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(*rec.log.lock(), ["restore"]);
 
-        // The loop finished in time (the guard restored): nothing happens.
-        watchdog.active.store(true, Ordering::SeqCst);
+        // The main path finished restoring in time: nothing happens. 500 ms,
+        // so that a test thread descheduled on a loaded machine still marks
+        // the restore as done in time.
+        let rec = Arc::new(Recorder::default());
+        let watchdog = Watchdog {
+            shared: shared(rec.clone(), true),
+        };
         let (tx, rx) = mpsc::channel::<()>();
-        // 500 ms, so that a test thread descheduled on a loaded machine still
-        // clears the flag in time.
         watchdog.arm(Duration::from_millis(500), move || tx.send(()).unwrap());
-        watchdog.active.store(false, Ordering::SeqCst);
+        watchdog.shared.restore().unwrap();
+        watchdog.shared.done.store(true, Ordering::SeqCst);
         assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err());
         assert_eq!(*rec.log.lock(), ["restore"]);
     }
@@ -322,12 +446,76 @@ mod tests {
             }
         }
         let watchdog = Watchdog {
-            ops: Arc::new(Stuck),
-            active: Arc::new(AtomicBool::new(true)),
+            shared: shared(Arc::new(Stuck), true),
         };
         let (tx, rx) = mpsc::channel();
         watchdog.arm(Duration::from_millis(10), move || tx.send(()).unwrap());
         // A fixed deadline, independent of RESTORE_BOUND (1 s).
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    /// The main path's own restore blocks (it has already left TUI mode as
+    /// far as the flag goes and holds the lock in a stalled write): the
+    /// watchdog still fires, because it waits for "done", not for the
+    /// active flag (batch 3a audit R2-4 a).
+    #[test]
+    fn watchdog_fires_when_main_restore_blocks() {
+        struct Stuck;
+        impl TerminalOps for Stuck {
+            fn enter(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn restore(&self) -> io::Result<()> {
+                std::thread::sleep(Duration::from_secs(3600));
+                Ok(())
+            }
+        }
+        let guard = TerminalGuard {
+            shared: shared(Arc::new(Stuck), true),
+            panicked: Arc::new(PanicSignal::default()),
+            previous_hook: Arc::new(|_| {}),
+        };
+        let watchdog = guard.watchdog();
+        let main = Arc::clone(&guard.shared);
+        // The main path: the final restore, which blocks.
+        std::thread::spawn(move || {
+            let _ = main.restore();
+            main.done.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let (tx, rx) = mpsc::channel();
+        watchdog.arm(Duration::from_millis(10), move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(guard.shared.fired.load(Ordering::SeqCst));
+        assert!(!guard.shared.done.load(Ordering::SeqCst));
+        // The guard is leaked: its drop would block on the stuck restore.
+        std::mem::forget(guard);
+    }
+
+    /// A resume racing the watchdog: once the watchdog has fired (and
+    /// restored), a resume after `SIGCONT` does not enter TUI mode again
+    /// (batch 3a audit R2-4 b).
+    #[test]
+    fn resume_after_watchdog_fired_does_not_reenter() {
+        let rec = Arc::new(Recorder::default());
+        let guard = TerminalGuard {
+            shared: shared(rec.clone(), true),
+            panicked: Arc::new(PanicSignal::default()),
+            previous_hook: Arc::new(|_| {}),
+        };
+        // Ctrl-Z: restored before the stop.
+        guard.suspend().unwrap();
+        // A terminating signal had armed the watchdog; it fires while stopped.
+        let (tx, rx) = mpsc::channel();
+        guard
+            .watchdog()
+            .arm(Duration::from_millis(10), move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // SIGCONT: the resume is a no-op.
+        guard.resume().unwrap();
+        assert_eq!(*rec.log.lock(), ["restore"]);
+        assert!(!*guard.shared.active.lock());
+        drop(guard);
+        assert_eq!(*rec.log.lock(), ["restore"]);
     }
 }

@@ -1,0 +1,59 @@
+# Clippy configuration of the terminal UI crate. Clippy reads this file
+# instead of the workspace one, so it repeats every workspace setting and
+# adds the type-boundary gate (plan P002, batch 3b).
+
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 8
+too-many-lines-threshold = 150
+type-complexity-threshold = 250
+excessive-nesting-threshold = 6
+
+large-error-threshold = 128
+future-size-threshold = 16384
+too-large-for-stack = 200
+array-size-threshold = 65536
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+
+disallowed-methods = [
+    { path = "std::sync::Mutex::new", reason = "Use parking_lot::Mutex (sync) or tokio::sync::Mutex (async)" },
+    { path = "std::sync::RwLock::new", reason = "Use parking_lot::RwLock (sync) or tokio::sync::RwLock (async)" },
+    # Type-boundary gate of the terminal UI (plan P002, batch 3b): text
+    # reaches a widget only through `crates/tui/src/i18n/render.rs`, from
+    # catalogue messages and sanitised text. The targeted `expect`s are in
+    # that file (and where a `SafeText` is turned into lines or plain text).
+    { path = "ratatui_widgets::paragraph::Paragraph::new", reason = "build paragraphs with i18n::render::Painter" },
+    { path = "ratatui_widgets::block::Block::title", reason = "set titles with i18n::render::Painter::titled" },
+    { path = "ratatui_widgets::block::Block::title_top", reason = "set titles with i18n::render::Painter::titled" },
+    { path = "ratatui_widgets::block::Block::title_bottom", reason = "set titles with i18n::render::Painter::titled" },
+    { path = "ratatui_widgets::tabs::Tabs::new", reason = "text reaches widgets only through i18n::render" },
+    { path = "ratatui_widgets::list::List::new", reason = "text reaches widgets only through i18n::render" },
+    { path = "ratatui_widgets::gauge::Gauge::label", reason = "text reaches widgets only through i18n::render" },
+    { path = "ratatui_widgets::gauge::LineGauge::label", reason = "text reaches widgets only through i18n::render" },
+    { path = "ratatui_core::buffer::Buffer::set_string", reason = "text reaches the buffer only through i18n::render" },
+    { path = "ratatui_core::buffer::Buffer::set_stringn", reason = "text reaches the buffer only through i18n::render" },
+    { path = "ratatui_core::buffer::Buffer::set_line", reason = "text reaches the buffer only through i18n::render" },
+    { path = "ratatui_core::buffer::Buffer::set_span", reason = "text reaches the buffer only through i18n::render" },
+    { path = "ratatui_core::buffer::Cell::set_symbol", reason = "text reaches the buffer only through i18n::render" },
+    { path = "ratatui_core::buffer::Cell::append_symbol", reason = "text reaches the buffer only through i18n::render" },
+    { path = "ratatui_core::buffer::Cell::set_char", reason = "text reaches the buffer only through i18n::render" },
+    { path = "prx_sd_tui::sanitize::SafeText::as_display_string", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
+    { path = "prx_sd_tui::sanitize::Segment::text", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
+]
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "Use parking_lot::Mutex" },
+    { path = "std::sync::RwLock", reason = "Use parking_lot::RwLock" },
+    # Type-boundary gate of the terminal UI (see disallowed-methods).
+    { path = "ratatui_core::text::Span", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_core::text::Line", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_core::text::Text", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::table::Row", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::table::Cell", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::list::ListItem", reason = "text reaches widgets only through i18n::render::Painter" },
+]
+
+doc-valid-idents = ["LLM", "AI", "API", "PRX", "OpenPRX", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "LMDB", "PE", "ELF", "MachO", "EICAR", ".."]

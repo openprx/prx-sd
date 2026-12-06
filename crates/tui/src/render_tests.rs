@@ -2,6 +2,7 @@
 //! corpus, small terminals, colour, ASCII mode and the pseudo-locale.
 //!
 //! Every test that renders checks every cell with [`assert_no_raw_controls`].
+#![allow(clippy::disallowed_methods, reason = "tests build hostile SDK paths from the corpus")]
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -14,16 +15,71 @@ use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::tests::{fixture, sublime};
-use crate::app::{App, ServiceView, StatusKind};
+use crate::app::{App, Modal, ServiceView, StatusKind};
 use crate::i18n::catalog::SOURCES;
 use crate::i18n::sdk::error_parts;
 use crate::i18n::{Catalog, Locale, msg};
+use crate::owner::HintContext;
 use crate::sanitize::tests::hostile_safe_texts;
 use crate::sanitize::{SafeText, is_forbidden};
 use crate::screen::Screen;
 use crate::theme::tests::has_colour;
 use crate::theme::{ColorDepth, Theme, ThemeName, Token};
 use crate::{cli_commands, keys, widgets};
+
+/// The permission-hint context of the fixtures (a user-owned directory).
+fn hint() -> HintContext {
+    HintContext {
+        data_dir: SafeText::new("/home/user/.prx-sd"),
+        owner: Some(1000),
+    }
+}
+
+/// The rendered screen as text (for the tests of other modules).
+pub fn render_text(app: &App, width: u16, height: u16) -> String {
+    text(&draw(app, width, height))
+}
+
+/// A rendered screen: its text and the tokens of its cells.
+pub struct Rendered {
+    pub text: String,
+    buffer: Buffer,
+    theme: Theme,
+}
+
+impl Rendered {
+    /// Whether every non-blank cell of `needle` on the first row that
+    /// contains it is drawn in `token`'s foreground and attributes.
+    pub fn drawn_in(&self, needle: &str, token: Token) -> bool {
+        let rows = rows(&self.buffer);
+        let Some((y, row)) = rows.iter().enumerate().find(|(_, r)| r.contains(needle)) else {
+            return false;
+        };
+        let start = row.split(needle).next().unwrap_or_default().width();
+        let y = u16::try_from(y).unwrap();
+        let style = self.theme.style(token);
+        (start..start + needle.width()).all(|x| {
+            let cell = &self.buffer[(u16::try_from(x).unwrap(), y)];
+            cell.symbol().trim().is_empty()
+                || (style.fg.is_none_or(|fg| fg == cell.fg) && cell.modifier.contains(style.add_modifier))
+        })
+    }
+}
+
+/// The palette open over `app` with `query` typed.
+pub fn render_palette(app: &App, query: &str, width: u16, height: u16) -> Rendered {
+    let mut app = app.clone();
+    app.modal = Modal::Palette(crate::palette::PaletteState {
+        query: query.to_string(),
+        selected: 0,
+    });
+    let buffer = draw(&app, width, height);
+    Rendered {
+        text: text(&buffer),
+        buffer,
+        theme: app.theme,
+    }
+}
 
 fn draw(app: &App, width: u16, height: u16) -> Buffer {
     let catalog = Catalog::new();
@@ -181,11 +237,14 @@ fn shell_styles_snapshot_sublime_truecolour_256_and_16() {
         let mut app = fixture(Locale::En, theme);
         app.push_status(
             StatusKind::Error,
-            error_parts(&SdkError::PermissionDenied {
-                operation: Operation::ReadDataDir,
-                path: None,
-                hint: String::new(),
-            }),
+            error_parts(
+                &SdkError::PermissionDenied {
+                    operation: Operation::ReadDataDir,
+                    path: None,
+                    hint: String::new(),
+                },
+                &hint(),
+            ),
         );
         let buffer = draw(&app, 80, 24);
         let dump = style_dump(theme, &buffer);
@@ -206,10 +265,13 @@ fn every_screen_renders_hostile_corpus_without_raw_controls() {
             app.push_status(StatusKind::Warning, vec![crate::setup::theme_unknown_note(hostile)]);
             app.push_status(
                 StatusKind::Error,
-                error_parts(&SdkError::Refused {
-                    reason: prx_sd_sdk::Refusal::Symlink,
-                    path: Some(SdkPath::from(Path::new(&hostile.as_display_string()).to_path_buf())),
-                }),
+                error_parts(
+                    &SdkError::Refused {
+                        reason: prx_sd_sdk::Refusal::Symlink,
+                        path: Some(SdkPath::from(Path::new(&hostile.as_display_string()).to_path_buf())),
+                    },
+                    &hint(),
+                ),
             );
             for (w, h) in [(120, 40), (80, 24), (60, 16), (59, 15)] {
                 draw(&app, w, h);
@@ -301,13 +363,18 @@ fn compact_layout_below_100_columns() {
                 // The current screen is marked and named, and so are its
                 // neighbours.
                 assert!(tabs.contains(&format!("\u{25b6}{}", current.key())), "{at}");
-                for s in [current, current.previous(), current.next()] {
-                    assert!(label(s).is_some(), "{s:?} unnamed in {at}");
+                assert!(label(current).is_some(), "{current:?} unnamed in {at}");
+                // The pseudo-locale's long labels may cut the neighbours'
+                // names at 60 columns; their start stays visible.
+                for s in [current.previous(), current.next()] {
+                    let cut = locale == Locale::EnXa && tabs.contains(&format!("{} \u{27e6}", s.key()));
+                    assert!(label(s).is_some() || cut, "{s:?} unnamed in {at}");
                 }
                 // Every number is there; a hidden label shows the marker.
                 for s in Screen::ALL {
                     assert!(tabs.contains(s.key()), "{at}");
-                    if label(s).is_none() {
+                    let cut = tabs.contains(&format!("{} \u{27e6}", s.key()));
+                    if label(s).is_none() && !cut {
                         assert!(tabs.contains(&format!("{}\u{2026}", s.key())), "{s:?} in {at}");
                     }
                 }
@@ -349,9 +416,11 @@ fn current_screen_identifiable_without_colour() {
                     let mark = if ascii { ">" } else { "\u{25b6}" };
                     let at = format!("{theme:?} ascii={ascii} {width} {current:?}");
                     // The navigation rows: the tab row, or the sidebar rows 2 to 9.
-                    let nav: Vec<&String> = nav_row.map_or_else(
-                        || lines.iter().skip(2).take(8).collect(),
-                        |row| vec![lines.get(row).unwrap()],
+                    // The sidebar's rows up to its right border.
+                    let sidebar = |l: &String| l.chars().take(15).collect::<String>();
+                    let nav: Vec<String> = nav_row.map_or_else(
+                        || lines.iter().skip(2).take(8).map(sidebar).collect(),
+                        |row| vec![lines.get(row).unwrap().clone()],
                     );
                     let marked: Vec<String> = nav
                         .iter()
@@ -409,7 +478,7 @@ fn no_color_uses_no_colour_styles() {
         app.header.privilege = Privilege::Root;
         app.read_only = true;
         app.header.data_dir = SafeText::new("/x\u{1b}y");
-        app.push_status(StatusKind::Error, error_parts(&SdkError::Cancelled));
+        app.push_status(StatusKind::Error, error_parts(&SdkError::Cancelled, &hint()));
         let buffer = draw(&app, 120, 40);
         let mut attributes = Modifier::empty();
         for cell in buffer.content() {
@@ -431,12 +500,14 @@ fn ascii_mode_uses_ascii_borders() {
     app.ascii = true;
     app.header.data_dir = SafeText::new(&format!("/{}/file.bin", "d".repeat(200)));
     let shown = text(&draw(&app, 120, 40));
-    for c in shown.chars() {
-        assert!(
-            !('\u{2500}'..='\u{257f}').contains(&c),
-            "box drawing {c:?} in ASCII mode"
-        );
-        assert_ne!(c, '\u{2026}');
+    for (y, line) in shown.lines().enumerate() {
+        for c in line.chars() {
+            assert!(
+                !('\u{2500}'..='\u{257f}').contains(&c),
+                "box drawing {c:?} in ASCII mode"
+            );
+            assert_ne!(c, '\u{2026}', "row {y}: {line}");
+        }
     }
     assert!(
         shown.contains('+') && shown.contains('|') && shown.contains('~'),
@@ -489,6 +560,26 @@ fn ascii_allowlist() -> Vec<String> {
 #[test]
 fn pseudo_locale_shows_no_untranslated_text() {
     let allow = ascii_allowlist();
+    // Data of the Status fixtures (paths, threat names, size units), never
+    // translated; a truncated word is a part of one of them.
+    let data = [
+        "home",
+        "user",
+        "prx",
+        "Downloads",
+        "invoice",
+        "pdf",
+        "exe",
+        "Trojan",
+        "GenericKD",
+        "Suspicious",
+        "Miner",
+        "scripts",
+        "miner",
+        "sh",
+        "MiB",
+        "cli",
+    ];
     let mut states = Vec::new();
     for screen in Screen::ALL {
         let mut app = fixture(Locale::EnXa, sublime());
@@ -507,17 +598,38 @@ fn pseudo_locale_shows_no_untranslated_text() {
         app.header.service = ServiceView::Failed;
         app.push_status(
             StatusKind::Error,
-            error_parts(&SdkError::Refused {
-                reason: prx_sd_sdk::Refusal::Symlink,
-                path: Some(SdkPath::from(
-                    Path::new("/\u{436}/\u{436}-1.\u{436}\u{436}").to_path_buf(),
-                )),
-            }),
+            error_parts(
+                &SdkError::Refused {
+                    reason: prx_sd_sdk::Refusal::Symlink,
+                    path: Some(SdkPath::from(
+                        Path::new("/\u{436}/\u{436}-1.\u{436}\u{436}").to_path_buf(),
+                    )),
+                },
+                &hint(),
+            ),
         );
         states.push(app.clone());
         app.header.service = ServiceView::Known(ServiceState::Running { pid: 42, since: None });
         app.header.privilege = Privilege::Unknown;
         states.push(app);
+    }
+    // The views of batch 3b: Status in every state, Help (scrolled through)
+    // and the palette (with CLI-only entries).
+    for state in ["protected", "attention", "at_risk"] {
+        states.push(status_app(Locale::EnXa, sublime(), state));
+    }
+    for offset in [0, 15, 30, 45] {
+        let mut help = fixture(Locale::EnXa, sublime());
+        help.modal = Modal::Help { offset };
+        states.push(help);
+    }
+    for query in ["", "cli"] {
+        let mut palette = fixture(Locale::EnXa, sublime());
+        palette.modal = Modal::Palette(crate::palette::PaletteState {
+            query: query.into(),
+            selected: 0,
+        });
+        states.push(palette);
     }
     for app in &states {
         for (w, h) in [(80, 24), (120, 40), (60, 16), (59, 15)] {
@@ -529,7 +641,7 @@ fn pseudo_locale_shows_no_untranslated_text() {
                         continue;
                     }
                     assert!(
-                        run.len() < 2 || allow.contains(&run),
+                        run.len() < 2 || allow.contains(&run) || data.iter().any(|d| d.contains(run.as_str())),
                         "untranslated {run:?} in row {y} at {w}x{h}: {row}"
                     );
                     run.clear();
@@ -581,8 +693,8 @@ fn pseudo_locale_markers_have_width_one() {
     assert!(seen > 50);
     // 40 percent longer, rounded up, plus the two markers.
     let catalog = Catalog::new();
-    let en = catalog.plain(Locale::En, &msg::common_hint_quit());
-    let xa = catalog.plain(Locale::EnXa, &msg::common_hint_quit());
+    let en = catalog.plain(Locale::En, &msg::common_button_quit());
+    let xa = catalog.plain(Locale::EnXa, &msg::common_button_quit());
     assert_eq!(
         xa.chars().count(),
         en.chars().count() + (en.chars().count() * 2).div_ceil(5) + 2
@@ -661,7 +773,7 @@ fn text_tokens_meet_contrast_targets() {
                 busy.read_only = true;
                 busy.header.privilege = Privilege::Root;
                 busy.header.data_dir = SafeText::new("/x\u{1b}y");
-                busy.push_status(StatusKind::Error, error_parts(&SdkError::Cancelled));
+                busy.push_status(StatusKind::Error, error_parts(&SdkError::Cancelled, &hint()));
                 states.push((busy.clone(), 120, 40));
                 busy.push_status(StatusKind::Warning, vec![msg::common_badge_read_only()]);
                 states.push((busy.clone(), 80, 24));
@@ -732,7 +844,7 @@ fn header_keeps_data_directory_before_service_text() {
         app.header.service = ServiceView::Failed;
         let header = rows(&draw(&app, 60, 16)).first().unwrap().clone();
         assert!(header.contains(".prx-sd"), "{locale:?}: {header}");
-        let service = Catalog::new().plain(locale, &app.service_msg());
+        let service = Catalog::new().plain(locale, &app.service_msg().0);
         // Either everything fits, or the service text gave way first.
         if !header.contains("/home/user/.prx-sd") {
             assert!(!header.contains(&service), "{locale:?}: {header}");
@@ -743,5 +855,257 @@ fn header_keeps_data_directory_before_service_text() {
             "{locale:?}: {wide}"
         );
         insta::assert_snapshot!(format!("header_60x16_root_read_only_{}", locale.tag()), header);
+    }
+}
+
+/// The Status screen in one of its three overall states, with a fixed
+/// clock so that ages are stable.
+fn status_app(locale: Locale, theme: Theme, state: &str) -> App {
+    use crate::screens::status::tests::{dashboard, threat};
+    let mut app = fixture(locale, theme);
+    app.status_screen.loaded_at = Some("2026-12-04T12:00:00Z".parse().unwrap());
+    app.status_screen.capabilities = Some(
+        serde_json::from_value(serde_json::json!({
+            "privilege": {"type": "user", "uid": 1000},
+            "data_dir_writable": true,
+            "quarantine_readable": true,
+            "hosts_file_writable": false
+        }))
+        .unwrap(),
+    );
+    let threats = [
+        threat("/home/user/Downloads/invoice.pdf.exe", "Trojan.GenericKD", "malicious"),
+        threat("/home/user/scripts/miner.sh", "Suspicious.Miner", "suspicious"),
+    ]
+    .join(",");
+    let (health, threats) = match state {
+        "protected" => {
+            app.header.service = ServiceView::Known(ServiceState::Running { pid: 4242, since: None });
+            (String::new(), String::new())
+        }
+        "attention" => (r#"{"type": "service_not_detected"}"#.to_string(), threats),
+        _ => (
+            r#"{"type": "signatures_never_updated"}, {"type": "no_yara_rules"}, {"type": "data_dir_not_writable"}"#
+                .to_string(),
+            threats,
+        ),
+    };
+    app.status_screen.dashboard = crate::app::Load::Loaded(dashboard(&health, &threats));
+    app
+}
+
+/// Records of every level in the Logs ring buffer, one with escapes.
+fn logs_app(locale: Locale) -> App {
+    use crate::log::{LogLevel, LogRecord};
+    let mut app = fixture(locale, sublime());
+    app.screen = Screen::Logs;
+    let records = [
+        (LogLevel::Info, "sd_tui", "terminal UI started"),
+        (
+            LogLevel::Warn,
+            "sd_tui::status",
+            "tui.json ignored: it is a symbolic link",
+        ),
+        (LogLevel::Error, "prx_sd_sdk", "dashboard failed: permission denied"),
+        (LogLevel::Info, "sd_tui", "name with \u{1b}]0;title\u{7} escapes"),
+    ];
+    for (i, (level, target, message)) in records.into_iter().enumerate() {
+        app.logs.buffer.push(LogRecord {
+            time: SafeText::new(&format!("12:00:0{i}")),
+            level,
+            target: SafeText::new(target),
+            message: SafeText::new(message),
+        });
+    }
+    app
+}
+
+/// The views of batch 3b in `en` at 80x24 and 120x40, and in `zh-CN` and
+/// `en-XA` at 80x24: Status in each overall state, Logs, Help and the
+/// command palette.
+#[test]
+fn batch_3b_view_snapshots() {
+    let states = ["protected", "attention", "at_risk"];
+    for (locale, sizes) in [
+        (Locale::En, &[(80u16, 24u16), (120, 40)][..]),
+        (Locale::ZhCn, &[(80, 24)][..]),
+        (Locale::EnXa, &[(80, 24)][..]),
+    ] {
+        let tag = locale.tag().replace('-', "_").to_lowercase();
+        let mut views: Vec<(String, App)> = states
+            .iter()
+            .map(|s| (format!("status_{s}"), status_app(locale, sublime(), s)))
+            .collect();
+        views.push(("logs".into(), logs_app(locale)));
+        let mut help = fixture(locale, sublime());
+        help.modal = Modal::Help { offset: 0 };
+        views.push(("help".into(), help));
+        let mut palette = fixture(locale, sublime());
+        palette.modal = Modal::Palette(crate::palette::PaletteState::default());
+        views.push(("palette".into(), palette));
+        for (name, app) in &views {
+            for (w, h) in sizes {
+                insta::assert_snapshot!(format!("{name}_{tag}_{w}x{h}"), text(&draw(app, *w, *h)));
+            }
+        }
+    }
+    // The overall verdict word differs per state.
+    let first = |s| {
+        rows(&draw(&status_app(Locale::En, sublime(), s), 80, 24))
+            .get(4)
+            .cloned()
+            .unwrap()
+    };
+    assert!(first("protected").contains("PROTECTED"));
+    assert!(first("attention").contains("ATTENTION NEEDED"));
+    assert!(first("at_risk").contains("AT RISK"));
+}
+
+/// The Status screen's styles in `sublime` at truecolour.
+#[test]
+fn status_styles_snapshot_sublime() {
+    let theme = sublime();
+    let app = status_app(Locale::En, theme, "at_risk");
+    let dump = style_dump(theme, &draw(&app, 100, 30));
+    assert!(!dump.contains(":?"), "unmapped style:\n{dump}");
+    insta::assert_snapshot!("status_styles_sublime_truecolour", dump);
+}
+
+/// The two start-up warnings of batch 3a UI review R2-P1-1 (a data
+/// directory that is not set up under `--read-only`, and a `tui.json` that
+/// is a symbolic link) with a 40-cell path, at 80x24 and 60x16, in every
+/// locale: the reason stays visible and the path is shortened in the
+/// middle, never the reason.
+#[test]
+fn startup_warnings_keep_reason_visible() {
+    let path = "/srv/prx-sd/tenants/customer-0042/data12";
+    assert_eq!(path.width(), 40);
+    let catalog = Catalog::new();
+    for locale in Locale::ALL {
+        let tag = locale.tag().replace('-', "_").to_lowercase();
+        let mut absent = fixture(locale, sublime());
+        absent.read_only = true;
+        absent.status_screen.gate = Some(crate::owner::Gate::ReadOnly);
+        absent.header.data_dir = SafeText::new(path);
+        let note = msg::common_data_dir_not_initialised(&SafeText::new(cli_commands::READ_ONLY_FLAG));
+        absent.status_screen.conditions.push(note.clone());
+        absent.push_status(StatusKind::Warning, vec![note]);
+        let mut symlink = fixture(locale, sublime());
+        symlink.header.data_dir = SafeText::new(path);
+        symlink.push_status(
+            StatusKind::Warning,
+            vec![crate::setup::prefs_note(&crate::prefs::PrefsError {
+                path: Path::new(path).join(crate::prefs::FILE_NAME),
+                problem: crate::prefs::PrefsProblem::Symlink,
+            })],
+        );
+        for (name, app) in [("absent_dir", &absent), ("tui_json_symlink", &symlink)] {
+            for (w, h) in [(80u16, 24u16), (60, 16)] {
+                let shown = text(&draw(app, w, h));
+                // The reason's first words are on screen.
+                let reason = catalog.plain(locale, &app.status.current().unwrap().parts.first().unwrap().clone());
+                let head: String = reason.chars().take(6).collect();
+                assert!(shown.contains(&head), "{name} {locale:?} {w}x{h}: {head:?}\n{shown}");
+                insta::assert_snapshot!(format!("warning_{name}_{tag}_{w}x{h}"), shown);
+            }
+        }
+    }
+}
+
+/// The bytes the real back end writes for the hostile corpus, through the
+/// SGR rewriter, contain only the escape sequences the TUI itself emits:
+/// CSI with the finals `m`, `H`, `J`, `K`, `h` and `l` (and the private
+/// `?` modes), no BEL, no C1 control, no bidirectional control, and no
+/// 256-colour form for the 16 base colours.
+#[test]
+fn hostile_corpus_bytes_contain_only_expected_csi() {
+    use ratatui::backend::CrosstermBackend;
+
+    use crate::sgr::SgrWriter;
+
+    /// The bytes written, shared with the test.
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl std::io::Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let catalog = Catalog::new();
+    for depth in [ColorDepth::Ansi16, ColorDepth::Ansi256, ColorDepth::TrueColor] {
+        let theme = Theme::new(ThemeName::Sublime, depth, false);
+        let out = Shared::default();
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(SgrWriter::new(out.clone())),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 30)),
+            },
+        )
+        .unwrap();
+        for hostile in &hostile_safe_texts() {
+            for screen in [Screen::Status, Screen::Logs, Screen::Quarantine] {
+                let mut app = status_app(Locale::En, theme, "at_risk");
+                app.screen = screen;
+                app.header.data_dir = hostile.clone();
+                app.push_status(
+                    StatusKind::Error,
+                    error_parts(
+                        &SdkError::Refused {
+                            reason: prx_sd_sdk::Refusal::Symlink,
+                            path: Some(SdkPath::from(Path::new(&hostile.as_display_string()).to_path_buf())),
+                        },
+                        &hint(),
+                    ),
+                );
+                terminal.draw(|frame| widgets::render(&app, &catalog, frame)).unwrap();
+            }
+        }
+        let bytes = out.0.lock().clone();
+        assert_ne!(bytes, [] as [u8; 0]);
+        let text = String::from_utf8(bytes).unwrap();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            assert!(c != '\u{7}', "BEL in output");
+            assert!(!('\u{80}'..='\u{9f}').contains(&c), "C1 U+{:04X}", u32::from(c));
+            assert!(
+                !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'),
+                "bidi U+{:04X}",
+                u32::from(c)
+            );
+            if c != '\u{1b}' {
+                assert!(
+                    !c.is_control() || c == '\n' || c == '\r',
+                    "control U+{:04X}",
+                    u32::from(c)
+                );
+                continue;
+            }
+            assert_eq!(chars.next(), Some('['), "escape that is not CSI");
+            let mut params = String::new();
+            let final_byte = loop {
+                let next = chars.next().unwrap();
+                if ('\u{40}'..='\u{7e}').contains(&next) {
+                    break next;
+                }
+                params.push(next);
+            };
+            assert!(
+                matches!(final_byte, 'm' | 'H' | 'J' | 'K' | 'h' | 'l'),
+                "CSI {params:?} {final_byte:?}"
+            );
+            if final_byte == 'm' && depth == ColorDepth::Ansi16 {
+                for n in 0..16 {
+                    assert!(
+                        !params.contains(&format!("38;5;{n};")) && !params.ends_with(&format!("38;5;{n}")),
+                        "256-colour form of base colour {n}: {params}"
+                    );
+                }
+            }
+        }
     }
 }

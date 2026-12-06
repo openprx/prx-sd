@@ -1,8 +1,10 @@
 ## 页眉
 
 common-header-title = { $product } { $version }
-common-header-service-checking = 服务：正在检查…
+common-header-service-checking = 服务：检查中…
 common-header-service-unknown = 服务：未知
+common-header-service-unverified = 服务：未验证（PID { $pid }）
+common-job-progress = { $percent }%
 common-badge-read-only = 只读
 
 ## 导航
@@ -12,43 +14,59 @@ common-screen-status-short = 状态
 common-screen-scan = 扫描
 common-screen-scan-short = 扫描
 common-screen-quarantine = 隔离区
-common-screen-quarantine-short = 隔离
+common-screen-quarantine-short = 隔离区
 common-screen-protection = 防护
 common-screen-protection-short = 防护
-common-screen-signatures = 签名
-common-screen-signatures-short = 签名
+common-screen-signatures = 特征库
+common-screen-signatures-short = 特征库
 common-screen-network = 网络
 common-screen-network-short = 网络
 common-screen-settings = 设置
 common-screen-settings-short = 设置
 common-screen-logs = 日志
 common-screen-logs-short = 日志
-common-not-available = 此版本中尚不可用。
+common-not-available = 此版本暂未提供此功能；请使用 { $command }。
 
 ## 页脚
 
-common-hint-screens = 切换页面
-common-hint-switch = 上一页/下一页
-common-hint-quit = 退出
 common-status-error-label = 错误：
 common-status-warning-label = 警告：
+common-status-info-label = 提示：
+common-status-more = +{ $count }
+common-hint-reason = （{ $reason }）
+common-list-separator = { "、" }
 common-gap = { "" }
 common-detail-joiner = { "：" }
 
 ## 状态栏提示
 
-common-theme-unknown = 未知主题“{ $name }”，已使用 { $fallback }（可选：{ $choices }）。
-common-lang-unknown = 语言“{ $tag }”不可用，已使用英语（可选：{ $choices }）。
-common-prefs-corrupt = 已忽略 { $path }（{ $details }）。
-common-prefs-symlink = 已忽略 { $path }：它是符号链接，不会跟随。
-common-prefs-not-regular = 已忽略 { $path }：它不是普通文件。
-common-prefs-too-large = 已忽略 { $path }：文件大于 { $max_kib } KiB。
-common-data-dir-not-initialised = 数据目录 { $path } 不存在或尚未初始化；使用 { $flag } 时不会创建任何内容。
+common-theme-unknown = 未知主题“{ $name }”，已改用 { $fallback }（可选：{ $choices }）。
+common-lang-unknown = 语言“{ $tag }”不可用，已改用英语（可选：{ $choices }）。
+common-prefs-unreadable = 无法读取 tui.json，已忽略（详情见日志）：{ $path }
+common-prefs-json-invalid = tui.json 不是有效的 JSON（第 { $line } 行第 { $column } 列），已忽略：{ $path }
+common-prefs-json-eof = tui.json 文件内容不完整（第 { $line } 行第 { $column } 列），已忽略：{ $path }
+common-prefs-bad-value = tui.json 中 { $key } 的值无效，已忽略：{ $path }
+common-prefs-symlink = tui.json 是符号链接，为安全起见未读取：{ $path }
+common-prefs-not-regular = tui.json 不是常规文件，已忽略：{ $path }
+common-prefs-too-large = tui.json 大于 { $max_kib } KiB，已忽略：{ $path }
+common-data-dir-not-initialised = 数据目录尚未初始化；使用 { $flag } 时不会创建任何内容。
+common-root-guard-skipped = 数据目录属于 uid { $uid }；以 root 身份运行时已跳过初始化。请以该用户身份运行 { $command }。
+common-no-color-theme-locked = 已设置 NO_COLOR：使用无颜色主题。
+common-system-data-dir = 系统服务使用 { $dir }；如需查看，请运行 { $command }。
 common-suspend-unavailable = 此处无法挂起（{ $key }）：没有可恢复本程序的 shell 作业控制。按 { $quit } 退出。
 
 ## 整屏消息
 
-common-too-small = 终端窗口太小（{ $width }x{ $height }），至少需要 { $min_width }x{ $min_height }。请调整窗口大小，或使用命令行 { $command }。
+common-too-small = 终端窗口太小（{ $width }x{ $height }），至少需要 { $min_width }x{ $min_height }。请调整窗口大小，或改用命令行：{ $command }。按 { $quit } 退出。
+
+## 确认对话框
+
+common-confirm-quit-title = 退出？
+common-confirm-job-running = 正在运行。退出将停止该任务。
+common-confirm-job-running-progress = 正在运行（{ $percent }%）。退出将停止该任务。
+common-confirm-keys = { $yes } 退出 · { $no } 或 { $esc } 取消 · Tab 切换
+common-button-cancel = 取消
+common-button-quit = 退出
 
 ## 在普通屏幕上输出的拒绝与错误
 
@@ -62,4 +80,4 @@ common-error-terminal = 终端错误：{ $details }
 
 common-verdict-malicious = 恶意
 common-verdict-suspicious = 可疑
-common-verdict-clean = 安全
+common-verdict-clean = 无威胁

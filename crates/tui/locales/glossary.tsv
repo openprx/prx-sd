@@ -2,6 +2,8 @@
 # Extracted from gui/src/i18n/<locale>.ts at commit 193f3a7; an empty cell means
 # the GUI catalogue had no entry. zh-CN comes from the GUI's zh catalogue, checked
 # against docs/zh/. Reference only: nothing reads this file at build or run time.
+# zh-CN owner decisions (batch 3b): 特征库 for signatures (签名 means a digital
+# signature), 无威胁 for clean, 上一个/下一个 for screen switching.
 term	en	zh-CN	ja	ru	ka	ko	fr	es	de
 scan	Scan	扫描	スキャン	Сканирование	სკანირება				
 quarantine	Quarantine	隔离区	隔離	Карантин	კარანტინი				
@@ -13,10 +15,10 @@ threat	Threat	威胁	脅威	Угроза	საფრთხე	위협	Menace	Ame
 threat-name	Threat Name	威胁名称	脅威名	Название угрозы	საფრთხის სახელი				
 malicious	Malicious	恶意	悪意あり	Вредоносно	მავნე				
 suspicious	Suspicious	可疑	疑わしい	Подозрительно	საეჭვო				
-clean	Clean	安全	安全	Чисто	სუფთა				
-signature-database	Signature Database	签名数据库	署名データベース	База сигнатур	ხელმოწერების ბაზა				
-signature-version	Signature Version	签名版本	シグネチャバージョン	Версия сигнатур	ხელმოწერის ვერსია	시그니처 버전	Version des signatures	Versión de firmas	Signaturversion
-hash-signatures	Hash Signatures	哈希签名	ハッシュ署名	Хеш-сигнатуры	ჰეშ ხელმოწერები				
+clean	Clean	无威胁	安全	Чисто	სუფთა				
+signature-database	Signature Database	特征库	署名データベース	База сигнатур	ხელმოწერების ბაზა				
+signature-version	Signature Version	特征库版本	シグネチャバージョン	Версия сигнатур	ხელმოწერის ვერსია	시그니처 버전	Version des signatures	Versión de firmas	Signaturversion
+hash-signatures	Hash Signatures	哈希特征	ハッシュ署名	Хеш-сигнатуры	ჰეშ ხელმოწერები				
 yara-rules	YARA Rules	YARA 规则	YARAルール	Правила YARA	YARA წესები				
 engine-version	Engine Version	引擎版本	エンジンバージョン	Версия движка	ძრავის ვერსია	엔진 버전	Version du moteur	Versión del motor	Engine-Version
 last-update	Last Update	上次更新	最終更新	Последнее обновление	ბოლო განახლება				
@@ -43,3 +45,7 @@ theme	Theme	主题	テーマ	Тема	თემა
 confirm	Confirm	确认	確認	Подтвердить	დადასტურება				
 cancel	Cancel	取消	キャンセル	Отмена	გაუქმება				
 error	Error	错误	エラー	Ошибка	შეცდომა				
+signatures	Signatures	特征库							
+previous-next	Previous/next	上一个/下一个							
+command-palette	Command palette	命令面板							
+read-only	Read-only	只读							

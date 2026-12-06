@@ -13,6 +13,8 @@ use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::sanitize_tables::FORBIDDEN;
+
 /// Truncation marker in Unicode mode.
 const ELLIPSIS: &str = "\u{2026}";
 /// Truncation marker in ASCII mode.
@@ -66,6 +68,14 @@ impl Marker {
         }
     }
 
+    /// The text cursor of an input, one cell wide in every terminal (block
+    /// elements are East Asian ambiguous width, so `_` in both modes).
+    pub(crate) const fn cursor(self) -> &'static str {
+        match self {
+            Self::Unicode | Self::Ascii => "_",
+        }
+    }
+
     /// The mark of the current item (`▶` or `>`), one cell wide.
     pub(crate) const fn current(self) -> &'static str {
         match self {
@@ -75,31 +85,38 @@ impl Marker {
     }
 }
 
-/// Whether `c` must never reach the terminal raw (plan section 6.7).
-pub const fn is_forbidden(c: char) -> bool {
-    matches!(
-        c,
-        // C0 controls (including TAB, LF, CR, ESC), DEL, C1 controls.
-        '\u{0}'..='\u{1f}'
-            | '\u{7f}'..='\u{9f}'
-            // Bidi controls.
-            | '\u{61c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            // Invisible format characters.
-            | '\u{ad}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200d}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            // Tag characters.
-            | '\u{e0000}'..='\u{e007f}'
-    )
+/// Raw input from an unbounded source (log records, SDK free text, error
+/// and status messages) is cut to this many bytes before it is sanitised
+/// (plan 6.7, bounds).
+pub const MAX_RAW_BYTES: usize = 4096;
+/// Combining marks kept per grapheme cluster: every code point after the
+/// cluster's first counts (plan 6.7, bounds).
+pub const MAX_MARKS: usize = 16;
+/// Visible marker, in the `escape` style, for the combining marks dropped
+/// from one cluster. ASCII, so it reads the same in ASCII mode.
+const MARKS_ELIDED: &str = "+...";
+/// Visible marker, in the `escape` style, for raw input cut at
+/// [`MAX_RAW_BYTES`].
+const RAW_CUT: &str = "...";
+
+/// Whether `c` must never reach the terminal raw (plan section 6.7, as
+/// amended): general category Cc, Cf, Co, Cs and Cn, every
+/// `Default_Ignorable_Code_Point`, every noncharacter, U+2028, U+2029, U+2800
+/// and U+FFFC. The table is generated from one copy of the Unicode Character
+/// Database (`sanitize_tables.rs`).
+pub fn is_forbidden(c: char) -> bool {
+    let code = u32::from(c);
+    FORBIDDEN
+        .binary_search_by(|&(lo, hi)| {
+            if hi < code {
+                std::cmp::Ordering::Less
+            } else if lo > code {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 /// The visible escape for a forbidden code point.
@@ -125,6 +142,22 @@ impl SafeText {
     pub fn new(raw: &str) -> Self {
         let mut out = Self::default();
         out.push_str(raw);
+        out
+    }
+
+    /// Sanitise text from an unbounded source: the raw input is cut to
+    /// [`MAX_RAW_BYTES`] (at a character boundary) before it is sanitised,
+    /// and the cut is shown by a visible marker.
+    pub fn new_capped(raw: &str) -> Self {
+        if raw.len() <= MAX_RAW_BYTES {
+            return Self::new(raw);
+        }
+        let mut end = MAX_RAW_BYTES;
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut out = Self::new(raw.get(..end).unwrap_or_default());
+        out.push_escape(RAW_CUT.to_string());
         out
     }
 
@@ -159,7 +192,53 @@ impl SafeText {
         }
     }
 
+    /// Append one unit of an already sanitised segment (the wrap helper).
+    pub(crate) fn push_unit(&mut self, text: &str, escape: bool) {
+        if escape {
+            self.push_escape(text.to_string());
+        } else {
+            self.push_plain_unchecked(text.to_string());
+        }
+    }
+
+    /// Drop spaces at the end of the last plain segment.
+    pub(crate) fn trim_end_spaces(&mut self) {
+        if let Some(last) = self.segments.last_mut()
+            && !last.escape
+        {
+            let len = last.text.trim_end_matches(' ').len();
+            last.text.truncate(len);
+            if last.text.is_empty() {
+                self.segments.pop();
+            }
+        }
+    }
+
+    /// Append sanitised plain text, keeping at most [`MAX_MARKS`] combining
+    /// marks per grapheme cluster; the rest of a cluster is replaced by one
+    /// visible marker.
     fn push_plain(&mut self, text: String) {
+        if !text.graphemes(true).any(|g| g.chars().nth(1 + MAX_MARKS).is_some()) {
+            self.push_plain_unchecked(text);
+            return;
+        }
+        let mut kept = String::new();
+        for g in text.graphemes(true) {
+            match g.char_indices().nth(1 + MAX_MARKS) {
+                Some((cut, _)) => {
+                    kept.push_str(g.get(..cut).unwrap_or_default());
+                    self.push_plain_unchecked(std::mem::take(&mut kept));
+                    self.push_escape(MARKS_ELIDED.to_string());
+                }
+                None => kept.push_str(g),
+            }
+        }
+        if !kept.is_empty() {
+            self.push_plain_unchecked(kept);
+        }
+    }
+
+    fn push_plain_unchecked(&mut self, text: String) {
         if let Some(last) = self.segments.last_mut().filter(|s| !s.escape) {
             last.text.push_str(&text);
         } else {
@@ -177,7 +256,7 @@ impl SafeText {
             if seg.escape {
                 self.push_escape(seg.text.clone());
             } else {
-                self.push_plain(seg.text.clone());
+                self.push_plain_unchecked(seg.text.clone());
             }
         }
     }
@@ -218,7 +297,7 @@ impl SafeText {
             if unit.escape {
                 out.push_escape(unit.text.to_string());
             } else {
-                out.push_plain(unit.text.to_string());
+                out.push_plain_unchecked(unit.text.to_string());
             }
         }
         out
@@ -244,8 +323,40 @@ impl SafeText {
         let budget = max.saturating_sub(mark_width);
         let mut out = Self::from_units(take_fitting(units.iter(), budget));
         if max >= mark_width {
-            out.push_plain(mark.to_string());
+            out.push_plain_unchecked(mark.to_string());
         }
+        out
+    }
+
+    /// Display width of the final path component (after the last `/` or
+    /// `\\`), without the separator.
+    pub(crate) fn last_component_width(&self) -> usize {
+        self.units()
+            .iter()
+            .rev()
+            .take_while(|u| u.escape || (u.text != "/" && u.text != "\\"))
+            .map(|u| u.width)
+            .sum()
+    }
+
+    /// Cut at the start to at most `max` cells, so that the end stays
+    /// visible (the end of a typed filter). Never splits a grapheme, an
+    /// escape or a double-width character.
+    pub(crate) fn truncate_start(&self, max: usize, marker: Marker) -> Self {
+        let units = self.units();
+        let total: usize = units.iter().map(|u| u.width).sum();
+        if total <= max {
+            return self.clone();
+        }
+        let mark = marker.text();
+        let budget = max.saturating_sub(mark.width());
+        let mut tail: Vec<&Unit<'_>> = take_fitting(units.iter().rev(), budget);
+        tail.reverse();
+        let mut out = Self::default();
+        if max >= mark.width() {
+            out.push_plain_unchecked(mark.to_string());
+        }
+        out.append(&Self::from_units(tail));
         out
     }
 
@@ -277,7 +388,7 @@ impl SafeText {
         let mut tail: Vec<&Unit<'_>> = take_fitting(units.iter().rev(), tail_budget);
         tail.reverse();
         let mut out = Self::from_units(take_fitting(units.iter(), head_budget));
-        out.push_plain(mark.to_string());
+        out.push_plain_unchecked(mark.to_string());
         out.append(&Self::from_units(tail));
         out
     }
@@ -301,6 +412,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests compare the visible text")]
 pub mod tests {
     use super::*;
 
@@ -323,14 +435,56 @@ pub mod tests {
             "fmt\u{ad}\u{180e}\u{2028}\u{2029}\u{2060}\u{feff}\u{fff9}\u{e0001}\u{e007f}",
             "\u{6587}\u{4ef6}\u{540d}-\u{6076}\u{610f}.exe",
             "e\u{301}\u{0323}combining-a\u{30a}",
+            // Invisible and blank-looking code points beyond the 3a list
+            // (batch 3a audit P2-1).
+            "cgj\u{34f}hangul\u{115f}\u{1160}\u{3164}\u{ffa0}khmer\u{17b4}\u{17b5}",
+            "fmt\u{206a}\u{206f}braille\u{2800}vs\u{fe00}\u{fe0f}\u{e0100}\u{e01ef}",
+            "music\u{1d173}\u{1d17a}shorthand\u{1bca0}\u{1bca3}egypt\u{13430}\u{1343f}",
+            "cf\u{600}\u{70f}\u{8e2}\u{110bd}pua\u{e000}\u{f0000}\u{10fffd}",
+            "nonchar\u{fdd0}\u{fffe}unassigned\u{378}obj\u{fffc}",
         ]
         .iter()
         .map(|s| s.as_bytes().to_vec())
         .collect();
         corpus.push(b"bad-\xff\xfe-utf8".to_vec());
         corpus.push("x".repeat(10_000).into_bytes());
+        // A combining-mark flood in one cluster (batch 3a audit P2-2).
+        let mut flood = String::from("a");
+        flood.push_str(&"\u{301}".repeat(262_144));
+        corpus.push(flood.into_bytes());
         corpus
     }
+
+    /// Code points named by the batch 3a audit (P2-1) that the 3a list let
+    /// through, one by one or as ranges; all must be escaped.
+    pub const AUDIT_P2_1: [(u32, u32); 26] = [
+        (0x34F, 0x34F),
+        (0x115F, 0x1160),
+        (0x3164, 0x3164),
+        (0xFFA0, 0xFFA0),
+        (0x17B4, 0x17B5),
+        (0x206A, 0x206F),
+        (0x2800, 0x2800),
+        (0xFE00, 0xFE0F),
+        (0xE_0100, 0xE_01EF),
+        (0x1_D173, 0x1_D17A),
+        (0x1_BCA0, 0x1_BCA3),
+        (0x1_3430, 0x1_343F),
+        (0x600, 0x600),
+        (0x70F, 0x70F),
+        (0x8E2, 0x8E2),
+        (0x1_10BD, 0x1_10BD),
+        (0xE000, 0xE000),
+        (0xF_0000, 0xF_FFFD),
+        (0x10_0000, 0x10_FFFD),
+        (0xFDD0, 0xFDD0),
+        (0xFFFE, 0xFFFE),
+        (0x378, 0x378),
+        (0xFFFC, 0xFFFC),
+        (0x1_FFFE, 0x1_FFFF),
+        (0x10_FFFE, 0x10_FFFF),
+        (0xFDEF, 0xFDEF),
+    ];
 
     /// The corpus as `SafeText`, through the path constructor so that the
     /// invalid UTF-8 entry keeps its bytes.
@@ -398,10 +552,102 @@ pub mod tests {
                 assert!(text.segments().get(1).unwrap().is_escape());
             }
         }
+        // The amended set (plan 6.7, batch 3a audit P2-1).
+        for (lo, hi) in AUDIT_P2_1 {
+            for code in lo..=hi {
+                let c = char::from_u32(code).unwrap();
+                assert!(is_forbidden(c), "U+{code:04X} not in the forbidden set");
+                let text = SafeText::new(&format!("a{c}b"));
+                assert_clean(&text);
+                assert!(text.segments().get(1).unwrap().is_escape(), "U+{code:04X}");
+            }
+        }
+        // Ordinary text stays: letters, CJK, Hangul syllables, combining
+        // marks, emoji without a variation selector, Hebrew letters.
+        for c in [
+            'a',
+            'Z',
+            '\u{4e2d}',
+            '\u{d55c}',
+            '\u{301}',
+            '\u{1f600}',
+            '\u{5d0}',
+            '\u{27e6}',
+            '\u{2026}',
+        ] {
+            assert!(!is_forbidden(c), "U+{:04X} escaped", u32::from(c));
+        }
         assert_eq!(SafeText::new("\u{1b}").as_display_string(), "\\x1b");
         assert_eq!(SafeText::new("\u{202e}").as_display_string(), "\\u{202e}");
         assert_eq!(SafeText::new("\u{9b}").as_display_string(), "\\u{9b}");
         assert_eq!(SafeText::new("\u{7f}").as_display_string(), "\\x7f");
+    }
+
+    /// The table is generated from one Unicode Character Database version;
+    /// this pins it, so a regenerated table is a deliberate change. It is
+    /// the version of the width table (so a newly assigned character has
+    /// both a width and a category); the grapheme rules are pinned too.
+    #[test]
+    fn sanitize_unicode_tables_version_is_pinned() {
+        assert_eq!(crate::sanitize_tables::UNICODE_VERSION, (18, 0, 0));
+        assert_eq!(unicode_width::UNICODE_VERSION, crate::sanitize_tables::UNICODE_VERSION);
+        assert_eq!(unicode_segmentation::UNICODE_VERSION, (17, 0, 0));
+        // Sorted and disjoint, so the binary search is valid.
+        for pair in FORBIDDEN.windows(2) {
+            let (a, b) = (pair.first().unwrap(), pair.get(1).unwrap());
+            assert!(a.0 <= a.1 && a.1 + 1 < b.0, "{a:X?} {b:X?}");
+        }
+    }
+
+    /// At most 16 combining marks per grapheme cluster are kept; the rest is
+    /// one visible marker in the escape style (plan 6.7, bounds).
+    #[test]
+    fn sanitize_caps_combining_marks_per_cluster() {
+        let mut flood = String::from("a");
+        flood.push_str(&"\u{301}".repeat(262_144));
+        flood.push('b');
+        let text = SafeText::new(&flood);
+        let segments = text.segments();
+        assert_eq!(
+            segments.len(),
+            3,
+            "{:?}",
+            segments.iter().map(|s| s.text().len()).collect::<Vec<_>>()
+        );
+        let first = segments.first().unwrap();
+        assert_eq!(first.text().chars().count(), 1 + MAX_MARKS);
+        assert!(segments.get(1).unwrap().is_escape());
+        assert_eq!(segments.get(1).unwrap().text(), MARKS_ELIDED);
+        assert_eq!(segments.get(2).unwrap().text(), "b");
+        assert!(text.width() <= 2 + MARKS_ELIDED.len());
+        // Sixteen marks are kept as they are.
+        let mut ok = String::from("e");
+        ok.push_str(&"\u{301}".repeat(MAX_MARKS));
+        let kept = SafeText::new(&ok);
+        assert_eq!(kept.as_display_string(), ok);
+        assert!(kept.segments().iter().all(|s| !s.is_escape()));
+    }
+
+    /// Text from an unbounded source is cut to 4 096 bytes before it is
+    /// sanitised: 1 MiB of ESC becomes at most 4 096 escapes plus the cut
+    /// marker, not a million segments.
+    #[test]
+    fn raw_text_capped_before_sanitising() {
+        let raw = "\u{1b}".repeat(1 << 20);
+        let text = SafeText::new_capped(&raw);
+        let segments = text.segments();
+        assert_eq!(segments.len(), MAX_RAW_BYTES + 1);
+        assert!(segments.iter().all(Segment::is_escape));
+        assert_eq!(segments.last().unwrap().text(), RAW_CUT);
+        // The cut never splits a character.
+        let wide = "\u{4e2d}".repeat(2000);
+        let cut = SafeText::new_capped(&wide);
+        let shown = cut.as_display_string();
+        assert!(shown.ends_with(RAW_CUT));
+        assert!(shown.trim_end_matches(RAW_CUT).chars().all(|c| c == '\u{4e2d}'));
+        assert!(shown.len() <= MAX_RAW_BYTES + RAW_CUT.len());
+        // Short text is unchanged.
+        assert_eq!(SafeText::new_capped("short"), SafeText::new("short"));
     }
 
     #[test]

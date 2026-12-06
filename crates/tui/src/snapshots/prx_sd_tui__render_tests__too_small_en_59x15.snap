@@ -8,4 +8,4 @@ expression: "text(&draw(&fixture(Locale::En, sublime()), 59, 15))"
                                                            
                                                            
  Terminal too small (59x15); need at least 60x16. Resize,  
- or use the CLI: sd status.
+ or use the CLI: sd status. q quits.

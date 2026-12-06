@@ -35,4 +35,5 @@ pub const THEME: ThemeSpec = ThemeSpec {
     escape: TokenSpec::pair(BACKGROUND, ORANGE, Attrs::NONE),
     badge_root: TokenSpec::pair(BACKGROUND, PINK, Attrs::BOLD),
     badge: TokenSpec::pair(BACKGROUND, CYAN, Attrs::NONE),
+    badge_read_only: TokenSpec::pair(BACKGROUND, (Rgb(0xE6, 0xDB, 0x74), 186), Attrs::BOLD),
 };

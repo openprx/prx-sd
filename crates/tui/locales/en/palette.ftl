@@ -1,0 +1,167 @@
+# Action registry: the titles and hints of every action, shown in the
+# footer, in Help and in the command palette. Every message is preceded by a
+# comment that says where it appears and declares each variable as
+# `$name (Number)` or `$name (Text)`.
+
+## Footer groups
+
+# Footer key hint after the keys 1-8: switch screens. One or two words.
+palette-global-screens-hint = Screens
+
+# Footer key hint after the keys [ and ]: previous or next screen.
+palette-global-switch-hint = Prev/next
+
+## Global actions
+
+# Palette and Help: open the command palette.
+palette-global-palette-title = Command palette
+
+# Footer key hint: open the command palette. One word.
+palette-global-palette-hint = Commands
+
+# Palette and Help: go to the previous screen.
+palette-global-previous-title = Previous screen
+
+# Palette and Help: go to the next screen.
+palette-global-next-title = Next screen
+
+# Palette and Help: dismiss the message in the status line.
+palette-global-dismiss-title = Dismiss message
+
+# Footer key hint: dismiss the message in the status line. One word.
+palette-global-dismiss-hint = Dismiss
+
+# Palette and Help: show the keys.
+palette-global-help-title = Help: keys and commands
+
+# Footer key hint: show Help. One word.
+palette-global-help-hint = Help
+
+# Palette and Help: leave the TUI (asks first while a job runs).
+palette-global-quit-title = Quit
+
+# Footer key hint: leave the TUI. One word.
+palette-global-quit-hint = Quit
+
+# Palette and Help: leave at once, from any input method.
+palette-global-quit-now-title = Quit now
+
+# Palette and Help: redraw the whole screen.
+palette-global-redraw-title = Redraw the screen
+
+# Palette and Help: stop the TUI and return to the shell; resume with fg.
+palette-global-suspend-title = Suspend to the shell
+
+## Screen actions
+
+# Palette and Help, Status screen: read the state again.
+palette-status-refresh-title = Refresh the status
+
+# Footer key hint, Status screen: read the state again. One word.
+palette-status-refresh-hint = Refresh
+
+# Palette and Help, Logs screen: change the lowest level shown.
+palette-logs-level-title = Change the log level filter
+
+# Footer key hint, Logs screen: change the level filter. One word.
+palette-logs-level-hint = Level
+
+# Palette and Help, Logs screen: keep the newest records in view.
+palette-logs-follow-title = Follow new records
+
+# Footer key hint, Logs screen: follow new records. One word.
+palette-logs-follow-hint = Follow
+
+## Running jobs
+
+# Palette and Help: go to the running scan.
+palette-job-scan-title = Go to the running scan
+
+# Palette and Help: go to the running signature update.
+palette-job-signature-update-title = Go to the running signature update
+
+# Palette and Help: go to the running ad-block list sync.
+palette-job-adblock-sync-title = Go to the running ad-block list sync
+
+# Palette and Help: go to the running session monitor.
+palette-job-session-monitor-title = Go to the session monitor
+
+## Why an action is not available
+
+# Reason: the TUI was started with --read-only.
+palette-reason-read-only = read-only mode
+
+# Reason: the action does not exist on this operating system.
+palette-reason-not-on-this-platform = not on this platform
+
+# Reason: there is no message to dismiss.
+palette-reason-no-message = no message
+
+# Reason: no scan is running.
+palette-reason-no-scan = no scan running
+
+# Reason: no signature update is running.
+palette-reason-no-signature-update = no signature update running
+
+# Reason: no ad-block list sync is running.
+palette-reason-no-adblock-sync = no ad-block sync running
+
+# Reason: the session monitor is not running.
+palette-reason-no-session-monitor = session monitor not running
+
+## Commands that only the CLI offers
+
+# Palette and Help: CLI only, scan the memory of running processes.
+palette-cli-scan-memory-title = Scan process memory
+
+# Palette and Help: CLI only, check for rootkits.
+palette-cli-check-rootkit-title = Check for rootkits
+
+# Palette and Help: CLI only, scan a USB device.
+palette-cli-scan-usb-title = Scan a USB device
+
+# Palette and Help: CLI only, scheduled scans.
+palette-cli-schedule-title = Scheduled scans
+
+# Palette and Help: CLI only, webhook alerts.
+palette-cli-webhook-title = Webhook alerts
+
+# Palette and Help: CLI only, email alerts.
+palette-cli-email-alert-title = Email alerts
+
+# Palette and Help: CLI only, the response policy.
+palette-cli-policy-title = Response policy
+
+# Palette and Help: CLI only, import hash lists.
+palette-cli-import-title = Import hash lists
+
+# Palette and Help: CLI only, import ClamAV databases.
+palette-cli-import-clamav-title = Import ClamAV databases
+
+# Palette and Help: CLI only, reports.
+palette-cli-report-title = Reports
+
+# Palette and Help: CLI only, the community feed.
+palette-cli-community-title = Community threat sharing
+
+# Palette and Help: CLI only, the DNS proxy.
+palette-cli-dns-proxy-title = DNS proxy
+
+# Footer status line after choosing a CLI-only entry, after its title.
+# $command (Text) the CLI command, never translated (sd report)
+palette-cli-run = run { $command } in a shell
+
+# Palette list, right side of a CLI-only entry.
+# $command (Text) the CLI command, never translated (sd report)
+palette-cli-only = CLI: { $command }
+
+## Palette frame
+
+# Palette title.
+palette-title = Commands
+
+# Palette filter line, while nothing is typed.
+palette-filter-placeholder = Type to filter
+
+# Palette list: nothing matches the filter.
+palette-no-match = No matching command

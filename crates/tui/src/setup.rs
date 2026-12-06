@@ -98,6 +98,9 @@ pub struct Setup {
     pub(crate) ascii: bool,
     /// Status-line notes: unknown theme or language, ignored `tui.json`.
     pub(crate) notes: Vec<Msg>,
+    /// `NO_COLOR` or `--no-color` forces the `plain` theme; the Status
+    /// screen says so for as long as it holds.
+    pub(crate) colour_locked: bool,
 }
 
 /// The status-line note for an unknown theme name: the name as given
@@ -117,13 +120,24 @@ pub fn lang_unknown_note(tag: &SafeText) -> Msg {
 }
 
 /// The status-line note for an ignored `tui.json`.
-fn prefs_note(err: &PrefsError) -> Msg {
+pub fn prefs_note(err: &PrefsError) -> Msg {
     let path = SafeText::from_path(&err.path);
     match &err.problem {
         PrefsProblem::Symlink => msg::common_prefs_symlink(&path),
         PrefsProblem::NotRegular => msg::common_prefs_not_regular(&path),
         PrefsProblem::TooLarge => msg::common_prefs_too_large(&path, prefs::MAX_LEN / 1024),
-        PrefsProblem::Invalid(detail) => msg::common_prefs_corrupt(&path, &SafeText::new(detail)),
+        PrefsProblem::Unreadable => msg::common_prefs_unreadable(&path),
+        PrefsProblem::Json {
+            eof: true,
+            line,
+            column,
+        } => msg::common_prefs_json_eof(*line, *column, &path),
+        PrefsProblem::Json {
+            eof: false,
+            line,
+            column,
+        } => msg::common_prefs_json_invalid(*line, *column, &path),
+        PrefsProblem::Value(key) => msg::common_prefs_bad_value(&SafeText::new(key), &path),
     }
 }
 
@@ -171,6 +185,7 @@ pub fn resolve(
         theme: Theme::new(name, depth, prefs.transparent_background),
         ascii: opts.ascii || !env.is_utf8(),
         notes,
+        colour_locked: opts.no_color || env.no_color.as_deref().is_some_and(|v| !v.is_empty()),
     }
 }
 
@@ -237,7 +252,7 @@ mod tests {
         };
         let err = PrefsError {
             path: PathBuf::from("/d/tui.json"),
-            problem: PrefsProblem::Invalid("bad".into()),
+            problem: PrefsProblem::Value("theme"),
         };
         let setup = resolve(&o, &env, None, &prefs, Some(&err));
         assert_eq!(setup.locale, Locale::En);

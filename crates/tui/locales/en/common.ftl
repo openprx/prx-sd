@@ -15,6 +15,16 @@ common-header-service-checking = Service: checking…
 # Header, right: the service state could not be read.
 common-header-service-unknown = Service: unknown
 
+# Header, right: a PID file names a running process, but the file or the
+# process could not be verified as the service's (wrong owner, writable by
+# others, or another program).
+# $pid (Number) the process ID in the PID file
+common-header-service-unverified = Service: unverified (PID { $pid })
+
+# Header, middle: progress of a running background job, after its kind.
+# $percent (Number) 0 to 100
+common-job-progress = { $percent }%
+
 # Header badge: the user started the TUI with --read-only. Upper case,
 # at most 10 cells.
 common-badge-read-only = READ-ONLY
@@ -68,7 +78,7 @@ common-screen-settings = Settings
 
 # Compact tab row (terminals narrower than 100 columns): short name of
 # screen 7, used when the full names do not fit. At most 6 cells.
-common-screen-settings-short = Setup
+common-screen-settings-short = Config
 
 # Sidebar and tab row: screen 8. At most 12 cells.
 common-screen-logs = Logs
@@ -77,25 +87,33 @@ common-screen-logs = Logs
 # screen 8, used when the full names do not fit. At most 6 cells.
 common-screen-logs-short = Logs
 
-# Body of a screen that later versions fill in.
-common-not-available = Not available in this build.
+# Body of a screen that later versions fill in, with the CLI command that
+# does the same today.
+# $command (Text) a CLI command, never translated (sd quarantine list)
+common-not-available = Not available in this build yet; use { $command }.
 
 ## Footer
-
-# Footer key hint after the keys 1-8: switch screens. One or two words.
-common-hint-screens = Screens
-
-# Footer key hint after the keys [ and ]: previous or next screen.
-common-hint-switch = Previous/next
-
-# Footer key hint after the key q: leave the TUI.
-common-hint-quit = Quit
 
 # Footer status line: label before an error message. Ends with a colon.
 common-status-error-label = Error:
 
 # Footer status line: label before a warning. Ends with a colon.
 common-status-warning-label = Warning:
+
+# Footer status line: label before a note. Ends with a colon.
+common-status-info-label = Note:
+
+# Footer status line, at the end: how many more messages are queued.
+# $count (Number) the number of further messages
+common-status-more = +{ $count }
+
+# Footer and palette: why an action is not available, after the action.
+# $reason (Text) the reason, already translated
+common-hint-reason = ({ $reason })
+
+# Separator between the items of a list of names or commands inside a
+# sentence. Keep the quotes.
+common-list-separator = { ", " }
 
 # Footer status line: space between a label and its message.
 common-gap = { " " }
@@ -117,31 +135,65 @@ common-theme-unknown = Unknown theme "{ $name }"; using { $fallback } (available
 # $choices (Text) the available language tags, never translated
 common-lang-unknown = Language "{ $tag }" is not available; using English (available: { $choices }).
 
-# Footer status line: tui.json could not be read and was ignored.
+# Footer status line: tui.json could not be read (an input/output error)
+# and was ignored.
 # $path (Text) the full path of tui.json
-# $details (Text) the parser's message, untranslated
-common-prefs-corrupt = Ignored { $path } ({ $details }).
+common-prefs-unreadable = tui.json could not be read and was ignored (details in Logs): { $path }
+
+# Footer status line: tui.json is not valid JSON and was ignored.
+# $line (Number) the line of the error
+# $column (Number) the column of the error
+# $path (Text) the full path of tui.json
+common-prefs-json-invalid = tui.json is not valid JSON (line { $line }, column { $column }) and was ignored: { $path }
+
+# Footer status line: tui.json ends too early and was ignored.
+# $line (Number) the line where it ends
+# $column (Number) the column where it ends
+# $path (Text) the full path of tui.json
+common-prefs-json-eof = tui.json ends too early (line { $line }, column { $column }) and was ignored: { $path }
+
+# Footer status line: a setting in tui.json has a wrong value; the file was
+# ignored.
+# $key (Text) the setting's name, never translated (theme)
+# $path (Text) the full path of tui.json
+common-prefs-bad-value = tui.json has an invalid value for { $key } and was ignored: { $path }
 
 # Footer status line: tui.json is a symbolic link, which is not followed, so
 # the file was ignored.
 # $path (Text) the full path of tui.json
-common-prefs-symlink = Ignored { $path }: it is a symbolic link, which is not followed.
+common-prefs-symlink = tui.json is a symbolic link, which is not followed; it was ignored: { $path }
 
 # Footer status line: tui.json is not a regular file (a directory, FIFO or
 # device), so it was ignored.
 # $path (Text) the full path of tui.json
-common-prefs-not-regular = Ignored { $path }: it is not a regular file.
+common-prefs-not-regular = tui.json is not a regular file and was ignored: { $path }
 
 # Footer status line: tui.json is too large and was ignored.
 # $path (Text) the full path of tui.json
 # $max_kib (Number) the size limit in KiB
-common-prefs-too-large = Ignored { $path }: it is larger than { $max_kib } KiB.
+common-prefs-too-large = tui.json is larger than { $max_kib } KiB and was ignored: { $path }
 
-# Footer status line, with --read-only only: the data directory does not
-# exist or has not been set up, and read-only mode creates nothing.
-# $path (Text) the data directory
+# Footer status line and Status screen, with --read-only only: the data
+# directory (shown in the header) does not exist or has not been set up,
+# and read-only mode creates nothing.
 # $flag (Text) the command-line flag, never translated (--read-only)
-common-data-dir-not-initialised = Data directory { $path } does not exist or is not set up; nothing is created with { $flag }.
+common-data-dir-not-initialised = The data directory is not set up; nothing is created with { $flag }.
+
+# Footer status line and Status screen: running as root on a data
+# directory another user owns, so the first-run set-up was skipped.
+# $uid (Number) the owner's user ID
+# $command (Text) the command to run instead, never translated (sd tui)
+common-root-guard-skipped = The data directory belongs to uid { $uid }; set-up was skipped as root. Run { $command } as that user.
+
+# Status screen: NO_COLOR or --no-color is set, so the colourless theme is
+# used and the theme cannot be changed.
+common-no-color-theme-locked = NO_COLOR is set: the colourless theme is used.
+
+# Status screen note: the system service keeps its data in another
+# directory.
+# $dir (Text) that directory, never translated (/etc/prx-sd)
+# $command (Text) the command that opens it, never translated
+common-system-data-dir = The system service uses { $dir }; to see it, run { $command }.
 
 # Footer status line: Ctrl-Z or SIGTSTP was ignored because nothing could
 # resume the program (no shell job control, for example a terminal window
@@ -159,7 +211,32 @@ common-suspend-unavailable = Suspend ({ $key }) is not available here: no shell 
 # $min_width (Number) minimum width
 # $min_height (Number) minimum height
 # $command (Text) a CLI command, never translated (sd status)
-common-too-small = Terminal too small ({ $width }x{ $height }); need at least { $min_width }x{ $min_height }. Resize, or use the CLI: { $command }.
+# $quit (Text) the quit key, never translated (q)
+common-too-small = Terminal too small ({ $width }x{ $height }); need at least { $min_width }x{ $min_height }. Resize, or use the CLI: { $command }. { $quit } quits.
+
+## Confirmation dialog
+
+# Dialog title: confirm leaving the TUI.
+common-confirm-quit-title = Quit?
+
+# Dialog body, after the job's kind: a job is running and quitting stops it.
+common-confirm-job-running = is running. Quitting stops it.
+
+# Dialog body, after the job's kind, with progress.
+# $percent (Number) 0 to 100
+common-confirm-job-running-progress = is running ({ $percent }%). Quitting stops it.
+
+# Dialog footer: the keys of the dialog.
+# $yes (Text) the confirm key, never translated (y)
+# $no (Text) the cancel key, never translated (n)
+# $esc (Text) the close key, never translated (Esc)
+common-confirm-keys = { $yes } quit · { $no } or { $esc } cancel · Tab moves
+
+# Dialog button: cancel. One word.
+common-button-cancel = Cancel
+
+# Dialog button: quit. One word.
+common-button-quit = Quit
 
 ## Refusals and errors printed on the normal screen
 

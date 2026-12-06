@@ -13,6 +13,7 @@ use prx_sd_sdk::{
 
 use super::{Msg, msg};
 use crate::cli_commands;
+use crate::owner::{HintContext, sudo_tui_command};
 use crate::sanitize::SafeText;
 
 /// A typed value with a message of its own.
@@ -26,8 +27,37 @@ fn unknown(kind: &'static str) -> Msg {
     msg::errors_unknown_value()
 }
 
-fn sudo() -> SafeText {
-    SafeText::new(cli_commands::SUDO_TUI)
+/// What to do about a permission problem in the data directory (batch 3b
+/// `sudo` rule, from the batch 3a audit R2-2): run the TUI as the
+/// directory's owner; `sudo sd tui --data-dir <dir>` only when that owner
+/// is root.
+pub fn owner_hint(ctx: &HintContext) -> Msg {
+    let tui = SafeText::new(cli_commands::TUI);
+    match ctx.owner {
+        Some(0) => msg::errors_hint_root_owned(&sudo_tui_command(&ctx.data_dir)),
+        Some(uid) => msg::errors_hint_owner(&tui, u64::from(uid)),
+        None => msg::errors_hint_owner_unknown(&tui),
+    }
+}
+
+/// The message of a permission-denied operation and, where one applies,
+/// what to do about it. `sudo` is suggested only for the hosts file.
+pub fn operation_parts(operation: Operation, ctx: &HintContext) -> Vec<Msg> {
+    match operation {
+        Operation::ModifyHostsFile => {
+            vec![msg::errors_operation_modify_hosts_file(&SafeText::new(
+                cli_commands::SUDO_TUI,
+            ))]
+        }
+        Operation::ReadDataDir => vec![msg::errors_operation_read_data_dir(), owner_hint(ctx)],
+        Operation::WriteDataDir => vec![msg::errors_operation_write_data_dir(), owner_hint(ctx)],
+        Operation::ReadQuarantine => vec![msg::errors_operation_read_quarantine(), owner_hint(ctx)],
+        Operation::WriteQuarantine => vec![msg::errors_operation_write_quarantine(), owner_hint(ctx)],
+        Operation::RestoreFile => vec![msg::errors_operation_restore_file(), owner_hint(ctx)],
+        Operation::ReadFile => vec![msg::errors_operation_read_file()],
+        Operation::WatchPath => vec![msg::errors_operation_watch_path()],
+        _ => vec![unknown("Operation")],
+    }
 }
 
 impl Localize for ErrorCode {
@@ -66,22 +96,6 @@ impl Localize for Refusal {
             Self::ArchiveEntryLink => msg::errors_refusal_archive_entry_link(),
             Self::ArchiveTooLarge => msg::errors_refusal_archive_too_large(),
             _ => unknown("Refusal"),
-        }
-    }
-}
-
-impl Localize for Operation {
-    fn msg(&self) -> Msg {
-        match self {
-            Self::ModifyHostsFile => msg::errors_operation_modify_hosts_file(&sudo()),
-            Self::ReadDataDir => msg::errors_operation_read_data_dir(&sudo()),
-            Self::WriteDataDir => msg::errors_operation_write_data_dir(&sudo()),
-            Self::ReadQuarantine => msg::errors_operation_read_quarantine(&sudo()),
-            Self::WriteQuarantine => msg::errors_operation_write_quarantine(&sudo()),
-            Self::RestoreFile => msg::errors_operation_restore_file(&sudo()),
-            Self::ReadFile => msg::errors_operation_read_file(&sudo()),
-            Self::WatchPath => msg::errors_operation_watch_path(),
-            _ => unknown("Operation"),
         }
     }
 }
@@ -186,7 +200,7 @@ impl Localize for ActionTaken {
 /// Details for the `what` identifiers of `SdkError` (stable identifiers,
 /// plan 6.10); an unknown one is shown untranslated.
 fn subject(what: &'static str, detail: &str) -> Msg {
-    let detail = SafeText::new(detail);
+    let detail = SafeText::new_capped(detail);
     match what {
         "config.json" => msg::errors_subject_config(&detail),
         "file" => msg::errors_subject_file(&detail),
@@ -199,7 +213,7 @@ fn subject(what: &'static str, detail: &str) -> Msg {
 
 /// Details for the `field` identifiers of `SdkError::InvalidInput`.
 fn invalid_field(field: &'static str, reason: &str) -> Msg {
-    let reason = SafeText::new(reason);
+    let reason = SafeText::new_capped(reason);
     match field {
         "data_dir" => msg::errors_invalid_data_dir(&reason),
         "exclude_paths" => msg::errors_invalid_exclude_paths(&reason),
@@ -214,18 +228,19 @@ fn path_detail(path: &prx_sd_sdk::SdkPath) -> Msg {
 }
 
 /// An SDK error as a headline (its code) followed by details, each its own
-/// message; the caller joins them.
-pub fn error_parts(err: &SdkError) -> Vec<Msg> {
+/// message; the caller joins them. Free text from the SDK is cut to
+/// `sanitize::MAX_RAW_BYTES` before it is sanitised.
+pub fn error_parts(err: &SdkError, ctx: &HintContext) -> Vec<Msg> {
     let mut parts = vec![err.code().msg()];
     match err {
         SdkError::InvalidInput { field, reason } => parts.push(invalid_field(field, reason)),
         SdkError::NotFound { what, id } => parts.push(subject(what, id)),
         SdkError::Ambiguous { prefix, matches, .. } => {
-            parts.push(msg::errors_ambiguous(&SafeText::new(prefix), *matches));
+            parts.push(msg::errors_ambiguous(&SafeText::new_capped(prefix), *matches));
         }
         SdkError::AlreadyExists { path } => parts.push(path_detail(path)),
         SdkError::PermissionDenied { operation, path, .. } => {
-            parts.push(operation.msg());
+            parts.extend(operation_parts(*operation, ctx));
             parts.extend(path.as_ref().map(path_detail));
         }
         SdkError::Refused { reason, path } => {
@@ -236,15 +251,15 @@ pub fn error_parts(err: &SdkError) -> Vec<Msg> {
         SdkError::Busy { job } => parts.push(job.msg()),
         SdkError::Integrity { what, expected, actual } => parts.push(msg::errors_integrity(
             &SafeText::new(what),
-            &SafeText::new(expected),
-            &SafeText::new(actual),
+            &SafeText::new_capped(expected),
+            &SafeText::new_capped(actual),
         )),
         SdkError::Corrupt { what, detail } => parts.push(subject(what, detail)),
         SdkError::Network { .. } | SdkError::Io { .. } | SdkError::Engine { .. } => {
             // Free text: "context: message", untranslated, as a log line.
-            parts.push(msg::errors_details(&SafeText::new(&err.to_string())));
+            parts.push(msg::errors_details(&SafeText::new_capped(&err.to_string())));
         }
-        _ => parts.push(msg::errors_details(&SafeText::new(&err.to_string()))),
+        _ => parts.push(msg::errors_details(&SafeText::new_capped(&err.to_string()))),
     }
     parts
 }
@@ -257,6 +272,13 @@ mod tests {
 
     use super::*;
     use crate::i18n::{Catalog, Locale, Part};
+
+    fn ctx(owner: Option<u32>) -> HintContext {
+        HintContext {
+            data_dir: SafeText::new("/srv/prx-sd"),
+            owner,
+        }
+    }
 
     /// Every variant of every SDK enum that exists in this version. The SDK
     /// enums carry no `ALL` constant yet (plan L8), so the list is by hand;
@@ -303,7 +325,7 @@ mod tests {
             Operation::ReadFile,
             Operation::WatchPath,
         ] {
-            add(format!("{v:?}"), v.msg());
+            add(format!("{v:?}"), operation_parts(v, &ctx(Some(1000))).remove(0));
         }
         for v in [
             JobKind::Scan,
@@ -457,7 +479,7 @@ mod tests {
             },
         ];
         for err in &errors {
-            let parts = error_parts(err);
+            let parts = error_parts(err, &ctx(Some(1000)));
             assert_eq!(parts.first().map(Msg::id), Some(err.code().msg().id()));
             for locale in Locale::ALL {
                 for m in &parts {
@@ -468,8 +490,63 @@ mod tests {
             }
         }
         // The hint of the SDK is never the message; the TUI's own text is.
-        let denied = error_parts(&errors[5]);
+        let denied = error_parts(&errors[5], &ctx(Some(1000)));
         let text = catalog.plain(Locale::En, denied.get(1).unwrap());
         assert!(text.contains("sudo sd tui") && !text.contains("ignored"), "{text}");
+    }
+
+    /// `sudo` appears only for the hosts file, and `sudo sd tui --data-dir`
+    /// only when root owns the data directory; otherwise the hint names the
+    /// owner. Reading a file never suggests `sudo` (batch 3b `sudo` rule).
+    #[test]
+    fn sudo_hint_only_for_root_owned_data_dir() {
+        let catalog = Catalog::new();
+        let shown = |op: &Operation, owner: Option<u32>, locale: Locale| -> String {
+            operation_parts(*op, &ctx(owner))
+                .iter()
+                .map(|m| catalog.plain(locale, m))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let data_dir_ops = [
+            Operation::ReadDataDir,
+            Operation::WriteDataDir,
+            Operation::ReadQuarantine,
+            Operation::WriteQuarantine,
+            Operation::RestoreFile,
+        ];
+        for locale in Locale::ALL {
+            for op in &data_dir_ops {
+                let root = shown(op, Some(0), locale);
+                assert!(
+                    root.contains("sudo sd tui --data-dir /srv/prx-sd"),
+                    "{op:?} {locale:?}: {root}"
+                );
+                let user = shown(op, Some(1000), locale);
+                assert!(!user.contains("sudo"), "{op:?} {locale:?}: {user}");
+                assert!(
+                    user.contains("1000") && user.contains("sd tui"),
+                    "{op:?} {locale:?}: {user}"
+                );
+                let unknown = shown(op, None, locale);
+                assert!(!unknown.contains("sudo") && unknown.contains("sd tui"), "{unknown}");
+            }
+            for owner in [Some(0), Some(1000), None] {
+                let hosts = shown(&Operation::ModifyHostsFile, owner, locale);
+                assert!(
+                    hosts.contains("sudo sd tui") && !hosts.contains("--data-dir"),
+                    "{hosts}"
+                );
+                for op in [Operation::ReadFile, Operation::WatchPath] {
+                    assert!(!shown(&op, owner, locale).contains("sudo"), "{op:?}");
+                }
+            }
+        }
+        // No message of any catalogue suggests `sudo` with another command.
+        for (_, _, text) in crate::i18n::catalog::SOURCES {
+            for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+                assert!(!line.contains("sudo"), "commands belong in arguments: {line}");
+            }
+        }
     }
 }
