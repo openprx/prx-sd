@@ -5,7 +5,7 @@
 
 use crate::manifest::PluginManifest;
 use crate::{PluginFinding, PluginInfo};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::Path;
 
 // ── wasm-runtime enabled ────────────────────────────────────────────────────
@@ -15,6 +15,9 @@ use std::path::Path;
 mod inner {
     use super::*;
     use wasmtime::*;
+    // Explicit imports win over the glob and keep `anyhow` as the error type.
+    use anyhow::Result;
+    use wasmtime::error::Context;
     use wasmtime_wasi::WasiCtxBuilder;
     use wasmtime_wasi::p1::WasiP1Ctx;
 

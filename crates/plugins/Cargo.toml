@@ -9,13 +9,16 @@ default = ["wasm-runtime"]
 wasm-runtime = ["wasmtime", "wasmtime-wasi"]
 
 [dependencies]
-wasmtime = { version = "41", optional = true }
-wasmtime-wasi = { version = "41", optional = true }
+wasmtime = { workspace = true, optional = true }
+wasmtime-wasi = { workspace = true, optional = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 walkdir = { workspace = true }
+
+[dev-dependencies]
+wasmtime = { workspace = true, features = ["wat"] }
 
 [lints]
 workspace = true

@@ -81,6 +81,10 @@ heed = "0.20"
 # YARA
 yara-x = "1.25"
 
+# WASM plugin host (same major as the wasmtime YARA-X pulls in)
+wasmtime = { version = "48.0.11", default-features = false, features = ["cranelift", "runtime", "std", "anyhow"] }
+wasmtime-wasi = { version = "48.0.11", default-features = false, features = ["p1"] }
+
 # Regex
 regex = "1"
 
