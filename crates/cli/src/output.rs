@@ -198,6 +198,30 @@ const fn is_hidden_char(c: char) -> bool {
     )
 }
 
+/// Push `c` to `out`, as an escape when it is hidden ([`is_hidden_char`]):
+/// controls below U+00A0 as `\x1b`, the others as `\u{202e}`.
+fn push_escaped(out: &mut String, c: char) {
+    use std::fmt::Write as _;
+    if is_hidden_char(c) && u32::from(c) < 0xa0 {
+        let _ = write!(out, "\\x{:02x}", u32::from(c));
+    } else if is_hidden_char(c) {
+        let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+    } else {
+        out.push(c);
+    }
+}
+
+/// A message that may carry untrusted text (an error chain naming paths)
+/// for terminal output: the hidden characters of [`is_hidden_char`] escaped
+/// as in [`untrusted_path`], without quotes.
+pub fn untrusted_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        push_escaped(&mut out, c);
+    }
+    out
+}
+
 /// An attacker-influenced path (a link target, a suggested path) for
 /// terminal output (design 14.4): wrapped in double quotes; `"` and `\`
 /// escaped with a backslash; controls below U+00A0 as `\x1b`, the other
@@ -211,13 +235,7 @@ pub fn untrusted_path(path: &std::ffi::OsStr) -> String {
             match c {
                 '"' => out.push_str("\\\""),
                 '\\' => out.push_str("\\\\"),
-                c if is_hidden_char(c) && u32::from(c) < 0xa0 => {
-                    let _ = write!(out, "\\x{:02x}", u32::from(c));
-                }
-                c if is_hidden_char(c) => {
-                    let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
-                }
-                c => out.push(c),
+                c => push_escaped(&mut out, c),
             }
         }
         for b in chunk.invalid() {

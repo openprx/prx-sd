@@ -619,6 +619,17 @@ fn quarantine_restore_to_relative_path() {
 /// Quarantine `content` through `import` and `scan --auto-quarantine` and
 /// return the entry id prefix shown by `quarantine list`.
 fn quarantine_through_scan(data_dir: &tempfile::TempDir, content: &[u8], name: &str) -> String {
+    let file = data_dir.path().join(format!("{name}.bin"));
+    quarantine_file_through_scan(data_dir, content, name, &file)
+}
+
+/// As [`quarantine_through_scan`], for the file at `file`.
+fn quarantine_file_through_scan(
+    data_dir: &tempfile::TempDir,
+    content: &[u8],
+    name: &str,
+    file: &std::path::Path,
+) -> String {
     let dd = data_dir.path().to_str().unwrap();
     let blocklist = data_dir.path().join(format!("{name}.txt"));
     fs::write(&blocklist, format!("{} {name}\n", sha256_hex(content))).unwrap();
@@ -626,8 +637,7 @@ fn quarantine_through_scan(data_dir: &tempfile::TempDir, content: &[u8], name: &
         .args(["--data-dir", dd, "import", blocklist.to_str().unwrap()])
         .assert()
         .success();
-    let file = data_dir.path().join(format!("{name}.bin"));
-    fs::write(&file, content).unwrap();
+    fs::write(file, content).unwrap();
     sd_cmd()
         .args(["--data-dir", dd, "scan", "--auto-quarantine", file.to_str().unwrap()])
         .assert()
@@ -730,6 +740,48 @@ fn quarantine_restore_overwrite_without_tty_or_yes_refuses() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Test.Exist.Three"));
+}
+
+/// 8f. The original path's parent replaced by the user's own symbolic link
+/// to another directory of theirs after the quarantine: the link is in a
+/// directory only the user can change, so the walk follows it (design 2.2
+/// rule 2) and the restore succeeds into the link's target, saying so.
+#[cfg(unix)]
+#[test]
+fn quarantine_restore_through_own_symlinked_parent_says_so() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path().to_str().unwrap();
+    let base = data_dir.path().canonicalize().unwrap();
+    let orig = base.join("orig");
+    let other = base.join("other");
+    fs::create_dir(&orig).unwrap();
+    fs::create_dir(&other).unwrap();
+    let file = orig.join("payload.bin");
+    let id = quarantine_file_through_scan(
+        &data_dir,
+        b"restore_own_symlink_parent_unique_8f1",
+        "Test.Link.One",
+        &file,
+    );
+    assert!(!file.exists(), "quarantined");
+    fs::remove_dir_all(&orig).unwrap();
+    std::os::unix::fs::symlink("other", &orig).unwrap();
+    let out = sd_cmd()
+        .args(["--data-dir", dd, "quarantine", "restore", &id])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    let written = other.join("payload.bin");
+    assert_eq!(fs::read(&written).unwrap(), b"restore_own_symlink_parent_unique_8f1");
+    assert!(
+        stdout.contains(&format!("-> \"{}\"", written.display())),
+        "the physical path is reported: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("\"{}\" leads there through a symbolic link", file.display())),
+        "the link is named: {stdout}"
+    );
 }
 
 /// 9. YARA rule detection: write a custom rule, create matching file, scan.

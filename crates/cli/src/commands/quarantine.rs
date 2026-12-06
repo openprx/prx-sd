@@ -15,6 +15,12 @@ fn open_quarantine(data_dir: &Path) -> Result<prx_sd_quarantine::Quarantine> {
     prx_sd_quarantine::Quarantine::new(vault_dir).context("failed to open quarantine vault")
 }
 
+/// A path for a prompt or a message, escaped: recorded paths come from the
+/// vault's metadata and can carry terminal controls (audit 1e-3 F-5).
+fn shown(path: &Path) -> String {
+    output::untrusted_path(path.as_os_str())
+}
+
 /// Prompt the user for a yes/no confirmation. Returns `true` for yes.
 fn confirm(prompt: &str) -> bool {
     print!("{prompt} [y/N] ");
@@ -122,26 +128,26 @@ fn next_step(denied: &RestoreDenied, options: RestoreOptions, flags: RestoreFlag
             if !flags.overwrite || options.overwrite {
                 return Next::Stop(format!(
                     "Not restored: {} already exists. Use --overwrite to replace it.",
-                    path.display()
+                    shown(path)
                 ));
             }
             if flags.yes {
                 return Next::Retry(options.overwrite(true));
             }
-            match ask.map(|ask| ask(&format!("Replace existing file {}?", path.display()))) {
+            match ask.map(|ask| ask(&format!("Replace existing file {}?", shown(path)))) {
                 Some(true) => Next::Retry(options.overwrite(true)),
                 Some(false) => aborted(),
                 None => Next::Stop(format!(
                     "Not restored: {} already exists. Replacing it needs a confirmation: run on a terminal or add \
                      --yes.",
-                    path.display()
+                    shown(path)
                 )),
             }
         }
         RestoreDenied::RootOwnedDirectory { path, confirm } => {
             let warning = format!(
                 "{} is owned by root. Restoring a file detected as malicious there can affect the whole system.",
-                path.display()
+                shown(path)
             );
             let again = options.root_owned_directory.is_some();
             if flags.allow_root_owned_directory && !again {
@@ -152,7 +158,7 @@ fn next_step(denied: &RestoreDenied, options: RestoreOptions, flags: RestoreFlag
                 Some(false) => aborted(),
                 None if again => Next::Stop(format!(
                     "Not restored: {} was replaced after the first attempt; run the command again.",
-                    path.display()
+                    shown(path)
                 )),
                 None => Next::Stop(format!(
                     "Not restored: {warning} Run on a terminal to confirm, or add --allow-root-owned-directory."
@@ -177,7 +183,7 @@ fn next_step(denied: &RestoreDenied, options: RestoreOptions, flags: RestoreFlag
                 Some(false) => aborted(),
                 None if again => Next::Stop(format!(
                     "Not restored: {} changed after the first attempt; run the command again.",
-                    path.display()
+                    shown(path)
                 )),
                 None => Next::Stop(format!(
                     "Not restored: {question} Run on a terminal to confirm, or add --allow-owner-change."
@@ -211,7 +217,7 @@ fn owner_change_question(
         OwnerChangeReason::UntrustedMount => format!(
             "{} is on a removable, FUSE or nosuid file system whose ownership cannot be trusted; anyone with access \
              to it may read the restored file. Continue?",
-            dir.display()
+            shown(dir)
         ),
     }
 }
@@ -253,13 +259,40 @@ fn refusal_message(denied: &RestoreDenied, euid: u32, dir_uid: Option<u32>) -> S
             "Not restored: the file system at {0} did not apply the owner root asked for (for example NFS with \
              root_squash). An empty directory may be left at {0}. Restore to a local file system and move the file \
              as the owner.",
-            path.display()
+            shown(path)
         ),
         RestoreDenied::TargetChanged { path } => format!(
-            "Not restored: {denied}. Check {} and try again.",
-            path.parent().unwrap_or(path).display()
+            "Not restored: the target changed while restoring (another process modified it); nothing was restored \
+             and the file is still in quarantine: {}. Check {} and try again.",
+            shown(path),
+            shown(path.parent().unwrap_or(path))
         ),
-        other => format!("Not restored: {other}"),
+        RestoreDenied::NoFileName { path } => format!("Not restored: the path has no file name: {}", shown(path)),
+        RestoreDenied::RelativePath { path } => format!("Not restored: the path is not absolute: {}", shown(path)),
+        RestoreDenied::SystemDirectory { path } => {
+            format!(
+                "Not restored: restoring to a system directory is denied: {}",
+                shown(path)
+            )
+        }
+        RestoreDenied::NotARegularFile { path } => format!(
+            "Not restored: the target exists and is not a regular file: {}",
+            shown(path)
+        ),
+        RestoreDenied::AlreadyExists { path } => format!("Not restored: {} already exists.", shown(path)),
+        RestoreDenied::UnsupportedPlatform { path } => format!(
+            "Not restored: restore is not available on this platform in this version; the file stays in the \
+             vault: {}",
+            shown(path)
+        ),
+        RestoreDenied::UnsupportedFormat { path, version } => format!(
+            "Not restored: the entry was written in metadata format {version}, which this version does not know; \
+             restore it with the version that wrote it: {}",
+            shown(path)
+        ),
+        // The remaining refusals are answered in `next_step`; anything newer
+        // is shown with its hidden characters escaped.
+        other => format!("Not restored: {}", output::untrusted_text(&other.to_string())),
     }
 }
 
@@ -275,8 +308,8 @@ fn symlink_message(
     euid: u32,
     dir_uid: Option<u32>,
 ) -> String {
-    let dir = link.parent().unwrap_or(link).display();
-    let link_shown = link.display();
+    let dir = shown(link.parent().unwrap_or(link));
+    let link_shown = shown(link);
     let points_to = target.map_or_else(String::new, |t| {
         format!(" It points to {}.", output::untrusted_path(t.as_os_str()))
     });
@@ -344,8 +377,8 @@ fn restore_error_message(err: &anyhow::Error, requested: &Path) -> Option<String
         RestoreStage::ReplaceFile { dir } => Some(format!(
             "Not restored: replacing {path} needs write access to {dir}, not only to the file. Restore to another \
              path, or as a user who can write {dir}.",
-            path = requested.display(),
-            dir = dir.display()
+            path = shown(requested),
+            dir = shown(dir)
         )),
         RestoreStage::Resolve { dir } => {
             let macos = if cfg!(target_os = "macos") {
@@ -354,7 +387,7 @@ fn restore_error_message(err: &anyhow::Error, requested: &Path) -> Option<String
             } else {
                 ""
             };
-            Some(format!("Not restored: permission denied at {}.{macos}", dir.display()))
+            Some(format!("Not restored: permission denied at {}.{macos}", shown(dir)))
         }
         _ => None,
     }
@@ -368,7 +401,7 @@ fn absolute_target(dest: &Path, cwd: &Path) -> Result<PathBuf> {
     if prx_sd_safefs::ops::ends_in_separator(dest) {
         anyhow::bail!(
             "Not restored: {} ends in a separator, so it names a directory. Give the path of the file.",
-            dest.display()
+            shown(dest)
         );
     }
     Ok(prx_sd_safefs::ops::make_absolute_from(dest, cwd))
@@ -430,7 +463,8 @@ fn cmd_restore(data_dir: &Path, id: &str, dest: Option<&Path>, flags: RestoreFla
                     if let Some(text) = restore_error_message(&e, requested) {
                         anyhow::bail!(text);
                     }
-                    return Err(e.context(format!("failed to restore {full_id}")));
+                    // The chain can name the target: escape it (F-5).
+                    anyhow::bail!(output::untrusted_text(&format!("failed to restore {full_id}: {e:#}")));
                 };
                 if let RestoreDenied::Symlink { .. } = denied {
                     anyhow::bail!(refusal_message(denied, euid, link_dir_uid(denied)));
@@ -454,9 +488,26 @@ fn cmd_restore(data_dir: &Path, id: &str, dest: Option<&Path>, flags: RestoreFla
         "{} Restored {} -> {} (owner {owner}, mode {mode})",
         "OK".green().bold(),
         id,
-        report.path.display()
+        shown(&report.path)
     );
+    if let Some(note) = link_note(requested, &report.path) {
+        println!("   {note}");
+    }
     Ok(())
+}
+
+/// A note when the restored file's physical path differs from the path
+/// asked for: the walk followed a symbolic link in a directory only root or
+/// the caller can change (design 2.2 rule 2; rule 3: reports show the
+/// physical path). `None` when they are the same.
+fn link_note(requested: &Path, physical: &Path) -> Option<String> {
+    let requested = std::path::absolute(requested).unwrap_or_else(|_| requested.to_path_buf());
+    (requested != physical).then(|| {
+        format!(
+            "{} leads there through a symbolic link, which was followed because only root or you can change it.",
+            shown(&requested)
+        )
+    })
 }
 
 /// The effective uid of this process (0 off Unix, where restore is refused).
@@ -483,7 +534,7 @@ fn cmd_delete(data_dir: &Path, id: &str) -> Result<()> {
     if !confirm(&format!(
         "Permanently delete quarantined file {} ({})?",
         id,
-        meta.original_path.display(),
+        shown(&meta.original_path),
     )) {
         println!("Aborted.");
         return Ok(());
@@ -613,7 +664,7 @@ mod tests {
         // Without a terminal: refused, naming the flag that would answer it.
         let text = stop(next_step(&root_owned(ROOT_DIR), RestoreOptions::new(), flags, None, 0));
         assert!(text.contains("--allow-root-owned-directory"), "{text}");
-        assert!(text.contains("/srv/app is owned by root"), "{text}");
+        assert!(text.contains("\"/srv/app\" is owned by root"), "{text}");
         let text = stop(next_step(&owner_change(OWNER), RestoreOptions::new(), flags, None, 0));
         assert!(text.contains("--allow-owner-change"), "{text}");
         // On a terminal: the question is asked, and `--yes` is not the answer.
@@ -718,6 +769,70 @@ mod tests {
     }
 
     #[test]
+    fn recorded_path_with_controls_is_escaped_in_prompts_and_refusals() {
+        // Audit 1e-3 F-5: a recorded path with an escape sequence and a bidi
+        // override reaches the overwrite question, the root-directory
+        // warning and the refusal texts only escaped.
+        let evil = PathBuf::from("/tmp/\u{1b}[2Jok\u{202e}txt.exe");
+        let escaped = r#""/tmp/\x1b[2Jok\u{202e}txt.exe""#;
+        let raw = |text: &str| text.contains('\u{1b}') || text.contains('\u{202e}');
+        let flags = RestoreFlags {
+            overwrite: true,
+            ..RestoreFlags::default()
+        };
+        let exists = RestoreDenied::AlreadyExists { path: evil.clone() };
+        let mut asked = String::new();
+        let mut no = |q: &str| {
+            asked = q.to_string();
+            false
+        };
+        stop(next_step(&exists, RestoreOptions::new(), flags, Some(&mut no), 0));
+        assert_eq!(asked, format!("Replace existing file {escaped}?"));
+        let text = stop(next_step(&exists, RestoreOptions::new(), flags, None, 0));
+        assert!(text.contains(escaped) && !raw(&text), "{text}");
+        let root = RestoreDenied::RootOwnedDirectory {
+            path: evil.clone(),
+            confirm: ROOT_DIR,
+        };
+        let mut asked = String::new();
+        let mut no = |q: &str| {
+            asked = q.to_string();
+            false
+        };
+        stop(next_step(&root, RestoreOptions::new(), flags, Some(&mut no), 0));
+        assert!(asked.starts_with(&format!("{escaped} is owned by root")), "{asked}");
+        let refusals = [
+            RestoreDenied::SystemDirectory { path: evil.clone() },
+            RestoreDenied::NotARegularFile { path: evil.clone() },
+            RestoreDenied::TargetChanged { path: evil.clone() },
+            RestoreDenied::OwnershipNotApplied { path: evil.clone() },
+            RestoreDenied::NoFileName { path: evil.clone() },
+        ];
+        for denied in &refusals {
+            let text = refusal_message(denied, 0, None);
+            assert!(text.contains(escaped) && !raw(&text), "{text}");
+        }
+        let text = symlink_message(&evil, SymlinkReason::UntrustedOwner, Some(1), None, None, 0, None);
+        assert!(text.contains(escaped) && !raw(&text), "{text}");
+        let text = absolute_target(&evil.join(""), Path::new("/")).unwrap_err().to_string();
+        assert!(!raw(&text), "{text}");
+    }
+
+    #[test]
+    fn link_note_only_when_the_physical_path_differs() {
+        let asked = Path::new("/home/u/orig/f.txt");
+        assert_eq!(link_note(asked, asked), None);
+        assert_eq!(link_note(Path::new("/home/u/./orig/f.txt"), asked), None);
+        let note = link_note(asked, Path::new("/home/u/other/f.txt")).unwrap();
+        assert!(
+            note.starts_with("\"/home/u/orig/f.txt\" leads there through a symbolic link"),
+            "{note}"
+        );
+        let note = link_note(Path::new("/x\u{1b}/f"), Path::new("/y/f")).unwrap();
+        assert!(!note.contains('\u{1b}'), "{note}");
+    }
+
+    #[test]
     fn restore_leading_parent_dirs_resolved_against_cwd() {
         let cwd = Path::new("/home/u/work/sub");
         assert_eq!(
@@ -797,8 +912,8 @@ mod tests {
         let own = msg(1000, 1000);
         assert_eq!(
             own,
-            "Not restored: /tmp/shared/l is a symbolic link in /tmp/shared, which other users can write to, so it is \
-             not followed. It points to \"/home/u/real\". If you trust it, restore with --to \"/home/u/real\"."
+            "Not restored: \"/tmp/shared/l\" is a symbolic link in \"/tmp/shared\", which other users can write to, so \
+             it is not followed. It points to \"/home/u/real\". If you trust it, restore with --to \"/home/u/real\"."
         );
         for (owner, euid) in [(1000, 0), (1000, 1001), (0, 1000)] {
             let text = msg(owner, euid);
@@ -818,7 +933,7 @@ mod tests {
             Some(1000),
         );
         assert!(
-            text.contains("in /tmp/shared, which belongs to uid 1000, so it is not followed"),
+            text.contains("in \"/tmp/shared\", which belongs to uid 1000, so it is not followed"),
             "{text}"
         );
         assert!(
