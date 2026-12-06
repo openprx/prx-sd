@@ -225,14 +225,14 @@ async fn slow_consumer_loses_no_finding_and_progress_is_throttled() {
     // The first one is sent no earlier than one interval after the start.
     let (first, _) = progress.first().unwrap();
     assert!(first.duration_since(started) >= Duration::from_millis(100));
-    // Arrival gaps: the consumer reads at its own steady pace, so the gaps
-    // follow the sending gaps (at least 100 ms); 50 ms of tolerance for
-    // scheduling on slow runners.
+    // No per-pair arrival-gap check: `Progress` carries no send-side
+    // timestamp, and arrival times at the consumer depend on scheduling, so
+    // gaps between arrivals are not guaranteed. The throttle is asserted by
+    // the count bound above (and the first-arrival bound, which can only be
+    // later than the send time).
+    // Counters never go backwards.
     for pair in progress.windows(2) {
         let (a, b) = (pair.first().unwrap(), pair.get(1).unwrap());
-        let gap = b.0.duration_since(a.0);
-        assert!(gap >= Duration::from_millis(50), "progress events {gap:?} apart");
-        // Counters never go backwards.
         assert!(a.1 <= b.1);
     }
     assert!(progress.iter().all(|(_, scanned)| *scanned <= 2000));
