@@ -198,6 +198,10 @@ sd daemon /home /tmp --update-hours 2
 
 Default monitored paths: `/home`, `/tmp`.
 
+### Status socket
+
+When `sd monitor` or `sd daemon` runs as root, it opens a status socket once it watches: `/run/prx-sd/status.sock` on Linux, `/var/run/prx-sd/status.sock` on macOS, in a directory owned by root that only root can write (the systemd unit has systemd create it with `RuntimeDirectory=prx-sd`). The socket answers only status: the service's PID, start time, version, data directory, number of watched paths, monitoring back end and the age of its event loop's heartbeat. It accepts no commands. The SDK reports the service as verified only when the process behind this socket is root, and raises no service warning only when that service uses the same data directory (`--data-dir`). A run that is not root opens no socket, and its PID file alone never counts as verified. The socket is removed when the service stops on Ctrl+C or `SIGINT`; one left behind by a crash refuses connections and counts as no service. There is no status socket on Windows in this version.
+
 ---
 
 ## Quarantine Management

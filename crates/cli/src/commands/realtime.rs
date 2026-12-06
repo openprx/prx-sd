@@ -11,8 +11,30 @@ use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, Ransomwa
 
 use notify::{RecursiveMode, Watcher};
 use prx_sd_safefs::ops::{self, Expect};
+use prx_sd_sdk::{BeaconBackend, BeaconInfo, Heartbeat, ServiceBeacon};
 
 use crate::MonitorBackend;
+
+/// Interval at which an idle event loop still stamps its heartbeat (P002
+/// batch 4g); the status socket reports a heartbeat older than 30 s as
+/// stalled.
+pub(super) const HEARTBEAT_TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Start the status socket of the root service (P002 batch 4g), once the
+/// monitor watches. Binds nothing unless the effective uid is 0; a failure is
+/// logged and protection continues without it. The caller stamps the
+/// returned heartbeat from its event loop and drops the beacon on shutdown,
+/// which removes the socket.
+pub(super) async fn start_beacon(
+    data_dir: &Path,
+    watching: usize,
+    backend: BeaconBackend,
+) -> (Heartbeat, Option<ServiceBeacon>) {
+    let heartbeat = Heartbeat::new();
+    let watching = u32::try_from(watching).unwrap_or(u32::MAX);
+    let beacon = ServiceBeacon::start(BeaconInfo::new(data_dir, watching, backend), heartbeat.clone()).await;
+    (heartbeat, beacon)
+}
 
 /// Convert a `notify::Event` into zero or more [`FileEvent`]s.
 ///
@@ -254,6 +276,9 @@ pub async fn run(
     // Protected directory enforcer (blocks unauthorised writes to sensitive paths).
     let protected_dirs = ProtectedDirsEnforcer::new(ProtectedDirsConfig::default());
 
+    let (heartbeat, beacon) = start_beacon(data_dir, paths.len(), BeaconBackend::Notify).await;
+    let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_TICK);
+
     println!(
         "\n{} Monitoring active. Press {} to stop.\n",
         ">>>".green().bold(),
@@ -262,6 +287,7 @@ pub async fn run(
 
     // Event processing loop.
     loop {
+        heartbeat.stamp();
         tokio::select! {
             Some(event) = rx.recv() => {
                 // Only scan on file creation, modification, or close-write.
@@ -385,6 +411,7 @@ pub async fn run(
                     }
                 }
             }
+            _ = heartbeat_tick.tick() => {}
             _ = signal::ctrl_c() => {
                 println!("\n{} Shutting down monitor...", ">>>".yellow().bold());
                 break;
@@ -392,6 +419,7 @@ pub async fn run(
         }
     }
 
+    drop(beacon);
     drop(watcher);
     println!("{} Monitor stopped.", ">>>".green().bold());
     Ok(())
@@ -448,9 +476,13 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
         "Ctrl+C".bold()
     );
 
+    let (heartbeat, beacon) = start_beacon(data_dir, paths.len(), BeaconBackend::Fanotify).await;
+    let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_TICK);
+
     // Drain events from the fanotify receiver.
     let rx = monitor.event_receiver_mut();
     loop {
+        heartbeat.stamp();
         tokio::select! {
             Some(event) = rx.recv() => {
                 // For fanotify, blocking is handled inside the kernel event loop.
@@ -490,6 +522,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
                     }
                 }
             }
+            _ = heartbeat_tick.tick() => {}
             _ = signal::ctrl_c() => {
                 println!("\n{} Shutting down fanotify monitor...", ">>>".yellow().bold());
                 break;
@@ -497,6 +530,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
         }
     }
 
+    drop(beacon);
     monitor.stop().await.ok();
     println!("{} fanotify monitor stopped.", ">>>".green().bold());
     Ok(())
@@ -567,9 +601,14 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
         ">>>".green().bold()
     );
 
+    // The eBPF pipeline watches the whole system, not a list of paths.
+    let (heartbeat, beacon) = start_beacon(data_dir, 0, BeaconBackend::Ebpf).await;
+    let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_TICK);
+
     // Stream events + alerts until Ctrl+C.
     let result: Result<()> = async {
         loop {
+            heartbeat.stamp();
             tokio::select! {
                 Some(output) = rx.recv() => {
                     match &output {
@@ -596,6 +635,7 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
                         }
                     }
                 }
+                _ = heartbeat_tick.tick() => {}
                 _ = signal::ctrl_c() => {
                     println!("\n{} Shutting down eBPF monitor...", ">>>".yellow().bold());
                     break;
@@ -603,6 +643,7 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
             }
         }
 
+        drop(beacon);
         let snap = pipeline.metrics().snapshot();
         println!();
         println!("{snap}");
@@ -693,6 +734,23 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(outcome, BlockOutcome::Removed { other_links: Some(0) });
         assert!(!path.exists());
+    }
+
+    /// A run that is not root binds no status socket, and still gets a
+    /// fresh heartbeat to stamp (P002 batch 4g).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_beacon_binds_nothing_without_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdk = prx_sd_sdk::Sdk::open(prx_sd_sdk::SdkOptions::new(dir.path())).unwrap();
+        if sdk.privilege() == prx_sd_sdk::Privilege::Root {
+            // As root the beacon binds the system socket: covered by the
+            // root container test of the SDK.
+            return;
+        }
+        let (heartbeat, beacon) = start_beacon(dir.path(), 1, BeaconBackend::Notify).await;
+        assert!(beacon.is_none());
+        heartbeat.stamp();
     }
 
     #[test]

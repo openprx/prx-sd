@@ -18,6 +18,7 @@ mod path;
 mod privilege;
 mod quarantine;
 mod scan;
+mod service_link;
 mod settings;
 mod status;
 mod update;
@@ -36,10 +37,11 @@ pub use path::SdkPath;
 pub use privilege::{Capabilities, Privilege};
 pub use quarantine::{DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreTarget};
 pub use scan::{DetectionKind, FileToken, Finding, ScanEvent, ScanJob, ScanRequest, ScanSummary};
+pub use service_link::{BeaconBackend, BeaconInfo, Heartbeat, ServiceBeacon, ServiceLink};
 pub use settings::{ConfigLayout, SecretUpdate, Settings, SettingsPatch, SettingsSource};
 pub use status::{
     ActionTaken, AlertAction, AlertQuery, AlertRecord, Dashboard, DayCount, EngineInfo, HealthWarning, Platform,
-    ServiceState, ServiceStatus, SignatureDbInfo, Verdict,
+    ServiceProof, ServiceProofFailure, ServiceState, ServiceStatus, SignatureDbInfo, SystemService, Verdict,
 };
 pub use update::{InstallStage, SignatureSource, UpdateEvent, UpdateJob, UpdateLimits, UpdateOutcome, UpdateRequest};
 
@@ -68,6 +70,12 @@ pub struct SdkOptions {
     /// defaults (tests). Never read from serialised input.
     #[serde(skip)]
     pub update_limits: UpdateLimits,
+    /// Where the status socket of the root service is probed. Front ends
+    /// keep the default, the fixed system location served by root; tests
+    /// point it at a temporary directory with their own uid. Never read from
+    /// serialised input.
+    #[serde(skip)]
+    pub service_link: ServiceLink,
 }
 
 impl SdkOptions {
@@ -78,6 +86,7 @@ impl SdkOptions {
             hosts_file: None,
             signature_source: SignatureSource::default(),
             update_limits: UpdateLimits::default(),
+            service_link: ServiceLink::system(),
         }
     }
 
@@ -100,6 +109,13 @@ impl SdkOptions {
     #[must_use]
     pub const fn with_update_limits(mut self, limits: UpdateLimits) -> Self {
         self.update_limits = limits;
+        self
+    }
+
+    /// Probe the status socket at another location than the system one.
+    #[must_use]
+    pub fn with_service_link(mut self, link: ServiceLink) -> Self {
+        self.service_link = link;
         self
     }
 }
@@ -160,6 +176,8 @@ struct Inner {
     /// Size limits of a signature update (the job is Unix-only).
     #[cfg(unix)]
     update_limits: UpdateLimits,
+    /// Where the status socket of the root service is probed.
+    service_link: ServiceLink,
     /// Effective uid the root guard of a signature update decides on, in
     /// place of the real one (unit tests drive the root rule without root).
     #[cfg(test)]
@@ -187,6 +205,7 @@ impl Sdk {
             hosts_file,
             signature_source,
             update_limits,
+            service_link,
         } = opts;
         // The signature update job is Unix-only; nothing reads the limits elsewhere.
         #[cfg(not(unix))]
@@ -212,6 +231,7 @@ impl Sdk {
                 signature_source,
                 #[cfg(unix)]
                 update_limits: update_limits.clamped(),
+                service_link,
                 #[cfg(test)]
                 guard_euid: parking_lot::Mutex::new(None),
             }),

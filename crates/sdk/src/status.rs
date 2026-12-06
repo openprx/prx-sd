@@ -103,6 +103,75 @@ pub enum HealthWarning {
     },
     DataDirNotWritable,
     QuarantineUnreadable,
+    /// No root service has proved itself through the status socket, and the
+    /// PID file reports a running process (`pid: Some`), or the socket is
+    /// untrusted or cannot be checked on this platform (`pid` from the PID
+    /// file if it reports a running process). A PID file alone never clears
+    /// the service health.
+    ServiceNotVerified {
+        pid: Option<u32>,
+    },
+    /// A root service has proved itself, but for another data directory.
+    ServiceUsesOtherDataDir {
+        data_dir: SdkPath,
+    },
+}
+
+/// The system service as its status socket shows it (contract A29).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SystemService {
+    /// A root service answered on the root-owned status socket.
+    Verified(ServiceProof),
+    /// No socket, or the socket refuses connections (a crashed service).
+    Absent,
+    /// The socket is there, but one of the checks failed.
+    Untrusted { reason: ServiceProofFailure },
+    /// Not Unix: there is no status socket in this version.
+    Unsupported,
+}
+
+/// What a verified service reported about itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ServiceProof {
+    pub pid: u32,
+    pub started_at: DateTime<Utc>,
+    /// Untrusted text: sanitise before display.
+    pub version: String,
+    /// The service's canonical data directory.
+    pub data_dir: SdkPath,
+    /// Whether `data_dir` equals, byte for byte, the canonical form of this
+    /// SDK's data directory.
+    pub data_dir_matches: bool,
+    /// Number of paths the service watches.
+    pub watching: u32,
+    /// Untrusted text: sanitise before display.
+    pub backend: String,
+}
+
+/// Why the status socket was not trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ServiceProofFailure {
+    /// The socket directory is not a directory owned by root and closed to
+    /// writes by group and others.
+    DirectoryNotTrusted,
+    /// The socket path is not a socket owned by root.
+    SocketNotTrusted,
+    ConnectFailed,
+    /// The process serving the socket is not root.
+    PeerNotRoot,
+    /// The pid in the reply is not the pid the kernel reports for the peer.
+    PeerPidMismatch,
+    /// No reply within the deadline.
+    Timeout,
+    /// Oversize, not JSON, or another protocol.
+    BadReply,
+    /// The service's event loop has not stamped its heartbeat for over 30 s.
+    Stalled,
 }
 
 /// State of the background service, from its PID file.
@@ -115,13 +184,19 @@ pub enum ServiceState {
     NotDetected,
 }
 
-/// Service status. Only `sd daemon` writes the PID file; a running
-/// `sd monitor` shows as [`ServiceState::NotDetected`].
+/// Service status.
+///
+/// `state` is the evidence of the PID file, which any process of the
+/// file's owner can write: it is never verified. Only `sd daemon` writes the
+/// PID file; a running `sd monitor` shows there as
+/// [`ServiceState::NotDetected`]. `system_service` is what the root
+/// service's status socket proves, for `sd daemon` and `sd monitor` alike.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ServiceStatus {
     pub pid_file: SdkPath,
     pub state: ServiceState,
+    pub system_service: SystemService,
 }
 
 /// Query for [`Sdk::alert_history`].
@@ -444,13 +519,10 @@ fn read_opened_small_regular(
     Ok(Some((bytes, meta)))
 }
 
-fn read_service_status(pid_file: &Path) -> Result<ServiceStatus, SdkError> {
-    let status = |state| ServiceStatus {
-        pid_file: SdkPath::from(pid_file),
-        state,
-    };
+/// The service state the PID file claims; never verified.
+fn read_service_state(pid_file: &Path) -> Result<ServiceState, SdkError> {
     let Some((bytes, meta)) = read_small_regular_file(pid_file, PID_FILE_MAX, "PID file")? else {
-        return Ok(status(ServiceState::NotDetected));
+        return Ok(ServiceState::NotDetected);
     };
     let text = String::from_utf8_lossy(&bytes);
     // PID 0 and values beyond i32 would address process groups or nothing.
@@ -458,23 +530,23 @@ fn read_service_status(pid_file: &Path) -> Result<ServiceStatus, SdkError> {
         Ok(pid) if pid > 0 && i32::try_from(pid).is_ok() => pid,
         _ => {
             tracing::warn!(path = %pid_file.display(), "PID file does not hold a valid PID");
-            return Ok(status(ServiceState::NotDetected));
+            return Ok(ServiceState::NotDetected);
         }
     };
     #[cfg(unix)]
     {
         if process_alive(pid) {
             let since = meta.modified().ok().map(DateTime::<Utc>::from);
-            Ok(status(ServiceState::Running { pid, since }))
+            Ok(ServiceState::Running { pid, since })
         } else {
-            Ok(status(ServiceState::StalePidFile { pid }))
+            Ok(ServiceState::StalePidFile { pid })
         }
     }
     #[cfg(not(unix))]
     {
         // No liveness check on this platform in this version.
         let _ = (pid, meta);
-        Ok(status(ServiceState::NotDetected))
+        Ok(ServiceState::NotDetected)
     }
 }
 
@@ -642,11 +714,7 @@ fn health_of(
     if probe.info.yara_rule_files == 0 {
         health.push(HealthWarning::NoYaraRules);
     }
-    match service.state {
-        ServiceState::NotDetected => health.push(HealthWarning::ServiceNotDetected),
-        ServiceState::StalePidFile { pid } => health.push(HealthWarning::StalePidFile { pid }),
-        ServiceState::Running { .. } => {}
-    }
+    service_health(service, &mut health);
     if !data_dir_writable {
         health.push(HealthWarning::DataDirNotWritable);
     }
@@ -656,7 +724,41 @@ fn health_of(
     health
 }
 
+/// Service part of the health (contract A29): nothing only when a root
+/// service has proved itself for this data directory, whatever the PID file
+/// says.
+fn service_health(service: &ServiceStatus, health: &mut Vec<HealthWarning>) {
+    let untrusted = match &service.system_service {
+        SystemService::Verified(proof) if proof.data_dir_matches => return,
+        SystemService::Verified(proof) => {
+            health.push(HealthWarning::ServiceUsesOtherDataDir {
+                data_dir: proof.data_dir.clone(),
+            });
+            return;
+        }
+        SystemService::Absent => false,
+        SystemService::Untrusted { .. } | SystemService::Unsupported => true,
+    };
+    match service.state {
+        ServiceState::Running { pid, .. } => health.push(HealthWarning::ServiceNotVerified { pid: Some(pid) }),
+        ServiceState::StalePidFile { pid } => {
+            health.push(HealthWarning::StalePidFile { pid });
+            if untrusted {
+                health.push(HealthWarning::ServiceNotVerified { pid: None });
+            }
+        }
+        ServiceState::NotDetected if untrusted => health.push(HealthWarning::ServiceNotVerified { pid: None }),
+        ServiceState::NotDetected => health.push(HealthWarning::ServiceNotDetected),
+    }
+}
+
 impl Sdk {
+    /// What the status socket of the root service proves for this data
+    /// directory; at most 500 ms.
+    async fn system_service(&self) -> SystemService {
+        crate::service_link::probe(&self.inner.service_link, self.inner.paths.data_dir.as_path()).await
+    }
+
     /// Engine version, signature database, rule files, quarantine summary.
     /// Never creates the vault.
     pub async fn engine_info(&self) -> Result<EngineInfo, SdkError> {
@@ -672,10 +774,19 @@ impl Sdk {
         .await
     }
 
-    /// State of the background service from its PID file.
+    /// State of the background service: the claim of its PID file and the
+    /// proof of the root service's status socket (at most 500 ms). Fails
+    /// when the PID file cannot be read.
     pub async fn service_status(&self) -> Result<ServiceStatus, SdkError> {
-        let pid_file = self.inner.paths.pid_file.as_path().to_path_buf();
-        blocking(move || read_service_status(&pid_file)).await
+        let system_service = self.system_service().await;
+        let pid_file = self.inner.paths.pid_file.clone();
+        let path = pid_file.as_path().to_path_buf();
+        let state = blocking(move || read_service_state(&path)).await?;
+        Ok(ServiceStatus {
+            pid_file,
+            state,
+            system_service,
+        })
     }
 
     /// Threat records from the audit log, newest first.
@@ -697,17 +808,20 @@ impl Sdk {
     pub async fn dashboard(&self) -> Result<Dashboard, SdkError> {
         let paths = self.inner.paths.clone();
         let privilege = self.privilege();
+        let system_service = self.system_service().await;
         blocking(move || {
             let now = Utc::now();
             let today = now.date_naive();
             let probe = probe_engine(&paths, privilege);
-            let service = read_service_status(paths.pid_file.as_path()).unwrap_or_else(|e| {
+            let state = read_service_state(paths.pid_file.as_path()).unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "service status unavailable");
-                ServiceStatus {
-                    pid_file: paths.pid_file.clone(),
-                    state: ServiceState::NotDetected,
-                }
+                ServiceState::NotDetected
             });
+            let service = ServiceStatus {
+                pid_file: paths.pid_file.clone(),
+                state,
+                system_service,
+            };
             let since = today
                 .checked_sub_signed(Duration::days(ALERT_WINDOW_DAYS))
                 .unwrap_or(NaiveDate::MIN);
@@ -913,6 +1027,96 @@ mod tests {
             limit: 1,
         };
         assert!(matches!(alert_window(&q, today), Err(SdkError::InvalidInput { .. })));
+    }
+
+    /// The service part of the health for every combination of socket proof
+    /// and PID file (contract A29): empty only for a verified, matching
+    /// service.
+    #[test]
+    fn service_health_needs_verified_matching_service() {
+        let proof = |data_dir_matches| ServiceProof {
+            pid: 1,
+            started_at: Utc::now(),
+            version: String::new(),
+            data_dir: SdkPath::from(Path::new("/srv")),
+            data_dir_matches,
+            watching: 1,
+            backend: "notify".to_string(),
+        };
+        let running = ServiceState::Running { pid: 7, since: None };
+        let stale = ServiceState::StalePidFile { pid: 8 };
+        let untrusted = SystemService::Untrusted {
+            reason: ServiceProofFailure::PeerNotRoot,
+        };
+        let other = HealthWarning::ServiceUsesOtherDataDir {
+            data_dir: SdkPath::from(Path::new("/srv")),
+        };
+        let not_verified = |pid| HealthWarning::ServiceNotVerified { pid };
+        let cases = [
+            (SystemService::Verified(proof(true)), running.clone(), vec![]),
+            (SystemService::Verified(proof(true)), stale.clone(), vec![]),
+            (SystemService::Verified(proof(true)), ServiceState::NotDetected, vec![]),
+            (
+                SystemService::Verified(proof(false)),
+                running.clone(),
+                vec![other.clone()],
+            ),
+            (
+                SystemService::Verified(proof(false)),
+                ServiceState::NotDetected,
+                vec![other],
+            ),
+            (SystemService::Absent, running.clone(), vec![not_verified(Some(7))]),
+            (
+                SystemService::Absent,
+                stale.clone(),
+                vec![HealthWarning::StalePidFile { pid: 8 }],
+            ),
+            (
+                SystemService::Absent,
+                ServiceState::NotDetected,
+                vec![HealthWarning::ServiceNotDetected],
+            ),
+            (untrusted.clone(), running.clone(), vec![not_verified(Some(7))]),
+            (
+                untrusted.clone(),
+                stale,
+                vec![HealthWarning::StalePidFile { pid: 8 }, not_verified(None)],
+            ),
+            (untrusted, ServiceState::NotDetected, vec![not_verified(None)]),
+            (SystemService::Unsupported, running, vec![not_verified(Some(7))]),
+            (
+                SystemService::Unsupported,
+                ServiceState::NotDetected,
+                vec![not_verified(None)],
+            ),
+        ];
+        for (system_service, state, expected) in cases {
+            let service = ServiceStatus {
+                pid_file: SdkPath::from(Path::new("/d/prx-sd.pid")),
+                state: state.clone(),
+                system_service: system_service.clone(),
+            };
+            let mut health = Vec::new();
+            service_health(&service, &mut health);
+            assert_eq!(health, expected, "{system_service:?} / {state:?}");
+        }
+    }
+
+    #[test]
+    fn system_service_serialises_tagged() {
+        let json = serde_json::to_value(SystemService::Untrusted {
+            reason: ServiceProofFailure::PeerNotRoot,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "untrusted", "reason": "peer_not_root"})
+        );
+        assert_eq!(
+            serde_json::to_value(SystemService::Absent).unwrap(),
+            serde_json::json!({"type": "absent"})
+        );
     }
 
     #[test]

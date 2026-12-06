@@ -464,6 +464,12 @@ pub async fn run(
         println!("  {} {}", "Watching:".green(), p.display());
     }
 
+    // 3a. Status socket of the root service, now that the watcher is up
+    // (P002 batch 4g): root only; the loop below stamps the heartbeat.
+    let (heartbeat, beacon) =
+        super::realtime::start_beacon(data_dir, paths.len(), prx_sd_sdk::BeaconBackend::Notify).await;
+    let mut heartbeat_tick = tokio::time::interval(super::realtime::HEARTBEAT_TICK);
+
     // 4. Spawn signature update task.
     let update_data_dir = data_dir.to_path_buf();
     let update_interval = std::time::Duration::from_secs(u64::from(update_interval_hours) * 3600);
@@ -526,6 +532,7 @@ pub async fn run(
 
     // 5. Main event loop.
     loop {
+        heartbeat.stamp();
         tokio::select! {
             Some(event) = rx.recv() => {
                 let dominated = matches!(
@@ -647,6 +654,7 @@ pub async fn run(
                     tracing::error!(error = %e, "failed to reload signatures");
                 }
             }
+            _ = heartbeat_tick.tick() => {}
             _ = signal::ctrl_c() => {
                 println!("\n{} Shutting down daemon...", ">>>".yellow().bold());
                 break;
@@ -655,6 +663,7 @@ pub async fn run(
     }
 
     // 6. Graceful shutdown.
+    drop(beacon);
     drop(watcher);
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
