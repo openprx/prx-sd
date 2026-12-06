@@ -67,8 +67,16 @@ jobs:
 
       # P002 batch 1e design 13.9 and 14.7 item 3: no tempfile in the normal
       # dependencies, and no CWD-relative call except the root open.
+      # Every target is covered. The Windows build of prx-sd-quarantine uses
+      # tempfile on purpose (design 15.4a, persist_noclobber for the vault
+      # key), so that edge is the one allowed exception: on Windows the only
+      # crate that may depend on tempfile is prx-sd-quarantine.
       - name: No tempfile in safefs and quarantine
-        run: test "$(cargo tree -p prx-sd-safefs -p prx-sd-quarantine -e normal | grep -c tempfile)" = 0
+        run: |
+          set -o pipefail
+          test "$(cargo tree --target all -p prx-sd-safefs -e normal | grep -c tempfile)" = 0
+          test "$(cargo tree --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin --target x86_64-apple-darwin -p prx-sd-quarantine -e normal | grep -c tempfile)" = 0
+          test "$(cargo tree --target x86_64-pc-windows-msvc -p prx-sd-quarantine -e normal -i tempfile | grep '^[├└]' | grep -vc 'prx-sd-quarantine')" = 0
 
       - name: CWD only in the root open
         run: |
@@ -89,12 +97,12 @@ jobs:
       - name: Hook feature absent from normal builds
         run: |
           for p in sd prx-sd-sdk prx-sd-remediation prx-sd-realtime prx-sd-core; do
-            cargo tree -p "$p" -e features,normal,build -i prx-sd-safefs 2>/dev/null | grep -q test-hooks \
+            cargo tree --target all -p "$p" -e features,normal,build -i prx-sd-safefs 2>/dev/null | grep -q test-hooks \
               && { echo "test-hooks in $p"; exit 1; }
           done
           # P002 batch 4g audit F2: the status-socket test hooks of prx-sd-sdk.
           for p in sd prx-sd-tui prx-sd-sdk; do
-            cargo tree -p "$p" -e features,normal,build -i prx-sd-sdk 2>/dev/null | grep -q test-hooks \
+            cargo tree --target all -p "$p" -e features,normal,build -i prx-sd-sdk 2>/dev/null | grep -q test-hooks \
               && { echo "prx-sd-sdk test-hooks in $p"; exit 1; }
           done
           true
