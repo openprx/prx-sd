@@ -1790,7 +1790,7 @@ mod tests {
             RawEntry::good(b"tg.tgz", &targz),
             RawEntry::good(b"bad.zip", &unreadable),
         ];
-        for i in 0..5 {
+        for i in 0..12 {
             entries.push(RawEntry::good(format!("f{i}").as_bytes(), &[8_u8; 300]));
         }
         build_raw_zip(&entries)
@@ -1799,18 +1799,25 @@ mod tests {
     #[test]
     fn bytes_held_never_exceed_the_budget_over_a_sweep() {
         let data = mixed_tree();
-        let budgets = [300, 600, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7000, 20_000];
+        let budgets = [300, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 10_000, 30_000];
         for total in budgets {
             let mut budget = Budget::new(total, MAX_EXTRACTION_ENTRIES);
+            let file_pool = budget.bytes;
             let result = extract_top_level(&data, ArchiveFormat::Zip, 2, &mut budget).expect("opens");
             assert!(
                 output_bytes(&result) <= total,
                 "budget {total}: holds {} bytes",
                 output_bytes(&result)
             );
+            // File names and contents are paid from the file pool alone.
+            let held: usize = result.files.iter().map(|(n, d)| n.len() + d.len()).sum();
+            assert!(
+                held as u64 <= file_pool,
+                "budget {total}: files hold {held} of {file_pool} bytes"
+            );
         }
         // The largest budget takes every path: depth limit, unreadable archive, all formats.
-        let mut budget = Budget::new(20_000, MAX_EXTRACTION_ENTRIES);
+        let mut budget = Budget::new(30_000, MAX_EXTRACTION_ENTRIES);
         let result = extract_top_level(&data, ArchiveFormat::Zip, 2, &mut budget).expect("opens");
         assert_eq!(
             file_names(&result),
@@ -1828,6 +1835,13 @@ mod tests {
                 "f2",
                 "f3",
                 "f4",
+                "f5",
+                "f6",
+                "f7",
+                "f8",
+                "f9",
+                "f10",
+                "f11",
             ]
         );
         let reasons: Vec<&str> = result.skipped.iter().map(|s| s.reason.as_str()).collect();
