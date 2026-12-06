@@ -1114,6 +1114,12 @@ impl<R: Read> TarWalker<'_, R> {
             self.skip(name.clone(), String::from("directory entry with data"));
             return self.read_through(&name, size);
         }
+        if matches!(header.typeflag, b'1' | b'2' | b'3' | b'4' | b'6') {
+            // Other readers ignore the size of these entries, so the data may frame a hidden
+            // entry differently. It is kept as a file below, and the ambiguity is reported.
+            warn!(%name, size, "tar link or device entry carries data");
+            self.skip(name.clone(), String::from("link or device entry with data"));
+        }
         if let Some(reason) = self.budget.admit(size, name.len()) {
             warn!(%name, reason, "skipping tar entry over the extraction budget");
             self.skip(name.clone(), reason.to_string());
@@ -2918,6 +2924,96 @@ mod tests {
         assert_eq!(file_names(&result), ["sparse.bin", "b.txt"]);
         assert_eq!(result.files[0].1, data);
         assert!(result.is_complete(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn truncated_sparse_header_at_end_is_reported() {
+        let mut header = raw_tar_header(b"sparse.bin", b'S', octal_field(512), Magic::Gnu);
+        header[SPARSE_EXTENDED_IN_HEADER] = 1;
+        reseal(&mut header);
+        let result = extract_tar_ok(&header);
+        assert_eq!(result.files, Vec::new());
+        assert_eq!(
+            skipped_pairs(&result),
+            [("sparse.bin", "truncated GNU sparse header at end of input")]
+        );
+        assert!(!result.is_complete());
+    }
+
+    #[test]
+    fn padding_read_error_is_reported() {
+        let a = vec![b'a'; 100];
+        let tar = tar_of(&[regular("a.txt", &a), regular("b.txt", b"b")]);
+        // The cap covers the first header and its data exactly, so the next read, the first
+        // byte of the padding, fails.
+        let cap = 512 + a.len() as u64;
+        let mut budget = Budget::new(MAX_EXTRACTION_BYTES, MAX_EXTRACTION_ENTRIES);
+        budget.inflate.set(cap);
+        let result = extract_top_level(&make_minimal_gzip(&tar), ArchiveFormat::TarGz, 3, &mut budget).expect("tgz");
+        assert_eq!(result.files, vec![("a.txt".to_string(), a)]);
+        assert_eq!(
+            skipped_pairs(&result),
+            [(
+                "a.txt",
+                "failed to read tar padding, rest of archive lost: decompression limit reached"
+            )]
+        );
+        assert!(!result.is_complete());
+    }
+
+    #[test]
+    fn hard_link_with_data_is_kept_and_reported() {
+        // A v7 header without magic hidden in the data of a hard link: other readers ignore
+        // the link's size and extract `hidden.exe`.
+        let mut hidden = raw_tar_header(b"hidden.exe", b'0', octal_field(1536), Magic::Old).to_vec();
+        hidden.extend(vec![b'M'; 1536]);
+        assert_eq!(hidden.len(), 2048);
+        let tar = tar_of(&[tar_member("link", b'1', &hidden), regular("ok.txt", b"fine")]);
+        let result = extract_tar_ok(&tar);
+        assert_eq!(
+            result.files,
+            vec![("link".to_string(), hidden), ("ok.txt".to_string(), b"fine".to_vec())]
+        );
+        assert_eq!(skipped_pairs(&result), [("link", "link or device entry with data")]);
+        assert!(!result.is_complete());
+    }
+
+    #[test]
+    fn symlink_device_and_fifo_with_data_are_kept_and_reported() {
+        for typeflag in *b"2346" {
+            let tar = tar_of(&[tar_member("node", typeflag, b"data"), regular("ok.txt", b"fine")]);
+            let result = extract_tar_ok(&tar);
+            let kind = char::from(typeflag);
+            assert_eq!(
+                result.files,
+                vec![
+                    ("node".to_string(), b"data".to_vec()),
+                    ("ok.txt".to_string(), b"fine".to_vec())
+                ],
+                "type {kind}"
+            );
+            assert_eq!(
+                skipped_pairs(&result),
+                [("node", "link or device entry with data")],
+                "type {kind}"
+            );
+            assert!(!result.is_complete(), "type {kind}");
+        }
+    }
+
+    #[test]
+    fn links_without_data_are_not_reported() {
+        for typeflag in *b"12346" {
+            let tar = tar_of(&[tar_member("node", typeflag, b""), regular("ok.txt", b"fine")]);
+            let result = extract_tar_ok(&tar);
+            assert_eq!(file_names(&result), ["ok.txt"]);
+            assert!(
+                result.is_complete(),
+                "type {}: {:?}",
+                char::from(typeflag),
+                result.skipped
+            );
+        }
     }
 
     #[test]
