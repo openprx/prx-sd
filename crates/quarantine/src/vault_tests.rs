@@ -1442,6 +1442,318 @@ fn vault_key_short_error_names_recovery() {
     );
 }
 
+// ---- Design 15.4a: key creation without hard links, reader rules ----
+
+/// An OS error as the file system would return it.
+fn os_err(e: rustix::io::Errno) -> std::io::Error {
+    std::io::Error::from_raw_os_error(e.raw_os_error())
+}
+
+/// An existing, empty vault directory with `meta/`, both `0700`.
+fn empty_vault(base: &Path) -> PathBuf {
+    let dir = base.join("vault");
+    fs::create_dir_all(dir.join("meta")).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(dir.join("meta"), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+type Points = std::rc::Rc<std::cell::RefCell<Vec<Hook>>>;
+
+/// Install a hook that records every key point and runs `act` on it.
+fn key_hook(act: impl FnMut(Hook) -> std::io::Result<()> + 'static) -> (prx_sd_safefs::hook::HookGuard, Points) {
+    let points: Points = Points::default();
+    let seen = points.clone();
+    let mut act = act;
+    let guard = set_hook(move |point| {
+        seen.borrow_mut().push(point);
+        act(point)
+    });
+    (guard, points)
+}
+
+/// Force a rung: 1 as is, 2 with the link unsupported, 3 with the rename
+/// unsupported too.
+fn force_rung(rung: u8, point: Hook) -> std::io::Result<()> {
+    match point {
+        Hook::BeforeLink if rung >= 2 => Err(os_err(rustix::io::Errno::NOTSUP)),
+        Hook::BeforeRenameNoReplace if rung >= 3 => Err(os_err(rustix::io::Errno::INVAL)),
+        _ => Ok(()),
+    }
+}
+
+/// The key `v` uses equals the key on disk: an entry it writes restores
+/// through a fresh vault.
+fn assert_key_is_disk_key(base: &Path, v: &Quarantine, vault_dir: &Path, tag: &str) {
+    assert_eq!(
+        v.store.key().as_slice(),
+        fs::read(vault_dir.join(".key")).unwrap().as_slice(),
+        "{tag}"
+    );
+    let file = base.join(format!("payload-{tag}"));
+    write(&file, tag.as_bytes());
+    let id = v.quarantine(&file, "Test").unwrap();
+    Quarantine::new(vault_dir.to_path_buf())
+        .unwrap()
+        .restore(id, &file)
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), tag.as_bytes());
+}
+
+fn assert_good_key(vault_dir: &Path) {
+    let key = fs::symlink_metadata(vault_dir.join(".key")).unwrap();
+    assert!(key.is_file());
+    assert_eq!((key.len(), key.mode() & 0o777, key.nlink()), (32, 0o600, 1));
+    assert_eq!(key_temps(vault_dir), Vec::<String>::new(), "no temporary key left");
+}
+
+#[test]
+fn vault_key_link_unsupported_falls_back_to_rename() {
+    for errno in [rustix::io::Errno::NOTSUP, rustix::io::Errno::PERM] {
+        let (_tmp, base) = base();
+        let vault_dir = base.join("vault");
+        let (guard, points) = key_hook(move |point| match point {
+            Hook::BeforeLink => Err(os_err(errno)),
+            _ => Ok(()),
+        });
+        let v = Quarantine::new(vault_dir.clone()).unwrap();
+        drop(guard);
+        let points = points.borrow().clone();
+        assert!(points.contains(&Hook::BeforeRenameNoReplace), "{errno:?}: {points:?}");
+        assert!(!points.contains(&Hook::BeforeKeyCreate), "{errno:?}: {points:?}");
+        assert!(!points.contains(&Hook::KeyTaken), "{errno:?}: {points:?}");
+        assert_good_key(&vault_dir);
+        assert_key_is_disk_key(&base, &v, &vault_dir, "rename");
+    }
+}
+
+#[test]
+fn vault_key_rename_race_reads_winner() {
+    let (_tmp, base) = base();
+    let winner = Quarantine::new(base.join("winner")).unwrap();
+    let winner_key = fs::read(base.join("winner").join(".key")).unwrap();
+    let vault_dir = base.join("vault");
+    let (dir, k) = (vault_dir.clone(), winner_key.clone());
+    let (guard, points) = key_hook(move |point| match point {
+        Hook::BeforeLink => Err(os_err(rustix::io::Errno::NOTSUP)),
+        Hook::BeforeRenameNoReplace => {
+            fs::write(dir.join(".key"), &k)?;
+            fs::set_permissions(dir.join(".key"), fs::Permissions::from_mode(0o600))
+        }
+        _ => Ok(()),
+    });
+    let v = Quarantine::new(vault_dir.clone()).unwrap();
+    drop(guard);
+    assert!(points.borrow().contains(&Hook::KeyTaken));
+    assert_eq!(
+        fs::read(vault_dir.join(".key")).unwrap(),
+        winner_key,
+        "the winner's key is kept"
+    );
+    assert_eq!(key_temps(&vault_dir), Vec::<String>::new(), "temporary key removed");
+    // An entry the loser writes restores from the winner's vault.
+    let file = base.join("x");
+    write(&file, b"raced rename");
+    let id = v.quarantine(&file, "Test").unwrap();
+    for name in [format!("{id}.enc"), format!("meta/{id}.json")] {
+        fs::copy(vault_dir.join(&name), base.join("winner").join(&name)).unwrap();
+    }
+    winner.restore(id, &file).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"raced rename");
+}
+
+#[test]
+fn vault_key_rename_unsupported_falls_back_to_exclusive_create() {
+    for errno in [rustix::io::Errno::INVAL, rustix::io::Errno::NOTSUP] {
+        let (_tmp, base) = base();
+        let vault_dir = base.join("vault");
+        let (guard, points) = key_hook(move |point| match point {
+            Hook::BeforeLink => Err(os_err(rustix::io::Errno::NOTSUP)),
+            Hook::BeforeRenameNoReplace => Err(os_err(errno)),
+            _ => Ok(()),
+        });
+        let v = Quarantine::new(vault_dir.clone()).unwrap();
+        drop(guard);
+        let points = points.borrow().clone();
+        assert!(points.contains(&Hook::BeforeKeyCreate), "{errno:?}: {points:?}");
+        assert!(!points.contains(&Hook::KeyTaken), "{errno:?}: {points:?}");
+        assert_good_key(&vault_dir);
+        assert_key_is_disk_key(&base, &v, &vault_dir, "create");
+    }
+}
+
+#[test]
+fn vault_key_exclusive_create_race_reads_winner() {
+    let (_tmp, base) = base();
+    let vault_dir = base.join("vault");
+    let winner_key = [0x42u8; 32];
+    let dir = vault_dir.clone();
+    let (guard, points) = key_hook(move |point| {
+        if point == Hook::BeforeKeyCreate {
+            fs::write(dir.join(".key"), winner_key)?;
+        }
+        force_rung(3, point)
+    });
+    let v = Quarantine::new(vault_dir.clone()).unwrap();
+    drop(guard);
+    assert!(points.borrow().contains(&Hook::KeyTaken));
+    assert_eq!(
+        fs::read(vault_dir.join(".key")).unwrap(),
+        winner_key,
+        "never truncated or replaced"
+    );
+    assert_eq!(v.store.key(), &winner_key);
+    assert_eq!(key_temps(&vault_dir), Vec::<String>::new());
+}
+
+#[test]
+fn vault_key_exclusive_create_write_failure_leaves_no_key() {
+    let (_tmp, base) = base();
+    let vault_dir = empty_vault(&base);
+    let (guard, _points) = key_hook(|point| {
+        if point == Hook::AfterKeyCreate {
+            return Err(std::io::Error::other("injected key write failure"));
+        }
+        force_rung(3, point)
+    });
+    let result = Quarantine::new(vault_dir.clone());
+    drop(guard);
+    let Err(err) = result else {
+        panic!("a failed rung-3 write must fail the open");
+    };
+    let text = format!("{err:#}");
+    assert!(text.contains(&vault_dir.join(".key").display().to_string()), "{text}");
+    assert!(!vault_dir.join(".key").exists(), "no partial key");
+    assert_eq!(key_temps(&vault_dir), Vec::<String>::new());
+    assert!(vault_dir.is_dir(), "the existing vault directory is kept");
+}
+
+#[test]
+fn vault_key_other_link_error_fails() {
+    let (_tmp, base) = base();
+    let vault_dir = empty_vault(&base);
+    let (guard, points) = key_hook(|point| match point {
+        Hook::BeforeLink => Err(os_err(rustix::io::Errno::ACCESS)),
+        _ => Ok(()),
+    });
+    let result = Quarantine::new(vault_dir.clone());
+    drop(guard);
+    let Err(err) = result else {
+        panic!("EACCES from the link must fail the open");
+    };
+    let io = err.chain().find_map(|c| c.downcast_ref::<std::io::Error>()).unwrap();
+    assert_eq!(
+        io.raw_os_error(),
+        Some(rustix::io::Errno::ACCESS.raw_os_error()),
+        "{err:#}"
+    );
+    assert!(!points.borrow().contains(&Hook::BeforeRenameNoReplace), "no rung 2");
+    assert!(!vault_dir.join(".key").exists());
+    assert_eq!(key_temps(&vault_dir), Vec::<String>::new());
+}
+
+#[test]
+fn vault_key_swapped_after_place_uses_disk_key() {
+    // F-2: whatever rung placed the key, `.key` replaced before the check
+    // means the key on disk is used, never the one in memory.
+    for rung in 1..=3u8 {
+        let (_tmp, base) = base();
+        let vault_dir = base.join("vault");
+        let dir = vault_dir.clone();
+        let (guard, points) = key_hook(move |point| {
+            if point == Hook::AfterPlace {
+                fs::remove_file(dir.join(".key"))?;
+                fs::write(dir.join(".key"), [rung; 32])?;
+                fs::set_permissions(dir.join(".key"), fs::Permissions::from_mode(0o600))?;
+            }
+            force_rung(rung, point)
+        });
+        let v = Quarantine::new(vault_dir.clone()).unwrap();
+        drop(guard);
+        assert!(points.borrow().contains(&Hook::KeyTaken), "rung {rung}");
+        assert_eq!(v.store.key(), &[rung; 32], "rung {rung}");
+        assert_eq!(key_temps(&vault_dir), Vec::<String>::new(), "rung {rung}");
+        assert_key_is_disk_key(&base, &v, &vault_dir, &format!("swap{rung}"));
+    }
+    // The audit probe: the temporary name is replaced before the link.
+    let (_tmp, base) = base();
+    let vault_dir = base.join("vault");
+    let dir = vault_dir.clone();
+    let (guard, _points) = key_hook(move |point| {
+        if point == Hook::BeforeLink {
+            let temp = dir.join(key_temps(&dir).first().unwrap());
+            fs::remove_file(&temp)?;
+            fs::write(&temp, [9u8; 32])?;
+        }
+        Ok(())
+    });
+    let v = Quarantine::new(vault_dir.clone()).unwrap();
+    drop(guard);
+    assert_eq!(v.store.key(), &[9u8; 32]);
+    assert_key_is_disk_key(&base, &v, &vault_dir, "probe");
+}
+
+#[test]
+fn vault_key_reader_waits_for_complete_key() {
+    let (_tmp, base) = base();
+    let vault_dir = empty_vault(&base);
+    write(&vault_dir.join(".key"), b"");
+    let full = [0x33u8; 32];
+    let dir = vault_dir.clone();
+    let (guard, points) = key_hook(move |point| {
+        if point == Hook::KeyShortRetry(2) {
+            fs::write(dir.join(".key"), full)?;
+        }
+        Ok(())
+    });
+    let v = Quarantine::new(vault_dir).unwrap();
+    drop(guard);
+    assert_eq!(v.store.key(), &full);
+    let retries: Vec<Hook> = points
+        .borrow()
+        .iter()
+        .copied()
+        .filter(|p| matches!(p, Hook::KeyShortRetry(_)))
+        .collect();
+    assert_eq!(
+        retries,
+        vec![Hook::KeyShortRetry(0), Hook::KeyShortRetry(1), Hook::KeyShortRetry(2)]
+    );
+}
+
+#[test]
+fn vault_key_reader_gives_up_after_budget() {
+    let (_tmp, base) = base();
+    let vault_dir = empty_vault(&base);
+    write(&vault_dir.join(".key"), b"");
+    let before = fs::metadata(vault_dir.join(".key")).unwrap().ino();
+    let started = std::time::Instant::now();
+    let Err(err) = Quarantine::new(vault_dir.clone()) else {
+        panic!("a key that stays empty must be refused");
+    };
+    let elapsed = started.elapsed();
+    let text = format!("{err:#}");
+    assert!(text.contains("expected 32 bytes, got 0"), "{text}");
+    assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+    let after = fs::metadata(vault_dir.join(".key")).unwrap();
+    assert_eq!((after.len(), after.ino()), (0, before), "the file is unchanged");
+}
+
+#[test]
+fn vault_key_all_zero_refused() {
+    let (_tmp, base) = base();
+    let vault_dir = empty_vault(&base);
+    write(&vault_dir.join(".key"), &[0u8; 32]);
+    let Err(err) = Quarantine::new(vault_dir.clone()) else {
+        panic!("an all-zero key must be refused");
+    };
+    let text = format!("{err:#}");
+    assert!(text.contains("all bytes are zero"), "{text}");
+    assert!(text.contains("remove this file and the key is created again"), "{text}");
+    assert_eq!(fs::read(vault_dir.join(".key")).unwrap(), [0u8; 32]);
+}
+
 #[test]
 fn add_refuses_trailing_separator_before_resolving() {
     let (_tmp, base) = base();
@@ -1550,4 +1862,191 @@ fn orphaned_files_counted_and_removed() {
     assert!(vault_dir.join("notes.enc").exists());
     assert!(vault_dir.join(format!("{dir_id}.enc")).is_dir());
     assert_eq!(v.list().unwrap().len(), 1);
+}
+
+// ---- Design 15.4a: real FAT32 and exFAT images (macOS, opt-in) ----
+
+/// A disk image attached at `mount`; detached with `-force` on drop.
+#[cfg(target_os = "macos")]
+struct Image {
+    mount: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Image {
+    /// Create a 40 MiB image with file system `fs` under `base` and attach
+    /// it without showing it in the Finder. Fails with `hdiutil`'s output.
+    fn attach(base: &Path, fs_name: &str) -> Self {
+        let image = base.join("key.dmg");
+        let mount = base.join("mnt");
+        fs::create_dir(&mount).unwrap();
+        let run = |args: &[&std::ffi::OsStr]| {
+            let out = std::process::Command::new("hdiutil").args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "hdiutil {args:?}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&[
+            "create".as_ref(),
+            "-size".as_ref(),
+            "40m".as_ref(),
+            "-fs".as_ref(),
+            fs_name.as_ref(),
+            "-volname".as_ref(),
+            "PRXKEY".as_ref(),
+            image.as_os_str(),
+        ]);
+        run(&[
+            "attach".as_ref(),
+            "-nobrowse".as_ref(),
+            "-mountpoint".as_ref(),
+            mount.as_os_str(),
+            image.as_os_str(),
+        ]);
+        Self { mount }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Image {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", "-force"])
+            .arg(&self.mount)
+            .output();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn vault_key_on_image(fs_name: &str, expect_create: bool) {
+    let (_tmp, base) = base();
+    let image = Image::attach(&base, fs_name);
+    vault_key_on_mount(&image.mount, fs_name, expect_create);
+}
+
+/// The assertions of design 15.4a for a vault on a mounted image: the rung
+/// taken, no lost race on a single fresh open, a 32-byte key and no
+/// temporary file, an add and restore on the image, the same key on a
+/// second open, and eight racing opens of a fresh vault agreeing on one key.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn vault_key_on_mount(mount: &Path, fs_name: &str, expect_create: bool) {
+    let vault_dir = mount.join("vault");
+    let (guard, points) = key_hook(|_| Ok(()));
+    let v = Quarantine::new(vault_dir.clone()).unwrap();
+    drop(guard);
+    let points = points.borrow().clone();
+    assert!(points.contains(&Hook::BeforeRenameNoReplace), "{fs_name}: {points:?}");
+    assert_eq!(
+        points.contains(&Hook::BeforeKeyCreate),
+        expect_create,
+        "{fs_name}: {points:?}"
+    );
+    assert!(!points.contains(&Hook::KeyTaken), "{fs_name}: {points:?}");
+    assert_eq!(fs::metadata(vault_dir.join(".key")).unwrap().len(), 32);
+    assert_eq!(key_temps(&vault_dir), Vec::<String>::new());
+    assert_eq!(
+        v.store.key().as_slice(),
+        fs::read(vault_dir.join(".key")).unwrap().as_slice()
+    );
+
+    let file = mount.join("payload.txt");
+    write(&file, b"inert payload on an image");
+    let id = v.quarantine(&file, "Test.Inert").unwrap();
+    assert!(!file.exists());
+    let again = Quarantine::new(vault_dir).unwrap();
+    assert_eq!(
+        again.store.key(),
+        v.store.key(),
+        "{fs_name}: the second open reads the same key"
+    );
+    again.restore(id, &file).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"inert payload on an image");
+
+    // The directories exist, so the eight opens race on the key alone (a
+    // race on creating the vault directory itself is refused by design
+    // 13.4: a directory this call made must still be empty).
+    let race_dir = mount.join("race");
+    fs::create_dir_all(race_dir.join("meta")).unwrap();
+    fs::set_permissions(&race_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(race_dir.join("meta"), fs::Permissions::from_mode(0o700)).unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut threads = Vec::new();
+    for _ in 0..8 {
+        let (dir, barrier) = (race_dir.clone(), barrier.clone());
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            *Quarantine::new(dir).unwrap().store.key()
+        }));
+    }
+    let keys: Vec<[u8; 32]> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let [first, ..] = keys.as_slice() else {
+        panic!("eight keys expected");
+    };
+    assert!(keys.iter().all(|k| k == first), "{fs_name}: all racing opens agree");
+    assert_eq!(fs::read(race_dir.join(".key")).unwrap(), first);
+    assert_eq!(key_temps(&race_dir), Vec::<String>::new());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "attaches disk images with hdiutil"]
+fn vault_key_on_fat32_image() {
+    vault_key_on_image("MS-DOS FAT32", false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "attaches disk images with hdiutil"]
+fn vault_key_on_exfat_image() {
+    vault_key_on_image("ExFAT", true);
+}
+
+/// A `vfat` image mounted through a loop device; unmounted on drop.
+#[cfg(target_os = "linux")]
+struct LoopMount {
+    mount: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LoopMount {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("umount").arg(&self.mount).output();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root and a loop device"]
+fn root_vault_key_on_vfat_loop() {
+    // Linux `vfat` refuses `linkat` with EPERM: rung 2 (design 15.4a).
+    let (_tmp, base) = base();
+    let image = base.join("key.img");
+    let mount = base.join("mnt");
+    fs::create_dir(&mount).unwrap();
+    fs::File::create(&image).unwrap().set_len(40 << 20).unwrap();
+    let run = |cmd: &str, args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(cmd).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd} {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run("mkfs.vfat", &[image.as_os_str()]);
+    run(
+        "mount",
+        &[
+            "-o".as_ref(),
+            "loop,uid=0,gid=0,umask=077".as_ref(),
+            image.as_os_str(),
+            mount.as_os_str(),
+        ],
+    );
+    let guard = LoopMount { mount: mount.clone() };
+    vault_key_on_mount(&mount, "vfat", false);
+    drop(guard);
 }

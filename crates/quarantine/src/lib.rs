@@ -16,6 +16,7 @@
 
 #[cfg(unix)]
 mod deny;
+mod key;
 #[cfg(not(unix))]
 mod path_fallback;
 pub mod restore;

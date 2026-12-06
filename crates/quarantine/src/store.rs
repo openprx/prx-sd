@@ -31,14 +31,13 @@ use prx_sd_safefs::fsat::{
 use prx_sd_safefs::hook::{Hook, hook};
 use rand::RngCore;
 
-use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened, short_key_error};
+use crate::key::KEY_LEN;
+use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened};
 
 /// Name of the key file in the vault directory.
 const KEY_NAME: &str = ".key";
 /// Name of the metadata directory in the vault directory.
 const META_NAME: &str = "meta";
-/// Length of the vault key.
-const KEY_LEN: usize = 32;
 
 /// Which held directory a vault file is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,68 +448,142 @@ fn read_capped(dir: &Dir, name: &OsStr, shown: &Path, cap: u64) -> Result<(Vec<u
     Ok((data, meta))
 }
 
-/// Read the key, or create it when it does not exist (design 15.4): the 32
-/// random bytes go into a temporary file created exclusively with mode
-/// `0600` under a constant-length random name, which is synced and then
-/// linked to `.key` with `linkat` relative to the vault descriptor, so a
-/// crash never leaves a short key. `EEXIST` from the link means another
-/// process won: its key is read. The temporary name is always unlinked
-/// again (only while it is still the file this call created). Returns the
-/// key and its owner.
+/// Read the key, or create it when it does not exist, with the ladder and
+/// the reader rules of design 15.4a ([`crate::key`]), every call relative to
+/// the vault descriptor. Returns the key and its owner.
 fn load_or_create_key(vault: &Dir, vault_path: &Path) -> Result<([u8; KEY_LEN], u32)> {
-    let name = OsStr::new(KEY_NAME);
-    let shown = vault_path.join(name);
-    match read_key(vault, name, &shown) {
-        Err(e) if is_not_found(&e) => {}
-        other => return other,
-    }
     let mut key = [0u8; KEY_LEN];
     OsRng.fill_bytes(&mut key);
-    let temp = OsString::from(format!(".key.tmp-{}", uuid::Uuid::new_v4().simple()));
-    let temp_shown = vault_path.join(&temp);
-    let file = fsat::create_file_exclusive(vault, &temp)
-        .with_context(|| format!("failed to create vault key: {}", temp_shown.display()))?;
-    let written = hook(Hook::AfterCreate)
-        .and_then(|()| (&file).write_all(&key))
-        .and_then(|()| file.sync_all())
-        .and_then(|()| file.metadata());
-    let linked = written.and_then(|meta| {
-        hook(Hook::BeforeLink)?;
-        fsat::link_within(vault, &temp, name).map(|()| meta)
-    });
-    match fsat::unlink_if_same(vault, &temp, &file) {
-        Ok(true) => {}
-        Ok(false) => tracing::warn!(path = ?temp_shown, "temporary vault key is no longer the created file; left"),
-        Err(e) => tracing::warn!(path = ?temp_shown, error = %e, "failed to remove temporary vault key"),
+    let mut io = UnixKeyIo {
+        vault,
+        vault_path,
+        shown: vault_path.join(KEY_NAME),
+    };
+    crate::key::load_or_create(&mut io, key)
+}
+
+/// A file this call created for the key: the temporary key, or `.key`.
+struct HeldKey {
+    file: File,
+    name: OsString,
+}
+
+/// [`crate::key::KeyIo`] on the held vault descriptor.
+struct UnixKeyIo<'a> {
+    vault: &'a Dir,
+    vault_path: &'a Path,
+    shown: PathBuf,
+}
+
+impl crate::key::KeyIo for UnixKeyIo<'_> {
+    type Held = HeldKey;
+
+    fn key_path(&self) -> &Path {
+        &self.shown
     }
-    match linked {
-        Ok(meta) => {
-            if let Err(e) = fsat::sync_dir(vault) {
-                tracing::warn!(path = ?vault_path, error = %e, "vault directory sync failed");
-            }
-            tracing::info!(path = ?shown, "generated new vault encryption key");
-            Ok((key, meta.uid()))
+
+    fn link_supported(&self) -> bool {
+        true
+    }
+
+    fn create_temp(&mut self, key: &[u8; KEY_LEN]) -> Result<HeldKey> {
+        let name = OsString::from(format!(".key.tmp-{}", uuid::Uuid::new_v4().simple()));
+        let temp_shown = self.vault_path.join(&name);
+        let file = fsat::create_file_exclusive(self.vault, &name)
+            .with_context(|| format!("failed to create vault key: {}", temp_shown.display()))?;
+        let held = HeldKey { file, name };
+        let written = hook(Hook::AfterCreate)
+            .and_then(|()| (&held.file).write_all(key))
+            .and_then(|()| held.file.sync_all());
+        if let Err(e) = written {
+            self.discard_temp(held, true);
+            return Err(anyhow::Error::new(e).context(format!("failed to write vault key: {}", self.shown.display())));
         }
-        // Another process linked its key first.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_key(vault, name, &shown),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("failed to write vault key: {}", shown.display()))),
+        Ok(held)
     }
-}
 
-fn is_not_found(err: &anyhow::Error) -> bool {
-    err.chain()
-        .filter_map(|c| c.downcast_ref::<io::Error>())
-        .any(|e| e.kind() == io::ErrorKind::NotFound)
-}
+    fn link(&mut self, temp: &HeldKey) -> io::Result<()> {
+        fsat::link_within(self.vault, &temp.name, OsStr::new(KEY_NAME))
+    }
 
-fn read_key(vault: &Dir, name: &OsStr, shown: &Path) -> Result<([u8; KEY_LEN], u32)> {
-    let (data, meta) = read_capped(vault, name, shown, KEY_LEN as u64)?;
-    let key: [u8; KEY_LEN] = data
-        .as_slice()
-        .try_into()
-        .map_err(|_| short_key_error(data.len(), shown))?;
-    tracing::debug!("loaded existing vault key");
-    Ok((key, meta.uid()))
+    fn classify_link(&self, err: &io::Error) -> crate::key::Outcome {
+        crate::key::classify_link(err)
+    }
+
+    fn rename_noreplace(&mut self, temp: &mut HeldKey) -> io::Result<()> {
+        fsat::rename_within_noreplace(self.vault, &temp.name, OsStr::new(KEY_NAME))?;
+        temp.name = OsString::from(KEY_NAME);
+        Ok(())
+    }
+
+    fn classify_rename(&self, err: &io::Error) -> crate::key::Outcome {
+        crate::key::classify_noreplace(err)
+    }
+
+    fn discard_temp(&mut self, temp: HeldKey, expected: bool) {
+        if temp.name == KEY_NAME {
+            // Rung 2 moved it: the temporary name is gone.
+            return;
+        }
+        let temp_shown = self.vault_path.join(&temp.name);
+        match fsat::unlink_if_same(self.vault, &temp.name, &temp.file) {
+            Ok(false) if expected => {
+                tracing::warn!(path = ?temp_shown, "temporary vault key is no longer the created file; left");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(path = ?temp_shown, error = %e, "failed to remove temporary vault key"),
+        }
+    }
+
+    fn create_in_place(&mut self) -> io::Result<HeldKey> {
+        let file = fsat::create_file_exclusive(self.vault, OsStr::new(KEY_NAME))?;
+        Ok(HeldKey {
+            file,
+            name: OsString::from(KEY_NAME),
+        })
+    }
+
+    fn write_placed(&mut self, placed: &mut HeldKey, key: &[u8; KEY_LEN]) -> io::Result<()> {
+        (&placed.file).write_all(key)?;
+        placed.file.sync_all()
+    }
+
+    fn remove_placed(&mut self, placed: HeldKey) {
+        if let Err(e) = fsat::unlink_if_same(self.vault, OsStr::new(KEY_NAME), &placed.file) {
+            tracing::warn!(path = ?self.shown, error = %e, "failed to remove partial vault key");
+        }
+    }
+
+    fn check_placed(&mut self, placed: &HeldKey, _key: &[u8; KEY_LEN]) -> io::Result<Option<u32>> {
+        // A fresh fstat after the write: on msdosfs the inode number of an
+        // empty file differs from the same file with data (design 15.4a).
+        let held = placed.file.metadata()?;
+        let facts = fsat::entry_facts(self.vault, OsStr::new(KEY_NAME))?;
+        let ours = facts.is_some_and(|f| {
+            f.kind == EntryKind::RegularFile
+                && (f.stamp.dev, f.stamp.ino) == (held.dev(), held.ino())
+                && f.stamp.size == KEY_LEN as u64
+        });
+        Ok(ours.then(|| held.uid()))
+    }
+
+    fn sync_dir(&mut self) {
+        if let Err(e) = fsat::sync_dir(self.vault) {
+            tracing::warn!(path = ?self.vault_path, error = %e, "vault directory sync failed");
+        }
+    }
+
+    fn read(&mut self) -> Result<crate::key::KeyRead> {
+        let (data, meta) = read_capped(self.vault, OsStr::new(KEY_NAME), &self.shown, KEY_LEN as u64)?;
+        Ok(crate::key::KeyRead::Data {
+            data,
+            owner: meta.uid(),
+        })
+    }
+
+    fn sleep(&mut self, pause: std::time::Duration) {
+        std::thread::sleep(pause);
+    }
 }
 
 /// A file being quarantined: its parent's descriptor from the walk, its

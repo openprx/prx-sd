@@ -17,6 +17,14 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 prx-sd-safefs = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Error numbers for the key ladder (design 15.4a).
+rustix = { workspace = true, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+# No-replace rename of the vault key, `persist_noclobber` (design 15.4a).
+tempfile = "3"
+
 [dev-dependencies]
 tempfile = "3"
 sha2 = { workspace = true }

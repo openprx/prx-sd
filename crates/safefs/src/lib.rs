@@ -17,7 +17,8 @@
 //!
 //! [`ops`], [`error`] and [`stamp`] exist on every platform: other crates call the
 //! helpers in [`ops`] instead of path-based `std::fs` functions. The walker,
-//! the mount check and the hooks are Unix only; on other platforms [`ops`]
+//! and the mount check are Unix only (the hooks exist everywhere, for the
+//! vault key ladder of design 15.4a); on other platforms [`ops`]
 //! is implemented with path-based calls and is not hardened.
 //!
 //! The crate contains no `unsafe` code: every system call goes through the
@@ -29,7 +30,6 @@
 pub mod error;
 #[cfg(unix)]
 pub mod fsat;
-#[cfg(unix)]
 pub mod hook;
 #[cfg(unix)]
 pub mod mount;

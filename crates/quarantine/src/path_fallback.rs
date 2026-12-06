@@ -23,12 +23,12 @@ use anyhow::{Context, Result};
 use prx_sd_safefs::FileStamp;
 use rand::RngCore;
 
+use crate::key::KEY_LEN;
 use crate::target::RestoreDenied;
-use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened, short_key_error};
+use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened};
 
 const KEY_NAME: &str = ".key";
 const META_NAME: &str = "meta";
-const KEY_LEN: usize = 32;
 
 /// The refusal every restore gets on this platform, returned before any
 /// metadata is read or anything is decrypted.
@@ -233,43 +233,162 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Read the key, or create it through a temporary file linked into place
-/// with `std::fs::hard_link` (design 15.4; path-based, not hardened).
+/// Read the key, or create it with the ladder and the reader rules of
+/// design 15.4a ([`crate::key`]): rung 1 is skipped, rung 2 is
+/// `persist_noclobber`, rung 3 an exclusive create without sharing.
 fn load_or_create_key(path: &Path) -> Result<[u8; KEY_LEN]> {
-    match read_capped(path, KEY_LEN as u64) {
-        Ok(data) => return to_key(&data, path),
-        Err(e)
-            if e.chain()
-                .filter_map(|c| c.downcast_ref::<io::Error>())
-                .any(|e| e.kind() == io::ErrorKind::NotFound) => {}
-        Err(e) => return Err(e),
-    }
     let mut key = [0u8; KEY_LEN];
     OsRng.fill_bytes(&mut key);
-    let temp = path.with_file_name(format!(".key.tmp-{}", uuid::Uuid::new_v4().simple()));
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .and_then(|mut file| file.write_all(&key).and_then(|()| file.sync_all()));
-    let linked = written.and_then(|()| fs::hard_link(&temp, path));
-    if let Err(e) = fs::remove_file(&temp)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = ?temp, error = %e, "failed to remove temporary vault key");
-    }
-    match linked {
-        Ok(()) => {
-            tracing::info!("generated new vault encryption key");
-            Ok(key)
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => to_key(&read_capped(path, KEY_LEN as u64)?, path),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("failed to write vault key: {}", path.display()))),
-    }
+    let mut io = WindowsKeyIo {
+        path: path.to_path_buf(),
+    };
+    crate::key::load_or_create(&mut io, key).map(|(key, _)| key)
 }
 
-fn to_key(data: &[u8], path: &Path) -> Result<[u8; KEY_LEN]> {
-    data.try_into().map_err(|_| short_key_error(data.len(), path))
+/// `ERROR_SHARING_VIOLATION`: another process holds the key open in rung 3.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// A file this call created for the key.
+enum HeldKey {
+    /// The temporary key, removed on drop.
+    Temp(tempfile::NamedTempFile),
+    /// `.key` (placed by rung 2, or created by rung 3; closed after the
+    /// write so that readers are not locked out).
+    Placed(Option<fs::File>),
+}
+
+/// [`crate::key::KeyIo`] by path (design 2.8).
+struct WindowsKeyIo {
+    /// The path of `.key`.
+    path: PathBuf,
+}
+
+impl crate::key::KeyIo for WindowsKeyIo {
+    type Held = HeldKey;
+
+    fn key_path(&self) -> &Path {
+        &self.path
+    }
+
+    fn link_supported(&self) -> bool {
+        false
+    }
+
+    fn create_temp(&mut self, key: &[u8; KEY_LEN]) -> Result<HeldKey> {
+        let dir = self.path.parent().unwrap_or(&self.path);
+        let mut temp = tempfile::Builder::new()
+            .prefix(".key.tmp-")
+            .rand_bytes(16)
+            .tempfile_in(dir)
+            .with_context(|| format!("failed to create vault key: {}", dir.display()))?;
+        temp.write_all(key)
+            .and_then(|()| temp.as_file().sync_all())
+            .with_context(|| format!("failed to write vault key: {}", self.path.display()))?;
+        Ok(HeldKey::Temp(temp))
+    }
+
+    fn link(&mut self, _temp: &HeldKey) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    fn classify_link(&self, _err: &io::Error) -> crate::key::Outcome {
+        crate::key::Outcome::NextRung
+    }
+
+    fn rename_noreplace(&mut self, temp: &mut HeldKey) -> io::Result<()> {
+        let HeldKey::Temp(_) = temp else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        let HeldKey::Temp(named) = std::mem::replace(temp, HeldKey::Placed(None)) else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        match named.persist_noclobber(&self.path) {
+            Ok(file) => {
+                *temp = HeldKey::Placed(Some(file));
+                Ok(())
+            }
+            Err(e) => {
+                *temp = HeldKey::Temp(e.file);
+                Err(e.error)
+            }
+        }
+    }
+
+    fn classify_rename(&self, err: &io::Error) -> crate::key::Outcome {
+        crate::key::classify_windows_persist(err)
+    }
+
+    fn discard_temp(&mut self, temp: HeldKey, _expected: bool) {
+        if let HeldKey::Temp(named) = temp
+            && let Err(e) = named.close()
+        {
+            tracing::warn!(path = ?self.path, error = %e, "failed to remove temporary vault key");
+        }
+    }
+
+    fn create_in_place(&mut self) -> io::Result<HeldKey> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&self.path)?;
+        Ok(HeldKey::Placed(Some(file)))
+    }
+
+    fn write_placed(&mut self, placed: &mut HeldKey, key: &[u8; KEY_LEN]) -> io::Result<()> {
+        let HeldKey::Placed(slot) = placed else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        let Some(mut file) = slot.take() else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        // Closed when `file` drops, so readers waiting under K3 get in.
+        file.write_all(key).and_then(|()| file.sync_all())
+    }
+
+    fn remove_placed(&mut self, placed: HeldKey) {
+        drop(placed);
+        if let Err(e) = fs::remove_file(&self.path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = ?self.path, error = %e, "failed to remove partial vault key");
+        }
+    }
+
+    fn check_placed(&mut self, placed: &HeldKey, key: &[u8; KEY_LEN]) -> io::Result<Option<u32>> {
+        // No stable file index in `std`: the content is the comparison.
+        let _ = placed;
+        match read_capped(&self.path, KEY_LEN as u64) {
+            Ok(data) if data.as_slice() == key.as_slice() => Ok(Some(0)),
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
+
+    fn sync_dir(&mut self) {}
+
+    fn read(&mut self) -> Result<crate::key::KeyRead> {
+        match read_capped(&self.path, KEY_LEN as u64) {
+            Ok(data) => Ok(crate::key::KeyRead::Data { data, owner: 0 }),
+            Err(e) => {
+                let busy = e
+                    .chain()
+                    .filter_map(|c| c.downcast_ref::<io::Error>())
+                    .any(|io| io.raw_os_error() == Some(ERROR_SHARING_VIOLATION));
+                if busy {
+                    Ok(crate::key::KeyRead::Busy(io::Error::from_raw_os_error(
+                        ERROR_SHARING_VIOLATION,
+                    )))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    fn sleep(&mut self, pause: std::time::Duration) {
+        std::thread::sleep(pause);
+    }
 }
 
 /// A file being quarantined, by path.

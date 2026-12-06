@@ -50,6 +50,23 @@ pub enum Hook {
     /// A temporary file was written and is about to be linked to its final
     /// name with `linkat` (the vault key, design 15.4).
     BeforeLink,
+    /// The vault key's hard link was refused as unsupported, and the
+    /// temporary key is about to be renamed to its final name without
+    /// replacing (design 15.4a rung 2).
+    BeforeRenameNoReplace,
+    /// The vault key is about to be created exclusively in place (rung 3).
+    BeforeKeyCreate,
+    /// The vault key was created exclusively in place; nothing is written.
+    AfterKeyCreate,
+    /// A rung placed the vault key; it is about to be checked that `.key` is
+    /// the file this call wrote.
+    AfterPlace,
+    /// The vault key name was taken by someone else (or the placed file was
+    /// not ours); the key on disk is about to be read.
+    KeyTaken,
+    /// The vault key on disk was shorter than 32 bytes; read again after a
+    /// pause, `n` counted from 0.
+    KeyShortRetry(usize),
     /// A failed operation is about to remove what it created.
     BeforeCleanup,
     /// The walker is about to reopen `..` for a `..` in a link target; `n`

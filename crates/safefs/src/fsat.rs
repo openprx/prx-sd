@@ -1263,6 +1263,25 @@ pub fn rename_within(dir: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
     rustix::fs::renameat(dir, from, dir, to).map_err(io::Error::from)
 }
 
+/// Rename `from` to `to` in the same held directory only when `to` does not
+/// exist (design 15.4a rung 2).
+///
+/// `renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on
+/// macOS. `AlreadyExists` when `to` is taken. Other Unix platforms get
+/// `ENOSYS` without a system call; a kernel or file system without it gives
+/// `EINVAL`, `ENOSYS` or `ENOTSUP`.
+pub fn rename_within_noreplace(dir: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        rustix::fs::renameat_with(dir, from, dir, to, rustix::fs::RenameFlags::NOREPLACE).map_err(io::Error::from)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (dir, from, to);
+        Err(io::Error::from_raw_os_error(Errno::NOSYS.raw_os_error()))
+    }
+}
+
 /// `linkat(dir, from, dir, to, 0)`: a second name `to` for the entry `from`,
 /// both in the same held directory, without following a link at `from`.
 /// `AlreadyExists` when `to` is taken by anything.

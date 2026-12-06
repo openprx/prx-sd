@@ -514,6 +514,24 @@ fn create_file_exclusive_never_follows_or_reuses() {
 }
 
 #[test]
+fn rename_within_noreplace_never_replaces() {
+    let (_tmp, base) = base();
+    let dir = walk(&base, euid()).unwrap().deepest;
+    fs::write(base.join("a"), b"a").unwrap();
+    fs::write(base.join("taken"), b"taken").unwrap();
+    symlink(base.join("nowhere"), base.join("dangling")).unwrap();
+    for name in ["taken", "dangling"] {
+        let err = rename_within_noreplace(&dir, OsStr::new("a"), OsStr::new(name)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{name}");
+    }
+    assert_eq!(fs::read(base.join("taken")).unwrap(), b"taken");
+    assert!(!base.join("nowhere").exists());
+    rename_within_noreplace(&dir, OsStr::new("a"), OsStr::new("b")).unwrap();
+    assert!(!base.join("a").exists());
+    assert_eq!(fs::read(base.join("b")).unwrap(), b"a");
+}
+
+#[test]
 fn remove_dir_if_same_only_removes_own_empty_directory() {
     let (_tmp, base) = base();
     let parent = walk(&base, euid()).unwrap().deepest;
