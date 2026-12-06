@@ -57,3 +57,7 @@ tests/cross-test/samples/real-world/
 
 # Local config overrides
 .cargo/config.local.toml
+
+# cargo-fuzz: build output and corpora; Cargo.lock and crash reproducers under fuzz/artifacts stay tracked
+/fuzz/target/
+/fuzz/corpus/

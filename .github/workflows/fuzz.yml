@@ -1,0 +1,82 @@
+name: Fuzz
+
+# P010 batch R3 (B2 fuzzing). A separate workflow so a crash never blocks the
+# default gate in ci.yml: pull requests run each target for a short bounded
+# time, the weekly schedule runs each one longer. Crash reproducers are
+# uploaded as artifacts and become regression tests in batch R3b.
+on:
+  pull_request:
+    branches: [main, next]
+    paths:
+      - "crates/parsers/**"
+      - "crates/signatures/**"
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - parse_pe
+          - parse_elf
+          - parse_macho
+          - parse_pdf
+          - parse_office
+          - parse_archive
+          - detect_magic
+          - clamav_text
+          - clamav_cvd
+    env:
+      # 60 s per target on pull requests, 20 minutes on the weekly run.
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '1200' || '60' }}
+      # The ASan runtime fails to link with prx-sd-signatures (yara-x) on
+      # Linux and macOS, so the two ClamAV targets run without a sanitizer
+      # (panics and aborts are still caught). Tracked for batch R3b.
+      SANITIZER: ${{ startsWith(matrix.target, 'clamav_') && 'none' || 'address' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Build ${{ matrix.target }}
+        run: cargo +nightly fuzz build -s "$SANITIZER" ${{ matrix.target }}
+
+      - name: Seed the corpus
+        run: fuzz/seed.sh
+
+      # A crash fails this step only; the workflow is not part of the merge gate.
+      - name: Run ${{ matrix.target }}
+        run: cargo +nightly fuzz run -s "$SANITIZER" ${{ matrix.target }} -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048
+
+      - name: Upload crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

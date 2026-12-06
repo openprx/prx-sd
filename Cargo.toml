@@ -18,6 +18,7 @@ members = [
     "crates/tui",
     "update-server",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 authors = ["Sylvode <info@sylvode.org>"]

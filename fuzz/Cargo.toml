@@ -1,0 +1,83 @@
+[package]
+name = "prx-sd-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+prx-sd-parsers = { path = "../crates/parsers" }
+prx-sd-signatures = { path = "../crates/signatures" }
+
+# Outside the main workspace (see the root `exclude`).
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "parse_pe"
+path = "fuzz_targets/parse_pe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_elf"
+path = "fuzz_targets/parse_elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_macho"
+path = "fuzz_targets/parse_macho.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_pdf"
+path = "fuzz_targets/parse_pdf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_office"
+path = "fuzz_targets/parse_office.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_archive"
+path = "fuzz_targets/parse_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "detect_magic"
+path = "fuzz_targets/detect_magic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clamav_text"
+path = "fuzz_targets/clamav_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clamav_cvd"
+path = "fuzz_targets/clamav_cvd.rs"
+test = false
+doc = false
+bench = false
+
