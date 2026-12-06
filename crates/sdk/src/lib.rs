@@ -34,7 +34,7 @@ pub use job::{CancelToken, EVENT_CAPACITY, Job, JobId, JobKind};
 pub use path::SdkPath;
 pub use privilege::{Capabilities, Privilege};
 pub use quarantine::{DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreTarget};
-pub use scan::{DetectionKind, Finding, ScanEvent, ScanJob, ScanRequest, ScanSummary};
+pub use scan::{DetectionKind, FileToken, Finding, ScanEvent, ScanJob, ScanRequest, ScanSummary};
 pub use settings::{ConfigLayout, SecretUpdate, Settings, SettingsPatch, SettingsSource};
 pub use status::{
     ActionTaken, AlertAction, AlertQuery, AlertRecord, Dashboard, DayCount, EngineInfo, HealthWarning, Platform,

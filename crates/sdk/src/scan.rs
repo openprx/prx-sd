@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use prx_sd_core::{DetectionType, ScanEngine, ScanResult, ScannedFile, ThreatLevel};
+use prx_sd_core::{DetectionType, FileStamp, ScanEngine, ScanResult, ScannedFile, ThreatLevel};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -120,6 +120,48 @@ impl From<&DetectionType> for DetectionKind {
     }
 }
 
+/// The identity of the file the engine read for a [`Finding`]: device,
+/// inode, size and change time of the scanned descriptor, taken before and
+/// after the read (contract A15).
+///
+/// Opaque: front ends pass it back unchanged ([`Sdk::quarantine_finding`])
+/// and never display or edit it. A stale or forged token can only make that
+/// call refuse; it never makes it act on anything other than the regular
+/// file at the walked name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FileToken {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+impl From<FileStamp> for FileToken {
+    fn from(s: FileStamp) -> Self {
+        Self {
+            dev: s.dev,
+            ino: s.ino,
+            size: s.size,
+            ctime_sec: s.ctime_sec,
+            ctime_nsec: s.ctime_nsec,
+        }
+    }
+}
+
+impl From<FileToken> for FileStamp {
+    fn from(t: FileToken) -> Self {
+        Self {
+            dev: t.dev,
+            ino: t.ino,
+            size: t.size,
+            ctime_sec: t.ctime_sec,
+            ctime_nsec: t.ctime_nsec,
+        }
+    }
+}
+
 /// A suspicious or malicious file.
 ///
 /// Untrusted text: sanitise before display (path, threat name, details).
@@ -132,6 +174,11 @@ pub struct Finding {
     pub threat_name: Option<String>,
     pub details: Vec<String>,
     pub scan_time_ms: u64,
+    /// The identity of the scanned file; `None` on Windows, for in-memory
+    /// scans and archive members, and when the file changed while it was
+    /// read (contract A15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_token: Option<FileToken>,
 }
 
 /// Result of a scan job.
@@ -171,6 +218,7 @@ impl Finding {
             threat_name: r.threat_name,
             details: r.details,
             scan_time_ms: r.scan_time_ms,
+            file_token: r.file_stamp.map(FileToken::from),
         }
     }
 }
@@ -651,6 +699,7 @@ mod tests {
             threat_name: Some("T".to_string()),
             details: vec![],
             scan_time_ms: 1,
+            file_token: None,
         });
         let json = serde_json::to_value(&finding).unwrap();
         assert_eq!(json.get("type"), Some(&serde_json::json!("finding")));

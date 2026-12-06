@@ -442,3 +442,113 @@ async fn engine_load_failure_fails_the_job() {
     assert!(matches!(err, SdkError::Engine { .. } | SdkError::Io { .. }), "{err:?}");
     assert!(sdk.warm_up().await.is_err());
 }
+
+/// Scan `file` alone and return its finding.
+#[allow(clippy::unwrap_used, clippy::panic)]
+async fn finding_of(sdk: &Sdk, file: &Path) -> prx_sd_sdk::Finding {
+    let run = drain(sdk.start_scan(request(&[file])).unwrap(), Duration::ZERO).await;
+    match run.findings().as_slice() {
+        [one] => (*one).clone(),
+        other => panic!("expected one finding, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn finding_carries_file_token() {
+    use std::os::unix::fs::MetadataExt;
+    let (_tmp, sdk, target) = fixture(None);
+    let file = target.join("eicar.com");
+    write(&file, &eicar());
+    let finding = finding_of(&sdk, &file).await;
+    let token = finding.file_token.unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    assert_eq!(
+        (token.dev, token.ino, token.size),
+        (meta.dev(), meta.ino(), meta.size())
+    );
+    assert_eq!((token.ctime_sec, token.ctime_nsec), (meta.ctime(), meta.ctime_nsec()));
+    // Serialised with the finding; old JSON without it still parses.
+    let mut json = serde_json::to_value(&finding).unwrap();
+    assert!(json.get("file_token").is_some());
+    json.as_object_mut().unwrap().remove("file_token");
+    let old: prx_sd_sdk::Finding = serde_json::from_value(json).unwrap();
+    assert_eq!(old.file_token, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn quarantine_finding_refuses_replaced_file() {
+    let (_tmp, sdk, target) = fixture(None);
+    let file = target.join("eicar.com");
+    write(&file, &eicar());
+    let finding = finding_of(&sdk, &file).await;
+    // A clean file is saved at the name after the scan.
+    let saved = target.join("saved.tmp");
+    write(&saved, b"clean data saved after the scan");
+    fs::rename(&saved, &file).unwrap();
+    let err = sdk.quarantine_finding(&finding).await.unwrap_err();
+    match err {
+        SdkError::Refused { reason, path } => {
+            assert_eq!(reason, prx_sd_sdk::Refusal::TargetChanged);
+            assert_eq!(path.unwrap().as_path(), file);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"clean data saved after the scan");
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn quarantine_finding_matching_token_quarantines() {
+    let (_tmp, sdk, target) = fixture(None);
+    let file = target.join("eicar.com");
+    write(&file, &eicar());
+    let finding = finding_of(&sdk, &file).await;
+    let id = sdk.quarantine_finding(&finding).await.unwrap();
+    assert!(!file.exists());
+    let entries = sdk.quarantine_list().await.unwrap();
+    let [entry] = entries.as_slice() else {
+        panic!("expected one entry, got {entries:?}");
+    };
+    assert_eq!(entry.id, id);
+    assert_eq!(entry.original_path.as_path(), file);
+    assert_eq!(entry.threat_name, "EICAR-Test-File");
+}
+
+/// Contract A25: a file larger than the scan configuration's
+/// `max_file_size` has grown since it was scanned and is refused unread.
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn quarantine_finding_refuses_file_larger_than_scan_limit() {
+    let (_tmp, sdk, target) = fixture(Some(r#"{"max_file_size": 1024}"#));
+    let file = target.join("eicar.com");
+    write(&file, &eicar());
+    let finding = finding_of(&sdk, &file).await;
+    // The same finding without a token (as from a scan whose file changed
+    // during the read), for a file that is now larger than the limit.
+    let mut json = serde_json::to_value(&finding).unwrap();
+    json.as_object_mut().unwrap().remove("file_token");
+    let unbound: prx_sd_sdk::Finding = serde_json::from_value(json).unwrap();
+    let mut grown = eicar();
+    grown.resize(2048, b' ');
+    write(&file, &grown);
+    let err = sdk.quarantine_finding(&unbound).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SdkError::Refused {
+                reason: prx_sd_sdk::Refusal::TooLarge,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), grown);
+    // `quarantine_add` keeps the vault's own limit.
+    sdk.quarantine_add(&file, "Test").await.unwrap();
+    assert!(!file.exists());
+}

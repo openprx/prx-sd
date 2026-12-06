@@ -172,6 +172,11 @@ pub struct AlertAction {
     pub error: Option<String>,
     pub timestamp: DateTime<Utc>,
     pub requires_reboot: bool,
+    /// Set (greater than 0) on a successful `Deleted` or `Quarantined`
+    /// action when the file had other hard links, which still hold the same
+    /// content; the action itself succeeded (contract A15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_links: Option<u64>,
 }
 
 /// A threat record from the audit log.
@@ -501,6 +506,7 @@ fn action_from(result: RemediationResult) -> AlertAction {
         error: result.error,
         timestamp: result.timestamp,
         requires_reboot: result.requires_reboot,
+        other_links: result.other_links.filter(|&n| n > 0),
     }
 }
 
@@ -725,6 +731,27 @@ impl Sdk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_action_maps_other_links() {
+        let linked = RemediationResult::success(RemediationAction::Deleted).with_other_links(Some(2));
+        let action = action_from(linked);
+        assert_eq!(action.action, ActionTaken::Deleted);
+        assert_eq!(action.other_links, Some(2));
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(json.get("other_links"), Some(&serde_json::json!(2)));
+
+        let plain = action_from(RemediationResult::success(RemediationAction::Quarantined {
+            quarantine_id: "q".to_string(),
+        }));
+        assert_eq!(plain.other_links, None);
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("other_links").is_none(), "{json}");
+        // Records written before the field existed parse with `None`.
+        let old = r#"{"action":{"type":"deleted"},"success":true,"error":null,
+            "timestamp":"2026-01-01T00:00:00Z","requires_reboot":false}"#;
+        assert_eq!(serde_json::from_str::<AlertAction>(old).unwrap().other_links, None);
+    }
 
     /// Run `f` on a thread; fail if it does not return within 5 s.
     #[cfg(unix)]

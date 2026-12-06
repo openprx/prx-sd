@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use prx_sd_quarantine::{Quarantine, QuarantineDenied, QuarantineMeta, RestoreDenied, RestoreOptions};
+use prx_sd_quarantine::{AddOptions, Quarantine, QuarantineDenied, QuarantineMeta, RestoreDenied, RestoreOptions};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{ErrorDto, Operation, Refusal, SdkError};
 use crate::path::SdkPath;
+use crate::scan::Finding;
+use crate::settings::load_scan_config;
 use crate::{Sdk, blocking};
 
 /// Identifier of a quarantine entry (a UUID).
@@ -272,6 +274,7 @@ fn map_add_error(err: &anyhow::Error, requested: &Path) -> SdkError {
             QuarantineDenied::SourceChanged { .. } => Refusal::TargetChanged,
             QuarantineDenied::VaultFull { .. } => Refusal::VaultFull,
             QuarantineDenied::SourceTooLarge { .. } => Refusal::TooLarge,
+            QuarantineDenied::UntrustedVault { .. } => Refusal::UntrustedVault,
             _ => {
                 return SdkError::Engine {
                     context: "failed to quarantine file".to_string(),
@@ -297,7 +300,7 @@ fn map_add_error(err: &anyhow::Error, requested: &Path) -> SdkError {
     SdkError::engine("failed to quarantine file", err, Operation::ReadFile, Some(requested))
 }
 
-fn add_blocking(dir: &Path, path: &Path, threat_name: &str) -> Result<QuarantineId, SdkError> {
+fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -> Result<QuarantineId, SdkError> {
     // Absolute against the current directory now, without resolving links,
     // so the stored original path never depends on a later process's current
     // directory. Every other check runs in the vault on descriptors (contract
@@ -313,8 +316,8 @@ fn add_blocking(dir: &Path, path: &Path, threat_name: &str) -> Result<Quarantine
         )
     })?;
     vault
-        .quarantine(&absolute, threat_name)
-        .map(QuarantineId)
+        .add(&absolute, threat_name, options)
+        .map(|report| QuarantineId(report.id))
         .map_err(|e| map_add_error(&e, &absolute))
 }
 
@@ -388,7 +391,35 @@ impl Sdk {
         let dir = self.quarantine_dir();
         let path = path.to_path_buf();
         let threat_name = threat_name.to_string();
-        blocking(move || add_blocking(&dir, &path, &threat_name)).await
+        blocking(move || add_blocking(&dir, &path, &threat_name, AddOptions::new())).await
+    }
+
+    /// Quarantine the file of a scan finding (contract A15, A25).
+    ///
+    /// Like [`Self::quarantine_add`] for `finding.path` with
+    /// `finding.threat_name` (or `"Unknown"`), with two bounds. When
+    /// `finding.file_token` is present, only the file that was scanned is
+    /// quarantined: the opened file and the entry checked before the original
+    /// is unlinked must both carry the token, otherwise
+    /// [`Refusal::TargetChanged`] and the file is left in place. A file larger
+    /// than the `max_file_size` of the SDK's scan configuration has grown
+    /// since it was scanned: [`Refusal::TooLarge`], nothing read. Without a
+    /// token it behaves like `quarantine_add` with that size limit. As root,
+    /// into a vault that is not root's, only a file owned by the vault's
+    /// single owner is accepted ([`Refusal::UntrustedVault`] otherwise).
+    pub async fn quarantine_finding(&self, finding: &Finding) -> Result<QuarantineId, SdkError> {
+        let dir = self.quarantine_dir();
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
+        let config_file = self.inner.paths.config_file.as_path().to_path_buf();
+        let path = finding.path.as_path().to_path_buf();
+        let threat_name = finding.threat_name.clone().unwrap_or_else(|| "Unknown".to_string());
+        let stamp = finding.file_token.map(prx_sd_core::FileStamp::from);
+        blocking(move || {
+            let max_len = load_scan_config(&data_dir, &config_file)?.max_file_size;
+            let options = AddOptions::new().expect_if(stamp).max_len(max_len);
+            add_blocking(&dir, &path, &threat_name, options)
+        })
+        .await
     }
 
     /// Restore an entry and remove it from the vault. Returns the physical
@@ -629,6 +660,23 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn add_error_maps_untrusted_vault() {
+        let denied = QuarantineDenied::UntrustedVault {
+            path: PathBuf::from("/home/u/.prx-sd/quarantine"),
+            file: PathBuf::from("/root/x"),
+            source_uid: 0,
+            vault_uid: Some(1000),
+        };
+        match map_add_error(&anyhow::Error::new(denied), Path::new("/root/x")) {
+            SdkError::Refused { reason, path } => {
+                assert_eq!(reason, Refusal::UntrustedVault);
+                assert_eq!(path, Some(SdkPath::from(Path::new("/home/u/.prx-sd/quarantine"))));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

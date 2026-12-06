@@ -41,9 +41,17 @@ pub enum Refusal {
     HardLinked,
     /// The vault's file system would fall below the free-space floor.
     VaultFull,
-    /// The file is larger than the quarantine vault can restore; it was left
-    /// in place.
+    /// The file is larger than this add accepts (the vault's restore limit,
+    /// or for `quarantine_finding` the scan size limit); nothing was read and
+    /// it was left in place.
     TooLarge,
+    /// The quarantine vault is not root's (owned by another user, writable
+    /// by others, or on a `nosuid`, FUSE or ownership-ignoring file system).
+    /// Running as root, a restore to the recorded original path from such a
+    /// vault is refused, and an add into it is accepted only for a file owned
+    /// by the vault's single non-root owner (contract A1, A25); `path` is the
+    /// vault directory.
+    UntrustedVault,
 }
 
 impl fmt::Display for Refusal {
@@ -60,6 +68,7 @@ impl fmt::Display for Refusal {
             Self::HardLinked => "the file has other hard links",
             Self::VaultFull => "the quarantine vault's file system is full",
             Self::TooLarge => "the file is too large to quarantine",
+            Self::UntrustedVault => "the quarantine vault is not root's",
         })
     }
 }
@@ -333,6 +342,10 @@ mod tests {
         assert_eq!(serde_json::to_value(Refusal::HardLinked).unwrap(), "hard_linked");
         assert_eq!(serde_json::to_value(Refusal::VaultFull).unwrap(), "vault_full");
         assert_eq!(serde_json::to_value(Refusal::TooLarge).unwrap(), "too_large");
+        assert_eq!(
+            serde_json::to_value(Refusal::UntrustedVault).unwrap(),
+            "untrusted_vault"
+        );
         assert_eq!(
             serde_json::to_value(Operation::ModifyHostsFile).unwrap(),
             "modify_hosts_file"
