@@ -45,8 +45,6 @@ disallowed-methods = [
     { path = "ratatui_widgets::block::Block::title", reason = "set titles with i18n::render::Painter::titled" },
     { path = "ratatui_widgets::block::Block::title_top", reason = "set titles with i18n::render::Painter::titled" },
     { path = "ratatui_widgets::block::Block::title_bottom", reason = "set titles with i18n::render::Painter::titled" },
-    { path = "ratatui_widgets::tabs::Tabs::new", reason = "text reaches widgets only through i18n::render" },
-    { path = "ratatui_widgets::list::List::new", reason = "text reaches widgets only through i18n::render" },
     { path = "ratatui_widgets::gauge::Gauge::label", reason = "text reaches widgets only through i18n::render" },
     { path = "ratatui_widgets::gauge::LineGauge::label", reason = "text reaches widgets only through i18n::render" },
     { path = "ratatui_core::buffer::Buffer::set_string", reason = "text reaches the buffer only through i18n::render" },
@@ -54,8 +52,27 @@ disallowed-methods = [
     { path = "ratatui_core::buffer::Buffer::set_line", reason = "text reaches the buffer only through i18n::render" },
     { path = "ratatui_core::buffer::Buffer::set_span", reason = "text reaches the buffer only through i18n::render" },
     { path = "ratatui_core::buffer::Cell::set_symbol", reason = "text reaches the buffer only through i18n::render" },
+    # gate-probe: exempt ratatui_core::buffer::Cell::append_symbol (private in ratatui-core 0.1.2, so no probe compiles; kept for upgrades)
     { path = "ratatui_core::buffer::Cell::append_symbol", reason = "text reaches the buffer only through i18n::render" },
     { path = "ratatui_core::buffer::Cell::set_char", reason = "text reaches the buffer only through i18n::render" },
+    { path = "ratatui_widgets::block::Block::border_set", reason = "border symbols are drawn raw; use i18n::render::Painter::bordered" },
+    { path = "ratatui_widgets::block::Block::shadow", reason = "shadow symbols and effects write cells raw" },
+    # Routes to the screen around the widgets (batch 3b audit R2-M2): the
+    # live backend, standard output and standard error, and a second
+    # terminal. Only the terminal guard (`terminal.rs`) and the SGR writer
+    # (`sgr.rs`) write to the terminal, under targeted `expect`s.
+    { path = "ratatui_core::terminal::Terminal::backend_mut", reason = "the backend writes raw; only the terminal guard may use it" },
+    { path = "std::io::stdout", reason = "only the terminal guard and the SGR writer write to the terminal" },
+    { path = "std::io::stderr", reason = "only the terminal guard and the SGR writer write to the terminal; log through tracing" },
+    { path = "ratatui_crossterm::CrosstermBackend::new", reason = "the one backend is sgr::stdout_backend" },
+    { path = "ratatui::init", reason = "the terminal is set up by the terminal guard" },
+    { path = "ratatui::try_init", reason = "the terminal is set up by the terminal guard" },
+    { path = "ratatui::init_with_options", reason = "the terminal is set up by the terminal guard" },
+    { path = "ratatui::try_init_with_options", reason = "the terminal is set up by the terminal guard" },
+    { path = "ratatui::run", reason = "the terminal is set up by the terminal guard" },
+    { path = "crossterm::style::Print", reason = "only the terminal guard and the SGR writer write to the terminal" },
+    { path = "crossterm::style::PrintStyledContent", reason = "only the terminal guard and the SGR writer write to the terminal" },
+    { path = "crossterm::terminal::SetTitle", reason = "an untrusted title would reach the terminal inside an OSC sequence" },
     { path = "prx_sd_tui::sanitize::SafeText::as_display_string", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
     { path = "prx_sd_tui::sanitize::Segment::text", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
 ]
@@ -76,6 +93,11 @@ disallowed-types = [
     { path = "ratatui_widgets::barchart::BarChart", reason = "text reaches widgets only through i18n::render::Painter" },
     { path = "ratatui_widgets::barchart::Bar", reason = "text reaches widgets only through i18n::render::Painter" },
     { path = "ratatui_widgets::barchart::BarGroup", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::scrollbar::Scrollbar", reason = "scrollbar symbols are drawn raw; use widgets::scroll_marks" },
+    # Commands that write text to the terminal (batch 3b audit R2-M2).
+    { path = "crossterm::style::Print", reason = "only the terminal guard and the SGR writer write to the terminal" },
+    { path = "crossterm::style::PrintStyledContent", reason = "only the terminal guard and the SGR writer write to the terminal" },
+    { path = "crossterm::terminal::SetTitle", reason = "an untrusted title would reach the terminal inside an OSC sequence" },
 ]
 
 doc-valid-idents = ["LLM", "AI", "API", "PRX", "OpenPRX", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "LMDB", "PE", "ELF", "MachO", "EICAR", ".."]

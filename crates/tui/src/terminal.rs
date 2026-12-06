@@ -36,6 +36,13 @@ pub trait TerminalOps: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Crossterm;
 
+// The terminal guard is one of the two places that write to standard output
+// directly (with `sgr`); everything else draws through `i18n::render`
+// (batch 3b audit R2-M2). It writes only fixed control sequences.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the terminal guard writes only fixed control sequences (alternate screen, cursor, paste mode) to standard output"
+)]
 impl TerminalOps for Crossterm {
     fn enter(&self) -> io::Result<()> {
         enable_raw_mode()?;
@@ -55,6 +62,37 @@ impl TerminalOps for Crossterm {
         ];
         steps.into_iter().collect()
     }
+}
+
+/// Whether standard output is a terminal. Reads only.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the terminal guard queries standard output; nothing is written"
+)]
+pub fn stdout_is_terminal() -> bool {
+    use std::io::IsTerminal;
+    io::stdout().is_terminal()
+}
+
+/// Clear the screen and forget what was drawn, so the next frame paints
+/// every cell. Not `Terminal::clear`, which queries the cursor position from
+/// the terminal and so races with the input task for the reply.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the terminal guard sends the fixed clear-screen sequence through the backend; no text is written"
+)]
+pub fn clear_screen<B: ratatui::backend::Backend>(terminal: &mut ratatui::Terminal<B>) -> io::Result<()>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    terminal
+        .backend_mut()
+        .clear_region(ratatui::backend::ClearType::All)
+        .map_err(io::Error::other)?;
+    // Each swap resets the buffer it leaves; two swaps reset both.
+    terminal.swap_buffers();
+    terminal.swap_buffers();
+    Ok(())
 }
 
 /// Whether the terminal on standard input can be taken over: its settings

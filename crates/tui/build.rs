@@ -124,6 +124,10 @@ fn main() -> Result<(), BuildError> {
 /// Tell Cargo to rerun when a catalogue changes. Build scripts talk to Cargo
 /// through standard output; the workspace lints deny `println!`, so this
 /// writes the lines directly.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the build script talks to Cargo, not to a terminal, through standard output"
+)]
 fn println_rerun(path: &Path) {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();

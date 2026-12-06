@@ -624,9 +624,10 @@ fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
         ],
         width_of(area),
     );
-    let block = p
-        .titled(Block::bordered().border_style(p.theme().style(Token::Border)), title)
-        .border_set(border_set(app.ascii));
+    let block = Painter::bordered(
+        p.titled(Block::bordered().border_style(p.theme().style(Token::Border)), title),
+        app.ascii,
+    );
     p.render(frame, block, area);
     let body = content_body(area);
     match app.screen {

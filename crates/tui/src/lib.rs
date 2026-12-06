@@ -48,7 +48,6 @@ use std::time::Duration;
 use crossterm::event::EventStream;
 use prx_sd_sdk::{Sdk, SdkOptions};
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
 pub use owner::root_guard_owner;
@@ -59,7 +58,6 @@ use crate::i18n::{Catalog, Locale, Msg, msg};
 use crate::log::{LogBuffer, LogLayer};
 use crate::owner::HintContext;
 use crate::sanitize::SafeText;
-use crate::sgr::SgrWriter;
 use crate::source::SdkSource;
 use crate::terminal::{Crossterm, TerminalGuard};
 
@@ -352,7 +350,11 @@ impl Start {
     }
 
     fn check_process_terminal(&self) -> Result<(), TuiError> {
-        self.check_terminal(io::stdin().is_terminal(), io::stdout().is_terminal(), terminal::usable)
+        self.check_terminal(
+            io::stdin().is_terminal(),
+            terminal::stdout_is_terminal(),
+            terminal::usable,
+        )
     }
 
     /// The data directory must be an absolute path (the SDK refuses anything
@@ -552,7 +554,7 @@ async fn run_entered(
     sdk: &Sdk,
     signals: event_loop::Signals,
 ) -> io::Result<ExitStatus> {
-    let mut terminal = Terminal::new(CrosstermBackend::new(SgrWriter::new(io::stdout())))?;
+    let mut terminal = Terminal::new(sgr::stdout_backend())?;
     #[cfg(debug_assertions)]
     if opts.debug_panic {
         terminal.draw(|frame| widgets::render(app, catalog, frame))?;

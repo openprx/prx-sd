@@ -194,6 +194,13 @@ impl<'a> Painter<'a> {
         Painted(Line::from(spans))
     }
 
+    /// `block` with the crate's own border symbols for the symbol mode
+    /// (`widgets::border_set`): static sets, never text. The only call of
+    /// `Block::border_set` (batch 3b audit R2-M2).
+    pub(crate) const fn bordered(block: Block<'static>, ascii: bool) -> Block<'static> {
+        block.border_set(crate::widgets::border_set(ascii))
+    }
+
     /// Draw one of the crate's widget forms into `area`.
     #[expect(
         clippy::unused_self,

@@ -19,7 +19,7 @@ use crate::keys;
 use crate::registry::{ACTIONS, Action, CLI_ONLY, CliOnly, Scope};
 use crate::sanitize::{SafeText, is_forbidden};
 use crate::theme::Token;
-use crate::widgets::{border_set, centered, scroll_marks};
+use crate::widgets::{centered, scroll_marks};
 
 /// Characters kept in the filter.
 const QUERY_MAX: usize = 256;
@@ -266,13 +266,15 @@ pub fn render(app: &App, state: &PaletteState, p: &Painter<'_>, frame: &mut Fram
         ],
         usize::from(width),
     );
-    let mut block = p.titled(
-        Block::bordered()
-            .border_style(p.theme().style(Token::BorderFocus))
-            .style(p.theme().style(Token::SurfaceRaised)),
-        title,
+    let block = Painter::bordered(
+        p.titled(
+            Block::bordered()
+                .border_style(p.theme().style(Token::BorderFocus))
+                .style(p.theme().style(Token::SurfaceRaised)),
+            title,
+        ),
+        app.ascii,
     );
-    block = block.border_set(border_set(app.ascii));
     let inner = block.inner(rect);
     p.render(frame, block, rect);
     let w = usize::from(inner.width);

@@ -16,6 +16,18 @@ pub struct SgrWriter<W: Write> {
     pending: Vec<u8>,
 }
 
+/// The backend of the real TUI: crossterm over this writer on standard
+/// output. With the terminal guard, the only place that writes to standard
+/// output (batch 3b audit R2-M2); what it writes is the frames ratatui
+/// renders from the buffer, which only `i18n::render` fills.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the SGR writer is the one sink for rendered frames on standard output"
+)]
+pub fn stdout_backend() -> ratatui::backend::CrosstermBackend<SgrWriter<io::Stdout>> {
+    ratatui::backend::CrosstermBackend::new(SgrWriter::new(io::stdout()))
+}
+
 impl<W: Write> SgrWriter<W> {
     pub(crate) const fn new(inner: W) -> Self {
         Self {

@@ -25,7 +25,7 @@ use std::time::Duration;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::{Stream, StreamExt};
 use ratatui::Terminal;
-use ratatui::backend::{Backend, ClearType};
+use ratatui::backend::Backend;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -502,21 +502,12 @@ where
     Ok(status)
 }
 
-/// Clear the screen and forget what was drawn, so the next frame paints
-/// every cell. Not `Terminal::clear`, which queries the cursor position from
-/// the terminal and so races with the input task for the reply.
+/// Clear the screen and draw every cell again ([`crate::terminal::clear_screen`]).
 fn full_redraw<B: Backend>(terminal: &mut Terminal<B>) -> io::Result<()>
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    terminal
-        .backend_mut()
-        .clear_region(ClearType::All)
-        .map_err(io::Error::other)?;
-    // Each swap resets the buffer it leaves; two swaps reset both.
-    terminal.swap_buffers();
-    terminal.swap_buffers();
-    Ok(())
+    crate::terminal::clear_screen(terminal)
 }
 
 fn spawn_service<S: Source>(tasks: &mut JoinSet<()>, source: &S, tx: &mpsc::Sender<Message>) {

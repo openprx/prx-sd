@@ -15,7 +15,7 @@ use crate::keys;
 use crate::registry::{ACTIONS, Action, CLI_ONLY, Scope};
 use crate::sanitize::SafeText;
 use crate::theme::Token;
-use crate::widgets::{border_set, centered, scroll_marks};
+use crate::widgets::{centered, scroll_marks};
 
 /// One row of Help.
 #[derive(Debug, Clone)]
@@ -125,14 +125,15 @@ pub fn render(app: &App, offset: usize, p: &Painter<'_>, frame: &mut Frame<'_>, 
         ],
         usize::from(width),
     );
-    let block = p
-        .titled(
+    let block = Painter::bordered(
+        p.titled(
             Block::bordered()
                 .border_style(p.theme().style(Token::BorderFocus))
                 .style(p.theme().style(Token::SurfaceRaised)),
             title,
-        )
-        .border_set(border_set(app.ascii));
+        ),
+        app.ascii,
+    );
     let inner = block.inner(rect);
     p.render(frame, block, rect);
     let w = usize::from(inner.width);

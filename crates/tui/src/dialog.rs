@@ -13,7 +13,7 @@ use crate::i18n::{Msg, msg};
 use crate::keys;
 use crate::sanitize::SafeText;
 use crate::theme::Token;
-use crate::widgets::{border_set, centered};
+use crate::widgets::centered;
 use crate::wrap;
 
 /// The texts of a dialog.
@@ -83,14 +83,15 @@ pub fn render(app: &App, confirm: &Confirm, p: &Painter<'_>, frame: &mut Frame<'
         ],
         usize::from(width),
     );
-    let block = p
-        .titled(
+    let block = Painter::bordered(
+        p.titled(
             Block::bordered()
                 .border_style(p.theme().style(Token::BorderFocus))
                 .style(p.theme().style(Token::SurfaceRaised)),
             title,
-        )
-        .border_set(border_set(app.ascii));
+        ),
+        app.ascii,
+    );
     let inner = block.inner(rect);
     p.render(frame, block, rect);
     let w = usize::from(inner.width);
