@@ -271,7 +271,7 @@ fn every_screen_renders_hostile_corpus_without_raw_controls() {
                     &SdkError::Refused {
                         reason: prx_sd_sdk::Refusal::Symlink,
                         path: Some(SdkPath::from(raw_path.clone())),
-                    detail: None,
+                        detail: None,
                     },
                     &hint(),
                 ),
@@ -1088,6 +1088,7 @@ fn hostile_corpus_bytes_contain_only_expected_csi() {
                         &SdkError::Refused {
                             reason: prx_sd_sdk::Refusal::Symlink,
                             path: Some(SdkPath::from(raw_path.clone())),
+                            detail: None,
                         },
                         &hint(),
                     ),
