@@ -24,7 +24,7 @@ use prx_sd_safefs::FileStamp;
 use rand::RngCore;
 
 use crate::target::RestoreDenied;
-use crate::vault::{QuarantineDenied, SourceAttributes, denied, source_limit};
+use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened};
 
 const KEY_NAME: &str = ".key";
 const META_NAME: &str = "meta";
@@ -101,6 +101,11 @@ impl Store {
     /// No ownership checks exist on this platform.
     pub const fn trusted(&self) -> bool {
         false
+    }
+
+    /// No ownership checks exist on this platform.
+    pub const fn single_owner(&self) -> Option<u32> {
+        None
     }
 
     fn file(&self, area: Area, name: &str) -> PathBuf {
@@ -239,7 +244,7 @@ impl Source {
     /// The checks of design 2.5 that `std` can do by path: not a link, a
     /// regular file. No stamp exists on this platform; an expected stamp is
     /// compared by size only (design 14.2 item 4, non-Unix).
-    pub fn open(path: &Path, expect: Option<FileStamp>) -> Result<Self> {
+    pub fn open(path: &Path, expect: Option<FileStamp>, limit: u64) -> Result<Self> {
         let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) => {
@@ -261,7 +266,6 @@ impl Source {
                 path: path.to_path_buf(),
             }));
         }
-        let limit = source_limit();
         if meta.len() > limit {
             return Err(denied(QuarantineDenied::SourceTooLarge {
                 path: path.to_path_buf(),
@@ -288,19 +292,12 @@ impl Source {
         self.size
     }
 
-    /// At most the size seen at open plus one byte; any other length is
-    /// `SourceChanged`.
-    pub fn read_all(&self) -> Result<Vec<u8>> {
-        let mut data = Vec::new();
-        fs::File::open(&self.path)
-            .and_then(|f| f.take(self.size.saturating_add(1)).read_to_end(&mut data))
-            .with_context(|| format!("failed to read file: {}", self.path.display()))?;
-        if data.len() as u64 != self.size {
-            return Err(denied(QuarantineDenied::SourceChanged {
-                path: self.path.clone(),
-            }));
-        }
-        Ok(data)
+    /// At most the size seen at open plus one byte, into `buffer`; any other
+    /// length is `SourceChanged`.
+    pub fn read_into(&self, buffer: &mut Vec<u8>) -> Result<()> {
+        let file =
+            fs::File::open(&self.path).with_context(|| format!("failed to read file: {}", self.path.display()))?;
+        read_opened(file, self.size, &self.path, buffer)
     }
 
     /// Remove the original by path, after checking it is still a regular

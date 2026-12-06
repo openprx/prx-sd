@@ -11,9 +11,10 @@
 #![deny(clippy::disallowed_methods)]
 
 use std::fmt;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use aes_gcm::aead::{Aead, KeyInit, OsRng};
+use aes_gcm::aead::{AeadInPlace, KeyInit, OsRng};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -137,9 +138,21 @@ pub enum QuarantineDenied {
     /// Writing the entry would leave the vault's file system below its
     /// free-space floor (design 2.7). `path` is the vault directory.
     VaultFull { path: PathBuf, available: u64, needed: u64 },
-    /// The file is larger than a restore can read back ([`MAX_SOURCE_LEN`]);
-    /// nothing was read.
+    /// The file is larger than this add accepts: at most what a restore can
+    /// read back ([`MAX_SOURCE_LEN`]), or less when the caller set
+    /// [`AddOptions::max_len`]. `size` is from the opened descriptor, `limit`
+    /// the limit that applied; nothing was read.
     SourceTooLarge { path: PathBuf, size: u64, limit: u64 },
+    /// Running as root, the vault is not root's (design 15.3), and either it
+    /// has no single non-root owner or the file (owner `source_uid`, from the
+    /// opened descriptor) is not that owner's. `path` is the vault directory,
+    /// `file` the physical path of the file; nothing was read.
+    UntrustedVault {
+        path: PathBuf,
+        file: PathBuf,
+        source_uid: u32,
+        vault_uid: Option<u32>,
+    },
 }
 
 impl QuarantineDenied {
@@ -152,7 +165,8 @@ impl QuarantineDenied {
             | Self::HardLinked { path, .. }
             | Self::SourceChanged { path }
             | Self::VaultFull { path, .. }
-            | Self::SourceTooLarge { path, .. } => path,
+            | Self::SourceTooLarge { path, .. }
+            | Self::UntrustedVault { path, .. } => path,
         }
     }
 
@@ -166,6 +180,7 @@ impl QuarantineDenied {
             Self::SourceChanged { .. } => "source_changed",
             Self::VaultFull { .. } => "vault_full",
             Self::SourceTooLarge { .. } => "source_too_large",
+            Self::UntrustedVault { .. } => "untrusted_vault",
         }
     }
 }
@@ -209,9 +224,33 @@ impl fmt::Display for QuarantineDenied {
             ),
             Self::SourceTooLarge { path, size, limit } => write!(
                 f,
-                "not quarantined: the file is larger than the vault can restore ({size} bytes, at most {limit}); it \
-                 was left in place: {}",
+                "not quarantined: the file is larger than this add accepts ({size} bytes, at most {limit}); it was \
+                 left in place: {}",
                 path.display()
+            ),
+            Self::UntrustedVault {
+                path,
+                file,
+                source_uid,
+                vault_uid: Some(_),
+            } => write!(
+                f,
+                "not quarantined: as root, the quarantine vault {} is not root's, and this file (owner uid \
+                 {source_uid}) is not its owner's; it was left in place: {}",
+                path.display(),
+                file.display()
+            ),
+            Self::UntrustedVault {
+                path,
+                file,
+                vault_uid: None,
+                ..
+            } => write!(
+                f,
+                "not quarantined: as root, the quarantine vault {} is not root's and has no single owner; it was \
+                 left in place: {}",
+                path.display(),
+                file.display()
             ),
         }
     }
@@ -232,13 +271,21 @@ pub struct AddOptions {
     /// opened file and the entry checked before the unlink carry exactly
     /// this stamp (design 14.2 item 6).
     pub expect: Option<FileStamp>,
+    /// The largest file this add accepts, below [`MAX_SOURCE_LEN`] (design
+    /// 15.2 item 2): callers that act on a scan result or a policy pass the
+    /// scan configuration's `max_file_size`. A larger file is
+    /// [`QuarantineDenied::SourceTooLarge`] before anything is read.
+    pub max_len: Option<u64>,
 }
 
 impl AddOptions {
     /// Default options: no expected stamp (an add of whatever regular file
-    /// is at the name, design 2.5).
+    /// is at the name, design 2.5) and the vault's own size limit.
     pub const fn new() -> Self {
-        Self { expect: None }
+        Self {
+            expect: None,
+            max_len: None,
+        }
     }
 
     /// Quarantine only the file that carries `stamp`.
@@ -247,6 +294,108 @@ impl AddOptions {
         self.expect = Some(stamp);
         self
     }
+
+    /// Quarantine only the file that carries `stamp`, when there is one.
+    #[must_use]
+    pub const fn expect_if(mut self, stamp: Option<FileStamp>) -> Self {
+        self.expect = stamp;
+        self
+    }
+
+    /// Accept no file larger than `max_len` bytes.
+    #[must_use]
+    pub const fn max_len(mut self, max_len: u64) -> Self {
+        self.max_len = Some(max_len);
+        self
+    }
+}
+
+/// The size limit of an add: the smaller of the caller's `max_len` and the
+/// vault's limit (design 15.2 item 2).
+pub(crate) const fn effective_limit(max_len: Option<u64>, vault_limit: u64) -> u64 {
+    match max_len {
+        Some(max) if max < vault_limit => max,
+        _ => vault_limit,
+    }
+}
+
+/// The one buffer of an add (design 15.2 item 1): reserved once, fallibly,
+/// for `size` plaintext bytes plus the tag that in-place encryption appends,
+/// so the bounded read (at most `size + 1` bytes) and the encryption never
+/// grow it. A failed reservation is an error, never an abort.
+pub(crate) fn reserve_add_buffer(size: u64, shown: &Path) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let reserved = usize::try_from(size.saturating_add(TAG_LEN))
+        .ok()
+        .and_then(|len| buffer.try_reserve_exact(len).ok());
+    if reserved.is_none() {
+        anyhow::bail!(
+            "not enough memory to quarantine {size} bytes; the file was left in place: {}",
+            shown.display()
+        );
+    }
+    Ok(buffer)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes the last add on this thread read from its source (design 15.2,
+    /// audit 1e-2b-1 round 3 F3-1).
+    pub(crate) static LAST_ADD_READ: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bounded read of an add (design 2.5 step 5, 15.2): at most `size + 1`
+/// bytes from `reader` into `buffer`, which is grown (fallibly) only when it
+/// has less capacity than that. A file that grows while it is read is never
+/// pulled into memory beyond `size + 1` bytes, and any length other than
+/// exactly `size` is [`QuarantineDenied::SourceChanged`] for `shown`.
+pub(crate) fn read_opened(mut reader: impl Read, size: u64, shown: &Path, buffer: &mut Vec<u8>) -> Result<()> {
+    let too_large = || anyhow::anyhow!("not enough memory to quarantine {size} bytes: {}", shown.display());
+    let want = usize::try_from(size.saturating_add(1)).map_err(|_| too_large())?;
+    buffer.clear();
+    buffer.try_reserve_exact(want).map_err(|_| too_large())?;
+    buffer.resize(want, 0);
+    let mut filled = 0usize;
+    while filled < want {
+        let Some(rest) = buffer.get_mut(filled..) else {
+            break;
+        };
+        match reader.read(rest) {
+            Ok(0) => break,
+            Ok(n) => filled = filled.saturating_add(n).min(want),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                buffer.clear();
+                return Err(anyhow::Error::new(e).context(format!("failed to read file: {}", shown.display())));
+            }
+        }
+    }
+    buffer.truncate(filled);
+    if filled as u64 != size {
+        tracing::warn!(path = ?shown, "quarantine refused: the file changed size while it was read");
+        return Err(denied(QuarantineDenied::SourceChanged {
+            path: shown.to_path_buf(),
+        }));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Effective uid used instead of the real one by the root-add rule
+    /// (design 15.3) in tests on this thread, so the rule is driven through
+    /// `add` without root.
+    pub(crate) static RULE_EUID_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The effective uid the root-add rule decides for.
+#[cfg(unix)]
+fn rule_euid() -> u32 {
+    #[cfg(test)]
+    if let Some(euid) = RULE_EUID_OVERRIDE.with(std::cell::Cell::get) {
+        return euid;
+    }
+    prx_sd_safefs::fsat::effective_uid()
 }
 
 /// What a successful add did.
@@ -349,6 +498,17 @@ impl Quarantine {
         self.store.trusted()
     }
 
+    /// The vault's single non-root owner (design 15.3): the uid that owns the
+    /// vault directory, `meta/` and the key, with both directories writable
+    /// by nobody else and on file systems whose ownership is believed; all
+    /// from the descriptors and the key's `fstat` of [`Self::new`]. As root
+    /// with [`Self::is_trusted`] false, only files owned by this uid are
+    /// added. `None` for a vault without such an owner and on platforms
+    /// without these checks.
+    pub const fn single_owner(&self) -> Option<u32> {
+        self.store.single_owner()
+    }
+
     /// Quarantine a file: encrypt it, store metadata, and delete the original.
     ///
     /// Same as [`Self::add`] with default options; returns the new entry's
@@ -359,16 +519,22 @@ impl Quarantine {
 
     /// Quarantine a file (design 2.5 with 14.2 item 6 and 14.3).
     ///
-    /// `path` is made absolute against the current directory without
-    /// resolving links; a `..` component is refused. On Unix:
+    /// `path` is made absolute against the physical current directory
+    /// (`prx_sd_safefs::ops::make_absolute`: only leading `..` components are
+    /// popped); any other `..` component is refused. On Unix:
     /// 1. the parent is walked from `/` with directory descriptors (a
     ///    symbolic link on the way is followed only in a trusted directory);
     /// 2. the file is opened relative to the walked parent with
     ///    `O_NOFOLLOW | O_NONBLOCK` and must be a regular file; with
     ///    `options.expect`, its stamp must equal the expected one;
-    /// 3. as root, a file with other names is accepted only when its owner
-    ///    owns the parent and the parent is writable by its owner alone;
-    /// 4. the content is read from that descriptor, encrypted, and written
+    /// 3. a file larger than the effective limit (the smaller of
+    ///    `options.max_len` and [`MAX_SOURCE_LEN`]) is refused; as root, a
+    ///    file with other names is accepted only when its owner owns the
+    ///    parent and the parent is writable by its owner alone; as root, into
+    ///    a vault that is not root's, only a file owned by the vault's single
+    ///    owner is accepted ([`Self::single_owner`], design 15.3);
+    /// 4. the content is read from that descriptor into one buffer reserved
+    ///    fallibly for it, encrypted in place, and written
     ///    with exclusive creates relative to the held vault directories,
     ///    unless that would cross the free-space floor;
     /// 5. the name is unlinked only while it still refers to the file that
@@ -380,32 +546,38 @@ impl Quarantine {
     /// falls back to a path-based read, copy or delete. On other platforms
     /// the same steps run with path-based calls (design 2.8).
     pub fn add(&self, path: &Path, threat_name: &str, options: AddOptions) -> Result<AddReport> {
-        let original_path =
-            std::path::absolute(path).with_context(|| format!("failed to make path absolute: {}", path.display()))?;
+        let original_path = prx_sd_safefs::ops::make_absolute(path)
+            .with_context(|| format!("failed to make path absolute: {}", path.display()))?;
         if original_path.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(denied(QuarantineDenied::ParentDirComponent { path: original_path }));
         }
 
-        let source = Source::open(&original_path, options.expect)?;
+        let limit = effective_limit(options.max_len, source_limit());
+        let source = Source::open(&original_path, options.expect, limit)?;
+        #[cfg(unix)]
+        self.check_root_add(&source)?;
         // From the size of the opened descriptor, before anything is read or
         // allocated; checked again below with the exact lengths.
         self.check_free_space(source.size().saturating_add(TAG_LEN))?;
-        let data = source.read_all()?;
+        let mut buffer = reserve_add_buffer(source.size(), source.path())?;
+        source.read_into(&mut buffer)?;
         let id = Uuid::new_v4();
 
         let mut hasher = Sha256::new();
-        hasher.update(&data);
+        hasher.update(&buffer);
         let sha256 = format!("{:x}", hasher.finalize());
-        let file_size = data.len() as u64;
+        let file_size = buffer.len() as u64;
 
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from(nonce_bytes);
         let cipher = Aes256Gcm::new_from_slice(self.store.key()).context("failed to create AES-256-GCM cipher")?;
-        let ciphertext = cipher
-            .encrypt(&nonce, data.as_ref())
+        // The tag is appended inside the reserved capacity: one buffer of
+        // size + 16 bytes per add (design 15.2 item 1).
+        cipher
+            .encrypt_in_place(&nonce, b"", &mut buffer)
             .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?;
-        drop(data);
+        let ciphertext = buffer;
 
         let meta = QuarantineMeta {
             original_path,
@@ -452,6 +624,30 @@ impl Quarantine {
             );
         }
         Ok(AddReport { id, other_links })
+    }
+
+    /// The root-add rule of design 15.3, on the owner of the opened source.
+    #[cfg(unix)]
+    fn check_root_add(&self, source: &Source) -> Result<()> {
+        let source_uid = source.owner();
+        match crate::store::root_add_permitted(rule_euid(), self.store.owner_facts(), source_uid) {
+            Ok(()) => Ok(()),
+            Err(vault_uid) => {
+                tracing::warn!(
+                    path = ?source.path(),
+                    vault = ?self.store.path(),
+                    source_uid,
+                    vault_uid,
+                    "quarantine refused: as root, the vault is not root's and the file is not its owner's"
+                );
+                Err(denied(QuarantineDenied::UntrustedVault {
+                    path: self.store.path().to_path_buf(),
+                    file: source.path().to_path_buf(),
+                    source_uid,
+                    vault_uid,
+                }))
+            }
+        }
     }
 
     fn check_free_space(&self, len: u64) -> Result<()> {
@@ -526,11 +722,12 @@ impl Quarantine {
                 }));
             }
             let cap = meta.file_size.saturating_add(TAG_LEN).min(MAX_ENCRYPTED_LEN);
-            let ciphertext = self.store.read(Area::Vault, &format!("{id}.enc"), cap)?;
+            // One buffer, decrypted in place (design 15.2 item 1).
+            let mut plaintext = self.store.read(Area::Vault, &format!("{id}.enc"), cap)?;
             let nonce = Nonce::from(meta.nonce);
             let cipher = Aes256Gcm::new_from_slice(self.store.key()).context("failed to create AES-256-GCM cipher")?;
-            let plaintext = cipher
-                .decrypt(&nonce, ciphertext.as_ref())
+            cipher
+                .decrypt_in_place(&nonce, b"", &mut plaintext)
                 .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
 
             tracing::debug!(id = %id, to = ?resolved.path(), "restoring from quarantine");

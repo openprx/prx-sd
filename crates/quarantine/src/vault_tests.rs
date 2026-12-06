@@ -14,7 +14,7 @@ use prx_sd_safefs::hook::{Hook, set_hook};
 
 use super::*;
 use crate::RestoreDenied;
-use crate::store::{hard_link_allowed, vault_trusted};
+use crate::store::{VaultOwnerFacts, hard_link_allowed, root_add_permitted, vault_trusted};
 
 /// A temporary directory and its physical path.
 fn base() -> (tempfile::TempDir, PathBuf) {
@@ -1016,7 +1016,7 @@ fn add_read_of_growing_source_stops_after_size_plus_one() {
     let shown = Path::new("/vault-test/growing");
     let size = 8;
     let mut source = EndlessSource { served: 0 };
-    let err = crate::store::read_opened(&mut source, size, shown).unwrap_err();
+    let err = read_opened(&mut source, size, shown, &mut Vec::new()).unwrap_err();
     assert_eq!(
         denial(&err),
         QuarantineDenied::SourceChanged {
@@ -1042,5 +1042,270 @@ fn add_refuses_source_under_missing_parent() {
     assert!(not_found, "{err:#}");
     assert_eq!(fs::read(&ancestor_file).unwrap(), b"a different file of the same name");
     assert!(v.list().unwrap().is_empty());
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn add_with_max_len_refuses_larger_source_before_reading() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"eleven byte");
+    let (guard, reached) = watch_open_and_read();
+    let err = v.add(&file, "Test", AddOptions::new().max_len(10)).unwrap_err();
+    drop(guard);
+    assert_eq!(
+        denial(&err),
+        QuarantineDenied::SourceTooLarge {
+            path: file.clone(),
+            size: 11,
+            limit: 10
+        }
+    );
+    assert!(!reached.get(), "refused before anything was read");
+    assert_eq!(fs::read(&file).unwrap(), b"eleven byte");
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+    // At the limit: quarantined.
+    v.add(&file, "Test", AddOptions::new().max_len(11)).unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
+fn add_effective_limit_is_smaller_of_max_len_and_vault_limit() {
+    assert_eq!(effective_limit(None, 100), 100);
+    assert_eq!(effective_limit(Some(10), 100), 10);
+    assert_eq!(effective_limit(Some(100), 100), 100);
+    assert_eq!(effective_limit(Some(1000), 100), 100);
+    assert_eq!(effective_limit(Some(u64::MAX), MAX_SOURCE_LEN), MAX_SOURCE_LEN);
+    assert_eq!(effective_limit(Some(0), MAX_SOURCE_LEN), 0);
+}
+
+#[test]
+fn add_buffer_reservation_failure_is_an_error() {
+    let shown = Path::new("/vault-test/huge");
+    // More than isize::MAX bytes can never be reserved: an error, no abort.
+    let huge = u64::try_from(isize::MAX).unwrap() + 1;
+    let err = reserve_add_buffer(huge, shown).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.starts_with("not enough memory to quarantine"), "{text}");
+    assert!(text.contains("left in place: /vault-test/huge"), "{text}");
+    assert!(err.downcast_ref::<QuarantineDenied>().is_none(), "not a refusal");
+    // A normal size reserves room for the plaintext and the tag, and nothing more.
+    let ok = reserve_add_buffer(100, shown).unwrap();
+    assert_eq!(ok.len(), 0);
+    assert!(ok.capacity() >= 116);
+}
+
+#[test]
+fn add_and_restore_roundtrip_after_in_place_encryption() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    let content: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+    write(&file, &content);
+    let id = v.quarantine(&file, "Test.InPlace").unwrap();
+    let (_, meta) = only_entry(&v);
+    assert_eq!(meta.sha256, sha256_hex(&content));
+    assert_eq!(meta.file_size, content.len() as u64);
+    // The vault file is the ciphertext plus the 16-byte tag, not the plaintext.
+    let enc = fs::read(v.vault_dir().join(format!("{id}.enc"))).unwrap();
+    assert_eq!(enc.len(), content.len() + 16);
+    assert_ne!(enc.get(..content.len()), Some(content.as_slice()));
+    v.restore(id, &file).unwrap();
+    let restored = fs::read(&file).unwrap();
+    assert_eq!(restored, content);
+    assert_eq!(sha256_hex(&restored), meta.sha256);
+}
+
+/// Audit 1e-2b-1 round 3 F3-1: the add's own read path stays bounded when
+/// the source grows after the open (a sparse `set_len` far past the opened
+/// size): `SourceChanged`, and exactly `size + 1` bytes were read.
+#[test]
+fn add_read_all_stays_bounded_when_source_grows_after_open() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let file = base.join("x");
+    write(&file, b"ten bytes!");
+    let guard = change_after_open(&file, |f| fs::OpenOptions::new().write(true).open(f)?.set_len(64 << 20));
+    LAST_ADD_READ.with(|last| last.set(None));
+    let err = v.quarantine(&file, "Test").unwrap_err();
+    drop(guard);
+    assert_eq!(denial(&err), QuarantineDenied::SourceChanged { path: file.clone() });
+    assert_eq!(
+        LAST_ADD_READ.with(std::cell::Cell::get),
+        Some(11),
+        "read at most size + 1 bytes"
+    );
+    assert_eq!(fs::metadata(&file).unwrap().len(), 64 << 20, "the source stays");
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn root_add_permitted_rule() {
+    let facts = |vault: DirInfo, meta: DirInfo, key_uid| VaultOwnerFacts { vault, meta, key_uid };
+    let trusted = facts(dir_info(0, 0o700, true), dir_info(0, 0o700, true), 0);
+    let owned = facts(dir_info(1000, 0o700, true), dir_info(1000, 0o700, true), 1000);
+    // Root into a vault it trusts: any source.
+    assert_eq!(root_add_permitted(0, &trusted, 0), Ok(()));
+    assert_eq!(root_add_permitted(0, &trusted, 1000), Ok(()));
+    // Root into a vault with a single owner U: only U's files.
+    assert_eq!(root_add_permitted(0, &owned, 1000), Ok(()));
+    assert_eq!(root_add_permitted(0, &owned, 0), Err(Some(1000)));
+    assert_eq!(root_add_permitted(0, &owned, 1001), Err(Some(1000)));
+    // No single owner: refused, whatever the source.
+    for no_owner in [
+        facts(dir_info(1000, 0o700, true), dir_info(1000, 0o700, true), 0), // key root's
+        facts(dir_info(1000, 0o700, true), dir_info(0, 0o700, true), 1000), // meta root's
+        facts(dir_info(1000, 0o770, true), dir_info(1000, 0o700, true), 1000), // group-writable
+        facts(dir_info(1000, 0o700, true), dir_info(1000, 0o702, true), 1000), // others-writable meta
+        facts(dir_info(1000, 0o700, false), dir_info(1000, 0o700, true), 1000), // untrusted mount
+        facts(dir_info(1000, 0o700, true), dir_info(1000, 0o700, false), 1000),
+        facts(dir_info(0, 0o777, true), dir_info(0, 0o700, true), 0), // root-owned, writable by others
+    ] {
+        assert_eq!(root_add_permitted(0, &no_owner, 1000), Err(None), "{no_owner:?}");
+        assert_eq!(crate::store::single_owner(&no_owner), None, "{no_owner:?}");
+        // A non-root process is never limited by this rule.
+        assert_eq!(root_add_permitted(1000, &no_owner, 1000), Ok(()));
+        assert_eq!(root_add_permitted(1000, &no_owner, 0), Ok(()));
+    }
+    assert_eq!(crate::store::single_owner(&owned), Some(1000));
+    assert_eq!(root_add_permitted(1000, &owned, 0), Ok(()));
+}
+
+/// Resets the injected effective uid of the root-add rule when dropped.
+struct RuleEuid;
+
+impl RuleEuid {
+    fn set(euid: u32) -> Self {
+        RULE_EUID_OVERRIDE.with(|e| e.set(Some(euid)));
+        Self
+    }
+}
+
+impl Drop for RuleEuid {
+    fn drop(&mut self) {
+        RULE_EUID_OVERRIDE.with(|e| e.set(None));
+    }
+}
+
+/// The root-add rule is called by `add`, after the open and before anything
+/// is read: driven without root by injecting euid 0 for the rule only.
+#[test]
+fn add_as_root_into_vault_without_single_owner_is_refused() {
+    let (_tmp, base) = base();
+    // A vault directory writable by its group has no single owner.
+    let vault_dir = base.join("vault");
+    fs::create_dir(&vault_dir).unwrap();
+    fs::set_permissions(&vault_dir, fs::Permissions::from_mode(0o770)).unwrap();
+    let v = Quarantine::new(vault_dir.clone()).unwrap();
+    assert_eq!(v.single_owner(), None);
+    let file = base.join("x");
+    write(&file, b"inert");
+    let uid = fs::metadata(&file).unwrap().uid();
+    let euid = RuleEuid::set(0);
+    let (guard, reached) = watch_open_and_read();
+    let err = v.quarantine(&file, "Test").unwrap_err();
+    drop(guard);
+    drop(euid);
+    assert_eq!(
+        denial(&err),
+        QuarantineDenied::UntrustedVault {
+            path: vault_dir,
+            file: file.clone(),
+            source_uid: uid,
+            vault_uid: None
+        }
+    );
+    assert_eq!(denial(&err).kind(), "untrusted_vault");
+    assert!(
+        err.to_string().contains("has no single owner; it was left in place"),
+        "{err}"
+    );
+    assert!(!reached.get(), "refused before anything was read");
+    assert_eq!(fs::read(&file).unwrap(), b"inert");
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+
+    // Control: without the injected euid the same add succeeds.
+    v.quarantine(&file, "Test").unwrap();
+    assert!(!file.exists());
+}
+
+/// Root-container fixture for design 15.3: a vault created by root, then
+/// handed to uid 65534 (vault directory, `meta/` and, unless `key_stays_root`,
+/// the key), reopened; and a root-owned `0600` source.
+#[cfg(target_os = "linux")]
+fn root_vault_owned_by_nobody(key_stays_root: bool) -> (tempfile::TempDir, PathBuf, Quarantine, PathBuf) {
+    let (tmp, base, secret) = root_fixture();
+    let vault_dir = base.join("vault");
+    drop(Quarantine::new(vault_dir.clone()).unwrap());
+    let chown = |p: &Path| std::os::unix::fs::chown(p, Some(65534), Some(65534)).unwrap();
+    chown(&vault_dir);
+    chown(&vault_dir.join("meta"));
+    if !key_stays_root {
+        chown(&vault_dir.join(".key"));
+    }
+    let v = Quarantine::new(vault_dir).unwrap();
+    assert!(!v.is_trusted());
+    (tmp, base, v, secret)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root"]
+fn root_add_into_user_owned_vault_refuses_root_owned_file() {
+    let (_tmp, _base, v, secret) = root_vault_owned_by_nobody(false);
+    assert_eq!(
+        v.single_owner(),
+        Some(65534),
+        "the test directory must be on a file system whose ownership is trusted"
+    );
+    let err = v.quarantine(&secret, "Test.Root").unwrap_err();
+    assert_eq!(
+        denial(&err),
+        QuarantineDenied::UntrustedVault {
+            path: v.vault_dir().to_path_buf(),
+            file: secret.clone(),
+            source_uid: 0,
+            vault_uid: Some(65534)
+        }
+    );
+    assert_eq!(fs::read(&secret).unwrap(), b"root secret");
+    assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root"]
+fn root_add_into_user_owned_vault_accepts_vault_owners_file() {
+    let (_tmp, base, v, _secret) = root_vault_owned_by_nobody(false);
+    assert_eq!(v.single_owner(), Some(65534));
+    let own = base.join("own.bin");
+    write(&own, b"the vault owner's file");
+    std::os::unix::fs::chown(&own, Some(65534), Some(65534)).unwrap();
+    v.quarantine(&own, "Test.Own").unwrap();
+    assert!(!own.exists());
+    assert_eq!(v.list().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root"]
+fn root_add_into_mixed_owner_vault_refuses_all() {
+    let (_tmp, base, v, _secret) = root_vault_owned_by_nobody(true);
+    assert_eq!(v.single_owner(), None, "the key is root's: no single owner");
+    let own = base.join("own.bin");
+    write(&own, b"the directory owner's file");
+    std::os::unix::fs::chown(&own, Some(65534), Some(65534)).unwrap();
+    let err = v.quarantine(&own, "Test.Mixed").unwrap_err();
+    assert_eq!(
+        denial(&err),
+        QuarantineDenied::UntrustedVault {
+            path: v.vault_dir().to_path_buf(),
+            file: own.clone(),
+            source_uid: 65534,
+            vault_uid: None
+        }
+    );
+    assert_eq!(fs::read(&own).unwrap(), b"the directory owner's file");
     assert_eq!(vault_files(v.vault_dir()), Vec::<String>::new());
 }

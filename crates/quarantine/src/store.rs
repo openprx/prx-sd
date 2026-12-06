@@ -31,7 +31,7 @@ use prx_sd_safefs::fsat::{
 use prx_sd_safefs::hook::{Hook, hook};
 use rand::RngCore;
 
-use crate::vault::{QuarantineDenied, SourceAttributes, denied, source_limit};
+use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened};
 
 /// Name of the key file in the vault directory.
 const KEY_NAME: &str = ".key";
@@ -73,6 +73,53 @@ pub const fn vault_trusted(euid: u32, vault: &DirInfo, meta: &DirInfo, key_uid: 
             && meta.mode & 0o022 == 0)
 }
 
+/// The facts of a vault the root-add rule decides on (design 15.3), all from
+/// the held directory descriptors and the key's `fstat` of one
+/// [`Store::open`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultOwnerFacts {
+    /// The vault directory.
+    pub vault: DirInfo,
+    /// The metadata directory.
+    pub meta: DirInfo,
+    /// Owner of the key.
+    pub key_uid: u32,
+}
+
+/// The vault's single non-root owner U (design 15.3): vault directory,
+/// `meta/` and key owned by U, U not root, both directories writable by
+/// nobody but their owner and mount-trusted. `None` otherwise.
+pub const fn single_owner(facts: &VaultOwnerFacts) -> Option<u32> {
+    let owner = facts.vault.uid;
+    if owner != 0
+        && facts.meta.uid == owner
+        && facts.key_uid == owner
+        && facts.vault.mode & 0o022 == 0
+        && facts.meta.mode & 0o022 == 0
+        && facts.vault.mount_trusted
+        && facts.meta.mount_trusted
+    {
+        Some(owner)
+    } else {
+        None
+    }
+}
+
+/// Whether a process with effective uid `euid` may add a file owned by
+/// `source_uid` into the vault with `facts` (design 15.3, owner decision O4
+/// (b)): always for a non-root process and into a vault root can trust; as
+/// root into any other vault only a file owned by its single non-root owner.
+/// The refusal carries that owner, or `None` when there is none.
+pub const fn root_add_permitted(euid: u32, facts: &VaultOwnerFacts, source_uid: u32) -> Result<(), Option<u32>> {
+    if euid != 0 || vault_trusted(0, &facts.vault, &facts.meta, facts.key_uid) {
+        return Ok(());
+    }
+    match single_owner(facts) {
+        Some(owner) if owner == source_uid => Ok(()),
+        owner => Err(owner),
+    }
+}
+
 /// Whether a process with effective uid `euid` may quarantine a file with
 /// owner `file_uid` and `nlink` names from the directory `parent` (design 2.5
 /// step 4, audit P1-2): as root, a file with other names only when its owner
@@ -109,6 +156,7 @@ pub struct Store {
     meta: Dir,
     key: [u8; KEY_LEN],
     trusted: bool,
+    owner: VaultOwnerFacts,
 }
 
 impl std::fmt::Debug for Store {
@@ -154,7 +202,12 @@ impl Store {
         let meta_path = meta_created.physical().to_path_buf();
         let vault = vault_created.into_dir();
         let meta = meta_created.into_dir();
-        let trusted = vault_trusted(euid, &vault.info(), &meta.info(), key_uid);
+        let owner = VaultOwnerFacts {
+            vault: vault.info(),
+            meta: meta.info(),
+            key_uid,
+        };
+        let trusted = vault_trusted(euid, &owner.vault, &owner.meta, owner.key_uid);
         Ok(Self {
             path,
             meta_path,
@@ -162,6 +215,7 @@ impl Store {
             meta,
             key,
             trusted,
+            owner,
         })
     }
 
@@ -183,6 +237,16 @@ impl Store {
     /// [`vault_trusted`] for the effective uid when the vault was opened.
     pub const fn trusted(&self) -> bool {
         self.trusted
+    }
+
+    /// The facts the root-add rule decides on.
+    pub const fn owner_facts(&self) -> &VaultOwnerFacts {
+        &self.owner
+    }
+
+    /// [`single_owner`] of this vault.
+    pub const fn single_owner(&self) -> Option<u32> {
+        single_owner(&self.owner)
     }
 
     const fn dir(&self, area: Area) -> &Dir {
@@ -405,24 +469,6 @@ fn read_key(vault: &Dir, name: &OsStr, shown: &Path) -> Result<([u8; KEY_LEN], u
     Ok((key, meta.uid()))
 }
 
-/// The bounded read of step 5: at most `size + 1` bytes from `reader`, so a
-/// file that grows while it is read is never pulled into memory beyond that,
-/// and any length other than exactly `size` is `SourceChanged` for `shown`.
-pub fn read_opened(reader: impl Read, size: u64, shown: &Path) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    reader
-        .take(size.saturating_add(1))
-        .read_to_end(&mut data)
-        .with_context(|| format!("failed to read file: {}", shown.display()))?;
-    if data.len() as u64 != size {
-        tracing::warn!(path = ?shown, "quarantine refused: the file changed size while it was read");
-        return Err(denied(QuarantineDenied::SourceChanged {
-            path: shown.to_path_buf(),
-        }));
-    }
-    Ok(data)
-}
-
 /// A file being quarantined: its parent's descriptor from the walk, its
 /// name, and the descriptor it is read from (design 2.5 steps 2 to 5, 7).
 #[derive(Debug)]
@@ -453,9 +499,10 @@ fn not_found(path: &Path) -> anyhow::Error {
 }
 
 impl Source {
-    /// Steps 2 to 4 of design 2.5, and the first stamp check of 14.2 item 6.
-    /// `path` is absolute and has no `..` component.
-    pub fn open(path: &Path, expect: Option<FileStamp>) -> Result<Self> {
+    /// Steps 2 to 4 of design 2.5, the first stamp check of 14.2 item 6 and
+    /// the size limit `limit` (15.1, 15.2). `path` is absolute and has no
+    /// `..` component.
+    pub fn open(path: &Path, expect: Option<FileStamp>, limit: u64) -> Result<Self> {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(denied(QuarantineDenied::NotARegularFile {
                 path: path.to_path_buf(),
@@ -490,7 +537,6 @@ impl Source {
             tracing::debug!(path = ?shown, "quarantine refused: the file is not the one that was scanned");
             return Err(denied(QuarantineDenied::SourceChanged { path: shown }));
         }
-        let limit = source_limit();
         if meta.len() > limit {
             return Err(denied(QuarantineDenied::SourceTooLarge {
                 path: shown,
@@ -531,21 +577,29 @@ impl Source {
         &self.shown
     }
 
+    /// Owner (`st_uid`) of the opened descriptor.
+    pub const fn owner(&self) -> u32 {
+        self.attributes.uid
+    }
+
     /// Owner, group, mode and modification time from the opened descriptor.
     #[allow(clippy::unnecessary_wraps)] // same signature as the non-Unix fallback, which records none
     pub const fn attributes(&self) -> Option<SourceAttributes> {
         Some(self.attributes)
     }
 
-    /// Step 5: the whole content, from the descriptor: at most the opened
-    /// size plus one byte is read, and anything other than exactly the
-    /// opened size means the file changed (`SourceChanged`). The buffer grows
-    /// with the bytes read, never from the size alone.
-    pub fn read_all(&self) -> Result<Vec<u8>> {
+    /// Step 5: the whole content, from the descriptor, into `buffer` (design
+    /// 15.2: reserved by the caller for the opened size plus the tag): at
+    /// most the opened size plus one byte is read, and anything other than
+    /// exactly the opened size means the file changed (`SourceChanged`).
+    pub fn read_into(&self, buffer: &mut Vec<u8>) -> Result<()> {
         hook(Hook::AddAfterOpen).with_context(|| format!("failed to read file: {}", self.shown.display()))?;
-        let data = read_opened(&self.file, self.size, &self.shown)?;
+        let read = read_opened(&self.file, self.size, &self.shown, buffer);
+        #[cfg(test)]
+        crate::vault::LAST_ADD_READ.with(|last| last.set(Some(buffer.len())));
+        read?;
         hook(Hook::AddAfterRead).with_context(|| format!("failed to read file: {}", self.shown.display()))?;
-        Ok(data)
+        Ok(())
     }
 
     /// Step 7: unlink the name while it still refers to the file that was
