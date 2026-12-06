@@ -28,7 +28,10 @@ use rustix::fs::{Mode, OFlags};
 
 pub const MAX_ENTRIES: u64 = 200_000;
 pub const MAX_FILE: u64 = 512 * 1024 * 1024;
-pub const MAX_TOTAL: u64 = 3 * 1024 * 1024 * 1024;
+/// The unpacked total. `/data` (a 4 GiB tmpfs) holds the signature set, a
+/// retro set and the split directories that copy them, about five times
+/// the set in the worst case, so the set is capped at 768 MiB.
+pub const MAX_TOTAL: u64 = 768 * 1024 * 1024;
 /// The compressed tarball cap, the same as the fetcher's.
 pub const MAX_TARBALL: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -131,8 +134,11 @@ fn unpack_with<R: Read>(tarball: R, dest: &Path, create: &mut Create<'_>) -> Res
 }
 
 fn unpack_inner<R: Read>(tarball: R, dest: &Path, create: &mut Create<'_>) -> io::Result<Unpacked> {
-    let gz = flate2::read::GzDecoder::new(tarball.take(MAX_TARBALL));
-    let mut archive = tar::Archive::new(gz);
+    unpack_tar(flate2::read::GzDecoder::new(tarball.take(MAX_TARBALL)), dest, create)
+}
+
+fn unpack_tar<R: Read>(tar: R, dest: &Path, create: &mut Create<'_>) -> io::Result<Unpacked> {
+    let mut archive = tar::Archive::new(tar);
     let mut out = Unpacked::default();
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut top: Option<String> = None;
@@ -359,6 +365,44 @@ mod tests {
         let other = unpack(&b"not gzip"[..], &d.path().join("y")).unwrap_err();
         assert!(matches!(other, SigsError::Refused(_)));
         assert!(is_space(&io::Error::from(io::ErrorKind::StorageFull)));
+    }
+
+    /// An uncompressed tar stream of zero-filled files of the given sizes
+    /// under `top/yara/`, produced lazily so nothing large is held in memory.
+    fn zero_tar(sizes: &[u64]) -> Box<dyn Read> {
+        let mut head = Vec::new();
+        raw_entry(&mut head, b"top/", b'5', b"");
+        let mut r: Box<dyn Read> = Box::new(io::Cursor::new(head));
+        for (i, &n) in sizes.iter().enumerate() {
+            let mut h = Vec::new();
+            raw_entry(&mut h, format!("top/yara/f{i}.yar").as_bytes(), b'0', b"");
+            // raw_entry wrote size 0; set the real size and checksum.
+            h[124..136].copy_from_slice(format!("{n:011o}\0").as_bytes());
+            h[148..156].copy_from_slice(b"        ");
+            let sum: u32 = h[..512].iter().map(|&b| u32::from(b)).sum();
+            h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            let pad = (512 - n % 512) % 512;
+            r = Box::new(r.chain(io::Cursor::new(h)).chain(io::repeat(0).take(n + pad)));
+        }
+        Box::new(r.chain(io::Cursor::new(vec![0u8; 1024])))
+    }
+
+    #[test]
+    fn signature_unpack_accepts_exactly_the_cap_and_refuses_one_byte_more() {
+        assert_eq!(MAX_TOTAL, 768 * 1024 * 1024);
+        let mut sink = |_: &Path| -> io::Result<Box<dyn Write>> { Ok(Box::new(io::sink())) };
+        let d = tempfile::tempdir().unwrap();
+        // Two files that together are exactly the cap (each under MAX_FILE).
+        let half = MAX_TOTAL / 2;
+        let out = d.path().join("at");
+        std::fs::create_dir(&out).unwrap();
+        let u = unpack_tar(zero_tar(&[half, half]), &out, &mut sink).unwrap();
+        assert_eq!((u.files, u.bytes), (2, MAX_TOTAL));
+        // One byte over is refused from the header, before the data is read.
+        let out = d.path().join("over");
+        std::fs::create_dir(&out).unwrap();
+        let e = unpack_tar(zero_tar(&[half, half + 1]), &out, &mut sink).unwrap_err();
+        assert_eq!(e.to_string(), "tarball too large");
     }
 
     #[test]
