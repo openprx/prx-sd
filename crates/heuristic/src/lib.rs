@@ -586,18 +586,28 @@ impl HeuristicEngine {
             findings.push(Finding::StructureTruncated("Mach-O".to_string()));
         }
 
-        // High-entropy Mach-O sections. Sections whose entropy the parser skipped (budget
-        // exhausted) carry no entropy value and are left out.
+        // High-entropy Mach-O sections, one finding per section name. A fat binary lists
+        // the same section once per architecture (x86_64 and arm64 each have their own
+        // `__TEXT,__const`); counting each copy would score a universal binary N times a
+        // thin one, so the copies collapse into one finding with the highest entropy.
+        // Sections whose entropy the parser skipped (budget exhausted) carry no entropy
+        // value and are left out.
+        let skipped: std::collections::HashSet<usize> = macho.entropy_skipped.iter().copied().collect();
+        let mut packed: Vec<(&str, f64)> = Vec::new();
         for (index, section) in macho.sections.iter().enumerate() {
-            if macho.entropy_skipped.contains(&index) {
+            if skipped.contains(&index) || section.entropy <= 7.0 || section.raw_size <= 512 {
                 continue;
             }
-            if section.entropy > 7.0 && section.raw_size > 512 {
-                findings.push(Finding::PackedSection {
-                    name: section.name.clone(),
-                    entropy: section.entropy,
-                });
+            match packed.iter_mut().find(|(name, _)| *name == section.name) {
+                Some((_, entropy)) => *entropy = entropy.max(section.entropy),
+                None => packed.push((section.name.as_str(), section.entropy)),
             }
+        }
+        for (name, entropy) in packed {
+            findings.push(Finding::PackedSection {
+                name: name.to_string(),
+                entropy,
+            });
         }
 
         // Suspicious macOS-specific strings
@@ -622,18 +632,15 @@ impl HeuristicEngine {
             }
         }
 
-        // Suspicious imports
-        let suspicious_imports = [
-            "ptrace",
-            "dlopen",
-            "NSTask",
-            "system",
-            "popen",
-            "SecKeychainCopyDefault",
-            "IOServiceGetMatchingService",
-        ];
+        // Suspicious imports: exact symbol names (leading underscore and `$`/`@` suffix
+        // removed, see `prx_sd_parsers::macho::suspicious_import`), one finding per listed
+        // API however many spellings or architectures import it.
+        let mut matched: Vec<&str> = Vec::new();
         for imp in &macho.imports {
-            if suspicious_imports.iter().any(|s| imp.contains(s)) {
+            if let Some(entry) = prx_sd_parsers::macho::suspicious_import(imp)
+                && !matched.contains(&entry)
+            {
+                matched.push(entry);
                 findings.push(Finding::SuspiciousApi(imp.clone()));
             }
         }
@@ -743,7 +750,8 @@ impl Default for HeuristicEngine {
     clippy::float_cmp,
     clippy::expect_used,
     clippy::unreadable_literal,
-    clippy::needless_collect
+    clippy::needless_collect,
+    clippy::cast_possible_truncation
 )]
 mod tests {
     use super::*;
@@ -1091,6 +1099,171 @@ mod tests {
         assert_eq!(
             Finding::StructureTruncated("Mach-O".to_string()).to_string(),
             "Mach-O structure truncated or malformed"
+        );
+    }
+
+    // ── Round 3: fat scoring, exact import names, junk imports ──
+
+    fn put32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A thin 64-bit Mach-O with one `__TEXT,__const` section of 1 KiB at 0x1000 whose
+    /// bytes have entropy 8.0, in an otherwise zero 8 KiB file (low overall entropy).
+    fn thin_with_packed_section() -> Vec<u8> {
+        let mut b = vec![0u8; 0x2000];
+        put32(&mut b, 0, 0xFEED_FACF);
+        put32(&mut b, 4, 0x0100_000C);
+        put32(&mut b, 8, 0);
+        put32(&mut b, 12, 2);
+        put32(&mut b, 16, 1);
+        put32(&mut b, 20, 72 + 80);
+        put32(&mut b, 32, 0x19);
+        put32(&mut b, 36, 72 + 80);
+        b[40..46].copy_from_slice(b"__TEXT");
+        put32(&mut b, 32 + 64, 1);
+        let s = 32 + 72;
+        b[s..s + 7].copy_from_slice(b"__const");
+        b[s + 16..s + 22].copy_from_slice(b"__TEXT");
+        b[s + 40..s + 48].copy_from_slice(&1024u64.to_le_bytes());
+        put32(&mut b, s + 48, 0x1000);
+        for (i, byte) in b[0x1000..0x1400].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        b
+    }
+
+    fn fat_of(images: &[&[u8]], stride: usize) -> Vec<u8> {
+        let mut b = vec![0u8; stride * (images.len() + 1)];
+        b[0..4].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        b[4..8].copy_from_slice(&(images.len() as u32).to_be_bytes());
+        for (i, img) in images.iter().enumerate() {
+            let e = 8 + 20 * i;
+            let off = stride * (i + 1);
+            b[e..e + 4].copy_from_slice(&0x0100_000Cu32.to_be_bytes());
+            b[e + 8..e + 12].copy_from_slice(&(off as u32).to_be_bytes());
+            b[e + 12..e + 16].copy_from_slice(&(img.len() as u32).to_be_bytes());
+            b[off..off + img.len()].copy_from_slice(img);
+        }
+        b
+    }
+
+    fn analyze_bytes(data: &[u8]) -> HeuristicResult {
+        let parsed = ParsedFile::MachO(prx_sd_parsers::macho::parse_macho(data).expect("synthetic Mach-O"));
+        HeuristicEngine::new().analyze(data, &parsed)
+    }
+
+    fn packed_count(result: &HeuristicResult) -> usize {
+        result
+            .findings
+            .iter()
+            .filter(|f| matches!(f, Finding::PackedSection { .. }))
+            .count()
+    }
+
+    /// R2-2: a two-architecture fat binary whose slices carry the same high-entropy
+    /// section scores exactly like one slice on its own.
+    #[test]
+    fn fat_binary_with_identical_packed_section_scores_like_its_slice() {
+        let thin = thin_with_packed_section();
+        let fat = fat_of(&[&thin, &thin], 0x4000);
+        let parsed = prx_sd_parsers::macho::parse_macho(&fat).expect("synthetic fat");
+        assert_eq!(parsed.sections.len(), 2, "both slices are read");
+
+        let thin_result = analyze_bytes(&thin);
+        let fat_result = analyze_bytes(&fat);
+        assert_eq!(packed_count(&thin_result), 1, "{:?}", thin_result.findings);
+        assert_eq!(packed_count(&fat_result), 1, "{:?}", fat_result.findings);
+        assert_eq!(fat_result.score, thin_result.score);
+        assert_eq!(fat_result.threat_level, thin_result.threat_level);
+    }
+
+    /// F10: suspicious imports match exact symbol names, not substrings.
+    #[test]
+    fn macho_suspicious_imports_match_exact_names() {
+        let with_imports = |imports: &[&str]| {
+            ParsedFile::MachO(prx_sd_parsers::macho::MachOInfo {
+                is_64bit: true,
+                cpu_type: "arm64".to_string(),
+                file_type: "execute".to_string(),
+                sections: vec![],
+                imports: imports.iter().map(|s| (*s).to_string()).collect(),
+                truncated: false,
+                entropy_skipped: vec![],
+            })
+        };
+        let api_findings = |parsed: &ParsedFile| {
+            HeuristicEngine::new()
+                .analyze(&[0u8; 64], parsed)
+                .findings
+                .into_iter()
+                .filter(|f| matches!(f, Finding::SuspiciousApi(_)))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            api_findings(&with_imports(&[
+                "_sqlite3_system_errno",
+                "_IOServiceGetMatchingServicesX"
+            ])),
+            []
+        );
+        assert_eq!(
+            api_findings(&with_imports(&["_system"])),
+            [Finding::SuspiciousApi("_system".to_string())]
+        );
+        // Two spellings of one API give one finding.
+        assert_eq!(
+            api_findings(&with_imports(&["_popen", "_popen$UNIX2003"])),
+            [Finding::SuspiciousApi("_popen".to_string())]
+        );
+        assert_eq!(
+            api_findings(&with_imports(&[
+                "_IOServiceGetMatchingService",
+                "_IOServiceGetMatchingServices"
+            ])),
+            [Finding::SuspiciousApi("_IOServiceGetMatchingService".to_string())]
+        );
+    }
+
+    /// F11: 70,000 junk imports ahead of `_ptrace` still yield the ptrace finding.
+    #[test]
+    fn junk_imports_do_not_hide_ptrace() {
+        let junk = 70_000usize;
+        let mut strtab = vec![0u8];
+        let mut strx = Vec::with_capacity(junk + 1);
+        for i in 0..junk {
+            strx.push(strtab.len());
+            strtab.extend_from_slice(format!("_junk{i:06}").as_bytes());
+            strtab.push(0);
+        }
+        strx.push(strtab.len());
+        strtab.extend_from_slice(b"_ptrace\0");
+        let symoff = 0x100;
+        let stroff = symoff + 16 * strx.len();
+        let mut b = vec![0u8; stroff + strtab.len()];
+        put32(&mut b, 0, 0xFEED_FACF);
+        put32(&mut b, 4, 0x0100_000C);
+        put32(&mut b, 12, 2);
+        put32(&mut b, 16, 1);
+        put32(&mut b, 20, 24);
+        put32(&mut b, 32, 2);
+        put32(&mut b, 36, 24);
+        put32(&mut b, 40, symoff as u32);
+        put32(&mut b, 44, strx.len() as u32);
+        put32(&mut b, 48, stroff as u32);
+        put32(&mut b, 52, strtab.len() as u32);
+        for (i, &x) in strx.iter().enumerate() {
+            put32(&mut b, symoff + 16 * i, x as u32);
+            b[symoff + 16 * i + 4] = 0x01;
+        }
+        b[stroff..].copy_from_slice(&strtab);
+
+        let result = analyze_bytes(&b);
+        assert!(
+            result.findings.contains(&Finding::SuspiciousApi("_ptrace".to_string())),
+            "{:?}",
+            result.findings
         );
     }
 }

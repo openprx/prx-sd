@@ -18,11 +18,14 @@ pub struct MachOInfo {
     pub file_type: String,
     pub sections: Vec<SectionInfo>,
     pub imports: Vec<String>,
-    /// `true` when the parse is partial: a safety cap was reached (load commands,
-    /// sections, entropy bytes, import names or their length) or part of the file could
-    /// not be read (a fat architecture that failed to parse, a segment that declares more
-    /// sections than its load command holds, a symbol table that runs past the end of
-    /// the file). `sections` and `imports` then hold what was read before that point.
+    /// `true` when the parse is partial: a budget stopped the read (load commands,
+    /// sections, entropy bytes, symbol records, string-table bytes, stored import names)
+    /// or part of the file could not be read (a fat entry outside the file or an
+    /// architecture that failed to parse, a segment that declares more sections than its
+    /// load command holds, a symbol table or name that runs past the end of the file).
+    /// `sections` and `imports` then hold what was read before that point. Cutting an
+    /// over-long import name to [`MAX_IMPORT_NAME_LEN`] bytes does not set it: the name
+    /// was read, only its tail is dropped.
     #[serde(default)]
     pub truncated: bool,
     /// Indices into `sections` of the sections whose entropy was not computed because
@@ -40,12 +43,72 @@ const MAX_LOAD_COMMANDS: usize = 4096;
 const MAX_SECTIONS_PER_SEGMENT: usize = 255;
 /// Most sections read from one file, over all fat architectures.
 const MAX_SECTIONS: usize = 2048;
-/// Most architectures read from a fat (universal) binary.
-const MAX_FAT_ARCHES: usize = 16;
-/// Longest import name kept, in bytes. A longer name is cut to this length.
-const MAX_IMPORT_NAME_LEN: usize = 1024;
-/// Most distinct import names kept from one file.
+/// Most architectures read from a fat (universal) binary. Apple GPU `.metallib` files
+/// carry 18; the shared budgets bound the work whatever the count.
+const MAX_FAT_ARCHES: usize = 64;
+/// Longest import name kept, in bytes. A longer name (Swift and C++ mangled symbols
+/// exceed it) is cut to this length.
+pub const MAX_IMPORT_NAME_LEN: usize = 1024;
+/// Most distinct import names stored from one file. Past it, names are still read
+/// (within the byte and record budgets) and the ones [`suspicious_import`] matches are
+/// still stored, so junk imports cannot hide the real ones.
 const MAX_IMPORTS: usize = 65_536;
+
+/// Imports a Mach-O heuristic treats as suspicious.
+///
+/// Each entry is compared with [`import_base_name`] of each import: exact names, not
+/// substrings, so `system` matches `_system` and `_system$UNIX2003` but not
+/// `_sqlite3_system_errno`. No entry needs prefix matching; the one other spelling the
+/// old substring match covered is listed in [`SUSPICIOUS_IMPORT_ALIASES`].
+pub const SUSPICIOUS_IMPORTS: &[&str] = &[
+    "ptrace",
+    "dlopen",
+    "NSTask",
+    "system",
+    "popen",
+    "SecKeychainCopyDefault",
+    "IOServiceGetMatchingService",
+];
+
+/// Other exact names that count as an entry of [`SUSPICIOUS_IMPORTS`].
+///
+/// The plural `IOServiceGetMatchingServices` is the same `IOKit` service lookup (hardware
+/// fingerprinting, VM detection) that the old substring match covered, so a binary that
+/// imports both forms gets one finding, not two.
+pub const SUSPICIOUS_IMPORT_ALIASES: &[(&str, &str)] =
+    &[("IOServiceGetMatchingServices", "IOServiceGetMatchingService")];
+
+/// The name an import is matched by.
+///
+/// An Objective-C class reference (`_OBJC_CLASS_$_NSTask`) gives the class name;
+/// otherwise the leading underscore and any `$` or `@` suffix (`_popen$UNIX2003`) are
+/// removed. Swift symbols (`_$s...`) give an empty name.
+pub fn import_base_name(symbol: &str) -> &str {
+    if let Some(class) = symbol
+        .strip_prefix("_OBJC_CLASS_$_")
+        .or_else(|| symbol.strip_prefix("_OBJC_METACLASS_$_"))
+    {
+        return class;
+    }
+    let name = symbol.strip_prefix('_').unwrap_or(symbol);
+    name.split(['$', '@']).next().unwrap_or("")
+}
+
+/// The entry of [`SUSPICIOUS_IMPORTS`] that `symbol` names, directly or through
+/// [`SUSPICIOUS_IMPORT_ALIASES`], if any.
+pub fn suspicious_import(symbol: &str) -> Option<&'static str> {
+    let base = import_base_name(symbol);
+    SUSPICIOUS_IMPORTS
+        .iter()
+        .copied()
+        .find(|entry| *entry == base)
+        .or_else(|| {
+            SUSPICIOUS_IMPORT_ALIASES
+                .iter()
+                .find(|(alias, _)| *alias == base)
+                .map(|(_, entry)| *entry)
+        })
+}
 /// Magic of an `ar` archive, which a fat binary may hold in place of a Mach-O.
 const AR_MAGIC: &[u8] = b"!<arch>\n";
 
@@ -92,8 +155,9 @@ impl Budget {
 /// - The entropy pass reads each distinct section range once and at most the file length
 ///   in total.
 /// - Imports are the undefined external symbols of `LC_SYMTAB`, deduplicated, each at
-///   most [`MAX_IMPORT_NAME_LEN`] bytes, at most [`MAX_IMPORTS`] of them. In total at
-///   most `file length / 12` symbol records and the file length of string table are read.
+///   most [`MAX_IMPORT_NAME_LEN`] bytes, at most [`MAX_IMPORTS`] of them stored (plus
+///   those [`suspicious_import`] matches). In total at most `file length / 12` symbol
+///   records and the file length of string table are read.
 /// - A fat binary is read architecture by architecture (at most [`MAX_FAT_ARCHES`]),
 ///   each against its own slice; imports and sections of all of them are reported.
 ///
@@ -157,8 +221,9 @@ fn parse_macho_inner(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
 /// Read every architecture of a fat binary within the limits and merge the results.
 ///
 /// The header fields come from the first architecture that parses. An architecture that
-/// fails to parse, an archive slice and anything past [`MAX_FAT_ARCHES`] mark the result
-/// partial. Entries that repeat the same slice are read once.
+/// fails to parse, an entry outside the file and anything past [`MAX_FAT_ARCHES`] mark
+/// the result partial. An archive slice is another format and is skipped. Entries that
+/// repeat the same slice are read once.
 fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
     let narches = be_u32(data, 4).context("failed to parse Mach-O file: truncated fat header")?;
     let narches = usize::try_from(narches).unwrap_or(usize::MAX);
@@ -187,7 +252,6 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
         };
         if slice.starts_with(AR_MAGIC) {
             archives += 1;
-            truncated = true;
             continue;
         }
         if budget.load_commands == 0 {
@@ -658,17 +722,15 @@ fn read_imports(
         if !undefined || !external || !seen_offsets.insert(strx) {
             continue;
         }
-        if budget.imports == 0 {
-            return true;
-        }
         let Some(tail) = usize::try_from(strx).ok().and_then(|at| strtab.get(at..)) else {
             truncated = true;
             continue;
         };
         let window = tail.get(..=MAX_IMPORT_NAME_LEN).unwrap_or(tail);
         let nul = window.iter().position(|&b| b == 0);
-        if nul.is_none() {
-            // Longer than the cap, or not NUL-terminated inside the string table.
+        if nul.is_none() && window.len() <= MAX_IMPORT_NAME_LEN {
+            // Not NUL-terminated before the end of the string table. A name that is only
+            // longer than the cap is cut below without marking the parse partial.
             truncated = true;
         }
         let name_len = nul.unwrap_or_else(|| window.len().min(MAX_IMPORT_NAME_LEN));
@@ -682,7 +744,13 @@ fn read_imports(
             continue;
         }
         let name = String::from_utf8_lossy(name).into_owned();
-        if seen_names.insert(name.clone()) {
+        if budget.imports == 0 {
+            // Storage cap reached: keep reading, store only what the heuristic looks for.
+            truncated = true;
+            if suspicious_import(&name).is_some() && seen_names.insert(name.clone()) {
+                imports.push(name);
+            }
+        } else if seen_names.insert(name.clone()) {
             imports.push(name);
             budget.imports -= 1;
         }
@@ -1123,7 +1191,7 @@ mod tests {
         );
         assert_eq!(info.imports.len(), 1);
         assert_eq!(info.imports[0].len(), MAX_IMPORT_NAME_LEN);
-        assert!(info.truncated, "a cut name must mark the parse partial");
+        assert!(!info.truncated, "cutting an over-long name is not a partial parse");
         assert!(budget.name_bytes <= data.len());
     }
 
@@ -1150,6 +1218,80 @@ mod tests {
             info.truncated,
             "running out of the name budget must mark the parse partial"
         );
+    }
+
+    /// A real-world over-long name (Swift and C++ mangled symbols in Xcode frameworks and
+    /// WebKit exceed 1 KiB) is cut to `MAX_IMPORT_NAME_LEN` without marking the parse
+    /// partial.
+    #[test]
+    fn parse_macho_long_import_name_is_cut_without_truncation() {
+        let long = format!("_$s{}", "A".repeat(1497));
+        assert_eq!(long.len(), 1500);
+        let data = image_with_symbols(&[(long.as_str(), N_UNDF_EXT, 0), ("_ptrace", N_UNDF_EXT, 0)], &[]);
+        let info = parse_macho(&data).expect("well-formed image");
+        assert_eq!(info.imports.len(), 2);
+        assert_eq!(info.imports[0].len(), MAX_IMPORT_NAME_LEN);
+        assert!(long.starts_with(&info.imports[0]));
+        assert_eq!(info.imports[1], "_ptrace");
+        assert!(!info.truncated);
+    }
+
+    /// A name that runs to the end of the string table without a NUL is unreadable data.
+    #[test]
+    fn parse_macho_unterminated_import_name_marks_partial() {
+        let mut data = image_with_symbols(&[("_ptrace", N_UNDF_EXT, 0)], &[]);
+        let last = data.len() - 1;
+        data[last] = b'X';
+        let info = parse_macho(&data).expect("structurally valid image");
+        assert!(info.truncated);
+    }
+
+    /// 70,000 distinct junk imports ahead of `_ptrace`: past the storage cap the walk
+    /// goes on, and a name the heuristic looks for is still stored.
+    #[test]
+    fn parse_macho_junk_imports_do_not_hide_a_suspicious_one() {
+        let junk = 70_000usize;
+        let mut strtab = vec![0u8];
+        let mut strx = Vec::with_capacity(junk + 1);
+        for i in 0..junk {
+            strx.push(strtab.len());
+            strtab.extend_from_slice(format!("_junk{i:06}").as_bytes());
+            strtab.push(0);
+        }
+        strx.push(strtab.len());
+        strtab.extend_from_slice(b"_ptrace\0");
+        let nsyms = strx.len();
+        let stroff = DATA + 16 * nsyms;
+        let mut data = macho64(&[symtab_cmd(DATA, nsyms, stroff, strtab.len())], stroff + strtab.len());
+        for (i, &x) in strx.iter().enumerate() {
+            put32(&mut data, DATA + 16 * i, x as u32);
+            data[DATA + 16 * i + 4] = N_UNDF_EXT;
+        }
+        data[stroff..].copy_from_slice(&strtab);
+        let info = parse_macho(&data).expect("structurally valid image");
+        assert_eq!(info.imports.len(), MAX_IMPORTS + 1);
+        assert_eq!(info.imports.last().map(String::as_str), Some("_ptrace"));
+        assert!(info.truncated, "the stored import list is incomplete");
+    }
+
+    #[test]
+    fn suspicious_import_matches_exact_base_names() {
+        assert_eq!(suspicious_import("_system"), Some("system"));
+        assert_eq!(suspicious_import("_system$UNIX2003"), Some("system"));
+        assert_eq!(suspicious_import("_popen$DARWIN_EXTSN"), Some("popen"));
+        assert_eq!(suspicious_import("_OBJC_CLASS_$_NSTask"), Some("NSTask"));
+        assert_eq!(
+            suspicious_import("_IOServiceGetMatchingServices"),
+            Some("IOServiceGetMatchingService")
+        );
+        assert_eq!(suspicious_import("_sqlite3_system_errno"), None);
+        assert_eq!(
+            suspicious_import("_bootpolicy_primary_system_recovery_os_volume_uuid_value"),
+            None
+        );
+        assert_eq!(suspicious_import("_$s2os6LoggerV9subsystem8categoryACSS_SStcfC"), None);
+        assert_eq!(suspicious_import("_NSTaskDidTerminateNotification"), None);
+        assert_eq!(suspicious_import("_dlopen_preflight"), None);
     }
 
     // ── M2: load commands, sections and entropy are bounded ──
@@ -1392,6 +1534,37 @@ mod tests {
         archive.resize(64, 0);
         let data = fat(&[(0x1000, &archive)], 0x1000 + archive.len());
         assert!(parse_macho(&data).is_err());
+    }
+
+    /// 18 distinct architectures, as Apple GPU `.metallib` files carry: all are read and
+    /// the parse is complete.
+    #[test]
+    fn parse_macho_fat_with_eighteen_architectures_is_complete() {
+        let images: Vec<Vec<u8>> = (0..18)
+            .map(|i| image_with_symbols(&[(format!("_f{i}").as_str(), N_UNDF_EXT, 0)], &[]))
+            .collect();
+        let stride = 0x2000;
+        let arches: Vec<(usize, &[u8])> = images
+            .iter()
+            .enumerate()
+            .map(|(i, img)| (stride * (i + 1), img.as_slice()))
+            .collect();
+        let data = fat(&arches, stride * 19 + images[17].len());
+        let info = parse_macho(&data).expect("well-formed fat binary");
+        assert_eq!(info.imports.len(), 18);
+        assert!(!info.truncated);
+    }
+
+    /// An archive slice beside a Mach-O slice is another format: skipped, not partial.
+    #[test]
+    fn parse_macho_fat_archive_slice_is_skipped_without_truncation() {
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.resize(64, 0);
+        let image = image_with_symbols(&[("_ptrace", N_UNDF_EXT, 0)], &[]);
+        let data = fat(&[(0x1000, &archive), (0x2000, &image)], 0x2000 + image.len());
+        let info = parse_macho(&data).expect("one Mach-O architecture");
+        assert_eq!(info.imports, ["_ptrace"]);
+        assert!(!info.truncated);
     }
 
     /// More entries than `MAX_FAT_ARCHES`, all naming the same slice: it is read once
