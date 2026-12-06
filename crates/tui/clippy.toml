@@ -25,6 +25,22 @@ disallowed-methods = [
     # reaches a widget only through `crates/tui/src/i18n/render.rs`, from
     # catalogue messages and sanitised text. The targeted `expect`s are in
     # that file (and where a `SafeText` is turned into lines or plain text).
+    # The drawing sinks: every widget reaches the screen through
+    # i18n::render::Painter::render, which takes only the crate's own forms.
+    # This closes `&str`/`String` widgets, `ToLine`/`ToSpan`/`ToText`,
+    # `Stylize` spans and every widget type at once.
+    { path = "ratatui_core::terminal::Frame::render_widget", reason = "draw with i18n::render::Painter::render" },
+    { path = "ratatui_core::terminal::Frame::render_stateful_widget", reason = "draw with i18n::render::Painter::render" },
+    { path = "ratatui_core::terminal::Frame::buffer_mut", reason = "draw with i18n::render::Painter::render" },
+    { path = "ratatui_core::terminal::Terminal::current_buffer_mut", reason = "draw with i18n::render::Painter::render" },
+    { path = "ratatui_core::terminal::Terminal::insert_before", reason = "draw with i18n::render::Painter::render" },
+    { path = "ratatui_core::widgets::Widget::render", reason = "draw with i18n::render::Painter::render" },
+    { path = "ratatui_core::widgets::StatefulWidget::render", reason = "draw with i18n::render::Painter::render" },
+    { path = "ratatui_core::text::ToLine::to_line", reason = "text reaches widgets only through i18n::render" },
+    { path = "ratatui_core::text::ToSpan::to_span", reason = "text reaches widgets only through i18n::render" },
+    { path = "ratatui_core::text::ToText::to_text", reason = "text reaches widgets only through i18n::render" },
+    { path = "ratatui_core::buffer::Buffer::with_lines", reason = "text reaches the buffer only through i18n::render" },
+    { path = "ratatui_core::buffer::Cell::merge_symbol", reason = "text reaches the buffer only through i18n::render" },
     { path = "ratatui_widgets::paragraph::Paragraph::new", reason = "build paragraphs with i18n::render::Painter" },
     { path = "ratatui_widgets::block::Block::title", reason = "set titles with i18n::render::Painter::titled" },
     { path = "ratatui_widgets::block::Block::title_top", reason = "set titles with i18n::render::Painter::titled" },
@@ -54,6 +70,12 @@ disallowed-types = [
     { path = "ratatui_widgets::table::Row", reason = "text reaches widgets only through i18n::render::Painter" },
     { path = "ratatui_widgets::table::Cell", reason = "text reaches widgets only through i18n::render::Painter" },
     { path = "ratatui_widgets::list::ListItem", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::list::List", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::tabs::Tabs", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::table::Table", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::barchart::BarChart", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::barchart::Bar", reason = "text reaches widgets only through i18n::render::Painter" },
+    { path = "ratatui_widgets::barchart::BarGroup", reason = "text reaches widgets only through i18n::render::Painter" },
 ]
 
 doc-valid-idents = ["LLM", "AI", "API", "PRX", "OpenPRX", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "LMDB", "PE", "ELF", "MachO", "EICAR", ".."]

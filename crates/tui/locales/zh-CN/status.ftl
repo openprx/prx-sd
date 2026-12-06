@@ -10,6 +10,8 @@ status-overall-not-checked = 未检查
 status-health-heading = 健康状况
 status-health-ok = 未发现问题。
 status-loading = 正在读取状态。
+status-service-unverified = 无法确认后台服务（PID { $pid }）
+status-service-unknown = 无法读取后台服务的状态
 status-dashboard-failed = 无法读取状态
 status-note-label = 提示：
 status-yes = 是
@@ -33,6 +35,7 @@ status-fix-keys-then = 按 { $screen }，再按 { $key }
 
 status-signatures-label = 特征库：
 status-signatures = 版本 { $version }，{ $sha256 } 个 SHA-256 和 { $md5 } 个 MD5 哈希
+status-signatures-builtin = 仅内置特征，{ $sha256 } 个 SHA-256 和 { $md5 } 个 MD5 哈希
 status-signatures-none = 未安装
 status-updated-label = 更新时间：
 status-updated-ago = { $date }（{ $days ->
@@ -41,6 +44,7 @@ status-updated-ago = { $date }（{ $days ->
 }）
 status-updated = { $date }
 status-updated-never = 从未更新
+status-updated-never-builtin = 从未更新（仅内置特征）
 status-yara-label = YARA 规则文件：
 status-count = { $count }
 status-commit-label = 提交：

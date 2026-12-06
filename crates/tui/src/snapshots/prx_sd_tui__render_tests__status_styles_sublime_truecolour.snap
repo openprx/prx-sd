@@ -15,37 +15,37 @@ expression: dump
 05 | 4 Protection  │ Health                                                                            │|
    0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-13:text/raised 13-15:surface_raised 15-16:border 16-17:surface 17-23:accent 23-99:surface 99-100:border
 06 | 5 Signatures  │   !! Signatures have never been updated: press 5, then u                          │|
-   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-13:text/raised 13-15:surface_raised 15-16:border 16-19:surface 19-21:error 21-22:surface 22-56:text 56-58:text_muted 58-73:key_hint 73-99:surface 99-100:border
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-13:text/raised 13-15:surface_raised 15-16:border 16-19:surface 19-21:error 21-22:surface 22-58:text 58-73:key_hint 73-99:surface 99-100:border
 07 | 6 Network     │   !! No YARA rules installed: press 5, then u                                     │|
-   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-10:text/raised 10-15:surface_raised 15-16:border 16-19:surface 19-21:error 21-22:surface 22-45:text 45-47:text_muted 47-62:key_hint 62-99:surface 99-100:border
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-10:text/raised 10-15:surface_raised 15-16:border 16-19:surface 19-21:error 21-22:surface 22-47:text 47-62:key_hint 62-99:surface 99-100:border
 08 | 7 Settings    │   ! The data directory is not writable: run sd tui as its owner (uid 1000)        │|
-   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-11:text/raised 11-15:surface_raised 15-16:border 16-19:surface 19-20:warning 20-21:surface 21-55:text 55-91:text_muted 91-99:surface 99-100:border
-09 | 8 Logs        │                                                                                   │|
-   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-7:text/raised 7-15:surface_raised 15-16:border 16-99:surface 99-100:border
-10 |               │ Service: not running                                                              │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-11:text/raised 11-15:surface_raised 15-16:border 16-19:surface 19-20:warning 20-21:surface 21-57:text 57-91:text_muted 91-99:surface 99-100:border
+09 | 8 Logs        │   ! No background service detected: press 4                                       │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-7:text/raised 7-15:surface_raised 15-16:border 16-19:surface 19-20:warning 20-21:surface 21-53:text 53-60:key_hint 60-99:surface 99-100:border
+10 |               │                                                                                   │|
+   0-15:surface_raised 15-16:border 16-99:surface 99-100:border
+11 |               │ Service: not running                                                              │|
    0-15:surface_raised 15-16:border 16-17:surface 17-37:warning 37-99:surface 99-100:border
-11 |               │ Data directory writable: yes   Hosts file writable: no                            │|
-   0-15:surface_raised 15-16:border 16-17:surface 17-42:text_muted 42-45:text 45-48:surface 48-69:text_muted 69-71:text 71-99:surface 99-100:border
-12 |               │ Signatures: version 7, 1200 SHA-256 and 300 MD5 hashes                            │|
-   0-15:surface_raised 15-16:border 16-17:surface 17-29:text_muted 29-71:text 71-99:surface 99-100:border
-13 |               │ Updated: 2026-11-20 08:00 (14 days ago)                                           │|
-   0-15:surface_raised 15-16:border 16-17:surface 17-26:text_muted 26-56:text 56-99:surface 99-100:border
-14 |               │ YARA rule files: 38   Commit: 0123456789a…                                        │|
-   0-15:surface_raised 15-16:border 16-17:surface 17-34:text_muted 34-36:text 36-39:surface 39-47:text_muted 47-59:text 59-99:surface 99-100:border
-15 |               │ Quarantine: 3 files, 1.5 MiB   Ad blocking: off                                   │|
+12 |               │ Data directory writable: no   Hosts file writable: no                             │|
+   0-15:surface_raised 15-16:border 16-17:surface 17-42:text_muted 42-44:text 44-47:surface 47-68:text_muted 68-70:text 70-99:surface 99-100:border
+13 |               │ Signatures: built-in set only, 1200 SHA-256 and 300 MD5 hashes                    │|
+   0-15:surface_raised 15-16:border 16-17:surface 17-29:text_muted 29-79:text 79-99:surface 99-100:border
+14 |               │ Updated: never (built-in signatures only)                                         │|
+   0-15:surface_raised 15-16:border 16-17:surface 17-26:text_muted 26-58:text 58-99:surface 99-100:border
+15 |               │ YARA rule files: 0                                                                │|
+   0-15:surface_raised 15-16:border 16-17:surface 17-34:text_muted 34-35:text 35-99:surface 99-100:border
+16 |               │ Quarantine: 3 files, 1.5 MiB   Ad blocking: off                                   │|
    0-15:surface_raised 15-16:border 16-17:surface 17-29:text_muted 29-45:text 45-48:surface 48-61:text_muted 61-64:text 64-99:surface 99-100:border
-16 |               │ Threats per day: ▁▃▁█▂▁▅  0 2 0 5 1 0 3                                           │|
+17 |               │ Threats per day: ▁▃▁█▂▁▅  0 2 0 5 1 0 3                                           │|
    0-15:surface_raised 15-16:border 16-17:surface 17-34:text_muted 34-41:progress 41-43:surface 43-56:text 56-99:surface 99-100:border
-17 |               │                                                                                   │|
+18 |               │                                                                                   │|
    0-15:surface_raised 15-16:border 16-99:surface 99-100:border
-18 |               │ Recent threats                                                                    │|
+19 |               │ Recent threats                                                                    │|
    0-15:surface_raised 15-16:border 16-17:surface 17-31:accent 31-99:surface 99-100:border
-19 |               │   2026-12-03 09:30  MALICIOUS  Trojan.GenericKD  /home/user/Down…/invoice.pdf.exe │|
+20 |               │   2026-12-03 09:30  MALICIOUS  Trojan.GenericKD  /home/user/Down…/invoice.pdf.exe │|
    0-15:surface_raised 15-16:border 16-19:surface 19-35:text_muted 35-37:surface 37-46:error 46-48:surface 48-64:text 64-66:surface 66-98:text 98-99:surface 99-100:border
-20 |               │   2026-12-03 09:30  SUSPICIOUS  Suspicious.Miner  /home/user/scripts/miner.sh     │|
+21 |               │   2026-12-03 09:30  SUSPICIOUS  Suspicious.Miner  /home/user/scripts/miner.sh     │|
    0-15:surface_raised 15-16:border 16-19:surface 19-35:text_muted 35-37:surface 37-47:verdict_suspicious 47-49:surface 49-65:text 65-67:surface 67-94:text 94-99:surface 99-100:border
-21 |               │                                                                                   │|
-   0-15:surface_raised 15-16:border 16-99:surface 99-100:border
 22 |               │                                                                                   │|
    0-15:surface_raised 15-16:border 16-99:surface 99-100:border
 23 |               │                                                                                   │|

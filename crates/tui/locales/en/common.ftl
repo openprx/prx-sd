@@ -111,6 +111,10 @@ common-status-more = +{ $count }
 # $reason (Text) the reason, already translated
 common-hint-reason = ({ $reason })
 
+# Footer: the label of the scroll keys, shown while the screen has more
+# lines than fit.
+common-hint-scroll = Scroll
+
 # Separator between the items of a list of names or commands inside a
 # sentence. Keep the quotes.
 common-list-separator = { ", " }

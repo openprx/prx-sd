@@ -2,7 +2,7 @@
 source: crates/tui/src/render_tests.rs
 expression: shown
 ---
- PRX-SD 9.9.9  /srv/prx-sd/t…er-0042/data12  普通用户   服… 
+ PRX-SD 9.9.9  /srv/prx-…042/data12  普通用户   服务：未运行
  ▶1 状态  2 扫描  3 隔离区  4…  5…  6 网络  7 设置  8 日志  
 ┌ 状态 ────────────────────────────────────────────────────┐
 │                                                          │

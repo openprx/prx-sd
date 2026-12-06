@@ -15,7 +15,7 @@ use crate::keys;
 use crate::registry::{ACTIONS, Action, CLI_ONLY, Scope};
 use crate::sanitize::SafeText;
 use crate::theme::Token;
-use crate::widgets::{border_set, centered};
+use crate::widgets::{border_set, centered, scroll_marks};
 
 /// One row of Help.
 #[derive(Debug, Clone)]
@@ -114,10 +114,9 @@ pub fn rows(app: &App) -> Vec<Row> {
 
 /// Draw Help: a modal over the screen, scrolled by `offset`.
 pub fn render(app: &App, offset: usize, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
-    let width = area.width.saturating_sub(4).clamp(20, 96);
-    let height = area.height.saturating_sub(2);
-    let rect = centered(area, width, height);
-    frame.render_widget(Clear, rect);
+    let width = area.width.saturating_sub(2).clamp(20, 96);
+    let rect = centered(area, width, area.height);
+    p.render(frame, Clear, rect);
     let title = p.fit(
         vec![
             Run::Pad(1, Token::SurfaceRaised),
@@ -135,7 +134,7 @@ pub fn render(app: &App, offset: usize, p: &Painter<'_>, frame: &mut Frame<'_>, 
         )
         .border_set(border_set(app.ascii));
     let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    p.render(frame, block, rect);
     let w = usize::from(inner.width);
     let all = rows(app);
     let key_width = all
@@ -151,6 +150,7 @@ pub fn render(app: &App, offset: usize, p: &Painter<'_>, frame: &mut Frame<'_>, 
     let painted: Vec<Painted> = all.iter().flat_map(|row| row_lines(p, row, key_width, w)).collect();
     let max_offset = painted.len().saturating_sub(body);
     let offset = offset.min(max_offset);
+    let total = painted.len();
     let mut lines: Vec<Painted> = painted.into_iter().skip(offset).take(body).collect();
     while lines.len() < body {
         lines.push(Painted::default());
@@ -165,7 +165,8 @@ pub fn render(app: &App, offset: usize, p: &Painter<'_>, frame: &mut Frame<'_>, 
         ],
         w,
     ));
-    frame.render_widget(p.paragraph(lines), inner);
+    p.render(frame, lines, inner);
+    scroll_marks(p, frame, rect, offset > 0, offset + body < total);
 }
 
 /// The lines of a row. A key (a CLI command) wider than the key column
@@ -190,9 +191,11 @@ fn row_lines(p: &Painter<'_>, row: &Row, key_width: usize, w: usize) -> Vec<Pain
                 runs.push(Run::Pad(key_width - key.width() + 2, base));
             }
             runs.push(p.run(text, if dim { Token::TextDim } else { Token::Text }));
+            // The reason as in the footer, `(no message)`, in a colour that
+            // is read (batch 3b UI review P2-6); the title is dimmed.
             if let Some(reason) = reason {
-                runs.push(p.run(&msg::common_detail_joiner(), Token::TextDim));
-                runs.push(p.run(reason, Token::TextDim));
+                runs.push(Run::Pad(1, base));
+                runs.push(p.run(&msg::common_hint_reason(&p.text(reason).0), Token::TextMuted));
             }
             out.push(p.fit(runs, w));
             out

@@ -1,9 +1,15 @@
 //! From messages and safe text to ratatui text.
 //!
 //! This is the only module that constructs ratatui text (`Span`, `Line`,
-//! `Text`, paragraphs, block titles): the crate's `clippy.toml` disallows
-//! those types and constructors everywhere else (the type-boundary gate of
-//! plan batch 3b), and the targeted `expect`s below are the only exceptions.
+//! `Text`, paragraphs, block titles) and the only one that draws into a
+//! frame: the crate's `clippy.toml` disallows those types and constructors,
+//! `Frame::render_widget`, `Frame::render_stateful_widget`,
+//! `Frame::buffer_mut` and `Widget::render` everywhere else (the
+//! type-boundary gate of plan batch 3b), and the targeted `expect`s below are
+//! the only exceptions. Other modules draw through [`Painter::render`], which
+//! takes only the crate's own [`Draw`] forms, so no widget built from a
+//! string (`&str` or `String` widgets, `ToLine`, `Stylize`, tabs, lists,
+//! tables, bar charts) can reach the screen.
 //! Text reaches a widget only as catalogue messages and sanitised
 //! [`SafeText`]: catalogue text passes through the sanitiser as well (defence
 //! in depth; the catalogues are validated by tests), escapes take the
@@ -15,8 +21,11 @@
     reason = "the type-boundary gate: the one module that builds ratatui text, from SafeText only"
 )]
 
+use ratatui::Frame;
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+use unicode_width::UnicodeWidthStr;
 
 use super::{Catalog, Locale, Msg, Part};
 use crate::sanitize::{Marker, SafeText};
@@ -45,6 +54,39 @@ impl Run {
 /// can build one.
 #[derive(Debug, Clone, Default)]
 pub struct Painted(Line<'static>);
+
+/// What other modules may draw: the crate's own widget forms.
+#[derive(Debug, Clone)]
+pub enum Draw {
+    /// Painted lines (no wrapping: lines are laid out by [`Painter::fit`] or
+    /// the wrap helper).
+    Lines(Vec<Painted>),
+    /// A block: a styled fill or a frame. Its title can only be set through
+    /// [`Painter::titled`].
+    Block(Box<Block<'static>>),
+    /// Clear an overlay's area. A double-width character of the content
+    /// underneath that straddles the left edge is blanked first, so that the
+    /// overlay's border cell is not swallowed by it (plan 6.10).
+    Clear,
+}
+
+impl From<Block<'static>> for Draw {
+    fn from(block: Block<'static>) -> Self {
+        Self::Block(Box::new(block))
+    }
+}
+
+impl From<Clear> for Draw {
+    fn from(_: Clear) -> Self {
+        Self::Clear
+    }
+}
+
+impl From<Vec<Painted>> for Draw {
+    fn from(lines: Vec<Painted>) -> Self {
+        Self::Lines(lines)
+    }
+}
 
 /// Draws messages and safe text in the active locale and theme.
 #[derive(Debug, Clone, Copy)]
@@ -152,14 +194,32 @@ impl<'a> Painter<'a> {
         Painted(Line::from(spans))
     }
 
-    /// A paragraph of painted lines (no wrapping: lines are laid out by
-    /// [`Painter::fit`] or the wrap helper).
+    /// Draw one of the crate's widget forms into `area`.
     #[expect(
         clippy::unused_self,
-        reason = "a method, so that widgets are built only through the painter"
+        reason = "a method, so that widgets are drawn only through the painter"
     )]
-    pub(crate) fn paragraph(&self, lines: Vec<Painted>) -> Paragraph<'static> {
-        Paragraph::new(Text::from(lines.into_iter().map(|l| l.0).collect::<Vec<_>>()))
+    pub(crate) fn render(&self, frame: &mut Frame<'_>, draw: impl Into<Draw>, area: Rect) {
+        match draw.into() {
+            Draw::Lines(lines) => frame.render_widget(
+                Paragraph::new(Text::from(lines.into_iter().map(|l| l.0).collect::<Vec<_>>())),
+                area,
+            ),
+            Draw::Block(block) => frame.render_widget(*block, area),
+            Draw::Clear => {
+                let buffer = frame.buffer_mut();
+                if let Some(left) = area.x.checked_sub(1) {
+                    for y in area.top()..area.bottom() {
+                        if let Some(cell) = buffer.cell_mut((left, y))
+                            && cell.symbol().width() > 1
+                        {
+                            cell.set_symbol(" ");
+                        }
+                    }
+                }
+                Clear.render(area, buffer);
+            }
+        }
     }
 
     /// A block with a painted title.
@@ -193,5 +253,36 @@ mod tests {
         let spans = &line.0.spans;
         assert_eq!(spans.get(1).map(|s| s.content.as_ref()), Some("\\x1b"));
         assert_eq!(spans.get(1).map(|s| s.style), Some(p.theme().style(Token::Escape)));
+    }
+
+    /// Clearing an overlay blanks a double-width character of the content
+    /// underneath that straddles its left edge, so that the overlay's border
+    /// cell is drawn (batch 3b UI review P2-1); the content elsewhere stays.
+    #[test]
+    fn clear_blanks_wide_character_straddling_the_left_edge() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let catalog = Catalog::new();
+        let p = Painter::new(&catalog, Locale::ZhCn, sublime(), false);
+        let mut terminal = Terminal::new(TestBackend::new(10, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                // "\u{7279}" (特) at columns 1-2, 3-4 (straddling the
+                // overlay's left edge at 4), 5-6 and 7-8.
+                let text = SafeText::new(" \u{7279}\u{7279}\u{7279}\u{7279}");
+                p.render(frame, vec![p.safe_line(&text, Token::Text)], frame.area());
+                let overlay = Rect::new(4, 0, 4, 2);
+                p.render(frame, Clear, overlay);
+                p.render(frame, Block::bordered(), overlay);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: Vec<&str> = (0..10).map(|x| buffer.cell((x, 0)).unwrap().symbol()).collect();
+        assert_eq!(
+            row.get(..5),
+            Some(&[" ", "\u{7279}", " ", " ", "\u{250c}"][..]),
+            "{row:?}"
+        );
     }
 }

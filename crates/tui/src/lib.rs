@@ -34,6 +34,9 @@ mod theme;
 mod widgets;
 mod wrap;
 
+// Probes of the type-boundary gate, compiled only by `tools/gate-probe.sh`.
+#[cfg(gate_probe)]
+mod gate_probe;
 #[cfg(test)]
 mod render_tests;
 
@@ -201,13 +204,17 @@ impl event_loop::Host for RealHost<'_> {
     }
 
     /// The terminal is gone when its settings can no longer be read: after
-    /// a hang-up the descriptor fails with `EIO` (batch 3a audit R3-1).
+    /// a hang-up the descriptor fails with `EIO` (batch 3a audit R3-1). It
+    /// is lost as well when the TUI runs in an orphaned background process
+    /// group: no shell is left that could bring it back to the foreground,
+    /// and the terminal belongs to someone else (batch 3b audit M3). This
+    /// runs between key presses, never while suspended.
     fn terminal_alive(&mut self) -> bool {
         #[cfg(unix)]
         {
             use nix::errno::Errno;
             match nix::sys::termios::tcgetattr(io::stdin()) {
-                Ok(_) => true,
+                Ok(_) => !orphaned_background(&JobPlace::current()),
                 Err(e) => !matches!(e, Errno::EIO | Errno::ENOTTY | Errno::EBADF | Errno::ENXIO),
             }
         }
@@ -238,6 +245,53 @@ impl JobIds {
             pgid: getpgrp().as_raw(),
         }
     }
+}
+
+/// Where the process stands relative to its terminal and its parent.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JobPlace {
+    ids: JobIds,
+    /// The terminal's foreground process group; `None` if unknown.
+    foreground: Option<i32>,
+    /// Process group and session of the parent; `None` if unknown (a
+    /// parent in another session may refuse `getsid`).
+    parent_pgid: Option<i32>,
+    parent_sid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl JobPlace {
+    fn current() -> Self {
+        use nix::unistd::{getpgid, getppid, getsid, tcgetpgrp};
+        let parent = getppid();
+        Self {
+            ids: JobIds::current(),
+            foreground: tcgetpgrp(io::stdin()).ok().map(nix::unistd::Pid::as_raw),
+            parent_pgid: getpgid(Some(parent)).ok().map(nix::unistd::Pid::as_raw),
+            parent_sid: getsid(Some(parent)).ok().map(nix::unistd::Pid::as_raw),
+        }
+    }
+}
+
+/// Whether the TUI is in the background of its terminal and its process
+/// group is orphaned: its parent is neither in the same session and another
+/// group (a shell that could continue it with `fg`), nor in the TUI's own
+/// group (a wrapper script, whose own parent may be that shell and is not
+/// checked). A parent that died leaves the TUI to `init` or a subreaper in
+/// another session. In the foreground, or with the foreground unknown, the
+/// TUI is never treated as orphaned.
+#[cfg(unix)]
+fn orphaned_background(place: &JobPlace) -> bool {
+    let background = place.foreground.is_some_and(|fg| fg != place.ids.pgid);
+    if !background {
+        return false;
+    }
+    let parent_in_group = place.parent_pgid == Some(place.ids.pgid);
+    let parent_is_job_control = place.parent_pgid.is_some_and(|g| g != place.ids.pgid)
+        && place.parent_sid.is_some()
+        && place.parent_sid == place.ids.sid;
+    !parent_in_group && !parent_is_job_control
 }
 
 /// Whether a stop can be undone: the process group is not the session
@@ -392,10 +446,12 @@ impl Start {
         for condition in &conditions {
             app.push_status(StatusKind::Warning, vec![condition.clone()]);
         }
-        if self.setup.colour_locked {
-            conditions.push(msg::common_no_color_theme_locked());
-        }
         app.status_screen.conditions = conditions;
+        // NO_COLOR changes only the presentation: a note, never a problem
+        // (batch 3b UI review P1-2).
+        if self.setup.colour_locked {
+            app.status_screen.notes.push(msg::common_no_color_theme_locked());
+        }
         if facts.system_dir {
             let command = if facts.system_dir_owner == Some(0) {
                 owner::sudo_tui_command(&SafeText::new(cli_commands::SYSTEM_DATA_DIR))
@@ -609,6 +665,42 @@ mod tests {
         let _ = JobIds::current();
     }
 
+    /// The orphan check of batch 3b audit M3: in the background with no
+    /// shell left (the wrapper that held the foreground was killed and the
+    /// TUI was reparented), the terminal is lost; in the foreground, as a
+    /// shell's background job, or under a live wrapper, it is not.
+    #[test]
+    fn orphaned_background_group_loses_the_terminal() {
+        let ids = JobIds {
+            pid: 300,
+            sid: Some(100),
+            pgid: 300,
+        };
+        let place = |foreground, parent_pgid, parent_sid| JobPlace {
+            ids,
+            foreground,
+            parent_pgid,
+            parent_sid,
+        };
+        // The auditor's case: reparented to init (own session 1), the shell
+        // (group 100) holds the foreground again.
+        assert!(orphaned_background(&place(Some(100), Some(1), Some(1))));
+        // Reparented to a subreaper in another session.
+        assert!(orphaned_background(&place(Some(100), Some(50), Some(50))));
+        // The parent's session could not be read: not the shell's session.
+        assert!(orphaned_background(&place(Some(100), Some(50), None)));
+        // In the foreground: never orphaned, whatever the parent.
+        assert!(!orphaned_background(&place(Some(300), Some(1), Some(1))));
+        // The foreground is unknown: not treated as orphaned.
+        assert!(!orphaned_background(&place(None, Some(1), Some(1))));
+        // A background job of a live shell (same session, another group).
+        assert!(!orphaned_background(&place(Some(100), Some(100), Some(100))));
+        // Under a live wrapper script in the TUI's own group.
+        assert!(!orphaned_background(&place(Some(100), Some(300), Some(100))));
+        // This test process can be probed.
+        let _ = JobPlace::current();
+    }
+
     /// Every entry under `root` (the root included) with kind, size and
     /// modification time; empty when `root` does not exist.
     fn listing(root: &Path) -> Vec<String> {
@@ -635,6 +727,35 @@ mod tests {
     fn set_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// `NO_COLOR` reaches the Status screen as a note, never as a condition
+    /// that changes the verdict (batch 3b UI review P1-2).
+    #[test]
+    fn no_color_is_a_status_note_not_a_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = TuiOptions::new(dir.path().to_path_buf());
+        let env = setup::Env {
+            term: Some("xterm-256color".into()),
+            no_color: Some("1".into()),
+            ..setup::Env::default()
+        };
+        let start = Start::new(&opts, env, None);
+        assert!(start.setup.colour_locked);
+        let sdk = start.open_sdk(&opts).unwrap();
+        let facts = HostFacts::probe(dir.path());
+        let app = start.app(&opts, &sdk, LogBuffer::new(log::CAPACITY), &facts);
+        let locked = msg::common_no_color_theme_locked();
+        assert!(
+            app.status_screen.notes.contains(&locked),
+            "{:?}",
+            app.status_screen.notes
+        );
+        assert!(
+            !app.status_screen.conditions.contains(&locked),
+            "{:?}",
+            app.status_screen.conditions
+        );
     }
 
     /// Start the TUI on `data_dir` with `--read-only` against a fake

@@ -54,11 +54,63 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
+/// Where modals go: inside the content frame, so that no edge of the frame
+/// underneath shows next to the modal's own, at every size (batch 3b UI
+/// review P2-1). The palette, Help and the dialogs share this rule.
+pub const fn modal_area(content: Rect) -> Rect {
+    Rect {
+        x: content.x.saturating_add(1),
+        y: content.y.saturating_add(1),
+        width: content.width.saturating_sub(2),
+        height: content.height.saturating_sub(2),
+    }
+}
+
+/// The body of a screen inside its content frame: one cell of margin left
+/// and right, one row below the title.
+const fn content_body(content: Rect) -> Rect {
+    let inner = modal_area(content);
+    Rect {
+        x: inner.x.saturating_add(1),
+        y: inner.y.saturating_add(1),
+        width: inner.width.saturating_sub(2),
+        height: inner.height.saturating_sub(1),
+    }
+}
+
+/// Scroll marks on the right of a frame: the "more above" mark on its top
+/// border when rows are hidden above, the "more below" mark on its bottom
+/// border when rows are hidden below (batch 3b UI review P2-2).
+pub fn scroll_marks(p: &Painter<'_>, frame: &mut Frame<'_>, rect: Rect, above: bool, below: bool) {
+    if rect.width < 6 || rect.height < 2 {
+        return;
+    }
+    let x = rect.right().saturating_sub(3);
+    for (show, y, mark) in [
+        (above, rect.y, p.marker().more_above()),
+        (below, rect.bottom().saturating_sub(1), p.marker().more_below()),
+    ] {
+        if show {
+            let cell = Rect {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            };
+            p.render(
+                frame,
+                vec![p.fit(vec![Run::Text(SafeText::new(mark), Token::Accent)], 1)],
+                cell,
+            );
+        }
+    }
+}
+
 /// Draw the whole frame.
 pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
     let p = Painter::new(catalog, app.locale, app.theme, app.ascii);
     let area = frame.area();
-    frame.render_widget(Block::new().style(p.theme().style(Token::Surface)), area);
+    p.render(frame, Block::new().style(p.theme().style(Token::Surface)), area);
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         render_too_small(&p, frame, area);
         return;
@@ -72,7 +124,6 @@ pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
     ])
     .areas(area);
     render_header(app, &p, frame, header);
-    render_footer(app, &p, frame, footer, status_rows);
     let content = if area.width >= WIDE {
         let width = sidebar_width(&p);
         let [side, content] = Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(body);
@@ -83,12 +134,16 @@ pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
         render_tabs(app, &p, frame, tabs);
         content
     };
+    // While the Status body overflows, the footer says how to scroll it.
+    let scrolls = app.screen == Screen::Status && screens::status::overflows(app, &p, content_body(content));
+    render_footer(app, &p, frame, footer, status_rows, scrolls);
     render_content(app, &p, frame, content);
+    let modal = modal_area(content);
     match &app.modal {
         Modal::None => {}
-        Modal::Palette(state) => palette::render(app, state, &p, frame, body),
-        Modal::Help { offset } => help::render(app, *offset, &p, frame, body),
-        Modal::Confirm(confirm) => dialog::render(app, confirm, &p, frame, body),
+        Modal::Palette(state) => palette::render(app, state, &p, frame, modal),
+        Modal::Help { offset } => help::render(app, *offset, &p, frame, modal),
+        Modal::Confirm(confirm) => dialog::render(app, confirm, &p, frame, modal),
     }
 }
 
@@ -119,23 +174,22 @@ fn render_too_small(p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
         .iter()
         .map(|line| p.safe_line(line, token))
         .collect();
-    frame.render_widget(p.paragraph(lines), inner);
+    p.render(frame, lines, inner);
 }
 
-/// Narrowest end-truncated service text worth showing.
-const HEADER_SERVICE_MIN: usize = 4;
 /// Narrowest data directory kept when its final component is very short.
 const HEADER_DIR_MIN: usize = 8;
 
 /// Header: product and version, the data directory, the job indicators,
 /// the badges and the service state. When space runs out the priority is
 /// badges, then at least the final component of the data directory
-/// (middle-truncated), then the job indicators, then the service text
-/// (end-truncated); the directory is never dropped (batch 3a UI review
-/// P2-4).
+/// (middle-truncated), then the job indicators, then the whole service
+/// text, then the rest of the directory; the directory is never dropped
+/// (batch 3a UI review P2-4), and the service text is never cut to a stub
+/// (batch 3b UI review P2-4).
 fn render_header(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
     let raised = Token::SurfaceRaised;
-    frame.render_widget(Block::new().style(p.theme().style(raised)), area);
+    p.render(frame, Block::new().style(p.theme().style(raised)), area);
     let title = msg::common_header_title(&SafeText::new(PRODUCT), &app.header.version);
     let privilege = app.header.privilege;
     let badge_token = if matches!(privilege, prx_sd_sdk::Privilege::Root) {
@@ -186,23 +240,18 @@ fn render_header(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) 
         jobs.push(Run::Pad(1, raised));
         jobs.extend(runs);
     }
-    // The data directory grows before the service text does, as long as
-    // the service keeps its minimum (batch 3a UI review P2-4).
+    // The service text comes whole or not at all: a stub such as `Ser…`
+    // says nothing. It goes before the data directory grows beyond its
+    // floor (batch 3b UI review P2-4).
     let service_full = service.width();
-    let service_floor = if service_full > 0 {
-        2 + HEADER_SERVICE_MIN.min(service_full)
-    } else {
-        0
-    };
-    let dir_extra = (dir_full - dir_min).min(free.saturating_sub(service_floor));
-    free -= dir_extra;
-    let service_budget = if free >= service_floor && service_full > 0 {
-        service_full.min(free - 2)
+    let service_budget = if service_full > 0 && free >= service_full + 2 {
+        service_full
     } else {
         0
     };
     free -= if service_budget > 0 { service_budget + 2 } else { 0 };
-    let dir_budget = dir_min + dir_extra + (dir_full - dir_min - dir_extra).min(free);
+    let dir_extra = (dir_full - dir_min).min(free);
+    let dir_budget = dir_min + dir_extra;
 
     let mut runs = vec![Run::Pad(1, raised), title_run, Run::Pad(2, raised)];
     let mut used = left_fixed;
@@ -216,10 +265,7 @@ fn render_header(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) 
     right.extend(badges);
     if service_budget > 0 {
         right.push(Run::Pad(2, raised));
-        right.push(Run::Text(
-            service.truncate_end(service_budget, p.marker()),
-            service_token,
-        ));
+        right.push(Run::Text(service, service_token));
     }
     right.push(Run::Pad(1, raised));
     let right_width: usize = right.iter().map(Run::width).sum();
@@ -227,7 +273,7 @@ fn render_header(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) 
         runs.push(Run::Pad(width - used - right_width, raised));
     }
     runs.extend(right);
-    frame.render_widget(p.paragraph(vec![p.fit(runs, width)]), area);
+    p.render(frame, vec![p.fit(runs, width)], area);
 }
 
 /// A badge: the words with one padding cell on each side, in the badge
@@ -324,13 +370,13 @@ fn status_lines(app: &App, p: &Painter<'_>, width: usize) -> Vec<Painted> {
 /// Footer: the registry's key hints on the raised surface, dropped from the
 /// least important (`? Help` and `q Quit` never), then the status line on
 /// the base surface (where the bold error label keeps its 3:1 contrast).
-fn render_footer(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect, status: Vec<Painted>) {
+fn render_footer(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect, status: Vec<Painted>, scrolls: bool) {
     let raised = Token::SurfaceRaised;
     let hints_row = Rect {
         height: area.height.min(1),
         ..area
     };
-    frame.render_widget(Block::new().style(p.theme().style(raised)), hints_row);
+    p.render(frame, Block::new().style(p.theme().style(raised)), hints_row);
     let width = width_of(area);
     let hint_runs = |hint: &crate::registry::FooterHint| -> Vec<Run> {
         let dim = hint.unavailable.is_some();
@@ -349,6 +395,21 @@ fn render_footer(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect, 
         runs
     };
     let mut hints = footer_hints(app);
+    if scrolls {
+        let at = hints
+            .iter()
+            .position(|h| h.priority == NEVER_DROPPED)
+            .unwrap_or(hints.len());
+        hints.insert(
+            at,
+            crate::registry::FooterHint {
+                key: crate::keys::SCROLL,
+                label: msg::common_hint_scroll(),
+                priority: SCROLL_HINT_PRIORITY,
+                unavailable: None,
+            },
+        );
+    }
     loop {
         let total: usize = hints
             .iter()
@@ -380,8 +441,13 @@ fn render_footer(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect, 
     }
     let mut lines = vec![p.fit(runs, width)];
     lines.extend(status);
-    frame.render_widget(p.paragraph(lines), area);
+    p.render(frame, lines, area);
 }
+
+/// Footer priority of the scroll hint: kept longer than the screen's own
+/// actions and the palette key, since a screen that overflows hides content
+/// until it is scrolled.
+const SCROLL_HINT_PRIORITY: u8 = 1;
 
 /// Sidebar width: the widest title plus the key and padding.
 fn sidebar_width(p: &Painter<'_>) -> u16 {
@@ -395,7 +461,7 @@ fn sidebar_width(p: &Painter<'_>) -> u16 {
 /// keeps the key-hint style.
 fn render_sidebar(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
     let raised = Token::SurfaceRaised;
-    frame.render_widget(Block::new().style(p.theme().style(raised)), area);
+    p.render(frame, Block::new().style(p.theme().style(raised)), area);
     let width = width_of(area);
     let mut lines = vec![Painted::default()];
     for (row, screen) in (1u16..).zip(Screen::ALL) {
@@ -407,7 +473,7 @@ fn render_sidebar(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
                 ..area
             }
             .intersection(area);
-            frame.render_widget(Block::new().style(p.theme().style(Token::Selection)), row_area);
+            p.render(frame, Block::new().style(p.theme().style(Token::Selection)), row_area);
             let mark = Run::Text(SafeText::new(p.marker().current()), Token::Selection);
             (mark, Token::Selection, Token::Selection)
         } else {
@@ -423,7 +489,7 @@ fn render_sidebar(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
         runs.push(Run::Pad(width.saturating_sub(used), pad));
         lines.push(p.fit(runs, width));
     }
-    frame.render_widget(p.paragraph(lines), area);
+    p.render(frame, lines, area);
 }
 
 /// Label of each tab in the compact row: `Some(label)` shown, `None` hidden
@@ -502,7 +568,7 @@ fn tab_labels(
 /// key-hint style; a hidden label shows the marker.
 fn render_tabs(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
     let raised = Token::SurfaceRaised;
-    frame.render_widget(Block::new().style(p.theme().style(raised)), area);
+    p.render(frame, Block::new().style(p.theme().style(raised)), area);
     let width = width_of(area);
     let full: Vec<SafeText> = Screen::ALL.iter().map(|s| p.text(&s.title()).0).collect();
     let short: Vec<SafeText> = Screen::ALL.iter().map(|s| p.text(&s.short_title()).0).collect();
@@ -541,12 +607,12 @@ fn render_tabs(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
                 ..area
             }
             .intersection(area);
-            frame.render_widget(Block::new().style(p.theme().style(Token::Selection)), tab_area);
+            p.render(frame, Block::new().style(p.theme().style(Token::Selection)), tab_area);
         }
         x += tab_width;
         runs.extend(tab);
     }
-    frame.render_widget(p.paragraph(vec![p.fit(runs, width)]), area);
+    p.render(frame, vec![p.fit(runs, width)], area);
 }
 
 fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
@@ -561,16 +627,13 @@ fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
     let block = p
         .titled(Block::bordered().border_style(p.theme().style(Token::Border)), title)
         .border_set(border_set(app.ascii));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let body = Rect {
-        x: inner.x.saturating_add(1),
-        y: inner.y.saturating_add(1),
-        width: inner.width.saturating_sub(2),
-        height: inner.height.saturating_sub(1),
-    };
+    p.render(frame, block, area);
+    let body = content_body(area);
     match app.screen {
-        Screen::Status => screens::status::render(app, p, frame, body),
+        Screen::Status => {
+            let (above, below) = screens::status::render(app, p, frame, body);
+            scroll_marks(p, frame, area, above, below);
+        }
         Screen::Logs => screens::logs::render(app, p, frame, body),
         screen => {
             // The placeholder names the screen's CLI equivalent (batch 3a UI
@@ -581,7 +644,7 @@ fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
                 .iter()
                 .map(|l| p.safe_line(l, Token::TextMuted))
                 .collect();
-            frame.render_widget(p.paragraph(lines), body);
+            p.render(frame, lines, body);
         }
     }
 }

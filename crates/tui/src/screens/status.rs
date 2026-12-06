@@ -9,9 +9,9 @@
 //! service state and the capabilities alone.
 
 use chrono::{DateTime, FixedOffset, Utc};
-use prx_sd_sdk::{AlertRecord, Dashboard, HealthWarning};
+use prx_sd_sdk::{AlertRecord, Dashboard, HealthWarning, ServiceState};
 
-use crate::app::{App, Load};
+use crate::app::{App, Load, ServiceView};
 use crate::cli_commands;
 use crate::i18n::render::{Painted, Painter, Run};
 use crate::i18n::sdk::{Localize, owner_hint};
@@ -19,6 +19,7 @@ use crate::i18n::{Msg, msg};
 use crate::owner::{Gate, sudo_tui_command};
 use crate::sanitize::SafeText;
 use crate::theme::Token;
+use crate::wrap::wrap_styled;
 
 /// The overall verdict (plan 6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,27 +75,63 @@ pub fn fix(warning: &HealthWarning, app: &App) -> Option<Fix> {
     }
 }
 
-/// The overall verdict of the current state.
+/// The overall verdict of the current state. The service counts only in
+/// its verified form (`app.header.service`, batch 3a audit R3-2): a PID file
+/// that could not be verified, a failed or pending check, or a service that
+/// is not running is never "protected", even if the dashboard, which reads
+/// the PID file without those checks, reports no service warning (batch 3b
+/// audit M2).
 pub fn overall(app: &App) -> Overall {
     let Load::Loaded(dashboard) = &app.status_screen.dashboard else {
         return Overall::NotChecked;
     };
     let worst = dashboard.health.iter().map(severity).max();
+    let service_verified = matches!(app.header.service, ServiceView::Known(ServiceState::Running { .. }));
     match worst {
         Some(Severity::Risk) => Overall::AtRisk,
-        None if app.status_screen.conditions.is_empty() => Overall::Protected,
+        None if app.status_screen.conditions.is_empty() && service_verified => Overall::Protected,
         Some(Severity::Attention) | None => Overall::AttentionNeeded,
     }
 }
 
-/// Draw the Status screen's body.
-pub fn render(app: &App, p: &Painter<'_>, frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect) {
+/// A health line for the verified service state when it is not "running"
+/// and the dashboard has no warning that says so, so that the verdict is
+/// never "attention needed" without a reason on the screen.
+fn service_problem(app: &App, dashboard: &Dashboard) -> Option<Msg> {
+    let reported = dashboard.health.iter().any(|w| {
+        matches!(
+            w,
+            HealthWarning::ServiceNotDetected | HealthWarning::StalePidFile { .. }
+        )
+    });
+    match &app.header.service {
+        ServiceView::Known(ServiceState::Running { .. }) | ServiceView::Checking => None,
+        ServiceView::Unverified { pid } => Some(msg::status_service_unverified(u64::from(*pid))),
+        ServiceView::Failed => Some(msg::status_service_unknown()),
+        ServiceView::Known(ServiceState::StalePidFile { pid }) if !reported => {
+            Some(HealthWarning::StalePidFile { pid: *pid }.msg())
+        }
+        ServiceView::Known(_) if !reported => Some(HealthWarning::ServiceNotDetected.msg()),
+        ServiceView::Known(_) => None,
+    }
+}
+
+/// Draw the Status screen's body; returns whether rows are hidden above
+/// and below (for the scroll marks).
+pub fn render(app: &App, p: &Painter<'_>, frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect) -> (bool, bool) {
     let w = usize::from(area.width);
     let all = lines(app, p, w);
+    let total = all.len();
     let rows = usize::from(area.height);
-    let offset = app.status_screen.offset.min(all.len().saturating_sub(rows));
+    let offset = app.status_screen.offset.min(total.saturating_sub(rows));
     let shown: Vec<Painted> = all.into_iter().skip(offset).take(rows).collect();
-    frame.render_widget(p.paragraph(shown), area);
+    p.render(frame, shown, area);
+    (offset > 0, offset + rows < total)
+}
+
+/// Whether the body has more lines than `area` shows.
+pub fn overflows(app: &App, p: &Painter<'_>, area: ratatui::layout::Rect) -> bool {
+    lines(app, p, usize::from(area.width)).len() > usize::from(area.height)
 }
 
 fn text(p: &Painter<'_>, m: &Msg, token: Token, w: usize) -> Painted {
@@ -120,52 +157,48 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     out.push(text(p, &word, token, w));
     out.push(Painted::default());
 
-    // Health: conditions, the gate, the warnings.
+    // Health: conditions, the gate, the warnings; each wraps, with the
+    // continuation under the text (batch 3b UI review P2-5).
     out.push(text(p, &msg::status_health_heading(), Token::Accent, w));
     let mut problems = 0usize;
     for condition in &s.conditions {
         problems += 1;
-        out.push(indented(
-            p,
-            vec![
-                Run::Text(SafeText::new("!"), Token::Warning),
-                Run::Pad(1, Token::Surface),
-                p.run(condition, Token::Text),
-            ],
-            w,
-        ));
+        out.extend(problem_line(p, "!", Token::Warning, condition, None, w));
     }
     if let Some(gate) = s.gate {
         problems += 1;
-        out.push(indented(
-            p,
-            vec![
-                Run::Text(SafeText::new("!"), Token::Warning),
-                Run::Pad(1, Token::Surface),
-                p.run(&gate_msg(app, gate), Token::Text),
-            ],
-            w,
-        ));
+        out.extend(problem_line(p, "!", Token::Warning, &gate_msg(app, gate), None, w));
     }
     match &s.dashboard {
         Load::Loaded(d) => {
             for warning in &d.health {
                 problems += 1;
-                out.push(warning_line(app, p, warning, w));
+                let mark = match severity(warning) {
+                    Severity::Risk => ("!!", Token::Error),
+                    Severity::Attention => ("!", Token::Warning),
+                };
+                out.extend(problem_line(p, mark.0, mark.1, &warning.msg(), fix(warning, app), w));
+            }
+            if let Some(problem) = service_problem(app, d) {
+                problems += 1;
+                out.extend(problem_line(
+                    p,
+                    "!",
+                    Token::Warning,
+                    &problem,
+                    Some(Fix::Keys("4", None)),
+                    w,
+                ));
             }
         }
         Load::Failed(parts) => {
             problems += 1;
-            let mut runs = vec![
-                Run::Text(SafeText::new("!!"), Token::Error),
-                Run::Pad(1, Token::Surface),
-            ];
-            runs.push(p.run(&msg::status_dashboard_failed(), Token::Text));
+            let mut detail = p.text(&msg::status_dashboard_failed()).0;
             for part in parts {
-                runs.push(p.run(&msg::common_detail_joiner(), Token::Text));
-                runs.push(p.run(part, Token::Text));
+                detail.append(&p.text(&msg::common_detail_joiner()).0);
+                detail.append(&p.text(part).0);
             }
-            out.push(indented(p, runs, w));
+            out.extend(hanging(p, ("!!", Token::Error), &[(&detail, Token::Text)], w));
         }
         Load::Loading | Load::NotLoaded if s.gate.is_none() => {
             out.push(indented(p, vec![p.run(&msg::status_loading(), Token::TextMuted)], w));
@@ -175,16 +208,10 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     if problems == 0 && matches!(s.dashboard, Load::Loaded(_)) {
         out.push(indented(p, vec![p.run(&msg::status_health_ok(), Token::Success)], w));
     }
+    let (label, _) = p.text(&msg::status_note_label());
     for note in &s.notes {
-        out.push(indented(
-            p,
-            vec![
-                p.run(&msg::status_note_label(), Token::Accent),
-                Run::Pad(1, Token::Surface),
-                p.run(note, Token::Text),
-            ],
-            w,
-        ));
+        let (note, _) = p.text(note);
+        out.extend(hanging_label(p, &label, &note, w));
     }
     out.push(Painted::default());
 
@@ -221,32 +248,79 @@ fn gate_msg(app: &App, gate: Gate) -> Msg {
     }
 }
 
-fn warning_line(app: &App, p: &Painter<'_>, warning: &HealthWarning, w: usize) -> Painted {
-    let (mark, token) = match severity(warning) {
-        Severity::Risk => ("!!", Token::Error),
-        Severity::Attention => ("!", Token::Warning),
-    };
-    let mut runs = vec![
-        Run::Text(SafeText::new(mark), token),
-        Run::Pad(1, Token::Surface),
-        p.run(&warning.msg(), Token::Text),
-    ];
-    match fix(warning, app) {
+/// A health line: the severity mark, the message and what fixes it,
+/// wrapped under the message.
+fn problem_line(p: &Painter<'_>, mark: &str, token: Token, message: &Msg, fix: Option<Fix>, w: usize) -> Vec<Painted> {
+    let (mut body, _) = p.text(message);
+    let tail = match fix {
         Some(Fix::Keys(screen, action)) => {
-            runs.push(p.run(&msg::common_detail_joiner(), Token::TextMuted));
             let keys_msg = action.map_or_else(
                 || msg::status_fix_keys(&SafeText::new(screen)),
                 |action| msg::status_fix_keys_then(&SafeText::new(screen), &SafeText::new(action)),
             );
-            runs.push(p.run(&keys_msg, Token::KeyHint));
+            Some((p.text(&keys_msg).0, Token::KeyHint))
         }
-        Some(Fix::Hint(hint)) => {
-            runs.push(p.run(&msg::common_detail_joiner(), Token::TextMuted));
-            runs.push(p.run(&hint, Token::TextMuted));
-        }
-        None => {}
+        Some(Fix::Hint(hint)) => Some((p.text(&hint).0, Token::TextMuted)),
+        None => None,
+    };
+    let mut pieces = Vec::new();
+    if let Some((tail, tail_token)) = &tail {
+        body.append(&p.text(&msg::common_detail_joiner()).0);
+        pieces.push((&body, Token::Text));
+        pieces.push((tail, *tail_token));
+    } else {
+        pieces.push((&body, Token::Text));
     }
-    indented(p, runs, w)
+    hanging(p, (mark, token), &pieces, w)
+}
+
+/// Lines indented by two cells that start with `mark` and a space; the text
+/// wraps, and continuation lines start under its first character.
+fn hanging(p: &Painter<'_>, mark: (&str, Token), pieces: &[(&SafeText, Token)], w: usize) -> Vec<Painted> {
+    let mark_text = SafeText::new(mark.0);
+    let indent = 2 + mark_text.width() + 1;
+    hanging_runs(
+        p,
+        vec![Run::Text(mark_text, mark.1), Run::Pad(1, Token::Surface)],
+        indent,
+        pieces,
+        w,
+    )
+}
+
+/// A note: its label, then the text, wrapped under the text.
+fn hanging_label(p: &Painter<'_>, label: &SafeText, note: &SafeText, w: usize) -> Vec<Painted> {
+    let indent = 2 + label.width() + 1;
+    hanging_runs(
+        p,
+        vec![Run::Text(label.clone(), Token::Accent), Run::Pad(1, Token::Surface)],
+        indent,
+        &[(note, Token::Text)],
+        w,
+    )
+}
+
+fn hanging_runs(
+    p: &Painter<'_>,
+    lead: Vec<Run>,
+    indent: usize,
+    pieces: &[(&SafeText, Token)],
+    w: usize,
+) -> Vec<Painted> {
+    let width = w.saturating_sub(indent).max(1);
+    let mut lead = Some(lead);
+    wrap_styled(pieces, &[], width)
+        .into_iter()
+        .map(|line| {
+            let mut runs = vec![Run::Pad(2, Token::Surface)];
+            match lead.take() {
+                Some(first) => runs.extend(first),
+                None => runs.push(Run::Pad(indent - 2, Token::Surface)),
+            }
+            runs.extend(line.into_iter().map(|(text, token)| Run::Text(text, token)));
+            p.fit(runs, w)
+        })
+        .collect()
 }
 
 /// `YYYY-MM-DD HH:MM` in local time (plan 6.10).
@@ -282,23 +356,30 @@ fn dashboard_lines(app: &App, p: &Painter<'_>, dash: &Dashboard, w: usize) -> Ve
     let label = |m: Msg| p.run(&m, Token::TextMuted);
     match &dash.engine.signature_db {
         Some(db) => {
+            // The SDK counts the signatures as updated once an update has
+            // installed a commit (`HealthWarning::SignaturesNeverUpdated`
+            // otherwise). Before that, the database holds only the built-in
+            // set, and its `last_update` is the time that set was imported,
+            // not an update: no version and no age are shown for it (batch
+            // 3b UI review P1-1).
+            let builtin_only = dash.engine.signatures_commit.is_none();
+            let summary = if builtin_only {
+                msg::status_signatures_builtin(db.sha256_count, db.md5_count)
+            } else {
+                msg::status_signatures(db.version, db.sha256_count, db.md5_count)
+            };
             out.push(p.fit(
-                vec![
-                    label(msg::status_signatures_label()),
-                    p.run(
-                        &msg::status_signatures(db.version, db.sha256_count, db.md5_count),
-                        Token::Text,
-                    ),
-                ],
+                vec![label(msg::status_signatures_label()), p.run(&summary, Token::Text)],
                 w,
             ));
-            let updated = match (db.last_update, s.loaded_at) {
-                (Some(at), Some(now)) => msg::status_updated_ago(
+            let updated = match (builtin_only, db.last_update, s.loaded_at) {
+                (true, _, _) => msg::status_updated_never_builtin(),
+                (false, Some(at), Some(now)) => msg::status_updated_ago(
                     &when(at, s.utc_offset),
                     u64::try_from((now - at).num_days()).unwrap_or(0),
                 ),
-                (Some(at), None) => msg::status_updated(&when(at, s.utc_offset)),
-                (None, _) => msg::status_updated_never(),
+                (false, Some(at), None) => msg::status_updated(&when(at, s.utc_offset)),
+                (false, None, _) => msg::status_updated_never(),
             };
             out.push(p.fit(
                 vec![label(msg::status_updated_label()), p.run(&updated, Token::Text)],
@@ -427,15 +508,24 @@ pub mod tests {
     use crate::app::tests::{fixture, sublime};
     use crate::i18n::{Catalog, Locale};
 
-    /// A dashboard from JSON (the SDK types are `#[non_exhaustive]`).
+    /// A dashboard from JSON (the SDK types are `#[non_exhaustive]`). The
+    /// engine summary agrees with the health warnings, as the SDK's would:
+    /// no commit when the signatures were never updated, no rule files when
+    /// there are none (batch 3b UI review P3-5).
     pub fn dashboard(health: &str, threats: &str) -> Box<Dashboard> {
+        let commit = if health.contains("signatures_never_updated") {
+            "null"
+        } else {
+            r#""0123456789abcdef""#
+        };
+        let rules = if health.contains("no_yara_rules") { 0 } else { 38 };
         let json = format!(
             r#"{{
             "engine": {{
                 "version": "9.9.9", "data_dir": "/home/user/.prx-sd",
                 "signature_db": {{"version": 7, "sha256_count": 1200, "md5_count": 300,
                                   "last_update": "2026-11-20T08:00:00Z"}},
-                "signatures_commit": "0123456789abcdef", "yara_rule_files": 38,
+                "signatures_commit": {commit}, "yara_rule_files": {rules},
                 "quarantine": {{"count": 3, "total_size": 1572864}},
                 "platform": {{"os": "linux", "arch": "x86_64"}},
                 "privilege": {{"type": "user", "uid": 1000}}
@@ -509,6 +599,7 @@ pub mod tests {
         // Severity drives the overall verdict.
         let mut app = fixture(Locale::En, sublime());
         assert_eq!(overall(&app), Overall::NotChecked);
+        app.header.service = running();
         app.status_screen.dashboard = Load::Loaded(dashboard("", ""));
         assert_eq!(overall(&app), Overall::Protected);
         app.status_screen.dashboard = Load::Loaded(dashboard(r#"{"type":"signatures_stale","days":12}"#, ""));
@@ -518,7 +609,8 @@ pub mod tests {
             "",
         ));
         assert_eq!(overall(&app), Overall::AtRisk);
-        // A persistent condition alone needs attention.
+        // A persistent condition that changes what the screen means needs
+        // attention on its own (NO_COLOR is a note: see the test below).
         app.status_screen.dashboard = Load::Loaded(dashboard("", ""));
         app.status_screen.conditions.push(msg::common_badge_read_only());
         assert_eq!(overall(&app), Overall::AttentionNeeded);
@@ -538,6 +630,99 @@ pub mod tests {
             assert!(shown.contains(&text), "{text} not shown:\n{shown}");
         }
         assert!(shown.contains("5, then u") && shown.contains("uid 1000"), "{shown}");
+    }
+
+    /// The verified service state, running.
+    fn running() -> ServiceView {
+        ServiceView::Known(ServiceState::Running { pid: 4242, since: None })
+    }
+
+    /// A PID file that names a live process which could not be verified as
+    /// the service (here PID 1, written by malware running as the user)
+    /// never yields "protected", whatever the dashboard says; nor does a
+    /// failed or pending check, or a service the verified view sees as not
+    /// running (batch 3b audit M2). The reason is on the screen.
+    #[test]
+    fn status_verdict_not_protected_when_service_unverified() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        // The auditor's input: a loaded dashboard, no health warning, no
+        // condition, and an unverified PID.
+        app.status_screen.dashboard = Load::Loaded(dashboard("", ""));
+        app.header.service = ServiceView::Unverified { pid: 1 };
+        assert_ne!(overall(&app), Overall::Protected);
+        assert_eq!(overall(&app), Overall::AttentionNeeded);
+        let shown = crate::render_tests::render_text(&app, 120, 40);
+        let reason = catalog.plain(Locale::En, &msg::status_service_unverified(1));
+        assert!(shown.contains(&reason), "{reason} not shown:\n{shown}");
+        assert!(!shown.contains("PROTECTED"), "{shown}");
+        for service in [
+            ServiceView::Failed,
+            ServiceView::Checking,
+            ServiceView::Known(ServiceState::NotDetected),
+            ServiceView::Known(ServiceState::StalePidFile { pid: 9 }),
+        ] {
+            app.header.service = service.clone();
+            assert_eq!(overall(&app), Overall::AttentionNeeded, "{service:?}");
+        }
+        // A service warning the dashboard already reports is not repeated.
+        app.header.service = ServiceView::Known(ServiceState::NotDetected);
+        app.status_screen.dashboard = Load::Loaded(dashboard(r#"{"type":"service_not_detected"}"#, ""));
+        let shown = crate::render_tests::render_text(&app, 120, 40);
+        let text = catalog.plain(Locale::En, &HealthWarning::ServiceNotDetected.msg());
+        assert_eq!(shown.matches(&text).count(), 1, "{shown}");
+        app.header.service = running();
+        app.status_screen.dashboard = Load::Loaded(dashboard("", ""));
+        assert_eq!(overall(&app), Overall::Protected);
+    }
+
+    /// `NO_COLOR` only changes the presentation: on a healthy installation
+    /// the verdict stays "protected", and the theme lock is a note, outside
+    /// the health list and without a warning marker (batch 3b UI review
+    /// P1-2).
+    #[test]
+    fn status_no_color_is_a_note_and_keeps_protected() {
+        let catalog = Catalog::new();
+        for locale in [Locale::En, Locale::ZhCn] {
+            let mut app = fixture(locale, sublime());
+            app.header.service = running();
+            app.status_screen.dashboard = Load::Loaded(dashboard("", ""));
+            app.status_screen.notes.push(msg::common_no_color_theme_locked());
+            assert_eq!(overall(&app), Overall::Protected);
+            let shown = crate::render_tests::render_text(&app, 120, 40);
+            let protected = catalog.plain(locale, &msg::status_overall_protected());
+            assert!(shown.contains(&protected), "{shown}");
+            let note = catalog.plain(locale, &msg::common_no_color_theme_locked());
+            let label = catalog.plain(locale, &msg::status_note_label());
+            let line = shown.lines().find(|l| l.contains(&note)).unwrap();
+            assert!(line.contains(&label), "{line}");
+            assert!(!line.contains('!'), "{line}");
+            // The health list says there is no problem.
+            let ok = catalog.plain(locale, &msg::status_health_ok());
+            assert!(shown.contains(&ok), "{shown}");
+        }
+    }
+
+    /// Before the first signature update the age line agrees with the
+    /// "never updated" warning: no time, no relative age, no version number,
+    /// even though the database records when the built-in set was imported
+    /// (batch 3b UI review P1-1).
+    #[test]
+    fn status_never_updated_shows_no_update_time() {
+        let catalog = Catalog::new();
+        for locale in [Locale::En, Locale::ZhCn] {
+            let mut app = fixture(locale, sublime());
+            app.status_screen.loaded_at = Some("2026-11-20T09:00:00Z".parse().unwrap());
+            let dash = dashboard(r#"{"type":"signatures_never_updated"}"#, "");
+            assert!(dash.engine.signature_db.as_ref().unwrap().last_update.is_some());
+            app.status_screen.dashboard = Load::Loaded(dash);
+            let shown = crate::render_tests::render_text(&app, 120, 40);
+            let never = catalog.plain(locale, &msg::status_updated_never_builtin());
+            assert!(shown.contains(&never), "{shown}");
+            for age in ["today", "ago", "2026-11-20", "version 7", "今天", "天前", "版本"] {
+                assert!(!shown.contains(age), "{age:?} shown:\n{shown}");
+            }
+        }
     }
 
     #[test]

@@ -2,4 +2,4 @@
 source: crates/tui/src/render_tests.rs
 expression: header
 ---
- PRX-SD 9.9.9  /home/user/.prx-sd  ROOT   READ-ONLY   Servi…
+ PRX-SD 9.9.9  /home/user/.prx-sd         ROOT   READ-ONLY

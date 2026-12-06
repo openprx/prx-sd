@@ -1,0 +1,5 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: header
+---
+ PRX-SD 9.9.9  /var/folders/5b/…/tmp.YPjolNPBZP-xyz  USER   Service: not running

@@ -4,9 +4,11 @@
 //! Log records carry attacker-influenced text (paths, threat names, SDK
 //! error details). Every field is formatted into a bounded buffer, cut to
 //! [`MAX_RAW_BYTES`] and sanitised before it is stored, so the buffer holds
-//! only [`SafeText`] and at most [`CAPACITY`] records; the oldest record is
-//! dropped first and the drops are counted. Records below `INFO` are not
-//! kept.
+//! only [`SafeText`], at most [`CAPACITY`] records and at most
+//! [`BYTE_BUDGET`] bytes of them: a record full of control characters
+//! becomes thousands of escape segments, so the count alone does not bound
+//! the memory (batch 3b audit F2). The oldest record is dropped first and
+//! the drops are counted. Records below `INFO` are not kept.
 
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
@@ -23,6 +25,11 @@ use crate::sanitize::{MAX_RAW_BYTES, SafeText};
 
 /// Records kept (plan 6.2: 2 000 lines).
 pub const CAPACITY: usize = 2000;
+
+/// Heap bytes the kept records may use, as counted by [`LogRecord::cost`].
+/// A record is at most a few hundred KiB (three fields of at most
+/// [`MAX_RAW_BYTES`] input bytes each), so the newest records always fit.
+pub const BYTE_BUDGET: usize = 4 << 20;
 
 /// Severity of a record, as filtered on the Logs screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,9 +70,22 @@ pub struct LogRecord {
     pub(crate) message: SafeText,
 }
 
+impl LogRecord {
+    /// Approximate heap bytes of the record.
+    pub(crate) fn cost(&self) -> usize {
+        self.time
+            .heap_bytes()
+            .saturating_add(self.target.heap_bytes())
+            .saturating_add(self.message.heap_bytes())
+            .saturating_add(std::mem::size_of::<Self>())
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     records: VecDeque<LogRecord>,
+    /// The sum of [`LogRecord::cost`] over `records`.
+    bytes: usize,
     dropped: u64,
 }
 
@@ -89,11 +109,17 @@ impl LogBuffer {
     }
 
     pub(crate) fn push(&self, record: LogRecord) {
+        let cost = record.cost();
         let mut inner = self.inner.lock();
-        while inner.records.len() >= self.capacity.max(1) {
-            inner.records.pop_front();
+        while inner.records.len() >= self.capacity.max(1)
+            || (!inner.records.is_empty() && inner.bytes.saturating_add(cost) > BYTE_BUDGET)
+        {
+            if let Some(old) = inner.records.pop_front() {
+                inner.bytes = inner.bytes.saturating_sub(old.cost());
+            }
             inner.dropped = inner.dropped.saturating_add(1);
         }
+        inner.bytes = inner.bytes.saturating_add(cost);
         inner.records.push_back(record);
         drop(inner);
         self.generation.fetch_add(1, Ordering::Relaxed);
@@ -267,6 +293,49 @@ mod tests {
         });
         buffer.with_records(LogLevel::Error, |records, _| assert_eq!(records.len(), 1));
         assert!(buffer.generation() >= u64::try_from(CAPACITY).unwrap());
+    }
+
+    /// The ring is bounded by memory as well as by count: a flood of the
+    /// worst records (every byte a control character, so every byte its own
+    /// escape segment) keeps at most [`BYTE_BUDGET`] bytes, drops the oldest
+    /// first and counts the drops (batch 3b audit F2). The accounting is not
+    /// optimistic: a worst record counts at least its segments' size.
+    #[test]
+    fn log_ring_is_bounded_by_bytes() {
+        let buffer = LogBuffer::new(CAPACITY);
+        let subscriber = tracing_subscriber::registry().with(LogLayer::new(Arc::clone(&buffer)));
+        let worst = "\u{7}".repeat(MAX_RAW_BYTES);
+        tracing::subscriber::with_default(subscriber, || {
+            for i in 0..CAPACITY {
+                tracing::warn!(detail = %worst, n = i, "{worst}");
+            }
+            tracing::info!("last");
+        });
+        buffer.with_records(LogLevel::Info, |records, dropped| {
+            assert!(records.len() < CAPACITY / 10, "{}", records.len());
+            assert!(records.len() > 1);
+            let total: usize = records.iter().map(|r| r.cost()).sum();
+            assert!(total <= BYTE_BUDGET, "{total}");
+            assert_eq!(dropped, u64::try_from(CAPACITY + 1 - records.len()).unwrap());
+            assert_eq!(records.last().unwrap().message.as_display_string(), "last");
+            let first = records.first().unwrap();
+            assert!(first.message.segments().len() > MAX_RAW_BYTES);
+            assert!(first.cost() > 2 * MAX_RAW_BYTES * std::mem::size_of::<Segment>());
+        });
+        // The count bound still holds for small records, and the byte count
+        // follows the records that were dropped.
+        let buffer = LogBuffer::new(3);
+        for i in 0..10u8 {
+            buffer.push(LogRecord {
+                time: SafeText::new("12:00:00"),
+                level: LogLevel::Info,
+                target: SafeText::new("t"),
+                message: SafeText::new(&i.to_string()),
+            });
+        }
+        assert_eq!(buffer.inner.lock().records.len(), 3);
+        let kept: usize = buffer.inner.lock().records.iter().map(LogRecord::cost).sum();
+        assert_eq!(buffer.inner.lock().bytes, kept);
     }
 
     #[test]

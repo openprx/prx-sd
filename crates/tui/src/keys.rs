@@ -26,6 +26,8 @@ pub const TAB: &str = "Tab";
 pub const SHIFT_TAB: &str = "Shift-Tab";
 pub const BACKSPACE: &str = "Backspace";
 pub const UP_DOWN: &str = "Up/Down j/k";
+/// The scroll keys in the footer hint.
+pub const SCROLL: &str = "j/k";
 pub const PAGE: &str = "PgUp/PgDn";
 pub const HOME_END: &str = "Home/End g/G";
 pub const YES: &str = "y";

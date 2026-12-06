@@ -470,11 +470,14 @@ mod tests {
                 Ok(())
             }
         }
-        let guard = TerminalGuard {
+        // The guard is never dropped, not even while a failed assertion
+        // unwinds: its drop would block on the stuck restore, and the test
+        // would hang instead of failing (batch 3b audit M5).
+        let guard = std::mem::ManuallyDrop::new(TerminalGuard {
             shared: shared(Arc::new(Stuck), true),
             panicked: Arc::new(PanicSignal::default()),
             previous_hook: Arc::new(|_| {}),
-        };
+        });
         let watchdog = guard.watchdog();
         let main = Arc::clone(&guard.shared);
         // The main path: the final restore, which blocks.
@@ -488,8 +491,6 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(guard.shared.fired.load(Ordering::SeqCst));
         assert!(!guard.shared.done.load(Ordering::SeqCst));
-        // The guard is leaked: its drop would block on the stuck restore.
-        std::mem::forget(guard);
     }
 
     /// A resume racing the watchdog: once the watchdog has fired (and

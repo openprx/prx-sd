@@ -72,9 +72,9 @@ pub fn render(app: &App, confirm: &Confirm, p: &Painter<'_>, frame: &mut Frame<'
     ));
     let hint_lines = wrap::wrap(&hint.0, &[], inner_w);
     let wanted = u16::try_from(body.len() + hint_lines.len() + 6).unwrap_or(u16::MAX);
-    let height = wanted.min(area.height.saturating_sub(2));
+    let height = wanted.min(area.height);
     let rect = centered(area, width, height);
-    frame.render_widget(Clear, rect);
+    p.render(frame, Clear, rect);
     let title = p.fit(
         vec![
             Run::Pad(1, Token::SurfaceRaised),
@@ -92,7 +92,7 @@ pub fn render(app: &App, confirm: &Confirm, p: &Painter<'_>, frame: &mut Frame<'
         )
         .border_set(border_set(app.ascii));
     let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    p.render(frame, block, rect);
     let w = usize::from(inner.width);
     let rows = usize::from(inner.height);
     // The buttons and the key hint are always visible (UI review section 7
@@ -117,7 +117,7 @@ pub fn render(app: &App, confirm: &Confirm, p: &Painter<'_>, frame: &mut Frame<'
             w,
         )
     }));
-    frame.render_widget(p.paragraph(lines), inner);
+    p.render(frame, lines, inner);
 }
 
 /// `[ Cancel ]  [ Quit ]`, the focused one marked and in the selection

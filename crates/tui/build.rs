@@ -128,6 +128,8 @@ fn println_rerun(path: &Path) {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "cargo::rerun-if-changed={}", path.display());
+    // `src/gate_probe.rs` is compiled only by `tools/gate-probe.sh`.
+    let _ = writeln!(out, "cargo::rustc-check-cfg=cfg(gate_probe)");
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();

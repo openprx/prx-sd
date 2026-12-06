@@ -20,7 +20,7 @@ use crate::i18n::catalog::SOURCES;
 use crate::i18n::sdk::error_parts;
 use crate::i18n::{Catalog, Locale, msg};
 use crate::owner::HintContext;
-use crate::sanitize::tests::hostile_safe_texts;
+use crate::sanitize::tests::{hostile_paths, hostile_safe_texts};
 use crate::sanitize::{SafeText, is_forbidden};
 use crate::screen::Screen;
 use crate::theme::tests::has_colour;
@@ -256,7 +256,9 @@ fn shell_styles_snapshot_sublime_truecolour_256_and_16() {
 #[test]
 fn every_screen_renders_hostile_corpus_without_raw_controls() {
     let corpus = hostile_safe_texts();
-    for hostile in &corpus {
+    let paths = hostile_paths();
+    assert_eq!(corpus.len(), paths.len());
+    for (hostile, raw_path) in corpus.iter().zip(&paths) {
         for screen in Screen::ALL {
             let mut app = fixture(Locale::En, sublime());
             app.screen = screen;
@@ -268,7 +270,7 @@ fn every_screen_renders_hostile_corpus_without_raw_controls() {
                 error_parts(
                     &SdkError::Refused {
                         reason: prx_sd_sdk::Refusal::Symlink,
-                        path: Some(SdkPath::from(Path::new(&hostile.as_display_string()).to_path_buf())),
+                        path: Some(SdkPath::from(raw_path.clone())),
                     },
                     &hint(),
                 ),
@@ -580,6 +582,11 @@ fn pseudo_locale_shows_no_untranslated_text() {
         "MiB",
         "cli",
     ];
+    // CLI commands are never translated either; a narrow palette cuts them.
+    let data: Vec<&str> = data
+        .into_iter()
+        .chain(crate::registry::CLI_ONLY.iter().map(|c| c.command))
+        .collect();
     let mut states = Vec::new();
     for screen in Screen::ALL {
         let mut app = fixture(Locale::EnXa, sublime());
@@ -778,6 +785,17 @@ fn text_tokens_meet_contrast_targets() {
                 busy.push_status(StatusKind::Warning, vec![msg::common_badge_read_only()]);
                 states.push((busy.clone(), 80, 24));
                 states.push((busy, 50, 12));
+                // The palette and Help, where unavailable actions show their
+                // reasons on the raised surface (batch 3b UI review P2-6).
+                let mut palette = fixture(locale, theme);
+                palette.modal = Modal::Palette(crate::palette::PaletteState::default());
+                states.push((palette.clone(), 120, 40));
+                states.push((palette, 80, 24));
+                for offset in [0, usize::MAX] {
+                    let mut help = fixture(locale, theme);
+                    help.modal = Modal::Help { offset };
+                    states.push((help, 120, 40));
+                }
             }
             for (app, width, height) in states {
                 let buffer = draw(&app, width, height);
@@ -789,9 +807,15 @@ fn text_tokens_meet_contrast_targets() {
                         failures.push(format!("{name:?} {depth:?}: glyph {:?} without colour", cell.symbol()));
                         continue;
                     };
+                    // Border tokens apply to box-drawing glyphs only (these
+                    // states draw no ASCII borders): a letter in
+                    // the border's colour is dimmed text (an unavailable
+                    // action's title), exempt from contrast (plan 6.9).
+                    let line_glyph = cell.symbol().chars().all(|c| ('\u{2500}'..='\u{257f}').contains(&c));
                     let matching: Vec<Token> = Token::ALL
                         .into_iter()
                         .filter(|t| t.contrast_target().is_some())
+                        .filter(|t| line_glyph || !matches!(t, Token::Border | Token::BorderFocus))
                         .filter(|t| {
                             let style = theme.style(*t);
                             style.fg == Some(cell.fg)
@@ -799,6 +823,9 @@ fn text_tokens_meet_contrast_targets() {
                                 && cell.modifier.contains(style.add_modifier)
                         })
                         .collect();
+                    if matching.is_empty() && !line_glyph && theme.style(Token::TextDim).fg == Some(cell.fg) {
+                        continue;
+                    }
                     let Some(target) = matching.iter().filter_map(|t| t.contrast_target()).reduce(f64::max) else {
                         failures.push(format!("{name:?} {depth:?}: glyph {:?} of no token", cell.symbol()));
                         continue;
@@ -867,7 +894,8 @@ fn status_app(locale: Locale, theme: Theme, state: &str) -> App {
     app.status_screen.capabilities = Some(
         serde_json::from_value(serde_json::json!({
             "privilege": {"type": "user", "uid": 1000},
-            "data_dir_writable": true,
+            // As the at-risk health says (batch 3b UI review P3-5).
+            "data_dir_writable": state != "at_risk",
             "quarantine_readable": true,
             "hosts_file_writable": false
         }))
@@ -1047,7 +1075,7 @@ fn hostile_corpus_bytes_contain_only_expected_csi() {
             },
         )
         .unwrap();
-        for hostile in &hostile_safe_texts() {
+        for (hostile, raw_path) in hostile_safe_texts().iter().zip(hostile_paths()) {
             for screen in [Screen::Status, Screen::Logs, Screen::Quarantine] {
                 let mut app = status_app(Locale::En, theme, "at_risk");
                 app.screen = screen;
@@ -1057,7 +1085,7 @@ fn hostile_corpus_bytes_contain_only_expected_csi() {
                     error_parts(
                         &SdkError::Refused {
                             reason: prx_sd_sdk::Refusal::Symlink,
-                            path: Some(SdkPath::from(Path::new(&hostile.as_display_string()).to_path_buf())),
+                            path: Some(SdkPath::from(raw_path.clone())),
                         },
                         &hint(),
                     ),
@@ -1107,5 +1135,252 @@ fn hostile_corpus_bytes_contain_only_expected_csi() {
                 }
             }
         }
+    }
+}
+
+/// The cell symbols of row `y`.
+fn cells(buffer: &Buffer, y: u16) -> Vec<String> {
+    (0..buffer.area.width)
+        .map(|x| buffer.cell((x, y)).map_or_else(String::new, |c| c.symbol().to_string()))
+        .collect()
+}
+
+/// The palette and Help over a zh-CN Status at 80x24 and 120x40 sit inside
+/// the content frame, so no stray corner or edge of the frame shows beside
+/// their own, and their left border is intact on every row, also where
+/// double-width text of the screen underneath meets it (batch 3b UI review
+/// P2-1). Both modals follow the same placement rule.
+#[test]
+fn overlays_keep_their_frame_over_wide_text() {
+    for (w, h) in [(80u16, 24u16), (120, 40)] {
+        let mut rects = Vec::new();
+        for modal in [
+            Modal::Palette(crate::palette::PaletteState::default()),
+            Modal::Help { offset: 0 },
+        ] {
+            let mut app = status_app(Locale::ZhCn, sublime(), "at_risk");
+            app.modal = modal;
+            let buffer = draw(&app, w, h);
+            let shown = text(&buffer);
+            assert!(!shown.contains("\u{250c} \u{250c}"), "{w}x{h}:\n{shown}");
+            // The content frame's top-left corner is the highest one on
+            // screen, the modal's the lowest.
+            let corners: Vec<(u16, u16)> = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .filter(|&(x, y)| buffer.cell((x, y)).is_some_and(|c| c.symbol() == "\u{250c}"))
+                .collect();
+            let frame_top = corners.iter().map(|&(_, y)| y).min().unwrap();
+            let (x, top) = corners.iter().copied().max_by_key(|&(_, y)| y).unwrap();
+            let bottom = (top + 1..h)
+                .find(|&y| buffer.cell((x, y)).is_some_and(|c| c.symbol() == "\u{2514}"))
+                .unwrap();
+            assert!(top > frame_top, "{w}x{h}: the modal is on the frame row\n{shown}");
+            for y in top + 1..bottom {
+                let row = cells(&buffer, y);
+                assert_eq!(
+                    row.get(usize::from(x)).map(String::as_str),
+                    Some("\u{2502}"),
+                    "{w}x{h} row {y}:\n{shown}"
+                );
+                // Nothing wide ends under the border.
+                let before = row.get(usize::from(x) - 1).unwrap();
+                assert!(before.width() <= 1, "{w}x{h} row {y}: {before:?}");
+            }
+            rects.push((x, top));
+            insta::assert_snapshot!(
+                format!(
+                    "overlay_{}_zh_cn_status_{w}x{h}",
+                    if rects.len() == 1 { "palette" } else { "help" }
+                ),
+                shown
+            );
+        }
+    }
+}
+
+/// Lists that do not fit say so: the palette counts its matches, and the
+/// palette, Help and Status put a mark on their frame where rows are hidden;
+/// while Status overflows the footer names the scroll keys (batch 3b UI
+/// review P2-2).
+#[test]
+fn scroll_marks_show_hidden_rows() {
+    let catalog = Catalog::new();
+    let (up, down) = ("\u{25b2}", "\u{25bc}");
+    // Palette: 15 of 36 at 80x24, the count, the "more below" mark.
+    let mut app = fixture(Locale::En, sublime());
+    app.modal = Modal::Palette(crate::palette::PaletteState::default());
+    let total = crate::palette::all_entries().len();
+    let shown = text(&draw(&app, 80, 24));
+    assert!(shown.contains(&format!("{total}/{total}")), "{shown}");
+    assert!(shown.contains(down) && !shown.contains(up), "{shown}");
+    let filtered = render_palette(&app, "job.", 80, 24);
+    assert!(filtered.text.contains(&format!("4/{total}")), "{}", filtered.text);
+    assert!(!filtered.text.contains(down), "{}", filtered.text);
+    app.modal = Modal::Palette(crate::palette::PaletteState {
+        query: String::new(),
+        selected: total - 1,
+    });
+    let shown = text(&draw(&app, 80, 24));
+    assert!(shown.contains(up) && !shown.contains(down), "{shown}");
+    // Help: more below at the top, more above at the end.
+    let mut help = fixture(Locale::En, sublime());
+    help.modal = Modal::Help { offset: 0 };
+    let shown = text(&draw(&help, 80, 24));
+    assert!(shown.contains(down) && !shown.contains(up), "{shown}");
+    help.modal = Modal::Help { offset: usize::MAX };
+    let shown = text(&draw(&help, 80, 24));
+    assert!(shown.contains(up) && !shown.contains(down), "{shown}");
+    let cli = catalog.plain(Locale::En, &msg::help_section_cli());
+    assert!(shown.contains(&cli), "{shown}");
+    // Status at 60x16: hidden rows below, the footer hint; scrolled to the
+    // end, hidden rows above; at 120x40 everything fits and no mark shows.
+    let mut status = status_app(Locale::En, sublime(), "attention");
+    let scroll = catalog.plain(Locale::En, &msg::common_hint_scroll());
+    let shown = text(&draw(&status, 60, 16));
+    assert!(shown.contains(down) && !shown.contains(up), "{shown}");
+    assert!(shown.contains(&format!("{} {scroll}", crate::keys::SCROLL)), "{shown}");
+    status.status_screen.offset = usize::MAX;
+    let shown = text(&draw(&status, 60, 16));
+    assert!(shown.contains(up) && !shown.contains(down), "{shown}");
+    assert!(shown.contains("Suspicious.Miner"), "{shown}");
+    status.status_screen.offset = 0;
+    let shown = text(&draw(&status, 120, 40));
+    assert!(!shown.contains(up) && !shown.contains(down), "{shown}");
+    assert!(!shown.contains(&scroll), "{shown}");
+    // ASCII mode uses ASCII marks.
+    let mut ascii = status_app(Locale::En, sublime(), "attention");
+    ascii.ascii = true;
+    let shown = text(&draw(&ascii, 60, 16));
+    assert!(!shown.contains(down), "{shown}");
+    let bottom = rows(&draw(&ascii, 60, 16))
+        .into_iter()
+        .find(|r| r.starts_with('+') && r.contains('v'))
+        .unwrap();
+    assert!(bottom.ends_with("-v-+"), "{bottom}");
+}
+
+/// The header at 80x24 with a 60-cell data directory: the directory is
+/// shortened toward its last component before the service text is cut,
+/// and the service text is shown whole or not at all (batch 3b UI review
+/// P2-4).
+#[test]
+fn header_shows_service_whole_before_long_path() {
+    let path = "/var/folders/5b/338tw7dx1495vkp0000gn/T/tmp.YPjolNPBZP-xyz";
+    assert_eq!(path.width(), 58);
+    let catalog = Catalog::new();
+    for locale in [Locale::En, Locale::ZhCn] {
+        let mut app = fixture(locale, sublime());
+        app.header.data_dir = SafeText::new(path);
+        let header = rows(&draw(&app, 80, 24)).first().unwrap().clone();
+        let service = catalog.plain(locale, &app.service_msg().0);
+        assert!(header.contains(&service), "{locale:?}: {header}");
+        assert!(header.contains("tmp.YPjolNPBZP-xyz"), "{locale:?}: {header}");
+        insta::assert_snapshot!(format!("header_80x24_long_path_{}", locale.tag()), header);
+        // Never a stub of the service text.
+        for w in 60..80 {
+            let header = rows(&draw(&app, w, 24)).first().unwrap().clone();
+            let shown_part = header.contains(&service);
+            let first_word: String = service.chars().take(3).collect();
+            assert!(shown_part || !header.contains(&first_word), "{locale:?} {w}: {header}");
+        }
+    }
+}
+
+/// Health lines wrap under their text instead of being cut, and log records
+/// wrap so that the whole record can be read (batch 3b UI review P2-5).
+#[test]
+fn health_lines_and_log_records_wrap() {
+    use crate::log::{LogLevel, LogRecord};
+    let catalog = Catalog::new();
+    for locale in [Locale::En, Locale::ZhCn] {
+        let mut app = fixture(locale, sublime());
+        app.read_only = true;
+        app.status_screen.gate = Some(crate::owner::Gate::ReadOnly);
+        let note = msg::common_data_dir_not_initialised(&SafeText::new(cli_commands::READ_ONLY_FLAG));
+        app.status_screen.conditions.push(note.clone());
+        for (w, h) in [(80u16, 24u16), (60, 16)] {
+            let buffer = draw(&app, w, h);
+            let body: Vec<String> = rows(&buffer).into_iter().skip(3).take(usize::from(h) - 6).collect();
+            let joined: String = body
+                .iter()
+                .map(|r| r.trim_matches(|c: char| c == '\u{2502}' || c == ' ').to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for m in [
+                note.clone(),
+                msg::status_gate_read_only(&SafeText::new(cli_commands::READ_ONLY_FLAG)),
+            ] {
+                let full = catalog.plain(locale, &m);
+                let squeezed: String = full.chars().filter(|c| !c.is_whitespace()).collect();
+                let shown: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
+                assert!(
+                    shown.contains(&squeezed),
+                    "{locale:?} {w}x{h}: {full}\n{}",
+                    body.join("\n")
+                );
+            }
+            // Continuation lines start under the text, after the mark.
+            let continued = (0..body.len()).find(|&i| {
+                body.get(i).is_some_and(|r| r.contains("! "))
+                    && body.get(i + 1).is_some_and(|r| {
+                        !r.contains('!') && r.trim_matches(|c: char| c == '\u{2502}' || c == ' ').chars().count() > 1
+                    })
+            });
+            if w == 60 {
+                assert!(continued.is_some(), "{locale:?} {w}x{h}:\n{}", body.join("\n"));
+            }
+            if let Some(next) = continued.and_then(|i| body.get(i + 1)) {
+                let indent = next.chars().skip(1).take_while(|c| *c == ' ').count();
+                assert_eq!(indent, 5, "{locale:?} {w}x{h}:\n{}", body.join("\n"));
+            }
+        }
+    }
+    let app = logs_app(Locale::En);
+    let long = format!("start {} end", "segment/".repeat(30));
+    app.logs.buffer.push(LogRecord {
+        time: SafeText::new("12:00:09"),
+        level: LogLevel::Warn,
+        target: SafeText::new("sd_tui"),
+        message: SafeText::new(&long),
+    });
+    let shown = text(&draw(&app, 80, 24));
+    assert!(shown.contains("start") && shown.contains("end"), "{shown}");
+    let squeezed: String = shown
+        .lines()
+        .map(|r| r.trim_matches(|c: char| c == '\u{2502}' || c == ' '))
+        .collect::<String>();
+    assert!(squeezed.contains(&"segment/".repeat(30)), "{shown}");
+}
+
+/// Help shows an unavailable action as the footer does: the title dimmed,
+/// then the reason in parentheses, in muted text that keeps its contrast,
+/// not joined to the title as if it were part of it (batch 3b UI review
+/// P2-6).
+#[test]
+fn help_shows_unavailable_reason_like_the_footer() {
+    use crate::registry::ACTIONS;
+    let catalog = Catalog::new();
+    for locale in [Locale::En, Locale::ZhCn] {
+        let mut app = fixture(locale, sublime());
+        app.modal = Modal::Help { offset: 0 };
+        let dismiss = ACTIONS.iter().find(|a| a.id == "global.dismiss").unwrap();
+        let reason = dismiss.unavailable(&app).unwrap();
+        let shown_reason = catalog.plain(
+            locale,
+            &msg::common_hint_reason(&SafeText::new(&catalog.plain(locale, &reason))),
+        );
+        let title = catalog.plain(locale, &(dismiss.title)());
+        let buffer = draw(&app, 120, 40);
+        let rendered = Rendered {
+            text: text(&buffer),
+            buffer,
+            theme: app.theme,
+        };
+        let row = rendered.text.lines().find(|r| r.contains(&title)).unwrap();
+        assert!(row.contains(&format!("{title} {shown_reason}")), "{row}");
+        let joiner = catalog.plain(locale, &msg::common_detail_joiner());
+        assert!(!row.contains(&format!("{title}{joiner}")), "{row}");
+        assert!(rendered.drawn_in(&shown_reason, Token::TextMuted), "{row}");
+        assert!(rendered.drawn_in(&title, Token::TextDim), "{row}");
     }
 }

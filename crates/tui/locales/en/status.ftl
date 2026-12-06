@@ -27,6 +27,15 @@ status-health-ok = No problems found.
 # Health list: the state is being read.
 status-loading = Reading the state.
 
+# Health list: a PID file names a live process, but the file or the process
+# could not be verified as the background service's; it is not counted as
+# running.
+# $pid (Number) the process ID in the PID file
+status-service-unverified = The background service could not be verified (PID { $pid })
+
+# Health list: the state of the background service could not be read.
+status-service-unknown = The state of the background service could not be read
+
 # Health list: the state could not be read; the error follows.
 status-dashboard-failed = The state could not be read
 
@@ -87,6 +96,12 @@ status-signatures-label = Signatures:{ " " }
 # $md5 (Number) MD5 hashes
 status-signatures = version { $version }, { $sha256 } SHA-256 and { $md5 } MD5 hashes
 
+# Signature database summary before the first update: only the set built
+# into the program is installed, so it has no version.
+# $sha256 (Number) SHA-256 hashes
+# $md5 (Number) MD5 hashes
+status-signatures-builtin = built-in set only, { $sha256 } SHA-256 and { $md5 } MD5 hashes
+
 # No signature database.
 status-signatures-none = none installed
 
@@ -108,6 +123,10 @@ status-updated = { $date }
 
 # Never updated.
 status-updated-never = never
+
+# Never updated: only the built-in signatures are installed. Never shows a
+# time (the built-in set's import is not an update).
+status-updated-never-builtin = never (built-in signatures only)
 
 # Label. Ends with a colon and a space.
 status-yara-label = YARA rule files:{ " " }

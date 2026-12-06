@@ -4,40 +4,40 @@ expression: "text(&draw(app, *w, *h))"
 ---
  PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
                ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
-▶1 Status   ┌ Help ────────────────────────────────────────────────────────────────────────────────────────┐           │
- 2 Scan     │ This screen                                                                                  │           │
- 3 Quarantin│   r                         Refresh the status                                               │           │
- 4 Protectio│                                                                                              │           │
- 5 Signature│ Everywhere                                                                                   │           │
- 6 Network  │   1                         Status                                                           │           │
- 7 Settings │   2                         Scan                                                             │           │
- 8 Logs     │   3                         Quarantine                                                       │           │
-            │   4                         Protection                                                       │           │
-            │   5                         Signatures                                                       │           │
-            │   6                         Network                                                          │           │
-            │   7                         Settings                                                         │           │
-            │   8                         Logs                                                             │           │
-            │   : Ctrl-P                  Command palette                                                  │           │
-            │   [                         Previous screen                                                  │           │
-            │   ]                         Next screen                                                      │           │
-            │   Esc                       Dismiss message: no message                                      │           │
-            │   ?                         Help: keys and commands                                          │           │
-            │   q                         Quit                                                             │           │
-            │   Ctrl-C                    Quit now                                                         │           │
-            │   Ctrl-L                    Redraw the screen                                                │           │
-            │   Ctrl-Z                    Suspend to the shell                                             │           │
-            │   Ctrl-C quits at once, with any input method active.                                        │           │
-            │                                                                                              │           │
-            │ Moving around                                                                                │           │
-            │   Tab                       Move the focus                                                   │           │
-            │   Up/Down j/k               Move between rows                                                │           │
-            │   PgUp/PgDn                 Move by a page                                                   │           │
-            │   Home/End g/G              Go to the first or last row                                      │           │
-            │   Enter                     Open or run the selection                                        │           │
-            │   Esc                       Close the dialog or dismiss the message                          │           │
-            │                                                                                              │           │
-            │ Running jobs                                                                                 │           │
-            │ Up/Down j/k scroll · Esc close                                                               │           │
-            └──────────────────────────────────────────────────────────────────────────────────────────────┘           │
+▶1 Status      │   ┌ Help ────────────────────────────────────────────────────────────────────────────────────────┐    │
+ 2 Scan        │ NO│ This screen                                                                                  │    │
+ 3 Quarantine  │   │   r                         Refresh the status                                               │    │
+ 4 Protection  │ He│                                                                                              │    │
+ 5 Signatures  │   │ Everywhere                                                                                   │    │
+ 6 Network     │   │   1                         Status                                                           │    │
+ 7 Settings    │ Se│   2                         Scan                                                             │    │
+ 8 Logs        │   │   3                         Quarantine                                                       │    │
+               │   │   4                         Protection                                                       │    │
+               │   │   5                         Signatures                                                       │    │
+               │   │   6                         Network                                                          │    │
+               │   │   7                         Settings                                                         │    │
+               │   │   8                         Logs                                                             │    │
+               │   │   : Ctrl-P                  Command palette                                                  │    │
+               │   │   [                         Previous screen                                                  │    │
+               │   │   ]                         Next screen                                                      │    │
+               │   │   Esc                       Dismiss message (no message)                                     │    │
+               │   │   ?                         Help: keys and commands                                          │    │
+               │   │   q                         Quit                                                             │    │
+               │   │   Ctrl-C                    Quit now                                                         │    │
+               │   │   Ctrl-L                    Redraw the screen                                                │    │
+               │   │   Ctrl-Z                    Suspend to the shell                                             │    │
+               │   │   Ctrl-C quits at once, with any input method active.                                        │    │
+               │   │                                                                                              │    │
+               │   │ Moving around                                                                                │    │
+               │   │   Tab                       Move the focus                                                   │    │
+               │   │   Up/Down j/k               Move between rows                                                │    │
+               │   │   PgUp/PgDn                 Move by a page                                                   │    │
+               │   │   Home/End g/G              Go to the first or last row                                      │    │
+               │   │   Enter                     Open or run the selection                                        │    │
+               │   │   Esc                       Close the dialog or dismiss the message                          │    │
+               │   │                                                                                              │    │
+               │   │ Running jobs                                                                                 │    │
+               │   │ Up/Down j/k scroll · Esc close                                                               │    │
+               │   └────────────────────────────────────────────────────────────────────────────────────────────▼─┘    │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
  1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit

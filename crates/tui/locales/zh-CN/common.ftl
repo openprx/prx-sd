@@ -34,6 +34,7 @@ common-status-warning-label = 警告：
 common-status-info-label = 提示：
 common-status-more = +{ $count }
 common-hint-reason = （{ $reason }）
+common-hint-scroll = 滚动
 common-list-separator = { "、" }
 common-gap = { "" }
 common-detail-joiner = { "：" }

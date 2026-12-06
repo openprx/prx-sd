@@ -83,6 +83,22 @@ impl Marker {
             Self::Ascii => ASCII_CURRENT,
         }
     }
+
+    /// The mark of rows hidden above (`▲` or `^`), one cell wide.
+    pub(crate) const fn more_above(self) -> &'static str {
+        match self {
+            Self::Unicode => "\u{25b2}",
+            Self::Ascii => "^",
+        }
+    }
+
+    /// The mark of rows hidden below (`▼` or `v`), one cell wide.
+    pub(crate) const fn more_below(self) -> &'static str {
+        match self {
+            Self::Unicode => "\u{25bc}",
+            Self::Ascii => "v",
+        }
+    }
 }
 
 /// Raw input from an unbounded source (log records, SDK free text, error
@@ -192,13 +208,21 @@ impl SafeText {
         }
     }
 
-    /// Append one unit of an already sanitised segment (the wrap helper).
-    pub(crate) fn push_unit(&mut self, text: &str, escape: bool) {
-        if escape {
-            self.push_escape(text.to_string());
-        } else {
+    /// Append the byte range `range` of a segment of another safe text (the
+    /// wrap helper). Only text that has already been sanitised can be copied
+    /// this way; an escape is always copied whole, and a range that is not on
+    /// character boundaries copies nothing.
+    pub(crate) fn push_slice(&mut self, seg: &Segment, range: std::ops::Range<usize>) {
+        if seg.escape {
+            self.push_escape(seg.text.clone());
+        } else if let Some(text) = seg.text.get(range) {
             self.push_plain_unchecked(text.to_string());
         }
+    }
+
+    /// Append one space (the wrap helper).
+    pub(crate) fn push_space(&mut self) {
+        self.push_plain_unchecked(" ".to_string());
     }
 
     /// Drop spaces at the end of the last plain segment.
@@ -248,6 +272,22 @@ impl SafeText {
 
     fn push_escape(&mut self, text: String) {
         self.segments.push(Segment { text, escape: true });
+    }
+
+    /// Approximate heap use in bytes: the segment array and the text of
+    /// every segment, each allocation counted with an allocator overhead.
+    /// Used to bound the log ring by memory (batch 3b audit F2).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        const ALLOCATION_OVERHEAD: usize = 16;
+        let array = self
+            .segments
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Segment>())
+            .saturating_add(ALLOCATION_OVERHEAD);
+        self.segments.iter().fold(array, |n, seg| {
+            n.saturating_add(seg.text.capacity())
+                .saturating_add(ALLOCATION_OVERHEAD)
+        })
     }
 
     /// Append another safe text.
@@ -494,6 +534,25 @@ pub mod tests {
         hostile_corpus()
             .iter()
             .map(|raw| SafeText::from_path(Path::new(std::ffi::OsStr::from_bytes(raw))))
+            .collect()
+    }
+
+    /// The corpus as paths built from the raw bytes, for the SDK error path
+    /// (batch 3a audit P2-10 a): never the escaped form.
+    #[cfg(unix)]
+    pub fn hostile_paths() -> Vec<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        hostile_corpus()
+            .iter()
+            .map(|raw| Path::new(std::ffi::OsStr::from_bytes(raw)).to_path_buf())
+            .collect()
+    }
+
+    #[cfg(not(unix))]
+    pub fn hostile_paths() -> Vec<std::path::PathBuf> {
+        hostile_corpus()
+            .iter()
+            .map(|raw| std::path::PathBuf::from(String::from_utf8_lossy(raw).into_owned()))
             .collect()
     }
 

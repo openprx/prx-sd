@@ -67,3 +67,4 @@ palette-cli-only = 命令行：{ $command }
 palette-title = 命令
 palette-filter-placeholder = 输入以筛选
 palette-no-match = 没有匹配的命令
+palette-count = { $shown }/{ $total }

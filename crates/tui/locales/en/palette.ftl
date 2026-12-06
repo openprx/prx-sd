@@ -165,3 +165,8 @@ palette-filter-placeholder = Type to filter
 
 # Palette list: nothing matches the filter.
 palette-no-match = No matching command
+
+# Filter row, right: matching entries out of all entries.
+# $shown (Number) entries that match the filter
+# $total (Number) all entries
+palette-count = { $shown }/{ $total }

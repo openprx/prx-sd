@@ -19,7 +19,7 @@ use crate::keys;
 use crate::registry::{ACTIONS, Action, CLI_ONLY, CliOnly, Scope};
 use crate::sanitize::{SafeText, is_forbidden};
 use crate::theme::Token;
-use crate::widgets::{border_set, centered};
+use crate::widgets::{border_set, centered, scroll_marks};
 
 /// Characters kept in the filter.
 const QUERY_MAX: usize = 256;
@@ -65,15 +65,26 @@ impl Entry {
         }
     }
 
-    /// Words matched besides the titles.
-    fn words(self) -> Vec<&'static str> {
+    /// Words matched besides the titles: the id, the aliases, and the
+    /// command of a CLI only entry (plans 6.3 and 6.10 as amended). The id
+    /// counts whole only for a query with a dot (`:status.refresh`);
+    /// otherwise only its last segment does, so that the `screen.` prefix
+    /// does not make `sc` match every screen (batch 3b UI review P2-3).
+    fn words(self, query: &str) -> Vec<&'static str> {
+        let id = |id: &'static str| {
+            if query.contains('.') {
+                id
+            } else {
+                id.rsplit('.').next().unwrap_or(id)
+            }
+        };
         match self {
             Self::Action(a) => {
-                let mut words = vec![a.id];
+                let mut words = vec![id(a.id)];
                 words.extend(a.aliases);
                 words
             }
-            Self::Cli(c) => vec![c.id, c.command],
+            Self::Cli(c) => vec![id(c.id), c.command],
         }
     }
 }
@@ -99,21 +110,74 @@ pub fn subsequence(query: &str, text: &str) -> bool {
         .all(|q| haystack.any(|h| h == q))
 }
 
-/// The entries matching `query`, in registry order.
-pub fn matching(query: &str, catalog: &Catalog, locale: Locale) -> Vec<Entry> {
-    all_entries()
-        .into_iter()
-        .filter(|entry| {
-            if query.trim().is_empty() {
-                return true;
-            }
-            let title = entry.title();
-            let mut texts: Vec<String> = vec![catalog.plain(locale, &title)];
-            texts.extend(Locale::ALL.iter().map(|l| catalog.plain(*l, &title)));
-            texts.extend(entry.words().iter().map(ToString::to_string));
-            texts.iter().any(|t| subsequence(query, t))
-        })
+/// How well an entry matches, best first (batch 3b UI review P2-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    /// The visible title, or one of its words, starts with the query.
+    TitleStart,
+    /// The visible title contains the query.
+    TitleSubstring,
+    /// The query is a subsequence of the visible title.
+    TitleSubsequence,
+    /// A subsequence of the English title or of a title in another shipped
+    /// language (`:scan` works in every locale).
+    OtherTitle,
+    /// A subsequence of an alias, the CLI command or the id's last segment.
+    Word,
+}
+
+/// The query, lower case, without spaces.
+fn folded(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// The rank of an entry for a non-empty query; `None` when it does not
+/// match.
+fn rank(entry: Entry, query: &str, catalog: &Catalog, locale: Locale) -> Option<Rank> {
+    let title = entry.title();
+    let visible = catalog.plain(locale, &title);
+    let q = folded(query);
+    let lower = visible.to_lowercase();
+    let word_start = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| folded(word).starts_with(&q));
+    if folded(&lower).starts_with(&q) || word_start {
+        return Some(Rank::TitleStart);
+    }
+    if folded(&lower).contains(&q) {
+        return Some(Rank::TitleSubstring);
+    }
+    if subsequence(query, &visible) {
+        return Some(Rank::TitleSubsequence);
+    }
+    if Locale::ALL
+        .iter()
+        .any(|l| subsequence(query, &catalog.plain(*l, &title)))
+    {
+        return Some(Rank::OtherTitle);
+    }
+    entry
+        .words(query)
+        .iter()
+        .any(|word| subsequence(query, word))
+        .then_some(Rank::Word)
+}
+
+/// The entries matching `query`: the best matches first, in registry order
+/// within each rank. An empty query lists every entry in registry order.
+pub fn matching(query: &str, catalog: &Catalog, locale: Locale) -> Vec<Entry> {
+    if query.trim().is_empty() {
+        return all_entries();
+    }
+    let mut ranked: Vec<(Rank, Entry)> = all_entries()
+        .into_iter()
+        .filter_map(|entry| rank(entry, query, catalog, locale).map(|r| (r, entry)))
+        .collect();
+    ranked.sort_by_key(|(r, _)| *r);
+    ranked.into_iter().map(|(_, entry)| entry).collect()
 }
 
 impl App {
@@ -186,14 +250,14 @@ impl App {
 /// Draw the palette.
 pub fn render(app: &App, state: &PaletteState, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
     let entries = matching(&state.query, p.catalog(), app.locale);
-    let width = area.width.saturating_sub(4).clamp(20, 76);
+    let width = area.width.saturating_sub(2).clamp(20, 76);
     let wanted = u16::try_from(entries.len())
         .unwrap_or(u16::MAX)
         .saturating_add(4)
         .max(6);
-    let height = wanted.min(area.height.saturating_sub(2));
+    let height = wanted.min(area.height);
     let rect = centered(area, width, height);
-    frame.render_widget(Clear, rect);
+    p.render(frame, Clear, rect);
     let title = p.fit(
         vec![
             Run::Pad(1, Token::SurfaceRaised),
@@ -210,7 +274,7 @@ pub fn render(app: &App, state: &PaletteState, p: &Painter<'_>, frame: &mut Fram
     );
     block = block.border_set(border_set(app.ascii));
     let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    p.render(frame, block, rect);
     let w = usize::from(inner.width);
     let mut lines: Vec<Painted> = Vec::new();
     // The filter line: the prompt, the query, a cursor mark.
@@ -234,6 +298,19 @@ pub fn render(app: &App, state: &PaletteState, p: &Painter<'_>, frame: &mut Fram
         runs.push(Run::Text(shown, Token::Text));
         runs.push(Run::Text(SafeText::new(p.marker().cursor()), Token::Accent));
     }
+    // The number of matches out of all entries, on the right.
+    let count = p.run(
+        &msg::palette_count(
+            u64::try_from(entries.len()).unwrap_or(u64::MAX),
+            u64::try_from(all_entries().len()).unwrap_or(u64::MAX),
+        ),
+        Token::TextMuted,
+    );
+    let used: usize = runs.iter().map(Run::width).sum();
+    if used + 2 + count.width() < w {
+        runs.push(Run::Pad(w - used - count.width() - 1, Token::SurfaceRaised));
+        runs.push(count);
+    }
     lines.push(p.fit(runs, w));
     lines.push(p.fit(vec![Run::Pad(w, Token::SurfaceRaised)], w));
     let rows = usize::from(inner.height).saturating_sub(2);
@@ -251,7 +328,8 @@ pub fn render(app: &App, state: &PaletteState, p: &Painter<'_>, frame: &mut Fram
     for (i, entry) in entries.iter().enumerate().skip(first).take(rows) {
         lines.push(entry_line(app, p, *entry, i == selected, w));
     }
-    frame.render_widget(p.paragraph(lines), inner);
+    p.render(frame, lines, inner);
+    scroll_marks(p, frame, rect, first > 0, first + rows < entries.len());
 }
 
 /// One row: mark, title, and on the right the key, the command of a CLI
@@ -270,7 +348,9 @@ fn entry_line(app: &App, p: &Painter<'_>, entry: Entry, selected: bool, w: usize
                     action.key().map(|k| (SafeText::new(k), Token::KeyHint)),
                 )
             },
-            |reason| (Token::TextDim, Some((p.text(&reason).0, Token::TextDim))),
+            // The title is dimmed; the reason is read, so it keeps the
+            // contrast of muted text (batch 3b UI review P2-6).
+            |reason| (Token::TextDim, Some((p.text(&reason).0, Token::TextMuted))),
         ),
         Entry::Cli(cli) => (
             if selected { Token::Selection } else { Token::Text },
@@ -403,6 +483,40 @@ mod tests {
             assert!(query_ids(alias, &catalog, Locale::En).contains(&id), "{alias}");
         }
         assert_eq!(query_ids("zzzz", &catalog, Locale::En), [] as [&str; 0]);
+        // Ranking (batch 3b UI review P2-3): a title that starts with the
+        // query, or has a word that does, comes first; then a title that
+        // contains it; then a subsequence of the title; then other
+        // languages; then aliases, commands and ids.
+        let sta = query_ids("sta", &catalog, Locale::En);
+        assert_eq!(sta.first(), Some(&"screen.status"), "{sta:?}");
+        let rest: Vec<&str> = sta.iter().skip(1).copied().collect();
+        let refresh = rest.iter().position(|id| *id == "status.refresh").unwrap();
+        let community = rest.iter().position(|id| *id == "cli.community").unwrap();
+        assert!(refresh < community, "{sta:?}");
+        let ids = query_ids("sig", &catalog, Locale::En);
+        assert_eq!(ids.first(), Some(&"screen.signatures"), "{ids:?}");
+        let ids = query_ids("refr", &catalog, Locale::En);
+        assert_eq!(ids.first(), Some(&"status.refresh"), "{ids:?}");
+        // The `screen.` id prefix no longer makes `sc` match every screen,
+        // and `scan` does not match Quarantine through its id.
+        let sc = query_ids("sc", &catalog, Locale::En);
+        assert!(
+            !sc.contains(&"screen.network") && !sc.contains(&"screen.logs"),
+            "{sc:?}"
+        );
+        assert_eq!(sc.first(), Some(&"screen.scan"), "{sc:?}");
+        assert!(!query_ids("scan", &catalog, Locale::En).contains(&"screen.quarantine"));
+        // A query with a dot still matches the whole id.
+        assert_eq!(
+            query_ids("screen.logs", &catalog, Locale::En).first(),
+            Some(&"screen.logs")
+        );
+        // In zh-CN the Chinese title ranks first, the English one still
+        // matches.
+        let zh = query_ids("\u{72b6}\u{6001}", &catalog, Locale::ZhCn);
+        assert_eq!(zh.first(), Some(&"screen.status"), "{zh:?}");
+        let en_in_zh = query_ids("logs", &catalog, Locale::ZhCn);
+        assert_eq!(en_in_zh.first(), Some(&"screen.logs"), "{en_in_zh:?}");
         // Typing filters; Backspace widens again.
         let mut app = fixture(Locale::En, sublime());
         open(&mut app, &catalog);
@@ -492,7 +606,8 @@ mod tests {
         let shown = crate::render_tests::render_palette(&app, "job.", 80, 24);
         let reason_text = catalog.plain(Locale::En, &reason);
         assert!(shown.text.contains(&reason_text), "{}", shown.text);
-        assert!(shown.drawn_in(&reason_text, Token::TextDim), "{}", shown.text);
+        // The reason is read: muted, not dimmed (batch 3b UI review P2-6).
+        assert!(shown.drawn_in(&reason_text, Token::TextMuted), "{}", shown.text);
         let title = catalog.plain(Locale::En, &(second.title)());
         assert!(shown.drawn_in(&title, Token::TextDim), "{}", shown.text);
         // Choosing it does nothing but report the reason; the palette stays.

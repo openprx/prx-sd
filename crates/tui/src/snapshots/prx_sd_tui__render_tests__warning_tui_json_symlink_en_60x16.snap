@@ -2,7 +2,7 @@
 source: crates/tui/src/render_tests.rs
 expression: shown
 ---
- PRX-SD 9.9.9  /srv/prx-sd/ten…omer-0042/data12  USER   Ser…
+ PRX-SD 9.9.9  /srv/pr…2/data12  USER   Service: not running
  ▶1 Status  2 Scan  3 Quar.  4…  5…  6…  7 Config  8 Logs   
 ┌ Status ──────────────────────────────────────────────────┐
 │                                                          │

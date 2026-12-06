@@ -36,6 +36,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # P002 batch 3b: every route from a string to the terminal UI's screen
+      # that does not go through crates/tui/src/i18n/render.rs is reported by
+      # the crate's clippy gate (crates/tui/src/gate_probe.rs).
+      - name: TUI type-boundary gate probe
+        run: crates/tui/tools/gate-probe.sh
+
       # P002 batch 1e design 13.9: path-based std::fs, std::path::Path,
       # std::os::unix::fs and rustix::fs calls are refused in the modules that
       # carry #![deny(clippy::disallowed_methods)]. Every configured path must
