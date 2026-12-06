@@ -3,7 +3,7 @@
 common-header-title = { $product } { $version }
 common-header-service-checking = 服务：检查中…
 common-header-service-unknown = 服务：未知
-common-header-service-unverified = 服务：运行中，未验证（PID { $pid }）
+common-header-service-unverified = 服务：未验证（PID { $pid }）
 common-job-progress = { $percent }%
 common-badge-read-only = 只读
 

@@ -31,7 +31,13 @@ status-loading = Reading the state.
 # prove that the process is the background service, so it is not counted as
 # running.
 # $pid (Number) the process ID in the PID file
-status-service-unverified = The background service is running, not verified (PID { $pid })
+status-service-unverified = The background service is running but not verified (PID { $pid })
+
+# Status screen, the service row below the health list: a PID file names a
+# live process that is not verified as the background service (the header
+# shows the short form).
+# $pid (Number) the process ID in the PID file
+status-service-row-unverified = The background service is running but not verified (PID { $pid })
 
 # Health list: the state of the background service could not be read.
 status-service-unknown = The state of the background service could not be read

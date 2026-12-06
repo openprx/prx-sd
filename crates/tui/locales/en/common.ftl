@@ -17,8 +17,10 @@ common-header-service-unknown = Service: unknown
 
 # Header, right: a PID file names a running process. A PID file alone does
 # not prove that the process is the service, so it is shown as not verified.
+# Short form: it must fit at 80 columns next to the badge and the shortened
+# data directory; the Status screen carries the full sentence.
 # $pid (Number) the process ID in the PID file
-common-header-service-unverified = Service: running, not verified (PID { $pid })
+common-header-service-unverified = Service: not verified (PID { $pid })
 
 # Header, middle: progress of a running background job, after its kind.
 # $percent (Number) 0 to 100

@@ -1286,6 +1286,48 @@ fn header_shows_service_whole_before_long_path() {
     }
 }
 
+/// The header with a live PID file ("not verified"; batch 3b UI review
+/// R3-P2-1 and R3-P3-2), in `en` and `zh-CN`: at 80x24 the short form is
+/// shown whole next to the badge and the shortened data directory of the
+/// real run; at 60x16 it is shown whole or not at all, never as a stub, and
+/// the data directory stays. The Logs screen has no service row, so there
+/// the header is the only place that shows the state.
+#[test]
+fn header_shows_unverified_service_short_form() {
+    let path = "/var/folders/5b/338tw7dx1495vkp0000gn/T/tmp.M7UjuRn4ss";
+    let catalog = Catalog::new();
+    let live = |mut app: App| {
+        app.header.data_dir = SafeText::new(path);
+        app.header.service = ServiceView::Unverified { pid: 60648 };
+        app
+    };
+    for locale in [Locale::En, Locale::ZhCn] {
+        let tag = locale.tag();
+        let app = live(fixture(locale, sublime()));
+        let service = catalog.plain(locale, &app.service_msg().0);
+        assert!(
+            service.contains("(PID 60648)") || service.contains("（PID 60648）"),
+            "{service}"
+        );
+        let header = rows(&draw(&app, 80, 24)).first().unwrap().clone();
+        assert!(header.contains(&service), "{locale:?}: {header}");
+        assert!(header.contains("tmp.M7UjuRn4ss"), "{locale:?}: {header}");
+        insta::assert_snapshot!(format!("header_80x24_unverified_{tag}"), header);
+        let small = rows(&draw(&app, 60, 16)).first().unwrap().clone();
+        let stub: String = service.chars().take(3).collect();
+        assert!(
+            small.contains(&service) || !small.contains(&stub),
+            "{locale:?}: {small}"
+        );
+        assert!(small.contains("tmp.M7UjuRn4ss"), "{locale:?}: {small}");
+        insta::assert_snapshot!(format!("header_60x16_unverified_{tag}"), small);
+        let logs = live(logs_app(locale));
+        let screen = draw(&logs, 80, 24);
+        assert!(rows(&screen).first().unwrap().contains(&service), "{locale:?}");
+        insta::assert_snapshot!(format!("logs_unverified_{tag}_80x24"), text(&screen));
+    }
+}
+
 /// Health lines wrap under their text instead of being cut, and log records
 /// wrap so that the whole record can be read (batch 3b UI review P2-5).
 #[test]

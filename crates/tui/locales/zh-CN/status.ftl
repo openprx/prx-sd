@@ -11,6 +11,7 @@ status-health-heading = 健康状况
 status-health-ok = 未发现问题。
 status-loading = 正在读取状态。
 status-service-unverified = 后台服务运行中，未验证（PID { $pid }）
+status-service-row-unverified = 服务：运行中，未验证（PID { $pid }）
 status-service-unknown = 无法读取后台服务的状态
 status-dashboard-failed = 无法读取状态
 status-note-label = 提示：

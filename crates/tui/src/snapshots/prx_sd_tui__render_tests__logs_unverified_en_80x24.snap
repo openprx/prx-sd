@@ -1,0 +1,27 @@
+---
+source: crates/tui/src/render_tests.rs
+expression: text(&screen)
+---
+ PRX-SD 9.9.9  /var/fo…/tmp.M7UjuRn4ss  USER   Service: not verified (PID 60648)
+  1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs.  6 Network  7 Settings ▶8 Logs    
+┌ Logs ────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Level INFO and above   Following   4 kept, 0 dropped                         │
+│                                                                              │
+│ 12:00:00 INFO  sd_tui terminal UI started                                    │
+│ 12:00:01 WARN  sd_tui::status tui.json ignored: it is a symbolic link        │
+│ 12:00:02 ERROR prx_sd_sdk dashboard failed: permission denied                │
+│ 12:00:03 INFO  sd_tui name with \x1b]0;title\x07 escapes                     │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   l Level   f Follow   ? Help   q Quit

@@ -215,7 +215,12 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     out.push(Painted::default());
 
     // Service, from the header (verified), and what this process may do.
-    let (service, service_token) = app.service_msg();
+    // An unverified service gets the full sentence; the header has only
+    // room for the short form (batch 3b UI review R3-P2-1).
+    let (service, service_token) = match &app.header.service {
+        ServiceView::Unverified { pid } => (msg::status_service_row_unverified(u64::from(*pid)), Token::Warning),
+        _ => app.service_msg(),
+    };
     out.push(text(p, &service, service_token, w));
     if let Some(caps) = &s.capabilities {
         let yes_no = |b: bool| if b { msg::status_yes() } else { msg::status_no() };
@@ -703,6 +708,52 @@ pub mod tests {
         assert!(shown.contains(&header), "{header} not shown:\n{shown}");
         let reason = catalog.plain(Locale::En, &msg::status_service_unverified(u64::from(me)));
         assert!(shown.contains(&reason), "{reason} not shown:\n{shown}");
+    }
+
+    /// With a live PID file the header shows the short form and the Status
+    /// body the full sentence, in its service row and in the health list,
+    /// in `en` and `zh-CN` (batch 3b UI review R3-P2-1 and R3-P3-1, wording
+    /// decided by the Lead).
+    #[test]
+    fn status_unverified_service_header_short_body_full() {
+        let catalog = Catalog::new();
+        for locale in [Locale::En, Locale::ZhCn] {
+            let mut app = fixture(locale, sublime());
+            app.status_screen.dashboard = Load::Loaded(dashboard("", ""));
+            app.header.service = ServiceView::Unverified { pid: 60648 };
+            let header = catalog.plain(locale, &msg::common_header_service_unverified(60648));
+            let row = catalog.plain(locale, &msg::status_service_row_unverified(60648));
+            let reason = catalog.plain(locale, &msg::status_service_unverified(60648));
+            let shown = crate::render_tests::render_text(&app, 80, 24);
+            let lines: Vec<&str> = shown.lines().collect();
+            assert!(lines.first().unwrap().contains(&header), "{locale:?}:\n{shown}");
+            assert!(lines.iter().skip(1).any(|l| l.contains(&row)), "{locale:?}:\n{shown}");
+            assert!(shown.contains(&reason), "{locale:?}:\n{shown}");
+            assert!(
+                !lines.iter().skip(1).any(|l| l.contains(&header)),
+                "{locale:?}:\n{shown}"
+            );
+        }
+        let en = |m| catalog.plain(Locale::En, &m);
+        assert_eq!(
+            en(msg::common_header_service_unverified(7)),
+            "Service: not verified (PID 7)"
+        );
+        assert_eq!(
+            en(msg::status_service_unverified(7)),
+            "The background service is running but not verified (PID 7)"
+        );
+        assert_eq!(
+            en(msg::status_service_row_unverified(7)),
+            "The background service is running but not verified (PID 7)"
+        );
+        let zh = |m| catalog.plain(Locale::ZhCn, &m);
+        assert_eq!(zh(msg::common_header_service_unverified(7)), "服务：未验证（PID 7）");
+        assert_eq!(zh(msg::status_service_unverified(7)), "后台服务运行中，未验证（PID 7）");
+        assert_eq!(
+            zh(msg::status_service_row_unverified(7)),
+            "服务：运行中，未验证（PID 7）"
+        );
     }
 
     /// `NO_COLOR` only changes the presentation: on a healthy installation
