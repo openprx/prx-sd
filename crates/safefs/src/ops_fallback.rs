@@ -12,6 +12,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use super::{Expect, Removed};
 use crate::error::{Denied, OpError, SymlinkReason};
 
 fn from_io(path: &Path, source: io::Error) -> OpError {
@@ -27,7 +28,15 @@ fn from_io(path: &Path, source: io::Error) -> OpError {
     }
 }
 
-pub(super) fn remove_regular_file(path: &Path, _parent: &Path, _name: &OsStr) -> Result<(), OpError> {
+/// `std` on this platform has no stable file index or change time, so
+/// [`Expect::Stamp`] compares the size only (design 14.2 item 4) and no link
+/// count is reported.
+pub(super) fn remove_regular_file(
+    path: &Path,
+    _parent: &Path,
+    _name: &OsStr,
+    expect: Expect,
+) -> Result<Removed, OpError> {
     let meta = fs::symlink_metadata(path).map_err(|e| from_io(path, e))?;
     if meta.file_type().is_symlink() {
         return Err(Denied::Symlink {
@@ -43,5 +52,17 @@ pub(super) fn remove_regular_file(path: &Path, _parent: &Path, _name: &OsStr) ->
         }
         .into());
     }
-    fs::remove_file(path).map_err(|e| from_io(path, e))
+    if let Expect::Stamp(expected) = expect
+        && expected.size != meta.len()
+    {
+        return Err(Denied::FileChanged {
+            path: path.to_path_buf(),
+        }
+        .into());
+    }
+    fs::remove_file(path).map_err(|e| from_io(path, e))?;
+    Ok(Removed {
+        path: path.to_path_buf(),
+        other_links: None,
+    })
 }

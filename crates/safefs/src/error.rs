@@ -87,6 +87,9 @@ pub enum Denied {
     NotARegularFile { path: PathBuf },
     /// A component changed while it was being opened.
     Changed { path: PathBuf },
+    /// The entry is not the file the caller expected: it was replaced or
+    /// modified since its stamp was taken (P002 batch 1e design 14.2 item 4).
+    FileChanged { path: PathBuf },
 }
 
 impl Denied {
@@ -97,7 +100,8 @@ impl Denied {
             | Self::ParentDirComponent { path }
             | Self::Symlink { path, .. }
             | Self::NotARegularFile { path }
-            | Self::Changed { path } => path,
+            | Self::Changed { path }
+            | Self::FileChanged { path } => path,
         }
     }
 }
@@ -123,6 +127,11 @@ impl fmt::Display for Denied {
             }
             Self::NotARegularFile { path } => write!(f, "not a regular file: {}", path.display()),
             Self::Changed { path } => write!(f, "path changed while it was being opened: {}", path.display()),
+            Self::FileChanged { path } => write!(
+                f,
+                "the file at {} is not the one that was scanned (replaced or modified since); not changed",
+                path.display()
+            ),
         }
     }
 }

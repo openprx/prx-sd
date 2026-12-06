@@ -53,6 +53,9 @@ pub enum Hook {
     /// Cleanup is about to reopen the parent of the `n`th level created by
     /// `create_missing_dirs` (counted from 0, outermost first).
     CleanupBeforeAscend(usize),
+    /// `ops::remove_regular_file` walked the parent and is about to inspect
+    /// the entry (and compare its stamp).
+    RemoveBeforeCheck,
     /// `ops::remove_regular_file` checked the entry and is about to unlink
     /// it.
     RemoveBeforeUnlink,
