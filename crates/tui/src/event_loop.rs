@@ -93,8 +93,10 @@ pub enum SignalEvent {
     /// End the TUI, restore the terminal and exit with `128 + signal`.
     Terminate(i32),
     /// Restore the terminal and stop, like `Ctrl-Z` (an external `SIGTSTP`).
+    #[cfg(unix)]
     Suspend,
     /// The process was continued (`SIGCONT`): draw everything again.
+    #[cfg(unix)]
     Continue,
 }
 
@@ -169,6 +171,15 @@ pub fn signal_stream(signals: Signals) -> impl Stream<Item = SignalEvent> + Unpi
     }))
 }
 
+/// The signal number when `event` ends the TUI.
+const fn terminating_signal(event: SignalEvent) -> Option<i32> {
+    match event {
+        SignalEvent::Terminate(signal) => Some(signal),
+        #[cfg(unix)]
+        SignalEvent::Suspend | SignalEvent::Continue => None,
+    }
+}
+
 /// Forward signals to the loop. A terminating signal first calls
 /// `on_terminate` (which arms the watchdog), so the process ends even when
 /// the loop is stuck and never takes the event.
@@ -177,7 +188,7 @@ where
     S: Stream<Item = SignalEvent> + Unpin,
 {
     while let Some(event) = events.next().await {
-        if let SignalEvent::Terminate(signal) = event {
+        if let Some(signal) = terminating_signal(event) {
             on_terminate(signal);
         }
         if tx.send(event).await.is_err() {
@@ -210,8 +221,9 @@ pub struct Sources {
 const fn signal_effect(signal: SignalEvent) -> Effect {
     match signal {
         SignalEvent::Terminate(n) => Effect::Quit(ExitStatus::Signal(n)),
-        SignalEvent::Suspend if cfg!(unix) => Effect::Suspend,
-        SignalEvent::Suspend => Effect::None,
+        #[cfg(unix)]
+        SignalEvent::Suspend => Effect::Suspend,
+        #[cfg(unix)]
         SignalEvent::Continue => Effect::Clear,
     }
 }
@@ -525,38 +537,34 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let armed = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let armed2 = Arc::clone(&armed);
-        let events = futures_util::stream::iter(vec![
+        let sent = vec![
+            #[cfg(unix)]
             SignalEvent::Suspend,
+            #[cfg(unix)]
             SignalEvent::Continue,
             SignalEvent::Terminate(15),
             SignalEvent::Terminate(3),
-        ]);
+        ];
+        let events = futures_util::stream::iter(sent.clone());
         forward_signals(events, tx, move |signal| armed2.lock().push(signal)).await;
         assert_eq!(*armed.lock(), [15, 3]);
         let mut received = Vec::new();
         while let Some(event) = rx.recv().await {
             received.push(event);
         }
-        assert_eq!(
-            received,
-            [
-                SignalEvent::Suspend,
-                SignalEvent::Continue,
-                SignalEvent::Terminate(15),
-                SignalEvent::Terminate(3)
-            ]
-        );
+        assert_eq!(received, sent);
     }
 
     #[test]
     fn signal_effects() {
+        #[cfg(unix)]
         assert_eq!(signal_effect(SignalEvent::Continue), Effect::Clear);
         assert_eq!(
             signal_effect(SignalEvent::Terminate(3)),
             Effect::Quit(ExitStatus::Signal(3))
         );
-        let suspend = if cfg!(unix) { Effect::Suspend } else { Effect::None };
-        assert_eq!(signal_effect(SignalEvent::Suspend), suspend);
+        #[cfg(unix)]
+        assert_eq!(signal_effect(SignalEvent::Suspend), Effect::Suspend);
     }
 
     /// An external `SIGTSTP` suspends like `Ctrl-Z`, `SIGCONT` redraws, and
@@ -569,9 +577,11 @@ mod tests {
         let (mut sources, _ch) = make_sources(16);
         let (signal_tx, signal_rx) = mpsc::channel(8);
         sources.signals = Some(signal_rx);
-        for event in [SignalEvent::Suspend, SignalEvent::Continue, SignalEvent::Terminate(3)] {
+        #[cfg(unix)]
+        for event in [SignalEvent::Suspend, SignalEvent::Continue] {
             signal_tx.try_send(event).unwrap();
         }
+        signal_tx.try_send(SignalEvent::Terminate(3)).unwrap();
         let mut host = NoHost(0);
         let status = tokio::time::timeout(
             Duration::from_secs(5),

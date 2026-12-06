@@ -243,6 +243,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// Run `f` on a thread and fail if it does not return within 5 s (a
     /// blocking open of a FIFO would hang the TUI's start).
     fn within_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
