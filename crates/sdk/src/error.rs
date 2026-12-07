@@ -75,6 +75,42 @@ pub enum Refusal {
     /// what it holds, or act on lists another user could have planted; `path`
     /// is the data directory (P008 batch 2b-F2).
     DataDirNotTrusted,
+    /// Not running as root, the signature database of a trusted data
+    /// directory was not opened: the entry the error's `path` names
+    /// (`signatures`, `signatures/data.mdb`, `signatures/lock.mdb`, or the
+    /// data directory itself for [`SignatureDbCause::DataDirChanged`])
+    /// failed the entry check of P008 design 16.4 (contract A33). `owner` is
+    /// that entry's `st_uid` when it was read. Root's signature update keeps
+    /// [`Refusal::UntrustedDataDir`] (A28).
+    SignatureDbUntrusted {
+        cause: SignatureDbCause,
+        owner: Option<u32>,
+    },
+}
+
+/// What failed the entry check of the signature database
+/// ([`Refusal::SignatureDbUntrusted`], contract A33).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SignatureDbCause {
+    /// A symbolic link (or, on Windows, a reparse point).
+    Symlink,
+    /// `signatures` is not a directory (for example a plain file).
+    NotADirectory,
+    /// `data.mdb` or `lock.mdb` is not a regular file.
+    NotARegularFile,
+    /// Owned by neither root nor the caller.
+    ForeignOwner,
+    /// Writable by group or others.
+    WritableByOthers,
+    /// On a file system whose ownership claims are not believed.
+    UntrustedMount,
+    /// A database file with other hard links (checked for root only).
+    HardLinked,
+    /// The data directory is gone, was replaced, or it or a directory
+    /// above it can now be changed by another user.
+    DataDirChanged,
 }
 
 /// Why a symbolic link was not followed (contract A14).
@@ -221,6 +257,26 @@ impl fmt::Display for Refusal {
             },
             Self::OwnershipNotApplied => "the file system did not apply the owner or mode",
             Self::DataDirNotTrusted => "the data directory is not trusted for this user",
+            Self::SignatureDbUntrusted { cause, owner } => {
+                f.write_str("the signature database was not opened: ")?;
+                return match (cause, owner) {
+                    (SignatureDbCause::ForeignOwner, Some(owner)) => write!(f, "the entry belongs to uid {owner}"),
+                    _ => f.write_str(match cause {
+                        SignatureDbCause::Symlink => "the entry is a symbolic link",
+                        SignatureDbCause::NotADirectory => "the entry is not a directory",
+                        SignatureDbCause::NotARegularFile => "the entry is not a regular file",
+                        SignatureDbCause::ForeignOwner => "the entry belongs to another user",
+                        SignatureDbCause::WritableByOthers => "the entry is writable by group or others",
+                        SignatureDbCause::UntrustedMount => {
+                            "the entry is on a file system whose ownership is not trusted"
+                        }
+                        SignatureDbCause::HardLinked => "the entry has other hard links",
+                        SignatureDbCause::DataDirChanged => {
+                            "the data directory is gone, was replaced, or can now be changed by another user"
+                        }
+                    }),
+                };
+            }
         })
     }
 }
@@ -565,6 +621,44 @@ mod tests {
             serde_json::to_value(Operation::ModifyHostsFile).unwrap(),
             "modify_hosts_file"
         );
+    }
+
+    /// Contract A33: the refusal of a signature database that failed the
+    /// entry check for a non-root caller, its wire form and its text, which
+    /// does not claim root.
+    #[test]
+    fn signature_db_untrusted_serialises_and_names_the_owner() {
+        let refusal = Refusal::SignatureDbUntrusted {
+            cause: SignatureDbCause::WritableByOthers,
+            owner: Some(0),
+        };
+        let json = serde_json::to_value(refusal).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"signature_db_untrusted": {"cause": "writable_by_others", "owner": 0}})
+        );
+        assert_eq!(serde_json::from_value::<Refusal>(json).unwrap(), refusal);
+        let text = |cause, owner| Refusal::SignatureDbUntrusted { cause, owner }.to_string();
+        assert_eq!(
+            text(SignatureDbCause::ForeignOwner, Some(1001)),
+            "the signature database was not opened: the entry belongs to uid 1001"
+        );
+        assert_eq!(
+            text(SignatureDbCause::NotADirectory, Some(501)),
+            "the signature database was not opened: the entry is not a directory"
+        );
+        for cause in [
+            SignatureDbCause::Symlink,
+            SignatureDbCause::NotADirectory,
+            SignatureDbCause::NotARegularFile,
+            SignatureDbCause::ForeignOwner,
+            SignatureDbCause::WritableByOthers,
+            SignatureDbCause::UntrustedMount,
+            SignatureDbCause::HardLinked,
+            SignatureDbCause::DataDirChanged,
+        ] {
+            assert!(!text(cause, None).contains("root"), "{cause:?}");
+        }
     }
 
     #[test]

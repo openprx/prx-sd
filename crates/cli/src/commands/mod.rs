@@ -204,17 +204,31 @@ pub fn hash_db_notes(
     notes
 }
 
+/// Whether this process has printed [`hash_db_notes`] already.
+static HASH_DB_NOTES_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Print [`hash_db_notes`] of `engine` on standard error, each after
-/// `note:`, once before a scan or a monitor starts (design 16.5).
+/// `note:`, before a scan or a monitor starts (design 16.5): once per
+/// process, so a monitor that falls back from one back end to the next
+/// (audit F-3) does not repeat them.
 pub fn print_hash_db_notes(engine: &ScanEngine) {
-    for note in hash_db_notes(
+    let notes = hash_db_notes(
         engine.hash_db_state(),
         engine.hash_db_detail(),
         engine.data_dir_trust(),
         effective_uid(),
-    ) {
+    );
+    if notes.is_empty() || !claim_hash_db_notes(&HASH_DB_NOTES_SHOWN) {
+        return;
+    }
+    for note in notes {
         eprintln!("{} {note}", colored::Colorize::yellow("note:"));
     }
+}
+
+/// Take the right to print the notes from `shown`: true only the first time.
+fn claim_hash_db_notes(shown: &std::sync::atomic::AtomicBool) -> bool {
+    !shown.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The document and, when it is present but unusable, the warning to log.
@@ -533,6 +547,16 @@ pub fn other_links_note(other_links: u64) -> Option<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    /// Audit F-3: the notes are printed once per process, also when the
+    /// monitor falls back from fanotify to notify.
+    #[test]
+    fn hash_db_notes_are_claimed_once() {
+        let shown = std::sync::atomic::AtomicBool::new(false);
+        assert!(claim_hash_db_notes(&shown));
+        assert!(!claim_hash_db_notes(&shown));
+        assert!(!claim_hash_db_notes(&shown));
+    }
 
     /// Notes T1, T2 and T3 and the writer refusal of design 16.7.
     #[cfg(unix)]

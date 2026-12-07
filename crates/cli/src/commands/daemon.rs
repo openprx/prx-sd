@@ -830,12 +830,16 @@ async fn start_ebpf_sidecar(policy_path: Option<&Path>, trust: &Arc<DataDirTrust
     Ok(EbpfHandle { pipeline })
 }
 
-/// Create a shared [`ActionExecutor`] for use in eBPF pipeline policy mode.
+/// Create a shared [`ActionExecutor`] for `sd monitor` in eBPF pipeline
+/// policy mode. Its engine is the monitor's scan engine, so the notes T1 to
+/// T3 about its hash database are printed here, once (design 16.5, audit
+/// F-3); the daemon builds its executor itself and logs D1 and D2 instead.
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub fn create_sd_executor(
     trust: &Arc<DataDirTrust>,
 ) -> Result<std::sync::Arc<dyn prx_sd_realtime::ebpf::ActionExecutor>> {
     let executor = SdActionExecutor::new(trust)?;
+    super::print_hash_db_notes(&executor.scan_engine);
     Ok(std::sync::Arc::new(executor))
 }
 

@@ -4,7 +4,8 @@
 //! file with MD5 hashes), imports it via `import_cvd_bytes`, then verifies
 //! that the imported hashes are queryable and that the engine detects files
 //! whose hashes match.
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

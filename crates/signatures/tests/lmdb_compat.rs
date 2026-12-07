@@ -3,6 +3,8 @@
 //!
 //! The fixture under `tests/fixtures/lmdb_pre_p004_5a/` was written by the
 //! pre-batch code with `import_hashes`, `import_md5_hashes` and `set_version`.
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 
 use std::path::Path;
 

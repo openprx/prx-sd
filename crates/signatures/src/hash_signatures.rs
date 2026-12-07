@@ -109,6 +109,8 @@ impl std::fmt::Debug for HashSignatures {
 }
 
 #[cfg(test)]
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#[allow(clippy::disallowed_methods)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
