@@ -1,5 +1,8 @@
 use colored::Colorize;
-use prx_sd_core::{ExclusionArea, ExclusionState, ScanResult, Severity, SkipReason, ThreatLevel, WalkPlan};
+use prx_sd_core::{
+    ExclusionArea, ExclusionState, HashDbState, ScanResult, Severity, SignatureDbDetail, SkipReason, ThreatLevel,
+    WalkPlan,
+};
 use serde::Serialize;
 
 /// Print a single scan result to stdout with optional ANSI colour.
@@ -65,6 +68,12 @@ pub struct ScanTotals {
     /// Masked re-scans run by the self-match check (design 15.1).
     pub self_match_rescans: u64,
     pub exclusions: ExclusionState,
+    /// Whether the signature database of the data directory was used, or
+    /// only the built-in hashes (design 16.5).
+    pub hash_db: HashDbState,
+    /// The entry of `signatures/` that failed the entry check; text only.
+    #[serde(skip)]
+    pub hash_db_detail: Option<SignatureDbDetail>,
 }
 
 impl ScanTotals {
@@ -84,6 +93,8 @@ impl ScanTotals {
             incomplete: 0,
             self_match_rescans: 0,
             exclusions,
+            hash_db: HashDbState::Used,
+            hash_db_detail: None,
         };
         for r in results {
             totals.self_match_rescans += u64::from(r.self_match_rescans);
@@ -104,8 +115,18 @@ impl ScanTotals {
         totals
     }
 
-    /// The summary lines about skipped files and the exclusion state, each
-    /// only when it has something to say (design 4.9).
+    /// These totals with the hash database state of the engine that
+    /// scanned (design 16.5).
+    #[must_use]
+    pub const fn with_hash_db(mut self, state: HashDbState, detail: Option<SignatureDbDetail>) -> Self {
+        self.hash_db = state;
+        self.hash_db_detail = detail;
+        self
+    }
+
+    /// The summary lines about skipped files, the exclusion state and the
+    /// hash database (S1 and S2 of design 16.7), each only when it has
+    /// something to say (design 4.9).
     pub fn skip_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for (label, n) in [
@@ -120,7 +141,25 @@ impl ScanTotals {
         if let ExclusionState::Off { reason } = self.exclusions {
             lines.push(format!("Default exclusions off: {}", reason.describe()));
         }
+        if let Some(line) = hash_db_line(self.hash_db, self.hash_db_detail) {
+            lines.push(line);
+        }
         lines
+    }
+}
+
+/// The summary line S1 or S2 of design 16.7 when the signature database was
+/// not used; `None` when it was.
+pub fn hash_db_line(state: HashDbState, detail: Option<SignatureDbDetail>) -> Option<String> {
+    match state {
+        HashDbState::NotUsed {
+            reason: prx_sd_core::HashDbOffReason::DataDirUntrusted,
+        } => Some("Signature database not used: data directory not trusted (built-in hashes only)".to_string()),
+        HashDbState::NotUsed { .. } => Some(format!(
+            "Signature database not used: {} (built-in hashes only)",
+            detail.map_or_else(|| "signatures/".to_string(), prx_sd_core::describe_detail)
+        )),
+        _ => None,
     }
 }
 
@@ -443,6 +482,35 @@ mod tests {
             },
         );
         assert_eq!(off.skip_lines(), ["Default exclusions off: disabled for this run"]);
+        assert_eq!(serde_json::to_value(&off).unwrap()["hash_db"], "used");
+        // Design 16.7 S1 and S2, and the JSON of design 16.5.
+        let untrusted = off.clone().with_hash_db(
+            HashDbState::NotUsed {
+                reason: prx_sd_core::HashDbOffReason::DataDirUntrusted,
+            },
+            None,
+        );
+        assert_eq!(
+            untrusted.skip_lines().last().unwrap(),
+            "Signature database not used: data directory not trusted (built-in hashes only)"
+        );
+        assert_eq!(
+            serde_json::to_value(&untrusted).unwrap()["hash_db"],
+            serde_json::json!({"not_used": "data_dir_untrusted"})
+        );
+        let db = off.clone().with_hash_db(
+            HashDbState::NotUsed {
+                reason: prx_sd_core::HashDbOffReason::DatabaseUntrusted,
+            },
+            Some(("lock.mdb", prx_sd_core::SignatureDbProblem::HardLinked)),
+        );
+        assert_eq!(
+            db.skip_lines().last().unwrap(),
+            "Signature database not used: signatures/lock.mdb has other hard links (built-in hashes only)"
+        );
+        let json = serde_json::to_value(&db).unwrap();
+        assert_eq!(json["hash_db"], serde_json::json!({"not_used": "database_untrusted"}));
+        assert!(json.get("hash_db_detail").is_none());
         assert_eq!(
             serde_json::to_value(&off).unwrap()["exclusions"],
             serde_json::json!({"off": "disabled_for_run"})

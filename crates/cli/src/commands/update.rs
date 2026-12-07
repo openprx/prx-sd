@@ -118,6 +118,14 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
     let Some(work) = trust.trusted_dir() else {
         anyhow::bail!("{}", prx_sd_core::untrusted_data_dir_message(data_dir));
     };
+    // The signature database through the gate (design 16.4), before
+    // anything is written: a database that fails the entry check is refused
+    // with exit status 2. A check alone opens nothing.
+    let db = if check_only {
+        None
+    } else {
+        Some(super::require_signature_db(&trust, "update")?)
+    };
     // Every run, even when already current, repairs the modes of what an
     // earlier version installed (P008 2b-F): the loader skips rule files
     // writable by group or others.
@@ -131,7 +139,7 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
     let result = if let Some(url) = custom_url {
         run_legacy_server(check_only, force, &url, work).await
     } else {
-        run_github_update(check_only, force, work).await
+        run_github_update(check_only, force, work, db.as_ref()).await
     };
     // And again after the install, also a partial one: the archive's modes
     // (GitHub's are 0664) must not reach the loader (audit MF-1).
@@ -145,7 +153,14 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
 }
 
 /// Update signatures from the GitHub `prx-sd-signatures` repository.
-async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Result<()> {
+/// `db` is the signature database opened through the gate (`None` for a
+/// check only).
+async fn run_github_update(
+    check_only: bool,
+    force: bool,
+    data_dir: &Path,
+    db: Option<&prx_sd_signatures::SignatureDatabase>,
+) -> Result<()> {
     let local_sha = read_local_commit(data_dir);
 
     println!("{} Checking for signature updates...", ">>>".cyan().bold());
@@ -276,7 +291,8 @@ async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Re
     // 6. Import hash blocklists into LMDB.
     let hashes_src = extracted_root.join("hashes");
     if hashes_src.exists() {
-        import_hash_directory(&hashes_src, data_dir)?;
+        let db = db.context("signature database not opened")?;
+        import_hash_directory(&hashes_src, db);
     }
 
     // 7. Record commit SHA.
@@ -323,13 +339,9 @@ fn count_files(dir: &Path) -> usize {
         .count()
 }
 
-/// Import all hash files from the downloaded hashes directory into LMDB.
-fn import_hash_directory(hashes_dir: &Path, data_dir: &Path) -> Result<()> {
-    let sig_dir = data_dir.join("signatures");
-    std::fs::create_dir_all(&sig_dir)?;
-
-    let db = prx_sd_signatures::SignatureDatabase::open(&sig_dir).context("failed to open signature database")?;
-
+/// Import all hash files from the downloaded hashes directory into `db`,
+/// the signature database the gate opened (design 16.4).
+fn import_hash_directory(hashes_dir: &Path, db: &prx_sd_signatures::SignatureDatabase) {
     let mut total_imported: usize = 0;
 
     for entry in walkdir::WalkDir::new(hashes_dir)
@@ -377,8 +389,6 @@ fn import_hash_directory(hashes_dir: &Path, data_dir: &Path) -> Result<()> {
     if total_imported > 0 {
         println!("  {} {total_imported} hash entries imported", "OK".green());
     }
-
-    Ok(())
 }
 
 /// Decode a hex string to bytes.

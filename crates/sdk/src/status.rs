@@ -5,13 +5,13 @@ use std::io;
 use std::path::Path;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use prx_sd_core::DataDirTrust;
+use prx_sd_core::{DataDirTrust, HashDbOffReason, HashDbState, SignatureDbOpen};
 use prx_sd_quarantine::ListLimits;
 use prx_sd_remediation::audit::AuditLogger;
 use prx_sd_remediation::{PersistenceType, RemediationAction, RemediationResult, ThreatAuditRecord};
+use prx_sd_signatures::YaraLoadReport;
 use prx_sd_signatures::embedded::EMBEDDED_RULE_FILES;
 use prx_sd_signatures::summary::{self, PRODUCT_VERSION, SummaryStatus};
-use prx_sd_signatures::{SignatureDatabase, YaraLoadReport};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Operation, Refusal, SdkError};
@@ -75,12 +75,21 @@ pub struct SignatureDbInfo {
 pub struct EngineInfo {
     pub version: String,
     pub data_dir: SdkPath,
-    /// `None` when `signatures/` does not exist.
+    /// `None` when `signatures/` does not exist, or when the database is not
+    /// opened ([`EngineInfo::hash_db`]).
     pub signature_db: Option<SignatureDbInfo>,
-    /// Commit of the installed signature set (`signatures/commit_sha`).
+    /// Whether a scan would use the signature database of the data
+    /// directory, or only the built-in hashes (contract A33): not opened
+    /// when the data directory is not trusted for this user, or when the
+    /// entry check of `signatures/` fails.
+    #[serde(default)]
+    pub hash_db: HashDbState,
+    /// Commit of the installed signature set (`signatures/commit_sha`),
+    /// read without following a link and at most 256 bytes long.
     /// Untrusted text: sanitise before display.
     pub signatures_commit: Option<String>,
-    /// `.yar` and `.yara` files under `yara/`.
+    /// `.yar` and `.yara` files under `yara/`; 0 when the data directory is
+    /// not trusted (its rule files are not counted).
     pub yara_rule_files: u64,
     /// What the last engine build loaded, from the advisory summary
     /// `yara-summary.json` (P008 batch 2 design 6.3); `None` when it has not
@@ -214,6 +223,11 @@ pub enum HealthWarning {
     /// built-in rule set, which every build compiles, is counted.
     NoYaraRules,
     SignatureDbUnreadable,
+    /// The signature database was not opened: `signatures/`, `data.mdb` or
+    /// `lock.mdb` of a trusted data directory can be changed by another
+    /// user or is linked elsewhere (contract A33, P008 design 16.4). Scans
+    /// use the built-in hashes.
+    SignatureDbUntrusted,
     ServiceNotDetected,
     StalePidFile {
         pid: u32,
@@ -532,48 +546,81 @@ struct EngineProbe {
     data_dir_trusted: bool,
 }
 
-fn signature_db_info(dir: &Path) -> Result<Option<SignatureDbInfo>, SdkError> {
-    match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+/// The signature database of the trusted data directory `trust` judged,
+/// opened through the gate of P008 design 16.4 (contract A33): `None`
+/// without `signatures/`, which is not created; the state a scan would see.
+fn signature_db_info(trust: &DataDirTrust) -> (Result<Option<SignatureDbInfo>, SdkError>, HashDbState) {
+    let Some(work) = trust.trusted_dir() else {
+        return (
+            Ok(None),
+            HashDbState::NotUsed {
+                reason: HashDbOffReason::DataDirUntrusted,
+            },
+        );
+    };
+    let dir = work.join("signatures");
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Ok(None), HashDbState::Used),
         Err(e) => {
-            return Err(SdkError::io(
-                "failed to inspect signatures",
-                e,
-                Operation::ReadDataDir,
-                Some(dir),
-            ));
+            return (
+                Err(SdkError::io(
+                    "failed to inspect signatures",
+                    e,
+                    Operation::ReadDataDir,
+                    Some(&dir),
+                )),
+                HashDbState::Used,
+            );
         }
         Ok(_) => {}
     }
-    let corrupt = |e: &anyhow::Error| match SdkError::engine("signature database", e, Operation::ReadDataDir, Some(dir))
-    {
-        denied @ SdkError::PermissionDenied { .. } => denied,
-        _ => SdkError::Corrupt {
-            what: "signature database",
-            detail: format!("{e:#}"),
-        },
+    let corrupt =
+        |e: &anyhow::Error| match SdkError::engine("signature database", e, Operation::ReadDataDir, Some(&dir)) {
+            denied @ SdkError::PermissionDenied { .. } => denied,
+            _ => SdkError::Corrupt {
+                what: "signature database",
+                detail: format!("{e:#}"),
+            },
+        };
+    let db = match prx_sd_core::open_signature_db(trust) {
+        Ok(SignatureDbOpen::Opened(db)) => db,
+        Ok(opened @ SignatureDbOpen::NotUsed { .. }) => return (Ok(None), opened.state()),
+        Err(e) => return (Err(corrupt(&e)), HashDbState::Used),
     };
-    let db = SignatureDatabase::open(dir).map_err(|e| corrupt(&e))?;
-    let stats = db.get_stats().map_err(|e| corrupt(&e))?;
-    Ok(Some(SignatureDbInfo {
-        version: stats.version,
-        sha256_count: stats.hash_count,
-        md5_count: stats.md5_count,
-        last_update: stats.last_update.and_then(|ts| DateTime::from_timestamp(ts, 0)),
-    }))
+    let info = db.get_stats().map_err(|e| corrupt(&e)).map(|stats| {
+        Some(SignatureDbInfo {
+            version: stats.version,
+            sha256_count: stats.hash_count,
+            md5_count: stats.md5_count,
+            last_update: stats.last_update.and_then(|ts| DateTime::from_timestamp(ts, 0)),
+        })
+    });
+    (info, HashDbState::Used)
 }
 
-fn read_commit(dir: &Path) -> (Option<String>, Option<DateTime<Utc>>) {
-    let file = dir.join("commit_sha");
-    let commit = fs::read_to_string(&file)
+/// Most bytes of `signatures/commit_sha` that are read (contract A33).
+const COMMIT_CAP: u64 = 256;
+
+/// The installed signature commit and when it was written, from
+/// `signatures/commit_sha` of the directory `trust` judged: opened without
+/// following a link, only a regular file, at most [`COMMIT_CAP`] bytes, as
+/// for a directory that is not trusted whatever the decision (P008 design
+/// 16.5). `None` for anything else.
+fn read_commit(trust: &DataDirTrust) -> (Option<String>, Option<DateTime<Utc>>) {
+    use std::io::Read as _;
+    let Ok(Some(file)) = trust.open_file_nofollow("signatures/commit_sha") else {
+        return (None, None);
+    };
+    let written = file.metadata().ok().and_then(|m| m.modified().ok());
+    let mut bytes = Vec::new();
+    if file.take(COMMIT_CAP + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > COMMIT_CAP {
+        return (None, None);
+    }
+    let commit = String::from_utf8(bytes)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let written = commit
-        .as_ref()
-        .and_then(|_| fs::metadata(&file).ok())
-        .and_then(|m| m.modified().ok())
-        .map(DateTime::<Utc>::from);
+    let written = commit.as_ref().and(written).map(DateTime::<Utc>::from);
     (commit, written)
 }
 
@@ -591,27 +638,35 @@ fn count_yara_files(dir: &Path) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
+/// Contract A33: trust is decided before any access, and only the judged
+/// directory is read, never `paths.signatures`.
 fn probe_engine(paths: &DataPaths, privilege: Privilege) -> EngineProbe {
-    let (signature_db, signature_error) = match signature_db_info(paths.signatures.as_path()) {
+    let trust = DataDirTrust::assess(paths.data_dir.as_path());
+    let (signature_db, hash_db) = signature_db_info(&trust);
+    let (signature_db, signature_error) = match signature_db {
         Ok(info) => (info, None),
         Err(e) => (None, Some(e)),
     };
-    let trust = DataDirTrust::assess(paths.data_dir.as_path());
     // Contract A32: the vault of an untrusted data directory is read within bounds.
     let limits = ListLimits::for_data_dir(trust.is_trusted());
     let (quarantine, quarantine_error) = match stats_if_exists(paths.quarantine.as_path(), limits) {
         Ok(stats) => (stats, None),
         Err(e) => (None, Some(e)),
     };
-    let (signatures_commit, commit_written) = read_commit(paths.signatures.as_path());
+    let (signatures_commit, commit_written) = read_commit(&trust);
     let yara = yara_rules_info(&trust);
+    // An untrusted data directory's rule files are not counted.
+    let yara_rule_files = trust
+        .trusted_dir()
+        .map_or(0, |work| count_yara_files(&work.join("yara")));
     EngineProbe {
         info: EngineInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             data_dir: paths.data_dir.clone(),
             signature_db,
+            hash_db,
             signatures_commit,
-            yara_rule_files: count_yara_files(paths.yara.as_path()),
+            yara_rule_files,
             yara,
             quarantine,
             platform: Platform {
@@ -935,6 +990,15 @@ fn health_of(
     let mut health = Vec::new();
     if probe.signature_error.is_some() {
         health.push(HealthWarning::SignatureDbUnreadable);
+    }
+    // Contract A33: a database refused by the entry check of a trusted data
+    // directory (an untrusted one is told by `DataDirUntrusted`).
+    if probe.info.hash_db
+        == (HashDbState::NotUsed {
+            reason: HashDbOffReason::DatabaseUntrusted,
+        })
+    {
+        health.push(HealthWarning::SignatureDbUntrusted);
     }
     if probe.info.signatures_commit.is_none() {
         health.push(HealthWarning::SignaturesNeverUpdated);
@@ -1509,6 +1573,7 @@ mod tests {
                 version: String::new(),
                 data_dir: SdkPath::from(Path::new("/etc/prx-sd")),
                 signature_db: None,
+                hash_db: HashDbState::Used,
                 signatures_commit: Some("abc".to_string()),
                 yara_rule_files: 0,
                 quarantine: None,

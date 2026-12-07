@@ -8,15 +8,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result, bail};
-use prx_sd_signatures::SignatureDatabase;
+use prx_sd_signatures::HashSignatures;
 use serde::Deserialize;
 
 /// `VirusTotal` cloud lookup client.
 pub struct VtClient {
     api_key: String,
     http: reqwest::Client,
-    /// Shared reference to the signature database for caching results.
-    db: Arc<SignatureDatabase>,
+    /// The engine's hash signatures, for caching results; always backed by
+    /// an opened signature database ([`HashSignatures::as_database`]).
+    db: Arc<HashSignatures>,
     /// Daily request counter (best-effort, not persisted across restarts).
     requests_today: AtomicU32,
     /// Maximum requests per day (free tier = 500).
@@ -78,10 +79,12 @@ pub enum VtVerdict {
 }
 
 impl VtClient {
-    /// Create a new `VirusTotal` client. Returns `None` if `api_key` is empty.
-    pub fn new(api_key: &str, db: Arc<SignatureDatabase>) -> Option<Self> {
+    /// Create a new `VirusTotal` client. Returns `None` if `api_key` is
+    /// empty, or when `db` is not an opened signature database (the
+    /// built-in list of design 16.4 caches nothing, so no client is built).
+    pub fn new(api_key: &str, db: &Arc<HashSignatures>) -> Option<Self> {
         let key = api_key.trim();
-        if key.is_empty() {
+        if key.is_empty() || db.as_database().is_none() {
             return None;
         }
 
@@ -93,7 +96,7 @@ impl VtClient {
         Some(Self {
             api_key: key.to_string(),
             http,
-            db,
+            db: Arc::clone(db),
             requests_today: AtomicU32::new(0),
             daily_limit: 500,
         })
@@ -163,7 +166,9 @@ impl VtClient {
             // Cache the result in LMDB so we don't query again.
             if let Some(hash_bytes) = hex_decode(sha256_hex) {
                 let cache_name = format!("VT:{threat_name}");
-                if let Err(e) = self.db.import_hashes(&[(hash_bytes, cache_name)]) {
+                if let Some(db) = self.db.as_database()
+                    && let Err(e) = db.import_hashes(&[(hash_bytes, cache_name)])
+                {
                     tracing::warn!("failed to cache VT result in LMDB: {e}");
                 }
             }
@@ -212,15 +217,21 @@ mod tests {
     #[test]
     fn test_vt_client_none_for_empty_key() {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let db = Arc::new(SignatureDatabase::open(dir.path()).expect("db open"));
-        assert!(VtClient::new("", db.clone()).is_none());
-        assert!(VtClient::new("   ", db).is_none());
+        let db = Arc::new(HashSignatures::from_database(
+            prx_sd_signatures::SignatureDatabase::open(dir.path()).expect("db open"),
+        ));
+        assert!(VtClient::new("", &db).is_none());
+        assert!(VtClient::new("   ", &db).is_none());
     }
 
     #[test]
     fn test_vt_client_some_for_valid_key() {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let db = Arc::new(SignatureDatabase::open(dir.path()).expect("db open"));
-        assert!(VtClient::new("test_api_key_123", db).is_some());
+        let db = Arc::new(HashSignatures::from_database(
+            prx_sd_signatures::SignatureDatabase::open(dir.path()).expect("db open"),
+        ));
+        assert!(VtClient::new("test_api_key_123", &db).is_some());
+        // Design 16.4: no client over the built-in list.
+        assert!(VtClient::new("test_api_key_123", &Arc::new(HashSignatures::built_in())).is_none());
     }
 }

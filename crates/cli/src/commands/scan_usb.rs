@@ -198,6 +198,7 @@ pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -
     let config = build_config(&trust);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
+    super::print_hash_db_notes(&engine);
 
     let mounts: Vec<(String, PathBuf)> = if let Some(dev) = device {
         // Try to find where the specified device is mounted, retrying a few
@@ -273,7 +274,8 @@ pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -
     }
 
     println!();
-    let totals = output::ScanTotals::new(&all_results, skips, 0, engine.exclusion_state());
+    let totals = output::ScanTotals::new(&all_results, skips, 0, engine.exclusion_state())
+        .with_hash_db(engine.hash_db_state(), engine.hash_db_detail());
     output::print_scan_summary(&all_results, &totals, elapsed_ms);
 
     // Auto-quarantine malicious files if requested.

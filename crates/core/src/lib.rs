@@ -35,6 +35,7 @@ pub mod result;
 pub mod rootkit;
 pub mod scanner;
 mod selfmatch;
+pub mod sigdb;
 pub mod virustotal;
 pub mod yara_levels;
 
@@ -50,6 +51,10 @@ pub use result::{
     SkipReason, ThreatLevel,
 };
 pub use scanner::{ScannedFile, WalkPlan};
+pub use sigdb::{
+    HashDbOffReason, HashDbState, SignatureDbDetail, SignatureDbOpen, SignatureDbProblem, describe_detail,
+    open_signature_db,
+};
 pub use yara_levels::{LevelPolicy, YaraLevels};
 
 #[cfg(test)]

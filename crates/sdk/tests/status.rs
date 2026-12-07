@@ -6,7 +6,7 @@ use std::io::Write;
 use chrono::{Duration, NaiveTime, Utc};
 use prx_sd_remediation::audit::AuditLogger;
 use prx_sd_remediation::{RemediationAction, RemediationResult, ThreatAuditRecord};
-use prx_sd_sdk::{ActionTaken, AlertQuery, HealthWarning, ServiceState, Verdict};
+use prx_sd_sdk::{ActionTaken, AlertQuery, HashDbOffReason, HashDbState, HealthWarning, ServiceState, Verdict};
 
 mod common;
 
@@ -532,6 +532,100 @@ async fn health_warns_on_untrusted_data_dir() {
     // The engine built for it writes no counts.
     sdk.warm_up().await.unwrap();
     assert!(!dd.join(SUMMARY_FILE).exists());
+}
+
+/// f3-10 (P008 design 16.8, contract A33): `engine_info` and `dashboard` on
+/// an untrusted data directory open no LMDB file (a `lock.mdb` hard-linked
+/// to a canary keeps the canary unchanged and no `data.mdb` appears),
+/// count no rule file, read the commit through the guarded read, and
+/// report `hash_db` as not used without an error.
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_untrusted_data_dir_opens_no_lmdb() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let (tmp, sdk) = common::sdk();
+    let dd = common::data_dir(&sdk);
+    let sig = dd.join("signatures");
+    fs::create_dir_all(&sig).unwrap();
+    fs::create_dir_all(dd.join("yara")).unwrap();
+    fs::write(dd.join("yara").join("planted.yar"), "rule P { condition: false }").unwrap();
+    fs::write(sig.join("commit_sha"), "abc123\n").unwrap();
+    let canary = tmp.path().join("canary");
+    fs::write(&canary, b"CANARY-PRXSD-F3\n").unwrap();
+    fs::hard_link(&canary, sig.join("lock.mdb")).unwrap();
+    let facts = || {
+        let meta = fs::metadata(&canary).unwrap();
+        (
+            fs::read(&canary).unwrap(),
+            meta.len(),
+            meta.modified().unwrap(),
+            meta.ino(),
+        )
+    };
+    let before = facts();
+    fs::set_permissions(&dd, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let info = sdk.engine_info().await.unwrap();
+    assert!(info.signature_db.is_none());
+    assert_eq!(info.yara_rule_files, 0, "rule files of an untrusted directory counted");
+    assert_eq!(info.signatures_commit.as_deref(), Some("abc123"));
+    assert_eq!(
+        info.hash_db,
+        HashDbState::NotUsed {
+            reason: HashDbOffReason::DataDirUntrusted
+        }
+    );
+    let dash = sdk.dashboard().await.unwrap();
+    assert!(
+        dash.health.contains(&HealthWarning::DataDirUntrusted),
+        "{:?}",
+        dash.health
+    );
+    assert!(
+        !dash.health.contains(&HealthWarning::SignatureDbUnreadable),
+        "{:?}",
+        dash.health
+    );
+    assert!(
+        !dash.health.contains(&HealthWarning::SignatureDbUntrusted),
+        "{:?}",
+        dash.health
+    );
+    assert_eq!(facts(), before, "the canary changed");
+    assert!(!sig.join("data.mdb").exists(), "data.mdb created");
+
+    // The commit is read without following a link, and only up to 256 bytes.
+    fs::remove_file(sig.join("commit_sha")).unwrap();
+    std::os::unix::fs::symlink(&canary, sig.join("commit_sha")).unwrap();
+    assert!(sdk.engine_info().await.unwrap().signatures_commit.is_none());
+    fs::remove_file(sig.join("commit_sha")).unwrap();
+    fs::write(sig.join("commit_sha"), "a".repeat(257)).unwrap();
+    assert!(sdk.engine_info().await.unwrap().signatures_commit.is_none());
+}
+
+/// Contract A33: a trusted data directory whose `signatures/` is writable by
+/// others is not opened; `engine_info` does not fail, and the dashboard
+/// raises `SignatureDbUntrusted` instead of `SignatureDbUnreadable`.
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_refuses_a_database_that_fails_the_entry_check() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, sdk) = common::sdk();
+    let sig = sdk.data_paths().signatures.as_path().to_path_buf();
+    fs::create_dir_all(&sig).unwrap();
+    assert_eq!(sdk.engine_info().await.unwrap().hash_db, HashDbState::Used);
+    fs::set_permissions(&sig, fs::Permissions::from_mode(0o777)).unwrap();
+    let info = sdk.engine_info().await.unwrap();
+    assert!(info.signature_db.is_none());
+    assert_eq!(
+        info.hash_db,
+        HashDbState::NotUsed {
+            reason: HashDbOffReason::DatabaseUntrusted
+        }
+    );
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(health.contains(&HealthWarning::SignatureDbUntrusted), "{health:?}");
+    assert!(!health.contains(&HealthWarning::SignatureDbUnreadable), "{health:?}");
 }
 
 #[tokio::test]

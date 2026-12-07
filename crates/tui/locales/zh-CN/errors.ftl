@@ -109,6 +109,7 @@ errors-health-warning-yara-rule-files-failed = 有 { $count } 个 YARA 规则文
 errors-health-warning-yara-counts-stale = YARA 规则统计已过时
 errors-health-warning-yara-counts-missing = 尚未统计 YARA 规则
 errors-health-warning-data-dir-untrusted = 数据目录不受信任：仅加载内置规则，自动操作已关闭
+errors-health-warning-signature-db-untrusted = 未打开特征库：其中的文件可被其他用户修改，或链接到别处。请以数据目录所有者的身份运行 { $command }。
 
 ## 无法验证服务的原因
 

@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use prx_sd_signatures::{ScanLimits, SignatureDatabase, YaraEngine, YaraScanStatus};
+use prx_sd_signatures::{HashSignatures, ScanLimits, YaraEngine, YaraScanStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::result::{LevelSource, Severity, ThreatLevel};
@@ -296,12 +296,7 @@ fn process_name(pid: u32) -> String {
 /// (usually `ScanEngine::level_policy`): info matches are recorded but do not
 /// raise the process level.
 #[allow(clippy::cast_possible_truncation)] // Scan durations will never exceed u64::MAX ms
-pub fn scan_process(
-    pid: u32,
-    yara: &YaraEngine,
-    db: &SignatureDatabase,
-    levels: &LevelPolicy,
-) -> Result<MemScanResult> {
+pub fn scan_process(pid: u32, yara: &YaraEngine, db: &HashSignatures, levels: &LevelPolicy) -> Result<MemScanResult> {
     let start = Instant::now();
     let name = process_name(pid);
 
@@ -396,7 +391,7 @@ pub fn scan_process(
 pub fn scan_process_unless_own(
     pid: u32,
     yara: &YaraEngine,
-    db: &SignatureDatabase,
+    db: &HashSignatures,
     levels: &LevelPolicy,
 ) -> Option<Result<MemScanResult>> {
     let disposition = process_disposition(pid, own_pid_in_proc(), exe_id(&pid.to_string()), exe_id("self"));
@@ -415,7 +410,7 @@ pub fn scan_process_unless_own(
 /// Every numeric directory in `/proc` is a process; the scanner is counted
 /// ([`MemScanSummary::skipped_own_process`]). Processes that cannot be
 /// accessed are silently skipped.
-pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase, levels: &LevelPolicy) -> MemScanSummary {
+pub fn scan_all_processes(yara: &YaraEngine, db: &HashSignatures, levels: &LevelPolicy) -> MemScanSummary {
     let mut summary = MemScanSummary::default();
     let entries = match fs::read_dir("/proc") {
         Ok(e) => e,

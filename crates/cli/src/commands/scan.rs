@@ -251,6 +251,9 @@ pub async fn run(
     let config = build_config(&trust, threads, exclude, default_exclusions);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
+    // Notes T1, T2 and T3 (design 16.5), once, before the scan, in every
+    // output form.
+    super::print_hash_db_notes(&engine);
 
     let start = Instant::now();
     // Skips of the walks (design 4.9); walked skipped files are not returned.
@@ -343,7 +346,8 @@ pub async fn run(
     #[allow(clippy::cast_possible_truncation)] // Scan duration won't exceed u64::MAX ms.
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
-    let totals = output::ScanTotals::new(&results, plan, errors, engine.exclusion_state());
+    let totals = output::ScanTotals::new(&results, plan, errors, engine.exclusion_state())
+        .with_hash_db(engine.hash_db_state(), engine.hash_db_detail());
     // Everything below (text, report, actions) uses the scanned results; a
     // skipped target is never shown as Clean (design 4.9).
     let scanned: Vec<ScanResult> = results.iter().filter(|r| r.skipped.is_none()).cloned().collect();
