@@ -206,35 +206,51 @@ fn check_digest(s: &str) -> bool {
 
 string_form!(
     /// `id`: a SHA-256, 64 lower-case hex digits.
-    Id, "id", check_id
+    Id,
+    "id",
+    check_id
 );
 string_form!(
     /// A git commit: 40 (SHA-1) or 64 (SHA-256) lower-case hex digits; a strict subset of `name`.
-    Commit, "commit", check_commit
+    Commit,
+    "commit",
+    check_commit
 );
 string_form!(
     /// `name`: a detection name or run identifier, 1 to 128 bytes from `[A-Za-z0-9._:/+-]`.
-    Name, "name", check_name
+    Name,
+    "name",
+    check_name
 );
 string_form!(
     /// `label`: a family, tag, source or bucket, 1 to 64 bytes from `[a-z0-9._-]`.
-    Label, "label", check_label
+    Label,
+    "label",
+    check_label
 );
 string_form!(
     /// `lineage`: percent-encoded outside `[A-Za-z0-9._/@:+-]`, at most 1 024 bytes (9.3).
-    Lineage, "lineage", check_lineage
+    Lineage,
+    "lineage",
+    check_lineage
 );
 string_form!(
     /// `iso8601` timestamp: `YYYY-MM-DDTHH:MM:SSZ`.
-    Timestamp, "iso8601", check_timestamp
+    Timestamp,
+    "iso8601",
+    check_timestamp
 );
 string_form!(
     /// `iso8601` calendar date: `YYYY-MM-DD`.
-    Date, "date", check_date
+    Date,
+    "date",
+    check_date
 );
 string_form!(
     /// An image or object digest, `sha256:<64 hex>`; a strict subset of `name`.
-    Digest, "digest", check_digest
+    Digest,
+    "digest",
+    check_digest
 );
 
 impl Name {
