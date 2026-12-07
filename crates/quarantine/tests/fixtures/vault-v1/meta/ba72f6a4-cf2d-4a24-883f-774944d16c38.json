@@ -1,0 +1,28 @@
+{
+  "original_path": "/var/tmp/prx-sd-v1-fixture/notes.txt",
+  "threat_name": "Fixture.Text.Inert",
+  "quarantine_time": "2026-12-07T18:01:52.555603Z",
+  "sha256": "383eebee60505744a3f2b3785406660cf488b3321d9584261ab1aad67a24589f",
+  "file_size": 55,
+  "nonce": [
+    249,
+    40,
+    69,
+    72,
+    228,
+    244,
+    186,
+    203,
+    68,
+    14,
+    23,
+    217
+  ],
+  "format_version": 2,
+  "source": {
+    "uid": 501,
+    "gid": 0,
+    "mode": 420,
+    "mtime": "2026-12-07T18:01:52.171091109Z"
+  }
+}

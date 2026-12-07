@@ -87,6 +87,57 @@ fn windows_delete_removes_entry() {
     let id = vault.quarantine(&file, "Test").unwrap();
     vault.delete(id).unwrap();
     assert!(vault.list().unwrap().is_empty());
+    assert!(!base.join("vault").join(format!("{id}.e3")).exists());
     assert!(!base.join("vault").join(format!("{id}.enc")).exists());
     vault.delete(id).unwrap();
+}
+
+/// A crypto-v1 entry (format 2, AES-256-GCM under the vault key, empty AAD),
+/// written as the vault wrote it before P010 C2, is resealed by the shared
+/// migration code with path-based I/O (P010 C0 design 4.6).
+#[test]
+fn windows_migrate_reseals_legacy_entry() {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use prx_sd_quarantine::EntryOutcome;
+
+    let (_tmp, base, vault) = setup();
+    let dir = base.join("vault");
+    let key: [u8; 32] = fs::read(dir.join(".key")).unwrap().try_into().unwrap();
+    let id = uuid::Uuid::new_v4();
+    let nonce = [7u8; 12];
+    let data = b"inert legacy payload";
+    let ciphertext = aes_gcm::Aes256Gcm::new_from_slice(&key)
+        .unwrap()
+        .encrypt(&aes_gcm::Nonce::from(nonce), data.as_slice())
+        .unwrap();
+    fs::write(dir.join(format!("{id}.enc")), ciphertext).unwrap();
+    let mut hasher = prx_sd_crypto::Hasher::new();
+    hasher.update(data);
+    let sha256: String = hasher.finish().unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    let record = serde_json::json!({
+        "original_path": "C:\\fixture\\legacy.bin",
+        "threat_name": "Test.Legacy",
+        "quarantine_time": "2026-11-30T10:20:30Z",
+        "sha256": sha256,
+        "file_size": data.len(),
+        "nonce": nonce,
+        "format_version": 2,
+    });
+    fs::write(
+        dir.join("meta").join(format!("{id}.json")),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+
+    let report = vault.migrate().unwrap();
+    assert_eq!(report.entries, vec![(id, EntryOutcome::Migrated)]);
+    assert!(!dir.join(format!("{id}.enc")).exists());
+    assert!(dir.join(format!("{id}.e3")).exists());
+    assert!(!dir.join("meta").join(format!("{id}.json.migrate")).exists());
+    let entries = vault.list().unwrap();
+    let (_, meta) = entries.iter().find(|(e, _)| *e == id).unwrap();
+    assert_eq!(meta.format_version, 3);
+    assert_eq!(meta.migrated_from, None);
+    // A second run has nothing to do.
+    assert_eq!(vault.migrate().unwrap().entries, vec![(id, EntryOutcome::Current)]);
 }

@@ -21,7 +21,6 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use aes_gcm::aead::OsRng;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use prx_sd_safefs::FileStamp;
@@ -29,7 +28,6 @@ use prx_sd_safefs::fsat::{
     self, CreateError, CreatePolicy, Created, Dir, DirInfo, EntryKind, FreeSpace, OpenError, OpenFileError, WalkError,
 };
 use prx_sd_safefs::hook::{Hook, hook};
-use rand::RngCore;
 
 use crate::key::KEY_LEN;
 use crate::vault::{QuarantineDenied, SourceAttributes, denied, read_opened};
@@ -42,7 +40,7 @@ const META_NAME: &str = "meta";
 /// Which held directory a vault file is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Area {
-    /// The vault directory (`<id>.enc`, `.key`).
+    /// The vault directory (`<id>.e3`, `<id>.enc`, `.key`).
     Vault,
     /// The metadata directory (`<id>.json`).
     Meta,
@@ -54,6 +52,35 @@ pub struct NewFile {
     area: Area,
     name: OsString,
     file: File,
+}
+
+impl NewFile {
+    /// The descriptor of the created file.
+    pub const fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+/// A vault file opened for reading: a regular file, reached without
+/// following a link, and its size from the descriptor's `fstat`.
+#[derive(Debug)]
+pub struct Opened {
+    /// The descriptor.
+    pub file: File,
+    /// Its size.
+    pub len: u64,
+}
+
+/// The exclusive advisory lock of a vault (P010 C0 design 4.5, F-C8); held
+/// until dropped.
+#[derive(Debug)]
+pub struct VaultLock {
+    _held: File,
+}
+
+/// Whether an error of [`Store::lock`] means the file system offers no lock.
+pub fn lock_unavailable(err: &io::Error) -> bool {
+    fsat::lock_unavailable(err)
 }
 
 /// Whether a vault whose directories and key have these facts can be
@@ -331,18 +358,117 @@ impl Store {
     /// Create `name` exclusively (mode `0600`) in `area`, write `data` and
     /// `fsync` it. Removes it again when the write fails.
     pub fn create(&self, area: Area, name: &str, data: &[u8]) -> Result<NewFile> {
+        self.create_with(area, name, |mut file| {
+            file.write_all(data).with_context(|| {
+                format!(
+                    "failed to write vault file: {}",
+                    self.shown(area, OsStr::new(name)).display()
+                )
+            })
+        })
+    }
+
+    /// Create `name` exclusively (mode `0600`) in `area`, let `write` fill
+    /// it and `fsync` it. Removes it again when either fails.
+    pub fn create_with(&self, area: Area, name: &str, write: impl FnOnce(&File) -> Result<()>) -> Result<NewFile> {
         let name = OsString::from(name);
         let dir = self.dir(area);
         let shown = self.shown(area, &name);
         let file = fsat::create_file_exclusive(dir, &name)
             .with_context(|| format!("failed to create vault file: {}", shown.display()))?;
         let new = NewFile { area, name, file };
-        let mut writer = &new.file;
-        if let Err(e) = writer.write_all(data).and_then(|()| new.file.sync_all()) {
+        let written = write(&new.file).and_then(|()| {
+            new.file
+                .sync_all()
+                .with_context(|| format!("failed to write vault file: {}", shown.display()))
+        });
+        if let Err(e) = written {
             self.discard(&new);
-            return Err(anyhow::Error::new(e).context(format!("failed to write vault file: {}", shown.display())));
+            return Err(e);
         }
         Ok(new)
+    }
+
+    /// Open `name` in `area` for reading with `O_NOFOLLOW | O_NONBLOCK`; it
+    /// must be a regular file. `None` when the name does not exist.
+    pub fn open_regular(&self, area: Area, name: &str) -> Result<Option<Opened>> {
+        let name = OsString::from(name);
+        let shown = self.shown(area, &name);
+        Ok(open_checked(self.dir(area), &name, &shown)?.map(|(file, meta)| Opened { file, len: meta.len() }))
+    }
+
+    /// The size of `name` in `area` when it is still the file `held`
+    /// (device and inode from a fresh `fstat` of `held`, compared with a
+    /// `statat` without following a link) and a regular file; `None`
+    /// otherwise.
+    pub fn len_if_same(&self, area: Area, name: &str, held: &File) -> Result<Option<u64>> {
+        let name = OsString::from(name);
+        let shown = self.shown(area, &name);
+        let now = held
+            .metadata()
+            .with_context(|| format!("failed to stat vault file: {}", shown.display()))?;
+        let facts = fsat::entry_facts(self.dir(area), &name)
+            .with_context(|| format!("failed to inspect: {}", shown.display()))?;
+        Ok(facts
+            .filter(|f| f.kind == EntryKind::RegularFile && (f.stamp.dev, f.stamp.ino) == (now.dev(), now.ino()))
+            .map(|f| f.stamp.size))
+    }
+
+    /// Whether two descriptors are the same file (device and inode from a
+    /// fresh `fstat` of each).
+    #[allow(clippy::unused_self)] // same signature as the path fallback
+    pub fn same_file(&self, a: &File, b: &File) -> Result<bool> {
+        let a = a.metadata().context("failed to stat vault file")?;
+        let b = b.metadata().context("failed to stat vault file")?;
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+
+    /// Unlink `name` in `area` only while it still names `held`. Returns
+    /// whether it was removed.
+    pub fn unlink_if_same(&self, area: Area, name: &str, held: &File) -> Result<bool> {
+        let name = OsString::from(name);
+        fsat::unlink_if_same(self.dir(area), &name, held)
+            .with_context(|| format!("failed to delete: {}", self.shown(area, &name).display()))
+    }
+
+    /// The size of `name` in `area` when it is a regular file (inspected
+    /// without following a link); `None` otherwise.
+    pub fn regular_len(&self, area: Area, name: &str) -> Result<Option<u64>> {
+        let name = OsString::from(name);
+        let facts = fsat::entry_facts(self.dir(area), &name)
+            .with_context(|| format!("failed to inspect: {}", self.shown(area, &name).display()))?;
+        Ok(facts.filter(|f| f.kind == EntryKind::RegularFile).map(|f| f.stamp.size))
+    }
+
+    /// Replace the record `name` in `meta/` atomically (P010 C0 design 4.5
+    /// M5): a stray `<name>.migrate` (a regular file) is removed first; the
+    /// new record is created exclusively as `<name>.migrate`, written,
+    /// synced and renamed over `name`. On an error before the rename the
+    /// temporary file is removed again. The directory is not synced here.
+    pub fn replace_record(&self, name: &str, data: &[u8]) -> Result<()> {
+        let temp = format!("{name}.migrate");
+        self.remove_regular(Area::Meta, &temp)?;
+        let new = self.create(Area::Meta, &temp, data)?;
+        if let Err(e) = fsat::rename_within(&self.meta, OsStr::new(&temp), OsStr::new(name)) {
+            self.discard(&new);
+            return Err(anyhow::Error::new(e).context(format!(
+                "failed to replace vault record: {}",
+                self.shown(Area::Meta, OsStr::new(name)).display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Durable sync of the directory of `area` (`fsat::sync_dir_durable`);
+    /// an error is returned, never only logged.
+    pub fn sync_durable(&self, area: Area) -> io::Result<()> {
+        fsat::sync_dir_durable(self.dir(area))
+    }
+
+    /// Take the vault's exclusive advisory lock: `flock` on the held vault
+    /// directory; blocks until granted.
+    pub fn lock(&self) -> io::Result<VaultLock> {
+        fsat::lock_dir_exclusive(&self.vault).map(|held| VaultLock { _held: held })
     }
 
     /// Remove a file [`Self::create`] made, while its name still refers to
@@ -461,19 +587,15 @@ fn open_meta(vault: &Created, policy: &CreatePolicy<'_>) -> Result<Created> {
     }
 }
 
-/// Open `name` in `dir` for reading, as a regular file of at most `cap`
-/// bytes; `shown` names it in errors. Returns the content and the metadata
-/// of the descriptor it was read from.
-fn read_capped(dir: &Dir, name: &OsStr, shown: &Path, cap: u64) -> Result<(Vec<u8>, std::fs::Metadata)> {
+/// Open `name` in `dir` for reading with `O_NOFOLLOW | O_NONBLOCK`, as a
+/// regular file; `shown` names it in errors. `None` when it does not exist.
+fn open_checked(dir: &Dir, name: &OsStr, shown: &Path) -> Result<Option<(File, std::fs::Metadata)>> {
     let file = match fsat::open_file_nofollow(dir, name) {
         Ok(f) => f,
         Err(OpenFileError::Symlink) => {
             anyhow::bail!("vault file is a symbolic link; not followed: {}", shown.display())
         }
-        Err(OpenFileError::Missing) => {
-            return Err(anyhow::Error::new(io::Error::from(io::ErrorKind::NotFound))
-                .context(format!("vault file not found: {}", shown.display())));
-        }
+        Err(OpenFileError::Missing) => return Ok(None),
         Err(OpenFileError::Io(e)) => {
             return Err(anyhow::Error::new(e).context(format!("failed to open vault file: {}", shown.display())));
         }
@@ -484,6 +606,17 @@ fn read_capped(dir: &Dir, name: &OsStr, shown: &Path, cap: u64) -> Result<(Vec<u
     if !meta.is_file() {
         anyhow::bail!("vault file is not a regular file: {}", shown.display());
     }
+    Ok(Some((file, meta)))
+}
+
+/// Open `name` in `dir` for reading, as a regular file of at most `cap`
+/// bytes; `shown` names it in errors. Returns the content and the metadata
+/// of the descriptor it was read from.
+fn read_capped(dir: &Dir, name: &OsStr, shown: &Path, cap: u64) -> Result<(Vec<u8>, std::fs::Metadata)> {
+    let Some((file, meta)) = open_checked(dir, name, shown)? else {
+        return Err(anyhow::Error::new(io::Error::from(io::ErrorKind::NotFound))
+            .context(format!("vault file not found: {}", shown.display())));
+    };
     if meta.len() > cap {
         anyhow::bail!(
             "vault file is larger than allowed ({} bytes, at most {cap}): {}",
@@ -508,8 +641,11 @@ fn read_capped(dir: &Dir, name: &OsStr, shown: &Path, cap: u64) -> Result<(Vec<u
 /// the reader rules of design 15.4a ([`crate::key`]), every call relative to
 /// the vault descriptor. Returns the key and its owner.
 fn load_or_create_key(vault: &Dir, vault_path: &Path) -> Result<([u8; KEY_LEN], u32)> {
-    let mut key = [0u8; KEY_LEN];
-    OsRng.fill_bytes(&mut key);
+    // The 32 bytes come from the suite provider (P010 C0 design 4.2); the
+    // ladder and the reader rules are unchanged.
+    let key = prx_sd_crypto::crypto()
+        .and_then(prx_sd_crypto::Crypto::random::<KEY_LEN>)
+        .context("failed to generate the vault key")?;
     let mut io = UnixKeyIo {
         vault,
         vault_path,

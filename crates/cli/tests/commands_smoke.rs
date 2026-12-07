@@ -77,6 +77,7 @@ help_smoke_test!(help_quarantine_restore, "quarantine", "restore");
 help_smoke_test!(help_quarantine_delete, "quarantine", "delete");
 help_smoke_test!(help_quarantine_delete_all, "quarantine", "delete-all");
 help_smoke_test!(help_quarantine_stats, "quarantine", "stats");
+help_smoke_test!(help_quarantine_migrate, "quarantine", "migrate");
 
 // ── Config sub-subcommands ────────────────────────────────────────────────────
 

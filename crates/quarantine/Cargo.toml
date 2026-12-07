@@ -6,11 +6,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Decrypt-only legacy path of crypto-v1 entries (P010 C0 design 4.5);
+# removed one release after C2 ships, together with `legacy_v1.rs`.
 aes-gcm = { workspace = true }
-rand = { workspace = true }
+prx-sd-crypto = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
-sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

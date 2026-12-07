@@ -745,9 +745,11 @@ mod tests {
             quarantine_time: Utc::now(),
             sha256: String::new(),
             file_size: 1,
-            nonce: [0; 12],
+            nonce: None,
             format_version: prx_sd_quarantine::META_FORMAT_VERSION,
             source: None,
+            crypto: None,
+            migrated_from: None,
         }
     }
 

@@ -90,6 +90,38 @@ pub enum Hook {
     /// A quarantine add wrote the vault entry and is about to check the
     /// source entry again and unlink it.
     AddBeforeUnlink,
+    /// `fsat::sync_dir_durable` is about to sync a directory; an error
+    /// injected here is the sync's error.
+    BeforeDurableSync,
+    /// A vault migration step finished (P010 C0 design 4.5). An error
+    /// injected here stops the migration at that point without any cleanup,
+    /// which is how tests simulate a crash after the step.
+    Migrate(MigrateStep),
+}
+
+/// The steps of a vault migration after which [`Hook::Migrate`] runs (P010
+/// C0 design 4.5, table "Steps, per entry").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MigrateStep {
+    /// M0: the entry was classified by the recovery table.
+    Classified,
+    /// M1: the legacy ciphertext decrypted and its SHA-256 matched.
+    LegacyVerified,
+    /// M2: the new ciphertext was written and synced.
+    CiphertextWritten,
+    /// M3: the vault directory was synced durably.
+    VaultSynced,
+    /// M4: the new ciphertext, opened again by name, decrypted completely.
+    CiphertextVerified,
+    /// M5: the new record replaced the old one and `meta/` was synced.
+    RecordSwitched,
+    /// M6: the new ciphertext is still the verified file.
+    PreDeleteChecked,
+    /// M7: the legacy ciphertext was removed and the removal synced.
+    LegacyRemoved,
+    /// M8: the record was rewritten without `migrated_from`.
+    Finished,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

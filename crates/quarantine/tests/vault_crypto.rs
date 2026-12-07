@@ -1,6 +1,6 @@
 //! Cryptographic security tests for the quarantine vault.
 //!
-//! Covers: ciphertext integrity, nonce uniqueness, path traversal
+//! Covers: ciphertext integrity, entry salt uniqueness, path traversal
 //! protection, key persistence, large-file round-trip, and concurrent
 //! quarantine correctness.
 
@@ -40,9 +40,8 @@ fn write_file(dir: &Path, name: &str, contents: &[u8]) -> std::path::PathBuf {
 // Test 1 – corrupted ciphertext must be rejected
 // ---------------------------------------------------------------------------
 
-/// Flip the last byte of the `.enc` file; AES-GCM authentication tag covers
-/// the whole ciphertext, so even a single-bit change must cause decryption
-/// to fail.
+/// Flip the last byte of the `.e3` file; the AES-GCM tag of its last segment
+/// covers it, so even a single-bit change must cause decryption to fail.
 #[test]
 fn corrupted_ciphertext_is_rejected() {
     let (tmp, vault) = setup_vault();
@@ -51,7 +50,7 @@ fn corrupted_ciphertext_is_rejected() {
     let id = vault.quarantine(&path, "Test.Eicar").unwrap();
 
     // Locate the encrypted blob and corrupt its last byte.
-    let enc_path = tmp.path().join("vault").join(format!("{id}.enc"));
+    let enc_path = tmp.path().join("vault").join(format!("{id}.e3"));
     let mut raw = fs::read(&enc_path).unwrap();
     assert!(!raw.is_empty(), "encrypted file must not be empty");
     *raw.last_mut().unwrap() ^= 0xFF; // flip all bits of the last byte
@@ -68,12 +67,13 @@ fn corrupted_ciphertext_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2 – nonces are unique across calls
+// Test 2 – entry salts are unique across calls
 // ---------------------------------------------------------------------------
 
-/// Quarantine 50 distinct files and collect the AES-GCM nonce stored in
-/// each entry's metadata.  All 50 nonces must be different; nonce reuse
-/// under the same key would break confidentiality in AES-GCM.
+/// Quarantine 50 distinct files and collect the entry salt stored in each
+/// entry's metadata. The AES-GCM key and nonces of an entry are derived
+/// from its id and salt (P010 C0 design 4.2), so all 50 salts must be
+/// different, and no record carries a legacy nonce.
 #[test]
 fn nonces_are_unique_across_calls() {
     let (tmp, vault) = setup_vault();
@@ -92,18 +92,23 @@ fn nonces_are_unique_across_calls() {
         "expected {sample_count} quarantine entries"
     );
 
-    // Collect every nonce into a HashSet keyed on the raw 12 bytes.
-    let mut seen: HashSet<[u8; 12]> = HashSet::new();
+    // Collect every entry salt into a HashSet keyed on the raw 32 bytes.
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
     for (_, meta) in &entries {
-        let inserted = seen.insert(meta.nonce);
+        assert_eq!(meta.nonce, None, "a format-3 record carries no legacy nonce");
+        let salt = meta.crypto.unwrap().entry_salt;
+        let inserted = seen.insert(salt);
         assert!(
             inserted,
-            "nonce collision detected: {:?} appeared more than once",
-            meta.nonce
+            "entry salt collision detected: {salt:?} appeared more than once"
         );
     }
 
-    assert_eq!(seen.len(), sample_count, "all {sample_count} nonces must be unique");
+    assert_eq!(
+        seen.len(),
+        sample_count,
+        "all {sample_count} entry salts must be unique"
+    );
 }
 
 // ---------------------------------------------------------------------------
