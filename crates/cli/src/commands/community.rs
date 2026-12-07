@@ -32,7 +32,7 @@ fn load_config(trust: &DataDirTrust) -> Result<CommunityConfig> {
     let Some(text) = super::read_data_dir_file(trust, CONFIG_FILE).context("failed to read community.json")? else {
         return Ok(CommunityConfig::default());
     };
-    serde_json::from_str(&text).context("failed to parse community.json")
+    super::parse_data_dir_json(trust, CONFIG_FILE, &text)
 }
 
 /// `sd community status` -- display current community config and enrollment.

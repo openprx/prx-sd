@@ -136,10 +136,14 @@ pub struct ListLimits {
 impl ListLimits {
     /// The bounds of a read-only listing of a vault in a data directory
     /// that is not trusted: 10 000 names per directory, 1 000 records,
-    /// 64 KiB per record. At most about 64 MiB is read and the time is
-    /// bounded by the 20 000 names and 1 000 records, whatever the vault
-    /// holds. A record the product writes is well under 64 KiB (a path, a
-    /// threat name, a hash and a few numbers).
+    /// 64 KiB per record. At most about 64 MiB is read, whatever the vault
+    /// holds. The time is bounded too: [`Quarantine::list_limited`] reads
+    /// at most 10 000 names and 1 000 records; [`Quarantine::stats_limited`]
+    /// reads the metadata directory twice (for the records, then for the
+    /// orphan count) and the vault directory once, so at most 30 000 names,
+    /// 1 000 records and 10 000 type checks of vault entries. A record the
+    /// product writes is well under 64 KiB (a path, a threat name, a hash
+    /// and a few numbers).
     pub const UNTRUSTED: Self = Self {
         max_names: 10_000,
         max_entries: 1_000,
@@ -153,6 +157,15 @@ impl ListLimits {
         max_entries: usize::MAX,
         max_meta_len: MAX_META_LEN,
     };
+
+    /// The bounds of a listing of the vault of a data directory, from its
+    /// trust decision: [`Self::NONE`] when the data directory is trusted,
+    /// [`Self::UNTRUSTED`] otherwise. The one choice the CLI and the SDK
+    /// make (P008 batch 2b-F2, audit F-3; contract A32).
+    #[must_use]
+    pub const fn for_data_dir(trusted: bool) -> Self {
+        if trusted { Self::NONE } else { Self::UNTRUSTED }
+    }
 }
 
 /// A listing of a vault under [`ListLimits`].
