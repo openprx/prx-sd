@@ -9,6 +9,7 @@ on:
       - "**/Cargo.toml"
       - "deny.toml"
       - '.cargo/audit.toml'
+      - "tools/ci/check-advisory-scope.sh"
   pull_request:
     branches: [main, next]
     paths:
@@ -17,6 +18,7 @@ on:
       - "**/Cargo.toml"
       - "deny.toml"
       - '.cargo/audit.toml'
+      - "tools/ci/check-advisory-scope.sh"
   schedule:
     - cron: "0 6 * * 1"
 
@@ -45,6 +47,11 @@ jobs:
         run: cargo install cargo-audit --locked --version 0.23.0
       - name: cargo audit
         run: cargo audit
+      # P010 C1 (crypto design section 7, audit F2-1): the advisory ignores of
+      # the crypto provider's graph hold only while the provider is the sole
+      # path to the affected crates and only prx-sd-crypto uses it.
+      - name: Advisory-scope guard
+        run: bash tools/ci/check-advisory-scope.sh
 
   deny:
     name: License & Supply Chain

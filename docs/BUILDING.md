@@ -4,7 +4,10 @@
 
 ### Required
 
-- **Rust** 1.70+ (install via [rustup](https://rustup.rs/))
+- **Rust** 1.95+ on the stable channel (install via [rustup](https://rustup.rs/)). Nightly toolchains are not
+  supported for building `sd`: the crypto provider's `curve25519-dalek` 4.1.3 enables a faulty AVX-512 code path on
+  nightly x86_64 builds (RUSTSEC-2026-0620), which can make valid update or plugin signatures fail to verify. This
+  holds until the provider moves to `openmls_rust_crypto` 0.7.
 - **pkg-config**
 - **OpenSSL development headers** (for reqwest/TLS)
 

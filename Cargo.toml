@@ -8,6 +8,7 @@ members = [
     "crates/realtime",
     "crates/quarantine",
     "crates/safefs",
+    "crates/crypto",
     "crates/remediation",
     "crates/sandbox",
     "crates/updater",
@@ -25,7 +26,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Open-source antivirus engine with hash, YARA, and heuristic detection"
 repository = "https://github.com/openprx/prx-sd"
-rust-version = "1.88"
+rust-version = "1.95"
 
 [workspace.dependencies]
 # Async runtime
@@ -136,6 +137,7 @@ prx-sd-heuristic = { path = "crates/heuristic" }
 prx-sd-realtime = { path = "crates/realtime" }
 prx-sd-quarantine = { path = "crates/quarantine" }
 prx-sd-safefs = { path = "crates/safefs" }
+prx-sd-crypto = { path = "crates/crypto" }
 prx-sd-remediation = { path = "crates/remediation" }
 prx-sd-sandbox = { path = "crates/sandbox" }
 prx-sd-updater = { path = "crates/updater" }
