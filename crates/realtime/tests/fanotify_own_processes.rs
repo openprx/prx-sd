@@ -6,17 +6,16 @@
 //! runs in the root container:
 //! `cargo test -p prx-sd-realtime --test fanotify_own_processes -- --ignored`.
 //! Inert data only: copies of `/bin/true` and plain text files. The marks
-//! cover the whole mount of the temporary directory, and some tests deny
-//! every exec on it that the pre-pass does not allow; point `TMPDIR` at a
-//! mount of its own (a tmpfs). The tests share that mount, so each one takes
-//! a process-wide lock for its whole run.
+//! cover the whole mount of the temporary directory, which may be the root
+//! mount (a tmpfs of its own keeps the other events out). The tests share
+//! that mount, so each one takes a process-wide lock for its whole run.
 //!
 //! The test process is the service here: its own events are answered by
 //! pre-pass rule 1, so every exec and write under test comes from a child.
 //! Hardened mode (`realtime.fail_closed_exec`) and the worker pool arrive
-//! with batches L2 and R2; a hash checker that denies every exec stands in
-//! for hardened mode with zero workers ready (every exec the service cannot
-//! judge is denied), and the tests publish child PIDs themselves.
+//! with batches L2 and R2; [`deny_test_programs`] stands in for hardened
+//! mode with zero workers ready, and the tests publish child PIDs
+//! themselves.
 
 #![cfg(all(target_os = "linux", feature = "test-hooks"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -49,9 +48,20 @@ fn exec_copy(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
-/// Every exec the pre-pass does not allow is denied.
-fn deny_all() -> HashChecker {
-    Arc::new(|_: &[u8]| true)
+/// Hardened mode with zero workers ready, for the programs under test.
+///
+/// Every exec of a program with the content of `/bin/true` (every program
+/// the tests start is a copy of it) that the pre-pass does not allow is
+/// denied. It matches the content instead of denying every exec so that the
+/// result does not depend on the mount layout: when `TMPDIR` is on the root
+/// mount, the exec of the ELF interpreter (`ld-linux`, opened with
+/// `FMODE_EXEC` for every dynamically linked program) is on the marked
+/// mount too, and denying it would deny the recorded `sd` binary as well.
+/// How real hardened mode treats that interpreter is for batch L2.
+fn deny_test_programs() -> HashChecker {
+    use sha2::{Digest as _, Sha256};
+    let digest: [u8; 32] = Sha256::digest(std::fs::read("/bin/true").unwrap()).into();
+    Arc::new(move |hash: &[u8]| hash == digest)
 }
 
 /// Every exec is allowed by the hash check.
@@ -126,7 +136,7 @@ async fn worker_exec_allowed_by_self_binary_identity() {
     let dir = tempfile::tempdir().unwrap();
     let sd = exec_copy(dir.path(), "sd");
     let other = exec_copy(dir.path(), "other");
-    let mut monitor = FanotifyMonitor::with_hash_checker(4096, deny_all());
+    let mut monitor = FanotifyMonitor::with_hash_checker(4096, deny_test_programs());
     monitor
         .set_self_binary(SelfBinary::from_file(File::open(&sd).unwrap()).unwrap())
         .unwrap();
@@ -151,7 +161,7 @@ async fn hardened_mode_respawns_workers_with_zero_ready() {
     let dir = tempfile::tempdir().unwrap();
     let sd = exec_copy(dir.path(), "sd");
     let other = exec_copy(dir.path(), "other");
-    let mut monitor = FanotifyMonitor::with_hash_checker(4096, deny_all());
+    let mut monitor = FanotifyMonitor::with_hash_checker(4096, deny_test_programs());
     monitor
         .set_self_binary(SelfBinary::from_file(File::open(&sd).unwrap()).unwrap())
         .unwrap();
@@ -198,7 +208,7 @@ async fn worker_respawn_after_binary_upgrade_in_hardened_mode() {
     let dir = tempfile::tempdir().unwrap();
     let sd = exec_copy(dir.path(), "sd");
     let held = File::open(&sd).unwrap();
-    let mut monitor = FanotifyMonitor::with_hash_checker(4096, deny_all());
+    let mut monitor = FanotifyMonitor::with_hash_checker(4096, deny_test_programs());
     monitor
         .set_self_binary(SelfBinary::from_file(held.try_clone().unwrap()).unwrap())
         .unwrap();
