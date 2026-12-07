@@ -388,7 +388,7 @@ pub(crate) fn audit_log_content_ok(data: &[u8]) -> bool {
 /// birth time, or its change time where the platform reports no birth
 /// time) for a process with effective uid `euid`. A time in the future is
 /// not fresh.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn staging_dir_ok(owner: u32, euid: u32, age: Option<std::time::Duration>) -> bool {
     owner == euid && age.is_some_and(|age| age < STAGING_MAX_AGE)
 }
