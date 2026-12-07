@@ -456,7 +456,12 @@ impl Item {
         if let Some(reason) = &self.reason {
             // No space before a full-width parenthesis.
             let shown = msg::common_hint_reason(&p.text(reason).0);
-            let full_width = p.text(&shown).0.as_plain_string().starts_with('\u{ff08}');
+            let full_width = p
+                .text(&shown)
+                .0
+                .segments()
+                .first()
+                .is_some_and(|s| s.text().starts_with('\u{ff08}'));
             runs.push(Run::Pad(usize::from(!full_width), raised));
             runs.push(p.run(&shown, Token::TextDim));
         }

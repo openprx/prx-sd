@@ -109,5 +109,5 @@ pub fn error_block(p: &Painter<'_>, parts: &[Msg], w: usize) -> Vec<Painted> {
 /// Cells between a label and its value: one, none after a full-width colon
 /// (Chinese writes no space there).
 pub fn label_gap(label: &SafeText) -> usize {
-    usize::from(!label.as_plain_string().ends_with('\u{ff1a}'))
+    usize::from(!label.segments().last().is_some_and(|s| s.text().ends_with('\u{ff1a}')))
 }

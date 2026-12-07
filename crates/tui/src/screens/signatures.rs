@@ -385,7 +385,7 @@ pub fn update_unavailable(app: &App) -> Option<Msg> {
     update_blocked(app)
 }
 
-pub fn cancel_unavailable(app: &App) -> Option<Msg> {
+pub const fn cancel_unavailable(app: &App) -> Option<Msg> {
     if app.signatures.update.cancellable() {
         None
     } else if matches!(app.signatures.update, Update::Installing { .. }) {
@@ -1609,7 +1609,7 @@ pub mod tests {
                 &[],
             ))))));
             let shown = render_text(&legacy, 80, 24);
-            insta::assert_snapshot!(format!("signatures_legacy_footer_{name}_80x24"), shown.clone());
+            insta::assert_snapshot!(format!("signatures_legacy_footer_{name}_80x24"), shown.as_str());
             let reason = catalog.plain(locale, &m::palette_reason_legacy_server());
             let footer: String = shown
                 .lines()

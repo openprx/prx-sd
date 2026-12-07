@@ -422,7 +422,7 @@ fn draw(
             lines.extend(paras.iter().flat_map(|para| &para.lines).map(|l| text_line(l, None)));
         }
         _ => {
-            let rest: Vec<&SafeText> = paras
+            let others: Vec<&SafeText> = paras
                 .iter()
                 .filter(|para| para.rank.is_none())
                 .flat_map(|para| &para.lines)
@@ -430,17 +430,19 @@ fn draw(
             let mut ranked: Vec<&Para> = paras.iter().filter(|para| para.rank.is_some()).collect();
             let kept_in_order: Vec<&SafeText> = ranked.iter().flat_map(|para| &para.lines).collect();
             ranked.sort_by_key(|para| para.rank);
-            let kept_by_rank: Vec<&SafeText> = ranked.iter().flat_map(|para| &para.lines).collect();
             let room = max_inner.saturating_sub(has_input + 1 + hint_lines.len()).max(1);
             // The kept lines stay below a scrolling window of the others;
             // when they alone fill the room, they come first, the most
             // important first, and scroll with the rest.
-            let (pinned, scrolled): (Vec<&SafeText>, Vec<&SafeText>) = if kept_in_order.len() < room && !rest.is_empty()
-            {
-                (kept_in_order, rest)
-            } else {
-                (Vec::new(), kept_by_rank.into_iter().chain(rest).collect())
-            };
+            let (pinned, scrolled): (Vec<&SafeText>, Vec<&SafeText>) =
+                if kept_in_order.len() < room && !others.is_empty() {
+                    (kept_in_order, others)
+                } else {
+                    (
+                        Vec::new(),
+                        ranked.iter().flat_map(|para| &para.lines).chain(others).collect(),
+                    )
+                };
             let window = room.saturating_sub(pinned.len()).max(1);
             let max = scrolled.len().saturating_sub(window);
             let offset = scroll.0.min(max);

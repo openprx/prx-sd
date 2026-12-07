@@ -1911,11 +1911,11 @@ pub mod tests {
         let app = finished_app(Locale::En, false);
         assert!(!app.scan.errors.is_empty(), "the fixture has an error");
         let shown = render_text(&app, 80, 24);
-        let footer: Vec<&str> = shown
+        let listed = shown
             .lines()
             .skip_while(|row| !row.starts_with('\u{2514}'))
             .flat_map(str::split_whitespace)
-            .collect();
-        assert!(footer.contains(&keys::ERRORS), "{shown}");
+            .any(|token| token == keys::ERRORS);
+        assert!(listed, "{shown}");
     }
 }
