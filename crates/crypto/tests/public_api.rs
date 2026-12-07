@@ -53,13 +53,9 @@ fn key() -> SigningKey {
 fn labeled_signature_roundtrip() {
     let signer = key();
     let public = signer.public_key();
+    let large = vec![0u8; 70_000];
     for label in ALL_LABELS {
-        for content in [
-            &b""[..],
-            b"x",
-            b"{\"format\":\"prx-sd-manifest/1\"}",
-            &[0u8; 70_000][..],
-        ] {
+        for content in [&b""[..], b"x", b"{\"format\":\"prx-sd-manifest/1\"}", large.as_slice()] {
             let sig = c().sign_labeled(&signer, label, content).unwrap();
             c().verify_labeled(&public, label, content, &sig).unwrap();
             let round = Signature::from_slice(sig.as_bytes()).unwrap();

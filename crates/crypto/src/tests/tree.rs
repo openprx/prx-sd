@@ -383,8 +383,11 @@ fn content_record_encodes_u64_max() {
          1111111111111111111111111111111111111111111111111111111111111111"
     );
     assert_eq!(CHUNK_SIZE, 1_048_576);
-    let mut input = vec![0x1cu8];
-    input.extend_from_slice(b"PRX-SD 1.0 index");
+    // V("PRX-SD 1.0 index"): a one-byte varint length (16 = 0x10), then the label.
+    let label = b"PRX-SD 1.0 index";
+    let mut input = vec![u8::try_from(label.len()).unwrap()];
+    assert_eq!(input, [0x10]);
+    input.extend_from_slice(label);
     input.push(44);
     input.extend_from_slice(&digest.record());
     assert_eq!(

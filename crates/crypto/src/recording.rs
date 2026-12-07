@@ -184,8 +184,8 @@ impl OpenMlsCrypto for Recording {
         aad: &[u8],
         ptxt: &[u8],
     ) -> Result<HpkeCiphertext, CryptoError> {
-        let (kem, kdf, aead) = hpke_parts(&config);
-        self.record(Call::HpkeSeal(kem, kdf, aead));
+        let (kem, kdf, aead_id) = hpke_parts(&config);
+        self.record(Call::HpkeSeal(kem, kdf, aead_id));
         self.inner.hpke_seal(config, pk_r, info, aad, ptxt)
     }
 
@@ -197,8 +197,8 @@ impl OpenMlsCrypto for Recording {
         info: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        let (kem, kdf, aead) = hpke_parts(&config);
-        self.record(Call::HpkeOpen(kem, kdf, aead));
+        let (kem, kdf, aead_id) = hpke_parts(&config);
+        self.record(Call::HpkeOpen(kem, kdf, aead_id));
         self.inner.hpke_open(config, input, sk_r, info, aad)
     }
 
