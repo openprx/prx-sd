@@ -69,6 +69,12 @@ pub enum Refusal {
     /// restored and an empty directory may be left; `path` is the directory
     /// (contract A14).
     OwnershipNotApplied,
+    /// The data directory is not trusted for this user (another user can
+    /// change it, see `prx_sd_core::DataDirTrust`), and the operation would
+    /// write into it, download what it names, change the hosts file from
+    /// what it holds, or act on lists another user could have planted; `path`
+    /// is the data directory (P008 batch 2b-F2).
+    DataDirNotTrusted,
 }
 
 /// Why a symbolic link was not followed (contract A14).
@@ -214,6 +220,7 @@ impl fmt::Display for Refusal {
                 DataDirCause::HardLinked => "running as root, a signature database file has other hard links",
             },
             Self::OwnershipNotApplied => "the file system did not apply the owner or mode",
+            Self::DataDirNotTrusted => "the data directory is not trusted for this user",
         })
     }
 }
@@ -549,6 +556,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Refusal::UntrustedVault).unwrap(),
             "untrusted_vault"
+        );
+        assert_eq!(
+            serde_json::to_value(Refusal::DataDirNotTrusted).unwrap(),
+            "data_dir_not_trusted"
         );
         assert_eq!(
             serde_json::to_value(Operation::ModifyHostsFile).unwrap(),

@@ -2,7 +2,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 
 mod commands;
@@ -629,7 +629,10 @@ async fn main() -> Result<()> {
         Commands::Status => commands::status::run(&data_dir),
         Commands::SelfUpdate { check_only } => commands::self_update::run(check_only, &data_dir).await,
         Commands::InstallIntegration => commands::integration::run(&data_dir),
-        Commands::Adblock { action } => match action {
+        // The adblock commands download lists with a blocking HTTP client,
+        // which must neither run nor be dropped on the async runtime's
+        // threads: the whole command runs on a blocking thread.
+        Commands::Adblock { action } => tokio::task::spawn_blocking(move || match action {
             AdblockAction::Enable => commands::adblock::run_enable(&data_dir),
             AdblockAction::Disable => commands::adblock::run_disable(&data_dir),
             AdblockAction::Sync => commands::adblock::run_sync(&data_dir),
@@ -638,7 +641,9 @@ async fn main() -> Result<()> {
             AdblockAction::Log { count } => commands::adblock::run_log(&data_dir, count),
             AdblockAction::Add { name, url, category } => commands::adblock::run_add(&name, &url, &category, &data_dir),
             AdblockAction::Remove { name } => commands::adblock::run_remove(&name, &data_dir),
-        },
+        })
+        .await
+        .context("the adblock command stopped unexpectedly")?,
         Commands::Community { action } => match action {
             CommunityAction::Status => commands::community::run_status(&data_dir),
             CommunityAction::Enroll => commands::community::run_enroll(&data_dir).await,

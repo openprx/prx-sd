@@ -198,6 +198,127 @@ impl DataDirTrust {
     }
 }
 
+/// Largest file [`DataDirTrust::read_file`] reads from a data directory that
+/// is not trusted.
+pub const UNTRUSTED_READ_CAP: u64 = 4 * 1024 * 1024;
+
+impl DataDirTrust {
+    /// Open `name` in the judged directory for reading; `None` when it does
+    /// not exist. `name` is a file of the data directory or of one of its
+    /// subdirectories, with `/` between the components (for example
+    /// `adblock/blocked_log.jsonl`).
+    ///
+    /// A trusted directory is opened by path, as the scan commands read
+    /// `config.json`. A directory that is not trusted can be changed by
+    /// another user while it is read, so on Unix it is walked with
+    /// descriptors down to the directory holding the file (no link is
+    /// followed in a directory another user can change), the file is opened
+    /// without following a link and without blocking, and only a regular
+    /// file is returned (P008 batch 2b-F, audit R2-2; batch 2b-F2, FU-2).
+    pub fn open_file(&self, name: &str) -> io::Result<Option<std::fs::File>> {
+        let Some(work) = self.work_dir() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the data directory cannot be resolved",
+            ));
+        };
+        let opened = if self.is_trusted() {
+            std::fs::File::open(work.join(name))
+        } else {
+            let (subdir, file) = name.rsplit_once('/').unwrap_or(("", name));
+            let dir = if subdir.is_empty() {
+                work.to_path_buf()
+            } else {
+                work.join(subdir)
+            };
+            open_untrusted(&dir, std::ffi::OsStr::new(file)).and_then(|f| {
+                if f.metadata()?.is_file() {
+                    Ok(f)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"))
+                }
+            })
+        };
+        match opened {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The text of `name` in the judged directory, for a command that shows
+    /// or edits it; `None` when it does not exist. Opened as
+    /// [`Self::open_file`] opens it; in a directory that is not trusted only
+    /// a file of at most [`UNTRUSTED_READ_CAP`] bytes is read.
+    pub fn read_file(&self, name: &str) -> io::Result<Option<String>> {
+        use std::io::Read as _;
+        let Some(file) = self.open_file(name)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        if self.is_trusted() {
+            let mut file = file;
+            file.read_to_end(&mut bytes)?;
+        } else {
+            file.take(UNTRUSTED_READ_CAP + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > UNTRUSTED_READ_CAP {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "larger than 4 MiB; not read",
+                ));
+            }
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+/// Open `name` in `dir`, a directory another user can change (see
+/// [`DataDirTrust::open_file`]).
+#[cfg(unix)]
+fn open_untrusted(dir: &Path, name: &std::ffi::OsStr) -> io::Result<std::fs::File> {
+    use prx_sd_safefs::fsat;
+
+    let walked = fsat::walk(dir, fsat::effective_uid()).map_err(|e| io::Error::other(e.to_string()))?;
+    if !walked.missing.is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    fsat::open_file_nofollow(&walked.deepest, name).map_err(|e| match e {
+        fsat::OpenFileError::Missing => io::ErrorKind::NotFound.into(),
+        fsat::OpenFileError::Symlink => io::Error::other("a symbolic link; not followed"),
+        fsat::OpenFileError::Io(e) => e,
+    })
+}
+
+/// Open `name` in `dir`, a directory another user can change (see
+/// [`DataDirTrust::open_file`]): a link at the name is not followed.
+#[cfg(windows)]
+fn open_untrusted(dir: &Path, name: &std::ffi::OsStr) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`: open a link or junction itself,
+    /// never its target.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // The check is made on the handle that is read (audit FU-5).
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir.join(name))?;
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(io::Error::other("a symbolic link; not followed"));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_untrusted(dir: &Path, name: &std::ffi::OsStr) -> io::Result<std::fs::File> {
+    let path = dir.join(name);
+    if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        return Err(io::Error::other("a symbolic link; not followed"));
+    }
+    std::fs::File::open(path)
+}
+
 /// The refusal of automatic actions for an untrusted data directory (design
 /// 5.5). Control characters in the path are shown as escapes.
 pub fn untrusted_data_dir_message(dir: &Path) -> String {
