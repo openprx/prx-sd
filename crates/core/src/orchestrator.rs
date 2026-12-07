@@ -66,6 +66,9 @@ struct Collected {
     /// The largest `Buffer` limit an engine was skipped or stopped at for
     /// size, if any.
     size_limit: Option<u64>,
+    /// The largest size an engine saw when it stopped for size: more than
+    /// the size at open when the file grew while it was read.
+    size_seen: u64,
 }
 
 impl Orchestrator {
@@ -107,7 +110,10 @@ impl Orchestrator {
 
         if let Some(limit) = collected.size_limit {
             collected.incompletes.push(Incomplete::Object {
-                limit: Limit::Size { size, limit },
+                limit: Limit::Size {
+                    size: size.max(collected.size_seen),
+                    limit,
+                },
             });
         }
         let mut identity = obj.identity().clone();
@@ -217,10 +223,11 @@ fn run_one(detector: &dyn Detector, obj: &ScanObject, size: u64, collected: &mut
     );
     // Skipped for size, or cut short by growth past the limit.
     if let RunStatus::Incomplete {
-        limit: Limit::Size { limit, .. },
+        limit: Limit::Size { size: seen, limit },
     } = &outcome.status
     {
         collected.size_limit = collected.size_limit.max(Some(*limit));
+        collected.size_seen = collected.size_seen.max(*seen);
     }
     collected.runs.push(EngineRun::new(
         id.clone(),

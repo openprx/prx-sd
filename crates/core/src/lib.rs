@@ -48,6 +48,8 @@ pub use engine::ScanEngine;
 pub use exclusions::{ExclusionOffReason, ExclusionState};
 pub use magic::{FileType, detect_magic};
 pub use orchestrator::{Orchestrator, ScanOptions};
+// The types the engine and object incomplete entries carry.
+pub use prx_sd_engine::{EngineId, Limit};
 pub use prx_sd_safefs::FileStamp;
 pub use prx_sd_signatures::yara::RuleTier;
 pub use result::{

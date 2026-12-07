@@ -744,11 +744,26 @@ impl ScanResult {
 
     /// What this result may be acted on and audited as (design 4.7, audit
     /// MF-2): its own verdict, detection type and threat name, unless a
-    /// detection is a self-match ([`Detection::self_match`]); then those of
-    /// the strongest detection that is not one, so an independent detection
+    /// detection is a self-match ([`Detection::self_match`]) or the verdict
+    /// comes only from the incomplete-scan marker; then those of the
+    /// strongest detection that is neither, so an independent detection
     /// keeps its full weight and the capped one never counts.
+    ///
+    /// An incomplete scan is reported, never remediated (P008 audit N7,
+    /// extended to every incomplete entry in P010 E1): the marker
+    /// ([`LevelSource::ScanLimit`]) never counts, so a result that is
+    /// Suspicious only because the scan stopped or an engine failed gives a
+    /// Clean basis, whatever the remediation policy does on Suspicious. A
+    /// real detection beside it keeps its full weight.
     pub fn action_basis(&self) -> ActionBasis<'_> {
-        if !self.signature_source {
+        let is_marker = |d: &Detection| d.level_source == LevelSource::ScanLimit;
+        // The verdict stands on its own unless only the marker carries it.
+        let own_verdict_stands = !self.detections.iter().any(is_marker)
+            || self
+                .detections
+                .iter()
+                .any(|d| !is_marker(d) && !d.self_match && d.severity.verdict() == self.threat_level);
+        if !self.signature_source && own_verdict_stands {
             return ActionBasis {
                 level: self.threat_level,
                 detection_type: self.detection_type.clone(),
@@ -758,7 +773,7 @@ impl ScanResult {
         let strongest = self
             .detections
             .iter()
-            .filter(|d| !d.self_match && d.severity.verdict() != ThreatLevel::Clean)
+            .filter(|d| !d.self_match && !is_marker(d) && d.severity.verdict() != ThreatLevel::Clean)
             .reduce(|best, d| if d.severity > best.severity { d } else { best });
         ActionBasis {
             level: strongest.map_or(ThreatLevel::Clean, |d| d.severity.verdict()),
@@ -1211,6 +1226,70 @@ mod tests {
         // New layers and level sources have snake_case or variant names.
         assert_eq!(serde_json::to_value(DetectionType::Limit).expect("json"), "Limit");
         assert_eq!(serde_json::to_value(LevelSource::MlScore).expect("json"), "ml_score");
+    }
+
+    #[test]
+    fn action_basis_ignores_the_incomplete_marker() {
+        let hash = EngineId::new("hash").expect("id");
+        let failed = Incomplete::Engine {
+            engine: hash.clone(),
+            limit: Limit::EngineUnavailable { engine: hash },
+        };
+        let clean_basis = ActionBasis {
+            level: ThreatLevel::Clean,
+            detection_type: None,
+            threat_name: None,
+        };
+        // Incomplete only (an engine failure, a time limit, both, beside an
+        // info observation): reported as Suspicious, never acted on.
+        for entries in [
+            vec![failed.clone()],
+            vec![disk_timeout()],
+            vec![failed.clone(), disk_timeout()],
+        ] {
+            let mut r = ScanResult::clean("/c", 0).with_detection(Detection::new(
+                DetectionType::YaraRule,
+                Severity::Info,
+                LevelSource::RuleSeverity,
+                "Info_Rule",
+            ));
+            r.mark_incomplete(entries);
+            assert_eq!(r.threat_level, ThreatLevel::Suspicious);
+            assert_eq!(r.action_basis(), clean_basis, "{r:?}");
+            assert!(!r.permits_automatic_action());
+        }
+        // A real Suspicious detection beside the marker keeps its weight.
+        let mut r = ScanResult::detected(
+            "/s",
+            ThreatLevel::Suspicious,
+            DetectionType::YaraRule,
+            "Low_Rule",
+            vec![],
+            0,
+        )
+        .with_detection(Detection::new(
+            DetectionType::YaraRule,
+            Severity::Low,
+            LevelSource::RuleSeverity,
+            "Low_Rule",
+        ));
+        r.mark_incomplete(vec![failed.clone()]);
+        assert_eq!(
+            r.action_basis(),
+            ActionBasis {
+                level: ThreatLevel::Suspicious,
+                detection_type: Some(DetectionType::YaraRule),
+                threat_name: Some("Low_Rule"),
+            }
+        );
+        // And a Malicious one still permits the automatic action.
+        let mut r =
+            ScanResult::detected("/m", ThreatLevel::Malicious, DetectionType::Hash, "Bad", vec![], 0).with_detection(
+                Detection::new(DetectionType::Hash, Severity::High, LevelSource::HashMatch, "Bad"),
+            );
+        r.mark_incomplete(vec![failed]);
+        assert_eq!(r.action_basis().level, ThreatLevel::Malicious);
+        assert!(r.permits_automatic_action());
     }
 
     #[test]

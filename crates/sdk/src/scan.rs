@@ -201,8 +201,9 @@ pub struct Finding {
 /// files that were read. Skipped files are not part of `scanned`; they are
 /// counted by reason (contract P008-A15, A23): product data under a default
 /// exclusion, files matching `exclude_paths`, files over `max_file_size`.
-/// `incomplete` counts the scanned files whose YARA scan stopped at a time
-/// limit or failed (contract P008-A17, A23); each of them is also counted in
+/// `incomplete` counts the scanned files whose scan did not cover
+/// everything: a time limit, the size limit, or an engine that failed
+/// (contract P008-A17, A23; P010 E1); each of them is also counted in
 /// `suspicious` or `malicious`, never in `clean`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]

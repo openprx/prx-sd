@@ -134,8 +134,8 @@ fn print_summary(results: &[MemScanResult], skipped_own_process: usize, elapsed_
     } else {
         println!("  Malicious:         {malicious}");
     }
-    let (time_limit, error) = crate::output::incomplete_counts(results.iter().map(|r| r.incomplete.as_slice()));
-    for line in crate::output::incomplete_lines(time_limit, error) {
+    let counts = crate::output::incomplete_counts(results.iter().map(|r| r.incomplete.as_slice()));
+    for line in crate::output::incomplete_lines(&counts) {
         println!("  {line}");
     }
     if skipped_own_process > 0 {

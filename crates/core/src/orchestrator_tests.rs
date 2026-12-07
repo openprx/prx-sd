@@ -236,6 +236,44 @@ fn oversized_object_is_incomplete_size_never_clean() {
 }
 
 #[test]
+fn object_grown_past_the_limit_while_read_is_incomplete_size() {
+    // Audit M1: 4 bytes when opened, 20 when the engines read it.
+    let (dir, engine) = engine_with(|c| c.with_max_file_size(10));
+    let path = dir.path().join("growing.txt");
+    std::fs::write(&path, b"tiny").expect("write");
+    let file = std::fs::File::open(&path).expect("open");
+    let mut obj = ScanObject::from_file(file, path.clone()).expect("object");
+    assert_eq!(obj.identity().size, 4);
+    std::fs::write(&path, b"grown to twenty byte").expect("grow");
+
+    let r = engine.orchestrator.scan(&mut obj, ScanOptions::default());
+    assert_eq!(r.threat_level, ThreatLevel::Suspicious, "{r:#?}");
+    assert_eq!(r.threat_name.as_deref(), Some("Scan.Incomplete.Size"));
+    // The buffer read stops at the limit plus one byte.
+    let seen = Limit::Size { size: 11, limit: 10 };
+    assert!(
+        r.incomplete.contains(&Incomplete::Object { limit: seen.clone() }),
+        "{:#?}",
+        r.incomplete
+    );
+    assert!(
+        r.details
+            .iter()
+            .any(|d| d == "scan incomplete: object of 11 bytes is larger than the limit of 10 bytes"),
+        "{:#?}",
+        r.details
+    );
+    for id in ["yara-x", "heuristic"] {
+        let run = run_of(&r, id);
+        assert_eq!(run.status, RunStatus::Incomplete { limit: seen.clone() }, "{id}");
+        assert_eq!(run.outcome, OutcomeKind::Findings, "{id} ran and stopped");
+    }
+    assert_eq!(run_of(&r, "hash").status, RunStatus::Complete);
+    assert_eq!(r.file_stamp, None, "a file that changed records no identity");
+    assert!(!r.permits_automatic_action());
+}
+
+#[test]
 fn oversized_known_bad_object_is_malicious() {
     let (_dir, engine) = engine_with(|c| c.with_max_file_size(10));
     let data = b"this known-bad content is longer than ten bytes";

@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+
 use colored::Colorize;
-use prx_sd_core::{ExclusionArea, ExclusionState, Incomplete, ScanResult, Severity, SkipReason, ThreatLevel, WalkPlan};
+use prx_sd_core::{
+    ExclusionArea, ExclusionState, Incomplete, Limit, ScanResult, Severity, SkipReason, ThreatLevel, WalkPlan,
+};
 use serde::Serialize;
 
 /// Print a single scan result to stdout with optional ANSI colour.
@@ -60,15 +64,13 @@ pub struct ScanTotals {
     pub skipped_default_exclusion: usize,
     pub skipped_user_exclusion: usize,
     pub skipped_too_large: usize,
-    /// Scanned files whose YARA scan did not finish (design 7.3); each is
-    /// also counted in `suspicious` or `malicious`.
+    /// Scanned files whose scan did not cover everything (a time limit, the
+    /// size limit, an engine that failed; design 7.3, P010 E1); each is also
+    /// counted in `suspicious` or `malicious`.
     pub incomplete: usize,
-    /// Of those, the files with a time limit reached.
+    /// Those files by reason ([`IncompleteReason::of`]).
     #[serde(skip)]
-    pub incomplete_time_limit: usize,
-    /// Of those, the files whose YARA scan only failed.
-    #[serde(skip)]
-    pub incomplete_error: usize,
+    pub incomplete_by_reason: BTreeMap<IncompleteReason, usize>,
     /// Masked re-scans run by the self-match check (design 15.1).
     pub self_match_rescans: u64,
     /// Wall-clock time of those re-scans, in milliseconds.
@@ -76,31 +78,78 @@ pub struct ScanTotals {
     pub exclusions: ExclusionState,
 }
 
-/// The files among `entries` (one slice per file) with a time limit
-/// reached, and those whose YARA scan only failed.
-pub fn incomplete_counts<'a>(entries: impl Iterator<Item = &'a [Incomplete]>) -> (usize, usize) {
-    let mut counts = (0, 0);
-    for e in entries.filter(|e| !e.is_empty()) {
-        if e.iter().any(Incomplete::is_time_limit) {
-            counts.0 += 1;
-        } else {
-            counts.1 += 1;
+/// Why one file's scan is incomplete, as the summary counts it. The order
+/// is the order of the summary lines and the precedence when a file has
+/// several entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IncompleteReason {
+    /// A YARA tier, the memory scan budget, or an engine hit a time limit.
+    TimeLimit,
+    /// The file is (or grew) larger than an engine accepts.
+    SizeLimit,
+    /// The hash lookup failed (the signature database could not be read).
+    HashDatabase,
+    /// Another engine failed or was not available.
+    EngineUnavailable,
+    /// A YARA rule tier failed.
+    YaraError,
+    /// Any other limit (input, memory, nesting, the file changed, ...).
+    OtherLimit,
+}
+
+impl IncompleteReason {
+    /// The reason of one entry.
+    fn of_entry(entry: &Incomplete) -> Self {
+        if entry.is_time_limit() {
+            return Self::TimeLimit;
         }
+        match entry {
+            Incomplete::YaraError { .. } => Self::YaraError,
+            Incomplete::Engine { limit, .. } | Incomplete::Object { limit } => match limit {
+                Limit::Size { .. } => Self::SizeLimit,
+                Limit::EngineUnavailable { engine } if engine.as_str() == "hash" => Self::HashDatabase,
+                Limit::EngineUnavailable { .. } => Self::EngineUnavailable,
+                _ => Self::OtherLimit,
+            },
+            _ => Self::OtherLimit,
+        }
+    }
+
+    /// The reason a file with `entries` is counted under: the first in
+    /// summary order among its entries; `None` when it is complete.
+    pub fn of(entries: &[Incomplete]) -> Option<Self> {
+        entries.iter().map(Self::of_entry).min()
+    }
+
+    /// The words in the summary line `Incomplete (<label>): N`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TimeLimit => "time limit",
+            Self::SizeLimit => "size limit",
+            Self::HashDatabase => "hash database",
+            Self::EngineUnavailable => "engine unavailable",
+            Self::YaraError => "YARA error",
+            Self::OtherLimit => "other limit",
+        }
+    }
+}
+
+/// The incomplete files among `entries` (one slice per file), by reason.
+pub fn incomplete_counts<'a>(entries: impl Iterator<Item = &'a [Incomplete]>) -> BTreeMap<IncompleteReason, usize> {
+    let mut counts = BTreeMap::new();
+    for reason in entries.filter_map(IncompleteReason::of) {
+        *counts.entry(reason).or_insert(0) += 1;
     }
     counts
 }
 
-/// The summary lines for incomplete files (design 7.3), each only when it
-/// is not zero.
-pub fn incomplete_lines(time_limit: usize, error: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    if time_limit > 0 {
-        lines.push(format!("Incomplete (time limit): {time_limit}"));
-    }
-    if error > 0 {
-        lines.push(format!("Incomplete (YARA error): {error}"));
-    }
-    lines
+/// The summary lines for incomplete files (design 7.3), one per reason that
+/// has files, in reason order; none when every file is complete.
+pub fn incomplete_lines(counts: &BTreeMap<IncompleteReason, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(reason, n)| format!("Incomplete ({}): {n}", reason.label()))
+        .collect()
 }
 
 impl ScanTotals {
@@ -118,21 +167,18 @@ impl ScanTotals {
             skipped_user_exclusion: plan.skipped_user_exclusion,
             skipped_too_large: plan.skipped_too_large,
             incomplete: 0,
-            incomplete_time_limit: 0,
-            incomplete_error: 0,
+            incomplete_by_reason: BTreeMap::new(),
             self_match_rescans: 0,
             self_match_rescan_ms: 0,
             exclusions,
         };
-        let (time_limit, error) = incomplete_counts(
+        totals.incomplete_by_reason = incomplete_counts(
             results
                 .iter()
                 .filter(|r| r.skipped.is_none())
                 .map(|r| r.incomplete.as_slice()),
         );
-        totals.incomplete_time_limit = time_limit;
-        totals.incomplete_error = error;
-        totals.incomplete = time_limit + error;
+        totals.incomplete = totals.incomplete_by_reason.values().sum();
         for r in results {
             totals.self_match_rescans += u64::from(r.self_match_rescans);
             totals.self_match_rescan_ms = totals.self_match_rescan_ms.saturating_add(r.self_match_rescan_ms);
@@ -157,7 +203,7 @@ impl ScanTotals {
     /// exclusion state, each only when it has something to say (design 4.9,
     /// 7.3).
     pub fn skip_lines(&self) -> Vec<String> {
-        let mut lines = incomplete_lines(self.incomplete_time_limit, self.incomplete_error);
+        let mut lines = incomplete_lines(&self.incomplete_by_reason);
         for (label, n) in [
             ("Skipped (default exclusions)", self.skipped_default_exclusion),
             ("Skipped (excluded)", self.skipped_user_exclusion),
@@ -533,7 +579,55 @@ mod tests {
         let json = serde_json::to_value(&totals).unwrap();
         assert_eq!(json["incomplete"], 3);
         assert_eq!(json["self_match_rescan_ms"], 7);
-        assert!(json.get("incomplete_time_limit").is_none());
+        assert!(json.get("incomplete_by_reason").is_none());
+    }
+
+    #[test]
+    fn incomplete_files_are_counted_by_their_real_reason() {
+        use prx_sd_core::{EngineId, Limit, RuleTier};
+        let id = |s: &str| EngineId::new(s).unwrap();
+        let unavailable = |s: &str| Incomplete::Engine {
+            engine: id(s),
+            limit: Limit::EngineUnavailable { engine: id(s) },
+        };
+        let size = Limit::Size { size: 20, limit: 10 };
+        let files: Vec<Vec<Incomplete>> = vec![
+            vec![],
+            vec![unavailable("hash")],
+            vec![unavailable("heuristic")],
+            vec![
+                Incomplete::Engine {
+                    engine: id("yara-x"),
+                    limit: size.clone(),
+                },
+                Incomplete::Object { limit: size },
+            ],
+            vec![Incomplete::YaraError { tier: RuleTier::Disk }],
+            vec![Incomplete::Object {
+                limit: Limit::SourceChanged,
+            }],
+            // A time limit takes precedence over any other entry.
+            vec![
+                unavailable("hash"),
+                Incomplete::Engine {
+                    engine: id("heuristic"),
+                    limit: Limit::Time { limit_ms: 5000 },
+                },
+            ],
+        ];
+        let counts = incomplete_counts(files.iter().map(Vec::as_slice));
+        assert_eq!(counts.values().sum::<usize>(), 6);
+        assert_eq!(
+            incomplete_lines(&counts),
+            [
+                "Incomplete (time limit): 1",
+                "Incomplete (size limit): 1",
+                "Incomplete (hash database): 1",
+                "Incomplete (engine unavailable): 1",
+                "Incomplete (YARA error): 1",
+                "Incomplete (other limit): 1",
+            ]
+        );
     }
 
     #[test]
