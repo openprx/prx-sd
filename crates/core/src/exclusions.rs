@@ -319,9 +319,13 @@ const fn candidate_extensions(area: ExclusionArea) -> &'static [&'static str] {
 /// Read at most `limit` bytes from `file`; `None` when it holds more or
 /// cannot be read.
 fn read_bounded(file: &std::fs::File, limit: u64) -> Option<Vec<u8>> {
-    use std::io::Read as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    // From the start, whatever an earlier read of the same handle left
+    // (audit R2-F1: R1 (a) may have read it already).
+    let mut handle = file;
+    handle.seek(SeekFrom::Start(0)).ok()?;
     let mut data = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut data).ok()?;
+    handle.take(limit.saturating_add(1)).read_to_end(&mut data).ok()?;
     (data.len() as u64 <= limit).then_some(data)
 }
 
@@ -451,27 +455,31 @@ impl Session<'_> {
         has_extension(Path::new(file), candidate_extensions(area)).then_some((area, names))
     }
 
+    /// R1 for the opened rule file at `rel` with `identity` (design 4.3,
+    /// amendment N10). Both checks read the same handle; each read starts
+    /// at the beginning of the file.
+    pub(crate) fn rule_file_ok(&self, rel: &Path, identity: &FileIdentity, file: &std::fs::File) -> bool {
+        let compiled = compiled_by_this_build(
+            identity,
+            |id| self.yara.compiled_file_by_identity(id),
+            |sha| self.yara.compiled_file_by_sha256(sha).is_some(),
+            || read_bounded(file, MAX_RULE_TEXT),
+        );
+        if compiled {
+            return true;
+        }
+        // R1 (b): never at a path no build loads (amendment N10).
+        !never_loaded_rule_path(rel)
+            && identity.ctime_ns > self.built_at_ns
+            && identity.size <= MAX_RULE_TEXT
+            && read_bounded(file, MAX_RULE_TEXT).is_some_and(|data| compiles_alone(&data))
+    }
+
     /// The content rule of `area` for the opened regular file at `rel`
     /// (relative to the data directory).
     fn content_ok(&self, area: ExclusionArea, rel: &Path, file: &std::fs::File, metadata: &std::fs::Metadata) -> bool {
         match area {
-            ExclusionArea::Rules => {
-                let identity = FileIdentity::of(metadata);
-                let compiled = compiled_by_this_build(
-                    &identity,
-                    |id| self.yara.compiled_file_by_identity(id),
-                    |sha| self.yara.compiled_file_by_sha256(sha).is_some(),
-                    || read_bounded(file, MAX_RULE_TEXT),
-                );
-                if compiled {
-                    return true;
-                }
-                // R1 (b): never at a path no build loads (amendment N10).
-                !never_loaded_rule_path(rel)
-                    && identity.ctime_ns > self.built_at_ns
-                    && metadata.len() <= MAX_RULE_TEXT
-                    && read_bounded(file, MAX_RULE_TEXT).is_some_and(|data| compiles_alone(&data))
-            }
+            ExclusionArea::Rules => self.rule_file_ok(rel, &FileIdentity::of(metadata), file),
             ExclusionArea::UpdateStaging => {
                 metadata.len() <= MAX_RULE_TEXT
                     && read_bounded(file, MAX_RULE_TEXT).is_some_and(|data| compiles_alone(&data))

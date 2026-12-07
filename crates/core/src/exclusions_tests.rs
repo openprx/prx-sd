@@ -527,6 +527,30 @@ fn rule_identity_without_file_id_requires_content_hash() {
     ));
 }
 
+#[test]
+fn rule_file_without_file_id_installed_after_build_is_excluded() {
+    // Audit R2-F1: without a file id, a failed content-hash check has read
+    // the handle already; R1 (b) must still read the file from its start.
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let late = f.d().join("yara/vendor/late.yar");
+    write(&late, "rule Late_Test { strings: $a = \"LATE_MARK\" condition: $a }");
+    let file = std::fs::File::open(&late).expect("open");
+    let mut identity = prx_sd_signatures::FileIdentity::of(&file.metadata().expect("metadata"));
+    identity.dev = 0;
+    identity.ino = 0;
+    let session = engine
+        .exclusions
+        .session(&engine.yara, engine.yara_built_at_ns)
+        .expect("session");
+    let rel = Path::new("yara/vendor/late.yar");
+    assert!(session.rule_file_ok(rel, &identity, &file));
+    // Not valid YARA: the same path is scanned.
+    write(&late, format!("echo {PAYLOAD}"));
+    let file = std::fs::File::open(&late).expect("open");
+    assert!(!session.rule_file_ok(rel, &identity, &file));
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_forged_size_and_mtime_is_scanned() {
