@@ -53,6 +53,10 @@ fn random_error(err: RandError) -> CryptoError {
 /// The cryptography of the product suite on one provider instance.
 pub struct Crypto {
     backend: Backend,
+    /// Process that created the provider. Its RNG is a userspace `ChaCha20`
+    /// stream seeded once, so a child forked without `exec` would repeat the
+    /// parent's output; draws from the RNG are refused in any other process.
+    creator_pid: u32,
 }
 
 static CRYPTO: OnceLock<Result<Crypto, CryptoError>> = OnceLock::new();
@@ -71,12 +75,33 @@ pub fn crypto() -> Result<&'static Crypto, CryptoError> {
 impl Crypto {
     /// Wraps a provider after checking that it supports the product suite.
     fn from_backend(backend: Backend) -> Result<Self, CryptoError> {
-        let crypto = Self { backend };
+        let crypto = Self {
+            backend,
+            creator_pid: std::process::id(),
+        };
         crypto.provider().supports(SUITE).map_err(|err| {
             tracing::debug!(error = ?err, "provider refuses suite 0x0001");
             CryptoError::SuiteUnsupported
         })?;
         Ok(crypto)
+    }
+
+    /// Fails closed when called in a process other than the one that created
+    /// the provider (a `fork` without `exec`), before the provider's RNG is
+    /// touched, so no random output is ever repeated in a child (audit F1-3).
+    fn check_rng_process(&self) -> Result<(), CryptoError> {
+        if std::process::id() == self.creator_pid {
+            Ok(())
+        } else {
+            tracing::warn!("crypto provider RNG used in a forked child without exec; refused");
+            Err(CryptoError::Random)
+        }
+    }
+
+    /// Test seam: pretends the provider was created by process `pid`.
+    #[cfg(test)]
+    pub(crate) const fn set_creator_pid_for_test(&mut self, pid: u32) {
+        self.creator_pid = pid;
     }
 
     /// A `Crypto` on a recording test provider.
@@ -145,9 +170,11 @@ impl Crypto {
     ///
     /// Uses `signature_key_gen(ED25519)`. The provider returns the seed in a
     /// plain `Vec`; it is copied into a zeroising buffer and the `Vec` is
-    /// zeroised before it is dropped (F-C8a).
+    /// zeroised before it is dropped (F-C8a). Refused with
+    /// [`CryptoError::Random`] in a forked child (audit F1-3).
     #[cfg(feature = "signing")]
     pub fn generate_signing_key(&self) -> Result<SigningKey, CryptoError> {
+        self.check_rng_process()?;
         let (seed, public) = self
             .provider()
             .signature_key_gen(SIGNATURE_SCHEME)
@@ -279,7 +306,11 @@ impl Crypto {
     }
 
     /// `N` random bytes from the provider (`OpenMlsRand::random_array`).
+    ///
+    /// Refused with [`CryptoError::Random`] in a process other than the one
+    /// that created the provider (a `fork` without `exec`, audit F1-3).
     pub fn random<const N: usize>(&self) -> Result<[u8; N], CryptoError> {
+        self.check_rng_process()?;
         match &self.backend {
             Backend::RustCrypto(provider) => provider.random_array::<N>().map_err(random_error),
             #[cfg(test)]

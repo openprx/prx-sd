@@ -389,3 +389,122 @@ fn hasher_refuses_2_pow_61_bytes() {
     past.update(b"");
     assert_eq!(past.finish(), Err(crate::CryptoError::TooLong));
 }
+
+/// The order L of the edwards25519 base point, little-endian.
+const ED25519_L: &str = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010";
+
+/// The eight small-order encodings (the canonical 8-torsion points).
+const SMALL_ORDER_POINTS: [&str; 8] = [
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+];
+
+/// Little-endian addition of two 256-bit values (no overflow expected).
+fn add_le(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut carry = 0u16;
+    for ((dst, x), y) in out.iter_mut().zip(a).zip(b) {
+        let sum = u16::from(*x) + u16::from(*y) + carry;
+        *dst = u8::try_from(sum & 0xff).unwrap();
+        carry = sum >> 8;
+    }
+    assert_eq!(carry, 0);
+    out
+}
+
+/// `R || S` as one 64-byte signature.
+fn join(r: &[u8; 32], s: &[u8; 32]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (dst, src) in out.iter_mut().zip(r.iter().chain(s.iter())) {
+        *dst = *src;
+    }
+    out
+}
+
+/// Variants of a valid signature that a strict (RFC 8032 section 5.1.7 with
+/// canonical `S`, `verify_strict`) verifier must refuse (audit F1-1). The same
+/// vectors serve `libcrux_verify_matches_rust_crypto_on_edge_vectors` later.
+pub fn strict_edge_signatures(sig: &[u8; 64]) -> Vec<(String, [u8; 64])> {
+    let r = <[u8; 32]>::try_from(sig.get(..32).unwrap()).unwrap();
+    let s = <[u8; 32]>::try_from(sig.get(32..).unwrap()).unwrap();
+    let order = hex_array::<32>(ED25519_L);
+    let mut out = vec![
+        // Malleated: S + L is the same scalar modulo L.
+        ("S + L".to_owned(), join(&r, &add_le(&s, &order))),
+        // S = L: the smallest non-canonical scalar.
+        ("S = L".to_owned(), join(&r, &order)),
+    ];
+    let mut top_bit = s;
+    *top_bit.last_mut().unwrap() |= 0x80;
+    out.push(("S with the top bit set".to_owned(), join(&r, &top_bit)));
+    let mut high_bits = s;
+    *high_bits.last_mut().unwrap() |= 0xe0;
+    out.push(("S with the top three bits set".to_owned(), join(&r, &high_bits)));
+    // Non-canonical R: y + p for every y that has a 255-bit alias (0 to 18),
+    // with either sign bit.
+    for v in 0u8..19 {
+        for sign in [0x7fu8, 0xff] {
+            let mut alias = [0xffu8; 32];
+            *alias.first_mut().unwrap() = 0xed + v;
+            *alias.last_mut().unwrap() = sign;
+            out.push((format!("R = alias of y = {v}, top byte {sign:02x}"), join(&alias, &s)));
+        }
+    }
+    // Small-order R.
+    for point in SMALL_ORDER_POINTS {
+        out.push((format!("R small order {point}"), join(&hex_array(point), &s)));
+    }
+    out
+}
+
+#[test]
+fn ed25519_verify_strict_edge_vectors() {
+    let key = rfc_signing_key(0);
+    let public = key.public_key();
+    let content = b"prx-sd";
+    let sig = c().sign_labeled(&key, Label::SignaturesManifest, content).unwrap();
+    c().verify_labeled(&public, Label::SignaturesManifest, content, &sig)
+        .unwrap();
+    let signed = wire::sign_content(Label::SignaturesManifest, content).unwrap();
+
+    let edges = strict_edge_signatures(sig.as_bytes());
+    assert_eq!(edges.len(), 4 + 38 + 8);
+    for (name, bytes) in edges {
+        assert_ne!(&bytes, sig.as_bytes(), "{name}");
+        let candidate = crate::Signature::from_slice(&bytes).unwrap();
+        assert_eq!(
+            c().verify_labeled(&public, Label::SignaturesManifest, content, &candidate),
+            Err(crate::CryptoError::BadSignature),
+            "{name}"
+        );
+        assert!(
+            c().provider()
+                .verify_signature(SignatureScheme::ED25519, &signed, public.as_bytes(), &bytes)
+                .is_err(),
+            "{name}"
+        );
+    }
+
+    // The same holds for a raw RFC 8032 vector: S + L over the test 2 message.
+    let (_, raw_public, raw_message, raw_sig) = RFC8032[1];
+    let raw_sig = hex_array::<64>(raw_sig);
+    let (raw_public, raw_message) = (hex(raw_public), hex(raw_message));
+    let provider = c().provider();
+    provider
+        .verify_signature(SignatureScheme::ED25519, &raw_message, &raw_public, &raw_sig)
+        .unwrap();
+    for (name, bytes) in strict_edge_signatures(&raw_sig) {
+        assert!(
+            provider
+                .verify_signature(SignatureScheme::ED25519, &raw_message, &raw_public, &bytes)
+                .is_err(),
+            "RFC 8032 test 2: {name}"
+        );
+    }
+}

@@ -449,3 +449,30 @@ fn errors_carry_no_key_material() {
         assert!(!text.contains(&to_hex(aead.0.get(..4).unwrap())));
     }
 }
+
+#[test]
+fn rng_refused_in_forked_child() {
+    // The process-wide instance belongs to this process.
+    c().random::<8>().unwrap();
+
+    let mut crypto = Crypto::with_recording(Recording::new()).unwrap();
+    crypto.random::<16>().unwrap();
+    crypto.generate_signing_key().unwrap();
+    let before = crypto.recording().unwrap().calls();
+
+    // As seen from a child forked without exec: the creating pid differs.
+    crypto.set_creator_pid_for_test(std::process::id().wrapping_add(1));
+    assert_eq!(crypto.random::<32>(), Err(CryptoError::Random));
+    assert_eq!(crypto.random::<16>(), Err(CryptoError::Random));
+    assert_eq!(crypto.generate_signing_key().unwrap_err(), CryptoError::Random);
+    // Refused before the provider's RNG is touched: nothing reached it.
+    assert_eq!(crypto.recording().unwrap().calls(), before);
+    // Operations that draw nothing from the provider's RNG still work.
+    crypto.hash(b"abc").unwrap();
+
+    // In the creating process the RNG is available again.
+    crypto.set_creator_pid_for_test(std::process::id());
+    let first: [u8; 32] = crypto.random().unwrap();
+    let second: [u8; 32] = crypto.random().unwrap();
+    assert_ne!(first, second);
+}
