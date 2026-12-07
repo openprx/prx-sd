@@ -19,7 +19,9 @@
 //! - [`detect`]: identification, polyglot ranking, and the excluded-region
 //!   check the view providers run (design 6.2.1).
 //!
-//! Format batches add one module each: [`gguf`] (MF5).
+//! Format batches add one module each: [`gguf`] (MF5). Model identity is
+//! [`fingerprint`] (MF9, feature `crypto`, on by default): `prx-fp/1` on the
+//! `prx-sd-crypto` content tree, reference manifests and their signatures.
 //!
 //! The engine adapters (MF11) map these types onto the P010 engine contract;
 //! the library itself does not depend on the engine crate.
@@ -30,6 +32,8 @@ pub mod catalogue;
 pub mod detect;
 pub mod facts;
 pub mod finding;
+#[cfg(feature = "crypto")]
+pub mod fingerprint;
 pub mod gguf;
 pub mod source;
 

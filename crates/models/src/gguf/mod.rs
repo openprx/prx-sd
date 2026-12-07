@@ -24,6 +24,8 @@
 //! Ideas, thresholds and caps are reimplemented from gguf-radar (MIT), canary
 //! (MIT) and gguf-guard (Apache-2.0, ideas); see `THIRD_PARTY_NOTICES.md`.
 
+#[cfg(feature = "crypto")]
+pub(crate) mod canon;
 mod header;
 mod meta;
 mod quant;

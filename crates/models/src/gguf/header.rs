@@ -31,7 +31,7 @@ pub(super) const ARRAY_MAX: u64 = 10_000_000;
 /// A tensor with more dimensions than this is PM-GGUF-002.
 pub(super) const N_DIMS_MAX: u32 = 8;
 /// Arrays nested deeper than this are PM-GGUF-002.
-const NEST_MAX: usize = 4;
+pub(super) const NEST_MAX: usize = 4;
 /// Bytes of a string value kept in the facts.
 pub(super) const PREFIX_MAX: u64 = 4096;
 /// Chunk in which long strings are hashed.
