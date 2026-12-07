@@ -2062,3 +2062,52 @@ fn root_vault_key_on_vfat_loop() {
     vault_key_on_mount(&mount, "vfat", false);
     drop(guard);
 }
+
+/// Every path below `dir`, for comparing a tree before and after.
+fn tree(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path.clone());
+            }
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn open_existing_creates_nothing() {
+    let (_tmp, base) = base();
+    assert!(Quarantine::open_existing(&base.join("vault")).unwrap().is_none());
+    assert!(tree(&base).is_empty(), "{:?}", tree(&base));
+
+    // A vault directory without meta/ and key is an error, and stays as it was.
+    fs::create_dir(base.join("vault")).unwrap();
+    let Err(err) = Quarantine::open_existing(&base.join("vault")) else {
+        panic!("a vault without meta/ opened");
+    };
+    assert!(format!("{err:#}").contains("no metadata directory"), "{err:#}");
+    fs::create_dir(base.join("vault/meta")).unwrap();
+    assert!(Quarantine::open_existing(&base.join("vault")).is_err(), "no key");
+    assert_eq!(tree(&base), [base.join("vault"), base.join("vault/meta")]);
+}
+
+#[test]
+fn open_existing_lists_what_new_wrote() {
+    let (_tmp, base) = base();
+    let file = base.join("f.txt");
+    write(&file, b"inert");
+    let id = open_vault(&base).quarantine(&file, "Test").unwrap();
+    let before = tree(&base);
+    let read_only = Quarantine::open_existing(&base.join("vault")).unwrap().unwrap();
+    let ids: Vec<QuarantineId> = read_only.list().unwrap().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, [id]);
+    assert_eq!(read_only.stats().unwrap().count, 1);
+    assert_eq!(tree(&base), before);
+}

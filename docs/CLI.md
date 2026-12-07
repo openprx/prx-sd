@@ -112,7 +112,9 @@ When it is not trusted, for example `sudo sd scan` on macOS, which keeps your `H
 - results are reported but never acted on: each JSON result carries `"report_only": true`, and `--auto-quarantine`, `--remediate`, `sd scan-usb --auto-quarantine`, `sd monitor --block` and `sd update` are refused before anything runs, with exit code 2 and `Data directory <D> is not trusted for this user; automatic actions are off. Run as its owner, or pass --data-dir with a directory owned by you`;
 - `sd daemon` runs without automatic actions and logs it, writes no PID file and does not open the quarantine vault (the [eBPF policy actions](#ebpf-policy-actions) are unaffected: they come from root's own `--ebpf-policy` file, not from the data directory);
 - first-run setup writes nothing into it, and logs that it was skipped;
-- no YARA counts are written, and the scan summary and `sd info` say `Rules from untrusted data directory not loaded`.
+- no YARA counts are written, and the scan summary and `sd info` say `Rules from untrusted data directory not loaded`;
+- the commands that change it, `sd import`, `sd import-clamav`, `sd config set`, `sd config reset`, `sd policy set`, `sd policy reset`, `sd quarantine restore`, `sd quarantine delete` and `sd quarantine delete-all`, are refused before anything is read or written, with exit code 2 and `Data directory <D> is not trusted for this user (<reason>); sd <command> writes nothing into it. Run as its owner, or pass --data-dir with a directory owned by you`;
+- the commands that only show it, `sd quarantine list`, `sd quarantine stats`, `sd config show` and `sd policy show`, still show it, after `note: Data directory <D> is not trusted for this user (<reason>); shown read-only, nothing in it is used or changed` on standard error. They create nothing in it (a missing vault is shown as empty), and on Unix they follow no link that another user could have put in it and read no file larger than 4 MiB.
 
 **First-run setup.** Before the first command, `sd` creates the data directory and its `signatures/`, `yara/`, `yara-local/` and `quarantine/` directories (on Unix with mode `0700`), imports the built-in hash signatures and writes a default `config.json`. It does so only in a data directory that is trusted and owned by the user running `sd`; a missing data directory is created only when every directory above it is one only that user or root can change. On Unix every entry is created inside the data directory without following a link and nothing that exists is replaced: a `config.json` that is a symbolic link, dangling or not, is left as it is and no default configuration is written, and a link where one of the directories belongs is not followed: setup reports it and stops there. As root on a data directory that another user owns, setup is skipped.
 
@@ -262,6 +264,8 @@ sd quarantine stats
 | `delete-all` | Delete all quarantined files and orphaned encrypted files (`--yes` to skip confirmation) |
 | `stats` | Show quarantine statistics, including orphaned encrypted files |
 
+All subcommands work in the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `restore`, `delete` and `delete-all` are refused (exit code 2), and `list` and `stats` show the vault read-only with a note.
+
 #### When a detected file is not quarantined
 
 Automatic quarantine (`sd scan --auto-quarantine`, `sd scan-usb --auto-quarantine`, the daemon, `--remediate`) moves a file into the vault only when it can do so safely. Otherwise the file is left where it is, the refusal is printed next to the finding (the daemon logs it and records the threat in the audit log with a failed `Quarantined` action), and nothing is retried with another method. A file is not quarantined when:
@@ -364,6 +368,8 @@ File format: one entry per line as `hex_hash malware_name`. Lines starting with 
 ed01ebfbc9eb5bbea545af4d01bf5f1071661840480439c6e5babe8e080e41aa Ransom.WannaCry
 ```
 
+The hashes go into the signature database of the data directory that the command's [trust decision](#untrusted-data-directory) judged; an untrusted data directory is refused (exit code 2).
+
 ### `sd import-clamav <PATHS...>`
 
 Import ClamAV signature database files.
@@ -374,6 +380,8 @@ sd import-clamav custom.hdb custom.hsb
 ```
 
 Supported formats: `.cvd`, `.cld`, `.hdb`, `.hsb`.
+
+As with `sd import`, an [untrusted data directory](#untrusted-data-directory) is refused (exit code 2).
 
 ### `sd info`
 
@@ -430,6 +438,8 @@ sd config reset
 
 Values support JSON types: boolean (`true`/`false`), numbers, `null`, arrays, objects.
 
+The command reads and writes `config.json` of the data directory that its [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `set` and `reset` are refused (exit code 2), and `show` shows the file read-only with a note; the scan commands do not apply it there.
+
 ### YARA rule severity overrides (`yara_levels`)
 
 The top-level `yara_levels` key in `<data-dir>/config.json` changes the severity of individual YARA rules or of whole rule sources. It is read by `sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monitor`, `sd daemon` and the SDK; `sd info` shows the caps it changes. Edit the file by hand:
@@ -481,6 +491,8 @@ sd policy reset
 | `show` | Display current policy |
 | `set <KEY> <VALUE>` | Set a policy field |
 | `reset` | Reset to default policy |
+
+The policy is `remediation_policy.json` in the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `set` and `reset` are refused (exit code 2), and `show` shows the policy read-only with a note.
 
 **Policy keys:**
 

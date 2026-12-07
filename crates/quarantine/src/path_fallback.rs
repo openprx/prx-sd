@@ -86,6 +86,33 @@ impl Store {
         Ok(Self { path, meta_path, key })
     }
 
+    /// Open an existing vault for reading only: nothing is created. `None`
+    /// when the vault directory does not exist; an error when it exists
+    /// without `meta/` or without a key.
+    pub fn open_existing(dir: &Path) -> Result<Option<Self>> {
+        let path =
+            std::path::absolute(dir).with_context(|| format!("failed to make path absolute: {}", dir.display()))?;
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => anyhow::bail!("quarantine vault is not a directory: {}", path.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(
+                    anyhow::Error::new(e).context(format!("failed to open quarantine vault: {}", path.display()))
+                );
+            }
+        }
+        let meta_path = path.join(META_NAME);
+        if !fs::symlink_metadata(&meta_path).is_ok_and(|m| m.is_dir()) {
+            anyhow::bail!("quarantine vault has no metadata directory: {}", meta_path.display());
+        }
+        let mut io = WindowsKeyIo {
+            path: path.join(KEY_NAME),
+        };
+        let (key, _) = crate::key::read_key(&mut io, None)?;
+        Ok(Some(Self { path, meta_path, key }))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

@@ -218,6 +218,65 @@ impl Store {
         })
     }
 
+    /// Open an existing vault for reading only: walk `dir` from `/`, open
+    /// `meta/` and read the key, all without creating or changing anything.
+    /// `None` when the vault directory does not exist; an error when it
+    /// exists without `meta/` or without a key.
+    pub fn open_existing(dir: &Path) -> Result<Option<Self>> {
+        let euid = fsat::effective_uid();
+        let absolute =
+            std::path::absolute(dir).with_context(|| format!("failed to make path absolute: {}", dir.display()))?;
+        let walked = fsat::walk(&absolute, euid).map_err(|e| walk_error("failed to open quarantine vault", e))?;
+        if !walked.missing.is_empty() {
+            return Ok(None);
+        }
+        let path = walked.physical;
+        let vault = walked.deepest;
+        let name = OsStr::new(META_NAME);
+        let meta_path = path.join(name);
+        let meta = match fsat::entry_kind(&vault, name)
+            .with_context(|| format!("failed to inspect: {}", meta_path.display()))?
+        {
+            EntryKind::Directory => fsat::open_existing_dir(&vault, name, euid).map_err(|e| match e {
+                OpenError::Changed => {
+                    anyhow::anyhow!(
+                        "vault metadata directory changed while it was opened: {}",
+                        meta_path.display()
+                    )
+                }
+                OpenError::Io(source) => {
+                    anyhow::Error::new(source).context(format!("failed to open: {}", meta_path.display()))
+                }
+            })?,
+            EntryKind::Missing => anyhow::bail!("quarantine vault has no metadata directory: {}", meta_path.display()),
+            EntryKind::Symlink | EntryKind::RegularFile | EntryKind::Other => anyhow::bail!(
+                "vault metadata directory is not a directory (a symbolic link or another file type is never followed): {}",
+                meta_path.display()
+            ),
+        };
+        let mut io = UnixKeyIo {
+            vault: &vault,
+            vault_path: &path,
+            shown: path.join(KEY_NAME),
+        };
+        let (key, key_uid) = crate::key::read_key(&mut io, None)?;
+        let owner = VaultOwnerFacts {
+            vault: vault.info(),
+            meta: meta.info(),
+            key_uid,
+        };
+        let trusted = vault_trusted(euid, &owner.vault, &owner.meta, owner.key_uid);
+        Ok(Some(Self {
+            path,
+            meta_path,
+            vault,
+            meta,
+            key,
+            trusted,
+            owner,
+        }))
+    }
+
     /// Physical path of the vault directory.
     pub fn path(&self) -> &Path {
         &self.path

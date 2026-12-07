@@ -6,7 +6,10 @@ use anyhow::{Context, Result, bail};
 use colored::Colorize;
 
 pub fn run(paths: &[std::path::PathBuf], data_dir: &Path) -> Result<()> {
-    let sig_dir = data_dir.join("signatures");
+    // One trust decision (audit R2-2), as in `sd import`.
+    let trust = super::decide_data_dir(data_dir);
+    let work = super::require_writable_data_dir(&trust, "import-clamav");
+    let sig_dir = work.join("signatures");
     let db = prx_sd_signatures::SignatureDatabase::open(&sig_dir).context("failed to open signature database")?;
 
     if paths.is_empty() {

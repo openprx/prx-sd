@@ -32,9 +32,28 @@ fn confirm(prompt: &str) -> bool {
     matches!(input.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
+/// The vault of the data directory `trust` judged, for a command that only
+/// reads it (`list`, `stats`). A trusted directory's vault is opened as
+/// every command opens it. In a directory that is not trusted, the command
+/// says so and opens an existing vault read-only, so nothing is created or
+/// changed in it; `None` when it has no vault.
+fn open_for_reading(trust: &prx_sd_core::DataDirTrust) -> Result<Option<prx_sd_quarantine::Quarantine>> {
+    let work = super::readable_data_dir(trust)?;
+    if trust.is_trusted() {
+        return open_quarantine(work).map(Some);
+    }
+    prx_sd_quarantine::Quarantine::open_existing(&work.join("quarantine")).context("failed to open quarantine vault")
+}
+
 pub fn run(action: QuarantineAction, data_dir: &Path) -> Result<()> {
+    // One trust decision (audit R2-2): `list` and `stats` read the directory
+    // it judged and say when that directory is not trusted; `restore`,
+    // `delete` and `delete-all` refuse an untrusted directory before the
+    // vault is opened, and otherwise work only in the judged directory.
+    let trust = super::decide_data_dir(data_dir);
+    let writable = |command: &str| super::require_writable_data_dir(&trust, command);
     match action {
-        QuarantineAction::List => cmd_list(data_dir),
+        QuarantineAction::List => cmd_list(&trust),
         QuarantineAction::Restore {
             id,
             to,
@@ -49,17 +68,19 @@ pub fn run(action: QuarantineAction, data_dir: &Path) -> Result<()> {
                 allow_root_owned_directory,
                 allow_owner_change,
             };
-            cmd_restore(data_dir, &id, to.as_deref(), flags)
+            cmd_restore(writable("quarantine restore"), &id, to.as_deref(), flags)
         }
-        QuarantineAction::Delete { id } => cmd_delete(data_dir, &id),
-        QuarantineAction::DeleteAll { yes } => cmd_delete_all(data_dir, yes),
-        QuarantineAction::Stats => cmd_stats(data_dir),
+        QuarantineAction::Delete { id } => cmd_delete(writable("quarantine delete"), &id),
+        QuarantineAction::DeleteAll { yes } => cmd_delete_all(writable("quarantine delete-all"), yes),
+        QuarantineAction::Stats => cmd_stats(&trust),
     }
 }
 
-fn cmd_list(data_dir: &Path) -> Result<()> {
-    let q = open_quarantine(data_dir)?;
-    let entries = q.list()?;
+fn cmd_list(trust: &prx_sd_core::DataDirTrust) -> Result<()> {
+    let entries = match open_for_reading(trust)? {
+        Some(q) => q.list()?,
+        None => Vec::new(),
+    };
 
     if entries.is_empty() {
         println!("{}", "No quarantined files.".dimmed());
@@ -594,8 +615,12 @@ fn cmd_delete_all(data_dir: &Path, skip_confirm: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_stats(data_dir: &Path) -> Result<()> {
-    let q = open_quarantine(data_dir)?;
+fn cmd_stats(trust: &prx_sd_core::DataDirTrust) -> Result<()> {
+    let Some(q) = open_for_reading(trust)? else {
+        println!("{}", "Quarantine Statistics".cyan().bold());
+        println!("  Total files:  0");
+        return Ok(());
+    };
     let stats = q.stats()?;
 
     println!("{}", "Quarantine Statistics".cyan().bold());

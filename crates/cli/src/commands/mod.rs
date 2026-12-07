@@ -205,6 +205,168 @@ pub fn check_vault_at_start(trust: &DataDirTrust) -> bool {
     }
 }
 
+/// The data directory as the user named it, for a message: control
+/// characters shown as escapes.
+fn shown_data_dir(trust: &DataDirTrust) -> String {
+    trust
+        .given()
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Why the data directory is not trusted, for a message.
+fn untrusted_reason(trust: &DataDirTrust) -> &'static str {
+    trust
+        .reason()
+        .map_or("it cannot be opened", prx_sd_core::UntrustedReason::describe)
+}
+
+/// The directory a command that writes into the data directory (`command`,
+/// for example `import`) writes into: the judged directory of a trusted
+/// data directory; otherwise the refusal, and nothing may be written (P008
+/// batch 2b-F, audit R2-2).
+pub fn writable_data_dir<'a>(trust: &'a DataDirTrust, command: &str) -> Result<&'a Path, String> {
+    trust.trusted_dir().ok_or_else(|| {
+        format!(
+            "Data directory {} is not trusted for this user ({}); sd {command} writes nothing into it. Run as its \
+             owner, or pass --data-dir with a directory owned by you",
+            shown_data_dir(trust),
+            untrusted_reason(trust)
+        )
+    })
+}
+
+/// [`writable_data_dir`], or the refusal on standard error and exit status
+/// 2 before anything is read or written, as the other refusals of an
+/// untrusted data directory (design 5.5).
+pub fn require_writable_data_dir<'a>(trust: &'a DataDirTrust, command: &str) -> &'a Path {
+    match writable_data_dir(trust, command) {
+        Ok(dir) => dir,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// The notice of a read-only command (listing, `show`) on a data directory
+/// that is not trusted: what it shows comes from a directory another user
+/// can change. `None` when the directory is trusted.
+pub fn untrusted_listing_notice(trust: &DataDirTrust) -> Option<String> {
+    (!trust.is_trusted()).then(|| {
+        format!(
+            "Data directory {} is not trusted for this user ({}); shown read-only, nothing in it is used or changed",
+            shown_data_dir(trust),
+            untrusted_reason(trust)
+        )
+    })
+}
+
+/// The judged directory a read-only command reads, after printing
+/// [`untrusted_listing_notice`] on standard error when the directory is
+/// not trusted. An error when the directory could not be resolved.
+pub fn readable_data_dir(trust: &DataDirTrust) -> anyhow::Result<&Path> {
+    if let Some(notice) = untrusted_listing_notice(trust) {
+        eprintln!("{} {notice}", colored::Colorize::yellow("note:"));
+    }
+    trust.work_dir().ok_or_else(|| {
+        anyhow::anyhow!(
+            "data directory {} does not exist or cannot be resolved",
+            shown_data_dir(trust)
+        )
+    })
+}
+
+/// Largest file a read-only command reads from a data directory that is not
+/// trusted.
+const UNTRUSTED_READ_CAP: u64 = 4 * 1024 * 1024;
+
+/// The text of `name` in the data directory `trust` judged, for a command
+/// that shows or edits it; `None` when it does not exist.
+///
+/// A trusted directory is read by path, as the scan commands read
+/// `config.json`. A directory that is not trusted can be changed by another
+/// user while it is read, so on Unix it is walked with descriptors (no link
+/// is followed in a directory another user can change), `name` is opened
+/// without following a link and without blocking, and only a regular file
+/// of at most 4 MiB is read.
+pub fn read_data_dir_file(trust: &DataDirTrust, name: &str) -> std::io::Result<Option<String>> {
+    let not_found = |r: std::io::Result<String>| match r {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let Some(work) = trust.work_dir() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the data directory cannot be resolved",
+        ));
+    };
+    if trust.is_trusted() {
+        return not_found(std::fs::read_to_string(work.join(name)));
+    }
+    not_found(read_untrusted(work, std::ffi::OsStr::new(name)))
+}
+
+/// Read `name` in `dir`, a directory another user can change (see
+/// [`read_data_dir_file`]).
+#[cfg(unix)]
+fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
+    use prx_sd_safefs::fsat;
+
+    let walked = fsat::walk(dir, fsat::effective_uid()).map_err(|e| std::io::Error::other(e.to_string()))?;
+    if !walked.missing.is_empty() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let file = fsat::open_file_nofollow(&walked.deepest, name).map_err(|e| match e {
+        fsat::OpenFileError::Missing => std::io::ErrorKind::NotFound.into(),
+        fsat::OpenFileError::Symlink => std::io::Error::other("a symbolic link; not followed"),
+        fsat::OpenFileError::Io(e) => e,
+    })?;
+    read_capped_regular(file)
+}
+
+/// Read `name` in `dir`, a directory another user can change (see
+/// [`read_data_dir_file`]): a link at the name is not followed.
+#[cfg(not(unix))]
+fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
+    let path = dir.join(name);
+    if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        return Err(std::io::Error::other("a symbolic link; not followed"));
+    }
+    read_capped_regular(std::fs::File::open(path)?)
+}
+
+/// The content of `file`, a regular file of at most [`UNTRUSTED_READ_CAP`]
+/// bytes, as UTF-8.
+fn read_capped_regular(file: std::fs::File) -> std::io::Result<String> {
+    use std::io::Read as _;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(UNTRUSTED_READ_CAP + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > UNTRUSTED_READ_CAP {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "larger than 4 MiB; not read",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Text for a failed quarantine of a detected file: the vault's refusal as it
 /// is (it names the file and says it was left in place), or the whole error
 /// chain; and the refusal class when it is a refusal.
@@ -365,6 +527,60 @@ mod tests {
         assert!(
             refusal.ends_with("pass --data-dir with a directory owned by you"),
             "{refusal}"
+        );
+    }
+
+    #[test]
+    fn writes_only_into_a_trusted_judged_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        assert_eq!(writable_data_dir(&trust, "import"), Ok(trust.work_dir().unwrap()));
+        assert_eq!(untrusted_listing_notice(&trust), None);
+        let missing = DataDirTrust::assess(&dir.path().join("absent\u{1b}[2J"));
+        let refusal = writable_data_dir(&missing, "config set").unwrap_err();
+        assert!(
+            refusal.ends_with(
+                "is not trusted for this user (it cannot be opened); sd config set writes nothing into it. Run as \
+                 its owner, or pass --data-dir with a directory owned by you"
+            ),
+            "{refusal}"
+        );
+        assert!(!refusal.chars().any(char::is_control), "{refusal:?}");
+        let notice = untrusted_listing_notice(&missing).unwrap();
+        assert!(
+            notice.ends_with("shown read-only, nothing in it is used or changed"),
+            "{notice}"
+        );
+        assert!(!notice.chars().any(char::is_control), "{notice:?}");
+        assert!(readable_data_dir(&missing).is_err(), "nothing to read");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_files_are_read_without_following_links_and_capped() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "secret").unwrap();
+        std::fs::write(dir.path().join("plain.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), dir.path().join("link.json")).unwrap();
+        let big = std::fs::File::create(dir.path().join("big.json")).unwrap();
+        big.set_len(UNTRUSTED_READ_CAP + 1).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        assert!(!trust.is_trusted());
+        assert_eq!(read_data_dir_file(&trust, "plain.json").unwrap().as_deref(), Some("{}"));
+        assert_eq!(read_data_dir_file(&trust, "absent.json").unwrap(), None);
+        let link = read_data_dir_file(&trust, "link.json").unwrap_err();
+        assert!(link.to_string().contains("symbolic link"), "{link}");
+        let big = read_data_dir_file(&trust, "big.json").unwrap_err();
+        assert!(big.to_string().contains("larger than 4 MiB"), "{big}");
+        // A trusted directory is read by path, as the scan commands read it.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        assert_eq!(
+            read_data_dir_file(&trust, "link.json").unwrap().as_deref(),
+            Some("secret")
         );
     }
 }

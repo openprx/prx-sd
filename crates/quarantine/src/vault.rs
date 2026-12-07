@@ -552,6 +552,16 @@ impl Quarantine {
         })
     }
 
+    /// Open an existing vault for reading only (P008 batch 2b-F): the
+    /// vault directory, `meta/` and the key are opened as [`Self::new`]
+    /// opens them, but nothing is created, so listing a vault in a data
+    /// directory that is not trusted writes nothing into it. `Ok(None)` when
+    /// the vault directory does not exist; an error when it exists without
+    /// `meta/` or without a key.
+    pub fn open_existing(vault_dir: &Path) -> Result<Option<Self>> {
+        Ok(Store::open_existing(vault_dir)?.map(|store| Self { store }))
+    }
+
     /// Path of the vault directory (physical on Unix, as walked by
     /// [`Self::new`]).
     pub fn vault_dir(&self) -> &Path {

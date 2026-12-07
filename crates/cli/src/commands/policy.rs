@@ -4,17 +4,32 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
+use prx_sd_core::DataDirTrust;
 use prx_sd_remediation::policy::RemediationPolicy;
 
-/// Show the current remediation policy.
-fn show_policy(data_dir: &Path) -> Result<()> {
-    let policy_path = data_dir.join("remediation_policy.json");
-    let policy = if policy_path.exists() {
-        RemediationPolicy::load(&policy_path)?
-    } else {
+/// Name of the policy file in the data directory.
+const POLICY_FILE: &str = "remediation_policy.json";
+
+/// The policy file of the data directory `trust` judged, parsed; `None`
+/// when there is none.
+fn load_policy(trust: &DataDirTrust) -> Result<Option<RemediationPolicy>> {
+    let Some(text) =
+        super::read_data_dir_file(trust, POLICY_FILE).with_context(|| format!("failed to read {POLICY_FILE}"))?
+    else {
+        return Ok(None);
+    };
+    let policy = serde_json::from_str(&text).context("failed to parse remediation policy JSON")?;
+    Ok(Some(policy))
+}
+
+/// Show the current remediation policy of the directory `trust` judged,
+/// with a notice when it is not trusted.
+fn show_policy(trust: &DataDirTrust) -> Result<()> {
+    super::readable_data_dir(trust)?;
+    let policy = load_policy(trust)?.unwrap_or_else(|| {
         println!("{} no custom policy found, showing defaults", "info:".cyan().bold());
         RemediationPolicy::default()
-    };
+    });
 
     let json = serde_json::to_string_pretty(&policy).context("failed to serialize policy")?;
     println!("{json}");
@@ -23,7 +38,7 @@ fn show_policy(data_dir: &Path) -> Result<()> {
 
 /// Reset the policy to defaults.
 fn reset_policy(data_dir: &Path) -> Result<()> {
-    let policy_path = data_dir.join("remediation_policy.json");
+    let policy_path = data_dir.join(POLICY_FILE);
     let policy = RemediationPolicy::default();
     policy.save(&policy_path)?;
     println!(
@@ -35,13 +50,9 @@ fn reset_policy(data_dir: &Path) -> Result<()> {
 }
 
 /// Set a specific policy field.
-fn set_policy(data_dir: &Path, key: &str, value: &str) -> Result<()> {
-    let policy_path = data_dir.join("remediation_policy.json");
-    let mut policy = if policy_path.exists() {
-        RemediationPolicy::load(&policy_path)?
-    } else {
-        RemediationPolicy::default()
-    };
+fn set_policy(trust: &DataDirTrust, data_dir: &Path, key: &str, value: &str) -> Result<()> {
+    let policy_path = data_dir.join(POLICY_FILE);
+    let mut policy = load_policy(trust)?.unwrap_or_default();
 
     match key {
         "on_malicious" | "policy.on_malicious" => {
@@ -100,13 +111,17 @@ fn parse_action_list(value: &str) -> Result<Vec<prx_sd_remediation::policy::Acti
 }
 
 pub fn run(action: &str, key: Option<&str>, value: Option<&str>, data_dir: &Path) -> Result<()> {
+    // One trust decision (audit R2-2): `show` reads the directory it judged
+    // and says when that directory is not trusted; `set` and `reset` refuse
+    // an untrusted directory before anything is read or written.
+    let trust = super::decide_data_dir(data_dir);
     match action {
-        "show" => show_policy(data_dir),
-        "reset" => reset_policy(data_dir),
+        "show" => show_policy(&trust),
+        "reset" => reset_policy(super::require_writable_data_dir(&trust, "policy reset")),
         "set" => {
             let k = key.context("missing key for 'policy set'")?;
             let v = value.context("missing value for 'policy set'")?;
-            set_policy(data_dir, k, v)
+            set_policy(&trust, super::require_writable_data_dir(&trust, "policy set"), k, v)
         }
         other => anyhow::bail!("unknown policy action '{other}'. Use: show, set, reset"),
     }

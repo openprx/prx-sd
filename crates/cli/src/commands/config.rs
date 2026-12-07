@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
+use prx_sd_core::DataDirTrust;
 use serde_json::Value;
 
 use crate::ConfigAction;
@@ -35,17 +36,14 @@ fn config_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("config.json")
 }
 
-/// Load existing config or return defaults.
-fn load_config(data_dir: &Path) -> Value {
-    let path = config_path(data_dir);
-    if path.exists() {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(default_config)
-    } else {
-        default_config()
-    }
+/// Load the existing config of the data directory `trust` judged, or
+/// return defaults when it is absent or unreadable.
+fn load_config(trust: &DataDirTrust) -> Value {
+    super::read_data_dir_file(trust, "config.json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(default_config)
 }
 
 /// Persist config to disk.
@@ -109,10 +107,15 @@ fn parse_value(s: &str) -> Value {
 }
 
 pub fn run(action: ConfigAction, data_dir: &Path) -> Result<()> {
+    // One trust decision (audit R2-2): `show` reads the directory it judged
+    // and says when that directory is not trusted; `set` and `reset` refuse
+    // an untrusted directory before anything is read or written.
+    let trust = super::decide_data_dir(data_dir);
     match action {
         ConfigAction::Show => {
-            let config = load_config(data_dir);
-            let path = config_path(data_dir);
+            let work = super::readable_data_dir(&trust)?;
+            let config = load_config(&trust);
+            let path = config_path(work);
 
             println!("{}", "Current Configuration".cyan().bold());
             println!("  File: {}", path.display());
@@ -121,14 +124,15 @@ pub fn run(action: ConfigAction, data_dir: &Path) -> Result<()> {
             Ok(())
         }
         ConfigAction::Set { key, value } => {
-            let mut config = load_config(data_dir);
+            let work = super::require_writable_data_dir(&trust, "config set");
+            let mut config = load_config(&trust);
             let target = navigate_mut(&mut config, &key);
             let parsed = parse_value(&value);
 
             let old = target.clone();
             *target = parsed.clone();
 
-            save_config(data_dir, &config)?;
+            save_config(work, &config)?;
 
             println!(
                 "{} Set {} = {} (was {})",
@@ -140,8 +144,9 @@ pub fn run(action: ConfigAction, data_dir: &Path) -> Result<()> {
             Ok(())
         }
         ConfigAction::Reset => {
+            let work = super::require_writable_data_dir(&trust, "config reset");
             let config = default_config();
-            save_config(data_dir, &config)?;
+            save_config(work, &config)?;
             println!("{} Configuration reset to defaults.", "OK".green().bold());
             Ok(())
         }
