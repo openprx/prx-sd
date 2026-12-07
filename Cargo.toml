@@ -16,6 +16,7 @@ members = [
     "crates/cli",
     "crates/sdk",
     "crates/tui",
+    "crates/models",
     "update-server",
     "tools/detection-bench/schema",
     "tools/detection-bench/selfcheck",

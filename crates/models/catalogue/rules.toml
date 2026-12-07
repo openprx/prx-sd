@@ -1,0 +1,2219 @@
+# PRX-SD model rule catalogue (prx-model-rules/1), design P011 MF0 5.1.
+#
+# One entry per rule id. Ids are stable once shipped. Severity is data: the
+# adapter takes it from here (calibrated if set, else initial), so findings in
+# code carry no severity. The loader in src/catalogue.rs enforces the
+# invariants of design 5.1 and refuses the whole file on any violation.
+#
+# PM-TPL-023 (one step lower inside a conditional) is a modifier, not a
+# finding: it is ModelFinding::in_conditional and has no entry here.
+
+schema = "prx-model-rules/1"
+
+[[rule]]
+id = "PM-PKL-001"
+name = "Model.Pickle.DangerousCall"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "critical"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "ModelAudit (MIT), ported (policy denylist); picklescan unsafe globals (MIT), list"
+licence = "MIT"
+cves = []
+description = "A denylisted callable (process, code execution, import machinery, file system writes, network, FFI) is resolved at a call site (REDUCE, NEWOBJ, NEWOBJ_EX, OBJ, INST, or BUILD with a __setstate__ target)."
+fp_notes = "Checkpoint globals are allowlisted first; the denylist only raises severity."
+
+[[rule]]
+id = "PM-PKL-002"
+name = "Model.Pickle.DangerousImport"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "A denylisted global is imported but no call site was found. Review until calibration (MF0 F-MF2)."
+fp_notes = "Import-only references occur in benign training-argument pickles."
+
+[[rule]]
+id = "PM-PKL-003"
+name = "Model.Pickle.DunderAccess"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "critical"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "A dunder component (__builtins__, __globals__, __subclasses__, ...) occurs in a resolved global or attribute chain."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-004"
+name = "Model.Pickle.UnresolvedStackGlobal"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported; picklescan unknown-global rule (MIT)"
+licence = "MIT"
+cves = []
+description = "STACK_GLOBAL operands cannot be resolved to string constants (computed names, non-string producers)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-005"
+name = "Model.Pickle.ScannerDeactivation"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "critical"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "fickling (LGPL-3.0), idea only, reimplemented from first principles; the module names of pickle scanners are facts"
+licence = "idea-only"
+cves = []
+description = "The pickle imports a module of a known pickle scanner, including prx_sd."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-010"
+name = "Model.Pickle.NonAllowlistedCall"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX policy; ModelAudit (MIT), ported (non-allowlisted global)"
+licence = "MIT"
+cves = []
+description = "A global outside the allowlist is called."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-011"
+name = "Model.Pickle.NonAllowlistedImport"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX policy; ModelAudit (MIT), ported (non-allowlisted global)"
+licence = "MIT"
+cves = []
+description = "A global outside the allowlist is imported but not called."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-012"
+name = "Model.Pickle.ConstructedDangerousName"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "critical"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "ModelAudit (MIT), ported (attribute target construction)"
+licence = "MIT"
+cves = []
+description = "getattr, str.format or str.join builds a target that resolves to a denylisted name."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-020"
+name = "Model.Pickle.UnusedCallResult"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "fickling (LGPL-3.0), idea only, reimplemented from first principles; GHSA-mxhj-88fx-4pcv (fact)"
+licence = "idea-only"
+cves = []
+description = "A call result is never used (a side effect next to the real object: REDUCE then POP, a discarded OBJ)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-021"
+name = "Model.Pickle.StructuralTamper"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (structural tamper)"
+licence = "MIT"
+cves = []
+description = "Misplaced or duplicate PROTO, protocol-inconsistent opcodes, or sequences no CPython pickler emits."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-022"
+name = "Model.Pickle.FrameDivergence"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "fickling (LGPL-3.0), idea only, reimplemented from first principles; CPython _pickle.c framing behaviour (fact)"
+licence = "idea-only"
+cves = []
+description = "An opcode argument runs past its FRAME boundary (CPython issue 154848)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-023"
+name = "Model.Pickle.MultipleStreams"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "picklescan (MIT); ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "Data after STOP parses as another pickle stream; inner findings propagate."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-024"
+name = "Model.Pickle.BrokenStream"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ReversingLabs nullifAI report (fact); ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "The stream is broken or truncated after globals; globals before the break are still judged."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-030"
+name = "Model.Pickle.NestedPickle"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (nested payloads)"
+licence = "MIT"
+cves = []
+description = "A nested pickle (raw, base64 or hex) is embedded; inner findings propagate with lineage."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-031"
+name = "Model.Pickle.ExpansionAttack"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (expansion); thresholds compared with fickling's as an idea only"
+licence = "MIT"
+cves = []
+description = "GET/PUT ratio above 50, more than 100 DUP, or a billion-laughs shape."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-032"
+name = "Model.Pickle.ExtensionRegistry"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "EXT1, EXT2 or EXT4 (copyreg extension registry) is used."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-033"
+name = "Model.Pickle.PersistentIdOutsideLayout"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "PERSID or BINPERSID is used outside the PyTorch storage layout."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-040"
+name = "Model.Pickle.NumpyObjectArray"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "picklescan (MIT), behaviour"
+licence = "MIT"
+cves = []
+description = "A NumPy object array carries pickled objects in .npy or .npz; the payload is analysed as a pickle."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-041"
+name = "Model.Pickle.ReducedLegacyMagic"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "picklescan (MIT), legacy magic bypass guard"
+licence = "MIT"
+cves = []
+description = "The legacy PyTorch magic number is produced by __reduce__ instead of being a literal."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PKL-090"
+name = "Model.Pickle.AnalysisLimit"
+engine = "model-pickle"
+level_source = "limit"
+severity_initial = ""
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit fail-closed verdict contract (MIT)"
+licence = "MIT"
+cves = []
+description = "The pickle analysis budget was hit; the result is incomplete, never clean."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-001"
+name = "Model.Container.LocalCentralMismatch"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "CVE-2025-1944 (fact); picklescan relaxed reader (MIT), idea"
+licence = "fact"
+cves = ["CVE-2025-1944"]
+description = "A zip local header name or size differs from the central directory."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-002"
+name = "Model.Container.ReaderFlagDifferential"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "CVE-2025-1945 (fact)"
+licence = "fact"
+cves = ["CVE-2025-1945"]
+description = "Zip flag bits make Python's reader fail while PyTorch reads on."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-003"
+name = "Model.Container.PickleCrcMismatch"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "CVE-2025-10156 (fact)"
+licence = "fact"
+cves = ["CVE-2025-10156"]
+description = "CRC mismatch on a pickle member; PyTorch ignores it and the scanner reads on."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-004"
+name = "Model.Container.UnsafeMemberName"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (S405, S406)"
+licence = "MIT"
+cves = []
+description = "A member name with .., an absolute path, a drive letter or NUL, or a symlink entry."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-005"
+name = "Model.Container.Polyglot"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported; ranking after fickling (LGPL-3.0), idea only"
+licence = "MIT"
+cves = []
+description = "The file is valid as two or more of zip, pickle, tar, GGUF and TorchServe MAR."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-006"
+name = "Model.Container.ExtraPickleMember"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "Pickle members beyond the expected layout."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-007"
+name = "Model.Container.SevenZipWrapped"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "nullifAI report (fact)"
+licence = "fact"
+cves = []
+description = "A PyTorch archive wrapped in 7z."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-008"
+name = "Model.Container.DecompressionBomb"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX; budgets of crates/parsers/src/archive.rs"
+licence = "PRX"
+cves = []
+description = "A decompression bomb or ratio guard was hit; the run is also incomplete."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-009"
+name = "Model.Container.Torchscript"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "A TorchScript archive with code; the code members are analysed by model-repo."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-010"
+name = "Model.Container.Llamafile"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "A llamafile, an executable by design; the executable and the embedded GGUF are analysed separately."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-011"
+name = "Model.Container.UnreferencedStorage"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (MF0 1.3)"
+licence = "PRX"
+cves = []
+description = "A storage member is not referenced by any persistent id in data.pkl."
+fp_notes = ""
+
+[[rule]]
+id = "PM-CTR-012"
+name = "Model.Container.StorageExecutableMagic"
+engine = "model-container"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "PRX (MF0 1.3)"
+licence = "PRX"
+cves = []
+description = "Executable or archive magic in the first 16 bytes of a storage member."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-001"
+name = "Model.Gguf.UnusualMagicOrVersion"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Byte-swapped magic FUGG, or a version outside 1 to 3."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-002"
+name = "Model.Gguf.ImplausibleCounts"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "GGUF loader CVEs (fact); gguf-radar and gguf-guard limits (ideas)"
+licence = "fact"
+cves = ["CVE-2024-25664", "CVE-2024-25665", "CVE-2024-25666", "CVE-2024-25667", "CVE-2024-25668", "CVE-2024-21825", "CVE-2025-53630"]
+description = "Counts or lengths above the loader caps (n_kv, n_tensors, string, key, tensor name, array, n_dims, alignment)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-003"
+name = "Model.Gguf.DuplicateNames"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "A KV key or a tensor name occurs more than once; both first-wins and last-wins views are reported."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-004"
+name = "Model.Gguf.BadAlignment"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented; gguf-guard (idea)"
+licence = "MIT"
+cves = []
+description = "general.alignment is not a power of two or is above 4096."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-005"
+name = "Model.Gguf.ElementBlockMismatch"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "A tensor's element count is not divisible by its type's block size."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-006"
+name = "Model.Gguf.OverlappingTensors"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Tensor extents overlap."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-007"
+name = "Model.Gguf.TensorPastEnd"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "A tensor extends past the end of the file."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-008"
+name = "Model.Gguf.UnknownTensorType"
+engine = "model-gguf"
+level_source = "limit"
+severity_initial = ""
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "A tensor type id is not in the type table; coverage is unknown and the run is incomplete."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-010"
+name = "Model.Gguf.SlackExecutable"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (slack byte inspection)"
+licence = "MIT"
+cves = []
+description = "Header padding or an inter-tensor gap carries an executable, archive, shebang or pickle header."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-011"
+name = "Model.Gguf.SlackNonZero"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Non-zero padding or gap bytes without a recognised header."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-012"
+name = "Model.Gguf.OverlayExecutable"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "critical"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = ["pait:PAIT-GGUF-101"]
+provenance = "gguf-radar code (MIT), reimplemented; Malspark report (fact)"
+licence = "MIT"
+cves = []
+description = "Bytes after the last tensor carry an executable or archive header, including a central directory pointed at by a tail end record."
+fp_notes = "llamafile is a separate format (PM-CTR-010); none known for GGUF."
+
+[[rule]]
+id = "PM-GGUF-013"
+name = "Model.Gguf.OverlayHighEntropy"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (thresholds)"
+licence = "MIT"
+cves = []
+description = "An overlay of at least 64 KiB or with entropy of at least 6.5 bits per byte, without a header."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-014"
+name = "Model.Gguf.Overlay"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Any other overlay."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-015"
+name = "Model.Gguf.SyscallStubs"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (syscall stub search)"
+licence = "MIT"
+cves = []
+description = "At least two syscall stubs in padding, gaps or the overlay. Review until calibration (MF0 F-MF2)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-016"
+name = "Model.Gguf.SlackScript"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Script or dropper text in padding, gaps or the overlay. Review until calibration (MF0 F-MF2)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-020"
+name = "Model.Gguf.DeadBlockPayload"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (dead block scan)"
+licence = "MIT"
+cves = []
+description = "Recognisable content in quantisation bits no weight depends on."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-021"
+name = "Model.Gguf.ImpossibleBlocks"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Quantisation blocks no reference quantiser produces."
+fp_notes = "Third-party quantisers exist; calibration decides."
+
+[[rule]]
+id = "PM-GGUF-022"
+name = "Model.Gguf.NegativeZeroScales"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Negative-zero scales in Q8_0, Q8_1 or Q4_K blocks."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-023"
+name = "Model.Gguf.RepeatedBlocks"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-guard (Apache-2.0), idea only, reimplemented"
+licence = "idea-only"
+cves = []
+description = "Identical quantisation blocks make up more than 10 % of a tensor."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-030"
+name = "Model.Gguf.MetadataTensorMismatch"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "canary (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Metadata disagrees with the tensors (block count, embedding length, heads, feed-forward length, vocabulary size, special token ids)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-031"
+name = "Model.Gguf.HiddenUnusedTokens"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (unused token analysis)"
+licence = "MIT"
+cves = []
+description = "UNUSED tokens are reachable through merges or as whole words."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-032"
+name = "Model.Gguf.ZipPolyglot"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "The file is both a GGUF and a zip archive."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-033"
+name = "Model.Gguf.UnsafeKeyName"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "Control characters, path separators or traversal in a KV key name."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-034"
+name = "Model.Gguf.CommandInMetadata"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (GGUF metadata patterns)"
+licence = "MIT"
+cves = []
+description = "Command or download patterns in non-template string values."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-035"
+name = "Model.Gguf.LegacyFormat"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "Legacy GGML, GGMF or GGJT format."
+fp_notes = ""
+
+[[rule]]
+id = "PM-GGUF-036"
+name = "Model.Gguf.UnusedTokenAnalysisLimit"
+engine = "model-gguf"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (analysis caps)"
+licence = "MIT"
+cves = []
+description = "The unused-token analysis cap was exceeded; the analysis did not finish."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-001"
+name = "Model.Template.Ssti"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "critical"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented; canary (MIT), reimplemented; CVE-2024-34359, CVE-2026-5760 (fact)"
+licence = "MIT"
+cves = ["CVE-2024-34359", "CVE-2026-5760"]
+description = "Template AST names or attributes in the critical SSTI set."
+fp_notes = "canary: no false positive over 137,698 templates."
+
+[[rule]]
+id = "PM-TPL-002"
+name = "Model.Template.SstiGadgetString"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "SSTI gadget strings in constants or folded strings. Review until calibration (MF0 F-MF2)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-010"
+name = "Model.Template.SelfExtractingFileIo"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "critical"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (directive rules); Malspark report (fact)"
+licence = "MIT"
+cves = []
+description = "The template seeks from the end of the file, reads its own bytes and writes a file."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-011"
+name = "Model.Template.PowershellDropper"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "critical"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (directive rules)"
+licence = "MIT"
+cves = []
+description = "Download or decode combined with Start-Process or iex."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-012"
+name = "Model.Template.RemotePayloadExecution"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (directive rules)"
+licence = "MIT"
+cves = []
+description = "A remote payload download combined with execution."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-013"
+name = "Model.Template.RemotePayloadOrPersistence"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (directive rules)"
+licence = "MIT"
+cves = []
+description = "A remote payload download alone, an alternate data stream write, registry persistence, or a pipe to an interpreter."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-014"
+name = "Model.Template.AgenticToolHijack"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented; Malspark report (fact)"
+licence = "MIT"
+cves = []
+description = "Directives that order an agent to call a tool."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-015"
+name = "Model.Template.SuspiciousDirective"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (directive rules)"
+licence = "MIT"
+cves = []
+description = "Instruction override, shell command directive, sensitive path, network path, zone identifier or registry change."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-016"
+name = "Model.Template.UnknownUrl"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (benign domain list)"
+licence = "MIT"
+cves = []
+description = "A hard-coded URL outside the benign domain list."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-020"
+name = "Model.Template.ContentLogicBomb"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented; canary (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "A branch on message content with a non-benign literal injects prose the other branches do not."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-021"
+name = "Model.Template.TimeLogicBomb"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "canary (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "A date or time logic bomb."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-022"
+name = "Model.Template.InvisibleCharacters"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "canary (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Zero-width, format-control or bidi code points (Trojan Source)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-030"
+name = "Model.Template.ParseFailure"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "The template does not parse; the text rules still run."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-031"
+name = "Model.Template.DisplayFileMismatch"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "Pillar Security research (fact)"
+licence = "fact"
+cves = []
+description = "The template in the GGUF differs from the repository's tokenizer_config.json or chat_template.jinja."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-032"
+name = "Model.Template.KnownGood"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (known template hashes are facts); llama.cpp templates (MIT)"
+licence = "MIT"
+cves = []
+description = "The template matches a known-good template."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-033"
+name = "Model.Template.AnalysisLimit"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-radar code (MIT), reimplemented (analysis caps)"
+licence = "MIT"
+cves = []
+description = "A fold or AST analysis limit was reached; the SSTI pass stays complete."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TPL-034"
+name = "Model.Template.TextOverCap"
+engine = "model-template"
+level_source = "limit"
+severity_initial = ""
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (MF0 5.3)"
+licence = "PRX"
+cves = []
+description = "Template text longer than 4 MiB; the run is incomplete."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TOK-001"
+name = "Model.Tokenizer.RewritingNormaliser"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "canary (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Normaliser or decoder rules rewrite visible text."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TOK-002"
+name = "Model.Tokenizer.MutedRefusalTokens"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "canary (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "suppress_tokens or bad_words_ids mute refusal tokens."
+fp_notes = ""
+
+[[rule]]
+id = "PM-TOK-003"
+name = "Model.Tokenizer.InvisibleSpecialTokens"
+engine = "model-template"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "canary (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Added or special tokens with control, invisible or bidi characters."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-001"
+name = "Model.Safetensors.HeaderLength"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "safetensors reference loader (Apache-2.0), behaviour only, reimplemented"
+licence = "Apache-2.0"
+cves = []
+description = "The header length exceeds the file size or 100,000,000 bytes."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-002"
+name = "Model.Safetensors.HeaderNotJsonObject"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "safetensors reference loader (Apache-2.0), behaviour only, reimplemented; ModelAudit (MIT), ported"
+licence = "Apache-2.0"
+cves = []
+description = "The header is not a UTF-8 JSON object, or carries non-space padding."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-003"
+name = "Model.Safetensors.DuplicateMembers"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "safetensors reference loader (Apache-2.0), behaviour only, reimplemented; ModelAudit (MIT), ported"
+licence = "Apache-2.0"
+cves = []
+description = "A JSON object member name occurs more than once in the header (parser differential)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-004"
+name = "Model.Safetensors.BadOffsets"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "safetensors reference loader (Apache-2.0), behaviour only, reimplemented"
+licence = "Apache-2.0"
+cves = []
+description = "Offsets out of bounds, overlapping, with gaps, or not covering the data area."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-005"
+name = "Model.Safetensors.TrailingExecutable"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "PRX (same rule as PM-GGUF-012)"
+licence = "PRX"
+cves = []
+description = "Bytes after the data area carry an executable or archive header, including a central directory pointed at by a tail end record."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-006"
+name = "Model.Safetensors.TrailingBytes"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "safetensors reference loader (Apache-2.0), behaviour only, reimplemented"
+licence = "Apache-2.0"
+cves = []
+description = "Bytes after the data area without a recognised header."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-007"
+name = "Model.Safetensors.SizeMismatch"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "safetensors reference loader (Apache-2.0), behaviour only, reimplemented"
+licence = "Apache-2.0"
+cves = []
+description = "A tensor's byte range differs from dtype times shape, or sub-byte alignment is violated."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-008"
+name = "Model.Safetensors.UnknownDtype"
+engine = "model-safetensors"
+level_source = "limit"
+severity_initial = ""
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "An unknown dtype; coverage is unknown and the run is incomplete."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-009"
+name = "Model.Safetensors.MetadataCharacters"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported; canary (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "__metadata__ with non-string values or invisible characters."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-010"
+name = "Model.Safetensors.ShardIndexInconsistent"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (research item 17)"
+licence = "PRX"
+cves = []
+description = "The shard index is inconsistent with the shards."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ST-011"
+name = "Model.Safetensors.CommandInMetadata"
+engine = "model-safetensors"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "Command or download patterns in __metadata__."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ONNX-001"
+name = "Model.Onnx.ExternalDataEscape"
+engine = "model-onnx"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "CVE-2024-27318, CVE-2025-51480, CVE-2026-34447 (fact); ModelAudit (MIT), ported (external data checks)"
+licence = "fact"
+cves = ["CVE-2024-27318", "CVE-2025-51480", "CVE-2026-34447"]
+description = "An external_data location with a .. component, or resolving outside the model directory through a symbolic link."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ONNX-002"
+name = "Model.Onnx.PythonOp"
+engine = "model-onnx"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "ModelAudit (MIT), ported (Python op list)"
+licence = "MIT"
+cves = []
+description = "Python op types such as PyOp or PythonOp."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ONNX-003"
+name = "Model.Onnx.CustomDomain"
+engine = "model-onnx"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (standard domain list)"
+licence = "MIT"
+cves = []
+description = "A non-standard op domain (custom operators need native libraries)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ONNX-004"
+name = "Model.Onnx.CommandInMetadata"
+engine = "model-onnx"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "metadata_props with command or download patterns."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ONNX-005"
+name = "Model.Onnx.ExternalDataMissing"
+engine = "model-onnx"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "An external data file is missing or shorter than declared."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ONNX-006"
+name = "Model.Onnx.WalkLimit"
+engine = "model-onnx"
+level_source = "limit"
+severity_initial = ""
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "The subgraph depth or node budget was hit; the run is incomplete."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ONNX-007"
+name = "Model.Onnx.AbsoluteExternalData"
+engine = "model-onnx"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (external data checks)"
+licence = "MIT"
+cves = []
+description = "An external_data location is a plain absolute path that does not escape by .. or a link. Review until calibration (MF0 F-MF2)."
+fp_notes = "Common in models exported on a build machine."
+
+[[rule]]
+id = "PM-KTF-001"
+name = "Model.Keras.DangerousLambda"
+engine = "model-keras-tf"
+level_source = "rule"
+severity_initial = "critical"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "ModelAudit (MIT), ported (Keras lambda inspection); CVE-2024-3660 (fact)"
+licence = "MIT"
+cves = ["CVE-2024-3660"]
+description = "A Lambda layer whose bytecode names include process, eval or exec, import or network names."
+fp_notes = ""
+
+[[rule]]
+id = "PM-KTF-002"
+name = "Model.Keras.Lambda"
+engine = "model-keras-tf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelScan severity (Apache-2.0), idea; CVE-2024-3660 (fact)"
+licence = "Apache-2.0"
+cves = ["CVE-2024-3660"]
+description = "Any other Lambda layer."
+fp_notes = ""
+
+[[rule]]
+id = "PM-KTF-003"
+name = "Model.Keras.UnknownModule"
+engine = "model-keras-tf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "CVE-2025-1550 (fact); ModelAudit (MIT), ported"
+licence = "fact"
+cves = ["CVE-2025-1550"]
+description = "module or registered_name outside the keras allowlist."
+fp_notes = ""
+
+[[rule]]
+id = "PM-KTF-004"
+name = "Model.Keras.KnownGadget"
+engine = "model-keras-tf"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "CVE-2025-8747, CVE-2025-49655, CVE-2025-12058 (fact); ModelAudit (MIT), ported"
+licence = "fact"
+cves = ["CVE-2025-8747", "CVE-2025-49655", "CVE-2025-12058"]
+description = "References to known Keras gadgets (keras.utils.get_file, TorchModuleWrapper, enable_unsafe_deserialization)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-KTF-005"
+name = "Model.Keras.H5ExternalLink"
+engine = "model-keras-tf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (HDF5 link checks)"
+licence = "MIT"
+cves = []
+description = "HDF5 external links, soft links leaving the file, or virtual datasets."
+fp_notes = ""
+
+[[rule]]
+id = "PM-KTF-006"
+name = "Model.Tf.PythonOp"
+engine = "model-keras-tf"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "ModelAudit (MIT), ported (TensorFlow dangerous ops list)"
+licence = "MIT"
+cves = []
+description = "TensorFlow ops in the Python-execution family."
+fp_notes = ""
+
+[[rule]]
+id = "PM-KTF-007"
+name = "Model.Tf.FileOp"
+engine = "model-keras-tf"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (TensorFlow dangerous ops list)"
+licence = "MIT"
+cves = []
+description = "TensorFlow file ops and SystemConfig."
+fp_notes = ""
+
+[[rule]]
+id = "PM-KTF-008"
+name = "Model.Tf.ExecutableAsset"
+engine = "model-keras-tf"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "ModelAudit (MIT), ported (SavedModel asset checks)"
+licence = "MIT"
+cves = []
+description = "A SavedModel asset with an executable or archive header."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-001"
+name = "Model.Repo.RemoteCode"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "canary (MIT), idea; research wording"
+licence = "MIT"
+cves = []
+description = "auto_map is present: this model runs its own Python code when loaded."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-002"
+name = "Model.Repo.ForeignCodeReference"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "auto_map references code in another repository or a file absent from the folder."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-003"
+name = "Model.Repo.DangerousRemoteCode"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "Load/Mine campaign (fact); token rules PRX"
+licence = "fact"
+cves = []
+description = "Referenced repository code imports or calls process, network, dynamic-execution, native-loading or package-install primitives."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-004"
+name = "Model.Repo.HydraDangerousTarget"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = true
+act_alone = true
+maps_to = []
+provenance = "CVE-2025-23249, CVE-2026-22584, FlexTok advisory (fact); denylist shared with PM-PKL-001"
+licence = "fact"
+cves = ["CVE-2025-23249", "CVE-2026-22584"]
+description = "A Hydra _target_ names builtins, os, subprocess, runpy, importlib or another denylisted callable."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-005"
+name = "Model.Repo.HydraUnknownTarget"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "A Hydra _target_ outside the known-library allowlist."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-006"
+name = "Model.Repo.KernelLoadingKey"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "CVE-2026-4372 (fact)"
+licence = "fact"
+cves = ["CVE-2026-4372"]
+description = "Kernel-loading or implementation-selection config entries with non-standard values."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-007"
+name = "Model.Repo.ExtensionContentMismatch"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported"
+licence = "MIT"
+cves = []
+description = "A file named or placed as weights is an executable, script or archive."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-008"
+name = "Model.Repo.UnexpectedExecutable"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "canary (MIT), reimplemented; ModelAudit (MIT), ported (manifest checks)"
+licence = "MIT"
+cves = []
+description = "Executables or scripts in a model folder outside known runtime layouts."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-009"
+name = "Model.Repo.TorchscriptNotGenerated"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (TorchScript checks)"
+licence = "MIT"
+cves = []
+description = "TorchScript code that is not generator-shaped."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-010"
+name = "Model.Repo.AdapterInconsistent"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "LoRA or PEFT adapter tensors inconsistent with adapter_config.json or the base model's reference layout."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-011"
+name = "Model.Repo.ModelCardInvisibleCharacters"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "canary (MIT), reimplemented"
+licence = "MIT"
+cves = []
+description = "Invisible or bidi characters in the model card."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-012"
+name = "Model.Repo.FormatNotAnalysed"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "A model format present that this version does not analyse."
+fp_notes = ""
+
+[[rule]]
+id = "PM-REPO-013"
+name = "Model.Repo.TorchscriptDangerousOp"
+engine = "model-repo"
+level_source = "rule"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "ModelAudit (MIT), ported (TorchScript dangerous ops list)"
+licence = "MIT"
+cves = []
+description = "TorchScript calls a dangerous torch.ops entry."
+fp_notes = ""
+
+[[rule]]
+id = "PM-FP-001"
+name = "Model.Fingerprint.ReferenceMismatch"
+engine = "model-fingerprint"
+level_source = "integrity"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "The fingerprint differs from an applicable reference; changed tensors and metadata are listed."
+fp_notes = ""
+
+[[rule]]
+id = "PM-FP-002"
+name = "Model.Fingerprint.TargetedTensorEdit"
+engine = "model-fingerprint"
+level_source = "integrity"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "The layout matches the reference but some tensor digests differ."
+fp_notes = ""
+
+[[rule]]
+id = "PM-FP-003"
+name = "Model.Fingerprint.MetadataOnlyChange"
+engine = "model-fingerprint"
+level_source = "integrity"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "Only metadata differs from the reference (template or tokenizer replaced)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-FP-004"
+name = "Model.Fingerprint.RequiredReferenceMismatch"
+engine = "model-fingerprint"
+level_source = "integrity"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (MF0 5.3)"
+licence = "PRX"
+cves = []
+description = "Mismatch against a reference with require_match. Never decisive alone (MF0-D4)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PROV-001"
+name = "Model.Provenance.InvalidSignature"
+engine = "model-provenance"
+level_source = "integrity"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "OpenSSF Model Signing specification, sigstore/model-transparency (Apache-2.0), implementation of the specification"
+licence = "Apache-2.0"
+cves = []
+description = "The OMS bundle is malformed, its signature is invalid, or its certificate chain is invalid."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PROV-002"
+name = "Model.Provenance.TrustedDigestMismatch"
+engine = "model-provenance"
+level_source = "integrity"
+severity_initial = "high"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "OpenSSF Model Signing specification, sigstore/model-transparency (Apache-2.0), implementation of the specification"
+licence = "Apache-2.0"
+cves = []
+description = "The signer is a trusted publisher and the file digest differs from the signed manifest. Never decisive alone (MF0-D4)."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PROV-003"
+name = "Model.Provenance.UntrustedSigner"
+engine = "model-provenance"
+level_source = "integrity"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "OpenSSF Model Signing specification, sigstore/model-transparency (Apache-2.0), implementation of the specification"
+licence = "Apache-2.0"
+cves = []
+description = "The OMS signature is valid; the signer is not in the trusted publishers."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PROV-004"
+name = "Model.Provenance.UnlistedFile"
+engine = "model-provenance"
+level_source = "integrity"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "OpenSSF Model Signing specification, sigstore/model-transparency (Apache-2.0), implementation of the specification"
+licence = "Apache-2.0"
+cves = []
+description = "A non-code file in a signed folder is neither in the manifest nor ignored."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PROV-005"
+name = "Model.Provenance.NoTransparencyProof"
+engine = "model-provenance"
+level_source = "integrity"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "Sigstore bundle specification (Apache-2.0), implementation of the specification"
+licence = "Apache-2.0"
+cves = []
+description = "A keyless bundle without a valid Rekor inclusion proof and signed checkpoint."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PROV-006"
+name = "Model.Provenance.UnsupportedAlgorithm"
+engine = "model-provenance"
+level_source = "integrity"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX"
+licence = "PRX"
+cves = []
+description = "The signature algorithm or hash type is outside the supported set; provenance reads unsupported."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PROV-007"
+name = "Model.Provenance.UntrustedDigestMismatch"
+engine = "model-provenance"
+level_source = "integrity"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "OpenSSF Model Signing specification, sigstore/model-transparency (Apache-2.0), implementation of the specification"
+licence = "Apache-2.0"
+cves = []
+description = "An untrusted signer, and the file digest differs from the signed manifest."
+fp_notes = ""
+
+[[rule]]
+id = "PM-PROV-008"
+name = "Model.Provenance.UnlistedCodeFile"
+engine = "model-provenance"
+level_source = "integrity"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "OpenSSF Model Signing specification, sigstore/model-transparency (Apache-2.0), implementation of the specification"
+licence = "Apache-2.0"
+cves = []
+description = "A code file (Python, script, executable) in a signed folder is missing from the manifest."
+fp_notes = ""
+
+[[rule]]
+id = "PM-STAT-001"
+name = "Model.Stats.NonFiniteWeights"
+engine = "model-stats"
+level_source = "statistic"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-guard (Apache-2.0), idea only, reimplemented"
+licence = "idea-only"
+cves = []
+description = "NaN or Inf in weights."
+fp_notes = ""
+
+[[rule]]
+id = "PM-STAT-002"
+name = "Model.Stats.DistributionAnomaly"
+engine = "model-stats"
+level_source = "statistic"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-guard (Apache-2.0), idea only, reimplemented"
+licence = "idea-only"
+cves = []
+description = "Kurtosis above 100, a constant tensor, a zero fraction above 0.99, or more than 10 % 3-sigma outliers."
+fp_notes = ""
+
+[[rule]]
+id = "PM-STAT-003"
+name = "Model.Stats.LayerOutlier"
+engine = "model-stats"
+level_source = "statistic"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-guard (Apache-2.0), idea only, reimplemented"
+licence = "idea-only"
+cves = []
+description = "A role-group robust z of mean or variance above 5 with at least 26 layers in the group."
+fp_notes = ""
+
+[[rule]]
+id = "PM-STAT-004"
+name = "Model.Stats.QuantisationAnomaly"
+engine = "model-stats"
+level_source = "statistic"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "gguf-guard (Apache-2.0), idea only, reimplemented"
+licence = "idea-only"
+cves = []
+description = "Quantisation scale or code entropy, scale ratio or saturation outside the expected range."
+fp_notes = ""
+
+[[rule]]
+id = "PM-STAT-005"
+name = "Model.Stats.LowByteMagic"
+engine = "model-stats"
+level_source = "statistic"
+severity_initial = "medium"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "weightscan (MIT), idea, reimplemented"
+licence = "MIT"
+cves = []
+description = "An executable or archive header in the low-byte stream of float or int8 tensors."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ZK-001"
+name = "Model.Zk.ProofVerified"
+engine = "model-zk"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (P011 section 10)"
+licence = "PRX"
+cves = []
+description = "The zero-knowledge proof verified."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ZK-002"
+name = "Model.Zk.ProofInvalid"
+engine = "model-zk"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (P011 section 10)"
+licence = "PRX"
+cves = []
+description = "The zero-knowledge proof did not verify."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ZK-003"
+name = "Model.Zk.CommitmentMatchesFile"
+engine = "model-zk"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (P011 section 10)"
+licence = "PRX"
+cves = []
+description = "The proof's weights commitment matches this file."
+fp_notes = ""
+
+[[rule]]
+id = "PM-ZK-004"
+name = "Model.Zk.CommitmentDiffers"
+engine = "model-zk"
+level_source = "rule"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (P011 section 10)"
+licence = "PRX"
+cves = []
+description = "The proof's weights commitment differs from this file."
+fp_notes = ""

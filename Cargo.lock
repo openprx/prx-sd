@@ -4849,6 +4849,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "prx-sd-models"
+version = "0.2.3"
+dependencies = [
+ "parking_lot",
+ "prx-sd-safefs",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "prx-sd-parsers"
 version = "0.2.3"
 dependencies = [
