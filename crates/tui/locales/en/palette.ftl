@@ -72,6 +72,54 @@ palette-logs-follow-title = Follow new records
 # Footer key hint, Logs screen: follow new records. One word.
 palette-logs-follow-hint = Follow
 
+# Palette and Help, Scan screen: start the scan of the target.
+palette-scan-start-title = Start the scan
+
+# Footer key hint, Scan screen: start the scan. One word.
+palette-scan-start-hint = Scan
+
+# Palette and Help, Scan screen: stop the running scan.
+palette-scan-cancel-title = Cancel the running scan
+
+# Footer key hint, Scan screen: stop the scan. One word.
+palette-scan-cancel-hint = Cancel
+
+# Palette and Help, Scan screen: quarantine the selected finding.
+palette-scan-quarantine-title = Quarantine the selected finding
+
+# Footer key hint, Scan screen: quarantine the selected finding. One word.
+palette-scan-quarantine-hint = Quarantine
+
+# Palette and Help, Scan screen: type the path to scan.
+palette-scan-target-title = Edit the scan target
+
+# Footer key hint, Scan screen: type the path to scan. One word.
+palette-scan-target-hint = Target
+
+# Palette and Help, Scan screen: show or hide the details of the selected finding.
+palette-scan-details-title = Show the details of the selected finding
+
+# Footer key hint, Scan screen: details of the finding. One word.
+palette-scan-details-hint = Details
+
+# Palette and Help, Scan screen: switch between the findings and the files that could not be scanned.
+palette-scan-errors-title = Show the files that could not be scanned
+
+# Footer key hint, Scan screen: the error list. One word.
+palette-scan-errors-hint = Errors
+
+# Palette and Help, Scan screen: scan subdirectories or not.
+palette-scan-recursive-title = Scan subdirectories
+
+# Footer key hint, Scan screen: toggle recursion. One word.
+palette-scan-recursive-hint = Recursive
+
+# Palette and Help, Scan screen: list clean files or not.
+palette-scan-report-clean-title = List clean files
+
+# Footer key hint, Scan screen: toggle the list of clean files. At most 12 cells.
+palette-scan-report-clean-hint = Clean files
+
 ## Running jobs
 
 # Palette and Help: go to the running scan.
@@ -108,6 +156,15 @@ palette-reason-no-adblock-sync = no ad-block sync running
 
 # Reason: the session monitor is not running.
 palette-reason-no-session-monitor = session monitor not running
+
+# Reason: a scan is already running (or starting).
+palette-reason-scan-running = scan running
+
+# Reason: no finding is selected.
+palette-reason-no-finding = no finding selected
+
+# Reason: the finding is in the quarantine already.
+palette-reason-already-quarantined = already quarantined
 
 ## Commands that only the CLI offers
 

@@ -414,6 +414,9 @@ enum Commands {
     },
     /// Open the interactive terminal interface.
     Tui {
+        /// Paths to put into the Scan screen's target.
+        #[arg(value_name = "PATHS")]
+        paths: Vec<PathBuf>,
         /// Screen to open first.
         #[arg(long, value_parser = screen_parser())]
         screen: Option<prx_sd_tui::Screen>,
@@ -660,6 +663,7 @@ async fn main() -> Result<()> {
             log_path,
         } => commands::dns_proxy::run(&listen, &upstream, log_path.as_deref(), &data_dir).await,
         Commands::Tui {
+            paths,
             screen,
             ascii,
             no_color,
@@ -670,6 +674,7 @@ async fn main() -> Result<()> {
             debug_panic,
         } => {
             let mut opts = prx_sd_tui::TuiOptions::new(data_dir);
+            opts.paths = paths;
             opts.screen = screen;
             opts.ascii = ascii;
             opts.no_color = no_color;

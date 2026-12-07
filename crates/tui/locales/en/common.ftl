@@ -311,3 +311,20 @@ common-verdict-suspicious = SUSPICIOUS
 
 # Verdict word for a clean file. At most 12 cells.
 common-verdict-clean = CLEAN
+
+## Text input and dialogs
+
+# Footer status line: text typed or pasted into an input was cut at the limit.
+# $max (Number) characters an input keeps
+common-input-capped = The input keeps at most { $max } characters; the rest was dropped.
+
+# Dialog footer: the keys of a confirmation dialog.
+# $yes (Text) the confirm key, never translated (y)
+# $no (Text) the cancel key, never translated (n)
+# $esc (Text) the close key, never translated (Esc)
+common-dialog-keys = { $yes } confirm · { $no } or { $esc } cancel · Tab moves
+
+# Dialog footer: the keys of a dialog that asks for a typed word first.
+# $word (Text) the word to type, never translated (delete)
+# $esc (Text) the close key, never translated (Esc)
+common-dialog-keys-typed = Type { $word } to enable the button · { $esc } cancels · Tab moves

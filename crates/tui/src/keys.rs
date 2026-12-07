@@ -25,6 +25,9 @@ pub const ENTER: &str = "Enter";
 pub const TAB: &str = "Tab";
 pub const SHIFT_TAB: &str = "Shift-Tab";
 pub const BACKSPACE: &str = "Backspace";
+pub const DELETE: &str = "Delete";
+/// The prompt before the typed word of a dialog.
+pub const PROMPT: &str = ">";
 pub const UP_DOWN: &str = "Up/Down j/k";
 /// The scroll keys in the footer hint.
 pub const SCROLL: &str = "j/k";
@@ -35,6 +38,14 @@ pub const NO: &str = "n";
 pub const REFRESH: &str = "r";
 pub const LEVEL: &str = "l";
 pub const FOLLOW: &str = "f";
+/// Scan screen.
+pub const TARGET: &str = "t";
+pub const RECURSIVE: &str = "r";
+pub const REPORT_CLEAN: &str = "c";
+pub const CANCEL: &str = "x";
+pub const QUARANTINE: &str = "Q";
+pub const DETAILS: &str = "i";
+pub const ERRORS: &str = "e";
 pub const UP: &str = "Up";
 pub const DOWN: &str = "Down";
 pub const PAGE_UP: &str = "PgUp";
@@ -71,6 +82,7 @@ pub fn name_of(key: &KeyEvent) -> Option<String> {
         KeyCode::Tab => TAB.to_string(),
         KeyCode::BackTab => SHIFT_TAB.to_string(),
         KeyCode::Backspace => BACKSPACE.to_string(),
+        KeyCode::Delete => DELETE.to_string(),
         KeyCode::Up => UP.to_string(),
         KeyCode::Down => DOWN.to_string(),
         KeyCode::PageUp => PAGE_UP.to_string(),
@@ -86,7 +98,7 @@ pub fn name_of(key: &KeyEvent) -> Option<String> {
 
 /// Every key name drawn by the TUI (the pseudo-locale test allows them).
 #[cfg(test)]
-pub const ALL: [&str; 24] = [
+pub const ALL: [&str; 32] = [
     SCREENS,
     PREV_NEXT,
     PREVIOUS,
@@ -111,6 +123,14 @@ pub const ALL: [&str; 24] = [
     LEVEL,
     FOLLOW,
     BACKSPACE,
+    DELETE,
+    TARGET,
+    RECURSIVE,
+    REPORT_CLEAN,
+    CANCEL,
+    QUARANTINE,
+    DETAILS,
+    ERRORS,
 ];
 
 #[cfg(test)]

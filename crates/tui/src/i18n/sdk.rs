@@ -7,8 +7,8 @@
 //! this version does not know renders a generic message and logs a warning.
 
 use prx_sd_sdk::{
-    ActionTaken, ConfigLayout, DetectOnlyReason, Enforcement, ErrorCode, HealthWarning, JobKind, Operation, Privilege,
-    Refusal, SdkError, ServiceProofFailure, ServiceState, Verdict,
+    ActionTaken, ConfigLayout, DetectOnlyReason, DetectionKind, Enforcement, ErrorCode, HealthWarning, JobKind,
+    Operation, Privilege, Refusal, SdkError, ServiceProofFailure, ServiceState, Verdict,
 };
 
 use super::{Msg, msg};
@@ -56,6 +56,8 @@ pub fn operation_parts(operation: Operation, ctx: &HintContext) -> Vec<Msg> {
         Operation::RestoreFile => vec![msg::errors_operation_restore_file(), owner_hint(ctx)],
         Operation::ReadFile => vec![msg::errors_operation_read_file()],
         Operation::WatchPath => vec![msg::errors_operation_watch_path()],
+        Operation::ReplaceFile => vec![msg::errors_operation_replace_file()],
+        Operation::RemoveFile => vec![msg::errors_operation_remove_file()],
         _ => vec![unknown("Operation")],
     }
 }
@@ -96,7 +98,25 @@ impl Localize for Refusal {
             Self::ArchiveEntryLink => msg::errors_refusal_archive_entry_link(),
             Self::ArchiveTooLarge => msg::errors_refusal_archive_too_large(),
             Self::DataDirNotTrusted => msg::errors_refusal_data_dir_not_trusted(),
+            Self::TargetChanged => msg::errors_refusal_target_changed(),
+            Self::HardLinked => msg::errors_refusal_hard_linked(),
+            Self::VaultFull => msg::errors_refusal_vault_full(),
+            Self::TooLarge => msg::errors_refusal_too_large(),
+            Self::UntrustedVault => msg::errors_refusal_untrusted_vault(),
+            Self::OwnershipNotApplied => msg::errors_refusal_ownership_not_applied(),
             _ => unknown("Refusal"),
+        }
+    }
+}
+
+impl Localize for DetectionKind {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::Hash => msg::errors_detection_kind_hash(),
+            Self::YaraRule => msg::errors_detection_kind_yara_rule(),
+            Self::Heuristic => msg::errors_detection_kind_heuristic(),
+            Self::Behavioral => msg::errors_detection_kind_behavioral(),
+            _ => unknown("DetectionKind"),
         }
     }
 }
@@ -372,6 +392,20 @@ mod tests {
             Refusal::ArchiveEntryLink,
             Refusal::ArchiveTooLarge,
             Refusal::DataDirNotTrusted,
+            Refusal::TargetChanged,
+            Refusal::HardLinked,
+            Refusal::VaultFull,
+            Refusal::TooLarge,
+            Refusal::UntrustedVault,
+            Refusal::OwnershipNotApplied,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [
+            DetectionKind::Hash,
+            DetectionKind::YaraRule,
+            DetectionKind::Heuristic,
+            DetectionKind::Behavioral,
         ] {
             add(format!("{v:?}"), v.msg());
         }
@@ -384,6 +418,8 @@ mod tests {
             Operation::RestoreFile,
             Operation::ReadFile,
             Operation::WatchPath,
+            Operation::ReplaceFile,
+            Operation::RemoveFile,
         ] {
             add(format!("{v:?}"), operation_parts(v, &ctx(Some(1000))).remove(0));
         }
@@ -497,6 +533,10 @@ mod tests {
     fn every_sdk_value_has_a_message() {
         let values = every_value();
         assert_eq!(values.len(), 14 + 8 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9);
+        assert_eq!(
+            values.len(),
+            14 + 13 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9
+        );
         // A reason's own message is its health line.
         for reason in ALL_REASONS {
             assert_eq!(

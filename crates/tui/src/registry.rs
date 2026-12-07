@@ -11,6 +11,7 @@ use crate::cli_commands;
 use crate::i18n::{Msg, msg};
 use crate::keys;
 use crate::screen::Screen;
+use crate::screens::scan;
 
 /// Where an action applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,14 @@ pub enum Command {
     StatusRefresh,
     LogsLevel,
     LogsFollow,
+    ScanStart,
+    ScanTarget,
+    ScanRecursive,
+    ScanReportClean,
+    ScanCancel,
+    ScanQuarantine,
+    ScanDetails,
+    ScanErrors,
 }
 
 /// How an action appears in the footer.
@@ -206,7 +215,7 @@ const fn go_job(id: &'static str, kind: JobKind, title: fn() -> Msg, available: 
 }
 
 /// Every action, in footer and palette order.
-pub static ACTIONS: [Action; 24] = [
+pub static ACTIONS: [Action; 32] = [
     go(
         "screen.status",
         Screen::Status,
@@ -302,6 +311,110 @@ pub static ACTIONS: [Action; 24] = [
         state_changing: false,
         available: always,
         aliases: &[],
+    },
+    Action {
+        id: "scan.start",
+        scope: Scope::Screen(Screen::Scan),
+        keys: &[keys::ENTER],
+        title: msg::palette_scan_start_title,
+        hint: Some(msg::palette_scan_start_hint),
+        command: Command::ScanStart,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: false,
+        available: scan::start_unavailable,
+        aliases: &["start scan", "scan"],
+    },
+    Action {
+        id: "scan.cancel",
+        scope: Scope::Screen(Screen::Scan),
+        keys: &[keys::CANCEL],
+        title: msg::palette_scan_cancel_title,
+        hint: Some(msg::palette_scan_cancel_hint),
+        command: Command::ScanCancel,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: false,
+        available: scan::cancel_unavailable,
+        aliases: &["stop scan"],
+    },
+    Action {
+        id: "scan.quarantine",
+        scope: Scope::Screen(Screen::Scan),
+        keys: &[keys::QUARANTINE],
+        title: msg::palette_scan_quarantine_title,
+        hint: Some(msg::palette_scan_quarantine_hint),
+        command: Command::ScanQuarantine,
+        footer: Footer::Shown(3),
+        destructive: false,
+        state_changing: true,
+        available: scan::quarantine_unavailable,
+        aliases: &["quarantine"],
+    },
+    Action {
+        id: "scan.target",
+        scope: Scope::Screen(Screen::Scan),
+        keys: &[keys::TARGET],
+        title: msg::palette_scan_target_title,
+        hint: Some(msg::palette_scan_target_hint),
+        command: Command::ScanTarget,
+        footer: Footer::Shown(4),
+        destructive: false,
+        state_changing: false,
+        available: always,
+        aliases: &["path"],
+    },
+    Action {
+        id: "scan.details",
+        scope: Scope::Screen(Screen::Scan),
+        keys: &[keys::DETAILS],
+        title: msg::palette_scan_details_title,
+        hint: Some(msg::palette_scan_details_hint),
+        command: Command::ScanDetails,
+        footer: Footer::Shown(4),
+        destructive: false,
+        state_changing: false,
+        available: always,
+        aliases: &["info"],
+    },
+    Action {
+        id: "scan.errors",
+        scope: Scope::Screen(Screen::Scan),
+        keys: &[keys::ERRORS],
+        title: msg::palette_scan_errors_title,
+        hint: Some(msg::palette_scan_errors_hint),
+        command: Command::ScanErrors,
+        footer: Footer::Shown(4),
+        destructive: false,
+        state_changing: false,
+        available: always,
+        aliases: &["errors"],
+    },
+    Action {
+        id: "scan.recursive",
+        scope: Scope::Screen(Screen::Scan),
+        keys: &[keys::RECURSIVE],
+        title: msg::palette_scan_recursive_title,
+        hint: Some(msg::palette_scan_recursive_hint),
+        command: Command::ScanRecursive,
+        footer: Footer::Shown(5),
+        destructive: false,
+        state_changing: false,
+        available: scan::toggle_unavailable,
+        aliases: &["recursive"],
+    },
+    Action {
+        id: "scan.report-clean",
+        scope: Scope::Screen(Screen::Scan),
+        keys: &[keys::REPORT_CLEAN],
+        title: msg::palette_scan_report_clean_title,
+        hint: Some(msg::palette_scan_report_clean_hint),
+        command: Command::ScanReportClean,
+        footer: Footer::Shown(5),
+        destructive: false,
+        state_changing: false,
+        available: scan::toggle_unavailable,
+        aliases: &["clean files"],
     },
     Action {
         id: "logs.level",

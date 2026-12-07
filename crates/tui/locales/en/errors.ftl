@@ -147,12 +147,35 @@ errors-refusal-archive-too-large = The archive is too large
 # that would write into it, download what it names, change the hosts file
 # from it or use its filter lists was not started.
 errors-refusal-data-dir-not-trusted = The data directory is not trusted for this user: another user can change it, so nothing in it is used or changed. Run as its owner, or use a data directory only you can change
+# Refusal: the file changed while it was being handled, so it was left as it was.
+errors-refusal-target-changed = The file changed during the operation; it was left as it was
+
+# Refusal: the file has other hard links, so moving it would leave its content on disk.
+errors-refusal-hard-linked = The file has other hard links
+
+# Refusal: the file system of the quarantine is full.
+errors-refusal-vault-full = The file system of the quarantine is full
+
+# Refusal: the file is larger than the quarantine accepts.
+errors-refusal-too-large = The file is too large for the quarantine
+
+# Refusal: the quarantine belongs to another user than root, so the recorded path is not trusted.
+errors-refusal-untrusted-vault = The quarantine belongs to another user; the recorded path is not used
+
+# Refusal: the file system did not apply the owner or the permissions.
+errors-refusal-ownership-not-applied = The file system did not apply the owner or the permissions
 
 ## Operations that need more privilege
 
 # Permission denied: changing the hosts file.
 # $command (Text) a command to run instead, never translated (sudo sd tui)
 errors-operation-modify-hosts-file = Changing the hosts file needs root; run { $command }
+
+# Permission denied: replacing a file. Its directory is not writable.
+errors-operation-replace-file = Replacing the file needs write access to its directory
+
+# Permission denied: removing the original after quarantining it. Its directory is not writable.
+errors-operation-remove-file = The file's directory is not writable for this user; the file was not quarantined
 
 # Permission denied: reading the data directory. A hint follows.
 errors-operation-read-data-dir = The data directory belongs to another user
@@ -413,3 +436,17 @@ errors-action-taken-whitelisted = Allowed
 
 # Any SDK value this version does not know (a newer SDK added it).
 errors-unknown-value = Unknown value
+
+## How a file was detected
+
+# Details of a finding: detected by a known-bad hash.
+errors-detection-kind-hash = Known hash
+
+# Details of a finding: detected by a YARA rule.
+errors-detection-kind-yara-rule = YARA rule
+
+# Details of a finding: detected by the heuristic score.
+errors-detection-kind-heuristic = Heuristic
+
+# Details of a finding: detected by behavioural analysis.
+errors-detection-kind-behavioral = Behaviour

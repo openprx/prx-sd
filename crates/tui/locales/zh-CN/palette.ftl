@@ -28,6 +28,23 @@ palette-logs-level-hint = 级别
 palette-logs-follow-title = 跟随最新记录
 palette-logs-follow-hint = 跟随
 
+palette-scan-start-title = 开始扫描
+palette-scan-start-hint = 扫描
+palette-scan-cancel-title = 取消正在运行的扫描
+palette-scan-cancel-hint = 取消
+palette-scan-quarantine-title = 隔离所选的发现
+palette-scan-quarantine-hint = 隔离
+palette-scan-target-title = 编辑扫描目标
+palette-scan-target-hint = 目标
+palette-scan-details-title = 显示所选发现的详情
+palette-scan-details-hint = 详情
+palette-scan-errors-title = 显示无法扫描的文件
+palette-scan-errors-hint = 错误
+palette-scan-recursive-title = 扫描子目录
+palette-scan-recursive-hint = 递归
+palette-scan-report-clean-title = 列出无威胁文件
+palette-scan-report-clean-hint = 无威胁文件
+
 ## 运行中的任务
 
 palette-job-scan-title = 转到正在运行的扫描
@@ -44,6 +61,10 @@ palette-reason-no-scan = 没有正在运行的扫描
 palette-reason-no-signature-update = 没有正在运行的特征库更新
 palette-reason-no-adblock-sync = 没有正在运行的广告拦截同步
 palette-reason-no-session-monitor = 会话监控未运行
+
+palette-reason-scan-running = 扫描正在运行
+palette-reason-no-finding = 未选择发现
+palette-reason-already-quarantined = 已在隔离区
 
 ## 仅命令行提供的命令
 

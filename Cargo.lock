@@ -5026,6 +5026,7 @@ dependencies = [
  "nix 0.29.0",
  "parking_lot",
  "prx-sd-sdk",
+ "prx-sd-signatures",
  "ratatui",
  "serde",
  "serde_json",

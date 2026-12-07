@@ -5,9 +5,14 @@
 
 use std::future::Future;
 
-use prx_sd_sdk::{Capabilities, Dashboard, Sdk, SdkError, ServiceState, ServiceStatus, SystemService};
+use prx_sd_sdk::{Capabilities, Dashboard, ScanRequest, Sdk, SdkError, ServiceState, ServiceStatus, SystemService};
+use tokio::sync::mpsc;
 
 use crate::app::ServiceView;
+use crate::requests::{Call, Reply, ScanItem, ScanRun};
+
+/// Items of a scan buffered between the job's forwarder and the loop.
+const SCAN_ITEMS: usize = 256;
 
 /// The calls the loop makes; each runs in a task of its own.
 pub trait Source: Clone + Send + Sync + 'static {
@@ -17,6 +22,10 @@ pub trait Source: Clone + Send + Sync + 'static {
     fn dashboard(&self) -> impl Future<Output = Result<Dashboard, SdkError>> + Send;
     /// What the process can do; writes nothing.
     fn capabilities(&self) -> impl Future<Output = Capabilities> + Send;
+    /// Start a scan job; returns at once. Must run inside the runtime.
+    fn start_scan(&self, request: ScanRequest) -> Result<ScanRun, SdkError>;
+    /// A one-shot call of a screen.
+    fn call(&self, call: Call) -> impl Future<Output = Reply> + Send;
 }
 
 /// The SDK as a [`Source`].
@@ -43,6 +52,32 @@ impl Source for SdkSource {
 
     async fn capabilities(&self) -> Capabilities {
         self.sdk.capabilities().await
+    }
+
+    fn start_scan(&self, request: ScanRequest) -> Result<ScanRun, SdkError> {
+        let mut job = self.sdk.start_scan(request)?;
+        let cancel = job.cancel_token();
+        let (tx, items) = mpsc::channel(SCAN_ITEMS);
+        // Dropping the job (the loop ended and the receiver went away)
+        // cancels it.
+        tokio::spawn(async move {
+            while let Some(event) = job.next_event().await {
+                if tx.send(ScanItem::Event(event)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(ScanItem::Ended(job.wait().await)).await;
+        });
+        Ok(ScanRun { cancel, items })
+    }
+
+    async fn call(&self, call: Call) -> Reply {
+        match call {
+            Call::QuarantineFinding(finding) => {
+                let result = self.sdk.quarantine_finding(&finding).await;
+                Reply::QuarantineFinding { finding, result }
+            }
+        }
     }
 }
 

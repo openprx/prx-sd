@@ -144,6 +144,7 @@ pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
         Modal::Palette(state) => palette::render(app, state, &p, frame, modal),
         Modal::Help { offset } => help::render(app, *offset, &p, frame, modal),
         Modal::Confirm(confirm) => dialog::render(app, confirm, &p, frame, modal),
+        Modal::Dialog(d) => dialog::render_dialog(app, d, &p, frame, modal),
     }
 }
 
@@ -636,6 +637,7 @@ fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
             scroll_marks(p, frame, area, above, below);
         }
         Screen::Logs => screens::logs::render(app, p, frame, body),
+        Screen::Scan => screens::scan::render(app, p, frame, body),
         screen => {
             // The placeholder names the screen's CLI equivalent (batch 3a UI
             // review P3-3) and wraps.

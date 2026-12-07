@@ -36,6 +36,7 @@ fluent-syntax = { workspace = true }
 
 [dev-dependencies]
 fluent-syntax = { workspace = true }
+prx-sd-signatures = { workspace = true }
 insta = { workspace = true }
 tempfile = "3"
 

@@ -35,7 +35,9 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::ExitStatus;
 use crate::app::{App, Effect, Load, Message, ServiceView, Status, StatusKind};
 use crate::i18n::{Catalog, Locale, msg};
+use crate::inflight::{self, InFlightWrites};
 use crate::keys;
+use crate::requests::{Call, Request};
 use crate::sanitize::SafeText;
 use crate::screen::Screen;
 use crate::source::Source;
@@ -371,6 +373,9 @@ pub struct Sources {
     pub(crate) signals: Option<mpsc::Receiver<SignalEvent>>,
     /// Raised by the panic hook when any thread panics.
     pub(crate) panicked: Option<Arc<PanicSignal>>,
+    /// State-changing SDK calls in flight: the loop waits for them before it
+    /// ends, and so does the watchdog.
+    pub(crate) in_flight: Arc<InFlightWrites>,
 }
 
 /// A panic signalled by the hook, or never.
@@ -546,8 +551,12 @@ where
                         service_pending = true;
                     }
                     let generation = app.logs.buffer.generation();
-                    if generation != log_generation && app.screen == Screen::Logs {
+                    let logs_changed = generation != log_generation && app.screen == Screen::Logs;
+                    if logs_changed {
                         log_generation = generation;
+                    }
+                    let clock = app.on_tick(std::time::Instant::now());
+                    if logs_changed || clock == Effect::Redraw {
                         Effect::Redraw
                     } else {
                         Effect::None
@@ -558,6 +567,16 @@ where
             }
             () = tokio::time::sleep_until(next_frame), if dirty => Effect::None,
         };
+        // What the screens asked for while handling the event.
+        let requests = app.take_requests();
+        if !requests.is_empty() {
+            dirty = true;
+        }
+        for request in requests {
+            if let Some(source) = source {
+                carry_out(request, app, source, &mut tasks, &sources);
+            }
+        }
         match effect {
             Effect::None => {}
             Effect::Redraw => dirty = true,
@@ -593,6 +612,16 @@ where
         }
     };
     log_status(app, catalog);
+    // Ask the jobs to stop, and give a state-changing call that is still
+    // running the time to return before the process can end (plan batch
+    // 4b: nothing cuts such a call).
+    app.cancel_jobs();
+    if !sources.in_flight.wait_idle(inflight::BOUND).await {
+        tracing::warn!(
+            running = sources.in_flight.count(),
+            "ending with a state change still running"
+        );
+    }
     // Cancel everything still running before the terminal is restored.
     tasks.abort_all();
     Ok(status)
@@ -604,6 +633,50 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     crate::terminal::clear_screen(terminal)
+}
+
+/// Carry out a request of a screen: a scan job is started and its items are
+/// forwarded to the loop; a call runs in a task of its own, and holds the
+/// "in flight" mark while it changes state.
+fn carry_out<S: Source>(request: Request, app: &mut App, source: &S, tasks: &mut JoinSet<()>, sources: &Sources) {
+    match request {
+        Request::StartScan(req) => match source.start_scan(req) {
+            Ok(mut run) => {
+                app.scan_started(run.cancel.clone());
+                let tx = sources.message_tx.clone();
+                tasks.spawn(async move {
+                    while let Some(item) = run.items.recv().await {
+                        if tx.send(Message::Scan(item)).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                app.handle_message(Message::Scan(crate::requests::ScanItem::Ended(Err(err))));
+            }
+        },
+        Request::Call(call) => spawn_call(tasks, source, &sources.message_tx, &sources.in_flight, call),
+    }
+}
+
+fn spawn_call<S: Source>(
+    tasks: &mut JoinSet<()>,
+    source: &S,
+    tx: &mpsc::Sender<Message>,
+    in_flight: &Arc<InFlightWrites>,
+    call: Call,
+) {
+    // Registered before the task starts, so the loop cannot end between the
+    // key and the call.
+    let guard = call.changes_state().then(|| in_flight.begin());
+    let source = source.clone();
+    let tx = tx.clone();
+    tasks.spawn(async move {
+        let reply = source.call(call).await;
+        let _ = tx.send(Message::Reply(reply)).await;
+        drop(guard);
+    });
 }
 
 fn spawn_service<S: Source>(tasks: &mut JoinSet<()>, source: &S, tx: &mpsc::Sender<Message>) {
@@ -1126,6 +1199,24 @@ pub mod tests {
             std::future::ready(Ok(*crate::screens::status::tests::dashboard("", "")))
         }
 
+        fn start_scan(&self, _request: prx_sd_sdk::ScanRequest) -> Result<crate::requests::ScanRun, SdkError> {
+            Err(SdkError::NotSupported {
+                what: "scan",
+                hint: String::new(),
+            })
+        }
+
+        fn call(&self, call: Call) -> impl Future<Output = crate::requests::Reply> + Send {
+            async move {
+                match call {
+                    Call::QuarantineFinding(finding) => crate::requests::Reply::QuarantineFinding {
+                        finding,
+                        result: Err(SdkError::Cancelled),
+                    },
+                }
+            }
+        }
+
         fn capabilities(&self) -> impl Future<Output = Capabilities> + Send {
             self.capabilities.fetch_add(1, Ordering::SeqCst);
             std::future::ready(
@@ -1171,6 +1262,72 @@ pub mod tests {
         }
     }
 
+    /// Quitting does not cut a state-changing call that is still running
+    /// (plan batch 4b): the loop waits for it, up to the second deadline.
+    #[tokio::test]
+    async fn quit_waits_for_a_state_change_in_flight() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let (sources, ch) = make_sources(8);
+        let call = sources.in_flight.begin();
+        ch.input.try_send(key('q')).unwrap();
+        let mut host = NoHost(0);
+        let ended = run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources);
+        tokio::pin!(ended);
+        tokio::select! {
+            _ = &mut ended => panic!("the loop ended with a state change in flight"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+        drop(call);
+        let status = tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, ExitStatus::Quit);
+    }
+
+    /// A one-shot call of a screen runs in a task of its own and its reply
+    /// reaches the app as a message; a call that changes state is counted as
+    /// in flight until its reply is sent. A scan that cannot start ends its
+    /// job with the error.
+    #[tokio::test]
+    async fn requests_of_the_screens_run_in_tasks_and_replies_come_back() {
+        let source = FakeSource::default();
+        let (mut sources, _ch) = make_sources(8);
+        let mut tasks = JoinSet::new();
+        let mut app = fixture(Locale::En, sublime());
+        let finding = crate::screens::scan::tests::finding("/x", "T", "malicious");
+        carry_out(
+            Request::Call(Call::QuarantineFinding(Box::new(finding))),
+            &mut app,
+            &source,
+            &mut tasks,
+            &sources,
+        );
+        assert_eq!(sources.in_flight.count(), 1, "registered before the task runs");
+        let message = tokio::time::timeout(Duration::from_secs(5), sources.messages.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            message,
+            Message::Reply(crate::requests::Reply::QuarantineFinding { .. })
+        ));
+        while let Some(joined) = tasks.join_next().await {
+            joined.unwrap();
+        }
+        assert_eq!(sources.in_flight.count(), 0);
+
+        app.scan.target.set("/x");
+        app.scan_start();
+        for request in app.take_requests() {
+            carry_out(request, &mut app, &source, &mut tasks, &sources);
+        }
+        assert!(matches!(app.scan.phase, crate::screens::scan::Phase::Failed(_)));
+        assert!(app.jobs.is_empty());
+    }
+
     pub struct Channels {
         pub input: mpsc::Sender<Input>,
         pub interrupt: mpsc::Sender<()>,
@@ -1189,6 +1346,7 @@ pub mod tests {
                 message_tx: message_tx.clone(),
                 signals: None,
                 panicked: None,
+                in_flight: Arc::default(),
             },
             Channels {
                 input: input_tx,

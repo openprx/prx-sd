@@ -1,0 +1,64 @@
+//! What the screens ask the event loop to do, and what comes back.
+//!
+//! Input handling never awaits an SDK call (plan 6.8): a key changes the
+//! state and puts a [`Call`] (or a job request) in the app's outbox; the
+//! loop runs it in a task of its own and sends the [`Reply`] back as a
+//! message. A call that changes state on disk is "in flight" while it runs
+//! ([`Call::changes_state`]), so that the watchdog and the quit path wait
+//! for it (plan batch 4b).
+
+use prx_sd_sdk::{CancelToken, Finding, QuarantineId, ScanEvent, ScanRequest, ScanSummary, SdkError};
+use tokio::sync::mpsc;
+
+/// A one-shot SDK call.
+#[derive(Debug, Clone)]
+pub enum Call {
+    /// Move the file of a finding into the vault.
+    QuarantineFinding(Box<Finding>),
+}
+
+impl Call {
+    /// Whether the call changes state on disk (quarantine, settings): it
+    /// counts as in flight while it runs.
+    pub const fn changes_state(&self) -> bool {
+        match self {
+            Self::QuarantineFinding(_) => true,
+        }
+    }
+}
+
+/// The result of a [`Call`], with what the screen needs to show it.
+#[derive(Debug)]
+pub enum Reply {
+    /// `quarantine_finding`: the finding (to mark its row) and the result.
+    QuarantineFinding {
+        finding: Box<Finding>,
+        result: Result<QuarantineId, SdkError>,
+    },
+}
+
+/// A request the loop carries out.
+#[derive(Debug, Clone)]
+pub enum Request {
+    /// Start a scan job.
+    StartScan(ScanRequest),
+    /// A one-shot call.
+    Call(Call),
+}
+
+/// An item of a running scan, in order.
+#[derive(Debug)]
+pub enum ScanItem {
+    /// An event of the job (the last one is `Finished`).
+    Event(ScanEvent),
+    /// The job ended: its result. An error here is a failure; a cancelled
+    /// scan ends with `Finished` and `Ok`.
+    Ended(Result<ScanSummary, SdkError>),
+}
+
+/// A running scan: the way to cancel it and its items.
+#[derive(Debug)]
+pub struct ScanRun {
+    pub cancel: CancelToken,
+    pub items: mpsc::Receiver<ScanItem>,
+}

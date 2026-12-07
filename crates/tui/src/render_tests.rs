@@ -650,6 +650,7 @@ fn pseudo_locale_shows_no_untranslated_text() {
         });
         states.push(palette);
     }
+    states.extend(crate::screens::scan::tests::pseudo_states());
     for app in &states {
         for (w, h) in [(80, 24), (120, 40), (60, 16), (59, 15)] {
             for (y, row) in rows(&draw(app, w, h)).iter().enumerate() {

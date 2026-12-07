@@ -8,24 +8,28 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use prx_sd_sdk::{
-    Capabilities, Dashboard, Enforcement, HealthWarning, JobKind, Privilege, SdkError, ServiceProof,
+    Capabilities, Dashboard, Enforcement, Finding, HealthWarning, JobKind, Privilege, SdkError, ServiceProof,
     ServiceProofFailure, ServiceState,
 };
 
 use crate::ExitStatus;
 use crate::i18n::sdk::{Localize, error_parts};
 use crate::i18n::{Catalog, Locale, Msg, msg};
+use crate::input::TextInput;
 use crate::keys;
 use crate::log::{LogBuffer, LogLevel};
 use crate::owner::{Gate, HintContext};
 use crate::palette::PaletteState;
 use crate::registry::{self, Action, Command};
+use crate::requests::{Reply, Request, ScanItem};
 use crate::sanitize::SafeText;
 use crate::screen::Screen;
+use crate::screens::scan::ScanScreen;
 use crate::theme::{Theme, Token};
 
 /// What the event loop should do after an update.
@@ -61,6 +65,10 @@ pub enum Message {
         dir: std::path::PathBuf,
         owner: Option<u32>,
     },
+    /// An item of the running scan.
+    Scan(ScanItem),
+    /// The result of a one-shot call of a screen.
+    Reply(Reply),
 }
 
 /// The service state shown in the header and judged by the verdict (plan
@@ -228,6 +236,26 @@ pub enum Modal {
         offset: usize,
     },
     Confirm(Confirm),
+    /// A confirmation of a screen's action (plan 6.6).
+    Dialog(Box<Dialog>),
+}
+
+/// A confirmation dialog of a screen's action: the same buttons as
+/// [`Confirm`], focus on Cancel, `y` confirms, `n` or `Esc` cancels. With
+/// `typed`, the confirm button stays disabled until the word is typed, and
+/// `y` and `n` are text.
+#[derive(Debug, Clone)]
+pub struct Dialog {
+    pub(crate) kind: DialogKind,
+    pub(crate) focus: Button,
+    pub(crate) typed: Option<TextInput>,
+}
+
+/// What a [`Dialog`] confirms, with the data it needs.
+#[derive(Debug, Clone)]
+pub enum DialogKind {
+    /// Quarantine the file of the finding in row `row` of the table.
+    QuarantineFinding { row: usize, finding: Box<Finding> },
 }
 
 /// A confirmation dialog (plan 6.6): focus starts on Cancel, `y` confirms,
@@ -375,9 +403,13 @@ pub struct App {
     /// The focused job indicator in the header (`Tab`), if any.
     pub(crate) focus: Option<usize>,
     pub(crate) status_screen: StatusScreen,
+    pub(crate) scan: ScanScreen,
     pub(crate) logs: LogsView,
     /// What permission hints may suggest.
     pub(crate) hint: HintContext,
+    /// Calls and jobs the screens asked for; the event loop carries them
+    /// out ([`Self::take_requests`]).
+    pub(crate) outbox: Vec<Request>,
 }
 
 impl App {
@@ -408,7 +440,12 @@ impl App {
             Modal::Palette(_) => return self.palette_key(&name, key, catalog),
             Modal::Help { .. } => return self.help_key(&name),
             Modal::Confirm(_) => return self.confirm_key(&name),
+            Modal::Dialog(_) => return self.dialog_key(&name, &key),
             Modal::None => {}
+        }
+        // A focused text input takes every printable key.
+        if let Some(effect) = self.input_key(&name, &key) {
+            return effect;
         }
         if let Some(effect) = self.focus_key(&name) {
             return effect;
@@ -422,11 +459,58 @@ impl App {
     /// Text pasted outside a text input is ignored; in the palette's filter
     /// it is inserted (never confirming or activating anything).
     pub(crate) fn handle_paste(&mut self, text: &str) -> Effect {
+        if matches!(self.modal, Modal::None) && self.input_focused() {
+            return self.input_paste(text);
+        }
         match &mut self.modal {
             Modal::Palette(state) => {
                 state.insert(text);
                 Effect::Redraw
             }
+            // Only a dialog that asks for a typed word has an input; a
+            // pasted `y`, `n` or newline never answers any dialog.
+            Modal::Dialog(dialog) => match &mut dialog.typed {
+                Some(input) => {
+                    let capped = input.insert(text);
+                    if capped {
+                        self.push_input_capped();
+                    }
+                    Effect::Redraw
+                }
+                None => Effect::None,
+            },
+            _ => Effect::None,
+        }
+    }
+
+    /// The status note for text that did not fit an input.
+    pub(crate) fn push_input_capped(&mut self) {
+        self.push_status(
+            StatusKind::Warning,
+            vec![msg::common_input_capped(crate::screens::count(crate::input::MAX_CHARS))],
+        );
+    }
+
+    /// Whether a text input of the current screen has the keyboard.
+    fn input_focused(&self) -> bool {
+        match self.screen {
+            Screen::Scan => self.scan.editing,
+            _ => false,
+        }
+    }
+
+    /// Keys while a text input has the keyboard; `None` when none has, or
+    /// when the key is a global chord the input leaves alone.
+    fn input_key(&mut self, name: &str, key: &KeyEvent) -> Option<Effect> {
+        match self.screen {
+            Screen::Scan if self.scan.editing => self.scan_input_key(name, key),
+            _ => None,
+        }
+    }
+
+    fn input_paste(&mut self, text: &str) -> Effect {
+        match self.screen {
+            Screen::Scan => self.scan_paste(text),
             _ => Effect::None,
         }
     }
@@ -482,6 +566,14 @@ impl App {
                 Effect::Redraw
             }
             Command::StatusRefresh => Effect::Refresh,
+            Command::ScanStart => self.scan_start(),
+            Command::ScanTarget => self.scan_target(),
+            Command::ScanRecursive => self.scan_toggle_recursive(),
+            Command::ScanReportClean => self.scan_toggle_report_clean(),
+            Command::ScanCancel => self.scan_cancel(),
+            Command::ScanQuarantine => self.scan_quarantine(),
+            Command::ScanDetails => self.scan_toggle_details(),
+            Command::ScanErrors => self.scan_toggle_errors(),
             Command::LogsLevel => {
                 self.logs.level = self.logs.level.next();
                 self.logs.offset = 0;
@@ -585,9 +677,75 @@ impl App {
         }
     }
 
+    /// Keys while a screen's confirmation dialog is open: `y` confirms and
+    /// `n` or `Esc` cancels (unless the dialog asks for a typed word, which
+    /// makes both text), `Enter` activates the focused button, `Tab` and the
+    /// arrows move the focus. Any other key does nothing.
+    fn dialog_key(&mut self, name: &str, key: &KeyEvent) -> Effect {
+        let Modal::Dialog(dialog) = &mut self.modal else {
+            return Effect::None;
+        };
+        let typed = dialog.typed.is_some();
+        if let Some(input) = &mut dialog.typed {
+            let mut capped = false;
+            if input.key(key, &mut capped) {
+                if capped {
+                    self.push_input_capped();
+                }
+                return Effect::Redraw;
+            }
+        }
+        let enabled = dialog.confirm_enabled();
+        let toggle = |b: Button| match b {
+            Button::Cancel => Button::Confirm,
+            Button::Confirm => Button::Cancel,
+        };
+        let confirm = match name {
+            keys::YES if !typed => true,
+            keys::NO if !typed => return self.close_modal(),
+            keys::ESC => return self.close_modal(),
+            keys::ENTER => match dialog.focus {
+                Button::Confirm => true,
+                Button::Cancel => return self.close_modal(),
+            },
+            keys::TAB | keys::SHIFT_TAB | "Left" | "Right" => {
+                dialog.focus = toggle(dialog.focus);
+                return Effect::Redraw;
+            }
+            "h" | "l" if !typed => {
+                dialog.focus = toggle(dialog.focus);
+                return Effect::Redraw;
+            }
+            _ => return Effect::None,
+        };
+        if confirm && !enabled {
+            return Effect::None;
+        }
+        match std::mem::take(&mut self.modal) {
+            Modal::Dialog(dialog) => self.dialog_confirmed(*dialog),
+            other => {
+                self.modal = other;
+                Effect::None
+            }
+        }
+    }
+
+    fn close_modal(&mut self) -> Effect {
+        self.modal = Modal::None;
+        Effect::Redraw
+    }
+
+    /// The user confirmed: carry the action out.
+    fn dialog_confirmed(&mut self, dialog: Dialog) -> Effect {
+        match dialog.kind {
+            DialogKind::QuarantineFinding { row, finding } => self.scan_quarantine_confirmed(row, finding),
+        }
+    }
+
     /// Movement keys on the screens with a scrolling body.
     fn scroll_key(&mut self, name: &str) -> Effect {
         let moved = match self.screen {
+            Screen::Scan => self.scan_scroll(name),
             Screen::Status => scroll(&mut self.status_screen.offset, name, false),
             Screen::Logs => {
                 let moved = scroll(&mut self.logs.offset, name, true);
@@ -636,6 +794,8 @@ impl App {
                 }
                 self.status_screen.capabilities = Some(capabilities);
             }
+            Message::Scan(item) => return self.handle_scan_item(item),
+            Message::Reply(reply) => return self.handle_reply(reply),
             Message::ServiceDirOwner { dir, owner } => {
                 // A result for a directory the screen no longer names is
                 // stale.
@@ -715,10 +875,55 @@ impl App {
     }
 }
 
+impl Dialog {
+    /// The word a dialog with typed confirmation asks for.
+    pub(crate) const DELETE_WORD: &'static str = "delete";
+
+    /// Whether the confirm button may be activated.
+    pub(crate) fn confirm_enabled(&self) -> bool {
+        self.typed
+            .as_ref()
+            .is_none_or(|input| input.text() == Self::DELETE_WORD)
+    }
+}
+
+impl App {
+    /// Take the calls and jobs the screens asked for since the last call.
+    pub(crate) fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// A tick of the event loop: what shows elapsed time moves on.
+    pub(crate) fn on_tick(&mut self, now: Instant) -> Effect {
+        self.scan_tick(now)
+    }
+
+    /// Ask every running job to stop (the TUI is ending).
+    pub(crate) fn cancel_jobs(&self) {
+        self.scan_cancel_on_exit();
+    }
+
+    /// Show a running job of `kind` in the header, with its progress.
+    pub(crate) fn set_job(&mut self, kind: JobKind, progress: Option<u8>) {
+        match self.jobs.iter_mut().find(|j| j.kind == kind) {
+            Some(job) => job.progress = progress,
+            None => self.jobs.push(Job { kind, progress }),
+        }
+    }
+
+    /// A job of `kind` ended.
+    pub(crate) fn end_job(&mut self, kind: JobKind) {
+        self.jobs.retain(|j| j.kind != kind);
+        if self.focus.is_some_and(|i| i >= self.jobs.len()) {
+            self.focus = None;
+        }
+    }
+}
+
 /// Apply a movement key to a scroll offset; `true` when it changed.
 /// `from_bottom`: the offset counts rows up from the end (the Logs screen),
 /// so "up" increases it.
-fn scroll(offset: &mut usize, name: &str, from_bottom: bool) -> bool {
+pub(crate) fn scroll(offset: &mut usize, name: &str, from_bottom: bool) -> bool {
     const PAGE: usize = 10;
     let before = *offset;
     let back: fn(usize, usize) -> usize = usize::saturating_sub;
@@ -777,11 +982,13 @@ pub mod tests {
             jobs: Vec::new(),
             focus: None,
             status_screen: StatusScreen::new(None, FixedOffset::east_opt(0).unwrap()),
+            scan: ScanScreen::new(&[]).0,
             logs: LogsView::new(LogBuffer::new(crate::log::CAPACITY)),
             hint: HintContext {
                 data_dir: "/home/user/.prx-sd".into(),
                 owner: Some(1000),
             },
+            outbox: Vec::new(),
         }
     }
 
