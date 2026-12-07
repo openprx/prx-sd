@@ -19,6 +19,9 @@
 //! - [`detect`]: identification, polyglot ranking, and the excluded-region
 //!   check the view providers run (design 6.2.1).
 //!
+//! MF2 adds [`pickle`]: the symbolic pickle VM (ported from `ModelAudit`),
+//! its allow and deny lists, and the `.npy` header reader.
+//!
 //! The engine adapters (MF11) map these types onto the P010 engine contract;
 //! the library itself does not depend on the engine crate.
 #![forbid(unsafe_code)]
@@ -28,6 +31,7 @@ pub mod catalogue;
 pub mod detect;
 pub mod facts;
 pub mod finding;
+pub mod pickle;
 pub mod source;
 
 #[cfg(test)]

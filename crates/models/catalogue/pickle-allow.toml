@@ -1,0 +1,532 @@
+# Adapted from promptfoo/modelaudit packages/modelaudit-picklescan/rust/src/policy.rs at 8d394c4 (MIT). See THIRD_PARTY_NOTICES.md.
+#
+# Allowlist of the model-pickle engine (design P011 MF0 5.2, P011 6.2). The per-global entries are
+# rebuilt from first principles: they are the globals that PyTorch, NumPy, joblib and the training
+# libraries write into checkpoints (library facts). The import-only module entries at the end are
+# ModelAudit's import-only module allowlist (policy.rs IMPORT_ONLY_GLOBAL_ALLOWLIST_MODULES).
+#
+# The allowlist is applied first and the denylist only raises severity: a denylisted global is
+# never allowed, whatever this file says. Each entry carries a written reason.
+#
+# Modes:
+# - "call": the global may be called (REDUCE, OBJ, INST) and instantiated (NEWOBJ, BUILD).
+# - "import": the global may be referenced, passed as an argument and instantiated without running
+#   its own constructor (NEWOBJ, NEWOBJ_EX, BUILD, copyreg._reconstructor); calling it with REDUCE,
+#   OBJ or INST is PM-PKL-010.
+#
+# Entry kinds: [[global]] matches module and name exactly; [[pattern]] matches a module exactly and
+# a name by prefix or suffix; [[module]] matches every name of exactly that module (not submodules).
+
+schema = "prx-pickle-allow/1"
+
+# --- collections and builtins -------------------------------------------------------------------
+
+[[global]]
+module = "collections"
+name = "OrderedDict"
+mode = "call"
+reason = "PyTorch state_dict container"
+
+[[global]]
+module = "builtins"
+name = "set"
+mode = "call"
+reason = "sets are pickled as builtins.set(list) before protocol 4"
+
+[[global]]
+module = "builtins"
+name = "frozenset"
+mode = "call"
+reason = "frozensets are pickled as builtins.frozenset(list) before protocol 4"
+
+[[global]]
+module = "builtins"
+name = "bytearray"
+mode = "call"
+reason = "bytearrays are pickled as builtins.bytearray(bytes)"
+
+[[global]]
+module = "builtins"
+name = "slice"
+mode = "call"
+reason = "slice objects are pickled as builtins.slice(start, stop, step)"
+
+[[global]]
+module = "builtins"
+name = "complex"
+mode = "call"
+reason = "complex numbers are pickled as builtins.complex(real, imag)"
+
+[[global]]
+module = "builtins"
+name = "range"
+mode = "call"
+reason = "range objects are pickled as builtins.range(start, stop, step)"
+
+[[global]]
+module = "builtins"
+name = "object"
+mode = "import"
+reason = "base class argument of copyreg._reconstructor"
+
+[[global]]
+module = "_codecs"
+name = "encode"
+mode = "call"
+reason = "protocol 2 writes Python 3 bytes as _codecs.encode(text, 'latin1')"
+
+[[global]]
+module = "copyreg"
+name = "_reconstructor"
+mode = "call"
+reason = "protocol 0 and 1 rebuild of plain class instances; its class arguments are judged as constructed"
+
+[[global]]
+module = "copy_reg"
+name = "_reconstructor"
+mode = "call"
+reason = "Python 2 name of copyreg._reconstructor"
+
+# --- PyTorch ------------------------------------------------------------------------------------
+
+[[pattern]]
+module = "torch._utils"
+name_prefix = "_rebuild_"
+mode = "call"
+reason = "tensor and parameter rebuild functions torch.save writes for every tensor; _rebuild_from_type and _rebuild_from_type_v2 call their first argument and are judged by the denylist arg_invoker entries"
+
+[[pattern]]
+module = "torch"
+name_suffix = "Storage"
+mode = "import"
+reason = "typed storage classes named in persistent ids (torch.FloatStorage and the like)"
+
+[[global]]
+module = "torch.storage"
+name = "UntypedStorage"
+mode = "import"
+reason = "storage class named in persistent ids"
+
+[[global]]
+module = "torch.storage"
+name = "TypedStorage"
+mode = "import"
+reason = "storage class named in persistent ids"
+
+[[global]]
+module = "torch.serialization"
+name = "_get_layout"
+mode = "call"
+reason = "layout lookup torch.save writes for sparse and strided tensors"
+
+[[global]]
+module = "torch"
+name = "Size"
+mode = "call"
+reason = "tensor shapes are pickled as torch.Size(tuple)"
+
+[[global]]
+module = "torch"
+name = "device"
+mode = "call"
+reason = "devices are pickled as torch.device(name)"
+
+[[global]]
+module = "torch.nn.parameter"
+name = "Parameter"
+mode = "import"
+reason = "parameter class referenced by _rebuild_parameter"
+
+[[global]]
+module = "torch._tensor"
+name = "_rebuild_from_type_v2"
+mode = "call"
+reason = "tensor subclass rebuild; calls its first argument, which the denylist arg_invoker entry judges"
+
+# Module classes of full-model pickles: instantiated by NEWOBJ and filled by BUILD, never called.
+
+[[global]]
+module = "torch.nn.modules.linear"
+name = "Linear"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.linear"
+name = "Identity"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.conv"
+name = "Conv1d"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.conv"
+name = "Conv2d"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.container"
+name = "Sequential"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.container"
+name = "ModuleList"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.container"
+name = "ModuleDict"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.activation"
+name = "ReLU"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.activation"
+name = "GELU"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.activation"
+name = "Tanh"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.activation"
+name = "Sigmoid"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.normalization"
+name = "LayerNorm"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.batchnorm"
+name = "BatchNorm1d"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.batchnorm"
+name = "BatchNorm2d"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.dropout"
+name = "Dropout"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.sparse"
+name = "Embedding"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.pooling"
+name = "MaxPool2d"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.pooling"
+name = "AdaptiveAvgPool2d"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+[[global]]
+module = "torch.nn.modules.flatten"
+name = "Flatten"
+mode = "import"
+reason = "module class of a full-model pickle"
+
+# --- NumPy --------------------------------------------------------------------------------------
+
+[[global]]
+module = "numpy.core.multiarray"
+name = "_reconstruct"
+mode = "call"
+reason = "ndarray rebuild written by ndarray.__reduce__ (NumPy 1.x)"
+
+[[global]]
+module = "numpy._core.multiarray"
+name = "_reconstruct"
+mode = "call"
+reason = "ndarray rebuild written by ndarray.__reduce__ (NumPy 2.x)"
+
+[[global]]
+module = "numpy.core.multiarray"
+name = "scalar"
+mode = "call"
+reason = "NumPy scalar rebuild (NumPy 1.x)"
+
+[[global]]
+module = "numpy._core.multiarray"
+name = "scalar"
+mode = "call"
+reason = "NumPy scalar rebuild (NumPy 2.x)"
+
+[[global]]
+module = "numpy.core.numeric"
+name = "_frombuffer"
+mode = "call"
+reason = "protocol 5 ndarray rebuild (NumPy 1.x)"
+
+[[global]]
+module = "numpy._core.numeric"
+name = "_frombuffer"
+mode = "call"
+reason = "protocol 5 ndarray rebuild (NumPy 2.x)"
+
+[[global]]
+module = "numpy"
+name = "dtype"
+mode = "call"
+reason = "dtype objects are pickled as numpy.dtype(str, align, copy) then BUILD"
+
+[[global]]
+module = "numpy"
+name = "ndarray"
+mode = "import"
+reason = "class argument of _reconstruct"
+
+# --- joblib -------------------------------------------------------------------------------------
+
+[[global]]
+module = "joblib.numpy_pickle"
+name = "NumpyArrayWrapper"
+mode = "import"
+reason = "array placeholder joblib writes before the raw array bytes"
+
+[[global]]
+module = "joblib.numpy_pickle_compat"
+name = "NDArrayWrapper"
+mode = "import"
+reason = "array placeholder of joblib before 0.10"
+
+# --- training libraries: argument dataclasses (import-only) and enums (called by value) ----------
+
+[[global]]
+module = "transformers.training_args"
+name = "TrainingArguments"
+mode = "import"
+reason = "training-argument dataclass saved next to checkpoints (training_args.bin)"
+
+[[global]]
+module = "transformers.training_args_seq2seq"
+name = "Seq2SeqTrainingArguments"
+mode = "import"
+reason = "training-argument dataclass saved next to checkpoints"
+
+[[global]]
+module = "transformers.training_args"
+name = "OptimizerNames"
+mode = "call"
+reason = "enum member, pickled as OptimizerNames(value)"
+
+[[global]]
+module = "transformers.trainer_utils"
+name = "IntervalStrategy"
+mode = "call"
+reason = "enum member, pickled as IntervalStrategy(value)"
+
+[[global]]
+module = "transformers.trainer_utils"
+name = "SchedulerType"
+mode = "call"
+reason = "enum member, pickled as SchedulerType(value)"
+
+[[global]]
+module = "transformers.trainer_utils"
+name = "HubStrategy"
+mode = "call"
+reason = "enum member, pickled as HubStrategy(value)"
+
+[[global]]
+module = "transformers.trainer_utils"
+name = "SaveStrategy"
+mode = "call"
+reason = "enum member, pickled as SaveStrategy(value)"
+
+[[global]]
+module = "accelerate.utils.dataclasses"
+name = "DistributedType"
+mode = "call"
+reason = "enum member, pickled as DistributedType(value)"
+
+[[global]]
+module = "trl.trainer.sft_config"
+name = "SFTConfig"
+mode = "import"
+reason = "training-argument dataclass saved next to checkpoints"
+
+[[global]]
+module = "trl.trainer.dpo_config"
+name = "DPOConfig"
+mode = "import"
+reason = "training-argument dataclass saved next to checkpoints"
+
+# --- import-only modules (ModelAudit IMPORT_ONLY_GLOBAL_ALLOWLIST_MODULES) ------------------------
+
+[[module]]
+name = "__builtin__"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "__builtins__"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "_operator"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "_pytest"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "_pytest._py.path"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "_tkinter"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "array"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "builtins"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "click"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "collections"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "collections.abc"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "copyreg"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "datetime"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "decimal"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "enum"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "fractions"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "functools"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "heapq"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "itertools"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "joblib"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "joblib.numpy_pickle"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "logging"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "mailbox"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "math"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "numpy"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "numpy._core.multiarray"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "numpy.core.multiarray"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "operator"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "pathlib"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "pathlib._local"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "random"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "re"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "torch"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "torch._utils"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "types"
+reason = "import-only module (ModelAudit allowlist)"
+
+[[module]]
+name = "uuid"
+reason = "import-only module (ModelAudit allowlist)"
