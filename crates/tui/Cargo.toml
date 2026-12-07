@@ -11,6 +11,7 @@ build = "build.rs"
 
 [dependencies]
 prx-sd-sdk = { workspace = true }
+prx-sd-safefs = { workspace = true }
 chrono = { workspace = true }
 crossterm = { workspace = true }
 fluent-bundle = { workspace = true }
@@ -38,6 +39,12 @@ fluent-syntax = { workspace = true }
 fluent-syntax = { workspace = true }
 insta = { workspace = true }
 tempfile = "3"
+
+# The read-window hook of `prx_sd_safefs` for the swapped-file tests of
+# `prefs.rs`; test builds only (the hook-feature check keeps it out of
+# release builds).
+[target.'cfg(unix)'.dev-dependencies]
+prx-sd-safefs = { workspace = true, features = ["test-hooks"] }
 
 [lints]
 workspace = true

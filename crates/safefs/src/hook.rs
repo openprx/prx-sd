@@ -90,6 +90,13 @@ pub enum Hook {
     /// A quarantine add wrote the vault entry and is about to check the
     /// source entry again and unlink it.
     AddBeforeUnlink,
+    /// `ops::write_file_atomically` or `ops::append_line_no_follow` walked
+    /// the parent directory and is about to act relative to it.
+    OpsAfterWalk,
+    /// `ops::read_regular_file` inspected the entry without following a link
+    /// and is about to open it: the window between the `lstat` pre-check and
+    /// the `openat`.
+    ReadBeforeOpen,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

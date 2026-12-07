@@ -6,14 +6,19 @@
 //! prefers top-level keys, falls back to the nested `scan` object, then to the
 //! defaults. Writing patches the existing document: every key that is not
 //! patched, known or not, keeps its value.
+//!
+//! Every read and write of `config.json` and of the data directory goes
+//! through `prx_sd_safefs::ops` (P002 batch 1e design 6 and 13.9; product
+//! rule D11): the path-call check denies path-based calls in this module.
 
-use std::fs;
-use std::io::{self, Write};
+#![deny(clippy::disallowed_methods)]
+
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
 use prx_sd_core::{DataDirTrust, ScanConfig, YaraLevels};
+use prx_sd_safefs::ops::{self, ModeRule, OwnerRule, WriteAttrs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -28,6 +33,8 @@ const MAX_EXCLUDE_LEN: usize = 4_096;
 const MAX_URL_LEN: usize = 2_048;
 const MAX_KEY_LEN: usize = 256;
 const MAX_SCAN_THREADS: u32 = 1024;
+/// Largest `config.json` read; a larger file is [`SdkError::Corrupt`].
+const CONFIG_MAX: u64 = 1024 * KIB;
 
 /// Layout of `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -262,18 +269,17 @@ fn settings_from(doc: &Map<String, Value>, file: &Path, exists: bool) -> Setting
 
 /// The parsed document, or `None` when the file does not exist.
 fn load(file: &Path) -> Result<Option<Map<String, Value>>, SdkError> {
-    let text = match fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(SdkError::io(
-                "failed to read config",
-                e,
-                Operation::ReadDataDir,
-                Some(file),
-            ));
-        }
+    // Read without following a link at the name, without opening a FIFO or
+    // device, and at most `CONFIG_MAX` bytes (design 12.1).
+    let read = ops::read_regular_file(file, CONFIG_MAX)
+        .map_err(|e| SdkError::from_op("failed to read config", e, Operation::ReadDataDir, "config.json"))?;
+    let Some(read) = read else {
+        return Ok(None);
     };
+    let text = String::from_utf8(read.bytes).map_err(|e| SdkError::Corrupt {
+        what: "config.json",
+        detail: e.to_string(),
+    })?;
     let value: Value = serde_json::from_str(&text).map_err(|e| SdkError::Corrupt {
         what: "config.json",
         detail: e.to_string(),
@@ -482,35 +488,25 @@ fn default_document(data_dir: &Path) -> Result<Map<String, Value>, SdkError> {
     }
 }
 
-/// Write `doc` to `file` atomically: temporary file in the same directory,
-/// mode 0600 on Unix, fsync, rename.
+/// Write `doc` to `file` atomically through
+/// `prx_sd_safefs::ops::write_file_atomically` (P002 batch 1e design 6,
+/// contract A8): the data directory is walked without following an
+/// untrusted link, the temporary file is created exclusively relative to it
+/// with mode 0600, synced, renamed over `config.json`, and the directory is
+/// synced. As root the file keeps the owner of the existing `config.json`
+/// (a new one gets the data directory's owner), so `sudo sd tui` never
+/// leaves a root-owned configuration in a user's data directory.
 fn write_atomically(file: &Path, doc: &Map<String, Value>) -> Result<(), SdkError> {
-    let op = Operation::WriteDataDir;
-    let dir = file
-        .parent()
-        .ok_or_else(|| SdkError::invalid("data_dir", "has no parent"))?;
     let json = serde_json::to_string_pretty(doc).map_err(|e| SdkError::Engine {
         context: "serialise config".to_string(),
         message: e.to_string(),
     })?;
-    // `NamedTempFile` creates the file with mode 0600 on Unix.
-    let mut temp = tempfile::Builder::new()
-        .prefix(".config.json.")
-        .tempfile_in(dir)
-        .map_err(|e| SdkError::io("failed to create temporary config", e, op, Some(dir)))?;
-    temp.write_all(json.as_bytes())
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|e| SdkError::io("failed to write temporary config", e, op, Some(dir)))?;
-    temp.persist(file)
-        .map_err(|e| SdkError::io("failed to replace config", e.error, op, Some(file)))?;
-    #[cfg(unix)]
-    {
-        // Make the rename durable; failure here does not undo the write.
-        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
-            tracing::warn!(error = %e, "failed to sync data directory after config write");
-        }
-    }
-    Ok(())
+    let attrs = WriteAttrs {
+        mode: ModeRule::Fixed(0o600),
+        owner: OwnerRule::KeepExistingElseDirectory,
+    };
+    ops::write_file_atomically(file, json.as_bytes(), attrs)
+        .map_err(|e| SdkError::from_op("failed to replace config", e, Operation::WriteDataDir, "config.json"))
 }
 
 fn save_blocking(data_dir: &Path, file: &Path, patch: SettingsPatch) -> Result<Settings, SdkError> {
@@ -520,12 +516,13 @@ fn save_blocking(data_dir: &Path, file: &Path, patch: SettingsPatch) -> Result<S
         None => default_document(data_dir)?,
     };
     apply(&mut doc, patch);
-    fs::create_dir_all(data_dir).map_err(|e| {
-        SdkError::io(
+    // Missing levels are created 0700 relative to walked descriptors.
+    ops::create_dir_all(data_dir).map_err(|e| {
+        SdkError::from_op(
             "failed to create data directory",
             e,
             Operation::WriteDataDir,
-            Some(data_dir),
+            "data directory",
         )
     })?;
     write_atomically(file, &doc)?;
@@ -603,19 +600,33 @@ impl Sdk {
     /// overwrites it. The write is atomic and, on Unix, leaves the file with
     /// mode 0600. Returns the settings after the change.
     pub async fn save_settings(&self, patch: SettingsPatch) -> Result<Settings, SdkError> {
-        let _guard = self.inner.config_lock.lock().await;
-        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
-        let file = self.inner.paths.config_file.as_path().to_path_buf();
-        let settings = blocking(move || save_blocking(&data_dir, &file, patch)).await?;
-        // The next scan builds an engine with the new settings; a running
-        // scan keeps its engine.
-        self.invalidate_engine();
-        Ok(settings)
+        // The owned guard moves into the blocking write, so the lock is held
+        // until the write ends even when the caller drops this future (batch
+        // 1d audit P2-1); the engine is marked stale there too.
+        let guard = Arc::clone(&self.inner.config_lock).lock_owned().await;
+        let sdk = self.clone();
+        blocking(move || {
+            #[cfg(test)]
+            sdk.inner.test_hooks.save_gate.pass();
+            let settings = save_blocking(
+                sdk.inner.paths.data_dir.as_path(),
+                sdk.inner.paths.config_file.as_path(),
+                patch,
+            )?;
+            // The next scan builds an engine with the new settings; a
+            // running scan keeps its engine.
+            sdk.invalidate_engine();
+            drop(guard);
+            Ok(settings)
+        })
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -747,5 +758,83 @@ mod tests {
         assert!(untrusted.yara_levels.is_empty());
         assert_eq!(untrusted.max_file_size, ScanConfig::default().max_file_size);
         assert_eq!(untrusted.product_data_dir.as_deref(), Some(dd.as_path()));
+    }
+
+    /// Design 6 (batch 1d audit P2-1, settings half): the settings lock is
+    /// held by the blocking write, not by the caller's future: dropping the
+    /// future while the write waits keeps the lock until the write ends, and
+    /// the next save sees the first one's result.
+    #[tokio::test]
+    async fn save_settings_lock_outlives_dropped_future() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().canonicalize().unwrap().join("data");
+        let sdk = Sdk::open(crate::SdkOptions::new(data_dir)).unwrap();
+        let gate = &sdk.inner.test_hooks.save_gate;
+        gate.close();
+        let first = tokio::spawn({
+            let sdk = sdk.clone();
+            async move {
+                sdk.save_settings(SettingsPatch {
+                    max_file_size: Some(4096),
+                    ..SettingsPatch::default()
+                })
+                .await
+            }
+        });
+        assert!(
+            gate.wait_for_waiter(std::time::Duration::from_secs(30)),
+            "the save did not start"
+        );
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(
+            sdk.inner.config_lock.try_lock().is_err(),
+            "the lock was released with the dropped future"
+        );
+        gate.open();
+        let second = sdk
+            .save_settings(SettingsPatch {
+                scan_archives: Some(false),
+                ..SettingsPatch::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            second.max_file_size, 4096,
+            "the first write did not complete before the second"
+        );
+        assert!(!second.scan_archives);
+    }
+
+    /// Contract A8: a symbolic link at `config.json` is neither followed
+    /// for reading nor written through; its target keeps its content.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_settings_refuses_symlinked_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let data_dir = base.join("data");
+        fs::create_dir(&data_dir).unwrap();
+        let outside = base.join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, data_dir.join("config.json")).unwrap();
+        let sdk = Sdk::open(crate::SdkOptions::new(data_dir)).unwrap();
+        let result = sdk
+            .save_settings(SettingsPatch {
+                max_file_size: Some(4096),
+                ..SettingsPatch::default()
+            })
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(SdkError::Refused {
+                    reason: crate::Refusal::Symlink,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
     }
 }

@@ -527,6 +527,45 @@ impl SdkError {
         }
     }
 
+    /// Map an error of a `prx_sd_safefs::ops` helper on a file the SDK
+    /// calls `what` (P002 batch 1e design 12.1): a symbolic link or another
+    /// type at the name is [`SdkError::Refused`], a file over the helper's
+    /// size limit is [`SdkError::Corrupt`], an I/O error maps as in
+    /// [`SdkError::io`].
+    pub(crate) fn from_op(
+        context: &str,
+        err: prx_sd_safefs::error::OpError,
+        operation: Operation,
+        what: &'static str,
+    ) -> Self {
+        use prx_sd_safefs::error::{Denied, OpError};
+        let refused = |reason, path: &Path| Self::refused(reason, Some(SdkPath::from(path)));
+        match err {
+            OpError::Denied(Denied::Symlink { path, .. }) => refused(Refusal::Symlink, &path),
+            OpError::Denied(Denied::NotARegularFile { path }) => refused(Refusal::NotARegularFile, &path),
+            OpError::Denied(Denied::HardLinked { path, .. }) => refused(Refusal::HardLinked, &path),
+            OpError::Denied(Denied::Changed { path } | Denied::FileChanged { path }) => {
+                refused(Refusal::TargetChanged, &path)
+            }
+            OpError::Denied(Denied::TooLarge { max, .. }) => Self::Corrupt {
+                what,
+                detail: format!("larger than {max} bytes"),
+            },
+            OpError::Denied(denied) => Self::invalid("path", denied.to_string()),
+            OpError::NotFound { path } => Self::io(
+                context.to_string(),
+                io::Error::new(io::ErrorKind::NotFound, format!("not found: {}", path.display())),
+                operation,
+                Some(&path),
+            ),
+            OpError::Io { path, source } => Self::io(context.to_string(), source, operation, Some(&path)),
+            other => Self::Engine {
+                context: context.to_string(),
+                message: other.to_string(),
+            },
+        }
+    }
+
     /// Flatten an engine error. A permission error anywhere in the chain
     /// becomes [`SdkError::PermissionDenied`]; another I/O error becomes
     /// [`SdkError::Io`]; anything else [`SdkError::Engine`].

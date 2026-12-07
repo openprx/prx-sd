@@ -52,8 +52,8 @@ pub use result::{
 };
 pub use scanner::{ScannedFile, WalkPlan};
 pub use sigdb::{
-    HashDbOffReason, HashDbState, SignatureDbDetail, SignatureDbOpen, SignatureDbProblem, describe_detail,
-    open_signature_db,
+    HashDbOffReason, HashDbState, SignatureDbDetail, SignatureDbOpen, SignatureDbProblem, SignatureStatsRead,
+    describe_detail, open_signature_db, read_signature_stats,
 };
 pub use yara_levels::{LevelPolicy, YaraLevels};
 

@@ -238,6 +238,15 @@ impl ScanEngine {
         self.hash_db
     }
 
+    /// The signature database this engine looks hashes up in, when it opened
+    /// the data directory's database ([`Self::hash_db_state`] is `Used`);
+    /// `None` for the built-in list. A status read takes its statistics from
+    /// this handle instead of opening the database again (P002 batch 1e
+    /// design 6, contract A6).
+    pub fn signature_db(&self) -> Option<&prx_sd_signatures::SignatureDatabase> {
+        self.signatures.as_database()
+    }
+
     /// With [`HashDbOffReason::DatabaseUntrusted`](crate::HashDbOffReason),
     /// the entry of `signatures/` that failed the entry check and its
     /// problem; `None` otherwise.

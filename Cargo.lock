@@ -4099,6 +4099,7 @@ dependencies = [
  "insta",
  "nix 0.29.0",
  "parking_lot",
+ "prx-sd-safefs",
  "prx-sd-sdk",
  "ratatui",
  "serde",

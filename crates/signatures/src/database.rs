@@ -4,10 +4,11 @@
 //! Uses the `heed` crate (a safe LMDB wrapper) for memory-mapped, zero-copy reads.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use heed::types::{Bytes, Str};
-use heed::{Database, Env, EnvOpenOptions};
+use heed::{Database, Env, EnvFlags, EnvOpenOptions, RoTxn};
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
@@ -38,6 +39,169 @@ pub struct SignatureDatabase {
 const META_KEY_VERSION: &str = "version";
 const META_KEY_LAST_UPDATE: &str = "last_update";
 
+/// Map size of the read-write environment.
+const MAP_SIZE: usize = 1024 * 1024 * 1024;
+/// Named databases an environment may hold.
+const MAX_DBS: u32 = 10;
+/// How long [`SignatureDatabase::open`] waits for a read-only environment
+/// of the same directory, opened by [`read_stats_read_only`] in this
+/// process, to close.
+const READ_ONLY_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// The options of the read-write environment [`SignatureDatabase::open`]
+/// opens.
+fn read_write_options() -> EnvOpenOptions {
+    let mut options = EnvOpenOptions::new();
+    options.map_size(MAP_SIZE).max_dbs(MAX_DBS);
+    options
+}
+
+/// The options of the read-only environment [`read_stats_read_only`]
+/// opens: `MDB_RDONLY`, no map size (LMDB takes the one recorded in the
+/// file).
+fn read_only_options() -> EnvOpenOptions {
+    let mut options = EnvOpenOptions::new();
+    options.max_dbs(MAX_DBS);
+    // SAFETY: `READ_ONLY` (`MDB_RDONLY`) is not one of the flags heed calls
+    // unsafe (`NO_SYNC`, `NO_META_SYNC`, `NO_LOCK`): the environment keeps
+    // LMDB's reader lock table, so reads stay consistent with a concurrent
+    // writer in another process. `flags` is an `unsafe fn` for every flag.
+    unsafe {
+        options.flags(EnvFlags::READ_ONLY);
+    }
+    options
+}
+
+/// Statistics read in `rtxn` from the named databases of `env`; a database
+/// that does not exist counts 0.
+fn stats_in(env: &Env, rtxn: &RoTxn<'_>) -> Result<DbStats> {
+    let count = |name: &str| -> Result<u64> {
+        let db: Option<Database<Bytes, Str>> = env
+            .open_database(rtxn, Some(name))
+            .with_context(|| format!("failed to open the {name} database"))?;
+        Ok(match db {
+            Some(db) => db.len(rtxn)?,
+            None => 0,
+        })
+    };
+    let hash_count = count("sha256")?;
+    let md5_count = count("md5")?;
+    let meta: Option<Database<Str, Bytes>> = env
+        .open_database(rtxn, Some("meta"))
+        .context("failed to open the meta database")?;
+    let (version, last_update) = match meta {
+        Some(meta) => (
+            meta.get(rtxn, META_KEY_VERSION)?.map_or(0, |bytes| {
+                let arr: [u8; 8] = bytes.try_into().unwrap_or([0u8; 8]);
+                u64::from_le_bytes(arr)
+            }),
+            meta.get(rtxn, META_KEY_LAST_UPDATE)?.map(|bytes| {
+                let arr: [u8; 8] = bytes.try_into().unwrap_or([0u8; 8]);
+                i64::from_le_bytes(arr)
+            }),
+        ),
+        None => (0, None),
+    };
+    Ok(DbStats {
+        hash_count,
+        md5_count,
+        version,
+        last_update,
+    })
+}
+
+/// Whether `name` in `dir` exists as a regular file (inspected without
+/// following a link); `false` when it does not exist. Anything else at the
+/// name is an error, so a link is never handed to LMDB.
+fn regular_file_present(dir: &Path, name: &str) -> Result<bool> {
+    let path = dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => anyhow::bail!("not a regular file: {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("failed to inspect {}", path.display()))),
+    }
+}
+
+/// Statistics of the signature database in `dir`, read without creating or
+/// writing anything (P002 batch 1e design 6, contract A6).
+///
+/// `Ok(None)` unless both `data.mdb` and `lock.mdb` exist as regular files
+/// (inspected without following a link): LMDB opens `lock.mdb` with
+/// `O_CREAT` even read-only, so a missing lock file must not reach it.
+/// Otherwise the environment is opened with `MDB_RDONLY` (`data.mdb` is
+/// opened read-only; readers never block on a writer) and the named
+/// databases are opened in a read transaction; a missing one counts 0. When
+/// this process already holds an environment of the same directory (the
+/// read-write one of a cached engine), that environment is read instead of
+/// opening another (heed refuses a second open with other flags).
+///
+/// Shipped binaries call this only through `prx_sd_core`'s gate
+/// (`read_signature_stats`), which applies the trust decision and the entry
+/// check of P008 design 16.4 first; the read-only environment must not
+/// overlap a read-write open of the same directory in this process, which
+/// the SDK's engine-cache lock ensures (an overlapping
+/// [`SignatureDatabase::open`] waits for it to close).
+// The read-only LMDB primitive; shipped code reaches it only through
+// prx_sd_core::read_signature_stats, the gate's read-only twin.
+#[allow(clippy::disallowed_methods)]
+pub fn read_stats_read_only(dir: &Path) -> Result<Option<DbStats>> {
+    if !regular_file_present(dir, "data.mdb")? || !regular_file_present(dir, "lock.mdb")? {
+        return Ok(None);
+    }
+    // SAFETY: `open` is unsafe because LMDB maps the data file into memory
+    // and assumes no other opener uses an incompatible configuration. The
+    // environment is opened read-only (`MDB_RDONLY`), so this process never
+    // writes the map; a writer in another process coordinates through
+    // LMDB's lock file, which this open keeps (no `MDB_NOLOCK`). A second
+    // open in this process with other flags is refused by heed
+    // (`BadOpenOptions`) and handled below by reading the environment that
+    // is already open.
+    let env = match unsafe { read_only_options().open(dir) } {
+        Ok(env) => env,
+        Err(heed::Error::BadOpenOptions { env, .. }) => env,
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("failed to open LMDB env at {}", dir.display())));
+        }
+    };
+    let rtxn = env.read_txn().context("failed to create LMDB read transaction")?;
+    let stats = stats_in(&env, &rtxn)?;
+    drop(rtxn);
+    Ok(Some(stats))
+}
+
+/// Open the read-write environment at `path`. When the read-only
+/// environment of [`read_stats_read_only`] is open for the same directory
+/// in this process, wait (at most [`READ_ONLY_CLOSE_WAIT`]) for it to close
+/// and try once more.
+// Part of the LMDB primitive SignatureDatabase::open; callers go through prx_sd_core's gate.
+#[allow(clippy::disallowed_methods)]
+fn open_read_write_env(path: &Path) -> Result<Env> {
+    let open = || {
+        // SAFETY: The LMDB environment is opened on a directory the caller
+        // ensured exists. The `open` call is unsafe because LMDB requires
+        // that no other process opens the same data file with an
+        // incompatible configuration, and that the map size does not exceed
+        // available address space. We control both: every opener in this
+        // product uses these options (or `MDB_RDONLY`, which LMDB supports
+        // alongside a writer), and 1 GB is well within limits.
+        unsafe { read_write_options().open(path) }
+    };
+    match open() {
+        Err(heed::Error::BadOpenOptions { env, options }) if options == read_only_options() => {
+            let closing = heed::env_closing_event(env.path());
+            drop(env);
+            if let Some(closing) = closing
+                && !closing.wait_timeout(READ_ONLY_CLOSE_WAIT)
+            {
+                anyhow::bail!("a read-only handle of {} stayed open", path.display());
+            }
+            open().with_context(|| format!("failed to open LMDB env at {}", path.display()))
+        }
+        other => other.with_context(|| format!("failed to open LMDB env at {}", path.display())),
+    }
+}
+
 impl SignatureDatabase {
     /// Open (or create) the signature database at the given directory path.
     ///
@@ -48,18 +212,7 @@ impl SignatureDatabase {
         std::fs::create_dir_all(path)
             .with_context(|| format!("failed to create database directory: {}", path.display()))?;
 
-        // SAFETY: The LMDB environment is opened on a directory we just ensured
-        // exists. The `open` call is unsafe because LMDB requires that no other
-        // process opens the same data file with an incompatible configuration,
-        // and that the map size does not exceed available address space. We
-        // control both: this is the only opener and 1 GB is well within limits.
-        let env = unsafe {
-            EnvOpenOptions::new()
-                .map_size(1024 * 1024 * 1024) // 1 GB
-                .max_dbs(10)
-                .open(path)
-                .with_context(|| format!("failed to open LMDB env at {}", path.display()))?
-        };
+        let env = open_read_write_env(path)?;
 
         let mut wtxn = env.write_txn()?;
         let sha256_db = env
@@ -199,26 +352,7 @@ impl SignatureDatabase {
     #[instrument(skip_all)]
     pub fn get_stats(&self) -> Result<DbStats> {
         let rtxn = self.env.read_txn()?;
-
-        let hash_count = self.sha256_db.len(&rtxn)?;
-        let md5_count = self.md5_db.len(&rtxn)?;
-
-        let version = self.meta_db.get(&rtxn, META_KEY_VERSION)?.map_or(0, |bytes| {
-            let arr: [u8; 8] = bytes.try_into().unwrap_or([0u8; 8]);
-            u64::from_le_bytes(arr)
-        });
-
-        let last_update = self.meta_db.get(&rtxn, META_KEY_LAST_UPDATE)?.map(|bytes| {
-            let arr: [u8; 8] = bytes.try_into().unwrap_or([0u8; 8]);
-            i64::from_le_bytes(arr)
-        });
-
-        Ok(DbStats {
-            hash_count,
-            md5_count,
-            version,
-            last_update,
-        })
+        stats_in(&self.env, &rtxn)
     }
 
     /// Import MD5 hash entries into the database.
@@ -342,5 +476,107 @@ mod tests {
         assert_eq!(stats.hash_count, 2);
         assert_eq!(stats.md5_count, 1);
         assert!(stats.last_update.is_some());
+    }
+
+    // -----------------------------------------------------------------------
+    // read_stats_read_only (P002 batch 1e-4, design 6)
+    // -----------------------------------------------------------------------
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn read_stats_read_only_creates_nothing_in_empty_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        // An empty directory: no database, nothing created.
+        assert!(read_stats_read_only(tmp.path()).unwrap().is_none());
+        assert!(listing(tmp.path()).is_empty());
+        // A missing directory is not created.
+        let missing = tmp.path().join("signatures");
+        assert!(read_stats_read_only(&missing).unwrap().is_none());
+        assert!(!missing.exists());
+        // `data.mdb` without `lock.mdb`: the lock file is not created.
+        std::fs::write(tmp.path().join("data.mdb"), b"").unwrap();
+        assert!(read_stats_read_only(tmp.path()).unwrap().is_none());
+        assert_eq!(listing(tmp.path()), vec!["data.mdb".to_string()]);
+    }
+
+    #[test]
+    fn read_stats_read_only_reuses_open_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = SignatureDatabase::open(tmp.path()).unwrap();
+        db.import_hashes(&[
+            (crate::hash::sha256_hash(b"a"), "Sig.A".into()),
+            (crate::hash::sha256_hash(b"b"), "Sig.B".into()),
+        ])
+        .unwrap();
+        db.set_version(7).unwrap();
+        // The read-write environment is open in this process: it is read,
+        // not refused.
+        let stats = read_stats_read_only(tmp.path()).unwrap().unwrap();
+        assert_eq!((stats.hash_count, stats.md5_count, stats.version), (2, 0, 7));
+        assert!(stats.last_update.is_some());
+        // The database is still usable for writing.
+        db.import_md5_hashes(&[(crate::hash::md5_hash(b"c"), "Sig.C".into())])
+            .unwrap();
+        drop(db);
+        // Closed: a read-only open of its own sees the same data.
+        let stats = read_stats_read_only(tmp.path()).unwrap().unwrap();
+        assert_eq!((stats.hash_count, stats.md5_count, stats.version), (2, 1, 7));
+        assert_eq!(
+            listing(tmp.path()),
+            vec!["data.mdb".to_string(), "lock.mdb".to_string()]
+        );
+    }
+
+    #[test]
+    fn read_stats_read_only_counts_missing_database_as_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            // SAFETY: a fresh temporary directory that only this test opens,
+            // with the product's own options.
+            let env = unsafe { read_write_options().open(tmp.path()).unwrap() };
+            let mut wtxn = env.write_txn().unwrap();
+            let sha: Database<Bytes, Str> = env.create_database(&mut wtxn, Some("sha256")).unwrap();
+            sha.put(&mut wtxn, &crate::hash::sha256_hash(b"x"), "Sig.X").unwrap();
+            wtxn.commit().unwrap();
+        }
+        let stats = read_stats_read_only(tmp.path()).unwrap().unwrap();
+        assert_eq!((stats.hash_count, stats.md5_count, stats.version), (1, 0, 0));
+        assert!(stats.last_update.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_stats_read_only_refuses_linked_database_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        drop(SignatureDatabase::open(elsewhere.path()).unwrap());
+        let dir = tmp.path().join("signatures");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("data.mdb"), dir.join("data.mdb")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("lock.mdb"), dir.join("lock.mdb")).unwrap();
+        assert!(read_stats_read_only(&dir).is_err());
+    }
+
+    #[test]
+    fn open_waits_for_read_only_env_to_close() {
+        let tmp = tempfile::tempdir().unwrap();
+        drop(SignatureDatabase::open(tmp.path()).unwrap());
+        // SAFETY: a temporary database of this test, opened read-only.
+        let env = unsafe { read_only_options().open(tmp.path()).unwrap() };
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(env);
+        });
+        let db = SignatureDatabase::open(tmp.path()).unwrap();
+        assert_eq!(db.get_stats().unwrap().hash_count, 0);
+        holder.join().unwrap();
     }
 }

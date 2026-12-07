@@ -46,16 +46,24 @@ jobs:
       # std::os::unix::fs and rustix::fs calls are refused in the modules that
       # carry #![deny(clippy::disallowed_methods)]. Every configured path must
       # resolve; clippy only warns about one that does not, so that is checked
-      # here.
+      # here. Batch 1e-4 adds the SDK settings module and the TUI
+      # preferences (crates/sdk/src/settings.rs, crates/tui/src/prefs.rs).
+      # `-A unfulfilled_lint_expectations`: the TUI's targeted `expect`s of
+      # its own disallowed methods (crates/tui/clippy.toml) are not
+      # fulfilled under this configuration; they are checked by the normal
+      # clippy gate.
       - name: Path-call check
         run: |
           set -o pipefail
-          CLIPPY_CONF_DIR=tools/path-call-check cargo clippy -p prx-sd-safefs -p prx-sd-quarantine --lib --no-deps \
-            -- -A clippy::all -A clippy::pedantic -A clippy::nursery 2>&1 | tee path-call-check.log
+          CLIPPY_CONF_DIR=tools/path-call-check cargo clippy -p prx-sd-safefs -p prx-sd-quarantine -p prx-sd-sdk \
+            -p prx-sd-tui --lib --no-deps \
+            -- -A clippy::all -A clippy::pedantic -A clippy::nursery -A unfulfilled_lint_expectations 2>&1 \
+            | tee path-call-check.log
           if grep -q 'does not refer to' path-call-check.log; then
             echo "unresolved entry in tools/path-call-check/clippy.toml"; exit 1
           fi
-          for f in crates/safefs/src/lib.rs crates/quarantine/src/lib.rs; do
+          for f in crates/safefs/src/lib.rs crates/quarantine/src/lib.rs crates/sdk/src/settings.rs \
+            crates/tui/src/prefs.rs; do
             grep -q 'deny(clippy::disallowed_methods)' "$f" || { echo "missing: $f"; exit 1; }
           done
 
@@ -120,7 +128,7 @@ jobs:
           set -eo pipefail
           # Fail closed: each tree is captured first (a cargo error stops the
           # step), then searched for the feature node of the hooked crate.
-          for p in sd prx-sd-sdk prx-sd-remediation prx-sd-realtime prx-sd-core; do
+          for p in sd prx-sd-tui prx-sd-sdk prx-sd-remediation prx-sd-realtime prx-sd-core; do
             out=$(cargo tree --locked --target all -p "$p" -e features,normal,build) || exit 1
             if printf '%s\n' "$out" | grep -q 'prx-sd-safefs feature "test-hooks"'; then echo "test-hooks in $p"; exit 1; fi
           done

@@ -1355,6 +1355,8 @@ pub struct EntryFacts {
     pub nlink: u64,
     /// Owner of the entry itself.
     pub uid: u32,
+    /// Group of the entry itself.
+    pub gid: u32,
     /// `st_mode` of the entry itself (file type bits included).
     pub mode: u32,
 }
@@ -1368,6 +1370,7 @@ pub fn entry_facts(dir: &Dir, name: &OsStr) -> io::Result<Option<EntryFacts>> {
             stamp: stamp_of_stat(&stat),
             nlink: nlink_of(&stat),
             uid: stat.st_uid,
+            gid: stat.st_gid,
             mode: mode_of(&stat),
         })),
         Err(Errno::NOENT) => Ok(None),

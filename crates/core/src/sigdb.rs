@@ -14,7 +14,7 @@ use std::fmt;
 use std::path::Path;
 
 use anyhow::Result;
-use prx_sd_signatures::SignatureDatabase;
+use prx_sd_signatures::{DbStats, SignatureDatabase};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::datadir::DataDirTrust;
@@ -237,6 +237,70 @@ pub fn open_signature_db(trust: &DataDirTrust) -> Result<SignatureDbOpen> {
     open_checked(&dir.join("signatures"), Some(trust))
 }
 
+/// What [`read_signature_stats`] found.
+#[derive(Debug, Clone)]
+pub enum SignatureStatsRead {
+    /// The statistics of the database, read through a read-only handle;
+    /// `None` when there is no database (`signatures/`, `data.mdb` or
+    /// `lock.mdb` missing). Nothing was created.
+    Read(Option<DbStats>),
+    /// Not opened, exactly as [`SignatureDbOpen::NotUsed`].
+    NotUsed {
+        reason: HashDbOffReason,
+        detail: Option<SignatureDbDetail>,
+        owner: Option<u32>,
+    },
+}
+
+/// Whether [`entry_check`] creates a missing `signatures/` of a judged data
+/// directory (the read-write open) or leaves it missing (the read-only
+/// statistics, which create nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Create {
+    Missing,
+    Nothing,
+}
+
+impl SignatureStatsRead {
+    /// The state a scan engine built now would report.
+    pub const fn state(&self) -> HashDbState {
+        match self {
+            Self::Read(_) => HashDbState::Used,
+            Self::NotUsed { reason, .. } => HashDbState::NotUsed { reason: *reason },
+        }
+    }
+}
+
+/// The statistics of the signature database of the data directory `trust`
+/// judged, read without creating or writing anything (P002 batch 1e design
+/// 6, contract A6): the same gate as [`open_signature_db`] (the trust
+/// decision, the re-check of the judged directory, then the entry check of
+/// design 16.4; a missing `signatures/` is not created), then
+/// [`prx_sd_signatures::read_stats_read_only`] instead of the read-write
+/// open.
+///
+/// The read-only environment must not overlap a read-write open of the same
+/// directory in this process (heed refuses the second with other flags):
+/// the SDK holds its engine-cache lock across this call.
+pub fn read_signature_stats(trust: &DataDirTrust) -> Result<SignatureStatsRead> {
+    let Some(dir) = trust.trusted_dir() else {
+        return Ok(SignatureStatsRead::NotUsed {
+            reason: HashDbOffReason::DataDirUntrusted,
+            detail: None,
+            owner: None,
+        });
+    };
+    let sig_dir = dir.join("signatures");
+    if let Some(failure) = entry_check(&sig_dir, Some(trust), Create::Nothing)? {
+        return Ok(SignatureStatsRead::NotUsed {
+            reason: HashDbOffReason::DatabaseUntrusted,
+            detail: Some(failure.detail),
+            owner: failure.owner,
+        });
+    }
+    prx_sd_signatures::read_stats_read_only(&sig_dir).map(SignatureStatsRead::Read)
+}
+
 /// The entry check, then the open, for the signature directory `sig_dir` of
 /// an engine built without a data directory (library use and tests; every
 /// shipped binary builds its engines on a trust decision and goes through
@@ -248,7 +312,7 @@ pub(crate) fn open_signature_db_without_data_dir(sig_dir: &Path) -> Result<Signa
 /// [`entry_check`] of `sig_dir` (against the decision `judged` when there
 /// is one), then the open when it passes.
 fn open_checked(sig_dir: &Path, judged: Option<&DataDirTrust>) -> Result<SignatureDbOpen> {
-    if let Some(failure) = entry_check(sig_dir, judged)? {
+    if let Some(failure) = entry_check(sig_dir, judged, Create::Missing)? {
         return Ok(SignatureDbOpen::NotUsed {
             reason: HashDbOffReason::DatabaseUntrusted,
             detail: Some(failure.detail),
@@ -327,7 +391,7 @@ const fn db_file_problem(
 /// `data.mdb` and `lock.mdb` (when present) must pass [`db_file_problem`].
 /// `None` when everything present passes.
 #[cfg(unix)]
-fn entry_check(sig_dir: &Path, judged: Option<&DataDirTrust>) -> Result<Option<Failure>> {
+fn entry_check(sig_dir: &Path, judged: Option<&DataDirTrust>, create: Create) -> Result<Option<Failure>> {
     use anyhow::Context as _;
     use prx_sd_safefs::fsat::{self, EntryKind, OpenError};
 
@@ -359,7 +423,7 @@ fn entry_check(sig_dir: &Path, judged: Option<&DataDirTrust>) -> Result<Option<F
         Some(facts) => facts,
         // Created here, relative to the checked data directory, mode 0700
         // whatever the umask (audit F-5); then checked like any other.
-        None if judged.is_some() => {
+        None if judged.is_some() && create == Create::Missing => {
             fsat::make_dir(&parent, name).map_err(|e| inspect("the new signature directory", e))?;
             fsat::entry_facts(&parent, name)
                 .map_err(|e| inspect("the signature directory", e))?
@@ -439,7 +503,7 @@ fn data_dir_changed(walked: &prx_sd_safefs::fsat::Walked, trust: &DataDirTrust, 
 /// and the database files regular files. There is no owner or link-count
 /// rule (the profile-based trust of design 4.4).
 #[cfg(windows)]
-fn entry_check(sig_dir: &Path, _judged: Option<&DataDirTrust>) -> Result<Option<Failure>> {
+fn entry_check(sig_dir: &Path, _judged: Option<&DataDirTrust>, _create: Create) -> Result<Option<Failure>> {
     use std::os::windows::fs::MetadataExt as _;
     /// `FILE_ATTRIBUTE_REPARSE_POINT`.
     const REPARSE_POINT: u32 = 0x0400;
@@ -477,7 +541,7 @@ fn entry_check(sig_dir: &Path, _judged: Option<&DataDirTrust>) -> Result<Option<
 /// The entry check on platforms without the descriptor walk: no symbolic
 /// link, the right types.
 #[cfg(not(any(unix, windows)))]
-fn entry_check(sig_dir: &Path, _judged: Option<&DataDirTrust>) -> Result<Option<Failure>> {
+fn entry_check(sig_dir: &Path, _judged: Option<&DataDirTrust>, _create: Create) -> Result<Option<Failure>> {
     let facts = |path: &Path| match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

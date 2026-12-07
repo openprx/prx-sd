@@ -533,4 +533,65 @@ mod on_disk {
             "the data directory is gone, was replaced, or can now be changed by another user"
         );
     }
+
+    /// P002 batch 1e-4 (design 6, contract A6): the read-only statistics go
+    /// through the same gate. An untrusted directory with a hard link at
+    /// `lock.mdb` is not touched; a trusted one without a database gets
+    /// nothing created; a `signatures/` writable by others is refused; an
+    /// existing database is read; the engine's accessor hands out its
+    /// handle.
+    #[test]
+    fn read_signature_stats_follows_the_gate() {
+        let untrusted = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let canary = outside.path().join("canary");
+        std::fs::write(&canary, CANARY).unwrap();
+        std::fs::create_dir(untrusted.path().join("signatures")).unwrap();
+        std::fs::hard_link(&canary, untrusted.path().join("signatures/lock.mdb")).unwrap();
+        std::fs::set_permissions(untrusted.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let before = facts(&canary);
+        let read = read_signature_stats(&DataDirTrust::assess(untrusted.path())).unwrap();
+        assert_eq!(read.state(), UNTRUSTED);
+        assert_eq!(facts(&canary), before, "the canary changed");
+        assert!(!untrusted.path().join("signatures/data.mdb").exists());
+
+        let Some(dir) = trusted_tempdir_for("read_signature_stats_follows_the_gate") else {
+            return;
+        };
+        let trust = DataDirTrust::assess(dir.path());
+        let before = listing(dir.path());
+        assert!(matches!(
+            read_signature_stats(&trust).unwrap(),
+            SignatureStatsRead::Read(None)
+        ));
+        assert_eq!(listing(dir.path()), before, "created something");
+        let sig = dir.path().join("signatures");
+        std::fs::create_dir(&sig).unwrap();
+        std::fs::set_permissions(&sig, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let read = read_signature_stats(&trust).unwrap();
+        assert_eq!(read.state(), DB_UNTRUSTED);
+        assert!(matches!(
+            read,
+            SignatureStatsRead::NotUsed {
+                detail: Some(("", SignatureDbProblem::WritableByOthers)),
+                ..
+            }
+        ));
+        std::fs::set_permissions(&sig, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = SignatureDatabase::open(&sig).unwrap();
+        db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(b"x"), "Sig.X".into())])
+            .unwrap();
+        drop(db);
+        match read_signature_stats(&trust).unwrap() {
+            SignatureStatsRead::Read(Some(stats)) => assert_eq!(stats.hash_count, 1),
+            other => panic!("{other:?}"),
+        }
+        let engine = engine_on(dir.path());
+        let stats = engine
+            .signature_db()
+            .expect("the engine's database")
+            .get_stats()
+            .unwrap();
+        assert_eq!(stats.hash_count, 1);
+    }
 }

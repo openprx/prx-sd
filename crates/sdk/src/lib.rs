@@ -174,13 +174,18 @@ pub struct Sdk {
 struct Inner {
     paths: DataPaths,
     jobs: job::JobRegistry,
-    /// Cached scan engine with the generation it was built for.
-    engine: tokio::sync::Mutex<Option<(u64, prx_sd_core::ScanEngine)>>,
+    /// The engine cache (P002 batch 1e design 6): one lock over the cached
+    /// engine and, through it, the open signature database. Taken with
+    /// `lock_owned()` and held by the blocking task that builds the engine
+    /// or reads the database statistics, so neither outlives the lock when
+    /// a caller stops waiting.
+    cache: Arc<tokio::sync::Mutex<CacheState>>,
     /// Bumped by `invalidate_engine`; a cached engine of an older
     /// generation is rebuilt.
     engine_generation: std::sync::atomic::AtomicU64,
-    /// Serialises `save_settings`.
-    config_lock: tokio::sync::Mutex<()>,
+    /// Serialises `save_settings`; taken with `lock_owned()` and held by the
+    /// blocking write until it ends (batch 1d audit P2-1).
+    config_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serialises adblock enable, disable and sync.
     adblock_lock: tokio::sync::Mutex<()>,
     /// Hosts file edited by adblock enable and disable.
@@ -196,6 +201,37 @@ struct Inner {
     /// place of the real one (unit tests drive the root rule without root).
     #[cfg(all(test, unix))]
     guard_euid: parking_lot::Mutex<Option<u32>>,
+    /// Counters and gates of the unit tests of the engine cache and the
+    /// settings lock.
+    #[cfg(test)]
+    test_hooks: test_hooks::TestHooks,
+}
+
+/// What the engine cache holds (P002 batch 1e design 6).
+///
+/// The design's two slots, the signature database and the engine, are one
+/// here: since P008 design 16 the engine owns the database it opened
+/// through the gate, and [`prx_sd_core::ScanEngine::signature_db`] hands out
+/// that handle, so the database slot is filled and cleared with the engine
+/// slot by construction. While an engine is cached its read-write LMDB
+/// environment stays open; a status read then takes its statistics from it
+/// and never opens the database a second time.
+#[derive(Default)]
+struct CacheState {
+    /// The cached engine with the generation it was built for.
+    engine: Option<(u64, prx_sd_core::ScanEngine)>,
+}
+
+impl CacheState {
+    /// The cached engine when it was built for `generation`; a stale one is
+    /// dropped (its database handle with it, unless a running scan still
+    /// holds a clone).
+    fn current(&mut self, generation: u64) -> Option<&prx_sd_core::ScanEngine> {
+        if self.engine.as_ref().is_some_and(|(built, _)| *built != generation) {
+            self.engine = None;
+        }
+        self.engine.as_ref().map(|(_, engine)| engine)
+    }
 }
 
 impl std::fmt::Debug for Sdk {
@@ -237,9 +273,9 @@ impl Sdk {
             inner: Arc::new(Inner {
                 paths: DataPaths::new(&data_dir),
                 jobs: job::JobRegistry::default(),
-                engine: tokio::sync::Mutex::new(None),
+                cache: Arc::new(tokio::sync::Mutex::new(CacheState::default())),
                 engine_generation: std::sync::atomic::AtomicU64::new(0),
-                config_lock: tokio::sync::Mutex::new(()),
+                config_lock: Arc::new(tokio::sync::Mutex::new(())),
                 adblock_lock: tokio::sync::Mutex::new(()),
                 hosts_file: hosts_file.map_or_else(|| privilege::hosts_file().to_path_buf(), SdkPath::into_path_buf),
                 signature_source,
@@ -248,6 +284,8 @@ impl Sdk {
                 service_link,
                 #[cfg(all(test, unix))]
                 guard_euid: parking_lot::Mutex::new(None),
+                #[cfg(test)]
+                test_hooks: test_hooks::TestHooks::default(),
             }),
         })
     }
@@ -260,6 +298,76 @@ impl Sdk {
     /// Privilege of the current process. Synchronous and cheap.
     pub fn privilege(&self) -> Privilege {
         privilege::current()
+    }
+}
+
+/// Counters and gates for the unit tests of the engine cache and the
+/// settings lock.
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    use parking_lot::{Condvar, Mutex};
+
+    #[derive(Default)]
+    pub(crate) struct TestHooks {
+        /// Engine builds started.
+        pub(crate) builds: AtomicU64,
+        /// Read-only database reads (`read_signature_stats`) started.
+        pub(crate) read_only_reads: AtomicU64,
+        /// Held at the start of an engine build.
+        pub(crate) build_gate: Gate,
+        /// Held inside the blocking part of `save_settings`, before the
+        /// write.
+        pub(crate) save_gate: Gate,
+    }
+
+    /// A point that blocking work passes only while the gate is open.
+    #[derive(Default)]
+    pub(crate) struct Gate {
+        state: Mutex<GateState>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        closed: bool,
+        waiting: u32,
+    }
+
+    impl Gate {
+        pub(crate) fn close(&self) {
+            self.state.lock().closed = true;
+        }
+
+        pub(crate) fn open(&self) {
+            self.state.lock().closed = false;
+            self.changed.notify_all();
+        }
+
+        /// Wait here while the gate is closed.
+        pub(crate) fn pass(&self) {
+            let mut state = self.state.lock();
+            state.waiting += 1;
+            self.changed.notify_all();
+            while state.closed {
+                self.changed.wait(&mut state);
+            }
+            state.waiting -= 1;
+        }
+
+        /// Whether some work waits at the gate within `timeout`.
+        pub(crate) fn wait_for_waiter(&self, timeout: Duration) -> bool {
+            let deadline = std::time::Instant::now() + timeout;
+            let mut state = self.state.lock();
+            while state.waiting == 0 {
+                if self.changed.wait_until(&mut state, deadline).timed_out() {
+                    return state.waiting > 0;
+                }
+            }
+            true
+        }
     }
 }
 

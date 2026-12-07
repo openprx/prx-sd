@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+#[cfg(not(unix))]
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -216,146 +217,338 @@ impl AuditLogger {
 
     /// Read audit records for a date range (inclusive on both ends).
     ///
-    /// Reads all `.jsonl` files whose dates fall within `[from, to]` and
-    /// returns the deserialized records.
+    /// Reads the `audit-YYYY-MM-DD.jsonl` files of the days in `[from, to]`
+    /// through [`AuditReader`]: nothing is created, no link is followed, a
+    /// day file that is not a regular file is skipped, and lines longer than
+    /// [`MAX_RECORD_LINE`] are skipped. A missing directory has no records.
     pub fn query(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<ThreatAuditRecord>> {
+        let Some(reader) = AuditReader::open(&self.log_dir)? else {
+            return Ok(Vec::new());
+        };
         let mut records = Vec::new();
         let mut current = from;
-
         while current <= to {
-            let filename = format!("audit-{current}.jsonl");
-            let filepath = self.log_dir.join(&filename);
-
-            if filepath.exists() {
-                let file =
-                    fs::File::open(&filepath).with_context(|| format!("failed to open: {}", filepath.display()))?;
-                let reader = BufReader::new(file);
-
-                for line_result in reader.lines() {
-                    let line = match line_result {
-                        Ok(l) => l,
-                        Err(e) => {
-                            tracing::warn!(
-                                file = %filepath.display(),
-                                error = %e,
-                                "failed to read line from audit log"
-                            );
-                            continue;
-                        }
-                    };
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    match serde_json::from_str::<ThreatAuditRecord>(&line) {
-                        Ok(record) => records.push(record),
-                        Err(e) => {
-                            tracing::warn!(
-                                file = %filepath.display(),
-                                error = %e,
-                                "failed to parse audit record"
-                            );
-                        }
-                    }
-                }
-            }
-
+            reader.for_each_line(current, |line| match serde_json::from_str::<ThreatAuditRecord>(line) {
+                Ok(record) => records.push(record),
+                Err(e) => tracing::warn!(day = %current, error = %e, "failed to parse audit record"),
+            })?;
             current = match current.succ_opt() {
                 Some(d) => d,
                 None => break,
             };
         }
-
         Ok(records)
     }
 
-    /// Generate summary statistics from all audit log files in the directory.
+    /// Generate summary statistics from all audit log files in the directory
+    /// (read as [`Self::query`] reads them; at most [`MAX_AUDIT_NAMES`]
+    /// names of the directory are considered).
     pub fn summary(&self) -> Result<AuditSummary> {
-        let mut total_threats: u64 = 0;
-        let mut total_quarantined: u64 = 0;
-        let mut total_processes_killed: u64 = 0;
-        let mut total_persistence_cleaned: u64 = 0;
-        let mut by_threat_level: HashMap<String, u64> = HashMap::new();
-
-        let dir_entries = fs::read_dir(&self.log_dir)
-            .with_context(|| format!("failed to read audit dir: {}", self.log_dir.display()))?;
-
-        for entry in dir_entries {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let path = entry.path();
-            let name = path
-                .file_name()
-                .map_or_else(String::new, |n| n.to_string_lossy().to_string());
-
-            let is_jsonl = std::path::Path::new(&name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
-            if !name.starts_with("audit-") || !is_jsonl {
-                continue;
-            }
-
-            let Ok(file) = fs::File::open(&path) else {
-                continue;
-            };
-            let reader = BufReader::new(file);
-
-            for line_result in reader.lines() {
-                let Ok(line) = line_result else {
-                    continue;
+        let mut summary = AuditSummary {
+            total_threats: 0,
+            total_quarantined: 0,
+            total_processes_killed: 0,
+            total_persistence_cleaned: 0,
+            by_threat_level: HashMap::new(),
+        };
+        let Some(reader) = AuditReader::open(&self.log_dir)? else {
+            anyhow::bail!("audit directory does not exist: {}", self.log_dir.display());
+        };
+        for day in reader.days()? {
+            // As before, a day file that cannot be read is left out.
+            let read = reader.for_each_line(day, |line| {
+                let Ok(record) = serde_json::from_str::<ThreatAuditRecord>(line) else {
+                    return;
                 };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let record: ThreatAuditRecord = match serde_json::from_str(&line) {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-
-                total_threats += 1;
-                *by_threat_level.entry(record.threat_level.clone()).or_insert(0) += 1;
-
-                for action_result in &record.actions_taken {
-                    if !action_result.success {
-                        continue;
-                    }
+                summary.total_threats += 1;
+                *summary.by_threat_level.entry(record.threat_level.clone()).or_insert(0) += 1;
+                for action_result in record.actions_taken.iter().filter(|a| a.success) {
                     match &action_result.action {
-                        RemediationAction::Quarantined { .. } => {
-                            total_quarantined += 1;
-                        }
-                        RemediationAction::ProcessKilled { .. } => {
-                            total_processes_killed += 1;
-                        }
-                        RemediationAction::PersistenceCleaned { .. } => {
-                            total_persistence_cleaned += 1;
-                        }
+                        RemediationAction::Quarantined { .. } => summary.total_quarantined += 1,
+                        RemediationAction::ProcessKilled { .. } => summary.total_processes_killed += 1,
+                        RemediationAction::PersistenceCleaned { .. } => summary.total_persistence_cleaned += 1,
                         _ => {}
                     }
                 }
+            });
+            if let Err(e) = read {
+                tracing::warn!(day = %day, error = %format!("{e:#}"), "audit day file left out of the summary");
             }
         }
-
-        Ok(AuditSummary {
-            total_threats,
-            total_quarantined,
-            total_processes_killed,
-            total_persistence_cleaned,
-            by_threat_level,
-        })
+        Ok(summary)
     }
 }
 
-/// Append `bytes` to `name` in `log_dir` under the rules of
-/// [`AuditLogger::log`] (Unix).
-#[cfg(unix)]
-fn append_guarded(log_dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    use std::ffi::OsStr;
-    use std::os::unix::fs::MetadataExt;
+/// Most names [`AuditReader::days`] reads from the audit directory.
+pub const MAX_AUDIT_NAMES: usize = 100_000;
 
-    use prx_sd_safefs::fsat::{self, CreatePolicy, EntryKind, OpenError, OpenFileError, WalkError};
+/// The name of the day file of `day`.
+fn day_file_name(day: NaiveDate) -> String {
+    format!("audit-{day}.jsonl")
+}
+
+/// The day a name of the audit directory is the day file of.
+fn day_of(name: &str) -> Option<NaiveDate> {
+    let day = name.strip_prefix("audit-")?.strip_suffix(".jsonl")?;
+    NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+}
+
+/// Call `f` with every line of `reader` (without its newline) that is at
+/// most [`MAX_RECORD_LINE`] bytes long, valid UTF-8 and not blank; longer
+/// lines are skipped with a warning, and at most one line is held in memory.
+fn for_each_bounded_line(mut reader: impl BufRead, shown: &Path, mut f: impl FnMut(&str)) -> std::io::Result<()> {
+    let cap = u64::try_from(MAX_RECORD_LINE).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let read = (&mut reader).take(cap + 1).read_until(b'\n', &mut buf)?;
+        if read == 0 {
+            return Ok(());
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        } else if buf.len() > MAX_RECORD_LINE {
+            tracing::warn!(file = %shown.display(), "audit line longer than {MAX_RECORD_LINE} bytes skipped");
+            reader.skip_until(b'\n')?;
+            continue;
+        }
+        match std::str::from_utf8(&buf) {
+            Ok(line) if !line.trim().is_empty() => f(line),
+            Ok(_) => {}
+            Err(_) => tracing::warn!(file = %shown.display(), "audit line that is not UTF-8 skipped"),
+        }
+    }
+}
+
+/// The audit directory opened for reading (P002 batch 1e design 15.6,
+/// contract A7).
+///
+/// On Unix the directory is reached with the descriptor walk of
+/// `prx_sd_safefs` and never created; its names are listed through the held
+/// descriptor; each day file is opened relative to it without following a
+/// link and without blocking, and only a regular file is read. A symbolic
+/// link, FIFO or device at a day file's name is skipped with a warning, so a
+/// planted entry can neither redirect nor block a reader (root included).
+/// Errors keep the operating system's error in their chain: an audit
+/// directory this user cannot read (one a root service created) gives a
+/// `PermissionDenied` I/O error.
+pub struct AuditReader {
+    held: reader::Held,
+}
+
+impl AuditReader {
+    /// Open the audit directory `log_dir`; `Ok(None)` when it, or a
+    /// directory above it, does not exist. A symbolic link or another type
+    /// at its name is an [`AuditRefused`] error.
+    pub fn open(log_dir: &Path) -> Result<Option<Self>> {
+        Ok(reader::Held::open(log_dir)?.map(|held| Self { held }))
+    }
+
+    /// The days that have a day file (by name), oldest first, from at most
+    /// [`MAX_AUDIT_NAMES`] names of the directory.
+    pub fn days(&self) -> Result<Vec<NaiveDate>> {
+        let (names, more) = self.held.names(MAX_AUDIT_NAMES)?;
+        if more {
+            tracing::warn!(
+                dir = %self.held.path().display(),
+                "audit directory holds more than {MAX_AUDIT_NAMES} names; only the first are read"
+            );
+        }
+        let mut days: Vec<NaiveDate> = names.iter().filter_map(|n| day_of(n)).collect();
+        days.sort_unstable();
+        days.dedup();
+        Ok(days)
+    }
+
+    /// Call `f` with each line of the day file of `day` as
+    /// [`for_each_bounded_line`] yields them; nothing when there is no such
+    /// regular file.
+    pub fn for_each_line(&self, day: NaiveDate, f: impl FnMut(&str)) -> Result<()> {
+        let name = day_file_name(day);
+        let shown = self.held.path().join(&name);
+        let Some(file) = self.held.open_day_file(&name, &shown)? else {
+            return Ok(());
+        };
+        for_each_bounded_line(BufReader::new(file), &shown, f)
+            .with_context(|| format!("failed to read audit log: {}", shown.display()))
+    }
+}
+
+#[cfg(unix)]
+mod reader {
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result};
+    use prx_sd_safefs::fsat::{self, Dir, EntryKind, OpenError, OpenFileError, WalkError};
+
+    use super::AuditRefused;
+
+    pub(super) struct Held {
+        dir: Dir,
+        path: PathBuf,
+    }
+
+    impl Held {
+        pub(super) fn open(log_dir: &Path) -> Result<Option<Self>> {
+            let refused = |r: AuditRefused| anyhow::Error::new(r);
+            let euid = fsat::effective_uid();
+            let absolute = std::path::absolute(log_dir)
+                .with_context(|| format!("failed to make path absolute: {}", log_dir.display()))?;
+            let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+                return Err(refused(AuditRefused::NotARegularFile { path: absolute }));
+            };
+            let walked = fsat::walk(parent, euid).map_err(|e| match e {
+                WalkError::Symlink { at, .. } | WalkError::TooManyLinks { at } => {
+                    refused(AuditRefused::Symlink { path: at })
+                }
+                WalkError::NotADirectory { at } => refused(AuditRefused::NotARegularFile { path: at }),
+                WalkError::Changed { at } => refused(AuditRefused::Changed { path: at }),
+                other => anyhow::Error::new(other).context("failed to open audit log directory"),
+            })?;
+            if !walked.missing.is_empty() {
+                return Ok(None);
+            }
+            let path = walked.physical.join(name);
+            let kind = fsat::entry_kind(&walked.deepest, name)
+                .with_context(|| format!("failed to inspect: {}", path.display()))?;
+            let dir = match kind {
+                EntryKind::Missing => return Ok(None),
+                EntryKind::Directory => fsat::open_existing_dir(&walked.deepest, name, euid).map_err(|e| match e {
+                    OpenError::Changed => refused(AuditRefused::Changed { path: path.clone() }),
+                    OpenError::Io(source) => {
+                        anyhow::Error::new(source).context(format!("failed to open: {}", path.display()))
+                    }
+                })?,
+                EntryKind::Symlink => return Err(refused(AuditRefused::Symlink { path })),
+                EntryKind::RegularFile | EntryKind::Other => {
+                    return Err(refused(AuditRefused::NotARegularFile { path }));
+                }
+            };
+            Ok(Some(Self { dir, path }))
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub(super) fn names(&self, max: usize) -> Result<(Vec<String>, bool)> {
+            let (names, more) = fsat::list_names_limited(&self.dir, max)
+                .with_context(|| format!("failed to read audit log: {}", self.path.display()))?;
+            Ok((names.into_iter().filter_map(|n| n.into_string().ok()).collect(), more))
+        }
+
+        /// The day file `name`, opened without following a link and
+        /// without blocking; `None` (with a warning for anything but a
+        /// missing name) unless it is a regular file.
+        pub(super) fn open_day_file(&self, name: &str, shown: &Path) -> Result<Option<File>> {
+            let file = match fsat::open_file_nofollow(&self.dir, OsStr::new(name)) {
+                Ok(file) => file,
+                Err(OpenFileError::Missing) => return Ok(None),
+                Err(OpenFileError::Symlink) => {
+                    tracing::warn!(file = %shown.display(), "audit day file is a symbolic link; not read");
+                    return Ok(None);
+                }
+                Err(OpenFileError::Io(e)) => {
+                    return Err(anyhow::Error::new(e).context(format!("failed to open audit log: {}", shown.display())));
+                }
+            };
+            let meta = file
+                .metadata()
+                .with_context(|| format!("failed to inspect audit log: {}", shown.display()))?;
+            if !meta.is_file() {
+                tracing::warn!(file = %shown.display(), "audit day file is not a regular file; not read");
+                return Ok(None);
+            }
+            Ok(Some(file))
+        }
+    }
+}
+
+/// Path-based reading on platforms without the descriptor walk (not
+/// hardened against junction or reparse-point swaps, P002 batch 1e design
+/// 2.8).
+#[cfg(not(unix))]
+mod reader {
+    use std::fs::{self, File};
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result};
+
+    use super::AuditRefused;
+
+    pub(super) struct Held {
+        path: PathBuf,
+    }
+
+    impl Held {
+        pub(super) fn open(log_dir: &Path) -> Result<Option<Self>> {
+            match fs::symlink_metadata(log_dir) {
+                Ok(meta) if meta.file_type().is_symlink() => Err(anyhow::Error::new(AuditRefused::Symlink {
+                    path: log_dir.to_path_buf(),
+                })),
+                Ok(meta) if !meta.is_dir() => Err(anyhow::Error::new(AuditRefused::NotARegularFile {
+                    path: log_dir.to_path_buf(),
+                })),
+                Ok(_) => Ok(Some(Self {
+                    path: log_dir.to_path_buf(),
+                })),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(anyhow::Error::new(e).context(format!("failed to open: {}", log_dir.display()))),
+            }
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub(super) fn names(&self, max: usize) -> Result<(Vec<String>, bool)> {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&self.path)
+                .with_context(|| format!("failed to read audit log: {}", self.path.display()))?
+            {
+                let entry = entry.with_context(|| format!("failed to read audit log: {}", self.path.display()))?;
+                if names.len() >= max {
+                    return Ok((names, true));
+                }
+                if let Ok(name) = entry.file_name().into_string() {
+                    names.push(name);
+                }
+            }
+            Ok((names, false))
+        }
+
+        pub(super) fn open_day_file(&self, name: &str, shown: &Path) -> Result<Option<File>> {
+            let path = self.path.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => {
+                    tracing::warn!(file = %shown.display(), "audit day file is not a regular file; not read");
+                    return Ok(None);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(anyhow::Error::new(e).context(format!("failed to open: {}", shown.display()))),
+            }
+            match File::open(&path) {
+                Ok(file) => Ok(Some(file)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(anyhow::Error::new(e).context(format!("failed to open audit log: {}", shown.display()))),
+            }
+        }
+    }
+}
+
+/// Walk to the audit directory `log_dir` and open it for writing, creating
+/// it (mode `0700`) when missing, under the rules of [`AuditLogger::log`]:
+/// no symbolic link at its name or in an untrusted directory on the way,
+/// only a directory, and as root only one owned by root (Unix).
+#[cfg(unix)]
+fn open_dir_for_write(log_dir: &Path, euid: u32) -> Result<(prx_sd_safefs::fsat::Dir, PathBuf)> {
+    use prx_sd_safefs::fsat::{self, CreatePolicy, EntryKind, OpenError, WalkError};
 
     let refused = |r: AuditRefused| anyhow::Error::new(r);
-    let euid = fsat::effective_uid();
     let absolute =
         std::path::absolute(log_dir).with_context(|| format!("failed to make path absolute: {}", log_dir.display()))?;
     let (Some(parent), Some(dir_name)) = (absolute.parent(), absolute.file_name()) else {
@@ -405,6 +598,36 @@ fn append_guarded(log_dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
             uid: dir.uid(),
         }));
     }
+    Ok((dir, dir_path))
+}
+
+/// Create the audit directory `log_dir` when it is missing, through the
+/// same descriptor walk and checks as [`AuditLogger::log`] (P002 batch 1e
+/// design 15.6): for writers next to the audit log, such as the blocklist.
+#[cfg(unix)]
+pub fn ensure_audit_dir(log_dir: &Path) -> Result<()> {
+    open_dir_for_write(log_dir, prx_sd_safefs::fsat::effective_uid()).map(|_| ())
+}
+
+/// Create the audit directory `log_dir` when it is missing (path-based on
+/// platforms without the descriptor walk, design 2.8).
+#[cfg(not(unix))]
+pub fn ensure_audit_dir(log_dir: &Path) -> Result<()> {
+    fs::create_dir_all(log_dir).with_context(|| format!("failed to create audit log dir: {}", log_dir.display()))
+}
+
+/// Append `bytes` to `name` in `log_dir` under the rules of
+/// [`AuditLogger::log`] (Unix).
+#[cfg(unix)]
+fn append_guarded(log_dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::MetadataExt;
+
+    use prx_sd_safefs::fsat::{self, OpenFileError};
+
+    let refused = |r: AuditRefused| anyhow::Error::new(r);
+    let euid = fsat::effective_uid();
+    let (dir, dir_path) = open_dir_for_write(log_dir, euid)?;
 
     let name = OsStr::new(name);
     let file_path = dir_path.join(name);
@@ -756,6 +979,7 @@ mod tests {
 
     #[cfg(unix)]
     mod guarded {
+        use std::fs;
         use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
         use std::path::Path;
 
@@ -869,6 +1093,97 @@ mod tests {
             assert_eq!(with_reader, Some(AuditRefused::NotARegularFile { path: fifo.clone() }));
             assert_eq!(leaked, 0, "nothing written into the FIFO");
             assert!(fs::symlink_metadata(&fifo).expect("stat").file_type().is_fifo());
+        }
+
+        /// P002 batch 1e design 15.6: `query` and `summary` skip a FIFO at a
+        /// day file's name without blocking (no writer ever opens it), a
+        /// day file that is a symbolic link to a file outside (its records
+        /// are not read), and still read the regular day files; a missing
+        /// directory is not created.
+        #[test]
+        fn audit_query_skips_fifo_and_symlinked_day_files() {
+            let (_tmp, base) = base();
+            let missing = base.join("missing").join("audit");
+            let logger = AuditLogger::new(missing.clone()).expect("logger");
+            let from = NaiveDate::from_ymd_opt(2026, 3, 1).expect("from");
+            let to = NaiveDate::from_ymd_opt(2026, 3, 31).expect("to");
+            assert!(logger.query(from, to).expect("query").is_empty());
+            assert!(!base.join("missing").exists(), "query created the directory");
+
+            let audit = base.join("audit");
+            let logger = AuditLogger::new(audit.clone()).expect("logger");
+            logger.log(&record()).expect("log");
+            mkfifo(&audit.join("audit-2026-03-16.jsonl"));
+            let outside = base.join("outside.jsonl");
+            let foreign = make_record("suspicious", vec![], "2026-03-17");
+            fs::write(
+                &outside,
+                format!("{}\n", serde_json::to_string(&foreign).expect("json")),
+            )
+            .expect("write");
+            std::os::unix::fs::symlink(&outside, audit.join("audit-2026-03-17.jsonl")).expect("symlink");
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let records = logger.query(from, to).map(|r| r.len()).map_err(|e| format!("{e:#}"));
+                let summary = logger.summary().map(|s| s.total_threats).map_err(|e| format!("{e:#}"));
+                let _ = tx.send((records, summary));
+            });
+            let (records, summary) = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the reader blocked on a FIFO");
+            assert_eq!(records, Ok(1));
+            assert_eq!(summary, Ok(1));
+        }
+
+        /// A line longer than `MAX_RECORD_LINE` is skipped and the next
+        /// record is still read; the reader never holds the long line.
+        #[test]
+        fn audit_query_skips_overlong_lines() {
+            let (_tmp, base) = base();
+            let audit = base.join("audit");
+            fs::create_dir(&audit).expect("mkdir");
+            let good = serde_json::to_string(&record()).expect("json");
+            let long = "x".repeat(MAX_RECORD_LINE + 10);
+            fs::write(audit.join(DAY_FILE), format!("{good}\n{long}\n{good}\n")).expect("write");
+            let logger = AuditLogger::new(audit).expect("logger");
+            let day = NaiveDate::from_ymd_opt(2026, 3, 15).expect("day");
+            assert_eq!(logger.query(day, day).expect("query").len(), 2);
+            let mut lines = Vec::new();
+            for_each_bounded_line(
+                std::io::Cursor::new(format!("{long}\nshort\n{long}")),
+                Path::new("t"),
+                |l| lines.push(l.to_string()),
+            )
+            .expect("read");
+            assert_eq!(lines, vec!["short".to_string()]);
+        }
+
+        #[test]
+        fn audit_reader_days_lists_day_files_only() {
+            let (_tmp, base) = base();
+            let audit = base.join("audit");
+            fs::create_dir(&audit).expect("mkdir");
+            for name in [
+                "audit-2026-03-15.jsonl",
+                "audit-2026-03-01.jsonl",
+                "blocklist.txt",
+                "audit-bad.jsonl",
+            ] {
+                fs::write(audit.join(name), b"").expect("write");
+            }
+            let reader = AuditReader::open(&audit).expect("open").expect("exists");
+            let days = reader.days().expect("days");
+            assert_eq!(
+                days,
+                vec![
+                    NaiveDate::from_ymd_opt(2026, 3, 1).expect("d"),
+                    NaiveDate::from_ymd_opt(2026, 3, 15).expect("d")
+                ]
+            );
+            let link = base.join("audit-link");
+            std::os::unix::fs::symlink(&audit, &link).expect("symlink");
+            assert!(AuditReader::open(&link).is_err(), "a linked audit directory was opened");
         }
 
         #[test]

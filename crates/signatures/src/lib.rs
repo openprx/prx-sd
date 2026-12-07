@@ -21,7 +21,7 @@ pub mod summary;
 pub mod yara;
 
 pub use clamav::{ClamavImportStats, import_cvd, import_cvd_bytes, import_hash_file};
-pub use database::{DbStats, SignatureDatabase};
+pub use database::{DbStats, SignatureDatabase, read_stats_read_only};
 pub use embedded::{EMBEDDED_HASHES, EMBEDDED_RULE_FILES, EmbeddedRuleFile, embedded_sha256_entries};
 pub use hash_signatures::HashSignatures;
 pub use rule_walk::FileIdentity;
