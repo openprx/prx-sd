@@ -39,6 +39,25 @@ pub struct MachOInfo {
     pub slices: Vec<MachOSlice>,
 }
 
+impl MachOInfo {
+    /// The result for a file whose magic says Mach-O but which could not be parsed.
+    ///
+    /// Nothing is read and `truncated` is set, so it is scored as a partial parse and never
+    /// as a complete, clean image (P010 E1: Incomplete is never Clean).
+    pub fn unreadable() -> Self {
+        Self {
+            is_64bit: false,
+            cpu_type: "unknown".to_string(),
+            file_type: "unknown".to_string(),
+            sections: Vec::new(),
+            imports: Vec::new(),
+            truncated: true,
+            entropy_skipped: Vec::new(),
+            slices: Vec::new(),
+        }
+    }
+}
+
 /// One architecture of a Mach-O file (one entry for a thin file).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachOSlice {
@@ -134,6 +153,40 @@ pub fn suspicious_import(symbol: &str) -> Option<&'static str> {
 }
 /// Magic of an `ar` archive, which a fat binary may hold in place of a Mach-O.
 const AR_MAGIC: &[u8] = b"!<arch>\n";
+/// Magic of an Apple Metal library, which `.metallib` fat files hold in place of a Mach-O.
+const METALLIB_MAGIC: &[u8] = b"MTLB";
+
+/// `true` when `data` is a fat container that holds no Mach-O image.
+///
+/// That is: it has at least one entry, every entry lies inside the file, and every slice
+/// is a static archive or a Metal library. Such a file is not executable code (Xcode's universal `.a` libraries and
+/// `.metallib` files), so a failure to parse it as Mach-O says nothing about a malformed
+/// executable. Any other fat file that fails to parse (an entry outside the file, a slice
+/// of unknown format, a Mach-O slice that does not parse) is malformed.
+///
+/// Reads the fat table and four or eight bytes per entry; the number of entries looked at
+/// is bounded by what fits in the file.
+pub fn is_foreign_fat_container(data: &[u8]) -> bool {
+    if be_u32(data, 0) != Some(fat::FAT_MAGIC) {
+        return false;
+    }
+    let Some(narches) = be_u32(data, 4).and_then(|n| usize::try_from(n).ok()) else {
+        return false;
+    };
+    let table_end = narches
+        .checked_mul(fat::SIZEOF_FAT_ARCH)
+        .and_then(|t| t.checked_add(fat::SIZEOF_FAT_HEADER));
+    if narches == 0 || table_end.is_none_or(|end| end > data.len()) {
+        return false;
+    }
+    (0..narches).all(|index| {
+        let entry = fat::SIZEOF_FAT_HEADER + index * fat::SIZEOF_FAT_ARCH;
+        let slice = be_u32(data, entry + 8)
+            .zip(be_u32(data, entry + 12))
+            .and_then(|(offset, size)| slice_at(data, offset, size));
+        slice.is_some_and(|s| s.starts_with(AR_MAGIC) || s.starts_with(METALLIB_MAGIC))
+    })
+}
 
 /// Work and output limits shared by every architecture of one file.
 ///
@@ -1864,6 +1917,29 @@ mod tests {
         assert_eq!(info.slices[0].dylib_count, 1);
         assert!(info.truncated);
         assert_slice_ranges(&info);
+    }
+
+    /// F5 T2: the architecture cap is exactly `MAX_FAT_ARCHES` (64): 64 entries are
+    /// complete, 65 are partial.
+    #[test]
+    fn parse_macho_fat_architecture_cap_is_exactly_64() {
+        assert_eq!(MAX_FAT_ARCHES, 64);
+        let image = image_with_symbols(&[("_ptrace", N_UNDF_EXT, 0)], &[]);
+        for (count, truncated) in [(64, false), (65, true)] {
+            let arches: Vec<(usize, &[u8])> = (0..count).map(|_| (0x1000, image.as_slice())).collect();
+            let data = fat(&arches, 0x1000 + image.len());
+            let info = parse_macho(&data).expect("well-formed fat binary");
+            assert_eq!(info.truncated, truncated, "{count} entries");
+        }
+    }
+
+    /// F5 T3: an Objective-C metaclass reference gives the class name, like a class
+    /// reference does.
+    #[test]
+    fn import_base_name_reads_objc_metaclass_references() {
+        assert_eq!(import_base_name("_OBJC_METACLASS_$_NSTask"), "NSTask");
+        assert_eq!(suspicious_import("_OBJC_METACLASS_$_NSTask"), Some("NSTask"));
+        assert_eq!(import_base_name("_OBJC_CLASS_$_NSTask"), "NSTask");
     }
 
     /// P5: a `MachOInfo` serialised before `slices` existed still deserialises.

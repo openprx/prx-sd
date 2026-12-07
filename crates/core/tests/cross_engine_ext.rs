@@ -280,8 +280,9 @@ fn threshold_unified_59_60_boundary() {
 
 /// Regression test for BUG-M05: the 0xCAFEBABE magic is shared between
 /// Java .class files and FAT (universal) Mach-O binaries. The disambiguator
-/// uses bytes 4-7 as `nfat_arch`: values 1-20 are treated as FAT Mach-O,
-/// while higher values (Java major_version 45-67) fall through to Unknown.
+/// uses bytes 4-7 as `nfat_arch`: values 1-44 are treated as FAT Mach-O,
+/// while 45 and above (Java major_version) are FAT Mach-O only when the
+/// architecture table lines up with the file, and otherwise fall through to Unknown.
 ///
 /// This test exercises:
 /// 1. Java .class (major_version=55, Java 11) => Unknown
@@ -291,7 +292,8 @@ fn threshold_unified_59_60_boundary() {
 #[test]
 fn java_class_not_macho() {
     // 1. Java .class file: 0xCAFEBABE + minor_version(0x0000) + major_version(0x0037 = 55)
-    //    nfat_arch interpretation: 0x00000037 = 55, which exceeds the 1-20 range.
+    //    nfat_arch interpretation: 0x00000037 = 55, above the 1-44 range, and no
+    //    architecture table follows.
     let java_class: [u8; 8] = [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x37];
     assert_eq!(
         detect_magic(&java_class),

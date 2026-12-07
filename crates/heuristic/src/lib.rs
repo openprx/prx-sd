@@ -1821,6 +1821,19 @@ mod tests {
         assert_eq!(result.findings, [], "{:?}", result.findings);
     }
 
+    /// F5 T1: a thread command corroborates only in an `MH_EXECUTE`; in an `MH_DYLIB` or
+    /// `MH_BUNDLE` a non-dominant packed-grade section still scores nothing.
+    #[test]
+    fn macho_thread_command_corroborates_only_executables() {
+        let facts = Facts { thread: true, ..LINKED };
+        for file_type in ["dylib", "bundle"] {
+            let sections = vec![sec("__TEXT,__text", 100 * 1024, 6.0), sec("__DATA,__blob", 8192, 7.9)];
+            let parsed = thin_info(file_type, sections, facts, &[]);
+            let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+            assert_eq!(packed_count(&result), 0, "{file_type}: {:?}", result.findings);
+        }
+    }
+
     /// H14: an `MH_OBJECT` with an rwx segment (normal for relocatable objects) gives no
     /// `WritableCodeSection` (bytes and hand-built).
     #[test]
