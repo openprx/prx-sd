@@ -5,11 +5,13 @@
 
 use std::future::Future;
 
-use prx_sd_sdk::{Capabilities, Dashboard, ScanRequest, Sdk, SdkError, ServiceState, ServiceStatus, SystemService};
+use prx_sd_sdk::{
+    Capabilities, Dashboard, ScanRequest, Sdk, SdkError, ServiceState, ServiceStatus, SystemService, UpdateRequest,
+};
 use tokio::sync::mpsc;
 
 use crate::app::ServiceView;
-use crate::requests::{Call, QuarantineData, Reply, ScanItem, ScanRun};
+use crate::requests::{Call, QuarantineData, Reply, ScanItem, ScanRun, UpdateItem, UpdateRun};
 
 /// Items of a scan buffered between the job's forwarder and the loop.
 const SCAN_ITEMS: usize = 256;
@@ -24,6 +26,9 @@ pub trait Source: Clone + Send + Sync + 'static {
     fn capabilities(&self) -> impl Future<Output = Capabilities> + Send;
     /// Start a scan job; returns at once. Must run inside the runtime.
     fn start_scan(&self, request: ScanRequest) -> Result<ScanRun, SdkError>;
+    /// Start a signature update job (or its check); returns at once. Must run
+    /// inside the runtime.
+    fn start_update(&self, request: UpdateRequest) -> Result<UpdateRun, SdkError>;
     /// A one-shot call of a screen.
     fn call(&self, call: Call) -> impl Future<Output = Reply> + Send;
 }
@@ -71,6 +76,21 @@ impl Source for SdkSource {
         Ok(ScanRun { cancel, items })
     }
 
+    fn start_update(&self, request: UpdateRequest) -> Result<UpdateRun, SdkError> {
+        let mut job = self.sdk.start_signature_update(request)?;
+        let cancel = job.cancel_token();
+        let (tx, items) = mpsc::channel(SCAN_ITEMS);
+        tokio::spawn(async move {
+            while let Some(event) = job.next_event().await {
+                if tx.send(UpdateItem::Event(event)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(UpdateItem::Ended(job.wait().await)).await;
+        });
+        Ok(UpdateRun { cancel, items })
+    }
+
     async fn call(&self, call: Call) -> Reply {
         match call {
             Call::QuarantineFinding(finding) => {
@@ -92,6 +112,9 @@ impl Source for SdkSource {
                 Reply::QuarantineDeleted { entry, result }
             }
             Call::QuarantineDeleteAll => Reply::QuarantineDeletedAll(self.sdk.quarantine_delete_all().await),
+            Call::EngineInfo => Reply::EngineInfoLoaded(self.sdk.engine_info().await.map(Box::new)),
+            Call::SettingsLoad => Reply::SettingsLoaded(self.sdk.settings().await.map(Box::new)),
+            Call::SaveSettings(patch) => Reply::SettingsSaved(self.sdk.save_settings(*patch).await.map(Box::new)),
         }
     }
 }

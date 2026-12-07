@@ -76,6 +76,14 @@ impl Marker {
         }
     }
 
+    /// The mask of a hidden character in a secret input, one cell wide.
+    pub(crate) const fn mask(self) -> &'static str {
+        match self {
+            Self::Unicode => "\u{2022}",
+            Self::Ascii => "*",
+        }
+    }
+
     /// The mark of the current item (`▶` or `>`), one cell wide.
     pub(crate) const fn current(self) -> &'static str {
         match self {

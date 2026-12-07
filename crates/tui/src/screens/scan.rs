@@ -632,13 +632,8 @@ fn gauge(p: &Painter<'_>, percent: u8) -> Vec<Run> {
     ]
 }
 
-/// The lines above the table, each with a priority: when the terminal is
-/// short, the lines with the highest number go first.
-fn header_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<(u8, Painted)> {
-    let s = &app.scan;
-    let mut out: Vec<(u8, Painted)> = Vec::new();
-
-    // The target.
+/// The line with the target path and its input.
+fn target_line(s: &ScanScreen, p: &Painter<'_>, w: usize) -> Painted {
     let label = p.run(
         &msg::scan_target_label(),
         if s.editing { Token::Accent } else { Token::TextMuted },
@@ -653,28 +648,41 @@ fn header_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<(u8, Painted)> {
     } else {
         runs.extend(s.target.runs(s.editing, room, p.marker()));
     }
-    out.push((0, p.fit(runs, w)));
+    p.fit(runs, w)
+}
 
-    // The toggles.
-    let toggle = |on: bool, label: &Msg, key: &str| -> Vec<Run> {
-        vec![
-            Run::Text(SafeText::new(if on { "[x]" } else { "[ ]" }), Token::Text),
-            Run::Pad(1, Token::Surface),
-            p.run(label, Token::Text),
-            Run::Pad(1, Token::Surface),
-            Run::Text(SafeText::new(&format!("({key})")), Token::KeyHint),
-        ]
-    };
-    let mut runs = toggle(s.recursive, &msg::scan_option_recursive(), keys::RECURSIVE);
+/// One switch of the option line: `[x] Label (key)`.
+fn toggle(p: &Painter<'_>, on: bool, label: &Msg, key: &str) -> Vec<Run> {
+    vec![
+        Run::Text(SafeText::new(if on { "[x]" } else { "[ ]" }), Token::Text),
+        Run::Pad(1, Token::Surface),
+        p.run(label, Token::Text),
+        Run::Pad(1, Token::Surface),
+        Run::Text(SafeText::new(&format!("({key})")), Token::KeyHint),
+    ]
+}
+
+fn options_line(s: &ScanScreen, p: &Painter<'_>, w: usize) -> Painted {
+    let mut runs = toggle(p, s.recursive, &msg::scan_option_recursive(), keys::RECURSIVE);
     runs.push(Run::Pad(3, Token::Surface));
     runs.extend(toggle(
+        p,
         s.report_clean,
         &msg::scan_option_report_clean(),
         keys::REPORT_CLEAN,
     ));
-    out.push((0, p.fit(runs, w)));
-    out.push((3, Painted::default()));
+    p.fit(runs, w)
+}
 
+/// The lines above the table, each with a priority: when the terminal is
+/// short, the lines with the highest number go first.
+fn header_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<(u8, Painted)> {
+    let s = &app.scan;
+    let mut out: Vec<(u8, Painted)> = vec![
+        (0, target_line(s, p, w)),
+        (0, options_line(s, p, w)),
+        (3, Painted::default()),
+    ];
     match &s.phase {
         Phase::Idle => out.push((
             0,
@@ -686,28 +694,7 @@ fn header_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<(u8, Painted)> {
         Phase::Starting => out.push((0, p.fit(vec![p.run(&msg::scan_loading(), Token::Progress)], w))),
         Phase::Running | Phase::Cancelling => running_lines(s, p, w, &mut out),
         Phase::Finished(summary) => finished_lines(summary, p, w, &mut out),
-        Phase::Failed(parts) => {
-            let mut text = SafeText::default();
-            for (i, part) in parts.iter().enumerate() {
-                if i > 0 {
-                    text.append(&p.text(&msg::common_detail_joiner()).0);
-                }
-                text.append(&p.text(part).0);
-            }
-            let mut first = true;
-            for line in wrap(&text, &[], w.saturating_sub(8).max(1)) {
-                let lead = if first {
-                    p.run(&msg::common_status_error_label(), Token::Error)
-                } else {
-                    Run::Pad(p.width(&msg::common_status_error_label()), Token::Surface)
-                };
-                first = false;
-                out.push((
-                    0,
-                    p.fit(vec![lead, Run::Pad(1, Token::Surface), Run::Text(line, Token::Text)], w),
-                ));
-            }
-        }
+        Phase::Failed(parts) => out.extend(crate::screens::error_block(p, parts, w).into_iter().map(|l| (0, l))),
     }
     out
 }
@@ -897,114 +884,120 @@ fn finding_widths(p: &Painter<'_>, w: usize) -> (usize, usize) {
     (verdict, threat)
 }
 
-fn table_lines(app: &App, p: &Painter<'_>, w: usize, rows: usize) -> Vec<Painted> {
+/// The column titles of the findings table.
+fn findings_header(p: &Painter<'_>, widths: (usize, usize), w: usize) -> Painted {
+    let title = |m: &Msg, width: usize| -> Vec<Run> {
+        let text = p.text(m).0.truncate_end(width, p.marker());
+        let pad = width.saturating_sub(text.width()) + 1;
+        vec![Run::Text(text, Token::TextMuted), Run::Pad(pad, Token::Surface)]
+    };
+    let mut runs = vec![Run::Pad(2, Token::Surface)];
+    runs.extend(title(&msg::scan_col_verdict(), widths.0));
+    runs.extend(title(&msg::scan_col_threat(), widths.1));
+    runs.push(p.run(&msg::scan_col_path(), Token::TextMuted));
+    p.fit(runs, w)
+}
+
+/// A line of a table that says there is nothing to list.
+fn table_note(p: &Painter<'_>, m: &Msg, token: Token, w: usize) -> Painted {
+    p.fit(vec![Run::Pad(2, Token::Surface), p.run(m, token)], w)
+}
+
+fn findings_table(app: &App, p: &Painter<'_>, w: usize, rows: usize) -> Vec<Painted> {
     let s = &app.scan;
-    let mut out: Vec<Painted> = Vec::new();
-    if rows == 0 {
+    let widths = finding_widths(p, w);
+    let mut out = vec![findings_header(p, widths, w)];
+    let body = rows.saturating_sub(1);
+    if s.rows.is_empty() {
+        if body > 0 {
+            let empty = match s.phase {
+                Phase::Idle | Phase::Failed(_) => msg::scan_no_findings_yet(),
+                Phase::Starting | Phase::Running | Phase::Cancelling => msg::scan_no_findings_so_far(),
+                Phase::Finished(_) => msg::scan_no_findings(),
+            };
+            out.push(table_note(p, &empty, Token::TextMuted, w));
+        }
         return out;
     }
-    match s.view {
-        View::Findings => {
-            let widths = finding_widths(p, w);
-            out.push(p.fit(
-                vec![
-                    Run::Pad(2, Token::Surface),
-                    Run::Text(
-                        p.text(&msg::scan_col_verdict()).0.truncate_end(widths.0, p.marker()),
-                        Token::TextMuted,
-                    ),
-                    Run::Pad(
-                        widths.0.saturating_sub(p.width(&msg::scan_col_verdict())) + 1,
-                        Token::Surface,
-                    ),
-                    p.run(&msg::scan_col_threat(), Token::TextMuted),
-                    Run::Pad(
-                        widths.1.saturating_sub(p.width(&msg::scan_col_threat())) + 1,
-                        Token::Surface,
-                    ),
-                    p.run(&msg::scan_col_path(), Token::TextMuted),
-                ],
-                w,
-            ));
-            let body = rows - 1;
-            if s.rows.is_empty() {
-                if body > 0 {
-                    let empty = match s.phase {
-                        Phase::Idle | Phase::Failed(_) => msg::scan_no_findings_yet(),
-                        Phase::Starting | Phase::Running | Phase::Cancelling => msg::scan_no_findings_so_far(),
-                        Phase::Finished(_) => msg::scan_no_findings(),
-                    };
-                    out.push(p.fit(vec![Run::Pad(2, Token::Surface), p.run(&empty, Token::TextMuted)], w));
-                }
-                return out;
-            }
-            let selected = s.selected.min(s.rows.len() - 1);
-            let first = selected.saturating_sub(body.saturating_sub(1));
-            for (i, row) in s.rows.iter().enumerate().skip(first).take(body) {
-                out.push(finding_row(p, row, widths, i == selected, w));
-            }
-            if s.rows_dropped > 0 && out.len() < rows {
-                out.push(p.fit(
-                    vec![
-                        Run::Pad(2, Token::Surface),
-                        p.run(&msg::scan_rows_dropped(s.rows_dropped), Token::Warning),
-                    ],
-                    w,
-                ));
-            }
-        }
-        View::Errors => {
-            out.push(p.fit(
-                vec![p.run(
-                    &msg::scan_errors_heading(count(s.errors.len()).saturating_add(s.errors_dropped)),
-                    Token::Accent,
-                )],
-                w,
-            ));
-            let body = rows - 1;
-            if s.errors.is_empty() {
-                if body > 0 {
-                    out.push(p.fit(
-                        vec![
-                            Run::Pad(2, Token::Surface),
-                            p.run(&msg::scan_no_errors(), Token::TextMuted),
-                        ],
-                        w,
-                    ));
-                }
-                return out;
-            }
-            let selected = s.error_selected.min(s.errors.len() - 1);
-            let first = selected.saturating_sub(body.saturating_sub(1));
-            for (i, e) in s.errors.iter().enumerate().skip(first).take(body) {
-                let is_selected = i == selected;
-                let base = if is_selected { Token::Selection } else { Token::Surface };
-                let path = SafeText::from_path(e.path.as_path());
-                let message = SafeText::new_capped(&e.message);
-                let room = w.saturating_sub(4);
-                let path_room = (room / 2).max(8).min(room);
-                let mark = if is_selected {
-                    Run::Text(SafeText::new(p.marker().current()), Token::Selection)
-                } else {
-                    Run::Pad(1, base)
-                };
-                let shown_path = path.truncate_middle(path_room, p.marker());
-                let used = 2 + shown_path.width() + 2;
-                let token = if is_selected { Token::Selection } else { Token::Text };
-                out.push(p.fit(
-                    vec![
-                        mark,
-                        Run::Pad(1, base),
-                        Run::Text(shown_path, token),
-                        Run::Pad(2, base),
-                        Run::Text(message.truncate_end(w.saturating_sub(used), p.marker()), token),
-                    ],
-                    w,
-                ));
-            }
-        }
+    let selected = s.selected.min(s.rows.len() - 1);
+    let first = selected.saturating_sub(body.saturating_sub(1));
+    out.extend(
+        s.rows
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(body)
+            .map(|(i, row)| finding_row(p, row, widths, i == selected, w)),
+    );
+    if s.rows_dropped > 0 && out.len() < rows {
+        out.push(table_note(
+            p,
+            &msg::scan_rows_dropped(s.rows_dropped),
+            Token::Warning,
+            w,
+        ));
     }
     out
+}
+
+/// One line of the error list: the path, then what went wrong.
+fn error_row(p: &Painter<'_>, e: &FileError, selected: bool, w: usize) -> Painted {
+    let base = if selected { Token::Selection } else { Token::Surface };
+    let token = if selected { Token::Selection } else { Token::Text };
+    let room = w.saturating_sub(4);
+    let path_room = (room / 2).max(8).min(room);
+    let mark = if selected {
+        Run::Text(SafeText::new(p.marker().current()), Token::Selection)
+    } else {
+        Run::Pad(1, base)
+    };
+    let path = SafeText::from_path(e.path.as_path()).truncate_middle(path_room, p.marker());
+    let used = 2 + path.width() + 2;
+    let message = SafeText::new_capped(&e.message).truncate_end(w.saturating_sub(used), p.marker());
+    p.fit(
+        vec![
+            mark,
+            Run::Pad(1, base),
+            Run::Text(path, token),
+            Run::Pad(2, base),
+            Run::Text(message, token),
+        ],
+        w,
+    )
+}
+
+fn errors_table(app: &App, p: &Painter<'_>, w: usize, rows: usize) -> Vec<Painted> {
+    let s = &app.scan;
+    let total = count(s.errors.len()).saturating_add(s.errors_dropped);
+    let mut out = vec![p.fit(vec![p.run(&msg::scan_errors_heading(total), Token::Accent)], w)];
+    let body = rows.saturating_sub(1);
+    if s.errors.is_empty() {
+        if body > 0 {
+            out.push(table_note(p, &msg::scan_no_errors(), Token::TextMuted, w));
+        }
+        return out;
+    }
+    let selected = s.error_selected.min(s.errors.len() - 1);
+    let first = selected.saturating_sub(body.saturating_sub(1));
+    out.extend(
+        s.errors
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(body)
+            .map(|(i, e)| error_row(p, e, i == selected, w)),
+    );
+    out
+}
+
+fn table_lines(app: &App, p: &Painter<'_>, w: usize, rows: usize) -> Vec<Painted> {
+    if rows == 0 {
+        return Vec::new();
+    }
+    match app.scan.view {
+        View::Findings => findings_table(app, p, w, rows),
+        View::Errors => errors_table(app, p, w, rows),
+    }
 }
 
 /// The details of the selected finding, wrapped, at most `rows` lines.
@@ -1168,7 +1161,8 @@ pub mod tests {
         let cyrillic = |app: &mut App| {
             app.scan.target.set("/\u{436}/\u{434}");
             app.scan.current = Some(SdkPath::from(PathBuf::from("/\u{436}/\u{436}-2.\u{436}")));
-            let f = finding("/\u{436}/\u{436}-1.\u{436}", "\u{416}.\u{416}-1", "malicious");
+            let mut f = finding("/\u{436}/\u{436}-1.\u{436}", "\u{416}.\u{416}-1", "malicious");
+            f.details = vec!["\u{436}".into()];
             app.scan.rows.push(Row {
                 item: Item::Finding(Box::new(f)),
                 disposition: Some(Disposition::NotQuarantined),

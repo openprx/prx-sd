@@ -12,13 +12,27 @@ use crate::theme::Token;
 /// Characters an input keeps (plan 6.7, paste rule).
 pub const MAX_CHARS: usize = 4096;
 
-/// A line of text with a cursor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A line of text with a cursor. A masked input (a secret) draws one mask
+/// character per character and its `Debug` output hides the text.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TextInput {
     text: String,
     /// Cursor position in characters, at most the number of characters.
     cursor: usize,
     max: usize,
+    masked: bool,
+}
+
+impl std::fmt::Debug for TextInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("TextInput");
+        if self.masked {
+            shown.field("text", &"<redacted>");
+        } else {
+            shown.field("text", &self.text);
+        }
+        shown.field("cursor", &self.cursor).field("max", &self.max).finish()
+    }
 }
 
 impl Default for TextInput {
@@ -34,7 +48,24 @@ impl TextInput {
             text: String::new(),
             cursor: 0,
             max,
+            masked: false,
         }
+    }
+
+    /// An empty input for a secret: drawn as mask characters.
+    pub const fn masked(max: usize) -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            max,
+            masked: true,
+        }
+    }
+
+    /// The text, leaving the input empty.
+    pub fn take(&mut self) -> String {
+        self.cursor = 0;
+        std::mem::take(&mut self.text)
     }
 
     /// The text as typed.
@@ -111,8 +142,18 @@ impl TextInput {
     /// around the cursor stays visible.
     pub fn runs(&self, focused: bool, room: usize, marker: Marker) -> Vec<Run> {
         let at = self.byte_of(self.cursor);
-        let before = SafeText::new(self.text.get(..at).unwrap_or_default());
-        let after = SafeText::new(self.text.get(at..).unwrap_or_default());
+        let (before, after) = if self.masked {
+            let hidden = |n: usize| SafeText::new(&marker.mask().repeat(n));
+            (
+                hidden(self.cursor),
+                hidden(self.len_chars().saturating_sub(self.cursor)),
+            )
+        } else {
+            (
+                SafeText::new(self.text.get(..at).unwrap_or_default()),
+                SafeText::new(self.text.get(at..).unwrap_or_default()),
+            )
+        };
         let cursor = usize::from(focused);
         let after_room = after.width().min(room.saturating_sub(cursor) / 3);
         let before_room = room.saturating_sub(cursor + after_room);

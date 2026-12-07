@@ -592,6 +592,11 @@ fn pseudo_locale_shows_no_untranslated_text() {
         "cli",
         // The verified service's back end (batch 4g).
         "fanotify",
+        // Settings: the file of the fixture, an address of the update server.
+        "config.json",
+        "https",
+        // Signatures: the public repository of the update.
+        crate::screens::signatures::SOURCE_REPO,
     ];
     // CLI commands are never translated either; a narrow palette cuts them.
     let data: Vec<&str> = data
@@ -652,6 +657,8 @@ fn pseudo_locale_shows_no_untranslated_text() {
     }
     states.extend(crate::screens::scan::tests::pseudo_states());
     states.extend(crate::screens::quarantine::tests::pseudo_states());
+    states.extend(crate::screens::settings::tests::pseudo_states());
+    states.extend(crate::screens::signatures::tests::pseudo_states());
     for app in &states {
         for (w, h) in [(80, 24), (120, 40), (60, 16), (59, 15)] {
             for (y, row) in rows(&draw(app, w, h)).iter().enumerate() {

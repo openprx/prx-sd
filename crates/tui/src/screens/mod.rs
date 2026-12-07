@@ -3,11 +3,16 @@
 
 use chrono::{DateTime, FixedOffset, Utc};
 
+use crate::i18n::render::{Painted, Painter, Run};
+use crate::i18n::{Msg, msg};
 use crate::sanitize::SafeText;
+use crate::theme::Token;
 
 pub mod logs;
 pub mod quarantine;
 pub mod scan;
+pub mod settings;
+pub mod signatures;
 pub mod status;
 
 /// A count as `u64` (saturating), for the catalogue's number arguments.
@@ -40,4 +45,30 @@ pub(crate) fn size(bytes: u64) -> (SafeText, SafeText) {
         SafeText::new(&shown),
         SafeText::new(UNITS.get(unit).copied().unwrap_or("B")),
     )
+}
+
+/// An error as a block: the "Error:" label, then the headline and details
+/// joined by the catalogue's joiner, wrapped under the first line's text.
+pub(crate) fn error_block(p: &Painter<'_>, parts: &[Msg], w: usize) -> Vec<Painted> {
+    let mut text = SafeText::default();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            text.append(&p.text(&msg::common_detail_joiner()).0);
+        }
+        text.append(&p.text(part).0);
+    }
+    let label = p.text(&msg::common_status_error_label()).0;
+    let room = w.saturating_sub(label.width() + 1).max(1);
+    crate::wrap::wrap(&text, &crate::cli_commands::KEEP_WHOLE, room)
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let lead = if i == 0 {
+                Run::Text(label.clone(), Token::Error)
+            } else {
+                Run::Pad(label.width(), Token::Surface)
+            };
+            p.fit(vec![lead, Run::Pad(1, Token::Surface), Run::Text(line, Token::Text)], w)
+        })
+        .collect()
 }

@@ -54,6 +54,21 @@ palette-quarantine-delete-all-hint = 全部删除
 palette-quarantine-filter-title = 筛选隔离区
 palette-quarantine-filter-hint = 筛选
 
+palette-signatures-check-title = 检查新特征库
+palette-signatures-check-hint = 检查
+palette-signatures-update-title = 更新特征库
+palette-signatures-update-hint = 更新
+palette-signatures-cancel-title = 取消正在运行的更新
+palette-signatures-cancel-hint = 取消
+palette-settings-edit-title = 编辑所选设置
+palette-settings-edit-hint = 编辑
+palette-settings-save-title = 保存设置
+palette-settings-save-hint = 保存
+palette-settings-discard-title = 放弃更改
+palette-settings-discard-hint = 放弃
+palette-settings-clear-key-title = 移除已保存的 VirusTotal 密钥
+palette-settings-clear-key-hint = 移除密钥
+
 ## 运行中的任务
 
 palette-job-scan-title = 转到正在运行的扫描
@@ -78,6 +93,14 @@ palette-reason-already-quarantined = 已在隔离区
 palette-reason-busy = 正在处理
 palette-reason-no-entry = 未选择条目
 palette-reason-quarantine-empty = 隔离区为空
+
+palette-reason-update-running = 更新正在运行
+palette-reason-legacy-server = 已设置更新服务器；请使用命令行
+palette-reason-no-update-to-cancel = 没有可取消的更新
+palette-reason-settings-not-loaded = 设置尚未载入
+palette-reason-no-changes = 没有更改
+palette-reason-select-key-row = 请选择 API 密钥一行
+palette-reason-no-key = 没有已保存的密钥
 
 ## 仅命令行提供的命令
 

@@ -15,7 +15,7 @@ use crossterm::event::{KeyEvent, KeyEventKind};
 use prx_sd_sdk::{
     Capabilities, Dashboard, DirConfirmation, Enforcement, Finding, HealthWarning, JobKind, OwnerChangeConfirmation,
     OwnerChangeReason, Privilege, QuarantineEntry, RestoreOptions, RestoreTarget, SdkError, SdkPath, ServiceProof,
-    ServiceProofFailure, ServiceState,
+    ServiceProofFailure, ServiceState, SettingsPatch,
 };
 
 use crate::ExitStatus;
@@ -27,11 +27,13 @@ use crate::log::{LogBuffer, LogLevel};
 use crate::owner::{Gate, HintContext};
 use crate::palette::PaletteState;
 use crate::registry::{self, Action, Command};
-use crate::requests::{Reply, Request, ScanItem};
+use crate::requests::{Reply, Request, ScanItem, UpdateItem};
 use crate::sanitize::SafeText;
 use crate::screen::Screen;
 use crate::screens::quarantine::QuarantineScreen;
 use crate::screens::scan::ScanScreen;
+use crate::screens::settings::{ChangeLine, SettingsScreen};
+use crate::screens::signatures::SignaturesScreen;
 use crate::theme::{Theme, Token};
 
 /// What the event loop should do after an update.
@@ -69,6 +71,8 @@ pub enum Message {
     },
     /// An item of the running scan.
     Scan(ScanItem),
+    /// An item of the running signature update.
+    Update(UpdateItem),
     /// The result of a one-shot call of a screen.
     Reply(Reply),
 }
@@ -307,6 +311,20 @@ pub enum DialogKind {
     DeleteOne { entry: Box<QuarantineEntry> },
     /// Delete every entry; the field takes the word `delete`.
     DeleteAll { count: u64, total_size: u64 },
+    /// Download and install signatures; `force`: they are installed again
+    /// although the local commit is the remote one.
+    UpdateConfirm {
+        local: Option<String>,
+        remote: String,
+        force: bool,
+    },
+    /// Save the settings: what changes, and the patch to send.
+    SaveSettings {
+        changes: Vec<ChangeLine>,
+        patch: Box<SettingsPatch>,
+    },
+    /// Throw away what was edited in the settings form.
+    DiscardSettings,
 }
 
 /// A confirmation dialog (plan 6.6): focus starts on Cancel, `y` confirms,
@@ -456,6 +474,8 @@ pub struct App {
     pub(crate) status_screen: StatusScreen,
     pub(crate) scan: ScanScreen,
     pub(crate) quarantine: QuarantineScreen,
+    pub(crate) signatures: SignaturesScreen,
+    pub(crate) settings: SettingsScreen,
     pub(crate) logs: LogsView,
     /// What permission hints may suggest.
     pub(crate) hint: HintContext,
@@ -505,6 +525,11 @@ impl App {
         if name == keys::ESC && self.screen == Screen::Quarantine && self.quarantine_clear_filter() {
             return Effect::Redraw;
         }
+        // On the Settings screen `Esc` discards edits when there are any
+        // (after a confirmation), and dismisses the status message otherwise.
+        if name == keys::ESC && self.screen == Screen::Settings && !self.settings.dirty() {
+            return self.run_command(Command::Dismiss);
+        }
         match registry::action_for_key(self.screen, &name) {
             Some(action) => self.invoke(action),
             None => self.scroll_key(&name),
@@ -551,6 +576,7 @@ impl App {
         match self.screen {
             Screen::Scan => self.scan.editing,
             Screen::Quarantine => self.quarantine.filtering,
+            Screen::Settings => self.settings.editing,
             _ => false,
         }
     }
@@ -561,6 +587,7 @@ impl App {
         match self.screen {
             Screen::Scan if self.scan.editing => self.scan_input_key(name, key),
             Screen::Quarantine if self.quarantine.filtering => self.quarantine_filter_key(name, key),
+            Screen::Settings if self.settings.editing => self.settings_input_key(name, key),
             _ => None,
         }
     }
@@ -569,6 +596,7 @@ impl App {
         match self.screen {
             Screen::Scan => self.scan_paste(text),
             Screen::Quarantine => self.quarantine_paste(text),
+            Screen::Settings => self.settings_paste(text),
             _ => Effect::None,
         }
     }
@@ -580,7 +608,7 @@ impl App {
             self.push_status(StatusKind::Warning, vec![(action.title)(), reason]);
             return Effect::Redraw;
         }
-        if action.destructive && !self.jobs.is_empty() {
+        if action.destructive && (!self.jobs.is_empty() || self.settings.dirty()) {
             let status = match action.command {
                 Command::QuitNow => ExitStatus::Interrupted,
                 _ => ExitStatus::Quit,
@@ -636,6 +664,13 @@ impl App {
             Command::QuarantineDelete => self.quarantine_delete(),
             Command::QuarantineDeleteAll => self.quarantine_delete_all(),
             Command::QuarantineFilter => self.quarantine_filter(),
+            Command::SignaturesCheck => self.signatures_check(),
+            Command::SignaturesUpdate => self.signatures_update(),
+            Command::SignaturesCancel => self.signatures_cancel(),
+            Command::SettingsEdit => self.settings_edit(),
+            Command::SettingsSave => self.settings_save(),
+            Command::SettingsDiscard => self.settings_discard(),
+            Command::SettingsClearKey => self.settings_clear_key(),
             Command::LogsLevel => {
                 self.logs.level = self.logs.level.next();
                 self.logs.offset = 0;
@@ -667,8 +702,11 @@ impl App {
 
     /// The current screen was shown (switched to, or the first screen).
     pub(crate) fn screen_shown(&mut self) {
-        if self.screen == Screen::Quarantine {
-            self.quarantine_load();
+        match self.screen {
+            Screen::Quarantine => self.quarantine_load(),
+            Screen::Signatures => self.signatures_shown(),
+            Screen::Settings => self.settings_load(),
+            _ => {}
         }
     }
 
@@ -841,6 +879,9 @@ impl App {
             }
             DialogKind::DeleteOne { entry } => self.delete_confirmed(entry),
             DialogKind::DeleteAll { .. } => self.delete_all_confirmed(),
+            DialogKind::UpdateConfirm { force, .. } => self.signatures_update_confirmed(force),
+            DialogKind::SaveSettings { patch, .. } => self.settings_save_confirmed(patch),
+            DialogKind::DiscardSettings => self.settings_discard_confirmed(),
         }
     }
 
@@ -849,6 +890,7 @@ impl App {
         let moved = match self.screen {
             Screen::Scan => self.scan_scroll(name),
             Screen::Quarantine => self.quarantine_scroll(name),
+            Screen::Settings => self.settings_scroll(name),
             Screen::Status => scroll(&mut self.status_screen.offset, name, false),
             Screen::Logs => {
                 let moved = scroll(&mut self.logs.offset, name, true);
@@ -898,6 +940,7 @@ impl App {
                 self.status_screen.capabilities = Some(capabilities);
             }
             Message::Scan(item) => return self.handle_scan_item(item),
+            Message::Update(item) => return self.handle_update_item(item),
             Message::Reply(reply) => return self.handle_reply(reply),
             Message::ServiceDirOwner { dir, owner } => {
                 // A result for a directory the screen no longer names is
@@ -1061,6 +1104,7 @@ impl App {
     /// Ask every running job to stop (the TUI is ending).
     pub(crate) fn cancel_jobs(&self) {
         self.scan_cancel_on_exit();
+        self.signatures_cancel_on_exit();
     }
 
     /// Show a running job of `kind` in the header, with its progress.
@@ -1144,6 +1188,8 @@ pub mod tests {
             status_screen: StatusScreen::new(None, FixedOffset::east_opt(0).unwrap()),
             scan: ScanScreen::new(&[]).0,
             quarantine: QuarantineScreen::new(FixedOffset::east_opt(0).unwrap()),
+            signatures: SignaturesScreen::new(FixedOffset::east_opt(0).unwrap()),
+            settings: SettingsScreen::new(),
             logs: LogsView::new(LogBuffer::new(crate::log::CAPACITY)),
             hint: HintContext {
                 data_dir: "/home/user/.prx-sd".into(),

@@ -335,3 +335,6 @@ common-dialog-keys-typed = Type { $word } to enable the button · { $esc } cance
 # $esc (Text) the close key, never translated (Esc)
 # $tab (Text) the key that moves to the field, never translated (Tab)
 common-dialog-keys-field = { $yes } confirm · { $no } or { $esc } cancel · { $tab } moves to the field and the buttons
+
+# Dialog body, when the settings have unsaved changes: quitting loses them.
+common-confirm-unsaved = The settings have unsaved changes. Quitting discards them.

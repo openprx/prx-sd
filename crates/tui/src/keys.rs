@@ -46,6 +46,12 @@ pub const CANCEL: &str = "x";
 pub const QUARANTINE: &str = "Q";
 pub const DETAILS: &str = "i";
 pub const ERRORS: &str = "e";
+/// Signatures screen.
+pub const CHECK: &str = "c";
+pub const UPDATE: &str = "u";
+/// Settings screen.
+pub const SAVE: &str = "s";
+pub const CLEAR_KEY: &str = "X";
 /// Quarantine screen.
 pub const RESTORE: &str = "r";
 pub const ENTRY_DELETE: &str = "d";

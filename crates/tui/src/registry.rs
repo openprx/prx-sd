@@ -11,7 +11,7 @@ use crate::cli_commands;
 use crate::i18n::{Msg, msg};
 use crate::keys;
 use crate::screen::Screen;
-use crate::screens::{quarantine, scan};
+use crate::screens::{quarantine, scan, settings, signatures};
 
 /// Where an action applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,13 @@ pub enum Command {
     QuarantineDelete,
     QuarantineDeleteAll,
     QuarantineFilter,
+    SignaturesCheck,
+    SignaturesUpdate,
+    SignaturesCancel,
+    SettingsEdit,
+    SettingsSave,
+    SettingsDiscard,
+    SettingsClearKey,
 }
 
 /// How an action appears in the footer.
@@ -219,7 +226,7 @@ const fn go_job(id: &'static str, kind: JobKind, title: fn() -> Msg, available: 
 }
 
 /// Every action, in footer and palette order.
-pub static ACTIONS: [Action; 36] = [
+pub static ACTIONS: [Action; 43] = [
     go(
         "screen.status",
         Screen::Status,
@@ -471,6 +478,97 @@ pub static ACTIONS: [Action; 36] = [
         state_changing: false,
         available: always,
         aliases: &["search"],
+    },
+    Action {
+        id: "signatures.check",
+        scope: Scope::Screen(Screen::Signatures),
+        keys: &[keys::CHECK],
+        title: msg::palette_signatures_check_title,
+        hint: Some(msg::palette_signatures_check_hint),
+        command: Command::SignaturesCheck,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: false,
+        available: signatures::check_unavailable,
+        aliases: &["update check"],
+    },
+    Action {
+        id: "signatures.update",
+        scope: Scope::Screen(Screen::Signatures),
+        keys: &[keys::UPDATE],
+        title: msg::palette_signatures_update_title,
+        hint: Some(msg::palette_signatures_update_hint),
+        command: Command::SignaturesUpdate,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: true,
+        available: signatures::update_unavailable,
+        aliases: &["update", "download"],
+    },
+    Action {
+        id: "signatures.cancel",
+        scope: Scope::Screen(Screen::Signatures),
+        keys: &[keys::CANCEL],
+        title: msg::palette_signatures_cancel_title,
+        hint: Some(msg::palette_signatures_cancel_hint),
+        command: Command::SignaturesCancel,
+        footer: Footer::Shown(3),
+        destructive: false,
+        state_changing: false,
+        available: signatures::cancel_unavailable,
+        aliases: &["stop update"],
+    },
+    Action {
+        id: "settings.edit",
+        scope: Scope::Screen(Screen::Settings),
+        keys: &[keys::ENTER],
+        title: msg::palette_settings_edit_title,
+        hint: Some(msg::palette_settings_edit_hint),
+        command: Command::SettingsEdit,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: true,
+        available: settings::edit_unavailable,
+        aliases: &["config set"],
+    },
+    Action {
+        id: "settings.save",
+        scope: Scope::Screen(Screen::Settings),
+        keys: &[keys::SAVE],
+        title: msg::palette_settings_save_title,
+        hint: Some(msg::palette_settings_save_hint),
+        command: Command::SettingsSave,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: true,
+        available: settings::save_unavailable,
+        aliases: &["config", "write"],
+    },
+    Action {
+        id: "settings.discard",
+        scope: Scope::Screen(Screen::Settings),
+        keys: &[keys::ESC],
+        title: msg::palette_settings_discard_title,
+        hint: Some(msg::palette_settings_discard_hint),
+        command: Command::SettingsDiscard,
+        footer: Footer::Shown(3),
+        destructive: false,
+        state_changing: false,
+        available: settings::discard_unavailable,
+        aliases: &["undo"],
+    },
+    Action {
+        id: "settings.clear-key",
+        scope: Scope::Screen(Screen::Settings),
+        keys: &[keys::CLEAR_KEY],
+        title: msg::palette_settings_clear_key_title,
+        hint: Some(msg::palette_settings_clear_key_hint),
+        command: Command::SettingsClearKey,
+        footer: Footer::Shown(4),
+        destructive: false,
+        state_changing: true,
+        available: settings::clear_key_unavailable,
+        aliases: &["virustotal"],
     },
     Action {
         id: "logs.level",

@@ -8,8 +8,9 @@
 //! for it (plan batch 4b).
 
 use prx_sd_sdk::{
-    CancelToken, DeleteAllReport, Finding, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions,
-    RestoreReport, RestoreTarget, ScanEvent, ScanRequest, ScanSummary, SdkError,
+    CancelToken, DeleteAllReport, EngineInfo, Finding, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions,
+    RestoreReport, RestoreTarget, ScanEvent, ScanRequest, ScanSummary, SdkError, Settings, SettingsPatch, UpdateEvent,
+    UpdateOutcome, UpdateRequest,
 };
 use tokio::sync::mpsc;
 
@@ -30,6 +31,13 @@ pub enum Call {
     QuarantineDelete(Box<QuarantineEntry>),
     /// Delete every entry.
     QuarantineDeleteAll,
+    /// Read the engine and signature summary.
+    EngineInfo,
+    /// Read the settings.
+    SettingsLoad,
+    /// Apply a change to `config.json`. The patch can carry the API key: its
+    /// `Debug` is redacted, and it is never logged.
+    SaveSettings(Box<SettingsPatch>),
 }
 
 impl Call {
@@ -40,8 +48,9 @@ impl Call {
             Self::QuarantineFinding(_)
             | Self::QuarantineRestore { .. }
             | Self::QuarantineDelete(_)
-            | Self::QuarantineDeleteAll => true,
-            Self::QuarantineLoad => false,
+            | Self::QuarantineDeleteAll
+            | Self::SaveSettings(_) => true,
+            Self::QuarantineLoad | Self::EngineInfo | Self::SettingsLoad => false,
         }
     }
 }
@@ -79,6 +88,12 @@ pub enum Reply {
     },
     /// `quarantine_delete_all`.
     QuarantineDeletedAll(Result<DeleteAllReport, SdkError>),
+    /// `engine_info`.
+    EngineInfoLoaded(Result<Box<EngineInfo>, SdkError>),
+    /// `settings`.
+    SettingsLoaded(Result<Box<Settings>, SdkError>),
+    /// `save_settings`: the settings after the change.
+    SettingsSaved(Result<Box<Settings>, SdkError>),
 }
 
 /// A request the loop carries out.
@@ -86,6 +101,8 @@ pub enum Reply {
 pub enum Request {
     /// Start a scan job.
     StartScan(ScanRequest),
+    /// Start a signature update (or its check).
+    StartUpdate(UpdateRequest),
     /// A one-shot call.
     Call(Call),
 }
@@ -98,6 +115,22 @@ pub enum ScanItem {
     /// The job ended: its result. An error here is a failure; a cancelled
     /// scan ends with `Finished` and `Ok`.
     Ended(Result<ScanSummary, SdkError>),
+}
+
+/// An item of a running signature update, in order.
+#[derive(Debug)]
+pub enum UpdateItem {
+    /// An event of the job (the last one is `Finished`).
+    Event(UpdateEvent),
+    /// The job ended: its result.
+    Ended(Result<UpdateOutcome, SdkError>),
+}
+
+/// A running signature update: the way to cancel it and its items.
+#[derive(Debug)]
+pub struct UpdateRun {
+    pub cancel: CancelToken,
+    pub items: mpsc::Receiver<UpdateItem>,
 }
 
 /// A running scan: the way to cancel it and its items.

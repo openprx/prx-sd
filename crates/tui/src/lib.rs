@@ -63,6 +63,8 @@ use crate::owner::HintContext;
 use crate::sanitize::SafeText;
 use crate::screens::quarantine::QuarantineScreen;
 use crate::screens::scan::ScanScreen;
+use crate::screens::settings::SettingsScreen;
+use crate::screens::signatures::SignaturesScreen;
 use crate::source::SdkSource;
 use crate::terminal::{Crossterm, TerminalGuard};
 
@@ -417,6 +419,8 @@ impl Start {
             status_screen: StatusScreen::new(gate, utc_offset),
             scan,
             quarantine: QuarantineScreen::new(utc_offset),
+            signatures: SignaturesScreen::new(utc_offset),
+            settings: SettingsScreen::new(),
             logs: LogsView::new(logs),
             hint: HintContext {
                 data_dir: opts.data_dir.clone(),

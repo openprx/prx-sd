@@ -460,7 +460,7 @@ fn service_rows(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     }
 }
 
-fn gate_msg(app: &App, gate: Gate) -> Msg {
+pub(crate) fn gate_msg(app: &App, gate: Gate) -> Msg {
     match gate {
         Gate::ReadOnly => msg::status_gate_read_only(&SafeText::new(cli_commands::READ_ONLY_FLAG)),
         Gate::ForeignOwner { owner: 0 } => msg::status_gate_root_owned(&sudo_tui_command(&app.hint.data_dir)),

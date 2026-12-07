@@ -672,6 +672,28 @@ fn carry_out<S: Source>(request: Request, app: &mut App, source: &S, tasks: &mut
                 app.handle_message(Message::Scan(crate::requests::ScanItem::Ended(Err(err))));
             }
         },
+        Request::StartUpdate(req) => {
+            // A real update (not its check) changes the signatures: it is
+            // in flight from its start until its stream ends.
+            let guard = (!req.check_only).then(|| sources.in_flight.begin());
+            match source.start_update(req) {
+                Ok(mut run) => {
+                    app.signatures_started(run.cancel.clone());
+                    let tx = sources.message_tx.clone();
+                    tasks.spawn(async move {
+                        let _guard = guard;
+                        while let Some(item) = run.items.recv().await {
+                            if tx.send(Message::Update(item)).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    app.handle_message(Message::Update(crate::requests::UpdateItem::Ended(Err(err))));
+                }
+            }
+        }
         Request::Call(call) => spawn_call(tasks, source, &sources.message_tx, &sources.in_flight, call),
     }
 }
@@ -1222,6 +1244,13 @@ pub mod tests {
             })
         }
 
+        fn start_update(&self, _request: prx_sd_sdk::UpdateRequest) -> Result<crate::requests::UpdateRun, SdkError> {
+            Err(SdkError::NotSupported {
+                what: "signature update",
+                hint: String::new(),
+            })
+        }
+
         fn call(&self, call: Call) -> impl Future<Output = crate::requests::Reply> + Send {
             async move {
                 // Every call fails with `Cancelled`.
@@ -1243,6 +1272,9 @@ pub mod tests {
                         result: Err(err),
                     },
                     Call::QuarantineDeleteAll => crate::requests::Reply::QuarantineDeletedAll(Err(err)),
+                    Call::EngineInfo => crate::requests::Reply::EngineInfoLoaded(Err(err)),
+                    Call::SettingsLoad => crate::requests::Reply::SettingsLoaded(Err(err)),
+                    Call::SaveSettings(_) => crate::requests::Reply::SettingsSaved(Err(err)),
                 }
             }
         }
@@ -1356,6 +1388,20 @@ pub mod tests {
         }
         assert!(matches!(app.scan.phase, crate::screens::scan::Phase::Failed(_)));
         assert!(app.jobs.is_empty());
+
+        // A signature update that cannot start ends its job with the error,
+        // and does not stay registered as a state change in flight.
+        app.screen = crate::screen::Screen::Signatures;
+        app.signatures_update_confirmed(false);
+        for request in app.take_requests() {
+            carry_out(request, &mut app, &source, &mut tasks, &sources);
+        }
+        assert!(matches!(
+            app.signatures.update,
+            crate::screens::signatures::Update::Failed(_)
+        ));
+        assert!(app.jobs.is_empty());
+        assert_eq!(sources.in_flight.count(), 0);
     }
 
     pub struct Channels {

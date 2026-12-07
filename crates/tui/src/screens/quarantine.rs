@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use chrono::FixedOffset;
 use prx_sd_sdk::{
     Confirmation, DeleteAllReport, QuarantineEntry, Refusal, RestoreOptions, RestoreReport, RestoreTarget, SdkError,
+    SdkPath,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -300,34 +301,7 @@ impl App {
                 self.quarantine_load();
             }
             Err(SdkError::NeedsConfirmation { confirmation, path }) => {
-                let kind = match confirmation {
-                    Confirmation::RootOwnedDirectory { token } => Some(DialogKind::RestoreRootOwned {
-                        step: step.clone(),
-                        dir: path.clone(),
-                        token,
-                    }),
-                    Confirmation::OwnerChange {
-                        from,
-                        to,
-                        recorded_mode,
-                        reason,
-                        token,
-                    } => Some(DialogKind::RestoreOwnerChange {
-                        step: step.clone(),
-                        dir: path.clone(),
-                        change: OwnerChange {
-                            from,
-                            to,
-                            recorded_mode,
-                            reason,
-                            token,
-                        },
-                    }),
-                    // A confirmation this version does not know cannot be
-                    // answered: shown as an error.
-                    _ => None,
-                };
-                match kind {
+                match confirmation_dialog(&step, confirmation, path) {
                     Some(kind) => self.modal = Modal::Dialog(Box::new(Dialog::new(kind))),
                     None => {
                         tracing::warn!("a restore needs a confirmation this version does not know");
@@ -434,8 +408,35 @@ impl App {
             Reply::QuarantineDeleted { entry, result } => self.handle_quarantine_deleted(&entry, result),
             Reply::QuarantineDeletedAll(result) => self.handle_quarantine_deleted_all(result),
             // Calls of other screens.
-            Reply::QuarantineFinding { .. } => Effect::None,
+            other => self.handle_settings_reply(other),
         }
+    }
+}
+
+/// The dialog for a refusal that asks for a confirmation; `None` for a
+/// confirmation this version does not know, which cannot be answered.
+fn confirmation_dialog(step: &RestoreStep, confirmation: Confirmation, dir: SdkPath) -> Option<DialogKind> {
+    let step = step.clone();
+    match confirmation {
+        Confirmation::RootOwnedDirectory { token } => Some(DialogKind::RestoreRootOwned { step, dir, token }),
+        Confirmation::OwnerChange {
+            from,
+            to,
+            recorded_mode,
+            reason,
+            token,
+        } => Some(DialogKind::RestoreOwnerChange {
+            step,
+            dir,
+            change: OwnerChange {
+                from,
+                to,
+                recorded_mode,
+                reason,
+                token,
+            },
+        }),
+        _ => None,
     }
 }
 
@@ -692,26 +693,7 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize, h: usize) -> Vec<Painted> {
         Load::NotLoaded | Load::Loading => {
             out.push(p.fit(vec![p.run(&msg::quarantine_loading(), Token::Progress)], w));
         }
-        Load::Failed(parts) => {
-            let mut text = SafeText::default();
-            for (i, part) in parts.iter().enumerate() {
-                if i > 0 {
-                    text.append(&p.text(&msg::common_detail_joiner()).0);
-                }
-                text.append(&p.text(part).0);
-            }
-            let label = p.text(&msg::common_status_error_label()).0;
-            let mut first = true;
-            for line in wrap(&text, &[], w.saturating_sub(label.width() + 1).max(1)) {
-                let lead = if first {
-                    Run::Text(label.clone(), Token::Error)
-                } else {
-                    Run::Pad(label.width(), Token::Surface)
-                };
-                first = false;
-                out.push(p.fit(vec![lead, Run::Pad(1, Token::Surface), Run::Text(line, Token::Text)], w));
-            }
-        }
+        Load::Failed(parts) => out.extend(crate::screens::error_block(p, parts, w)),
         Load::Loaded(data) => {
             let visible = s.visible().len();
             out.push(summary_line(s, p, w, data, visible));
@@ -771,7 +753,7 @@ pub mod tests {
             "original_path": path,
             "threat_name": threat,
             "quarantined_at": "2026-12-03T09:30:00Z",
-            "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "sha256": "1234567890123456789012345678901234567890123456789012345678901234",
             "size": size,
             "original_uid": 1000,
             "original_gid": 1000,
@@ -845,7 +827,7 @@ pub mod tests {
         let mut filtered = list.clone();
         filtered.quarantine.filter.set("\u{416}");
         states.push(filtered.clone());
-        filtered.quarantine.filter.set("zzz");
+        filtered.quarantine.filter.set("\u{444}");
         states.push(filtered);
         let catalog = Catalog::new();
         let mut restore = list.clone();
@@ -1142,7 +1124,7 @@ pub mod tests {
             let shown = render_text(&app, 100, 30);
             assert!(shown.contains("Trojan.GenericKD.1"), "{shown}");
             assert!(
-                shown.contains("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
+                shown.contains("1234567890123456789012345678901234567890123456789012345678901234"),
                 "{shown}"
             );
             assert!(
@@ -1605,7 +1587,7 @@ pub mod tests {
             ("XMRIG", 1),
             ("/tmp/.cache", 1),
             ("0a1b2c3d", 1),
-            ("9f86d081", 3),
+            ("12345678", 3),
             ("none", 0),
         ] {
             app.quarantine.filter.set(query);

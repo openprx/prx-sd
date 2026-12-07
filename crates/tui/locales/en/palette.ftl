@@ -144,6 +144,48 @@ palette-quarantine-filter-title = Filter the quarantine
 # Footer key hint, Quarantine screen: filter. One word.
 palette-quarantine-filter-hint = Filter
 
+# Palette and Help, Signatures screen: compare with the public repository.
+palette-signatures-check-title = Check for new signatures
+
+# Footer key hint, Signatures screen: check. One word.
+palette-signatures-check-hint = Check
+
+# Palette and Help, Signatures screen: download and install the signatures.
+palette-signatures-update-title = Update the signatures
+
+# Footer key hint, Signatures screen: update. One word.
+palette-signatures-update-hint = Update
+
+# Palette and Help, Signatures screen: stop the running check or download.
+palette-signatures-cancel-title = Cancel the running update
+
+# Footer key hint, Signatures screen: cancel. One word.
+palette-signatures-cancel-hint = Cancel
+
+# Palette and Help, Settings screen: edit the selected row.
+palette-settings-edit-title = Edit the selected setting
+
+# Footer key hint, Settings screen: edit the row. One word.
+palette-settings-edit-hint = Edit
+
+# Palette and Help, Settings screen: save the changes.
+palette-settings-save-title = Save the settings
+
+# Footer key hint, Settings screen: save. One word.
+palette-settings-save-hint = Save
+
+# Palette and Help, Settings screen: throw away the edits.
+palette-settings-discard-title = Discard the changes
+
+# Footer key hint, Settings screen: discard. One word.
+palette-settings-discard-hint = Discard
+
+# Palette and Help, Settings screen: remove the stored VirusTotal key.
+palette-settings-clear-key-title = Remove the stored VirusTotal key
+
+# Footer key hint, Settings screen: remove the key. At most 12 cells.
+palette-settings-clear-key-hint = Remove key
+
 ## Running jobs
 
 # Palette and Help: go to the running scan.
@@ -198,6 +240,27 @@ palette-reason-no-entry = no entry selected
 
 # Reason: nothing is quarantined.
 palette-reason-quarantine-empty = quarantine empty
+
+# Reason: a signature update or its check is running.
+palette-reason-update-running = update running
+
+# Reason: the configuration names an update server, which only the CLI uses.
+palette-reason-legacy-server = update server set; use the CLI
+
+# Reason: no update can be cancelled now.
+palette-reason-no-update-to-cancel = nothing to cancel
+
+# Reason: the settings are not loaded.
+palette-reason-settings-not-loaded = settings not loaded
+
+# Reason: nothing was edited.
+palette-reason-no-changes = no changes
+
+# Reason: the key row is not selected.
+palette-reason-select-key-row = select the API key row
+
+# Reason: no key is stored.
+palette-reason-no-key = no key stored
 
 ## Commands that only the CLI offers
 

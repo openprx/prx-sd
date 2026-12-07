@@ -15,6 +15,7 @@ use crate::i18n::{Msg, msg};
 use crate::input::TextInput;
 use crate::keys;
 use crate::sanitize::SafeText;
+use crate::screens::settings::{Change, ChangeLine};
 use crate::theme::Token;
 use crate::widgets::centered;
 use crate::wrap;
@@ -30,7 +31,7 @@ struct Texts {
 fn texts(app: &App, confirm: &Confirm) -> Texts {
     match confirm.kind {
         ConfirmKind::QuitDuringJob(_) => {
-            let body: Vec<Vec<Msg>> = app
+            let mut body: Vec<Vec<Msg>> = app
                 .jobs
                 .iter()
                 .map(|job| {
@@ -43,6 +44,9 @@ fn texts(app: &App, confirm: &Confirm) -> Texts {
                     ]
                 })
                 .collect();
+            if app.settings.dirty() {
+                body.push(vec![msg::common_confirm_unsaved()]);
+            }
             Texts {
                 title: msg::common_confirm_quit_title(),
                 body,
@@ -50,6 +54,24 @@ fn texts(app: &App, confirm: &Confirm) -> Texts {
             }
         }
     }
+}
+
+/// One line of the save confirmation: the field and what happens to it. The
+/// API key is only ever "changed" or "removed".
+fn change_parts(line: &ChangeLine) -> Vec<Msg> {
+    let on_off = |on: bool| if on { msg::settings_on() } else { msg::settings_off() };
+    let mut parts = vec![line.field.label(), msg::common_detail_joiner()];
+    match &line.change {
+        Change::Value { old, new } => parts.push(msg::settings_change_value(old, new)),
+        Change::Toggle { old, new } => {
+            parts.push(on_off(*old));
+            parts.push(msg::settings_change_arrow());
+            parts.push(on_off(*new));
+        }
+        Change::KeyChanged => parts.push(msg::settings_change_key_changed()),
+        Change::KeyCleared => parts.push(msg::settings_change_key_cleared()),
+    }
+    parts
 }
 
 /// The texts of a screen's confirmation dialog.
@@ -145,6 +167,25 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 vec![msg::quarantine_delete_warning()],
             ],
             confirm: msg::quarantine_delete_confirm(),
+        },
+        DialogKind::UpdateConfirm { local, remote, force } => Texts {
+            title: msg::signatures_confirm_title(),
+            body: crate::screens::signatures::confirm_parts(local.as_deref(), remote, *force),
+            confirm: msg::signatures_confirm_button(),
+        },
+        DialogKind::SaveSettings { changes, .. } => {
+            let mut body: Vec<Vec<Msg>> = changes.iter().map(change_parts).collect();
+            body.push(vec![msg::settings_save_note()]);
+            Texts {
+                title: msg::settings_save_title(),
+                body,
+                confirm: msg::settings_save_confirm(),
+            }
+        }
+        DialogKind::DiscardSettings => Texts {
+            title: msg::settings_discard_title(),
+            body: vec![vec![msg::settings_discard_body()]],
+            confirm: msg::settings_discard_confirm(),
         },
         DialogKind::DeleteAll { count, total_size } => {
             let (value, unit) = crate::screens::size(*total_size);
