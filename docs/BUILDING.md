@@ -4,14 +4,12 @@
 
 ### Required
 
-- **Rust** 1.70+ (install via [rustup](https://rustup.rs/))
+- **Rust** 1.95+ on the stable channel (install via [rustup](https://rustup.rs/)). Nightly toolchains are not
+  supported for building `sd`: the crypto provider's `curve25519-dalek` 4.1.3 enables a faulty AVX-512 code path on
+  nightly x86_64 builds (RUSTSEC-2026-0620), which can make valid update or plugin signatures fail to verify. This
+  holds until the provider moves to `openmls_rust_crypto` 0.7.
 - **pkg-config**
 - **OpenSSL development headers** (for reqwest/TLS)
-
-### Optional
-
-- **Node.js** 18+ and **npm** (for GUI)
-- **Tauri CLI** (`cargo install tauri-cli`) (for GUI)
 
 ### Platform-specific
 
@@ -66,24 +64,6 @@ cargo build --release --no-default-features
 |---------|---------|-------------|
 | `wasm-runtime` | Yes | WebAssembly plugin support (Wasmtime) |
 | `onnx` | No | ONNX ML model inference (tract-onnx) |
-
-## Building the GUI
-
-The desktop GUI uses Tauri 2 (Rust) + Vue 3 (TypeScript).
-
-```bash
-# Install frontend dependencies
-cd gui
-npm install
-
-# Development mode (hot reload)
-npm run tauri dev
-
-# Production build
-npm run tauri build
-```
-
-The built application will be in `gui/src-tauri/target/release/bundle/`.
 
 ## Building the Update Server
 
@@ -205,9 +185,10 @@ prx-sd/
 │   ├── remediation/    # Threat response
 │   ├── sandbox/        # Process sandboxing
 │   ├── plugins/        # WASM plugin system
-│   └── updater/        # Update client
+│   ├── updater/        # Update client
+│   ├── sdk/            # SDK facade over the engine crates
+│   └── tui/            # Terminal UI (sd tui)
 ├── update-server/      # Signature distribution server
-├── gui/                # Tauri + Vue 3 desktop app
 ├── drivers/            # OS kernel drivers
 ├── signatures-db/      # Embedded signatures
 ├── tests/              # Integration tests

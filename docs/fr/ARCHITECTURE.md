@@ -19,9 +19,10 @@ prx-sd/
 │   ├── remediation/   # Actions de reponse aux menaces
 │   ├── sandbox/       # Isolation de processus + analyse comportementale
 │   ├── plugins/       # Environnement d'execution de plugins WebAssembly
-│   └── updater/       # Client de mise a jour des signatures
+│   ├── updater/       # Client de mise a jour des signatures
+│   ├── sdk/           # SDK facade over the engine crates
+│   └── tui/           # Terminal UI (sd tui)
 ├── update-server/     # Serveur de distribution des signatures (Axum)
-├── gui/               # Interface graphique de bureau (Tauri 2 + Vue 3)
 ├── drivers/           # Pilotes noyau du systeme d'exploitation
 │   └── windows-minifilter/  # Minifiltre de systeme de fichiers Windows (C)
 ├── signatures-db/     # Signatures minimales integrees
@@ -209,18 +210,6 @@ La crate `updater` et le `update-server` fournissent un pipeline de mise a jour 
 3. Le client telecharge le paquet de signatures compresse avec zstd
 4. La signature du paquet est verifiee avec Ed25519 (ed25519-dalek)
 5. Les signatures sont extraites et chargees dans LMDB
-
-## Application graphique
-
-Construite avec Tauri 2 (backend Rust) + Vue 3 (frontend TypeScript) :
-
-- Integration dans la barre systeme avec indicateur d'etat
-- Tableau de bord avec statistiques sur les menaces
-- Analyse de fichiers par glisser-deposer
-- Navigateur de quarantaine avec restauration/suppression
-- Controles de surveillance en temps reel
-- Parametres et configuration
-- Prise en charge multilingue (10 langues)
 
 ## Dependances principales
 

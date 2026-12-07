@@ -15,7 +15,9 @@ use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ThreatLevel};
 /// data directory is trusted (P008 batch 2 design 5.5).
 fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
     let mut config = super::data_dir_config(trust);
-    super::apply_yara_levels(&mut config, super::read_config_json(trust).as_ref());
+    let doc = super::read_config_json(trust);
+    super::apply_yara_levels(&mut config, doc.as_ref());
+    super::apply_scan_timeout(&mut config, doc.as_ref());
     config
 }
 
@@ -31,13 +33,24 @@ pub fn run(pid: Option<u32>, json: bool, data_dir: &Path) -> Result<()> {
     // processes are scanned and labelled.
     let (results, skipped_own_process): (Vec<MemScanResult>, usize) = if let Some(pid) = pid {
         eprintln!("Scanning process {pid}...");
-        match memscan::scan_process_unless_own(pid, &engine.yara, &engine.signatures, &engine.level_policy) {
+        match memscan::scan_process_unless_own(
+            pid,
+            &engine.yara,
+            &engine.signatures,
+            &engine.level_policy,
+            engine.config().timeout_per_file_ms,
+        ) {
             None => (Vec::new(), 1),
             Some(result) => (vec![result.with_context(|| format!("failed to scan PID {pid}"))?], 0),
         }
     } else {
         eprintln!("Scanning all processes (requires root)...");
-        let summary = memscan::scan_all_processes(&engine.yara, &engine.signatures, &engine.level_policy);
+        let summary = memscan::scan_all_processes(
+            &engine.yara,
+            &engine.signatures,
+            &engine.level_policy,
+            engine.config().timeout_per_file_ms,
+        );
         (summary.results, summary.skipped_own_process)
     };
 
@@ -120,6 +133,10 @@ fn print_summary(results: &[MemScanResult], skipped_own_process: usize, elapsed_
         println!("  Malicious:         {}", format!("{malicious}").red().bold());
     } else {
         println!("  Malicious:         {malicious}");
+    }
+    let (time_limit, error) = crate::output::incomplete_counts(results.iter().map(|r| r.incomplete.as_slice()));
+    for line in crate::output::incomplete_lines(time_limit, error) {
+        println!("  {line}");
     }
     if skipped_own_process > 0 {
         println!("  Skipped (own process): {skipped_own_process}");

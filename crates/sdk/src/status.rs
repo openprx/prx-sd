@@ -6,6 +6,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use prx_sd_core::DataDirTrust;
+use prx_sd_quarantine::ListLimits;
 use prx_sd_remediation::audit::AuditLogger;
 use prx_sd_remediation::{PersistenceType, RemediationAction, RemediationResult, ThreatAuditRecord};
 use prx_sd_signatures::embedded::EMBEDDED_RULE_FILES;
@@ -595,12 +596,14 @@ fn probe_engine(paths: &DataPaths, privilege: Privilege) -> EngineProbe {
         Ok(info) => (info, None),
         Err(e) => (None, Some(e)),
     };
-    let (quarantine, quarantine_error) = match stats_if_exists(paths.quarantine.as_path()) {
+    let trust = DataDirTrust::assess(paths.data_dir.as_path());
+    // Contract A32: the vault of an untrusted data directory is read within bounds.
+    let limits = ListLimits::for_data_dir(trust.is_trusted());
+    let (quarantine, quarantine_error) = match stats_if_exists(paths.quarantine.as_path(), limits) {
         Ok(stats) => (stats, None),
         Err(e) => (None, Some(e)),
     };
     let (signatures_commit, commit_written) = read_commit(paths.signatures.as_path());
-    let trust = DataDirTrust::assess(paths.data_dir.as_path());
     let yara = yara_rules_info(&trust);
     EngineProbe {
         info: EngineInfo {

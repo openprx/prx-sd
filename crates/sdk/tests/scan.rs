@@ -585,3 +585,37 @@ async fn quarantine_finding_refuses_file_larger_than_scan_limit() {
     sdk.quarantine_add(&file, "Test").await.unwrap();
     assert!(!file.exists());
 }
+
+/// Contract P008-A17, A23: a file whose disk-rule scan hit the time limit
+/// is a Suspicious finding, counted in `incomplete` and `suspicious`, never
+/// in `clean`. Inert data: the slow regex shape of P008 batch 2 design 2.1 on
+/// repeated text.
+#[tokio::test]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+async fn incomplete_yara_scan_is_counted_and_never_clean() {
+    let slow = r"rule Slow_Release_Agent { strings: $r = /echo\s[^\n]{0,120}>\s*[^\s]*release_agent/ condition: $r }";
+    let (tmp, sdk, target) = fixture(Some(r#"{"timeout_per_file_ms": 2000}"#));
+    let data_dir = tmp.path().canonicalize().unwrap().join("data");
+    write(&data_dir.join("yara-local").join("slow.yar"), slow.as_bytes());
+    write(&target.join("slow.txt"), &b">release_agent".repeat(512 * 1024 / 14));
+    write(&target.join("plain.txt"), b"plain inert text");
+
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+    let s = &run.finished;
+    assert_eq!((s.scanned, s.clean, s.suspicious, s.incomplete), (2, 1, 1, 1), "{s:?}");
+    let findings = run.findings();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].verdict, Verdict::Suspicious);
+    assert_eq!(
+        findings[0].threat_name.as_deref(),
+        Some("Scan.Incomplete.YaraTimeLimit")
+    );
+    assert!(
+        findings[0]
+            .details
+            .iter()
+            .any(|d| d == "YARA scan incomplete (disk): time limit of 2 s reached"),
+        "{:?}",
+        findings[0].details
+    );
+}

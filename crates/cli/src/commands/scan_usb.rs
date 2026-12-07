@@ -25,6 +25,7 @@ fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
         config.vt_api_key = key.to_string();
     }
     super::apply_yara_levels(&mut config, doc.as_ref());
+    super::apply_scan_timeout(&mut config, doc.as_ref());
 
     config
 }

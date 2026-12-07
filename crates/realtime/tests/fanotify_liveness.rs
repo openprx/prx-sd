@@ -298,12 +298,15 @@ async fn fanotify_skips_own_pid_events() {
     std::fs::write(&child, b"inert").unwrap();
     let (mut monitor, _liveness) = started(dir.path()).await;
 
-    // Our own open: answered at once, not emitted.
+    // Our own open and write: answered at once, not emitted. (Opens are
+    // never emitted since L0 amendment L1-A1 11.2; the write's close-write
+    // would be, were it not ours.)
     let started = Instant::now();
     drop(std::fs::File::open(&own).unwrap());
+    std::fs::write(&own, b"inert, rewritten by the service").unwrap();
     assert!(
         started.elapsed() < Duration::from_millis(100),
-        "own open took {:?}",
+        "own open and write took {:?}",
         started.elapsed()
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -316,8 +319,52 @@ async fn fanotify_skips_own_pid_events() {
         );
     }
 
-    // A child's open is emitted.
-    timed_cat(&child);
+    // A published worker (P010 L0 section 4): its open and its close-write
+    // are answered and dropped, never emitted. The shell does both itself
+    // (builtins with redirections), after it is published.
+    let worker_file = dir.path().join("worker.txt");
+    std::fs::write(&worker_file, b"inert").unwrap();
+    let worker_file = worker_file.canonicalize().unwrap();
+    let mut worker = std::process::Command::new("/bin/sh")
+        .args(["-c", "read _ && read line < \"$0\" && echo inert >> \"$0\""])
+        .arg(&worker_file)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let own_set = monitor.own_processes();
+    own_set.publish_worker(0, worker.id()).unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = worker.stdin.take().unwrap();
+        writeln!(stdin).unwrap();
+    }
+    let started = Instant::now();
+    assert!(worker.wait().unwrap().success(), "the worker's open or write failed");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the worker's open and write took {:?}",
+        started.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let rx = monitor.event_receiver_mut();
+    while let Ok(event) = rx.try_recv() {
+        assert_ne!(
+            event.path(),
+            worker_file.as_path(),
+            "a published worker's event was emitted: {event:?}"
+        );
+    }
+    let _ack = own_set.worker_exited(worker.id());
+
+    // A child's write is emitted (its close-write).
+    let child = child.canonicalize().unwrap();
+    let rx = monitor.event_receiver_mut();
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", "echo inert >> \"$0\""])
+        .arg(&child)
+        .status()
+        .unwrap();
+    assert!(status.success());
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut seen = false;
     while Instant::now() < deadline && !seen {
@@ -327,6 +374,6 @@ async fn fanotify_skips_own_pid_events() {
             Err(_) => {}
         }
     }
-    assert!(seen, "the child's open was not emitted");
+    assert!(seen, "the child's close-write was not emitted");
     monitor.stop().await.unwrap();
 }

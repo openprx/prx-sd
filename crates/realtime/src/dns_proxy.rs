@@ -4,7 +4,7 @@
 //! engines, and either blocks (returns 0.0.0.0) or forwards to upstream DNS.
 
 use std::net::{SocketAddr, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -22,8 +22,10 @@ pub struct DnsProxyConfig {
     pub listen_addr: SocketAddr,
     /// Upstream DNS server to forward allowed queries to.
     pub upstream_dns: SocketAddr,
-    /// Path to write the JSONL query log.
-    pub log_path: PathBuf,
+    /// The JSONL query log, opened for appending by the caller (which
+    /// decides where it may be written and opens it without following a
+    /// link); `None` writes no query log. Each query appends one line.
+    pub log: Option<std::fs::File>,
 }
 
 impl Default for DnsProxyConfig {
@@ -31,7 +33,7 @@ impl Default for DnsProxyConfig {
         Self {
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 53)),
             upstream_dns: SocketAddr::from(([8, 8, 8, 8], 53)),
-            log_path: PathBuf::from("/tmp/prx-sd-dns.log"),
+            log: None,
         }
     }
 }
@@ -176,8 +178,10 @@ impl DnsProxy {
             }
 
             // Write log entry
-            if let Some(ref d) = domain {
-                log_query(d, blocked, reason, &src, &self.config.log_path);
+            if let Some(ref d) = domain
+                && let Some(log) = self.config.log.as_ref()
+            {
+                log_query(d, blocked, reason, &src, log);
             }
         }
     }
@@ -311,8 +315,8 @@ fn forward_to_upstream(query: &[u8], upstream: SocketAddr) -> Result<Vec<u8>> {
         .to_vec())
 }
 
-/// Write a JSONL log entry for a DNS query.
-fn log_query(domain: &str, blocked: bool, reason: Option<BlockReason>, client: &SocketAddr, log_path: &Path) {
+/// Append a JSONL log entry for a DNS query to `log`, in one write.
+fn log_query(domain: &str, blocked: bool, reason: Option<BlockReason>, client: &SocketAddr, mut log: &std::fs::File) {
     use std::io::Write;
 
     let entry = QueryLogEntry {
@@ -323,25 +327,16 @@ fn log_query(domain: &str, blocked: bool, reason: Option<BlockReason>, client: &
         client: client.to_string(),
     };
 
-    let line = match serde_json::to_string(&entry) {
+    let mut line = match serde_json::to_string(&entry) {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = %e, "failed to serialize log entry");
             return;
         }
     };
-
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(log_path);
-
-    match file {
-        Ok(mut f) => {
-            if let Err(e) = writeln!(f, "{line}") {
-                tracing::warn!(error = %e, "failed to write DNS log");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, path = %log_path.display(), "failed to open DNS log");
-        }
+    line.push('\n');
+    if let Err(e) = log.write_all(line.as_bytes()) {
+        tracing::warn!(error = %e, "failed to write DNS log");
     }
 }
 
@@ -380,6 +375,32 @@ mod tests {
         pkt.extend_from_slice(&[0x00, 0x01]); // class IN
 
         pkt
+    }
+
+    #[test]
+    fn query_log_lines_are_appended_to_the_held_file() {
+        // P008 batch 2b-F2, audit F-1: the proxy writes only into the file
+        // its caller opened, never by path.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dns-proxy.log");
+        std::fs::write(&path, "earlier\n").unwrap();
+        let log = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let client = SocketAddr::from(([127, 0, 0, 1], 5353));
+        log_query("ads.example.com", true, Some(BlockReason::Adblock), &client, &log);
+        log_query("example.org", false, None, &client, &log);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[0], "earlier");
+        let first: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(first["domain"], "ads.example.com");
+        assert_eq!(first["blocked"], true);
+        assert_eq!(first["reason"], "Adblock");
+        assert_eq!(first["client"], "127.0.0.1:5353");
+        let second: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(second["blocked"], false);
+        assert!(second["reason"].is_null());
+        assert!(DnsProxyConfig::default().log.is_none(), "no default log path");
     }
 
     #[test]

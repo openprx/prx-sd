@@ -1,0 +1,19 @@
+[package]
+name = "detection-bench-selfcheck"
+description = "Detection-quality harness: the mount, memfd and core-dump start-up self-check (design P010-H 9.4)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Design P010-H 4.4: no zip, aes, tar or HTTP code in this package.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["std", "fs", "process"] }
+# Raw syscalls rustix does not wrap: acct, memfd_secret, execveat, execve (Amendment 3.1-M, M.5).
+libc = "0.2"
+
+[lints]
+workspace = true

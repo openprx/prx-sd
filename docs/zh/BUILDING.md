@@ -10,11 +10,6 @@
 - **pkg-config**
 - **OpenSSL 开发头文件**（用于 reqwest/TLS）
 
-### 可选
-
-- **Node.js** 18+ 和 **npm**（用于 GUI）
-- **Tauri CLI**（`cargo install tauri-cli`）（用于 GUI）
-
 ### 平台特定依赖
 
 **Debian/Ubuntu:**
@@ -68,24 +63,6 @@ cargo build --release --no-default-features
 |------|----------|------|
 | `wasm-runtime` | 是 | WebAssembly 插件支持 (Wasmtime) |
 | `onnx` | 否 | ONNX ML 模型推理 (tract-onnx) |
-
-## 构建 GUI
-
-桌面 GUI 使用 Tauri 2 (Rust) + Vue 3 (TypeScript)。
-
-```bash
-# Install frontend dependencies
-cd gui
-npm install
-
-# Development mode (hot reload)
-npm run tauri dev
-
-# Production build
-npm run tauri build
-```
-
-构建产物位于 `gui/src-tauri/target/release/bundle/`。
 
 ## 构建更新服务器
 
@@ -207,9 +184,10 @@ prx-sd/
 │   ├── remediation/    # 威胁响应
 │   ├── sandbox/        # 进程沙箱
 │   ├── plugins/        # WASM 插件系统
-│   └── updater/        # 更新客户端
+│   ├── updater/        # 更新客户端
+│   ├── sdk/            # SDK facade over the engine crates
+│   └── tui/            # Terminal UI (sd tui)
 ├── update-server/      # 签名分发服务器
-├── gui/                # Tauri + Vue 3 桌面应用
 ├── drivers/            # 操作系统内核驱动
 ├── signatures-db/      # 内嵌签名
 ├── tests/              # 集成测试

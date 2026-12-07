@@ -137,12 +137,35 @@ When it is not trusted, for example `sudo sd scan` on macOS, which keeps your `H
 - `sd daemon` runs without automatic actions and logs it, writes no PID file and does not open the quarantine vault (the [eBPF policy actions](#ebpf-policy-actions) are unaffected: they come from root's own `--ebpf-policy` file, not from the data directory);
 - first-run setup writes nothing into it, and logs that it was skipped;
 - no YARA counts are written, and the scan summary and `sd info` say `Rules from untrusted data directory not loaded`;
-- the commands that change it, `sd import`, `sd import-clamav`, `sd config set`, `sd config reset`, `sd policy set`, `sd policy reset`, `sd quarantine restore`, `sd quarantine delete` and `sd quarantine delete-all`, are refused before anything is read or written, with exit code 2 and `Data directory <D> is not trusted for this user (<reason>); sd <command> writes nothing into it. Run as its owner, or pass --data-dir with a directory owned by you`;
-- the commands that only show it, `sd quarantine list`, `sd quarantine stats`, `sd config show` and `sd policy show`, still show it, after `note: Data directory <D> is not trusted for this user (<reason>); shown read-only, nothing in it is used or changed` on standard error. They create nothing in it (a missing vault is shown as empty), and on Unix they follow no link that another user could have put in it and read no file larger than 4 MiB.
+- the commands that change it, `sd import`, `sd import-clamav`, `sd config set`, `sd config reset`, `sd policy set`, `sd policy reset`, `sd quarantine restore`, `sd quarantine delete`, `sd quarantine delete-all`, `sd webhook add`, `sd webhook remove`, `sd email-alert configure`, `sd community disable` and `sd adblock enable`, `disable` (except as root, below), `sync`, `check`, `add` and `remove`, are refused before anything is read or written, with exit code 2 and `Data directory <D> is not trusted for this user (<reason>); sd <command> writes nothing into it. Run as its owner, or pass --data-dir with a directory owned by you`;
+- the commands that would act on what it holds are refused the same way before anything is read or sent, because another user could have planted the file they use: `sd webhook test` (`... sd webhook test sends nothing to the endpoints its webhooks.json names. ...`), `sd email-alert test` and `sd email-alert send` (`... sends nothing to the server its email_config.json names. ...`), `sd community enroll` (`... sd community enroll sends nothing to the server its config names. ...`) and `sd dns-proxy` (`... sd dns-proxy loads no filter list from it and writes nothing into it. ...`). On macOS, `sudo` keeps your `HOME`, so `sudo sd adblock enable` and `sudo sd dns-proxy` on your own data directory are refused: pass `--data-dir` with a directory owned by root (the query log of `sd dns-proxy` then goes into that directory too, see [`sd dns-proxy`](#sd-dns-proxy));
+- as root, `sd adblock disable` on an untrusted data directory still removes PRX-SD's own marked lines from the hosts file, so `sudo sd adblock disable` undoes blocking that an earlier version enabled with your `HOME`. It reads nothing in the data directory and changes nothing there (the `enabled` flag stays, so `sd adblock stats` may still say enabled), and says so: `note: Data directory <D> is not trusted for this user (<reason>); sd adblock disable removed only PRX-SD's lines from the hosts file and read and changed nothing in the data directory`. Without root it is refused like the others;
+- the commands that only show it, `sd status`, `sd quarantine list`, `sd quarantine stats`, `sd config show`, `sd policy show`, `sd webhook list`, `sd community status`, `sd adblock stats` and `sd adblock log`, still show it, after `note: Data directory <D> is not trusted for this user (<reason>); shown read-only, nothing in it is used or changed` on standard error. They create nothing in it (a missing vault is shown as empty), and on Unix they follow no link that another user could have put in it and read no file larger than 4 MiB. Text from its files (webhook names and URLs, the community server URL and machine ID, list names, log entries) is shown with control characters escaped. A file that does not parse is reported by name, kind of error, line and column only, for example `failed to parse webhooks.json: it does not have the expected fields and values (line 1, column 58); its content is not shown because the data directory is not trusted`, and the command fails. `sd adblock stats` shows only the configured lists and whether blocking was enabled: it loads, downloads and counts no list. `sd status` reads only the PID file and opens neither the signature database nor the vault. `sd quarantine list` and `stats` read the vault only in part, so that a planted vault cannot exhaust memory or time: at most 10 000 names of each of its two directories, at most 1 000 metadata records, and at most 64 KiB of each record. When a bound is reached or a record is skipped, a second note says so: `note: the vault of the untrusted data directory is shown in part: reading stopped at 1000 entries or 10000 names per directory, so more entries exist than are shown; <N> record(s) skipped (unreadable, larger than 64 KiB, or not valid)` (either part alone when only one applies).
+
+`sd daemon` and `sd monitor` read none of the webhook, email, community or adblock files.
+
+The adblock calls of the SDK that `sd tui` is built on follow the same rules: enabling, disabling (except as root, which removes only the marked hosts lines as above), syncing and checking are refused for an untrusted data directory before the hosts file or the network is touched, and `sd tui` shows `The data directory is not trusted for this user: another user can change it, so nothing in it is used or changed. Run as its owner, or use a data directory only you can change` (in Chinese with `--lang zh-CN`); the status shows only the configured lists and the flag, and the block log is read without following a link and only its last 1 MiB. Its quarantine listing, statistics and ID lookup read the vault of an untrusted data directory within the same bounds as `sd quarantine list`, and the statistics say when a bound was reached or records were skipped.
 
 **First-run setup.** Before the first command, `sd` creates the data directory and its `signatures/`, `yara/`, `yara-local/` and `quarantine/` directories (on Unix with mode `0700`), imports the built-in hash signatures and writes a default `config.json`. It does so only in a data directory that is trusted and owned by the user running `sd`; a missing data directory is created only when every directory above it is one only that user or root can change. On Unix every entry is created inside the data directory without following a link and nothing that exists is replaced: a `config.json` that is a symbolic link, dangling or not, is left as it is and no default configuration is written, and a link where one of the directories belongs is not followed: setup reports it and stops there. As root on a data directory that another user owns, setup is skipped.
 
 Text output lists the details of each threat with the rule's severity, for example `yara rule: EICAR_Test_File (high)`, and the summary adds `Observations (info only): N` when Clean files carry informational matches.
+
+#### Time limits
+
+YARA scans each file in two tiers, each with its own scanner and time limit: first the built-in rules compiled into `sd`, then the rules from `<data-dir>/yara/` and `yara-local/`.
+
+- The built-in tier's limit is 5 seconds, or half a second per MiB of the file when that is more (50 s for a 100 MiB file). It does not shrink when you lower `timeout_per_file_ms`.
+- The disk tier's limit is `timeout_per_file_ms` from `config.json`, rounded up to whole seconds and at least 2 s (default 30 000, so 30 s). The key is read at the top level, else as `scan.timeout_per_file_ms`, by `sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monitor`, `sd daemon` and the SDK, and only from a [trusted data directory](#untrusted-data-directory). A value outside 100 to 600 000 (milliseconds), or one that is not a whole number, is not applied: the default is used and one warning is logged.
+- YARA-X counts the limit in whole seconds, so a limit of N seconds stops the scan after N-1 to N seconds.
+
+A tier that hits its limit loses its matches, and the file is reported as **incomplete**:
+
+- The detail line `YARA scan incomplete (<tier>): time limit of N s reached` (`builtin` or `disk`) is added, plus a detection named `Scan.Incomplete.YaraTimeLimit` (severity `medium`, `level_source: scan_limit`). A tier that fails instead reads `YARA scan incomplete (<tier>): the scan failed` and `Scan.Incomplete.YaraError`.
+- An incomplete file is never `Clean`. When nothing else flagged it, it is `Suspicious` with threat name `Scan.Incomplete.YaraTimeLimit` (or `Scan.Incomplete.YaraError`). A verdict from the tier that did complete stands: a built-in `Malicious` match stays `Malicious` when the disk tier times out.
+- A time limit alone never triggers an automatic action, since it makes a file at most `Suspicious`. A built-in `Malicious` match beside a disk-tier timeout is still acted on by `--auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block`.
+- The text summary adds `Incomplete (time limit): N` (and `Incomplete (YARA error): N`) when not zero.
+
+The self-match check (see [Default exclusions](#default-exclusions)) runs only when every tier completed, and within what is left of the disk tier's limit: its second scan gets the whole seconds left since the disk tier started, and at most the built-in limit for a built-in rule. With less than one second left there is no second scan and the detection keeps its full severity. Each second scan and its time are counted (`self_match_rescans`, `self_match_rescan_ms`).
 
 #### JSON output
 
@@ -167,7 +190,7 @@ Text output lists the details of each threat with the rule's severity, for examp
 |-----------------|---------|
 | `layer` | `Hash`, `YaraRule`, `Heuristic` |
 | `severity` | `info`, `low`, `medium`, `high`, `critical` |
-| `level_source` | How the severity was decided: `rule_severity`, `rule_score`, `rule_threat_level`, `rule_category`, `rule_tag`, `source_default`, `shipped_override`, `user_override`, `hash_match`, `heuristic_score`, `virus_total` |
+| `level_source` | How the severity was decided: `rule_severity`, `rule_score`, `rule_threat_level`, `rule_category`, `rule_tag`, `source_default`, `shipped_override`, `user_override`, `hash_match`, `heuristic_score`, `virus_total`, `scan_limit` (a YARA tier hit its time limit or failed, see [Time limits](#time-limits)) |
 | `name` | Rule name, hash signature name, `Heuristic.Score.N` or `VT:<name>` |
 | `source` | YARA source directory (`builtin`, `local` for files directly in `yara/`, `mixed`), or `virustotal`; absent for hash and heuristic |
 | `namespace` | YARA namespace: the rule file's path without extension (`elastic/x/y`, `local/mine`, `builtin/test/eicar`); absent for other layers |
@@ -176,13 +199,13 @@ Text output lists the details of each threat with the rule's severity, for examp
 | `uncapped_severity` | The severity before the cap; present only when `capped` is `true` |
 | `self_match` | `true` when the self-match cap lowered the detection (see [Default exclusions](#default-exclusions)); absent otherwise |
 
-A file that was not scanned carries `skipped`: `{"reason": "default_exclusion", "area": "rules" | "update_staging" | "audit_log" | "apple_rule_store"}`, `{"reason": "user_exclusion"}` or `{"reason": "too_large", "limit": N}`. Only a file named on the command line appears as such a result; files skipped during a directory walk are counted, not listed. A self-match (see [Default exclusions](#default-exclusions)) carries `"signature_source": true`.
+A file that was not scanned carries `skipped`: `{"reason": "default_exclusion", "area": "rules" | "update_staging" | "audit_log" | "apple_rule_store"}`, `{"reason": "user_exclusion"}` or `{"reason": "too_large", "limit": N}`. Only a file named on the command line appears as such a result; files skipped during a directory walk are counted, not listed. A self-match (see [Default exclusions](#default-exclusions)) carries `"signature_source": true`. An incomplete file (see [Time limits](#time-limits)) carries `incomplete`, for example `[{"reason": "yara_time_limit", "tier": "disk", "limit_ms": 2000}]`; a failed tier is `{"reason": "yara_error", "tier": "builtin" | "disk"}`.
 
 With `--json`, files skipped during a directory walk are not in the array; when there are any, a note with their counts is printed on stderr.
 
-`--json-object` prints `{"results": [...], "summary": {...}}`. The summary has `scanned`, `clean`, `suspicious`, `malicious`, `errors` (`scanned` is their sum; skipped files are not part of it), `skipped_default_exclusion`, `skipped_user_exclusion`, `skipped_too_large`, `incomplete` (always `0` in this version), `self_match_rescans` (second scans run by the self-match check; a result that needed one carries the same field) and `exclusions`: `"active"` or `{"off": "disabled_for_run" | "data_dir_untrusted" | "data_dir_replaced" | "no_data_dir"}`.
+`--json-object` prints `{"results": [...], "summary": {...}}`. The summary has `scanned`, `clean`, `suspicious`, `malicious`, `errors` (`scanned` is their sum; skipped files are not part of it), `skipped_default_exclusion`, `skipped_user_exclusion`, `skipped_too_large`, `incomplete` (scanned files whose YARA scan stopped at a time limit or failed; each is also counted in `suspicious` or `malicious`), `self_match_rescans` and `self_match_rescan_ms` (second scans run by the self-match check and their time in milliseconds; a result that needed one carries the same fields) and `exclusions`: `"active"` or `{"off": "disabled_for_run" | "data_dir_untrusted" | "data_dir_replaced" | "no_data_dir"}`.
 
-Results written before this field existed still parse; `detections` is then empty. A result of a scan with an [untrusted data directory](#untrusted-data-directory) also carries `"report_only": true`; the field is absent otherwise.
+Results written before these fields existed still parse; `detections` and `incomplete` are then empty. A result of a scan with an [untrusted data directory](#untrusted-data-directory) also carries `"report_only": true`; the field is absent otherwise.
 
 ### `sd scan-memory`
 
@@ -198,6 +221,8 @@ sudo sd scan-memory --json
 |--------|-------------|
 | `--pid <PID>` | Scan a specific process (omit to scan all) |
 | `--json` | Output as JSON |
+
+Each memory region gets the [time limits](#time-limits) of a file of its size, and each process a budget of four times the disk tier's limit (120 s by default). A region whose YARA tier stopped, or regions not reached within the budget, make the process incomplete: its JSON carries `incomplete` (`yara_time_limit`, `yara_error`, or `{"reason": "process_budget", "limit_ms": N}`), it is never `Clean`, and the summary adds `Incomplete (time limit): N`.
 
 The scan of all processes skips only its own process and counts it (`Skipped (own process): 1`). Other `sd` processes are scanned at full severity; their results carry the detail `process runs the PRX-SD executable; loaded rule text in memory can match`.
 
@@ -243,9 +268,11 @@ sd monitor /home --daemon
 
 | Option | Description |
 |--------|-------------|
-| `--block` | Block malicious files before access (requires root + fanotify on Linux). Without fanotify, files whose verdict is `Malicious` are deleted after the scan, only while the file at the path is still the one that was scanned; a file that was replaced, modified or changed while it was scanned is left in place and the output says why (`NOT BLOCKED:`). When the deleted file has other hard links, the output says how many names remain. Refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) |
+| `--block` | Block malicious programs before they start (requires root + fanotify on Linux). With fanotify, a program start whose file hash is on the blocklist is denied, and a file whose verdict is `Malicious` when it is closed after a write is moved to the quarantine (the same rules as the daemon's auto-quarantine: only the file that was scanned, never larger than the scan size limit, `Suspicious` and lower left in place); nothing is deleted. Without fanotify, files whose verdict is `Malicious` are deleted after the scan, only while the file at the path is still the one that was scanned; a file that was replaced, modified or changed while it was scanned is left in place and the output says why (`NOT BLOCKED:`). When the deleted file has other hard links, the output says how many names remain. Refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) |
 | `--daemon` | Run as background daemon |
 | `--ebpf-policy <FILE>` | eBPF policy TOML with runtime response rules (Linux, build with the `ebpf` feature); see [eBPF policy actions](#ebpf-policy-actions) |
+
+With the fanotify back end, a file is scanned once each time a process closes it after writing, and a program is scanned when it starts; reading a file does not scan it. Files that are only read (documents, scripts given to an interpreter, libraries loaded with `dlopen`) are scanned when they are written or by a scheduled scan (`sd schedule`), not when they are opened. This is a planned difference from macOS: the endpoint-security extension, which this version does not ship yet, is to check executables, scripts and documents in user-writable locations when they are opened. The monitor's own reads and writes (its scans, quarantine and logs) raise no scan. If the monitor falls so far behind that written or started files cannot be queued for scanning, it logs how many at most every 10 seconds and prints the total (`post_dropped`) when it stops. The ransomware detector counts writes per process (by PID) on this back end; it reports and does not act.
 
 ### `sd daemon [PATHS...]`
 
@@ -299,7 +326,7 @@ sd quarantine stats
 | `delete-all` | Delete all quarantined files and orphaned encrypted files (`--yes` to skip confirmation) |
 | `stats` | Show quarantine statistics, including orphaned encrypted files |
 
-All subcommands work in the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `restore`, `delete` and `delete-all` are refused (exit code 2), and `list` and `stats` show the vault read-only with a note.
+All subcommands work in the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `restore`, `delete` and `delete-all` are refused (exit code 2), and `list` and `stats` show the vault read-only with a note, reading at most 1 000 entries (see [untrusted data directory](#untrusted-data-directory) for the bounds).
 
 #### When a detected file is not quarantined
 
@@ -606,6 +633,8 @@ sd webhook test
 | `remove <NAME>` | Remove a webhook by name |
 | `test` | Send a test alert to all webhooks |
 
+The endpoints are kept in `webhooks.json` of the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `add`, `remove` and `test` are refused (exit code 2), and `list` shows the endpoints read-only with a note.
+
 ### `sd email-alert <SUBCOMMAND>`
 
 Manage email alert configuration.
@@ -621,6 +650,8 @@ sd email-alert send "Trojan.Generic" "high" "/tmp/malware.exe"
 | `configure` | Create or show SMTP email configuration |
 | `test` | Send a test alert email |
 | `send <NAME> <LEVEL> <PATH>` | Send a custom alert email |
+
+The configuration is `email_config.json` of the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, every subcommand is refused (exit code 2): `configure` writes into it, and `test` and `send` would send to the server it names.
 
 ---
 
@@ -652,6 +683,8 @@ sd adblock remove custom-list
 | `add <NAME> <URL>` | Add a custom filter list (`--category`: `ads`, `tracking`, `malware`, `social`) |
 | `remove <NAME>` | Remove a filter list |
 
+The lists, their configuration, the `enabled` flag and the block log are kept in `adblock/` of the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `enable`, `disable`, `sync`, `check`, `add` and `remove` are refused (exit code 2), and `stats` and `log` show it read-only with a note; no list is loaded or downloaded.
+
 ### `sd dns-proxy`
 
 Start a local DNS proxy with adblock, IOC, and custom blocklist filtering.
@@ -665,7 +698,11 @@ sudo sd dns-proxy --listen 127.0.0.1:5353 --upstream 1.1.1.1:53
 |--------|-------------|---------|
 | `--listen <ADDR>` | Listen address | `127.0.0.1:53` |
 | `--upstream <ADDR>` | Upstream DNS server | `8.8.8.8:53` |
-| `--log-path <PATH>` | JSONL query log path | `/tmp/prx-sd-dns.log` |
+| `--log-path <PATH>` | JSONL query log path | `dns-proxy.log` in the data directory |
+
+The filter lists (`adblock/`, `dns_blocklist.txt`, `ioc_domains.txt`) come from the data directory that the command's [trust decision](#untrusted-data-directory) judged. An untrusted data directory is refused (exit code 2) before any list is read.
+
+The query log is opened once, before the proxy starts, and each query appends one JSON line to it. By default it is `dns-proxy.log` in that judged data directory, which as root is a directory only root can change. A link at the log path is never followed (on macOS too), and an existing log is used only when it is a regular file with one name (no hard link) owned by the user running the command; otherwise the command stops with an error before it serves, and nothing is written. A new log is created readable by its owner only. Earlier versions wrote to `/tmp/prx-sd-dns.log` by default; that file is no longer used.
 
 ---
 
@@ -691,6 +728,8 @@ Show daemon status including PID, uptime, signature version, and threats blocked
 ```bash
 sd status
 ```
+
+The PID file (`prx-sd.pid` in the data directory) is read without following a link, only when it is a regular file, and only its first 64 bytes; anything else is shown as `no PID file`. On an untrusted data directory the read-only note comes first, and the PID file is all that is read: the signature database and the quarantine vault are not opened, and both lines say `not read (data directory not trusted)`.
 
 ---
 

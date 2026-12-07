@@ -1,0 +1,17 @@
+[package]
+name = "detection-bench-frame"
+description = "Detection-quality harness: the length-prefixed stdin frame reader for the key, pattern and hash payloads"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Design P010-H 15.2: one reader for every stdin payload. No zip, aes, tar or HTTP code.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["std", "event", "stdio"] }
+
+[lints]
+workspace = true

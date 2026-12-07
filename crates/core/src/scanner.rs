@@ -17,7 +17,7 @@ use walkdir::WalkDir;
 use crate::engine::ScanEngine;
 use crate::magic;
 use crate::result::{
-    Detection, DetectionType, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason, ThreatLevel,
+    Detection, DetectionType, Incomplete, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason, ThreatLevel,
 };
 use crate::selfmatch;
 use crate::virustotal::VtVerdict;
@@ -493,18 +493,20 @@ impl ScanEngine {
     /// design 4.7 (amendment N10). The cap is decided per tier, then a disk
     /// match with the (source, rule) of a built-in match is dropped only
     /// when that built-in match was not capped, so a capped built-in rule
-    /// never hides a disk detection. Returns the outcome, whether a
-    /// detection was lowered, and the number of masked re-scans run.
+    /// never hides a disk detection. The self-match check runs within
+    /// `budget` (design 4.7 step 3, 15.1). Returns the outcome, whether a
+    /// detection was lowered, and the masked re-scans run with their time.
     fn yara_outcome(
         &self,
         scan: &prx_sd_signatures::yara::YaraScan,
         data: &[u8],
-        limits: &ScanLimits,
-    ) -> (yara_levels::YaraOutcome, bool, u32) {
+        budget: &selfmatch::CheckBudget,
+    ) -> (yara_levels::YaraOutcome, bool, RescanCost) {
         use prx_sd_signatures::yara::RuleTier;
         let scan_complete = scan.tiers.iter().all(|t| t.status == YaraScanStatus::Complete);
         let mut capped: HashSet<(RuleTier, selfmatch::RuleKey)> = HashSet::new();
-        let mut rescans = 0;
+        let mut rescans = RescanCost::default();
+        let mut definitions = selfmatch::DefinitionCache::default();
         let mut classified = Vec::new();
         for tier in &scan.tiers {
             let detections: Vec<(&prx_sd_signatures::YaraMatch, Detection)> = tier
@@ -524,9 +526,11 @@ impl ScanEngine {
                     data,
                     &candidates,
                     scan_complete,
-                    limits.for_tier(tier.tier),
+                    budget,
+                    &mut definitions,
                 );
-                rescans += check.rescans;
+                rescans.count += check.rescans;
+                rescans.time += check.rescan_time;
                 capped.extend(check.found.into_iter().map(|key| (tier.tier, key)));
             }
             classified.extend(detections.into_iter().map(|(m, d)| (tier.tier, m, d)));
@@ -584,30 +588,40 @@ impl ScanEngine {
             .with_detection(detection));
         }
 
-        // -- 2. File-type detection -----------------------------------------------
-        let file_type = magic::detect_magic(data);
+        // -- 2. File-type detection and 3. format-specific parsing ----------------
+        let (file_type, parsed_file) = heuristic_input(data);
         debug!(path = %path.display(), file_type = %file_type, "detected type");
-
-        // -- 3. Format-specific parsing -------------------------------------------
-        let parsed = prx_sd_parsers::parse(data, file_type_to_parser(file_type));
-        let parsed_ref = parsed.as_ref().ok();
 
         // -- 4a. YARA matching ----------------------------------------------------
         // Each match is classified by severity; the YARA sub-result's level is
         // the highest verdict of its matches. When every match is info, no
         // sub-result is pushed and the observations go into the final result.
+        //
+        // Each tier has its own scanner and time limit (design 7.2): a
+        // tier-2 timeout loses only tier 2's matches, and the tier that
+        // stopped is recorded in `incomplete`.
         let mut observations: Option<(Vec<String>, Vec<Detection>)> = None;
-        let mut self_match_rescans = 0;
+        let mut rescans = RescanCost::default();
+        let incomplete: Vec<Incomplete>;
         {
             let yara_start = Instant::now();
-            let limits = ScanLimits::default();
+            let limits = self.scan_limits(data.len());
             let scan = self.yara.scan(data, &limits);
+            let budget = selfmatch::CheckBudget {
+                limits,
+                tier2_started: tier2_started(disk_elapsed(&scan), Instant::now()),
+            };
             for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
                 warn!(path = %path.display(), tier = ?tier.tier, status = ?tier.status, "YARA rule set scan incomplete");
             }
+            incomplete = scan
+                .tiers
+                .iter()
+                .filter_map(|t| Incomplete::of_tier(t.tier, &t.status))
+                .collect();
             if scan.tiers.iter().any(|t| !t.matches.is_empty()) {
-                let (outcome, self_match, rescans) = self.yara_outcome(&scan, data, &limits);
-                self_match_rescans = rescans;
+                let (outcome, self_match, cost) = self.yara_outcome(&scan, data, &budget);
+                rescans = cost;
                 match outcome.threat_name {
                     Some(threat) if outcome.level != ThreatLevel::Clean => {
                         let mut details = outcome.details;
@@ -634,13 +648,7 @@ impl ScanEngine {
         // -- 4b. Heuristic scoring ------------------------------------------------
         {
             let heur_start = Instant::now();
-            // Build a minimal ParsedFile::Unparsed if parsing failed
-            let default_parsed = prx_sd_parsers::ParsedFile::Unparsed {
-                file_type: prx_sd_parsers::FileType::Unknown,
-                size: data.len(),
-            };
-            let parsed_file = parsed_ref.unwrap_or(&default_parsed);
-            let heur_result = self.heuristic.analyze(data, parsed_file);
+            let heur_result = self.heuristic.analyze(data, &parsed_file);
 
             let level = ThreatLevel::from_score(heur_result.score);
             if level != ThreatLevel::Clean {
@@ -683,9 +691,71 @@ impl ScanEngine {
             detections.append(&mut result.detections);
             result.detections = detections;
         }
-        result.self_match_rescans = self_match_rescans;
+        result.self_match_rescans = rescans.count;
+        result.self_match_rescan_ms = u64::try_from(rescans.time.as_millis()).unwrap_or(u64::MAX);
+        // An incomplete YARA scan is never Clean (design 7.3).
+        result.mark_incomplete(incomplete);
         Ok(result)
     }
+
+    /// The YARA time limits for a scan of `len` bytes (design 7.2): tier 1
+    /// by size, tier 2 from `timeout_per_file_ms`, whole seconds.
+    pub fn scan_limits(&self, len: usize) -> ScanLimits {
+        ScanLimits::for_scan(u64::try_from(len).unwrap_or(u64::MAX), self.config.timeout_per_file_ms)
+    }
+}
+
+/// The masked re-scans of one file's self-match check.
+#[derive(Debug, Default, Clone, Copy)]
+struct RescanCost {
+    count: u32,
+    time: std::time::Duration,
+}
+
+/// How long tier 2's scan in `scan` took; `None` without a tier 2.
+fn disk_elapsed(scan: &prx_sd_signatures::yara::YaraScan) -> Option<std::time::Duration> {
+    scan.tiers
+        .iter()
+        .find(|t| t.tier == prx_sd_signatures::yara::RuleTier::Disk)
+        .map(|t| t.elapsed)
+}
+
+/// When tier 2's scan started, given that it took `disk_elapsed` and the
+/// scan returned at `returned`; `returned` itself when there is no tier 2,
+/// so the self-match check still gets tier 2's whole limit.
+fn tier2_started(disk_elapsed: Option<std::time::Duration>, returned: Instant) -> Instant {
+    disk_elapsed
+        .and_then(|elapsed| returned.checked_sub(elapsed))
+        .unwrap_or(returned)
+}
+
+/// The detected file type of `data` and the parse result the heuristic layer scores.
+///
+/// A parse failure normally leaves the file unparsed. A file whose magic says Mach-O is
+/// the exception: it is scored as a partial Mach-O
+/// ([`prx_sd_parsers::macho::MachOInfo::unreadable`], a `StructureTruncated` finding at the
+/// Suspicious floor), so a malformed header cannot make executable code look like plain
+/// data (P010 E1: Incomplete is never Clean). The one Mach-O failure left unparsed is a fat
+/// container that holds only other formats
+/// ([`prx_sd_parsers::macho::is_foreign_fat_container`]: universal static libraries and
+/// Metal libraries), which is not executable.
+pub fn heuristic_input(data: &[u8]) -> (magic::FileType, prx_sd_parsers::ParsedFile) {
+    let file_type = magic::detect_magic(data);
+    let parsed = match prx_sd_parsers::parse(data, file_type_to_parser(file_type)) {
+        Ok(parsed) => parsed,
+        Err(e) if file_type == magic::FileType::MachO && !prx_sd_parsers::macho::is_foreign_fat_container(data) => {
+            warn!(error = %format!("{e:#}"), "Mach-O file could not be parsed; scoring it as a partial parse");
+            prx_sd_parsers::ParsedFile::MachO(prx_sd_parsers::macho::MachOInfo::unreadable())
+        }
+        Err(e) => {
+            debug!(file_type = %file_type, error = %format!("{e:#}"), "parse failed; scoring the file as unparsed");
+            prx_sd_parsers::ParsedFile::Unparsed {
+                file_type: prx_sd_parsers::FileType::Unknown,
+                size: data.len(),
+            }
+        }
+    };
+    (file_type, parsed)
 }
 
 /// Map our magic-based `FileType` to the parser crate's `FileType` enum.
@@ -712,13 +782,165 @@ fn elapsed_ms(start: &Instant) -> u64 {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing, clippy::expect_used)]
+#[allow(clippy::indexing_slicing, clippy::expect_used, clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
     use crate::config::ScanConfig;
     use crate::engine::ScanEngine;
     use crate::result::{LevelSource, Severity, ThreatLevel};
     use std::path::PathBuf;
+
+    // ── Heuristic input for Mach-O parse failures (P010 F1) ──
+
+    fn be32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    }
+
+    /// A fat file with one entry per slice, each slice placed at a 4 KiB boundary.
+    fn fat_file(slices: &[&[u8]]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x1000];
+        be32(&mut b, 0, 0xCAFE_BABE);
+        be32(&mut b, 4, slices.len() as u32);
+        for (i, slice) in slices.iter().enumerate() {
+            let offset = b.len();
+            let e = 8 + 20 * i;
+            be32(&mut b, e, 0x0100_000C);
+            be32(&mut b, e + 8, offset as u32);
+            be32(&mut b, e + 12, slice.len() as u32);
+            b.extend_from_slice(slice);
+            b.resize(b.len().next_multiple_of(0x1000), 0);
+        }
+        b
+    }
+
+    /// A thin 64-bit arm64 `MH_EXECUTE` with no load commands.
+    fn thin_macho() -> Vec<u8> {
+        let mut b = vec![0u8; 256];
+        b[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        b[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+        b[12..16].copy_from_slice(&2u32.to_le_bytes());
+        b
+    }
+
+    fn heuristic_level(data: &[u8]) -> ThreatLevel {
+        let (_, parsed) = heuristic_input(data);
+        let result = prx_sd_heuristic::HeuristicEngine::new().analyze(data, &parsed);
+        ThreatLevel::from_score(result.score)
+    }
+
+    /// A malformed fat header (entries outside the file) is a partial Mach-O, never
+    /// unparsed data, and never Clean.
+    #[test]
+    fn heuristic_input_malformed_fat_header_is_a_partial_macho() {
+        let mut data = vec![0u8; 512];
+        be32(&mut data, 0, 0xCAFE_BABE);
+        be32(&mut data, 4, 3);
+        for i in 0..3 {
+            be32(&mut data, 8 + 20 * i + 8, 0x10_0000);
+            be32(&mut data, 8 + 20 * i + 12, 0x1000);
+        }
+        let (file_type, parsed) = heuristic_input(&data);
+        assert_eq!(file_type, magic::FileType::MachO);
+        assert!(parsed.as_macho().is_some_and(|m| m.truncated), "{parsed:?}");
+        assert_ne!(heuristic_level(&data), ThreatLevel::Clean);
+    }
+
+    /// A thin Mach-O magic followed by garbage is a partial Mach-O, never Clean.
+    #[test]
+    fn heuristic_input_unparsable_thin_macho_is_not_clean() {
+        let mut data = thin_macho();
+        data[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (_, parsed) = heuristic_input(&data);
+        assert!(parsed.as_macho().is_some_and(|m| m.truncated), "{parsed:?}");
+        assert_ne!(heuristic_level(&data), ThreatLevel::Clean);
+    }
+
+    /// Universal static libraries and Metal libraries hold no Mach-O image: they stay
+    /// unparsed and are not flagged for failing to parse as Mach-O.
+    #[test]
+    fn heuristic_input_fat_container_of_other_formats_stays_unparsed() {
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.resize(128, b' ');
+        let mut metallib = b"MTLB".to_vec();
+        metallib.resize(128, 0);
+        for data in [fat_file(&[&archive, &archive]), fat_file(&[&metallib, &metallib])] {
+            let (file_type, parsed) = heuristic_input(&data);
+            assert_eq!(file_type, magic::FileType::MachO);
+            assert!(parsed.as_macho().is_none(), "{parsed:?}");
+            assert_eq!(heuristic_level(&data), ThreatLevel::Clean);
+        }
+        // One slice of unknown format beside an archive makes it malformed, not foreign.
+        let data = fat_file(&[&archive, &[0xAA; 64]]);
+        let (_, parsed) = heuristic_input(&data);
+        assert!(parsed.as_macho().is_some_and(|m| m.truncated), "{parsed:?}");
+    }
+
+    /// A fat file with 21 entries (one real slice, 20 junk slices of unused CPU types)
+    /// is parsed as Mach-O and is not Clean. Before P010 F1 it was Unknown and scanned
+    /// Clean.
+    #[test]
+    fn heuristic_input_fat_with_21_architectures_is_macho() {
+        let real = thin_macho();
+        let junk = [0x55u8; 64];
+        let mut slices: Vec<&[u8]> = vec![&real];
+        slices.extend(std::iter::repeat_n(&junk[..], 20));
+        let data = fat_file(&slices);
+        let (file_type, parsed) = heuristic_input(&data);
+        assert_eq!(file_type, magic::FileType::MachO);
+        let macho = parsed.as_macho().expect("parsed as Mach-O");
+        assert_eq!(macho.slices.len(), 1);
+        assert_ne!(heuristic_level(&data), ThreatLevel::Clean);
+    }
+
+    /// The audit's MF-1 case: 45 entries, one real slice, 44 junk slices of which one
+    /// is empty and one lies past the end of the file. It is parsed as Mach-O and is not
+    /// Clean; before the fix one junk entry made the whole file Unknown.
+    #[test]
+    fn heuristic_input_fat_with_45_architectures_and_junk_entries_is_not_clean() {
+        let real = thin_macho();
+        let junk = [0x55u8; 64];
+        let mut slices: Vec<&[u8]> = vec![&real];
+        slices.extend(std::iter::repeat_n(&junk[..], 44));
+        let mut data = fat_file(&slices);
+        be32(&mut data, 8 + 20 + 12, 0);
+        be32(&mut data, 8 + 40 + 8, 0x00FF_0000);
+        let (file_type, parsed) = heuristic_input(&data);
+        assert_eq!(file_type, magic::FileType::MachO);
+        let macho = parsed.as_macho().expect("parsed as Mach-O");
+        assert_eq!(macho.slices.len(), 1);
+        assert!(macho.truncated);
+        assert_ne!(heuristic_level(&data), ThreatLevel::Clean);
+    }
+
+    /// A fat64 file (`FAT_MAGIC_64`), which the parser cannot read, is a partial Mach-O
+    /// and not Clean (P010 audit MF-2).
+    #[test]
+    fn heuristic_input_fat64_is_a_partial_macho() {
+        let real = thin_macho();
+        let mut data = vec![0u8; 0x1000];
+        be32(&mut data, 0, 0xCAFE_BABF);
+        be32(&mut data, 4, 1);
+        // fat_arch_64: cputype, cpusubtype, offset (u64), size (u64), align, reserved.
+        be32(&mut data, 8, 0x0100_000C);
+        be32(&mut data, 8 + 12, 0x1000);
+        be32(&mut data, 8 + 20, real.len() as u32);
+        data.extend_from_slice(&real);
+        let (file_type, parsed) = heuristic_input(&data);
+        assert_eq!(file_type, magic::FileType::MachO);
+        assert!(parsed.as_macho().is_some_and(|m| m.truncated), "{parsed:?}");
+        assert_ne!(heuristic_level(&data), ThreatLevel::Clean);
+    }
+
+    /// End to end: the scan engine does not report a malformed fat header as Clean.
+    #[test]
+    fn scan_bytes_malformed_fat_header_is_not_clean() {
+        let (_dir, engine) = setup_test_engine();
+        let mut data = vec![0u8; 512];
+        be32(&mut data, 0, 0xCAFE_BABE);
+        be32(&mut data, 4, 21);
+        let result = engine.scan_bytes(&data, "malformed_fat");
+        assert_ne!(result.threat_level, ThreatLevel::Clean, "{result:?}");
+    }
 
     /// Create a minimal `ScanEngine` backed by a temporary directory.
     fn setup_test_engine() -> (tempfile::TempDir, ScanEngine) {
@@ -1220,6 +1442,126 @@ mod tests {
             .with_yara_rules_dir(yara_dir)
             .with_quarantine_dir(dir.path().join("quarantine"));
         (dir, ScanEngine::new(config).expect("engine init"))
+    }
+
+    /// The slow regex shape of design 2.1, inert: it matches shell text
+    /// writing a cgroup `release_agent`; the buffer holds only that word.
+    const SLOW_RULE: &str =
+        r"rule Slow_Release_Agent { strings: $r = /echo\s[^\n]{0,120}>\s*[^\s]*release_agent/ condition: $r }";
+
+    const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+    /// 2 MiB of `>release_agent`: far beyond a 2 s limit for [`SLOW_RULE`].
+    fn slow_buffer() -> Vec<u8> {
+        b">release_agent".repeat(2 * 1024 * 1024 / 14)
+    }
+
+    /// The built-in rules plus [`SLOW_RULE`] on disk, with
+    /// `timeout_per_file_ms: 2000` (tier 2 limit 2 s).
+    fn slow_rule_engine() -> (tempfile::TempDir, ScanEngine) {
+        let (dir, engine) = engine_with_rules(&[("slow/slow.yar", SLOW_RULE)]);
+        let config = engine.config.with_timeout(2000);
+        (dir, ScanEngine::new(config).expect("engine init"))
+    }
+
+    fn disk_time_limit(limit_ms: u64) -> Incomplete {
+        Incomplete::YaraTimeLimit {
+            tier: prx_sd_signatures::yara::RuleTier::Disk,
+            limit_ms,
+        }
+    }
+
+    #[test]
+    fn timed_out_clean_file_is_suspicious_and_incomplete() {
+        let (_dir, engine) = slow_rule_engine();
+        let start = Instant::now();
+        let r = engine.scan_bytes(&slow_buffer(), "slow.txt");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(r.incomplete, [disk_time_limit(2000)], "{r:#?}");
+        assert_eq!(r.threat_level, ThreatLevel::Suspicious);
+        assert_eq!(
+            r.threat_name.as_deref(),
+            Some(crate::result::INCOMPLETE_TIME_LIMIT_NAME)
+        );
+        assert_eq!(r.detection_type, Some(DetectionType::YaraRule));
+        assert!(
+            r.details
+                .iter()
+                .any(|d| d == "YARA scan incomplete (disk): time limit of 2 s reached")
+        );
+        assert!(
+            r.detections
+                .iter()
+                .any(|d| d.level_source == LevelSource::ScanLimit && d.severity == Severity::Medium)
+        );
+        assert!(!r.permits_automatic_action());
+    }
+
+    #[test]
+    fn builtin_malicious_survives_tier2_timeout() {
+        let (_dir, engine) = slow_rule_engine();
+        let mut data = EICAR.to_vec();
+        data.extend_from_slice(&slow_buffer());
+        let r = engine.scan_bytes(&data, "eicar_slow.txt");
+        assert_eq!(r.incomplete, [disk_time_limit(2000)], "{r:#?}");
+        assert_eq!(r.threat_level, ThreatLevel::Malicious);
+        assert!(
+            r.threat_name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("EICAR_Test_File")),
+            "{r:#?}"
+        );
+        assert!(r.permits_automatic_action(), "the built-in verdict still acts");
+    }
+
+    #[test]
+    fn fast_file_under_limits_is_complete() {
+        let (_dir, engine) = slow_rule_engine();
+        let r = engine.scan_bytes(b"plain inert text", "plain.txt");
+        assert_eq!(r.incomplete, Vec::new());
+        assert_eq!(r.threat_level, ThreatLevel::Clean);
+    }
+
+    #[test]
+    fn tier2_start_is_measured_back_from_the_disk_scan() {
+        // Audit F2 (2c): the self-match budget counts from when tier 2
+        // started, not from when the whole scan returned.
+        let (_dir, engine) = slow_rule_engine();
+        let data = slow_buffer();
+        let scan = engine.yara.scan(&data, &engine.scan_limits(data.len()));
+        let returned = Instant::now();
+        let elapsed = disk_elapsed(&scan).expect("disk tier");
+        assert!(elapsed >= std::time::Duration::from_millis(500), "{elapsed:?}");
+        assert_eq!(returned.duration_since(tier2_started(Some(elapsed), returned)), elapsed);
+        assert_eq!(tier2_started(None, returned), returned);
+    }
+
+    #[test]
+    fn limit_is_whole_seconds_at_least_two() {
+        let (_dir, engine) = setup_test_engine();
+        let secs = std::time::Duration::from_secs;
+        for (ms, disk) in [
+            (0, 2),
+            (100, 2),
+            (1500, 2),
+            (2000, 2),
+            (2001, 3),
+            (30_000, 30),
+            (600_000, 600),
+        ] {
+            let engine = ScanEngine::new(engine.config.clone().with_timeout(ms)).expect("engine init");
+            let limits = engine.scan_limits(1024);
+            assert_eq!(limits.disk, Some(secs(disk)), "timeout_per_file_ms {ms}");
+            assert_eq!(limits.builtin, Some(secs(5)));
+        }
+        // Tier 1 grows with the size, whatever tier 2's limit (audit N6).
+        let engine = ScanEngine::new(engine.config.with_timeout(2000)).expect("engine init");
+        let limits = engine.scan_limits(40 * 1024 * 1024);
+        assert_eq!((limits.builtin, limits.disk), (Some(secs(20)), Some(secs(2))));
     }
 
     fn rule(name: &str, severity: Option<&str>, marker: &str) -> String {

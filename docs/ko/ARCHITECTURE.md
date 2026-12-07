@@ -19,9 +19,10 @@ prx-sd/
 │   ├── remediation/   # 위협 대응 조치
 │   ├── sandbox/       # 프로세스 격리 + 행위 분석
 │   ├── plugins/       # WebAssembly 플러그인 런타임
-│   └── updater/       # 서명 업데이트 클라이언트
+│   ├── updater/       # 서명 업데이트 클라이언트
+│   ├── sdk/           # SDK facade over the engine crates
+│   └── tui/           # Terminal UI (sd tui)
 ├── update-server/     # 서명 배포 서버 (Axum)
-├── gui/               # 데스크톱 GUI (Tauri 2 + Vue 3)
 ├── drivers/           # OS 커널 드라이버
 │   └── windows-minifilter/  # Windows 파일 시스템 미니필터 (C)
 ├── signatures-db/     # 내장 최소 서명
@@ -209,18 +210,6 @@ PRX-SD는 Wasmtime을 통한 WebAssembly 플러그인을 지원합니다:
 3. 클라이언트가 zstd 압축된 서명 패키지를 다운로드
 4. Ed25519 (ed25519-dalek)로 패키지 서명 검증
 5. 서명을 추출하여 LMDB에 로드
-
-## GUI 애플리케이션
-
-Tauri 2 (Rust 백엔드) + Vue 3 (TypeScript 프론트엔드)로 구축:
-
-- 상태 표시기가 포함된 시스템 트레이 통합
-- 위협 통계가 포함된 대시보드
-- 드래그 앤 드롭 파일 스캔
-- 복원/삭제가 가능한 격리 브라우저
-- 실시간 모니터링 제어
-- 설정 및 구성
-- 다국어 지원 (10개 언어)
 
 ## 주요 의존성
 

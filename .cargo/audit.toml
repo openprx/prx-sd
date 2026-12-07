@@ -9,6 +9,25 @@ ignore = [
     # bincode 1.3.3 (unmaintained notice, not a vulnerability). Path: prx-sd-updater (delta.rs) -> bincode.
     # Only used for the legacy update-server delta format. Removed by P007 batch 4. Entry expires 2027-03-31.
     "RUSTSEC-2025-0141",
+    # P010 C1 (P010-crypto-design.md sections 1.4 and 7): advisories of the openmls_rust_crypto 0.6.0 graph, none
+    # reachable in our use; tools/ci/check-advisory-scope.sh proves that only the provider pulls the affected
+    # crates in. Removal trigger for all five: openmls 0.7 stable. Entries expire 2027-03-31.
+    # curve25519-dalek 4.1.3 enables the faulty AVX-512 IFMA path on any nightly x86_64 build; release and CI
+    # builds are stable (asserted in release.yml and ci.yml); the nightly fuzz job forces
+    # curve25519_dalek_backend=serial; worst case is a false rejection of a valid Ed25519 signature, never an
+    # acceptance; only via openmls_rust_crypto (advisory-scope guard).
+    "RUSTSEC-2026-0620",
+    # crypto-bigint 0.5.5 (timing) is used only by the P-256, P-384 and secp256k1 code of the provider, which is
+    # never called: prx-sd-crypto fixes suite 0x0001 and no public function takes an algorithm (test
+    # only_suite_algorithms_reach_the_provider); only via openmls_rust_crypto (advisory-scope guard).
+    "RUSTSEC-2026-0387",
+    # proc-macro-error2 2.0.1 (unmaintained notice): build-time proc macro of hax-lib-macros <- libcrux-sha3 <-
+    # hpke-rs 0.7 <- openmls_rust_crypto 0.6.0; no runtime code.
+    "RUSTSEC-2026-0173",
+    # libcrux-kem 0.0.9: listed in Cargo.lock because hpke-rs 0.7 names its libcrux back end, but not in the
+    # build graph (`cargo tree --target all -e all -i libcrux-kem` prints nothing; checked by the guard).
+    "RUSTSEC-2026-0330",
+    "RUSTSEC-2026-0331",
 ]
 informational_warnings = ["unmaintained"]
 severity_threshold = "low"

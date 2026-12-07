@@ -1,18 +1,53 @@
+use std::io::Read as _;
 use std::path::Path;
 
 use anyhow::Result;
 use colored::Colorize;
 
+use prx_sd_core::DataDirTrust;
 use prx_sd_signatures::SignatureDatabase;
 
 use crate::output;
 
-/// Read the PID from the PID file.
-fn read_pid(data_dir: &Path) -> Option<u32> {
-    let pid_path = data_dir.join("prx-sd.pid");
-    std::fs::read_to_string(&pid_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
+/// Name of the daemon's PID file in the data directory.
+const PID_FILE: &str = "prx-sd.pid";
+
+/// What `sd status` shows for the signature database and the vault of a data
+/// directory that is not trusted, which it does not open.
+const NOT_READ: &str = "not read (data directory not trusted)";
+
+/// The most bytes of the PID file that are read: a PID and a line end fit
+/// many times over.
+const PID_FILE_CAP: u64 = 64;
+
+/// The PID in the PID file of the directory `trust` judged, with the opened
+/// file. The file is opened without following a link and only when it is a
+/// regular file ([`DataDirTrust::open_file_nofollow`]), whatever the trust
+/// decision, and at most [`PID_FILE_CAP`] bytes are read: a link to a
+/// device or a FIFO planted at the name is never opened (P008 batch 2b-F2,
+/// audit F-2). `None` when there is no such file or it holds no PID.
+fn read_pid(trust: &DataDirTrust) -> Option<(u32, std::fs::File)> {
+    let file = match trust.open_file_nofollow(PID_FILE) {
+        Ok(Some(file)) => file,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::debug!(error = %e, "PID file not read");
+            return None;
+        }
+    };
+    let pid = parse_pid(&file)?;
+    Some((pid, file))
+}
+
+/// The PID in `reader`: at most [`PID_FILE_CAP`] bytes of decimal digits
+/// with surrounding white space; `None` for anything longer or else.
+fn parse_pid(reader: impl std::io::Read) -> Option<u32> {
+    let mut bytes = Vec::new();
+    reader.take(PID_FILE_CAP + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > PID_FILE_CAP {
+        return None;
+    }
+    std::str::from_utf8(&bytes).ok()?.trim().parse::<u32>().ok()
 }
 
 /// Check whether a process with the given PID is running.
@@ -41,14 +76,29 @@ fn is_process_running(pid: u32) -> bool {
     }
 }
 
+/// `sd status`: the daemon, the signature database and the vault of the
+/// data directory, read through one trust decision and the directory it
+/// judged. On a directory that is not trusted, after the read-only notice,
+/// only the PID file is read ([`read_pid`]); the signature database and the
+/// vault are shown as [`NOT_READ`], and nothing in the directory is opened
+/// for writing or created.
 #[allow(clippy::unnecessary_wraps)]
 pub fn run(data_dir: &Path) -> Result<()> {
+    let trust = super::decide_data_dir(data_dir);
+    if let Some(notice) = super::untrusted_listing_notice(&trust) {
+        eprintln!("{} {notice}", "note:".yellow());
+    }
+    let data_dir = trust.work_dir().unwrap_or_else(|| trust.given());
+
     println!("{}", "PRX-SD Daemon Status".cyan().bold());
     println!();
 
     // Check PID file and process status.
-    match read_pid(data_dir) {
-        Some(pid) => {
+    match read_pid(&trust) {
+        Some((pid, pid_file)) => {
+            // Only the uptime on Linux reads the file's metadata.
+            #[cfg(not(target_os = "linux"))]
+            drop(pid_file);
             let running = is_process_running(pid);
             if running {
                 println!("  {:<22} {} (PID {})", "Status:".bold(), "RUNNING".green().bold(), pid);
@@ -56,8 +106,7 @@ pub fn run(data_dir: &Path) -> Result<()> {
                 // Try to get uptime from /proc on Linux.
                 #[cfg(target_os = "linux")]
                 {
-                    let uptime = data_dir
-                        .join("prx-sd.pid")
+                    let uptime = pid_file
                         .metadata()
                         .ok()
                         .and_then(|m| m.modified().ok())
@@ -81,6 +130,16 @@ pub fn run(data_dir: &Path) -> Result<()> {
         None => {
             println!("  {:<22} {} (no PID file)", "Status:".bold(), "STOPPED".yellow());
         }
+    }
+
+    // On an untrusted data directory neither the signature database nor the
+    // vault is opened: opening the database creates and writes files by path
+    // through any link planted there (audit 2b-F2 MF-2), and the vault count
+    // would walk whatever the vault path names.
+    if !trust.is_trusted() {
+        println!("  {:<22} {}", "Signatures:".bold(), NOT_READ.yellow());
+        println!("  {:<22} {}", "Threats blocked:".bold(), NOT_READ.yellow());
+        return Ok(());
     }
 
     // Signature database info.
@@ -139,4 +198,57 @@ pub fn run(data_dir: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn the_pid_is_read_from_at_most_64_bytes() {
+        assert_eq!(parse_pid(&b"4242\n"[..]), Some(4242));
+        assert_eq!(parse_pid(&b"  17  "[..]), Some(17));
+        assert_eq!(parse_pid(&b""[..]), None);
+        assert_eq!(parse_pid(&b"x17"[..]), None);
+        let padded = format!("{:>64}", "9");
+        assert_eq!(parse_pid(padded.as_bytes()), Some(9));
+        let long = format!("{:>65}", "9");
+        assert_eq!(parse_pid(long.as_bytes()), None, "more than 64 bytes");
+        // An endless source is read only up to the cap.
+        assert_eq!(parse_pid(std::io::repeat(b'1')), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pid_file_is_never_read_through_a_link_or_from_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        if !trust.is_trusted() {
+            // TMPDIR on a path another user can change: nothing to compare.
+            return;
+        }
+        assert!(read_pid(&trust).is_none(), "no PID file");
+        std::fs::write(dir.path().join(PID_FILE), "4242\n").unwrap();
+        assert_eq!(read_pid(&trust).map(|(pid, _)| pid), Some(4242));
+
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("pid"), "4242\n").unwrap();
+        std::fs::remove_file(dir.path().join(PID_FILE)).unwrap();
+        std::os::unix::fs::symlink(other.path().join("pid"), dir.path().join(PID_FILE)).unwrap();
+        assert!(read_pid(&trust).is_none(), "read through a link");
+
+        std::fs::remove_file(dir.path().join(PID_FILE)).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", dir.path().join(PID_FILE)).unwrap();
+        assert!(read_pid(&trust).is_none(), "a link to a device");
+
+        std::fs::remove_file(dir.path().join(PID_FILE)).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.path().join(PID_FILE))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Returns at once: a FIFO without a writer is not waited on.
+        assert!(read_pid(&trust).is_none(), "a FIFO");
+    }
 }

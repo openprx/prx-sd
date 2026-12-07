@@ -19,16 +19,22 @@
 //!    with the verified region overwritten by spaces. A re-scan that times
 //!    out or fails, or a missing tier, caps nothing.
 //!
+//! The definition check and the re-scan count against tier 2's time budget
+//! (design 4.7 step 3, 15.1, audit F11): the re-scan's limit is the whole
+//! seconds left of tier 2's limit since tier 2's scan started, and at most
+//! tier 1's limit for a tier-1 re-scan. With less than one second left there
+//! is no definition check or re-scan, and so no cap.
+//!
 //! Only YARA detections are capped, at medium; every other detection keeps
 //! its full severity.
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use prx_sd_signatures::rule_digest::parse_rule_source;
+use prx_sd_signatures::rule_digest::{RuleDefinition, parse_rule_source};
 use prx_sd_signatures::yara::{RuleTier, TierScan, YaraScanStatus};
-use prx_sd_signatures::{YaraEngine, YaraMatch};
+use prx_sd_signatures::{ScanLimits, YaraEngine, YaraMatch};
 
 /// Largest file the definition check parses (design 4.7 step 2).
 pub const MAX_SELF_MATCH_SIZE: usize = 4 * 1024 * 1024;
@@ -127,28 +133,119 @@ impl<'a> Rescan<'a> {
     }
 }
 
+/// The time limit a self-match re-scan may use (design 15.1, 2c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RescanLimit {
+    /// The original scan had no limit.
+    Unlimited,
+    /// Whole seconds, at least one.
+    Within(Duration),
+    /// Less than one second left: no definition check, no re-scan, no cap.
+    Exhausted,
+}
+
+/// The limit of a re-scan by `tier` once `spent` has passed since tier 2's
+/// scan started (design 15.1, audit F11): the whole seconds left of tier
+/// 2's limit, and for tier 1 at most tier 1's own limit. Under one second is
+/// [`RescanLimit::Exhausted`].
+pub fn rescan_limit(tier: RuleTier, limits: &ScanLimits, spent: Duration) -> RescanLimit {
+    let remaining = limits.disk.map(|l| l.saturating_sub(spent));
+    let limit = match tier {
+        RuleTier::Builtin => match (limits.builtin, remaining) {
+            (Some(own), Some(left)) => Some(own.min(left)),
+            (own, left) => own.or(left),
+        },
+        _ => remaining,
+    };
+    match limit.map(|l| l.as_secs()) {
+        None => RescanLimit::Unlimited,
+        Some(0) => RescanLimit::Exhausted,
+        Some(secs) => RescanLimit::Within(Duration::from_secs(secs)),
+    }
+}
+
+/// What a self-match check asks, before its definition check and again
+/// before its re-scan: the limit it may still use for `tier`.
+pub trait Budget {
+    /// The limit for a re-scan by `tier` at this moment.
+    fn limit(&self, tier: RuleTier) -> RescanLimit;
+}
+
+/// The time budget of a self-match check: the limits of the original scan
+/// and the moment tier 2's scan started (design 4.7 step 3).
+#[derive(Debug, Clone, Copy)]
+pub struct CheckBudget {
+    pub limits: ScanLimits,
+    pub tier2_started: Instant,
+}
+
+impl Budget for CheckBudget {
+    /// [`rescan_limit`] for `tier` now.
+    fn limit(&self, tier: RuleTier) -> RescanLimit {
+        rescan_limit(tier, &self.limits, self.tier2_started.elapsed())
+    }
+}
+
+/// The verified rule text of one scanned file: the verified definitions
+/// and their merged region. Whether a definition is verified depends only
+/// on the engine's loaded digests, not on the tier, so one file is parsed
+/// at most once and both tiers share the result (audit F3).
+#[derive(Debug, Default)]
+pub struct DefinitionCache {
+    verified: Option<(Vec<RuleDefinition>, Vec<Range<usize>>)>,
+}
+
+impl DefinitionCache {
+    /// The verified definitions and region of `data`, parsing it on the
+    /// first call; the second value is whether this call parsed.
+    fn get_or_parse(&mut self, yara: &YaraEngine, data: &[u8]) -> (&[RuleDefinition], &[Range<usize>], bool) {
+        let parsed_now = self.verified.is_none();
+        let (definitions, region) = self.verified.get_or_insert_with(|| {
+            let definitions: Vec<RuleDefinition> = parse_rule_source(data)
+                .definitions
+                .into_iter()
+                .filter(|d| yara.is_loaded_definition_digest(&d.digest))
+                .collect();
+            let region = merge_spans(definitions.iter().flat_map(|d| d.spans.iter().cloned()).collect());
+            (definitions, region)
+        });
+        (definitions, region, parsed_now)
+    }
+}
+
 /// What the self-match check of one tier found.
 #[derive(Debug, Default)]
 pub struct SelfMatches {
     /// The rules whose detection is a self-match.
     pub found: HashSet<RuleKey>,
+    /// Whether the budget allowed the definition check (design 4.7 step 3).
+    pub definition_checked: bool,
+    /// Parses of the file this call ran (0 or 1; 0 when another tier's
+    /// check already parsed it).
+    pub parses: u32,
     /// Re-scans of the masked buffer run (0 or 1).
     pub rescans: u32,
+    /// Wall-clock time of the re-scan.
+    pub rescan_time: Duration,
 }
 
 /// The rules among `matches`, all reported by `tier`, whose detection is a
 /// self-match on `data`.
 ///
 /// `scan_complete` is false when a YARA tier did not finish: the definition
-/// check is then not run (design 4.7 step 3). The re-scan of the masked
-/// buffer uses `limit`, the limit of the original scan of `tier`.
+/// check is then not run (design 4.7 step 3). The definition check runs only
+/// with at least one second of `budget` left, and the re-scan of the masked
+/// buffer gets the whole seconds left then ([`rescan_limit`]); otherwise
+/// nothing beyond the fast path is capped. `cache` holds the file's parse
+/// for the other tier's check.
 pub fn self_matches(
     yara: &YaraEngine,
     tier: RuleTier,
     data: &[u8],
     matches: &[&YaraMatch],
     scan_complete: bool,
-    limit: Option<Duration>,
+    budget: &impl Budget,
+    cache: &mut DefinitionCache,
 ) -> SelfMatches {
     let mut out = SelfMatches::default();
     let found = &mut out.found;
@@ -180,16 +277,16 @@ pub fn self_matches(
     if std::str::from_utf8(data).is_err() {
         return out;
     }
-    let parsed = parse_rule_source(data);
-    let verified: Vec<_> = parsed
-        .definitions
-        .iter()
-        .filter(|d| yara.is_loaded_definition_digest(&d.digest))
-        .collect();
+    if budget.limit(tier) == RescanLimit::Exhausted {
+        tracing::debug!(?tier, "tier-2 budget spent before the definition check; no cap");
+        return out;
+    }
+    out.definition_checked = true;
+    let (verified, region, parsed_now) = cache.get_or_parse(yara, data);
+    out.parses = u32::from(parsed_now);
     if verified.is_empty() {
         return out;
     }
-    let region = merge_spans(verified.iter().flat_map(|d| d.spans.iter().cloned()).collect());
     let mut pending: Vec<&YaraMatch> = Vec::new();
     for m in remaining {
         // Audit N1: the verified definition must be R's own, with R's
@@ -198,18 +295,29 @@ pub fn self_matches(
             continue;
         };
         let has_definition = verified.iter().any(|d| d.identifier == m.name && d.digest == own);
-        if has_definition && matches_inside_region(m, &region) {
+        if has_definition && matches_inside_region(m, region) {
             pending.push(m);
         }
     }
     if pending.is_empty() {
         return out;
     }
-    // Condition (d): one re-scan of the masked buffer by the reporting tier.
-    let masked = mask_region(data, &region);
+    // Condition (d): one re-scan of the masked buffer by the reporting tier,
+    // within what is left of the budget.
+    let limit = match budget.limit(tier) {
+        RescanLimit::Unlimited => None,
+        RescanLimit::Within(limit) => Some(limit),
+        RescanLimit::Exhausted => {
+            tracing::debug!(?tier, "tier-2 budget spent before the self-match re-scan; no cap");
+            return out;
+        }
+    };
+    let masked = mask_region(data, region);
+    let started = Instant::now();
     let rescan = yara.scan_tier(tier, &masked, limit);
     if rescan.is_some() {
         out.rescans = 1;
+        out.rescan_time = started.elapsed();
     }
     let outcome = Rescan::of(rescan.as_ref());
     if matches!(outcome, Rescan::TimedOut | Rescan::Failed) {
@@ -273,6 +381,47 @@ mod tests {
         assert!(!Rescan::Failed.caps(&key));
         assert!(!Rescan::NoTier.caps(&key));
         assert!(matches!(Rescan::of(None), Rescan::NoTier));
+    }
+
+    #[test]
+    fn rescan_limit_is_remaining_tier2_budget() {
+        // Design 15.1 (a41): the whole seconds left of L since tier 2
+        // started; min(T1, that) for tier 1; under one second, no re-scan.
+        let limits = ScanLimits::for_scan(0, 30_000); // T1 5 s, L 30 s
+        let secs = Duration::from_secs;
+        let ms = Duration::from_millis;
+        assert_eq!(
+            rescan_limit(RuleTier::Disk, &limits, Duration::ZERO),
+            RescanLimit::Within(secs(30))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Disk, &limits, ms(12_300)),
+            RescanLimit::Within(secs(17))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Disk, &limits, ms(28_999)),
+            RescanLimit::Within(secs(1))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Disk, &limits, ms(29_001)),
+            RescanLimit::Exhausted
+        );
+        assert_eq!(rescan_limit(RuleTier::Disk, &limits, secs(31)), RescanLimit::Exhausted);
+        assert_eq!(
+            rescan_limit(RuleTier::Builtin, &limits, Duration::ZERO),
+            RescanLimit::Within(secs(5))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Builtin, &limits, ms(27_500)),
+            RescanLimit::Within(secs(2))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Builtin, &limits, ms(29_500)),
+            RescanLimit::Exhausted
+        );
+        // Without limits (unit tests, ScanLimits::default()) nothing is cut.
+        let none = ScanLimits::default();
+        assert_eq!(rescan_limit(RuleTier::Disk, &none, secs(1000)), RescanLimit::Unlimited);
     }
 
     #[test]

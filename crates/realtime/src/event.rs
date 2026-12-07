@@ -15,7 +15,11 @@ pub enum FileEvent {
     /// A file was executed by a process.
     Execute { path: PathBuf, pid: u32 },
     /// A file was closed after being written to.
-    CloseWrite { path: PathBuf },
+    ///
+    /// `pid` is the thread-group id of the process that closed it (fanotify), 0
+    /// when the source does not report one (`notify`, `FSEvents`,
+    /// `ReadDirectoryChangesW`).
+    CloseWrite { path: PathBuf, pid: u32 },
     /// A file was renamed.
     Rename { from: PathBuf, to: PathBuf, pid: u32 },
 }
@@ -38,15 +42,17 @@ impl FileEvent {
             | Self::Modify { path }
             | Self::Delete { path }
             | Self::Execute { path, .. }
-            | Self::CloseWrite { path } => path,
+            | Self::CloseWrite { path, .. } => path,
             Self::Rename { to, .. } => to,
         }
     }
 
-    /// Returns the PID associated with this event, if any.
+    /// Returns the PID associated with this event, if any. A `CloseWrite`
+    /// from a source that reports no PID (0) has none.
     pub const fn pid(&self) -> Option<u32> {
         match self {
             Self::Open { pid, .. } | Self::Execute { pid, .. } | Self::Rename { pid, .. } => Some(*pid),
+            Self::CloseWrite { pid, .. } if *pid != 0 => Some(*pid),
             _ => None,
         }
     }
@@ -102,6 +108,7 @@ mod tests {
     fn test_path_returns_correct_path_for_close_write() {
         let event = FileEvent::CloseWrite {
             path: PathBuf::from("/tmp/written"),
+            pid: 0,
         };
         assert_eq!(event.path(), &PathBuf::from("/tmp/written"));
     }
@@ -172,8 +179,19 @@ mod tests {
     fn test_pid_returns_none_for_close_write() {
         let event = FileEvent::CloseWrite {
             path: PathBuf::from("/tmp/f"),
+            pid: 0,
         };
         assert_eq!(event.pid(), None);
+    }
+
+    /// P010 L1: fanotify reports the writer of a `CloseWrite`.
+    #[test]
+    fn test_pid_returns_some_for_close_write_with_writer() {
+        let event = FileEvent::CloseWrite {
+            path: PathBuf::from("/tmp/f"),
+            pid: 4321,
+        };
+        assert_eq!(event.pid(), Some(4321));
     }
 
     #[test]

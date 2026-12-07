@@ -10,11 +10,6 @@
 - **pkg-config**
 - **OpenSSL დეველოპერული ჰედერები** (reqwest/TLS-ისთვის)
 
-### არასავალდებულო
-
-- **Node.js** 18+ და **npm** (GUI-სთვის)
-- **Tauri CLI** (`cargo install tauri-cli`) (GUI-სთვის)
-
 ### პლატფორმის სპეციფიკური
 
 **Debian/Ubuntu:**
@@ -68,24 +63,6 @@ cargo build --release --no-default-features
 |---------|-------------|--------|
 | `wasm-runtime` | დიახ | WebAssembly მოდულების მხარდაჭერა (Wasmtime) |
 | `onnx` | არა | ONNX ML მოდელის გამოყვანა (tract-onnx) |
-
-## GUI-ს აგება
-
-დესკტოპ GUI იყენებს Tauri 2 (Rust) + Vue 3 (TypeScript) ტექნოლოგიებს.
-
-```bash
-# ფრონტენდის დამოკიდებულებების დაყენება
-cd gui
-npm install
-
-# დეველოპერული რეჟიმი (ცხელი გადატვირთვა)
-npm run tauri dev
-
-# პროდაქშენ აგება
-npm run tauri build
-```
-
-აგებული აპლიკაცია განთავსდება `gui/src-tauri/target/release/bundle/` დირექტორიაში.
 
 ## განახლების სერვერის აგება
 
@@ -207,9 +184,10 @@ prx-sd/
 │   ├── remediation/    # საფრთხეებზე რეაგირება
 │   ├── sandbox/        # პროცესის იზოლაცია
 │   ├── plugins/        # WASM მოდულების სისტემა
-│   └── updater/        # განახლების კლიენტი
+│   ├── updater/        # განახლების კლიენტი
+│   ├── sdk/            # SDK facade over the engine crates
+│   └── tui/            # Terminal UI (sd tui)
 ├── update-server/      # ხელმოწერების განაწილების სერვერი
-├── gui/                # Tauri + Vue 3 დესკტოპ აპლიკაცია
 ├── drivers/            # ოპერაციული სისტემის ბირთვის დრაივერები
 ├── signatures-db/      # ჩაშენებული ხელმოწერები
 ├── tests/              # ინტეგრაციული ტესტები

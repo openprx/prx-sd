@@ -1,4 +1,5 @@
 use prx_sd_safefs::FileStamp;
+use prx_sd_signatures::yara::{RuleTier, YaraScanStatus};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -126,6 +127,9 @@ pub enum LevelSource {
     HeuristicScore,
     /// A `VirusTotal` lookup.
     VirusTotal,
+    /// A YARA scan stopped at its time limit or failed (P008 batch 2 design
+    /// 7.3): the result is never Clean.
+    ScanLimit,
 }
 
 /// One detection of one layer on a scanned file, including informational
@@ -241,6 +245,86 @@ pub enum SkipReason {
     TooLarge { limit: u64 },
 }
 
+/// Why the scan of a file or process did not cover everything.
+///
+/// P008 batch 2 design 7.3, contract P008-A17 and A23. A result with an entry is never
+/// Clean ([`ScanResult::mark_incomplete`]), and an entry alone never permits
+/// an automatic action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Incomplete {
+    /// A YARA tier hit its time limit; its matches are lost.
+    YaraTimeLimit { tier: RuleTier, limit_ms: u64 },
+    /// A YARA tier failed; its matches are lost.
+    YaraError { tier: RuleTier },
+    /// A memory scan's per-process budget ran out before every region was
+    /// scanned.
+    ProcessBudget { limit_ms: u64 },
+}
+
+impl Incomplete {
+    /// The entry for the scan of one YARA tier that ended with `status`;
+    /// `None` when it completed.
+    pub const fn of_tier(tier: RuleTier, status: &YaraScanStatus) -> Option<Self> {
+        match status {
+            YaraScanStatus::Complete => None,
+            YaraScanStatus::TimedOut { limit_secs } => Some(Self::YaraTimeLimit {
+                tier,
+                limit_ms: limit_secs.saturating_mul(1000),
+            }),
+            _ => Some(Self::YaraError { tier }),
+        }
+    }
+
+    /// Whether this entry is a time limit (a tier's or the process budget).
+    pub const fn is_time_limit(&self) -> bool {
+        matches!(self, Self::YaraTimeLimit { .. } | Self::ProcessBudget { .. })
+    }
+
+    /// The detail line of this entry.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::YaraTimeLimit { tier, limit_ms } => format!(
+                "YARA scan incomplete ({}): time limit of {} s reached",
+                tier_word(*tier),
+                limit_ms / 1000
+            ),
+            Self::YaraError { tier } => format!("YARA scan incomplete ({}): the scan failed", tier_word(*tier)),
+            Self::ProcessBudget { limit_ms } => format!(
+                "memory scan incomplete: process time budget of {} s reached before every region was scanned",
+                limit_ms / 1000
+            ),
+        }
+    }
+}
+
+/// The serde word of a tier.
+const fn tier_word(tier: RuleTier) -> &'static str {
+    match tier {
+        RuleTier::Builtin => "builtin",
+        _ => "disk",
+    }
+}
+
+/// Threat and detection name of a result made Suspicious by a YARA time
+/// limit (design 7.3).
+pub const INCOMPLETE_TIME_LIMIT_NAME: &str = "Scan.Incomplete.YaraTimeLimit";
+
+/// Threat and detection name of a result made Suspicious by a failed YARA
+/// scan (design 7.3).
+pub const INCOMPLETE_ERROR_NAME: &str = "Scan.Incomplete.YaraError";
+
+/// The name for a set of incomplete entries: the time-limit name when any
+/// entry is a time limit, else the error name.
+pub fn incomplete_name(entries: &[Incomplete]) -> &'static str {
+    if entries.iter().any(Incomplete::is_time_limit) {
+        INCOMPLETE_TIME_LIMIT_NAME
+    } else {
+        INCOMPLETE_ERROR_NAME
+    }
+}
+
 /// The detail of a result whose YARA verdict the self-match cap lowered
 /// (design 4.7).
 pub const SELF_MATCH_DETAIL: &str =
@@ -291,11 +375,24 @@ pub struct ScanResult {
     /// at most one per YARA tier.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub self_match_rescans: u32,
+    /// Wall-clock time of those re-scans, in milliseconds (design 15.1).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub self_match_rescan_ms: u64,
+    /// What the scan did not cover (design 7.3). Not empty means the
+    /// verdict is never Clean.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<Incomplete>,
 }
 
 /// Serde helper: leave a zero count out.
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
 const fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Serde helper: leave a zero duration out.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+const fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -315,6 +412,8 @@ impl ScanResult {
             skipped: None,
             signature_source: false,
             self_match_rescans: 0,
+            self_match_rescan_ms: 0,
+            incomplete: Vec::new(),
         }
     }
 
@@ -348,6 +447,8 @@ impl ScanResult {
             skipped: None,
             signature_source: false,
             self_match_rescans: 0,
+            self_match_rescan_ms: 0,
+            incomplete: Vec::new(),
         }
     }
 
@@ -406,7 +507,37 @@ impl ScanResult {
             skipped: None,
             signature_source: results.iter().any(|r| r.signature_source),
             self_match_rescans: results.iter().map(|r| r.self_match_rescans).sum(),
+            self_match_rescan_ms: results.iter().map(|r| r.self_match_rescan_ms).sum(),
+            incomplete: results.iter().flat_map(|r| r.incomplete.iter().cloned()).collect(),
         }
+    }
+
+    /// Record what the scan did not cover (design 7.3). Each entry adds its
+    /// detail line. When there is an entry, a `Detection` with level source
+    /// [`LevelSource::ScanLimit`] (medium) is added, and a Clean verdict
+    /// becomes Suspicious with threat name [`INCOMPLETE_TIME_LIMIT_NAME`] or
+    /// [`INCOMPLETE_ERROR_NAME`]. A Suspicious or Malicious verdict from the
+    /// layers that completed stands: an incomplete scan never raises a
+    /// verdict above Suspicious, so on its own it never permits an automatic
+    /// action ([`Self::permits_automatic_action`]).
+    pub fn mark_incomplete(&mut self, entries: Vec<Incomplete>) {
+        if entries.is_empty() {
+            return;
+        }
+        let name = incomplete_name(&entries);
+        self.details.extend(entries.iter().map(Incomplete::describe));
+        self.detections.push(Detection::new(
+            DetectionType::YaraRule,
+            Severity::Medium,
+            LevelSource::ScanLimit,
+            name,
+        ));
+        if self.threat_level == ThreatLevel::Clean {
+            self.threat_level = ThreatLevel::Suspicious;
+            self.detection_type = Some(DetectionType::YaraRule);
+            self.threat_name = Some(name.to_string());
+        }
+        self.incomplete.extend(entries);
     }
 
     /// Returns `true` when the file is not clean.
@@ -433,6 +564,11 @@ impl ScanResult {
     /// a self-match detection is never the reason for an action, an
     /// independent detection beside it keeps its full weight. Other caps
     /// (P008 1s) do not change what is acted on.
+    ///
+    /// An incomplete scan ([`ScanResult::incomplete`]) never permits an
+    /// action on its own: it makes a result at most Suspicious. A Malicious
+    /// verdict of a tier that completed, for example the built-in rules
+    /// beside a disk-tier timeout, still does (design 7.3, audit N7).
     pub fn permits_automatic_action(&self) -> bool {
         self.action_basis().level == ThreatLevel::Malicious && !self.report_only
     }
@@ -763,5 +899,110 @@ mod tests {
         let r: ScanResult = serde_json::from_str(&result).expect("old result JSON");
         assert_eq!(r.detections.len(), 1);
         assert_eq!(r.detections[0].uncapped_severity, None);
+    }
+
+    fn disk_timeout() -> Incomplete {
+        Incomplete::YaraTimeLimit {
+            tier: RuleTier::Disk,
+            limit_ms: 2000,
+        }
+    }
+
+    #[test]
+    fn incomplete_never_permits_automatic_action() {
+        // Design 7.3, audit N7: an incomplete scan makes a Clean result
+        // Suspicious and never permits an action by itself ...
+        let mut clean = ScanResult::clean("/c", 0);
+        clean.mark_incomplete(vec![disk_timeout()]);
+        assert_eq!(clean.threat_level, ThreatLevel::Suspicious);
+        assert!(!clean.permits_automatic_action());
+        let mut suspicious =
+            ScanResult::detected("/s", ThreatLevel::Suspicious, DetectionType::Heuristic, "H", vec![], 0);
+        suspicious.mark_incomplete(vec![disk_timeout()]);
+        assert_eq!(suspicious.threat_level, ThreatLevel::Suspicious);
+        assert_eq!(suspicious.threat_name.as_deref(), Some("H"));
+        assert!(!suspicious.permits_automatic_action());
+        // ... beyond the verdict of a tier that completed: a built-in
+        // Malicious match still acts.
+        let mut malicious = ScanResult::detected("/m", ThreatLevel::Malicious, DetectionType::YaraRule, "E", vec![], 0);
+        malicious.mark_incomplete(vec![disk_timeout()]);
+        assert_eq!(malicious.threat_level, ThreatLevel::Malicious);
+        assert_eq!(malicious.threat_name.as_deref(), Some("E"));
+        assert!(malicious.permits_automatic_action());
+        // A report-only engine's result never acts.
+        malicious.report_only = true;
+        assert!(!malicious.permits_automatic_action());
+        // The promotion only goes to Suspicious, through the aggregate too.
+        let agg = ScanResult::aggregate("/c", &[clean]);
+        assert_eq!(agg.threat_level, ThreatLevel::Suspicious);
+        assert_eq!(agg.incomplete, [disk_timeout()]);
+        assert!(!agg.permits_automatic_action());
+    }
+
+    #[test]
+    fn mark_incomplete_names_and_details() {
+        let mut r = ScanResult::clean("/c", 0);
+        r.mark_incomplete(Vec::new());
+        assert_eq!(r.threat_level, ThreatLevel::Clean);
+        assert!(r.detections.is_empty() && r.details.is_empty());
+        r.mark_incomplete(vec![Incomplete::YaraError {
+            tier: RuleTier::Builtin,
+        }]);
+        assert_eq!(r.threat_name.as_deref(), Some(INCOMPLETE_ERROR_NAME));
+        assert_eq!(r.detection_type, Some(DetectionType::YaraRule));
+        assert_eq!(r.details, ["YARA scan incomplete (builtin): the scan failed"]);
+        let d = &r.detections[0];
+        assert_eq!(
+            (d.layer.clone(), d.severity, d.level_source, d.name.as_str()),
+            (
+                DetectionType::YaraRule,
+                Severity::Medium,
+                LevelSource::ScanLimit,
+                INCOMPLETE_ERROR_NAME
+            )
+        );
+        let mut r = ScanResult::clean("/c", 0);
+        r.mark_incomplete(vec![
+            Incomplete::YaraError {
+                tier: RuleTier::Builtin,
+            },
+            disk_timeout(),
+        ]);
+        assert_eq!(r.threat_name.as_deref(), Some(INCOMPLETE_TIME_LIMIT_NAME));
+        assert_eq!(r.details[1], "YARA scan incomplete (disk): time limit of 2 s reached");
+        assert_eq!(
+            Incomplete::ProcessBudget { limit_ms: 120_000 }.describe(),
+            "memory scan incomplete: process time budget of 120 s reached before every region was scanned"
+        );
+        assert_eq!(Incomplete::of_tier(RuleTier::Disk, &YaraScanStatus::Complete), None);
+        assert_eq!(
+            Incomplete::of_tier(RuleTier::Disk, &YaraScanStatus::TimedOut { limit_secs: 2 }),
+            Some(disk_timeout())
+        );
+    }
+
+    #[test]
+    fn old_json_without_incomplete_deserialises() {
+        let old = r#"{"path":"/x","threat_level":"Clean","detection_type":null,"threat_name":null,
+            "details":[],"scan_time_ms":1}"#;
+        let r: ScanResult = serde_json::from_str(old).expect("old result JSON");
+        assert_eq!(r.incomplete, Vec::new());
+        assert_eq!(r.self_match_rescan_ms, 0);
+        let json = serde_json::to_value(&r).expect("serialise");
+        assert!(json.get("incomplete").is_none());
+        assert!(json.get("self_match_rescan_ms").is_none());
+        let mut r = ScanResult::clean("/x", 0);
+        r.mark_incomplete(vec![disk_timeout(), Incomplete::ProcessBudget { limit_ms: 8000 }]);
+        let json = serde_json::to_value(&r).expect("serialise");
+        assert_eq!(
+            json["incomplete"],
+            serde_json::json!([
+                {"reason": "yara_time_limit", "tier": "disk", "limit_ms": 2000},
+                {"reason": "process_budget", "limit_ms": 8000}
+            ])
+        );
+        assert_eq!(json["detections"][0]["level_source"], "scan_limit");
+        let back: ScanResult = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back.incomplete, r.incomplete);
     }
 }

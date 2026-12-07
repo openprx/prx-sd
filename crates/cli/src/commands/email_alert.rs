@@ -9,11 +9,16 @@ use anyhow::{Context, Result};
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use prx_sd_core::DataDirTrust;
 use serde::{Deserialize, Serialize};
 
 use super::webhook::ThreatAlert;
 
 const EMAIL_CONFIG_FILE: &str = "email_config.json";
+
+/// What `sd email-alert test` and `send` do not do on an untrusted data
+/// directory: its `email_config.json` can name any server (audit FU-2).
+const SENDS_NOTHING: &str = "sends nothing to the server its email_config.json names";
 
 /// SMTP email configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,20 +57,23 @@ impl Default for EmailConfig {
 }
 
 impl EmailConfig {
-    /// Load email configuration from `data_dir/email_config.json`.
+    /// Load the email configuration of the data directory `trust` judged
+    /// (`email_config.json`).
     ///
     /// Returns the default (disabled) configuration if the file does not exist.
-    pub fn load(data_dir: &Path) -> Result<Self> {
-        let path = data_dir.join(EMAIL_CONFIG_FILE);
-        if !path.exists() {
+    pub fn load(trust: &DataDirTrust) -> Result<Self> {
+        let Some(content) =
+            super::read_data_dir_file(trust, EMAIL_CONFIG_FILE).context("failed to read email_config.json")?
+        else {
             return Ok(Self::default());
-        }
-        let content = std::fs::read_to_string(&path).context("failed to read email_config.json")?;
-        let config: Self = serde_json::from_str(&content).context("failed to parse email_config.json")?;
+        };
+        let config: Self = super::parse_data_dir_json(trust, EMAIL_CONFIG_FILE, &content)?;
         Ok(config)
     }
 
-    /// Persist email configuration to `data_dir/email_config.json`.
+    /// Persist email configuration to `data_dir/email_config.json`;
+    /// `data_dir` is the judged directory of a trusted data directory
+    /// ([`super::require_writable_data_dir`]).
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let path = data_dir.join(EMAIL_CONFIG_FILE);
         let json = serde_json::to_string_pretty(self).context("failed to serialize email config")?;
@@ -197,13 +205,17 @@ fn get_hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map_or_else(|_| "unknown".to_owned(), |s| s.trim().to_owned())
 }
 
-/// Interactive-style configuration: write a default config for the user to edit.
+/// Interactive-style configuration: write a default config for the user to
+/// edit. Refused, with exit status 2, for a data directory that is not
+/// trusted.
 pub fn run_configure(data_dir: &Path) -> Result<()> {
-    let config_path = data_dir.join(EMAIL_CONFIG_FILE);
+    let trust = super::decide_data_dir(data_dir);
+    let work = super::require_writable_data_dir(&trust, "email-alert configure");
+    let config_path = work.join(EMAIL_CONFIG_FILE);
     if config_path.exists() {
         println!("Email configuration already exists at: {}", config_path.display());
         println!("Edit the file directly or delete it and re-run this command.");
-        let config = EmailConfig::load(data_dir)?;
+        let config = EmailConfig::load(&trust)?;
         println!("\nCurrent settings:");
         println!("  SMTP host:    {}", config.smtp_host);
         println!("  SMTP port:    {}", config.smtp_port);
@@ -216,16 +228,19 @@ pub fn run_configure(data_dir: &Path) -> Result<()> {
     }
 
     let config = EmailConfig::default();
-    config.save(data_dir)?;
+    config.save(work)?;
     println!("Created default email configuration at: {}", config_path.display());
     println!("Edit the file to set your SMTP credentials and recipients.");
     println!("Then run 'sd email-alert test' to verify connectivity.");
     Ok(())
 }
 
-/// Send a test alert email.
+/// Send a test alert email. Refused, with exit status 2, for a data
+/// directory that is not trusted.
 pub async fn run_test(data_dir: &Path) -> Result<()> {
-    let config = EmailConfig::load(data_dir)?;
+    let trust = super::decide_data_dir(data_dir);
+    super::require_trusted_data_dir(&trust, "email-alert test", SENDS_NOTHING);
+    let config = EmailConfig::load(&trust)?;
 
     if !config.enabled {
         println!("Email alerts are disabled. Set \"enabled\": true in email_config.json.");
@@ -251,9 +266,12 @@ pub async fn run_test(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Send an alert with custom parameters (for programmatic use).
+/// Send an alert with custom parameters (for programmatic use). Refused,
+/// with exit status 2, for a data directory that is not trusted.
 pub async fn run_send(threat_name: &str, threat_level: &str, file_path: &str, data_dir: &Path) -> Result<()> {
-    let config = EmailConfig::load(data_dir)?;
+    let trust = super::decide_data_dir(data_dir);
+    super::require_trusted_data_dir(&trust, "email-alert send", SENDS_NOTHING);
+    let config = EmailConfig::load(&trust)?;
 
     if !config.enabled {
         return Err(anyhow::anyhow!(

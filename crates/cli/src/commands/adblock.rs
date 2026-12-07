@@ -7,12 +7,27 @@
 //! `sd adblock check`   — check a single URL/domain
 //! `sd adblock log`     — show recent blocked entries
 //! `sd adblock add/remove` — manage custom lists
+//!
+//! Every subcommand makes one trust decision for the data directory (P008
+//! batch 2b-F2, audit FU-2). The lists, the configuration and the flag of a
+//! data directory that is not trusted can be planted by another user, so
+//! the subcommands that write into it, download what its configuration
+//! names, or apply its lists (`enable`, `disable`, `sync`, `check`, `add`,
+//! `remove`) refuse it with exit status 2; `stats` and `log` show it
+//! read-only, after a notice, without loading or downloading any list.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
+use prx_sd_core::DataDirTrust;
+use prx_sd_realtime::AdblockConfig;
 use prx_sd_realtime::adblock_filter::{AdblockCategory, AdblockFilterManager};
+
+use crate::output::untrusted_text;
+
+/// The block log, relative to the data directory.
+const LOG_FILE: &str = "adblock/blocked_log.jsonl";
 
 /// Returns the platform-specific hosts file path for display purposes.
 const fn hosts_file_display() -> &'static str {
@@ -68,15 +83,22 @@ pub fn log_blocked(data_dir: &Path, domain: &str, url: &str, category: &str, sou
 
 /// `sd adblock enable` — download lists + install hosts file blocking.
 pub fn run_enable(data_dir: &Path) -> Result<()> {
+    let trust = super::decide_data_dir(data_dir);
+    enable_in(super::require_writable_data_dir(&trust, "adblock enable"))
+}
+
+/// `sd adblock enable` in `work`, the judged directory of a trusted data
+/// directory.
+fn enable_in(work: &Path) -> Result<()> {
     println!("{} Enabling adblock protection...", ">>>".cyan().bold());
 
     // 1. Init and sync lists
-    let mgr = init_manager(data_dir)?;
+    let mgr = init_manager(work)?;
     let stats = mgr.stats();
     println!("  Loaded {} lists ({} rules)", stats.list_count, stats.total_rules);
 
     // 2. Generate hosts file entries from the cached lists (shared extraction)
-    let mut dns = prx_sd_realtime::DnsFilter::from_adblock_lists(&adblock_dir(data_dir))?;
+    let mut dns = prx_sd_realtime::DnsFilter::from_adblock_lists(&adblock_dir(work))?;
 
     let domain_count = dns.domain_count();
 
@@ -90,10 +112,10 @@ pub fn run_enable(data_dir: &Path) -> Result<()> {
                 hosts_file_display(),
             );
             println!("  Lists: {:?}", stats.list_names);
-            println!("  Log: {}", log_path(data_dir).display());
+            println!("  Log: {}", log_path(work).display());
 
             // Write enabled flag
-            let flag = adblock_dir(data_dir).join("enabled");
+            let flag = adblock_dir(work).join("enabled");
             prx_sd_realtime::adblock_filter::write_replacing(&flag, b"true").ok();
         }
         Err(e) => {
@@ -110,11 +132,49 @@ pub fn run_enable(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `sd adblock disable` only removes PRX-SD's own marked lines from
+/// the hosts file: as root (`euid` 0) on a data directory that is not
+/// trusted (P008 batch 2b-F2, audit F-5; contract A32). That removal uses
+/// nothing from the data directory, so root can always undo blocking that
+/// an earlier version enabled there.
+const fn disables_hosts_only(trusted: bool, euid: u32) -> bool {
+    !trusted && euid == 0
+}
+
+/// The note of [`run_disable`] when it left an untrusted data directory as
+/// it is.
+fn hosts_only_note(trust: &DataDirTrust) -> String {
+    format!(
+        "Data directory {} is not trusted for this user ({}); sd adblock disable removed only PRX-SD's lines from \
+         the hosts file and read and changed nothing in the data directory",
+        super::shown_data_dir(trust),
+        super::untrusted_reason(trust)
+    )
+}
+
 /// `sd adblock disable` — remove hosts file blocking entries.
+///
+/// On a trusted data directory it also clears the `enabled` flag there. As
+/// root on one that is not trusted, only the hosts file is cleaned
+/// ([`disables_hosts_only`]); the data directory is not read, and the flag
+/// stays. Otherwise an untrusted data directory is refused.
 pub fn run_disable(data_dir: &Path) -> Result<()> {
+    let trust = super::decide_data_dir(data_dir);
+    #[cfg(unix)]
+    let euid = prx_sd_safefs::fsat::effective_uid();
+    // No root to recognise elsewhere: refused as for any user.
+    #[cfg(not(unix))]
+    let euid = u32::MAX;
+    if disables_hosts_only(trust.is_trusted(), euid) {
+        prx_sd_realtime::DnsFilter::new().remove_hosts_blocking()?;
+        eprintln!("{} {}", "note:".yellow(), hosts_only_note(&trust));
+        println!("{} Adblock protection disabled", "success:".green().bold());
+        return Ok(());
+    }
+    let work = super::require_writable_data_dir(&trust, "adblock disable");
     let mut dns = prx_sd_realtime::DnsFilter::new();
     dns.remove_hosts_blocking()?;
-    let flag = adblock_dir(data_dir).join("enabled");
+    let flag = adblock_dir(work).join("enabled");
     std::fs::remove_file(&flag).ok();
     println!("{} Adblock protection disabled", "success:".green().bold());
     Ok(())
@@ -122,8 +182,10 @@ pub fn run_disable(data_dir: &Path) -> Result<()> {
 
 /// `sd adblock sync` — force re-download all lists.
 pub fn run_sync(data_dir: &Path) -> Result<()> {
+    let trust = super::decide_data_dir(data_dir);
+    let work = super::require_writable_data_dir(&trust, "adblock sync");
     println!("{} Syncing adblock filter lists...", ">>>".cyan().bold());
-    let mut mgr = init_manager(data_dir)?;
+    let mut mgr = init_manager(work)?;
     let downloaded = mgr.sync()?;
     let stats = mgr.stats();
     println!(
@@ -137,37 +199,37 @@ pub fn run_sync(data_dir: &Path) -> Result<()> {
     }
 
     // If enabled, re-apply hosts blocking with new lists
-    let flag = adblock_dir(data_dir).join("enabled");
+    let flag = adblock_dir(work).join("enabled");
     if flag.exists() {
         println!("  Re-applying DNS blocking with updated lists...");
-        run_enable(data_dir).ok();
+        enable_in(work).ok();
     }
 
     Ok(())
 }
 
-/// `sd adblock stats` — show engine statistics.
+/// `sd adblock stats` — show engine statistics. A data directory that is
+/// not trusted is shown read-only, after the notice: its configuration and
+/// flag only, without loading, downloading or writing anything.
 pub fn run_stats(data_dir: &Path) -> Result<()> {
-    let mgr = init_manager(data_dir)?;
+    let trust = super::decide_data_dir(data_dir);
+    super::readable_data_dir(&trust)?;
+    let Some(work) = trust.trusted_dir() else {
+        return untrusted_stats(&trust);
+    };
+    let mgr = init_manager(work)?;
     let stats = mgr.stats();
-    let enabled = adblock_dir(data_dir).join("enabled").exists();
+    let enabled = adblock_dir(work).join("enabled").exists();
 
     println!("{}", "Adblock Engine Statistics".cyan().bold());
-    println!(
-        "  Status:        {}",
-        if enabled {
-            "ENABLED".green().bold().to_string()
-        } else {
-            "DISABLED".yellow().to_string()
-        }
-    );
+    println!("  Status:        {}", status_text(enabled));
     println!("  Lists loaded:  {}", stats.list_count);
     println!("  Total rules:   {}", stats.total_rules);
     println!("  Cache dir:     {}", stats.cache_dir);
     println!("  Last sync:     {}", stats.last_sync.as_deref().unwrap_or("never"));
 
     // Show log stats
-    let log = log_path(data_dir);
+    let log = log_path(work);
     if log.exists() {
         let count = std::fs::read_to_string(&log).map_or(0, |c| c.lines().count());
         println!("  Blocked log:   {count} entries");
@@ -180,9 +242,40 @@ pub fn run_stats(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn status_text(enabled: bool) -> String {
+    if enabled {
+        "ENABLED".green().bold().to_string()
+    } else {
+        "DISABLED".yellow().to_string()
+    }
+}
+
+/// `sd adblock stats` of a data directory that is not trusted: the
+/// configuration and the flag, each read without following a link and
+/// capped ([`super::read_data_dir_file`]); no list is read, loaded or
+/// downloaded.
+fn untrusted_stats(trust: &DataDirTrust) -> Result<()> {
+    let config = super::read_data_dir_file(trust, "adblock/adblock_config.json")
+        .context("failed to read adblock_config.json")?
+        .map(|text| super::parse_data_dir_json::<AdblockConfig>(trust, "adblock/adblock_config.json", &text))
+        .transpose()?;
+    let enabled = super::read_data_dir_file(trust, "adblock/enabled").is_ok_and(|flag| flag.is_some());
+
+    println!("{}", "Adblock Engine Statistics".cyan().bold());
+    println!("  Status:        {}", status_text(enabled));
+    println!("  Lists loaded:  0 (lists of an untrusted data directory are not loaded)");
+    println!();
+    for source in config.iter().flat_map(|c| &c.sources) {
+        println!("  - {} ({})", untrusted_text(&source.name), untrusted_text(&source.url));
+    }
+    Ok(())
+}
+
 /// `sd adblock check <url>` — check if a URL/domain is blocked.
 pub fn run_check(url: &str, data_dir: &Path) -> Result<()> {
-    let mgr = init_manager(data_dir)?;
+    let trust = super::decide_data_dir(data_dir);
+    let work = super::require_writable_data_dir(&trust, "adblock check");
+    let mgr = init_manager(work)?;
 
     let full_url = if url.contains("://") {
         url.to_string()
@@ -195,28 +288,24 @@ pub fn run_check(url: &str, data_dir: &Path) -> Result<()> {
     if result.blocked {
         println!("{} {} → {:?}", "BLOCKED".red().bold(), url, result.category);
         // Log it
-        log_blocked(
-            data_dir,
-            url,
-            &full_url,
-            &format!("{:?}", result.category),
-            "manual_check",
-        );
+        log_blocked(work, url, &full_url, &format!("{:?}", result.category), "manual_check");
     } else {
         println!("{} {}", "ALLOWED".green().bold(), url);
     }
     Ok(())
 }
 
-/// `sd adblock log` — show recent blocked entries.
+/// `sd adblock log` — show recent blocked entries. The log of a data
+/// directory that is not trusted is shown read-only, after the notice, read
+/// without following a link and only up to 4 MiB; its fields are shown
+/// escaped.
 pub fn run_log(data_dir: &Path, count: usize) -> Result<()> {
-    let log = log_path(data_dir);
-    if !log.exists() {
+    let trust = super::decide_data_dir(data_dir);
+    super::readable_data_dir(&trust)?;
+    let Some(content) = super::read_data_dir_file(&trust, LOG_FILE).context("failed to read adblock log")? else {
         println!("No adblock log entries yet.");
         return Ok(());
-    }
-
-    let content = std::fs::read_to_string(&log).context("failed to read adblock log")?;
+    };
 
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
@@ -232,17 +321,15 @@ pub fn run_log(data_dir: &Path, count: usize) -> Result<()> {
 
     for line in lines.get(start..).unwrap_or_default() {
         if let Ok(record) = serde_json::from_str::<serde_json::Value>(line) {
-            let ts = record.get("timestamp").and_then(|v| v.as_str()).unwrap_or("?");
-            let domain = record.get("domain").and_then(|v| v.as_str()).unwrap_or("?");
-            let cat = record.get("category").and_then(|v| v.as_str()).unwrap_or("?");
-            let source = record.get("source").and_then(|v| v.as_str()).unwrap_or("?");
+            let field = |key: &str| untrusted_text(record.get(key).and_then(|v| v.as_str()).unwrap_or("?"));
+            let ts = field("timestamp");
             println!(
                 "  {} {} {:30} [{}] ({})",
                 "🚫".red(),
-                ts.get(..19.min(ts.len())).unwrap_or(ts),
-                domain,
-                cat,
-                source,
+                ts.get(..19.min(ts.len())).unwrap_or(&ts),
+                field("domain"),
+                field("category"),
+                field("source"),
             );
         }
     }
@@ -252,6 +339,8 @@ pub fn run_log(data_dir: &Path, count: usize) -> Result<()> {
 
 /// `sd adblock add <name> <url>` — add a custom filter list.
 pub fn run_add(name: &str, url: &str, category: &str, data_dir: &Path) -> Result<()> {
+    let trust = super::decide_data_dir(data_dir);
+    let work = super::require_writable_data_dir(&trust, "adblock add");
     let cat = match category.to_lowercase().as_str() {
         "ads" => AdblockCategory::Ads,
         "tracking" => AdblockCategory::Tracking,
@@ -260,7 +349,7 @@ pub fn run_add(name: &str, url: &str, category: &str, data_dir: &Path) -> Result
         _ => AdblockCategory::Unknown,
     };
 
-    let mut mgr = init_manager(data_dir)?;
+    let mut mgr = init_manager(work)?;
     let rules = mgr.add_source(name, url, cat)?;
     println!("{} Added '{}': {} rules loaded", "success:".green().bold(), name, rules);
     Ok(())
@@ -268,8 +357,46 @@ pub fn run_add(name: &str, url: &str, category: &str, data_dir: &Path) -> Result
 
 /// `sd adblock remove <name>` — remove a filter list.
 pub fn run_remove(name: &str, data_dir: &Path) -> Result<()> {
-    let mut mgr = init_manager(data_dir)?;
+    let trust = super::decide_data_dir(data_dir);
+    let work = super::require_writable_data_dir(&trust, "adblock remove");
+    let mut mgr = init_manager(work)?;
     mgr.remove_source(name)?;
     println!("{} Removed '{}'", "success:".green().bold(), name);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn only_root_on_an_untrusted_data_dir_disables_the_hosts_file_alone() {
+        // Audit F-5, contract A32.
+        assert!(disables_hosts_only(false, 0));
+        assert!(
+            !disables_hosts_only(true, 0),
+            "root on its own directory: the full disable"
+        );
+        assert!(
+            !disables_hosts_only(false, 501),
+            "a user on an untrusted directory: refused"
+        );
+        assert!(!disables_hosts_only(true, 501));
+    }
+
+    #[test]
+    fn the_hosts_only_note_says_the_data_dir_was_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = DataDirTrust::assess(&dir.path().join("absent\u{1b}[2J"));
+        let note = hosts_only_note(&missing);
+        assert!(
+            note.ends_with(
+                "is not trusted for this user (it cannot be opened); sd adblock disable removed only PRX-SD's lines \
+                 from the hosts file and read and changed nothing in the data directory"
+            ),
+            "{note}"
+        );
+        assert!(!note.contains('\u{1b}'), "{note:?}");
+    }
 }

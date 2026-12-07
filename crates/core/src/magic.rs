@@ -46,10 +46,65 @@ impl std::fmt::Display for FileType {
     }
 }
 
+/// The lowest Java class-file major version (Java 1.0.2 and 1.1 use 45).
+pub const JAVA_MIN_MAJOR: u32 = 45;
+
+/// Whether a file starting with `0xCAFEBABE` is a fat Mach-O rather than a Java class.
+///
+/// Bytes 4-7 are the architecture count of a fat Mach-O, and the minor and major version
+/// (two bytes each) of a Java class. A count from 1 to `JAVA_MIN_MAJOR - 1` cannot be a
+/// Java class (its major version would be below 45, and a non-zero minor version makes the
+/// value at least 65,536), so it is a fat Mach-O whatever follows: if the rest is
+/// malformed, the Mach-O parser says so and the scan scores it as a partial parse.
+///
+/// A larger count is a fat Mach-O when the whole architecture table lies inside the file
+/// and at least one entry points after the table at a thin Mach-O magic inside the file.
+/// That is what any loader needs to run one slice; whatever the other entries hold is
+/// the parser's to judge (P010 audit MF-1). A Java class does not meet it: an entry's
+/// offset field would have to point exactly at a Mach-O magic inside the class.
+fn is_fat_macho(data: &[u8]) -> bool {
+    let be_u32 = |at: usize| -> Option<u32> {
+        let bytes = <[u8; 4]>::try_from(data.get(at..at.checked_add(4)?)?).ok()?;
+        Some(u32::from_be_bytes(bytes))
+    };
+    let Some(nfat) = be_u32(4) else {
+        return false;
+    };
+    if nfat == 0 {
+        return false;
+    }
+    if nfat < JAVA_MIN_MAJOR {
+        return true;
+    }
+    // 8-byte fat header, 20-byte entries: cputype, cpusubtype, offset, size, align.
+    let table_end = usize::try_from(nfat)
+        .ok()
+        .and_then(|n| n.checked_mul(20))
+        .and_then(|t| t.checked_add(8));
+    let Some(table_end) = table_end.filter(|&end| end <= data.len()) else {
+        return false;
+    };
+    (8..table_end).step_by(20).any(|entry| {
+        be_u32(entry + 8)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|&offset| offset >= table_end)
+            .and_then(be_u32)
+            .is_some_and(is_thin_macho_magic)
+    })
+}
+
+/// Whether `magic`, read big-endian, is the magic of a thin Mach-O image (32 or 64 bit,
+/// either byte order).
+const fn is_thin_macho_magic(magic: u32) -> bool {
+    matches!(magic, 0xFEED_FACE | 0xCEFA_EDFE | 0xFEED_FACF | 0xCFFA_EDFE)
+}
+
 /// Inspect the leading bytes of `data` and return the detected [`FileType`].
 ///
-/// The function requires at most 265 bytes; shorter slices are fine but may
-/// cause some formats (e.g. tar) to go undetected.
+/// The function needs at most 265 bytes for every format except a fat Mach-O with
+/// [`JAVA_MIN_MAJOR`] or more architectures, which is recognised from its architecture
+/// table and so needs the whole file. Shorter slices are fine but may cause some formats
+/// (e.g. tar, such a fat Mach-O) to go undetected.
 #[allow(clippy::indexing_slicing)] // All index accesses are guarded by prior length checks
 pub fn detect_magic(data: &[u8]) -> FileType {
     if data.len() < 2 {
@@ -70,25 +125,16 @@ pub fn detect_magic(data: &[u8]) -> FileType {
     if data.len() >= 4 {
         let magic32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
         match magic32 {
-            // MH_MAGIC, MH_CIGAM (32-bit), MH_MAGIC_64, MH_CIGAM_64, FAT_CIGAM
-            0xFEED_FACE | 0xCEFA_EDFE | 0xFEED_FACF | 0xCFFA_EDFE | 0xBEBA_FECA => {
+            // MH_MAGIC, MH_CIGAM (32-bit), MH_MAGIC_64, MH_CIGAM_64, FAT_CIGAM, and
+            // FAT_MAGIC_64 (fat64, which dyld loads; a Java class always starts with
+            // exactly 0xCAFEBABE, so this is unambiguous).
+            0xFEED_FACE | 0xCEFA_EDFE | 0xFEED_FACF | 0xCFFA_EDFE | 0xBEBA_FECA | 0xCAFE_BABF => {
                 return FileType::MachO;
             }
-            // FAT_MAGIC (0xCAFEBABE) is shared by FAT Mach-O and Java .class.
-            // FAT Mach-O: bytes 4-7 = arch count (realistically 1-20).
-            // Java .class: bytes 4-5 = minor_version, bytes 6-7 = major_version
-            //              (major is typically 45-67 for Java 1.1 through 23).
-            0xCAFE_BABE => {
-                if data.len() >= 8 {
-                    let nfat = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-                    if (1..=20).contains(&nfat) {
-                        return FileType::MachO;
-                    }
-                    // Likely Java .class or unknown — fall through to Unknown
-                } else {
-                    return FileType::MachO; // not enough data, conservative guess
-                }
-            }
+            // FAT_MAGIC (0xCAFEBABE) is shared by fat Mach-O and Java .class, see
+            // `is_fat_macho`; fewer than 8 bytes is a conservative guess. A Java .class
+            // or unknown data falls through.
+            0xCAFE_BABE if data.len() < 8 || is_fat_macho(data) => return FileType::MachO,
             _ => {}
         }
     }
@@ -138,7 +184,7 @@ pub fn detect_magic(data: &[u8]) -> FileType {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing)]
+#[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
 
@@ -224,5 +270,161 @@ mod tests {
         // FAT Mach-O: 0xCAFEBABE + nfat_arch=2
         let data: [u8; 8] = [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x02];
         assert_eq!(detect_magic(&data), FileType::MachO);
+    }
+
+    // ── 0xCAFEBABE: fat Mach-O against Java class (P010 F1) ──
+
+    /// A fat header with `nfat` entries, each naming a 16-byte slice after the table that
+    /// starts with a thin Mach-O magic (`slices` = false leaves the table and the slices
+    /// out).
+    fn fat_header(nfat: u32, slices: bool) -> Vec<u8> {
+        let mut b = vec![0xCA, 0xFE, 0xBA, 0xBE];
+        b.extend_from_slice(&nfat.to_be_bytes());
+        if slices {
+            let table_end = 8 + 20 * nfat as usize;
+            b.resize(table_end + 16 * nfat as usize, 0);
+            for i in 0..nfat as usize {
+                let e = 8 + 20 * i;
+                let offset = table_end + 16 * i;
+                b[e..e + 4].copy_from_slice(&0x0100_000Cu32.to_be_bytes());
+                b[e + 8..e + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+                b[e + 12..e + 16].copy_from_slice(&16u32.to_be_bytes());
+                b[offset..offset + 4].copy_from_slice(&0xCFFA_EDFEu32.to_be_bytes());
+            }
+        }
+        b
+    }
+
+    /// Overwrite the thin magic of every slice of a `fat_header` file but entry `keep`.
+    fn keep_one_macho_slice(b: &mut [u8], nfat: u32, keep: Option<usize>) {
+        let table_end = 8 + 20 * nfat as usize;
+        for i in (0..nfat as usize).filter(|&i| Some(i) != keep) {
+            let offset = table_end + 16 * i;
+            b[offset..offset + 4].copy_from_slice(&[0x55; 4]);
+        }
+    }
+
+    /// 21 and 44 architectures are a fat Mach-O (detection used to stop at 20), with
+    /// or without a readable table.
+    #[test]
+    fn detect_fat_macho_up_to_44_architectures() {
+        for nfat in [1, 20, 21, 44] {
+            assert_eq!(
+                detect_magic(&fat_header(nfat, true)),
+                FileType::MachO,
+                "{nfat} with table"
+            );
+            assert_eq!(
+                detect_magic(&fat_header(nfat, false)),
+                FileType::MachO,
+                "{nfat} header only"
+            );
+        }
+    }
+
+    /// 45 or more architectures are a fat Mach-O when the table fits and at least one
+    /// entry points after the table at a thin Mach-O magic; malformed other entries do
+    /// not change that (P010 audit MF-1).
+    #[test]
+    fn detect_fat_macho_from_45_architectures_by_structure() {
+        for nfat in [45, 64, 65, 200] {
+            assert_eq!(detect_magic(&fat_header(nfat, true)), FileType::MachO, "{nfat}");
+        }
+        // Mach-O slices beside one entry whose slice runs past the end of the file.
+        let mut b = fat_header(45, true);
+        let last = 8 + 20 * 44;
+        b[last + 12..last + 16].copy_from_slice(&0x1000u32.to_be_bytes());
+        assert_eq!(detect_magic(&b), FileType::MachO, "entry past the end");
+        // Mach-O slices beside one entry that starts inside the table.
+        let mut b = fat_header(45, true);
+        b[16..20].copy_from_slice(&8u32.to_be_bytes());
+        assert_eq!(detect_magic(&b), FileType::MachO, "entry inside the table");
+        // Mach-O slices beside one empty slice.
+        let mut b = fat_header(45, true);
+        b[20..24].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(detect_magic(&b), FileType::MachO, "empty entry");
+        // Only the last entry holds a Mach-O magic.
+        let mut b = fat_header(45, true);
+        keep_one_macho_slice(&mut b, 45, Some(44));
+        assert_eq!(detect_magic(&b), FileType::MachO, "last entry only");
+
+        // No entry points at a Mach-O magic.
+        let mut b = fat_header(45, true);
+        keep_one_macho_slice(&mut b, 45, None);
+        assert_eq!(detect_magic(&b), FileType::Unknown, "no Mach-O slice");
+        // The only Mach-O magic is reached from an entry that starts inside the table.
+        let mut b = fat_header(45, true);
+        keep_one_macho_slice(&mut b, 45, None);
+        b[8..12].copy_from_slice(&0xCFFA_EDFEu32.to_be_bytes());
+        b[16..20].copy_from_slice(&8u32.to_be_bytes());
+        assert_eq!(detect_magic(&b), FileType::Unknown, "magic inside the table");
+        // The only Mach-O entry points past the end of the file.
+        let mut b = fat_header(45, true);
+        keep_one_macho_slice(&mut b, 45, None);
+        let len = b.len() as u32;
+        b[16..20].copy_from_slice(&(len - 2).to_be_bytes());
+        assert_eq!(detect_magic(&b), FileType::Unknown, "magic cut off by the end");
+        // The table does not fit in the data.
+        assert_eq!(detect_magic(&fat_header(45, false)), FileType::Unknown);
+    }
+
+    /// The audit's MF-1 case: 45 entries, one real thin slice, one empty junk entry and
+    /// one junk entry past the end of the file. It is a fat Mach-O, not Unknown.
+    #[test]
+    fn detect_fat_macho_45_architectures_with_junk_entries_is_macho() {
+        let mut b = fat_header(45, true);
+        keep_one_macho_slice(&mut b, 45, Some(0));
+        b[8 + 20 + 12..8 + 20 + 16].copy_from_slice(&0u32.to_be_bytes());
+        b[8 + 40 + 8..8 + 40 + 12].copy_from_slice(&0x00FF_0000u32.to_be_bytes());
+        assert_eq!(detect_magic(&b), FileType::MachO);
+    }
+
+    /// Fat64 (`FAT_MAGIC_64`) is a Mach-O, whatever follows (P010 audit MF-2).
+    #[test]
+    fn detect_fat64_macho() {
+        assert_eq!(detect_magic(&0xCAFE_BABFu32.to_be_bytes()), FileType::MachO);
+        let mut b = 0xCAFE_BABFu32.to_be_bytes().to_vec();
+        b.extend_from_slice(&[0, 0, 0, 0x37, 0xAA, 0xBB]);
+        assert_eq!(detect_magic(&b), FileType::MachO);
+    }
+
+    /// A Java class header: magic, minor and major version, then the start of a typical
+    /// constant pool (`java/lang/Object` and friends), padded with method bytecode.
+    fn java_class(minor: u16, major: u16) -> Vec<u8> {
+        let mut b = vec![0xCA, 0xFE, 0xBA, 0xBE];
+        b.extend_from_slice(&minor.to_be_bytes());
+        b.extend_from_slice(&major.to_be_bytes());
+        b.extend_from_slice(&[
+            0x00, 0x1D, 0x0A, 0x00, 0x02, 0x00, 0x03, 0x07, 0x00, 0x04, 0x0C, 0x00, 0x05,
+        ]);
+        for utf8 in [
+            "java/lang/Object",
+            "<init>",
+            "()V",
+            "Hello",
+            "Code",
+            "LineNumberTable",
+            "main",
+        ] {
+            b.push(0x01);
+            b.extend_from_slice(&(utf8.len() as u16).to_be_bytes());
+            b.extend_from_slice(utf8.as_bytes());
+        }
+        for i in 0..2048u32 {
+            b.push([0x2A, 0xB7, 0x00, 0x01, 0xB1, 0x12, 0x03, 0xB6][(i % 8) as usize]);
+        }
+        b
+    }
+
+    /// Java classes from major version 45 (Java 1.1, also with minor 3) to 70, and a
+    /// preview class (minor `0xFFFF`), are not taken for a fat Mach-O.
+    #[test]
+    fn detect_java_class_major_45_and_above_stays_java() {
+        for major in [45u16, 46, 49, 50, 52, 55, 61, 65, 69, 70] {
+            assert_eq!(detect_magic(&java_class(0, major)), FileType::Unknown, "major {major}");
+        }
+        assert_eq!(detect_magic(&java_class(3, 45)), FileType::Unknown, "45.3");
+        assert_eq!(detect_magic(&java_class(0xFFFF, 69)), FileType::Unknown, "preview");
+        assert_eq!(JAVA_MIN_MAJOR, 45);
     }
 }

@@ -33,6 +33,7 @@ pub mod webhook;
 use std::path::Path;
 use std::sync::Arc;
 
+use prx_sd_core::config::TIMEOUT_PER_FILE_MS_RANGE;
 use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, YaraLevels, untrusted_data_dir_message};
 
 /// The one trust decision of a command for its data directory (P008 batch
@@ -181,6 +182,43 @@ pub fn apply_yara_levels(config: &mut ScanConfig, doc: Option<&serde_json::Value
     }
 }
 
+/// `timeout_per_file_ms` of `config.json`: the top-level key, else
+/// `scan.timeout_per_file_ms`. `Ok(None)` when neither is set; `Err` with
+/// the warning when the value is not an integer in
+/// [`TIMEOUT_PER_FILE_MS_RANGE`] (P008 batch 2 design 7.2: the SDK range).
+pub fn config_timeout_ms(doc: Option<&serde_json::Value>) -> Result<Option<u64>, String> {
+    let Some(doc) = doc else {
+        return Ok(None);
+    };
+    let flat = doc.get("timeout_per_file_ms").filter(|v| !v.is_null());
+    let nested = doc
+        .get("scan")
+        .and_then(|scan| scan.get("timeout_per_file_ms"))
+        .filter(|v| !v.is_null());
+    let Some(value) = flat.or(nested) else {
+        return Ok(None);
+    };
+    match value.as_u64() {
+        Some(ms) if TIMEOUT_PER_FILE_MS_RANGE.contains(&ms) => Ok(Some(ms)),
+        _ => Err(format!(
+            "config.json: timeout_per_file_ms must be an integer from {} to {} (milliseconds); using the default of {} ms",
+            TIMEOUT_PER_FILE_MS_RANGE.start(),
+            TIMEOUT_PER_FILE_MS_RANGE.end(),
+            ScanConfig::default().timeout_per_file_ms
+        )),
+    }
+}
+
+/// Set `config.timeout_per_file_ms` from `config.json` ([`config_timeout_ms`]);
+/// an unusable value keeps the default, with one warning in the log.
+pub fn apply_scan_timeout(config: &mut ScanConfig, doc: Option<&serde_json::Value>) {
+    match config_timeout_ms(doc) {
+        Ok(Some(ms)) => config.timeout_per_file_ms = ms,
+        Ok(None) => {}
+        Err(warning) => tracing::warn!("{warning}"),
+    }
+}
+
 /// The start-up log line for a root process whose vault is not root's
 /// (P002 batch 1e design 15.3): what root will still quarantine into it.
 #[cfg(unix)]
@@ -264,26 +302,39 @@ fn untrusted_reason(trust: &DataDirTrust) -> &'static str {
         .map_or("it cannot be opened", prx_sd_core::UntrustedReason::describe)
 }
 
-/// The directory a command that writes into the data directory (`command`,
-/// for example `import`) writes into: the judged directory of a trusted
-/// data directory; otherwise the refusal, and nothing may be written (P008
-/// batch 2b-F, audit R2-2).
-pub fn writable_data_dir<'a>(trust: &'a DataDirTrust, command: &str) -> Result<&'a Path, String> {
+/// What a writing command refused on an untrusted data directory does not
+/// do, as its refusal says it.
+pub const WRITES_NOTHING: &str = "writes nothing into it";
+
+/// The directory a command that writes into the data directory or acts on
+/// what it holds (`command`, for example `import` or `webhook test`) uses:
+/// the judged directory of a trusted data directory; otherwise the refusal,
+/// which says what the command does not do (`consequence`, for example
+/// [`WRITES_NOTHING`]), and nothing in the directory may be written or used
+/// (P008 batch 2b-F, audit R2-2; batch 2b-F2, audit FU-2).
+pub fn trusted_data_dir<'a>(trust: &'a DataDirTrust, command: &str, consequence: &str) -> Result<&'a Path, String> {
     trust.trusted_dir().ok_or_else(|| {
         format!(
-            "Data directory {} is not trusted for this user ({}); sd {command} writes nothing into it. Run as its \
-             owner, or pass --data-dir with a directory owned by you",
+            "Data directory {} is not trusted for this user ({}); sd {command} {consequence}. Run as its owner, or \
+             pass --data-dir with a directory owned by you",
             shown_data_dir(trust),
             untrusted_reason(trust)
         )
     })
 }
 
-/// [`writable_data_dir`], or the refusal on standard error and exit status
-/// 2 before anything is read or written, as the other refusals of an
-/// untrusted data directory (design 5.5).
+/// [`trusted_data_dir`] for a command that writes into the data directory,
+/// or the refusal on standard error and exit status 2 before anything is
+/// read or written, as the other refusals of an untrusted data directory
+/// (design 5.5).
 pub fn require_writable_data_dir<'a>(trust: &'a DataDirTrust, command: &str) -> &'a Path {
-    match writable_data_dir(trust, command) {
+    require_trusted_data_dir(trust, command, WRITES_NOTHING)
+}
+
+/// [`trusted_data_dir`], or the refusal on standard error and exit status 2
+/// before anything is read, written or sent.
+pub fn require_trusted_data_dir<'a>(trust: &'a DataDirTrust, command: &str, consequence: &str) -> &'a Path {
+    match trusted_data_dir(trust, command, consequence) {
         Ok(dir) => {
             // Test builds only: lets a test move the data directory link
             // after this decision (audit FU-3).
@@ -325,102 +376,51 @@ pub fn readable_data_dir(trust: &DataDirTrust) -> anyhow::Result<&Path> {
     })
 }
 
-/// Largest file a read-only command reads from a data directory that is not
-/// trusted.
-const UNTRUSTED_READ_CAP: u64 = 4 * 1024 * 1024;
-
 /// The text of `name` in the data directory `trust` judged, for a command
-/// that shows or edits it; `None` when it does not exist.
-///
-/// A trusted directory is read by path, as the scan commands read
-/// `config.json`. A directory that is not trusted can be changed by another
-/// user while it is read, so on Unix it is walked with descriptors (no link
-/// is followed in a directory another user can change), `name` is opened
-/// without following a link and without blocking, and only a regular file
-/// of at most 4 MiB is read.
+/// that shows or edits it; `None` when it does not exist
+/// ([`DataDirTrust::read_file`]: in a directory that is not trusted, read
+/// without following a link and only up to 4 MiB). `name` is a file of the
+/// data directory or of one of its subdirectories, with `/` between the
+/// components (for example `adblock/blocked_log.jsonl`).
 pub fn read_data_dir_file(trust: &DataDirTrust, name: &str) -> std::io::Result<Option<String>> {
-    let not_found = |r: std::io::Result<String>| match r {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    trust.read_file(name)
+}
+
+/// `text`, the content of the file `name` of the data directory `trust`
+/// judged, parsed as JSON. serde's message for a file that does not parse
+/// quotes the offending value as it is (an unknown enum variant, for
+/// example), so it is never shown as it is (P008 batch 2b-F2, audit MF-1):
+/// for a directory that is not trusted, the error is a fixed message with
+/// the file name, the kind of error, and its line and column only; for a
+/// trusted one, serde's message with its hidden characters escaped.
+pub fn parse_data_dir_json<T: serde::de::DeserializeOwned>(
+    trust: &DataDirTrust,
+    name: &str,
+    text: &str,
+) -> anyhow::Result<T> {
+    serde_json::from_str(text).map_err(|e| anyhow::anyhow!(json_error_message(trust.is_trusted(), name, &e)))
+}
+
+/// The message of [`parse_data_dir_json`] for `error`.
+fn json_error_message(trusted: bool, name: &str, error: &serde_json::Error) -> String {
+    if trusted {
+        return format!(
+            "failed to parse {name}: {}",
+            crate::output::untrusted_text(&error.to_string())
+        );
+    }
+    let kind = match error.classify() {
+        serde_json::error::Category::Io => "cannot be read",
+        serde_json::error::Category::Syntax => "is not valid JSON",
+        serde_json::error::Category::Data => "does not have the expected fields and values",
+        serde_json::error::Category::Eof => "ends early",
     };
-    let Some(work) = trust.work_dir() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "the data directory cannot be resolved",
-        ));
-    };
-    if trust.is_trusted() {
-        return not_found(std::fs::read_to_string(work.join(name)));
-    }
-    not_found(read_untrusted(work, std::ffi::OsStr::new(name)))
-}
-
-/// Read `name` in `dir`, a directory another user can change (see
-/// [`read_data_dir_file`]).
-#[cfg(unix)]
-fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
-    use prx_sd_safefs::fsat;
-
-    let walked = fsat::walk(dir, fsat::effective_uid()).map_err(|e| std::io::Error::other(e.to_string()))?;
-    if !walked.missing.is_empty() {
-        return Err(std::io::ErrorKind::NotFound.into());
-    }
-    let file = fsat::open_file_nofollow(&walked.deepest, name).map_err(|e| match e {
-        fsat::OpenFileError::Missing => std::io::ErrorKind::NotFound.into(),
-        fsat::OpenFileError::Symlink => std::io::Error::other("a symbolic link; not followed"),
-        fsat::OpenFileError::Io(e) => e,
-    })?;
-    read_capped_regular(file)
-}
-
-/// Read `name` in `dir`, a directory another user can change (see
-/// [`read_data_dir_file`]): a link at the name is not followed.
-#[cfg(windows)]
-fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    /// `FILE_FLAG_OPEN_REPARSE_POINT`: open a link or junction itself,
-    /// never its target.
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    // The check is made on the handle that is read (audit FU-5).
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dir.join(name))?;
-    if file.metadata()?.file_type().is_symlink() {
-        return Err(std::io::Error::other("a symbolic link; not followed"));
-    }
-    read_capped_regular(file)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
-    let path = dir.join(name);
-    if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
-        return Err(std::io::Error::other("a symbolic link; not followed"));
-    }
-    read_capped_regular(std::fs::File::open(path)?)
-}
-
-/// The content of `file`, a regular file of at most [`UNTRUSTED_READ_CAP`]
-/// bytes, as UTF-8.
-fn read_capped_regular(file: std::fs::File) -> std::io::Result<String> {
-    use std::io::Read as _;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "not a regular file",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(UNTRUSTED_READ_CAP + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > UNTRUSTED_READ_CAP {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "larger than 4 MiB; not read",
-        ));
-    }
-    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    format!(
+        "failed to parse {name}: it {kind} (line {}, column {}); its content is not shown because the data \
+         directory is not trusted",
+        error.line(),
+        error.column()
+    )
 }
 
 /// Text for a failed quarantine of a detected file: the vault's refusal as it
@@ -567,6 +567,38 @@ mod tests {
     }
 
     #[test]
+    fn timeout_read_from_config_json_with_range_check() {
+        use serde_json::json;
+        let read = |doc: serde_json::Value| config_timeout_ms(Some(&doc));
+        assert_eq!(config_timeout_ms(None), Ok(None));
+        assert_eq!(read(json!({})), Ok(None));
+        assert_eq!(read(json!({"timeout_per_file_ms": 2000})), Ok(Some(2000)));
+        assert_eq!(read(json!({"scan": {"timeout_per_file_ms": 5000}})), Ok(Some(5000)));
+        // The top-level key wins over the nested one.
+        assert_eq!(
+            read(json!({"timeout_per_file_ms": 100, "scan": {"timeout_per_file_ms": 5000}})),
+            Ok(Some(100))
+        );
+        assert_eq!(read(json!({"timeout_per_file_ms": 600_000})), Ok(Some(600_000)));
+        for bad in [
+            json!(99),
+            json!(600_001),
+            json!(0),
+            json!(-5),
+            json!("2000"),
+            json!(2.5),
+        ] {
+            let warning = read(json!({ "timeout_per_file_ms": bad })).unwrap_err();
+            assert!(warning.contains("from 100 to 600000"), "{warning}");
+        }
+        let mut config = ScanConfig::default();
+        apply_scan_timeout(&mut config, Some(&json!({"timeout_per_file_ms": 50})));
+        assert_eq!(config.timeout_per_file_ms, 30_000);
+        apply_scan_timeout(&mut config, Some(&json!({"timeout_per_file_ms": 2000})));
+        assert_eq!(config.timeout_per_file_ms, 2000);
+    }
+
+    #[test]
     fn yara_levels_read_from_config_json() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -624,10 +656,13 @@ mod tests {
     fn writes_only_into_a_trusted_judged_directory() {
         let dir = tempfile::tempdir().unwrap();
         let trust = DataDirTrust::assess(dir.path());
-        assert_eq!(writable_data_dir(&trust, "import"), Ok(trust.work_dir().unwrap()));
+        assert_eq!(
+            trusted_data_dir(&trust, "import", WRITES_NOTHING),
+            Ok(trust.work_dir().unwrap())
+        );
         assert_eq!(untrusted_listing_notice(&trust), None);
         let missing = DataDirTrust::assess(&dir.path().join("absent\u{1b}[2J"));
-        let refusal = writable_data_dir(&missing, "config set").unwrap_err();
+        let refusal = trusted_data_dir(&missing, "config set", WRITES_NOTHING).unwrap_err();
         assert!(
             refusal.ends_with(
                 "is not trusted for this user (it cannot be opened); sd config set writes nothing into it. Run as \
@@ -655,7 +690,7 @@ mod tests {
         std::fs::write(dir.path().join("plain.json"), "{}").unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret"), dir.path().join("link.json")).unwrap();
         let big = std::fs::File::create(dir.path().join("big.json")).unwrap();
-        big.set_len(UNTRUSTED_READ_CAP + 1).unwrap();
+        big.set_len(prx_sd_core::UNTRUSTED_READ_CAP + 1).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let trust = DataDirTrust::assess(dir.path());
         assert!(!trust.is_trusted());
@@ -665,6 +700,21 @@ mod tests {
         assert!(link.to_string().contains("symbolic link"), "{link}");
         let big = read_data_dir_file(&trust, "big.json").unwrap_err();
         assert!(big.to_string().contains("larger than 4 MiB"), "{big}");
+        // A file in a subdirectory: the subdirectory is walked without
+        // following a link too.
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/plain.json"), "[]").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
+        assert_eq!(
+            read_data_dir_file(&trust, "sub/plain.json").unwrap().as_deref(),
+            Some("[]")
+        );
+        assert_eq!(read_data_dir_file(&trust, "sub/absent.json").unwrap(), None);
+        assert_eq!(read_data_dir_file(&trust, "absent/plain.json").unwrap(), None);
+        assert!(
+            read_data_dir_file(&trust, "linked/secret").is_err(),
+            "linked subdirectory"
+        );
         // A trusted directory is read by path, as the scan commands read it.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let trust = DataDirTrust::assess(dir.path());
@@ -672,5 +722,99 @@ mod tests {
             read_data_dir_file(&trust, "link.json").unwrap().as_deref(),
             Some("secret")
         );
+        assert_eq!(
+            read_data_dir_file(&trust, "linked/secret").unwrap().as_deref(),
+            Some("secret")
+        );
+    }
+
+    #[test]
+    fn refusals_say_what_the_command_does_not_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        let consequence = "sends nothing to the endpoints its webhooks.json names";
+        assert_eq!(
+            trusted_data_dir(&trust, "webhook test", consequence),
+            Ok(trust.work_dir().unwrap())
+        );
+        let missing = DataDirTrust::assess(&dir.path().join("absent"));
+        let refusal = trusted_data_dir(&missing, "webhook test", consequence).unwrap_err();
+        assert!(
+            refusal.ends_with(
+                "is not trusted for this user (it cannot be opened); sd webhook test sends nothing to the endpoints \
+                 its webhooks.json names. Run as its owner, or pass --data-dir with a directory owned by you"
+            ),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_planted_file_that_does_not_parse_puts_none_of_its_text_in_the_error() {
+        // Audit MF-1: serde quotes an unknown enum variant as it is.
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        enum Format {
+            Slack,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Doc {
+            format: Format,
+        }
+        let planted = "{\n  \"format\": \"\\u001b[2J\\u001b]52;c;aGk=\\u0007\\u202eevil\"\n}";
+        let error = serde_json::from_str::<Doc>(planted).unwrap_err();
+        assert!(
+            error.to_string().contains('\u{1b}'),
+            "serde shows the value raw: {error}"
+        );
+
+        let untrusted = json_error_message(false, "webhooks.json", &error);
+        assert_eq!(
+            untrusted,
+            format!(
+                "failed to parse webhooks.json: it does not have the expected fields and values (line 2, column {}); \
+                 its content is not shown because the data directory is not trusted",
+                error.column()
+            )
+        );
+        let trusted = json_error_message(true, "webhooks.json", &error);
+        for message in [&untrusted, &trusted] {
+            assert!(
+                !message
+                    .chars()
+                    .any(|c| c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c)),
+                "{message:?}"
+            );
+        }
+        assert!(
+            trusted.contains("unknown variant") && trusted.contains("\\x1b[2J"),
+            "{trusted}"
+        );
+
+        let syntax = serde_json::from_str::<Doc>("{\"format\": \u{1b}}").unwrap_err();
+        assert!(json_error_message(false, "x.json", &syntax).contains("is not valid JSON (line 1, column "));
+        let eof = serde_json::from_str::<Doc>("{\"format\": ").unwrap_err();
+        assert!(json_error_message(false, "x.json", &eof).contains("ends early"));
+
+        // Through the trust decision of a real directory.
+        let dir = tempfile::tempdir().unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        let err = parse_data_dir_json::<Doc>(&trust, "webhooks.json", planted).unwrap_err();
+        assert!(!format!("{err:?}").contains('\u{1b}'), "{err:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let open = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+            let open_trust = DataDirTrust::assess(open.path());
+            if !open_trust.is_trusted() {
+                let err = parse_data_dir_json::<Doc>(&open_trust, "webhooks.json", planted).unwrap_err();
+                let shown = format!("{err:?}");
+                assert!(
+                    shown.contains("its content is not shown") && !shown.contains("unknown variant"),
+                    "{shown}"
+                );
+            }
+        }
     }
 }

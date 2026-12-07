@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use crate::event::FileEvent;
 use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 use crate::monitor::FileSystemMonitor;
+use crate::own_processes::{Origin, OwnProcesses, SelfBinary, SelfMatch};
 
 // ── fanotify constants ──────────────────────────────────────────────────────
 
@@ -39,6 +40,14 @@ const FAN_DENY: u32 = 0x02;
 
 const FAN_EVENT_METADATA_LEN: usize = std::mem::size_of::<FanotifyEventMetadata>();
 const FANOTIFY_METADATA_VERSION: u8 = 3;
+/// `event_f_flags` of `fanotify_init`: read-only, close-on-exec descriptors.
+///
+/// P010 L0 2.2, amendment L1-A1 11.3: no event descriptor leaks into a child
+/// process.
+const EVENT_F_FLAGS: libc::c_uint = (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC).cast_unsigned();
+/// Most events one `read` can return: the read buffer holds this many
+/// metadata records, and every event is at least one record long.
+const BATCH_EVENTS: usize = 4096;
 
 const AT_FDCWD: libc::c_int = -100;
 
@@ -188,17 +197,63 @@ fn write_response(fanotify_fd: i32, event_fd: i32, allow: bool) {
     }
 }
 
-/// Process a single fanotify event — extracted to reduce nesting depth.
+/// What the reader passes on for an event of another process.
+///
+/// P010 L0 amendment L1-A1, 11.2: an exec and a close-write, the two events the
+/// monitor scans. A `FAN_OPEN_PERM` is answered and nothing is sent: a
+/// read-heavy workload must not fill the channel and push out close-writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Emit {
+    Execute,
+    CloseWrite,
+    Nothing,
+}
+
+const fn emit_kind(mask: u64) -> Emit {
+    if mask & FAN_OPEN_EXEC_PERM != 0 {
+        Emit::Execute
+    } else if mask & FAN_CLOSE_WRITE != 0 {
+        Emit::CloseWrite
+    } else {
+        Emit::Nothing
+    }
+}
+
+static POST_DROPS: LogLimiter = LogLimiter::new();
+
+/// Send `event` without blocking; a full (or closed) channel counts it in
+/// `post_dropped` (L0 2.5) and logs the count at most once per 10 s.
+fn send_post_event(tx: &mpsc::Sender<FileEvent>, event: FileEvent, post_dropped: &AtomicU64) {
+    if tx.try_send(event).is_err() {
+        let total = post_dropped.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if let Some(suppressed) = POST_DROPS.allow() {
+            tracing::warn!(
+                post_dropped = total,
+                suppressed,
+                "fanotify event channel full: a written or started file was not passed on for scanning"
+            );
+        }
+    }
+}
+
+/// Process a single fanotify event of another process (the second pass).
 fn process_fanotify_event(
     fanotify_fd: i32,
     meta: &FanotifyEventMetadata,
-    pid: u32,
-    mask: u64,
-    is_exec_perm: bool,
-    is_perm: bool,
     hash_checker: Option<&HashChecker>,
     tx: &mpsc::Sender<FileEvent>,
+    post_dropped: &AtomicU64,
 ) {
+    let pid = meta.pid.cast_unsigned();
+    let emit = emit_kind(meta.mask);
+    let is_perm = is_permission(meta.mask);
+    if emit == Emit::Nothing {
+        // FAN_OPEN_PERM (kept in the mask until L2): allowed, not passed on.
+        if is_perm {
+            write_response(fanotify_fd, meta.fd, true);
+        }
+        return;
+    }
     let Some(path) = fd_to_path(meta.fd) else {
         // No path resolved — still need to respond to perm events.
         if is_perm {
@@ -207,7 +262,7 @@ fn process_fanotify_event(
         return;
     };
 
-    if is_exec_perm {
+    if emit == Emit::Execute {
         // FAN_OPEN_EXEC_PERM: pre-execution blocking path.
         // Perform synchronous hash check if a checker is available.
         let allow =
@@ -218,23 +273,15 @@ fn process_fanotify_event(
         if !allow {
             tracing::warn!("BLOCKED execution of malicious file: {} (pid={})", path.display(), pid);
         }
-
-        let event = FileEvent::Execute { path, pid };
-        let _ = tx.try_send(event);
+        send_post_event(tx, FileEvent::Execute { path, pid }, post_dropped);
     } else {
-        // Non-exec permission events: always allow (for now).
+        // Not a permission event in this mask; answered if it ever is one.
         if is_perm {
             write_response(fanotify_fd, meta.fd, true);
         }
-
-        let event = if (mask & FAN_CLOSE_WRITE) != 0 {
-            FileEvent::CloseWrite { path }
-        } else {
-            // FAN_OPEN_PERM, FAN_OPEN, or any other event — emit as Open.
-            FileEvent::Open { path, pid }
-        };
-
-        let _ = tx.try_send(event);
+        // The writer's thread-group id: the ransomware detector counts per
+        // process (P010 L1).
+        send_post_event(tx, FileEvent::CloseWrite { path, pid }, post_dropped);
     }
 }
 
@@ -288,6 +335,13 @@ impl ReaderFault {
 struct ReaderContext {
     running: Arc<AtomicBool>,
     hash_checker: Option<HashChecker>,
+    /// The service's thread group and the published spawner and workers.
+    own: Arc<OwnProcesses>,
+    /// The `sd` binary worker spawns exec, when it passed the install trust
+    /// boundary.
+    self_binary: Option<Arc<SelfBinary>>,
+    /// Exec and close-write events the channel could not take (L0 2.5).
+    post_dropped: Arc<AtomicU64>,
     #[cfg(feature = "test-hooks")]
     fault: Arc<AtomicU8>,
 }
@@ -339,6 +393,12 @@ pub struct FanotifyMonitor {
     hash_checker: Option<HashChecker>,
     /// Liveness of the reader thread, after `start`.
     liveness: Option<SourceLiveness>,
+    /// The processes whose events the pre-pass handles (P010 L0 section 4).
+    own: Arc<OwnProcesses>,
+    /// The `sd` binary whose exec the pre-pass allows; set before `start`.
+    self_binary: Option<Arc<SelfBinary>>,
+    /// Exec and close-write events the channel could not take.
+    post_dropped: Arc<AtomicU64>,
     #[cfg(feature = "test-hooks")]
     fault: Arc<AtomicU8>,
 }
@@ -355,6 +415,9 @@ impl FanotifyMonitor {
             event_loop_handle: None,
             hash_checker: None,
             liveness: None,
+            own: Arc::new(OwnProcesses::new()),
+            self_binary: None,
+            post_dropped: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         }
@@ -376,6 +439,9 @@ impl FanotifyMonitor {
             event_loop_handle: None,
             hash_checker: Some(checker),
             liveness: None,
+            own: Arc::new(OwnProcesses::new()),
+            self_binary: None,
+            post_dropped: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         }
@@ -384,6 +450,34 @@ impl FanotifyMonitor {
     /// Return a mutable reference to the event receiver for draining events.
     pub const fn event_receiver_mut(&mut self) -> &mut mpsc::Receiver<FileEvent> {
         &mut self.rx
+    }
+
+    /// Exec and close-write events dropped because the channel was full.
+    ///
+    /// `post_dropped`, L0 2.5: files written or started that the monitor did
+    /// not get to scan.
+    pub fn post_dropped(&self) -> u64 {
+        self.post_dropped.load(Ordering::Relaxed)
+    }
+
+    /// The set the worker pool publishes the spawner and its workers in
+    /// (P010 L0 section 4); the reader's pre-pass reads it.
+    pub fn own_processes(&self) -> Arc<OwnProcesses> {
+        Arc::clone(&self.own)
+    }
+
+    /// Record the `sd` binary that worker spawns exec, before `start` (before
+    /// `fanotify_init`).
+    ///
+    /// An exec whose event fd has its identity is allowed by the pre-pass and
+    /// never cached, so workers can always be re-spawned. The caller checks the
+    /// install trust boundary first.
+    pub fn set_self_binary(&mut self, binary: SelfBinary) -> Result<()> {
+        if self.running.load(Ordering::Acquire) {
+            anyhow::bail!("the sd binary identity is recorded before the fanotify monitor starts");
+        }
+        self.self_binary = Some(Arc::new(binary));
+        Ok(())
     }
 
     /// Make the reader loop act on `fault` at its next iteration. Tests only
@@ -453,24 +547,160 @@ fn close_event_fd(fd: i32) {
 }
 
 static OVERFLOW_WARNINGS: LogLimiter = LogLimiter::new();
+static WORKER_EXEC_DENIALS: LogLimiter = LogLimiter::new();
+
+/// What the pre-pass does with one event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrePass {
+    /// Answer ALLOW when it is a permission event, close its fd, emit
+    /// nothing.
+    Allow,
+    /// Answer DENY, close its fd, emit nothing, log: an exec by a published
+    /// worker.
+    DenyWorkerExec,
+    /// Leave it for the second pass.
+    Pass,
+}
+
+/// The pre-pass rules, in their order (P010 L0 2.3 and section 4):
+///
+/// 1. the service's own thread group: ALLOW, not emitted (4g-F1 rule S2);
+/// 2. a published worker's `FAN_OPEN_EXEC_PERM`: DENY (a worker never execs
+///    after `Ready`); any other event of a published worker or the spawner
+///    (`CLOSE_WRITE` of spill files, their opens): ALLOW, not emitted;
+/// 3. a `FAN_OPEN_EXEC_PERM` whose event fd is the recorded `sd` binary:
+///    ALLOW, not cached, not emitted.
+///
+/// `is_self_binary` (an `fstat` of the event fd) is asked only for rule 3.
+fn pre_pass(origin: Origin, mask: u64, is_self_binary: impl FnOnce() -> bool) -> PrePass {
+    let exec = mask & FAN_OPEN_EXEC_PERM != 0;
+    match (origin, exec) {
+        (Origin::Service, _) | (Origin::Worker | Origin::Spawner, false) => PrePass::Allow,
+        (Origin::Worker, true) => PrePass::DenyWorkerExec,
+        (Origin::Spawner | Origin::Other, true) => {
+            if is_self_binary() {
+                PrePass::Allow
+            } else {
+                PrePass::Pass
+            }
+        }
+        (Origin::Other, false) => PrePass::Pass,
+    }
+}
+
+static SELF_BINARY_MODIFIED: LogLimiter = LogLimiter::new();
+
+/// Pre-pass rule 3: how the event fd compares with the recorded `sd` binary.
+///
+/// P010 L0 amendment L1-A1, 11.1. Only [`SelfMatch::Same`] is allowed. The
+/// recorded inode written in place (size or modification time changed) goes to
+/// the second pass like any other exec, which answers it and then says so
+/// ([`warn_self_binary_modified`]).
+fn self_binary_match(binary: Option<&SelfBinary>, fd: i32) -> SelfMatch {
+    binary.map_or(SelfMatch::Other, |b| b.check_fd(fd))
+}
+
+/// The warning for an exec of the recorded `sd` binary written in place.
+///
+/// At most once per 10 s. Called by the second pass only after that event has
+/// been answered: a log line takes a lock, allocates and can block, so it never
+/// runs before an answer (audit F3, rule S1).
+fn warn_self_binary_modified() {
+    if let Some(suppressed) = SELF_BINARY_MODIFIED.allow() {
+        tracing::warn!(
+            suppressed,
+            "the running sd binary was modified in place; its program starts are checked like any other \
+             until the service restarts"
+        );
+    }
+}
+
+/// One event of the current batch, with what the pre-pass found.
+///
+/// `done`: the pre-pass answered and closed it. `self_modified`: an exec of the
+/// recorded `sd` binary written in place, warned about after the second pass
+/// answers it.
+#[derive(Clone, Copy)]
+struct Pending {
+    meta: FanotifyEventMetadata,
+    done: bool,
+    self_modified: bool,
+}
+
+impl Pending {
+    const fn new(meta: FanotifyEventMetadata) -> Self {
+        Self {
+            meta,
+            done: false,
+            self_modified: false,
+        }
+    }
+}
+
+/// The pre-pass over one batch.
+///
+/// Every event its rules cover is answered, closed and marked done. Loads of
+/// atomics and, for exec events only, one `fstat` of the event fd: no lock, no
+/// allocation, no open, no log line before an answer (rule S1). An exec of the
+/// recorded binary written in place is only marked; the second pass warns after
+/// answering it.
+fn run_pre_pass(fanotify_fd: i32, batch: &mut [Pending], context: &ReaderContext) {
+    for pending in batch.iter_mut().filter(|p| p.meta.fd >= 0) {
+        let meta = pending.meta;
+        let origin = context.own.classify(meta.pid.cast_unsigned());
+        let mut matched = SelfMatch::Other;
+        let decision = pre_pass(origin, meta.mask, || {
+            matched = self_binary_match(context.self_binary.as_deref(), meta.fd);
+            matched == SelfMatch::Same
+        });
+        match decision {
+            PrePass::Pass => {
+                pending.self_modified = matched == SelfMatch::ModifiedInPlace;
+                continue;
+            }
+            PrePass::Allow => {
+                if is_permission(meta.mask) {
+                    #[cfg(feature = "test-hooks")]
+                    if origin == Origin::Service {
+                        hang_if_injected(&context.fault);
+                    }
+                    write_response(fanotify_fd, meta.fd, true);
+                }
+            }
+            PrePass::DenyWorkerExec => {
+                write_response(fanotify_fd, meta.fd, false);
+                if let Some(suppressed) = WORKER_EXEC_DENIALS.allow() {
+                    tracing::warn!(
+                        pid = meta.pid,
+                        suppressed,
+                        "denied a program start by a published scan worker (workers never exec after Ready)"
+                    );
+                }
+            }
+        }
+        close_event_fd(meta.fd);
+        pending.done = true;
+    }
+}
 
 /// The reader loop.
 ///
-/// After each `read` (P002 batch 4g-F1 round 2):
-/// - a pre-pass answers every permission event raised by this process
-///   (`meta.pid` is the thread-group id) with ALLOW, closes its fd and emits
-///   nothing (rule S2): the service's own opens never wait behind other
-///   events and are never scanned again;
+/// After each `read` (P002 batch 4g-F1 round 2, P010 L0 section 4):
+/// - a pre-pass ([`run_pre_pass`]) answers the events of the service, its
+///   spawner and its workers, and the exec of the recorded `sd` binary,
+///   before anything else: they never wait behind other events, and none is
+///   emitted, so the service never scans its own work again;
 /// - a second pass handles the other events in order and stamps the source
 ///   before each one (M4), so the largest healthy gap is one exec hash plus
 ///   one response. Queue overflows are counted and warned about at most once
 ///   per 10 s; they are not a liveness failure.
 ///
-/// The source is also stamped on every iteration, the idle `EAGAIN` path
-/// included. The reader opens no file (rule S1).
+/// Every permission event of a batch is answered exactly once, by one of
+/// the two passes. The source is also stamped on every iteration, the idle
+/// `EAGAIN` path included. The reader opens no file (rule S1).
 fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &ReaderContext, stamp: &SourceStamp) {
-    let mut buf = vec![0u8; 4096 * FAN_EVENT_METADATA_LEN];
-    let own_pid = std::process::id();
+    let mut buf = vec![0u8; BATCH_EVENTS * FAN_EVENT_METADATA_LEN];
+    let mut batch: Vec<Pending> = Vec::with_capacity(BATCH_EVENTS);
     let mut overflows: u64 = 0;
 
     while context.running.load(Ordering::Relaxed) {
@@ -499,19 +729,16 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
         }
         let total = bytes_read.cast_unsigned();
 
-        // Pre-pass: own-process events first.
-        for meta in events(&buf, total).filter(|m| m.fd >= 0 && m.pid.cast_unsigned() == own_pid) {
-            if is_permission(meta.mask) {
-                #[cfg(feature = "test-hooks")]
-                hang_if_injected(&context.fault);
-                write_response(fanotify_fd, meta.fd, true);
-            }
-            close_event_fd(meta.fd);
-        }
+        // At most BATCH_EVENTS events fit in buf: no reallocation here.
+        batch.clear();
+        batch.extend(events(&buf, total).map(Pending::new));
+
+        run_pre_pass(fanotify_fd, &mut batch, context);
 
         // Second pass: everything else, one stamp per event.
-        for meta in events(&buf, total) {
+        for pending in &batch {
             stamp.stamp();
+            let meta = pending.meta;
             if meta.mask & FAN_Q_OVERFLOW != 0 {
                 overflows = overflows.saturating_add(1);
                 if let Some(suppressed) = OVERFLOW_WARNINGS.allow() {
@@ -522,22 +749,20 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
                     );
                 }
             }
-            if meta.fd < 0 || meta.pid.cast_unsigned() == own_pid {
+            if pending.done || meta.fd < 0 {
                 continue;
             }
-            let mask = meta.mask;
-            let is_exec_perm = (mask & FAN_OPEN_EXEC_PERM) != 0;
             process_fanotify_event(
                 fanotify_fd,
                 &meta,
-                meta.pid.cast_unsigned(),
-                mask,
-                is_exec_perm,
-                is_permission(mask),
                 context.hash_checker.as_ref(),
                 tx,
+                &context.post_dropped,
             );
             close_event_fd(meta.fd);
+            if pending.self_modified {
+                warn_self_binary_modified();
+            }
         }
     }
 }
@@ -551,9 +776,8 @@ impl FileSystemMonitor for FanotifyMonitor {
 
         // Initialize fanotify with content class (for permission events) and non-blocking.
         let flags = FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK;
-        let event_f_flags = (libc::O_RDONLY | libc::O_LARGEFILE) as libc::c_uint;
         let fd =
-            fanotify_init(flags, event_f_flags).context("failed to initialize fanotify (requires CAP_SYS_ADMIN)")?;
+            fanotify_init(flags, EVENT_F_FLAGS).context("failed to initialize fanotify (requires CAP_SYS_ADMIN)")?;
 
         // Mark each path for monitoring.
         let mark_mask = FAN_OPEN_PERM | FAN_CLOSE_WRITE | FAN_OPEN_EXEC_PERM;
@@ -576,6 +800,9 @@ impl FileSystemMonitor for FanotifyMonitor {
         let context = ReaderContext {
             running: self.running.clone(),
             hash_checker: self.hash_checker.clone(),
+            own: Arc::clone(&self.own),
+            self_binary: self.self_binary.clone(),
+            post_dropped: Arc::clone(&self.post_dropped),
             #[cfg(feature = "test-hooks")]
             fault: Arc::clone(&self.fault),
         };
@@ -686,5 +913,215 @@ impl Drop for FanotifyMonitor {
                 libc::close(fd);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    const OPEN_PERM: u64 = FAN_OPEN_PERM;
+    const EXEC_PERM: u64 = FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM;
+
+    /// P010 L0 2.3 pre-pass, rules 1 to 3 in their order.
+    #[test]
+    fn pre_pass_rules_follow_design_order() {
+        let never = || panic!("identity asked outside rule 3");
+        // Rule 1: the service, whatever the event.
+        for mask in [OPEN_PERM, EXEC_PERM, FAN_CLOSE_WRITE] {
+            assert_eq!(pre_pass(Origin::Service, mask, never), PrePass::Allow, "{mask:#x}");
+        }
+        // Rule 2: a worker's exec is denied, even of the sd binary.
+        assert_eq!(pre_pass(Origin::Worker, EXEC_PERM, never), PrePass::DenyWorkerExec);
+        for mask in [OPEN_PERM, FAN_CLOSE_WRITE] {
+            assert_eq!(pre_pass(Origin::Worker, mask, never), PrePass::Allow, "{mask:#x}");
+            assert_eq!(pre_pass(Origin::Spawner, mask, never), PrePass::Allow, "{mask:#x}");
+        }
+        // Rule 3: the recorded binary's exec, by anyone but a worker.
+        assert_eq!(pre_pass(Origin::Other, EXEC_PERM, || true), PrePass::Allow);
+        assert_eq!(pre_pass(Origin::Spawner, EXEC_PERM, || true), PrePass::Allow);
+        assert_eq!(pre_pass(Origin::Other, EXEC_PERM, || false), PrePass::Pass);
+        assert_eq!(pre_pass(Origin::Spawner, EXEC_PERM, || false), PrePass::Pass);
+        // Everything else goes to the second pass.
+        for mask in [OPEN_PERM, FAN_CLOSE_WRITE] {
+            assert_eq!(pre_pass(Origin::Other, mask, never), PrePass::Pass, "{mask:#x}");
+        }
+    }
+
+    fn record(mask: u64, fd: i32, pid: i32) -> Vec<u8> {
+        let meta = FanotifyEventMetadata {
+            event_len: u32::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            vers: FANOTIFY_METADATA_VERSION,
+            reserved: 0,
+            metadata_len: u16::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            mask,
+            fd,
+            pid,
+        };
+        // SAFETY: FanotifyEventMetadata is repr(C) plain data; the slice
+        // covers exactly its bytes and lives as long as `meta`.
+        let bytes = unsafe { std::slice::from_raw_parts((&raw const meta).cast::<u8>(), FAN_EVENT_METADATA_LEN) };
+        bytes.to_vec()
+    }
+
+    /// The pre-pass marks exactly the events it closed.
+    ///
+    /// Those are the service's and a published worker's; a foreign event and an
+    /// overflow record (no fd) are left to the second pass. `CLOSE_WRITE` needs
+    /// no response, so the records carry dup'd descriptors of a scratch file
+    /// and no group fd.
+    #[test]
+    fn pre_pass_marks_only_events_it_answers() {
+        use std::os::fd::IntoRawFd as _;
+        let own = Arc::new(OwnProcesses::new());
+        own.publish_worker(0, 4242).unwrap();
+        let context = ReaderContext {
+            running: Arc::new(AtomicBool::new(true)),
+            hash_checker: None,
+            own,
+            self_binary: None,
+            post_dropped: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "test-hooks")]
+            fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
+        };
+        let me = i32::try_from(std::process::id()).unwrap();
+        let scratch = tempfile::tempfile().unwrap();
+        let dup = || scratch.try_clone().unwrap().into_raw_fd();
+        let foreign_fd = dup();
+        let mut buf = Vec::new();
+        buf.extend(record(FAN_Q_OVERFLOW, -1, 0));
+        buf.extend(record(FAN_CLOSE_WRITE, dup(), me));
+        buf.extend(record(FAN_CLOSE_WRITE, dup(), 4242));
+        buf.extend(record(FAN_CLOSE_WRITE, foreign_fd, 4243));
+        let mut batch: Vec<Pending> = events(&buf, buf.len()).map(Pending::new).collect();
+        run_pre_pass(-1, &mut batch, &context);
+        let done: Vec<bool> = batch.iter().map(|p| p.done).collect();
+        assert_eq!(done, [false, true, true, false]);
+        close_event_fd(foreign_fd);
+    }
+
+    /// L1-A1 11.2: an open permission event is answered and nothing is
+    /// passed on; an exec and a close-write are.
+    #[test]
+    fn fanotify_open_perm_is_answered_and_not_emitted() {
+        use std::os::fd::IntoRawFd as _;
+        assert_eq!(emit_kind(OPEN_PERM), Emit::Nothing);
+        assert!(is_permission(OPEN_PERM), "an open permission event needs an answer");
+        assert_eq!(emit_kind(EXEC_PERM), Emit::Execute);
+        assert_eq!(emit_kind(FAN_CLOSE_WRITE), Emit::CloseWrite);
+
+        // Through the second pass: no group fd (the ALLOW write to -1 fails
+        // and is only logged), a real event fd, a channel with room.
+        let (tx, mut rx) = mpsc::channel(8);
+        let dropped = AtomicU64::new(0);
+        let scratch = tempfile::tempfile().unwrap();
+        let fd = scratch.try_clone().unwrap().into_raw_fd();
+        let meta = |mask| FanotifyEventMetadata {
+            event_len: u32::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            vers: FANOTIFY_METADATA_VERSION,
+            reserved: 0,
+            metadata_len: u16::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            mask,
+            fd,
+            pid: 4321,
+        };
+        process_fanotify_event(-1, &meta(OPEN_PERM), None, &tx, &dropped);
+        assert!(rx.try_recv().is_err(), "an open was passed on");
+        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), None, &tx, &dropped);
+        assert!(matches!(rx.try_recv(), Ok(FileEvent::CloseWrite { pid: 4321, .. })));
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        close_event_fd(fd);
+    }
+
+    /// L1-A1 11.2 rule 3: a close-write the channel cannot take is counted.
+    #[test]
+    fn fanotify_dropped_close_write_is_counted() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let dropped = AtomicU64::new(0);
+        let close_write = |n: u32| FileEvent::CloseWrite {
+            path: std::path::PathBuf::from(format!("/watched/f{n}")),
+            pid: 77,
+        };
+        send_post_event(&tx, close_write(1), &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        send_post_event(&tx, close_write(2), &dropped);
+        send_post_event(
+            &tx,
+            FileEvent::Execute {
+                path: "/watched/x".into(),
+                pid: 77,
+            },
+            &dropped,
+        );
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert!(matches!(rx.try_recv(), Ok(FileEvent::CloseWrite { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// L1-A1 11.3: event descriptors are close-on-exec and read-only.
+    #[test]
+    fn event_fds_are_close_on_exec() {
+        assert_ne!(EVENT_F_FLAGS & libc::O_CLOEXEC.cast_unsigned(), 0);
+        assert_eq!(
+            EVENT_F_FLAGS & libc::O_ACCMODE.cast_unsigned(),
+            libc::O_RDONLY.cast_unsigned()
+        );
+    }
+
+    /// L1-A1 11.1: rule 3 allows only the unchanged recorded binary.
+    #[test]
+    fn rule_3_refuses_a_binary_modified_in_place() {
+        use std::os::fd::AsRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sd = dir.path().join("sd");
+        std::fs::write(&sd, b"inert binary stand-in").unwrap();
+        let binary = SelfBinary::from_file(std::fs::File::open(&sd).unwrap()).unwrap();
+        let event = std::fs::File::open(&sd).unwrap();
+        assert_eq!(self_binary_match(Some(&binary), event.as_raw_fd()), SelfMatch::Same);
+        assert_eq!(self_binary_match(None, event.as_raw_fd()), SelfMatch::Other);
+        std::fs::write(&sd, b"inert binary stand-in, rewritten").unwrap();
+        assert_eq!(
+            self_binary_match(Some(&binary), event.as_raw_fd()),
+            SelfMatch::ModifiedInPlace
+        );
+    }
+
+    /// Audit F3: the pre-pass neither answers nor warns about a modified
+    /// binary's exec.
+    ///
+    /// An exec of the recorded binary written in place is only marked, and the
+    /// second pass answers it first and warns after. An unchanged binary's exec
+    /// is answered in the pre-pass and not marked.
+    #[test]
+    fn modified_self_binary_is_marked_for_a_warning_after_its_answer() {
+        use std::os::fd::IntoRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sd = dir.path().join("sd");
+        std::fs::write(&sd, b"inert binary stand-in").unwrap();
+        let binary = SelfBinary::from_file(std::fs::File::open(&sd).unwrap()).unwrap();
+        let context = ReaderContext {
+            running: Arc::new(AtomicBool::new(true)),
+            hash_checker: None,
+            own: Arc::new(OwnProcesses::new()),
+            self_binary: Some(Arc::new(binary)),
+            post_dropped: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "test-hooks")]
+            fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
+        };
+        let foreign = 4243;
+        let unchanged_fd = std::fs::File::open(&sd).unwrap().into_raw_fd();
+        let mut buf = record(EXEC_PERM, unchanged_fd, foreign);
+        let mut batch: Vec<Pending> = events(&buf, buf.len()).map(Pending::new).collect();
+        run_pre_pass(-1, &mut batch, &context);
+        assert!(batch.iter().all(|p| p.done && !p.self_modified));
+
+        std::fs::write(&sd, b"inert binary stand-in, rewritten").unwrap();
+        let modified_fd = std::fs::File::open(&sd).unwrap().into_raw_fd();
+        buf = record(EXEC_PERM, modified_fd, foreign);
+        batch = events(&buf, buf.len()).map(Pending::new).collect();
+        run_pre_pass(-1, &mut batch, &context);
+        assert!(batch.iter().all(|p| !p.done && p.self_modified));
+        close_event_fd(modified_fd);
     }
 }

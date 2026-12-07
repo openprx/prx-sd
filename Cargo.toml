@@ -8,6 +8,7 @@ members = [
     "crates/realtime",
     "crates/quarantine",
     "crates/safefs",
+    "crates/crypto",
     "crates/remediation",
     "crates/sandbox",
     "crates/updater",
@@ -17,8 +18,15 @@ members = [
     "crates/tui",
     "crates/models",
     "update-server",
+    "tools/detection-bench/schema",
+    "tools/detection-bench/selfcheck",
+    "tools/detection-bench/allowlist",
+    "tools/detection-bench/frame",
+    "tools/detection-bench/fetch",
+    "tools/detection-bench/scan",
+    "tools/detection-bench/tool",
 ]
-exclude = ["gui/src-tauri"]
+exclude = ["fuzz"]
 
 [workspace.package]
 authors = ["Sylvode <info@sylvode.org>"]
@@ -27,7 +35,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Open-source antivirus engine with hash, YARA, and heuristic detection"
 repository = "https://github.com/openprx/prx-sd"
-rust-version = "1.88"
+rust-version = "1.95"
 
 [workspace.dependencies]
 # Async runtime
@@ -69,7 +77,9 @@ zstd = "0.13"
 flate2 = "1"
 
 # Binary parsing
-goblin = "0.9"
+# Pinned: the Mach-O entry-point guard (`EntryPointCheck` in crates/parsers/src/macho.rs)
+# mirrors goblin 0.9.3 `mach/mod.rs` (`MachO::parse`); re-check it on any goblin bump.
+goblin = "=0.9.3"
 
 # File system
 walkdir = "2"
@@ -138,6 +148,7 @@ prx-sd-heuristic = { path = "crates/heuristic" }
 prx-sd-realtime = { path = "crates/realtime" }
 prx-sd-quarantine = { path = "crates/quarantine" }
 prx-sd-safefs = { path = "crates/safefs" }
+prx-sd-crypto = { path = "crates/crypto" }
 prx-sd-remediation = { path = "crates/remediation" }
 prx-sd-sandbox = { path = "crates/sandbox" }
 prx-sd-updater = { path = "crates/updater" }

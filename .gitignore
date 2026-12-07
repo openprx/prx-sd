@@ -1,9 +1,6 @@
 # Build artifacts
 /target/
-/gui/dist/
-/gui/node_modules/
 /update-server/target/
-/gui/src-tauri/target/
 
 # Compiled objects
 *.o
@@ -51,10 +48,6 @@ lcov.info
 coverage/
 tarpaulin-report.html
 
-# Package manager
-gui/.nuxt/
-gui/.output/
-
 # Logs
 *.log
 logs/
@@ -64,3 +57,7 @@ tests/cross-test/samples/real-world/
 
 # Local config overrides
 .cargo/config.local.toml
+
+# cargo-fuzz: build output and corpora; Cargo.lock and crash reproducers under fuzz/artifacts stay tracked
+/fuzz/target/
+/fuzz/corpus/

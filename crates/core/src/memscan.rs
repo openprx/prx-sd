@@ -9,10 +9,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use prx_sd_signatures::{ScanLimits, SignatureDatabase, YaraEngine, YaraScanStatus};
+use prx_sd_signatures::{SignatureDatabase, YaraEngine, YaraScanStatus};
 use serde::{Deserialize, Serialize};
 
-use crate::result::{LevelSource, Severity, ThreatLevel};
+use crate::limits::ProcessScanLimits;
+use crate::result::{Incomplete, LevelSource, Severity, ThreatLevel};
 use crate::yara_levels::{self, LevelPolicy};
 
 /// Maximum size of a single memory region we are willing to scan (16 MB).
@@ -59,6 +60,11 @@ pub struct MemScanResult {
     /// Notes on the process, for example [`SAME_EXECUTABLE_DETAIL`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<String>,
+    /// What the scan did not cover (P008 batch 2 design 7.2, 7.3): a region
+    /// whose YARA tier stopped, or regions not reached within the process
+    /// budget. Not empty means the verdict is never Clean.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<Incomplete>,
 }
 
 /// The detail of a process that runs the scanner's own executable (P008
@@ -295,12 +301,18 @@ fn process_name(pid: u32) -> String {
 /// (non-safe-library) region. YARA matches are classified with `levels`
 /// (usually `ScanEngine::level_policy`): info matches are recorded but do not
 /// raise the process level.
+///
+/// Each region is scanned with the per-file YARA limits for
+/// `timeout_per_file_ms`, and the process with a budget of four times tier
+/// 2's limit ([`ProcessScanLimits`]); what was not covered is recorded in
+/// [`MemScanResult::incomplete`].
 #[allow(clippy::cast_possible_truncation)] // Scan durations will never exceed u64::MAX ms
 pub fn scan_process(
     pid: u32,
     yara: &YaraEngine,
     db: &SignatureDatabase,
     levels: &LevelPolicy,
+    timeout_per_file_ms: u64,
 ) -> Result<MemScanResult> {
     let start = Instant::now();
     let name = process_name(pid);
@@ -317,22 +329,32 @@ pub fn scan_process(
                 matched_regions: Vec::new(),
                 scan_time_ms: start.elapsed().as_millis() as u64,
                 details: Vec::new(),
+                incomplete: Vec::new(),
             });
         }
     };
+    let mut limits = ProcessScanLimits::new(timeout_per_file_ms);
 
     let mut matches: Vec<MemRegionMatch> = Vec::new();
     // (severity, source, name) of every match, for the process level.
     let mut ranked: Vec<(Severity, Option<String>, String)> = Vec::new();
 
     for region in &regions {
+        if !limits.admit(start.elapsed()) {
+            tracing::warn!(
+                pid,
+                region_start = region.start,
+                "memory scan process budget spent; remaining regions not scanned"
+            );
+            break;
+        }
         let data = match read_region(pid, region.start, region.end) {
             Ok(d) if !d.is_empty() => d,
             _ => continue,
         };
 
         // 1. YARA scan
-        let scan = yara.scan(&data, &ScanLimits::default());
+        let scan = limits.scan_region(yara, &data);
         for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
             tracing::warn!(pid, region_start = region.start, tier = ?tier.tier, status = ?tier.status, "YARA rule set scan of memory region incomplete");
         }
@@ -380,14 +402,18 @@ pub fn scan_process(
             .map(|(severity, source, name)| (*severity, source.as_deref(), name.as_str())),
     );
 
+    let (threat_level, threat_name, incomplete) = limits.finish(worst_level, worst_name);
+    let details = incomplete.iter().map(Incomplete::describe).collect();
+
     Ok(MemScanResult {
         pid,
         process_name: name,
-        threat_level: worst_level,
-        threat_name: worst_name,
+        threat_level,
+        threat_name,
         matched_regions: matches,
         scan_time_ms: start.elapsed().as_millis() as u64,
-        details: Vec::new(),
+        details,
+        incomplete,
     })
 }
 
@@ -398,15 +424,18 @@ pub fn scan_process_unless_own(
     yara: &YaraEngine,
     db: &SignatureDatabase,
     levels: &LevelPolicy,
+    timeout_per_file_ms: u64,
 ) -> Option<Result<MemScanResult>> {
     let disposition = process_disposition(pid, own_pid_in_proc(), exe_id(&pid.to_string()), exe_id("self"));
     match disposition {
         ProcessDisposition::SkipOwnProcess => None,
-        ProcessDisposition::ScanLabelled => Some(scan_process(pid, yara, db, levels).map(|mut result| {
-            result.details.push(SAME_EXECUTABLE_DETAIL.to_string());
-            result
-        })),
-        ProcessDisposition::Scan => Some(scan_process(pid, yara, db, levels)),
+        ProcessDisposition::ScanLabelled => Some(scan_process(pid, yara, db, levels, timeout_per_file_ms).map(
+            |mut result| {
+                result.details.push(SAME_EXECUTABLE_DETAIL.to_string());
+                result
+            },
+        )),
+        ProcessDisposition::Scan => Some(scan_process(pid, yara, db, levels, timeout_per_file_ms)),
     }
 }
 
@@ -415,7 +444,12 @@ pub fn scan_process_unless_own(
 /// Every numeric directory in `/proc` is a process; the scanner is counted
 /// ([`MemScanSummary::skipped_own_process`]). Processes that cannot be
 /// accessed are silently skipped.
-pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase, levels: &LevelPolicy) -> MemScanSummary {
+pub fn scan_all_processes(
+    yara: &YaraEngine,
+    db: &SignatureDatabase,
+    levels: &LevelPolicy,
+    timeout_per_file_ms: u64,
+) -> MemScanSummary {
     let mut summary = MemScanSummary::default();
     let entries = match fs::read_dir("/proc") {
         Ok(e) => e,
@@ -433,7 +467,7 @@ pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase, levels: &Le
             continue;
         };
 
-        match scan_process_unless_own(pid, yara, db, levels) {
+        match scan_process_unless_own(pid, yara, db, levels, timeout_per_file_ms) {
             None => summary.skipped_own_process += 1,
             Some(Ok(result)) => summary.results.push(result),
             Some(Err(e)) => {

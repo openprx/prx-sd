@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use prx_sd_core::DataDirTrust;
 use serde::{Deserialize, Serialize};
+
+use crate::output::untrusted_text;
 
 /// Configuration holding all webhook endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,18 +46,22 @@ pub struct ThreatAlert {
 const WEBHOOK_FILE: &str = "webhooks.json";
 
 impl WebhookConfig {
-    /// Load webhook configuration from `data_dir/webhooks.json`.
-    pub fn load(data_dir: &Path) -> Result<Self> {
-        let path = data_dir.join(WEBHOOK_FILE);
-        if !path.exists() {
+    /// Load the webhook configuration of the data directory `trust` judged
+    /// (`webhooks.json`); empty when it does not exist. In a directory that
+    /// is not trusted the file is read without following a link and only
+    /// up to 4 MiB ([`super::read_data_dir_file`]).
+    pub fn load(trust: &DataDirTrust) -> Result<Self> {
+        let Some(content) = super::read_data_dir_file(trust, WEBHOOK_FILE).context("failed to read webhooks.json")?
+        else {
             return Ok(Self { webhooks: Vec::new() });
-        }
-        let content = std::fs::read_to_string(&path).context("failed to read webhooks.json")?;
-        let config: Self = serde_json::from_str(&content).context("failed to parse webhooks.json")?;
+        };
+        let config: Self = super::parse_data_dir_json(trust, WEBHOOK_FILE, &content)?;
         Ok(config)
     }
 
-    /// Persist webhook configuration to `data_dir/webhooks.json`.
+    /// Persist webhook configuration to `data_dir/webhooks.json`;
+    /// `data_dir` is the judged directory of a trusted data directory
+    /// ([`super::require_writable_data_dir`]).
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let path = data_dir.join(WEBHOOK_FILE);
         let json = serde_json::to_string_pretty(self).context("failed to serialize webhook config")?;
@@ -189,9 +196,16 @@ fn get_hostname() -> String {
 
 // ── CLI handlers ──────────────────────────────────────────────────────
 
-/// List all configured webhook endpoints.
+/// What `sd webhook test` does not do on an untrusted data directory.
+const SENDS_NOTHING: &str = "sends nothing to the endpoints its webhooks.json names";
+
+/// List all configured webhook endpoints. In a data directory that is not
+/// trusted the list is shown read-only, after the notice, with names and
+/// URLs escaped.
 pub fn run_list(data_dir: &Path) -> Result<()> {
-    let config = WebhookConfig::load(data_dir)?;
+    let trust = super::decide_data_dir(data_dir);
+    super::readable_data_dir(&trust)?;
+    let config = WebhookConfig::load(&trust)?;
 
     if config.webhooks.is_empty() {
         println!("No webhook endpoints configured.");
@@ -209,16 +223,25 @@ pub fn run_list(data_dir: &Path) -> Result<()> {
             WebhookFormat::Generic => "generic",
         };
         let enabled = if ep.enabled { "yes" } else { "no" };
-        println!("{:<20} {:<10} {:<10} {}", ep.name, fmt, enabled, ep.url);
+        println!(
+            "{:<20} {:<10} {:<10} {}",
+            untrusted_text(&ep.name),
+            fmt,
+            enabled,
+            untrusted_text(&ep.url)
+        );
     }
 
     Ok(())
 }
 
-/// Add a new webhook endpoint.
+/// Add a new webhook endpoint. Refused, with exit status 2, for a data
+/// directory that is not trusted.
 pub fn run_add(name: &str, url: &str, format: &str, data_dir: &Path) -> Result<()> {
+    let trust = super::decide_data_dir(data_dir);
+    let work = super::require_writable_data_dir(&trust, "webhook add");
     let fmt = parse_format(format)?;
-    let mut config = WebhookConfig::load(data_dir)?;
+    let mut config = WebhookConfig::load(&trust)?;
 
     // Check for duplicate names.
     if config.webhooks.iter().any(|w| w.name == name) {
@@ -232,14 +255,17 @@ pub fn run_add(name: &str, url: &str, format: &str, data_dir: &Path) -> Result<(
         enabled: true,
     });
 
-    config.save(data_dir)?;
+    config.save(work)?;
     println!("Added webhook '{name}'.");
     Ok(())
 }
 
-/// Remove a webhook endpoint by name.
+/// Remove a webhook endpoint by name. Refused, with exit status 2, for a
+/// data directory that is not trusted.
 pub fn run_remove(name: &str, data_dir: &Path) -> Result<()> {
-    let mut config = WebhookConfig::load(data_dir)?;
+    let trust = super::decide_data_dir(data_dir);
+    let work = super::require_writable_data_dir(&trust, "webhook remove");
+    let mut config = WebhookConfig::load(&trust)?;
     let before = config.webhooks.len();
     config.webhooks.retain(|w| w.name != name);
 
@@ -247,14 +273,18 @@ pub fn run_remove(name: &str, data_dir: &Path) -> Result<()> {
         return Err(anyhow::anyhow!("no webhook named '{name}' found"));
     }
 
-    config.save(data_dir)?;
+    config.save(work)?;
     println!("Removed webhook '{name}'.");
     Ok(())
 }
 
-/// Send a test alert to all enabled webhook endpoints.
+/// Send a test alert to all enabled webhook endpoints. Refused, with exit
+/// status 2, for a data directory that is not trusted: its `webhooks.json`
+/// can name any endpoint (audit FU-2).
 pub async fn run_test(data_dir: &Path) -> Result<()> {
-    let config = WebhookConfig::load(data_dir)?;
+    let trust = super::decide_data_dir(data_dir);
+    super::require_trusted_data_dir(&trust, "webhook test", SENDS_NOTHING);
+    let config = WebhookConfig::load(&trust)?;
 
     let enabled_count = config.webhooks.iter().filter(|w| w.enabled).count();
     if enabled_count == 0 {

@@ -94,6 +94,13 @@ pub enum RansomwareVerdict {
 
 // ── Internal bookkeeping ──────────────────────────────────────────────────────
 
+/// Processes tracked before idle ones are evicted.
+///
+/// With real PIDs (the fanotify back end, P010 L1) every writing process gets
+/// an entry; without eviction the map would grow for as long as the service
+/// runs.
+const MAX_TRACKED_PROCESSES: usize = 4096;
+
 struct ProcessActivity {
     pid: u32,
     process_name: String,
@@ -132,6 +139,8 @@ impl ProcessActivity {
 pub struct RansomwareDetector {
     process_activity: HashMap<u32, ProcessActivity>,
     config: RansomwareConfig,
+    /// [`MAX_TRACKED_PROCESSES`]; tests lower it.
+    max_tracked: usize,
 }
 
 impl RansomwareDetector {
@@ -140,6 +149,7 @@ impl RansomwareDetector {
         Self {
             process_activity: HashMap::new(),
             config,
+            max_tracked: MAX_TRACKED_PROCESSES,
         }
     }
 
@@ -163,6 +173,15 @@ impl RansomwareDetector {
             }
         };
 
+        // Only writes and renames are counted. Other events (opens and execs
+        // with real PIDs from fanotify) create no entry and read nothing.
+        if !matches!(
+            event,
+            FileEvent::Modify { .. } | FileEvent::CloseWrite { .. } | FileEvent::Rename { .. }
+        ) {
+            return RansomwareVerdict::Clean;
+        }
+
         let window = Duration::from_secs(self.config.window_secs);
 
         // Check ransomware extension before borrowing process_activity mutably.
@@ -172,6 +191,9 @@ impl RansomwareDetector {
             false
         };
 
+        if self.process_activity.len() >= self.max_tracked && !self.process_activity.contains_key(&pid) {
+            self.evict_idle(window, now);
+        }
         let activity = self
             .process_activity
             .entry(pid)
@@ -245,6 +267,17 @@ impl RansomwareDetector {
     }
 
     // ── helpers ───────────────────────────────────────────────────────────
+
+    /// Drop every process with no modification or rename inside the window.
+    ///
+    /// Its counters could not reach a threshold again without new events, and a
+    /// PID reused later starts a fresh entry with its own name.
+    fn evict_idle(&mut self, window: Duration, now: Instant) {
+        self.process_activity.retain(|_, activity| {
+            activity.prune(window, now);
+            !activity.modifications.is_empty() || !activity.renames.is_empty()
+        });
+    }
 
     fn evaluate(&self, pid: u32) -> RansomwareVerdict {
         self.check_process(pid)
@@ -438,6 +471,47 @@ mod tests {
             path: PathBuf::from("/tmp/z"),
         });
         assert_eq!(v, RansomwareVerdict::Clean);
+    }
+
+    /// P010 L1: with real PIDs the map stays bounded; an idle process is
+    /// evicted when a new one arrives at the bound, an active one is kept.
+    #[test]
+    fn idle_processes_are_evicted_at_the_bound() {
+        let mut det = RansomwareDetector::new(RansomwareConfig::default());
+        det.max_tracked = 4;
+        let t0 = Instant::now();
+        for pid in 1..=4 {
+            det.on_file_event_at(&make_rename_clean(pid, 0), t0);
+        }
+        assert_eq!(det.process_activity.len(), 4);
+        // Past the window, pid 1 is active again; then a new pid arrives.
+        let t1 = t0 + Duration::from_secs(det.config.window_secs + 1);
+        det.on_file_event_at(&make_rename_clean(1, 1), t1);
+        det.on_file_event_at(&make_rename_clean(900_000, 0), t1);
+        assert_eq!(det.process_activity.len(), 2);
+        assert!(det.process_activity.contains_key(&1));
+        assert!(det.process_activity.contains_key(&900_000));
+    }
+
+    /// Opens and execs (fanotify gives them real PIDs) are not tracked.
+    #[test]
+    fn opens_and_execs_create_no_entry() {
+        let mut det = RansomwareDetector::new(RansomwareConfig::default());
+        let open = FileEvent::Open {
+            path: PathBuf::from("/tmp/r"),
+            pid: 31,
+        };
+        let exec = FileEvent::Execute {
+            path: PathBuf::from("/tmp/x"),
+            pid: 32,
+        };
+        assert_eq!(det.on_file_event(&open), RansomwareVerdict::Clean);
+        assert_eq!(det.on_file_event(&exec), RansomwareVerdict::Clean);
+        assert_eq!(
+            det.process_activity.len(),
+            0,
+            "an open or an exec created a tracked process"
+        );
     }
 
     #[test]

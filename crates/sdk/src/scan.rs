@@ -188,6 +188,9 @@ pub struct Finding {
 /// files that were read. Skipped files are not part of `scanned`; they are
 /// counted by reason (contract P008-A15, A23): product data under a default
 /// exclusion, files matching `exclude_paths`, files over `max_file_size`.
+/// `incomplete` counts the scanned files whose YARA scan stopped at a time
+/// limit or failed (contract P008-A17, A23); each of them is also counted in
+/// `suspicious` or `malicious`, never in `clean`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ScanSummary {
@@ -206,6 +209,8 @@ pub struct ScanSummary {
     pub skipped_user_exclusion: u64,
     #[serde(default)]
     pub skipped_too_large: u64,
+    #[serde(default)]
+    pub incomplete: u64,
 }
 
 const fn verdict_of(level: ThreatLevel) -> Verdict {
@@ -242,6 +247,7 @@ struct Counters {
     skipped_default_exclusion: AtomicU64,
     skipped_user_exclusion: AtomicU64,
     skipped_too_large: AtomicU64,
+    incomplete: AtomicU64,
     current: parking_lot::Mutex<Option<PathBuf>>,
 }
 
@@ -296,6 +302,7 @@ impl Counters {
             skipped_default_exclusion: self.skipped_default_exclusion.load(Ordering::Relaxed),
             skipped_user_exclusion: self.skipped_user_exclusion.load(Ordering::Relaxed),
             skipped_too_large: self.skipped_too_large.load(Ordering::Relaxed),
+            incomplete: self.incomplete.load(Ordering::Relaxed),
         }
     }
 
@@ -374,6 +381,9 @@ impl ScanWork {
                     && meta.len() <= self.engine.config.max_file_size
                 {
                     self.counters.bytes.fetch_add(meta.len(), Ordering::Relaxed);
+                }
+                if !result.incomplete.is_empty() {
+                    self.counters.incomplete.fetch_add(1, Ordering::Relaxed);
                 }
                 match result.threat_level {
                     ThreatLevel::Clean => {

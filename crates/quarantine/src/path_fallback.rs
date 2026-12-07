@@ -184,8 +184,13 @@ impl Store {
         }
     }
 
-    pub fn vault_names(&self) -> Result<Vec<String>> {
-        names_in(&self.path)
+    /// The names in `area` that are valid UTF-8: of the first `max` names
+    /// in directory order, with whether the directory holds more.
+    pub fn names(&self, area: Area, max: usize) -> Result<(Vec<String>, bool)> {
+        match area {
+            Area::Vault => names_in(&self.path, max),
+            Area::Meta => names_in(&self.meta_path, max),
+        }
     }
 
     /// Whether `name` in `area` is a regular file (not followed when it is
@@ -215,21 +220,22 @@ impl Store {
             Err(e) => Err(anyhow::Error::new(e).context(format!("failed to delete: {}", path.display()))),
         }
     }
-
-    pub fn meta_names(&self) -> Result<Vec<String>> {
-        names_in(&self.meta_path)
-    }
 }
 
-fn names_in(dir: &Path) -> Result<Vec<String>> {
+fn names_in(dir: &Path, max: usize) -> Result<(Vec<String>, bool)> {
     let mut names = Vec::new();
+    let mut seen = 0usize;
     for entry in fs::read_dir(dir).with_context(|| format!("failed to read directory: {}", dir.display()))? {
         let entry = entry.context("failed to read directory entry")?;
+        if seen >= max {
+            return Ok((names, true));
+        }
+        seen += 1;
         if let Ok(name) = entry.file_name().into_string() {
             names.push(name);
         }
     }
-    Ok(names)
+    Ok((names, false))
 }
 
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {

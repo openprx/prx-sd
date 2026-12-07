@@ -480,6 +480,17 @@ impl ServiceGuard {
         self.heartbeat.hold(lease);
     }
 
+    /// Renew the loop lease ([`SCAN_HOLD`]), then run `action`.
+    ///
+    /// `action` is an automatic quarantine after a scan. The scan may have used
+    /// most of its own lease; the vault add then still has a whole one, and the
+    /// loop-stall watchdog does not end the service in the middle of it (P010
+    /// L1 audit F7).
+    pub(super) fn with_action_lease<R>(&self, action: impl FnOnce() -> R) -> R {
+        self.hold(SCAN_HOLD);
+        action()
+    }
+
     /// Fail closed: drop the status socket first (the probe then says
     /// absent), remove the PID file, and log the cause.
     pub(super) fn fail(&mut self, reason: SourceFailure) {
@@ -553,7 +564,10 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
             }
             notify::EventKind::Modify(_) => FileEvent::Modify { path: p.clone() },
             notify::EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)) => {
-                FileEvent::CloseWrite { path: p.clone() }
+                FileEvent::CloseWrite {
+                    path: p.clone(),
+                    pid: 0,
+                }
             }
             notify::EventKind::Remove(_) => FileEvent::Delete { path: p.clone() },
             _ => continue,
@@ -571,9 +585,56 @@ fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
     let mut config = super::data_dir_config(trust);
     let doc = super::read_config_json(trust);
     super::apply_yara_levels(&mut config, doc.as_ref());
+    super::apply_scan_timeout(&mut config, doc.as_ref());
     // `exclude_paths` only from root's own configuration (design 4.9).
     config.exclude_paths = super::config_exclude_paths(trust, doc.as_ref());
     config
+}
+
+/// Print and log a ransomware verdict of the detector; nothing for Clean.
+///
+/// Report only: a response to behaviour goes through the action policy (P010
+/// X1/X2), and no process is spawned for it (4g-F1 rule S4).
+fn report_ransomware(verdict: &RansomwareVerdict) {
+    match verdict {
+        RansomwareVerdict::RansomwareDetected {
+            pid,
+            process_name,
+            reason,
+        } => {
+            println!(
+                "  {} {} (PID {}) - {}",
+                "RANSOMWARE DETECTED:".red().bold(),
+                process_name,
+                pid,
+                reason,
+            );
+            tracing::error!(pid, process = %process_name, reason = %reason, "ransomware behaviour detected");
+        }
+        RansomwareVerdict::Suspicious {
+            pid,
+            process_name,
+            reason,
+            score,
+        } => {
+            println!(
+                "  {} {} (PID {}) score={} - {}",
+                "SUSPICIOUS ACTIVITY:".yellow().bold(),
+                process_name,
+                pid,
+                score,
+                reason,
+            );
+            tracing::warn!(
+                pid,
+                process = %process_name,
+                score,
+                reason = %reason,
+                "suspicious ransomware-like activity"
+            );
+        }
+        RansomwareVerdict::Clean => {}
+    }
 }
 
 /// What `--block` did with one detected file.
@@ -821,41 +882,7 @@ pub async fn run(
                 let file_events = notify_to_file_events(&event);
                 for fe in &file_events {
                     // 1. Ransomware behaviour analysis.
-                    match ransomware_detector.on_file_event(fe) {
-                        RansomwareVerdict::RansomwareDetected { pid, ref process_name, ref reason } => {
-                            println!(
-                                "  {} {} (PID {}) - {}",
-                                "RANSOMWARE DETECTED:".red().bold(),
-                                process_name,
-                                pid,
-                                reason,
-                            );
-                            tracing::error!(
-                                pid,
-                                process = %process_name,
-                                reason = %reason,
-                                "ransomware behaviour detected"
-                            );
-                        }
-                        RansomwareVerdict::Suspicious { pid, ref process_name, ref reason, score } => {
-                            println!(
-                                "  {} {} (PID {}) score={} - {}",
-                                "SUSPICIOUS ACTIVITY:".yellow().bold(),
-                                process_name,
-                                pid,
-                                score,
-                                reason,
-                            );
-                            tracing::warn!(
-                                pid,
-                                process = %process_name,
-                                score,
-                                reason = %reason,
-                                "suspicious ransomware-like activity"
-                            );
-                        }
-                        RansomwareVerdict::Clean => {}
-                    }
+                    report_ransomware(&ransomware_detector.on_file_event(fe));
 
                     // 2. Protected directory enforcement.
                     if let Some(pid) = fe.pid()
@@ -947,6 +974,210 @@ fn blocks_before_execution(block_mode: bool, engine: &ScanEngine) -> bool {
     block_mode && !engine.report_only()
 }
 
+/// What the fanotify loop scans after the reader has answered.
+///
+/// P010 L0 2.4: a close-write is the post-scan trigger, and only its result may
+/// be quarantined (with `--block`); an exec is scanned and reported; an open is
+/// not scanned (a read changes nothing, and the open that starts a write is
+/// followed by that write's close-write: one scan per write).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostScan {
+    None,
+    Report,
+    QuarantineUnderGate,
+}
+
+#[cfg(any(target_os = "linux", test))]
+const fn fanotify_post_scan(event: &FileEvent) -> PostScan {
+    match event {
+        FileEvent::CloseWrite { .. } => PostScan::QuarantineUnderGate,
+        FileEvent::Execute { .. } => PostScan::Report,
+        _ => PostScan::None,
+    }
+}
+
+/// The fanotify loop's response side, the same as the daemon's.
+///
+/// P010 L0 2.4: the ransomware detector gets every event with the PID the
+/// reader reported, and with `--block` a close-write result goes through the
+/// automatic-action gate for quarantine (never deletion, L0 5.2). Nothing here
+/// spawns a process (4g-F1 rule S4).
+#[cfg(any(target_os = "linux", test))]
+struct FanotifyResponse {
+    detector: RansomwareDetector,
+    /// The trusted data directory to quarantine into: set only with
+    /// `--block` and an engine that is not report-only.
+    quarantine_dir: Option<PathBuf>,
+    /// The scan configuration's `max_file_size` (design 15.2 item 2).
+    max_file_size: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl FanotifyResponse {
+    fn new(block_mode: bool, engine: &ScanEngine, trust: &DataDirTrust) -> Self {
+        let quarantine_dir = trust
+            .trusted_dir()
+            .filter(|_| block_mode && !engine.report_only())
+            .map(Path::to_path_buf);
+        Self {
+            detector: RansomwareDetector::new(RansomwareConfig::default()),
+            quarantine_dir,
+            max_file_size: engine.config().max_file_size,
+        }
+    }
+
+    /// Feed one event to the ransomware detector and report its verdict.
+    fn observe(&mut self, event: &FileEvent) -> RansomwareVerdict {
+        let verdict = self.detector.on_file_event(event);
+        report_ransomware(&verdict);
+        verdict
+    }
+
+    /// Quarantine the scanned file of a close-write when the gate permits it.
+    ///
+    /// Only with `--block`, bound to the scanned file's stamp. Returns whether
+    /// it tried.
+    fn quarantine_if_permitted(&self, result: &prx_sd_core::ScanResult, path: &Path) -> bool {
+        let Some(dir) = self.quarantine_dir.as_deref() else {
+            return false;
+        };
+        let threat_name = result.threat_name.as_deref().unwrap_or("Unknown Threat");
+        super::daemon::auto_quarantine_if_permitted(true, result, path, threat_name, dir, self.max_file_size)
+    }
+}
+
+/// Print one fanotify post-scan result line.
+#[cfg(target_os = "linux")]
+fn print_fanotify_result(path: &Path, result: &prx_sd_core::ScanResult) {
+    let level_str = match result.threat_level {
+        ThreatLevel::Clean => format!("{}", "CLEAN".green()),
+        ThreatLevel::Suspicious => format!("{}", "SUSPICIOUS".yellow().bold()),
+        ThreatLevel::Malicious => format!("{}", "MALICIOUS".red().bold()),
+    };
+    let threat_info = result.threat_name.as_deref().map_or_default(|n| format!(" ({n})"));
+    println!(
+        "[FANOTIFY] {} {} → {}{}",
+        chrono::Local::now().format("%H:%M:%S"),
+        path.display(),
+        level_str,
+        threat_info,
+    );
+}
+
+/// Why the `sd` binary is outside the install trust boundary (P010 B8).
+///
+/// `None` when it is inside: the file opened from the path is the running image
+/// (`running_image`: same `(dev, ino)` as `/proc/self/exe`, L0 amendment L1-A1
+/// 11.1 rule 4), owned by root, not writable by group or others, on a mount
+/// whose ownership is believed, below directories that are owned by root and
+/// not writable by group or others unless sticky.
+#[cfg(any(target_os = "linux", test))]
+fn binary_untrusted_reason(
+    running_image: bool,
+    file_uid: u32,
+    file_mode: u32,
+    mount_trusted: bool,
+    dirs: impl IntoIterator<Item = (u32, u32)>,
+) -> Option<&'static str> {
+    if !running_image {
+        Some("it is not the file this service runs from (replaced since the start, or the service runs from elsewhere)")
+    } else if !mount_trusted {
+        Some("its file system does not enforce ownership")
+    } else if file_uid != 0 {
+        Some("it is not owned by root")
+    } else if file_mode & 0o022 != 0 {
+        Some("it is writable by group or others")
+    } else if dirs
+        .into_iter()
+        .any(|(uid, mode)| !prx_sd_core::datadir::ancestor_trusted(uid, mode, 0))
+    {
+        Some("a directory above it can be changed by a user other than root")
+    } else {
+        None
+    }
+}
+
+/// The `sd` binary for the reader's pre-pass rule 3, when it is trusted.
+///
+/// P010 L0 section 4 and amendment L1-A1 11.1: opened before `fanotify_init`
+/// without following links and held for the life of the service, when it passes
+/// the install trust boundary ([`binary_untrusted_reason`]). Outside it, the
+/// binary is logged and nothing is recorded: its execs are checked like any
+/// other program's. (Hardened mode, which refuses to start instead, comes with
+/// P010 L2.)
+#[cfg(target_os = "linux")]
+fn trusted_self_binary() -> Option<prx_sd_realtime::own_processes::SelfBinary> {
+    use prx_sd_safefs::fsat;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            tracing::warn!(error = %e, "the sd binary cannot be located; its program starts are checked like any other");
+            return None;
+        }
+    };
+    let outside = |reason: &str| {
+        tracing::warn!(
+            binary = %exe.display(),
+            reason,
+            "the sd binary is outside the install trust boundary; its program starts are checked like any other"
+        );
+    };
+    let (Some(parent), Some(name)) = (exe.parent(), exe.file_name()) else {
+        outside("it has no parent directory");
+        return None;
+    };
+    let walked = match fsat::walk(parent, 0) {
+        Ok(walked) if walked.missing.is_empty() => walked,
+        Ok(_) => {
+            outside("its directory does not exist");
+            return None;
+        }
+        Err(e) => {
+            outside(&e.to_string());
+            return None;
+        }
+    };
+    let file = match fsat::open_file_nofollow(&walked.deepest, name) {
+        Ok(file) => file,
+        Err(e) => {
+            outside(&e.to_string());
+            return None;
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => {
+            outside("it is not a regular file");
+            return None;
+        }
+        Err(e) => {
+            outside(&e.to_string());
+            return None;
+        }
+    };
+    // The running image: stat follows the /proc/self/exe link to the inode
+    // this process was started from.
+    let running_image =
+        std::fs::metadata("/proc/self/exe").is_ok_and(|exe| (exe.dev(), exe.ino()) == (meta.dev(), meta.ino()));
+    let dirs = walked.chain.iter().map(|d| (d.uid, d.mode));
+    if let Some(reason) = binary_untrusted_reason(
+        running_image,
+        meta.uid(),
+        meta.mode(),
+        walked.deepest.info().mount_trusted,
+        dirs,
+    ) {
+        outside(reason);
+        return None;
+    }
+    prx_sd_realtime::own_processes::SelfBinary::from_file(file)
+        .inspect_err(|e| outside(&e.to_string()))
+        .ok()
+}
+
 /// Try to start the fanotify-based monitor with pre-execution blocking support.
 ///
 /// Returns `Ok(())` if fanotify started and ran until Ctrl+C.
@@ -982,6 +1213,10 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
     } else {
         FanotifyMonitor::new(4096)
     };
+    // Recorded before fanotify_init (P010 L0 section 4).
+    if let Some(binary) = trusted_self_binary() {
+        monitor.set_self_binary(binary)?;
+    }
 
     monitor.start(paths).await.context("failed to start fanotify monitor")?;
 
@@ -1017,7 +1252,10 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
-    // Drain events from the fanotify receiver.
+    // Drain events from the fanotify receiver. Permission events were
+    // answered by the reader; the service's own events (its scans and its
+    // quarantine writes) never arrive here (pre-pass, P010 L0 section 4).
+    let mut response = FanotifyResponse::new(block_mode, &engine, trust);
     let rx = monitor.event_receiver_mut();
     loop {
         tokio::select! {
@@ -1027,41 +1265,26 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
                     Step::Tick => continue,
                     Step::Failed(reason) => exit_on_source_failure(guard, reason),
                 };
-                // For fanotify, blocking is handled inside the kernel event loop.
-                // Here we just log the events for visibility.
+                response.observe(&event);
+                let post_scan = fanotify_post_scan(&event);
                 let file_path = event.path();
-                if file_path.is_file() {
-                    guard.hold(SCAN_HOLD);
-                    match engine.scan_file(file_path).await {
-                        Ok(result) => {
-                            let level_str = match result.threat_level {
-                                ThreatLevel::Clean => format!("{}", "CLEAN".green()),
-                                ThreatLevel::Suspicious => {
-                                    format!("{}", "SUSPICIOUS".yellow().bold())
-                                }
-                                ThreatLevel::Malicious => {
-                                    format!("{}", "MALICIOUS".red().bold())
-                                }
-                            };
-                            let threat_info = result
-                                .threat_name
-                                .as_deref()
-                                .map_or_default(|n| format!(" ({n})"));
-                            println!(
-                                "[FANOTIFY] {} {} → {}{}",
-                                chrono::Local::now().format("%H:%M:%S"),
-                                file_path.display(),
-                                level_str,
-                                threat_info,
-                            );
+                if post_scan == PostScan::None || !file_path.is_file() {
+                    continue;
+                }
+                guard.hold(SCAN_HOLD);
+                match engine.scan_file(file_path).await {
+                    Ok(result) => {
+                        print_fanotify_result(file_path, &result);
+                        if post_scan == PostScan::QuarantineUnderGate {
+                            guard.with_action_lease(|| response.quarantine_if_permitted(&result, file_path));
                         }
-                        Err(e) => {
-                            tracing::debug!(
-                                path = %file_path.display(),
-                                error = %e,
-                                "failed to scan fanotify event"
-                            );
-                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            path = %file_path.display(),
+                            error = %e,
+                            "failed to scan fanotify event"
+                        );
                     }
                 }
             }
@@ -1074,7 +1297,13 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
 
     drop(guard);
     monitor.stop().await.ok();
-    println!("{} fanotify monitor stopped.", ">>>".green().bold());
+    // `post_dropped` (L0 2.5): written or started files never passed on for
+    // scanning because the event channel was full.
+    println!(
+        "{} fanotify monitor stopped (post_dropped={}).",
+        ">>>".green().bold(),
+        monitor.post_dropped()
+    );
     Ok(())
 }
 
@@ -1278,6 +1507,146 @@ mod tests {
         }
     }
 
+    // ── fanotify parity (P010 L1) ────────────────────────────────────────
+
+    /// One scan per write: a close-write is scanned and may be quarantined,
+    /// an exec is scanned and reported, an open is not scanned.
+    #[test]
+    fn fanotify_post_scan_only_close_write_quarantines() {
+        let path = PathBuf::from("/watched/f");
+        let cases = [
+            (
+                FileEvent::CloseWrite {
+                    path: path.clone(),
+                    pid: 7,
+                },
+                PostScan::QuarantineUnderGate,
+            ),
+            (
+                FileEvent::Execute {
+                    path: path.clone(),
+                    pid: 7,
+                },
+                PostScan::Report,
+            ),
+            (
+                FileEvent::Open {
+                    path: path.clone(),
+                    pid: 7,
+                },
+                PostScan::None,
+            ),
+            (FileEvent::Modify { path }, PostScan::None),
+        ];
+        for (event, expected) in cases {
+            assert_eq!(fanotify_post_scan(&event), expected, "{event:?}");
+        }
+    }
+
+    /// With `--block`, a close-write result is quarantined where the gate
+    /// permits it.
+    ///
+    /// It is quarantined, not deleted, and only where the automatic-action gate
+    /// permits it; without `--block` nothing is touched.
+    #[test]
+    fn fanotify_close_write_quarantine_follows_the_gate() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("signatures")).unwrap();
+        let trust = super::super::decide_data_dir(data.path());
+        let engine = ScanEngine::new(build_config(&trust)).unwrap();
+        let watched = tempfile::tempdir().unwrap();
+        let info = Detection::new(DetectionType::YaraRule, Severity::Info, LevelSource::RuleSeverity, "P");
+        let malicious = || ScanResult::detected("/x", ThreatLevel::Malicious, DetectionType::YaraRule, "M", vec![], 0);
+        let cases = [
+            ("info.bin", ScanResult::clean("/x", 0).with_detection(info), true, true),
+            (
+                "suspicious.bin",
+                ScanResult::detected("/x", ThreatLevel::Suspicious, DetectionType::YaraRule, "S", vec![], 0),
+                true,
+                true,
+            ),
+            ("malicious_block_off.bin", malicious(), false, true),
+            ("malicious.bin", malicious(), true, false),
+        ];
+        for (name, mut result, block, stays) in cases {
+            let response = FanotifyResponse::new(block, &engine, &trust);
+            let path = watched.path().join(name);
+            std::fs::write(&path, b"inert test content").unwrap();
+            result.file_stamp = stamp_of(&path);
+            assert_eq!(response.quarantine_if_permitted(&result, &path), !stays, "{name}");
+            assert_eq!(path.exists(), stays, "{name}");
+        }
+        let vault = prx_sd_quarantine::Quarantine::new(data.path().join("quarantine")).unwrap();
+        assert_eq!(
+            vault.list().unwrap().len(),
+            1,
+            "exactly the malicious file is in the vault"
+        );
+    }
+
+    /// The fanotify loop feeds the detector the writer's PID.
+    ///
+    /// Writes of one process are therefore counted together (unit side of
+    /// `ransomware_detector_gets_real_pids_from_fanotify`).
+    #[test]
+    fn fanotify_events_reach_the_ransomware_detector_with_their_pid() {
+        let mut response = FanotifyResponse {
+            detector: RansomwareDetector::new(RansomwareConfig {
+                modification_threshold: 3,
+                ..RansomwareConfig::default()
+            }),
+            quarantine_dir: None,
+            max_file_size: 0,
+        };
+        let mut last = RansomwareVerdict::Clean;
+        for i in 0..3 {
+            let event = FileEvent::CloseWrite {
+                path: PathBuf::from(format!("/watched/f{i}")),
+                pid: 4242,
+            };
+            last = response.observe(&event);
+        }
+        assert!(
+            matches!(last, RansomwareVerdict::Suspicious { pid: 4242, .. }),
+            "{last:?}"
+        );
+        // A close-write without a PID (notify) is not counted under 4242.
+        let unattributed = FileEvent::CloseWrite {
+            path: PathBuf::from("/watched/g"),
+            pid: 0,
+        };
+        assert_eq!(response.observe(&unattributed), RansomwareVerdict::Clean);
+    }
+
+    /// P010 B8 for the `sd` binary whose exec the reader allows.
+    #[test]
+    fn binary_trust_boundary_rules() {
+        let none = Vec::<(u32, u32)>::new;
+        assert_eq!(
+            binary_untrusted_reason(true, 0, 0o100_755, true, [(0, 0o40_755), (0, 0o41_777)]),
+            None
+        );
+        assert!(binary_untrusted_reason(true, 0, 0o100_755, false, none()).is_some());
+        assert!(binary_untrusted_reason(true, 1000, 0o100_755, true, none()).is_some());
+        assert!(binary_untrusted_reason(true, 0, 0o100_775, true, none()).is_some());
+        assert!(binary_untrusted_reason(true, 0, 0o100_757, true, none()).is_some());
+        assert!(binary_untrusted_reason(true, 0, 0o100_755, true, [(1000, 0o40_755)]).is_some());
+        assert!(binary_untrusted_reason(true, 0, 0o100_755, true, [(0, 0o40_777)]).is_some());
+    }
+
+    /// L1-A1 11.1 rule 4: a file at the path that is not the running image
+    /// is outside the boundary, whatever its owner and mode.
+    #[test]
+    fn self_binary_must_be_the_running_image() {
+        let trusted_dirs = [(0, 0o40_755)];
+        assert_eq!(binary_untrusted_reason(true, 0, 0o100_755, true, trusted_dirs), None);
+        let reason = binary_untrusted_reason(false, 0, 0o100_755, true, trusted_dirs);
+        assert!(
+            reason.is_some_and(|r| r.contains("not the file this service runs from")),
+            "{reason:?}"
+        );
+    }
+
     fn stamp_of(path: &Path) -> Option<FileStamp> {
         FileStamp::of(&std::fs::metadata(path).unwrap())
     }
@@ -1383,6 +1752,24 @@ mod tests {
             None,
             limits,
         )
+    }
+
+    /// Audit F7: the quarantine after a scan runs under a lease renewed for
+    /// it, not under what is left of the scan's.
+    #[tokio::test]
+    async fn quarantine_runs_under_a_renewed_lease() {
+        let heartbeat = Heartbeat::new();
+        let guard = ServiceGuard::new(heartbeat.clone(), None, None, BeaconBackend::Fanotify, None, LONG);
+        // A scan that used up its lease.
+        guard.hold(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(heartbeat.loop_age_ms() >= 40, "the scan lease did not run out");
+        // The action sees a fresh lease that outlasts it.
+        let age_during_action = guard.with_action_lease(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            heartbeat.loop_age_ms()
+        });
+        assert_eq!(age_during_action, 0, "the quarantine ran without a renewed lease");
     }
 
     /// The first step that is not a tick, within `limit`.

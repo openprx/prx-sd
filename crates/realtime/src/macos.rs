@@ -82,7 +82,7 @@ impl MacOSMonitor {
                     Some(FileEvent::Open { path, pid: 0 })
                 }
                 EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)) => {
-                    Some(FileEvent::CloseWrite { path })
+                    Some(FileEvent::CloseWrite { path, pid: 0 })
                 }
                 _ => None,
             };

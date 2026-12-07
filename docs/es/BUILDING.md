@@ -10,11 +10,6 @@
 - **pkg-config**
 - **Cabeceras de desarrollo de OpenSSL** (para reqwest/TLS)
 
-### Opcionales
-
-- **Node.js** 18+ y **npm** (para la GUI)
-- **Tauri CLI** (`cargo install tauri-cli`) (para la GUI)
-
 ### Especificos por Plataforma
 
 **Debian/Ubuntu:**
@@ -68,24 +63,6 @@ cargo build --release --no-default-features
 |---------|-------------|-------------|
 | `wasm-runtime` | Si | Soporte de plugins WebAssembly (Wasmtime) |
 | `onnx` | No | Inferencia de modelos ML con ONNX (tract-onnx) |
-
-## Compilacion de la GUI
-
-La interfaz grafica de escritorio utiliza Tauri 2 (Rust) + Vue 3 (TypeScript).
-
-```bash
-# Install frontend dependencies
-cd gui
-npm install
-
-# Development mode (hot reload)
-npm run tauri dev
-
-# Production build
-npm run tauri build
-```
-
-La aplicacion compilada estara en `gui/src-tauri/target/release/bundle/`.
 
 ## Compilacion del Servidor de Actualizaciones
 
@@ -207,9 +184,10 @@ prx-sd/
 │   ├── remediation/    # Respuesta a amenazas
 │   ├── sandbox/        # Aislamiento de procesos
 │   ├── plugins/        # Sistema de plugins WASM
-│   └── updater/        # Cliente de actualizaciones
+│   ├── updater/        # Cliente de actualizaciones
+│   ├── sdk/            # SDK facade over the engine crates
+│   └── tui/            # Terminal UI (sd tui)
 ├── update-server/      # Servidor de distribucion de firmas
-├── gui/                # Aplicacion de escritorio Tauri + Vue 3
 ├── drivers/            # Controladores del kernel del SO
 ├── signatures-db/      # Firmas embebidas
 ├── tests/              # Pruebas de integracion
