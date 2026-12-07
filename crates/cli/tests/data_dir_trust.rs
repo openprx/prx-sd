@@ -1041,3 +1041,69 @@ fn status_never_reads_a_planted_pid_file_through_a_link_or_from_a_fifo() {
         "{output:?}"
     );
 }
+
+/// `sd status` on an untrusted data directory opens neither its signature
+/// database nor its vault (audit MF-2): a `signatures` link to an empty
+/// directory elsewhere stays empty (no `data.mdb` or `lock.mdb` created
+/// through it), a `quarantine` link elsewhere is not walked, and both
+/// lines say they were not read. On the same directory, trusted, both are
+/// read as before.
+#[test]
+fn status_opens_neither_the_signature_database_nor_the_vault_of_an_untrusted_data_dir() {
+    let (dir, _) = populated_data_dir();
+    let dd = dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let run = || {
+        let mut cmd = sd_in(dd, home.path());
+        cmd.timeout(Duration::from_secs(60))
+            .env("NO_COLOR", "1")
+            .env("CLICOLOR", "0")
+            .env_remove("CLICOLOR_FORCE")
+            .arg("status");
+        cmd.output().unwrap()
+    };
+
+    let output = run();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Signature version:"), "{stdout}");
+    assert!(
+        stdout.contains("Threats blocked:") && !stdout.contains("not read"),
+        "{stdout}"
+    );
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let empty = elsewhere.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let other_vault = elsewhere.path().join("quarantine/vault");
+    fs::create_dir_all(&other_vault).unwrap();
+    fs::write(other_vault.join("planted.enc"), b"inert").unwrap();
+    fs::remove_dir_all(dd.join("signatures")).unwrap();
+    std::os::unix::fs::symlink(&empty, dd.join("signatures")).unwrap();
+    fs::remove_dir_all(dd.join("quarantine")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("quarantine"), dd.join("quarantine")).unwrap();
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let before = tree(dd);
+    let elsewhere_before = tree(elsewhere.path());
+
+    let output = run();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains(NOTICE), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("not read (data directory not trusted)").count(),
+        2,
+        "signatures and vault: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Signature version:") && !stdout.contains("file(s)"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_dir(&empty).unwrap().count(),
+        0,
+        "the signature database was opened through the link"
+    );
+    assert_eq!(tree(elsewhere.path()), elsewhere_before);
+    assert_eq!(tree(dd), before, "sd status changed the data directory");
+}
