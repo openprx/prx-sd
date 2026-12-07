@@ -476,7 +476,7 @@ fn map_add_error(err: &anyhow::Error, requested: &Path, vault_dir: &Path) -> Sdk
     SdkError::engine("failed to quarantine file", err, operation, Some(path))
 }
 
-fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -> Result<QuarantineId, SdkError> {
+pub fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -> Result<QuarantineId, SdkError> {
     // Absolute against the current directory now, without resolving links,
     // so the stored original path never depends on a later process's current
     // directory. Every other check runs in the vault on descriptors (contract

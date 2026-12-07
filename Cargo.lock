@@ -4874,6 +4874,7 @@ dependencies = [
  "chrono",
  "flate2",
  "nix 0.29.0",
+ "notify",
  "parking_lot",
  "prx-sd-core",
  "prx-sd-quarantine",
