@@ -127,8 +127,8 @@ pub enum RunEnd {
 pub struct OpcodeRun {
     /// Opcodes decoded with in-bounds arguments.
     pub count: usize,
-    /// Bytes taken by those opcodes; for a `Truncated` run, the offset of the
-    /// opcode whose argument did not fit.
+    /// Bytes taken by those opcodes, `STOP` included; for a `Truncated` run,
+    /// the offset of the opcode whose argument did not fit.
     pub consumed: usize,
     pub end: RunEnd,
     /// Highest protocol of any decoded opcode.
@@ -154,11 +154,12 @@ pub fn decode_run(window: &[u8]) -> OpcodeRun {
         };
         count = count.saturating_add(1);
         max_protocol = max_protocol.max(protocol);
+        // STOP is counted, so its byte is consumed too.
+        consumed = consumed.saturating_add(1).saturating_add(n);
         if op == b'.' {
             break RunEnd::Stop;
         }
         rest = after.get(n..).unwrap_or_default();
-        consumed = consumed.saturating_add(1).saturating_add(n);
     };
     OpcodeRun {
         count,
