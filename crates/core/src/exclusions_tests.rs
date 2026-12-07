@@ -568,6 +568,7 @@ fn rule_file_installed_after_build_and_valid_yara_is_excluded() {
     assert_eq!(skip(&engine, &late), RULES);
 }
 
+#[cfg(unix)]
 #[test]
 fn staging_dir_older_than_an_hour_is_scanned() {
     let minute = std::time::Duration::from_secs(60);
@@ -808,7 +809,7 @@ fn apple_store_inner_directory_checked() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn apple_exclusion_absent_on_other_platforms() {
-    assert!(apple::APPLE_RULE_STORES.is_empty());
+    assert_eq!(apple::APPLE_RULE_STORES, &[] as &[&str]);
     let f = Fixture::with_rule();
     let similar = f
         .root()
@@ -963,7 +964,10 @@ fn polyglot_comment_payload_keeps_full_severity() {
     let f = Fixture::with_rule();
     let polyglot = f.root().join("polyglot.yar");
     write(&polyglot, format!("/*\necho start\n{PAYLOAD}*/\n{RULE}"));
-    assert_full_severity(&scan(&f.engine(), &polyglot));
+    let result = scan(&f.engine(), &polyglot);
+    assert_full_severity(&result);
+    // Containment rejects it before a re-scan is paid for.
+    assert_eq!(result.self_match_rescans, 0);
 }
 
 #[test]
@@ -987,7 +991,9 @@ fn payload_outside_verified_region_keeps_full_severity() {
         &file,
         format!("{RULE}\nrule Not_Loaded {{ strings: $x = \"SELF_TEST_PAYLOAD_MARK\" condition: $x }}\n"),
     );
-    assert_full_severity(&scan(&f.engine(), &file));
+    let result = scan(&f.engine(), &file);
+    assert_full_severity(&result);
+    assert_eq!(result.self_match_rescans, 0);
 }
 
 #[test]
@@ -998,6 +1004,8 @@ fn condition_only_match_is_not_capped() {
     let result = scan(&f.engine(), &file);
     assert_eq!(result.threat_level, ThreatLevel::Malicious, "{result:?}");
     assert!(!result.signature_source);
+    // No pattern matched: not a candidate, no re-scan.
+    assert_eq!(result.self_match_rescans, 0);
 }
 
 #[test]

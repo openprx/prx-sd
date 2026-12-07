@@ -223,6 +223,7 @@ impl Exclusions {
             root,
             yara,
             built_at_ns,
+            #[cfg(unix)]
             now: std::time::SystemTime::now(),
         })
     }
@@ -398,14 +399,16 @@ pub(crate) struct Session<'a> {
     root: BaseDir,
     yara: &'a YaraEngine,
     built_at_ns: i64,
-    /// The time the staging age is measured against (R2).
+    /// The time the staging age is measured against (R2; staging is
+    /// skipped only on Unix).
+    #[cfg(unix)]
     now: std::time::SystemTime,
 }
 
 impl Session<'_> {
     /// The same session measuring the staging age at `now` (tests of R2
     /// through the classifier).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) const fn at(mut self, now: std::time::SystemTime) -> Self {
         self.now = now;
         self
@@ -575,7 +578,7 @@ pub(crate) mod apple {
     pub const APPLE_EXTENSIONS: &[&str] = &["yara", "yr", "yar"];
 
     /// Bytes at the start of an Apple rule file that must hold no NUL.
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     pub const HEADER_LEN: usize = 4096;
 
     /// The canonical locations of Apple's rule bundles (macOS only).
