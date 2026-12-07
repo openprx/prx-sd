@@ -1848,4 +1848,12 @@ pub mod tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn idle_footer_shows_the_scan_action_and_not_cancel() {
+        let app = scan_app(Locale::En);
+        let hints = crate::registry::footer_hints(&app);
+        assert!(hints.iter().any(|h| h.key == keys::ENTER && h.unavailable.is_none()));
+        assert!(!hints.iter().any(|h| h.key == keys::CANCEL));
+    }
 }

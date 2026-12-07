@@ -1469,4 +1469,12 @@ pub mod tests {
         assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Warning));
         assert!(matches!(app.signatures.update, Update::Extracting));
     }
+
+    #[test]
+    fn idle_footer_shows_check_and_update_and_not_cancel() {
+        let app = signatures_app(Locale::En);
+        let hints = crate::registry::footer_hints(&app);
+        assert!(hints.iter().any(|h| h.key == keys::CHECK));
+        assert!(!hints.iter().any(|h| h.key == keys::CANCEL));
+    }
 }
