@@ -1,7 +1,8 @@
 //! Integration tests for the `sd` CLI binary.
 //!
 //! These tests spawn the actual binary and verify command-line behavior.
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 use assert_cmd::Command;
 use predicates::prelude::*;

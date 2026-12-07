@@ -2,7 +2,15 @@
 //! f3-6). Inert data only: EICAR, canary files of known content and empty
 //! directories in temporary directories.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::disallowed_methods,
+    clippy::print_stderr
+)]
 
 use super::*;
 
@@ -135,6 +143,27 @@ mod on_disk {
         .flatten()
         .filter(|base| DataDirTrust::assess(base).is_trusted())
         .find_map(|base| tempfile::tempdir_in(base).ok())
+    }
+
+    /// The environment variable QA sets so that a test which needs a
+    /// trusted temporary directory fails instead of skipping (audit F-6).
+    const REQUIRE_TRUSTED_TMP: &str = "PRXSD_REQUIRE_TRUSTED_TMP";
+
+    /// [`trusted_tempdir`] for the trusted half of `test`. Without one it
+    /// fails when [`REQUIRE_TRUSTED_TMP`] is set, and otherwise prints a
+    /// skip line the QA runner can grep for (`SKIPPED-TRUSTED-TMP`) and
+    /// returns `None`.
+    fn trusted_tempdir_for(test: &str) -> Option<tempfile::TempDir> {
+        let dir = trusted_tempdir();
+        if dir.is_none() {
+            assert!(
+                std::env::var_os(REQUIRE_TRUSTED_TMP).is_none(),
+                "{test}: no trusted temporary directory (TMPDIR, HOME and the test binary's directory can all be \
+                 changed by another user), and {REQUIRE_TRUSTED_TMP} is set"
+            );
+            eprintln!("SKIPPED-TRUSTED-TMP: {test}: its trusted half did not run (no trusted temporary directory)");
+        }
+        dir
     }
 
     /// Content, size, modification time and inode of `path`.
@@ -276,7 +305,7 @@ mod on_disk {
     /// `lock.mdb` (no hang).
     #[test]
     fn trusted_dir_entry_check() {
-        let Some(dir) = trusted_tempdir() else {
+        let Some(dir) = trusted_tempdir_for("trusted_dir_entry_check") else {
             return;
         };
         let sig = dir.path().join("signatures");
@@ -286,6 +315,11 @@ mod on_disk {
         let opened = gate_within_10s(dir.path());
         assert_eq!(opened.state(), DB_UNTRUSTED);
         assert_eq!(detail_of(&opened), Some(("", SignatureDbProblem::WritableByOthers)));
+        // Audit F-2: the owner the gate read, here this process's.
+        assert!(
+            matches!(opened, SignatureDbOpen::NotUsed { owner: Some(o), .. } if o == euid()),
+            "{opened:?}"
+        );
         assert_eq!(std::fs::read_dir(&sig).unwrap().count(), 0, "created in signatures/");
         std::fs::set_permissions(&sig, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -326,10 +360,37 @@ mod on_disk {
         assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
         std::fs::remove_file(&sig).unwrap();
 
-        // Everything in order: opened, and a missing `signatures/` created.
+        // A plain file where `signatures/` belongs.
+        std::fs::write(&sig, b"not a directory").unwrap();
+        let opened = gate_within_10s(dir.path());
+        assert_eq!(detail_of(&opened), Some(("", SignatureDbProblem::NotADirectory)));
+        std::fs::remove_file(&sig).unwrap();
+
+        // Everything in order: opened, and a missing `signatures/` created
+        // with mode 0700 whatever the umask (audit F-5; the default umask
+        // 022 would give 0755).
         let opened = gate_within_10s(dir.path());
         assert!(matches!(opened, SignatureDbOpen::Opened(_)), "{opened:?}");
         assert!(sig.join("data.mdb").is_file());
+        assert_eq!(std::fs::metadata(&sig).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    /// Audit F-5: an engine without a data directory creates its missing
+    /// signature directory, and the parents, with mode 0700.
+    #[test]
+    fn missing_signature_directories_are_created_private() {
+        let base = tempfile::tempdir().unwrap();
+        let sig = base.path().join("a").join("signatures");
+        let opened = open_signature_db_without_data_dir(&sig).unwrap();
+        assert!(matches!(opened, SignatureDbOpen::Opened(_)), "{opened:?}");
+        for dir in [base.path().join("a"), sig] {
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{}",
+                dir.display()
+            );
+        }
     }
 
     /// f3-4: as root, a `data.mdb` with two links in a root-owned data
@@ -337,7 +398,7 @@ mod on_disk {
     /// used (the link count is checked for root only).
     #[test]
     fn root_trusted_dir_hardlinked_db_refused() {
-        let Some(dir) = trusted_tempdir() else {
+        let Some(dir) = trusted_tempdir_for("root_trusted_dir_hardlinked_db_refused") else {
             return;
         };
         let sig = dir.path().join("signatures");
@@ -392,7 +453,7 @@ mod on_disk {
         assert_eq!(listing(untrusted.path()), before, "the reload created something");
         assert_detects_eicar(&engine);
 
-        let Some(dir) = trusted_tempdir() else {
+        let Some(dir) = trusted_tempdir_for("reload_follows_the_rule") else {
             return;
         };
         let mut engine = engine_on(dir.path());
@@ -413,5 +474,63 @@ mod on_disk {
         engine.reload_signatures().unwrap();
         assert_eq!(engine.hash_db_state(), HashDbState::Used);
         let _ = Arc::clone(&engine.signatures);
+    }
+
+    const DATA_DIR_CHANGED: Option<SignatureDbDetail> = Some(("", SignatureDbProblem::DataDirChanged));
+
+    /// Audit F-1 (next to f3-6): a reload checks the data directory itself
+    /// again. Made writable by others, replaced by another directory at the
+    /// same path, or gone since the engine's decision: the database is not
+    /// opened, nothing is created, and the engine still scans; once the
+    /// directory is back the next reload uses the database again.
+    #[test]
+    fn reload_rechecks_the_data_directory() {
+        let Some(dir) = trusted_tempdir_for("reload_rechecks_the_data_directory") else {
+            return;
+        };
+        let d = dir.path().to_path_buf();
+        let mut engine = engine_on(&d);
+        assert_eq!(engine.hash_db_state(), HashDbState::Used);
+
+        // Writable by others.
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
+        engine.reload_signatures().unwrap();
+        assert_eq!(engine.hash_db_state(), DB_UNTRUSTED);
+        assert_eq!(engine.hash_db_detail(), DATA_DIR_CHANGED);
+        assert!(engine.signatures.as_database().is_none());
+        assert_detects_eicar(&engine);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        engine.reload_signatures().unwrap();
+        assert_eq!(engine.hash_db_state(), HashDbState::Used);
+
+        // Replaced: another directory, trusted on its own, at the same path.
+        let moved = d.with_extension("judged");
+        std::fs::rename(&d, &moved).unwrap();
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        engine.reload_signatures().unwrap();
+        assert_eq!(engine.hash_db_detail(), DATA_DIR_CHANGED);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "created in the replacement");
+        std::fs::remove_dir(&d).unwrap();
+
+        // Gone: nothing is recreated at the path.
+        engine.reload_signatures().unwrap();
+        assert_eq!(engine.hash_db_detail(), DATA_DIR_CHANGED);
+        assert!(!d.exists(), "the data directory was recreated");
+        assert_detects_eicar(&engine);
+
+        // Back: the judged directory itself passes again.
+        std::fs::rename(&moved, &d).unwrap();
+        engine.reload_signatures().unwrap();
+        assert_eq!(engine.hash_db_state(), HashDbState::Used);
+        assert!(engine.signatures.as_database().is_some());
+    }
+
+    #[test]
+    fn data_dir_changed_text_names_the_data_directory() {
+        assert_eq!(
+            describe_detail(("", SignatureDbProblem::DataDirChanged)),
+            "the data directory is gone, was replaced, or can now be changed by another user"
+        );
     }
 }

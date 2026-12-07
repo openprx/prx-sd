@@ -96,6 +96,12 @@ pub enum SignatureDbProblem {
     HardLinked,
     /// Windows: a reparse point (link or junction).
     ReparsePoint,
+    /// The data directory itself no longer passes the trust decision that
+    /// judged it: it is gone, was replaced by another directory, or it or a
+    /// directory above it can now be changed by another user (audit F-1; a
+    /// daemon reloads on a decision made at its start). Reported for the
+    /// entry `""`, but its text names the data directory.
+    DataDirChanged,
 }
 
 impl SignatureDbProblem {
@@ -111,9 +117,14 @@ impl SignatureDbProblem {
             Self::UntrustedMount => "is on a file system whose ownership is not trusted",
             Self::HardLinked => "has other hard links",
             Self::ReparsePoint => "is a reparse point",
+            Self::DataDirChanged => DATA_DIR_CHANGED,
         }
     }
 }
+
+/// The text of [`SignatureDbProblem::DataDirChanged`], which stands alone
+/// (it is about the data directory, not an entry of `signatures/`).
+const DATA_DIR_CHANGED: &str = "the data directory is gone, was replaced, or can now be changed by another user";
 
 impl fmt::Display for SignatureDbProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -129,9 +140,30 @@ impl fmt::Display for SignatureDbProblem {
 pub type SignatureDbDetail = (&'static str, SignatureDbProblem);
 
 /// `signatures/<entry> <problem>`, as the texts T3, S2 and D2 of design
-/// 16.7 name it.
+/// 16.7 name it; for [`SignatureDbProblem::DataDirChanged`] its own text.
 pub fn describe_detail((entry, problem): SignatureDbDetail) -> String {
-    format!("signatures/{entry} {problem}")
+    if problem == SignatureDbProblem::DataDirChanged {
+        DATA_DIR_CHANGED.to_string()
+    } else {
+        format!("signatures/{entry} {problem}")
+    }
+}
+
+/// An entry check that failed: the entry, its problem, and the owner
+/// (`st_uid`) of what failed when it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Failure {
+    detail: SignatureDbDetail,
+    owner: Option<u32>,
+}
+
+impl Failure {
+    const fn new(entry: &'static str, problem: SignatureDbProblem, owner: Option<u32>) -> Self {
+        Self {
+            detail: (entry, problem),
+            owner,
+        }
+    }
 }
 
 /// What [`open_signature_db`] decided.
@@ -144,6 +176,9 @@ pub enum SignatureDbOpen {
         /// For [`HashDbOffReason::DatabaseUntrusted`], the entry and its
         /// problem.
         detail: Option<SignatureDbDetail>,
+        /// For [`HashDbOffReason::DatabaseUntrusted`], the owner (`st_uid`)
+        /// of the entry that failed, when it was read (Unix).
+        owner: Option<u32>,
     },
 }
 
@@ -161,10 +196,11 @@ impl fmt::Debug for SignatureDbOpen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Opened(_) => f.write_str("Opened"),
-            Self::NotUsed { reason, detail } => f
+            Self::NotUsed { reason, detail, owner } => f
                 .debug_struct("NotUsed")
                 .field("reason", reason)
                 .field("detail", detail)
+                .field("owner", owner)
                 .finish(),
         }
     }
@@ -176,22 +212,29 @@ impl fmt::Debug for SignatureDbOpen {
 /// - not trusted: [`SignatureDbOpen::NotUsed`] with
 ///   [`HashDbOffReason::DataDirUntrusted`]; nothing below the directory is
 ///   opened, created or inspected;
-/// - trusted, and `signatures/`, `data.mdb` and `lock.mdb` pass the entry
-///   check: [`SignatureDatabase::open`] of `<trusted dir>/signatures` (a
-///   missing `signatures/` is created, as before);
-/// - trusted, and the entry check fails: `NotUsed` with
-///   [`HashDbOffReason::DatabaseUntrusted`] and the entry and problem;
+/// - trusted, and the data directory still passes the decision (audit
+///   F-1: it exists, is the directory that was judged, and it and its
+///   ancestors pass the rules of design 4.4 again), and `signatures/`,
+///   `data.mdb` and `lock.mdb` pass the entry check:
+///   [`SignatureDatabase::open`] of `<trusted dir>/signatures`. A missing
+///   `signatures/` is created first, mode `0700` whatever the umask (audit
+///   F-5);
+/// - trusted, and either check fails: `NotUsed` with
+///   [`HashDbOffReason::DatabaseUntrusted`] and the entry and problem
+///   ([`SignatureDbProblem::DataDirChanged`] for the data directory);
 ///   nothing is opened or created.
 ///
-/// An LMDB error, or an entry that cannot be inspected, is an error.
+/// The check runs at every call, so a reload on an old decision is checked
+/// again. An LMDB error, or an entry that cannot be inspected, is an error.
 pub fn open_signature_db(trust: &DataDirTrust) -> Result<SignatureDbOpen> {
     let Some(dir) = trust.trusted_dir() else {
         return Ok(SignatureDbOpen::NotUsed {
             reason: HashDbOffReason::DataDirUntrusted,
             detail: None,
+            owner: None,
         });
     };
-    open_checked(&dir.join("signatures"))
+    open_checked(&dir.join("signatures"), Some(trust))
 }
 
 /// The entry check, then the open, for the signature directory `sig_dir` of
@@ -199,18 +242,40 @@ pub fn open_signature_db(trust: &DataDirTrust) -> Result<SignatureDbOpen> {
 /// shipped binary builds its engines on a trust decision and goes through
 /// [`open_signature_db`]).
 pub(crate) fn open_signature_db_without_data_dir(sig_dir: &Path) -> Result<SignatureDbOpen> {
-    open_checked(sig_dir)
+    open_checked(sig_dir, None)
 }
 
-/// [`entry_check`] of `sig_dir`, then the open when it passes.
-fn open_checked(sig_dir: &Path) -> Result<SignatureDbOpen> {
-    if let Some(detail) = entry_check(sig_dir)? {
+/// [`entry_check`] of `sig_dir` (against the decision `judged` when there
+/// is one), then the open when it passes.
+fn open_checked(sig_dir: &Path, judged: Option<&DataDirTrust>) -> Result<SignatureDbOpen> {
+    if let Some(failure) = entry_check(sig_dir, judged)? {
         return Ok(SignatureDbOpen::NotUsed {
             reason: HashDbOffReason::DatabaseUntrusted,
-            detail: Some(detail),
+            detail: Some(failure.detail),
+            owner: failure.owner,
         });
     }
-    SignatureDatabase::open(sig_dir).map(SignatureDbOpen::Opened)
+    // Normally created by the entry check already; this covers the parents
+    // of an engine without a data directory. Mode 0700 whatever the umask
+    // (audit F-5); an existing directory is left as it is.
+    create_private_dir(sig_dir)?;
+    #[allow(clippy::disallowed_methods)] // the one gate (design 16.3): the checks above have passed
+    let db = SignatureDatabase::open(sig_dir)?;
+    Ok(SignatureDbOpen::Opened(db))
+}
+
+/// Create `dir` and its missing parents with mode `0700` (Unix; a umask can
+/// only take bits away, so never group or other write), or leave an
+/// existing one as it is.
+fn create_private_dir(dir: &Path) -> Result<()> {
+    use anyhow::Context as _;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(dir)
+        .with_context(|| format!("failed to create {}", dir.display()))
 }
 
 /// The LMDB files of a signature directory.
@@ -262,7 +327,7 @@ const fn db_file_problem(
 /// `data.mdb` and `lock.mdb` (when present) must pass [`db_file_problem`].
 /// `None` when everything present passes.
 #[cfg(unix)]
-fn entry_check(sig_dir: &Path) -> Result<Option<SignatureDbDetail>> {
+fn entry_check(sig_dir: &Path, judged: Option<&DataDirTrust>) -> Result<Option<Failure>> {
     use anyhow::Context as _;
     use prx_sd_safefs::fsat::{self, EntryKind, OpenError};
 
@@ -270,37 +335,64 @@ fn entry_check(sig_dir: &Path) -> Result<Option<SignatureDbDetail>> {
         anyhow::bail!("signature directory {} has no parent", sig_dir.display());
     };
     let euid = fsat::effective_uid();
-    let walked = fsat::walk(parent, euid)
-        .map_err(|e| anyhow::anyhow!("cannot check the signature directory {}: {e}", sig_dir.display()))?;
-    if !walked.missing.is_empty() {
+    let walked = match fsat::walk(parent, euid) {
+        Ok(walked) => walked,
+        // The judged directory can no longer be reached safely.
+        Err(_) if judged.is_some() => return Ok(Some(Failure::new("", SignatureDbProblem::DataDirChanged, None))),
+        Err(e) => anyhow::bail!("cannot check the signature directory {}: {e}", sig_dir.display()),
+    };
+    match judged {
+        Some(trust) => {
+            if let Some(failure) = data_dir_changed(&walked, trust, euid) {
+                return Ok(Some(failure));
+            }
+        }
         // Nothing exists to check: the open creates the directories.
-        return Ok(None);
+        None if !walked.missing.is_empty() => return Ok(None),
+        None => {}
     }
     let parent = walked.deepest;
     let inspect = |what: &str, e: std::io::Error| {
         anyhow::Error::new(e).context(format!("cannot inspect {what} of {}", sig_dir.display()))
     };
-    let Some(facts) = fsat::entry_facts(&parent, name).map_err(|e| inspect("the signature directory", e))? else {
-        return Ok(None);
+    let facts = match fsat::entry_facts(&parent, name).map_err(|e| inspect("the signature directory", e))? {
+        Some(facts) => facts,
+        // Created here, relative to the checked data directory, mode 0700
+        // whatever the umask (audit F-5); then checked like any other.
+        None if judged.is_some() => {
+            fsat::make_dir(&parent, name).map_err(|e| inspect("the new signature directory", e))?;
+            fsat::entry_facts(&parent, name)
+                .map_err(|e| inspect("the signature directory", e))?
+                .ok_or_else(|| anyhow::anyhow!("the new signature directory of {} vanished", sig_dir.display()))?
+        }
+        None => return Ok(None),
     };
     match facts.kind {
         EntryKind::Directory => {}
-        EntryKind::Symlink => return Ok(Some(("", SignatureDbProblem::Symlink))),
+        EntryKind::Symlink => return Ok(Some(Failure::new("", SignatureDbProblem::Symlink, Some(facts.uid)))),
         EntryKind::Missing | EntryKind::RegularFile | EntryKind::Other => {
-            return Ok(Some(("", SignatureDbProblem::NotADirectory)));
+            return Ok(Some(Failure::new(
+                "",
+                SignatureDbProblem::NotADirectory,
+                Some(facts.uid),
+            )));
         }
     }
     let sigs = match fsat::open_existing_dir(&parent, name, euid) {
         Ok(dir) => dir,
         // Replaced by a link or another type since the check above.
-        Err(OpenError::Changed) => return Ok(Some(("", SignatureDbProblem::Symlink))),
+        Err(OpenError::Changed) => return Ok(Some(Failure::new("", SignatureDbProblem::Symlink, None))),
         Err(OpenError::Io(e)) => return Err(inspect("the signature directory", e)),
     };
     if !sigs.mount_trusted() {
-        return Ok(Some(("", SignatureDbProblem::UntrustedMount)));
+        return Ok(Some(Failure::new(
+            "",
+            SignatureDbProblem::UntrustedMount,
+            Some(sigs.uid()),
+        )));
     }
     if let Some(problem) = ownership_problem(sigs.uid(), sigs.mode(), euid) {
-        return Ok(Some(("", problem)));
+        return Ok(Some(Failure::new("", problem, Some(sigs.uid()))));
     }
     for file in DB_FILES {
         let facts = fsat::entry_facts(&sigs, std::ffi::OsStr::new(file))
@@ -308,10 +400,38 @@ fn entry_check(sig_dir: &Path) -> Result<Option<SignatureDbDetail>> {
         if let Some(facts) = facts
             && let Some(problem) = db_file_problem(facts.kind, facts.uid, facts.mode, facts.nlink, euid)
         {
-            return Ok(Some((file, problem)));
+            return Ok(Some(Failure::new(file, problem, Some(facts.uid))));
         }
     }
     Ok(None)
+}
+
+/// Whether the data directory the walk reached no longer passes the
+/// decision `trust` (audit F-1): a part of it is missing (it is gone), it
+/// is another directory than the one judged (replaced), or it or a
+/// directory above it fails the rules of design 4.4 now
+/// ([`crate::datadir::data_dir_untrusted_reason`],
+/// [`crate::datadir::ancestor_trusted`], as `DataDirTrust::assess` applies
+/// them). The failure carries the data directory's owner when it was read.
+#[cfg(unix)]
+fn data_dir_changed(walked: &prx_sd_safefs::fsat::Walked, trust: &DataDirTrust, euid: u32) -> Option<Failure> {
+    use crate::datadir::{ancestor_trusted, data_dir_untrusted_reason};
+    let changed = |owner| Some(Failure::new("", SignatureDbProblem::DataDirChanged, owner));
+    if !walked.missing.is_empty() {
+        return changed(None);
+    }
+    let dir = walked.deepest.info();
+    let replaced = trust
+        .identity()
+        .is_some_and(|(dev, ino)| (dev, ino) != (dir.id.dev, dir.id.ino));
+    let ancestors_fail = walked
+        .chain
+        .split_last()
+        .is_some_and(|(_, ancestors)| ancestors.iter().any(|a| !ancestor_trusted(a.uid, a.mode, euid)));
+    if replaced || ancestors_fail || data_dir_untrusted_reason(dir.uid, dir.mode, dir.mount_trusted, euid).is_some() {
+        return changed(Some(dir.uid));
+    }
+    None
 }
 
 /// The entry check of design 16.4 (Windows): `signatures`, `data.mdb` and
@@ -319,7 +439,7 @@ fn entry_check(sig_dir: &Path) -> Result<Option<SignatureDbDetail>> {
 /// and the database files regular files. There is no owner or link-count
 /// rule (the profile-based trust of design 4.4).
 #[cfg(windows)]
-fn entry_check(sig_dir: &Path) -> Result<Option<SignatureDbDetail>> {
+fn entry_check(sig_dir: &Path, _judged: Option<&DataDirTrust>) -> Result<Option<Failure>> {
     use std::os::windows::fs::MetadataExt as _;
     /// `FILE_ATTRIBUTE_REPARSE_POINT`.
     const REPARSE_POINT: u32 = 0x0400;
@@ -336,18 +456,18 @@ fn entry_check(sig_dir: &Path) -> Result<Option<SignatureDbDetail>> {
         return Ok(None);
     };
     if meta.file_attributes() & REPARSE_POINT != 0 {
-        return Ok(Some(("", SignatureDbProblem::ReparsePoint)));
+        return Ok(Some(Failure::new("", SignatureDbProblem::ReparsePoint, None)));
     }
     if !meta.is_dir() {
-        return Ok(Some(("", SignatureDbProblem::NotADirectory)));
+        return Ok(Some(Failure::new("", SignatureDbProblem::NotADirectory, None)));
     }
     for file in DB_FILES {
         if let Some(meta) = facts(&sig_dir.join(file))? {
             if meta.file_attributes() & REPARSE_POINT != 0 {
-                return Ok(Some((file, SignatureDbProblem::ReparsePoint)));
+                return Ok(Some(Failure::new(file, SignatureDbProblem::ReparsePoint, None)));
             }
             if !meta.is_file() {
-                return Ok(Some((file, SignatureDbProblem::NotARegularFile)));
+                return Ok(Some(Failure::new(file, SignatureDbProblem::NotARegularFile, None)));
             }
         }
     }
@@ -357,7 +477,7 @@ fn entry_check(sig_dir: &Path) -> Result<Option<SignatureDbDetail>> {
 /// The entry check on platforms without the descriptor walk: no symbolic
 /// link, the right types.
 #[cfg(not(any(unix, windows)))]
-fn entry_check(sig_dir: &Path) -> Result<Option<SignatureDbDetail>> {
+fn entry_check(sig_dir: &Path, _judged: Option<&DataDirTrust>) -> Result<Option<Failure>> {
     let facts = |path: &Path| match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -367,18 +487,18 @@ fn entry_check(sig_dir: &Path) -> Result<Option<SignatureDbDetail>> {
         return Ok(None);
     };
     if meta.file_type().is_symlink() {
-        return Ok(Some(("", SignatureDbProblem::Symlink)));
+        return Ok(Some(Failure::new("", SignatureDbProblem::Symlink, None)));
     }
     if !meta.is_dir() {
-        return Ok(Some(("", SignatureDbProblem::NotADirectory)));
+        return Ok(Some(Failure::new("", SignatureDbProblem::NotADirectory, None)));
     }
     for file in DB_FILES {
         if let Some(meta) = facts(&sig_dir.join(file))? {
             if meta.file_type().is_symlink() {
-                return Ok(Some((file, SignatureDbProblem::Symlink)));
+                return Ok(Some(Failure::new(file, SignatureDbProblem::Symlink, None)));
             }
             if !meta.is_file() {
-                return Ok(Some((file, SignatureDbProblem::NotARegularFile)));
+                return Ok(Some(Failure::new(file, SignatureDbProblem::NotARegularFile, None)));
             }
         }
     }

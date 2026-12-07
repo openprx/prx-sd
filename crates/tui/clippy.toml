@@ -21,6 +21,9 @@ allow-dbg-in-tests = true
 disallowed-methods = [
     { path = "std::sync::Mutex::new", reason = "Use parking_lot::Mutex (sync) or tokio::sync::Mutex (async)" },
     { path = "std::sync::RwLock::new", reason = "Use parking_lot::RwLock (sync) or tokio::sync::RwLock (async)" },
+    # P008 design 16.3, as in the workspace clippy.toml: the signature database only through the gate.
+    { path = "prx_sd_signatures::database::SignatureDatabase::open", reason = "open the signature database only through prx_sd_core::open_signature_db", allow-invalid = true },
+    { path = "heed::EnvOpenOptions::open", reason = "LMDB environments are opened only behind prx_sd_core::open_signature_db", allow-invalid = true },
     # Type-boundary gate of the terminal UI (plan P002, batch 3b): text
     # reaches a widget only through `crates/tui/src/i18n/render.rs`, from
     # catalogue messages and sanitised text. The targeted `expect`s are in

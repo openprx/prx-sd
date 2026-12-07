@@ -96,6 +96,8 @@ impl Localize for Refusal {
             Self::ArchiveEntryLink => msg::errors_refusal_archive_entry_link(),
             Self::ArchiveTooLarge => msg::errors_refusal_archive_too_large(),
             Self::DataDirNotTrusted => msg::errors_refusal_data_dir_not_trusted(),
+            // Contract A33; the path the error carries names the entry.
+            Self::SignatureDbUntrusted { .. } => msg::errors_refusal_signature_db_untrusted(),
             _ => unknown("Refusal"),
         }
     }
@@ -392,6 +394,10 @@ mod tests {
             Refusal::ArchiveEntryLink,
             Refusal::ArchiveTooLarge,
             Refusal::DataDirNotTrusted,
+            Refusal::SignatureDbUntrusted {
+                cause: prx_sd_sdk::SignatureDbCause::WritableByOthers,
+                owner: Some(0),
+            },
         ] {
             add(format!("{v:?}"), v.msg());
         }
@@ -520,11 +526,11 @@ mod tests {
     #[test]
     fn every_sdk_value_has_a_message() {
         let values = every_value();
-        // The last two terms: `HealthWarning::SignatureDbUntrusted` and the
-        // two `HashDbOffReason` values (contract A33).
+        // The last three terms (contract A33): `HealthWarning::SignatureDbUntrusted`,
+        // the two `HashDbOffReason` values and `Refusal::SignatureDbUntrusted`.
         assert_eq!(
             values.len(),
-            14 + 8 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9 + 1 + 2
+            14 + 8 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9 + 1 + 2 + 1
         );
         // A reason's own message is its health line.
         for reason in ALL_REASONS {

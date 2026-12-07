@@ -267,11 +267,14 @@ fn fact_cause(euid: u32, fact: Fact) -> Option<(DataDirCause, u32)> {
 
 /// The refusal for an entry that fails the root rule.
 /// The refusal of a signature database the gate of P008 design 16.4 did not
-/// open (contract A33), for the data directory `data`: `detail` is the
-/// entry of `signatures/` that failed the entry check, `None` when the data
-/// directory is not trusted. A problem without a known owner reports
-/// `euid`, the only non-root owner the check accepts.
-fn gate_refusal(detail: Option<prx_sd_core::SignatureDbDetail>, data: &Path, euid: u32) -> SdkError {
+/// open, for a non-root caller and the data directory `data` (contract
+/// A33): [`Refusal::DataDirNotTrusted`] with the data directory when it is
+/// not trusted (`detail` `None`); otherwise
+/// [`Refusal::SignatureDbUntrusted`] with the entry that failed as the path
+/// (the data directory itself for a changed data directory) and its owner
+/// as the gate read it.
+fn gate_refusal(detail: Option<prx_sd_core::SignatureDbDetail>, owner: Option<u32>, data: &Path) -> SdkError {
+    use crate::error::SignatureDbCause as C;
     use prx_sd_core::SignatureDbProblem as P;
     let Some((entry, problem)) = detail else {
         return SdkError::Refused {
@@ -281,24 +284,26 @@ fn gate_refusal(detail: Option<prx_sd_core::SignatureDbDetail>, data: &Path, eui
         };
     };
     let signatures = data.join("signatures");
-    let path = if entry.is_empty() {
-        signatures
-    } else {
-        signatures.join(entry)
+    let path = match (problem, entry) {
+        (P::DataDirChanged, _) => data.to_path_buf(),
+        (_, "") => signatures,
+        (_, entry) => signatures.join(entry),
     };
-    let refused = |reason| SdkError::Refused {
-        reason,
+    let (cause, owner) = match problem {
+        P::Symlink | P::ReparsePoint => (C::Symlink, owner),
+        P::NotADirectory => (C::NotADirectory, owner),
+        P::ForeignOwner { owner } => (C::ForeignOwner, Some(owner)),
+        P::WritableByOthers => (C::WritableByOthers, owner),
+        P::UntrustedMount => (C::UntrustedMount, owner),
+        P::HardLinked => (C::HardLinked, owner),
+        P::DataDirChanged => (C::DataDirChanged, owner),
+        // `NotARegularFile`, and any problem added later.
+        _ => (C::NotARegularFile, owner),
+    };
+    SdkError::Refused {
+        reason: Refusal::SignatureDbUntrusted { cause, owner },
         path: Some(SdkPath::from(path.as_path())),
         detail: None,
-    };
-    match problem {
-        P::Symlink | P::ReparsePoint => refused(Refusal::Symlink),
-        P::ForeignOwner { owner } => untrusted(DataDirCause::ForeignOwner, owner, &path),
-        P::WritableByOthers => untrusted(DataDirCause::WritableByOthers, euid, &path),
-        P::UntrustedMount => untrusted(DataDirCause::UntrustedMount, euid, &path),
-        P::HardLinked => untrusted(DataDirCause::HardLinked, euid, &path),
-        // `NotADirectory`, `NotARegularFile`, and any problem added later.
-        _ => refused(Refusal::NotARegularFile),
     }
 }
 
@@ -959,12 +964,16 @@ impl Staging {
             )
         };
         if self.guard_euid == 0 {
-            return SignatureDatabase::open(path).map_err(|e| open_error(&e));
+            // Root: A28's checks (`verify_database_dir`) are the gate here,
+            // as P008 design 16.4 allows.
+            #[allow(clippy::disallowed_methods)]
+            let db = SignatureDatabase::open(path).map_err(|e| open_error(&e));
+            return db;
         }
         let trust = DataDirTrust::assess(&self.physical);
         match prx_sd_core::open_signature_db(&trust).map_err(|e| open_error(&e))? {
             SignatureDbOpen::Opened(db) => Ok(db),
-            SignatureDbOpen::NotUsed { detail, .. } => Err(gate_refusal(detail, &self.physical, self.guard_euid)),
+            SignatureDbOpen::NotUsed { detail, owner, .. } => Err(gate_refusal(detail, owner, &self.physical)),
         }
     }
 
@@ -1136,48 +1145,61 @@ impl Staging {
 mod tests {
     use super::*;
 
-    /// Contract A33: the refusals of the gate for a non-root install.
+    /// Contract A33: the refusals of the gate for a non-root install name
+    /// the entry and the owner the gate read, never the caller's uid, and
+    /// do not use root's A28 refusal.
     #[test]
     fn gate_refusal_names_the_entry_and_its_problem() {
+        use crate::error::SignatureDbCause as C;
         use prx_sd_core::SignatureDbProblem as P;
         let data = Path::new("/home/u/.prx-sd");
         let reason_path = |e: SdkError| match e {
             SdkError::Refused { reason, path, .. } => (reason, path.map(|p| p.as_path().to_path_buf())),
             other => panic!("unexpected {other:?}"),
         };
+        let untrusted = |cause, owner| Refusal::SignatureDbUntrusted { cause, owner };
         assert_eq!(
-            reason_path(gate_refusal(None, data, 501)),
+            reason_path(gate_refusal(None, None, data)),
             (Refusal::DataDirNotTrusted, Some(data.to_path_buf()))
         );
         assert_eq!(
-            reason_path(gate_refusal(Some(("", P::Symlink)), data, 501)),
-            (Refusal::Symlink, Some(data.join("signatures")))
+            reason_path(gate_refusal(Some(("", P::Symlink)), Some(501), data)),
+            (untrusted(C::Symlink, Some(501)), Some(data.join("signatures")))
+        );
+        // A plain file where `signatures/` belongs.
+        assert_eq!(
+            reason_path(gate_refusal(Some(("", P::NotADirectory)), Some(501), data)),
+            (untrusted(C::NotADirectory, Some(501)), Some(data.join("signatures")))
         );
         assert_eq!(
-            reason_path(gate_refusal(Some(("lock.mdb", P::NotARegularFile)), data, 501)),
-            (Refusal::NotARegularFile, Some(data.join("signatures/lock.mdb")))
+            reason_path(gate_refusal(Some(("lock.mdb", P::NotARegularFile)), Some(501), data)),
+            (
+                untrusted(C::NotARegularFile, Some(501)),
+                Some(data.join("signatures/lock.mdb"))
+            )
         );
         assert_eq!(
             reason_path(gate_refusal(
                 Some(("data.mdb", P::ForeignOwner { owner: 7 })),
-                data,
-                501
+                Some(7),
+                data
             )),
             (
-                Refusal::UntrustedDataDir {
-                    cause: DataDirCause::ForeignOwner,
-                    owner: 7
-                },
+                untrusted(C::ForeignOwner, Some(7)),
                 Some(data.join("signatures/data.mdb"))
             )
         );
+        // A root-owned `signatures/` writable by others is reported as root's.
         assert_eq!(
-            reason_path(gate_refusal(Some(("", P::WritableByOthers)), data, 501)).0,
-            Refusal::UntrustedDataDir {
-                cause: DataDirCause::WritableByOthers,
-                owner: 501
-            }
+            reason_path(gate_refusal(Some(("", P::WritableByOthers)), Some(0), data)),
+            (untrusted(C::WritableByOthers, Some(0)), Some(data.join("signatures")))
         );
+        assert_eq!(
+            reason_path(gate_refusal(Some(("", P::DataDirChanged)), None, data)),
+            (untrusted(C::DataDirChanged, None), Some(data.to_path_buf()))
+        );
+        let text = gate_refusal(Some(("", P::WritableByOthers)), Some(0), data).to_string();
+        assert!(!text.contains("running as root"), "{text}");
     }
 
     /// The second root check, on the descriptor `Staging::create` holds:

@@ -34,7 +34,7 @@ pub use adblock::{
 };
 pub use error::{
     Confirmation, DataDirCause, DirConfirmation, ErrorCode, ErrorDto, Operation, OwnerChangeConfirmation,
-    OwnerChangeReason, Refusal, RefusalDetail, SdkError, SymlinkReason,
+    OwnerChangeReason, Refusal, RefusalDetail, SdkError, SignatureDbCause, SymlinkReason,
 };
 pub use job::{CancelToken, EVENT_CAPACITY, Job, JobId, JobKind};
 pub use path::SdkPath;

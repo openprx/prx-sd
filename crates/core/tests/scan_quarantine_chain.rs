@@ -5,7 +5,8 @@
 //!   2. Passing the result to the quarantine vault.
 //!   3. Verifying the original file is removed.
 //!   4. Restoring the file and confirming content integrity.
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

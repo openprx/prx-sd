@@ -43,6 +43,7 @@ impl SignatureDatabase {
     ///
     /// Configures LMDB with a 1 GB map size and up to 10 named databases.
     #[instrument(skip_all, fields(path = %path.display()))]
+    #[allow(clippy::disallowed_methods)] // the LMDB primitive itself; callers go through prx_sd_core's gate
     pub fn open(path: &Path) -> Result<Self> {
         std::fs::create_dir_all(path)
             .with_context(|| format!("failed to create database directory: {}", path.display()))?;
@@ -244,6 +245,8 @@ impl SignatureDatabase {
 }
 
 #[cfg(test)]
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

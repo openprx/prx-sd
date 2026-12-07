@@ -4,7 +4,8 @@
 //! multi-engine cascade precedence (Hash > YARA > Heuristic),
 //! heuristic-only zero-day lifecycle.
 //! Based on MITRE ATT&CK T1014/T1496/T1546.006/T1543.004.
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

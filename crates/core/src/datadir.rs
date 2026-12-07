@@ -79,6 +79,17 @@ pub struct DataDirTrust {
     reason: Option<UntrustedReason>,
     /// Owner of the directory (Unix), from the opened descriptor.
     owner: Option<u32>,
+    /// Device and inode of the judged directory (Unix), from the opened
+    /// descriptor, so that a later open can tell a replaced directory
+    /// (P008 batch 2b-F3 audit F-1).
+    identity: Option<(u64, u64)>,
+}
+
+/// What [`assess_canonical`] learns about a trusted directory.
+#[derive(Debug, Clone, Copy, Default)]
+struct Judged {
+    owner: Option<u32>,
+    identity: Option<(u64, u64)>,
 }
 
 /// Whether an ancestor of the data directory with this owner and mode is
@@ -121,15 +132,16 @@ impl DataDirTrust {
                 (Some(canonical), verdict)
             },
         );
-        let (reason, owner) = match verdict {
-            Ok(owner) => (None, owner),
-            Err(reason) => (Some(reason), None),
+        let (reason, judged) = match verdict {
+            Ok(judged) => (None, judged),
+            Err(reason) => (Some(reason), Judged::default()),
         };
         Self {
             given: dir.to_path_buf(),
             canonical,
             reason,
-            owner,
+            owner: judged.owner,
+            identity: judged.identity,
         }
     }
 
@@ -184,6 +196,12 @@ impl DataDirTrust {
     /// not trusted.
     pub const fn owner(&self) -> Option<u32> {
         self.owner
+    }
+
+    /// Device and inode of a trusted directory as the decision found it
+    /// (Unix); `None` elsewhere or when not trusted.
+    pub const fn identity(&self) -> Option<(u64, u64)> {
+        self.identity
     }
 
     /// The text of `<data_dir>/config.json` for scan configuration, read
@@ -379,9 +397,9 @@ pub fn untrusted_data_dir_message(dir: &Path) -> String {
     )
 }
 
-/// Trust of a canonical directory: `Ok(owner)` when trusted.
+/// Trust of a canonical directory: its owner and identity when trusted.
 #[cfg(unix)]
-fn assess_canonical(canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
+fn assess_canonical(canonical: &Path) -> Result<Judged, UntrustedReason> {
     use prx_sd_safefs::fsat;
 
     let euid = fsat::effective_uid();
@@ -398,12 +416,15 @@ fn assess_canonical(canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
     {
         return Err(UntrustedReason::UntrustedAncestor);
     }
-    Ok(Some(dir.uid))
+    Ok(Judged {
+        owner: Some(dir.uid),
+        identity: Some((dir.id.dev, dir.id.ino)),
+    })
 }
 
-/// Trust of a canonical directory: `Ok(None)` when trusted.
+/// Trust of a canonical directory: no owner or identity when trusted.
 #[cfg(windows)]
-fn assess_canonical(canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
+fn assess_canonical(canonical: &Path) -> Result<Judged, UntrustedReason> {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -415,7 +436,7 @@ fn assess_canonical(canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
         .and_then(|p| std::fs::canonicalize(p).ok())
         .ok_or(UntrustedReason::OutsideProfile)?;
     if within_case_insensitive(canonical, &profile) {
-        Ok(None)
+        Ok(Judged::default())
     } else {
         Err(UntrustedReason::OutsideProfile)
     }
@@ -424,7 +445,7 @@ fn assess_canonical(canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
 /// Trust of a canonical directory on platforms without either check: never
 /// trusted (fail closed).
 #[cfg(not(any(unix, windows)))]
-fn assess_canonical(_canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
+fn assess_canonical(_canonical: &Path) -> Result<Judged, UntrustedReason> {
     Err(UntrustedReason::Unavailable)
 }
 

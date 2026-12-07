@@ -71,7 +71,7 @@ fn load_hashes(
     let state = opened.state();
     Ok(match opened {
         SignatureDbOpen::Opened(db) => (HashSignatures::from_database(db), state, None),
-        SignatureDbOpen::NotUsed { reason, detail } => {
+        SignatureDbOpen::NotUsed { reason, detail, .. } => {
             // The front ends say it (notes T1 to T3, daemon lines D1 and D2).
             tracing::debug!(
                 ?reason,
@@ -316,6 +316,8 @@ impl ScanEngine {
 }
 
 #[cfg(test)]
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#[allow(clippy::disallowed_methods)]
 #[allow(clippy::indexing_slicing, clippy::expect_used)]
 mod tests {
     use super::*;
