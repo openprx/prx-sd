@@ -59,7 +59,7 @@ const fn shape(op: u8) -> Option<(Arg, u8)> {
         // Protocol 4.
         0x8c => (Arg::Len1, 4),
         0x8d | 0x8e => (Arg::Len8, 4),
-        0x8f | 0x90 | 0x91 | 0x92 | 0x93 | 0x94 => (Arg::None, 4),
+        0x8f..=0x94 => (Arg::None, 4),
         0x95 => (Arg::Fixed(8), 4),
         // Protocol 5.
         0x96 => (Arg::Len8, 5),
@@ -168,7 +168,9 @@ pub fn decode_run(window: &[u8]) -> OpcodeRun {
     }
 }
 
-/// `80 02`..`80 05` followed by at least `min_ops` valid opcodes with in-bounds
+/// Whether `window` starts with a pickle head.
+///
+/// A head is `80 02`..`80 05` followed by at least `min_ops` valid opcodes with in-bounds
 /// arguments inside `window` (design 6.2.1 item 1 uses 3 within 64 bytes: a
 /// bare `80 0n` occurs in float data about once in 16,000 extents).
 pub fn is_framed_pickle_head(window: &[u8], min_ops: usize) -> bool {
@@ -178,7 +180,9 @@ pub fn is_framed_pickle_head(window: &[u8], min_ops: usize) -> bool {
     }
 }
 
-/// `80 02`..`80 05` whose decoding stops at a length-prefixed argument that
+/// Where a long first argument of a pickle head ends.
+///
+/// Applies to `80 02`..`80 05` whose decoding stops at a length-prefixed argument that
 /// runs past `window` (for example `SHORT_BINUNICODE` of 255 bytes as the
 /// first opcode, audit F-8): the offset from the window start at which that
 /// argument would end. Every opcode before it must be valid. The caller

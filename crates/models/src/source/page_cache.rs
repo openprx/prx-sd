@@ -96,17 +96,13 @@ impl<'a> PageCache<'a> {
             data,
             last_use: tick,
         };
-        match slot {
-            Some(lru) => {
-                let p = self.pages.get_mut(lru).ok_or_else(short_read)?;
-                *p = page;
-                Ok(lru)
-            }
-            None => {
-                self.pages.push(page);
-                Ok(self.pages.len().saturating_sub(1))
-            }
-        }
+        let Some(lru) = slot else {
+            self.pages.push(page);
+            return Ok(self.pages.len().saturating_sub(1));
+        };
+        let p = self.pages.get_mut(lru).ok_or_else(short_read)?;
+        *p = page;
+        Ok(lru)
     }
 
     /// Reads exactly `buf.len()` bytes at `offset`, or fails (`Io("short read")`

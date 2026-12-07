@@ -111,7 +111,7 @@ fn zip_layouts() {
     assert_eq!(whole(&npz, None).best(), Some(ModelFormat::Npz));
     let plain = ZipBuilder::new().stored("docs/readme.txt", b"x").build();
     let id = whole(&plain, None);
-    assert!(id.candidates.is_empty());
+    assert_eq!(id.candidates, Vec::<Candidate>::new());
     assert_eq!(id.families, vec![Family::Zip]);
 }
 
@@ -194,7 +194,7 @@ fn safetensors_length_plus_brace_rule() {
         .find(|c| c.format == ModelFormat::Safetensors)
         .unwrap();
     assert_eq!(c.strength, Strength::Name);
-    assert!(id.families.is_empty());
+    assert_eq!(id.families, Vec::<Family>::new());
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn pickles_framed_unframed_and_legacy() {
     assert_eq!(id.candidates.first().unwrap().strength, Strength::Magic);
     // Protocol 0 needs a pickle name suffix.
     let p0 = b"(lp0\nI1\na.";
-    assert!(whole(p0, None).candidates.is_empty());
+    assert_eq!(whole(p0, None).candidates, Vec::<Candidate>::new());
     let id = whole(p0, Some("weights.pkl"));
     let first = *id.candidates.first().unwrap();
     assert_eq!((first.format, first.strength), (ModelFormat::Pickle, Strength::Magic));
@@ -246,7 +246,7 @@ fn npy_hdf5_tar_sevenzip() {
     let sz = b"7z\xbc\xaf\x27\x1c\x00\x04";
     assert_eq!(whole(sz, Some("model.pt")).best(), Some(ModelFormat::SevenZipTorch));
     let id = whole(sz, Some("backup.7z"));
-    assert!(id.candidates.is_empty());
+    assert_eq!(id.candidates, Vec::<Candidate>::new());
     assert_eq!(id.families, vec![Family::SevenZip]);
 }
 
@@ -295,7 +295,7 @@ fn name_only_candidates_rank_last() {
         whole(b"{}", Some("my.chat_template.v2.jinja")).best(),
         Some(ModelFormat::ChatTemplate)
     );
-    assert!(whole(b"{}", Some("index.jinja")).candidates.is_empty());
+    assert_eq!(whole(b"{}", Some("index.jinja")).candidates, Vec::<Candidate>::new());
     assert_eq!(
         whole(b"{}", Some("model.safetensors.index.json")).best(),
         Some(ModelFormat::SafetensorsIndex)
@@ -308,7 +308,10 @@ fn hydra_onnx_tf_and_oci_probes() {
         whole(b"model:\n  _target_: x.y\n", Some("conf.yaml")).best(),
         Some(ModelFormat::HydraYaml)
     );
-    assert!(whole(b"model:\n  name: x\n", Some("conf.yaml")).candidates.is_empty());
+    assert_eq!(
+        whole(b"model:\n  name: x\n", Some("conf.yaml")).candidates,
+        Vec::<Candidate>::new()
+    );
     // ModelProto: ir_version 8, then producer_name (field 2, length-delimited).
     let onnx = b"\x08\x08\x12\x07pytorch";
     assert_eq!(
@@ -343,7 +346,7 @@ fn empty_and_truncated_inputs_are_handled() {
     assert!(id.candidates.is_empty() && id.families.is_empty());
     // A prefix longer than the declared size is cut to the size.
     let id = identify(&gguf_header(), 3, None);
-    assert!(id.candidates.is_empty());
+    assert_eq!(id.candidates, Vec::<Candidate>::new());
     let id = identify_with_tail(b"PK\x05\x06", b"PK\x05\x06\0\0", 4, None);
     assert!(!id.polyglot);
 }

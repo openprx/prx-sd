@@ -25,8 +25,9 @@ use super::head::{HEAD_LEN, HeadMagic, HeadVerdict, PE_SIGNATURE, classify_head}
 use std::collections::BTreeMap;
 
 use super::zip_tail::{
-    CANDIDATE_CAP, CANDIDATE_RESERVE_BYTES, CENTRAL_DIR_CAP, EndRecord, HEADER_CAP, RangeReader, RecordKind, ScanStop,
-    TAIL_LEN, WalkStop, counts_agree, end_records, local_ranges, lookup_offsets, readings, rebase, walk_by_signature,
+    CANDIDATE_CAP, CANDIDATE_RESERVE_BYTES, CENTRAL_DIR_CAP, EndRecord, HEADER_CAP, RangeReader, Reading, RecordKind,
+    ScanStop, TAIL_LEN, WalkStop, counts_agree, end_records, local_ranges, lookup_offsets, readings, rebase,
+    walk_by_signature,
 };
 use crate::budget::{Budget, Limit};
 use crate::source::{ModelSource, SourceError};
@@ -39,8 +40,9 @@ const CHECK_EVERY: usize = 1024;
 /// Memory reserved per header position remembered for the own directory.
 const OWN_ENTRY_RESERVE_BYTES: u64 = 64;
 
-/// The directory a `ModelZip` provider (`model-container`) parsed itself,
-/// identified by its end record's position and its directory start (MF1-A),
+/// The directory a `ModelZip` provider (`model-container`) parsed itself.
+///
+/// It is identified by its end record's position and its directory start (MF1-A),
 /// never by the record's `cd_offset`. Only its entries are exempt: the check
 /// walks it by signature and holds it to its record's count and size like
 /// every other reading (audit R2-F1), so the exemption does not rest on
@@ -143,7 +145,9 @@ impl Merged {
     }
 }
 
-/// Runs the head and tail checks of design 6.2.1 over `excluded` (file
+/// Runs the head and tail checks of design 6.2.1.
+///
+/// They run over `excluded` (file
 /// offset and length of every excluded extent: tensor extents, the
 /// safetensors data area and each tensor in it, storage-member data, ONNX
 /// `raw_data` payloads, `Npy` data). `own` is the directory a `ModelZip`
@@ -377,24 +381,32 @@ fn tail_pass(
     };
 
     // The own reading first: the subset rule needs its header positions.
-    let mut own_reading: Option<(u64, RecordKind, u64)> = None;
-    let mut _own_reservation = None;
+    let mut own_target: Option<(EndRecord, Reading)> = None;
     if let Some(own) = own {
         'find: for rec in records.iter().filter(|r| r.pos == own.end_record) {
             for reading in readings(&mut pass.reader, rec)? {
-                if reading.start != own.cd_start {
-                    continue;
+                if reading.start == own.cd_start {
+                    own_target = Some((*rec, reading));
+                    break 'find;
                 }
-                let expected = (rec.cd_size / 46).saturating_add(1).min(HEADER_CAP);
-                _own_reservation = Some(budget.alloc(expected.saturating_mul(OWN_ENTRY_RESERVE_BYTES))?);
-                if let Some(why) = pass.walk_own(rec, reading.start, reading.base)? {
-                    return Ok(ExcludedCheck::NotInert(why));
-                }
-                own_reading = Some((rec.pos, rec.kind, reading.start));
-                break 'find;
             }
         }
     }
+    // Memory for the own header positions, held until the pass ends.
+    let own_bytes = own_target.map_or(0, |(rec, _)| {
+        (rec.cd_size / 46)
+            .saturating_add(1)
+            .min(HEADER_CAP)
+            .saturating_mul(OWN_ENTRY_RESERVE_BYTES)
+    });
+    let _own_reservation = budget.alloc(own_bytes)?;
+    if let Some((rec, reading)) = own_target
+        && let Some(why) = pass.walk_own(&rec, reading.start, reading.base)?
+    {
+        return Ok(ExcludedCheck::NotInert(why));
+    }
+    let own_reading: Option<(u64, RecordKind, u64)> =
+        own_target.map(|(rec, reading)| (rec.pos, rec.kind, reading.start));
 
     // Readings with the same (start, delta) are walked and charged once.
     let mut done: BTreeMap<(u64, i128), Walked> = BTreeMap::new();

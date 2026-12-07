@@ -152,6 +152,11 @@ const PICKLE_SUFFIXES: [&str; 10] = [
 ];
 const TORCH_SUFFIXES: [&str; 4] = [".pt", ".pth", ".ckpt", ".bin"];
 
+/// Whether `name` ends with one of `suffixes`.
+///
+/// Every caller passes the name from [`base_name`], already lower-cased, so
+/// the comparison is case-insensitive for ASCII; non-ASCII letters are left
+/// as they are.
 fn has_suffix(name: &str, suffixes: &[&str]) -> bool {
     suffixes.iter().any(|s| name.ends_with(s))
 }
@@ -286,8 +291,7 @@ fn start_checks(id: &mut Identification, prefix: &[u8], size: u64, name: Option<
             );
         }
         // Legacy GGML magics as llama.cpp writes them (little-endian u32 'ggml', 'ggmf', 'ggjt', 'ggla', 'ggsn').
-        [b'l', b'm', b'g', b'g', ..]
-        | [b'f', b'm', b'g', b'g', ..]
+        [b'l' | b'f', b'm', b'g', b'g', ..]
         | [b't', b'j', b'g', b'g', ..]
         | [b'a', b'l', b'g', b'g', ..]
         | [b'n', b's', b'g', b'g', ..] => {
@@ -470,7 +474,7 @@ fn name_checks(id: &mut Identification, prefix: &[u8], name: &str) {
     if has_suffix(name, &PICKLE_SUFFIXES) {
         id.add(ModelFormat::Pickle, Strength::Name, Anchor::Name, 0);
     }
-    if name.ends_with(".onnx") {
+    if has_suffix(name, &[".onnx"]) {
         let strength = if onnx_probe(prefix) {
             Strength::Structure
         } else {
@@ -478,7 +482,7 @@ fn name_checks(id: &mut Identification, prefix: &[u8], name: &str) {
         };
         id.add(ModelFormat::Onnx, strength, Anchor::Name, 0);
     }
-    if name == "saved_model.pb" || name == "keras_metadata.pb" || name.ends_with(".meta") {
+    if name == "saved_model.pb" || name == "keras_metadata.pb" || has_suffix(name, &[".meta"]) {
         let strength = if prefix.first().is_some_and(|&b| is_proto_key(b)) {
             Strength::Structure
         } else {
@@ -486,7 +490,7 @@ fn name_checks(id: &mut Identification, prefix: &[u8], name: &str) {
         };
         id.add(ModelFormat::TfSavedModel, strength, Anchor::Name, 0);
     }
-    if name == "chat_template.json" || (name.contains("chat_template") && name.ends_with(".jinja")) {
+    if name == "chat_template.json" || (name.contains("chat_template") && has_suffix(name, &[".jinja"])) {
         id.add(ModelFormat::ChatTemplate, Strength::Name, Anchor::Name, 0);
     }
     if matches!(
@@ -498,7 +502,7 @@ fn name_checks(id: &mut Identification, prefix: &[u8], name: &str) {
     if matches!(name, "config.json" | "generation_config.json" | "adapter_config.json") {
         id.add(ModelFormat::HfConfig, Strength::Name, Anchor::Name, 0);
     }
-    if (name.ends_with(".yaml") || name.ends_with(".yml")) && prefix.windows(8).any(|w| w == b"_target_") {
+    if has_suffix(name, &[".yaml", ".yml"]) && prefix.windows(8).any(|w| w == b"_target_") {
         id.add(ModelFormat::HydraYaml, Strength::Structure, Anchor::Name, 0);
     }
     if name == "oci-layout" {
@@ -511,8 +515,10 @@ fn name_checks(id: &mut Identification, prefix: &[u8], name: &str) {
     }
 }
 
-/// Identifies `prefix` (the first min(size, 64 KiB) bytes) of an object of
-/// `size` bytes named `name` (a sanitised base name, or `None`). When the
+/// Identifies an object from its prefix, size and name.
+///
+/// `prefix` is the first min(size, 64 KiB) bytes of an object of `size`
+/// bytes named `name` (a sanitised base name, or `None`). When the
 /// prefix holds the whole object, archives located from its end are found too.
 pub fn identify(prefix: &[u8], size: u64, name: Option<&str>) -> Identification {
     let whole = u64::try_from(prefix.len()).is_ok_and(|n| n >= size);

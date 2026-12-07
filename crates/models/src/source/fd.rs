@@ -35,7 +35,9 @@ impl OpenStamp {
     }
 }
 
-/// An open regular file. Reads never go past the size recorded at open, and
+/// An open regular file.
+///
+/// Reads never go past the size recorded at open, and
 /// [`FdSource::verify_unchanged`] tells the caller whether the file changed
 /// while it was analysed (callers then report the analysis as incomplete).
 #[derive(Debug)]
@@ -48,9 +50,9 @@ pub struct FdSource {
 
 impl FdSource {
     /// Takes an open descriptor; `fstat`: regular file; records the stamp.
-    pub fn new(file: File, display: String, budget: Arc<Budget>) -> Result<Self, SourceError> {
+    pub fn new(file: File, display: &str, budget: Arc<Budget>) -> Result<Self, SourceError> {
         let opened = OpenStamp::of(&file)?;
-        let display = sanitise(&display, LengthCap::Bytes(IDENTITY_LABEL_MAX));
+        let display = sanitise(display, LengthCap::Bytes(IDENTITY_LABEL_MAX));
         // Without a stamp there is no file index: a weak identity, never
         // (0, 0) shared by every file (audit F-3 (b)).
         let size = opened.size;
@@ -165,7 +167,7 @@ mod tests {
     fn fd_source_reads_within_stamp_size_and_charges_budget() {
         let (_dir, path) = temp_file(b"GGUF\x03\x00\x00\x00rest");
         let b = budget(0);
-        let src = FdSource::new(File::open(&path).unwrap(), "model.bin".into(), Arc::clone(&b)).unwrap();
+        let src = FdSource::new(File::open(&path).unwrap(), "model.bin", Arc::clone(&b)).unwrap();
         assert_eq!(src.len(), 12);
         let mut buf = [0u8; 8];
         src.read_exact_at(0, &mut buf).unwrap();
@@ -211,7 +213,7 @@ mod tests {
     #[test]
     fn fd_source_input_cap_refuses_read() {
         let (_dir, path) = temp_file(&[0u8; 64]);
-        let src = FdSource::new(File::open(&path).unwrap(), "m".into(), budget(16)).unwrap();
+        let src = FdSource::new(File::open(&path).unwrap(), "m", budget(16)).unwrap();
         let mut buf = [0u8; 32];
         assert_eq!(
             src.read_at(0, &mut buf).unwrap_err(),
@@ -222,7 +224,7 @@ mod tests {
     #[test]
     fn fd_source_rejects_changed_stamp() {
         let (_dir, path) = temp_file(b"0123456789");
-        let src = FdSource::new(File::open(&path).unwrap(), "m".into(), budget(0)).unwrap();
+        let src = FdSource::new(File::open(&path).unwrap(), "m", budget(0)).unwrap();
         src.verify_unchanged().unwrap();
         // Rewrite in place with a different size: size and change time move.
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -238,7 +240,7 @@ mod tests {
     #[test]
     fn fd_source_shrunk_file_is_changed_not_short() {
         let (_dir, path) = temp_file(b"0123456789");
-        let src = FdSource::new(File::open(&path).unwrap(), "m".into(), budget(0)).unwrap();
+        let src = FdSource::new(File::open(&path).unwrap(), "m", budget(0)).unwrap();
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)

@@ -363,7 +363,7 @@ fn end_record_scan_budget_refusal_makes_view_partial() {
     }));
     assert_eq!(run(file, &ext, &b), ExcludedCheck::Inert);
     assert!(
-        calls.load(Ordering::Relaxed) >= 1 + 17,
+        calls.load(Ordering::Relaxed) >= 18, // one in the head pass, 17 in the tail scan
         "{}",
         calls.load(Ordering::Relaxed)
     );
