@@ -577,7 +577,10 @@ mod tests {
              not used. This scan uses only the built-in rules and hashes, and results are reported, never acted on.",
             untrusted_reason(&untrusted)
         );
-        assert_eq!(hash_db_notes(off, None, Some(&untrusted), 501), [t1.clone()]);
+        assert_eq!(
+            hash_db_notes(off, None, Some(&untrusted), 501),
+            std::slice::from_ref(&t1)
+        );
         let root = hash_db_notes(off, None, Some(&untrusted), 0);
         assert_eq!(root.len(), 2);
         assert_eq!(root[0], t1);
@@ -604,7 +607,10 @@ mod tests {
                 )]
             );
         }
-        assert!(hash_db_notes(HashDbState::Used, None, Some(&untrusted), 0).is_empty());
+        assert_eq!(
+            hash_db_notes(HashDbState::Used, None, Some(&untrusted), 0),
+            Vec::<String>::new()
+        );
 
         assert_eq!(
             signature_db_refusal(&untrusted, "import", detail),

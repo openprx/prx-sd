@@ -498,19 +498,27 @@ async fn unreadable_file_is_reported_as_file_error() {
 
 #[tokio::test]
 async fn engine_load_failure_fails_the_job() {
-    let (_tmp, sdk, target) = fixture(None);
-    write(&target.join("x.txt"), b"x");
     // A missing yara/ is no longer an error (P008 batch 2 design 5.2): the
     // built-in rules compile from the binary. A signature database that
     // passes the entry check of design 16.4 but that LMDB cannot open still
     // fails the engine build: here `data.mdb` is a regular file of the
     // caller's that holds no LMDB header.
-    let signatures = sdk.data_paths().signatures.as_path().to_path_buf();
-    if signatures.exists() {
-        fs::remove_dir_all(&signatures).unwrap();
-    }
-    fs::create_dir(&signatures).unwrap();
-    write(&signatures.join("data.mdb"), &[0xAB; 16 * 1024]);
+    //
+    // Not built on `fixture`: heed keeps every environment it opened in a
+    // process-wide table, keyed by path, until the process exits, and hands
+    // the cached one to a later open of the same path without reading the
+    // files. A database the fixture opened would therefore still "open"
+    // after its files were replaced. Nothing in this process opens this
+    // directory before the engine does.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let data_dir = root.join("data");
+    fs::create_dir_all(data_dir.join("yara")).unwrap();
+    write(&data_dir.join("signatures").join("data.mdb"), &[0xAB; 16 * 1024]);
+    let target = root.join("target");
+    write(&target.join("x.txt"), b"x");
+    let sdk = Sdk::open(SdkOptions::new(data_dir)).unwrap();
+
     let mut job = sdk.start_scan(request(&[&target])).unwrap();
     assert!(tokio::time::timeout(LIMIT, job.next_event()).await.unwrap().is_none());
     let err = job.wait().await.unwrap_err();
