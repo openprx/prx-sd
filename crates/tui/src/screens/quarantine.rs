@@ -1723,53 +1723,22 @@ pub mod tests {
         assert_eq!(backslash_then_esc, "Restored to a\\\\\\x1b[31m");
         let backslash_then_rlo = catalog.plain(Locale::En, &m(&SafeText::new("\\\u{202e}")));
         assert_ne!(backslash_then_rlo, literal_u);
-        // The output reads back to the input: a pair is one backslash, a
-        // single backslash starts a real escape.
-        let read_back = |plain: &str| -> Vec<String> {
-            let mut out = Vec::new();
-            let chars: Vec<char> = plain.chars().collect();
-            let mut at = 0;
-            while at < chars.len() {
-                if chars[at] == '\\' && chars.get(at + 1) == Some(&'\\') {
-                    out.push("\\".to_string());
-                    at += 2;
-                } else if chars[at] == '\\' && {
-                    let rest: String = chars[at..].iter().take(5).collect();
-                    let hex = |i: usize| chars.get(at + i).is_some_and(char::is_ascii_hexdigit);
-                    (rest.starts_with("\\x") && hex(2) && hex(3)) || rest.starts_with("\\u{")
-                } {
-                    let rest: String = chars[at..].iter().collect();
-                    let end = if rest.starts_with("\\x") {
-                        4
-                    } else {
-                        rest.find('}').map_or(rest.len(), |n| n + 1)
-                    };
-                    out.push(format!("ESC:{}", &rest[..end]));
-                    at += end;
-                } else if chars[at] == '\\' {
-                    out.push("\\".to_string());
-                    at += 1;
-                } else {
-                    out.push(chars[at].to_string());
-                    at += 1;
-                }
-            }
-            out
-        };
-        for input in ["\\\u{1b}", "\\x1b", "\\\\x1b", "\\\\\u{1b}", "\u{1b}\\", "\\\\"] {
+        // The output reads back to the input (by runs, see `decode_plain`).
+        for input in [
+            "\\\u{1b}",
+            "\\x1b",
+            "\\\\x1b",
+            "\\\\\u{1b}",
+            "\u{1b}\\",
+            "\\\\",
+            "\\\\q",
+        ] {
             let plain = SafeText::new(input).as_plain_string();
-            let decoded = read_back(&plain);
-            let expected: Vec<String> = input
-                .chars()
-                .map(|c| {
-                    if c == '\u{1b}' {
-                        "ESC:\\x1b".to_string()
-                    } else {
-                        c.to_string()
-                    }
-                })
-                .collect();
-            assert_eq!(decoded, expected, "{input:?} printed as {plain:?}");
+            assert_eq!(
+                crate::sanitize::tests::decode_plain(&plain),
+                input,
+                "printed as {plain:?}"
+            );
         }
         // Plain text never holds a raw control character.
         for text in [&literal, &real] {
@@ -2016,14 +1985,42 @@ pub mod tests {
             c.armed_at = std::time::Instant::now();
         }
         assert_eq!(app.handle_key(ch('y'), &catalog), Effect::Quit(crate::ExitStatus::Quit));
-        // A queued dialog is armed when it opens, not when it arrived.
+    }
+
+    /// Audit F-R2-1: a queued dialog is armed when it opens, not when it
+    /// arrived (the delay is injected, so this fails without the re-arm).
+    #[test]
+    fn queued_dialog_is_armed_when_it_opens() {
+        let catalog = Catalog::new();
+        let hour = std::time::Duration::from_secs(3600);
+        let mut app = loaded_app(Locale::En);
+        app.arm_delay = hour;
+        quit_confirmation(&mut app);
+        overwrite_refusal(&mut app);
+        app.handle_key(ch('n'), &catalog);
+        let Modal::Dialog(dialog) = &app.modal else {
+            panic!("no dialog");
+        };
+        assert!(dialog.armed_at > std::time::Instant::now() + hour / 2);
+        assert_eq!(app.handle_key(ch('y'), &catalog), Effect::None);
+        assert!(app.take_requests().is_empty());
+    }
+
+    /// Audit F-R2-2: a dialog that waited in the queue checks again, when
+    /// confirmed, that its action may still run.
+    #[test]
+    fn queued_dialog_is_checked_again_when_confirmed() {
+        let catalog = Catalog::new();
         let mut app = loaded_app(Locale::En);
         quit_confirmation(&mut app);
         overwrite_refusal(&mut app);
         app.handle_key(ch('n'), &catalog);
-        assert!(
-            matches!(&app.modal, Modal::Dialog(d) if d.armed_at >= std::time::Instant::now() - std::time::Duration::from_secs(1))
-        );
+        assert!(matches!(app.modal, Modal::Dialog(_)));
+        // Meanwhile another change started.
+        app.quarantine.busy = true;
+        assert_eq!(app.handle_key(ch('y'), &catalog), Effect::Redraw);
+        assert!(app.take_requests().is_empty());
+        assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Warning));
     }
 
     /// Plan 4b, P2-3 (audit MF-6): the delete dialog shows the SHA-256 next

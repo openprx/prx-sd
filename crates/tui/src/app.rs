@@ -499,6 +499,8 @@ pub struct App {
     /// keyboard (an SDK follow-up, the update confirmation after a check);
     /// opened one at a time when the keyboard is free (audit MF-2).
     pub(crate) pending_dialogs: VecDeque<Dialog>,
+    /// The guard interval of the confirmations ([`ARM_DELAY`]; tests set it).
+    pub(crate) arm_delay: Duration,
 }
 
 impl App {
@@ -545,7 +547,7 @@ impl App {
         let Some(mut dialog) = self.pending_dialogs.pop_front() else {
             return false;
         };
-        dialog.armed_at = Instant::now() + ARM_DELAY;
+        dialog.armed_at = Instant::now() + self.arm_delay;
         self.modal = Modal::Dialog(Box::new(dialog));
         true
     }
@@ -669,7 +671,7 @@ impl App {
             self.modal = Modal::Confirm(Confirm {
                 kind: ConfirmKind::QuitDuringJob(status),
                 focus: Button::Cancel,
-                armed_at: Instant::now() + ARM_DELAY,
+                armed_at: Instant::now() + self.arm_delay,
             });
             return Effect::Redraw;
         }
@@ -921,8 +923,29 @@ impl App {
         Effect::Redraw
     }
 
+    /// Why the action of a dialog cannot run now, if it cannot.
+    fn dialog_unavailable(&self, kind: &DialogKind) -> Option<Msg> {
+        match kind {
+            DialogKind::RestoreStart { .. }
+            | DialogKind::RestoreOverwrite { .. }
+            | DialogKind::RestoreRootOwned { .. }
+            | DialogKind::RestoreOwnerChange { .. }
+            | DialogKind::DeleteOne { .. }
+            | DialogKind::DeleteAll { .. } => self.quarantine.busy.then(msg::palette_reason_busy),
+            DialogKind::UpdateConfirm { .. } => crate::screens::signatures::update_unavailable(self),
+            DialogKind::SaveSettings { .. } => self.settings.saving.then(msg::palette_reason_busy),
+            DialogKind::QuarantineFinding { .. } | DialogKind::DiscardSettings => None,
+        }
+    }
+
     /// The user confirmed: carry the action out.
     fn dialog_confirmed(&mut self, dialog: Dialog) -> Effect {
+        // A dialog that waited in the queue may find its action taken or
+        // blocked meanwhile (another restore, an update running): re-check.
+        if let Some(reason) = self.dialog_unavailable(&dialog.kind) {
+            self.push_status(StatusKind::Warning, vec![reason]);
+            return Effect::Redraw;
+        }
         let target_text = dialog.typed.as_ref().map(|input| input.text().to_string());
         match dialog.kind {
             DialogKind::QuarantineFinding { row, finding } => self.scan_quarantine_confirmed(row, finding),
@@ -1267,6 +1290,7 @@ pub mod tests {
             },
             outbox: Vec::new(),
             pending_dialogs: VecDeque::new(),
+            arm_delay: ARM_DELAY,
         }
     }
 

@@ -46,19 +46,6 @@ impl InFlightWrites {
         }
         true
     }
-
-    /// Wait in a task until no call runs, or `bound` passes; `true` when
-    /// none runs.
-    pub async fn wait_idle(&self, bound: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + bound;
-        while self.count() > 0 {
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(POLL).await;
-        }
-        true
-    }
 }
 
 /// Keeps one call registered while it lives.
@@ -93,18 +80,5 @@ mod tests {
         drop(b);
         assert!(waiter.join().unwrap());
         assert!(writes.wait_idle_blocking(Duration::ZERO));
-    }
-
-    #[tokio::test]
-    async fn async_wait_ends_at_zero_or_at_the_bound() {
-        let writes = Arc::new(InFlightWrites::default());
-        let guard = writes.begin();
-        assert!(!writes.wait_idle(Duration::from_millis(30)).await);
-        let release = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            drop(guard);
-        });
-        assert!(writes.wait_idle(Duration::from_secs(5)).await);
-        release.await.unwrap();
     }
 }

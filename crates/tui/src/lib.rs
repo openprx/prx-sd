@@ -428,6 +428,7 @@ impl Start {
             },
             outbox: Vec::new(),
             pending_dialogs: std::collections::VecDeque::new(),
+            arm_delay: crate::app::ARM_DELAY,
         };
         // The screen that opens first reads what it shows.
         app.screen_shown();

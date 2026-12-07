@@ -344,13 +344,18 @@ impl SafeText {
     }
 
     /// The text as plain output on the normal screen (plan batch 4b, P2-3;
-    /// audit MF-6): like [`Self::as_display_string`], but reversible. A run
-    /// of literal backslashes that is followed by something that reads as
-    /// one of this sanitiser's escapes (`\x1b`, `\u{202e}` as literal text,
-    /// or a real escape) is written twice, backslash by backslash. A pair is
-    /// one literal backslash, a single backslash followed by an escape's text
-    /// is a real escape, so `\` + ESC (`\\\x1b`) differs from the literal text
-    /// `\x1b` (`\\x1b`).
+    /// audit MF-6 and MF-R2-2): like [`Self::as_display_string`], but
+    /// reversible, by runs. A run of n literal backslashes followed by what
+    /// reads as one of this sanitiser's escapes (literal `x` and two hex
+    /// digits, or `u{`, or a real escape that starts with a backslash) is
+    /// written as 2n backslashes; any other run is copied. Reading back, a
+    /// run of k backslashes before escape-shaped text is k/2 literal
+    /// backslashes followed by literal text when k is even, and (k-1)/2
+    /// literal backslashes followed by a real escape when k is odd; any other
+    /// run is k literal backslashes. So `\` + ESC prints `\\\x1b` and the
+    /// literal text `\x1b` prints `\\x1b`. The marker segments for cut raw
+    /// input and elided marks (`...`, `+...`) are not escapes in this sense:
+    /// literal text can look the same, an accepted residual.
     pub fn as_plain_string(&self) -> String {
         enum Item<'a> {
             Char(char),
@@ -381,7 +386,7 @@ impl SafeText {
                         .map_or(items.len(), |n| at + n);
                     let after = items.get(end);
                     let reads_as_escape = match after {
-                        Some(Item::Escape(_)) => true,
+                        Some(Item::Escape(text)) => text.starts_with('\\'),
                         Some(Item::Char('x')) => hex(items.get(end + 1)) && hex(items.get(end + 2)),
                         Some(Item::Char('u')) => matches!(items.get(end + 1), Some(Item::Char('{'))),
                         _ => false,
@@ -885,5 +890,79 @@ pub mod tests {
         assert_eq!(long.width(), 10_000);
         assert_eq!(long.truncate_end(80, Marker::Unicode).width(), 80);
         assert_eq!(long.truncate_middle(80, Marker::Unicode).width(), 80);
+    }
+
+    /// Read plain output back by runs, the rule of
+    /// [`SafeText::as_plain_string`]: a run of k backslashes before
+    /// escape-shaped text (`x` and two hex digits, or `u{`) is k/2 literal
+    /// backslashes and literal text when k is even, (k-1)/2 literal
+    /// backslashes and a real escape when k is odd; any other run is k
+    /// literal backslashes.
+    pub fn decode_plain(plain: &str) -> String {
+        let chars: Vec<char> = plain.chars().collect();
+        let mut out = String::new();
+        let mut at = 0;
+        while let Some(&c) = chars.get(at) {
+            if c != '\\' {
+                out.push(c);
+                at += 1;
+                continue;
+            }
+            let mut end = at;
+            while chars.get(end) == Some(&'\\') {
+                end += 1;
+            }
+            let run = end - at;
+            let hex = |i: usize| chars.get(end + i).is_some_and(char::is_ascii_hexdigit);
+            let x_escape = chars.get(end) == Some(&'x') && hex(1) && hex(2);
+            let u_escape = chars.get(end) == Some(&'u') && chars.get(end + 1) == Some(&'{');
+            if !(x_escape || u_escape) {
+                out.extend(std::iter::repeat_n('\\', run));
+                at = end;
+            } else if run % 2 == 0 {
+                out.extend(std::iter::repeat_n('\\', run / 2));
+                at = end;
+            } else {
+                out.extend(std::iter::repeat_n('\\', (run - 1) / 2));
+                let (digits, next) = if x_escape {
+                    (chars[end + 1..end + 3].iter().collect::<String>(), end + 3)
+                } else {
+                    let close = chars[end..]
+                        .iter()
+                        .position(|c| *c == '}')
+                        .map_or(chars.len(), |n| end + n);
+                    (chars[end + 2..close].iter().collect::<String>(), close + 1)
+                };
+                out.extend(u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32));
+                at = next;
+            }
+        }
+        out
+    }
+
+    /// Audit MF-R2-2: the plain output reads back to its input for every
+    /// string of up to five characters from backslash, ESC, `x`, `1`, `b`,
+    /// U+202E and `a`; so no two inputs print alike.
+    #[test]
+    fn plain_output_round_trips_over_all_short_strings() {
+        const ALPHABET: [char; 7] = ['\\', '\u{1b}', 'x', '1', 'b', '\u{202e}', 'a'];
+        let mut level: Vec<String> = vec![String::new()];
+        let mut seen = std::collections::HashMap::new();
+        for _ in 0..=5 {
+            let mut next = Vec::new();
+            for input in &level {
+                let plain = SafeText::new(input).as_plain_string();
+                assert_eq!(decode_plain(&plain), *input, "{input:?} printed as {plain:?}");
+                assert!(
+                    seen.insert(plain.clone(), input.clone()).is_none(),
+                    "{input:?} prints like another string: {plain:?}"
+                );
+                for c in ALPHABET {
+                    next.push(format!("{input}{c}"));
+                }
+            }
+            level = next;
+        }
+        assert!(seen.len() > 19_000);
     }
 }

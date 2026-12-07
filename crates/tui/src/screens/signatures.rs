@@ -1445,4 +1445,20 @@ pub mod tests {
         assert!(matches!(&app.modal, Modal::Dialog(d) if matches!(d.kind, DialogKind::UpdateConfirm { .. })));
         assert!(app.take_requests().is_empty());
     }
+
+    /// Audit F-R2-2: an update confirmation confirmed while an update runs
+    /// starts nothing (it would only be answered `Busy`).
+    #[test]
+    fn update_confirmation_is_checked_again_when_confirmed() {
+        let catalog = Catalog::new();
+        let mut app = signatures_app(Locale::En);
+        available(&mut app);
+        app.handle_key(ch('u'), &catalog);
+        assert!(matches!(app.modal, Modal::Dialog(_)));
+        app.signatures.update = Update::Extracting;
+        assert_eq!(app.handle_key(ch('y'), &catalog), Effect::Redraw);
+        assert!(app.take_requests().is_empty());
+        assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Warning));
+        assert!(matches!(app.signatures.update, Update::Extracting));
+    }
 }

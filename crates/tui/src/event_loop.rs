@@ -445,17 +445,29 @@ pub async fn run<B: Backend, S: Source>(
     app: &mut App,
     catalog: &Catalog,
     source: Option<&S>,
-    sources: Sources,
+    mut sources: Sources,
 ) -> io::Result<ExitStatus>
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    let in_flight = Arc::clone(&sources.in_flight);
     let mut tasks = JoinSet::new();
-    let result = run_loop(terminal, host, app, catalog, source, sources, &mut tasks).await;
+    let result = run_loop(terminal, host, app, catalog, source, &mut sources, &mut tasks).await;
     app.cancel_jobs();
-    if !in_flight.wait_idle(inflight::BOUND).await {
-        tracing::warn!(running = in_flight.count(), "ending with a state change still running");
+    // The message receiver stays alive and is drained while waiting, so a
+    // forwarder never fails a send and lets go of its mark early (audit
+    // MF-R2-1).
+    let deadline = tokio::time::Instant::now() + inflight::BOUND;
+    while sources.in_flight.count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            _ = sources.messages.recv() => {}
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    if sources.in_flight.count() > 0 {
+        tracing::warn!(
+            running = sources.in_flight.count(),
+            "ending with a state change still running"
+        );
     }
     tasks.abort_all();
     result
@@ -467,7 +479,7 @@ async fn run_loop<B: Backend, S: Source>(
     app: &mut App,
     catalog: &Catalog,
     source: Option<&S>,
-    mut sources: Sources,
+    sources: &mut Sources,
     tasks: &mut JoinSet<()>,
 ) -> io::Result<ExitStatus>
 where
@@ -697,9 +709,13 @@ fn carry_out<S: Source>(request: Request, app: &mut App, source: &S, tasks: &mut
                     let tx = sources.message_tx.clone();
                     tasks.spawn(async move {
                         let _guard = guard;
+                        // Reads the stream to its end even when nobody takes
+                        // the items any more: the mark is held until the job
+                        // really ended (audit MF-R2-1).
+                        let mut open = true;
                         while let Some(item) = run.items.recv().await {
-                            if tx.send(Message::Update(item)).await.is_err() {
-                                return;
+                            if open && tx.send(Message::Update(item)).await.is_err() {
+                                open = false;
                             }
                         }
                     });
@@ -1222,6 +1238,9 @@ pub mod tests {
         pub dashboard: Arc<AtomicUsize>,
         pub capabilities: Arc<AtomicUsize>,
         pub panic_in_service: bool,
+        /// `start_update` returns a stream of events for this long, then ends
+        /// it (a real update does not stop because the TUI does).
+        pub update_stream: Option<Duration>,
         /// The service view to report; not detected when `None`.
         pub view: Option<ServiceView>,
         /// The service call never answers (the test sends the answers).
@@ -1260,9 +1279,28 @@ pub mod tests {
         }
 
         fn start_update(&self, _request: prx_sd_sdk::UpdateRequest) -> Result<crate::requests::UpdateRun, SdkError> {
-            Err(SdkError::NotSupported {
-                what: "signature update",
-                hint: String::new(),
+            let Some(length) = self.update_stream else {
+                return Err(SdkError::NotSupported {
+                    what: "signature update",
+                    hint: String::new(),
+                });
+            };
+            let (tx, items) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let end = tokio::time::Instant::now() + length;
+                while tokio::time::Instant::now() < end {
+                    let event = prx_sd_sdk::UpdateEvent::Extracting;
+                    if tx.send(crate::requests::UpdateItem::Event(event)).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                let outcome = prx_sd_sdk::UpdateOutcome::UpToDate { commit: String::new() };
+                let _ = tx.send(crate::requests::UpdateItem::Ended(Ok(outcome))).await;
+            });
+            Ok(crate::requests::UpdateRun {
+                cancel: prx_sd_sdk::CancelToken::default(),
+                items,
             })
         }
 
@@ -1967,5 +2005,37 @@ pub mod tests {
         drop(call);
         let result = tokio::time::timeout(Duration::from_secs(5), ended).await.unwrap();
         assert!(result.is_err());
+    }
+
+    /// Audit MF-R2-1: an update stream that goes on after the loop was told
+    /// to end keeps its in-flight mark until it really ends; `run` does not
+    /// return before, and the loop's receiver is still read meanwhile.
+    #[tokio::test]
+    async fn update_stream_that_outlives_the_loop_keeps_the_mark_until_it_ends() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        app.screen = crate::screen::Screen::Signatures;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let source = FakeSource {
+            update_stream: Some(Duration::from_millis(600)),
+            ..FakeSource::default()
+        };
+        // A real update (not its check) is asked for before the loop starts.
+        app.signatures_update_confirmed(false);
+        let (sources, ch) = make_sources(2);
+        let in_flight = Arc::clone(&sources.in_flight);
+        ch.interrupt.try_send(()).unwrap();
+        let started = std::time::Instant::now();
+        let mut host = NoHost(0);
+        let status = run(&mut terminal, &mut host, &mut app, &catalog, Some(&source), sources)
+            .await
+            .unwrap();
+        assert_eq!(status, ExitStatus::Interrupted);
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "run returned after {:?}, before the update stream ended",
+            started.elapsed()
+        );
+        assert_eq!(in_flight.count(), 0);
     }
 }
