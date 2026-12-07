@@ -43,6 +43,7 @@ nix = { version = "0.29", features = ["fs", "signal", "user"] }
 
 [dev-dependencies]
 prx-sd-sdk = { path = ".", features = ["test-hooks"] }
+prx-sd-signatures = { workspace = true, features = ["test-hooks"] }
 
 [lints]
 workspace = true

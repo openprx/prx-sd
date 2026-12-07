@@ -4,11 +4,11 @@
 //! Uses the `heed` crate (a safe LMDB wrapper) for memory-mapped, zero-copy reads.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use heed::types::{Bytes, Str};
-use heed::{Database, Env, EnvFlags, EnvOpenOptions, RoTxn};
+use heed::{Database, Env, EnvClosingEvent, EnvFlags, EnvOpenOptions, RoTxn};
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
@@ -44,8 +44,9 @@ const MAP_SIZE: usize = 1024 * 1024 * 1024;
 /// Named databases an environment may hold.
 const MAX_DBS: u32 = 10;
 /// How long [`read_stats_read_only`] waits for its read-only environment
-/// to close, and [`SignatureDatabase::open`] for a read-only environment of
-/// the same directory in this process to close.
+/// to close, and the overall deadline of one open ([`read_stats_read_only`]
+/// or [`SignatureDatabase::open`]) that waits for other environments of the
+/// same directory in this process to close (audit R2-F2).
 const READ_ONLY_CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// The options of the read-write environment [`SignatureDatabase::open`]
@@ -167,14 +168,21 @@ pub fn read_stats_read_only(dir: &Path) -> Result<Option<DbStats>> {
         // the environment that is already open.
         unsafe { read_only_options().open(dir) }
     };
-    let opened = match open() {
-        // Another read-only environment of this directory is closing: wait
-        // for it, then open again.
-        Err(heed::Error::DatabaseClosing) => {
-            wait_until_closed(dir);
-            open()
+    // Another read-only environment of this directory is closing: wait for
+    // it and open again, as often as it takes within one overall deadline
+    // (audit R2-F2: a further read may close one in the window).
+    let deadline = Instant::now() + READ_ONLY_CLOSE_WAIT;
+    let opened = loop {
+        match open() {
+            Err(heed::Error::DatabaseClosing) => {
+                if !wait_for_close(closing_event(dir), deadline) {
+                    break Err(heed::Error::DatabaseClosing);
+                }
+                #[cfg(test)]
+                after_close_wait();
+            }
+            other => break other,
         }
-        other => other,
     };
     let (env, ours) = match opened {
         Ok(env) => (env, true),
@@ -209,24 +217,46 @@ fn close_read_only(env: Env) {
     }
 }
 
-/// Wait, at most [`READ_ONLY_CLOSE_WAIT`], until the environment of `dir`
-/// that heed is closing has closed; at once when there is none.
-fn wait_until_closed(dir: &Path) {
-    // heed's registry is keyed by the canonical path.
-    let Ok(canonical) = dir.canonicalize() else {
-        return;
-    };
-    if let Some(closing) = heed::env_closing_event(&canonical)
-        && !closing.wait_timeout(READ_ONLY_CLOSE_WAIT)
-    {
-        tracing::warn!(path = %canonical.display(), "signature database handle still closing");
-    }
+/// The closing event of the environment of `dir` in heed's registry, which
+/// is keyed by the canonical path; `None` when there is none.
+fn closing_event(dir: &Path) -> Option<EnvClosingEvent> {
+    dir.canonicalize().ok().and_then(heed::env_closing_event)
 }
 
-/// Open the read-write environment at `path`. When a read-only environment
+/// Wait until `closing` (of an environment heed would not open again) has
+/// fired or `deadline` has passed. `false` once the deadline has passed;
+/// `true` at once without an event (the environment closed already), so
+/// the caller opens again.
+fn wait_for_close(closing: Option<EnvClosingEvent>, deadline: Instant) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now());
+    !left.is_zero() && closing.is_none_or(|closing| closing.wait_timeout(left))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam (audit R2-F2): run on the opening thread after each wait of
+    /// an open for another environment of the same directory, before it
+    /// opens again, so a test can put a new environment into that window.
+    static AFTER_CLOSE_WAIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run the [`AFTER_CLOSE_WAIT`] seam, if a test set one.
+#[cfg(test)]
+fn after_close_wait() {
+    AFTER_CLOSE_WAIT.with_borrow_mut(|hook| {
+        if let Some(hook) = hook.as_mut() {
+            hook();
+        }
+    });
+}
+
+/// Open the read-write environment at `path`. While a read-only environment
 /// of [`read_stats_read_only`] is open, or closing, for the same directory
-/// in this process, wait (at most [`READ_ONLY_CLOSE_WAIT`]) for that call to
-/// close it and try once more.
+/// in this process, wait for it to close and open again, as often as it
+/// takes within one overall deadline of [`READ_ONLY_CLOSE_WAIT`]: a status
+/// read that opens a new read-only environment in the window between the
+/// wait and the next open then delays the open instead of failing it (audit
+/// R2-F2).
 ///
 /// The read-write environment itself stays in heed's registry, and open,
 /// for the life of the process (heed 0.20.5; nothing calls
@@ -247,24 +277,28 @@ fn open_read_write_env(path: &Path) -> Result<Env> {
         unsafe { read_write_options().open(path) }
     };
     let context = || format!("failed to open LMDB env at {}", path.display());
-    match open() {
-        Err(heed::Error::BadOpenOptions { env, options }) if options == read_only_options() => {
-            // A read-only read is in flight; it closes its environment
-            // when it is done.
-            let closing = heed::env_closing_event(env.path());
-            drop(env);
-            if let Some(closing) = closing
-                && !closing.wait_timeout(READ_ONLY_CLOSE_WAIT)
-            {
-                anyhow::bail!("a read-only handle of {} stayed open", path.display());
+    let deadline = Instant::now() + READ_ONLY_CLOSE_WAIT;
+    loop {
+        let closing = match open() {
+            Err(heed::Error::BadOpenOptions { env, options }) if options == read_only_options() => {
+                // A read-only read is in flight; it closes its environment
+                // when it is done. This copy must be gone before the wait.
+                let closing = heed::env_closing_event(env.path());
+                drop(env);
+                closing
             }
-            open().with_context(context)
+            Err(heed::Error::DatabaseClosing) => closing_event(path),
+            other => return other.with_context(context),
+        };
+        if !wait_for_close(closing, deadline) {
+            anyhow::bail!(
+                "read-only handles of {} stayed open for {} s",
+                path.display(),
+                READ_ONLY_CLOSE_WAIT.as_secs()
+            );
         }
-        Err(heed::Error::DatabaseClosing) => {
-            wait_until_closed(path);
-            open().with_context(context)
-        }
-        other => other.with_context(context),
+        #[cfg(test)]
+        after_close_wait();
     }
 }
 
@@ -421,6 +455,12 @@ impl SignatureDatabase {
     /// process). `false` when another handle of the same directory in this
     /// process still holds the environment; it then closes with that
     /// handle.
+    ///
+    /// Test fixtures only (audit R2-F1): compiled for this crate's
+    /// tests and behind the `test-hooks` feature, which only
+    /// `[dev-dependencies]` entries enable. Shipped code never closes the
+    /// read-write environment, so no other handle of it can be cut off.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn close(self) -> bool {
         self.env.prepare_for_closing().wait_timeout(READ_ONLY_CLOSE_WAIT)
     }
@@ -728,5 +768,115 @@ mod tests {
         let db = SignatureDatabase::open(tmp.path()).unwrap();
         assert_eq!(db.get_stats().unwrap().hash_count, 1);
         holder.join().unwrap();
+    }
+
+    /// Install `hook` as the [`AFTER_CLOSE_WAIT`] seam of this thread, and
+    /// remove it again when the returned guard drops.
+    fn set_after_close_wait(hook: impl FnMut() + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_CLOSE_WAIT.set(None);
+            }
+        }
+        AFTER_CLOSE_WAIT.set(Some(Box::new(hook)));
+        Reset
+    }
+
+    /// Audit R2-F2: a status read that opens a new read-only environment in
+    /// the window between the read-write open's wait and its next open
+    /// delays that open; it does not fail it (an update install racing
+    /// status reads).
+    #[test]
+    fn open_waits_for_read_only_env_opened_in_the_window() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        create_closed(tmp.path(), &[b"a"]);
+        // SAFETY: a temporary database of this test, opened read-only, with
+        // nothing else of it open in this process.
+        let first = unsafe { read_only_options().open(tmp.path()).unwrap() };
+        let holders = Rc::new(RefCell::new(vec![std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            close_read_only(first);
+        })]));
+        let waits = Rc::new(Cell::new(0_u32));
+        let _seam = {
+            let (holders, waits, dir) = (Rc::clone(&holders), Rc::clone(&waits), tmp.path().to_path_buf());
+            set_after_close_wait(move || {
+                waits.set(waits.get() + 1);
+                if waits.get() == 1 {
+                    // The first environment has closed; a second read
+                    // opens one before the read-write open tries again.
+                    // SAFETY: as above; the first environment is closed.
+                    let second = unsafe { read_only_options().open(&dir).unwrap() };
+                    holders.borrow_mut().push(std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        close_read_only(second);
+                    }));
+                }
+            })
+        };
+        let db = SignatureDatabase::open(tmp.path()).unwrap();
+        assert_eq!(db.get_stats().unwrap().hash_count, 1);
+        assert_eq!(
+            waits.get(),
+            2,
+            "the open did not wait for the second read-only environment"
+        );
+        for holder in holders.take() {
+            holder.join().unwrap();
+        }
+        assert!(db.close());
+    }
+
+    /// Audit R2-F2: the read-only path keeps waiting while environments of
+    /// the directory are closing, within its one deadline, instead of
+    /// failing on the second `DatabaseClosing`.
+    #[test]
+    fn read_stats_read_only_waits_for_env_closing_in_the_window() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        /// A read-only environment of `dir` that heed reports as closing
+        /// (taken out of its registry) and that closes after 300 ms, when
+        /// the returned thread drops the last copy.
+        fn closing_env(dir: &Path) -> std::thread::JoinHandle<()> {
+            // SAFETY: a temporary database of this test, opened read-only,
+            // with no other environment of it open in this process.
+            let env = unsafe { read_only_options().open(dir).unwrap() };
+            let last = env.clone();
+            drop(env.prepare_for_closing());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(last);
+            })
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        create_closed(tmp.path(), &[b"a", b"b"]);
+        let holders = Rc::new(RefCell::new(vec![closing_env(tmp.path())]));
+        let waits = Rc::new(Cell::new(0_u32));
+        let _seam = {
+            let (holders, waits, dir) = (Rc::clone(&holders), Rc::clone(&waits), tmp.path().to_path_buf());
+            set_after_close_wait(move || {
+                waits.set(waits.get() + 1);
+                if waits.get() == 1 {
+                    holders.borrow_mut().push(closing_env(&dir));
+                }
+            })
+        };
+        let stats = read_stats_read_only(tmp.path()).unwrap().unwrap();
+        assert_eq!(stats.hash_count, 2);
+        assert_eq!(
+            waits.get(),
+            2,
+            "the read did not wait for the second closing environment"
+        );
+        for holder in holders.take() {
+            holder.join().unwrap();
+        }
+        assert!(!registered(tmp.path()), "the read left its environment open");
     }
 }

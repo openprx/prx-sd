@@ -145,14 +145,19 @@ jobs:
             out=$(cargo tree --locked --target all -p "$p" -e features,normal,build) || exit 1
             if printf '%s\n' "$out" | grep -q 'prx-sd-realtime feature "test-hooks"'; then echo "prx-sd-realtime test-hooks in $p"; exit 1; fi
           done
-          # P002 batch 4g-F1 audit F2: the same three checks with every
+          # P002 batch 1e-4 audit R2-F1: the database close of prx-sd-signatures.
+          for p in sd prx-sd-tui prx-sd-sdk prx-sd-core prx-sd-update-server; do
+            out=$(cargo tree --locked --target all -p "$p" -e features,normal,build) || exit 1
+            if printf '%s\n' "$out" | grep -q 'prx-sd-signatures feature "test-hooks"'; then echo "prx-sd-signatures test-hooks in $p"; exit 1; fi
+          done
+          # P002 batch 4g-F1 audit F2: the same checks with every
           # feature of the binaries on (for example `ebpf`). A hook enabled
           # through a feature of the binary itself is not drawn as a feature
           # node by `-e features`, so this pass reads each package's resolved
           # feature list (`{f}`) instead.
           for p in sd prx-sd-tui; do
             out=$(cargo tree --locked --target all -p "$p" --all-features -e normal,build --prefix none -f '{p} [{f}]') || exit 1
-            for hooked in prx-sd-safefs prx-sd-sdk prx-sd-realtime; do
+            for hooked in prx-sd-safefs prx-sd-sdk prx-sd-realtime prx-sd-signatures; do
               # A here-string, not a pipe: under pipefail an early `grep -q`
               # match would turn into SIGPIPE and read as "absent".
               if grep -Eq "^$hooked v.*\[([^]]*,)?test-hooks(,[^]]*)?\]\$" <<< "$out"; then echo "$hooked test-hooks in $p (all features)"; exit 1; fi
