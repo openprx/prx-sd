@@ -1617,11 +1617,9 @@ pub mod tests {
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(footer.contains(&reason), "{reason}: {shown}");
-            let tokens: Vec<&str> = footer.split_whitespace().collect();
-            assert!(
-                tokens.contains(&keys::CHECK) && tokens.contains(&keys::UPDATE),
-                "{shown}"
-            );
+            // One merged hint, `c u (reason)`; Chinese has no space before
+            // the full-width parenthesis.
+            assert!(footer.contains("c u"), "{shown}");
         }
     }
 }

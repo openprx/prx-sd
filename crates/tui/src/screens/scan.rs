@@ -1334,7 +1334,7 @@ pub mod tests {
         let mut app = scan_app(Locale::En);
         let shown = render_text(&app, 80, 24);
         assert!(shown.contains("Findings appear here."), "{shown}");
-        assert!(shown.contains("Type or paste a path"), "{shown}");
+        assert!(shown.contains("to type or paste a path"), "{shown}");
         // Loading rules.
         app.scan.target.set("/srv/data");
         app.handle_key(press(KeyCode::Enter), &Catalog::new());

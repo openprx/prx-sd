@@ -884,6 +884,9 @@ impl App {
                     dialog.focus = Button::Cancel;
                     Effect::Redraw
                 }
+                // The field is one line: these presses scroll a body that does
+                // not fit (`j` and `k` are text here).
+                keys::UP | keys::DOWN | keys::PAGE_UP | keys::PAGE_DOWN => scroll_dialog(dialog, name),
                 _ => Effect::None,
             };
         }
@@ -909,23 +912,7 @@ impl App {
                 return Effect::Redraw;
             }
             keys::UP | "k" | keys::PAGE_UP | keys::DOWN | "j" | keys::PAGE_DOWN => {
-                let step = if name == keys::PAGE_UP || name == keys::PAGE_DOWN {
-                    5
-                } else {
-                    1
-                };
-                let max = dialog.scroll_max.load(Ordering::Relaxed);
-                let before = dialog.scroll;
-                dialog.scroll = if matches!(name, keys::UP | "k" | keys::PAGE_UP) {
-                    before.saturating_sub(step)
-                } else {
-                    before.saturating_add(step).min(max)
-                };
-                return if dialog.scroll == before {
-                    Effect::None
-                } else {
-                    Effect::Redraw
-                };
+                return scroll_dialog(dialog, name);
             }
             _ => return Effect::None,
         };
@@ -1132,6 +1119,27 @@ impl App {
             ServiceView::Unsupported { pid: None } => warn(msg::common_header_service_unsupported()),
             ServiceView::Failed => warn(msg::common_header_service_unknown()),
         }
+    }
+}
+
+/// Scroll a dialog body that does not fit; stops at its ends.
+fn scroll_dialog(dialog: &mut Dialog, name: &str) -> Effect {
+    let step = if name == keys::PAGE_UP || name == keys::PAGE_DOWN {
+        5
+    } else {
+        1
+    };
+    let max = dialog.scroll_max.load(Ordering::Relaxed);
+    let before = dialog.scroll;
+    dialog.scroll = if matches!(name, keys::UP | "k" | keys::PAGE_UP) {
+        before.saturating_sub(step)
+    } else {
+        before.saturating_add(step).min(max)
+    };
+    if dialog.scroll == before {
+        Effect::None
+    } else {
+        Effect::Redraw
     }
 }
 
