@@ -330,6 +330,9 @@ mod tests {
                 &[0x80, 0x04, 0x95, 1, 0, 0, 0, 0, 0, 0, 0, b'N', b'.'][..],
                 HeadMagic::Pickle,
             ),
+            // Audit F-8: a long first argument, and a space after `#!`.
+            (&[0x80, 0x04, 0x8c, 0xFF][..], HeadMagic::Pickle),
+            (b"#! /bin/sh\n", HeadMagic::Shebang),
         ] {
             let (mut file, ext) = model(3, b"");
             let (start, _) = *ext.get(2).unwrap();

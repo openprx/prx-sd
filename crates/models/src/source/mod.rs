@@ -66,13 +66,25 @@ impl From<std::io::Error> for SourceError {
 }
 
 /// Identity for reports and caches. Never a path that is opened again.
+///
+/// Only [`SourceIdentity::stable_file_key`] may key a cache across objects:
+/// a file without a stable file index ([`SourceIdentity::WeakFile`]) has none,
+/// so two such files can never share a cache entry (audit F-3 (b)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SourceIdentity {
+    /// A file whose device and inode were read at open (Unix).
     File {
         display: String,
         dev: u64,
         ino: u64,
+        size: u64,
+    },
+    /// A file whose platform gives no stable file index through `std`
+    /// (Windows: volume serial and file index are not stable API). Fails
+    /// closed: never a cache key.
+    WeakFile {
+        display: String,
         size: u64,
     },
     Child {
@@ -86,10 +98,19 @@ pub enum SourceIdentity {
 }
 
 impl SourceIdentity {
+    /// `(dev, ino, size)` of a file with a stable index; `None` for every
+    /// other identity, which a cache keyed across objects must not use.
+    pub const fn stable_file_key(&self) -> Option<(u64, u64, u64)> {
+        match self {
+            Self::File { dev, ino, size, .. } => Some((*dev, *ino, *size)),
+            Self::WeakFile { .. } | Self::Child { .. } | Self::Buffer { .. } => None,
+        }
+    }
+
     /// Lineage of a child at `component` inside the object with this identity.
     fn child(&self, component: &str, size: u64) -> Self {
         let mut lineage = match self {
-            Self::File { display, .. } => vec![display.clone()],
+            Self::File { display, .. } | Self::WeakFile { display, .. } => vec![display.clone()],
             Self::Child { lineage, .. } => lineage.clone(),
             Self::Buffer { label, .. } => vec![label.clone()],
         };

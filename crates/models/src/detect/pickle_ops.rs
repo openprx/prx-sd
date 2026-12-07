@@ -95,6 +95,20 @@ fn arg_len(arg: Arg, rest: &[u8]) -> Option<usize> {
     }
 }
 
+/// Declared size of a length-prefixed argument (prefix plus data) at the
+/// start of `rest`, whether or not the data fits in `rest`; `None` for other
+/// layouts, a prefix that is itself cut off, or a negative signed length.
+fn declared_prefixed_len(arg: Arg, rest: &[u8]) -> Option<u64> {
+    let (width, len) = match arg {
+        Arg::Len1 => (1u64, u64::from(*rest.first()?)),
+        Arg::Len4 => (4, u64::from(u32::from_le_bytes(*rest.first_chunk::<4>()?))),
+        Arg::Len4Signed => (4, u64::try_from(i32::from_le_bytes(*rest.first_chunk::<4>()?)).ok()?),
+        Arg::Len8 => (8, u64::from_le_bytes(*rest.first_chunk::<8>()?)),
+        Arg::None | Arg::Fixed(_) | Arg::Line | Arg::TwoLines => return None,
+    };
+    width.checked_add(len)
+}
+
 /// Why a decoding run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunEnd {
@@ -113,6 +127,9 @@ pub enum RunEnd {
 pub struct OpcodeRun {
     /// Opcodes decoded with in-bounds arguments.
     pub count: usize,
+    /// Bytes taken by those opcodes; for a `Truncated` run, the offset of the
+    /// opcode whose argument did not fit.
+    pub consumed: usize,
     pub end: RunEnd,
     /// Highest protocol of any decoded opcode.
     pub max_protocol: u8,
@@ -122,6 +139,7 @@ pub struct OpcodeRun {
 /// argument that runs past the window.
 pub fn decode_run(window: &[u8]) -> OpcodeRun {
     let mut count = 0usize;
+    let mut consumed = 0usize;
     let mut max_protocol = 0u8;
     let mut rest = window;
     let end = loop {
@@ -140,9 +158,11 @@ pub fn decode_run(window: &[u8]) -> OpcodeRun {
             break RunEnd::Stop;
         }
         rest = after.get(n..).unwrap_or_default();
+        consumed = consumed.saturating_add(1).saturating_add(n);
     };
     OpcodeRun {
         count,
+        consumed,
         end,
         max_protocol,
     }
@@ -156,6 +176,26 @@ pub fn is_framed_pickle_head(window: &[u8], min_ops: usize) -> bool {
         [0x80, 2..=5, rest @ ..] => decode_run(rest).count >= min_ops,
         _ => false,
     }
+}
+
+/// `80 02`..`80 05` whose decoding stops at a length-prefixed argument that
+/// runs past `window` (for example `SHORT_BINUNICODE` of 255 bytes as the
+/// first opcode, audit F-8): the offset from the window start at which that
+/// argument would end. Every opcode before it must be valid. The caller
+/// counts it as a pickle head when the end lies inside the extent.
+pub fn framed_long_argument_end(window: &[u8]) -> Option<u64> {
+    let [0x80, 2..=5, rest @ ..] = window else {
+        return None;
+    };
+    let run = decode_run(rest);
+    if run.end != RunEnd::Truncated {
+        return None;
+    }
+    let (&op, after) = rest.get(run.consumed..)?.split_first()?;
+    let (arg, _) = shape(op)?;
+    let declared = declared_prefixed_len(arg, after)?;
+    // PROTO (2 bytes), the decoded opcodes, the opcode byte, its argument.
+    u64::try_from(run.consumed).ok()?.checked_add(3)?.checked_add(declared)
 }
 
 /// A protocol 0 or 1 pickle: the window decodes with only protocol 0/1
@@ -190,6 +230,7 @@ mod tests {
         assert!(is_framed_pickle_head(&p, 3));
         let run = decode_run(&p);
         assert_eq!(run.count, 4);
+        assert_eq!(run.consumed, p.len());
         assert_eq!(run.end, RunEnd::Stop);
         assert_eq!(run.max_protocol, 2);
     }
@@ -206,6 +247,35 @@ mod tests {
             3
         ));
         assert!(!is_framed_pickle_head(&[0x80, 0x06, b'N', b'N', b'N'], 3));
+    }
+
+    #[test]
+    fn long_first_argument_reports_its_declared_end() {
+        // PROTO 4, SHORT_BINUNICODE of 255 bytes: cut off by a 64-byte window.
+        let mut p = vec![0x80, 0x04, 0x8c, 0xFF];
+        p.resize(64, b'a');
+        assert!(!is_framed_pickle_head(&p, 3));
+        assert_eq!(framed_long_argument_end(&p), Some(2 + 1 + 1 + 255));
+        // PROTO 4, FRAME, BINUNICODE of 4096 bytes.
+        let mut p = vec![0x80, 0x04, 0x95];
+        p.extend_from_slice(&4200u64.to_le_bytes());
+        p.push(b'X');
+        p.extend_from_slice(&4096u32.to_le_bytes());
+        p.resize(64, b'a');
+        assert_eq!(framed_long_argument_end(&p), Some(2 + 9 + 1 + 4 + 4096));
+        // Not for a line argument, an invalid byte, a complete run, a cut-off
+        // length prefix, a negative signed length, or a bare protocol marker.
+        let mut line = vec![0x80, 0x02, b'c'];
+        line.resize(64, b'a');
+        assert_eq!(framed_long_argument_end(&line), None);
+        assert_eq!(framed_long_argument_end(&[0x80, 0x02, 0xFF, 0x00]), None);
+        assert_eq!(framed_long_argument_end(&[0x80, 0x02, b'}', b'.']), None);
+        assert_eq!(framed_long_argument_end(&[0x80, 0x04, 0x8d, 1, 2]), None);
+        assert_eq!(
+            framed_long_argument_end(&[0x80, 0x02, 0x8b, 0xFF, 0xFF, 0xFF, 0xFF]),
+            None
+        );
+        assert_eq!(framed_long_argument_end(&[0x80, 0x02]), None);
     }
 
     #[test]
