@@ -255,7 +255,7 @@ mod tests {
     #[test]
     fn fd_source_refuses_non_regular_file() {
         let dir = tempfile::tempdir().unwrap();
-        let err = FdSource::new(File::open(dir.path()).unwrap(), "dir".into(), budget(0)).unwrap_err();
+        let err = FdSource::new(File::open(dir.path()).unwrap(), "dir", budget(0)).unwrap_err();
         assert_eq!(err, SourceError::io("not a regular file"));
     }
 }

@@ -602,7 +602,9 @@ mod tests {
             (m.severity_initial, m.severity_calibrated),
             (Some(Severity::Info), None)
         );
-        assert!(!m.day_one && !m.act_alone && m.maps_to.is_empty() && m.cves.is_empty());
+        assert!(!m.day_one && !m.act_alone);
+        assert_eq!(m.maps_to, Vec::<String>::new());
+        assert_eq!(m.cves, Vec::<String>::new());
         assert_eq!((m.provenance.as_str(), m.licence), ("PRX (MF0 4.5.5)", Licence::Prx));
         assert!(m.description.contains("file bytes outside tensors differ"));
         // Limit entries of design 6.3 (PM-PROV-006 is the stated Info exception).
