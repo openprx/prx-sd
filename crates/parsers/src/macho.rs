@@ -38,9 +38,10 @@ pub struct MachOInfo {
     /// only for values built by hand or deserialised from before this field existed.
     #[serde(default)]
     pub slices: Vec<MachOSlice>,
-    /// The bytes of a fat file outside every fat entry (the fat header and table, gaps
-    /// and trailing data), as extents built like a slice's unsectioned runs (MS-8). Empty
-    /// for a thin file, for values built by hand and for data from before this field.
+    /// The bytes of a fat file outside every entry parsed as Mach-O (the fat header and
+    /// table, gaps, trailing data, archive entries and entries that fail to parse), as
+    /// extents built like a slice's unsectioned runs (MS-8). Empty for a thin file, for
+    /// values built by hand and for data from before this field.
     #[serde(default)]
     pub unmapped: Vec<MachOExtent>,
 }
@@ -188,6 +189,9 @@ pub fn suspicious_import(symbol: &str) -> Option<&'static str> {
 const AR_MAGIC: &[u8] = b"!<arch>\n";
 /// Magic of an Apple Metal library, which `.metallib` fat files hold in place of a Mach-O.
 const METALLIB_MAGIC: &[u8] = b"MTLB";
+/// Magic of a fat binary with 64-bit offsets and sizes (`FAT_MAGIC_64`), which goblin
+/// does not read.
+const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
 
 /// `true` when `data` is a fat container that holds no Mach-O image.
 ///
@@ -304,6 +308,9 @@ fn parse_macho_inner(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
         .and_then(|b| <[u8; 4]>::try_from(b).ok())
         .map(u32::from_be_bytes)
         .context("failed to parse Mach-O file: shorter than its magic number")?;
+    if magic == FAT_MAGIC_64 {
+        bail!("failed to parse Mach-O file: fat64 (FAT_MAGIC_64) is not supported");
+    }
     let info = if magic == fat::FAT_MAGIC {
         parse_fat(data, budget)?
     } else {
@@ -334,8 +341,9 @@ fn parse_macho_inner(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
 ///
 /// The header fields come from the first architecture that parses. An architecture that
 /// fails to parse, an entry outside the file and anything past [`MAX_FAT_ARCHES`] mark
-/// the result partial. An archive slice is another format and is skipped. Entries that
-/// repeat the same slice are read once.
+/// the result partial. An archive slice is another format and is not parsed; its bytes,
+/// like those of an entry that fails to parse, are measured with the fat remainder.
+/// Entries that repeat the same slice are read once.
 fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
     let narches = be_u32(data, 4).context("failed to parse Mach-O file: truncated fat header")?;
     let narches = usize::try_from(narches).unwrap_or(usize::MAX);
@@ -345,7 +353,8 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
     let mut seen_slices: HashSet<(u32, u32)> = HashSet::new();
     let mut first_error: Option<anyhow::Error> = None;
     let mut archives = 0usize;
-    // File ranges of the entries read, for the fat remainder.
+    // File ranges of the entries parsed as Mach-O, for the fat remainder. The bytes of an
+    // archive entry, or of an entry that fails to parse, stay in the remainder (audit F-1).
     let mut entry_ranges: Vec<(usize, usize)> = Vec::new();
 
     for index in 0..narches.min(MAX_FAT_ARCHES) {
@@ -364,9 +373,9 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
             truncated = true;
             continue;
         };
-        if let Ok(start) = usize::try_from(offset) {
-            entry_ranges.push((start, start.saturating_add(slice.len())));
-        }
+        let range = usize::try_from(offset)
+            .ok()
+            .map(|start| (start, start.saturating_add(slice.len())));
         if slice.starts_with(AR_MAGIC) {
             archives += 1;
             continue;
@@ -377,6 +386,7 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
         }
         match parse_arch_guarded(slice, budget) {
             Ok(arch) => {
+                entry_ranges.extend(range);
                 let target = merged.get_or_insert_with(|| MachOInfo {
                     is_64bit: arch.is_64bit,
                     cpu_type: arch.cpu_type.clone(),
@@ -802,9 +812,9 @@ fn slice_extents(
     (extents, false)
 }
 
-/// The bytes of a fat file outside every entry range read (`entry_ranges`), as runs with
-/// their zero edges split off (MS-8, fat remainder). The second value is `true` when the
-/// extent budget ran out.
+/// The bytes of a fat file outside every entry parsed as Mach-O (`entry_ranges`), as
+/// runs with their zero edges split off (MS-8, fat remainder). The second value is `true`
+/// when the extent budget ran out.
 fn fat_remainder(data: &[u8], entry_ranges: &[(usize, usize)], budget: &mut Budget) -> (Vec<MachOExtent>, bool) {
     let mut ranges: Vec<(usize, usize)> = entry_ranges.to_vec();
     ranges.sort_unstable();
@@ -2524,6 +2534,59 @@ mod tests {
             .sum();
         assert_eq!(total, data.len() as u64);
         assert!(info.unmapped.iter().all(|e| e.name == "(fat remainder)"));
+    }
+
+    /// Audit F-3: a slice that runs out of the extent budget is partial on its own. The
+    /// second slice's charge fails, and what is left (0x40 bytes) still covers the fat
+    /// remainder, so only the slice can make the parse partial.
+    #[test]
+    fn extents_slice_out_of_budget_is_partial() {
+        let image = macho64(&[], 0x800);
+        let data = fat(&[(0x40, &image), (0x40, &image[..0x7F0])], 0x40 + image.len());
+        let (info, budget) = super::parse_bounded(&data).expect("well-formed fat binary");
+        assert_eq!(info.slices.len(), 2);
+        assert_eq!(info.slices[1].extents, [], "the second slice's charge must fail");
+        let remainder: u64 = info.unmapped.iter().map(|e| e.bytes).sum();
+        assert_eq!(remainder, 0x40, "the fat remainder fits");
+        assert_eq!(budget.extent_bytes, 0);
+        assert!(info.truncated, "a slice cut short by the extent budget is partial");
+    }
+
+    /// Audit F-1: the bytes of an archive entry beside a Mach-O slice are measured with the
+    /// fat remainder; every byte of the file is in some extent.
+    #[test]
+    fn extents_archive_entry_beside_a_macho_slice_is_measured() {
+        let image = macho64(&[], 0x800);
+        let mut archive = AR_MAGIC.to_vec();
+        archive.extend_from_slice(&noise(0x800, 31, 0xFF));
+        let data = fat(&[(0x1000, &image), (0x2000, &archive)], 0x2000 + archive.len());
+        let info = parse_macho(&data).expect("fat binary with one Mach-O slice");
+        assert_eq!(info.slices.len(), 1);
+        assert!(!info.truncated);
+        let total: u64 = info
+            .slices
+            .iter()
+            .flat_map(|s| &s.extents)
+            .chain(&info.unmapped)
+            .map(|e| e.bytes)
+            .sum();
+        assert_eq!(total, data.len() as u64);
+        let payload = info
+            .unmapped
+            .iter()
+            .find(|e| e.name == "(fat remainder)" && e.bytes == archive.len() as u64);
+        assert!(payload.is_some_and(|e| e.entropy > 7.5), "{:?}", info.unmapped);
+    }
+
+    /// Audit MF-2: fat64 is not read, so it is an error (scored as a partial Mach-O by the
+    /// scanner), never an empty result.
+    #[test]
+    fn parse_macho_rejects_fat64() {
+        let image = macho64(&[], 0x100);
+        let mut data = fat(&[(0x1000, &image)], 0x1000 + image.len());
+        put_be32(&mut data, 0, FAT_MAGIC_64);
+        let error = parse_macho(&data).expect_err("fat64 is not supported");
+        assert!(format!("{error:#}").contains("fat64"), "{error:#}");
     }
 
     /// X7: data from before MS-8 (no `extents`, no `unmapped`) deserialises.

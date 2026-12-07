@@ -2155,6 +2155,20 @@ mod tests {
         assert_eq!(packed_name(&result), Some("(fat remainder)"), "{:?}", result.findings);
     }
 
+    /// M9 (audit F-1): random bytes in an archive entry beside a Mach-O slice are
+    /// measured with the fat remainder and score.
+    #[test]
+    fn macho_fat_archive_entry_payload_is_measured() {
+        let mut benign = Img::new(CPU_ARM64, MH_DYLIB).seg("__TEXT", 5, vec![("__text", noise(16 * 1024, 23, 0x0F))]);
+        benign.dylibs = 1;
+        let benign = benign.build();
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend_from_slice(&noise(64 * 1024, 29, 0xFF));
+        let data = fat_of(&[&benign, &archive], 0x20000);
+        let result = analyze_bytes(&data);
+        assert_eq!(packed_name(&result), Some("(fat remainder)"), "{:?}", result.findings);
+    }
+
     fn packed_in(sections: Vec<SectionInfo>) -> bool {
         let parsed = thin_info("dylib", sections, LINKED, &[]);
         has_packed(&analyze_parsed(&plain_bytes(&[]), &parsed))

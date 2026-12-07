@@ -892,6 +892,45 @@ mod tests {
         assert_ne!(heuristic_level(&data), ThreatLevel::Clean);
     }
 
+    /// The audit's MF-1 case: 45 entries, one real slice, 44 junk slices of which one
+    /// is empty and one lies past the end of the file. It is parsed as Mach-O and is not
+    /// Clean; before the fix one junk entry made the whole file Unknown.
+    #[test]
+    fn heuristic_input_fat_with_45_architectures_and_junk_entries_is_not_clean() {
+        let real = thin_macho();
+        let junk = [0x55u8; 64];
+        let mut slices: Vec<&[u8]> = vec![&real];
+        slices.extend(std::iter::repeat_n(&junk[..], 44));
+        let mut data = fat_file(&slices);
+        be32(&mut data, 8 + 20 + 12, 0);
+        be32(&mut data, 8 + 40 + 8, 0x00FF_0000);
+        let (file_type, parsed) = heuristic_input(&data);
+        assert_eq!(file_type, magic::FileType::MachO);
+        let macho = parsed.as_macho().expect("parsed as Mach-O");
+        assert_eq!(macho.slices.len(), 1);
+        assert!(macho.truncated);
+        assert_ne!(heuristic_level(&data), ThreatLevel::Clean);
+    }
+
+    /// A fat64 file (`FAT_MAGIC_64`), which the parser cannot read, is a partial Mach-O
+    /// and not Clean (P010 audit MF-2).
+    #[test]
+    fn heuristic_input_fat64_is_a_partial_macho() {
+        let real = thin_macho();
+        let mut data = vec![0u8; 0x1000];
+        be32(&mut data, 0, 0xCAFE_BABF);
+        be32(&mut data, 4, 1);
+        // fat_arch_64: cputype, cpusubtype, offset (u64), size (u64), align, reserved.
+        be32(&mut data, 8, 0x0100_000C);
+        be32(&mut data, 8 + 12, 0x1000);
+        be32(&mut data, 8 + 20, real.len() as u32);
+        data.extend_from_slice(&real);
+        let (file_type, parsed) = heuristic_input(&data);
+        assert_eq!(file_type, magic::FileType::MachO);
+        assert!(parsed.as_macho().is_some_and(|m| m.truncated), "{parsed:?}");
+        assert_ne!(heuristic_level(&data), ThreatLevel::Clean);
+    }
+
     /// End to end: the scan engine does not report a malformed fat header as Clean.
     #[test]
     fn scan_bytes_malformed_fat_header_is_not_clean() {
