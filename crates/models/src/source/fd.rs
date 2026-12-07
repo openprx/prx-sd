@@ -50,13 +50,22 @@ impl FdSource {
     /// Takes an open descriptor; `fstat`: regular file; records the stamp.
     pub fn new(file: File, display: String, budget: Arc<Budget>) -> Result<Self, SourceError> {
         let opened = OpenStamp::of(&file)?;
-        let (dev, ino) = opened.stamp.map_or((0, 0), |s| (s.dev, s.ino));
-        let identity = SourceIdentity::File {
-            display: sanitise(&display, LengthCap::Bytes(IDENTITY_LABEL_MAX)),
-            dev,
-            ino,
-            size: opened.size,
-        };
+        let display = sanitise(&display, LengthCap::Bytes(IDENTITY_LABEL_MAX));
+        // Without a stamp there is no file index: a weak identity, never
+        // (0, 0) shared by every file (audit F-3 (b)).
+        let size = opened.size;
+        let identity = opened.stamp.map_or_else(
+            || SourceIdentity::WeakFile {
+                display: display.clone(),
+                size,
+            },
+            |s| SourceIdentity::File {
+                display: display.clone(),
+                dev: s.dev,
+                ino: s.ino,
+                size,
+            },
+        );
         Ok(Self {
             file,
             opened,
@@ -164,8 +173,39 @@ mod tests {
         assert_eq!(src.read_at(10, &mut buf).unwrap(), 2);
         assert_eq!(src.read_at(12, &mut buf).unwrap(), 0);
         assert_eq!(b.bytes_read(), 10);
-        assert!(matches!(src.identity(), SourceIdentity::File { size: 12, .. }));
+        #[cfg(unix)]
+        {
+            assert!(matches!(src.identity(), SourceIdentity::File { size: 12, .. }));
+            let stamp = src.stamp().unwrap();
+            assert_eq!(src.identity().stable_file_key(), Some((stamp.dev, stamp.ino, 12)));
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(matches!(src.identity(), SourceIdentity::WeakFile { size: 12, .. }));
+            assert_eq!(src.identity().stable_file_key(), None);
+        }
         src.verify_unchanged().unwrap();
+    }
+
+    #[test]
+    fn weak_and_derived_identities_are_never_cache_keys() {
+        let weak = SourceIdentity::WeakFile {
+            display: "a.gguf".into(),
+            size: 1,
+        };
+        assert_eq!(weak.stable_file_key(), None);
+        let buffer = SourceIdentity::Buffer {
+            label: "b".into(),
+            size: 1,
+        };
+        assert_eq!(buffer.stable_file_key(), None);
+        let file = SourceIdentity::File {
+            display: "a.gguf".into(),
+            dev: 3,
+            ino: 9,
+            size: 1,
+        };
+        assert_eq!(file.stable_file_key(), Some((3, 9, 1)));
     }
 
     #[test]

@@ -34,6 +34,35 @@ pub const ENGINE_IDS: [&str; 14] = [
     "model-zk",
 ];
 
+/// Rule id engine segment(s) of each engine (`PM-<ENG>-NNN`): a rule's id
+/// names the engine that owns it, so a set or a worker cannot file one
+/// engine's rule under another (audit F-6 (b)). Extractors own no rules.
+const ENGINE_ID_SEGMENTS: [(&str, &[&str]); 14] = [
+    ("model-container", &["CTR"]),
+    ("model-unpack", &[]),
+    ("model-pickle", &["PKL"]),
+    ("model-gguf", &["GGUF"]),
+    ("model-carve", &[]),
+    ("model-safetensors", &["ST"]),
+    ("model-keras-tf", &["KTF"]),
+    ("model-onnx", &["ONNX"]),
+    ("model-template", &["TPL", "TOK"]),
+    ("model-repo", &["REPO"]),
+    ("model-fingerprint", &["FP"]),
+    ("model-provenance", &["PROV"]),
+    ("model-stats", &["STAT"]),
+    ("model-zk", &["ZK"]),
+];
+
+/// Whether `id` (a well-formed rule id) carries an engine segment of `engine`.
+pub fn id_belongs_to_engine(id: &str, engine: &str) -> bool {
+    let segment = id.split('-').nth(1);
+    ENGINE_ID_SEGMENTS
+        .iter()
+        .find(|(e, _)| *e == engine)
+        .is_some_and(|(_, segments)| segment.is_some_and(|s| segments.contains(&s)))
+}
+
 /// Severity levels of the catalogue, lowest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
@@ -245,6 +274,9 @@ fn validate(raw: RawRule) -> Result<RuleEntry, CatalogueError> {
         .copied()
         .find(|e| *e == raw.engine)
         .ok_or_else(|| fail("engine is not a P011 engine id"))?;
+    if !id_belongs_to_engine(&raw.id, engine) {
+        return Err(fail("id engine segment does not name the rule's engine"));
+    }
     let level_source = LevelSourceKind::parse(&raw.level_source).ok_or_else(|| fail("unknown level_source"))?;
     let severity_initial = optional_severity(&raw.severity_initial).map_err(|()| fail("unknown severity_initial"))?;
     let severity_calibrated =
@@ -288,26 +320,33 @@ fn validate(raw: RawRule) -> Result<RuleEntry, CatalogueError> {
     {
         return Err(fail("day_one requires severity high or critical and level_source rule"));
     }
-    // Not day_one => at most medium (O-3). Integrity entries are exempt up to
-    // high: MF0 5.3 ships PM-PROV-002 and PM-FP-004 at High (O-7), and they are
-    // never decisive alone (MF0-D4, act_alone below requires level_source rule).
-    if !raw.day_one {
-        let cap = match level_source {
-            LevelSourceKind::Integrity => Severity::High,
-            _ => Severity::Medium,
-        };
-        if severity_initial.is_some_and(|s| s > cap) {
-            return Err(fail("severity_initial above medium without day_one"));
-        }
+    // Not day_one => at most medium (O-3), except integrity entries (MF1-D1).
+    if !raw.day_one
+        && level_source != LevelSourceKind::Integrity
+        && severity_initial.is_some_and(|s| s > Severity::Medium)
+    {
+        return Err(fail("severity_initial above medium without day_one"));
     }
-    // act_alone => level_source rule, engine not model-stats or model-zk, and
-    // (day_one or calibrated high or critical).
+    // integrity => initial and calibrated at most high, never act_alone
+    // (O-7, MF0-D4, MF1-D1).
+    if level_source == LevelSourceKind::Integrity
+        && (severity_initial.is_some_and(|s| s > Severity::High)
+            || severity_calibrated.is_some_and(|s| s > Severity::High))
+    {
+        return Err(fail("integrity rule above high"));
+    }
+    // act_alone => level_source rule (so never integrity), engine not
+    // model-stats or model-zk, (day_one or calibrated high or critical), and
+    // the effective severity high or critical: a day-one rule a calibration
+    // lowers below high loses act_alone (audit F-6 (a)).
     if raw.act_alone {
         let promoted = matches!(severity_calibrated, Some(Severity::High | Severity::Critical));
+        let effective = severity_calibrated.or(severity_initial);
         if level_source != LevelSourceKind::Rule
             || engine == "model-stats"
             || engine == "model-zk"
             || !(raw.day_one || promoted)
+            || !matches!(effective, Some(Severity::High | Severity::Critical))
         {
             return Err(fail("act_alone violates its invariant"));
         }
@@ -475,6 +514,12 @@ mod tests {
             } else {
                 assert!(r.severity_initial <= Some(Severity::Medium), "{}", r.id);
             }
+            if r.level_source == LevelSourceKind::Integrity {
+                // MF1-D1: up to High, initial and calibrated, never act_alone.
+                assert!(r.severity_initial <= Some(Severity::High), "{}", r.id);
+                assert!(r.severity_calibrated <= Some(Severity::High), "{}", r.id);
+                assert!(!r.act_alone, "{}", r.id);
+            }
             if r.act_alone {
                 assert_eq!(r.level_source, LevelSourceKind::Rule, "{}", r.id);
                 assert!(r.engine != "model-stats" && r.engine != "model-zk", "{}", r.id);
@@ -483,7 +528,13 @@ mod tests {
                     "{}",
                     r.id
                 );
+                assert!(
+                    matches!(r.effective_severity(), Some(Severity::High | Severity::Critical)),
+                    "{}",
+                    r.id
+                );
             }
+            assert!(id_belongs_to_engine(&r.id, r.engine), "{}", r.id);
             if r.level_source == LevelSourceKind::Statistic {
                 assert_eq!(r.engine, "model-stats", "{}", r.id);
                 assert!(r.effective_severity() <= Some(Severity::Medium), "{}", r.id);
@@ -542,6 +593,18 @@ mod tests {
             assert_eq!(r.severity_initial, Some(Severity::High), "{id}");
             assert!(!r.act_alone, "{id}");
         }
+        // MF1-D2: the fingerprint match is an Info integrity finding.
+        let m = c.get("PM-FP-005").unwrap();
+        assert_eq!(m.name, "Model.Fingerprint.ReferenceMatch");
+        assert_eq!(m.engine, "model-fingerprint");
+        assert_eq!(m.level_source, LevelSourceKind::Integrity);
+        assert_eq!(
+            (m.severity_initial, m.severity_calibrated),
+            (Some(Severity::Info), None)
+        );
+        assert!(!m.day_one && !m.act_alone && m.maps_to.is_empty() && m.cves.is_empty());
+        assert_eq!((m.provenance.as_str(), m.licence), ("PRX (MF0 4.5.5)", Licence::Prx));
+        assert!(m.description.contains("file bytes outside tensors differ"));
         // Limit entries of design 6.3 (PM-PROV-006 is the stated Info exception).
         for id in ["PM-PKL-090", "PM-GGUF-008", "PM-ST-008", "PM-ONNX-006", "PM-TPL-034"] {
             assert_eq!(c.get(id).unwrap().level_source, LevelSourceKind::Limit, "{id}");
@@ -639,17 +702,46 @@ fp_notes = ""
         );
         let stats = review
             .replace("act_alone = true", "act_alone = false")
-            .replace("model-gguf", "model-stats");
+            .replace("model-gguf", "model-stats")
+            .replace("PM-GGUF-012", "PM-STAT-012");
         assert_eq!(
             problem(&stats),
             "statistic level_source and engine model-stats go together"
         );
         let zk = review
             .replace("act_alone = true", "act_alone = false")
-            .replace("model-gguf", "model-zk");
+            .replace("model-gguf", "model-zk")
+            .replace("PM-GGUF-012", "PM-ZK-012");
         assert_eq!(problem(&zk), "model-zk rule above info");
         let idea = with("licence", "\"idea-only\"");
         assert_eq!(problem(&idea), "idea-only licence without an idea-only provenance");
+        // F-6 (b): the id's engine segment names the engine.
+        assert_eq!(
+            problem(&with("engine", "\"model-pickle\"")),
+            "id engine segment does not name the rule's engine"
+        );
+        // F-6 (a): a day-one rule calibrated below high loses act_alone.
+        assert_eq!(
+            problem(&with("severity_calibrated", "\"info\"")),
+            "act_alone violates its invariant"
+        );
+        let demoted = with("severity_calibrated", "\"medium\"").replace("act_alone = true", "act_alone = false");
+        assert_eq!(Catalogue::from_toml_str(&demoted).unwrap().len(), 1);
+        // MF1-D1: integrity rules up to high, initial and calibrated, never act_alone.
+        let integrity = not_d1
+            .replace("level_source = \"rule\"", "level_source = \"integrity\"")
+            .replace("act_alone = true", "act_alone = false");
+        assert_eq!(problem(&integrity), "integrity rule above high");
+        let integrity_high = integrity.replace("severity_initial = \"critical\"", "severity_initial = \"high\"");
+        assert_eq!(Catalogue::from_toml_str(&integrity_high).unwrap().len(), 1);
+        assert_eq!(
+            problem(&integrity_high.replace("severity_calibrated = \"\"", "severity_calibrated = \"critical\"")),
+            "integrity rule above high"
+        );
+        assert_eq!(
+            problem(&integrity_high.replace("act_alone = false", "act_alone = true")),
+            "act_alone violates its invariant"
+        );
         // Duplicate id and duplicate name.
         let second = ONE.split_once("[[rule]]").unwrap().1;
         assert_eq!(problem(&format!("{ONE}\n[[rule]]{second}")), "duplicate id");

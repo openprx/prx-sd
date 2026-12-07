@@ -1947,6 +1947,22 @@ description = "Mismatch against a reference with require_match. Never decisive a
 fp_notes = ""
 
 [[rule]]
+id = "PM-FP-005"
+name = "Model.Fingerprint.ReferenceMatch"
+engine = "model-fingerprint"
+level_source = "integrity"
+severity_initial = "info"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (MF0 4.5.5)"
+licence = "PRX"
+cves = []
+description = "Tensor content and metadata match an applicable reference; the evidence adds 'file bytes outside tensors differ' when the physical digest differs or a gap, padding or overlay region holds a non-zero byte."
+fp_notes = ""
+
+[[rule]]
 id = "PM-PROV-001"
 name = "Model.Provenance.InvalidSignature"
 engine = "model-provenance"

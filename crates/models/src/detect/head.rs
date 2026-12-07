@@ -7,7 +7,7 @@
 //! by the caller with one more read), gzip method and flags, the bzip2 block
 //! magic, and three valid pickle opcodes after `80 02`..`80 05`.
 
-use super::pickle_ops::is_framed_pickle_head;
+use super::pickle_ops::{framed_long_argument_end, is_framed_pickle_head};
 
 /// Bytes read at the start of every excluded extent.
 pub const HEAD_LEN: usize = 64;
@@ -82,8 +82,16 @@ const fn script_start(head: &[u8]) -> Option<HeadMagic> {
         [0xEF, 0xBB, 0xBF, rest @ ..] => rest,
         _ => head,
     };
-    if let [b'#', b'!', b'/', ..] = body {
-        return Some(HeadMagic::Shebang);
+    // `#!` then the interpreter path; Linux skips spaces and tabs before it
+    // (`#! /bin/sh`, audit F-8).
+    if let [b'#', b'!', rest @ ..] = body {
+        let mut path = rest;
+        while let [b' ' | b'\t', tail @ ..] = path {
+            path = tail;
+        }
+        if let [b'/', ..] = path {
+            return Some(HeadMagic::Shebang);
+        }
     }
     if starts_with_ci(body, b"@echo") {
         return Some(HeadMagic::Batch);
@@ -143,7 +151,10 @@ pub fn classify_head(head: &[u8], extent_len: u64) -> HeadVerdict {
     if let Some(m) = script_start(head) {
         return HeadVerdict::Hit(m);
     }
-    if is_framed_pickle_head(head, 3) {
+    // Three valid opcodes, or a first opcodes run ending in a length-prefixed
+    // argument that is longer than the window but inside the extent (audit
+    // F-8; its false-positive rate on float data is measured in MF15).
+    if is_framed_pickle_head(head, 3) || framed_long_argument_end(head).is_some_and(|end| end <= extent_len) {
         return HeadVerdict::Hit(HeadMagic::Pickle);
     }
     if let [b'M', b'Z', ..] = head
@@ -227,6 +238,9 @@ mod tests {
     #[test]
     fn scripts_case_insensitive_after_bom() {
         assert_eq!(hit(b"#!/bin/sh"), Some(HeadMagic::Shebang));
+        assert_eq!(hit(b"#! /bin/sh"), Some(HeadMagic::Shebang));
+        assert_eq!(hit(b"#!\t \t/usr/bin/env python3"), Some(HeadMagic::Shebang));
+        assert_eq!(hit(b"#! bin/sh"), None);
         assert_eq!(hit(b"#!bin"), None);
         assert_eq!(hit(b"\xef\xbb\xbf@ECHO off"), Some(HeadMagic::Batch));
         assert_eq!(hit(b"<SCRIPT>"), Some(HeadMagic::Html));
@@ -244,6 +258,17 @@ mod tests {
         // Float data that happens to start with 80 02.
         assert_eq!(hit(&[0x80, 0x02, 0xC3, 0x3F, 0x00, 0x00, 0x80, 0x3F]), None);
         assert_eq!(classify_head(&[0x80, 0x02], 2), HeadVerdict::Inert);
+    }
+
+    #[test]
+    fn pickle_with_long_first_argument_is_a_hit_inside_the_extent() {
+        // PROTO 4, SHORT_BINUNICODE of 255 bytes: ends at 259.
+        let mut h = vec![0x80, 0x04, 0x8c, 0xFF];
+        h.resize(HEAD_LEN, b'a');
+        assert_eq!(classify_head(&h, 259), HeadVerdict::Hit(HeadMagic::Pickle));
+        assert_eq!(classify_head(&h, 1 << 20), HeadVerdict::Hit(HeadMagic::Pickle));
+        // The declared argument runs past the extent: not a pickle there.
+        assert_eq!(classify_head(&h, 258), HeadVerdict::Inert);
     }
 
     #[test]
