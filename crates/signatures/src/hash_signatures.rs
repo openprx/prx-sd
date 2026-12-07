@@ -1,6 +1,8 @@
-//! The hash signatures a scan engine looks up (P008 batch 2 design 16.4):
-//! the signature database of a data directory the engine may use, or, when
-//! it may not open one, the built-in SHA-256 list held in memory.
+//! The hash signatures a scan engine looks up.
+//!
+//! P008 batch 2 design 16.4: the signature database of a data directory
+//! the engine may use, or, when it may not open one, the built-in SHA-256
+//! list held in memory.
 
 use std::collections::HashMap;
 
@@ -18,8 +20,9 @@ enum Source {
     BuiltIn(HashMap<Vec<u8>, String>),
 }
 
-/// The hash signatures of a scan engine: an opened [`SignatureDatabase`],
-/// or the built-in SHA-256 list when the database of the data directory is
+/// The hash signatures of a scan engine.
+///
+/// An opened [`SignatureDatabase`], or the built-in SHA-256 list when the database of the data directory is
 /// not used (its directory is not trusted, or it failed the entry check).
 /// The lookups behave alike; the built-in list answers no MD5 lookup.
 pub struct HashSignatures {

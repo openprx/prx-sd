@@ -75,15 +75,17 @@ pub fn embedded_sources_digest(files: &[EmbeddedRuleFile]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The built-in SHA-256 blocklist compiled into the binary (moved here from
-/// the CLI, P008 batch 2 design 16.4): `<hex_hash> <malware_name>` per line,
-/// `#` for comments. First-run setup imports it into an empty signature
+/// The built-in SHA-256 blocklist compiled into the binary.
+///
+/// Moved here from the CLI (P008 batch 2 design 16.4): `<hex_hash>
+/// <malware_name>` per line, `#` for comments. First-run setup imports it into an empty signature
 /// database, and [`crate::HashSignatures::built_in`] looks it up in memory
 /// when no database is opened.
 pub const EMBEDDED_HASHES: &str = include_str!("../../../signatures-db/hashes/sha256_blocklist.txt");
 
-/// The entries of [`EMBEDDED_HASHES`]: `(hash bytes, name)`, in file order,
-/// parsed as the first-run import parsed them before the move (design 16.8
+/// The entries of [`EMBEDDED_HASHES`]: `(hash bytes, name)`, in file order.
+///
+/// Parsed as the first-run import parsed them before the move (design 16.8
 /// f3-7: the same count): every `<hex> <name>` line whose hex decodes. A
 /// line that is empty, a comment, without a name or with invalid hex is
 /// skipped. The list also carries one 32-digit (MD5) EICAR line, which the

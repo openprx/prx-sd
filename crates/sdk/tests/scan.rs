@@ -501,18 +501,45 @@ async fn engine_load_failure_fails_the_job() {
     let (_tmp, sdk, target) = fixture(None);
     write(&target.join("x.txt"), b"x");
     // A missing yara/ is no longer an error (P008 batch 2 design 5.2): the
-    // built-in rules compile from the binary. An unopenable signature
-    // database still fails the engine build.
+    // built-in rules compile from the binary. A signature database that
+    // passes the entry check of design 16.4 but that LMDB cannot open still
+    // fails the engine build: here `data.mdb` is a regular file of the
+    // caller's that holds no LMDB header.
     let signatures = sdk.data_paths().signatures.as_path().to_path_buf();
     if signatures.exists() {
         fs::remove_dir_all(&signatures).unwrap();
     }
-    write(&signatures, b"not a database directory");
+    fs::create_dir(&signatures).unwrap();
+    write(&signatures.join("data.mdb"), &[0xAB; 16 * 1024]);
     let mut job = sdk.start_scan(request(&[&target])).unwrap();
     assert!(tokio::time::timeout(LIMIT, job.next_event()).await.unwrap().is_none());
     let err = job.wait().await.unwrap_err();
     assert!(matches!(err, SdkError::Engine { .. } | SdkError::Io { .. }), "{err:?}");
     assert!(sdk.warm_up().await.is_err());
+}
+
+/// P008 batch 2 design 16.4 and contract A33: a plain file where
+/// `signatures/` belongs fails the entry check. That is not an engine
+/// failure: the scan runs on the built-in hashes and its summary says the
+/// database was not used.
+#[tokio::test]
+async fn signatures_that_is_a_file_scans_on_the_built_in_hashes() {
+    let (_tmp, sdk, target) = fixture(None);
+    write(&target.join("payload.bin"), PAYLOAD);
+    write(&target.join("eicar.com"), &eicar());
+    let signatures = sdk.data_paths().signatures.as_path().to_path_buf();
+    fs::remove_dir_all(&signatures).unwrap();
+    write(&signatures, b"not a database directory");
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+    assert_eq!(
+        run.finished.hash_db,
+        prx_sd_sdk::HashDbState::NotUsed {
+            reason: prx_sd_sdk::HashDbOffReason::DatabaseUntrusted
+        }
+    );
+    let names: Vec<_> = run.findings().iter().map(|f| f.path.as_path().to_path_buf()).collect();
+    assert_eq!(names, vec![target.join("eicar.com")], "the database's hash was used");
+    assert_eq!(fs::read(&signatures).unwrap(), b"not a database directory");
 }
 
 /// Scan `file` alone and return its finding.
