@@ -178,7 +178,7 @@ pub fn prepare(plan: &SplitPlan, data: &Path, sd: &Path, builtin_yara: &Path) ->
 }
 
 fn run_ok(cmd: Command) -> io::Result<()> {
-    let c = run_captured(cmd, Duration::from_secs(1800))?;
+    let c = run_captured(cmd, Duration::from_mins(30))?;
     if c.ending == Ending::Exit(0) {
         Ok(())
     } else {
