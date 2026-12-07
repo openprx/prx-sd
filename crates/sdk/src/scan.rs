@@ -107,6 +107,15 @@ pub enum DetectionKind {
     Heuristic,
     /// Behavioural analysis.
     Behavioral,
+    /// A WASM plugin engine (P010 E1).
+    Plugin,
+    /// A machine-learning engine (P010 E1).
+    Ml,
+    /// A reputation source (P010 E1).
+    Reputation,
+    /// The scan did not cover everything: an engine or the object hit a
+    /// limit (P010 E1).
+    Limit,
 }
 
 impl From<&DetectionType> for DetectionKind {
@@ -116,6 +125,10 @@ impl From<&DetectionType> for DetectionKind {
             DetectionType::YaraRule => Self::YaraRule,
             DetectionType::Heuristic => Self::Heuristic,
             DetectionType::Behavioral => Self::Behavioral,
+            DetectionType::Plugin => Self::Plugin,
+            DetectionType::Ml => Self::Ml,
+            DetectionType::Reputation => Self::Reputation,
+            DetectionType::Limit => Self::Limit,
         }
     }
 }

@@ -396,16 +396,9 @@ pub struct RuleIdentity {
     pub rule: String,
 }
 
-/// The two compiled rule sets (design 7.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum RuleTier {
-    /// Set 1: the built-in rules compiled from the binary.
-    Builtin,
-    /// Set 2: everything loaded from `yara/` and `yara-local/`.
-    Disk,
-}
+/// The two compiled rule sets (design 7.2); defined in `prx-sd-engine` so
+/// that scan results can name a tier (P010 E1).
+pub use prx_sd_engine::RuleTier;
 
 /// How the scan of one tier ended.
 #[derive(Debug, Clone, PartialEq, Eq)]

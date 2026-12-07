@@ -169,7 +169,7 @@ The self-match check (see [Default exclusions](#default-exclusions)) runs only w
 
 #### JSON output
 
-`--json` prints an array with one object per file. Each object carries `path`, `threat_level` (`"Clean"`, `"Suspicious"`, `"Malicious"`), `detection_type`, `threat_name`, `details`, `scan_time_ms` and `detections`: every detection of every layer, informational ones included.
+`--json` prints an array with one object per file. Each object carries `path`, `threat_level` (`"Clean"`, `"Suspicious"`, `"Malicious"`), `detection_type`, `threat_name`, `details`, `scan_time_ms`, `detections`: every detection of every layer, informational ones included, and `engines`: one record per engine planned for the file (see below). Every engine runs on every file: a hash match names the result, and the YARA rules and the heuristics still run and add their detections after it.
 
 ```json
 {
@@ -181,7 +181,13 @@ The self-match check (see [Default exclusions](#default-exclusions)) runs only w
   "scan_time_ms": 4,
   "detections": [
     { "layer": "YaraRule", "severity": "info", "level_source": "rule_severity",
-      "name": "PECompact_Packed", "source": "builtin", "namespace": "builtin/packer/common_packers", "capped": false }
+      "name": "PECompact_Packed", "source": "builtin", "namespace": "builtin/packer/common_packers", "capped": false,
+      "engine": "yara-x", "origin": "host" }
+  ],
+  "engines": [
+    { "id": "hash", "version": "1.0.0", "content_version": null, "outcome": "findings",
+      "status": { "status": "complete" }, "elapsed_ms": 0, "bytes_read": 4096 },
+    ...
   ]
 }
 ```
@@ -198,6 +204,10 @@ The self-match check (see [Default exclusions](#default-exclusions)) runs only w
 | `capped` | `true` when a cap (low `confidence`, the cap of a third-party source, or a `max` in `yara_levels`) lowered the severity |
 | `uncapped_severity` | The severity before the cap; present only when `capped` is `true` |
 | `self_match` | `true` when the self-match cap lowered the detection (see [Default exclusions](#default-exclusions)); absent otherwise |
+| `engine` | The engine that produced it: `hash`, `yara-x` or `heuristic`; absent on a `virustotal` detection and in results written by older versions |
+| `origin` | Where the evidence was computed: `host` |
+
+Each `engines` record has `id` (`hash`, `yara-x`, `heuristic`), `version`, `content_version` (for `yara-x`, the fingerprint of the loaded rules), `outcome` (`findings`, or `skipped` when the engine did not run on the file), `status` (`{"status": "complete"}`, `{"status": "incomplete", "limit": {...}}` or `{"status": "failed", "error": {...}}`), `elapsed_ms` and `bytes_read`. An engine that failed on a file makes the result incomplete, never Clean: its `incomplete` entry reads `{"reason": "engine", "engine": "<id>", "limit": {"reason": "engine_unavailable", "engine": "<id>"}}`.
 
 A file that was not scanned carries `skipped`: `{"reason": "default_exclusion", "area": "rules" | "update_staging" | "audit_log" | "apple_rule_store"}`, `{"reason": "user_exclusion"}` or `{"reason": "too_large", "limit": N}`. Only a file named on the command line appears as such a result; files skipped during a directory walk are counted, not listed. A self-match (see [Default exclusions](#default-exclusions)) carries `"signature_source": true`. An incomplete file (see [Time limits](#time-limits)) carries `incomplete`, for example `[{"reason": "yara_time_limit", "tier": "disk", "limit_ms": 2000}]`; a failed tier is `{"reason": "yara_error", "tier": "builtin" | "disk"}`.
 
