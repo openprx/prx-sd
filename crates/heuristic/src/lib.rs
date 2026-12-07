@@ -1724,6 +1724,11 @@ mod tests {
                 }
                 b.extend_from_slice(&seg.extra);
                 let filesize = b.len() - fileoff;
+                // Mapped at the usual image base plus the file offset, as a linker lays it
+                // out (a `vmaddr` below `fileoff` is the goblin overflow case, see
+                // `macho_unmappable_entry_point_is_partial_not_a_panic`).
+                b[o + 24..o + 32].copy_from_slice(&(0x1_0000_0000 + fileoff as u64).to_le_bytes());
+                b[o + 32..o + 40].copy_from_slice(&(filesize as u64).to_le_bytes());
                 b[o + 40..o + 48].copy_from_slice(&(fileoff as u64).to_le_bytes());
                 b[o + 48..o + 56].copy_from_slice(&(filesize as u64).to_le_bytes());
                 o += size;
@@ -1918,7 +1923,7 @@ mod tests {
 
         let parsed = thin_info("execute", vec![sec("__TEXT,__text", 100 * 1024, 6.0)], facts, &[]);
         let result = analyze_parsed(&plain_bytes(&[]), &parsed);
-        assert!(result.findings.is_empty(), "{:?}", result.findings);
+        assert_eq!(result.findings, Vec::<Finding>::new());
     }
 
     /// F5 T1: a thread command corroborates only in an `MH_EXECUTE`; in an `MH_DYLIB` or
@@ -2169,6 +2174,31 @@ mod tests {
         assert_eq!(packed_name(&result), Some("(fat remainder)"), "{:?}", result.findings);
     }
 
+    /// An `LC_MAIN` image whose `__TEXT` `vmaddr` lies below its `fileoff` drives
+    /// goblin's unchecked entry-point arithmetic. It is a partial parse, Suspicious and
+    /// not Clean, and no panic or wrapped value is involved.
+    #[test]
+    fn macho_unmappable_entry_point_is_partial_not_a_panic() {
+        let mut img = Img::new(CPU_X86_64, MH_EXECUTE).seg("__TEXT", 5, vec![("__text", noise(16 * 1024, 11, 0x3F))]);
+        img.main = true;
+        img.dylibs = 1;
+        let mut data = img.build();
+        // The first load command is the `__TEXT` segment; its `vmaddr` is at 24.
+        data[32 + 24..32 + 32].copy_from_slice(&0u64.to_le_bytes());
+        let parsed = prx_sd_parsers::macho::parse_macho(&data).expect("parsed without the entry point");
+        assert!(parsed.truncated);
+        let result = analyze_bytes(&data);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| matches!(f, Finding::StructureTruncated(_))),
+            "{:?}",
+            result.findings
+        );
+        assert_ne!(result.threat_level, ThreatLevel::Clean);
+    }
+
     fn packed_in(sections: Vec<SectionInfo>) -> bool {
         let parsed = thin_info("dylib", sections, LINKED, &[]);
         has_packed(&analyze_parsed(&plain_bytes(&[]), &parsed))
@@ -2219,7 +2249,7 @@ mod tests {
             unmapped: vec![],
         });
         let result = analyze_parsed(&plain_bytes(&[]), &parsed);
-        assert!(result.findings.is_empty(), "{:?}", result.findings);
+        assert_eq!(result.findings, Vec::<Finding>::new());
     }
 
     /// A packed-grade section in the second slice of a two-slice value counts against

@@ -484,15 +484,25 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
     let mut truncated = plan.truncated;
 
     // When the command count was capped, goblin gets a copy whose header names only the
-    // commands that were checked.
-    let image: Cow<'_, [u8]> = if plan.capped {
+    // commands that were checked. An `LC_MAIN` whose entry point goblin would compute with
+    // integer overflow is hidden from it in the copy (its id becomes `NEUTRAL_COMMAND`);
+    // this does not rely on `catch_unwind`, because a release build wraps instead of
+    // panicking.
+    let image: Cow<'_, [u8]> = if plan.capped || !plan.unmappable_entries.is_empty() {
         let mut copy = slice.to_vec();
-        plan.layout
-            .put_u32(&mut copy, 16, u32::try_from(plan.ncmds)?)
-            .context("header too short")?;
-        plan.layout
-            .put_u32(&mut copy, 20, u32::try_from(plan.sizeofcmds)?)
-            .context("header too short")?;
+        if plan.capped {
+            plan.layout
+                .put_u32(&mut copy, 16, u32::try_from(plan.ncmds)?)
+                .context("header too short")?;
+            plan.layout
+                .put_u32(&mut copy, 20, u32::try_from(plan.sizeofcmds)?)
+                .context("header too short")?;
+        }
+        for &command in &plan.unmappable_entries {
+            plan.layout
+                .put_u32(&mut copy, command, NEUTRAL_COMMAND)
+                .context("load command outside the file")?;
+        }
         Cow::Owned(copy)
     } else {
         Cow::Borrowed(slice)
@@ -913,6 +923,15 @@ impl Layout {
         })
     }
 
+    fn u64_at(self, data: &[u8], offset: usize) -> Option<u64> {
+        let bytes = <[u8; 8]>::try_from(data.get(offset..offset.checked_add(8)?)?).ok()?;
+        Some(if self.little_endian {
+            u64::from_le_bytes(bytes)
+        } else {
+            u64::from_be_bytes(bytes)
+        })
+    }
+
     fn put_u32(self, data: &mut [u8], offset: usize, value: u32) -> Option<()> {
         let bytes = if self.little_endian {
             value.to_le_bytes()
@@ -946,9 +965,77 @@ struct CommandPlan {
     /// Sections to read from each segment command, in command order.
     section_limits: Vec<usize>,
     symtabs: Vec<Symtab>,
+    /// Offsets of the `LC_MAIN` commands goblin must not see: their entry point cannot be
+    /// mapped without overflow (see [`EntryPointCheck`]).
+    unmappable_entries: Vec<usize>,
     /// Load-command facts of the commands walked.
     facts: CommandFacts,
     truncated: bool,
+}
+
+/// A load command id no Mach-O command uses. goblin parses a command of this id as
+/// unimplemented and reads nothing past its header.
+const NEUTRAL_COMMAND: u32 = 0;
+
+/// The load-command fields goblin maps an `LC_MAIN` entry point from, read as goblin
+/// reads them.
+///
+/// goblin 0.9.3 (`mach/mod.rs`, `MachO::parse`) maps the `entryoff` of the first
+/// `LC_MAIN` through the first `__TEXT` segment as `vmaddr - fileoff + entryoff`, in
+/// unchecked `u64` arithmetic. A file with `vmaddr < fileoff`, or a sum past `u64::MAX`,
+/// panics there in a debug build and wraps silently in a release build. No loader maps
+/// such an image, so goblin gets it without its `LC_MAIN` commands and the parse is
+/// marked partial.
+#[derive(Debug, Default)]
+struct EntryPointCheck {
+    /// Offsets of every `LC_MAIN` command walked.
+    main_commands: Vec<usize>,
+    /// `entryoff` of the first `LC_MAIN`.
+    entryoff: Option<u64>,
+    /// A segment named `__TEXT` was walked.
+    text_seen: bool,
+    /// `vmaddr` and `fileoff` of the first `__TEXT` segment.
+    text: Option<(u64, u64)>,
+}
+
+impl EntryPointCheck {
+    /// Note the command of type `cmd` at `offset` of `slice`.
+    fn observe(&mut self, layout: Layout, slice: &[u8], cmd: u32, offset: usize) {
+        let field = |at: usize| offset.saturating_add(at);
+        if cmd == lc::LC_MAIN {
+            if self.main_commands.is_empty() {
+                self.entryoff = layout.u64_at(slice, field(8));
+            }
+            self.main_commands.push(offset);
+            return;
+        }
+        let is_segment = cmd == lc::LC_SEGMENT || cmd == lc::LC_SEGMENT_64;
+        if !is_segment || self.text_seen || slice.get(field(8)..field(15)) != Some(b"__TEXT\0") {
+            return;
+        }
+        self.text_seen = true;
+        self.text = if cmd == lc::LC_SEGMENT_64 {
+            layout.u64_at(slice, field(24)).zip(layout.u64_at(slice, field(40)))
+        } else {
+            layout
+                .u32_at(slice, field(24))
+                .zip(layout.u32_at(slice, field(32)))
+                .map(|(vmaddr, fileoff)| (u64::from(vmaddr), u64::from(fileoff)))
+        };
+    }
+
+    /// The `LC_MAIN` commands to hide from goblin: all of them when the entry point
+    /// cannot be mapped without overflow, none otherwise.
+    fn unmappable(self) -> Vec<usize> {
+        let (Some(entryoff), Some((vmaddr, fileoff))) = (self.entryoff, self.text) else {
+            return Vec::new();
+        };
+        let maps = vmaddr
+            .checked_sub(fileoff)
+            .and_then(|base| base.checked_add(entryoff))
+            .is_some();
+        if maps { Vec::new() } else { self.main_commands }
+    }
 }
 
 /// Load-command facts a heuristic reads, counted over the commands walked (commands past
@@ -1005,9 +1092,11 @@ fn plan_load_commands(slice: &[u8], max_commands: usize) -> Result<CommandPlan> 
         capped: take < ncmds,
         section_limits: Vec::new(),
         symtabs: Vec::new(),
+        unmappable_entries: Vec::new(),
         facts: CommandFacts::default(),
         truncated: take < ncmds,
     };
+    let mut entry = EntryPointCheck::default();
     let mut offset = start;
     for index in 0..take {
         let cmd = layout.u32_at(slice, offset).filter(|_| offset.saturating_add(8) <= end);
@@ -1043,6 +1132,7 @@ fn plan_load_commands(slice: &[u8], max_commands: usize) -> Result<CommandPlan> 
             lc::LC_THREAD | lc::LC_UNIXTHREAD => plan.facts.has_thread_command = true,
             _ => {}
         }
+        entry.observe(layout, slice, cmd, offset);
 
         match cmd {
             lc::LC_SEGMENT | lc::LC_SEGMENT_64 if cmd != layout.segment_command() => {
@@ -1100,6 +1190,8 @@ fn plan_load_commands(slice: &[u8], max_commands: usize) -> Result<CommandPlan> 
         offset = cmd_end;
     }
     plan.sizeofcmds = offset - start;
+    plan.unmappable_entries = entry.unmappable();
+    plan.truncated |= !plan.unmappable_entries.is_empty();
     Ok(plan)
 }
 
@@ -1287,7 +1379,7 @@ mod tests {
                     "thin: {sum} of {}",
                     data.len()
                 );
-                assert!(info.unmapped.is_empty(), "{:?}", info.unmapped);
+                assert_eq!(info.unmapped, Vec::<MachOExtent>::new());
             }
             Some(entries) if entries.len() == info.slices.len() => {
                 for (slice, (_, size)) in info.slices.iter().zip(&entries) {
@@ -2342,7 +2434,7 @@ mod tests {
     fn macho_info_without_slices_deserialises() {
         let json = r#"{"is_64bit":true,"cpu_type":"arm64","file_type":"execute","sections":[],"imports":["_printf"]}"#;
         let info: MachOInfo = serde_json::from_str(json).expect("old MachOInfo JSON");
-        assert!(info.slices.is_empty(), "{:?}", info.slices);
+        assert_eq!(info.slices, Vec::<MachOSlice>::new());
         assert!(!info.truncated);
         assert_eq!(info.imports, ["_printf"]);
     }
@@ -2519,7 +2611,7 @@ mod tests {
         assert!(info.truncated, "the extent budget must run out");
         // Both slices were charged; the remainder (0x1000 bytes) no longer fits.
         assert_eq!(budget.extent_bytes, data.len() - 0x800 - 0x7F0);
-        assert!(info.unmapped.is_empty(), "{:?}", info.unmapped);
+        assert_eq!(info.unmapped, Vec::<MachOExtent>::new());
 
         // Disjoint entries fit: the slices and the remainder add up to the file length.
         let data = fat(&[(0x1000, &image), (0x2000, &image)], 0x2000 + image.len());
@@ -2545,7 +2637,11 @@ mod tests {
         let data = fat(&[(0x40, &image), (0x40, &image[..0x7F0])], 0x40 + image.len());
         let (info, budget) = super::parse_bounded(&data).expect("well-formed fat binary");
         assert_eq!(info.slices.len(), 2);
-        assert!(info.slices[1].extents.is_empty(), "the second slice's charge must fail");
+        assert_eq!(
+            info.slices[1].extents,
+            Vec::<MachOExtent>::new(),
+            "the second slice's charge must fail"
+        );
         let remainder: u64 = info.unmapped.iter().map(|e| e.bytes).sum();
         assert_eq!(remainder, 0x40, "the fat remainder fits");
         assert_eq!(budget.extent_bytes, 0);
@@ -2589,6 +2685,78 @@ mod tests {
         assert!(format!("{error:#}").contains("fat64"), "{error:#}");
     }
 
+    /// An `LC_MAIN` command with `entryoff`.
+    fn main_cmd(entryoff: u64) -> Vec<u8> {
+        let mut c = vec![0u8; 24];
+        put32(&mut c, 0, lc::LC_MAIN);
+        put32(&mut c, 4, 24);
+        put64(&mut c, 8, entryoff);
+        c
+    }
+
+    /// A 64-bit executable with a `__TEXT` segment at `vmaddr` and `fileoff` 0x1000, and
+    /// an `LC_MAIN` with `entryoff`.
+    fn image_with_entry(vmaddr: u64, entryoff: u64) -> Vec<u8> {
+        let mut text = segment64_at("__TEXT", 0x1000, 0x1000, &[("__text", 0x1000, 0x1000, 0)]);
+        put64(&mut text, 24, vmaddr);
+        put64(&mut text, 32, 0x1000);
+        let mut data = macho64(&[text, main_cmd(entryoff)], 0x2000);
+        data[0x1000..].copy_from_slice(&noise(0x1000, 41, 0x3F));
+        data
+    }
+
+    /// goblin 0.9.3 maps an `LC_MAIN` entry point as `vmaddr - fileoff + entryoff` of the
+    /// first `__TEXT` segment, unchecked: it panics in a debug build and wraps in a release
+    /// build. Such an image parses without its entry point, in full otherwise, and is
+    /// partial; it never reaches that arithmetic (a panic would make this an error).
+    #[test]
+    fn parse_macho_unmappable_entry_point_is_partial_not_a_panic() {
+        // vmaddr below fileoff: the subtraction underflows.
+        let info = parse_macho(&image_with_entry(0, 0x10)).expect("parsed without the entry point");
+        assert!(info.truncated);
+        assert_eq!(info.sections.len(), 1, "the rest of the image is still read");
+        // vmaddr - fileoff + entryoff past u64::MAX: the addition overflows.
+        let info = parse_macho(&image_with_entry(u64::MAX, 0x10_0000)).expect("parsed without the entry point");
+        assert!(info.truncated);
+        // A mappable entry point is left alone.
+        let info = parse_macho(&image_with_entry(0x1_0000_1000, 0x10)).expect("well-formed image");
+        assert!(!info.truncated);
+        assert_eq!(info.sections.len(), 1);
+    }
+
+    /// The same check for a 32-bit image, whose `__TEXT` fields are 32-bit.
+    #[test]
+    fn parse_macho_unmappable_entry_point_32_bit_is_partial() {
+        let image = |vmaddr: u32| {
+            let mut b = vec![0u8; 0x2000];
+            put32(&mut b, 0, 0xFEED_FACE);
+            put32(&mut b, 4, 7);
+            put32(&mut b, 8, 3);
+            put32(&mut b, 12, 2);
+            put32(&mut b, 16, 2);
+            put32(&mut b, 20, 56 + 24);
+            let o = 28;
+            put32(&mut b, o, lc::LC_SEGMENT);
+            put32(&mut b, o + 4, 56);
+            put_name(&mut b, o + 8, "__TEXT");
+            put32(&mut b, o + 24, vmaddr);
+            put32(&mut b, o + 28, 0x1000);
+            put32(&mut b, o + 32, 0x1000);
+            put32(&mut b, o + 36, 0x1000);
+            put32(&mut b, o + 40, 5);
+            put32(&mut b, o + 44, 5);
+            let m = o + 56;
+            put32(&mut b, m, lc::LC_MAIN);
+            put32(&mut b, m + 4, 24);
+            put64(&mut b, m + 8, 0x10);
+            b
+        };
+        let info = parse_macho(&image(0)).expect("parsed without the entry point");
+        assert!(info.truncated);
+        let info = parse_macho(&image(0x1000)).expect("well-formed image");
+        assert!(!info.truncated);
+    }
+
     /// X7: data from before MS-8 (no `extents`, no `unmapped`) deserialises.
     #[test]
     fn macho_info_without_extents_deserialises() {
@@ -2596,8 +2764,8 @@ mod tests {
             "slices":[{"cpu_type":"arm64","file_type":"execute","first_section":0,"section_count":0,
             "segment_count":1,"dylib_count":1,"has_thread_command":false,"has_wx_segment":false}]}"#;
         let info: MachOInfo = serde_json::from_str(json).expect("MachOInfo JSON from before MS-8");
-        assert!(info.slices[0].extents.is_empty(), "{:?}", info.slices[0].extents);
-        assert!(info.unmapped.is_empty(), "{:?}", info.unmapped);
+        assert_eq!(info.slices[0].extents, Vec::<MachOExtent>::new());
+        assert_eq!(info.unmapped, Vec::<MachOExtent>::new());
     }
 
     /// X8: with the file's full 2,048 sections the extent count stays bounded by the
