@@ -1536,7 +1536,7 @@ mod tests {
                 },
                 PostScan::None,
             ),
-            (FileEvent::Modify { path: path.clone() }, PostScan::None),
+            (FileEvent::Modify { path }, PostScan::None),
         ];
         for (event, expected) in cases {
             assert_eq!(fanotify_post_scan(&event), expected, "{event:?}");

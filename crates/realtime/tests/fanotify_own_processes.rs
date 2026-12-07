@@ -242,18 +242,18 @@ async fn ransomware_detector_gets_real_pids_from_fanotify() {
         modification_threshold: 5,
         ..RansomwareConfig::default()
     });
-    let mut writes = Vec::new();
+    let mut close_write_pids = Vec::new();
     let mut verdict = RansomwareVerdict::Clean;
     let rx = monitor.event_receiver_mut();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline && writes.len() < 5 {
+    while Instant::now() < deadline && close_write_pids.len() < 5 {
         let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await else {
             continue;
         };
         if let FileEvent::CloseWrite { path, pid } = &event
             && path.starts_with(&root)
         {
-            writes.push(*pid);
+            close_write_pids.push(*pid);
         }
         let v = detector.on_file_event(&event);
         if v != RansomwareVerdict::Clean {
@@ -261,7 +261,7 @@ async fn ransomware_detector_gets_real_pids_from_fanotify() {
         }
     }
     assert_eq!(
-        writes,
+        close_write_pids,
         vec![writer_pid; 5],
         "close-write events without the writer's PID"
     );
