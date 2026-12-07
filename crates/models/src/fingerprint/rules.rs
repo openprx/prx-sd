@@ -13,12 +13,16 @@
 //!
 //! The rule's first finding summarises the comparison; one finding per changed
 //! tensor follows, at most [`TENSOR_FINDINGS_MAX`].
+//!
+//! A fingerprint that ends `Unsupported` under a `require_match` reference is
+//! PM-FP-004 too ([`unsupported_under`], fail closed).
 
 use std::collections::BTreeMap;
 
-use super::Fingerprint;
 use super::manifest::{Manifest, ManifestTensor};
 use super::verify::Reference;
+use super::{Fingerprint, FingerprintError};
+use crate::budget::Limit;
 use crate::finding::{Evidence, ModelFinding, RuleId, RuleKey};
 
 /// Tensor findings kept per comparison.
@@ -171,8 +175,8 @@ const fn kind_text(kind: DeltaKind) -> &'static [u8] {
 
 /// The rule of a mismatch.
 fn mismatch_rule(diff: &FingerprintDiff, reference: &Reference) -> &'static str {
-    let total = reference.manifest.tensors.len();
-    if reference.require_match {
+    let total = reference.manifest().tensors.len();
+    if reference.require_match() {
         REQUIRED_MISMATCH
     } else if diff.is_metadata_only() {
         METADATA_ONLY
@@ -191,18 +195,18 @@ fn mismatch_rule(diff: &FingerprintDiff, reference: &Reference) -> &'static str 
 /// Compares `fp` with an applicable reference and raises the PM-FP rule.
 pub fn compare(fp: &Fingerprint, reference: &Reference) -> Comparison {
     let local = Manifest::of(fp, None);
-    let diff = diff(&local, &reference.manifest);
+    let diff = diff(&local, reference.manifest());
     let mut findings = Vec::new();
     if diff.root_equal {
         let outside = !diff.physical_equal || fp.outside_nonzero;
-        let mut text = format!("tensor content and metadata match reference {}", reference.name);
+        let mut text = format!("tensor content and metadata match reference {}", reference.name());
         if outside {
             text.push_str("; file bytes outside tensors differ");
         }
         findings.extend(finding(
             MATCH,
             Evidence::default()
-                .with_key(&reference.name)
+                .with_key(reference.name())
                 .with_excerpt(text.as_bytes()),
         ));
         return Comparison {
@@ -215,21 +219,21 @@ pub fn compare(fp: &Fingerprint, reference: &Reference) -> Comparison {
     let text = format!(
         "{} of {} tensors differ from reference {}; metadata {}",
         diff.tensors.len(),
-        reference.manifest.tensors.len(),
-        reference.name,
+        reference.manifest().tensors.len(),
+        reference.name(),
         if diff.metadata_equal { "equal" } else { "differs" },
     );
     findings.extend(finding(
         id,
         Evidence::default()
-            .with_key(&reference.name)
+            .with_key(reference.name())
             .with_excerpt(text.as_bytes()),
     ));
     for delta in diff.tensors.iter().take(TENSOR_FINDINGS_MAX) {
         findings.extend(finding(
             id,
             Evidence::default()
-                .with_key(&reference.name)
+                .with_key(reference.name())
                 .with_tensor(&delta.name)
                 .with_excerpt(kind_text(delta.kind)),
         ));
@@ -239,4 +243,31 @@ pub fn compare(fp: &Fingerprint, reference: &Reference) -> Comparison {
         outside_tensors_differ: false,
         findings,
     }
+}
+
+/// The fail-closed rule for a fingerprint that could not be computed (F1
+/// ruling): under a reference with `require_match`, a fingerprint that ends
+/// `Unsupported` raises PM-FP-004 with the reason, so input that defeats the
+/// fingerprint cannot turn a required match into a coverage gap. Any other
+/// outcome (no `require_match`, a budget limit, an i/o error) raises nothing
+/// here; the caller reports the incomplete analysis.
+pub fn unsupported_under(reference: &Reference, error: &FingerprintError) -> Vec<ModelFinding> {
+    let FingerprintError::Limit(Limit::Unsupported(reason)) = error else {
+        return Vec::new();
+    };
+    if !reference.require_match() {
+        return Vec::new();
+    }
+    let text = format!(
+        "no fingerprint under reference {} which requires a match: {reason}",
+        reference.name()
+    );
+    finding(
+        REQUIRED_MISMATCH,
+        Evidence::default()
+            .with_key(reference.name())
+            .with_excerpt(text.as_bytes()),
+    )
+    .into_iter()
+    .collect()
 }

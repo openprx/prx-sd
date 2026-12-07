@@ -3,9 +3,10 @@
 //! tensors is non-zero (design MF0 4.5.1, 4.5.5).
 //!
 //! The file is read once, front to back, in windows charged to the budget.
-//! Tensors are started in offset order; each running tensor holds one content
-//! tree (at most one chunk buffered), so memory stays bounded whatever the
-//! file size.
+//! Tensors are started in offset order and finished as soon as their last byte
+//! is fed, so only tensors whose bytes overlap run at the same time. Each
+//! running tensor holds one content tree (at most one chunk buffered), so
+//! memory stays bounded whatever the file size.
 
 use prx_sd_crypto::{CHUNK_SIZE, ContentDigest, Crypto, Hasher, TreeHasher};
 
@@ -40,7 +41,6 @@ pub(super) struct Swept {
 /// A tensor being hashed.
 struct Running<'c, 'b> {
     index: usize,
-    start: u64,
     end: u64,
     tree: TreeHasher<'c>,
     _reservation: Reservation<'b>,
@@ -72,62 +72,85 @@ struct Pass<'c, 'b, 'e> {
 }
 
 impl Pass<'_, '_, '_> {
-    /// Starts every tensor that begins before `until`.
-    fn start_before(&mut self, until: u64) -> Result<(), FingerprintError> {
-        let extents = self.extents;
-        while let Some(&index) = self.order.get(self.next)
-            && let Some(&e) = extents.get(index)
-            && e.offset < until
-        {
-            self.next = self.next.saturating_add(1);
-            if e.len == 0 {
-                // An empty tensor needs no window: its tree is the empty tree.
-                let digest = TreeHasher::new(self.crypto)
-                    .finish()
-                    .map_err(FingerprintError::Crypto)?;
-                if let Some(slot) = self.digests.get_mut(index) {
-                    *slot = Some(digest);
-                }
-                continue;
+    /// Offset of the next tensor to start.
+    fn next_offset(&self) -> Option<u64> {
+        self.order
+            .get(self.next)
+            .and_then(|&i| self.extents.get(i))
+            .map(|e| e.offset)
+    }
+
+    /// Starts the next tensor in offset order. Only tensors whose bytes
+    /// overlap it are still running, so the cap counts real overlaps.
+    fn start_next(&mut self) -> Result<(), FingerprintError> {
+        let Some((index, e)) = self
+            .order
+            .get(self.next)
+            .and_then(|&i| self.extents.get(i).map(|e| (i, *e)))
+        else {
+            return Ok(());
+        };
+        self.next = self.next.saturating_add(1);
+        if e.len == 0 {
+            // An empty tensor needs no bytes: its tree is the empty tree.
+            let digest = TreeHasher::new(self.crypto)
+                .finish()
+                .map_err(FingerprintError::Crypto)?;
+            if let Some(slot) = self.digests.get_mut(index) {
+                *slot = Some(digest);
             }
-            if self.running.len() >= ACTIVE_MAX {
-                return Err(unsupported("more than 16 tensors overlap"));
-            }
-            let reservation = self.budget.alloc(u64::from(CHUNK_SIZE).saturating_add(1))?;
-            self.running.push(Running {
-                index,
-                start: e.offset,
-                end: e.offset.saturating_add(e.len),
-                tree: TreeHasher::new(self.crypto),
-                _reservation: reservation,
-            });
+            return Ok(());
         }
+        if self.running.len() >= ACTIVE_MAX {
+            return Err(unsupported("more than 16 tensors overlap"));
+        }
+        let reservation = self.budget.alloc(u64::from(CHUNK_SIZE).saturating_add(1))?;
+        self.running.push(Running {
+            index,
+            end: e.offset.saturating_add(e.len),
+            tree: TreeHasher::new(self.crypto),
+            _reservation: reservation,
+        });
         Ok(())
     }
 
-    /// Feeds the window at `base` to the running tensors and checks the bytes
-    /// outside them.
-    fn feed(&mut self, bytes: &[u8], base: u64) -> Result<(), FingerprintError> {
+    /// Feeds the bytes `[from, to)` of the window at `base` to the running
+    /// tensors (all of which start at or before `from`), checks the bytes
+    /// outside them, and finishes the tensors that end by `to`.
+    fn advance(&mut self, bytes: &[u8], base: u64, from: u64, to: u64) -> Result<(), FingerprintError> {
+        if from < to {
+            let mut covered = from;
+            for r in &mut self.running {
+                let until = r.end.min(to);
+                if from < until {
+                    r.tree
+                        .update(part(bytes, base, from, until)?)
+                        .map_err(FingerprintError::Crypto)?;
+                }
+                covered = covered.max(until);
+            }
+            let outside_from = covered.max(self.header_end);
+            if !self.outside_nonzero && outside_from < to {
+                self.outside_nonzero = part(bytes, base, outside_from, to)?.iter().any(|&b| b != 0);
+            }
+        }
+        self.retire(to)
+    }
+
+    /// One window: tensors are started at their offsets in order, with the
+    /// bytes before each start fed and the finished tensors retired first.
+    fn window(&mut self, bytes: &[u8], base: u64) -> Result<(), FingerprintError> {
         let end = base.saturating_add(bytes.len() as u64);
-        let mut outside_from = base.max(self.header_end);
-        for r in &mut self.running {
-            let from = r.start.max(base);
-            let to = r.end.min(end);
-            if from < to {
-                r.tree
-                    .update(part(bytes, base, from, to)?)
-                    .map_err(FingerprintError::Crypto)?;
-            }
-            let gap_end = r.start.min(end);
-            if !self.outside_nonzero && outside_from < gap_end {
-                self.outside_nonzero = part(bytes, base, outside_from, gap_end)?.iter().any(|&b| b != 0);
-            }
-            outside_from = outside_from.max(r.end);
+        let mut at = base;
+        while let Some(offset) = self.next_offset()
+            && offset < end
+        {
+            let start = offset.max(at);
+            self.advance(bytes, base, at, start)?;
+            at = start;
+            self.start_next()?;
         }
-        if !self.outside_nonzero && outside_from < end {
-            self.outside_nonzero = part(bytes, base, outside_from, end)?.iter().any(|&b| b != 0);
-        }
-        Ok(())
+        self.advance(bytes, base, at, end)
     }
 
     /// Finishes the running tensors that end at or before `until`.
@@ -189,13 +212,13 @@ pub(super) fn sweep(
         src.read_exact_at(pos, window)?;
         let end = pos.saturating_add(len);
         file.update(window);
-        pass.start_before(end)?;
-        pass.feed(window, pos)?;
-        pass.retire(end)?;
+        pass.window(window, pos)?;
         pos = end;
     }
     // Empty tensors at the end of the file, and every tensor of an empty file.
-    pass.start_before(u64::MAX)?;
+    while pass.next_offset().is_some() {
+        pass.start_next()?;
+    }
     pass.retire(u64::MAX)?;
     let digests = pass
         .digests

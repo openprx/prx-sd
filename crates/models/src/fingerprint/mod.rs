@@ -25,8 +25,11 @@
 //! changes no tensor and no metadata keeps the root, and the diff reports it
 //! as re-packed. A match therefore never says "verified file" (4.5.5).
 //!
-//! Formats in this batch: GGUF and safetensors. Other formats end as
-//! `Unsupported` (no fingerprint, never a match).
+//! Formats in this batch: GGUF only. Every other format, safetensors included,
+//! ends as `Unsupported` (no fingerprint, never a match): the safetensors facts
+//! are sanitised and cut, so a fingerprint built from them would let two files
+//! share a root. A canonical walk of the raw header JSON, like the GGUF one in
+//! `gguf::canon`, is follow-up batch MF9-F.
 
 pub(crate) mod encode;
 mod manifest;
@@ -40,18 +43,18 @@ mod tests;
 pub use encode::{DTYPE_MAX, NAME_MAX, NDIM_MAX};
 pub use manifest::{DigestRef, Hex32, MANIFEST_MAX, MANIFEST_SCHEMA, Manifest, ManifestTensor, SourceRef};
 pub use prx_sd_crypto::ContentDigest;
-pub use rules::{Comparison, DeltaKind, FingerprintDiff, TensorDelta, applies, compare, diff};
+pub use rules::{Comparison, DeltaKind, FingerprintDiff, TensorDelta, applies, compare, diff, unsupported_under};
 pub use verify::{
-    DataDirTrust, ManifestError, Reference, ReferenceOrigin, SIG_FILE_MAX, SIG_FORMAT, TrustedKeys, VerifiedManifest,
+    DataDirTrust, ManifestError, Reference, ReferenceOrigin, SIG_FILE_MAX, SIG_FORMAT, VerifiedManifest,
     verify_reference,
 };
 
 use prx_sd_crypto::{Crypto, CryptoError};
 
 use crate::budget::{Budget, Limit};
-use crate::facts::{FormatFacts, GgufFacts, ModelFacts, ModelFormat, RegionKind, SafetensorsFacts};
+use crate::facts::{FormatFacts, GgufFacts, ModelFacts, ModelFormat, RegionKind};
 use crate::source::{ModelSource, SourceError};
-use encode::{PhysicalExtent, Stream, metadata_head, physical_stream, push_v, region_kind};
+use encode::{PhysicalExtent, Stream, metadata_head, physical_stream, region_kind};
 use sweep::{Extent, sweep};
 
 /// Why no fingerprint was computed.
@@ -83,7 +86,7 @@ impl From<SourceError> for FingerprintError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorPrint {
     pub name: String,
-    /// Canonical dtype name: the ggml type table name or the safetensors dtype.
+    /// Canonical dtype name: the ggml type table name.
     pub dtype: String,
     pub shape: Vec<u64>,
     /// `ContentDigest.length` of the tensor bytes.
@@ -137,7 +140,9 @@ struct Plan {
 ///
 /// `facts` must come from a complete analysis of `src`. Reads every byte once
 /// (whole-file SHA-256 and the tensor trees share the pass) and re-reads the
-/// header for the metadata stream.
+/// header for the metadata stream, comparing it with the facts. The source is
+/// checked against the facts' size and its own change check before and after
+/// the reads; a change is `SourceChanged` ([`SourceError::Changed`]).
 pub fn fingerprint(
     crypto: &Crypto,
     src: &dyn ModelSource,
@@ -147,12 +152,9 @@ pub fn fingerprint(
     if facts.truncated {
         return Err(unsupported("facts are cut at a cap"));
     }
-    if src.len() != facts.file_size {
-        return Err(FingerprintError::Source(SourceError::Changed));
-    }
+    same_source(src, facts.file_size)?;
     let plan = match (&facts.detail, facts.format) {
         (FormatFacts::Gguf(g), ModelFormat::Gguf) => plan_gguf(crypto, src, budget, g)?,
-        (FormatFacts::Safetensors(s), ModelFormat::Safetensors) => plan_safetensors(crypto, s)?,
         _ => return Err(unsupported("format has no fingerprint in this version")),
     };
     let extents: Vec<Extent> = plan
@@ -179,6 +181,8 @@ pub fn fingerprint(
         .collect();
     encode::record_order(&mut tensors);
     let derived = encode::derive(crypto, facts.format, &tensors, &plan.metadata)?;
+    // Every byte was read: the file must still be the one the facts describe.
+    same_source(src, facts.file_size)?;
     Ok(Fingerprint {
         format: facts.format,
         file_sha256: swept.file_sha256,
@@ -191,6 +195,15 @@ pub fn fingerprint(
         tensors,
         outside_nonzero: swept.outside_nonzero,
     })
+}
+
+/// The source still has the size of the facts and its own change check
+/// passes; otherwise `SourceChanged`.
+fn same_source(src: &dyn ModelSource, size: u64) -> Result<(), FingerprintError> {
+    if src.len() != size {
+        return Err(FingerprintError::Source(SourceError::Changed));
+    }
+    src.verify_unchanged().map_err(FingerprintError::from)
 }
 
 /// Names that occur more than once, in record order.
@@ -278,44 +291,6 @@ fn plan_gguf(crypto: &Crypto, src: &dyn ModelSource, budget: &Budget, g: &GgufFa
     Ok(Plan {
         tensors,
         alignment,
-        metadata: stream.finish()?,
-    })
-}
-
-/// Safetensors from its facts: offsets relative to the data area, the
-/// `__metadata__` pairs as the facts keep them. The format has no alignment
-/// field; the physical stream records 0.
-fn plan_safetensors(crypto: &Crypto, s: &SafetensorsFacts) -> Result<Plan, FingerprintError> {
-    let base = s.data_area.0;
-    let mut tensors = Vec::with_capacity(s.tensors.len());
-    for t in &s.tensors {
-        let len = t
-            .end
-            .checked_sub(t.start)
-            .ok_or_else(|| unsupported("tensor ends before it starts"))?;
-        let offset = base
-            .checked_add(t.start)
-            .ok_or_else(|| unsupported("tensor offset overflows"))?;
-        tensors.push(Planned {
-            name: t.name.clone(),
-            dtype: t.dtype.clone(),
-            shape: t.shape.clone(),
-            offset,
-            len,
-        });
-    }
-    let mut stream = Stream::new(crypto);
-    let format = encode::format_name(ModelFormat::Safetensors)?;
-    stream.put(&metadata_head(&format, s.metadata.len() as u64)?)?;
-    for (key, value) in &s.metadata {
-        let mut entry = Vec::with_capacity(key.len().saturating_add(value.len()).saturating_add(8));
-        push_v(&mut entry, key.as_bytes())?;
-        push_v(&mut entry, value.as_bytes())?;
-        stream.put(&entry)?;
-    }
-    Ok(Plan {
-        tensors,
-        alignment: 0,
         metadata: stream.finish()?,
     })
 }

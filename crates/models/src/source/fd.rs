@@ -137,6 +137,10 @@ impl ModelSource for FdSource {
     fn identity(&self) -> &SourceIdentity {
         &self.identity
     }
+
+    fn verify_unchanged(&self) -> Result<(), SourceError> {
+        Self::verify_unchanged(self)
+    }
 }
 
 #[cfg(test)]

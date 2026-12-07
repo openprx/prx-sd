@@ -4,15 +4,18 @@
 //! A Sylvode manifest is signed by a detached `prx-sd-sig/1` file over its
 //! exact bytes, label `model-manifest`, key role `Signatures`. Verification
 //! follows C0 2.3: size caps, parse of the signature file, `format` and
-//! `suite`, the label the caller expects (never taken from the file), the role
-//! of the pinned keys, the key id among them, `verify_labeled` over the exact
-//! manifest bytes, and only then the parse of that same buffer. The caller
-//! passes the pinned keys; no setting can add one.
+//! `suite`, the label the caller expects (never taken from the file), then
+//! [`PinnedKeys::verify_pinned`]: the key id must be pinned, its pinned role
+//! must be the one bound to `model-manifest`, and the labelled signature must
+//! verify over the exact manifest bytes. Only then is that same buffer parsed.
+//! Each key's role is fixed when the caller builds the [`PinnedKeys`] from the
+//! trusted pin table; nothing at verify time can change it, and no setting
+//! can add a key.
 //!
 //! Local manifests (`sd model fingerprint --pin`) are unsigned local trust:
 //! they count only from a trusted data directory and never as signed.
 
-use prx_sd_crypto::{Crypto, CryptoError, KeyId, Label, PublicKey, Role, SUITE_ID, Signature};
+use prx_sd_crypto::{Crypto, CryptoError, KeyId, Label, PinnedKeys, SUITE_ID, Signature};
 use serde::Deserialize;
 
 use super::manifest::{Hex32, MANIFEST_MAX, Manifest};
@@ -45,8 +48,9 @@ pub enum ManifestError {
     /// The signature file names another label than `model-manifest`.
     #[error("signature label is not model-manifest")]
     WrongLabel,
-    /// The keys passed belong to another role than the one bound to `model-manifest`.
-    #[error("keys of the wrong role")]
+    /// The signing key is pinned for another role than the one bound to
+    /// `model-manifest`.
+    #[error("signing key is pinned for another role")]
     WrongRole,
     /// The key id is not among the pinned keys.
     #[error("signing key is not pinned")]
@@ -57,33 +61,6 @@ pub enum ManifestError {
     /// The crypto provider failed.
     #[error("crypto provider: {0}")]
     Crypto(CryptoError),
-}
-
-/// The pinned public keys of one role, as the updater crate pins them.
-#[derive(Debug, Clone)]
-pub struct TrustedKeys {
-    role: Role,
-    keys: Vec<(KeyId, PublicKey)>,
-}
-
-impl TrustedKeys {
-    /// Pins `keys` for `role`, with their key ids.
-    pub fn new(crypto: &Crypto, role: Role, keys: &[PublicKey]) -> Result<Self, CryptoError> {
-        let keys = keys
-            .iter()
-            .map(|pk| crypto.key_id(pk).map(|id| (id, *pk)))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { role, keys })
-    }
-
-    /// The role these keys belong to.
-    pub const fn role(&self) -> Role {
-        self.role
-    }
-
-    fn find(&self, id: &[u8; 32]) -> Option<&(KeyId, PublicKey)> {
-        self.keys.iter().find(|(key_id, _)| key_id.as_bytes() == id)
-    }
 }
 
 /// The signature file (C0 2.3).
@@ -98,22 +75,37 @@ struct SigFile {
 }
 
 /// A manifest whose signature verified, parsed from the verified bytes.
+///
+/// Only [`verify_reference`] builds one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedManifest {
-    pub key_id: KeyId,
-    pub manifest: Manifest,
+    key_id: KeyId,
+    manifest: Manifest,
+}
+
+impl VerifiedManifest {
+    /// The key id of the pinned `Signatures` key that signed the manifest.
+    pub const fn key_id(&self) -> &KeyId {
+        &self.key_id
+    }
+
+    /// The manifest, parsed from the bytes the signature covers.
+    pub const fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
 }
 
 /// Verifies a Sylvode reference manifest and its detached signature file.
 ///
 /// `manifest_bytes` is read once by the caller under [`MANIFEST_MAX`]; the
 /// signature is checked over exactly these bytes and the returned manifest is
-/// parsed from the same buffer. `keys` must be the pinned keys of the role
-/// bound to `model-manifest` (`Signatures`); keys of another role are refused
-/// even when the signature is valid.
+/// parsed from the same buffer. `pins` is the trusted pin table, in which
+/// every key carries the role it was pinned for; only a key pinned for the
+/// role bound to `model-manifest` (`Signatures`) is accepted, so a valid
+/// signature by a key of another role is refused whatever the caller passes.
 pub fn verify_reference(
     crypto: &Crypto,
-    keys: &TrustedKeys,
+    pins: &PinnedKeys,
     manifest_bytes: &[u8],
     sig_bytes: &[u8],
 ) -> Result<VerifiedManifest, ManifestError> {
@@ -133,25 +125,20 @@ pub fn verify_reference(
     if sig.label != label.as_str() {
         return Err(ManifestError::WrongLabel);
     }
-    if keys.role() != label.role() {
-        return Err(ManifestError::WrongRole);
-    }
     let id = Hex32::parse(&sig.key_id).ok_or(ManifestError::SignatureFile)?;
-    let (key_id, public_key) = keys.find(&id.0).ok_or(ManifestError::UnknownKey)?;
     let raw = base64_decode(&sig.signature).ok_or(ManifestError::SignatureFile)?;
     let signature = Signature::from_slice(&raw).map_err(|_| ManifestError::SignatureFile)?;
-    crypto
-        .verify_labeled(public_key, label, manifest_bytes, &signature)
+    let key_id = pins
+        .verify_pinned(crypto, label, &id.0, manifest_bytes, &signature)
         .map_err(|e| match e {
+            CryptoError::KeyNotPinned => ManifestError::UnknownKey,
+            CryptoError::RoleMismatch => ManifestError::WrongRole,
             CryptoError::BadSignature => ManifestError::BadSignature,
             other => ManifestError::Crypto(other),
         })?;
     let manifest = Manifest::parse(manifest_bytes)?;
     manifest.check(crypto)?;
-    Ok(VerifiedManifest {
-        key_id: *key_id,
-        manifest,
-    })
+    Ok(VerifiedManifest { key_id, manifest })
 }
 
 /// Whether a data directory may supply local references (A28 trust rules,
@@ -172,17 +159,40 @@ pub enum ReferenceOrigin {
 }
 
 /// A reference a fingerprint is compared with.
+///
+/// Built only by [`Reference::sylvode`] (from a [`VerifiedManifest`]) and
+/// [`Reference::local`]; the fields are private, so a signed origin cannot be
+/// set by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reference {
-    /// Sanitised, at most 256 bytes.
-    pub name: String,
-    pub origin: ReferenceOrigin,
-    /// A mismatch is PM-FP-004 instead of PM-FP-001 to 003 (decision O-7).
-    pub require_match: bool,
-    pub manifest: Manifest,
+    name: String,
+    origin: ReferenceOrigin,
+    require_match: bool,
+    manifest: Manifest,
 }
 
 impl Reference {
+    /// The reference name: sanitised, at most 256 bytes.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Where the reference comes from.
+    pub const fn origin(&self) -> ReferenceOrigin {
+        self.origin
+    }
+
+    /// A mismatch is PM-FP-004 instead of PM-FP-001 to 003 (decision O-7),
+    /// and so is a fingerprint that ends `Unsupported` (fail closed).
+    pub const fn require_match(&self) -> bool {
+        self.require_match
+    }
+
+    /// The reference manifest.
+    pub const fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
     /// A verified Sylvode manifest.
     pub fn sylvode(name: &str, verified: VerifiedManifest) -> Self {
         Self {

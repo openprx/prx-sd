@@ -5,13 +5,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use prx_sd_crypto::{Crypto, HashLabel, Label, Role, TreeHasher};
+use prx_sd_crypto::{Crypto, HashLabel, Label, Pin, PinnedKeys, Role, TreeHasher};
 
 use super::encode::{root_record, tensor_record};
 use super::*;
 use crate::budget::{Budget, BudgetLimits, StepCaps};
 use crate::catalogue::{Catalogue, Severity};
-use crate::facts::{CoverageFacts, CoverageGap, Profile, StTensor};
+use crate::facts::{CoverageFacts, CoverageGap, Profile, SafetensorsFacts, StTensor};
 use crate::finding::{Analysis, ModelFinding};
 use crate::gguf::analyse_gguf;
 use crate::source::{SliceSource, SourceIdentity};
@@ -21,6 +21,7 @@ const MIB: u64 = 1024 * 1024;
 const F32: u32 = 0;
 const GGUF_STRING: u32 = 8;
 const GGUF_U32: u32 = 4;
+const GGUF_I32: u32 = 5;
 const ALIGN: usize = 32;
 
 fn crypto() -> &'static Crypto {
@@ -77,12 +78,23 @@ impl Gguf {
         self
     }
 
+    fn kv_i32(mut self, k: &str, v: i32) -> Self {
+        self.key(k, GGUF_I32);
+        self.kv.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
     /// An F32 tensor of `n` elements at `rel` in the data section.
-    fn tensor(mut self, name: &str, n: u64, rel: u64) -> Self {
+    fn tensor(self, name: &str, n: u64, rel: u64) -> Self {
+        self.tensor_typed(name, n, rel, F32)
+    }
+
+    /// A tensor of ggml type `ty` with `n` elements at `rel`.
+    fn tensor_typed(mut self, name: &str, n: u64, rel: u64, ty: u32) -> Self {
         put_str(&mut self.tensors, name.as_bytes());
         self.tensors.extend_from_slice(&1u32.to_le_bytes());
         self.tensors.extend_from_slice(&n.to_le_bytes());
-        self.tensors.extend_from_slice(&F32.to_le_bytes());
+        self.tensors.extend_from_slice(&ty.to_le_bytes());
         self.tensors.extend_from_slice(&rel.to_le_bytes());
         self.n_tensors += 1;
         self
@@ -383,7 +395,7 @@ fn physical_bytes(tensors: &[encode::PhysicalExtent<'_>], regions: &[encode::Phy
 }
 
 #[test]
-fn tensor_named_like_region_differs_from_region() {
+fn physical_stream_counts_make_tensor_and_region_lists_unambiguous() {
     let gap = encode::PhysicalExtent {
         label: b"gap",
         offset: 512,
@@ -410,6 +422,57 @@ fn tensor_named_like_region_differs_from_region() {
     let mut region_plain = as_region.get(..head_len).unwrap().to_vec();
     region_plain.extend_from_slice(as_region.get(head_len + 16..).unwrap());
     assert_eq!(tensor_plain, region_plain);
+}
+
+#[test]
+fn tensor_named_gap_and_real_gap_region_have_different_physical_digests() {
+    let a_bytes = pattern(1, 32);
+    let filler = vec![0u8; 32];
+    let b_bytes = pattern(101, 32);
+    // File one: a real tensor named `gap` holding the 32 filler bytes.
+    let mut data_one = a_bytes.clone();
+    data_one.extend_from_slice(&filler);
+    let one = Gguf::new().tensor("a", 8, 0).tensor("gap", 8, 32).build(&data_one);
+    // File two: the same 32 bytes as a real gap region between `a` and `b`.
+    let mut data_two = a_bytes;
+    data_two.extend_from_slice(&filler);
+    data_two.extend_from_slice(&b_bytes);
+    let two = Gguf::new().tensor("a", 8, 0).tensor("b", 8, 64).build(&data_two);
+
+    let facts_one = analyse(&SliceSource::new(one.clone(), "one.gguf")).facts;
+    let facts_two = analyse(&SliceSource::new(two.clone(), "two.gguf")).facts;
+    let FormatFacts::Gguf(g) = &facts_one.detail else {
+        panic!("not GGUF facts");
+    };
+    let gap_tensor = g.tensors.iter().find(|t| t.name == "gap").unwrap();
+    let gap_region = facts_two
+        .regions
+        .iter()
+        .find(|r| matches!(r.kind, RegionKind::Gap { .. }))
+        .unwrap();
+    // The tensor and the region cover the same bytes at the same offset, so
+    // their extent entries are the same bytes; only the counts tell them apart.
+    assert_eq!(
+        (gap_tensor.offset, gap_tensor.byte_len),
+        (gap_region.offset, Some(gap_region.len))
+    );
+    let as_tensor = encode::PhysicalExtent {
+        label: gap_tensor.name.as_bytes(),
+        offset: gap_tensor.offset,
+        len: 32,
+    };
+    let as_region = encode::PhysicalExtent {
+        label: encode::region_kind(gap_region.kind).as_bytes(),
+        offset: gap_region.offset,
+        len: gap_region.len,
+    };
+    assert_eq!(as_tensor, as_region);
+    assert_ne!(physical_bytes(&[as_tensor], &[]), physical_bytes(&[], &[as_region]));
+
+    let fp_one = fp_of(&one);
+    let fp_two = fp_of(&two);
+    assert_ne!(fp_one.physical, fp_two.physical);
+    assert!(!fp_two.outside_nonzero, "the gap holds zeros");
 }
 
 #[test]
@@ -607,7 +670,32 @@ fn metadata_over_64_mib_hashed_streaming() {
     assert_eq!(fp.tensors.len(), 1);
 }
 
-fn safetensors_facts(name: &str, data: &[u8]) -> ModelFacts {
+#[test]
+fn overlong_tensor_name_is_unsupported_not_match() {
+    let d = ContentDigest {
+        length: 0,
+        root: [0; 32],
+    };
+    let ok = "n".repeat(4096);
+    let long = "n".repeat(4097);
+    tensor_record(ok.as_bytes(), b"F32", &[1], &d).unwrap();
+    encode::layout_entry(ok.as_bytes(), b"F32", &[1]).unwrap();
+    assert!(unsupported_err(
+        &tensor_record(long.as_bytes(), b"F32", &[1], &d).unwrap_err()
+    ));
+    assert!(unsupported_err(
+        &encode::layout_entry(long.as_bytes(), b"F32", &[1]).unwrap_err()
+    ));
+    assert!(unsupported_err(
+        &tensor_record(b"t", &[b'x'; 65], &[1], &d).unwrap_err()
+    ));
+    assert!(unsupported_err(&tensor_record(b"t", b"F32", &[1; 65], &d).unwrap_err()));
+}
+
+#[test]
+fn safetensors_is_unsupported_until_raw_walk() {
+    let data = pattern(9, 8);
+    let src = SliceSource::new(data.clone(), "t.safetensors");
     let mut facts = ModelFacts::new(
         ModelFormat::Safetensors,
         len64(data.len()),
@@ -619,7 +707,7 @@ fn safetensors_facts(name: &str, data: &[u8]) -> ModelFacts {
     facts.detail = FormatFacts::Safetensors(SafetensorsFacts {
         header_len: 0,
         tensors: vec![StTensor {
-            name: name.to_owned(),
+            name: "w".to_owned(),
             dtype: "F32".to_owned(),
             shape: vec![2],
             start: 0,
@@ -629,17 +717,171 @@ fn safetensors_facts(name: &str, data: &[u8]) -> ModelFacts {
         duplicate_keys: Vec::new(),
         data_area: (0, len64(data.len())),
     });
-    facts
+    let err = fingerprint(crypto(), &src, &budget(), &facts).unwrap_err();
+    assert!(unsupported_err(&err), "{err:?}");
 }
 
 #[test]
-fn overlong_tensor_name_is_unsupported_not_match() {
-    let data = pattern(9, 8);
-    let src = SliceSource::new(data.clone(), "t.safetensors");
-    let ok = fingerprint(crypto(), &src, &budget(), &safetensors_facts(&"n".repeat(4096), &data)).unwrap();
-    assert_eq!(ok.tensors.len(), 1);
-    let err = fingerprint(crypto(), &src, &budget(), &safetensors_facts(&"n".repeat(4097), &data)).unwrap_err();
+fn unsupported_fingerprint_under_require_match_is_pm_fp_004() {
+    let reference = local_reference(&fp_of(&two_tensors().build(&two_data())));
+    // A tensor past the end of the file: the fingerprint ends Unsupported.
+    let bytes = Gguf::new().tensor("a", 8, 0).tensor("b", 8, 64).build(&two_data());
+    let src = SliceSource::new(bytes, "pinned.gguf");
+    let a = analyse(&src);
+    let err = fingerprint(crypto(), &src, &budget(), &a.facts).unwrap_err();
     assert!(unsupported_err(&err), "{err:?}");
+
+    let required = reference.clone().requiring_match(true);
+    let findings = unsupported_under(&required, &err);
+    let ids: Vec<&str> = findings.iter().map(|f| f.rule().as_str()).collect();
+    assert_eq!(ids, vec!["PM-FP-004"]);
+    let text = findings.first().unwrap().evidence().excerpt().unwrap();
+    assert!(text.contains("requires a match"), "{text}");
+    let FingerprintError::Limit(Limit::Unsupported(reason)) = &err else {
+        panic!("not Unsupported: {err:?}");
+    };
+    assert!(text.contains(reason.as_str()), "{text}");
+
+    // Without require_match, or for a non-Unsupported outcome, nothing here.
+    assert_eq!(unsupported_under(&reference, &err).len(), 0);
+    let changed = FingerprintError::Source(SourceError::Changed);
+    assert_eq!(unsupported_under(&required, &changed).len(), 0);
+}
+
+#[test]
+fn many_small_tensors_in_one_window_fingerprint() {
+    let mut g = Gguf::new();
+    let n = 1000u64;
+    for i in 0..n {
+        g = g.tensor(&format!("blk.{i:04}.norm"), 8, i * 32);
+    }
+    let data = pattern(5, usize::try_from(n * 32).unwrap());
+    let fp = fp_of(&g.build(&data));
+    assert_eq!(fp.tensors.len(), 1000);
+    let first = tensor(&fp, "blk.0000.norm");
+    assert_eq!(first.digest, tree(data.get(..32).unwrap()).root);
+    let last = tensor(&fp, "blk.0999.norm");
+    assert_eq!(last.digest, tree(data.get(999 * 32..).unwrap()).root);
+    assert!(!fp.outside_nonzero);
+}
+
+#[test]
+fn overlap_cap_counts_tensors_running_at_once() {
+    let data = pattern(1, 4096);
+    let src = SliceSource::new(data, "overlap.bin");
+    // 16 extents over the same bytes are fine; 17 are not.
+    let same = |n: usize| -> Vec<sweep::Extent> { (0..n).map(|_| sweep::Extent { offset: 0, len: 64 }).collect() };
+    sweep::sweep(crypto(), &src, &budget(), &same(16), 0).unwrap();
+    let err = sweep::sweep(crypto(), &src, &budget(), &same(17), 0).unwrap_err();
+    assert!(unsupported_err(&err), "{err:?}");
+    // 64 back-to-back extents never run together.
+    let row: Vec<sweep::Extent> = (0..64u64)
+        .map(|i| sweep::Extent {
+            offset: i * 64,
+            len: 64,
+        })
+        .collect();
+    let swept = sweep::sweep(crypto(), &src, &budget(), &row, 0).unwrap();
+    assert_eq!(swept.digests.len(), 64);
+}
+
+/// Fingerprints `after` with the facts of `before` (a same-size rewrite
+/// between the analysis and the fingerprint).
+fn fp_with_old_facts(before: &[u8], after: &[u8]) -> Result<Fingerprint, FingerprintError> {
+    assert_eq!(before.len(), after.len(), "same-size rewrite");
+    let old = analyse(&SliceSource::new(before.to_vec(), "before.gguf"));
+    let src = SliceSource::new(after.to_vec(), "after.gguf");
+    fingerprint(crypto(), &src, &budget(), &old.facts)
+}
+
+#[test]
+fn gguf_reread_compares_types_dims_and_offsets() {
+    let data = two_data();
+    let base = |g: Gguf| g.build(&data);
+    let cases = [
+        // KV value type (u32 against i32), and scalar value.
+        (
+            base(two_tensors().kv_u32("general.file_type", 1)),
+            base(two_tensors().kv_i32("general.file_type", 1)),
+        ),
+        (
+            base(two_tensors().kv_u32("general.file_type", 1)),
+            base(two_tensors().kv_u32("general.file_type", 2)),
+        ),
+        // String value with the same length.
+        (
+            base(two_tensors().kv_str("general.name", "aaaa")),
+            base(two_tensors().kv_str("general.name", "aaab")),
+        ),
+        // Tensor dims, type and offset.
+        (
+            base(Gguf::new().tensor("a", 8, 0).tensor("b", 8, 32)),
+            base(Gguf::new().tensor("a", 7, 0).tensor("b", 8, 32)),
+        ),
+        (
+            base(Gguf::new().tensor("a", 8, 0).tensor("b", 8, 32)),
+            base(Gguf::new().tensor_typed("a", 8, 0, 1).tensor("b", 8, 32)),
+        ),
+        (
+            base(Gguf::new().tensor("a", 8, 0).tensor("b", 8, 32)),
+            base(Gguf::new().tensor("a", 8, 32).tensor("b", 8, 0)),
+        ),
+    ];
+    for (i, (before, after)) in cases.iter().enumerate() {
+        // Each pair is a valid file by itself.
+        fp_of(before);
+        let err = fp_with_old_facts(before, after).unwrap_err();
+        assert!(unsupported_err(&err), "case {i}: {err:?}");
+    }
+}
+
+/// A source that reports a change once it has been read.
+struct ChangesAfterRead {
+    inner: SliceSource,
+    read: std::sync::atomic::AtomicBool,
+}
+
+impl ModelSource for ChangesAfterRead {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SourceError> {
+        self.read.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.read_at(offset, buf)
+    }
+
+    fn identity(&self) -> &SourceIdentity {
+        self.inner.identity()
+    }
+
+    fn verify_unchanged(&self) -> Result<(), SourceError> {
+        if self.read.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(SourceError::Changed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn source_changed_during_fingerprint_is_source_changed() {
+    let bytes = two_tensors().build(&two_data());
+    let facts = analyse(&SliceSource::new(bytes.clone(), "a.gguf")).facts;
+    let src = ChangesAfterRead {
+        inner: SliceSource::new(bytes, "a.gguf"),
+        read: std::sync::atomic::AtomicBool::new(false),
+    };
+    assert_eq!(
+        fingerprint(crypto(), &src, &budget(), &facts).unwrap_err(),
+        FingerprintError::Source(SourceError::Changed)
+    );
+    // Another size than the facts' is a change too.
+    let shorter = SliceSource::new(two_tensors().build(&pattern(1, 63)), "b.gguf");
+    assert_eq!(
+        fingerprint(crypto(), &shorter, &budget(), &facts).unwrap_err(),
+        FingerprintError::Source(SourceError::Changed)
+    );
 }
 
 #[test]
@@ -815,8 +1057,16 @@ fn sig_file(s: &Signed, sign_as: Label, file_label: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn keys(s: &Signed, role: Role) -> TrustedKeys {
-    TrustedKeys::new(crypto(), role, &[s.key.public_key()]).unwrap()
+/// A pin table with the test signer pinned for `role`.
+fn keys(s: &Signed, role: Role) -> PinnedKeys {
+    PinnedKeys::new(
+        crypto(),
+        &[Pin {
+            role,
+            key: s.key.public_key(),
+        }],
+    )
+    .unwrap()
 }
 
 #[test]
@@ -824,13 +1074,20 @@ fn sylvode_manifest_signature_verifies() {
     let s = signed_manifest();
     let sig = sig_file(&s, Label::ModelManifest, "model-manifest");
     let v = verify_reference(crypto(), &keys(&s, Role::Signatures), &s.manifest, &sig).unwrap();
-    assert_eq!(v.key_id, crypto().key_id(&s.key.public_key()).unwrap());
+    assert_eq!(*v.key_id(), crypto().key_id(&s.key.public_key()).unwrap());
     let r = Reference::sylvode("base-model", v);
     assert!(r.is_signed());
-    assert!(matches!(r.origin, ReferenceOrigin::Sylvode { .. }));
+    assert!(matches!(r.origin(), ReferenceOrigin::Sylvode { .. }));
     // Another pinned key does not stand in for the signer.
     let other = crypto().generate_signing_key().unwrap();
-    let wrong = TrustedKeys::new(crypto(), Role::Signatures, &[other.public_key()]).unwrap();
+    let wrong = PinnedKeys::new(
+        crypto(),
+        &[Pin {
+            role: Role::Signatures,
+            key: other.public_key(),
+        }],
+    )
+    .unwrap();
     assert_eq!(
         verify_reference(crypto(), &wrong, &s.manifest, &sig).unwrap_err(),
         ManifestError::UnknownKey
@@ -858,12 +1115,64 @@ fn manifest_signed_as_signatures_manifest_is_refused() {
 
 #[test]
 fn manifest_key_of_releases_role_refused() {
+    // The pin table binds the signer to Releases (or Plugins); a Signatures
+    // key sits next to it. Whatever label the signer used and whatever the
+    // signature file claims, the manifest is refused.
+    let s = signed_manifest();
+    let signatures = crypto().generate_signing_key().unwrap();
+    let signer_id = crypto().key_id(&s.key.public_key()).unwrap();
+    for role in [Role::Releases, Role::Plugins] {
+        let pins = PinnedKeys::new(
+            crypto(),
+            &[
+                Pin {
+                    role,
+                    key: s.key.public_key(),
+                },
+                Pin {
+                    role: Role::Signatures,
+                    key: signatures.public_key(),
+                },
+            ],
+        )
+        .unwrap();
+        for signed_as in [
+            Label::ModelManifest,
+            Label::SignaturesManifest,
+            Label::ReleasesChecksums,
+            Label::PluginsManifest,
+        ] {
+            let sig = sig_file(&s, signed_as, "model-manifest");
+            assert_eq!(
+                verify_reference(crypto(), &pins, &s.manifest, &sig).unwrap_err(),
+                ManifestError::WrongRole,
+                "{role:?} {signed_as:?}"
+            );
+            // The same signature presented under the Signatures key id does
+            // not verify either.
+            let text = String::from_utf8(sig).unwrap();
+            let signatures_id = crypto().key_id(&signatures.public_key()).unwrap();
+            let moved = text.replace(&signer_id.to_string(), &signatures_id.to_string());
+            assert_eq!(
+                verify_reference(crypto(), &pins, &s.manifest, moved.as_bytes()).unwrap_err(),
+                ManifestError::BadSignature,
+                "{role:?} {signed_as:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn signatures_key_verifies_and_label_role_mismatch_refused() {
     let s = signed_manifest();
     let sig = sig_file(&s, Label::ModelManifest, "model-manifest");
+    let v = verify_reference(crypto(), &keys(&s, Role::Signatures), &s.manifest, &sig).unwrap();
+    assert_eq!(v.manifest(), &Manifest::parse(&s.manifest).unwrap());
     for role in [Role::Releases, Role::Plugins] {
         assert_eq!(
             verify_reference(crypto(), &keys(&s, role), &s.manifest, &sig).unwrap_err(),
-            ManifestError::WrongRole
+            ManifestError::WrongRole,
+            "{role:?}"
         );
     }
 }
@@ -874,7 +1183,7 @@ fn manifest_verified_and_parsed_from_same_buffer() {
     let sig = sig_file(&s, Label::ModelManifest, "model-manifest");
     let k = keys(&s, Role::Signatures);
     let v = verify_reference(crypto(), &k, &s.manifest, &sig).unwrap();
-    assert_eq!(v.manifest, Manifest::parse(&s.manifest).unwrap());
+    assert_eq!(v.manifest(), &Manifest::parse(&s.manifest).unwrap());
     // The same document with other bytes (whitespace) is not what was signed.
     let mut spaced = s.manifest.clone();
     spaced.push(b' ');
@@ -948,10 +1257,10 @@ fn base64_decoder_is_strict() {
 fn local_pinned_manifest_reported_as_local_not_signed() {
     let fp = fp_of(&two_tensors().build(&two_data()));
     let r = local_reference(&fp);
-    assert_eq!(r.origin, ReferenceOrigin::Local);
+    assert_eq!(r.origin(), ReferenceOrigin::Local);
     assert!(!r.is_signed());
-    assert_eq!(r.name, "base-model");
-    assert!(!r.require_match);
+    assert_eq!(r.name(), "base-model");
+    assert!(!r.require_match());
 }
 
 #[test]
