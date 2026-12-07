@@ -95,6 +95,7 @@ impl Localize for Refusal {
             Self::ArchiveEntryEscapes => msg::errors_refusal_archive_entry_escapes(),
             Self::ArchiveEntryLink => msg::errors_refusal_archive_entry_link(),
             Self::ArchiveTooLarge => msg::errors_refusal_archive_too_large(),
+            Self::DataDirNotTrusted => msg::errors_refusal_data_dir_not_trusted(),
             _ => unknown("Refusal"),
         }
     }
@@ -370,6 +371,7 @@ mod tests {
             Refusal::ArchiveEntryEscapes,
             Refusal::ArchiveEntryLink,
             Refusal::ArchiveTooLarge,
+            Refusal::DataDirNotTrusted,
         ] {
             add(format!("{v:?}"), v.msg());
         }
@@ -494,7 +496,7 @@ mod tests {
     #[test]
     fn every_sdk_value_has_a_message() {
         let values = every_value();
-        assert_eq!(values.len(), 14 + 7 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9);
+        assert_eq!(values.len(), 14 + 8 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9);
         // A reason's own message is its health line.
         for reason in ALL_REASONS {
             assert_eq!(
@@ -608,6 +610,47 @@ mod tests {
         let denied = error_parts(&errors[5], &ctx(Some(1000)));
         let text = catalog.plain(Locale::En, denied.get(1).unwrap());
         assert!(text.contains("sudo sd tui") && !text.contains("ignored"), "{text}");
+    }
+
+    /// The refusal of an adblock call on an untrusted data directory (P008
+    /// batch 2b-F2) is shown from the catalogues: the refused headline, the
+    /// reason in plain words with what to do, and the escaped directory.
+    #[test]
+    fn untrusted_data_dir_refusal_is_plain_catalogue_text() {
+        let catalog = Catalog::new();
+        let err = SdkError::Refused {
+            reason: Refusal::DataDirNotTrusted,
+            path: Some(SdkPath::from(PathBuf::from("/home/u/.prx-sd\u{1b}[2J"))),
+            detail: None,
+        };
+        let shown = |locale: Locale| -> Vec<String> {
+            error_parts(&err, &ctx(Some(1000)))
+                .iter()
+                .map(|m| catalog.plain(locale, m))
+                .collect()
+        };
+        let en = shown(Locale::En);
+        assert_eq!(en.len(), 3, "{en:?}");
+        assert_eq!(
+            en.get(1).map(String::as_str),
+            Some(
+                "The data directory is not trusted for this user: another user can change it, so nothing in it is \
+                 used or changed. Run as its owner, or use a data directory only you can change"
+            )
+        );
+        let zh = shown(Locale::ZhCn);
+        assert!(
+            zh.get(1).is_some_and(|t| t.starts_with("数据目录对当前用户不可信")),
+            "{zh:?}"
+        );
+        for text in en.iter().chain(&zh) {
+            assert!(!text.contains('\u{1b}'), "{text:?}");
+            assert!(!text.contains("sudo"), "{text:?}");
+            assert!(
+                !text.contains("refused ("),
+                "the SDK's English text is never shown: {text:?}"
+            );
+        }
     }
 
     /// `sudo` appears only for the hosts file, and `sudo sd tui --data-dir`

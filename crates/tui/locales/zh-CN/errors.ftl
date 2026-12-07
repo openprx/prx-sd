@@ -45,6 +45,7 @@ errors-refusal-not-a-regular-file = 该路径不是普通文件
 errors-refusal-archive-entry-escapes = 压缩包中的条目指向目标目录之外
 errors-refusal-archive-entry-link = 压缩包中的条目是链接
 errors-refusal-archive-too-large = 压缩包过大
+errors-refusal-data-dir-not-trusted = 数据目录对当前用户不可信：其他用户可以修改它，因此不会使用或更改其中的任何内容。请以其所有者身份运行，或使用只有你能修改的数据目录
 
 ## 需要更高权限的操作
 
