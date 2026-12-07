@@ -5,11 +5,15 @@
 //! 1. Head check: one 64-byte read at the start of every excluded extent,
 //!    classified by [`classify_head`]; a PE is confirmed with one more 4-byte
 //!    read of `PE\0\0`.
-//! 2. Tail check: one read of the object's last min(size, 65,557) bytes; every
-//!    consistent end record found there has its central directory walked, and
-//!    the check fails when a local header or its data intersects an excluded
-//!    region, or when an entry has no local header. The archive the provider
-//!    parsed itself (`ModelZip`) is exempt.
+//! 2. Tail check (amendment MF1-A): one read of the object's last
+//!    min(size, 65,557) bytes. Every end record there is a candidate, read
+//!    literally; each has up to two readings (shifted and absolute); each
+//!    reading's central headers are walked by signature. The check fails when
+//!    the headers found disagree with the record (count, size, overlap), when
+//!    a header runs past end of file, when a local header or its data
+//!    intersects an excluded region, when neither lookup finds a local header,
+//!    or when a cap is reached. The directory a `ModelZip` provider parsed
+//!    itself is exempt as [`OwnDirectory`] describes.
 //! 3. Every read is charged to the provider's budget through the source; a
 //!    cap or a budget refusal fails the check, never passes it.
 //!
@@ -18,7 +22,12 @@
 //! `ViewCoverage::Partial { reason: NOT_INERT_REASON }`.
 
 use super::head::{HEAD_LEN, HeadMagic, HeadVerdict, PE_SIGNATURE, classify_head};
-use super::zip_tail::{ENTRY_CAP, RangeReader, TAIL_LEN, WalkStop, consistent_start, end_records, local_ranges, walk};
+use std::collections::BTreeMap;
+
+use super::zip_tail::{
+    CANDIDATE_CAP, CANDIDATE_RESERVE_BYTES, CENTRAL_DIR_CAP, EndRecord, HEADER_CAP, RangeReader, RecordKind, ScanStop,
+    TAIL_LEN, WalkStop, counts_agree, end_records, local_ranges, lookup_offsets, readings, rebase, walk_by_signature,
+};
 use crate::budget::{Budget, Limit};
 use crate::source::{ModelSource, SourceError};
 
@@ -27,6 +36,22 @@ pub const NOT_INERT_REASON: &str = "excluded region not inert";
 
 /// Extents between two calls of [`Budget::check`] during the head pass.
 const CHECK_EVERY: usize = 1024;
+/// Memory reserved per header position remembered for the own directory.
+const OWN_ENTRY_RESERVE_BYTES: u64 = 64;
+
+/// The directory a `ModelZip` provider (`model-container`) parsed itself,
+/// identified by its end record's position and its directory start (MF1-A),
+/// never by the record's `cd_offset`. `model-container` and `model-unpack`
+/// walk it by the same byte-and-signature rule and refuse a count or extent
+/// mismatch themselves (MF3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnDirectory {
+    /// Position of the end record the provider used (`PK\x05\x06`, or
+    /// `PK\x06\x06` for ZIP64).
+    pub end_record: u64,
+    /// Where the provider's directory starts.
+    pub cd_start: u64,
+}
 
 /// Why the excluded regions are not inert.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,9 +63,15 @@ pub enum NotInert {
     ZipEntryInExcluded { end_record: u64, range: (u64, u64) },
     /// A zip entry located from the tail has no local header.
     ZipLocalHeaderMissing { end_record: u64, local_offset: u64 },
-    /// A consistent end record whose central directory does not parse.
+    /// A central header of a reading runs past end of file (or, for
+    /// identification buffers, past the bytes held).
     CentralDirectoryMalformed { end_record: u64 },
-    /// The entry cap (65,536) or the central directory cap (64 MiB) was reached.
+    /// The headers a reading walked disagree with the record: count, size, or
+    /// a header overlapping the record.
+    CentralDirectoryMismatch { end_record: u64 },
+    /// More than 1,024 distinct end-record candidates in the tail.
+    EndRecordCandidateCap,
+    /// The header cap (65,536 across readings) or a size cap (64 MiB) was reached.
     WalkCap,
     /// An extent lies outside the object or overflows.
     ExtentOutOfBounds { offset: u64, len: u64 },
@@ -114,9 +145,9 @@ impl Merged {
 /// Runs the head and tail checks of design 6.2.1 over `excluded` (file
 /// offset and length of every excluded extent: tensor extents, the
 /// safetensors data area and each tensor in it, storage-member data, ONNX
-/// `raw_data` payloads, `Npy` data). `own_central_dir` is the start and size
-/// of the central directory a `ModelZip` provider parsed itself, which is
-/// exempt from the tail walk.
+/// `raw_data` payloads, `Npy` data). `own` is the directory a `ModelZip`
+/// provider parsed itself ([`OwnDirectory`]); every other reading is walked
+/// in full.
 ///
 /// Budget refusals and caps yield [`NotInert`]; i/o errors and a changed
 /// source are returned, and the provider reports the view as not complete.
@@ -124,7 +155,7 @@ pub fn check_excluded_regions(
     src: &dyn ModelSource,
     budget: &Budget,
     excluded: &[(u64, u64)],
-    own_central_dir: Option<(u64, u64)>,
+    own: Option<OwnDirectory>,
 ) -> Result<ExcludedCheck, SourceError> {
     let size = src.len();
     for &(offset, len) in excluded {
@@ -140,7 +171,7 @@ pub fn check_excluded_regions(
         Ok(hit) => return Ok(hit),
         Err(e) => return budget_or(e),
     }
-    match tail_pass(src, budget, excluded, own_central_dir) {
+    match tail_pass(src, budget, excluded, own) {
         Ok(result) => Ok(result),
         Err(e) => budget_or(e),
     }
@@ -184,11 +215,134 @@ fn head_pass(src: &dyn ModelSource, budget: &Budget, excluded: &[(u64, u64)]) ->
     Ok(ExcludedCheck::Inert)
 }
 
+/// Maps a stopped walk onto the check's outcome for the candidate at `end_record`.
+fn stop_outcome(stop: WalkStop, end_record: u64) -> Result<NotInert, SourceError> {
+    match stop {
+        WalkStop::Cap => Ok(NotInert::WalkCap),
+        WalkStop::Malformed | WalkStop::Unavailable | WalkStop::Halt => {
+            Ok(NotInert::CentralDirectoryMalformed { end_record })
+        }
+        WalkStop::Source(e) => Err(e),
+    }
+}
+
+/// A reading walked and its entries looked up.
+#[derive(Debug, Clone, Copy)]
+struct Walked {
+    end: super::zip_tail::WalkEnd,
+    /// Every header lies at a position the own reading visited.
+    subset: bool,
+}
+
+/// State of one tail pass.
+struct TailPass<'a, 's> {
+    reader: SourceReader<'s>,
+    budget: &'a Budget,
+    merged: &'a Merged,
+    headers_left: u64,
+    /// Own reading: header position to the local header offset its parse used.
+    own_locals: Option<BTreeMap<u64, u64>>,
+}
+
+impl TailPass<'_, '_> {
+    /// Walks the own reading and remembers where its headers and local headers are.
+    fn walk_own(&mut self, rec: &EndRecord, start: u64, base: i128) -> Result<Option<NotInert>, SourceError> {
+        let mut locals = BTreeMap::new();
+        let walked = walk_by_signature(
+            &mut self.reader,
+            start,
+            &mut self.headers_left,
+            Some(self.budget),
+            false,
+            |_, h| {
+                if let Some(local) = rebase(h.local_raw, base) {
+                    locals.insert(h.pos, local);
+                }
+                Ok(())
+            },
+        );
+        match walked {
+            Ok(_) => {
+                self.own_locals = Some(locals);
+                Ok(None)
+            }
+            Err(stop) => stop_outcome(stop, rec.pos).map(Some),
+        }
+    }
+
+    /// Walks the reading at `start` and looks up every header's local header
+    /// at `raw` and `raw + delta`.
+    fn walk_reading(
+        &mut self,
+        rec: &EndRecord,
+        start: u64,
+        delta: i128,
+    ) -> Result<Result<Walked, NotInert>, SourceError> {
+        let own = self.own_locals.as_ref();
+        let merged = self.merged;
+        let mut subset = own.is_some();
+        // A hit on the local header the own parse used counts only if the
+        // reading turns out not to be a subset of the own reading.
+        let mut pending: Option<NotInert> = None;
+        let mut found: Option<NotInert> = None;
+        let walked = walk_by_signature(
+            &mut self.reader,
+            start,
+            &mut self.headers_left,
+            Some(self.budget),
+            false,
+            |r, h| {
+                let own_local = own.and_then(|m| m.get(&h.pos).copied());
+                if own_local.is_none() {
+                    subset = false;
+                }
+                let mut any = false;
+                for off in lookup_offsets(h.local_raw, delta).into_iter().flatten() {
+                    let Some(ranges) = local_ranges(r, off, h.compressed)? else {
+                        continue;
+                    };
+                    any = true;
+                    if let Some(&range) = ranges.iter().find(|(s, e)| merged.intersects(*s, *e)) {
+                        let why = NotInert::ZipEntryInExcluded {
+                            end_record: rec.pos,
+                            range,
+                        };
+                        if own_local == Some(off) {
+                            pending.get_or_insert(why);
+                        } else {
+                            found = Some(why);
+                            return Err(WalkStop::Halt);
+                        }
+                    }
+                }
+                if !any {
+                    found = Some(NotInert::ZipLocalHeaderMissing {
+                        end_record: rec.pos,
+                        local_offset: h.local_raw,
+                    });
+                    return Err(WalkStop::Halt);
+                }
+                Ok(())
+            },
+        );
+        if let Some(why) = found {
+            return Ok(Err(why));
+        }
+        match walked {
+            Ok(end) => match pending {
+                Some(why) if !subset => Ok(Err(why)),
+                _ => Ok(Ok(Walked { end, subset })),
+            },
+            Err(stop) => stop_outcome(stop, rec.pos).map(Err),
+        }
+    }
+}
+
 fn tail_pass(
     src: &dyn ModelSource,
     budget: &Budget,
     excluded: &[(u64, u64)],
-    own_central_dir: Option<(u64, u64)>,
+    own: Option<OwnDirectory>,
 ) -> Result<ExcludedCheck, SourceError> {
     let size = src.len();
     let tail_len = size.min(TAIL_LEN);
@@ -196,63 +350,86 @@ fn tail_pass(
     let _tail_reservation = budget.alloc(tail_len)?;
     let merged_bytes = u64::try_from(excluded.len()).unwrap_or(u64::MAX).saturating_mul(16);
     let _merged_reservation = budget.alloc(merged_bytes)?;
+    let candidate_bytes = u64::try_from(CANDIDATE_CAP)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(CANDIDATE_RESERVE_BYTES);
+    let _candidate_reservation = budget.alloc(candidate_bytes)?;
     let mut tail = vec![0u8; usize::try_from(tail_len).unwrap_or(0)];
     src.read_exact_at(tail_start, &mut tail)?;
     let merged = Merged::new(excluded);
 
-    let mut reader = SourceReader { src };
-    let mut entries_left = ENTRY_CAP;
-    for rec in end_records(&mut reader, &tail, tail_start)? {
-        budget.check()?;
-        let Some(start) = consistent_start(&mut reader, &rec)? else {
-            continue;
-        };
-        if own_central_dir == Some((start, rec.cd_size)) {
-            continue;
-        }
-        let mut found: Option<NotInert> = None;
-        let walked = walk(&mut reader, &rec, start, &mut entries_left, false, |r, entry| {
-            let missing = || NotInert::ZipLocalHeaderMissing {
-                end_record: rec.pos,
-                local_offset: entry.local_offset,
-            };
-            let Some(off) = rec.rebase(entry.local_offset) else {
-                found = Some(missing());
-                return Err(WalkStop::Cap);
-            };
-            match local_ranges(r, off, entry.compressed)? {
-                None => {
-                    found = Some(missing());
-                    Err(WalkStop::Cap)
+    let mut pass = TailPass {
+        reader: SourceReader { src },
+        budget,
+        merged: &merged,
+        headers_left: HEADER_CAP,
+        own_locals: None,
+    };
+    let records = match end_records(&mut pass.reader, &tail, tail_start, Some(budget)) {
+        Ok(records) => records,
+        Err(ScanStop::CandidateCap) => return Ok(ExcludedCheck::NotInert(NotInert::EndRecordCandidateCap)),
+        Err(ScanStop::Source(e)) => return Err(e),
+    };
+
+    // The own reading first: the subset rule needs its header positions.
+    let mut own_reading: Option<(u64, RecordKind, u64)> = None;
+    let mut _own_reservation = None;
+    if let Some(own) = own {
+        'find: for rec in records.iter().filter(|r| r.pos == own.end_record) {
+            for reading in readings(&mut pass.reader, rec)? {
+                if reading.start != own.cd_start {
+                    continue;
                 }
-                Some(ranges) => {
-                    if let Some(&range) = ranges.iter().find(|(s, e)| merged.intersects(*s, *e)) {
-                        found = Some(NotInert::ZipEntryInExcluded {
-                            end_record: rec.pos,
-                            range,
-                        });
-                        return Err(WalkStop::Cap);
-                    }
-                    Ok(())
+                let expected = (rec.cd_size / 46).saturating_add(1).min(HEADER_CAP);
+                _own_reservation = Some(budget.alloc(expected.saturating_mul(OWN_ENTRY_RESERVE_BYTES))?);
+                if let Some(why) = pass.walk_own(rec, reading.start, reading.base)? {
+                    return Ok(ExcludedCheck::NotInert(why));
                 }
+                own_reading = Some((rec.pos, rec.kind, reading.start));
+                break 'find;
             }
-        });
-        if let Some(why) = found {
-            return Ok(ExcludedCheck::NotInert(why));
         }
-        match walked {
-            Ok(()) => {}
-            Err(WalkStop::Cap) => return Ok(ExcludedCheck::NotInert(NotInert::WalkCap)),
-            Err(WalkStop::Malformed | WalkStop::Unavailable) => {
-                return Ok(ExcludedCheck::NotInert(NotInert::CentralDirectoryMalformed {
+    }
+
+    // Readings with the same (start, delta) are walked and charged once.
+    let mut done: BTreeMap<(u64, i128), Walked> = BTreeMap::new();
+    for rec in &records {
+        budget.check()?;
+        for reading in readings(&mut pass.reader, rec)? {
+            if own_reading == Some((rec.pos, rec.kind, reading.start)) {
+                continue;
+            }
+            if rec.cd_size > CENTRAL_DIR_CAP {
+                return Ok(ExcludedCheck::NotInert(NotInert::WalkCap));
+            }
+            let key = (reading.start, rec.delta());
+            let walked = if let Some(w) = done.get(&key) {
+                *w
+            } else {
+                match pass.walk_reading(rec, reading.start, rec.delta())? {
+                    Ok(w) => {
+                        done.insert(key, w);
+                        w
+                    }
+                    Err(why) => return Ok(ExcludedCheck::NotInert(why)),
+                }
+            };
+            if !walked.subset && !counts_agree(rec, reading.start, &walked.end) {
+                return Ok(ExcludedCheck::NotInert(NotInert::CentralDirectoryMismatch {
                     end_record: rec.pos,
                 }));
             }
-            Err(WalkStop::Source(e)) => return Err(e),
         }
     }
     Ok(ExcludedCheck::Inert)
 }
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod reader_fixtures;
+#[cfg(test)]
+mod tail_tests;
 
 #[cfg(test)]
 mod tests {
@@ -261,6 +438,7 @@ mod tests {
 
     use super::*;
     use crate::budget::{BudgetLimits, StepCaps};
+    use crate::detect::zip_tail::HEADER_CAP;
     use crate::source::SliceSource;
     use crate::testutil::{ZipBuilder, pe_stub};
 
@@ -460,7 +638,7 @@ mod tests {
         let (mut file, ext) = model(1, b"");
         let base = file.len() as u64;
         let mut zb = ZipBuilder::new().zip64();
-        for _ in 0..=ENTRY_CAP {
+        for _ in 0..=HEADER_CAP {
             zb = zb.stored("e", b"");
         }
         file.extend_from_slice(&zb.build_at(base));
@@ -470,7 +648,7 @@ mod tests {
         let (mut file, ext) = model(1, b"");
         let base = file.len() as u64;
         let mut zb = ZipBuilder::new().zip64();
-        for _ in 0..ENTRY_CAP {
+        for _ in 0..HEADER_CAP {
             zb = zb.stored("e", b"");
         }
         file.extend_from_slice(&zb.build_at(base));
@@ -490,7 +668,12 @@ mod tests {
         let b = budget();
         let src = SliceSource::new(file, "m").with_budget(Arc::clone(&b));
         let (cd_start, cd_size) = zip.cd;
-        let got = check_excluded_regions(&src, &b, &ext, Some((cd_start, cd_size))).unwrap();
+        let own = OwnDirectory {
+            end_record: cd_start + cd_size,
+            cd_start,
+        };
+        assert_eq!(own.end_record, zip.end_record);
+        let got = check_excluded_regions(&src, &b, &ext, Some(own)).unwrap();
         assert_eq!(got, ExcludedCheck::Inert);
         let got = check_excluded_regions(&src, &b, &ext, None).unwrap();
         assert!(
@@ -513,7 +696,11 @@ mod tests {
         file.extend_from_slice(&inner.central);
         let b = budget();
         let src = SliceSource::new(file, "m").with_budget(Arc::clone(&b));
-        let got = check_excluded_regions(&src, &b, &ext, Some((0, 46))).unwrap();
+        let elsewhere = OwnDirectory {
+            end_record: 0,
+            cd_start: 0,
+        };
+        let got = check_excluded_regions(&src, &b, &ext, Some(elsewhere)).unwrap();
         assert!(
             matches!(got, ExcludedCheck::NotInert(NotInert::ZipEntryInExcluded { .. })),
             "{got:?}"
