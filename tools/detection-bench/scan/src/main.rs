@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use detection_bench_schema::enums::Purpose;
 use detection_bench_schema::forms::{Commit, Date, Digest, Id, Label, Name};
 
-use detection_bench_scan::{gen_models, run, selftest_crash, sigs, synth};
+use detection_bench_scan::{gen_models, run, selftest_crash, sigs, synth, workdir};
 
 #[derive(Parser)]
 #[command(name = "prx-bench-scan", about = "Detection-quality harness scanner (P010-H)")]
@@ -131,7 +131,10 @@ fn main() -> ExitCode {
 }
 
 fn selfcheck(print: bool) -> bool {
-    let r = detection_bench_selfcheck::run();
+    report(&detection_bench_selfcheck::run(), print)
+}
+
+fn report(r: &detection_bench_selfcheck::Report, print: bool) -> bool {
     if print {
         for l in &r.lines {
             println!("{l}");
@@ -226,8 +229,16 @@ fn dispatch(cmd: Cmd) -> Result<bool> {
                 vm_name,
                 waivers,
             } = *cmd;
-            if !selfcheck(false) {
+            // One probe serves the self-check and the working-directory check (A3.3).
+            let observed = detection_bench_selfcheck::probe();
+            if !report(&detection_bench_selfcheck::evaluate(&observed), false) {
                 bail!("isolation self-check failed");
+            }
+            let tmp = workdir::tmpdir();
+            let dests = [work.as_path(), data.as_path(), out.as_path(), tmp.as_path()];
+            if let Some(d) = workdir::first_not_writable(&observed.mounts, &observed.writable, &dests) {
+                println!("workdir_not_writable={}", d.display());
+                bail!("working directory not writable");
             }
             let retro = match (retro_sigs, retro_cutoff) {
                 (Some(p), Some(d)) => Some((p, Date::new(d)?)),

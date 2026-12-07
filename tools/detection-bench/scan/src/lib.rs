@@ -13,3 +13,4 @@ pub mod selftest_crash;
 pub mod sigs;
 pub mod splits;
 pub mod synth;
+pub mod workdir;
