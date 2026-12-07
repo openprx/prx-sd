@@ -19,9 +19,10 @@ prx-sd/
 │   ├── remediation/   # 脅威対応アクション
 │   ├── sandbox/       # プロセス分離 + 振る舞い分析
 │   ├── plugins/       # WebAssembly プラグインランタイム
-│   └── updater/       # シグネチャ更新クライアント
+│   ├── updater/       # シグネチャ更新クライアント
+│   ├── sdk/           # SDK facade over the engine crates
+│   └── tui/           # Terminal UI (sd tui)
 ├── update-server/     # シグネチャ配信サーバー (Axum)
-├── gui/               # デスクトップ GUI (Tauri 2 + Vue 3)
 ├── drivers/           # OS カーネルドライバー
 │   └── windows-minifilter/  # Windows ファイルシステムミニフィルター (C)
 ├── signatures-db/     # 組み込み最小シグネチャ
@@ -209,18 +210,6 @@ PRX-SD は Wasmtime を通じて WebAssembly プラグインをサポートし�
 3. クライアントが zstd 圧縮されたシグネチャパッケージをダウンロード
 4. Ed25519（ed25519-dalek）でパッケージ署名を検証
 5. シグネチャを展開し LMDB に読み込み
-
-## GUI アプリケーション
-
-Tauri 2（Rust バックエンド）+ Vue 3（TypeScript フロントエンド）で構築:
-
-- ステータスインジケーター付きシステムトレイ統合
-- 脅威統計ダッシュボード
-- ドラッグ & ドロップによるファイルスキャン
-- 復元・削除が可能な隔離ブラウザー
-- リアルタイム監視コントロール
-- 設定およびコンフィグレーション
-- 多言語サポート（10 言語）
 
 ## 主な依存関係
 

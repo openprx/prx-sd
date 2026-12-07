@@ -19,9 +19,10 @@ prx-sd/
 │   ├── remediation/   # Acciones de respuesta a amenazas
 │   ├── sandbox/       # Aislamiento de procesos + analisis de comportamiento
 │   ├── plugins/       # Entorno de ejecucion de plugins WebAssembly
-│   └── updater/       # Cliente de actualizacion de firmas
+│   ├── updater/       # Cliente de actualizacion de firmas
+│   ├── sdk/           # SDK facade over the engine crates
+│   └── tui/           # Terminal UI (sd tui)
 ├── update-server/     # Servidor de distribucion de firmas (Axum)
-├── gui/               # Interfaz grafica de escritorio (Tauri 2 + Vue 3)
 ├── drivers/           # Controladores del kernel del SO
 │   └── windows-minifilter/  # Minifilter del sistema de archivos de Windows (C)
 ├── signatures-db/     # Firmas minimas embebidas
@@ -209,18 +210,6 @@ El crate `updater` y el `update-server` proporcionan un pipeline de actualizacio
 3. El cliente descarga el paquete de firmas comprimido con zstd
 4. La firma del paquete se verifica con Ed25519 (ed25519-dalek)
 5. Las firmas se extraen y se cargan en LMDB
-
-## Aplicacion GUI
-
-Construida con Tauri 2 (backend en Rust) + Vue 3 (frontend en TypeScript):
-
-- Integracion con la bandeja del sistema con indicador de estado
-- Panel de control con estadisticas de amenazas
-- Escaneo de archivos mediante arrastrar y soltar
-- Explorador de cuarentena con opciones de restaurar/eliminar
-- Controles de monitoreo en tiempo real
-- Ajustes y configuracion
-- Soporte multiidioma (10 idiomas)
 
 ## Dependencias Principales
 

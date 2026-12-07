@@ -10,11 +10,6 @@
 - **pkg-config**
 - **ملفات تطوير OpenSSL** (لـ reqwest/TLS)
 
-### اختياري
-
-- **Node.js** 18+ و**npm** (للواجهة الرسومية)
-- **Tauri CLI** (`cargo install tauri-cli`) (للواجهة الرسومية)
-
 ### خاص بالمنصة
 
 **Debian/Ubuntu:**
@@ -68,24 +63,6 @@ cargo build --release --no-default-features
 |--------|---------|-------|
 | `wasm-runtime` | نعم | دعم إضافات WebAssembly (Wasmtime) |
 | `onnx` | لا | استدلال نموذج التعلم الآلي ONNX (tract-onnx) |
-
-## بناء الواجهة الرسومية
-
-تستخدم واجهة سطح المكتب الرسومية Tauri 2 (Rust) + Vue 3 (TypeScript).
-
-```bash
-# تثبيت تبعيات الواجهة الأمامية
-cd gui
-npm install
-
-# وضع التطوير (إعادة تحميل فورية)
-npm run tauri dev
-
-# بناء الإنتاج
-npm run tauri build
-```
-
-سيكون التطبيق المبني في `gui/src-tauri/target/release/bundle/`.
 
 ## بناء خادم التحديث
 
@@ -207,9 +184,10 @@ prx-sd/
 │   ├── remediation/    # الاستجابة للتهديدات
 │   ├── sandbox/        # عزل العمليات
 │   ├── plugins/        # نظام إضافات WASM
-│   └── updater/        # عميل التحديث
+│   ├── updater/        # عميل التحديث
+│   ├── sdk/            # SDK facade over the engine crates
+│   └── tui/            # Terminal UI (sd tui)
 ├── update-server/      # خادم توزيع التوقيعات
-├── gui/                # تطبيق سطح المكتب Tauri + Vue 3
 ├── drivers/            # برامج تشغيل نواة نظام التشغيل
 ├── signatures-db/      # التوقيعات المدمجة
 ├── tests/              # اختبارات التكامل

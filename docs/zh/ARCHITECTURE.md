@@ -19,9 +19,10 @@ prx-sd/
 │   ├── remediation/   # 威胁响应处置
 │   ├── sandbox/       # 进程隔离 + 行为分析
 │   ├── plugins/       # WebAssembly 插件运行时
-│   └── updater/       # 签名更新客户端
+│   ├── updater/       # 签名更新客户端
+│   ├── sdk/           # SDK facade over the engine crates
+│   └── tui/           # Terminal UI (sd tui)
 ├── update-server/     # 签名分发服务器 (Axum)
-├── gui/               # 桌面 GUI (Tauri 2 + Vue 3)
 ├── drivers/           # 操作系统内核驱动
 │   └── windows-minifilter/  # Windows 文件系统微过滤驱动 (C)
 ├── signatures-db/     # 内嵌的最小签名集
@@ -208,18 +209,6 @@ PRX-SD 通过 Wasmtime 支持 WebAssembly 插件：
 3. 客户端下载 zstd 压缩的签名包
 4. 使用 Ed25519（ed25519-dalek）验证包签名
 5. 提取签名并加载到 LMDB
-
-## GUI 应用
-
-基于 Tauri 2（Rust 后端）+ Vue 3（TypeScript 前端）构建：
-
-- 系统托盘集成，带状态指示器
-- 仪表板，显示威胁统计信息
-- 拖拽式文件扫描
-- 隔离区浏览器，支持恢复/删除
-- 实时监控控制面板
-- 设置和配置管理
-- 多语言支持（10 种语言）
 
 ## 关键依赖
 

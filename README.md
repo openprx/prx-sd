@@ -17,7 +17,6 @@ PRX-SD provides multi-layered threat detection combining hash signatures, YARA r
 - **Rootkit Detection** — Hidden process detection, kernel module verification, LD_PRELOAD checks (Linux only, requires root)
 - **eBPF Runtime Monitoring** — Kernel-level syscall tracing and anomaly detection (Linux only, feature-gated via `--features ebpf`)
 - **Sandboxing** — Process isolation via ptrace/seccomp/namespaces with behavior analysis
-- **Desktop GUI** — Tauri 2 + Vue 3 application with system tray, drag-and-drop scanning, dashboard
 - **Plugin System** — Extend with custom WebAssembly (WASM) plugins
 - **Cross-platform** — Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64)
 
@@ -52,7 +51,7 @@ cargo build --release
 # Binary: target/release/sd
 ```
 
-See [Building](docs/BUILDING.md) for full build instructions including GUI and cross-compilation.
+See [Building](docs/BUILDING.md) for full build instructions including cross-compilation.
 
 ## Basic Usage
 

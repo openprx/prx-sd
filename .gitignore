@@ -1,9 +1,6 @@
 # Build artifacts
 /target/
-/gui/dist/
-/gui/node_modules/
 /update-server/target/
-/gui/src-tauri/target/
 
 # Compiled objects
 *.o
@@ -50,10 +47,6 @@ secrets.*
 lcov.info
 coverage/
 tarpaulin-report.html
-
-# Package manager
-gui/.nuxt/
-gui/.output/
 
 # Logs
 *.log

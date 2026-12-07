@@ -17,7 +17,6 @@ members = [
     "crates/tui",
     "update-server",
 ]
-exclude = ["gui/src-tauri"]
 
 [workspace.package]
 authors = ["Sylvode <info@sylvode.org>"]
