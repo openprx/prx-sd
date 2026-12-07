@@ -77,6 +77,10 @@ impl ScoringWeights {
             // Exactly the Suspicious floor: a partial parse alone is Suspicious, never
             // Malicious (the P010 E1 port maps it to Incomplete).
             Finding::StructureTruncated(_) => 30,
+            // Mach-O indicators are reported evidence; the one behaviour finding carries
+            // the points of the strongest shape (P010 D-4).
+            Finding::MachOImport { .. } | Finding::MachOString { .. } => 0,
+            Finding::MachOBehaviour { points, .. } => *points,
         }
     }
 }

@@ -36,7 +36,7 @@
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap
 )]
-use prx_sd_heuristic::{Finding, HeuristicEngine, ThreatLevel};
+use prx_sd_heuristic::{Finding, HeuristicEngine, MachOCategory, ThreatLevel};
 use prx_sd_parsers::{FileType, ParsedFile, elf::ElfInfo, macho::MachOInfo, pe::SectionInfo};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -269,20 +269,31 @@ fn analyze_clean_data() {
 
 // ── Bonus: MachO with suspicious import produces finding ─────────────────────
 
-/// A Mach-O with a known-suspicious import (`osascript`) should produce at
-/// least one `SuspiciousApi` finding.
+/// A Mach-O with a listed import (`_NSTask`) reports it as a `MachOImport` with
+/// its category, and never as `SuspiciousApi` (P010 D-4). `osascript` is not a
+/// listed import, only a listed string.
 #[test]
 fn analyze_macho_with_suspicious_import() {
     let parsed = make_macho(vec![], vec!["osascript".to_string(), "_NSTask".to_string()]);
 
     let result = engine().analyze(&zero_data(256), &parsed);
 
-    let has_suspicious = result.findings.iter().any(|f| matches!(f, Finding::SuspiciousApi(_)));
-
+    let has_nstask = result.findings.iter().any(|f| {
+        matches!(
+            f,
+            Finding::MachOImport { symbol, category: MachOCategory::ProcessExecution } if symbol == "_NSTask"
+        )
+    });
     assert!(
-        has_suspicious,
-        "Mach-O with osascript import should produce SuspiciousApi finding, \
+        has_nstask,
+        "Mach-O with an _NSTask import should produce a process-execution MachOImport, \
          got findings: {:?}",
+        result.findings
+    );
+    let has_suspicious_api = result.findings.iter().any(|f| matches!(f, Finding::SuspiciousApi(_)));
+    assert!(
+        !has_suspicious_api,
+        "Mach-O imports must not produce SuspiciousApi, got findings: {:?}",
         result.findings
     );
 }
