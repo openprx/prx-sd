@@ -206,9 +206,11 @@ fn fanotify_close_write_malicious_is_quarantined_under_gate() {
     monitor.stop();
 }
 
-/// L0 amendment L1-A1 11.2: EICAR written once and read 1000 times by
-/// another process gives exactly one post scan, and no written or started
-/// file was dropped from the event channel (`post_dropped=0` at stop).
+/// EICAR written once and read 1000 times gives exactly one post scan.
+///
+/// L0 amendment L1-A1 11.2: the reads come from another process, and no written
+/// or started file was dropped from the event channel (`post_dropped=0` at
+/// stop).
 #[test]
 #[ignore = "root only: fanotify; run in the root container"]
 fn reads_are_not_scanned_and_writes_are_scanned_once() {

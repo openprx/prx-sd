@@ -40,9 +40,10 @@ const FAN_DENY: u32 = 0x02;
 
 const FAN_EVENT_METADATA_LEN: usize = std::mem::size_of::<FanotifyEventMetadata>();
 const FANOTIFY_METADATA_VERSION: u8 = 3;
-/// `event_f_flags` of `fanotify_init` (P010 L0 2.2, amendment L1-A1 11.3):
-/// event descriptors are read-only and close-on-exec, so none leaks into a
-/// child process.
+/// `event_f_flags` of `fanotify_init`: read-only, close-on-exec descriptors.
+///
+/// P010 L0 2.2, amendment L1-A1 11.3: no event descriptor leaks into a child
+/// process.
 const EVENT_F_FLAGS: libc::c_uint = (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC).cast_unsigned();
 /// Most events one `read` can return: the read buffer holds this many
 /// metadata records, and every event is at least one record long.
@@ -196,8 +197,9 @@ fn write_response(fanotify_fd: i32, event_fd: i32, allow: bool) {
     }
 }
 
-/// What the reader passes on for an event of another process (P010 L0
-/// amendment L1-A1, 11.2): an exec and a close-write, the two events the
+/// What the reader passes on for an event of another process.
+///
+/// P010 L0 amendment L1-A1, 11.2: an exec and a close-write, the two events the
 /// monitor scans. A `FAN_OPEN_PERM` is answered and nothing is sent: a
 /// read-heavy workload must not fill the channel and push out close-writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,9 +452,10 @@ impl FanotifyMonitor {
         &mut self.rx
     }
 
-    /// Exec and close-write events dropped because the channel was full
-    /// (`post_dropped`, L0 2.5): files written or started that the monitor
-    /// did not get to scan.
+    /// Exec and close-write events dropped because the channel was full.
+    ///
+    /// `post_dropped`, L0 2.5: files written or started that the monitor did
+    /// not get to scan.
     pub fn post_dropped(&self) -> u64 {
         self.post_dropped.load(Ordering::Relaxed)
     }
@@ -463,10 +466,12 @@ impl FanotifyMonitor {
         Arc::clone(&self.own)
     }
 
-    /// Record the `sd` binary that worker spawns exec, before `start`
-    /// (before `fanotify_init`). An exec whose event fd has its identity is
-    /// allowed by the pre-pass and never cached, so workers can always be
-    /// re-spawned. The caller checks the install trust boundary first.
+    /// Record the `sd` binary that worker spawns exec, before `start` (before
+    /// `fanotify_init`).
+    ///
+    /// An exec whose event fd has its identity is allowed by the pre-pass and
+    /// never cached, so workers can always be re-spawned. The caller checks the
+    /// install trust boundary first.
     pub fn set_self_binary(&mut self, binary: SelfBinary) -> Result<()> {
         if self.running.load(Ordering::Acquire) {
             anyhow::bail!("the sd binary identity is recorded before the fanotify monitor starts");
@@ -558,6 +563,7 @@ enum PrePass {
 }
 
 /// The pre-pass rules, in their order (P010 L0 2.3 and section 4):
+///
 /// 1. the service's own thread group: ALLOW, not emitted (4g-F1 rule S2);
 /// 2. a published worker's `FAN_OPEN_EXEC_PERM`: DENY (a worker never execs
 ///    after `Ready`); any other event of a published worker or the spawner
@@ -584,19 +590,21 @@ fn pre_pass(origin: Origin, mask: u64, is_self_binary: impl FnOnce() -> bool) ->
 
 static SELF_BINARY_MODIFIED: LogLimiter = LogLimiter::new();
 
-/// Pre-pass rule 3 (P010 L0 amendment L1-A1, 11.1): how the event fd
-/// compares with the recorded `sd` binary. Only [`SelfMatch::Same`] is
-/// allowed. The recorded inode written in place (size or modification time
-/// changed) goes to the second pass like any other exec, which answers it
-/// and then says so ([`warn_self_binary_modified`]).
+/// Pre-pass rule 3: how the event fd compares with the recorded `sd` binary.
+///
+/// P010 L0 amendment L1-A1, 11.1. Only [`SelfMatch::Same`] is allowed. The
+/// recorded inode written in place (size or modification time changed) goes to
+/// the second pass like any other exec, which answers it and then says so
+/// ([`warn_self_binary_modified`]).
 fn self_binary_match(binary: Option<&SelfBinary>, fd: i32) -> SelfMatch {
     binary.map_or(SelfMatch::Other, |b| b.check_fd(fd))
 }
 
-/// The warning for an exec of the recorded `sd` binary written in place, at
-/// most once per 10 s. Called by the second pass only after that event has
-/// been answered: a log line takes a lock, allocates and can block, so it
-/// never runs before an answer (audit F3, rule S1).
+/// The warning for an exec of the recorded `sd` binary written in place.
+///
+/// At most once per 10 s. Called by the second pass only after that event has
+/// been answered: a log line takes a lock, allocates and can block, so it never
+/// runs before an answer (audit F3, rule S1).
 fn warn_self_binary_modified() {
     if let Some(suppressed) = SELF_BINARY_MODIFIED.allow() {
         tracing::warn!(
@@ -607,9 +615,11 @@ fn warn_self_binary_modified() {
     }
 }
 
-/// One event of the current batch: whether the pre-pass answered and closed
-/// it, and whether it is an exec of the recorded `sd` binary written in
-/// place (warned about after the second pass answers it).
+/// One event of the current batch, with what the pre-pass found.
+///
+/// `done`: the pre-pass answered and closed it. `self_modified`: an exec of the
+/// recorded `sd` binary written in place, warned about after the second pass
+/// answers it.
 #[derive(Clone, Copy)]
 struct Pending {
     meta: FanotifyEventMetadata,
@@ -627,11 +637,13 @@ impl Pending {
     }
 }
 
-/// The pre-pass over one batch: every event its rules cover is answered,
-/// closed and marked done. Loads of atomics and, for exec events only, one
-/// `fstat` of the event fd: no lock, no allocation, no open, no log line
-/// before an answer (rule S1). An exec of the recorded binary written in
-/// place is only marked; the second pass warns after answering it.
+/// The pre-pass over one batch.
+///
+/// Every event its rules cover is answered, closed and marked done. Loads of
+/// atomics and, for exec events only, one `fstat` of the event fd: no lock, no
+/// allocation, no open, no log line before an answer (rule S1). An exec of the
+/// recorded binary written in place is only marked; the second pass warns after
+/// answering it.
 fn run_pre_pass(fanotify_fd: i32, batch: &mut [Pending], context: &ReaderContext) {
     for pending in batch.iter_mut().filter(|p| p.meta.fd >= 0) {
         let meta = pending.meta;
@@ -953,10 +965,12 @@ mod tests {
         bytes.to_vec()
     }
 
-    /// The pre-pass marks exactly the events it closed: the service's and a
-    /// published worker's; a foreign event and an overflow record (no fd)
-    /// are left to the second pass. `CLOSE_WRITE` needs no response, so the
-    /// records carry dup'd descriptors of a scratch file and no group fd.
+    /// The pre-pass marks exactly the events it closed.
+    ///
+    /// Those are the service's and a published worker's; a foreign event and an
+    /// overflow record (no fd) are left to the second pass. `CLOSE_WRITE` needs
+    /// no response, so the records carry dup'd descriptors of a scratch file
+    /// and no group fd.
     #[test]
     fn pre_pass_marks_only_events_it_answers() {
         use std::os::fd::IntoRawFd as _;
@@ -1073,10 +1087,12 @@ mod tests {
         );
     }
 
-    /// Audit F3: the pre-pass neither answers nor warns about an exec of the
-    /// recorded binary written in place; it marks the event, and the second
-    /// pass answers it first and warns after. An unchanged binary's exec is
-    /// answered in the pre-pass and not marked.
+    /// Audit F3: the pre-pass neither answers nor warns about a modified
+    /// binary's exec.
+    ///
+    /// An exec of the recorded binary written in place is only marked, and the
+    /// second pass answers it first and warns after. An unchanged binary's exec
+    /// is answered in the pre-pass and not marked.
     #[test]
     fn modified_self_binary_is_marked_for_a_warning_after_its_answer() {
         use std::os::fd::IntoRawFd as _;

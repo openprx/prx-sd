@@ -480,11 +480,12 @@ impl ServiceGuard {
         self.heartbeat.hold(lease);
     }
 
-    /// Renew the loop lease ([`SCAN_HOLD`]), then run `action`, an automatic
-    /// quarantine after a scan. The scan may have used most of its own
-    /// lease; the vault add then still has a whole one, and the loop-stall
-    /// watchdog does not end the service in the middle of it (P010 L1
-    /// audit F7).
+    /// Renew the loop lease ([`SCAN_HOLD`]), then run `action`.
+    ///
+    /// `action` is an automatic quarantine after a scan. The scan may have used
+    /// most of its own lease; the vault add then still has a whole one, and the
+    /// loop-stall watchdog does not end the service in the middle of it (P010
+    /// L1 audit F7).
     pub(super) fn with_action_lease<R>(&self, action: impl FnOnce() -> R) -> R {
         self.hold(SCAN_HOLD);
         action()
@@ -591,8 +592,9 @@ fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
 }
 
 /// Print and log a ransomware verdict of the detector; nothing for Clean.
-/// Report only: a response to behaviour goes through the action policy
-/// (P010 X1/X2), and no process is spawned for it (4g-F1 rule S4).
+///
+/// Report only: a response to behaviour goes through the action policy (P010
+/// X1/X2), and no process is spawned for it (4g-F1 rule S4).
 fn report_ransomware(verdict: &RansomwareVerdict) {
     match verdict {
         RansomwareVerdict::RansomwareDetected {
@@ -972,9 +974,10 @@ fn blocks_before_execution(block_mode: bool, engine: &ScanEngine) -> bool {
     block_mode && !engine.report_only()
 }
 
-/// What the fanotify loop scans after the reader has answered (P010 L0 2.4):
-/// a close-write is the post-scan trigger, and only its result may be
-/// quarantined (with `--block`); an exec is scanned and reported; an open is
+/// What the fanotify loop scans after the reader has answered.
+///
+/// P010 L0 2.4: a close-write is the post-scan trigger, and only its result may
+/// be quarantined (with `--block`); an exec is scanned and reported; an open is
 /// not scanned (a read changes nothing, and the open that starts a write is
 /// followed by that write's close-write: one scan per write).
 #[cfg(any(target_os = "linux", test))]
@@ -994,11 +997,12 @@ const fn fanotify_post_scan(event: &FileEvent) -> PostScan {
     }
 }
 
-/// The fanotify loop's response side, the same as the daemon's (P010 L0
-/// 2.4): the ransomware detector gets every event with the PID the reader
-/// reported, and with `--block` a close-write result goes through the
-/// automatic-action gate for quarantine (never deletion, L0 5.2). Nothing
-/// here spawns a process (4g-F1 rule S4).
+/// The fanotify loop's response side, the same as the daemon's.
+///
+/// P010 L0 2.4: the ransomware detector gets every event with the PID the
+/// reader reported, and with `--block` a close-write result goes through the
+/// automatic-action gate for quarantine (never deletion, L0 5.2). Nothing here
+/// spawns a process (4g-F1 rule S4).
 #[cfg(any(target_os = "linux", test))]
 struct FanotifyResponse {
     detector: RansomwareDetector,
@@ -1030,9 +1034,10 @@ impl FanotifyResponse {
         verdict
     }
 
-    /// Quarantine the scanned file of a close-write when `--block` is on and
-    /// the gate permits it, bound to the scanned file's stamp. Returns
-    /// whether it tried.
+    /// Quarantine the scanned file of a close-write when the gate permits it.
+    ///
+    /// Only with `--block`, bound to the scanned file's stamp. Returns whether
+    /// it tried.
     fn quarantine_if_permitted(&self, result: &prx_sd_core::ScanResult, path: &Path) -> bool {
         let Some(dir) = self.quarantine_dir.as_deref() else {
             return false;
@@ -1060,12 +1065,13 @@ fn print_fanotify_result(path: &Path, result: &prx_sd_core::ScanResult) {
     );
 }
 
-/// Why the `sd` binary is outside the install trust boundary (P010 B8),
-/// `None` when it is inside: the file opened from the path is the running
-/// image (`running_image`: same `(dev, ino)` as `/proc/self/exe`, L0
-/// amendment L1-A1 11.1 rule 4), owned by root, not writable by group or
-/// others, on a mount whose ownership is believed, below directories that
-/// are owned by root and not writable by group or others unless sticky.
+/// Why the `sd` binary is outside the install trust boundary (P010 B8).
+///
+/// `None` when it is inside: the file opened from the path is the running image
+/// (`running_image`: same `(dev, ino)` as `/proc/self/exe`, L0 amendment L1-A1
+/// 11.1 rule 4), owned by root, not writable by group or others, on a mount
+/// whose ownership is believed, below directories that are owned by root and
+/// not writable by group or others unless sticky.
 #[cfg(any(target_os = "linux", test))]
 fn binary_untrusted_reason(
     running_image: bool,
@@ -1092,13 +1098,14 @@ fn binary_untrusted_reason(
     }
 }
 
-/// The `sd` binary for the reader's pre-pass rule 3 (P010 L0 section 4 and
-/// amendment L1-A1 11.1), opened before `fanotify_init` without following
-/// links and held for the life of the service, when it passes the install
-/// trust boundary ([`binary_untrusted_reason`]). Outside it, the
+/// The `sd` binary for the reader's pre-pass rule 3, when it is trusted.
+///
+/// P010 L0 section 4 and amendment L1-A1 11.1: opened before `fanotify_init`
+/// without following links and held for the life of the service, when it passes
+/// the install trust boundary ([`binary_untrusted_reason`]). Outside it, the
 /// binary is logged and nothing is recorded: its execs are checked like any
-/// other program's. (Hardened mode, which refuses to start instead, comes
-/// with P010 L2.)
+/// other program's. (Hardened mode, which refuses to start instead, comes with
+/// P010 L2.)
 #[cfg(target_os = "linux")]
 fn trusted_self_binary() -> Option<prx_sd_realtime::own_processes::SelfBinary> {
     use prx_sd_safefs::fsat;
@@ -1536,9 +1543,11 @@ mod tests {
         }
     }
 
-    /// With `--block`, a close-write result is quarantined (not deleted)
-    /// only where the automatic-action gate permits it; without `--block`
-    /// nothing is touched.
+    /// With `--block`, a close-write result is quarantined where the gate
+    /// permits it.
+    ///
+    /// It is quarantined, not deleted, and only where the automatic-action gate
+    /// permits it; without `--block` nothing is touched.
     #[test]
     fn fanotify_close_write_quarantine_follows_the_gate() {
         let data = tempfile::tempdir().unwrap();
@@ -1575,8 +1584,9 @@ mod tests {
         );
     }
 
-    /// The fanotify loop feeds the detector the writer's PID, so writes of
-    /// one process are counted together (unit side of
+    /// The fanotify loop feeds the detector the writer's PID.
+    ///
+    /// Writes of one process are therefore counted together (unit side of
     /// `ransomware_detector_gets_real_pids_from_fanotify`).
     #[test]
     fn fanotify_events_reach_the_ransomware_detector_with_their_pid() {

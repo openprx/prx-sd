@@ -70,9 +70,11 @@ const UNTRUSTED_DAEMON_LINE: &str = "data directory not trusted for this user: t
      actions (no auto-quarantine or remediation from scan results; scan results are report-only); eBPF policy \
      actions are unchanged because they are driven by root's --ebpf-policy file, not by the data directory";
 
-/// Auto-quarantine step of the daemon (and of the fanotify monitor with
-/// `--block`, P010 L1): quarantine `path` when the policy is on and the
-/// result permits an automatic action. Returns whether it tried.
+/// Auto-quarantine step of the daemon and of the fanotify monitor.
+///
+/// With `--block` in the fanotify monitor (P010 L1): quarantine `path` when the
+/// policy is on and the result permits an automatic action. Returns whether it
+/// tried.
 ///
 /// The add is bound to the scanned file (`result.file_stamp`, design 14.2
 /// item 6) and accepts no file larger than `max_len`, the scan

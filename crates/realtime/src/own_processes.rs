@@ -135,9 +135,10 @@ impl OwnProcesses {
             .map_err(|held| PublishError::Occupied { pid: held })
     }
 
-    /// The spawner reported `WorkerExited { pid }`: clear the worker's slot
-    /// and return the acknowledgement to send back. A worker that died
-    /// before `Ready` holds no slot; it is acknowledged all the same.
+    /// The spawner reported `WorkerExited { pid }`: clear the worker's slot.
+    ///
+    /// Returns the acknowledgement to send back. A worker that died before
+    /// `Ready` holds no slot; it is acknowledged all the same.
     pub fn worker_exited(&self, pid: u32) -> ExitAck {
         if pid != 0 {
             for slot in self.slots.iter().skip(SPAWNER_SLOT + 1) {
@@ -153,9 +154,10 @@ impl OwnProcesses {
     }
 }
 
-/// The host's acknowledgement that the slot of an exited worker is clear
-/// (`ToSpawner::ExitAck { pid }`). Only [`OwnProcesses::worker_exited`]
-/// makes one.
+/// The host's acknowledgement that the slot of an exited worker is clear.
+///
+/// `ToSpawner::ExitAck { pid }`. Only [`OwnProcesses::worker_exited`] makes
+/// one.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "the spawner reaps the worker only after it receives the acknowledgement"]
 pub struct ExitAck {
@@ -255,10 +257,11 @@ impl HeldExit {
     }
 }
 
-/// Identity of the `sd` binary as the pre-pass compares it (P010 L0
-/// amendment L1-A1, 11.1): `(dev, ino)` names the inode, which the held
-/// descriptor pins for the life of the service; `(size, mtime_ns)` is the
-/// tripwire for a write into that inode. `ctime` is not part of it: it
+/// Identity of the `sd` binary as the pre-pass compares it.
+///
+/// P010 L0 amendment L1-A1, 11.1: `(dev, ino)` names the inode, which the
+/// held descriptor pins for the life of the service; `(size, mtime_ns)` is
+/// the tripwire for a write into that inode. `ctime` is not part of it: it
 /// changes on a rename over the path, a hard link, `chmod`, `chown` and
 /// `setxattr`, none of which changes the content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +411,8 @@ mod tests {
         assert_eq!(own.classify(6001), Origin::Worker);
     }
 
+    /// An exited worker is reaped only after the host has cleared its slot.
+    ///
     /// P010 L0 section 4 (no PID-reuse window): the exited worker stays a
     /// zombie, still published, until the host clears its slot; only the
     /// acknowledgement for its PID lets the spawner reap it.
@@ -461,6 +466,8 @@ mod tests {
         assert_eq!(binary.check_fd(again.as_raw_fd()), SelfMatch::ModifiedInPlace);
     }
 
+    /// An upgrade or a `chmod` does not change the held binary's identity.
+    ///
     /// L1-A1 11.1: an upgrade (a hard link, then a new file renamed over the
     /// path) and a `chmod` of the held inode change its ctime, not its
     /// identity; the new file at the path is another file.

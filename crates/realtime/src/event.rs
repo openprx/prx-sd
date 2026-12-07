@@ -14,9 +14,11 @@ pub enum FileEvent {
     Delete { path: PathBuf },
     /// A file was executed by a process.
     Execute { path: PathBuf, pid: u32 },
-    /// A file was closed after being written to. `pid` is the thread-group
-    /// id of the process that closed it (fanotify), 0 when the source does
-    /// not report one (`notify`, `FSEvents`, `ReadDirectoryChangesW`).
+    /// A file was closed after being written to.
+    ///
+    /// `pid` is the thread-group id of the process that closed it (fanotify), 0
+    /// when the source does not report one (`notify`, `FSEvents`,
+    /// `ReadDirectoryChangesW`).
     CloseWrite { path: PathBuf, pid: u32 },
     /// A file was renamed.
     Rename { from: PathBuf, to: PathBuf, pid: u32 },

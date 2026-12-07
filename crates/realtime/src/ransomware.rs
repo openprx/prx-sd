@@ -94,9 +94,11 @@ pub enum RansomwareVerdict {
 
 // ── Internal bookkeeping ──────────────────────────────────────────────────────
 
-/// Processes tracked before idle ones are evicted. With real PIDs (the
-/// fanotify back end, P010 L1) every writing process gets an entry; without
-/// eviction the map would grow for as long as the service runs.
+/// Processes tracked before idle ones are evicted.
+///
+/// With real PIDs (the fanotify back end, P010 L1) every writing process gets
+/// an entry; without eviction the map would grow for as long as the service
+/// runs.
 const MAX_TRACKED_PROCESSES: usize = 4096;
 
 struct ProcessActivity {
@@ -267,8 +269,9 @@ impl RansomwareDetector {
     // ── helpers ───────────────────────────────────────────────────────────
 
     /// Drop every process with no modification or rename inside the window.
-    /// Its counters could not reach a threshold again without new events,
-    /// and a PID reused later starts a fresh entry with its own name.
+    ///
+    /// Its counters could not reach a threshold again without new events, and a
+    /// PID reused later starts a fresh entry with its own name.
     fn evict_idle(&mut self, window: Duration, now: Instant) {
         self.process_activity.retain(|_, activity| {
             activity.prune(window, now);
