@@ -250,6 +250,10 @@ palette-reason-legacy-server = update server set; use the CLI
 # Reason: no update can be cancelled now.
 palette-reason-no-update-to-cancel = nothing to cancel
 
+# Reason: an update is running but is in its install step, which cannot be
+# stopped.
+palette-reason-update-installing = the install step cannot be stopped; it finishes shortly
+
 # Reason: the settings are not loaded.
 palette-reason-settings-not-loaded = settings not loaded
 

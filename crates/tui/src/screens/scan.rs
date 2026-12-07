@@ -465,7 +465,12 @@ impl App {
     }
 
     fn scan_failed(&mut self, err: &SdkError) {
-        let parts = error_parts(err, &self.hint);
+        let mut parts = error_parts(err, &self.hint);
+        // Name the path the user typed when the SDK's message does not.
+        let target = self.scan.target.text().trim();
+        if matches!(err, SdkError::InvalidInput { .. }) && !target.is_empty() {
+            parts.push(msg::errors_path(&SafeText::new_capped(target)));
+        }
         self.push_status(StatusKind::Error, parts.clone());
         self.scan.phase = Phase::Failed(parts);
         self.scan.current = None;
@@ -705,7 +710,10 @@ fn header_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<(u8, Painted)> {
         Phase::Idle => out.push((
             0,
             p.fit(
-                vec![p.run(&msg::scan_idle(&SafeText::new(keys::ENTER)), Token::TextMuted)],
+                vec![p.run(
+                    &msg::scan_idle(&SafeText::new(keys::TARGET), &SafeText::new(keys::ENTER)),
+                    Token::TextMuted,
+                )],
                 w,
             ),
         )),
@@ -1855,5 +1863,59 @@ pub mod tests {
         let hints = crate::registry::footer_hints(&app);
         assert!(hints.iter().any(|h| h.key == keys::ENTER && h.unavailable.is_none()));
         assert!(!hints.iter().any(|h| h.key == keys::CANCEL));
+    }
+
+    /// UI review P1-1 and P2-1: at the smallest size the dialog keeps its
+    /// warning, and the footer under it has no screen hints (its `x Cancel`
+    /// would read as the dialog's button).
+    #[test]
+    fn quarantine_dialog_at_60x16_keeps_its_warning() {
+        use crate::i18n::msg as m;
+        for (name, locale) in [("en", Locale::En), ("zh_cn", Locale::ZhCn)] {
+            let mut app = running_app(locale);
+            app.handle_key(ch('Q'), &Catalog::new());
+            assert!(matches!(app.modal, crate::app::Modal::Dialog(_)));
+            insta::assert_snapshot!(
+                format!("scan_quarantine_dialog_{name}_60x16"),
+                render_text(&app, 60, 16)
+            );
+            crate::render_tests::assert_dialog_keeps(&app, &[m::scan_quarantine_warning()]);
+        }
+        let mut app = running_app(Locale::En);
+        app.handle_key(ch('Q'), &Catalog::new());
+        let shown = render_text(&app, 80, 24);
+        let under: Vec<&str> = shown.lines().skip_while(|row| !row.starts_with('\u{2514}')).collect();
+        assert!(!under.join("\n").contains("x Cancel"), "{shown}");
+    }
+
+    /// UI review P2-2: a scan target that does not exist is named, and the
+    /// field is not shown as an internal identifier.
+    #[test]
+    fn failed_scan_names_the_target_and_not_the_field() {
+        let mut app = scan_app(Locale::En);
+        app.scan.target.set("/srv/missing");
+        app.handle_message(Message::Scan(ScanItem::Ended(Err(SdkError::InvalidInput {
+            field: "targets",
+            reason: "no such file".into(),
+        }))));
+        let shown = render_text(&app, 100, 30);
+        assert!(shown.contains("Scan target: no such file"), "{shown}");
+        assert!(shown.contains("/srv/missing"), "{shown}");
+        assert!(!shown.contains("targets:"), "{shown}");
+    }
+
+    /// UI review P1-2: the error list key is in the footer whenever the scan
+    /// had errors.
+    #[test]
+    fn finished_scan_with_errors_lists_the_error_key_at_80_columns() {
+        let app = finished_app(Locale::En, false);
+        assert!(!app.scan.errors.is_empty(), "the fixture has an error");
+        let shown = render_text(&app, 80, 24);
+        let footer: Vec<&str> = shown
+            .lines()
+            .skip_while(|row| !row.starts_with('\u{2514}'))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(footer.contains(&keys::ERRORS), "{shown}");
     }
 }

@@ -22,6 +22,7 @@ errors-error-code-unknown = 意外错误
 errors-details = 详情：{ $details }
 errors-path = 路径：{ $path }
 errors-invalid-field = { $field }：{ $reason }
+errors-invalid-targets = 扫描目标：{ $reason }
 errors-invalid-data-dir = 数据目录：{ $reason }
 errors-invalid-exclude-paths = 排除路径：{ $reason }
 errors-invalid-quarantine-id = 隔离 ID：{ $reason }

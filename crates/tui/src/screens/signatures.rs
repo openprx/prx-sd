@@ -386,7 +386,13 @@ pub fn update_unavailable(app: &App) -> Option<Msg> {
 }
 
 pub fn cancel_unavailable(app: &App) -> Option<Msg> {
-    (!app.signatures.update.cancellable()).then(msg::palette_reason_no_update_to_cancel)
+    if app.signatures.update.cancellable() {
+        None
+    } else if matches!(app.signatures.update, Update::Installing { .. }) {
+        Some(msg::palette_reason_update_installing())
+    } else {
+        Some(msg::palette_reason_no_update_to_cancel())
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -396,7 +402,7 @@ pub fn cancel_unavailable(app: &App) -> Option<Msg> {
 /// `label value`, the labels padded to a common width.
 fn field_line(p: &Painter<'_>, label: &Msg, label_width: usize, value: Vec<Run>, w: usize) -> Painted {
     let text = p.text(label).0;
-    let pad = label_width.saturating_sub(text.width()) + 1;
+    let pad = label_width.saturating_sub(text.width()) + crate::screens::label_gap(&text);
     let mut runs = vec![Run::Text(text, Token::TextMuted), Run::Pad(pad, Token::Surface)];
     runs.extend(value);
     p.fit(runs, w)
@@ -589,6 +595,7 @@ fn update_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
                 _ => msg::signatures_stage_installing(*done),
             };
             out.push(line(m, Token::Progress));
+            out.push(line(msg::signatures_installing_note(), Token::TextMuted));
         }
         Update::Updated {
             commit,
@@ -622,7 +629,19 @@ fn version_lines(s: &SignaturesScreen, p: &Painter<'_>, w: usize) -> Vec<Painted
             | Update::Updated { .. }
     );
     if let (true, Some(remote)) = (show_versions, &s.remote) {
-        let labels = [msg::signatures_label_remote(), msg::signatures_label_local()];
+        // The installed commit is in the summary above: this line shows
+        // the one it replaced after an update, and is left out when it
+        // would repeat the summary.
+        let installed = match &s.info {
+            Load::Loaded(info) => info.signatures_commit.as_deref(),
+            _ => None,
+        };
+        let local_label = if matches!(s.update, Update::Updated { .. }) {
+            msg::signatures_label_previous()
+        } else {
+            msg::signatures_label_local()
+        };
+        let labels = [msg::signatures_label_remote(), local_label.clone()];
         let lw = labels.iter().map(|l| p.width(l)).max().unwrap_or(8);
         let mut value = vec![Run::Text(short(&remote.commit), Token::Text)];
         if let Some(at) = remote.committed_at {
@@ -647,7 +666,9 @@ fn version_lines(s: &SignaturesScreen, p: &Painter<'_>, w: usize) -> Vec<Painted
             || p.run(&msg::signatures_commit_none(), Token::Warning),
             |c| Run::Text(short(c), Token::Text),
         );
-        out.push(field_line(p, &msg::signatures_label_local(), lw, vec![local], w));
+        if remote.local.as_deref() != installed {
+            out.push(field_line(p, &local_label, lw, vec![local], w));
+        }
     }
     out
 }
@@ -1476,5 +1497,131 @@ pub mod tests {
         let hints = crate::registry::footer_hints(&app);
         assert!(hints.iter().any(|h| h.key == keys::CHECK));
         assert!(!hints.iter().any(|h| h.key == keys::CANCEL));
+    }
+
+    /// An update in its install step.
+    fn installing_app(locale: Locale) -> App {
+        let catalog = Catalog::new();
+        let mut app = signatures_app(locale);
+        available(&mut app);
+        app.handle_key(ch('u'), &catalog);
+        app.handle_key(ch('y'), &catalog);
+        app.signatures_started(CancelToken::default());
+        event(&mut app, remote_version(REMOTE, Some(LOCAL)));
+        event(&mut app, UpdateEvent::Extracting);
+        event(
+            &mut app,
+            UpdateEvent::Installing {
+                stage: InstallStage::Yara,
+                done: 12,
+            },
+        );
+        app
+    }
+
+    /// UI review P2: the install step cannot be stopped, and the screen, the
+    /// `x` key and the quit confirmation say so.
+    #[test]
+    fn installing_says_it_cannot_be_stopped() {
+        use crate::i18n::msg as m;
+        let catalog = Catalog::new();
+        for (name, locale) in [("en", Locale::En), ("zh_cn", Locale::ZhCn)] {
+            let mut app = installing_app(locale);
+            assert!(matches!(app.signatures.update, Update::Installing { .. }));
+            let shown = render_text(&app, 120, 40);
+            let note = catalog.plain(locale, &m::signatures_installing_note());
+            assert!(shown.contains(&note), "{note}: {shown}");
+            // `x`: the reason, not "nothing to cancel".
+            app.handle_key(ch('x'), &catalog);
+            let shown = render_text(&app, 120, 40);
+            let reason = catalog.plain(locale, &m::palette_reason_update_installing());
+            let nothing = catalog.plain(locale, &m::palette_reason_no_update_to_cancel());
+            assert!(shown.contains(&reason), "{reason}: {shown}");
+            assert!(!shown.contains(&nothing), "{nothing}: {shown}");
+            // `q`: the confirmation does not claim that quitting stops it.
+            app.handle_key(ch('q'), &catalog);
+            assert!(matches!(app.modal, crate::app::Modal::Confirm(_)));
+            insta::assert_snapshot!(
+                format!("signatures_quit_installing_{name}_80x24"),
+                render_text(&app, 80, 24)
+            );
+            let dialog = crate::render_tests::dialog_text(&app, 80, 24);
+            let installing = crate::render_tests::squash(&catalog.plain(locale, &m::common_confirm_job_installing()));
+            assert!(dialog.contains(&installing), "{installing}: {dialog}");
+            let stops = crate::render_tests::squash(&catalog.plain(locale, &m::common_confirm_job_running()));
+            assert!(!dialog.contains(&stops), "{stops}: {dialog}");
+        }
+    }
+
+    /// UI review P2-9 and P2-10: after an update the comparison shows the
+    /// previous commit; before it, the installed commit is not repeated.
+    #[test]
+    fn comparison_does_not_repeat_the_installed_commit_and_names_the_previous_one() {
+        let checked = {
+            let mut app = signatures_app(Locale::En);
+            available(&mut app);
+            render_text(&app, 80, 24)
+        };
+        assert_eq!(checked.matches("Local commit:").count(), 1, "{checked}");
+        let app = installing_app(Locale::En);
+        let mut app = app;
+        event(
+            &mut app,
+            UpdateEvent::Finished(UpdateOutcome::Updated {
+                commit: REMOTE.into(),
+                yara_files: 40,
+                ioc_files: 5,
+                hashes_imported: 1234,
+            }),
+        );
+        let shown = render_text(&app, 80, 24);
+        assert!(!shown.contains("Local commit: 0123456789ab"), "{shown}");
+    }
+
+    /// UI review P1-1: the confirmation at the smallest size.
+    #[test]
+    fn update_dialog_at_60x16_snapshots() {
+        let catalog = Catalog::new();
+        for (name, locale) in [("en", Locale::En), ("zh_cn", Locale::ZhCn)] {
+            let mut app = signatures_app(locale);
+            available(&mut app);
+            app.handle_key(ch('u'), &catalog);
+            assert!(matches!(app.modal, crate::app::Modal::Dialog(_)));
+            insta::assert_snapshot!(
+                format!("signatures_confirm_dialog_{name}_60x16"),
+                render_text(&app, 60, 16)
+            );
+        }
+    }
+
+    /// UI review P2: the legacy-server footer keeps `c` and `u`, dimmed, with
+    /// the one reason, at 80 columns in both languages.
+    #[test]
+    fn legacy_server_footer_keeps_check_and_update_dimmed() {
+        use crate::i18n::msg as m;
+        let catalog = Catalog::new();
+        for (name, locale) in [("en", Locale::En), ("zh_cn", Locale::ZhCn)] {
+            let mut legacy = signatures_app(locale);
+            legacy.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
+                "flat",
+                false,
+                Some("https://updates.example.org/"),
+                &[],
+            ))))));
+            let shown = render_text(&legacy, 80, 24);
+            insta::assert_snapshot!(format!("signatures_legacy_footer_{name}_80x24"), shown.clone());
+            let reason = catalog.plain(locale, &m::palette_reason_legacy_server());
+            let footer: String = shown
+                .lines()
+                .skip_while(|row| !row.starts_with('\u{2514}'))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(footer.contains(&reason), "{reason}: {shown}");
+            let tokens: Vec<&str> = footer.split_whitespace().collect();
+            assert!(
+                tokens.contains(&keys::CHECK) && tokens.contains(&keys::UPDATE),
+                "{shown}"
+            );
+        }
     }
 }

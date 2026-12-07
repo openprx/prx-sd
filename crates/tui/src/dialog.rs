@@ -2,11 +2,13 @@
 //! and two buttons, focus on Cancel. The focused button carries a mark and
 //! the selection style, so focus never depends on colour alone.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Clear};
 
-use prx_sd_sdk::OwnerChangeReason;
+use prx_sd_sdk::{JobKind, OwnerChangeReason};
 
 use crate::app::{App, Button, Confirm, ConfirmKind, Dialog, DialogKind};
 use crate::i18n::render::{Painted, Painter, Run};
@@ -16,6 +18,7 @@ use crate::input::TextInput;
 use crate::keys;
 use crate::sanitize::SafeText;
 use crate::screens::settings::{Change, ChangeLine};
+use crate::screens::signatures::Update;
 use crate::theme::Token;
 use crate::widgets::centered;
 use crate::wrap;
@@ -25,6 +28,10 @@ struct Texts {
     title: Msg,
     /// Paragraphs, each the concatenation of its messages.
     body: Vec<Vec<Msg>>,
+    /// The paragraphs that never give way, the most important first: the
+    /// consequence, the target and the label of the field. On a terminal too
+    /// small for the whole body they stay in view and the rest scrolls.
+    keep: Vec<usize>,
     confirm: Msg,
 }
 
@@ -35,12 +42,20 @@ fn texts(app: &App, confirm: &Confirm) -> Texts {
                 .jobs
                 .iter()
                 .map(|job| {
+                    // The install step of a signature update cannot be
+                    // stopped: it finishes, then the TUI quits.
+                    let installing = job.kind == JobKind::SignatureUpdate
+                        && matches!(app.signatures.update, Update::Installing { .. });
                     vec![
                         job.kind.msg(),
                         msg::common_gap(),
-                        job.progress.map_or_else(msg::common_confirm_job_running, |percent| {
-                            msg::common_confirm_job_running_progress(u64::from(percent))
-                        }),
+                        if installing {
+                            msg::common_confirm_job_installing()
+                        } else {
+                            job.progress.map_or_else(msg::common_confirm_job_running, |percent| {
+                                msg::common_confirm_job_running_progress(u64::from(percent))
+                            })
+                        },
                     ]
                 })
                 .collect();
@@ -49,6 +64,7 @@ fn texts(app: &App, confirm: &Confirm) -> Texts {
             }
             Texts {
                 title: msg::common_confirm_quit_title(),
+                keep: (0..body.len()).collect(),
                 body,
                 confirm: msg::common_button_quit(),
             }
@@ -90,6 +106,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                     vec![msg::scan_quarantine_threat(&threat)],
                     vec![msg::scan_quarantine_warning()],
                 ],
+                keep: vec![2],
                 confirm: msg::scan_quarantine_confirm(),
             }
         }
@@ -111,6 +128,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                     vec![msg::quarantine_restore_warning()],
                     vec![msg::quarantine_restore_field_label()],
                 ],
+                keep: vec![3, 4, 2],
                 confirm: msg::quarantine_restore_confirm(),
             }
         }
@@ -120,6 +138,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 vec![msg::quarantine_overwrite_exists(&SafeText::from_path(path.as_path()))],
                 vec![msg::quarantine_overwrite_warning()],
             ],
+            keep: vec![1, 0],
             confirm: msg::quarantine_overwrite_confirm(),
         },
         DialogKind::RestoreRootOwned { dir, .. } => Texts {
@@ -128,6 +147,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 vec![msg::quarantine_root_dir_owned(&SafeText::from_path(dir.as_path()))],
                 vec![msg::quarantine_root_dir_warning()],
             ],
+            keep: vec![1, 0],
             confirm: msg::quarantine_root_dir_confirm(),
         },
         DialogKind::RestoreOwnerChange { dir, change, .. } => {
@@ -154,6 +174,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                     vec![mode],
                     vec![reason],
                 ],
+                keep: vec![4, 1],
                 confirm: msg::quarantine_owner_confirm(),
             }
         }
@@ -169,18 +190,24 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 vec![msg::quarantine_restore_sha(&SafeText::new_capped(&entry.sha256))],
                 vec![msg::quarantine_delete_warning()],
             ],
+            keep: vec![3, 0],
             confirm: msg::quarantine_delete_confirm(),
         },
-        DialogKind::UpdateConfirm { local, remote, force } => Texts {
-            title: msg::signatures_confirm_title(),
-            body: crate::screens::signatures::confirm_parts(local.as_deref(), remote, *force),
-            confirm: msg::signatures_confirm_button(),
-        },
+        DialogKind::UpdateConfirm { local, remote, force } => {
+            let body = crate::screens::signatures::confirm_parts(local.as_deref(), remote, *force);
+            Texts {
+                title: msg::signatures_confirm_title(),
+                keep: vec![body.len().saturating_sub(1)],
+                body,
+                confirm: msg::signatures_confirm_button(),
+            }
+        }
         DialogKind::SaveSettings { changes, .. } => {
             let mut body: Vec<Vec<Msg>> = changes.iter().map(change_parts).collect();
             body.push(vec![msg::settings_save_note()]);
             Texts {
                 title: msg::settings_save_title(),
+                keep: vec![body.len().saturating_sub(1)],
                 body,
                 confirm: msg::settings_save_confirm(),
             }
@@ -188,6 +215,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
         DialogKind::DiscardSettings => Texts {
             title: msg::settings_discard_title(),
             body: vec![vec![msg::settings_discard_body()]],
+            keep: vec![0],
             confirm: msg::settings_discard_confirm(),
         },
         DialogKind::DeleteAll { count, total_size } => {
@@ -199,6 +227,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                     vec![msg::quarantine_delete_all_warning()],
                     vec![msg::quarantine_delete_all_type(&SafeText::new(Dialog::DELETE_WORD))],
                 ],
+                keep: vec![1, 2],
                 confirm: msg::quarantine_delete_all_confirm(),
             }
         }
@@ -222,6 +251,7 @@ pub fn render(app: &App, confirm: &Confirm, p: &Painter<'_>, frame: &mut Frame<'
         true,
         &hint,
         None,
+        (0, None),
     );
 }
 
@@ -260,12 +290,25 @@ pub fn render_dialog(app: &App, dialog: &Dialog, p: &Painter<'_>, frame: &mut Fr
         dialog.confirm_enabled(),
         &hint,
         dialog.typed.as_ref().map(|input| (input, dialog.field)),
+        (dialog.scroll, Some(&dialog.scroll_max)),
     );
+}
+
+/// A paragraph of the body, wrapped to the dialog's width.
+struct Para {
+    lines: Vec<SafeText>,
+    /// Position in the `keep` list (0 is the most important), or `None`.
+    rank: Option<usize>,
 }
 
 /// Draw a confirmation dialog: the question and facts, the typed-word input
 /// when there is one, the two buttons, the key hint. The buttons and the
-/// hint are always visible; the body gives way first.
+/// hint are always visible. When the whole body does not fit, the blank
+/// lines go first; when that is not enough, the paragraphs that must stay
+/// (consequence, target, field label) stay in view and the rest scrolls,
+/// with a mark on the edge where more text is hidden and a key hint.
+/// `scroll` is the first visible line and receives how far the body can
+/// scroll.
 #[expect(clippy::too_many_arguments, reason = "one drawing routine for every dialog")]
 fn draw(
     app: &App,
@@ -277,40 +320,76 @@ fn draw(
     enabled: bool,
     hint: &Msg,
     input: Option<(&TextInput, bool)>,
+    scroll: (usize, Option<&AtomicUsize>),
 ) {
+    let raised = Token::SurfaceRaised;
     let width = area.width.saturating_sub(4).clamp(20, 64);
     let inner_w = usize::from(width.saturating_sub(4));
-    let mut body: Vec<SafeText> = Vec::new();
-    for (i, parts) in t.body.iter().enumerate() {
-        if i > 0 {
-            body.push(SafeText::default());
+    let paras: Vec<Para> = t
+        .body
+        .iter()
+        .enumerate()
+        .map(|(i, parts)| {
+            let mut text = SafeText::default();
+            for m in parts {
+                text.append(&p.text(m).0);
+            }
+            Para {
+                lines: wrap::wrap(&text, &[], inner_w),
+                rank: t.keep.iter().position(|k| *k == i),
+            }
+        })
+        .collect();
+    let compact_rows: usize = paras.iter().map(|para| para.lines.len()).sum();
+    let full_rows = compact_rows + paras.len().saturating_sub(1);
+    let mut hint_lines = wrap::wrap(&p.text(hint).0, &[], inner_w);
+    let has_input = usize::from(input.is_some());
+    let max_inner = usize::from(area.height).saturating_sub(2);
+    // Whole body with its blank lines; else without them; else scrolling.
+    let full_need = 4 + full_rows + 2 * has_input + hint_lines.len();
+    let compact_need = 1 + compact_rows + has_input + hint_lines.len();
+    let level = if full_need <= max_inner {
+        1
+    } else if compact_need <= max_inner {
+        2
+    } else {
+        3
+    };
+    let kept_rows: usize = paras
+        .iter()
+        .filter(|para| para.rank.is_some())
+        .map(|para| para.lines.len())
+        .sum();
+    if level == 3 {
+        let keys_text = SafeText::new(keys::UP_DOWN);
+        let scroll_hint = wrap::wrap(&p.text(&msg::common_dialog_scroll(&keys_text)).0, &[], inner_w);
+        // The lines that must stay come before the key hint: when they do
+        // not fit with it, only the scroll hint stays (the buttons work
+        // with Tab and Enter).
+        let room_with_hints = max_inner.saturating_sub(has_input + 1 + hint_lines.len() + scroll_hint.len());
+        if room_with_hints > kept_rows {
+            hint_lines.extend(scroll_hint);
+        } else {
+            hint_lines = scroll_hint;
         }
-        let mut text = SafeText::default();
-        for m in parts {
-            text.append(&p.text(m).0);
-        }
-        body.extend(wrap::wrap(&text, &[], inner_w));
     }
-    let hint = p.text(hint);
-    let hint_lines = wrap::wrap(&hint.0, &[], inner_w);
-    let input_rows = usize::from(input.is_some()) * 2;
-    let wanted = u16::try_from(body.len() + hint_lines.len() + input_rows + 6).unwrap_or(u16::MAX);
-    let height = wanted.min(area.height);
+    let inner_rows = match level {
+        1 => full_need,
+        2 => compact_need,
+        _ => max_inner,
+    };
+    let height = u16::try_from(inner_rows + 2).unwrap_or(u16::MAX).min(area.height);
     let rect = centered(area, width, height);
     p.render(frame, Clear, rect);
     let title = p.fit(
-        vec![
-            Run::Pad(1, Token::SurfaceRaised),
-            p.run(&t.title, Token::Accent),
-            Run::Pad(1, Token::SurfaceRaised),
-        ],
+        vec![Run::Pad(1, raised), p.run(&t.title, Token::Accent), Run::Pad(1, raised)],
         usize::from(width),
     );
     let block = Painter::bordered(
         p.titled(
             Block::bordered()
                 .border_style(p.theme().style(Token::BorderFocus))
-                .style(p.theme().style(Token::SurfaceRaised)),
+                .style(p.theme().style(raised)),
             title,
         ),
         app.ascii,
@@ -318,39 +397,95 @@ fn draw(
     let inner = block.inner(rect);
     p.render(frame, block, rect);
     let w = usize::from(inner.width);
-    let rows = usize::from(inner.height);
-    // The buttons and the key hint are always visible (UI review section 7
-    // item 11); the body gives way first.
-    let fixed = 2 + hint_lines.len() + input_rows;
-    let body_rows = rows.saturating_sub(fixed + 1);
-    let mut lines: Vec<Painted> = vec![Painted::default()];
-    lines.extend(body.iter().take(body_rows).map(|l| {
-        p.fit(
-            vec![Run::Pad(1, Token::SurfaceRaised), Run::Text(l.clone(), Token::Text)],
-            w,
-        )
-    }));
-    while lines.len() < rows.saturating_sub(fixed) {
-        lines.push(Painted::default());
+    let text_line = |l: &SafeText, mark: Option<&str>| -> Painted {
+        let mut runs = vec![Run::Pad(1, raised), Run::Text(l.clone(), Token::Text)];
+        if let Some(mark) = mark {
+            let used: usize = runs.iter().map(Run::width).sum();
+            runs.push(Run::Pad(w.saturating_sub(used + 1), raised));
+            runs.push(Run::Text(SafeText::new(mark), Token::Accent));
+        }
+        p.fit(runs, w)
+    };
+    let mut lines: Vec<Painted> = Vec::new();
+    match level {
+        1 => {
+            lines.push(Painted::default());
+            for (i, para) in paras.iter().enumerate() {
+                if i > 0 {
+                    lines.push(Painted::default());
+                }
+                lines.extend(para.lines.iter().map(|l| text_line(l, None)));
+            }
+            lines.push(Painted::default());
+        }
+        2 => {
+            lines.extend(paras.iter().flat_map(|para| &para.lines).map(|l| text_line(l, None)));
+        }
+        _ => {
+            let rest: Vec<&SafeText> = paras
+                .iter()
+                .filter(|para| para.rank.is_none())
+                .flat_map(|para| &para.lines)
+                .collect();
+            let mut ranked: Vec<&Para> = paras.iter().filter(|para| para.rank.is_some()).collect();
+            let kept_in_order: Vec<&SafeText> = ranked.iter().flat_map(|para| &para.lines).collect();
+            ranked.sort_by_key(|para| para.rank);
+            let kept_by_rank: Vec<&SafeText> = ranked.iter().flat_map(|para| &para.lines).collect();
+            let room = max_inner.saturating_sub(has_input + 1 + hint_lines.len()).max(1);
+            // The kept lines stay below a scrolling window of the others;
+            // when they alone fill the room, they come first, the most
+            // important first, and scroll with the rest.
+            let (pinned, scrolled): (Vec<&SafeText>, Vec<&SafeText>) = if kept_in_order.len() < room && !rest.is_empty()
+            {
+                (kept_in_order, rest)
+            } else {
+                (Vec::new(), kept_by_rank.into_iter().chain(rest).collect())
+            };
+            let window = room.saturating_sub(pinned.len()).max(1);
+            let max = scrolled.len().saturating_sub(window);
+            let offset = scroll.0.min(max);
+            if let Some(out) = scroll.1 {
+                out.store(max, Ordering::Relaxed);
+            }
+            for (row, l) in scrolled.iter().skip(offset).take(window).enumerate() {
+                let mark = if row == 0 && offset > 0 {
+                    Some(p.marker().more_above())
+                } else if row + 1 == window && offset < max {
+                    Some(p.marker().more_below())
+                } else {
+                    None
+                };
+                lines.push(text_line(l, mark));
+            }
+            lines.extend(pinned.iter().map(|l| text_line(l, None)));
+        }
+    }
+    if level != 3
+        && let Some(out) = scroll.1
+    {
+        out.store(0, Ordering::Relaxed);
     }
     if let Some((input, focused)) = input {
-        lines.push(Painted::default());
         let mut runs = vec![
-            Run::Pad(1, Token::SurfaceRaised),
+            Run::Pad(1, raised),
             Run::Text(SafeText::new(keys::PROMPT), Token::KeyHint),
-            Run::Pad(1, Token::SurfaceRaised),
+            Run::Pad(1, raised),
         ];
         runs.extend(input.runs(focused, w.saturating_sub(4), p.marker()));
         lines.push(p.fit(runs, w));
+        if level == 1 {
+            lines.push(Painted::default());
+        }
     }
     lines.push(buttons(p, focus, &t.confirm, enabled, w));
-    lines.push(Painted::default());
-    lines.extend(hint_lines.into_iter().map(|l| {
-        p.fit(
-            vec![Run::Pad(1, Token::SurfaceRaised), Run::Text(l, Token::TextMuted)],
-            w,
-        )
-    }));
+    if level == 1 {
+        lines.push(Painted::default());
+    }
+    lines.extend(
+        hint_lines
+            .into_iter()
+            .map(|l| p.fit(vec![Run::Pad(1, raised), Run::Text(l, Token::TextMuted)], w)),
+    );
     p.render(frame, lines, inner);
 }
 

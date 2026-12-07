@@ -311,6 +311,7 @@ fn subject(what: &'static str, detail: &str) -> Msg {
 fn invalid_field(field: &'static str, reason: &str) -> Msg {
     let reason = SafeText::new_capped(reason);
     match field {
+        "targets" => msg::errors_invalid_targets(&reason),
         "data_dir" => msg::errors_invalid_data_dir(&reason),
         "exclude_paths" => msg::errors_invalid_exclude_paths(&reason),
         "quarantine id" => msg::errors_invalid_quarantine_id(&reason),

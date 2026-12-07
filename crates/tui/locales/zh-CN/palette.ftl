@@ -32,11 +32,11 @@ palette-scan-start-title = 开始扫描
 palette-scan-start-hint = 扫描
 palette-scan-cancel-title = 取消正在运行的扫描
 palette-scan-cancel-hint = 取消
-palette-scan-quarantine-title = 隔离所选的发现
+palette-scan-quarantine-title = 隔离所选威胁
 palette-scan-quarantine-hint = 隔离
 palette-scan-target-title = 编辑扫描目标
 palette-scan-target-hint = 目标
-palette-scan-details-title = 显示所选发现的详情
+palette-scan-details-title = 显示所选检测结果的详情
 palette-scan-details-hint = 详情
 palette-scan-errors-title = 显示无法扫描的文件
 palette-scan-errors-hint = 错误
@@ -86,17 +86,18 @@ palette-reason-no-signature-update = 没有正在运行的特征库更新
 palette-reason-no-adblock-sync = 没有正在运行的广告拦截同步
 palette-reason-no-session-monitor = 会话监控未运行
 
-palette-reason-scan-running = 扫描正在运行
-palette-reason-no-finding = 未选择发现
+palette-reason-scan-running = 正在扫描
+palette-reason-no-finding = 未选中检测结果
 palette-reason-already-quarantined = 已在隔离区
 
 palette-reason-busy = 正在处理
 palette-reason-no-entry = 未选择条目
 palette-reason-quarantine-empty = 隔离区为空
 
-palette-reason-update-running = 更新正在运行
+palette-reason-update-running = 正在更新
 palette-reason-legacy-server = 已设置更新服务器；请使用命令行
 palette-reason-no-update-to-cancel = 没有可取消的更新
+palette-reason-update-installing = 安装步骤无法中止，即将完成
 palette-reason-settings-not-loaded = 设置尚未载入
 palette-reason-no-changes = 没有更改
 palette-reason-select-key-row = 请选择 API 密钥一行

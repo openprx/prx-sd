@@ -153,6 +153,13 @@ signatures-stage-hashes = Importing the hashes ({ $done })…
 # $done (Number) items done so far
 signatures-stage-installing = Installing ({ $done })…
 
+# Signatures screen, under the install progress: the step cannot be stopped.
+signatures-installing-note = This step cannot be stopped; it finishes in a moment.
+
+# Signatures screen: label of the commit that was installed before the
+# update, under the remote one. Ends with a colon. At most 20 cells.
+signatures-label-previous = Previous commit:
+
 # Signatures screen, result: the signatures were installed.
 # $commit (Text) the commit, shortened
 signatures-updated = Updated to commit { $commit }

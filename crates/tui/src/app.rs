@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Utc};
@@ -261,6 +262,10 @@ pub struct Dialog {
     pub(crate) field: bool,
     /// From this time on `y` and `Enter` may confirm (see [`ARM_DELAY`]).
     pub(crate) armed_at: Instant,
+    /// First visible line of the body when it does not fit the terminal.
+    pub(crate) scroll: usize,
+    /// How far the body can scroll, set by the last drawing.
+    pub(crate) scroll_max: Arc<AtomicUsize>,
 }
 
 /// One step of a restore: the entry, where it goes and what the user has
@@ -903,6 +908,25 @@ impl App {
                 };
                 return Effect::Redraw;
             }
+            keys::UP | "k" | keys::PAGE_UP | keys::DOWN | "j" | keys::PAGE_DOWN => {
+                let step = if name == keys::PAGE_UP || name == keys::PAGE_DOWN {
+                    5
+                } else {
+                    1
+                };
+                let max = dialog.scroll_max.load(Ordering::Relaxed);
+                let before = dialog.scroll;
+                dialog.scroll = if matches!(name, keys::UP | "k" | keys::PAGE_UP) {
+                    before.saturating_sub(step)
+                } else {
+                    before.saturating_add(step).min(max)
+                };
+                return if dialog.scroll == before {
+                    Effect::None
+                } else {
+                    Effect::Redraw
+                };
+            }
             _ => return Effect::None,
         };
         // A key typed before the dialog showed must not answer it.
@@ -1123,6 +1147,8 @@ impl Dialog {
             typed: None,
             field: false,
             armed_at: Instant::now() + ARM_DELAY,
+            scroll: 0,
+            scroll_max: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1134,6 +1160,8 @@ impl Dialog {
             typed: Some(TextInput::new(crate::input::MAX_CHARS)),
             field,
             armed_at: Instant::now() + ARM_DELAY,
+            scroll: 0,
+            scroll_max: Arc::new(AtomicUsize::new(0)),
         }
     }
 

@@ -68,6 +68,10 @@ errors-path = Path: { $path }
 # $reason (Text) why it is invalid, untranslated
 errors-invalid-field = { $field }: { $reason }
 
+# Error details: the path to scan is invalid.
+# $reason (Text) why it is invalid, untranslated
+errors-invalid-targets = Scan target: { $reason }
+
 # Error details: the data directory option is invalid.
 # $reason (Text) why it is invalid, untranslated
 errors-invalid-data-dir = Data directory: { $reason }

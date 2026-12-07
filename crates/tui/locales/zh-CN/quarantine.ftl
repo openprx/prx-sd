@@ -1,7 +1,7 @@
 quarantine-summary = 已隔离 { $count } 个文件，共 { $value } { $unit }
 quarantine-filtered = 显示 { $shown } / { $total }
-quarantine-filter-label = 筛选：{ " " }
-quarantine-filter-placeholder = 无；按 { $key } 按 ID、威胁或路径筛选
+quarantine-filter-label = 筛选：
+quarantine-filter-placeholder = 无；按 { $key } 可按 ID、威胁或路径筛选
 quarantine-loading = 正在读取隔离区…
 quarantine-empty = 隔离区是空的。
 quarantine-no-match = 没有匹配筛选条件的条目。

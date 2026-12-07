@@ -18,7 +18,7 @@ use crate::app::tests::{fixture, sublime};
 use crate::app::{App, Modal, ServiceView, StatusKind};
 use crate::i18n::catalog::SOURCES;
 use crate::i18n::sdk::error_parts;
-use crate::i18n::{Catalog, Locale, msg};
+use crate::i18n::{Catalog, Locale, Msg, msg};
 use crate::owner::HintContext;
 use crate::sanitize::tests::{hostile_paths, hostile_safe_texts};
 use crate::sanitize::{SafeText, is_forbidden};
@@ -78,6 +78,43 @@ pub fn render_palette(app: &App, query: &str, width: u16, height: u16) -> Render
         text: text(&buffer),
         buffer,
         theme: app.theme,
+    }
+}
+
+/// The text a dialog shows between its borders: the rows of the screen
+/// with the frame's two borders and the dialog's two, the cells between the
+/// dialog's borders joined, whitespace and scroll marks removed (a line the
+/// dialog wrapped reads as it was written).
+pub fn dialog_text(app: &App, width: u16, height: u16) -> String {
+    let mut inner = String::new();
+    for row in render_text(app, width, height).lines() {
+        let pieces: Vec<&str> = row.split('\u{2502}').collect();
+        if let [_, _, dialog, _, _] = pieces.as_slice() {
+            inner.push_str(dialog);
+        }
+    }
+    squash(&inner)
+}
+
+/// `text` without whitespace and without the scroll marks.
+pub fn squash(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{25b2}' | '\u{25bc}'))
+        .collect()
+}
+
+/// Every message of `wanted` is in the dialog open over `app` at the
+/// smallest size (60x16), whole.
+pub fn assert_dialog_keeps(app: &App, wanted: &[Msg]) {
+    let catalog = Catalog::new();
+    let shown = dialog_text(app, 60, 16);
+    for m in wanted {
+        let want = squash(&catalog.plain(app.locale, m));
+        assert!(
+            shown.contains(&want),
+            "{want:?} is not in the {:?} dialog at 60x16: {shown}",
+            app.locale
+        );
     }
 }
 
@@ -1603,4 +1640,56 @@ fn help_shows_unavailable_reason_like_the_footer() {
         assert!(rendered.drawn_in(&shown_reason, Token::TextMuted), "{row}");
         assert!(rendered.drawn_in(&title, Token::TextDim), "{row}");
     }
+}
+
+/// Plan 6.3, UI review P1-2: at 80 columns every action that can run is in
+/// the footer, in English and Chinese, in every state of the four screens.
+#[test]
+fn footer_shows_every_available_action_at_80_columns() {
+    use crate::registry::{ACTIONS, Footer};
+    let mut states = Vec::new();
+    for screen in Screen::ALL {
+        let mut app = fixture(Locale::En, sublime());
+        app.screen = screen;
+        states.push(app);
+    }
+    states.push(crate::screens::scan::tests::running_app(Locale::En));
+    states.extend(crate::screens::scan::tests::pseudo_states());
+    states.push(crate::screens::quarantine::tests::loaded_app(Locale::En));
+    states.extend(crate::screens::quarantine::tests::pseudo_states());
+    states.extend(crate::screens::settings::tests::pseudo_states());
+    states.extend(crate::screens::signatures::tests::pseudo_states());
+    let mut checked = 0;
+    for mut app in states {
+        if !matches!(app.modal, Modal::None) {
+            continue;
+        }
+        for locale in [Locale::En, Locale::ZhCn] {
+            app.locale = locale;
+            let shown = text(&draw(&app, 80, 24));
+            // The rows under the content frame.
+            let footer: Vec<&str> = shown
+                .lines()
+                .skip_while(|row| !row.starts_with('\u{2514}'))
+                .skip(1)
+                .flat_map(str::split_whitespace)
+                .collect();
+            for action in ACTIONS.iter().filter(|a| a.applies_on(app.screen)) {
+                let listed = matches!(action.footer, Footer::Shown(_) | Footer::WhenAvailable(_));
+                // `: Commands` is a global hint that Help lists.
+                if !listed || action.id == "global.palette" || action.unavailable(&app).is_some() {
+                    continue;
+                }
+                let Some(key) = action.key() else { continue };
+                checked += 1;
+                assert!(
+                    footer.contains(&key),
+                    "{:?} {locale:?}: key {key} of {} missing from the footer:\n{shown}",
+                    app.screen,
+                    action.id
+                );
+            }
+        }
+    }
+    assert!(checked > 50, "the states exercise the footer: {checked}");
 }

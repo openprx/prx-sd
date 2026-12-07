@@ -127,7 +127,7 @@ settings-file-label = Configuration file:{ " " }
 # Settings screen: the configuration file keeps its settings in another
 # layout than the top level.
 # $layout (Text) a sentence describing the layout
-settings-layout-note = { $layout }. Saving changes both places that hold a setting.
+settings-layout-note = { $layout }. Saving updates the setting in both places.
 
 # Settings screen: something was edited and not saved.
 settings-unsaved = Unsaved changes

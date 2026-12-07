@@ -778,6 +778,9 @@ pub struct FooterHint {
     pub priority: u8,
     /// Shown dimmed, with the reason.
     pub unavailable: Option<Msg>,
+    /// A global hint (`1-8 Screens`, `[ ] Prev/next`, `: Commands`): Help
+    /// lists it, so it is the first to go when the footer is narrow.
+    pub chrome: bool,
 }
 
 /// The footer hints for the current screen, from the registry.
@@ -813,6 +816,7 @@ pub fn footer_hints(app: &App) -> Vec<FooterHint> {
             label,
             priority,
             unavailable,
+            chrome: matches!(action.footer, Footer::Group(_)) || action.id == "global.palette",
         });
     }
     out

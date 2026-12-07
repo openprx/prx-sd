@@ -411,7 +411,8 @@ impl Draft {
 
     fn apply_excludes(&self, original: &Settings, patch: &mut SettingsPatch) -> Change {
         let entries = self.exclude_entries();
-        let joined = |list: &[String]| list.join(", ");
+        // The notation of the form, so that the dialog and the row agree.
+        let joined = |list: &[String]| list.join(&separator().to_string());
         let change = value_change(&joined(&original.exclude_paths), &joined(&entries));
         patch.exclude_paths = Some(entries);
         change
@@ -1903,5 +1904,35 @@ pub mod tests {
         app.handle_key(ch('s'), &catalog);
         assert!(matches!(app.modal, Modal::None));
         assert!(app.take_requests().is_empty());
+    }
+
+    /// UI review P1-1: the save and discard confirmations at the smallest
+    /// size keep their closing lines, in English and Chinese.
+    #[test]
+    fn dialogs_at_60x16_keep_their_closing_lines() {
+        use crate::i18n::msg as m;
+        let catalog = Catalog::new();
+        for (name, locale) in [("en", Locale::En), ("zh_cn", Locale::ZhCn)] {
+            let mut save = settings_app(locale);
+            {
+                let draft = save.settings.draft.as_mut().unwrap();
+                draft.scan_threads.set("8");
+                draft.archives = false;
+                draft.excludes.set("/proc:/sys");
+            }
+            save.handle_key(ch('s'), &catalog);
+            assert!(matches!(save.modal, crate::app::Modal::Dialog(_)));
+            insta::assert_snapshot!(format!("settings_save_dialog_{name}_60x16"), render_text(&save, 60, 16));
+            crate::render_tests::assert_dialog_keeps(&save, &[m::settings_save_note()]);
+            let mut discard = settings_app(locale);
+            discard.settings.draft.as_mut().unwrap().heuristic.set("70");
+            discard.handle_key(press(KeyCode::Esc), &catalog);
+            assert!(matches!(discard.modal, crate::app::Modal::Dialog(_)));
+            insta::assert_snapshot!(
+                format!("settings_discard_dialog_{name}_60x16"),
+                render_text(&discard, 60, 16)
+            );
+            crate::render_tests::assert_dialog_keeps(&discard, &[m::settings_discard_body()]);
+        }
     }
 }

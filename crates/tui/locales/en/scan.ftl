@@ -21,8 +21,9 @@ scan-option-report-clean = List clean files
 ## Progress
 
 # Scan screen, status line before the first scan: how to start.
+# $target (Text) the key that opens the path input, never translated (t)
 # $key (Text) the key that starts the scan, never translated (Enter)
-scan-idle = Type or paste a path (files and folders), then press { $key } to scan.
+scan-idle = Press { $target } to type or paste a path (files and folders), then { $key } to scan.
 
 # Scan screen, status line: the engine is loading its signatures and rules
 # (the first scan after the start takes a few seconds).

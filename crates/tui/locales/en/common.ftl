@@ -257,6 +257,10 @@ common-confirm-quit-title = Quit?
 # Dialog body, after the job's kind: a job is running and quitting stops it.
 common-confirm-job-running = is running. Quitting stops it.
 
+# Dialog body, after the job's kind: the signature update is in its install
+# step, which cannot be stopped.
+common-confirm-job-installing = is installing and cannot be stopped. It finishes first, then the TUI quits.
+
 # Dialog body, after the job's kind, with progress.
 # $percent (Number) 0 to 100
 common-confirm-job-running-progress = is running ({ $percent }%). Quitting stops it.
@@ -338,6 +342,11 @@ common-dialog-keys-field = { $yes } confirm · { $no } or { $esc } cancel · { $
 
 # Dialog body, when the settings have unsaved changes: quitting loses them.
 common-confirm-unsaved = The settings have unsaved changes. Quitting discards them.
+
+# Dialog footer, shown only when the text does not fit the terminal: the keys
+# that scroll it.
+# $scrollkeys (Text) the scroll keys, never translated (Up/Down j/k)
+common-dialog-scroll = { $scrollkeys } scroll the text (more is hidden)
 
 # Dialog footer, while the text field has the keyboard: keys are text, and
 # these keys leave the field.

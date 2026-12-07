@@ -666,7 +666,8 @@ fn details_lines(app: &App, p: &Painter<'_>, w: usize, rows: usize) -> Vec<Paint
     ];
     for (label, text) in pieces {
         let (label, _) = p.text(&label);
-        let indent = 2 + label.width() + 1;
+        let gap = crate::screens::label_gap(&label);
+        let indent = 2 + label.width() + gap;
         let mut first = true;
         for line in wrap(&text, &[], w.saturating_sub(indent).max(1)) {
             let lead = if first {
@@ -679,7 +680,7 @@ fn details_lines(app: &App, p: &Painter<'_>, w: usize, rows: usize) -> Vec<Paint
                 vec![
                     Run::Pad(2, Token::Surface),
                     lead,
-                    Run::Pad(1, Token::Surface),
+                    Run::Pad(gap, Token::Surface),
                     Run::Text(line, Token::Text),
                 ],
                 w,
@@ -1002,7 +1003,9 @@ pub mod tests {
             &mut overwrite,
             RestoreTarget::Original,
             RestoreOptions::new(),
-            Err(SdkError::AlreadyExists { path: dir() }),
+            Err(SdkError::AlreadyExists {
+                path: SdkPath::from(PathBuf::from("/var/www/index.php")),
+            }),
         );
         insta::assert_snapshot!("quarantine_overwrite_dialog_en_80x24", render_text(&overwrite, 80, 24));
         let mut root = loaded_app(Locale::En);
@@ -2042,5 +2045,114 @@ pub mod tests {
             shown.contains("12345678901234567890123456789012345678901234567890"),
             "{shown}"
         );
+    }
+
+    /// UI review P1-1: every confirmation of the Quarantine screen keeps its
+    /// consequence line and its field label at the smallest size, in English
+    /// and Chinese.
+    #[test]
+    fn dialogs_at_60x16_keep_their_warnings() {
+        use crate::i18n::msg as m;
+        let catalog = Catalog::new();
+        let dir = || SdkPath::from(PathBuf::from("/var/www/index.php"));
+        for (name, locale) in [("en", Locale::En), ("zh_cn", Locale::ZhCn)] {
+            let mut cases: Vec<(&str, App, Vec<crate::i18n::Msg>)> = Vec::new();
+            let mut restore = loaded_app(locale);
+            restore.handle_key(ch('r'), &catalog);
+            cases.push((
+                "restore",
+                restore,
+                vec![m::quarantine_restore_warning(), m::quarantine_restore_field_label()],
+            ));
+            let mut delete = loaded_app(locale);
+            delete.handle_key(ch('d'), &catalog);
+            cases.push(("delete", delete, vec![m::quarantine_delete_warning()]));
+            let mut all = loaded_app(locale);
+            all.handle_key(ch('D'), &catalog);
+            cases.push(("delete_all", all, vec![m::quarantine_delete_all_warning()]));
+            let mut overwrite = loaded_app(locale);
+            restore_reply(
+                &mut overwrite,
+                RestoreTarget::Original,
+                RestoreOptions::new(),
+                Err(SdkError::AlreadyExists { path: dir() }),
+            );
+            cases.push(("overwrite", overwrite, vec![m::quarantine_overwrite_warning()]));
+            let mut root = loaded_app(locale);
+            restore_reply(
+                &mut root,
+                RestoreTarget::Original,
+                RestoreOptions::new(),
+                Err(SdkError::NeedsConfirmation {
+                    confirmation: Confirmation::RootOwnedDirectory {
+                        token: DirConfirmation { dev: 1, ino: 2 },
+                    },
+                    path: dir(),
+                }),
+            );
+            cases.push(("root_owned", root, vec![m::quarantine_root_dir_warning()]));
+            let mut owner = loaded_app(locale);
+            restore_reply(
+                &mut owner,
+                RestoreTarget::Original,
+                RestoreOptions::new(),
+                Err(SdkError::NeedsConfirmation {
+                    confirmation: owner_change(None, None, OwnerChangeReason::NoRecord),
+                    path: dir(),
+                }),
+            );
+            cases.push(("owner_change", owner, vec![m::quarantine_owner_reason_no_record()]));
+            for (kind, app, wanted) in cases {
+                assert!(matches!(app.modal, crate::app::Modal::Dialog(_)), "{kind}");
+                insta::assert_snapshot!(
+                    format!("quarantine_{kind}_dialog_{name}_60x16"),
+                    render_text(&app, 60, 16)
+                );
+                crate::render_tests::assert_dialog_keeps(&app, &wanted);
+                // The label and the warning also show whole at 80x24 in
+                // both languages (the English restore dialog lost its label).
+                let at_80 = crate::render_tests::dialog_text(&app, 80, 24);
+                for msg in &wanted {
+                    let want = crate::render_tests::squash(&catalog.plain(locale, msg));
+                    assert!(at_80.contains(&want), "{kind} {name} 80x24: {want}");
+                }
+            }
+        }
+    }
+
+    /// A dialog that does not fit scrolls: the body moves with the arrow
+    /// presses and stops at its ends.
+    #[test]
+    fn dialog_body_scrolls_when_it_does_not_fit() {
+        let catalog = Catalog::new();
+        let mut app = loaded_app(Locale::En);
+        app.handle_key(ch('r'), &catalog);
+        // Drawn once at the smallest size, so the dialog knows how far it
+        // can scroll.
+        let _ = render_text(&app, 60, 16);
+        let max = |app: &crate::app::App| match &app.modal {
+            crate::app::Modal::Dialog(dialog) => dialog.scroll_max.load(std::sync::atomic::Ordering::Relaxed),
+            _ => panic!("no dialog"),
+        };
+        let scroll = |app: &crate::app::App| match &app.modal {
+            crate::app::Modal::Dialog(dialog) => dialog.scroll,
+            _ => panic!("no dialog"),
+        };
+        assert!(max(&app) > 0, "the restore dialog does not fit 60x16");
+        app.handle_key(press(KeyCode::Down), &catalog);
+        assert_eq!(scroll(&app), 1);
+        for _ in 0..50 {
+            app.handle_key(press(KeyCode::Down), &catalog);
+        }
+        assert_eq!(scroll(&app), max(&app), "stops at the end");
+        app.handle_key(press(KeyCode::Up), &catalog);
+        assert_eq!(scroll(&app), max(&app) - 1);
+        for _ in 0..50 {
+            app.handle_key(press(KeyCode::Up), &catalog);
+        }
+        assert_eq!(scroll(&app), 0, "stops at the start");
+        // Scrolling never confirms or cancels.
+        assert!(matches!(app.modal, crate::app::Modal::Dialog(_)));
+        assert!(app.take_requests().is_empty());
     }
 }

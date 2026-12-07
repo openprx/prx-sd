@@ -87,25 +87,27 @@ pub fn gate_block(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
 /// An error as a block: the "Error:" label, then the headline and details
 /// joined by the catalogue's joiner, wrapped under the first line's text.
 pub fn error_block(p: &Painter<'_>, parts: &[Msg], w: usize) -> Vec<Painted> {
-    let mut text = SafeText::default();
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            text.append(&p.text(&msg::common_detail_joiner()).0);
-        }
-        text.append(&p.text(part).0);
-    }
     let label = p.text(&msg::common_status_error_label()).0;
     let room = w.saturating_sub(label.width() + 1).max(1);
-    crate::wrap::wrap(&text, &crate::cli_commands::KEEP_WHOLE, room)
-        .into_iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let lead = if i == 0 {
+    // The headline first, then each detail on its own line under it.
+    let mut first = true;
+    let mut out = Vec::new();
+    for part in parts {
+        let text = p.text(part).0;
+        for line in crate::wrap::wrap(&text, &crate::cli_commands::KEEP_WHOLE, room) {
+            let lead = if std::mem::take(&mut first) {
                 Run::Text(label.clone(), Token::Error)
             } else {
                 Run::Pad(label.width(), Token::Surface)
             };
-            p.fit(vec![lead, Run::Pad(1, Token::Surface), Run::Text(line, Token::Text)], w)
-        })
-        .collect()
+            out.push(p.fit(vec![lead, Run::Pad(1, Token::Surface), Run::Text(line, Token::Text)], w));
+        }
+    }
+    out
+}
+
+/// Cells between a label and its value: one, none after a full-width colon
+/// (Chinese writes no space there).
+pub fn label_gap(label: &SafeText) -> usize {
+    usize::from(!label.as_plain_string().ends_with('\u{ff1a}'))
 }
