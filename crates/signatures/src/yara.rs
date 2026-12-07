@@ -583,6 +583,9 @@ struct Loader {
     by_sha256: HashMap<[u8; 32], Vec<RuleIdentity>>,
     /// `None` marks two compiled definitions of one identity that differ.
     digests: HashMap<RuleIdentity, Option<[u8; 32]>>,
+    /// Shared by the file checks of this load (the group database is read
+    /// at most once).
+    checks: rule_walk::LoadChecks,
 }
 
 impl Loader {
@@ -680,7 +683,9 @@ impl Loader {
         let shown = format!("{}/{rel}", kind.label());
         if let RootKind::Managed { embedded } = kind {
             if let Some(builtin) = embedded.iter().find(|e| e.rel_path == rel) {
-                let same = file.read().is_ok_and(|(bytes, _)| bytes == builtin.content.as_bytes());
+                let same = file
+                    .read(&self.checks)
+                    .is_ok_and(|(bytes, _)| bytes == builtin.content.as_bytes());
                 if !same {
                     self.report.legacy_files_modified += 1;
                 }
@@ -694,7 +699,7 @@ impl Loader {
                 return;
             }
         }
-        let (bytes, identity) = match file.read() {
+        let (bytes, identity) = match file.read(&self.checks) {
             Ok(read) => read,
             Err(e) => {
                 // A refused file (too large, or one another user can
@@ -1780,6 +1785,77 @@ rule EICAR_Test_File {
             "not loaded: writable by group 501, which is not the private group of the file's owner (mode 0664); \
              remove that write permission"
         );
+    }
+
+    /// A group source that counts its reads and answers that the group of
+    /// this process's files is its owner's private group.
+    #[cfg(unix)]
+    struct CountingGroups {
+        reads: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        readable: bool,
+        uid: u32,
+        gid: u32,
+    }
+
+    #[cfg(unix)]
+    impl crate::group_db::GroupSource for CountingGroups {
+        fn read(&self) -> Option<crate::group_db::GroupSnapshot> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.readable.then(|| {
+                crate::group_db::GroupSnapshot::new(
+                    vec![crate::group_db::UserEntry {
+                        uid: self.uid,
+                        gid: self.gid,
+                        name: "owner".into(),
+                    }],
+                    [(self.gid, Vec::new())],
+                )
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_load_reads_the_group_database_once_for_two_group_writable_files() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        for stem in ["one", "two"] {
+            let path = dir.path().join(format!("{stem}.yar"));
+            std::fs::write(
+                &path,
+                marker_rule(&format!("Group_{stem}"), &format!("GROUP_MARK_{stem}")),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        }
+        let meta = std::fs::metadata(dir.path().join("one.yar")).unwrap();
+        for readable in [true, false] {
+            let reads = std::sync::Arc::default();
+            let mut loader = Loader {
+                checks: rule_walk::LoadChecks::with_groups(Box::new(CountingGroups {
+                    reads: std::sync::Arc::clone(&reads),
+                    readable,
+                    uid: meta.uid(),
+                    gid: meta.gid(),
+                })),
+                ..Loader::default()
+            };
+            let mut set = SetBuilder::new();
+            loader.load_root(&mut set, dir.path(), RootKind::Plain);
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "readable: {readable}"
+            );
+            if readable {
+                assert_eq!(loader.report.compiled_files, 2);
+                assert_eq!(loader.report.failed_count, 0);
+            } else {
+                // A database that cannot be read: both refused, not reread.
+                assert_eq!(loader.report.compiled_files, 0);
+                assert_eq!(loader.report.failed_count, 2);
+            }
+        }
     }
 
     /// As root: a rule file owned by another user in root's rule directory

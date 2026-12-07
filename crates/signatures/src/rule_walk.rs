@@ -194,6 +194,25 @@ pub struct WalkSkips {
     pub untrusted_dirs: u64,
 }
 
+/// State that the file checks of one rule load share: on Unix, the answers
+/// of the user and group databases, which are read at most once per load
+/// ([`crate::group_db::LoadGroups`]).
+#[derive(Debug, Default)]
+pub struct LoadChecks {
+    #[cfg(unix)]
+    groups: crate::group_db::LoadGroups,
+}
+
+impl LoadChecks {
+    /// Checks that take their group answers from `source`.
+    #[cfg(unix)]
+    pub fn with_groups(source: Box<dyn crate::group_db::GroupSource + Send + Sync>) -> Self {
+        Self {
+            groups: crate::group_db::LoadGroups::new(source),
+        }
+    }
+}
+
 /// Whether `name` has a rule file extension.
 fn has_rule_extension(name: &OsStr) -> bool {
     Path::new(name)
@@ -238,8 +257,8 @@ mod imp {
     use std::os::unix::fs::MetadataExt as _;
 
     use super::{
-        FileIdentity, MAX_DEPTH, OsStr, Path, PathBuf, WalkSkips, file_refusal, has_rule_extension, io, not_regular,
-        read_whole,
+        FileIdentity, LoadChecks, MAX_DEPTH, OsStr, Path, PathBuf, WalkSkips, file_refusal, has_rule_extension, io,
+        not_regular, read_whole,
     };
 
     /// A rule file found by the walk; opened only on request.
@@ -272,13 +291,17 @@ mod imp {
         /// its directory, writable by others, or writable by a group that is
         /// not its owner's private group) or that is larger
         /// than [`super::MAX_RULE_FILE_BYTES`] is refused with a
-        /// [`super::RuleFileRefusal`], from `fstat` of that descriptor.
-        pub fn read(&self) -> io::Result<(Vec<u8>, FileIdentity)> {
+        /// [`super::RuleFileRefusal`], from `fstat` of that descriptor. The
+        /// group answers come from `checks`, shared by the whole load.
+        pub fn read(&self, checks: &LoadChecks) -> io::Result<(Vec<u8>, FileIdentity)> {
             let (file, metadata) = self.open()?;
-            let groups = crate::group_db::SystemGroups;
-            if let Some(refused) =
-                file_refusal(metadata.uid(), metadata.gid(), metadata.mode(), self.dir.uid(), &groups)
-            {
+            if let Some(refused) = file_refusal(
+                metadata.uid(),
+                metadata.gid(),
+                metadata.mode(),
+                self.dir.uid(),
+                &checks.groups,
+            ) {
                 return Err(io::Error::other(refused));
             }
             let identity = FileIdentity::of(&metadata);
@@ -420,7 +443,9 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use super::{FileIdentity, MAX_DEPTH, Path, PathBuf, WalkSkips, has_rule_extension, io, not_regular, read_whole};
+    use super::{
+        FileIdentity, LoadChecks, MAX_DEPTH, Path, PathBuf, WalkSkips, has_rule_extension, io, not_regular, read_whole,
+    };
 
     /// A rule file found by the walk; opened only on request.
     pub struct RuleFile<'a> {
@@ -449,7 +474,7 @@ mod imp {
         }
 
         /// The content and the identity, from one handle.
-        pub fn read(&self) -> io::Result<(Vec<u8>, FileIdentity)> {
+        pub fn read(&self, _checks: &LoadChecks) -> io::Result<(Vec<u8>, FileIdentity)> {
             let (file, identity) = self.open()?;
             Ok((read_whole(&file, identity)?, identity))
         }
@@ -597,7 +622,7 @@ mod tests {
         let mut got = None;
         let mut skips = WalkSkips::default();
         walk(dir.path(), &mut skips, &mut |_, file| {
-            got = Some((file.read().unwrap(), file.identity().unwrap()));
+            got = Some((file.read(&LoadChecks::default()).unwrap(), file.identity().unwrap()));
         })
         .unwrap();
         let ((bytes, identity), again) = got.unwrap();

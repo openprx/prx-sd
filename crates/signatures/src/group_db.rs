@@ -7,7 +7,12 @@
 //! primary group, it must list no supplementary member other than the owner,
 //! and no other user may have it as primary group. When the user or group
 //! database cannot be read, the group does not count as private.
+//!
+//! One rule load reads the databases at most once, the first time a
+//! group-writable file needs them, and keeps the answer for each owner and
+//! group ([`LoadGroups`]).
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 
 /// What the user and group databases say about one owner and one group.
@@ -42,6 +47,58 @@ pub fn is_private_group(db: &dyn GroupDb, owner: u32, gid: u32) -> bool {
         && !facts.other_primary_users
 }
 
+/// One user of the user database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserEntry {
+    /// User id.
+    pub uid: u32,
+    /// Primary group.
+    pub gid: u32,
+    /// Login name.
+    pub name: OsString,
+}
+
+/// What one pass over the user and group databases found: every user, and
+/// the supplementary members of every group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupSnapshot {
+    users: Vec<UserEntry>,
+    members: HashMap<u32, Vec<OsString>>,
+}
+
+impl GroupSnapshot {
+    /// A snapshot of `users` and of `groups` (gid and supplementary
+    /// members); of two entries for one gid the first counts, as with
+    /// `getgrgid`.
+    pub fn new(users: Vec<UserEntry>, groups: impl IntoIterator<Item = (u32, Vec<OsString>)>) -> Self {
+        let mut members = HashMap::new();
+        for (gid, names) in groups {
+            members.entry(gid).or_insert(names);
+        }
+        Self { users, members }
+    }
+}
+
+impl GroupDb for GroupSnapshot {
+    fn facts(&self, uid: u32, gid: u32) -> Option<GroupFacts> {
+        let owner = self.users.iter().find(|user| user.uid == uid)?;
+        let members = self.members.get(&gid)?.clone();
+        Some(GroupFacts {
+            owner_name: owner.name.clone(),
+            owner_primary_gid: owner.gid,
+            members,
+            other_primary_users: self.users.iter().any(|user| user.uid != uid && user.gid == gid),
+        })
+    }
+}
+
+/// Where a [`GroupSnapshot`] comes from: the system databases, or a fixed or
+/// counting source in tests.
+pub trait GroupSource {
+    /// One pass over the databases; `None` when one cannot be read.
+    fn read(&self) -> Option<GroupSnapshot>;
+}
+
 /// The system user and group databases (`getpwent`, `getgrent`, through
 /// NSS where the platform has it).
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,18 +108,91 @@ pub struct SystemGroups;
 /// per process.
 static ENUMERATION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-impl GroupDb for SystemGroups {
-    fn facts(&self, uid: u32, gid: u32) -> Option<GroupFacts> {
+impl GroupSource for SystemGroups {
+    fn read(&self) -> Option<GroupSnapshot> {
         let _held = ENUMERATION.lock();
-        let (owner, other_primary_users) = scan_users(uid, gid)?;
-        let (owner_name, owner_primary_gid) = owner?;
-        let members = scan_group(gid)?;
-        Some(GroupFacts {
-            owner_name,
-            owner_primary_gid,
-            members,
-            other_primary_users,
-        })
+        let users = scan_users()?;
+        let groups = scan_groups()?;
+        Some(GroupSnapshot::new(users, groups))
+    }
+}
+
+impl GroupDb for SystemGroups {
+    /// Reads the databases on every call; a load uses [`LoadGroups`].
+    fn facts(&self, uid: u32, gid: u32) -> Option<GroupFacts> {
+        self.read()?.facts(uid, gid)
+    }
+}
+
+/// The group answers of one rule load.
+///
+/// The databases are read at most once, when the first answer is needed,
+/// and the answer for each owner and group is kept. When they cannot be
+/// read, every answer is `None` (the group is not private) for the rest of
+/// the load.
+pub struct LoadGroups {
+    source: Box<dyn GroupSource + Send + Sync>,
+    state: parking_lot::Mutex<LoadState>,
+}
+
+/// What a [`LoadGroups`] has read and answered so far.
+#[derive(Default)]
+struct LoadState {
+    snapshot: Snapshot,
+    answers: HashMap<(u32, u32), Option<GroupFacts>>,
+}
+
+/// The databases as one load saw them.
+#[derive(Default)]
+enum Snapshot {
+    /// Not read yet.
+    #[default]
+    Unread,
+    /// Read.
+    Read(GroupSnapshot),
+    /// Could not be read; not tried again in this load.
+    Unreadable,
+}
+
+impl LoadGroups {
+    /// Answers from `source`.
+    pub fn new(source: Box<dyn GroupSource + Send + Sync>) -> Self {
+        Self {
+            source,
+            state: parking_lot::Mutex::new(LoadState::default()),
+        }
+    }
+}
+
+impl Default for LoadGroups {
+    /// Answers from the system databases.
+    fn default() -> Self {
+        Self::new(Box::new(SystemGroups))
+    }
+}
+
+impl std::fmt::Debug for LoadGroups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadGroups").finish_non_exhaustive()
+    }
+}
+
+impl GroupDb for LoadGroups {
+    fn facts(&self, uid: u32, gid: u32) -> Option<GroupFacts> {
+        let mut state = self.state.lock();
+        if let Some(answer) = state.answers.get(&(uid, gid)) {
+            return answer.clone();
+        }
+        if matches!(state.snapshot, Snapshot::Unread) {
+            state.snapshot = self.source.read().map_or(Snapshot::Unreadable, Snapshot::Read);
+        }
+        let answer = match &state.snapshot {
+            Snapshot::Read(snapshot) => snapshot.facts(uid, gid),
+            Snapshot::Unread | Snapshot::Unreadable => None,
+        };
+        state.answers.insert((uid, gid), answer.clone());
+        drop(state);
+        answer
     }
 }
 
@@ -131,12 +261,9 @@ unsafe fn os_string(ptr: *const libc::c_char) -> OsString {
     std::ffi::OsStr::from_bytes(bytes).to_os_string()
 }
 
-/// One pass over the user database: the owner's name and primary group,
-/// when found, and whether another user has `gid` as primary group. `None`
-/// when the pass ended with an error.
-fn scan_users(uid: u32, gid: u32) -> Option<(Option<(OsString, u32)>, bool)> {
-    let mut owner = None;
-    let mut others = false;
+/// One pass over the user database. `None` when it ended with an error.
+fn scan_users() -> Option<Vec<UserEntry>> {
+    let mut users = Vec::new();
     // SAFETY: `setpwent` has no preconditions; the cursor is serialised by
     // `ENUMERATION`.
     unsafe { libc::setpwent() };
@@ -150,26 +277,30 @@ fn scan_users(uid: u32, gid: u32) -> Option<(Option<(OsString, u32)>, bool)> {
         if entry.is_null() {
             break errno_clean();
         }
-        // SAFETY: `entry` is non-null and points to a passwd record.
-        let record = unsafe { &*entry };
-        if record.pw_uid == uid {
-            if !record.pw_name.is_null() {
-                // SAFETY: `pw_name` is non-null and NUL-terminated.
-                owner = Some((unsafe { os_string(record.pw_name) }, record.pw_gid));
-            }
-        } else if record.pw_gid == gid {
-            others = true;
-        }
+        // SAFETY: `entry` is non-null and points to a passwd record; it is
+        // copied without assuming alignment.
+        let record = unsafe { entry.read_unaligned() };
+        let name = if record.pw_name.is_null() {
+            OsString::new()
+        } else {
+            // SAFETY: `pw_name` is non-null and NUL-terminated.
+            unsafe { os_string(record.pw_name) }
+        };
+        users.push(UserEntry {
+            uid: record.pw_uid,
+            gid: record.pw_gid,
+            name,
+        });
     };
     // SAFETY: closes the cursor opened above.
     unsafe { libc::endpwent() };
-    clean.then_some((owner, others))
+    clean.then_some(users)
 }
 
-/// One pass over the group database: the supplementary members of `gid`.
-/// `None` when the group was not found or the pass ended with an error.
-fn scan_group(gid: u32) -> Option<Vec<OsString>> {
-    let mut members = None;
+/// One pass over the group database: every gid with its supplementary
+/// members. `None` when it ended with an error.
+fn scan_groups() -> Option<Vec<(u32, Vec<OsString>)>> {
+    let mut groups = Vec::new();
     // SAFETY: `setgrent` has no preconditions; the cursor is serialised by
     // `ENUMERATION`.
     unsafe { libc::setgrent() };
@@ -182,26 +313,35 @@ fn scan_group(gid: u32) -> Option<Vec<OsString>> {
         if entry.is_null() {
             break errno_clean();
         }
-        // SAFETY: `entry` is non-null and points to a group record.
-        let record = unsafe { &*entry };
-        if record.gr_gid != gid || members.is_some() {
-            continue;
-        }
+        // SAFETY: `entry` is non-null and points to a group record; it is
+        // copied without assuming alignment.
+        let record = unsafe { entry.read_unaligned() };
         let mut names = Vec::new();
         let mut at = record.gr_mem;
-        // SAFETY: `gr_mem` is a NULL-terminated array of NUL-terminated
-        // strings (or itself NULL), valid until the next call.
-        unsafe {
-            while !at.is_null() && !(*at).is_null() {
-                names.push(os_string(*at));
+        // The array is read without assuming alignment: macOS packs some
+        // records so that `gr_mem` is not pointer-aligned.
+        loop {
+            if at.is_null() {
+                break;
+            }
+            // SAFETY: `gr_mem` is a NULL-terminated array of NUL-terminated
+            // strings, valid until the next call; `at` is within it.
+            let member = unsafe { at.read_unaligned() };
+            if member.is_null() {
+                break;
+            }
+            // SAFETY: `member` is non-null and NUL-terminated; `at + 1` is
+            // still within the array, since `member` was not its end.
+            unsafe {
+                names.push(os_string(member));
                 at = at.add(1);
             }
         }
-        members = Some(names);
+        groups.push((record.gr_gid, names));
     };
     // SAFETY: closes the cursor opened above.
     unsafe { libc::endgrent() };
-    if clean { members } else { None }
+    clean.then_some(groups)
 }
 
 #[cfg(test)]
@@ -244,6 +384,75 @@ mod tests {
         not_primary.owner_primary_gid = 100;
         assert!(!check(Some(not_primary)), "not the owner's primary group");
         assert!(!check(None), "a database that cannot be read");
+    }
+
+    fn alice_and_bob() -> GroupSnapshot {
+        let user = |uid, gid, name: &str| UserEntry {
+            uid,
+            gid,
+            name: name.into(),
+        };
+        GroupSnapshot::new(
+            vec![
+                user(1000, 1000, "alice"),
+                user(1001, 100, "bob"),
+                user(1002, 100, "carol"),
+            ],
+            [
+                (1000, Vec::new()),
+                (100, Vec::new()),
+                (20, vec!["root".into()]),
+                (1000, vec!["mallory".into()]),
+            ],
+        )
+    }
+
+    #[test]
+    fn snapshot_gives_the_facts_of_one_owner_and_group() {
+        let snapshot = alice_and_bob();
+        assert!(is_private_group(&snapshot, 1000, 1000));
+        assert!(
+            !is_private_group(&snapshot, 1001, 100),
+            "carol has it as primary group too"
+        );
+        assert!(!is_private_group(&snapshot, 1000, 20), "not alice's primary group");
+        assert!(!is_private_group(&snapshot, 4242, 1000), "unknown owner");
+        assert!(!is_private_group(&snapshot, 1000, 4242), "unknown group");
+    }
+
+    /// A source that counts its reads.
+    struct Counting {
+        reads: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        snapshot: Option<GroupSnapshot>,
+    }
+
+    impl GroupSource for Counting {
+        fn read(&self) -> Option<GroupSnapshot> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.snapshot.clone()
+        }
+    }
+
+    #[test]
+    fn one_load_reads_the_databases_at_most_once() {
+        for snapshot in [Some(alice_and_bob()), None] {
+            let reads = std::sync::Arc::default();
+            let groups = LoadGroups::new(Box::new(Counting {
+                reads: std::sync::Arc::clone(&reads),
+                snapshot: snapshot.clone(),
+            }));
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "read only when needed"
+            );
+            let readable = snapshot.is_some();
+            assert_eq!(is_private_group(&groups, 1000, 1000), readable);
+            assert_eq!(is_private_group(&groups, 1000, 1000), readable);
+            assert!(!is_private_group(&groups, 1001, 100));
+            assert!(!is_private_group(&groups, 1000, 20));
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
 
     #[test]
