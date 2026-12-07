@@ -8,7 +8,12 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian
     && printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/80retries \
     && apt-get update \
     && apt-get install -y --no-install-recommends clamav-freshclam ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /var/cache/apt /var/log/apt /var/log/dpkg.log /var/log/alternatives.log \
+        /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old
+# The last line removes what apt, dpkg and ldconfig write with the wall-clock time of the build
+# (history.log and term.log, dpkg.log, alternatives.log, the ldconfig aux-cache with directory
+# mtimes), which is what made two builds of this image from the same inputs differ in ID.
 COPY bin/BUILDINFO.json /BUILDINFO.json
 USER 10001:10001
 ENTRYPOINT []

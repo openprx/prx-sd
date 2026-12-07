@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stages the static harness binaries for the image builds (design P010-H 4.2).
 #
-#   tools/detection-bench/containers/stage.sh --commit <40 hex> [--connection <podman connection>]
+#   tools/detection-bench/containers/stage.sh --commit <40 hex> --connection prx-bench
 #
 # 1. Builds the toolchain image from build.Containerfile (pinned rust base, musl target).
 # 2. Streams `git archive <commit>` of this repository into a fresh container: the build sees a source
@@ -43,7 +43,11 @@ while [ "$#" -gt 0 ]; do
 	esac
 done
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "commit_format"
-[ -z "$connection" ] || [[ $connection =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die "connection_format"
+# The build runs only in the harness VM. Without --connection podman would use its default connection,
+# the shared podman-machine-default (host mounts, other products' containers), so the option is
+# required and only the harness connection is accepted. There is no fallback.
+[ -n "$connection" ] || die "connection_required"
+[ "$connection" = "prx-bench" ] || die "connection_not_allowed"
 
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
@@ -53,11 +57,7 @@ command -v git >/dev/null || die "git_missing"
 git -C "$repo" cat-file -e "$commit^{commit}" 2>/dev/null || die "commit_unknown"
 
 pm() {
-	if [ -n "$connection" ]; then
-		podman --connection "$connection" "$@"
-	else
-		podman "$@"
-	fi
+	podman --ssh=native --connection "$connection" "$@"
 }
 
 tag="localhost/prx-bench-build:stage-$commit"
