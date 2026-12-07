@@ -372,6 +372,46 @@ fn repack_changes_physical_not_root() {
     assert_eq!(d.tensors, Vec::<TensorDelta>::new());
 }
 
+fn physical_bytes(tensors: &[encode::PhysicalExtent<'_>], regions: &[encode::PhysicalExtent<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode::physical_stream("gguf", 4096, 32, tensors, regions, &mut |b: &[u8]| {
+        out.extend_from_slice(b);
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+#[test]
+fn tensor_named_like_region_differs_from_region() {
+    let gap = encode::PhysicalExtent {
+        label: b"gap",
+        offset: 512,
+        len: 64,
+    };
+    let as_tensor = physical_bytes(&[gap], &[]);
+    let as_region = physical_bytes(&[], &[gap]);
+    assert_ne!(as_tensor, as_region);
+    assert_ne!(tree(&as_tensor), tree(&as_region));
+
+    // Tensor form: head, count 1, extent, count 0. Region form: head,
+    // count 0, count 1, extent. Without the counts both are head || extent,
+    // the collision the counts remove.
+    let head_len = physical_bytes(&[], &[]).len() - 16;
+    let extent_len = as_tensor.len() - head_len - 16;
+    let one = 1u64.to_be_bytes();
+    let zero = 0u64.to_be_bytes();
+    assert_eq!(as_tensor.get(head_len..head_len + 8), Some(one.as_slice()));
+    assert_eq!(as_tensor.get(as_tensor.len() - 8..), Some(zero.as_slice()));
+    assert_eq!(as_region.get(head_len..head_len + 8), Some(zero.as_slice()));
+    assert_eq!(as_region.get(head_len + 8..head_len + 16), Some(one.as_slice()));
+    let mut tensor_plain = as_tensor.get(..head_len).unwrap().to_vec();
+    tensor_plain.extend_from_slice(as_tensor.get(head_len + 8..head_len + 8 + extent_len).unwrap());
+    let mut region_plain = as_region.get(..head_len).unwrap().to_vec();
+    region_plain.extend_from_slice(as_region.get(head_len + 16..).unwrap());
+    assert_eq!(tensor_plain, region_plain);
+}
+
 #[test]
 fn duplicate_names_kept_and_flagged() {
     let bytes = Gguf::new().tensor("w", 8, 0).tensor("w", 8, 32).build(&two_data());

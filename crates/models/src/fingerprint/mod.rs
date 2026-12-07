@@ -17,7 +17,7 @@
 //! | per-tensor digest | the tensor bytes |
 //! | records digest | the `TensorRecord`s, sorted by name bytes, ties in file order |
 //! | layout digest | format, count, and per tensor name, dtype and shape |
-//! | physical digest | format, file size, alignment, tensor offsets and lengths in file order, regions |
+//! | physical digest | format, file size, alignment, the counted tensor extents in file order, the counted regions |
 //! | metadata digest | the key-value list in file order, duplicates included |
 //!
 //! The root covers the format, the tensor count, the records and the
@@ -51,7 +51,7 @@ use prx_sd_crypto::{Crypto, CryptoError};
 use crate::budget::{Budget, Limit};
 use crate::facts::{FormatFacts, GgufFacts, ModelFacts, ModelFormat, RegionKind, SafetensorsFacts};
 use crate::source::{ModelSource, SourceError};
-use encode::{Stream, metadata_head, physical_extent, physical_head, push_v, region_kind};
+use encode::{PhysicalExtent, Stream, metadata_head, physical_stream, push_v, region_kind};
 use sweep::{Extent, sweep};
 
 /// Why no fingerprint was computed.
@@ -218,19 +218,38 @@ fn header_end(facts: &ModelFacts) -> u64 {
         .unwrap_or(0)
 }
 
-/// The physical stream: tensors in file order, then the regions in offset order.
+/// The physical stream: the tensors in file order, then the regions in offset
+/// order, each list preceded by its count.
 fn physical_digest(crypto: &Crypto, facts: &ModelFacts, plan: &Plan) -> Result<ContentDigest, FingerprintError> {
     let format = encode::format_name(facts.format)?;
-    let mut stream = Stream::new(crypto);
-    stream.put(&physical_head(&format, facts.file_size, plan.alignment)?)?;
-    for t in &plan.tensors {
-        stream.put(&physical_extent(t.name.as_bytes(), t.offset, t.len)?)?;
-    }
-    let mut regions: Vec<_> = facts.regions.iter().collect();
+    let tensors: Vec<PhysicalExtent<'_>> = plan
+        .tensors
+        .iter()
+        .map(|t| PhysicalExtent {
+            label: t.name.as_bytes(),
+            offset: t.offset,
+            len: t.len,
+        })
+        .collect();
+    let mut regions: Vec<PhysicalExtent<'_>> = facts
+        .regions
+        .iter()
+        .map(|r| PhysicalExtent {
+            label: region_kind(r.kind).as_bytes(),
+            offset: r.offset,
+            len: r.len,
+        })
+        .collect();
     regions.sort_by_key(|r| (r.offset, r.len));
-    for r in regions {
-        stream.put(&physical_extent(region_kind(r.kind).as_bytes(), r.offset, r.len)?)?;
-    }
+    let mut stream = Stream::new(crypto);
+    physical_stream(
+        &format,
+        facts.file_size,
+        plan.alignment,
+        &tensors,
+        &regions,
+        &mut |bytes: &[u8]| stream.put(bytes),
+    )?;
     stream.finish()
 }
 

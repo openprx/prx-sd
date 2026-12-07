@@ -178,15 +178,49 @@ pub fn layout_entry(name: &[u8], dtype: &[u8], dims: &[u64]) -> Result<Vec<u8>, 
 }
 
 /// Head of the physical stream: `V(tag) || V(format) || uint64 file_size || uint32 alignment`.
-pub fn physical_head(format: &str, file_size: u64, alignment: u32) -> Result<Vec<u8>, FingerprintError> {
+fn physical_head(format: &str, file_size: u64, alignment: u32) -> Result<Vec<u8>, FingerprintError> {
     let mut out = head(TAG_PHYSICAL, format)?;
     out.extend_from_slice(&file_size.to_be_bytes());
     out.extend_from_slice(&alignment.to_be_bytes());
     Ok(out)
 }
 
+/// One labelled byte range of the physical stream: a tensor (label = name)
+/// or a region (label = kind name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalExtent<'a> {
+    pub label: &'a [u8],
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Writes the physical stream to `emit`:
+///
+/// `V(tag) || V(format) || uint64 file_size || uint32 alignment`, then
+/// `uint64 tensor_count` and the tensors in file order, then
+/// `uint64 region_count` and the regions in offset order, each extent as
+/// `V(label) || uint64 offset || uint64 length`. The two counts keep a tensor
+/// named like a region kind from encoding the same bytes as that region.
+pub fn physical_stream(
+    format: &str,
+    file_size: u64,
+    alignment: u32,
+    tensors: &[PhysicalExtent<'_>],
+    regions: &[PhysicalExtent<'_>],
+    emit: &mut dyn FnMut(&[u8]) -> Result<(), FingerprintError>,
+) -> Result<(), FingerprintError> {
+    emit(&physical_head(format, file_size, alignment)?)?;
+    for list in [tensors, regions] {
+        emit(&(list.len() as u64).to_be_bytes())?;
+        for e in list {
+            emit(&physical_extent(e.label, e.offset, e.len)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// One extent of the physical stream: `V(name or kind) || uint64 offset || uint64 length`.
-pub fn physical_extent(label: &[u8], offset: u64, len: u64) -> Result<Vec<u8>, FingerprintError> {
+fn physical_extent(label: &[u8], offset: u64, len: u64) -> Result<Vec<u8>, FingerprintError> {
     check_name(label)?;
     let mut out = Vec::with_capacity(label.len().saturating_add(24));
     push_v(&mut out, label)?;
