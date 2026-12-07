@@ -135,7 +135,7 @@ mod tests {
             let (hex, name) = line.split_once(' ').unwrap();
             let bytes: Vec<u8> = (0..hex.len())
                 .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .map(|i| u8::from_str_radix(hex.get(i..i + 2).unwrap(), 16).unwrap())
                 .collect();
             assert_eq!(
                 set.sha256_lookup_raw(&bytes).unwrap().as_deref(),
