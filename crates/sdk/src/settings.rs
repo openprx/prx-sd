@@ -13,6 +13,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+use prx_sd_core::config::TIMEOUT_PER_FILE_MS_RANGE;
 use prx_sd_core::{DataDirTrust, ScanConfig, YaraLevels};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -396,7 +397,12 @@ fn validate(patch: &SettingsPatch) -> Result<(), SdkError> {
         check_range("max_file_size", v, KIB, 4 * GIB)?;
     }
     if let Some(v) = patch.timeout_per_file_ms {
-        check_range("timeout_per_file_ms", v, 100, 600_000)?;
+        check_range(
+            "timeout_per_file_ms",
+            v,
+            *TIMEOUT_PER_FILE_MS_RANGE.start(),
+            *TIMEOUT_PER_FILE_MS_RANGE.end(),
+        )?;
     }
     if let Some(excludes) = &patch.exclude_paths {
         validate_excludes(excludes)?;
@@ -569,7 +575,7 @@ pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkE
         .with_max_file_size(typed(&doc, &MAX_FILE_SIZE, defaults.max_file_size))
         // The file is not validated on read; keep a hand-edited value sane.
         .with_scan_threads(usize::try_from(threads.min(MAX_SCAN_THREADS)).unwrap_or(1))
-        .with_timeout(typed(&doc, &TIMEOUT, defaults.timeout_per_file_ms))
+        .with_timeout(timeout_in_range(typed(&doc, &TIMEOUT, defaults.timeout_per_file_ms)))
         .with_heuristic_threshold(typed(&doc, &HEURISTIC, defaults.heuristic_threshold));
     config.scan_archives = typed(&doc, &ARCHIVES, defaults.scan_archives);
     config.max_archive_depth = typed(&doc, &ARCHIVE_DEPTH, defaults.max_archive_depth);
@@ -582,6 +588,22 @@ pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkE
         config.yara_levels = levels;
     }
     Ok(config)
+}
+
+/// `ms` when it is in the settings range of `timeout_per_file_ms`, else the
+/// default with a warning: the file is not validated on read, and the value
+/// sets the YARA time limits (P008 batch 2 design 7.2).
+fn timeout_in_range(ms: u64) -> u64 {
+    if TIMEOUT_PER_FILE_MS_RANGE.contains(&ms) {
+        return ms;
+    }
+    let default = ScanConfig::default().timeout_per_file_ms;
+    tracing::warn!(
+        value = ms,
+        default,
+        "config.json: timeout_per_file_ms out of range; using the default"
+    );
+    default
 }
 
 impl Sdk {
@@ -617,6 +639,21 @@ impl Sdk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn out_of_range_timeout_on_read_keeps_the_default() {
+        assert_eq!(timeout_in_range(100), 100);
+        assert_eq!(timeout_in_range(600_000), 600_000);
+        assert_eq!(timeout_in_range(99), 30_000);
+        assert_eq!(timeout_in_range(600_001), 30_000);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, r#"{"scan": {"timeout_per_file_ms": 5}}"#).unwrap();
+        assert_eq!(load_scan_config(dir.path(), &file).unwrap().timeout_per_file_ms, 30_000);
+        std::fs::write(&file, r#"{"timeout_per_file_ms": 2000}"#).unwrap();
+        assert_eq!(load_scan_config(dir.path(), &file).unwrap().timeout_per_file_ms, 2000);
+    }
 
     #[test]
     fn url_validation() {

@@ -427,6 +427,8 @@ pub struct TierScan {
     /// Empty unless the status is [`YaraScanStatus::Complete`].
     pub matches: Vec<YaraMatch>,
     pub status: YaraScanStatus,
+    /// Wall-clock time of this tier's scan.
+    pub elapsed: Duration,
 }
 
 /// The scan of every tier, tier 1 first.
@@ -459,6 +461,35 @@ impl YaraScan {
     }
 }
 
+/// The shortest time limit of a tier, in seconds (design 7.2).
+pub const MIN_LIMIT_SECS: u64 = 2;
+
+/// The lower bound of tier 1's limit, in seconds (design 7.2).
+pub const MIN_BUILTIN_LIMIT_SECS: u64 = 5;
+
+/// Tier 2's limit `L` in whole seconds: `max(2, ceil(timeout_per_file_ms /
+/// 1000))` (design 7.2).
+pub const fn disk_limit_secs(timeout_per_file_ms: u64) -> u64 {
+    let secs = timeout_per_file_ms.div_ceil(1000);
+    if secs < MIN_LIMIT_SECS { MIN_LIMIT_SECS } else { secs }
+}
+
+/// Tier 1's limit `T1` in whole seconds for a scan of `size` bytes.
+///
+/// `max(5, ceil(0.5 × size in MiB))` (design 7.2). It does not depend on
+/// tier 2's limit, so lowering `timeout_per_file_ms` only shortens tier 2
+/// (design audit N6): the built-in set's legitimate cost (at most 0.25 s per
+/// MiB) always fits.
+pub const fn builtin_limit_secs(size: u64) -> u64 {
+    // ceil(0.5 × size / MiB) == ceil(size / 2 MiB)
+    let secs = size.div_ceil(2 * 1024 * 1024);
+    if secs < MIN_BUILTIN_LIMIT_SECS {
+        MIN_BUILTIN_LIMIT_SECS
+    } else {
+        secs
+    }
+}
+
 /// Time limits per tier; `None` scans without a limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -468,6 +499,15 @@ pub struct ScanLimits {
 }
 
 impl ScanLimits {
+    /// The limits of design 7.2 for a scan of `size` bytes: tier 1
+    /// [`builtin_limit_secs`], tier 2 [`disk_limit_secs`], whole seconds.
+    pub const fn for_scan(size: u64, timeout_per_file_ms: u64) -> Self {
+        Self {
+            builtin: Some(Duration::from_secs(builtin_limit_secs(size))),
+            disk: Some(Duration::from_secs(disk_limit_secs(timeout_per_file_ms))),
+        }
+    }
+
     /// The limit of `tier`.
     pub const fn for_tier(&self, tier: RuleTier) -> Option<Duration> {
         match tier {
@@ -497,6 +537,7 @@ impl RuleSet {
     }
 
     fn scan(&self, tier: RuleTier, data: &[u8], limit: Option<Duration>) -> TierScan {
+        let start = std::time::Instant::now();
         let mut scanner = yara_x::Scanner::new(&self.rules);
         scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
         if let Some(limit) = limit {
@@ -511,6 +552,7 @@ impl RuleSet {
                     tier,
                     matches: Vec::new(),
                     status: YaraScanStatus::TimedOut { limit_secs },
+                    elapsed: start.elapsed(),
                 };
             }
             Err(e) => {
@@ -519,6 +561,7 @@ impl RuleSet {
                     tier,
                     matches: Vec::new(),
                     status: YaraScanStatus::Failed { error: e.to_string() },
+                    elapsed: start.elapsed(),
                 };
             }
         };
@@ -544,6 +587,7 @@ impl RuleSet {
             tier,
             matches,
             status: YaraScanStatus::Complete,
+            elapsed: start.elapsed(),
         }
     }
 }
@@ -2022,6 +2066,90 @@ rule EICAR_Test_File {
         assert_eq!(result.tiers.len(), 1);
         assert_eq!(result.tiers[0].status, YaraScanStatus::TimedOut { limit_secs: 1 });
         assert!(result.tiers[0].matches.is_empty());
+    }
+
+    /// The slow regex shape of design 2.1 (inert: it matches shell text that
+    /// writes a cgroup `release_agent`, and the buffer is only that word).
+    const SLOW_RULE: &str =
+        r"rule Slow_Release_Agent { strings: $r = /echo\s[^\n]{0,120}>\s*[^\s]*release_agent/ condition: $r }";
+
+    /// 2 MiB of `>release_agent`: far beyond a 2 s limit for [`SLOW_RULE`].
+    fn slow_buffer() -> Vec<u8> {
+        b">release_agent".repeat(2 * 1024 * 1024 / 14)
+    }
+
+    #[test]
+    fn slow_rule_times_out() {
+        // Design 8.3 (c1): the disk tier stops at its limit; the built-in
+        // tier, under its own limit, completes and keeps its match.
+        let (_dir, engine) = data_dir_engine(&[], &[("slow.yar", SLOW_RULE)]);
+        let mut data = EICAR.to_vec();
+        data.extend_from_slice(&slow_buffer());
+        let limits = ScanLimits::for_scan(data.len() as u64, 2000);
+        assert_eq!(limits.disk, Some(Duration::from_secs(2)));
+        // On a thread, so a scan without a limit fails the test after 10 s
+        // instead of running for hours.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let engine = Arc::new(engine);
+        let scanner = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let result = scanner.scan(&data, &limits);
+            let _ = tx.send((result, start.elapsed()));
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the disk tier must stop at its 2 s limit");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        let disk = result.tiers.iter().find(|t| t.tier == RuleTier::Disk).unwrap();
+        assert_eq!(disk.status, YaraScanStatus::TimedOut { limit_secs: 2 });
+        assert!(disk.matches.is_empty());
+        let builtin = result.tiers.iter().find(|t| t.tier == RuleTier::Builtin).unwrap();
+        assert_eq!(builtin.status, YaraScanStatus::Complete);
+        assert!(builtin.matches.iter().any(|m| m.name.starts_with("EICAR_Test_File")));
+    }
+
+    #[test]
+    fn fast_scan_completes_under_limit() {
+        let (_dir, engine) = data_dir_engine(
+            &[],
+            &[("slow.yar", SLOW_RULE), ("m.yar", &marker_rule("Fast", "FAST_MARK"))],
+        );
+        let data = b"inert text FAST_MARK".to_vec();
+        let limits = ScanLimits::for_scan(data.len() as u64, 2000);
+        let result = engine.scan(&data, &limits);
+        assert_eq!(result.tiers.len(), 2);
+        assert!(result.tiers.iter().all(|t| t.status == YaraScanStatus::Complete));
+        assert!(result.tiers.iter().all(|t| t.elapsed < Duration::from_secs(2)));
+        assert_eq!(find(&result.matches(), "Fast").source, SOURCE_LOCAL);
+    }
+
+    #[test]
+    fn tier1_limit_formula() {
+        const MIB: u64 = 1024 * 1024;
+        // T1 = max(5, ceil(0.5 × MiB)).
+        assert_eq!(builtin_limit_secs(0), 5);
+        assert_eq!(builtin_limit_secs(MIB), 5);
+        assert_eq!(builtin_limit_secs(10 * MIB), 5);
+        assert_eq!(builtin_limit_secs(10 * MIB + 1), 6);
+        assert_eq!(builtin_limit_secs(100 * MIB), 50);
+        // L = max(2, ceil(ms / 1000)).
+        assert_eq!(disk_limit_secs(0), 2);
+        assert_eq!(disk_limit_secs(100), 2);
+        assert_eq!(disk_limit_secs(2000), 2);
+        assert_eq!(disk_limit_secs(2001), 3);
+        assert_eq!(disk_limit_secs(30_000), 30);
+        // Audit N6: T1 does not shrink with a lowered L. With
+        // `timeout_per_file_ms: 2000` a 40 MiB file keeps 20 s for tier 1,
+        // and a 100 MiB file 50 s with the default L of 30 s.
+        let low = ScanLimits::for_scan(40 * MIB, 2000);
+        assert_eq!(low.builtin, Some(Duration::from_secs(20)));
+        assert_eq!(low.disk, Some(Duration::from_secs(2)));
+        let default = ScanLimits::for_scan(100 * MIB, 30_000);
+        assert_eq!(default.builtin, Some(Duration::from_secs(50)));
+        assert_eq!(default.disk, Some(Duration::from_secs(30)));
+        assert_eq!(default.for_tier(RuleTier::Builtin), default.builtin);
+        assert_eq!(default.for_tier(RuleTier::Disk), default.disk);
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub mod config;
 pub mod datadir;
 pub mod engine;
 pub mod exclusions;
+pub mod limits;
 pub mod magic;
 #[cfg(target_os = "linux")]
 pub mod memscan;
@@ -45,9 +46,10 @@ pub use engine::ScanEngine;
 pub use exclusions::{ExclusionOffReason, ExclusionState};
 pub use magic::{FileType, detect_magic};
 pub use prx_sd_safefs::FileStamp;
+pub use prx_sd_signatures::yara::RuleTier;
 pub use result::{
-    ActionBasis, Detection, DetectionType, ExclusionArea, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity,
-    SkipReason, ThreatLevel,
+    ActionBasis, Detection, DetectionType, ExclusionArea, INCOMPLETE_ERROR_NAME, INCOMPLETE_TIME_LIMIT_NAME,
+    Incomplete, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason, ThreatLevel,
 };
 pub use scanner::{ScannedFile, WalkPlan};
 pub use yara_levels::{LevelPolicy, YaraLevels};

@@ -33,6 +33,7 @@ pub mod webhook;
 use std::path::Path;
 use std::sync::Arc;
 
+use prx_sd_core::config::TIMEOUT_PER_FILE_MS_RANGE;
 use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, YaraLevels, untrusted_data_dir_message};
 
 /// The one trust decision of a command for its data directory (P008 batch
@@ -178,6 +179,43 @@ pub fn read_yara_levels(doc: Option<&serde_json::Value>) -> Option<YaraLevels> {
 pub fn apply_yara_levels(config: &mut ScanConfig, doc: Option<&serde_json::Value>) {
     if let Some(levels) = read_yara_levels(doc) {
         config.yara_levels = levels;
+    }
+}
+
+/// `timeout_per_file_ms` of `config.json`: the top-level key, else
+/// `scan.timeout_per_file_ms`. `Ok(None)` when neither is set; `Err` with
+/// the warning when the value is not an integer in
+/// [`TIMEOUT_PER_FILE_MS_RANGE`] (P008 batch 2 design 7.2: the SDK range).
+pub fn config_timeout_ms(doc: Option<&serde_json::Value>) -> Result<Option<u64>, String> {
+    let Some(doc) = doc else {
+        return Ok(None);
+    };
+    let flat = doc.get("timeout_per_file_ms").filter(|v| !v.is_null());
+    let nested = doc
+        .get("scan")
+        .and_then(|scan| scan.get("timeout_per_file_ms"))
+        .filter(|v| !v.is_null());
+    let Some(value) = flat.or(nested) else {
+        return Ok(None);
+    };
+    match value.as_u64() {
+        Some(ms) if TIMEOUT_PER_FILE_MS_RANGE.contains(&ms) => Ok(Some(ms)),
+        _ => Err(format!(
+            "config.json: timeout_per_file_ms must be an integer from {} to {} (milliseconds); using the default of {} ms",
+            TIMEOUT_PER_FILE_MS_RANGE.start(),
+            TIMEOUT_PER_FILE_MS_RANGE.end(),
+            ScanConfig::default().timeout_per_file_ms
+        )),
+    }
+}
+
+/// Set `config.timeout_per_file_ms` from `config.json` ([`config_timeout_ms`]);
+/// an unusable value keeps the default, with one warning in the log.
+pub fn apply_scan_timeout(config: &mut ScanConfig, doc: Option<&serde_json::Value>) {
+    match config_timeout_ms(doc) {
+        Ok(Some(ms)) => config.timeout_per_file_ms = ms,
+        Ok(None) => {}
+        Err(warning) => tracing::warn!("{warning}"),
     }
 }
 
@@ -564,6 +602,38 @@ mod tests {
         let path = Path::new("/data/\u{1b}[31mevil/config.json");
         let (_, warning) = parse_config_json(path, Ok("{".to_string()));
         assert!(!warning.unwrap().contains('\u{1b}'));
+    }
+
+    #[test]
+    fn timeout_read_from_config_json_with_range_check() {
+        use serde_json::json;
+        let read = |doc: serde_json::Value| config_timeout_ms(Some(&doc));
+        assert_eq!(config_timeout_ms(None), Ok(None));
+        assert_eq!(read(json!({})), Ok(None));
+        assert_eq!(read(json!({"timeout_per_file_ms": 2000})), Ok(Some(2000)));
+        assert_eq!(read(json!({"scan": {"timeout_per_file_ms": 5000}})), Ok(Some(5000)));
+        // The top-level key wins over the nested one.
+        assert_eq!(
+            read(json!({"timeout_per_file_ms": 100, "scan": {"timeout_per_file_ms": 5000}})),
+            Ok(Some(100))
+        );
+        assert_eq!(read(json!({"timeout_per_file_ms": 600_000})), Ok(Some(600_000)));
+        for bad in [
+            json!(99),
+            json!(600_001),
+            json!(0),
+            json!(-5),
+            json!("2000"),
+            json!(2.5),
+        ] {
+            let warning = read(json!({ "timeout_per_file_ms": bad })).unwrap_err();
+            assert!(warning.contains("from 100 to 600000"), "{warning}");
+        }
+        let mut config = ScanConfig::default();
+        apply_scan_timeout(&mut config, Some(&json!({"timeout_per_file_ms": 50})));
+        assert_eq!(config.timeout_per_file_ms, 30_000);
+        apply_scan_timeout(&mut config, Some(&json!({"timeout_per_file_ms": 2000})));
+        assert_eq!(config.timeout_per_file_ms, 2000);
     }
 
     #[test]

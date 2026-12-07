@@ -17,7 +17,7 @@ use walkdir::WalkDir;
 use crate::engine::ScanEngine;
 use crate::magic;
 use crate::result::{
-    Detection, DetectionType, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason, ThreatLevel,
+    Detection, DetectionType, Incomplete, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason, ThreatLevel,
 };
 use crate::selfmatch;
 use crate::virustotal::VtVerdict;
@@ -493,18 +493,19 @@ impl ScanEngine {
     /// design 4.7 (amendment N10). The cap is decided per tier, then a disk
     /// match with the (source, rule) of a built-in match is dropped only
     /// when that built-in match was not capped, so a capped built-in rule
-    /// never hides a disk detection. Returns the outcome, whether a
-    /// detection was lowered, and the number of masked re-scans run.
+    /// never hides a disk detection. The self-match check runs within
+    /// `budget` (design 4.7 step 3, 15.1). Returns the outcome, whether a
+    /// detection was lowered, and the masked re-scans run with their time.
     fn yara_outcome(
         &self,
         scan: &prx_sd_signatures::yara::YaraScan,
         data: &[u8],
-        limits: &ScanLimits,
-    ) -> (yara_levels::YaraOutcome, bool, u32) {
+        budget: &selfmatch::CheckBudget,
+    ) -> (yara_levels::YaraOutcome, bool, RescanCost) {
         use prx_sd_signatures::yara::RuleTier;
         let scan_complete = scan.tiers.iter().all(|t| t.status == YaraScanStatus::Complete);
         let mut capped: HashSet<(RuleTier, selfmatch::RuleKey)> = HashSet::new();
-        let mut rescans = 0;
+        let mut rescans = RescanCost::default();
         let mut classified = Vec::new();
         for tier in &scan.tiers {
             let detections: Vec<(&prx_sd_signatures::YaraMatch, Detection)> = tier
@@ -518,15 +519,9 @@ impl ScanEngine {
                 .map(|(m, _)| *m)
                 .collect();
             if !candidates.is_empty() {
-                let check = selfmatch::self_matches(
-                    &self.yara,
-                    tier.tier,
-                    data,
-                    &candidates,
-                    scan_complete,
-                    limits.for_tier(tier.tier),
-                );
-                rescans += check.rescans;
+                let check = selfmatch::self_matches(&self.yara, tier.tier, data, &candidates, scan_complete, budget);
+                rescans.count += check.rescans;
+                rescans.time += check.rescan_time;
                 capped.extend(check.found.into_iter().map(|key| (tier.tier, key)));
             }
             classified.extend(detections.into_iter().map(|(m, d)| (tier.tier, m, d)));
@@ -596,18 +591,32 @@ impl ScanEngine {
         // Each match is classified by severity; the YARA sub-result's level is
         // the highest verdict of its matches. When every match is info, no
         // sub-result is pushed and the observations go into the final result.
+        //
+        // Each tier has its own scanner and time limit (design 7.2): a
+        // tier-2 timeout loses only tier 2's matches, and the tier that
+        // stopped is recorded in `incomplete`.
         let mut observations: Option<(Vec<String>, Vec<Detection>)> = None;
-        let mut self_match_rescans = 0;
+        let mut rescans = RescanCost::default();
+        let incomplete: Vec<Incomplete>;
         {
             let yara_start = Instant::now();
-            let limits = ScanLimits::default();
+            let limits = self.scan_limits(data.len());
             let scan = self.yara.scan(data, &limits);
+            let budget = selfmatch::CheckBudget {
+                limits,
+                tier2_started: tier2_started(&scan, Instant::now()),
+            };
             for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
                 warn!(path = %path.display(), tier = ?tier.tier, status = ?tier.status, "YARA rule set scan incomplete");
             }
+            incomplete = scan
+                .tiers
+                .iter()
+                .filter_map(|t| Incomplete::of_tier(t.tier, &t.status))
+                .collect();
             if scan.tiers.iter().any(|t| !t.matches.is_empty()) {
-                let (outcome, self_match, rescans) = self.yara_outcome(&scan, data, &limits);
-                self_match_rescans = rescans;
+                let (outcome, self_match, cost) = self.yara_outcome(&scan, data, &budget);
+                rescans = cost;
                 match outcome.threat_name {
                     Some(threat) if outcome.level != ThreatLevel::Clean => {
                         let mut details = outcome.details;
@@ -683,9 +692,36 @@ impl ScanEngine {
             detections.append(&mut result.detections);
             result.detections = detections;
         }
-        result.self_match_rescans = self_match_rescans;
+        result.self_match_rescans = rescans.count;
+        result.self_match_rescan_ms = u64::try_from(rescans.time.as_millis()).unwrap_or(u64::MAX);
+        // An incomplete YARA scan is never Clean (design 7.3).
+        result.mark_incomplete(incomplete);
         Ok(result)
     }
+
+    /// The YARA time limits for a scan of `len` bytes (design 7.2): tier 1
+    /// by size, tier 2 from `timeout_per_file_ms`, whole seconds.
+    pub fn scan_limits(&self, len: usize) -> ScanLimits {
+        ScanLimits::for_scan(u64::try_from(len).unwrap_or(u64::MAX), self.config.timeout_per_file_ms)
+    }
+}
+
+/// The masked re-scans of one file's self-match check.
+#[derive(Debug, Default, Clone, Copy)]
+struct RescanCost {
+    count: u32,
+    time: std::time::Duration,
+}
+
+/// When tier 2's scan in `scan` started, given that `scan` returned at
+/// `returned`; `returned` itself when there is no tier 2, so the
+/// self-match check still gets tier 2's whole limit.
+fn tier2_started(scan: &prx_sd_signatures::yara::YaraScan, returned: Instant) -> Instant {
+    scan.tiers
+        .iter()
+        .find(|t| t.tier == prx_sd_signatures::yara::RuleTier::Disk)
+        .and_then(|t| returned.checked_sub(t.elapsed))
+        .unwrap_or(returned)
 }
 
 /// Map our magic-based `FileType` to the parser crate's `FileType` enum.
@@ -1220,6 +1256,112 @@ mod tests {
             .with_yara_rules_dir(yara_dir)
             .with_quarantine_dir(dir.path().join("quarantine"));
         (dir, ScanEngine::new(config).expect("engine init"))
+    }
+
+    /// The slow regex shape of design 2.1, inert: it matches shell text
+    /// writing a cgroup `release_agent`; the buffer holds only that word.
+    const SLOW_RULE: &str =
+        r"rule Slow_Release_Agent { strings: $r = /echo\s[^\n]{0,120}>\s*[^\s]*release_agent/ condition: $r }";
+
+    const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+    /// 2 MiB of `>release_agent`: far beyond a 2 s limit for [`SLOW_RULE`].
+    fn slow_buffer() -> Vec<u8> {
+        b">release_agent".repeat(2 * 1024 * 1024 / 14)
+    }
+
+    /// The built-in rules plus [`SLOW_RULE`] on disk, with
+    /// `timeout_per_file_ms: 2000` (tier 2 limit 2 s).
+    fn slow_rule_engine() -> (tempfile::TempDir, ScanEngine) {
+        let (dir, engine) = engine_with_rules(&[("slow/slow.yar", SLOW_RULE)]);
+        let config = engine.config.with_timeout(2000);
+        (dir, ScanEngine::new(config).expect("engine init"))
+    }
+
+    fn disk_time_limit(limit_ms: u64) -> Incomplete {
+        Incomplete::YaraTimeLimit {
+            tier: prx_sd_signatures::yara::RuleTier::Disk,
+            limit_ms,
+        }
+    }
+
+    #[test]
+    fn timed_out_clean_file_is_suspicious_and_incomplete() {
+        let (_dir, engine) = slow_rule_engine();
+        let start = Instant::now();
+        let r = engine.scan_bytes(&slow_buffer(), "slow.txt");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(r.incomplete, [disk_time_limit(2000)], "{r:#?}");
+        assert_eq!(r.threat_level, ThreatLevel::Suspicious);
+        assert_eq!(
+            r.threat_name.as_deref(),
+            Some(crate::result::INCOMPLETE_TIME_LIMIT_NAME)
+        );
+        assert_eq!(r.detection_type, Some(DetectionType::YaraRule));
+        assert!(
+            r.details
+                .iter()
+                .any(|d| d == "YARA scan incomplete (disk): time limit of 2 s reached")
+        );
+        assert!(
+            r.detections
+                .iter()
+                .any(|d| d.level_source == LevelSource::ScanLimit && d.severity == Severity::Medium)
+        );
+        assert!(!r.permits_automatic_action());
+    }
+
+    #[test]
+    fn builtin_malicious_survives_tier2_timeout() {
+        let (_dir, engine) = slow_rule_engine();
+        let mut data = EICAR.to_vec();
+        data.extend_from_slice(&slow_buffer());
+        let r = engine.scan_bytes(&data, "eicar_slow.txt");
+        assert_eq!(r.incomplete, [disk_time_limit(2000)], "{r:#?}");
+        assert_eq!(r.threat_level, ThreatLevel::Malicious);
+        assert!(
+            r.threat_name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("EICAR_Test_File")),
+            "{r:#?}"
+        );
+        assert!(r.permits_automatic_action(), "the built-in verdict still acts");
+    }
+
+    #[test]
+    fn fast_file_under_limits_is_complete() {
+        let (_dir, engine) = slow_rule_engine();
+        let r = engine.scan_bytes(b"plain inert text", "plain.txt");
+        assert_eq!(r.incomplete, Vec::new());
+        assert_eq!(r.threat_level, ThreatLevel::Clean);
+    }
+
+    #[test]
+    fn limit_is_whole_seconds_at_least_two() {
+        let (_dir, engine) = setup_test_engine();
+        let secs = std::time::Duration::from_secs;
+        for (ms, disk) in [
+            (0, 2),
+            (100, 2),
+            (1500, 2),
+            (2000, 2),
+            (2001, 3),
+            (30_000, 30),
+            (600_000, 600),
+        ] {
+            let engine = ScanEngine::new(engine.config.clone().with_timeout(ms)).expect("engine init");
+            let limits = engine.scan_limits(1024);
+            assert_eq!(limits.disk, Some(secs(disk)), "timeout_per_file_ms {ms}");
+            assert_eq!(limits.builtin, Some(secs(5)));
+        }
+        // Tier 1 grows with the size, whatever tier 2's limit (audit N6).
+        let engine = ScanEngine::new(engine.config.with_timeout(2000)).expect("engine init");
+        let limits = engine.scan_limits(40 * 1024 * 1024);
+        assert_eq!((limits.builtin, limits.disk), (Some(secs(20)), Some(secs(2))));
     }
 
     fn rule(name: &str, severity: Option<&str>, marker: &str) -> String {

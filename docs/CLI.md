@@ -144,6 +144,23 @@ When it is not trusted, for example `sudo sd scan` on macOS, which keeps your `H
 
 Text output lists the details of each threat with the rule's severity, for example `yara rule: EICAR_Test_File (high)`, and the summary adds `Observations (info only): N` when Clean files carry informational matches.
 
+#### Time limits
+
+YARA scans each file in two tiers, each with its own scanner and time limit: first the built-in rules compiled into `sd`, then the rules from `<data-dir>/yara/` and `yara-local/`.
+
+- The built-in tier's limit is 5 seconds, or half a second per MiB of the file when that is more (50 s for a 100 MiB file). It does not shrink when you lower `timeout_per_file_ms`.
+- The disk tier's limit is `timeout_per_file_ms` from `config.json`, rounded up to whole seconds and at least 2 s (default 30 000, so 30 s). The key is read at the top level, else as `scan.timeout_per_file_ms`, by `sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monitor`, `sd daemon` and the SDK, and only from a [trusted data directory](#untrusted-data-directory). A value outside 100 to 600 000 (milliseconds), or one that is not a whole number, is not applied: the default is used and one warning is logged.
+- YARA-X counts the limit in whole seconds, so a limit of N seconds stops the scan after N-1 to N seconds.
+
+A tier that hits its limit loses its matches, and the file is reported as **incomplete**:
+
+- The detail line `YARA scan incomplete (<tier>): time limit of N s reached` (`builtin` or `disk`) is added, plus a detection named `Scan.Incomplete.YaraTimeLimit` (severity `medium`, `level_source: scan_limit`). A tier that fails instead reads `YARA scan incomplete (<tier>): the scan failed` and `Scan.Incomplete.YaraError`.
+- An incomplete file is never `Clean`. When nothing else flagged it, it is `Suspicious` with threat name `Scan.Incomplete.YaraTimeLimit` (or `Scan.Incomplete.YaraError`). A verdict from the tier that did complete stands: a built-in `Malicious` match stays `Malicious` when the disk tier times out.
+- A time limit alone never triggers an automatic action, since it makes a file at most `Suspicious`. A built-in `Malicious` match beside a disk-tier timeout is still acted on by `--auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block`.
+- The text summary adds `Incomplete (time limit): N` (and `Incomplete (YARA error): N`) when not zero.
+
+The self-match check (see [Default exclusions](#default-exclusions)) runs only when every tier completed, and within what is left of the disk tier's limit: its second scan gets the whole seconds left since the disk tier started, and at most the built-in limit for a built-in rule. With less than one second left there is no second scan and the detection keeps its full severity. Each second scan and its time are counted (`self_match_rescans`, `self_match_rescan_ms`).
+
 #### JSON output
 
 `--json` prints an array with one object per file. Each object carries `path`, `threat_level` (`"Clean"`, `"Suspicious"`, `"Malicious"`), `detection_type`, `threat_name`, `details`, `scan_time_ms` and `detections`: every detection of every layer, informational ones included.
@@ -167,7 +184,7 @@ Text output lists the details of each threat with the rule's severity, for examp
 |-----------------|---------|
 | `layer` | `Hash`, `YaraRule`, `Heuristic` |
 | `severity` | `info`, `low`, `medium`, `high`, `critical` |
-| `level_source` | How the severity was decided: `rule_severity`, `rule_score`, `rule_threat_level`, `rule_category`, `rule_tag`, `source_default`, `shipped_override`, `user_override`, `hash_match`, `heuristic_score`, `virus_total` |
+| `level_source` | How the severity was decided: `rule_severity`, `rule_score`, `rule_threat_level`, `rule_category`, `rule_tag`, `source_default`, `shipped_override`, `user_override`, `hash_match`, `heuristic_score`, `virus_total`, `scan_limit` (a YARA tier hit its time limit or failed, see [Time limits](#time-limits)) |
 | `name` | Rule name, hash signature name, `Heuristic.Score.N` or `VT:<name>` |
 | `source` | YARA source directory (`builtin`, `local` for files directly in `yara/`, `mixed`), or `virustotal`; absent for hash and heuristic |
 | `namespace` | YARA namespace: the rule file's path without extension (`elastic/x/y`, `local/mine`, `builtin/test/eicar`); absent for other layers |
@@ -176,13 +193,13 @@ Text output lists the details of each threat with the rule's severity, for examp
 | `uncapped_severity` | The severity before the cap; present only when `capped` is `true` |
 | `self_match` | `true` when the self-match cap lowered the detection (see [Default exclusions](#default-exclusions)); absent otherwise |
 
-A file that was not scanned carries `skipped`: `{"reason": "default_exclusion", "area": "rules" | "update_staging" | "audit_log" | "apple_rule_store"}`, `{"reason": "user_exclusion"}` or `{"reason": "too_large", "limit": N}`. Only a file named on the command line appears as such a result; files skipped during a directory walk are counted, not listed. A self-match (see [Default exclusions](#default-exclusions)) carries `"signature_source": true`.
+A file that was not scanned carries `skipped`: `{"reason": "default_exclusion", "area": "rules" | "update_staging" | "audit_log" | "apple_rule_store"}`, `{"reason": "user_exclusion"}` or `{"reason": "too_large", "limit": N}`. Only a file named on the command line appears as such a result; files skipped during a directory walk are counted, not listed. A self-match (see [Default exclusions](#default-exclusions)) carries `"signature_source": true`. An incomplete file (see [Time limits](#time-limits)) carries `incomplete`, for example `[{"reason": "yara_time_limit", "tier": "disk", "limit_ms": 2000}]`; a failed tier is `{"reason": "yara_error", "tier": "builtin" | "disk"}`.
 
 With `--json`, files skipped during a directory walk are not in the array; when there are any, a note with their counts is printed on stderr.
 
-`--json-object` prints `{"results": [...], "summary": {...}}`. The summary has `scanned`, `clean`, `suspicious`, `malicious`, `errors` (`scanned` is their sum; skipped files are not part of it), `skipped_default_exclusion`, `skipped_user_exclusion`, `skipped_too_large`, `incomplete` (always `0` in this version), `self_match_rescans` (second scans run by the self-match check; a result that needed one carries the same field) and `exclusions`: `"active"` or `{"off": "disabled_for_run" | "data_dir_untrusted" | "data_dir_replaced" | "no_data_dir"}`.
+`--json-object` prints `{"results": [...], "summary": {...}}`. The summary has `scanned`, `clean`, `suspicious`, `malicious`, `errors` (`scanned` is their sum; skipped files are not part of it), `skipped_default_exclusion`, `skipped_user_exclusion`, `skipped_too_large`, `incomplete` (scanned files whose YARA scan stopped at a time limit or failed; each is also counted in `suspicious` or `malicious`), `self_match_rescans` and `self_match_rescan_ms` (second scans run by the self-match check and their time in milliseconds; a result that needed one carries the same fields) and `exclusions`: `"active"` or `{"off": "disabled_for_run" | "data_dir_untrusted" | "data_dir_replaced" | "no_data_dir"}`.
 
-Results written before this field existed still parse; `detections` is then empty. A result of a scan with an [untrusted data directory](#untrusted-data-directory) also carries `"report_only": true`; the field is absent otherwise.
+Results written before these fields existed still parse; `detections` and `incomplete` are then empty. A result of a scan with an [untrusted data directory](#untrusted-data-directory) also carries `"report_only": true`; the field is absent otherwise.
 
 ### `sd scan-memory`
 
@@ -198,6 +215,8 @@ sudo sd scan-memory --json
 |--------|-------------|
 | `--pid <PID>` | Scan a specific process (omit to scan all) |
 | `--json` | Output as JSON |
+
+Each memory region gets the [time limits](#time-limits) of a file of its size, and each process a budget of four times the disk tier's limit (120 s by default). A region whose YARA tier stopped, or regions not reached within the budget, make the process incomplete: its JSON carries `incomplete` (`yara_time_limit`, `yara_error`, or `{"reason": "process_budget", "limit_ms": N}`), it is never `Clean`, and the summary adds `Incomplete (time limit): N`.
 
 The scan of all processes skips only its own process and counts it (`Skipped (own process): 1`). Other `sd` processes are scanned at full severity; their results carry the detail `process runs the PRX-SD executable; loaded rule text in memory can match`.
 

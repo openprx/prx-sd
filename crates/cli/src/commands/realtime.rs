@@ -571,6 +571,7 @@ fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
     let mut config = super::data_dir_config(trust);
     let doc = super::read_config_json(trust);
     super::apply_yara_levels(&mut config, doc.as_ref());
+    super::apply_scan_timeout(&mut config, doc.as_ref());
     // `exclude_paths` only from root's own configuration (design 4.9).
     config.exclude_paths = super::config_exclude_paths(trust, doc.as_ref());
     config

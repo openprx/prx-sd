@@ -5,6 +5,11 @@ use std::sync::Arc;
 use crate::datadir::DataDirTrust;
 use crate::yara_levels::YaraLevels;
 
+/// The accepted values of `timeout_per_file_ms`, in milliseconds: the SDK's
+/// settings range (P008 batch 2 design 7.2). A value read from `config.json`
+/// outside it is replaced by the default.
+pub const TIMEOUT_PER_FILE_MS_RANGE: std::ops::RangeInclusive<u64> = 100..=600_000;
+
 /// Configuration for the scan engine.
 ///
 /// Sensible defaults are provided via [`Default`]; individual fields can be
@@ -19,9 +24,10 @@ pub struct ScanConfig {
     /// Default: number of logical CPUs.
     pub scan_threads: usize,
 
-    /// Per-file timeout in milliseconds. If a single file takes longer than
-    /// this the scan is aborted for that file and it is reported as an error.
-    /// Default: 30 000 ms (30 s).
+    /// Per-file YARA time limit in milliseconds (P008 batch 2 design 7.2):
+    /// the disk-rule tier stops after `max(2, ceil(ms / 1000))` whole
+    /// seconds and the file is reported `incomplete`, never Clean. The
+    /// built-in tier has its own limit by file size. Default: 30 000 ms.
     pub timeout_per_file_ms: u64,
 
     /// Glob patterns or absolute paths to exclude from scanning.

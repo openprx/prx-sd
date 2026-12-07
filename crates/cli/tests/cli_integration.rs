@@ -2391,3 +2391,138 @@ fn or_term_rule_in_yara_local_is_not_capped() {
     }
     assert_eq!(doc["summary"]["self_match_rescans"], 1, "{doc:#}");
 }
+
+/// The slow regex shape of P008 batch 2 design 2.1. Inert: it matches shell
+/// text writing a cgroup `release_agent`; the test files hold only that word.
+const SLOW_RULE: &str =
+    r"rule Slow_Release_Agent { strings: $r = /echo\s[^\n]{0,120}>\s*[^\s]*release_agent/ condition: $r }";
+
+/// 512 KiB of `>release_agent`: far beyond a 2 s limit for [`SLOW_RULE`].
+fn slow_text() -> Vec<u8> {
+    b">release_agent".repeat(512 * 1024 / 14)
+}
+
+/// A trusted data directory with [`SLOW_RULE`] in `yara-local/` and
+/// `config.json` set to `config`.
+fn setup_slow_rule_data_dir(config: &serde_json::Value) -> tempfile::TempDir {
+    let data = setup_data_dir();
+    let local = data.path().join("yara-local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("slow.yar"), SLOW_RULE).unwrap();
+    write_config(data.path(), config);
+    data
+}
+
+/// Design 8.3 (c3): a disk-tier timeout on a file nothing else flags makes
+/// it Suspicious and incomplete, in JSON and in the text summary.
+#[test]
+fn scan_reports_incomplete_on_time_limit() {
+    let data = setup_slow_rule_data_dir(&serde_json::json!({"timeout_per_file_ms": 2000}));
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("slow.txt"), slow_text()).unwrap();
+
+    let doc = sd_json(data.path(), &["scan", target.path().to_str().unwrap(), "--json-object"]);
+    let r = &doc["results"][0];
+    assert_eq!(r["threat_level"], "Suspicious", "{doc:#}");
+    assert_eq!(r["threat_name"], "Scan.Incomplete.YaraTimeLimit", "{doc:#}");
+    assert_eq!(
+        r["incomplete"],
+        serde_json::json!([{"reason": "yara_time_limit", "tier": "disk", "limit_ms": 2000}]),
+        "{doc:#}"
+    );
+    assert_eq!(doc["summary"]["incomplete"], 1, "{doc:#}");
+    assert_eq!(doc["summary"]["suspicious"], 1, "{doc:#}");
+
+    sd_cmd()
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["scan", target.path().to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Incomplete (time limit): 1"))
+        .stdout(predicate::str::contains(
+            "YARA scan incomplete (disk): time limit of 2 s reached",
+        ));
+}
+
+/// Design 7.3 (c4): a timeout alone never triggers an automatic action.
+#[test]
+fn auto_quarantine_leaves_incomplete_file_in_place() {
+    let data = setup_slow_rule_data_dir(&serde_json::json!({"timeout_per_file_ms": 2000}));
+    let target = tempfile::tempdir().unwrap();
+    let file = target.path().join("slow.txt");
+    fs::write(&file, slow_text()).unwrap();
+    sd_cmd()
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["scan", "--auto-quarantine", target.path().to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("SUSPICIOUS"))
+        .stdout(predicate::str::contains("Incomplete (time limit): 1"));
+    assert!(file.exists(), "an incomplete scan alone must not quarantine");
+}
+
+/// Design 7.3, audit N7 (c5): the built-in verdict survives a disk-tier
+/// timeout and still triggers the action the user switched on.
+#[test]
+fn auto_quarantine_still_acts_on_builtin_match_after_tier2_timeout() {
+    let data = setup_slow_rule_data_dir(&serde_json::json!({"timeout_per_file_ms": 2000}));
+    let target = tempfile::tempdir().unwrap();
+    let file = target.path().join("eicar_slow.txt");
+    let mut content = EICAR.to_vec();
+    content.extend_from_slice(&slow_text());
+    fs::write(&file, &content).unwrap();
+    sd_cmd()
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["scan", "--auto-quarantine", target.path().to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("MALICIOUS"))
+        .stdout(predicate::str::contains("quarantining 1 malicious file(s)"))
+        .stdout(predicate::str::contains("Incomplete (time limit): 1"));
+    assert!(!file.exists(), "the built-in Malicious match must still be quarantined");
+}
+
+/// Design 7.2 (c7): `timeout_per_file_ms` outside the SDK range (100 to
+/// 600000) is not applied; the default is used, with one warning.
+#[test]
+fn out_of_range_timeout_uses_default() {
+    for (config, value) in [
+        (serde_json::json!({"timeout_per_file_ms": 50}), "50"),
+        (serde_json::json!({"scan": {"timeout_per_file_ms": 600_001}}), "600001"),
+    ] {
+        let data = setup_slow_rule_data_dir(&config);
+        let target = tempfile::tempdir().unwrap();
+        fs::write(target.path().join("plain.txt"), "plain inert text\n").unwrap();
+        let out = sd_cmd()
+            .arg("--data-dir")
+            .arg(data.path())
+            .args(["scan", "--json", target.path().to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let warnings: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("timeout_per_file_ms must be an integer from 100 to 600000"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "value {value}: {stderr}");
+        assert!(warnings[0].contains("using the default of 30000 ms"), "{stderr}");
+        let results: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(results[0]["threat_level"], "Clean", "{results:#}");
+        assert!(results[0].get("incomplete").is_none(), "{results:#}");
+    }
+    // In range: applied, no warning.
+    let data = setup_slow_rule_data_dir(&serde_json::json!({"timeout_per_file_ms": 2000}));
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("plain.txt"), "plain inert text\n").unwrap();
+    let out = sd_cmd()
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["scan", "--json", target.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("timeout_per_file_ms"));
+}

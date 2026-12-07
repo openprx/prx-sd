@@ -19,16 +19,22 @@
 //!    with the verified region overwritten by spaces. A re-scan that times
 //!    out or fails, or a missing tier, caps nothing.
 //!
+//! The definition check and the re-scan count against tier 2's time budget
+//! (design 4.7 step 3, 15.1, audit F11): the re-scan's limit is the whole
+//! seconds left of tier 2's limit since tier 2's scan started, and at most
+//! tier 1's limit for a tier-1 re-scan. With less than one second left there
+//! is no definition check or re-scan, and so no cap.
+//!
 //! Only YARA detections are capped, at medium; every other detection keeps
 //! its full severity.
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prx_sd_signatures::rule_digest::parse_rule_source;
 use prx_sd_signatures::yara::{RuleTier, TierScan, YaraScanStatus};
-use prx_sd_signatures::{YaraEngine, YaraMatch};
+use prx_sd_signatures::{ScanLimits, YaraEngine, YaraMatch};
 
 /// Largest file the definition check parses (design 4.7 step 2).
 pub const MAX_SELF_MATCH_SIZE: usize = 4 * 1024 * 1024;
@@ -127,6 +133,52 @@ impl<'a> Rescan<'a> {
     }
 }
 
+/// The time limit a self-match re-scan may use (design 15.1, 2c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RescanLimit {
+    /// The original scan had no limit.
+    Unlimited,
+    /// Whole seconds, at least one.
+    Within(Duration),
+    /// Less than one second left: no definition check, no re-scan, no cap.
+    Exhausted,
+}
+
+/// The limit of a re-scan by `tier` once `spent` has passed since tier 2's
+/// scan started (design 15.1, audit F11): the whole seconds left of tier
+/// 2's limit, and for tier 1 at most tier 1's own limit. Under one second is
+/// [`RescanLimit::Exhausted`].
+pub fn rescan_limit(tier: RuleTier, limits: &ScanLimits, spent: Duration) -> RescanLimit {
+    let remaining = limits.disk.map(|l| l.saturating_sub(spent));
+    let limit = match tier {
+        RuleTier::Builtin => match (limits.builtin, remaining) {
+            (Some(own), Some(left)) => Some(own.min(left)),
+            (own, left) => own.or(left),
+        },
+        _ => remaining,
+    };
+    match limit.map(|l| l.as_secs()) {
+        None => RescanLimit::Unlimited,
+        Some(0) => RescanLimit::Exhausted,
+        Some(secs) => RescanLimit::Within(Duration::from_secs(secs)),
+    }
+}
+
+/// The time budget of a self-match check: the limits of the original scan
+/// and the moment tier 2's scan started (design 4.7 step 3).
+#[derive(Debug, Clone, Copy)]
+pub struct CheckBudget {
+    pub limits: ScanLimits,
+    pub tier2_started: Instant,
+}
+
+impl CheckBudget {
+    /// [`rescan_limit`] for `tier` now.
+    pub fn limit(&self, tier: RuleTier) -> RescanLimit {
+        rescan_limit(tier, &self.limits, self.tier2_started.elapsed())
+    }
+}
+
 /// What the self-match check of one tier found.
 #[derive(Debug, Default)]
 pub struct SelfMatches {
@@ -134,21 +186,25 @@ pub struct SelfMatches {
     pub found: HashSet<RuleKey>,
     /// Re-scans of the masked buffer run (0 or 1).
     pub rescans: u32,
+    /// Wall-clock time of the re-scan.
+    pub rescan_time: Duration,
 }
 
 /// The rules among `matches`, all reported by `tier`, whose detection is a
 /// self-match on `data`.
 ///
 /// `scan_complete` is false when a YARA tier did not finish: the definition
-/// check is then not run (design 4.7 step 3). The re-scan of the masked
-/// buffer uses `limit`, the limit of the original scan of `tier`.
+/// check is then not run (design 4.7 step 3). The definition check runs only
+/// with at least one second of `budget` left, and the re-scan of the masked
+/// buffer gets the whole seconds left then ([`rescan_limit`]); otherwise
+/// nothing beyond the fast path is capped.
 pub fn self_matches(
     yara: &YaraEngine,
     tier: RuleTier,
     data: &[u8],
     matches: &[&YaraMatch],
     scan_complete: bool,
-    limit: Option<Duration>,
+    budget: &CheckBudget,
 ) -> SelfMatches {
     let mut out = SelfMatches::default();
     let found = &mut out.found;
@@ -180,6 +236,10 @@ pub fn self_matches(
     if std::str::from_utf8(data).is_err() {
         return out;
     }
+    if budget.limit(tier) == RescanLimit::Exhausted {
+        tracing::debug!(?tier, "tier-2 budget spent before the definition check; no cap");
+        return out;
+    }
     let parsed = parse_rule_source(data);
     let verified: Vec<_> = parsed
         .definitions
@@ -205,11 +265,22 @@ pub fn self_matches(
     if pending.is_empty() {
         return out;
     }
-    // Condition (d): one re-scan of the masked buffer by the reporting tier.
+    // Condition (d): one re-scan of the masked buffer by the reporting tier,
+    // within what is left of the budget.
+    let limit = match budget.limit(tier) {
+        RescanLimit::Unlimited => None,
+        RescanLimit::Within(limit) => Some(limit),
+        RescanLimit::Exhausted => {
+            tracing::debug!(?tier, "tier-2 budget spent before the self-match re-scan; no cap");
+            return out;
+        }
+    };
     let masked = mask_region(data, &region);
+    let started = Instant::now();
     let rescan = yara.scan_tier(tier, &masked, limit);
     if rescan.is_some() {
         out.rescans = 1;
+        out.rescan_time = started.elapsed();
     }
     let outcome = Rescan::of(rescan.as_ref());
     if matches!(outcome, Rescan::TimedOut | Rescan::Failed) {
@@ -273,6 +344,47 @@ mod tests {
         assert!(!Rescan::Failed.caps(&key));
         assert!(!Rescan::NoTier.caps(&key));
         assert!(matches!(Rescan::of(None), Rescan::NoTier));
+    }
+
+    #[test]
+    fn rescan_limit_is_remaining_tier2_budget() {
+        // Design 15.1 (a41): the whole seconds left of L since tier 2
+        // started; min(T1, that) for tier 1; under one second, no re-scan.
+        let limits = ScanLimits::for_scan(0, 30_000); // T1 5 s, L 30 s
+        let secs = Duration::from_secs;
+        let ms = Duration::from_millis;
+        assert_eq!(
+            rescan_limit(RuleTier::Disk, &limits, Duration::ZERO),
+            RescanLimit::Within(secs(30))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Disk, &limits, ms(12_300)),
+            RescanLimit::Within(secs(17))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Disk, &limits, ms(28_999)),
+            RescanLimit::Within(secs(1))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Disk, &limits, ms(29_001)),
+            RescanLimit::Exhausted
+        );
+        assert_eq!(rescan_limit(RuleTier::Disk, &limits, secs(31)), RescanLimit::Exhausted);
+        assert_eq!(
+            rescan_limit(RuleTier::Builtin, &limits, Duration::ZERO),
+            RescanLimit::Within(secs(5))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Builtin, &limits, ms(27_500)),
+            RescanLimit::Within(secs(2))
+        );
+        assert_eq!(
+            rescan_limit(RuleTier::Builtin, &limits, ms(29_500)),
+            RescanLimit::Exhausted
+        );
+        // Without limits (unit tests, ScanLimits::default()) nothing is cut.
+        let none = ScanLimits::default();
+        assert_eq!(rescan_limit(RuleTier::Disk, &none, secs(1000)), RescanLimit::Unlimited);
     }
 
     #[test]

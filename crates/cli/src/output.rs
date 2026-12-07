@@ -1,5 +1,5 @@
 use colored::Colorize;
-use prx_sd_core::{ExclusionArea, ExclusionState, ScanResult, Severity, SkipReason, ThreatLevel, WalkPlan};
+use prx_sd_core::{ExclusionArea, ExclusionState, Incomplete, ScanResult, Severity, SkipReason, ThreatLevel, WalkPlan};
 use serde::Serialize;
 
 /// Print a single scan result to stdout with optional ANSI colour.
@@ -60,11 +60,47 @@ pub struct ScanTotals {
     pub skipped_default_exclusion: usize,
     pub skipped_user_exclusion: usize,
     pub skipped_too_large: usize,
-    /// YARA scans stopped at a time limit; batch 2c, always 0 before.
+    /// Scanned files whose YARA scan did not finish (design 7.3); each is
+    /// also counted in `suspicious` or `malicious`.
     pub incomplete: usize,
+    /// Of those, the files with a time limit reached.
+    #[serde(skip)]
+    pub incomplete_time_limit: usize,
+    /// Of those, the files whose YARA scan only failed.
+    #[serde(skip)]
+    pub incomplete_error: usize,
     /// Masked re-scans run by the self-match check (design 15.1).
     pub self_match_rescans: u64,
+    /// Wall-clock time of those re-scans, in milliseconds.
+    pub self_match_rescan_ms: u64,
     pub exclusions: ExclusionState,
+}
+
+/// The files among `entries` (one slice per file) with a time limit
+/// reached, and those whose YARA scan only failed.
+pub fn incomplete_counts<'a>(entries: impl Iterator<Item = &'a [Incomplete]>) -> (usize, usize) {
+    let mut counts = (0, 0);
+    for e in entries.filter(|e| !e.is_empty()) {
+        if e.iter().any(Incomplete::is_time_limit) {
+            counts.0 += 1;
+        } else {
+            counts.1 += 1;
+        }
+    }
+    counts
+}
+
+/// The summary lines for incomplete files (design 7.3), each only when it
+/// is not zero.
+pub fn incomplete_lines(time_limit: usize, error: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if time_limit > 0 {
+        lines.push(format!("Incomplete (time limit): {time_limit}"));
+    }
+    if error > 0 {
+        lines.push(format!("Incomplete (YARA error): {error}"));
+    }
+    lines
 }
 
 impl ScanTotals {
@@ -82,11 +118,24 @@ impl ScanTotals {
             skipped_user_exclusion: plan.skipped_user_exclusion,
             skipped_too_large: plan.skipped_too_large,
             incomplete: 0,
+            incomplete_time_limit: 0,
+            incomplete_error: 0,
             self_match_rescans: 0,
+            self_match_rescan_ms: 0,
             exclusions,
         };
+        let (time_limit, error) = incomplete_counts(
+            results
+                .iter()
+                .filter(|r| r.skipped.is_none())
+                .map(|r| r.incomplete.as_slice()),
+        );
+        totals.incomplete_time_limit = time_limit;
+        totals.incomplete_error = error;
+        totals.incomplete = time_limit + error;
         for r in results {
             totals.self_match_rescans += u64::from(r.self_match_rescans);
+            totals.self_match_rescan_ms = totals.self_match_rescan_ms.saturating_add(r.self_match_rescan_ms);
             match &r.skipped {
                 Some(SkipReason::DefaultExclusion { .. }) => totals.skipped_default_exclusion += 1,
                 Some(SkipReason::UserExclusion) => totals.skipped_user_exclusion += 1,
@@ -104,10 +153,11 @@ impl ScanTotals {
         totals
     }
 
-    /// The summary lines about skipped files and the exclusion state, each
-    /// only when it has something to say (design 4.9).
+    /// The summary lines about incomplete and skipped files and the
+    /// exclusion state, each only when it has something to say (design 4.9,
+    /// 7.3).
     pub fn skip_lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
+        let mut lines = incomplete_lines(self.incomplete_time_limit, self.incomplete_error);
         for (label, n) in [
             ("Skipped (default exclusions)", self.skipped_default_exclusion),
             ("Skipped (excluded)", self.skipped_user_exclusion),
@@ -452,6 +502,38 @@ mod tests {
             "Skipped: \"/d/yara/r.yar\" is product data (rule files); use --no-default-exclusions to scan it"
         );
         assert!(skipped_target_line(&results[0]).is_none());
+    }
+
+    #[test]
+    fn totals_count_incomplete_files() {
+        use prx_sd_core::{DetectionType, RuleTier};
+        let time_limit = Incomplete::YaraTimeLimit {
+            tier: RuleTier::Disk,
+            limit_ms: 2000,
+        };
+        let mut timed_out = ScanResult::clean("/t", 0);
+        timed_out.mark_incomplete(vec![time_limit.clone()]);
+        let mut malicious = ScanResult::detected("/m", ThreatLevel::Malicious, DetectionType::YaraRule, "E", vec![], 0);
+        malicious.mark_incomplete(vec![
+            time_limit,
+            Incomplete::YaraError {
+                tier: RuleTier::Builtin,
+            },
+        ]);
+        let mut failed = ScanResult::clean("/f", 0);
+        failed.mark_incomplete(vec![Incomplete::YaraError { tier: RuleTier::Disk }]);
+        failed.self_match_rescan_ms = 7;
+        let results = vec![ScanResult::clean("/a", 0), timed_out, malicious, failed];
+        let totals = ScanTotals::new(&results, WalkPlan::default(), 0, ExclusionState::Active);
+        assert_eq!((totals.suspicious, totals.malicious, totals.incomplete), (2, 1, 3));
+        assert_eq!(
+            totals.skip_lines(),
+            ["Incomplete (time limit): 2", "Incomplete (YARA error): 1"]
+        );
+        let json = serde_json::to_value(&totals).unwrap();
+        assert_eq!(json["incomplete"], 3);
+        assert_eq!(json["self_match_rescan_ms"], 7);
+        assert!(json.get("incomplete_time_limit").is_none());
     }
 
     #[test]
