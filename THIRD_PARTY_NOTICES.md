@@ -1,0 +1,114 @@
+# Third-party notices
+
+This file records every third-party project whose code, lists, behaviour or
+ideas PRX-SD uses in its AI model file engine (`crates/models`). Each section
+names the upstream, the commit it was taken from, its licence and copyright
+line, what was taken, and the files in this repository that carry it.
+
+Kinds of use:
+
+- **code ported**: source translated or adapted into PRX-SD. Every such file
+  starts with a header of the form
+  `// Adapted from <upstream> <path> at <commit> (<licence>). See THIRD_PARTY_NOTICES.md.`
+  and is listed under "Files" below; the licence text is reproduced here.
+- **list**: data such as names of dangerous globals, used as facts.
+- **behaviour**: the observable behaviour of a reference implementation,
+  matched without taking its code.
+- **idea**: a technique credited to the project and reimplemented from first
+  principles; no code or list is taken.
+
+Vendored files (protocol definitions, rule files, test data) keep their own
+headers and carry a `NOTICE` and `LICENSE` beside them.
+
+## ModelAudit
+
+- Upstream: <https://github.com/promptfoo/modelaudit>
+- Commit: `8d394c4`
+- Licence: MIT
+- Copyright: Copyright (c) 2025 Promptfoo, Inc.
+- Taken: code ported (the Rust pickle scanner in
+  `packages/modelaudit-picklescan/rust/src/`, its Python bindings dropped) and
+  lists ported from the Python detectors.
+- Files: none yet. The pickle virtual machine (`crates/models/src/pickle/vm/*.rs`)
+  is added by a later batch, with `crates/models/src/pickle/vm/VENDORED.md`
+  listing the files, the commit and the local changes.
+
+```text
+MIT License
+
+Copyright (c) 2025 Promptfoo, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## picklescan
+
+- Upstream: <https://github.com/mmaitre314/picklescan>
+- Commit: `5e7ab22`
+- Licence: MIT
+- Copyright: Copyright (c) 2022 Matthieu Maitre
+- Taken: list (names of dangerous globals). No code. picklescan's own
+  `NOTICE.txt` concerns CPython code it bundles; PRX-SD takes none of it.
+- Files: none yet (the global name lists arrive with the pickle engine).
+
+## gguf-radar
+
+- Upstream: <https://github.com/Root0ne/gguf-radar>
+- Commit: `d29fed7`
+- Licence: MIT for the code; CC BY 4.0 for the rule files under `rules/`
+  (per the upstream `LICENSE-ASSETS`)
+- Copyright: Copyright (c) 2026 @Root0ne
+- Taken: ideas from the code, reimplemented (credit); the YARA rule file
+  `gguf_supply_chain_threats.yar`, shipped unmodified under CC BY 4.0 in
+  `signatures-db/yara-third-party/gguf-radar/` with its own `LICENSE` and
+  `NOTICE.md`.
+- Files: none yet (the GGUF engine and the rule file arrive with later batches).
+
+## canary
+
+- Upstream: <https://github.com/paraxaQQ/canary> (never the copy published as
+  `ushi7445/canary`)
+- Commit: `8e41017`
+- Licence: MIT
+- Copyright: Copyright (c) 2026 Actual Intelligence LLC
+- Taken: checks reimplemented (credit). No code.
+- Files: none.
+
+## Credits without code
+
+These projects informed the design. Nothing of their code or lists is copied
+into PRX-SD, so no file carries their licence.
+
+- **safetensors** (<https://github.com/huggingface/safetensors>, Apache-2.0):
+  behaviour of the reference reader, matched.
+- **gguf-guard** (<https://github.com/SecAI-Hub/gguf-guard>, commit `882ed70`,
+  Apache-2.0): ideas (limits, statistics of weights), reimplemented.
+- **weightscan** (<https://github.com/burkesquires/weightscan>, MIT): idea of
+  looking for executable magic in the low bytes of weights, reimplemented.
+- **fickling** (<https://github.com/trailofbits/fickling>, commit `10013b1`,
+  LGPL-3.0): ideas only (pickle analysis, polyglot ranking), reimplemented from
+  first principles; no code or list is copied.
+- **weight-inspect** (<https://github.com/las7/weight-inspect>, commit
+  `7e16458`): ideas only (layout and diff of tensor tables); its licence
+  statements conflict (Apache-2.0 and MIT), so nothing is copied.
+- **model-transparency / OpenSSF Model Signing**
+  (<https://github.com/sigstore/model-transparency>, commit `c12cb65`,
+  Apache-2.0): specification followed.
+- **ModelScan** (<https://github.com/protectai/modelscan>, commit `61fcec9`,
+  Apache-2.0): idea (severity of Keras Lambda layers).

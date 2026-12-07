@@ -1,0 +1,55 @@
+[package]
+name = "prx-sd-models-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Skeletons from P011 MF1: they compile; MF16 seeds and runs them in the
+# fuzz infrastructure of P010 R3.
+[dependencies]
+libfuzzer-sys = "0.4.13"
+prx-sd-models = { path = ".." }
+
+# Outside the main workspace.
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "identify"
+path = "fuzz_targets/identify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalogue"
+path = "fuzz_targets/catalogue.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "excluded_check"
+path = "fuzz_targets/excluded_check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "page_cache"
+path = "fuzz_targets/page_cache.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sanitise"
+path = "fuzz_targets/sanitise.rs"
+test = false
+doc = false
+bench = false

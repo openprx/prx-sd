@@ -1,0 +1,24 @@
+[package]
+name = "prx-sd-models"
+description = "Native analysis of AI model files: bounded readers, budgets, facts, findings, the rule catalogue and format identification"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Design P011 MF0 2.1. MF1 is the foundation only: the `engine` feature and the
+# `prx-sd-engine` dependency arrive with the adapters (MF11, after P010 E3), and
+# each later batch adds the crates its parser needs (flate2, tar, minijinja, ...).
+[dependencies]
+parking_lot = { workspace = true }
+prx-sd-safefs = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
