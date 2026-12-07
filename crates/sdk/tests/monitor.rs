@@ -125,6 +125,45 @@ async fn stop(mut job: MonitorJob) -> (Vec<MonitorEvent>, MonitorSummary) {
     (events, summary)
 }
 
+/// Every audit record in the SDK's audit log (UTC yesterday to tomorrow, so a
+/// run across midnight still finds its record).
+#[allow(clippy::unwrap_used)] // Test helper.
+fn audit_records(sdk: &Sdk) -> Vec<prx_sd_remediation::ThreatAuditRecord> {
+    let today = chrono::Utc::now().date_naive();
+    prx_sd_remediation::audit::AuditLogger::new(sdk.data_paths().audit.as_path().to_path_buf())
+        .unwrap()
+        .query(today.pred_opt().unwrap(), today.succ_opt().unwrap())
+        .unwrap()
+}
+
+/// The one audit record of `file`, with its one action: a successful
+/// quarantine into entry `id`, with the fields `sd daemon` writes.
+#[allow(clippy::panic)] // Test helper.
+fn assert_quarantine_audited(sdk: &Sdk, file: &Path, id: &str) {
+    let records = audit_records(sdk);
+    let matching: Vec<_> = records
+        .iter()
+        .filter(|r| r.file_path == file.to_string_lossy())
+        .collect();
+    let [record] = matching.as_slice() else {
+        panic!("expected one audit record for {}, got {records:?}", file.display());
+    };
+    assert_eq!(record.threat_name, "EICAR-Test-File");
+    assert_eq!(record.threat_level, "malicious");
+    assert_eq!(record.detection_type, "Hash");
+    let [action] = record.actions_taken.as_slice() else {
+        panic!("expected one action: {record:?}");
+    };
+    assert!(action.success, "{action:?}");
+    assert!(
+        matches!(
+            &action.action,
+            prx_sd_remediation::RemediationAction::Quarantined { quarantine_id } if quarantine_id == id
+        ),
+        "{action:?}"
+    );
+}
+
 fn is_threat_for(ev: &MonitorEvent, path: &Path) -> bool {
     matches!(ev, MonitorEvent::Threat(f) if f.path.as_path() == path)
 }
@@ -364,4 +403,30 @@ async fn second_start_returns_busy_until_the_first_ends() {
     .unwrap();
     let (_, summary) = stop(again.unwrap()).await;
     assert_eq!(summary.scanned, 0, "{summary:?}");
+}
+
+/// 4e-F1: the monitor's automatic quarantine is recorded in the audit log
+/// as `sd daemon` records it.
+#[tokio::test]
+async fn auto_quarantine_writes_an_audit_record() {
+    let (_tmp, sdk, watched) = fixture();
+    let mut job = start(&sdk, request(&watched, true)).await;
+
+    let file = watched.join("eicar.com");
+    write(&file, &eicar());
+    let (events, found) = read_until(
+        &mut job,
+        LIMIT,
+        |ev| matches!(ev, MonitorEvent::Quarantined { path, .. } if path.as_path() == file),
+    )
+    .await;
+    assert!(found, "no Quarantined: {events:?}");
+    let Some((_, MonitorEvent::Quarantined { id, .. })) = events.last() else {
+        panic!("read_until ends on the match");
+    };
+    let id = id.to_string();
+    let (_, summary) = stop(job).await;
+    assert_eq!(summary.quarantined, 1, "{summary:?}");
+
+    assert_quarantine_audited(&sdk, &file, &id);
 }

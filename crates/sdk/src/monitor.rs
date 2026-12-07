@@ -53,7 +53,7 @@ use tokio::task::JoinSet;
 use crate::error::{Operation, SdkError};
 use crate::job::{CancelToken, Job, JobKind};
 use crate::path::SdkPath;
-use crate::quarantine::{QuarantineId, add_blocking};
+use crate::quarantine::{AuditThreat, QuarantineId, add_audited};
 use crate::scan::{Finding, sdk_paths, verdict_of};
 use crate::status::Verdict;
 use crate::{Sdk, blocking};
@@ -367,9 +367,18 @@ fn permits_quarantine(auto_quarantine: bool, result: &ScanResult) -> bool {
     auto_quarantine && result.permits_automatic_action()
 }
 
+/// Where automatic quarantine writes: the vault and the audit log.
+#[derive(Debug, Clone)]
+struct Vault {
+    dir: PathBuf,
+    audit: PathBuf,
+}
+
 /// Quarantine the scanned file, bound to the identity the engine read
-/// (contract A15), under the name the result is acted on as.
-fn quarantine(dir: &Path, result: &ScanResult, max_len: u64) -> Result<QuarantineId, SdkError> {
+/// (contract A15), under the name, level and detection type the result is
+/// acted on as, and record the attempt in the audit log as `sd daemon`
+/// does (4e-F1).
+fn quarantine(vault: &Vault, result: &ScanResult, max_len: u64) -> Result<QuarantineId, SdkError> {
     let fallback = result.threat_name.as_deref().unwrap_or("Unknown");
     let basis = result.action_basis();
     let name = if result.signature_source {
@@ -377,8 +386,9 @@ fn quarantine(dir: &Path, result: &ScanResult, max_len: u64) -> Result<Quarantin
     } else {
         fallback
     };
+    let threat = AuditThreat::of(verdict_of(basis.level), basis.detection_type.as_ref());
     let options = AddOptions::new().expect_if(result.file_stamp).max_len(max_len);
-    add_blocking(dir, &result.path, name, options)
+    add_audited(&vault.dir, &vault.audit, &result.path, name, options, &threat)
 }
 
 /// Whether an engine error says the file is gone.
@@ -389,7 +399,7 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 }
 
 /// Scan one path; runs on a blocking thread.
-fn scan_one(engine: &ScanEngine, runtime: &tokio::runtime::Handle, path: &Path, vault: Option<&Path>) -> Outcome {
+fn scan_one(engine: &ScanEngine, runtime: &tokio::runtime::Handle, path: &Path, vault: Option<&Vault>) -> Outcome {
     // `sd monitor` scans what `is_file` accepts; a link is not followed
     // here, so a watched tree never makes the monitor read outside it.
     if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
@@ -406,7 +416,7 @@ fn scan_one(engine: &ScanEngine, runtime: &tokio::runtime::Handle, path: &Path, 
         return Outcome::Skipped;
     }
     let quarantine = if permits_quarantine(vault.is_some(), &result) {
-        vault.map(|dir| quarantine(dir, &result, engine.config.max_file_size))
+        vault.map(|vault| quarantine(vault, &result, engine.config.max_file_size))
     } else {
         None
     };
@@ -417,7 +427,7 @@ fn scan_one(engine: &ScanEngine, runtime: &tokio::runtime::Handle, path: &Path, 
 }
 
 /// The engine's scanner; quarantines into `vault` when it is given.
-fn engine_scanner(engine: ScanEngine, vault: Option<PathBuf>) -> Result<Ready, SdkError> {
+fn engine_scanner(engine: ScanEngine, vault: Option<Vault>) -> Result<Ready, SdkError> {
     let runtime = tokio::runtime::Handle::try_current().map_err(|_| SdkError::NotSupported {
         what: "a session monitor outside a tokio runtime",
         hint: "call from within a tokio runtime".to_string(),
@@ -429,7 +439,7 @@ fn engine_scanner(engine: ScanEngine, vault: Option<PathBuf>) -> Result<Ready, S
                 .map_or("unknown reason", prx_sd_core::UntrustedReason::describe)
         )
     });
-    let scan: ScanFn = Arc::new(move |path: &Path| scan_one(&engine, &runtime, path, vault.as_deref()));
+    let scan: ScanFn = Arc::new(move |path: &Path| scan_one(&engine, &runtime, path, vault.as_ref()));
     Ok(Ready { scan, report_only })
 }
 
@@ -851,7 +861,10 @@ impl Sdk {
                         backend: BACKEND.to_string(),
                     })
                     .await;
-                let vault = auto_quarantine.then(|| sdk.inner.paths.quarantine.as_path().to_path_buf());
+                let vault = auto_quarantine.then(|| Vault {
+                    dir: sdk.inner.paths.quarantine.as_path().to_path_buf(),
+                    audit: sdk.inner.paths.audit.as_path().to_path_buf(),
+                });
                 let engine = Box::pin(async move { engine_scanner(sdk.engine().await?, vault) });
                 let ran = monitor.run(&mut raw, &ctx.cancel, engine).await;
 

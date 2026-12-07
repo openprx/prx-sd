@@ -552,6 +552,59 @@ async fn quarantine_finding_matching_token_quarantines() {
     assert_eq!(entry.threat_name, "EICAR-Test-File");
 }
 
+/// Every audit record in the SDK's audit log (UTC yesterday to tomorrow, so a
+/// run across midnight still finds its record).
+#[allow(clippy::unwrap_used)] // Test helper.
+fn audit_records(sdk: &Sdk) -> Vec<prx_sd_remediation::ThreatAuditRecord> {
+    let today = chrono::Utc::now().date_naive();
+    prx_sd_remediation::audit::AuditLogger::new(sdk.data_paths().audit.as_path().to_path_buf())
+        .unwrap()
+        .query(today.pred_opt().unwrap(), today.succ_opt().unwrap())
+        .unwrap()
+}
+
+/// The one audit record of `file`, with its one action: a successful
+/// quarantine into entry `id`, with the fields `sd daemon` writes.
+#[allow(clippy::panic)] // Test helper.
+fn assert_quarantine_audited(sdk: &Sdk, file: &Path, id: &str) {
+    let records = audit_records(sdk);
+    let matching: Vec<_> = records
+        .iter()
+        .filter(|r| r.file_path == file.to_string_lossy())
+        .collect();
+    let [record] = matching.as_slice() else {
+        panic!("expected one audit record for {}, got {records:?}", file.display());
+    };
+    assert_eq!(record.threat_name, "EICAR-Test-File");
+    assert_eq!(record.threat_level, "malicious");
+    assert_eq!(record.detection_type, "Hash");
+    let [action] = record.actions_taken.as_slice() else {
+        panic!("expected one action: {record:?}");
+    };
+    assert!(action.success, "{action:?}");
+    assert!(
+        matches!(
+            &action.action,
+            prx_sd_remediation::RemediationAction::Quarantined { quarantine_id } if quarantine_id == id
+        ),
+        "{action:?}"
+    );
+}
+
+/// 4e-F1: `quarantine_finding` is recorded in the audit log as `sd daemon`
+/// records a quarantine.
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn quarantine_finding_writes_an_audit_record() {
+    let (_tmp, sdk, target) = fixture(None);
+    let file = target.join("eicar.com");
+    write(&file, &eicar());
+    let finding = finding_of(&sdk, &file).await;
+    let id = sdk.quarantine_finding(&finding).await.unwrap();
+    assert!(!file.exists());
+    assert_quarantine_audited(&sdk, &file, &id.to_string());
+}
+
 /// Contract A25: a file larger than the scan configuration's
 /// `max_file_size` has grown since it was scanned and is refused unread.
 #[tokio::test]
