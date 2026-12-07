@@ -190,8 +190,14 @@ fn notice_matcher_accepts_paths_and_patterns_and_reports_gaps() {
     let notice = "- Commit: `8d394c4`\n- Files: `crates/models/src/pickle/vm/*.rs`, `crates/models/src/x.rs`\n";
     let ported =
         "// Adapted from promptfoo/modelaudit packages/a.rs at 8d394c4 (MIT). See THIRD_PARTY_NOTICES.md.\nfn f() {}\n";
-    assert!(coverage_problems(notice, "crates/models/src/pickle/vm/stack.rs", ported).is_empty());
-    assert!(coverage_problems(notice, "crates/models/src/x.rs", ported).is_empty());
+    assert_eq!(
+        coverage_problems(notice, "crates/models/src/pickle/vm/stack.rs", ported),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        coverage_problems(notice, "crates/models/src/x.rs", ported),
+        Vec::<String>::new()
+    );
     // Not listed, and a pattern for another extension does not cover it.
     assert_eq!(
         coverage_problems(notice, "crates/models/src/pickle/vm/stack.py", ported).len(),
@@ -203,8 +209,14 @@ fn notice_matcher_accepts_paths_and_patterns_and_reports_gaps() {
     assert_eq!(coverage_problems(notice, "crates/models/src/x.rs", other).len(), 2);
     // A header below the first lines is not a header; plain files pass.
     let late = format!("{}// Adapted from x at 1 (MIT).\n", "\n".repeat(HEADER_LINES));
-    assert!(coverage_problems(notice, "crates/models/src/z.rs", &late).is_empty());
-    assert!(coverage_problems(notice, "crates/models/src/z.rs", "fn main() {}\n").is_empty());
+    assert_eq!(
+        coverage_problems(notice, "crates/models/src/z.rs", &late),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        coverage_problems(notice, "crates/models/src/z.rs", "fn main() {}\n"),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -222,7 +234,7 @@ fn no_idea_only_source_copied() {
             .unwrap();
         hits.extend(idea_only_hits(&path, &text));
     }
-    assert!(hits.is_empty(), "{hits:#?}");
+    assert_eq!(hits, Vec::<String>::new());
 }
 
 #[test]
@@ -232,5 +244,8 @@ fn idea_only_scan_finds_identifiers_and_file_names() {
         1
     );
     assert_eq!(idea_only_hits("crates/models/src/polyglot.py", "").len(), 1);
-    assert!(idea_only_hits("crates/models/src/detect/mod.rs", "polyglot ranking of readings").is_empty());
+    assert_eq!(
+        idea_only_hits("crates/models/src/detect/mod.rs", "polyglot ranking of readings"),
+        Vec::<String>::new()
+    );
 }

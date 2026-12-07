@@ -343,7 +343,8 @@ fn hydra_onnx_tf_and_oci_probes() {
 #[test]
 fn empty_and_truncated_inputs_are_handled() {
     let id = whole(b"", None);
-    assert!(id.candidates.is_empty() && id.families.is_empty());
+    assert_eq!(id.candidates, Vec::<Candidate>::new());
+    assert_eq!(id.families, Vec::<Family>::new());
     // A prefix longer than the declared size is cut to the size.
     let id = identify(&gguf_header(), 3, None);
     assert_eq!(id.candidates, Vec::<Candidate>::new());
