@@ -13,10 +13,43 @@ use prx_sd_sdk::{AdblockCategory, AdblockStatus, ErrorCode, Refusal, Sdk, SdkErr
 
 const ORIGINAL_HOSTS: &[u8] = b"127.0.0.1 localhost\n::1 localhost\n# my own line\n10.0.0.5 nas.lan\n";
 
+/// A temporary directory for a data directory fixture. Run as root, it is
+/// placed where only root can change any directory above it, so the data
+/// directory is trusted (as in `tests/update.rs`): the system temporary
+/// directory when it qualifies, otherwise `HOME` or the directory of the
+/// test binary.
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn root_safe_tempdir() -> tempfile::TempDir {
+    #[cfg(unix)]
+    if prx_sd_safefs::fsat::effective_uid() == 0 {
+        let qualifies = |dir: &Path| {
+            prx_sd_safefs::fsat::walk(dir, 0)
+                .is_ok_and(|walked| walked.missing.is_empty() && walked.chain.iter().all(|info| info.trusted))
+        };
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let candidates = [
+            Some(std::env::temp_dir()),
+            std::env::var_os("HOME").map(PathBuf::from),
+            Some(exe_dir),
+        ];
+        let base = candidates
+            .into_iter()
+            .flatten()
+            .find(|dir| qualifies(dir))
+            .unwrap_or_else(|| {
+                panic!(
+                    "run as root, the test needs TMPDIR, HOME or the target directory on a path only root can change"
+                )
+            });
+        return tempfile::tempdir_in(base).unwrap();
+    }
+    tempfile::tempdir().unwrap()
+}
+
 /// A data directory, a hosts file with `hosts` as content, and an SDK on both.
 #[allow(clippy::unwrap_used)]
 fn setup(hosts: &[u8]) -> (tempfile::TempDir, Sdk, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = root_safe_tempdir();
     let root = tmp.path().canonicalize().unwrap();
     let data_dir = root.join("data");
     std::fs::create_dir(&data_dir).unwrap();
@@ -847,5 +880,146 @@ mod planted_links {
             .await
             .expect("status hung on a FIFO config")
             .unwrap();
+    }
+}
+
+// ---- untrusted data directory (P008 batch 2b-F2) -----------------------
+
+#[cfg(unix)]
+mod untrusted_data_dir {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    /// Every entry below `root` with its size and mode, sorted.
+    #[allow(clippy::unwrap_used)]
+    fn tree(root: &Path) -> Vec<String> {
+        fn walk(path: &Path, root: &Path, out: &mut Vec<String>) {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            out.push(format!(
+                "{} {} {:o}",
+                path.strip_prefix(root).unwrap().display(),
+                meta.len(),
+                meta.permissions().mode()
+            ));
+            if meta.is_dir() {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    walk(&entry.unwrap().path(), root, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    #[allow(clippy::panic)]
+    fn refused_untrusted<T: std::fmt::Debug>(result: Result<T, SdkError>, data_dir: &Path, call: &str) {
+        match result {
+            Err(SdkError::Refused {
+                reason: Refusal::DataDirNotTrusted,
+                path: Some(path),
+                detail: None,
+            }) => assert_eq!(path.as_path(), data_dir, "{call}"),
+            other => panic!("{call}: expected the DataDirNotTrusted refusal, got {other:?}"),
+        }
+    }
+
+    /// A data directory whose configuration names a loopback list that is
+    /// not cached, with the `enabled` flag and one log entry; the server
+    /// and the data directory.
+    #[allow(clippy::unwrap_used)]
+    fn planted(sdk: &Sdk) -> (Server, PathBuf) {
+        let server = Server::start("||planted.example.com^\n");
+        write_config(sdk, &[("Planted", &server.url())]);
+        let dir = adblock_dir(sdk);
+        std::fs::write(dir.join("enabled"), b"true").unwrap();
+        write_log(sdk, 1, 300);
+        (server, sdk.data_paths().data_dir.as_path().to_path_buf())
+    }
+
+    /// The calls that write into the data directory, download what it
+    /// names, change the hosts file from it or act on its lists are refused
+    /// on an untrusted one before anything happens; the ones that show it
+    /// read it, load no list and change nothing.
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn writes_downloads_and_hosts_changes_are_refused_and_reads_are_read_only() {
+        let (_tmp, sdk, hosts) = setup(ORIGINAL_HOSTS);
+        let (server, data_dir) = planted(&sdk);
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let before = tree(&data_dir);
+
+        refused_untrusted(sdk.adblock_enable().await, &data_dir, "enable");
+        refused_untrusted(sdk.adblock_disable().await, &data_dir, "disable");
+        refused_untrusted(sdk.adblock_sync().await, &data_dir, "sync");
+        refused_untrusted(sdk.adblock_check("planted.example.com").await, &data_dir, "check");
+        assert_eq!(std::fs::read(&hosts).unwrap(), ORIGINAL_HOSTS, "hosts file changed");
+
+        let status = sdk.adblock_status().await.unwrap();
+        assert!(status.untrusted_data_dir);
+        assert!(status.enabled, "the flag is shown as found");
+        assert_eq!(status.total_rules, 0, "no list counted");
+        assert_eq!(status.lists.len(), 1);
+        let list = status.lists.first().unwrap();
+        assert_eq!((list.name.as_str(), list.cached), ("Planted", false));
+        let log = sdk.adblock_log(10).await.unwrap();
+        assert_eq!(log.len(), 1);
+
+        assert_eq!(tree(&data_dir), before, "the data directory changed");
+        assert_eq!(server.hits(), 0, "a planted list URL was contacted");
+
+        // The same directory, trusted: every call works as before.
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status = sdk.adblock_status().await.unwrap();
+        assert!(!status.untrusted_data_dir);
+        let synced = sdk.adblock_sync().await.unwrap();
+        assert_eq!(synced.lists_synced, 1);
+        assert!(server.hits() > 0);
+        assert!(sdk.adblock_check("planted.example.com").await.unwrap().blocked);
+        let report = sdk.adblock_enable().await.unwrap();
+        assert_eq!(report.domains_blocked, 1);
+        assert!(
+            String::from_utf8(std::fs::read(&hosts).unwrap())
+                .unwrap()
+                .contains("planted.example.com")
+        );
+        sdk.adblock_disable().await.unwrap();
+        assert_eq!(std::fs::read(&hosts).unwrap(), ORIGINAL_HOSTS);
+    }
+
+    /// An untrusted data directory's adblock files are not read through a
+    /// link another user could have put there.
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn untrusted_reads_follow_no_link() {
+        let (tmp, sdk, _hosts) = setup(ORIGINAL_HOSTS);
+        let data_dir = sdk.data_paths().data_dir.as_path().to_path_buf();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let config = serde_json::json!({
+            "sources": [{"name": "secret_marker_7c2d", "url": "https://x.invalid/", "category": "Ads", "enabled": true}],
+            "sync_interval_secs": 999_999, "enabled": true
+        });
+        std::fs::write(elsewhere.join("adblock_config.json"), config.to_string()).unwrap();
+        std::fs::write(
+            elsewhere.join("blocked_log.jsonl"),
+            "{\"domain\": \"secret_marker_7c2d\"}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data_dir.join("adblock")).unwrap();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let status = sdk.adblock_status().await.unwrap();
+        assert!(status.untrusted_data_dir);
+        assert!(
+            !status.lists.iter().any(|l| l.name.contains("secret_marker")),
+            "{status:?}"
+        );
+        match sdk.adblock_log(10).await {
+            Ok(entries) => assert!(!entries.iter().any(|e| e.domain.contains("secret_marker"))),
+            Err(e) => assert_eq!(e.code(), ErrorCode::Io, "{e}"),
+        }
     }
 }

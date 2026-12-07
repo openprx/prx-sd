@@ -143,6 +143,11 @@ errors-refusal-archive-entry-link = An archive entry is a link
 # Refusal: an archive is larger than allowed.
 errors-refusal-archive-too-large = The archive is too large
 
+# Refusal: the data directory can be changed by another user, so an action
+# that would write into it, download what it names, change the hosts file
+# from it or use its filter lists was not started.
+errors-refusal-data-dir-not-trusted = The data directory is not trusted for this user: another user can change it, so nothing in it is used or changed. Run as its owner, or use a data directory only you can change
+
 ## Operations that need more privilege
 
 # Permission denied: changing the hosts file.

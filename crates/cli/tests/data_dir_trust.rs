@@ -574,18 +574,14 @@ fn untrusted_alert_and_adblock_files_are_not_read_through_links() {
 }
 
 /// On a trusted data directory, named through a link, the same commands
-/// work as before, in the directory the decision judged.
-///
-/// The adblock list is cached first: `adblock add`, `sync`, and a `stats`
-/// or `check` that must download, run the blocking HTTP client inside the
-/// CLI's async runtime and panic, on `next` as here, so they are not run.
+/// work as before, in the directory the decision judged. The adblock
+/// commands that download (`stats` of an uncached list, `add`, `sync`) run
+/// their blocking HTTP client off the async runtime.
 #[test]
 fn alert_and_adblock_commands_use_a_trusted_data_dir() {
     let server = Server::start(LIST);
     let dir = alerting_data_dir(&server);
     let real = dir.path();
-    fs::create_dir(real.join("adblock/lists")).unwrap();
-    fs::write(real.join("adblock/lists/Local.txt"), LIST).unwrap();
     let links = tempfile::tempdir().unwrap();
     let link = links.path().join("dd");
     std::os::unix::fs::symlink(real, &link).unwrap();
@@ -625,10 +621,12 @@ fn alert_and_adblock_commands_use_a_trusted_data_dir() {
     run(&["email-alert", "test"]);
     assert!(server.hits() > hits, "email-alert test contacted the server");
 
+    let hits = server.hits();
     ok(&["adblock", "stats"], "Lists loaded:  1");
+    assert!(server.hits() > hits, "the uncached list was downloaded");
     assert!(
-        real.join("adblock/last_sync").is_file(),
-        "written in the judged directory"
+        real.join("adblock/lists/Local.txt").is_file(),
+        "cached in the judged directory"
     );
     ok(&["adblock", "check", "ads.example.com"], "BLOCKED");
     ok(&["adblock", "log"], "ads.example.com");
@@ -640,7 +638,17 @@ fn alert_and_adblock_commands_use_a_trusted_data_dir() {
         2,
         "check appended to the log"
     );
-    ok(&["adblock", "remove", "Local"], "Removed 'Local'");
+    let hits = server.hits();
+    ok(
+        &["adblock", "add", "second", &server.url("second.txt")],
+        "Added 'second': 1 rules loaded",
+    );
+    assert!(server.hits() > hits, "add downloaded its list");
+    assert!(real.join("adblock/lists/second.txt").is_file());
+    let hits = server.hits();
+    ok(&["adblock", "sync"], "Synced 2 lists");
+    assert!(server.hits() >= hits + 2, "sync downloaded both lists");
+    ok(&["adblock", "remove", "second"], "Removed 'second'");
     // `enable` and `disable` edit the hosts file: past the trust decision, a
     // user without write access to it fails there (never run as root here).
     if prx_sd_safefs::fsat::effective_uid() != 0 {
@@ -771,4 +779,101 @@ fn an_oversized_record_of_an_untrusted_vault_is_skipped_and_counted() {
         String::from_utf8_lossy(&output.stdout).contains("2 quarantined file(s)"),
         "{output:?}"
     );
+}
+
+// ── Community sharing (P008 batch 2b-F2) ────────────────────────────────────
+
+/// [`populated_data_dir`] with a `community.json`, not enrolled, that names
+/// `server` and carries a terminal control in its URL.
+fn community_data_dir(server: &Server) -> tempfile::TempDir {
+    let (dir, _) = populated_data_dir();
+    let config = serde_json::json!({
+        "enabled": true, "server_url": format!("{}\u{1b}[31m", server.url("community")),
+        "api_key": null, "machine_id": null, "batch_size": 50, "flush_interval_secs": 30, "sync_interval_secs": 300
+    });
+    fs::write(dir.path().join("community.json"), config.to_string()).unwrap();
+    dir
+}
+
+#[test]
+fn community_commands_refuse_an_untrusted_data_dir_and_status_is_read_only() {
+    let server = Server::start("{}");
+    let dir = community_data_dir(&server);
+    let dd = dir.path();
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let before = tree(dd);
+    for (args, tail) in [
+        (
+            &["community", "enroll"][..],
+            "sd community enroll sends nothing to the server its config names",
+        ),
+        (
+            &["community", "disable"][..],
+            "sd community disable writes nothing into it",
+        ),
+    ] {
+        let output = sd_net(dd, home.path()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "is not trusted for this user (it is writable by group or others); {tail}. Run as its owner, or \
+                 pass --data-dir with a directory owned by you"
+            )),
+            "{args:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert_eq!(tree(dd), before, "{args:?} changed the data directory");
+    }
+    let output = sd_net(dd, home.path()).args(["community", "status"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains(NOTICE), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("/community\\x1b[31m"), "{stdout}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert_eq!(tree(dd), before);
+    assert_eq!(server.hits(), 0, "the planted server was contacted");
+}
+
+#[test]
+fn community_commands_use_a_trusted_data_dir() {
+    let server = Server::start("{}");
+    let dir = community_data_dir(&server);
+    let real = dir.path();
+    // A URL the request can go to.
+    let config = serde_json::json!({
+        "enabled": true, "server_url": server.url("community"), "api_key": null, "machine_id": null,
+        "batch_size": 50, "flush_interval_secs": 30, "sync_interval_secs": 300
+    });
+    fs::write(real.join("community.json"), config.to_string()).unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("dd");
+    std::os::unix::fs::symlink(real, &link).unwrap();
+    let home = tempfile::tempdir().unwrap();
+
+    let output = sd_net(&link, home.path())
+        .args(["community", "status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("not trusted"),
+        "{output:?}"
+    );
+    // The local server answers no enrolment: the command fails after the request.
+    let output = sd_net(&link, home.path())
+        .args(["community", "enroll"])
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(2), "{output:?}");
+    assert!(server.hits() > 0, "enroll contacted the configured server");
+    let output = sd_net(&link, home.path())
+        .args(["community", "disable"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(real.join("community.json")).unwrap()).unwrap();
+    assert_eq!(saved["enabled"], false, "written in the judged directory");
 }

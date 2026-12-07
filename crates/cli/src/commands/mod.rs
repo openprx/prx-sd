@@ -376,110 +376,14 @@ pub fn readable_data_dir(trust: &DataDirTrust) -> anyhow::Result<&Path> {
     })
 }
 
-/// Largest file a read-only command reads from a data directory that is not
-/// trusted.
-const UNTRUSTED_READ_CAP: u64 = 4 * 1024 * 1024;
-
 /// The text of `name` in the data directory `trust` judged, for a command
-/// that shows or edits it; `None` when it does not exist. `name` is a file
-/// of the data directory or of one of its subdirectories, with `/` between
-/// the components (for example `adblock/blocked_log.jsonl`).
-///
-/// A trusted directory is read by path, as the scan commands read
-/// `config.json`. A directory that is not trusted can be changed by another
-/// user while it is read, so on Unix it is walked with descriptors down to
-/// the directory holding the file (no link is followed in a directory
-/// another user can change), the file is opened without following a link
-/// and without blocking, and only a regular file of at most 4 MiB is read.
+/// that shows or edits it; `None` when it does not exist
+/// ([`DataDirTrust::read_file`]: in a directory that is not trusted, read
+/// without following a link and only up to 4 MiB). `name` is a file of the
+/// data directory or of one of its subdirectories, with `/` between the
+/// components (for example `adblock/blocked_log.jsonl`).
 pub fn read_data_dir_file(trust: &DataDirTrust, name: &str) -> std::io::Result<Option<String>> {
-    let not_found = |r: std::io::Result<String>| match r {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    };
-    let Some(work) = trust.work_dir() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "the data directory cannot be resolved",
-        ));
-    };
-    if trust.is_trusted() {
-        return not_found(std::fs::read_to_string(work.join(name)));
-    }
-    let (subdir, file) = name.rsplit_once('/').unwrap_or(("", name));
-    let dir = if subdir.is_empty() {
-        work.to_path_buf()
-    } else {
-        work.join(subdir)
-    };
-    not_found(read_untrusted(&dir, std::ffi::OsStr::new(file)))
-}
-
-/// Read `name` in `dir`, a directory another user can change (see
-/// [`read_data_dir_file`]).
-#[cfg(unix)]
-fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
-    use prx_sd_safefs::fsat;
-
-    let walked = fsat::walk(dir, fsat::effective_uid()).map_err(|e| std::io::Error::other(e.to_string()))?;
-    if !walked.missing.is_empty() {
-        return Err(std::io::ErrorKind::NotFound.into());
-    }
-    let file = fsat::open_file_nofollow(&walked.deepest, name).map_err(|e| match e {
-        fsat::OpenFileError::Missing => std::io::ErrorKind::NotFound.into(),
-        fsat::OpenFileError::Symlink => std::io::Error::other("a symbolic link; not followed"),
-        fsat::OpenFileError::Io(e) => e,
-    })?;
-    read_capped_regular(file)
-}
-
-/// Read `name` in `dir`, a directory another user can change (see
-/// [`read_data_dir_file`]): a link at the name is not followed.
-#[cfg(windows)]
-fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    /// `FILE_FLAG_OPEN_REPARSE_POINT`: open a link or junction itself,
-    /// never its target.
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    // The check is made on the handle that is read (audit FU-5).
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dir.join(name))?;
-    if file.metadata()?.file_type().is_symlink() {
-        return Err(std::io::Error::other("a symbolic link; not followed"));
-    }
-    read_capped_regular(file)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
-    let path = dir.join(name);
-    if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
-        return Err(std::io::Error::other("a symbolic link; not followed"));
-    }
-    read_capped_regular(std::fs::File::open(path)?)
-}
-
-/// The content of `file`, a regular file of at most [`UNTRUSTED_READ_CAP`]
-/// bytes, as UTF-8.
-fn read_capped_regular(file: std::fs::File) -> std::io::Result<String> {
-    use std::io::Read as _;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "not a regular file",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(UNTRUSTED_READ_CAP + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > UNTRUSTED_READ_CAP {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "larger than 4 MiB; not read",
-        ));
-    }
-    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    trust.read_file(name)
 }
 
 /// Text for a failed quarantine of a detected file: the vault's refusal as it
@@ -749,7 +653,7 @@ mod tests {
         std::fs::write(dir.path().join("plain.json"), "{}").unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret"), dir.path().join("link.json")).unwrap();
         let big = std::fs::File::create(dir.path().join("big.json")).unwrap();
-        big.set_len(UNTRUSTED_READ_CAP + 1).unwrap();
+        big.set_len(prx_sd_core::UNTRUSTED_READ_CAP + 1).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let trust = DataDirTrust::assess(dir.path());
         assert!(!trust.is_trusted());

@@ -1,5 +1,16 @@
 //! Adblock: filter list status, DNS blocking through the hosts file, list
 //! sync, URL checks and the block log.
+//!
+//! Every call makes one trust decision for the data directory
+//! ([`DataDirTrust`], P008 batch 2b-F2) and works only in the directory it
+//! judged. The lists, the configuration, the flag and the log of a data
+//! directory that is not trusted can be planted by another user, so the
+//! calls that write into it, download what it names, change the hosts file
+//! from it or act on its lists (`adblock_enable`, `adblock_disable`,
+//! `adblock_sync`, `adblock_check`) are refused there with
+//! [`Refusal::DataDirNotTrusted`] before anything else happens, and the
+//! calls that only show it (`adblock_status`, `adblock_log`) read it
+//! without following a link, within their caps, and load no list.
 
 mod hosts;
 
@@ -7,12 +18,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use prx_sd_core::DataDirTrust;
 use prx_sd_realtime::DnsFilter;
 use prx_sd_realtime::adblock_filter::{self, AdblockCategory as EngineCategory, AdblockFilterManager};
 use prx_sd_realtime::dns_filter::is_valid_block_domain;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Operation, SdkError};
+use crate::error::{Operation, Refusal, SdkError};
 use crate::path::SdkPath;
 use crate::{Sdk, blocking};
 
@@ -80,6 +92,12 @@ pub struct AdblockStatus {
     pub last_sync: Option<String>,
     /// The hosts file that enable and disable edit.
     pub hosts_file: SdkPath,
+    /// The data directory is not trusted for this user: the configured
+    /// lists are shown as its configuration names them, none is read or
+    /// counted (`cached` is false, `total_rules` 0), and nothing in it is
+    /// used or changed. Show the client's notice for an untrusted data
+    /// directory.
+    pub untrusted_data_dir: bool,
 }
 
 /// Result of [`Sdk::adblock_enable`].
@@ -192,33 +210,112 @@ fn parse_log_tail(tail: &[u8], partial_start: bool, limit: usize) -> Vec<Adblock
         .collect()
 }
 
-fn read_log_tail(path: &Path, limit: usize) -> Result<Vec<AdblockLogEntry>, SdkError> {
-    let io = |context: &str, e: std::io::Error| SdkError::io(context, e, Operation::ReadDataDir, Some(path));
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Ok(Vec::new()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io("inspect the adblock log", e)),
-    }
-    let mut file = std::fs::File::open(path).map_err(|e| io("open the adblock log", e))?;
-    let len = file.metadata().map_err(|e| io("inspect the adblock log", e))?.len();
+/// The block log of the data directory `trust` judged, newest first: in a
+/// trusted directory a link or another file type at its name gives an
+/// empty list; in one that is not trusted it is opened as
+/// [`DataDirTrust::open_file`] opens it. Only the last [`LOG_TAIL_BYTES`]
+/// are read either way.
+fn read_log_tail(trust: &DataDirTrust, limit: usize) -> Result<Vec<AdblockLogEntry>, SdkError> {
+    let Some(work) = trust.work_dir() else {
+        return Ok(Vec::new());
+    };
+    let path = work.join(LOG_FILE);
+    let io = |context: &str, e: std::io::Error| SdkError::io(context, e, Operation::ReadDataDir, Some(&path));
+    let file = if trust.is_trusted() {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io("inspect the adblock log", e)),
+        }
+        std::fs::File::open(&path).map_err(|e| io("open the adblock log", e))?
+    } else {
+        match trust.open_file(LOG_FILE).map_err(|e| io("open the adblock log", e))? {
+            Some(file) => file,
+            None => return Ok(Vec::new()),
+        }
+    };
+    tail_entries(file, limit).map_err(|e| io("read the adblock log", e))
+}
+
+/// The entries in the last [`LOG_TAIL_BYTES`] of `file`, newest first.
+fn tail_entries(mut file: std::fs::File, limit: usize) -> std::io::Result<Vec<AdblockLogEntry>> {
+    let len = file.metadata()?.len();
     let start = len.saturating_sub(LOG_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))
-        .map_err(|e| io("read the adblock log", e))?;
+    file.seek(SeekFrom::Start(start))?;
     let mut tail = Vec::new();
-    file.take(LOG_TAIL_BYTES)
-        .read_to_end(&mut tail)
-        .map_err(|e| io("read the adblock log", e))?;
+    file.take(LOG_TAIL_BYTES).read_to_end(&mut tail)?;
     Ok(parse_log_tail(&tail, start > 0, limit))
+}
+
+/// The block log, relative to the data directory.
+const LOG_FILE: &str = "adblock/blocked_log.jsonl";
+
+/// The adblock directory of the data directory `trust` judged, for a call
+/// that writes into it, downloads what it names, changes the hosts file
+/// from it or acts on its lists; [`Refusal::DataDirNotTrusted`] when the
+/// data directory is not trusted.
+fn trusted_adblock_dir(trust: &DataDirTrust) -> Result<std::path::PathBuf, SdkError> {
+    trust
+        .trusted_dir()
+        .map(|dir| dir.join("adblock"))
+        .ok_or_else(|| SdkError::Refused {
+            reason: Refusal::DataDirNotTrusted,
+            path: Some(SdkPath::from(trust.given())),
+            detail: None,
+        })
+}
+
+/// [`Sdk::adblock_status`] of a data directory that is not trusted: its
+/// configuration (the defaults when it is missing, unreadable, a link or
+/// corrupt) and flag, each read as [`DataDirTrust::open_file`] opens it;
+/// no list is read.
+fn untrusted_status(trust: &DataDirTrust, hosts_file: SdkPath) -> AdblockStatus {
+    let config = trust
+        .read_file("adblock/adblock_config.json")
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<adblock_filter::AdblockConfig>(&text).ok())
+        .unwrap_or_default();
+    let last_sync = trust.open_file("adblock/last_sync").ok().flatten().and_then(|file| {
+        let mut buf = Vec::new();
+        file.take(256).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).trim().to_string())
+    });
+    AdblockStatus {
+        enabled: trust.open_file("adblock/enabled").is_ok_and(|flag| flag.is_some()),
+        lists: config
+            .sources
+            .into_iter()
+            .map(|source| FilterList {
+                category: AdblockCategory::from(&source.category),
+                name: source.name,
+                url: source.url,
+                enabled: source.enabled,
+                cached: false,
+            })
+            .collect(),
+        total_rules: 0,
+        last_sync,
+        hosts_file,
+        untrusted_data_dir: true,
+    }
 }
 
 impl Sdk {
     /// State of the adblock feature. Reads only the local cache: no network
-    /// access, nothing is created on disk.
+    /// access, nothing is created on disk. For a data directory that is not
+    /// trusted, only its configuration and flag are read, without following
+    /// a link, and [`AdblockStatus::untrusted_data_dir`] is set.
     pub async fn adblock_status(&self) -> Result<AdblockStatus, SdkError> {
-        let dir = self.inner.paths.adblock.as_path().to_path_buf();
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
         let hosts_file = SdkPath::from(self.inner.hosts_file.clone());
         blocking(move || {
+            let trust = DataDirTrust::assess(&data_dir);
+            let Some(work) = trust.trusted_dir() else {
+                return Ok(untrusted_status(&trust, hosts_file));
+            };
+            let dir = work.join("adblock");
             let overview = adblock_filter::cached_overview(&dir)
                 .map_err(|e| engine_error("read the adblock cache", &e, Operation::ReadDataDir, &dir))?;
             let lists = overview
@@ -238,6 +335,7 @@ impl Sdk {
                 total_rules: overview.total_rules as u64,
                 last_sync: overview.last_sync,
                 hosts_file,
+                untrusted_data_dir: false,
             })
         })
         .await
@@ -246,16 +344,19 @@ impl Sdk {
     /// Download stale lists, then write the blocked domains to the hosts
     /// file and record the `enabled` flag.
     ///
-    /// Needs write access to the hosts file: without it the call returns
-    /// [`SdkError::PermissionDenied`] before any download or change, and the
-    /// flag is written only after the hosts file. A symbolic link or a
-    /// non-regular file at the hosts path is refused. Calling it twice gives
-    /// the same file as calling it once.
+    /// Refused with [`Refusal::DataDirNotTrusted`] before anything else for
+    /// a data directory that is not trusted: its lists could have been
+    /// planted by another user. Needs write access to the hosts file:
+    /// without it the call returns [`SdkError::PermissionDenied`] before any
+    /// download or change, and the flag is written only after the hosts
+    /// file. A symbolic link or a non-regular file at the hosts path is
+    /// refused. Calling it twice gives the same file as calling it once.
     pub async fn adblock_enable(&self) -> Result<AdblockEnableReport, SdkError> {
-        let dir = self.inner.paths.adblock.as_path().to_path_buf();
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
         let hosts_file = self.inner.hosts_file.clone();
         let _guard = self.inner.adblock_lock.lock().await;
         blocking(move || {
+            let dir = trusted_adblock_dir(&DataDirTrust::assess(&data_dir))?;
             hosts::ensure_writable(&hosts_file)?;
             std::fs::create_dir_all(&dir)
                 .map_err(|e| SdkError::io("create the adblock directory", e, Operation::WriteDataDir, Some(&dir)))?;
@@ -293,12 +394,14 @@ impl Sdk {
     /// Remove every line the product wrote from the hosts file and clear the
     /// `enabled` flag. Every other line stays byte for byte as it was.
     ///
-    /// Same privilege and symbolic-link rules as [`Sdk::adblock_enable`].
+    /// Same trust, privilege and symbolic-link rules as
+    /// [`Sdk::adblock_enable`].
     pub async fn adblock_disable(&self) -> Result<(), SdkError> {
-        let dir = self.inner.paths.adblock.as_path().to_path_buf();
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
         let hosts_file = self.inner.hosts_file.clone();
         let _guard = self.inner.adblock_lock.lock().await;
         blocking(move || {
+            let dir = trusted_adblock_dir(&DataDirTrust::assess(&data_dir))?;
             hosts::ensure_writable(&hosts_file)?;
             hosts::apply(&hosts_file, hosts::remove_block)?;
             let flag = dir.join("enabled");
@@ -319,10 +422,13 @@ impl Sdk {
     /// Download every enabled list again (network). Fails with
     /// [`SdkError::Network`] when no list could be downloaded. Does not
     /// touch the hosts file; call [`Sdk::adblock_enable`] to apply new lists.
+    /// Refused with [`Refusal::DataDirNotTrusted`] for a data directory that
+    /// is not trusted: its configuration names what is downloaded.
     pub async fn adblock_sync(&self) -> Result<AdblockSyncReport, SdkError> {
-        let dir = self.inner.paths.adblock.as_path().to_path_buf();
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
         let _guard = self.inner.adblock_lock.lock().await;
         blocking(move || {
+            let dir = trusted_adblock_dir(&DataDirTrust::assess(&data_dir))?;
             let mut manager = AdblockFilterManager::load_cached(&dir)
                 .map_err(|e| engine_error("read the adblock cache", &e, Operation::ReadDataDir, &dir))?;
             let wanted = manager.config().sources.iter().filter(|s| s.enabled).count();
@@ -346,7 +452,10 @@ impl Sdk {
     /// Check a URL or bare domain against the cached lists (no network).
     ///
     /// The input is 1 to 2 048 bytes without whitespace or control
-    /// characters; a bare domain is checked as `https://<domain>/`.
+    /// characters; a bare domain is checked as `https://<domain>/`. Refused
+    /// with [`Refusal::DataDirNotTrusted`] for a data directory that is not
+    /// trusted: a verdict from lists another user could have planted means
+    /// nothing.
     pub async fn adblock_check(&self, url_or_domain: &str) -> Result<AdblockVerdict, SdkError> {
         check_input(url_or_domain)?;
         let url = if url_or_domain.contains("://") {
@@ -354,8 +463,9 @@ impl Sdk {
         } else {
             format!("https://{url_or_domain}/")
         };
-        let dir = self.inner.paths.adblock.as_path().to_path_buf();
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
         blocking(move || {
+            let dir = trusted_adblock_dir(&DataDirTrust::assess(&data_dir))?;
             let manager = AdblockFilterManager::load_cached(&dir)
                 .map_err(|e| engine_error("read the adblock cache", &e, Operation::ReadDataDir, &dir))?;
             let result = manager.check_url(&url, &url, "document");
@@ -371,13 +481,17 @@ impl Sdk {
 
     /// The newest entries of the block log, newest first, at most `limit`
     /// (capped at 1 000). Reads at most the last 1 MiB of the log and skips
-    /// malformed lines. A missing log gives an empty list.
+    /// malformed lines. A missing log gives an empty list. In a data
+    /// directory that is not trusted the log is opened without following a
+    /// link (an error for a link or another file type); the entries are
+    /// then text another user could have written, and the client shows its
+    /// notice for an untrusted data directory.
     pub async fn adblock_log(&self, limit: u32) -> Result<Vec<AdblockLogEntry>, SdkError> {
-        let path = self.inner.paths.adblock.as_path().join("blocked_log.jsonl");
+        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
         let limit = limit.min(LOG_MAX_ENTRIES) as usize;
         if limit == 0 {
             return Ok(Vec::new());
         }
-        blocking(move || read_log_tail(&path, limit)).await
+        blocking(move || read_log_tail(&DataDirTrust::assess(&data_dir), limit)).await
     }
 }

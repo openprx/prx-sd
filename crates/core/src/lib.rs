@@ -41,7 +41,7 @@ pub mod yara_levels;
 
 // Re-export the primary public API at the crate root for convenience.
 pub use config::ScanConfig;
-pub use datadir::{DataDirTrust, UntrustedReason, untrusted_data_dir_message};
+pub use datadir::{DataDirTrust, UNTRUSTED_READ_CAP, UntrustedReason, untrusted_data_dir_message};
 pub use engine::ScanEngine;
 pub use exclusions::{ExclusionOffReason, ExclusionState};
 pub use magic::{FileType, detect_magic};
