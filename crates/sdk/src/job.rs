@@ -38,6 +38,8 @@ pub enum JobKind {
     SignatureUpdate,
     AdblockSync,
     SessionMonitor,
+    /// [`crate::Sdk::start_quarantine_migration`] (P010 C2-F).
+    QuarantineMigration,
 }
 
 impl fmt::Display for JobKind {
@@ -47,6 +49,7 @@ impl fmt::Display for JobKind {
             Self::SignatureUpdate => "signature update",
             Self::AdblockSync => "adblock sync",
             Self::SessionMonitor => "session monitor",
+            Self::QuarantineMigration => "quarantine migration",
         })
     }
 }

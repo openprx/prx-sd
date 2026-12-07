@@ -593,7 +593,11 @@ fn quarantine_stats_read_without_the_bound_fields() {
     let stats: prx_sd_sdk::QuarantineStats =
         serde_json::from_str(r#"{"count": 2, "total_size": 10, "orphaned_files": 0}"#).unwrap();
     assert_eq!((stats.count, stats.truncated, stats.skipped), (2, false, 0));
+    // P010 C2-F: the legacy and damaged counts default too.
+    assert_eq!((stats.legacy_entries, stats.damaged_entries), (0, 0));
     let back = serde_json::to_value(stats).unwrap();
+    assert_eq!(back.get("legacy_entries"), Some(&serde_json::json!(0)), "{back}");
+    assert_eq!(back.get("damaged_entries"), Some(&serde_json::json!(0)), "{back}");
     assert_eq!(back.get("truncated"), Some(&serde_json::json!(false)), "{back}");
     assert_eq!(back.get("skipped"), Some(&serde_json::json!(0)), "{back}");
 }

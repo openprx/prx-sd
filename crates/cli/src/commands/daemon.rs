@@ -1,6 +1,7 @@
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -408,6 +409,113 @@ fn quarantine_and_audit(
     }
 }
 
+/// How the background vault migration of the service ended, for its log
+/// line (P010 C2-F).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MigrationLog {
+    /// The run looked at every entry (or was cancelled at shutdown).
+    Finished {
+        migrated: usize,
+        kept: usize,
+        cancelled: bool,
+    },
+    /// The vault lock is unavailable on the vault's file system: a
+    /// background run does not migrate without it.
+    LockUnavailable,
+    /// The service does not own the vault: only its owner migrates it.
+    NotOwner(String),
+    /// The run failed before or between entries.
+    Failed(String),
+}
+
+impl MigrationLog {
+    fn of(result: &Result<prx_sd_quarantine::MigrateReport>) -> Self {
+        match result {
+            Ok(report) if report.lock_unavailable => Self::LockUnavailable,
+            Ok(report) => Self::Finished {
+                migrated: report.migrated(),
+                kept: report.kept(),
+                cancelled: report.cancelled,
+            },
+            Err(e) if e.downcast_ref::<prx_sd_quarantine::MigrateDenied>().is_some() => {
+                Self::NotOwner(format!("{e:#}"))
+            }
+            Err(e) => Self::Failed(format!("{e:#}")),
+        }
+    }
+
+    fn emit(&self, vault_dir: &Path) {
+        match self {
+            Self::Finished {
+                migrated,
+                kept,
+                cancelled,
+            } => tracing::info!(
+                vault = ?vault_dir,
+                migrated,
+                kept,
+                cancelled,
+                "background quarantine vault migration finished"
+            ),
+            Self::LockUnavailable => tracing::warn!(
+                vault = ?vault_dir,
+                "background quarantine vault migration not run: the vault's file system offers no lock; run `sd quarantine migrate`"
+            ),
+            Self::NotOwner(text) => {
+                tracing::info!(vault = ?vault_dir, "background quarantine vault migration skipped: {text}")
+            }
+            Self::Failed(text) => {
+                tracing::error!(vault = ?vault_dir, "background quarantine vault migration failed: {text}")
+            }
+        }
+    }
+}
+
+/// Reseal the entries of earlier versions in the vault at `vault_dir` as a
+/// background run ([`prx_sd_quarantine::MigrateOptions::background`]): one
+/// entry at a time under the vault lock, not at all without a lock, and
+/// only when this process owns the vault. Each entry is logged; `cancel`
+/// ends the run between two entries. Blocking: run it off the event loop.
+fn background_vault_migration(vault_dir: &Path, cancel: &AtomicBool) -> MigrationLog {
+    let result = prx_sd_quarantine::Quarantine::new(vault_dir.to_path_buf())
+        .context("failed to open quarantine vault")
+        .and_then(|vault| {
+            vault.migrate_observed(prx_sd_quarantine::MigrateOptions::background(), cancel, &mut |p| {
+                tracing::info!(
+                    id = %p.id,
+                    done = p.done,
+                    total = p.total,
+                    outcome = ?p.outcome,
+                    "background quarantine vault migration"
+                );
+            })
+        });
+    let log = MigrationLog::of(&result);
+    log.emit(vault_dir);
+    log
+}
+
+/// Sets the flag when dropped: ends the background migration when the
+/// service's run ends.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Start the background vault migration of the trusted data directory's
+/// vault on a blocking thread; none without a trusted data directory. The
+/// returned guard cancels it when dropped.
+fn spawn_vault_migration(trust: &DataDirTrust) -> Option<CancelOnDrop> {
+    let vault_dir = trust.trusted_dir()?.join("quarantine");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    tokio::task::spawn_blocking(move || background_vault_migration(&vault_dir, &flag));
+    Some(CancelOnDrop(cancel))
+}
+
 pub async fn run(
     data_dir: &Path,
     paths: Vec<PathBuf>,
@@ -520,6 +628,12 @@ pub async fn run(
     })?;
     let shutdown = super::realtime::shutdown_signal();
     tokio::pin!(shutdown);
+
+    // 3b. Background migration of vault entries of earlier versions (P010
+    // C2-F), now that the service is up: under the vault lock, skipped
+    // without one or when the vault is not this process's; ended at
+    // shutdown.
+    let _migration = spawn_vault_migration(&trust);
 
     // 4. Spawn signature update task.
     let update_trust = Arc::clone(&trust);
@@ -910,6 +1024,100 @@ mod tests {
     /// The PID file lies in the directory the trust decision judged, not
     /// below the given path, and there is none for an untrusted data
     /// directory (P008 batch 2b, audit M1).
+    /// A copy of the v1 vault fixture of `prx-sd-quarantine` (written before
+    /// P010 C2: the EICAR test file and an inert text file) at `vault`.
+    #[cfg(unix)]
+    fn plant_v1_vault(vault: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../quarantine/tests/fixtures/vault-v1");
+        let private =
+            |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::create_dir_all(vault.join("meta")).unwrap();
+        private(vault, 0o700);
+        private(&vault.join("meta"), 0o700);
+        std::fs::copy(fixture.join("key.bin"), vault.join(".key")).unwrap();
+        private(&vault.join(".key"), 0o600);
+        for id in [
+            "ba72f6a4-cf2d-4a24-883f-774944d16c38",
+            "c8a03a22-9971-4cba-883e-f2bed91cfedc",
+        ] {
+            for name in [format!("{id}.enc"), format!("meta/{id}.json")] {
+                std::fs::copy(fixture.join(&name), vault.join(&name)).unwrap();
+                private(&vault.join(&name), 0o600);
+            }
+        }
+    }
+
+    /// The service's background run reseals the entries of a vault written
+    /// before P010 C2 (C2-F).
+    #[cfg(unix)]
+    #[test]
+    fn background_vault_migration_reseals_an_earlier_vault() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().canonicalize().unwrap().join("quarantine");
+        plant_v1_vault(&vault);
+        let log = background_vault_migration(&vault, &AtomicBool::new(false));
+        assert_eq!(
+            log,
+            MigrationLog::Finished {
+                migrated: 2,
+                kept: 0,
+                cancelled: false
+            }
+        );
+        let stats = prx_sd_quarantine::Quarantine::new(vault).unwrap().stats().unwrap();
+        assert_eq!((stats.count, stats.legacy_entries), (2, 0));
+    }
+
+    /// A cancelled run (the service stopping) migrates nothing more.
+    #[cfg(unix)]
+    #[test]
+    fn background_vault_migration_ends_when_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().canonicalize().unwrap().join("quarantine");
+        plant_v1_vault(&vault);
+        let log = background_vault_migration(&vault, &AtomicBool::new(true));
+        assert_eq!(
+            log,
+            MigrationLog::Finished {
+                migrated: 0,
+                kept: 0,
+                cancelled: true
+            }
+        );
+        let stats = prx_sd_quarantine::Quarantine::new(vault).unwrap().stats().unwrap();
+        assert_eq!(stats.legacy_entries, 2);
+    }
+
+    /// The service logs a vault it does not own as skipped, a background
+    /// run without a lock as not run, and other failures as errors.
+    #[test]
+    fn migration_log_classifies_owner_lock_and_failure() {
+        let denied: Result<prx_sd_quarantine::MigrateReport> =
+            Err(anyhow::Error::new(prx_sd_quarantine::MigrateDenied::NotOwner {
+                path: PathBuf::from("/home/u/.prx-sd/quarantine"),
+                owner: 1000,
+                euid: 0,
+            }));
+        assert!(
+            matches!(MigrationLog::of(&denied), MigrationLog::NotOwner(text) if text.contains("only the vault's owner (uid 1000)"))
+        );
+        let mut no_lock = prx_sd_quarantine::MigrateReport::default();
+        no_lock.lock_unavailable = true;
+        assert_eq!(MigrationLog::of(&Ok(no_lock)), MigrationLog::LockUnavailable);
+        let failed: Result<prx_sd_quarantine::MigrateReport> = Err(anyhow::anyhow!("failed to list vault"));
+        assert!(matches!(MigrationLog::of(&failed), MigrationLog::Failed(text) if text == "failed to list vault"));
+    }
+
+    /// The guard ends the background run when the service's run ends.
+    #[test]
+    fn cancel_on_drop_sets_the_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        drop(CancelOnDrop(Arc::clone(&flag)));
+        assert!(flag.load(Ordering::SeqCst));
+    }
+
     #[cfg(unix)]
     #[test]
     fn pid_file_only_in_the_judged_trusted_directory() {

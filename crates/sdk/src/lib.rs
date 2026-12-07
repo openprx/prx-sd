@@ -23,6 +23,7 @@ mod settings;
 mod status;
 mod test_pause;
 mod update;
+mod vault_migration;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,6 +55,9 @@ pub use status::{
 };
 pub use test_pause::pause_point;
 pub use update::{InstallStage, SignatureSource, UpdateEvent, UpdateJob, UpdateLimits, UpdateOutcome, UpdateRequest};
+pub use vault_migration::{
+    MigrationEvent, MigrationJob, MigrationKeptReason, MigrationOutcome, MigrationRequest, MigrationSummary,
+};
 
 /// Options for [`Sdk::open`]; build with [`SdkOptions::new`], or field by
 /// field over [`SdkOptions::default`]. Non-exhaustive because later batches
