@@ -4761,6 +4761,7 @@ dependencies = [
  "goblin",
  "md-5 0.10.6",
  "serde",
+ "serde_json",
  "tar",
  "tracing",
  "zip",

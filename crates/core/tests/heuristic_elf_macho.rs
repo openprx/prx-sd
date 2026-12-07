@@ -74,6 +74,7 @@ fn make_macho(sections: Vec<SectionInfo>, imports: Vec<String>) -> ParsedFile {
         imports,
         truncated: false,
         entropy_skipped: vec![],
+        slices: vec![],
     })
 }
 
@@ -196,6 +197,12 @@ fn analyze_minimal_macho() {
         ThreatLevel::Clean,
         "minimal MachO should be Clean, got score {} with findings: {:?}",
         result.score,
+        result.findings
+    );
+    // No segments, so no "no dylib command" finding (P010 Mach-O scoring amendment, H16).
+    assert!(
+        !result.findings.contains(&Finding::NoImports),
+        "header-only MachO must not report NoImports: {:?}",
         result.findings
     );
 }

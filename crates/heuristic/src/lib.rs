@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, trace};
 
 use prx_sd_parsers::ParsedFile;
+use prx_sd_parsers::pe::SectionInfo;
 
 use crate::entropy::shannon_entropy;
 use crate::packer::{check_entry_point_anomaly, detect_packer};
@@ -186,6 +187,19 @@ pub struct HeuristicResult {
     /// Individual findings that contributed to the score.
     pub findings: Vec<Finding>,
 }
+
+// ─── Mach-O scoring policy ───────────────────────────────────────────────────
+
+/// A Mach-O section with entropy at or above this value is packed-grade. It sits 0.25
+/// above the highest legitimate code section measured on macOS (SIMD-heavy codecs reach
+/// 7.25) and below the entropy of random data of any size above 512 bytes.
+const MACHO_PACKED_ENTROPY: f64 = 7.5;
+/// A packed-grade section must also be larger than this many bytes.
+const MACHO_PACKED_MIN_SIZE: u64 = 512;
+/// Sections below this entropy (zero fill, padding, ranges the parser could not read and
+/// reports as 0.0) are left out of the bytes a packed-grade section is measured against,
+/// so padding cannot dilute a packed slice.
+const MACHO_PADDING_ENTROPY: f64 = 1.0;
 
 // ─── Engine ──────────────────────────────────────────────────────────────────
 
@@ -586,29 +600,7 @@ impl HeuristicEngine {
             findings.push(Finding::StructureTruncated("Mach-O".to_string()));
         }
 
-        // High-entropy Mach-O sections, one finding per section name. A fat binary lists
-        // the same section once per architecture (x86_64 and arm64 each have their own
-        // `__TEXT,__const`); counting each copy would score a universal binary N times a
-        // thin one, so the copies collapse into one finding with the highest entropy.
-        // Sections whose entropy the parser skipped (budget exhausted) carry no entropy
-        // value and are left out.
-        let skipped: std::collections::HashSet<usize> = macho.entropy_skipped.iter().copied().collect();
-        let mut packed: Vec<(&str, f64)> = Vec::new();
-        for (index, section) in macho.sections.iter().enumerate() {
-            if skipped.contains(&index) || section.entropy <= 7.0 || section.raw_size <= 512 {
-                continue;
-            }
-            match packed.iter_mut().find(|(name, _)| *name == section.name) {
-                Some((_, entropy)) => *entropy = entropy.max(section.entropy),
-                None => packed.push((section.name.as_str(), section.entropy)),
-            }
-        }
-        for (name, entropy) in packed {
-            findings.push(Finding::PackedSection {
-                name: name.to_string(),
-                entropy,
-            });
-        }
+        Self::analyze_macho_structure(macho, findings);
 
         // Suspicious macOS-specific strings
         let suspicious_patterns: &[&[u8]] = &[
@@ -643,6 +635,105 @@ impl HeuristicEngine {
                 matched.push(entry);
                 findings.push(Finding::SuspiciousApi(imp.clone()));
             }
+        }
+    }
+
+    /// Mach-O packed-section and structural checks (P010 Mach-O scoring amendment, MS-1
+    /// to MS-4).
+    ///
+    /// Section entropy is corroborating evidence, not a verdict per section: legitimate
+    /// code reaches 7.25 and small high-entropy data (images, constant tables) sits in
+    /// ordinary binaries, while a packer or an encrypted payload is the bulk of its image.
+    /// So a packed-grade section ([`MACHO_PACKED_ENTROPY`], [`MACHO_PACKED_MIN_SIZE`])
+    /// scores only when packed-grade bytes make up at least half of its slice's measured
+    /// section bytes, or when the slice carries a structural packer indicator (a W+X
+    /// segment outside `MH_OBJECT`; an `MH_EXECUTE` with a thread command, or with segments
+    /// and no dylib command). At most one `PackedSection` is reported per file, the
+    /// highest-entropy qualifying section over all slices. Sections whose entropy the
+    /// parser skipped carry no value and are left out.
+    fn analyze_macho_structure(macho: &prx_sd_parsers::macho::MachOInfo, findings: &mut Vec<Finding>) {
+        use prx_sd_parsers::macho::MachOSlice;
+
+        let skipped: std::collections::HashSet<usize> = macho.entropy_skipped.iter().copied().collect();
+        // Hand-built values and data serialised before `slices` existed: all sections are
+        // one slice with the file's type and no structural facts.
+        let whole;
+        let slices: &[MachOSlice] = if macho.slices.is_empty() {
+            whole = [MachOSlice {
+                cpu_type: macho.cpu_type.clone(),
+                file_type: macho.file_type.clone(),
+                first_section: 0,
+                section_count: macho.sections.len(),
+                ..MachOSlice::default()
+            }];
+            &whole
+        } else {
+            &macho.slices
+        };
+
+        let mut best: Option<&SectionInfo> = None;
+        let mut writable_code = false;
+        let mut no_imports = false;
+        for slice in slices {
+            let wx = slice.has_wx_segment && slice.file_type != "object";
+            let bare_execute = slice.file_type == "execute" && slice.segment_count > 0 && slice.dylib_count == 0;
+            writable_code |= wx;
+            no_imports |= bare_execute;
+
+            let mut measured: u64 = 0;
+            let mut packed_bytes: u64 = 0;
+            let mut slice_best: Option<&SectionInfo> = None;
+            let end = slice.first_section.saturating_add(slice.section_count);
+            for (_, section) in macho
+                .sections
+                .iter()
+                .enumerate()
+                .take(end)
+                .skip(slice.first_section)
+                .filter(|(index, _)| !skipped.contains(index))
+            {
+                if section.entropy >= MACHO_PADDING_ENTROPY {
+                    measured = measured.saturating_add(section.raw_size);
+                }
+                if section.entropy >= MACHO_PACKED_ENTROPY && section.raw_size > MACHO_PACKED_MIN_SIZE {
+                    packed_bytes = packed_bytes.saturating_add(section.raw_size);
+                    if slice_best.is_none_or(|b| section.entropy > b.entropy) {
+                        slice_best = Some(section);
+                    }
+                }
+            }
+            let Some(candidate) = slice_best else {
+                continue;
+            };
+            let dominant = packed_bytes.saturating_mul(2) >= measured;
+            let structural = wx || (slice.file_type == "execute" && (slice.has_thread_command || bare_execute));
+            if dominant || structural {
+                if best.is_none_or(|b| candidate.entropy > b.entropy) {
+                    best = Some(candidate);
+                }
+            } else {
+                debug!(
+                    section = %candidate.name,
+                    entropy = candidate.entropy,
+                    packed_bytes,
+                    measured,
+                    cpu_type = %slice.cpu_type,
+                    "packed-grade Mach-O section in a slice it does not dominate; not scored"
+                );
+            }
+        }
+
+        if let Some(section) = best {
+            findings.push(Finding::PackedSection {
+                name: section.name.clone(),
+                entropy: section.entropy,
+            });
+        }
+        if writable_code {
+            findings.push(Finding::WritableCodeSection);
+        }
+        if no_imports {
+            findings.push(Finding::NoImports);
         }
     }
 
@@ -1021,6 +1112,7 @@ mod tests {
             imports: vec!["_printf".to_string()],
             truncated,
             entropy_skipped,
+            slices: vec![],
         })
     }
 
@@ -1190,6 +1282,7 @@ mod tests {
                 imports: imports.iter().map(|s| (*s).to_string()).collect(),
                 truncated: false,
                 entropy_skipped: vec![],
+                slices: vec![],
             })
         };
         let api_findings = |parsed: &ParsedFile| {
@@ -1265,5 +1358,604 @@ mod tests {
             "{:?}",
             result.findings
         );
+    }
+
+    // ── Round 4: Mach-O scoring amendment (MS-1 to MS-4) ──
+
+    use prx_sd_parsers::macho::{MachOInfo, MachOSlice};
+
+    fn sec(name: &str, raw_size: u64, entropy: f64) -> SectionInfo {
+        SectionInfo {
+            name: name.to_string(),
+            virtual_size: raw_size,
+            raw_size,
+            entropy,
+            characteristics: 0,
+        }
+    }
+
+    /// Load-command facts of one hand-built slice.
+    #[derive(Clone, Copy)]
+    struct Facts {
+        segments: usize,
+        dylibs: usize,
+        thread: bool,
+        wx: bool,
+    }
+
+    /// An ordinary linked image: segments, libSystem, no thread command, no W+X.
+    const LINKED: Facts = Facts {
+        segments: 3,
+        dylibs: 1,
+        thread: false,
+        wx: false,
+    };
+
+    fn slice_of(file_type: &str, first: usize, count: usize, facts: Facts) -> MachOSlice {
+        MachOSlice {
+            cpu_type: "arm64".to_string(),
+            file_type: file_type.to_string(),
+            first_section: first,
+            section_count: count,
+            segment_count: facts.segments,
+            dylib_count: facts.dylibs,
+            has_thread_command: facts.thread,
+            has_wx_segment: facts.wx,
+        }
+    }
+
+    /// A thin Mach-O value with one slice holding `sections`.
+    fn thin_info(file_type: &str, sections: Vec<SectionInfo>, facts: Facts, imports: &[&str]) -> ParsedFile {
+        let slices = vec![slice_of(file_type, 0, sections.len(), facts)];
+        ParsedFile::MachO(MachOInfo {
+            is_64bit: true,
+            cpu_type: "arm64".to_string(),
+            file_type: file_type.to_string(),
+            sections,
+            imports: imports.iter().map(|s| (*s).to_string()).collect(),
+            truncated: false,
+            entropy_skipped: vec![],
+            slices,
+        })
+    }
+
+    /// Low-entropy file bytes (no `HighEntropy` finding) carrying `strings`.
+    fn plain_bytes(strings: &[&str]) -> Vec<u8> {
+        let mut b = vec![0u8; 4096];
+        for s in strings {
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        }
+        b
+    }
+
+    fn analyze_parsed(data: &[u8], parsed: &ParsedFile) -> HeuristicResult {
+        HeuristicEngine::new().analyze(data, parsed)
+    }
+
+    fn has_packed(result: &HeuristicResult) -> bool {
+        packed_count(result) > 0
+    }
+
+    /// H1 (`screencapture`): six small random image sections, 3.5 % of a slice with
+    /// 500 KiB of ordinary code, plus the `screencapture` string.
+    #[test]
+    fn macho_small_image_sections_in_a_code_slice_score_nothing() {
+        let mut sections = vec![sec("__TEXT,__text", 500 * 1024, 6.2)];
+        for (i, size) in [1024u64, 1536, 2048, 2560, 3072, 4096].into_iter().enumerate() {
+            sections.push(sec(&format!("_TEXT,{i}.png"), size, 7.95));
+        }
+        let parsed = thin_info("execute", sections, LINKED, &["_CGImageCreate"]);
+        let result = analyze_parsed(&plain_bytes(&["screencapture"]), &parsed);
+        assert!(!has_packed(&result), "{:?}", result.findings);
+        assert!(result.score < 30, "score {} {:?}", result.score, result.findings);
+    }
+
+    /// H2 (Sparkle `Autoupdate`): a 2 KiB constant table at 7.9 (0.8 % of the slice),
+    /// `NSTask` and the quarantine string: 40, Suspicious.
+    #[test]
+    fn macho_sparkle_autoupdate_profile_is_suspicious_not_malicious() {
+        let sections = vec![
+            sec("__TEXT,__text", 200 * 1024, 6.1),
+            sec("__TEXT,__const", 2048, 7.9),
+            sec("__DATA,__data", 48 * 1024, 3.0),
+        ];
+        let parsed = thin_info("execute", sections, LINKED, &["_OBJC_CLASS_$_NSTask"]);
+        let result = analyze_parsed(&plain_bytes(&["com.apple.quarantine"]), &parsed);
+        assert!(!has_packed(&result), "{:?}", result.findings);
+        assert_eq!(result.score, 40, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Suspicious);
+    }
+
+    /// H3 (`BKAgentService`): 445 KiB of code at 7.01 and 14 KiB at 7.75, `dlopen` and
+    /// `IOServiceGetMatchingServices`: below Malicious, no packed section.
+    #[test]
+    fn macho_dense_code_with_a_small_packed_table_stays_below_malicious() {
+        let sections = vec![
+            sec("__TEXT,__text", 445 * 1024, 7.01),
+            sec("__TEXT,__const", 14 * 1024, 7.75),
+            sec("__DATA,__data", 4096, 2.5),
+        ];
+        let parsed = thin_info(
+            "execute",
+            sections,
+            LINKED,
+            &["_dlopen", "_IOServiceGetMatchingServices"],
+        );
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert!(!has_packed(&result), "{:?}", result.findings);
+        assert!(result.score < 60, "score {} {:?}", result.score, result.findings);
+    }
+
+    /// H4 (`pingsender`): a 12 KiB table at 7.57, 25 % of the slice, and `dlopen`.
+    #[test]
+    fn macho_quarter_share_packed_section_is_not_scored() {
+        let sections = vec![
+            sec("__TEXT,__text", 30 * 1024, 6.0),
+            sec("__TEXT,__const", 12 * 1024, 7.57),
+            sec("__DATA,__data", 6 * 1024, 3.0),
+        ];
+        let parsed = thin_info("execute", sections, LINKED, &["_dlopen"]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert!(result.score < 30, "score {} {:?}", result.score, result.findings);
+    }
+
+    /// H5 (`VCPRealtimeEncoder`): a code section at 7.04 making 87 % of the slice, and
+    /// `IOServiceGetMatchingService`.
+    #[test]
+    fn macho_dense_code_section_is_not_packed_grade() {
+        let sections = vec![
+            sec("__TEXT,__text", 1536 * 1024, 7.04),
+            sec("__DATA,__data", 230 * 1024, 4.0),
+        ];
+        let parsed = thin_info("execute", sections, LINKED, &["_IOServiceGetMatchingService"]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert!(result.score < 30, "score {} {:?}", result.score, result.findings);
+    }
+
+    /// H6 (accepted residual, MS-7): `NSTask` and `IOServiceGetMatchingService` alone
+    /// score exactly 40.
+    #[test]
+    fn macho_two_listed_imports_score_exactly_forty() {
+        let parsed = thin_info(
+            "execute",
+            vec![sec("__TEXT,__text", 64 * 1024, 6.0)],
+            LINKED,
+            &["_OBJC_CLASS_$_NSTask", "_IOServiceGetMatchingService"],
+        );
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert_eq!(result.score, 40, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Suspicious);
+    }
+
+    // Byte-level fixtures.
+
+    /// Fixed-seed xorshift64 bytes, each masked with `mask` (0xFF: random data at
+    /// entropy close to 8; 0x0F: 16 symbols, entropy close to 4).
+    fn noise(len: usize, seed: u64, mask: u8) -> Vec<u8> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8 & mask
+            })
+            .collect()
+    }
+
+    const CPU_X86_64: u32 = 0x0100_0007;
+    const CPU_ARM64: u32 = 0x0100_000C;
+    const MH_OBJECT: u32 = 1;
+    const MH_EXECUTE: u32 = 2;
+    const MH_DYLIB: u32 = 6;
+
+    struct Seg {
+        name: &'static str,
+        initprot: u32,
+        sections: Vec<(&'static str, Vec<u8>)>,
+    }
+
+    struct Img {
+        cputype: u32,
+        filetype: u32,
+        segments: Vec<Seg>,
+        dylibs: usize,
+        thread: bool,
+        main: bool,
+        imports: Vec<&'static str>,
+    }
+
+    impl Img {
+        fn new(cputype: u32, filetype: u32) -> Self {
+            Self {
+                cputype,
+                filetype,
+                segments: Vec::new(),
+                dylibs: 0,
+                thread: false,
+                main: false,
+                imports: Vec::new(),
+            }
+        }
+
+        fn seg(mut self, name: &'static str, initprot: u32, sections: Vec<(&'static str, Vec<u8>)>) -> Self {
+            self.segments.push(Seg {
+                name,
+                initprot,
+                sections,
+            });
+            self
+        }
+
+        /// A 64-bit little-endian image: header, load commands, then section bytes in
+        /// order, then the symbol table.
+        fn build(&self) -> Vec<u8> {
+            let symtab = !self.imports.is_empty();
+            let seg_sizes: Vec<usize> = self.segments.iter().map(|s| 72 + 80 * s.sections.len()).collect();
+            let sizeofcmds = seg_sizes.iter().sum::<usize>()
+                + 56 * self.dylibs
+                + if self.thread { 184 } else { 0 }
+                + if self.main { 24 } else { 0 }
+                + if symtab { 24 } else { 0 };
+            let ncmds = self.segments.len()
+                + self.dylibs
+                + usize::from(self.thread)
+                + usize::from(self.main)
+                + usize::from(symtab);
+            let data_start = (32 + sizeofcmds + 15) & !15;
+            let mut b = vec![0u8; data_start];
+            put32(&mut b, 0, 0xFEED_FACF);
+            put32(&mut b, 4, self.cputype);
+            put32(&mut b, 12, self.filetype);
+            put32(&mut b, 16, ncmds as u32);
+            put32(&mut b, 20, sizeofcmds as u32);
+            let mut o = 32;
+            for (seg, &size) in self.segments.iter().zip(&seg_sizes) {
+                put32(&mut b, o, 0x19);
+                put32(&mut b, o + 4, size as u32);
+                b[o + 8..o + 8 + seg.name.len()].copy_from_slice(seg.name.as_bytes());
+                put32(&mut b, o + 56, 7);
+                put32(&mut b, o + 60, seg.initprot);
+                put32(&mut b, o + 64, seg.sections.len() as u32);
+                for (i, (name, bytes)) in seg.sections.iter().enumerate() {
+                    let s = o + 72 + 80 * i;
+                    let at = b.len();
+                    b[s..s + name.len()].copy_from_slice(name.as_bytes());
+                    b[s + 16..s + 16 + seg.name.len()].copy_from_slice(seg.name.as_bytes());
+                    b[s + 40..s + 48].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    put32(&mut b, s + 48, at as u32);
+                    b.extend_from_slice(bytes);
+                }
+                o += size;
+            }
+            for _ in 0..self.dylibs {
+                put32(&mut b, o, 0xC);
+                put32(&mut b, o + 4, 56);
+                put32(&mut b, o + 8, 24);
+                b[o + 24..o + 50].copy_from_slice(b"/usr/lib/libSystem.B.dylib");
+                o += 56;
+            }
+            if self.thread {
+                put32(&mut b, o, 0x5);
+                put32(&mut b, o + 4, 184);
+                put32(&mut b, o + 8, 4);
+                put32(&mut b, o + 12, 42);
+                o += 184;
+            }
+            if self.main {
+                put32(&mut b, o, 0x8000_0028);
+                put32(&mut b, o + 4, 24);
+                o += 24;
+            }
+            if symtab {
+                let symoff = b.len();
+                let stroff = symoff + 16 * self.imports.len();
+                let mut strtab = vec![0u8];
+                let mut records = Vec::new();
+                for name in &self.imports {
+                    let mut r = [0u8; 16];
+                    put32(&mut r, 0, strtab.len() as u32);
+                    r[4] = 0x01;
+                    records.extend_from_slice(&r);
+                    strtab.extend_from_slice(name.as_bytes());
+                    strtab.push(0);
+                }
+                put32(&mut b, o, 2);
+                put32(&mut b, o + 4, 24);
+                put32(&mut b, o + 8, symoff as u32);
+                put32(&mut b, o + 12, self.imports.len() as u32);
+                put32(&mut b, o + 16, stroff as u32);
+                put32(&mut b, o + 20, strtab.len() as u32);
+                b.extend_from_slice(&records);
+                b.extend_from_slice(&strtab);
+            }
+            b
+        }
+    }
+
+    fn has_high_entropy(result: &HeuristicResult) -> bool {
+        result.findings.iter().any(|f| matches!(f, Finding::HighEntropy(_)))
+    }
+
+    /// H7: a UPX-style packed executable (thread command, no dylib command, rwx
+    /// `__TEXT`, one 64 KiB random section) is Malicious on structure plus entropy.
+    #[test]
+    fn macho_upx_style_packed_executable_is_malicious() {
+        let mut img = Img::new(CPU_X86_64, MH_EXECUTE).seg("__TEXT", 7, vec![("__text", noise(64 * 1024, 7, 0xFF))]);
+        img.thread = true;
+        let data = img.build();
+        let result = analyze_bytes(&data);
+        assert!(has_high_entropy(&result), "{:?}", result.findings);
+        assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+        assert!(
+            result.findings.contains(&Finding::WritableCodeSection),
+            "{:?}",
+            result.findings
+        );
+        assert!(result.findings.contains(&Finding::NoImports), "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Malicious, "{:?}", result.findings);
+    }
+
+    /// H8: an encrypted payload in an otherwise normal image (`LC_MAIN`, libSystem, r-x
+    /// `__TEXT`), the payload over 60 % of the section bytes, importing `dlopen`.
+    #[test]
+    fn macho_dominant_encrypted_payload_in_a_normal_image_is_malicious() {
+        let mut img = Img::new(CPU_X86_64, MH_EXECUTE)
+            .seg("__TEXT", 5, vec![("__text", noise(16 * 1024, 11, 0x3F))])
+            .seg("__DATA", 3, vec![("__data", noise(40 * 1024, 13, 0xFF))]);
+        img.main = true;
+        img.dylibs = 1;
+        img.imports = vec!["_dlopen"];
+        let data = img.build();
+        let parsed = prx_sd_parsers::macho::parse_macho(&data).expect("synthetic Mach-O");
+        assert_eq!(parsed.slices[0].dylib_count, 1);
+        assert!(!parsed.slices[0].has_wx_segment);
+        let result = analyze_bytes(&data);
+        assert!(has_high_entropy(&result), "{:?}", result.findings);
+        assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+        assert!(!result.findings.contains(&Finding::NoImports), "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Malicious, "{:?}", result.findings);
+    }
+
+    /// H9: a dropper (`NSTask` plus the quarantine string) is Suspicious, and with
+    /// `xattr -d` Malicious.
+    #[test]
+    fn macho_dropper_strings_and_imports_still_score() {
+        let parsed = thin_info(
+            "execute",
+            vec![sec("__TEXT,__text", 64 * 1024, 6.0)],
+            LINKED,
+            &["_OBJC_CLASS_$_NSTask"],
+        );
+        let result = analyze_parsed(&plain_bytes(&["com.apple.quarantine"]), &parsed);
+        assert!(result.score >= 30, "score {} {:?}", result.score, result.findings);
+        let result = analyze_parsed(&plain_bytes(&["com.apple.quarantine", "xattr -d"]), &parsed);
+        assert!(result.score >= 60, "score {} {:?}", result.score, result.findings);
+    }
+
+    /// H10: a large low-entropy `x86_64` slice does not dilute a packed `arm64` slice; the
+    /// share is measured per slice.
+    #[test]
+    fn macho_fat_benign_slice_does_not_dilute_a_packed_slice() {
+        let mut benign = Img::new(CPU_X86_64, MH_DYLIB).seg("__TEXT", 5, vec![("__text", noise(128 * 1024, 17, 0x0F))]);
+        benign.dylibs = 1;
+        let mut packed = Img::new(CPU_ARM64, MH_DYLIB)
+            .seg("__TEXT", 5, vec![("__text", noise(1024, 19, 0x0F))])
+            .seg("__DATA", 3, vec![("__data", noise(16 * 1024, 23, 0xFF))]);
+        packed.dylibs = 1;
+        let (benign, packed) = (benign.build(), packed.build());
+        let data = fat_of(&[&benign, &packed], 0x24000);
+        let parsed = prx_sd_parsers::macho::parse_macho(&data).expect("synthetic fat");
+        assert_eq!(parsed.slices.len(), 2);
+        let result = analyze_bytes(&data);
+        assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+    }
+
+    /// H11: zero padding does not dilute a packed slice: 50 KiB random beside 200 KiB of
+    /// zeros is still dominated.
+    #[test]
+    fn macho_zero_padding_does_not_dilute_a_packed_slice() {
+        let mut img = Img::new(CPU_X86_64, MH_DYLIB).seg(
+            "__DATA",
+            3,
+            vec![("__data", noise(50 * 1024, 29, 0xFF)), ("__pad", vec![0u8; 200 * 1024])],
+        );
+        img.dylibs = 1;
+        let result = analyze_bytes(&img.build());
+        assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+    }
+
+    /// H12: at most one packed section per file, the highest-entropy one.
+    #[test]
+    fn macho_reports_one_packed_section_per_file() {
+        let sections = vec![
+            sec("__DATA,__a", 8192, 7.80),
+            sec("__DATA,__b", 8192, 7.97),
+            sec("__DATA,__c", 8192, 7.90),
+        ];
+        let parsed = thin_info("dylib", sections, LINKED, &[]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        let packed: Vec<&Finding> = result
+            .findings
+            .iter()
+            .filter(|f| matches!(f, Finding::PackedSection { .. }))
+            .collect();
+        assert_eq!(
+            packed,
+            [&Finding::PackedSection {
+                name: "__DATA,__b".to_string(),
+                entropy: 7.97
+            }]
+        );
+    }
+
+    /// H13: a W+X segment makes a packed-grade section count even when it does not
+    /// dominate its slice.
+    #[test]
+    fn macho_structural_indicator_scores_a_non_dominant_packed_section() {
+        let sections = vec![sec("__TEXT,__text", 100 * 1024, 6.0), sec("__DATA,__blob", 8192, 7.9)];
+        let facts = Facts { wx: true, ..LINKED };
+        let parsed = thin_info("dylib", sections.clone(), facts, &[]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+        assert!(result.findings.contains(&Finding::WritableCodeSection));
+
+        let parsed = thin_info("dylib", sections, LINKED, &[]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert_eq!(packed_count(&result), 0, "{:?}", result.findings);
+    }
+
+    /// H13 (thread command): an `MH_EXECUTE` thread command corroborates a non-dominant
+    /// packed-grade section but scores nothing alone.
+    #[test]
+    fn macho_thread_command_corroborates_but_does_not_score_alone() {
+        let sections = vec![sec("__TEXT,__text", 100 * 1024, 6.0), sec("__DATA,__blob", 8192, 7.9)];
+        let facts = Facts { thread: true, ..LINKED };
+        let parsed = thin_info("execute", sections, facts, &[]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+
+        let parsed = thin_info("execute", vec![sec("__TEXT,__text", 100 * 1024, 6.0)], facts, &[]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert_eq!(result.findings, [], "{:?}", result.findings);
+    }
+
+    /// H14: an `MH_OBJECT` with an rwx segment (normal for relocatable objects) gives no
+    /// `WritableCodeSection` (bytes and hand-built).
+    #[test]
+    fn macho_object_rwx_segment_is_not_writable_code() {
+        let img = Img::new(CPU_X86_64, MH_OBJECT).seg("", 7, vec![("__text", noise(4096, 31, 0x0F))]);
+        let result = analyze_bytes(&img.build());
+        assert!(
+            !result.findings.contains(&Finding::WritableCodeSection),
+            "{:?}",
+            result.findings
+        );
+
+        let facts = Facts { wx: true, ..LINKED };
+        let parsed = thin_info("object", vec![], facts, &[]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert!(
+            !result.findings.contains(&Finding::WritableCodeSection),
+            "{:?}",
+            result.findings
+        );
+
+        let parsed = thin_info("dylib", vec![], facts, &[]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert!(
+            result.findings.contains(&Finding::WritableCodeSection),
+            "{:?}",
+            result.findings
+        );
+    }
+
+    /// H15: `MH_DYLIB` and `MH_BUNDLE` with no dylib command give no `NoImports`; an
+    /// `MH_EXECUTE` does.
+    #[test]
+    fn macho_no_imports_only_for_executables() {
+        let facts = Facts { dylibs: 0, ..LINKED };
+        for file_type in ["dylib", "bundle"] {
+            let parsed = thin_info(file_type, vec![], facts, &[]);
+            let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+            assert!(
+                !result.findings.contains(&Finding::NoImports),
+                "{file_type}: {:?}",
+                result.findings
+            );
+        }
+        let parsed = thin_info("execute", vec![], facts, &[]);
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert_eq!(result.findings, [Finding::NoImports]);
+    }
+
+    /// H16: a header-only `MH_EXECUTE` (no load commands, so no segments) gives no
+    /// `NoImports` and stays Clean.
+    #[test]
+    fn macho_header_only_executable_is_clean() {
+        let mut padded = Img::new(CPU_X86_64, MH_EXECUTE).build();
+        padded.resize(4096, 0);
+        let parsed = prx_sd_parsers::macho::parse_macho(&padded).expect("header-only Mach-O");
+        assert_eq!(parsed.slices[0].segment_count, 0);
+        let result = analyze_bytes(&padded);
+        assert!(!result.findings.contains(&Finding::NoImports), "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Clean);
+    }
+
+    fn packed_in(sections: Vec<SectionInfo>) -> bool {
+        let parsed = thin_info("dylib", sections, LINKED, &[]);
+        has_packed(&analyze_parsed(&plain_bytes(&[]), &parsed))
+    }
+
+    /// H17: the boundaries of MS-1 and MS-2.
+    #[test]
+    fn macho_packed_section_boundaries() {
+        // Entropy: 7.5 is packed-grade, 7.49 is not.
+        assert!(packed_in(vec![sec("__DATA,__x", 4096, 7.5)]));
+        assert!(!packed_in(vec![sec("__DATA,__x", 4096, 7.49)]));
+        // Size: above 512 bytes.
+        assert!(packed_in(vec![sec("__DATA,__x", 513, 7.9)]));
+        assert!(!packed_in(vec![sec("__DATA,__x", 512, 7.9)]));
+        // Share: exactly half counts, one measured byte more does not.
+        assert!(packed_in(vec![
+            sec("__DATA,__x", 1000, 7.9),
+            sec("__TEXT,__text", 1000, 5.0)
+        ]));
+        assert!(!packed_in(vec![
+            sec("__DATA,__x", 1000, 7.9),
+            sec("__TEXT,__text", 1001, 5.0)
+        ]));
+        // Padding: below 1.0 bit is out of the denominator, 1.0 is in.
+        assert!(packed_in(vec![
+            sec("__DATA,__x", 1000, 7.9),
+            sec("__DATA,__pad", 1001, 0.99)
+        ]));
+        assert!(!packed_in(vec![
+            sec("__DATA,__x", 1000, 7.9),
+            sec("__DATA,__pad", 1001, 1.0)
+        ]));
+    }
+
+    /// Without `slices` (hand-built or old data) all sections are one slice with no
+    /// structural facts.
+    #[test]
+    fn macho_without_slices_is_one_slice_without_structure() {
+        let parsed = ParsedFile::MachO(MachOInfo {
+            is_64bit: true,
+            cpu_type: "arm64".to_string(),
+            file_type: "execute".to_string(),
+            sections: vec![sec("__TEXT,__text", 100 * 1024, 6.0), sec("__DATA,__blob", 8192, 7.9)],
+            imports: vec![],
+            truncated: false,
+            entropy_skipped: vec![],
+            slices: vec![],
+        });
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert_eq!(result.findings, [], "{:?}", result.findings);
+    }
+
+    /// A packed-grade section in the second slice of a two-slice value counts against
+    /// that slice's bytes only.
+    #[test]
+    fn macho_slice_ranges_select_the_sections_measured() {
+        let sections = vec![
+            sec("__TEXT,__text", 512 * 1024, 6.0),
+            sec("__TEXT,__text", 1024, 6.0),
+            sec("__DATA,__blob", 8192, 7.9),
+        ];
+        let slices = vec![slice_of("dylib", 0, 1, LINKED), slice_of("dylib", 1, 2, LINKED)];
+        let parsed = ParsedFile::MachO(MachOInfo {
+            is_64bit: true,
+            cpu_type: "x86_64".to_string(),
+            file_type: "dylib".to_string(),
+            sections,
+            imports: vec![],
+            truncated: false,
+            entropy_skipped: vec![],
+            slices,
+        });
+        let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+        assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
     }
 }

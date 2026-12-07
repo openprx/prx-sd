@@ -33,6 +33,29 @@ pub struct MachOInfo {
     /// checks must leave them out. Non-empty only when `truncated` is set.
     #[serde(default)]
     pub entropy_skipped: Vec<usize>,
+    /// One entry per architecture read, in fat-table order (one for a thin file). Empty
+    /// only for values built by hand or deserialised from before this field existed.
+    #[serde(default)]
+    pub slices: Vec<MachOSlice>,
+}
+
+/// One architecture of a Mach-O file (one entry for a thin file).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachOSlice {
+    pub cpu_type: String,
+    pub file_type: String,
+    /// This slice's sections are `sections[first_section..first_section + section_count]`.
+    pub first_section: usize,
+    pub section_count: usize,
+    /// `LC_SEGMENT` / `LC_SEGMENT_64` commands walked.
+    pub segment_count: usize,
+    /// `LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`, `LC_LAZY_LOAD_DYLIB` and
+    /// `LC_LOAD_UPWARD_DYLIB` commands walked.
+    pub dylib_count: usize,
+    /// An `LC_UNIXTHREAD` or `LC_THREAD` command is present.
+    pub has_thread_command: bool,
+    /// A segment's `initprot` has both `VM_PROT_WRITE` (2) and `VM_PROT_EXECUTE` (4).
+    pub has_wx_segment: bool,
 }
 
 /// Most load commands read from one file, over all fat architectures. goblin keeps
@@ -268,12 +291,17 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
                     imports: Vec::new(),
                     truncated: false,
                     entropy_skipped: Vec::new(),
+                    slices: Vec::new(),
                 });
                 target.truncated |= arch.truncated;
                 let base = target.sections.len();
                 target
                     .entropy_skipped
                     .extend(arch.entropy_skipped.iter().map(|i| base + i));
+                target.slices.push(MachOSlice {
+                    first_section: base,
+                    ..arch.slice
+                });
                 target.sections.extend(arch.sections);
                 for name in arch.imports {
                     if seen_names.insert(name.clone()) {
@@ -310,6 +338,8 @@ struct ArchInfo {
     imports: Vec<String>,
     truncated: bool,
     entropy_skipped: Vec<usize>,
+    /// This architecture as one slice, with `first_section` 0.
+    slice: MachOSlice,
 }
 
 impl ArchInfo {
@@ -322,6 +352,7 @@ impl ArchInfo {
             imports: self.imports,
             truncated: self.truncated,
             entropy_skipped: self.entropy_skipped,
+            slices: vec![self.slice],
         }
     }
 }
@@ -437,6 +468,16 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
         truncated |= read_imports(&image, plan.layout, symtab, budget, &mut seen_names, &mut imports);
     }
 
+    let slice = MachOSlice {
+        cpu_type: cpu_type.clone(),
+        file_type: file_type.clone(),
+        first_section: 0,
+        section_count: sections.len(),
+        segment_count: plan.facts.segment_count,
+        dylib_count: plan.facts.dylib_count,
+        has_thread_command: plan.facts.has_thread_command,
+        has_wx_segment: plan.facts.has_wx_segment,
+    };
     Ok(ArchInfo {
         is_64bit: macho.is_64,
         cpu_type,
@@ -445,6 +486,7 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
         imports,
         truncated,
         entropy_skipped,
+        slice,
     })
 }
 
@@ -555,7 +597,27 @@ struct CommandPlan {
     /// Sections to read from each segment command, in command order.
     section_limits: Vec<usize>,
     symtabs: Vec<Symtab>,
+    /// Load-command facts of the commands walked.
+    facts: CommandFacts,
     truncated: bool,
+}
+
+/// Load-command facts a heuristic reads, counted over the commands walked (commands past
+/// the cap are not counted; the parse is then partial anyway).
+#[derive(Debug, Default)]
+struct CommandFacts {
+    segment_count: usize,
+    dylib_count: usize,
+    has_thread_command: bool,
+    has_wx_segment: bool,
+}
+
+/// `VM_PROT_WRITE | VM_PROT_EXECUTE`.
+const VM_PROT_WRITE_EXECUTE: u32 = 0x2 | 0x4;
+
+/// Offset of `initprot` in a segment command of type `cmd`.
+const fn initprot_offset(cmd: u32) -> usize {
+    if cmd == lc::LC_SEGMENT_64 { 60 } else { 44 }
 }
 
 /// Walk the load commands of one image with checked arithmetic, before goblin parses
@@ -594,6 +656,7 @@ fn plan_load_commands(slice: &[u8], max_commands: usize) -> Result<CommandPlan> 
         capped: take < ncmds,
         section_limits: Vec::new(),
         symtabs: Vec::new(),
+        facts: CommandFacts::default(),
         truncated: take < ncmds,
     };
     let mut offset = start;
@@ -616,6 +679,21 @@ fn plan_load_commands(slice: &[u8], max_commands: usize) -> Result<CommandPlan> 
             .filter(|&e| e <= end)
             .with_context(|| format!("load command {index} runs past sizeofcmds"))?;
         let body = slice.get(offset..cmd_end).context("load command outside the file")?;
+
+        match cmd {
+            lc::LC_SEGMENT | lc::LC_SEGMENT_64 => {
+                plan.facts.segment_count += 1;
+                let initprot = layout.u32_at(body, initprot_offset(cmd)).unwrap_or(0);
+                plan.facts.has_wx_segment |= initprot & VM_PROT_WRITE_EXECUTE == VM_PROT_WRITE_EXECUTE;
+            }
+            lc::LC_LOAD_DYLIB
+            | lc::LC_LOAD_WEAK_DYLIB
+            | lc::LC_REEXPORT_DYLIB
+            | lc::LC_LAZY_LOAD_DYLIB
+            | lc::LC_LOAD_UPWARD_DYLIB => plan.facts.dylib_count += 1,
+            lc::LC_THREAD | lc::LC_UNIXTHREAD => plan.facts.has_thread_command = true,
+            _ => {}
+        }
 
         match cmd {
             lc::LC_SEGMENT | lc::LC_SEGMENT_64 if cmd != layout.segment_command() => {
@@ -920,7 +998,9 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x00,
         ];
         // Either outcome is fine; it must not panic or abort the test process.
-        let _ = parse_macho(&REPRODUCER);
+        if let Ok(info) = parse_macho(&REPRODUCER) {
+            assert_slice_ranges(&info);
+        }
     }
 
     /// Fuzz reproducer (inert bytes from the `parse_macho` target): bind opcodes
@@ -949,6 +1029,7 @@ mod tests {
         ];
         if let Ok(info) = parse_macho(&REPRODUCER) {
             assert!(info.imports.len() <= REPRODUCER.len() / symbols::SIZEOF_NLIST_32);
+            assert_slice_ranges(&info);
         }
     }
 
@@ -1193,6 +1274,7 @@ mod tests {
         assert_eq!(info.imports[0].len(), MAX_IMPORT_NAME_LEN);
         assert!(!info.truncated, "cutting an over-long name is not a partial parse");
         assert!(budget.name_bytes <= data.len());
+        assert_slice_ranges(&info);
     }
 
     /// Records naming distinct offsets inside one long string (each name a suffix of
@@ -1218,6 +1300,7 @@ mod tests {
             info.truncated,
             "running out of the name budget must mark the parse partial"
         );
+        assert_slice_ranges(&info);
     }
 
     /// A real-world over-long name (Swift and C++ mangled symbols in Xcode frameworks and
@@ -1244,6 +1327,7 @@ mod tests {
         data[last] = b'X';
         let info = parse_macho(&data).expect("structurally valid image");
         assert!(info.truncated);
+        assert_slice_ranges(&info);
     }
 
     /// 70,000 distinct junk imports ahead of `_ptrace`: past the storage cap the walk
@@ -1272,6 +1356,7 @@ mod tests {
         assert_eq!(info.imports.len(), MAX_IMPORTS + 1);
         assert_eq!(info.imports.last().map(String::as_str), Some("_ptrace"));
         assert!(info.truncated, "the stored import list is incomplete");
+        assert_slice_ranges(&info);
     }
 
     #[test]
@@ -1365,6 +1450,7 @@ mod tests {
         let info = parse_macho(&data).expect("structurally valid image");
         assert_eq!(info.sections.len(), 2);
         assert!(info.truncated);
+        assert_slice_ranges(&info);
     }
 
     /// 255 sections over distinct ranges that each run to the end of a 64 KiB file:
@@ -1394,6 +1480,7 @@ mod tests {
         assert!(computed <= len as u64, "{computed} bytes fed to the entropy pass");
         assert_eq!(data.len() - budget.entropy_bytes, computed as usize);
         assert!(info.truncated);
+        assert_slice_ranges(&info);
         assert_ne!(info.entropy_skipped, [] as [usize; 0]);
         for (i, section) in info.sections.iter().enumerate() {
             assert_eq!(info.entropy_skipped.contains(&i), section.entropy == 0.0, "section {i}");
@@ -1427,6 +1514,7 @@ mod tests {
         let data = macho64(&cmds, 32 + sizeofcmds);
         let info = parse_macho(&data).expect("structurally valid image");
         assert!(info.truncated);
+        assert_slice_ranges(&info);
 
         let mut under_cap: Vec<Vec<u8>> = (0..16).map(|_| uuid_cmd()).collect();
         under_cap.push(symtab_cmd(0, 0, 0, 0));
@@ -1454,6 +1542,7 @@ mod tests {
         assert_eq!(budget.symbol_records, 0);
         assert_eq!(info.imports, ["_popen"]);
         assert!(info.truncated);
+        assert_slice_ranges(&info);
     }
 
     // ── Fat binaries ──
@@ -1509,6 +1598,7 @@ mod tests {
         let info = parse_macho(&data).expect("well-formed fat binary");
         assert_eq!(info.sections.len(), 9);
         assert!(info.truncated);
+        assert_slice_ranges(&info);
         assert_ne!(info.entropy_skipped, [] as [usize; 0]);
         assert!(!info.entropy_skipped.contains(&0));
         for (i, section) in info.sections.iter().enumerate() {
@@ -1526,6 +1616,7 @@ mod tests {
         assert_eq!(info.imports, ["_dlopen"]);
         assert_eq!(info.cpu_type, "x86_64");
         assert!(info.truncated);
+        assert_slice_ranges(&info);
     }
 
     #[test]
@@ -1577,5 +1668,211 @@ mod tests {
         let info = parse_macho(&data).expect("well-formed fat binary");
         assert_eq!(info.imports, ["_ptrace"]);
         assert!(info.truncated);
+        assert_slice_ranges(&info);
+        assert_eq!(info.slices.len(), 1, "a repeated slice entry is read once");
+    }
+
+    // ── Round 4: per-slice facts (scoring amendment, section 4) ──
+
+    /// P4: every slice range lies inside `sections`, the ranges do not overlap, and they
+    /// cover `sections` in order.
+    fn assert_slice_ranges(info: &MachOInfo) {
+        let mut next = 0usize;
+        for (i, slice) in info.slices.iter().enumerate() {
+            assert_eq!(
+                slice.first_section, next,
+                "slice {i} starts where the previous one ended"
+            );
+            next = slice.first_section + slice.section_count;
+            assert!(next <= info.sections.len(), "slice {i} runs past the sections");
+        }
+        assert_eq!(next, info.sections.len(), "the slices cover every section");
+    }
+
+    /// An image of the given word size and byte order: one `__TEXT` segment with
+    /// `maxprot` and `initprot` and no sections, one dylib command per entry of `dylibs`
+    /// (each naming libSystem), and an `LC_UNIXTHREAD` when `thread` is set.
+    fn facts_image(is_64: bool, little: bool, maxprot: u32, initprot: u32, dylibs: &[u32], thread: bool) -> Vec<u8> {
+        let put = |b: &mut Vec<u8>, off: usize, v: u32| {
+            let bytes = if little { v.to_le_bytes() } else { v.to_be_bytes() };
+            b[off..off + 4].copy_from_slice(&bytes);
+        };
+        let mut cmds: Vec<Vec<u8>> = Vec::new();
+        let (seg_cmd, seg_size, maxprot_at) = if is_64 { (0x19, 72, 56) } else { (0x1, 56, 40) };
+        let mut seg = vec![0u8; seg_size];
+        put(&mut seg, 0, seg_cmd);
+        put(&mut seg, 4, seg_size as u32);
+        seg[8..14].copy_from_slice(b"__TEXT");
+        put(&mut seg, maxprot_at, maxprot);
+        put(&mut seg, maxprot_at + 4, initprot);
+        cmds.push(seg);
+        for &cmd in dylibs {
+            let mut c = vec![0u8; 56];
+            put(&mut c, 0, cmd);
+            put(&mut c, 4, 56);
+            put(&mut c, 8, 24);
+            c[24..50].copy_from_slice(b"/usr/lib/libSystem.B.dylib");
+            cmds.push(c);
+        }
+        if thread {
+            let (flavor, count) = if is_64 { (4u32, 42u32) } else { (1, 16) };
+            let size = 16 + 4 * count as usize;
+            let mut c = vec![0u8; size];
+            put(&mut c, 0, 0x5);
+            put(&mut c, 4, size as u32);
+            put(&mut c, 8, flavor);
+            put(&mut c, 12, count);
+            cmds.push(c);
+        }
+        let header = if is_64 { 32 } else { 28 };
+        let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
+        let mut b = vec![0u8; header + sizeofcmds + 64];
+        put(&mut b, 0, if is_64 { 0xFEED_FACF } else { 0xFEED_FACE });
+        put(&mut b, 4, if is_64 { 0x0100_0007 } else { 7 });
+        put(&mut b, 8, 3);
+        put(&mut b, 12, 2);
+        put(&mut b, 16, cmds.len() as u32);
+        put(&mut b, 20, sizeofcmds as u32);
+        let mut o = header;
+        for c in &cmds {
+            b[o..o + c.len()].copy_from_slice(c);
+            o += c.len();
+        }
+        b
+    }
+
+    /// The five dylib commands counted in `dylib_count`.
+    const DYLIB_COMMANDS: [u32; 5] = [
+        lc::LC_LOAD_DYLIB,
+        lc::LC_LOAD_WEAK_DYLIB,
+        lc::LC_REEXPORT_DYLIB,
+        lc::LC_LAZY_LOAD_DYLIB,
+        lc::LC_LOAD_UPWARD_DYLIB,
+    ];
+
+    /// P1: a thin image has one slice and a two-slice fat binary two, each covering the
+    /// sections its image declared, with its own CPU and file type.
+    #[test]
+    fn parse_macho_slices_follow_the_architectures() {
+        let first = macho64(
+            &[segment64("__TEXT", 2, &[("__text", 0x800, 64), ("__const", 0x840, 64)])],
+            0x900,
+        );
+        let thin = parse_macho(&first).expect("well-formed image");
+        assert_eq!(
+            thin.slices,
+            [MachOSlice {
+                cpu_type: "x86_64".to_string(),
+                file_type: "execute".to_string(),
+                first_section: 0,
+                section_count: 2,
+                segment_count: 1,
+                ..MachOSlice::default()
+            }]
+        );
+        assert_slice_ranges(&thin);
+
+        let mut second = macho64(
+            &[
+                segment64("__TEXT", 1, &[("__text", 0x800, 64)]),
+                segment64("__DATA", 2, &[("__data", 0x840, 64), ("__bss", 0, 0)]),
+            ],
+            0x900,
+        );
+        put32(&mut second, 4, 0x0100_000C);
+        put32(&mut second, 12, 6);
+        let data = fat(&[(0x1000, &first), (0x2000, &second)], 0x2000 + second.len());
+        let info = parse_macho(&data).expect("well-formed fat binary");
+        assert_eq!(info.sections.len(), 5);
+        assert_slice_ranges(&info);
+        let summary: Vec<(&str, &str, usize, usize, usize)> = info
+            .slices
+            .iter()
+            .map(|s| {
+                (
+                    s.cpu_type.as_str(),
+                    s.file_type.as_str(),
+                    s.first_section,
+                    s.section_count,
+                    s.segment_count,
+                )
+            })
+            .collect();
+        assert_eq!(summary, [("x86_64", "execute", 0, 2, 1), ("arm64", "dylib", 2, 3, 2)]);
+        assert_eq!(info.sections[2].name, "__TEXT,__text");
+    }
+
+    /// P2: load-command facts in both word sizes and byte orders.
+    #[test]
+    fn parse_macho_slice_load_command_facts() {
+        for (is_64, little) in [(true, true), (false, true), (true, false), (false, false)] {
+            let case = format!("64-bit {is_64}, little-endian {little}");
+
+            let image = facts_image(is_64, little, 7, 7, &DYLIB_COMMANDS, true);
+            let info = parse_macho(&image).unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            let slice = &info.slices[0];
+            assert_eq!(slice.segment_count, 1, "{case}");
+            assert_eq!(slice.dylib_count, 5, "{case}");
+            assert!(slice.has_thread_command, "{case}");
+            assert!(slice.has_wx_segment, "{case}: initprot 7");
+            assert_eq!(slice.cpu_type, if is_64 { "x86_64" } else { "x86" }, "{case}");
+            assert!(!info.truncated, "{case}");
+
+            // maxprot rwx with initprot r-x is not a W+X segment.
+            let image = facts_image(is_64, little, 7, 5, &[], false);
+            let info = parse_macho(&image).unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            let slice = &info.slices[0];
+            assert!(!slice.has_wx_segment, "{case}: maxprot 7, initprot 5");
+            assert_eq!(slice.dylib_count, 0, "{case}");
+            assert!(!slice.has_thread_command, "{case}");
+            assert_eq!(slice.segment_count, 1, "{case}");
+
+            // initprot rw- (no execute) is not W+X either.
+            let image = facts_image(is_64, little, 3, 3, &[], false);
+            let info = parse_macho(&image).unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert!(!info.slices[0].has_wx_segment, "{case}: initprot 3");
+        }
+
+        // LC_ID_DYLIB and LC_RPATH are not dylib dependencies.
+        let image = facts_image(
+            true,
+            true,
+            5,
+            5,
+            &[lc::LC_ID_DYLIB, lc::LC_RPATH, lc::LC_LOAD_DYLIB],
+            false,
+        );
+        let info = parse_macho(&image).expect("well-formed image");
+        assert_eq!(info.slices[0].dylib_count, 1);
+    }
+
+    /// P3: a fat table naming the same slice twice yields one slice; a slice that fails
+    /// to parse yields none and marks the parse partial.
+    #[test]
+    fn parse_macho_fat_slices_skip_repeats_and_failures() {
+        let image = facts_image(true, true, 5, 5, &[lc::LC_LOAD_DYLIB], false);
+        let data = fat(&[(0x1000, &image), (0x1000, &image)], 0x1000 + image.len());
+        let info = parse_macho(&data).expect("well-formed fat binary");
+        assert_eq!(info.slices.len(), 1);
+        assert!(!info.truncated);
+        assert_slice_ranges(&info);
+
+        let garbage = vec![0xAAu8; 64];
+        let data = fat(&[(0x1000, &garbage), (0x2000, &image)], 0x2000 + image.len());
+        let info = parse_macho(&data).expect("one architecture parses");
+        assert_eq!(info.slices.len(), 1);
+        assert_eq!(info.slices[0].dylib_count, 1);
+        assert!(info.truncated);
+        assert_slice_ranges(&info);
+    }
+
+    /// P5: a `MachOInfo` serialised before `slices` existed still deserialises.
+    #[test]
+    fn macho_info_without_slices_deserialises() {
+        let json = r#"{"is_64bit":true,"cpu_type":"arm64","file_type":"execute","sections":[],"imports":["_printf"]}"#;
+        let info: MachOInfo = serde_json::from_str(json).expect("old MachOInfo JSON");
+        assert_eq!(info.slices, []);
+        assert!(!info.truncated);
+        assert_eq!(info.imports, ["_printf"]);
     }
 }
