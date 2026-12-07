@@ -88,21 +88,21 @@ errors-health-warning-signatures-never-updated = 特征库从未更新
 errors-health-warning-signatures-stale = 特征库已有 { $days } 天未更新
 errors-health-warning-no-yara-rules = 未安装 YARA 规则
 errors-health-warning-signature-db-unreadable = 无法读取特征库
-errors-health-warning-service-not-detected = 未检测到后台服务
+errors-health-warning-service-not-detected = 未检测到防护服务
 errors-health-warning-stale-pid-file = 服务 PID 文件已失效（PID { $pid }）
 errors-health-warning-data-dir-not-writable = 数据目录不可写
 errors-health-warning-quarantine-unreadable = 无法读取隔离区
-errors-health-warning-service-not-verified = 后台服务运行中，未验证（PID { $pid }）
-errors-health-warning-service-not-verified-no-pid = 无法验证后台服务
-errors-health-warning-service-uses-other-data-dir = 防护服务使用另一个数据目录：{ $dir }
+errors-health-warning-service-not-verified = 防护服务正在运行，但未经验证（PID { $pid }）
+errors-health-warning-service-not-verified-no-pid = 无法验证防护服务
+errors-health-warning-service-uses-other-data-dir = 防护服务使用的数据目录是 { $dir }，而不是当前目录
 errors-health-warning-service-watches-nothing = 防护服务未监视任何文件夹或文件系统
-errors-health-warning-service-detect-only-no-auth-source = 防护服务能检测威胁，但其监控后端无法拦截
+errors-health-warning-service-detect-only-no-auth-source = 防护服务能检测威胁，但当前的监控方式无法拦截
 errors-health-warning-service-detect-only-block-off = 防护服务能检测威胁，但拦截已关闭
-errors-health-warning-service-detect-only-verdict-unavailable = 防护服务目前无法拦截威胁：扫描工作进程或必需引擎不可用
+errors-health-warning-service-detect-only-verdict-unavailable = 防护服务目前无法拦截威胁，因为部分扫描组件不可用
 errors-health-warning-service-detect-only-unspecified = 防护服务能检测威胁，但不拦截
-errors-health-warning-service-detect-only-not-reported = 防护服务未报告是否拦截威胁；升级后请重启该服务
-errors-health-warning-service-detect-only-partial-coverage = 防护服务无法在所有位置拦截威胁：部分文件系统无法监视程序启动
-errors-health-warning-service-detect-only-unconfined-workers = 防护服务未拦截威胁：扫描工作进程未受限制（缺少扫描用户或系统调用过滤）
+errors-health-warning-service-detect-only-not-reported = 防护服务未报告是否拦截威胁（升级后请重启该服务）
+errors-health-warning-service-detect-only-partial-coverage = 防护服务无法在所有位置拦截威胁，因为部分文件系统上无法监视程序启动
+errors-health-warning-service-detect-only-unconfined-workers = 防护服务不拦截威胁，因为扫描进程未被隔离（缺少扫描用户或系统调用过滤）
 
 ## 无法验证服务的原因
 

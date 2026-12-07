@@ -33,7 +33,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::ExitStatus;
-use crate::app::{App, Effect, Load, Message, Status, StatusKind};
+use crate::app::{App, Effect, Load, Message, ServiceView, Status, StatusKind};
 use crate::i18n::{Catalog, Locale, msg};
 use crate::keys;
 use crate::sanitize::SafeText;
@@ -508,12 +508,20 @@ where
             },
             message = sources.messages.recv() => message.map_or(Effect::None, |message| {
                 let probe_result = matches!(message, Message::Service(_) | Message::Dashboard(_));
+                let service_before = matches!(message, Message::Service(_)).then(|| app.header.service.clone());
                 match message {
                     Message::Service(_) => service_pending = false,
                     Message::ServiceDirOwner { .. } => owner_pending = false,
                     _ => {}
                 }
                 let effect = app.handle_message(message);
+                // The health was read with the old service state; read it
+                // again so its service part and the rest follow (batch 4g UI
+                // review P1-1). The first answer needs no second read: the
+                // dashboard was fetched at the same moment.
+                if let Some(source) = source.filter(|_| reread_status(service_before.as_ref(), &app.header.service)) {
+                    spawn_status(&mut tasks, app, source, &sources.message_tx);
+                }
                 // After a probe result only, so a failed lookup is tried
                 // again at the next poll, not in a loop.
                 if probe_result
@@ -605,6 +613,13 @@ fn spawn_service<S: Source>(tasks: &mut JoinSet<()>, source: &S, tx: &mpsc::Send
         let result = source.service().await;
         let _ = tx.send(Message::Service(result)).await;
     });
+}
+
+/// Whether a service answer calls for a new read of the health: the view
+/// changed from an earlier answer (not from the first check, which ran
+/// alongside the first read).
+fn reread_status(before: Option<&ServiceView>, after: &ServiceView) -> bool {
+    before.is_some_and(|before| *before != ServiceView::Checking && before != after)
 }
 
 /// Look up the owner of `dir` off the UI thread and send the result.
@@ -1083,6 +1098,8 @@ pub mod tests {
         pub panic_in_service: bool,
         /// The service view to report; not detected when `None`.
         pub view: Option<ServiceView>,
+        /// The service call never answers (the test sends the answers).
+        pub hold_service: bool,
     }
 
     fn boom() {
@@ -1096,6 +1113,9 @@ pub mod tests {
                 this.service.fetch_add(1, Ordering::SeqCst);
                 if this.panic_in_service {
                     boom();
+                }
+                if this.hold_service {
+                    std::future::pending::<()>().await;
                 }
                 Ok(this.view.unwrap_or(ServiceView::Known(ServiceState::NotDetected)))
             }
@@ -1583,5 +1603,72 @@ pub mod tests {
         let own = std::fs::symlink_metadata(dir.path()).unwrap().uid();
         assert_eq!(app.status_screen.owner_of(dir.path()), Some(own));
         assert_eq!(app.owner_lookup_due(), None);
+    }
+    /// A service answer that changes the view reads the health again; the
+    /// first answer (after `Checking`), an unchanged answer and other
+    /// messages do not (batch 4g UI review P1-1).
+    #[test]
+    fn reread_status_only_when_the_view_changes() {
+        let detect = crate::app::tests::verified(true, 1, "detect_only", Some("no_auth_source"));
+        let stalled = ServiceView::Untrusted {
+            reason: prx_sd_sdk::ServiceProofFailure::Timeout,
+            pid: Some(3),
+        };
+        assert!(reread_status(Some(&detect), &stalled));
+        assert!(reread_status(Some(&stalled), &detect));
+        assert!(!reread_status(Some(&detect), &detect));
+        assert!(!reread_status(Some(&ServiceView::Checking), &detect));
+        assert!(!reread_status(None, &detect));
+    }
+
+    /// Wait until `counter` reaches `n`, failing after 5 s.
+    async fn wait_for_count(counter: &AtomicUsize, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while counter.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < deadline, "count {n} never reached");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// In the loop, a service answer that changes the view fetches the
+    /// dashboard again without `r`.
+    #[tokio::test]
+    async fn service_change_rereads_the_dashboard() {
+        let catalog = Catalog::new();
+        let source = FakeSource {
+            hold_service: true,
+            ..FakeSource::default()
+        };
+        let mut app = fixture(Locale::En, sublime());
+        app.header.service = ServiceView::Checking;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let (sources, ch) = make_sources(8);
+        let dashboards = Arc::clone(&source.dashboard);
+        let driver = async move {
+            wait_for_count(&dashboards, 1).await;
+            let detect = crate::app::tests::verified(true, 1, "detect_only", Some("no_auth_source"));
+            let stalled = ServiceView::Untrusted {
+                reason: prx_sd_sdk::ServiceProofFailure::Timeout,
+                pid: Some(3),
+            };
+            ch.messages.send(Message::Service(Ok(detect.clone()))).await.unwrap();
+            ch.messages.send(Message::Service(Ok(stalled))).await.unwrap();
+            wait_for_count(&dashboards, 2).await;
+            ch.messages.send(Message::Service(Ok(detect))).await.unwrap();
+            wait_for_count(&dashboards, 3).await;
+            ch.input.send(key('q')).await.unwrap();
+            ch
+        };
+        let mut host = NoHost(0);
+        let (result, _ch) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                run(&mut terminal, &mut host, &mut app, &catalog, Some(&source), sources),
+                driver
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), ExitStatus::Quit);
+        assert!(matches!(app.status_screen.dashboard, Load::Loaded(_)));
     }
 }

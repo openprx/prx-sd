@@ -63,6 +63,9 @@ pub const fn severity(warning: &HealthWarning) -> Severity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fix {
     Keys(&'static str, Option<&'static str>),
+    /// The screen key that explains the warning; nothing there changes it
+    /// yet (batch 4g UI review P1-2).
+    Details(&'static str),
     Hint(Msg),
 }
 
@@ -73,11 +76,10 @@ pub fn fix(warning: &HealthWarning, app: &App) -> Option<Fix> {
         | HealthWarning::SignaturesStale { .. }
         | HealthWarning::NoYaraRules
         | HealthWarning::SignatureDbUnreadable => Some(Fix::Keys("5", Some("u"))),
-        HealthWarning::ServiceNotDetected
-        | HealthWarning::StalePidFile { .. }
-        | HealthWarning::ServiceNotVerified { .. }
+        HealthWarning::ServiceNotDetected | HealthWarning::StalePidFile { .. } => Some(Fix::Keys("4", None)),
+        HealthWarning::ServiceNotVerified { .. }
         | HealthWarning::ServiceWatchesNothing
-        | HealthWarning::ServiceDetectOnly { .. } => Some(Fix::Keys("4", None)),
+        | HealthWarning::ServiceDetectOnly { .. } => Some(Fix::Details("4")),
         HealthWarning::ServiceUsesOtherDataDir { data_dir } => {
             Some(Fix::Hint(msg::status_fix_run(&run_on_dir(app, data_dir.as_path()))))
         }
@@ -160,36 +162,72 @@ fn detect_only_reason(proof: &prx_sd_sdk::ServiceProof) -> Option<DetectOnlyReas
     }
 }
 
-/// What the screen says about the service when the health has no service
-/// warning but the service view is not good and blocking: the warning the
-/// SDK would have reported for the view, with that warning's fix, so the
-/// verdict never stands without a reason on the screen (the two probes
-/// can disagree for one poll). `None` while the service check is pending.
-fn service_problem(app: &App, dashboard: &Dashboard) -> Option<(Msg, Option<Fix>)> {
-    if dashboard.health.iter().any(is_service_warning) || app.header.service.good_and_blocking() {
-        return None;
-    }
-    let warning = match &app.header.service {
-        ServiceView::Checking => return None,
-        ServiceView::Failed => return Some((msg::status_service_unknown(), Some(Fix::Keys("4", None)))),
-        ServiceView::Verified(proof) if !proof.data_dir_matches => HealthWarning::ServiceUsesOtherDataDir {
+/// The warnings the SDK derives from a verified service (contract A29b
+/// C4, in that order): other data directory, watching nothing, detect only.
+fn verified_warnings(proof: &prx_sd_sdk::ServiceProof) -> Vec<HealthWarning> {
+    let mut out = Vec::new();
+    if !proof.data_dir_matches {
+        out.push(HealthWarning::ServiceUsesOtherDataDir {
             data_dir: proof.data_dir.clone(),
-        },
-        ServiceView::Verified(proof) if proof.watching == 0 => HealthWarning::ServiceWatchesNothing,
-        ServiceView::Verified(proof) => HealthWarning::ServiceDetectOnly {
-            // Not blocking: checked above.
-            reason: detect_only_reason(proof).unwrap_or(DetectOnlyReason::Unspecified),
-        },
-        ServiceView::Untrusted { pid, .. } | ServiceView::Unsupported { pid } => {
-            HealthWarning::ServiceNotVerified { pid: *pid }
-        }
+        });
+    }
+    if proof.watching == 0 {
+        out.push(HealthWarning::ServiceWatchesNothing);
+    }
+    if let Some(reason) = detect_only_reason(proof) {
+        out.push(HealthWarning::ServiceDetectOnly { reason });
+    }
+    out
+}
+
+/// The service part of the health list, from the live service view (polled
+/// every few seconds), not from the dashboard, which is an older probe
+/// (batch 4g UI review P1-1): the warnings the SDK would report for the
+/// view, each with its fix. A service that did not pass its check names
+/// the reason. Only while the first service check is pending does the
+/// dashboard's own service part stand in.
+fn service_lines(app: &App, p: &Painter<'_>, dashboard: &Dashboard) -> Vec<(Msg, Option<Fix>)> {
+    let line = |warning: &HealthWarning| (warning.msg(), fix(warning, app));
+    let one = |warning: HealthWarning| vec![line(&warning)];
+    match &app.header.service {
+        ServiceView::Checking => dashboard
+            .health
+            .iter()
+            .filter(|w| is_service_warning(w))
+            .map(line)
+            .collect(),
+        ServiceView::Failed => vec![(msg::status_service_unknown(), Some(Fix::Details("4")))],
+        ServiceView::Verified(proof) => verified_warnings(proof).iter().map(line).collect(),
+        ServiceView::Untrusted { reason, .. } => vec![(
+            msg::status_service_untrusted(&p.text(&reason.msg()).0),
+            Some(Fix::Details("4")),
+        )],
+        ServiceView::Unsupported { pid } => one(HealthWarning::ServiceNotVerified { pid: *pid }),
         ServiceView::Unverified { pid } | ServiceView::Known(ServiceState::Running { pid, .. }) => {
-            HealthWarning::ServiceNotVerified { pid: Some(*pid) }
+            one(HealthWarning::ServiceNotVerified { pid: Some(*pid) })
         }
-        ServiceView::Known(ServiceState::StalePidFile { pid }) => HealthWarning::StalePidFile { pid: *pid },
-        ServiceView::Known(_) => HealthWarning::ServiceNotDetected,
+        ServiceView::Known(ServiceState::StalePidFile { pid }) => one(HealthWarning::StalePidFile { pid: *pid }),
+        ServiceView::Known(_) => one(HealthWarning::ServiceNotDetected),
+    }
+}
+
+/// Whether only the dashboard's older service part keeps the verdict down:
+/// nothing else is wrong and the live view is a good service, but the
+/// dashboard reported another service state. The verdict keeps the worse
+/// reading (it is judged on the dashboard, rules 3 and 4), and the health
+/// list says the state is read again; the event loop fetches the dashboard
+/// again whenever the service view changes.
+fn service_part_stale(app: &App, dashboard: &Dashboard) -> bool {
+    let Some(proof) = app.header.service.good() else {
+        return false;
     };
-    Some((warning.msg(), fix(&warning, app)))
+    if !app.status_screen.conditions.is_empty() || dashboard.health.iter().any(|w| !is_service_warning(w)) {
+        return false;
+    }
+    match detect_only_reason(proof) {
+        None => !dashboard.health.is_empty(),
+        Some(_) => !matches!(dashboard.health.as_slice(), [HealthWarning::ServiceDetectOnly { .. }]),
+    }
 }
 
 /// Draw the Status screen's body; returns whether rows are hidden above
@@ -232,7 +270,9 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
         Overall::AtRisk => (msg::status_overall_at_risk(), Token::VerdictMalicious),
         Overall::NotChecked => (msg::status_overall_not_checked(), Token::Warning),
     };
-    out.push(text(p, &word, token, w));
+    // Bold in every theme, the colourless one included, so the verdict
+    // never ranks with the headings (batch 4g UI review P2-2).
+    out.push(text(p, &word, token, w).bold());
     out.push(Painted::default());
 
     // Health: conditions, the gate, the warnings; each wraps, with the
@@ -249,7 +289,36 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     }
     match &s.dashboard {
         Load::Loaded(d) => {
-            for warning in &d.health {
+            // The service part goes where the SDK puts it (contract A29b
+            // C4): in place of the dashboard's own, else before the data
+            // directory and quarantine warnings.
+            let at = d
+                .health
+                .iter()
+                .position(is_service_warning)
+                .or_else(|| {
+                    d.health.iter().position(|w| {
+                        matches!(
+                            w,
+                            HealthWarning::DataDirNotWritable | HealthWarning::QuarantineUnreadable
+                        )
+                    })
+                })
+                .unwrap_or(d.health.len());
+            let mut service = Some(service_lines(app, p, d));
+            let mut draw_service = |out: &mut Vec<Painted>, problems: &mut usize| {
+                for (problem, problem_fix) in service.take().unwrap_or_default() {
+                    *problems += 1;
+                    out.extend(problem_line(p, "!", Token::Warning, &problem, problem_fix, w));
+                }
+            };
+            for (i, warning) in d.health.iter().enumerate() {
+                if i == at {
+                    draw_service(&mut out, &mut problems);
+                }
+                if is_service_warning(warning) {
+                    continue;
+                }
                 problems += 1;
                 let mark = match severity(warning) {
                     Severity::Risk => ("!!", Token::Error),
@@ -257,9 +326,17 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
                 };
                 out.extend(problem_line(p, mark.0, mark.1, &warning.msg(), fix(warning, app), w));
             }
-            if let Some((problem, problem_fix)) = service_problem(app, d) {
+            draw_service(&mut out, &mut problems);
+            if service_part_stale(app, d) {
                 problems += 1;
-                out.extend(problem_line(p, "!", Token::Warning, &problem, problem_fix, w));
+                out.extend(problem_line(
+                    p,
+                    "!",
+                    Token::Warning,
+                    &msg::status_service_rechecking(),
+                    None,
+                    w,
+                ));
             }
         }
         Load::Failed(parts) => {
@@ -355,12 +432,12 @@ fn service_rows(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
                 ),
             ]
         }
-        ServiceView::Untrusted { reason, .. } => {
-            let mut row = p.text(&msg::status_service_row_untrusted()).0;
-            row.append(&p.text(&msg::common_detail_joiner()).0);
-            row.append(&p.text(&reason.msg()).0);
-            vec![p.fit(vec![Run::Text(row, Token::Warning)], w)]
-        }
+        ServiceView::Untrusted { reason, .. } => vec![text(
+            p,
+            &msg::status_service_row_untrusted(&p.text(&reason.msg()).0),
+            Token::Warning,
+            w,
+        )],
         ServiceView::Unsupported { .. } => {
             vec![text(p, &msg::status_service_row_unsupported(), Token::Warning, w)]
         }
@@ -393,6 +470,10 @@ fn gate_msg(app: &App, gate: Gate) -> Msg {
 fn problem_line(p: &Painter<'_>, mark: &str, token: Token, message: &Msg, fix: Option<Fix>, w: usize) -> Vec<Painted> {
     let (mut body, _) = p.text(message);
     let tail = match fix {
+        Some(Fix::Details(screen)) => Some((
+            p.text(&msg::status_fix_keys_details(&SafeText::new(screen))).0,
+            Token::KeyHint,
+        )),
         Some(Fix::Keys(screen, action)) => {
             let keys_msg = action.map_or_else(
                 || msg::status_fix_keys(&SafeText::new(screen)),
@@ -767,6 +848,9 @@ pub mod tests {
                {"type":"data_dir_not_writable"},{"type":"quarantine_unreadable"}"#,
             "",
         ));
+        // The dashboard's service part is drawn while the first service
+        // check is pending; after it, the live view's part replaces it.
+        app.header.service = ServiceView::Checking;
         let shown = crate::render_tests::render_text(&app, 140, 50);
         for warning in &all {
             if matches!(warning, HealthWarning::SignaturesStale { days: 40 }) {
@@ -1153,41 +1237,58 @@ pub mod tests {
         }
     }
 
-    /// When the health has no service warning (the dashboard's probe ran at
-    /// another moment), the service view gives exactly one line naming its
-    /// state, with that warning's fix; when the health has a service
-    /// warning, no line is added from the view.
+    /// The service part of the health list follows the live service view,
+    /// whatever service part the dashboard (an older probe) reported (batch
+    /// 4g UI review P1-1): every view gives the lines the SDK would report
+    /// for it, a service that failed its check names the reason, and a
+    /// stale service line from the dashboard is never drawn. When only the
+    /// dashboard's service part keeps a good service from its verdict, a
+    /// "checking again" line says so.
     #[test]
-    fn status_fallback_line_from_view_when_health_skewed() {
+    fn status_service_part_follows_the_view() {
         let catalog = Catalog::new();
         let en = |m: &Msg| catalog.plain(Locale::En, m);
         let warning_text = |w: HealthWarning| en(&w.msg());
-        let mut cases: Vec<(String, ServiceView, String)> = vec![
+        let rechecking = en(&msg::status_service_rechecking());
+        let stalled = en(&ServiceProofFailure::Stalled.msg());
+        let not_detected_text = warning_text(HealthWarning::ServiceNotDetected);
+        let block_off_text = warning_text(HealthWarning::ServiceDetectOnly {
+            reason: DetectOnlyReason::BlockOff,
+        });
+        // Name, view, lines it gives, whether it is a good service.
+        let mut cases: Vec<(String, ServiceView, Vec<String>, bool)> = vec![
             (
                 "other directory".into(),
                 verified(false, 2, "blocking", None),
-                warning_text(HealthWarning::ServiceUsesOtherDataDir {
+                vec![warning_text(HealthWarning::ServiceUsesOtherDataDir {
                     data_dir: prx_sd_sdk::SdkPath::from(std::path::Path::new("/etc/prx-sd")),
-                }),
+                })],
+                false,
             ),
             (
                 "watching nothing".into(),
                 verified(true, 0, "detect_only", Some("block_off")),
-                warning_text(HealthWarning::ServiceWatchesNothing),
+                vec![
+                    warning_text(HealthWarning::ServiceWatchesNothing),
+                    block_off_text.clone(),
+                ],
+                false,
             ),
             (
                 "not reported".into(),
                 verified(true, 2, "unknown", None),
-                warning_text(HealthWarning::ServiceDetectOnly {
+                vec![warning_text(HealthWarning::ServiceDetectOnly {
                     reason: DetectOnlyReason::NotReported,
-                }),
+                })],
+                true,
             ),
             (
                 "detect only without a reason".into(),
                 verified(true, 2, "detect_only", None),
-                warning_text(HealthWarning::ServiceDetectOnly {
+                vec![warning_text(HealthWarning::ServiceDetectOnly {
                     reason: DetectOnlyReason::Unspecified,
-                }),
+                })],
+                true,
             ),
             (
                 "untrusted".into(),
@@ -1195,29 +1296,40 @@ pub mod tests {
                     reason: ServiceProofFailure::Stalled,
                     pid: Some(7),
                 },
-                warning_text(HealthWarning::ServiceNotVerified { pid: Some(7) }),
+                vec![en(&msg::status_service_untrusted(&SafeText::new(&stalled)))],
+                false,
             ),
             (
                 "unsupported".into(),
                 ServiceView::Unsupported { pid: None },
-                warning_text(HealthWarning::ServiceNotVerified { pid: None }),
+                vec![warning_text(HealthWarning::ServiceNotVerified { pid: None })],
+                false,
             ),
             (
                 "unverified".into(),
                 ServiceView::Unverified { pid: 7 },
-                warning_text(HealthWarning::ServiceNotVerified { pid: Some(7) }),
+                vec![warning_text(HealthWarning::ServiceNotVerified { pid: Some(7) })],
+                false,
             ),
             (
                 "stale".into(),
                 ServiceView::Known(ServiceState::StalePidFile { pid: 7 }),
-                warning_text(HealthWarning::StalePidFile { pid: 7 }),
+                vec![warning_text(HealthWarning::StalePidFile { pid: 7 })],
+                false,
             ),
             (
                 "not detected".into(),
                 ServiceView::Known(ServiceState::NotDetected),
-                warning_text(HealthWarning::ServiceNotDetected),
+                vec![not_detected_text.clone()],
+                false,
             ),
-            ("failed".into(), ServiceView::Failed, en(&msg::status_service_unknown())),
+            (
+                "failed".into(),
+                ServiceView::Failed,
+                vec![en(&msg::status_service_unknown())],
+                false,
+            ),
+            ("blocking".into(), blocking_service(), vec![], true),
         ];
         for (wire, reason) in [
             ("no_auth_source", DetectOnlyReason::NoAuthSource),
@@ -1229,26 +1341,98 @@ pub mod tests {
             cases.push((
                 format!("detect only {wire}"),
                 verified(true, 2, "detect_only", Some(wire)),
-                warning_text(HealthWarning::ServiceDetectOnly { reason }),
+                vec![warning_text(HealthWarning::ServiceDetectOnly { reason })],
+                true,
             ));
         }
-        for (name, service, line) in cases {
-            let app = verdict_app(&service, &[], false);
-            // Wide enough that no line wraps.
-            let shown = crate::render_tests::render_text(&app, 200, 60);
-            assert_eq!(problem_lines(&shown), 1, "{name}:\n{shown}");
-            assert_eq!(shown.matches(&line).count(), 1, "{name}: {line}\n{shown}");
-            // With a service warning in the health, nothing from the view.
-            let app = verdict_app(&service, &[r#"{"type":"service_not_detected"}"#], false);
-            let shown = crate::render_tests::render_text(&app, 140, 60);
-            assert_eq!(problem_lines(&shown), 1, "{name}:\n{shown}");
-            if name != "not detected" {
-                assert!(!shown.contains(&line), "{name}: {line}\n{shown}");
+        let health_cases: [(&str, &[&str]); 3] = [
+            ("none", &[]),
+            ("not detected", &[r#"{"type":"service_not_detected"}"#]),
+            ("detect only", &[DETECT_BLOCK_OFF]),
+        ];
+        for (name, service, lines, good) in &cases {
+            for (health_name, health) in health_cases {
+                let app = verdict_app(service, health, false);
+                let blocks = service.good().is_some_and(|p| p.enforcement == Enforcement::Blocking);
+                // What the dashboard reported matches the view's own part.
+                let matches = if blocks {
+                    health.is_empty()
+                } else {
+                    health == [DETECT_BLOCK_OFF]
+                };
+                let stale = *good && !matches;
+                // Wide enough that no line wraps.
+                let shown = crate::render_tests::render_text(&app, 220, 60);
+                let label = format!("{name} / health {health_name}");
+                assert_eq!(
+                    problem_lines(&shown),
+                    lines.len() + usize::from(stale),
+                    "{label}:\n{shown}"
+                );
+                for line in lines {
+                    assert_eq!(shown.matches(line.as_str()).count(), 1, "{label}: {line}\n{shown}");
+                }
+                assert_eq!(shown.contains(&rechecking), stale, "{label}:\n{shown}");
+                if !lines.contains(&not_detected_text) {
+                    assert!(!shown.contains(&not_detected_text), "{label}: stale line\n{shown}");
+                }
+                if !lines.contains(&block_off_text) {
+                    assert!(!shown.contains(&block_off_text), "{label}: stale line\n{shown}");
+                }
             }
         }
-        // A good, blocking service adds nothing.
-        let app = verdict_app(&blocking_service(), &[], false);
-        assert_eq!(problem_lines(&crate::render_tests::render_text(&app, 140, 60)), 0);
+        // While the first service check is pending, the dashboard's own
+        // service part stands in.
+        let app = verdict_app(&ServiceView::Checking, &[DETECT_BLOCK_OFF], false);
+        let shown = crate::render_tests::render_text(&app, 220, 60);
+        assert!(shown.contains(&block_off_text), "{shown}");
+        assert_eq!(overall(&app), Overall::NotChecked);
+    }
+
+    /// Detect only, then the service stops answering, then it answers
+    /// again, with no `r` in between (the dashboard keeps its first
+    /// reading): the verdict and the health list follow the service view
+    /// at each step (batch 4g UI review P1-1).
+    #[test]
+    fn status_follows_service_through_stop_and_resume_without_refresh() {
+        let catalog = Catalog::new();
+        let en = |m: &Msg| catalog.plain(Locale::En, m);
+        let detect_only = en(&HealthWarning::ServiceDetectOnly {
+            reason: DetectOnlyReason::NoAuthSource,
+        }
+        .msg());
+        let timeout = en(&msg::status_service_untrusted(&SafeText::new(&en(
+            &ServiceProofFailure::Timeout.msg(),
+        ))));
+        let details = en(&msg::status_fix_keys_details(&SafeText::new("4")));
+        let running = verified(true, 1, "detect_only", Some("no_auth_source"));
+        let mut app = verdict_app(
+            &running,
+            &[r#"{"type":"service_detect_only","reason":"no_auth_source"}"#],
+            false,
+        );
+        let steps = [
+            ("detect only", running.clone(), Overall::Monitoring, &detect_only),
+            (
+                "not answering",
+                ServiceView::Untrusted {
+                    reason: ServiceProofFailure::Timeout,
+                    pid: Some(3),
+                },
+                Overall::AttentionNeeded,
+                &timeout,
+            ),
+            ("answering again", running, Overall::Monitoring, &detect_only),
+        ];
+        for (name, view, verdict, line) in steps {
+            app.handle_message(crate::app::Message::Service(Ok(view)));
+            assert_eq!(overall(&app), verdict, "{name}");
+            let shown = crate::render_tests::render_text(&app, 220, 40);
+            assert_eq!(problem_lines(&shown), 1, "{name}:\n{shown}");
+            assert!(shown.contains(&format!("{line}: {details}")), "{name}:\n{shown}");
+            let other = if line == &detect_only { &timeout } else { &detect_only };
+            assert!(!shown.contains(other.as_str()), "{name}: stale line\n{shown}");
+        }
     }
 
     /// Row V6 on a host with `/etc/prx-sd`: the health line names the
@@ -1309,7 +1493,7 @@ pub mod tests {
                 reason: DetectOnlyReason::BlockOff,
             },
         ] {
-            assert_eq!(fix(&warning, &app), Some(Fix::Keys("4", None)), "{warning:?}");
+            assert_eq!(fix(&warning, &app), Some(Fix::Details("4")), "{warning:?}");
         }
     }
 
@@ -1532,7 +1716,7 @@ pub mod tests {
         );
         assert_eq!(
             en(not_verified(7)),
-            "The background service is running but not verified (PID 7)"
+            "The protection service is running but not verified (PID 7)"
         );
         assert_eq!(
             en(msg::status_service_row_unverified(7)),
@@ -1540,7 +1724,7 @@ pub mod tests {
         );
         let zh = |m| catalog.plain(Locale::ZhCn, &m);
         assert_eq!(zh(msg::common_header_service_unverified(7)), "服务：未验证（PID 7）");
-        assert_eq!(zh(not_verified(7)), "后台服务运行中，未验证（PID 7）");
+        assert_eq!(zh(not_verified(7)), "防护服务正在运行，但未经验证（PID 7）");
         assert_eq!(
             zh(msg::status_service_row_unverified(7)),
             "服务：运行中，未验证（PID 7）"

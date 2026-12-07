@@ -9,7 +9,7 @@ expression: shown
 │ ATTENTION NEEDED                                                             │
 │                                                                              │
 │ Health                                                                       │
-│   ! The background service could not be verified: press 4                    │
+│   ! The protection service could not be verified: press 4 for details        │
 │                                                                              │
 │ Service: cannot be verified on this platform                                 │
 │ Data directory writable: yes   Hosts file writable: no                       │

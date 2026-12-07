@@ -8,7 +8,7 @@ expression: shown
  2 Scan        │ MONITORING (DETECT ONLY)                                                                              │
  3 Quarantine  │                                                                                                       │
  4 Protection  │ Health                                                                                                │
- 5 Signatures  │   ! The protection service detects threats, but blocking is switched off: press 4                     │
+ 5 Signatures  │   ! The protection service detects threats, but blocking is switched off: press 4 for details         │
  6 Network     │                                                                                                       │
  7 Settings    │ Service: running (PID 4242, fanotify)                                                                 │
  8 Logs        │ Protection mode: detect only   Watching: 2   Version: 0.2.3                                           │

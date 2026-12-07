@@ -55,6 +55,16 @@ impl Run {
 #[derive(Debug, Clone, Default)]
 pub struct Painted(Line<'static>);
 
+impl Painted {
+    /// The same line in bold, on top of each run's own style.
+    pub(crate) fn bold(self) -> Self {
+        Self(
+            self.0
+                .patch_style(ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::BOLD)),
+        )
+    }
+}
+
 /// What other modules may draw: the crate's own widget forms.
 #[derive(Debug, Clone)]
 pub enum Draw {

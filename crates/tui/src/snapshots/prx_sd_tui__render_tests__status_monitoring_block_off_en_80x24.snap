@@ -10,7 +10,7 @@ expression: shown
 │                                                                              │
 │ Health                                                                       │
 │   ! The protection service detects threats, but blocking is switched off:    │
-│     press 4                                                                  │
+│     press 4 for details                                                      │
 │                                                                              │
 │ Service: running (PID 4242, fanotify)                                        │
 │ Protection mode: detect only   Watching: 2   Version: 0.2.3                  │

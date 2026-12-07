@@ -18,10 +18,10 @@ expression: dump
    0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-13:text/raised 13-15:surface_raised 15-16:border 16-19:surface 19-21:error 21-22:surface 22-58:text 58-73:key_hint 73-99:surface 99-100:border
 07 | 6 Network     │   !! No YARA rules installed: press 5, then u                                     │|
    0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-10:text/raised 10-15:surface_raised 15-16:border 16-19:surface 19-21:error 21-22:surface 22-47:text 47-62:key_hint 62-99:surface 99-100:border
-08 | 7 Settings    │   ! The data directory is not writable: run sd tui as its owner (uid 1000)        │|
-   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-11:text/raised 11-15:surface_raised 15-16:border 16-19:surface 19-20:warning 20-21:surface 21-57:text 57-91:text_muted 91-99:surface 99-100:border
-09 | 8 Logs        │   ! No background service detected: press 4                                       │|
-   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-7:text/raised 7-15:surface_raised 15-16:border 16-19:surface 19-20:warning 20-21:surface 21-53:text 53-60:key_hint 60-99:surface 99-100:border
+08 | 7 Settings    │   ! No protection service detected: press 4                                       │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-11:text/raised 11-15:surface_raised 15-16:border 16-19:surface 19-20:warning 20-21:surface 21-53:text 53-60:key_hint 60-99:surface 99-100:border
+09 | 8 Logs        │   ! The data directory is not writable: run sd tui as its owner (uid 1000)        │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-7:text/raised 7-15:surface_raised 15-16:border 16-19:surface 19-20:warning 20-21:surface 21-57:text 57-91:text_muted 91-99:surface 99-100:border
 10 |               │                                                                                   │|
    0-15:surface_raised 15-16:border 16-99:surface 99-100:border
 11 |               │ Service: not running                                                              │|

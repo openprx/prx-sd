@@ -11,7 +11,7 @@ expression: dump
 03 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
 04 |│ NOT CHECKED                                                                  │|
-   0-1:border 1-2:surface 2-13:warning 13-79:surface 79-80:border
+   0-1:border 1-2:surface 2-13:warning+bold 13-79:surface 79-80:border
 05 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
 06 |│ Health                                                                       │|

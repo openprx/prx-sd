@@ -106,13 +106,6 @@ impl ServiceView {
         }
     }
 
-    /// A good service that blocks threats: the only service state that
-    /// allows PROTECTED.
-    pub fn good_and_blocking(&self) -> bool {
-        self.good()
-            .is_some_and(|proof| proof.enforcement == Enforcement::Blocking)
-    }
-
     /// The service's data directory when the service is verified for
     /// another one.
     fn other_data_dir(&self) -> Option<&std::path::Path> {
@@ -311,17 +304,20 @@ impl StatusScreen {
         }
     }
 
-    /// The service's other data directory, from the health or, when the
-    /// health does not name one, from the service view.
+    /// The service's other data directory, from the live service view (the
+    /// health list draws its service part from it), or from the health while
+    /// the first service check is pending.
     pub(crate) fn other_service_dir<'a>(&'a self, service: &'a ServiceView) -> Option<&'a std::path::Path> {
-        let from_health = match &self.dashboard {
+        if *service != ServiceView::Checking {
+            return service.other_data_dir();
+        }
+        match &self.dashboard {
             Load::Loaded(d) => d.health.iter().find_map(|w| match w {
                 HealthWarning::ServiceUsesOtherDataDir { data_dir } => Some(data_dir.as_path()),
                 _ => None,
             }),
             _ => None,
-        };
-        from_health.or_else(|| service.other_data_dir())
+        }
     }
 
     /// The owner of `dir`, if [`Self::service_dir_owner`] holds it.

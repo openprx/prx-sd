@@ -4,7 +4,7 @@ status-overall-protected = 已受保护
 status-overall-attention = 需要注意
 status-overall-at-risk = 存在风险
 status-overall-not-checked = 未检查
-status-overall-monitoring = 仅监测（不拦截）
+status-overall-monitoring = 监测中（仅检测）
 
 ## 健康状况
 
@@ -12,12 +12,14 @@ status-health-heading = 健康状况
 status-health-ok = 未发现问题。
 status-loading = 正在读取状态。
 status-service-row-unverified = 服务：运行中，未验证（PID { $pid }）
-status-service-unknown = 无法读取后台服务的状态
+status-service-unknown = 无法读取防护服务的状态
+status-service-untrusted = 无法验证防护服务（{ $reason }）
+status-service-rechecking = 防护服务状态已变化，正在重新检查
 status-service-row-verified = 服务：运行中（PID { $pid }，{ $backend }）
 status-service-mode-label = 防护模式：
-status-service-watching-label = 监视范围：
+status-service-watching-label = 监视对象：
 status-service-version-label = 版本：
-status-service-row-untrusted = 服务：未验证
+status-service-row-untrusted = 服务：未验证（{ $reason }）
 status-service-row-unsupported = 服务：此平台无法验证
 status-dashboard-failed = 无法读取状态
 status-note-label = 提示：
@@ -37,6 +39,7 @@ status-gate-owner-unknown = 无法确定数据目录的所有者；以 root 身�
 
 status-fix-keys = 按 { $screen }
 status-fix-keys-then = 按 { $screen }，再按 { $key }
+status-fix-keys-details = 按 { $screen } 查看详情
 status-fix-run = 运行 { $command }
 
 ## 特征库与规则

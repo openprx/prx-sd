@@ -9,8 +9,8 @@ expression: shown
 │ ATTENTION NEEDED                                                             │
 │                                                                              │
 │ Health                                                                       │
-│   ! The protection service uses another data directory: /etc/prx-sd: run     │
-│     sudo sd tui --data-dir /etc/prx-sd                                       │
+│   ! The protection service uses the data directory /etc/prx-sd, not this     │
+│     one: run sudo sd tui --data-dir /etc/prx-sd                              │
 │                                                                              │
 │ Service: running (PID 4242, fanotify)                                        │
 │ Protection mode: blocking   Watching: 2   Version: 0.2.3                     │

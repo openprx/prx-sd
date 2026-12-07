@@ -9,7 +9,7 @@ expression: "text(&draw(app, *w, *h))"
 │ ATTENTION NEEDED                                                             │
 │                                                                              │
 │ Health                                                                       │
-│   ! No background service detected: press 4                                  │
+│   ! No protection service detected: press 4                                  │
 │                                                                              │
 │ Service: not running                                                         │
 │ Data directory writable: yes   Hosts file writable: no                       │

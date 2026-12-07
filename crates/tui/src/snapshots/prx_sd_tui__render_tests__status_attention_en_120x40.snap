@@ -8,7 +8,7 @@ expression: "text(&draw(app, *w, *h))"
  2 Scan        │ ATTENTION NEEDED                                                                                      │
  3 Quarantine  │                                                                                                       │
  4 Protection  │ Health                                                                                                │
- 5 Signatures  │   ! No background service detected: press 4                                                           │
+ 5 Signatures  │   ! No protection service detected: press 4                                                           │
  6 Network     │                                                                                                       │
  7 Settings    │ Service: not running                                                                                  │
  8 Logs        │ Data directory writable: yes   Hosts file writable: no                                                │

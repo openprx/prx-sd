@@ -160,19 +160,27 @@ fn token_of(theme: Theme, cell: &Cell) -> String {
             .filter(|t| !preferred.contains(t) && *t != Token::Surface && *t != Token::SurfaceRaised),
     );
     order.extend([Token::SurfaceRaised, Token::Surface]);
-    for under in [
-        Some(Token::Surface),
-        Some(Token::SurfaceRaised),
-        None,
-        Some(Token::Selection),
-    ] {
-        for top in &order {
-            if compose(under, *top) == want {
-                return match under {
-                    Some(Token::SurfaceRaised) if *top != Token::SurfaceRaised => format!("{}/raised", top.name()),
-                    Some(Token::Selection) if *top != Token::Selection => format!("{}/selection", top.name()),
-                    _ => top.name().to_string(),
-                };
+    // A token's own style first; then the same in bold (a painted line made
+    // bold, as the Status verdict), marked `+bold`.
+    for (extra, mark) in [(Modifier::empty(), ""), (Modifier::BOLD, "+bold")] {
+        for under in [
+            Some(Token::Surface),
+            Some(Token::SurfaceRaised),
+            None,
+            Some(Token::Selection),
+        ] {
+            for top in &order {
+                let (fg, bg, modifier) = compose(under, *top);
+                if (fg, bg, modifier | extra) == want {
+                    let name = match under {
+                        Some(Token::SurfaceRaised) if *top != Token::SurfaceRaised => {
+                            format!("{}/raised", top.name())
+                        }
+                        Some(Token::Selection) if *top != Token::Selection => format!("{}/selection", top.name()),
+                        _ => top.name().to_string(),
+                    };
+                    return format!("{name}{mark}");
+                }
             }
         }
     }
@@ -1105,6 +1113,44 @@ fn batch_4g_status_snapshots() {
         theme: sublime(),
     };
     assert!(rendered.drawn_in("MONITORING (DETECT ONLY)", Token::Accent));
+}
+
+/// The verdict line is bold for every verdict in every theme, the
+/// colourless one included, and so differs from the "Health" heading, which
+/// shares its accent token with MONITORING (batch 4g UI review P2-2).
+#[test]
+fn status_verdict_line_is_bold_in_every_theme() {
+    let catalog = Catalog::new();
+    let bold_at = |buffer: &Buffer, needle: &str| -> Option<bool> {
+        let rows = rows(buffer);
+        let (y, row) = rows.iter().enumerate().find(|(_, r)| r.contains(needle))?;
+        let start = row.split(needle).next().unwrap_or_default().width();
+        let y = u16::try_from(y).unwrap();
+        Some((start..start + needle.width()).all(|x| {
+            let cell = &buffer[(u16::try_from(x).unwrap(), y)];
+            cell.symbol().trim().is_empty() || cell.modifier.contains(Modifier::BOLD)
+        }))
+    };
+    let heading = catalog.plain(Locale::En, &msg::status_health_heading());
+    for theme in [
+        sublime(),
+        Theme::new(ThemeName::Sublime, ColorDepth::Ansi256, false),
+        Theme::new(ThemeName::Sublime, ColorDepth::Ansi16, false),
+        Theme::new(ThemeName::Plain, ColorDepth::TrueColor, false),
+    ] {
+        for (state, verdict) in [
+            ("protected", msg::status_overall_protected()),
+            ("monitoring_block_off", msg::status_overall_monitoring()),
+            ("attention", msg::status_overall_attention()),
+            ("at_risk", msg::status_overall_at_risk()),
+        ] {
+            let app = status_app(Locale::En, theme, state);
+            let buffer = draw(&app, 100, 30);
+            let word = catalog.plain(Locale::En, &verdict);
+            assert_eq!(bold_at(&buffer, &word), Some(true), "{theme:?} {state}");
+            assert_eq!(bold_at(&buffer, &heading), Some(false), "{theme:?} {state}");
+        }
+    }
 }
 
 /// The Status screen's styles in `sublime` at truecolour.

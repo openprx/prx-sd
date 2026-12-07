@@ -11,8 +11,8 @@ expression: "text(&draw(app, *w, *h))"
 │ Health                                                                       │
 │   !! Signatures have never been updated: press 5, then u                     │
 │   !! No YARA rules installed: press 5, then u                                │
+│   ! No protection service detected: press 4                                  │
 │   ! The data directory is not writable: run sd tui as its owner (uid 1000)   │
-│   ! No background service detected: press 4                                  │
 │                                                                              │
 │ Service: not running                                                         │
 │ Data directory writable: no   Hosts file writable: no                        │

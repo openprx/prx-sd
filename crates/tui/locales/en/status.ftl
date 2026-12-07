@@ -39,8 +39,16 @@ status-loading = Reading the state.
 # $pid (Number) the process ID in the PID file
 status-service-row-unverified = Service: running but not verified (PID { $pid })
 
-# Health list: the state of the background service could not be read.
-status-service-unknown = The state of the background service could not be read
+# Health list: the state of the protection service could not be read.
+status-service-unknown = The state of the protection service could not be read
+
+# Health list: a status socket exists but failed a check; the line names why.
+# $reason (Text) why, already translated (it did not answer in time)
+status-service-untrusted = The protection service could not be verified ({ $reason })
+
+# Health list: the service view changed after the health was read; the
+# health is being read again.
+status-service-rechecking = The protection service state changed; checking it again
 
 # Status screen, the service row below the health list: the protection
 # service proved itself through its status socket.
@@ -60,9 +68,9 @@ status-service-watching-label = Watching:{ " " }
 # Ends with a colon and a space.
 status-service-version-label = Version:{ " " }
 
-# Status screen, the service row: a status socket exists but failed a check;
-# the reason follows after the joiner.
-status-service-row-untrusted = Service: not verified
+# Status screen, the service row: a status socket exists but failed a check.
+# $reason (Text) why, already translated (it did not answer in time)
+status-service-row-untrusted = Service: not verified ({ $reason })
 
 # Status screen, the service row: this platform has no status socket, so the
 # service cannot be verified.
@@ -116,6 +124,11 @@ status-fix-keys = press { $screen }
 # $screen (Text) the screen key, never translated (5)
 # $key (Text) the action key, never translated (u)
 status-fix-keys-then = press { $screen }, then { $key }
+
+# Fix: press a screen key that explains the warning (nothing there changes
+# it yet).
+# $screen (Text) the key, never translated (4)
+status-fix-keys-details = press { $screen } for details
 
 # Fix: run a command (another TUI on the service's data directory).
 # $command (Text) the command, never translated (sd tui --data-dir /etc/prx-sd)

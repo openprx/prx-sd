@@ -9,8 +9,8 @@ expression: shown
 │ MONITORING (DETECT ONLY)                                                     │
 │                                                                              │
 │ Health                                                                       │
-│   ! The protection service does not report whether it blocks threats;        │
-│     restart it after upgrading: press 4                                      │
+│   ! The protection service does not report whether it blocks threats         │
+│     (restart it after an upgrade): press 4 for details                       │
 │                                                                              │
 │ Service: running (PID 4242, fanotify)                                        │
 │ Protection mode: not reported   Watching: 2   Version: 0.2.3                 │

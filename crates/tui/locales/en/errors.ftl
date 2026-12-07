@@ -242,8 +242,8 @@ errors-health-warning-no-yara-rules = No YARA rules installed
 # Health warning: the signature database cannot be read.
 errors-health-warning-signature-db-unreadable = The signature database cannot be read
 
-# Health warning: no background service was found.
-errors-health-warning-service-not-detected = No background service detected
+# Health warning: no protection service was found.
+errors-health-warning-service-not-detected = No protection service detected
 
 # Health warning: a PID file without a process.
 # $pid (Number) the process ID in the stale file
@@ -257,32 +257,32 @@ errors-health-warning-quarantine-unreadable = The quarantine cannot be read
 
 # Health warning: a PID file names a live process, but no protection service
 # proved itself through its status socket. A PID file alone does not prove
-# that the process is the background service.
+# that the process is the protection service.
 # $pid (Number) the process ID in the PID file
-errors-health-warning-service-not-verified = The background service is running but not verified (PID { $pid })
+errors-health-warning-service-not-verified = The protection service is running but not verified (PID { $pid })
 
 # Health warning: a status socket exists but failed a check, or cannot be
 # checked on this platform, and no PID file names a running process.
-errors-health-warning-service-not-verified-no-pid = The background service could not be verified
+errors-health-warning-service-not-verified-no-pid = The protection service could not be verified
 
 # Health warning: the verified protection service keeps its data in another
-# directory than this TUI.
+# directory than this TUI. No colon inside: the fix follows after one.
 # $dir (Text) the service's data directory, never translated
-errors-health-warning-service-uses-other-data-dir = The protection service uses another data directory: { $dir }
+errors-health-warning-service-uses-other-data-dir = The protection service uses the data directory { $dir }, not this one
 
 # Health warning: the verified protection service watches nothing.
 errors-health-warning-service-watches-nothing = The protection service watches no folders or file systems
 
-# Health warning, protection mode: the service's monitoring back end cannot
-# authorise program starts, so it cannot block.
-errors-health-warning-service-detect-only-no-auth-source = The protection service detects threats, but its monitoring back end cannot block them
+# Health warning, protection mode: the service's monitoring method cannot
+# authorise program starts, so it cannot block. Plain words, no colon.
+errors-health-warning-service-detect-only-no-auth-source = The protection service detects threats but cannot block them with its current monitoring method
 
 # Health warning, protection mode: blocking is switched off in the service.
 errors-health-warning-service-detect-only-block-off = The protection service detects threats, but blocking is switched off
 
 # Health warning, protection mode: the service cannot decide in time, so it
 # does not block.
-errors-health-warning-service-detect-only-verdict-unavailable = The protection service cannot block threats now: scan workers or required engines are unavailable
+errors-health-warning-service-detect-only-verdict-unavailable = The protection service cannot block threats right now because some scanning components are unavailable
 
 # Health warning, protection mode: the service does not block and gives a
 # reason this version does not know.
@@ -290,15 +290,15 @@ errors-health-warning-service-detect-only-unspecified = The protection service d
 
 # Health warning, protection mode: the service does not report whether it
 # blocks (an older version); a restart after an upgrade fixes it.
-errors-health-warning-service-detect-only-not-reported = The protection service does not report whether it blocks threats; restart it after upgrading
+errors-health-warning-service-detect-only-not-reported = The protection service does not report whether it blocks threats (restart it after an upgrade)
 
 # Health warning, protection mode: some file systems could not be watched
 # for program starts.
-errors-health-warning-service-detect-only-partial-coverage = The protection service cannot block threats everywhere: some file systems could not be watched for program starts
+errors-health-warning-service-detect-only-partial-coverage = The protection service cannot block threats everywhere, because program starts cannot be watched on some file systems
 
 # Health warning, protection mode: the scan workers run without their
 # confinement.
-errors-health-warning-service-detect-only-unconfined-workers = The protection service does not block threats: its scan workers are not confined (scan user or system-call filter missing)
+errors-health-warning-service-detect-only-unconfined-workers = The protection service does not block threats because its scan processes are not isolated (no scan user or system-call filter)
 
 ## Why the service could not be verified (after "Service: not verified")
 
