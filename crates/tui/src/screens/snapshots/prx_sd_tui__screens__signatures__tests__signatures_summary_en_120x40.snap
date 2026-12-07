@@ -40,4 +40,4 @@ expression: "render_text(&signatures_app(locale), w, h)"
                │                                                                                                       │
                │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   x Cancel (nothing to cancel)   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   ? Help   q Quit

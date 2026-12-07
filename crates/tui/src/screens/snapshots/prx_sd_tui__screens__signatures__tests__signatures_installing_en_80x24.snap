@@ -24,4 +24,4 @@ expression: "render_text(&running, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   x Cancel (nothing to cancel)   ? Help   q Quit
+ 1-8 Screens   : Commands   c Check (update running)   ? Help   q Quit

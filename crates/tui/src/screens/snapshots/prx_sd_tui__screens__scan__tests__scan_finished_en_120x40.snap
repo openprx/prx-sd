@@ -40,4 +40,4 @@ expression: "render_text(&finished_app(locale, false), w, h)"
                │                                                                                                       │
                │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter Scan   x Cancel (no scan running)   Q Quarantine   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   Enter Scan   Q Quarantine   t Target   i Details   ? Help   q Quit

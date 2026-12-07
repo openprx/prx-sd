@@ -678,7 +678,9 @@ mod tests {
             assert_eq!(keys_shown.get(1), Some(&keys::PALETTE));
             assert!(keys_shown.contains(&keys::HELP) && keys_shown.contains(&keys::QUIT));
             for action in ACTIONS.iter().filter(|a| a.scope == Scope::Screen(screen)) {
-                assert!(keys_shown.contains(&action.key().unwrap()), "{}", action.id);
+                // A `WhenAvailable` action is in the footer exactly while it is available.
+                let expected = !matches!(action.footer, Footer::WhenAvailable(_)) || action.unavailable(&app).is_none();
+                assert_eq!(keys_shown.contains(&action.key().unwrap()), expected, "{}", action.id);
             }
             let help = crate::help::rows(&app);
             let palette = query_ids("", &catalog, Locale::En);

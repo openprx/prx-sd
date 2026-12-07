@@ -24,4 +24,4 @@ expression: "render_text(&checked, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   x Cancel (nothing to cancel)   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   ? Help   q Quit

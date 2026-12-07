@@ -24,4 +24,4 @@ expression: "render_text(&app, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   x Cancel (no scan running)   ? Help   q Quit
+ 1-8 Screens   : Commands   Enter Scan   Q Quarantine   ? Help   q Quit
