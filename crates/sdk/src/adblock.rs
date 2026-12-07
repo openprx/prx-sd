@@ -96,7 +96,8 @@ pub struct AdblockStatus {
     /// lists are shown as its configuration names them, none is read or
     /// counted (`cached` is false, `total_rules` 0), and nothing in it is
     /// used or changed. Show the client's notice for an untrusted data
-    /// directory.
+    /// directory. Absent in older payloads: false (contract A32).
+    #[serde(default)]
     pub untrusted_data_dir: bool,
 }
 
@@ -251,6 +252,50 @@ fn tail_entries(mut file: std::fs::File, limit: usize) -> std::io::Result<Vec<Ad
 /// The block log, relative to the data directory.
 const LOG_FILE: &str = "adblock/blocked_log.jsonl";
 
+/// The effective uid that the root exception of [`Sdk::adblock_disable`]
+/// decides on.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    prx_sd_safefs::fsat::effective_uid()
+}
+
+/// No root to recognise: the root exception of [`Sdk::adblock_disable`]
+/// never applies.
+#[cfg(not(unix))]
+const fn effective_uid() -> u32 {
+    u32::MAX
+}
+
+/// [`Sdk::adblock_disable`] for a process with effective uid `euid`. The
+/// trust decision comes first. A trusted data directory: the marked lines
+/// leave the hosts file and the flag is removed. Root (`euid` 0) on an
+/// untrusted one: only the marked lines leave the hosts file, under the
+/// same hosts-file rules, and the decision is the only access to the data
+/// directory (contract A32). Anyone else on an untrusted one:
+/// [`Refusal::DataDirNotTrusted`] before the hosts file is looked at.
+fn disable_blocking(data_dir: &Path, hosts_file: &Path, euid: u32) -> Result<(), SdkError> {
+    let trust = DataDirTrust::assess(data_dir);
+    if !trust.is_trusted() && euid == 0 {
+        hosts::ensure_writable(hosts_file)?;
+        hosts::apply(hosts_file, hosts::remove_block)?;
+        return Ok(());
+    }
+    let dir = trusted_adblock_dir(&trust)?;
+    hosts::ensure_writable(hosts_file)?;
+    hosts::apply(hosts_file, hosts::remove_block)?;
+    let flag = dir.join("enabled");
+    match std::fs::remove_file(&flag) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(SdkError::io(
+            "remove the adblock flag",
+            e,
+            Operation::WriteDataDir,
+            Some(&flag),
+        )),
+    }
+}
+
 /// The adblock directory of the data directory `trust` judged, for a call
 /// that writes into it, downloads what it names, changes the hosts file
 /// from it or acts on its lists; [`Refusal::DataDirNotTrusted`] when the
@@ -395,28 +440,15 @@ impl Sdk {
     /// `enabled` flag. Every other line stays byte for byte as it was.
     ///
     /// Same trust, privilege and symbolic-link rules as
-    /// [`Sdk::adblock_enable`].
+    /// [`Sdk::adblock_enable`], with one exception (contract A32, audit
+    /// F-5): as root on a data directory that is not trusted, only the
+    /// product's marked lines are removed from the hosts file; nothing in
+    /// the data directory is read, and the flag stays.
     pub async fn adblock_disable(&self) -> Result<(), SdkError> {
         let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
         let hosts_file = self.inner.hosts_file.clone();
         let _guard = self.inner.adblock_lock.lock().await;
-        blocking(move || {
-            let dir = trusted_adblock_dir(&DataDirTrust::assess(&data_dir))?;
-            hosts::ensure_writable(&hosts_file)?;
-            hosts::apply(&hosts_file, hosts::remove_block)?;
-            let flag = dir.join("enabled");
-            match std::fs::remove_file(&flag) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(SdkError::io(
-                    "remove the adblock flag",
-                    e,
-                    Operation::WriteDataDir,
-                    Some(&flag),
-                )),
-            }
-        })
-        .await
+        blocking(move || disable_blocking(&data_dir, &hosts_file, effective_uid())).await
     }
 
     /// Download every enabled list again (network). Fails with
@@ -493,5 +525,99 @@ impl Sdk {
             return Ok(Vec::new());
         }
         blocking(move || read_log_tail(&DataDirTrust::assess(&data_dir), limit)).await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    const HOSTS: &[u8] = b"127.0.0.1 localhost\n# own line\n";
+    const BLOCKED: &[u8] = b"127.0.0.1 localhost\n# own line\n0.0.0.0 ads.example.com # prx-sd-dns-filter\n";
+
+    /// An untrusted data directory (mode 0777) with the `enabled` flag and a
+    /// configuration, and a hosts file holding `hosts`, beside it.
+    fn untrusted(hosts: &[u8]) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(data_dir.join("adblock")).unwrap();
+        std::fs::write(data_dir.join("adblock/enabled"), b"true").unwrap();
+        std::fs::write(data_dir.join("adblock/adblock_config.json"), b"{}").unwrap();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let hosts_file = root.join("hosts");
+        std::fs::write(&hosts_file, hosts).unwrap();
+        (tmp, data_dir, hosts_file)
+    }
+
+    #[test]
+    fn root_disable_on_an_untrusted_data_dir_cleans_only_the_hosts_file() {
+        // Contract A32, audit F-5: the gate open with an injected uid 0.
+        let (_tmp, data_dir, hosts_file) = untrusted(BLOCKED);
+        assert!(!DataDirTrust::assess(&data_dir).is_trusted());
+        disable_blocking(&data_dir, &hosts_file, 0).unwrap();
+        assert_eq!(std::fs::read(&hosts_file).unwrap(), HOSTS, "every other line kept");
+        assert!(data_dir.join("adblock/enabled").is_file(), "the flag stays");
+        // Without a marked section the hosts file is left as it is.
+        let before = std::fs::metadata(&hosts_file).unwrap();
+        disable_blocking(&data_dir, &hosts_file, 0).unwrap();
+        let after = std::fs::metadata(&hosts_file).unwrap();
+        assert_eq!(std::fs::read(&hosts_file).unwrap(), HOSTS);
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::ino(&before),
+            std::os::unix::fs::MetadataExt::ino(&after),
+            "not rewritten"
+        );
+    }
+
+    #[test]
+    fn root_disable_keeps_the_hosts_file_rules() {
+        // A link at the hosts file is refused as on a trusted directory.
+        let (tmp, data_dir, hosts_file) = untrusted(BLOCKED);
+        let link = tmp.path().canonicalize().unwrap().join("hosts-link");
+        std::os::unix::fs::symlink(&hosts_file, &link).unwrap();
+        assert!(disable_blocking(&data_dir, &link, 0).is_err());
+        assert_eq!(std::fs::read(&hosts_file).unwrap(), BLOCKED);
+    }
+
+    #[test]
+    fn other_users_are_refused_on_an_untrusted_data_dir_before_the_hosts_file() {
+        let (_tmp, data_dir, hosts_file) = untrusted(BLOCKED);
+        match disable_blocking(&data_dir, &hosts_file, 501) {
+            Err(SdkError::Refused {
+                reason: Refusal::DataDirNotTrusted,
+                path: Some(path),
+                detail: None,
+            }) => assert_eq!(path.as_path(), data_dir),
+            other => panic!("expected the DataDirNotTrusted refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&hosts_file).unwrap(), BLOCKED);
+        assert!(data_dir.join("adblock/enabled").is_file());
+    }
+
+    #[test]
+    fn disable_on_a_trusted_data_dir_also_clears_the_flag() {
+        let (_tmp, data_dir, hosts_file) = untrusted(BLOCKED);
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !DataDirTrust::assess(&data_dir).is_trusted() {
+            // TMPDIR on a path another user can change: nothing to compare.
+            return;
+        }
+        disable_blocking(&data_dir, &hosts_file, effective_uid()).unwrap();
+        assert_eq!(std::fs::read(&hosts_file).unwrap(), HOSTS);
+        assert!(!data_dir.join("adblock/enabled").exists());
+    }
+
+    #[test]
+    fn adblock_status_reads_without_the_untrusted_flag() {
+        // Contract A32: `untrusted_data_dir` defaults when absent.
+        let status: AdblockStatus = serde_json::from_str(
+            r#"{"enabled": false, "lists": [], "total_rules": 0, "last_sync": null, "hosts_file": "/etc/hosts"}"#,
+        )
+        .unwrap();
+        assert!(!status.untrusted_data_dir);
     }
 }

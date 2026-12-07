@@ -488,3 +488,112 @@ async fn delete_all_leaves_non_uuid_names() {
     }
     assert!(vault.join(".key").exists(), "the key is kept");
 }
+
+/// Copy the metadata record of `id` under `count` new IDs; returns them.
+#[cfg(unix)]
+#[allow(clippy::unwrap_used)]
+fn plant_records(sdk: &Sdk, id: QuarantineId, count: usize) -> Vec<String> {
+    let meta = sdk.data_paths().quarantine.as_path().join("meta");
+    let record = fs::read(meta.join(format!("{id}.json"))).unwrap();
+    (0..count)
+        .map(|_| {
+            let new = uuid::Uuid::new_v4().hyphenated().to_string();
+            fs::write(meta.join(format!("{new}.json")), &record).unwrap();
+            new
+        })
+        .collect()
+}
+
+/// Contract A32 (audit F-3): on a data directory that is not trusted, the
+/// listing, the stats, the resolve and the quarantine figures of
+/// `engine_info` read the vault within `ListLimits::UNTRUSTED` and say so;
+/// on a trusted one they read it whole, as before.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn an_untrusted_vault_is_listed_within_bounds_and_says_so() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (tmp, sdk) = common::sdk();
+    let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    let planted = plant_records(&sdk, id, 1_100);
+    let data_dir = common::data_dir(&sdk);
+
+    let stats = sdk.quarantine_stats().await.unwrap();
+    assert_eq!((stats.count, stats.truncated, stats.skipped), (1_101, false, 0));
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 1_101);
+
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let listed = sdk.quarantine_list().await.unwrap();
+    assert_eq!(listed.len(), 1_000, "at most 1 000 records are read");
+    let stats = sdk.quarantine_stats().await.unwrap();
+    assert!(stats.truncated, "{stats:?}");
+    assert_eq!(stats.count, 1_000);
+    let info = sdk.engine_info().await.unwrap().quarantine.unwrap();
+    assert!(info.truncated && info.count == 1_000, "{info:?}");
+    sdk.dashboard().await.unwrap();
+
+    // Resolve searches only the entries read.
+    let shown: std::collections::HashSet<String> = listed.iter().map(|e| e.id.to_string()).collect();
+    let read = listed.first().unwrap().id;
+    assert_eq!(sdk.quarantine_resolve(&read.to_string()).await.unwrap(), read);
+    let unread = planted
+        .iter()
+        .chain(std::iter::once(&id.to_string()))
+        .find(|candidate| !shown.contains(*candidate))
+        .unwrap()
+        .clone();
+    assert!(
+        matches!(sdk.quarantine_resolve(&unread).await, Err(SdkError::NotFound { .. })),
+        "{unread} was not read but resolved"
+    );
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Contract A32: records of an untrusted vault that are larger than 64 KiB
+/// or links are skipped and counted, and a complete listing is not
+/// truncated.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn skipped_records_of_an_untrusted_vault_are_counted() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (tmp, sdk) = common::sdk();
+    let (id, _) = add(&sdk, tmp.path(), "a.bin").await;
+    plant_records(&sdk, id, 2);
+    let meta = sdk.data_paths().quarantine.as_path().join("meta");
+    let record = fs::read_to_string(meta.join(format!("{id}.json"))).unwrap();
+    let padded = format!("{}{record}", " ".repeat(65 * 1024));
+    fs::write(meta.join(format!("{}.json", uuid::Uuid::new_v4().hyphenated())), padded).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("record.json"), &record).unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path().join("record.json"),
+        meta.join(format!("{}.json", uuid::Uuid::new_v4().hyphenated())),
+    )
+    .unwrap();
+    let data_dir = common::data_dir(&sdk);
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let stats = sdk.quarantine_stats().await.unwrap();
+    assert_eq!(
+        (stats.count, stats.truncated, stats.skipped),
+        (3, false, 2),
+        "{stats:?}"
+    );
+    assert_eq!(sdk.quarantine_list().await.unwrap().len(), 3);
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn quarantine_stats_read_without_the_bound_fields() {
+    // Contract A32: `truncated` and `skipped` default when absent.
+    let stats: prx_sd_sdk::QuarantineStats =
+        serde_json::from_str(r#"{"count": 2, "total_size": 10, "orphaned_files": 0}"#).unwrap();
+    assert_eq!((stats.count, stats.truncated, stats.skipped), (2, false, 0));
+    let back = serde_json::to_value(stats).unwrap();
+    assert_eq!(back["truncated"], false);
+    assert_eq!(back["skipped"], 0);
+}

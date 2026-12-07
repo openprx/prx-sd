@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
+use prx_sd_core::DataDirTrust;
 use prx_sd_quarantine::{
-    AddOptions, AddStage, Quarantine, QuarantineDenied, QuarantineMeta, RestoreDenied, RestoreStage, RestoreTo,
+    AddOptions, AddStage, ListLimits, Quarantine, QuarantineDenied, QuarantineMeta, RestoreDenied, RestoreStage,
+    RestoreTo,
 };
 use prx_sd_safefs::error::{Denied, OpError};
 use serde::{Deserialize, Serialize};
@@ -94,6 +96,16 @@ pub struct QuarantineStats {
     /// removes them (contract A26).
     #[serde(default)]
     pub orphaned_files: u64,
+    /// A bound of the listing of a vault in a data directory that is not
+    /// trusted was reached: the vault holds more than was read, and the
+    /// figures above are lower bounds (contract A32). False on a trusted
+    /// data directory.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Records read but skipped in that listing: a link, a FIFO, larger
+    /// than the bound, or unparsable (contract A32).
+    #[serde(default)]
+    pub skipped: u64,
 }
 
 /// Options of [`Sdk::quarantine_restore`] (contract A2).
@@ -255,12 +267,22 @@ fn open_existing(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
         .map_err(|e| SdkError::engine("failed to open quarantine vault", &e, op, Some(dir)))
 }
 
-fn list_existing(dir: &Path) -> Result<Vec<(Uuid, QuarantineMeta)>, SdkError> {
+/// The bounds of a listing of the vault of `data_dir` (contract A32): one
+/// trust decision on the data directory, then
+/// [`ListLimits::for_data_dir`], the choice `sd quarantine list` makes.
+fn listing_limits(data_dir: &Path) -> ListLimits {
+    ListLimits::for_data_dir(DataDirTrust::assess(data_dir).is_trusted())
+}
+
+/// The entries of an existing vault read within `limits`, newest first;
+/// none when the vault does not exist.
+fn list_existing(dir: &Path, limits: ListLimits) -> Result<Vec<(Uuid, QuarantineMeta)>, SdkError> {
     open_existing(dir)?.map_or_else(
         || Ok(Vec::new()),
         |vault| {
             vault
-                .list()
+                .list_limited(limits)
+                .map(|listing| listing.entries)
                 .map_err(|e| SdkError::engine("failed to list quarantine", &e, Operation::ReadQuarantine, Some(dir)))
         },
     )
@@ -518,12 +540,19 @@ impl Sdk {
         self.inner.paths.quarantine.as_path().to_path_buf()
     }
 
+    fn data_dir(&self) -> PathBuf {
+        self.inner.paths.data_dir.as_path().to_path_buf()
+    }
+
     /// Quarantined files, newest first. Empty when the vault does not exist;
-    /// never creates it.
+    /// never creates it. When the data directory is not trusted, only the
+    /// entries read within [`ListLimits::UNTRUSTED`] (contract A32);
+    /// [`Self::quarantine_stats`] says whether that was all of them.
     pub async fn quarantine_list(&self) -> Result<Vec<QuarantineEntry>, SdkError> {
         let dir = self.quarantine_dir();
+        let data_dir = self.data_dir();
         blocking(move || {
-            Ok(list_existing(&dir)?
+            Ok(list_existing(&dir, listing_limits(&data_dir))?
                 .into_iter()
                 .map(|(id, meta)| entry_from(id, meta))
                 .collect())
@@ -531,17 +560,24 @@ impl Sdk {
         .await
     }
 
-    /// Count and total size of the quarantined files.
+    /// Count and total size of the quarantined files; on a data directory
+    /// that is not trusted, of those read within [`ListLimits::UNTRUSTED`],
+    /// with `truncated` and `skipped` (contract A32).
     pub async fn quarantine_stats(&self) -> Result<QuarantineStats, SdkError> {
         let dir = self.quarantine_dir();
-        blocking(move || Ok(stats_if_exists(&dir)?.unwrap_or_default())).await
+        let data_dir = self.data_dir();
+        blocking(move || Ok(stats_if_exists(&dir, listing_limits(&data_dir))?.unwrap_or_default())).await
     }
 
-    /// Resolve a full UUID or a prefix of at least four hexadecimal digits.
+    /// Resolve a full UUID or a prefix of at least four hexadecimal digits
+    /// among the entries [`Self::quarantine_list`] reads (contract A32: on a
+    /// data directory that is not trusted, only those read within its
+    /// bounds).
     pub async fn quarantine_resolve(&self, id_or_prefix: &str) -> Result<QuarantineId, SdkError> {
         let dir = self.quarantine_dir();
+        let data_dir = self.data_dir();
         let input = id_or_prefix.to_string();
-        blocking(move || resolve_in(&list_existing(&dir)?, &input)).await
+        blocking(move || resolve_in(&list_existing(&dir, listing_limits(&data_dir))?, &input)).await
     }
 
     /// Move a regular file into the vault (contract A4).
@@ -676,16 +712,9 @@ impl Sdk {
     }
 }
 
-pub fn stats_of(entries: &[(Uuid, QuarantineMeta)]) -> QuarantineStats {
-    QuarantineStats {
-        count: u64::try_from(entries.len()).unwrap_or(u64::MAX),
-        total_size: entries.iter().map(|(_, m)| m.file_size).sum(),
-        orphaned_files: 0,
-    }
-}
-
-/// Stats of an existing vault without creating it; `None` when absent.
-pub fn stats_if_exists(dir: &Path) -> Result<Option<QuarantineStats>, SdkError> {
+/// Stats of an existing vault without creating it, read within `limits`
+/// ([`listing_limits`], contract A32); `None` when absent.
+pub fn stats_if_exists(dir: &Path, limits: ListLimits) -> Result<Option<QuarantineStats>, SdkError> {
     match open_existing(dir)? {
         None if probe(dir, Operation::ReadQuarantine)?.is_none() => Ok(None),
         None => Ok(Some(QuarantineStats::default())),
@@ -693,9 +722,14 @@ pub fn stats_if_exists(dir: &Path) -> Result<Option<QuarantineStats>, SdkError> 
             let read = |e: anyhow::Error| {
                 SdkError::engine("failed to list quarantine", &e, Operation::ReadQuarantine, Some(dir))
             };
-            let mut stats = stats_of(&vault.list().map_err(read)?);
-            stats.orphaned_files = u64::try_from(vault.orphaned_files().map_err(read)?.len()).unwrap_or(u64::MAX);
-            Ok(Some(stats))
+            let (stats, listing) = vault.stats_limited(limits).map_err(read)?;
+            Ok(Some(QuarantineStats {
+                count: u64::try_from(stats.count).unwrap_or(u64::MAX),
+                total_size: stats.total_size,
+                orphaned_files: stats.orphaned_files,
+                truncated: listing.truncated,
+                skipped: listing.skipped,
+            }))
         }
     }
 }

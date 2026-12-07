@@ -132,9 +132,45 @@ fn enable_in(work: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `sd adblock disable` only removes PRX-SD's own marked lines from
+/// the hosts file: as root (`euid` 0) on a data directory that is not
+/// trusted (P008 batch 2b-F2, audit F-5; contract A32). That removal uses
+/// nothing from the data directory, so root can always undo blocking that
+/// an earlier version enabled there.
+const fn disables_hosts_only(trusted: bool, euid: u32) -> bool {
+    !trusted && euid == 0
+}
+
+/// The note of [`run_disable`] when it left an untrusted data directory as
+/// it is.
+fn hosts_only_note(trust: &DataDirTrust) -> String {
+    format!(
+        "Data directory {} is not trusted for this user ({}); sd adblock disable removed only PRX-SD's lines from \
+         the hosts file and read and changed nothing in the data directory",
+        super::shown_data_dir(trust),
+        super::untrusted_reason(trust)
+    )
+}
+
 /// `sd adblock disable` — remove hosts file blocking entries.
+///
+/// On a trusted data directory it also clears the `enabled` flag there. As
+/// root on one that is not trusted, only the hosts file is cleaned
+/// ([`disables_hosts_only`]); the data directory is not read, and the flag
+/// stays. Otherwise an untrusted data directory is refused.
 pub fn run_disable(data_dir: &Path) -> Result<()> {
     let trust = super::decide_data_dir(data_dir);
+    #[cfg(unix)]
+    let euid = prx_sd_safefs::fsat::effective_uid();
+    // No root to recognise elsewhere: refused as for any user.
+    #[cfg(not(unix))]
+    let euid = u32::MAX;
+    if disables_hosts_only(trust.is_trusted(), euid) {
+        prx_sd_realtime::DnsFilter::new().remove_hosts_blocking()?;
+        eprintln!("{} {}", "note:".yellow(), hosts_only_note(&trust));
+        println!("{} Adblock protection disabled", "success:".green().bold());
+        return Ok(());
+    }
     let work = super::require_writable_data_dir(&trust, "adblock disable");
     let mut dns = prx_sd_realtime::DnsFilter::new();
     dns.remove_hosts_blocking()?;
@@ -221,9 +257,8 @@ fn status_text(enabled: bool) -> String {
 fn untrusted_stats(trust: &DataDirTrust) -> Result<()> {
     let config = super::read_data_dir_file(trust, "adblock/adblock_config.json")
         .context("failed to read adblock_config.json")?
-        .map(|text| serde_json::from_str::<AdblockConfig>(&text))
-        .transpose()
-        .context("failed to parse adblock_config.json")?;
+        .map(|text| super::parse_data_dir_json::<AdblockConfig>(trust, "adblock/adblock_config.json", &text))
+        .transpose()?;
     let enabled = super::read_data_dir_file(trust, "adblock/enabled").is_ok_and(|flag| flag.is_some());
 
     println!("{}", "Adblock Engine Statistics".cyan().bold());
@@ -328,4 +363,40 @@ pub fn run_remove(name: &str, data_dir: &Path) -> Result<()> {
     mgr.remove_source(name)?;
     println!("{} Removed '{}'", "success:".green().bold(), name);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn only_root_on_an_untrusted_data_dir_disables_the_hosts_file_alone() {
+        // Audit F-5, contract A32.
+        assert!(disables_hosts_only(false, 0));
+        assert!(
+            !disables_hosts_only(true, 0),
+            "root on its own directory: the full disable"
+        );
+        assert!(
+            !disables_hosts_only(false, 501),
+            "a user on an untrusted directory: refused"
+        );
+        assert!(!disables_hosts_only(true, 501));
+    }
+
+    #[test]
+    fn the_hosts_only_note_says_the_data_dir_was_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = DataDirTrust::assess(&dir.path().join("absent\u{1b}[2J"));
+        let note = hosts_only_note(&missing);
+        assert!(
+            note.ends_with(
+                "is not trusted for this user (it cannot be opened); sd adblock disable removed only PRX-SD's lines \
+                 from the hosts file and read and changed nothing in the data directory"
+            ),
+            "{note}"
+        );
+        assert!(!note.contains('\u{1b}'), "{note:?}");
+    }
 }

@@ -445,9 +445,11 @@ enum Commands {
         /// Upstream DNS server (default: 8.8.8.8:53).
         #[arg(long, default_value = "8.8.8.8:53")]
         upstream: String,
-        /// Path for the JSONL query log.
-        #[arg(long, default_value = "/tmp/prx-sd-dns.log")]
-        log_path: String,
+        /// Path for the JSONL query log [default: dns-proxy.log in the data
+        /// directory]. An existing file must be a regular file owned by this
+        /// user with one name; a link is never followed.
+        #[arg(long)]
+        log_path: Option<PathBuf>,
     },
 }
 
@@ -656,7 +658,7 @@ async fn main() -> Result<()> {
             listen,
             upstream,
             log_path,
-        } => commands::dns_proxy::run(&listen, &upstream, &log_path, &data_dir).await,
+        } => commands::dns_proxy::run(&listen, &upstream, log_path.as_deref(), &data_dir).await,
         Commands::Tui {
             screen,
             ascii,

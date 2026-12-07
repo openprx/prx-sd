@@ -2112,6 +2112,16 @@ fn open_existing_lists_what_new_wrote() {
     assert_eq!(tree(&base), before);
 }
 
+#[test]
+fn the_listing_bounds_follow_the_trust_decision_of_the_data_dir() {
+    // Audit 2b-F2 F-3: the one choice of the CLI and the SDK.
+    assert_eq!(ListLimits::for_data_dir(true), ListLimits::NONE);
+    assert_eq!(ListLimits::for_data_dir(false), ListLimits::UNTRUSTED);
+    assert_eq!(ListLimits::UNTRUSTED.max_names, 10_000);
+    assert_eq!(ListLimits::UNTRUSTED.max_entries, 1_000);
+    assert_eq!(ListLimits::UNTRUSTED.max_meta_len, 64 * 1024);
+}
+
 /// Audit FU-6: a bounded listing reads at most the names, records and
 /// bytes per record its limits allow, says when it stopped, and counts the
 /// records it skipped; the unbounded listing is unchanged.

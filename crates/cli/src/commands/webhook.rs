@@ -55,7 +55,7 @@ impl WebhookConfig {
         else {
             return Ok(Self { webhooks: Vec::new() });
         };
-        let config: Self = serde_json::from_str(&content).context("failed to parse webhooks.json")?;
+        let config: Self = super::parse_data_dir_json(trust, WEBHOOK_FILE, &content)?;
         Ok(config)
     }
 

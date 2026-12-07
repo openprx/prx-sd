@@ -952,7 +952,14 @@ mod untrusted_data_dir {
         let before = tree(&data_dir);
 
         refused_untrusted(sdk.adblock_enable().await, &data_dir, "enable");
-        refused_untrusted(sdk.adblock_disable().await, &data_dir, "disable");
+        if prx_sd_safefs::fsat::effective_uid() == 0 {
+            // Contract A32, audit F-5: root may still remove the product's
+            // marked lines (there are none here); nothing in the data
+            // directory is read or changed.
+            sdk.adblock_disable().await.unwrap();
+        } else {
+            refused_untrusted(sdk.adblock_disable().await, &data_dir, "disable");
+        }
         refused_untrusted(sdk.adblock_sync().await, &data_dir, "sync");
         refused_untrusted(sdk.adblock_check("planted.example.com").await, &data_dir, "check");
         assert_eq!(std::fs::read(&hosts).unwrap(), ORIGINAL_HOSTS, "hosts file changed");
@@ -1021,5 +1028,30 @@ mod untrusted_data_dir {
             Ok(entries) => assert!(!entries.iter().any(|e| e.domain.contains("secret_marker"))),
             Err(e) => assert_eq!(e.code(), ErrorCode::Io, "{e}"),
         }
+    }
+
+    /// Contract A32, audit F-5: as root, `adblock_disable` on an untrusted
+    /// data directory removes only the product's marked lines from the
+    /// hosts file, reads and changes nothing in the data directory and
+    /// leaves the `enabled` flag. Runs as root only; the unit tests of
+    /// `adblock.rs` cover the same path with an injected uid 0.
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn root_disable_on_an_untrusted_data_dir_removes_only_the_marked_lines() {
+        if prx_sd_safefs::fsat::effective_uid() != 0 {
+            return;
+        }
+        let blocked = [ORIGINAL_HOSTS, b"0.0.0.0 planted.example.com # prx-sd-dns-filter\n"].concat();
+        let (_tmp, sdk, hosts) = setup(&blocked);
+        let (server, data_dir) = planted(&sdk);
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let before = tree(&data_dir);
+        sdk.adblock_disable().await.unwrap();
+        assert_eq!(std::fs::read(&hosts).unwrap(), ORIGINAL_HOSTS);
+        assert_eq!(tree(&data_dir), before, "the data directory changed");
+        assert!(adblock_dir(&sdk).join("enabled").is_file(), "the flag stays");
+        assert!(sdk.adblock_status().await.unwrap().enabled);
+        assert_eq!(server.hits(), 0);
+        refused_untrusted(sdk.adblock_enable().await, &data_dir, "enable");
     }
 }

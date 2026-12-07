@@ -43,12 +43,13 @@ fn confirm(prompt: &str) -> bool {
 /// when it has no vault.
 fn open_for_reading(trust: &prx_sd_core::DataDirTrust) -> Result<Option<(prx_sd_quarantine::Quarantine, ListLimits)>> {
     let work = super::readable_data_dir(trust)?;
+    let limits = ListLimits::for_data_dir(trust.is_trusted());
     if trust.is_trusted() {
-        return open_quarantine(work).map(|q| Some((q, ListLimits::NONE)));
+        return open_quarantine(work).map(|q| Some((q, limits)));
     }
     let vault = prx_sd_quarantine::Quarantine::open_existing(&work.join("quarantine"))
         .context("failed to open quarantine vault")?;
-    Ok(vault.map(|q| (q, ListLimits::UNTRUSTED)))
+    Ok(vault.map(|q| (q, limits)))
 }
 
 /// The note after a bounded listing of an untrusted vault that did not

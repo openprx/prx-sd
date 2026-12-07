@@ -18,7 +18,7 @@ fn load_policy(trust: &DataDirTrust) -> Result<Option<RemediationPolicy>> {
     else {
         return Ok(None);
     };
-    let policy = serde_json::from_str(&text).context("failed to parse remediation policy JSON")?;
+    let policy = super::parse_data_dir_json(trust, POLICY_FILE, &text)?;
     Ok(Some(policy))
 }
 
