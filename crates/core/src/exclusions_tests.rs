@@ -1376,3 +1376,176 @@ fn capped_builtin_match_does_not_hide_disk_match() {
     assert_rule_capped(&result, name);
     assert_eq!(result.detections.iter().filter(|d| d.name == name).count(), 1);
 }
+
+/// Notes around a byte copy of [`RULE`]: every match lies inside verified
+/// rule text, so the check caps when its budget allows.
+fn rule_in_notes() -> Vec<u8> {
+    format!("# Notes\n\nThe rule we use:\n\n{RULE}\n// end of the rule\nMore notes.\n").into_bytes()
+}
+
+/// The disk-tier matches of `Self_Test_Rule` on `data`.
+fn self_test_matches(engine: &ScanEngine, data: &[u8]) -> Vec<prx_sd_signatures::YaraMatch> {
+    let scan = engine.yara.scan(data, &engine.scan_limits(data.len()));
+    let disk = scan
+        .tiers
+        .iter()
+        .find(|t| t.tier == prx_sd_signatures::yara::RuleTier::Disk)
+        .expect("disk tier");
+    disk.matches
+        .iter()
+        .filter(|m| m.name == "Self_Test_Rule")
+        .cloned()
+        .collect()
+}
+
+/// A budget that answers from a script, one answer per question.
+struct ScriptedBudget(std::cell::RefCell<Vec<crate::selfmatch::RescanLimit>>);
+
+impl crate::selfmatch::Budget for ScriptedBudget {
+    fn limit(&self, _tier: prx_sd_signatures::yara::RuleTier) -> crate::selfmatch::RescanLimit {
+        let mut answers = self.0.borrow_mut();
+        assert!(!answers.is_empty(), "asked more often than scripted");
+        answers.remove(0)
+    }
+}
+
+/// Audit F2 (2c): with tier 2's budget spent, the self-match check runs no
+/// definition check and no re-scan and caps nothing; the same file with a
+/// fresh budget is capped through one re-scan.
+#[test]
+fn spent_tier2_budget_skips_definition_check_and_caps_nothing() {
+    use crate::selfmatch::{CheckBudget, DefinitionCache, self_matches};
+    use prx_sd_signatures::yara::RuleTier;
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let data = rule_in_notes();
+    let matches = self_test_matches(&engine, &data);
+    let candidates: Vec<&prx_sd_signatures::YaraMatch> = matches.iter().collect();
+    assert_eq!(candidates.len(), 1);
+    let limits = engine.scan_limits(data.len());
+    let disk = limits.disk.expect("disk limit");
+
+    let fresh = CheckBudget {
+        limits,
+        tier2_started: std::time::Instant::now(),
+    };
+    let check = self_matches(
+        &engine.yara,
+        RuleTier::Disk,
+        &data,
+        &candidates,
+        true,
+        &fresh,
+        &mut DefinitionCache::default(),
+    );
+    assert!(check.definition_checked);
+    assert_eq!((check.parses, check.rescans, check.found.len()), (1, 1, 1));
+
+    let spent = CheckBudget {
+        limits,
+        tier2_started: std::time::Instant::now().checked_sub(disk).expect("clock"),
+    };
+    let check = self_matches(
+        &engine.yara,
+        RuleTier::Disk,
+        &data,
+        &candidates,
+        true,
+        &spent,
+        &mut DefinitionCache::default(),
+    );
+    assert!(!check.definition_checked, "no definition check with the budget spent");
+    assert_eq!((check.parses, check.rescans), (0, 0));
+    assert!(check.found.is_empty(), "no cap without a re-scan");
+}
+
+/// Audit F2 (2c): the budget is asked again before the re-scan; when the
+/// definition check used it up, there is no re-scan and no cap. With time
+/// left, the re-scan gets exactly the limit the budget gives.
+#[test]
+fn budget_spent_during_definition_check_gives_no_rescan() {
+    use crate::selfmatch::{DefinitionCache, RescanLimit, self_matches};
+    use prx_sd_signatures::yara::RuleTier;
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let data = rule_in_notes();
+    let matches = self_test_matches(&engine, &data);
+    let candidates: Vec<&prx_sd_signatures::YaraMatch> = matches.iter().collect();
+    let secs = std::time::Duration::from_secs;
+
+    let used_up = ScriptedBudget(std::cell::RefCell::new(vec![
+        RescanLimit::Within(secs(1)),
+        RescanLimit::Exhausted,
+    ]));
+    let check = self_matches(
+        &engine.yara,
+        RuleTier::Disk,
+        &data,
+        &candidates,
+        true,
+        &used_up,
+        &mut DefinitionCache::default(),
+    );
+    assert!(check.definition_checked);
+    assert_eq!((check.parses, check.rescans), (1, 0));
+    assert!(check.found.is_empty());
+    assert!(
+        used_up.0.borrow().is_empty(),
+        "asked before the parse and before the re-scan"
+    );
+
+    let left = ScriptedBudget(std::cell::RefCell::new(vec![
+        RescanLimit::Within(secs(1)),
+        RescanLimit::Within(secs(1)),
+    ]));
+    let check = self_matches(
+        &engine.yara,
+        RuleTier::Disk,
+        &data,
+        &candidates,
+        true,
+        &left,
+        &mut DefinitionCache::default(),
+    );
+    assert_eq!((check.rescans, check.found.len()), (1, 1));
+}
+
+/// Audit F3: the definition check parses a file once; a second tier's check
+/// on the same file reuses the parse and reaches the same decision.
+#[test]
+fn definition_check_parses_once_per_file() {
+    use crate::selfmatch::{CheckBudget, DefinitionCache, self_matches};
+    use prx_sd_signatures::yara::RuleTier;
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let data = rule_in_notes();
+    let matches = self_test_matches(&engine, &data);
+    let candidates: Vec<&prx_sd_signatures::YaraMatch> = matches.iter().collect();
+    let budget = CheckBudget {
+        limits: engine.scan_limits(data.len()),
+        tier2_started: std::time::Instant::now(),
+    };
+    let mut cache = DefinitionCache::default();
+    let first = self_matches(
+        &engine.yara,
+        RuleTier::Disk,
+        &data,
+        &candidates,
+        true,
+        &budget,
+        &mut cache,
+    );
+    let second = self_matches(
+        &engine.yara,
+        RuleTier::Disk,
+        &data,
+        &candidates,
+        true,
+        &budget,
+        &mut cache,
+    );
+    assert_eq!((first.parses, second.parses), (1, 0));
+    assert!(second.definition_checked);
+    assert_eq!(first.found, second.found);
+    assert_eq!(second.found.len(), 1);
+}

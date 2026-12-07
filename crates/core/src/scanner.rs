@@ -506,6 +506,7 @@ impl ScanEngine {
         let scan_complete = scan.tiers.iter().all(|t| t.status == YaraScanStatus::Complete);
         let mut capped: HashSet<(RuleTier, selfmatch::RuleKey)> = HashSet::new();
         let mut rescans = RescanCost::default();
+        let mut definitions = selfmatch::DefinitionCache::default();
         let mut classified = Vec::new();
         for tier in &scan.tiers {
             let detections: Vec<(&prx_sd_signatures::YaraMatch, Detection)> = tier
@@ -519,7 +520,15 @@ impl ScanEngine {
                 .map(|(m, _)| *m)
                 .collect();
             if !candidates.is_empty() {
-                let check = selfmatch::self_matches(&self.yara, tier.tier, data, &candidates, scan_complete, budget);
+                let check = selfmatch::self_matches(
+                    &self.yara,
+                    tier.tier,
+                    data,
+                    &candidates,
+                    scan_complete,
+                    budget,
+                    &mut definitions,
+                );
                 rescans.count += check.rescans;
                 rescans.time += check.rescan_time;
                 capped.extend(check.found.into_iter().map(|key| (tier.tier, key)));
@@ -604,7 +613,7 @@ impl ScanEngine {
             let scan = self.yara.scan(data, &limits);
             let budget = selfmatch::CheckBudget {
                 limits,
-                tier2_started: tier2_started(&scan, Instant::now()),
+                tier2_started: tier2_started(disk_elapsed(&scan), Instant::now()),
             };
             for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
                 warn!(path = %path.display(), tier = ?tier.tier, status = ?tier.status, "YARA rule set scan incomplete");
@@ -713,14 +722,20 @@ struct RescanCost {
     time: std::time::Duration,
 }
 
-/// When tier 2's scan in `scan` started, given that `scan` returned at
-/// `returned`; `returned` itself when there is no tier 2, so the
-/// self-match check still gets tier 2's whole limit.
-fn tier2_started(scan: &prx_sd_signatures::yara::YaraScan, returned: Instant) -> Instant {
+/// How long tier 2's scan in `scan` took; `None` without a tier 2.
+fn disk_elapsed(scan: &prx_sd_signatures::yara::YaraScan) -> Option<std::time::Duration> {
     scan.tiers
         .iter()
         .find(|t| t.tier == prx_sd_signatures::yara::RuleTier::Disk)
-        .and_then(|t| returned.checked_sub(t.elapsed))
+        .map(|t| t.elapsed)
+}
+
+/// When tier 2's scan started, given that it took `disk_elapsed` and the
+/// scan returned at `returned`; `returned` itself when there is no tier 2,
+/// so the self-match check still gets tier 2's whole limit.
+fn tier2_started(disk_elapsed: Option<std::time::Duration>, returned: Instant) -> Instant {
+    disk_elapsed
+        .and_then(|elapsed| returned.checked_sub(elapsed))
         .unwrap_or(returned)
 }
 
@@ -1338,6 +1353,20 @@ mod tests {
         let r = engine.scan_bytes(b"plain inert text", "plain.txt");
         assert_eq!(r.incomplete, Vec::new());
         assert_eq!(r.threat_level, ThreatLevel::Clean);
+    }
+
+    #[test]
+    fn tier2_start_is_measured_back_from_the_disk_scan() {
+        // Audit F2 (2c): the self-match budget counts from when tier 2
+        // started, not from when the whole scan returned.
+        let (_dir, engine) = slow_rule_engine();
+        let data = slow_buffer();
+        let scan = engine.yara.scan(&data, &engine.scan_limits(data.len()));
+        let returned = Instant::now();
+        let elapsed = disk_elapsed(&scan).expect("disk tier");
+        assert!(elapsed >= std::time::Duration::from_millis(500), "{elapsed:?}");
+        assert_eq!(returned.duration_since(tier2_started(Some(elapsed), returned)), elapsed);
+        assert_eq!(tier2_started(None, returned), returned);
     }
 
     #[test]

@@ -354,11 +354,10 @@ pub fn scan_process(
         };
 
         // 1. YARA scan
-        let scan = yara.scan(&data, &limits.region_limits(data.len()));
+        let scan = limits.scan_region(yara, &data);
         for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
             tracing::warn!(pid, region_start = region.start, tier = ?tier.tier, status = ?tier.status, "YARA rule set scan of memory region incomplete");
         }
-        limits.record_region(scan.tiers.iter().map(|t| (t.tier, &t.status)));
         let yara_matches = scan.matches();
         for ym in &yara_matches {
             let class = levels.classify(ym);

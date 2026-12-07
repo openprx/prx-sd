@@ -9,8 +9,8 @@
 
 use std::time::Duration;
 
-use prx_sd_signatures::ScanLimits;
-use prx_sd_signatures::yara::{RuleTier, YaraScanStatus, disk_limit_secs};
+use prx_sd_signatures::yara::{RuleTier, YaraScan, YaraScanStatus, disk_limit_secs};
+use prx_sd_signatures::{ScanLimits, YaraEngine};
 
 use crate::result::{Incomplete, ThreatLevel, incomplete_name};
 
@@ -59,6 +59,14 @@ impl ProcessScanLimits {
             limit_ms: u64::try_from(self.budget.as_millis()).unwrap_or(u64::MAX),
         });
         false
+    }
+
+    /// Scan one region of `data` with `yara` under [`Self::region_limits`],
+    /// and record how each tier ended ([`Self::record_region`]).
+    pub fn scan_region(&mut self, yara: &YaraEngine, data: &[u8]) -> YaraScan {
+        let scan = yara.scan(data, &self.region_limits(data.len()));
+        self.record_region(scan.tiers.iter().map(|t| (t.tier, &t.status)));
+        scan
     }
 
     /// Record how each YARA tier of one region's scan ended.
@@ -141,6 +149,44 @@ mod tests {
         assert_eq!(
             limits.finish(ThreatLevel::Clean, None),
             (ThreatLevel::Clean, None, Vec::new())
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn region_scan_uses_the_per_file_limits() {
+        // Audit F2 (2c): a memory region is scanned under the per-file
+        // limits, so a region the disk rules cannot finish stops at L and
+        // marks the process incomplete. Inert: the slow regex shape of
+        // design 2.1 on repeated text. On a thread, so a scan without a
+        // limit fails the test after 10 s instead of running for hours.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("slow.yar"),
+            r"rule Slow_Release_Agent { strings: $r = /echo\s[^\n]{0,120}>\s*[^\s]*release_agent/ condition: $r }",
+        )
+        .unwrap();
+        let yara = YaraEngine::load_rules(dir.path()).unwrap();
+        let region = b">release_agent".repeat(2 * 1024 * 1024 / 14);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut limits = ProcessScanLimits::new(2000);
+            let scan = limits.scan_region(&yara, &region);
+            let _ = tx.send((scan, limits));
+        });
+        let (scan, limits) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the region scan must stop at its 2 s limit");
+        let disk = scan.tiers.iter().find(|t| t.tier == RuleTier::Disk).expect("disk tier");
+        assert_eq!(disk.status, YaraScanStatus::TimedOut { limit_secs: 2 });
+        let (level, _, incomplete) = limits.finish(ThreatLevel::Clean, None);
+        assert_eq!(level, ThreatLevel::Suspicious);
+        assert_eq!(
+            incomplete,
+            [Incomplete::YaraTimeLimit {
+                tier: RuleTier::Disk,
+                limit_ms: 2000
+            }]
         );
     }
 

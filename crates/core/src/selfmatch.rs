@@ -32,7 +32,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use prx_sd_signatures::rule_digest::parse_rule_source;
+use prx_sd_signatures::rule_digest::{RuleDefinition, parse_rule_source};
 use prx_sd_signatures::yara::{RuleTier, TierScan, YaraScanStatus};
 use prx_sd_signatures::{ScanLimits, YaraEngine, YaraMatch};
 
@@ -164,6 +164,13 @@ pub fn rescan_limit(tier: RuleTier, limits: &ScanLimits, spent: Duration) -> Res
     }
 }
 
+/// What a self-match check asks, before its definition check and again
+/// before its re-scan: the limit it may still use for `tier`.
+pub trait Budget {
+    /// The limit for a re-scan by `tier` at this moment.
+    fn limit(&self, tier: RuleTier) -> RescanLimit;
+}
+
 /// The time budget of a self-match check: the limits of the original scan
 /// and the moment tier 2's scan started (design 4.7 step 3).
 #[derive(Debug, Clone, Copy)]
@@ -172,10 +179,37 @@ pub struct CheckBudget {
     pub tier2_started: Instant,
 }
 
-impl CheckBudget {
+impl Budget for CheckBudget {
     /// [`rescan_limit`] for `tier` now.
-    pub fn limit(&self, tier: RuleTier) -> RescanLimit {
+    fn limit(&self, tier: RuleTier) -> RescanLimit {
         rescan_limit(tier, &self.limits, self.tier2_started.elapsed())
+    }
+}
+
+/// The verified rule text of one scanned file: the verified definitions
+/// and their merged region. Whether a definition is verified depends only
+/// on the engine's loaded digests, not on the tier, so one file is parsed
+/// at most once and both tiers share the result (audit F3).
+#[derive(Debug, Default)]
+pub struct DefinitionCache {
+    verified: Option<(Vec<RuleDefinition>, Vec<Range<usize>>)>,
+}
+
+impl DefinitionCache {
+    /// The verified definitions and region of `data`, parsing it on the
+    /// first call; the second value is whether this call parsed.
+    fn get_or_parse(&mut self, yara: &YaraEngine, data: &[u8]) -> (&[RuleDefinition], &[Range<usize>], bool) {
+        let parsed_now = self.verified.is_none();
+        let (definitions, region) = self.verified.get_or_insert_with(|| {
+            let definitions: Vec<RuleDefinition> = parse_rule_source(data)
+                .definitions
+                .into_iter()
+                .filter(|d| yara.is_loaded_definition_digest(&d.digest))
+                .collect();
+            let region = merge_spans(definitions.iter().flat_map(|d| d.spans.iter().cloned()).collect());
+            (definitions, region)
+        });
+        (definitions, region, parsed_now)
     }
 }
 
@@ -184,6 +218,11 @@ impl CheckBudget {
 pub struct SelfMatches {
     /// The rules whose detection is a self-match.
     pub found: HashSet<RuleKey>,
+    /// Whether the budget allowed the definition check (design 4.7 step 3).
+    pub definition_checked: bool,
+    /// Parses of the file this call ran (0 or 1; 0 when another tier's
+    /// check already parsed it).
+    pub parses: u32,
     /// Re-scans of the masked buffer run (0 or 1).
     pub rescans: u32,
     /// Wall-clock time of the re-scan.
@@ -197,14 +236,16 @@ pub struct SelfMatches {
 /// check is then not run (design 4.7 step 3). The definition check runs only
 /// with at least one second of `budget` left, and the re-scan of the masked
 /// buffer gets the whole seconds left then ([`rescan_limit`]); otherwise
-/// nothing beyond the fast path is capped.
+/// nothing beyond the fast path is capped. `cache` holds the file's parse
+/// for the other tier's check.
 pub fn self_matches(
     yara: &YaraEngine,
     tier: RuleTier,
     data: &[u8],
     matches: &[&YaraMatch],
     scan_complete: bool,
-    budget: &CheckBudget,
+    budget: &impl Budget,
+    cache: &mut DefinitionCache,
 ) -> SelfMatches {
     let mut out = SelfMatches::default();
     let found = &mut out.found;
@@ -240,16 +281,12 @@ pub fn self_matches(
         tracing::debug!(?tier, "tier-2 budget spent before the definition check; no cap");
         return out;
     }
-    let parsed = parse_rule_source(data);
-    let verified: Vec<_> = parsed
-        .definitions
-        .iter()
-        .filter(|d| yara.is_loaded_definition_digest(&d.digest))
-        .collect();
+    out.definition_checked = true;
+    let (verified, region, parsed_now) = cache.get_or_parse(yara, data);
+    out.parses = u32::from(parsed_now);
     if verified.is_empty() {
         return out;
     }
-    let region = merge_spans(verified.iter().flat_map(|d| d.spans.iter().cloned()).collect());
     let mut pending: Vec<&YaraMatch> = Vec::new();
     for m in remaining {
         // Audit N1: the verified definition must be R's own, with R's
@@ -258,7 +295,7 @@ pub fn self_matches(
             continue;
         };
         let has_definition = verified.iter().any(|d| d.identifier == m.name && d.digest == own);
-        if has_definition && matches_inside_region(m, &region) {
+        if has_definition && matches_inside_region(m, region) {
             pending.push(m);
         }
     }
@@ -275,7 +312,7 @@ pub fn self_matches(
             return out;
         }
     };
-    let masked = mask_region(data, &region);
+    let masked = mask_region(data, region);
     let started = Instant::now();
     let rescan = yara.scan_tier(tier, &masked, limit);
     if rescan.is_some() {
