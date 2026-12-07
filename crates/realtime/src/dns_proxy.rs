@@ -178,10 +178,10 @@ impl DnsProxy {
             }
 
             // Write log entry
-            if let Some(ref d) = domain {
-                if let Some(log) = self.config.log.as_ref() {
-                    log_query(d, blocked, reason, &src, log);
-                }
+            if let Some(ref d) = domain
+                && let Some(log) = self.config.log.as_ref()
+            {
+                log_query(d, blocked, reason, &src, log);
             }
         }
     }
