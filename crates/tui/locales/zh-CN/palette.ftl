@@ -93,6 +93,7 @@ palette-reason-already-quarantined = 已在隔离区
 palette-reason-busy = 正在处理
 palette-reason-no-entry = 未选择条目
 palette-reason-quarantine-empty = 隔离区为空
+palette-reason-quarantine-unreadable = 无法读取隔离区
 
 palette-reason-update-running = 正在更新
 palette-reason-legacy-server = 已设置更新服务器；请使用命令行

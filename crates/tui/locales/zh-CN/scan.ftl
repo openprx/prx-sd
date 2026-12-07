@@ -30,6 +30,7 @@ scan-errors-heading = 无法扫描的文件（{ $count }）
 scan-no-errors = 所有文件都已读取。
 scan-details-heading = 详情
 scan-details-none = 请选择一条检测结果。
+scan-details-verdict-label = 结论：
 scan-details-path-label = 路径：
 scan-details-threat-label = 威胁：
 scan-details-kind-label = 检出方式：

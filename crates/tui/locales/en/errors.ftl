@@ -155,13 +155,13 @@ errors-refusal-archive-too-large = The archive is too large
 # from it or use its filter lists was not started.
 errors-refusal-data-dir-not-trusted = The data directory is not trusted for this user: another user can change it, so nothing in it is used or changed. Run as its owner, or use a data directory only you can change
 # Refusal: the file changed while it was being handled, so it was left as it was.
-errors-refusal-target-changed = The file changed during the operation; it was left as it was
+errors-refusal-target-changed = The file changed during the operation and was left as it was; try again
 
 # Refusal: the file has other hard links, so moving it would leave its content on disk.
 errors-refusal-hard-linked = The file has other hard links
 
 # Refusal: the file system of the quarantine is full.
-errors-refusal-vault-full = The file system of the quarantine is full
+errors-refusal-vault-full = The file system of the quarantine is full; free some space and try again
 
 # Refusal: the file is larger than the quarantine accepts.
 errors-refusal-too-large = The file is too large for the quarantine

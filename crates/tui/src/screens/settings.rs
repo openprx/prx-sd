@@ -102,7 +102,8 @@ impl Field {
             Self::ArchiveDepth => range(ARCHIVE_DEPTH),
             Self::ExcludePaths => Some(msg::settings_limits_excludes(&SafeText::new(&separator().to_string()))),
             Self::UpdateUrl => Some(msg::settings_limits_url()),
-            Self::ScanArchives | Self::VtKey => None,
+            Self::VtKey => Some(msg::settings_limits_key(&SafeText::new(keys::CLEAR_KEY))),
+            Self::ScanArchives => None,
         }
     }
 }
@@ -577,7 +578,12 @@ impl App {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "reading the settings failed");
-                let parts = error_parts(&err, &self.hint);
+                let mut parts = error_parts(&err, &self.hint);
+                if matches!(err, SdkError::Corrupt { .. }) {
+                    // Name the file and say what to do (UI review P2-17).
+                    let file = self.hint.data_dir.join("config.json");
+                    parts.push(msg::settings_corrupt_next(&SafeText::from_path(&file)));
+                }
                 self.push_status(StatusKind::Error, parts.clone());
                 self.settings.draft = None;
                 self.settings.load = Load::Failed(parts);
@@ -897,7 +903,23 @@ fn form_header(app: &App, p: &Painter<'_>, w: usize, original: &Settings) -> Vec
         );
     }
     if app.settings.dirty() {
-        out.push(p.fit(vec![p.run(&msg::settings_unsaved(), Token::Warning)], w));
+        let mut runs = vec![p.run(&msg::settings_unsaved(), Token::Warning)];
+        // How many rows block saving, so a problem off the selected row is
+        // not missed (UI review P2-16).
+        if let (Some(draft), Load::Loaded(original)) = (&app.settings.draft, &app.settings.load) {
+            let problems = Field::ALL
+                .iter()
+                .filter(|f| draft.problem(**f, original).is_some())
+                .count();
+            if problems > 0 {
+                runs.push(Run::Pad(3, Token::Surface));
+                runs.push(p.run(
+                    &msg::settings_problems_count(u64::try_from(problems).unwrap_or(u64::MAX)),
+                    Token::Error,
+                ));
+            }
+        }
+        out.push(p.fit(runs, w));
     } else if !noted {
         out.push(Painted::default());
     }
@@ -991,14 +1013,17 @@ fn form_lines(app: &App, p: &Painter<'_>, w: usize, draft: &Draft, original: &Se
     let field = app.settings.field();
     if let Some(problem) = draft.problem(field, original) {
         out.push(Painted::default());
-        out.push(p.fit(
-            vec![
-                p.run(&msg::common_status_error_label(), Token::Error),
-                Run::Pad(1, Token::Surface),
-                p.run(&problem.msg(), Token::Text),
-            ],
-            w,
-        ));
+        // Wrapped under the label, never cut (UI review P2-16).
+        let label = p.text(&msg::common_status_error_label()).0;
+        let room = w.saturating_sub(label.width() + 1).max(1);
+        for (i, line) in wrap(&p.text(&problem.msg()).0, &[], room).into_iter().enumerate() {
+            let lead = if i == 0 {
+                Run::Text(label.clone(), Token::Error)
+            } else {
+                Run::Pad(label.width(), Token::Surface)
+            };
+            out.push(p.fit(vec![lead, Run::Pad(1, Token::Surface), Run::Text(line, Token::Text)], w));
+        }
     } else if let Some(limits) = field.limits() {
         out.push(Painted::default());
         out.push(p.fit(vec![p.run(&limits, Token::TextMuted)], w));
@@ -1934,5 +1959,73 @@ pub mod tests {
             );
             crate::render_tests::assert_dialog_keeps(&discard, &[m::settings_discard_body()]);
         }
+    }
+
+    /// UI review R2-P2-3: merged dimmed hints keep the action names, and a
+    /// key that an available action has is not shown dimmed as well.
+    #[test]
+    fn footer_names_the_merged_actions_and_lists_esc_once() {
+        let clean = render_text(&settings_app(Locale::En), 80, 24);
+        assert!(clean.contains("Save, Discard"), "{clean}");
+        let mut failed = fixture(Locale::En, sublime());
+        failed.screen = Screen::Settings;
+        failed.handle_message(Message::Reply(Reply::SettingsLoaded(Err(SdkError::Corrupt {
+            what: "config.json",
+            detail: "expected value".into(),
+        }))));
+        let shown = render_text(&failed, 80, 24);
+        let footer: Vec<&str> = shown
+            .lines()
+            .skip_while(|row| !row.starts_with('\u{2514}'))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert_eq!(footer.iter().filter(|t| **t == "Esc").count(), 1, "{shown}");
+    }
+
+    /// UI review P2-17: a corrupt configuration file is named, with what to
+    /// do.
+    #[test]
+    fn corrupt_configuration_names_the_file_and_the_next_step() {
+        let mut failed = fixture(Locale::En, sublime());
+        failed.screen = Screen::Settings;
+        failed.handle_message(Message::Reply(Reply::SettingsLoaded(Err(SdkError::Corrupt {
+            what: "config.json",
+            detail: "expected value at line 1 column 1".into(),
+        }))));
+        let shown = render_text(&failed, 120, 30);
+        assert!(
+            shown.contains("Fix or move /home/user/.prx-sd/config.json; the TUI does not overwrite it."),
+            "{shown}"
+        );
+    }
+
+    /// UI review P2-15 and P2-16: the key row says how to remove the key,
+    /// the staged key is not described twice, the number of problem rows is
+    /// shown and the selected row's message is wrapped, not cut.
+    #[test]
+    fn key_row_and_problem_messages_are_complete() {
+        let catalog = Catalog::new();
+        let mut app = settings_app(Locale::En);
+        app.settings.selected = Field::ALL.iter().position(|f| *f == Field::VtKey).unwrap();
+        let shown = render_text(&app, 120, 30);
+        assert!(shown.contains("never shown; X removes it"), "{shown}");
+        {
+            let draft = app.settings.draft.as_mut().unwrap();
+            draft.scan_threads.set("0");
+            draft.update_url.set("http://example.org/");
+        }
+        app.settings.selected = Field::ALL.iter().position(|f| *f == Field::UpdateUrl).unwrap();
+        let shown = render_text(&app, 80, 24);
+        assert!(shown.contains("2 rows need fixing"), "{shown}");
+        let problem = {
+            let draft = app.settings.draft.as_ref().unwrap();
+            let Load::Loaded(original) = &app.settings.load else {
+                panic!("not loaded");
+            };
+            draft.problem(Field::UpdateUrl, original).unwrap().msg()
+        };
+        let want = crate::render_tests::squash(&catalog.plain(Locale::En, &problem));
+        let squashed = crate::render_tests::squash(&shown.replace('\u{2502}', ""));
+        assert!(squashed.contains(&want), "{want}\n{shown}");
     }
 }

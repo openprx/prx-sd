@@ -32,6 +32,8 @@ struct Texts {
     /// consequence, the target and the label of the field. On a terminal too
     /// small for the whole body they stay in view and the rest scrolls.
     keep: Vec<usize>,
+    /// The label of the text field, drawn directly above it.
+    label: Option<Msg>,
     confirm: Msg,
 }
 
@@ -65,6 +67,7 @@ fn texts(app: &App, confirm: &Confirm) -> Texts {
             Texts {
                 title: msg::common_confirm_quit_title(),
                 keep: (0..body.len()).collect(),
+                label: None,
                 body,
                 confirm: msg::common_button_quit(),
             }
@@ -107,6 +110,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                     vec![msg::scan_quarantine_warning()],
                 ],
                 keep: vec![2],
+                label: None,
                 confirm: msg::scan_quarantine_confirm(),
             }
         }
@@ -126,9 +130,9 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                     vec![msg::quarantine_restore_sha(&SafeText::new_capped(&entry.sha256))],
                     vec![target],
                     vec![msg::quarantine_restore_warning()],
-                    vec![msg::quarantine_restore_field_label()],
                 ],
-                keep: vec![3, 4, 2],
+                keep: vec![3, 2],
+                label: Some(msg::quarantine_restore_field_label()),
                 confirm: msg::quarantine_restore_confirm(),
             }
         }
@@ -139,6 +143,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 vec![msg::quarantine_overwrite_warning()],
             ],
             keep: vec![1, 0],
+            label: None,
             confirm: msg::quarantine_overwrite_confirm(),
         },
         DialogKind::RestoreRootOwned { dir, .. } => Texts {
@@ -148,6 +153,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 vec![msg::quarantine_root_dir_warning()],
             ],
             keep: vec![1, 0],
+            label: None,
             confirm: msg::quarantine_root_dir_confirm(),
         },
         DialogKind::RestoreOwnerChange { dir, change, .. } => {
@@ -175,6 +181,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                     vec![reason],
                 ],
                 keep: vec![4, 1],
+                label: None,
                 confirm: msg::quarantine_owner_confirm(),
             }
         }
@@ -191,6 +198,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 vec![msg::quarantine_delete_warning()],
             ],
             keep: vec![3, 0],
+            label: None,
             confirm: msg::quarantine_delete_confirm(),
         },
         DialogKind::UpdateConfirm { local, remote, force } => {
@@ -198,6 +206,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
             Texts {
                 title: msg::signatures_confirm_title(),
                 keep: vec![body.len().saturating_sub(1)],
+                label: None,
                 body,
                 confirm: msg::signatures_confirm_button(),
             }
@@ -208,6 +217,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
             Texts {
                 title: msg::settings_save_title(),
                 keep: vec![body.len().saturating_sub(1)],
+                label: None,
                 body,
                 confirm: msg::settings_save_confirm(),
             }
@@ -216,6 +226,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
             title: msg::settings_discard_title(),
             body: vec![vec![msg::settings_discard_body()]],
             keep: vec![0],
+            label: None,
             confirm: msg::settings_discard_confirm(),
         },
         DialogKind::DeleteAll { count, total_size } => {
@@ -228,6 +239,7 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                     vec![msg::quarantine_delete_all_type(&SafeText::new(Dialog::DELETE_WORD))],
                 ],
                 keep: vec![1, 2],
+                label: None,
                 confirm: msg::quarantine_delete_all_confirm(),
             }
         }
@@ -343,11 +355,17 @@ fn draw(
     let compact_rows: usize = paras.iter().map(|para| para.lines.len()).sum();
     let full_rows = compact_rows + paras.len().saturating_sub(1);
     let mut hint_lines = wrap::wrap(&p.text(hint).0, &[], inner_w);
+    // The field's label stands directly above it, so it is counted with it.
+    let label_lines = match (&t.label, input) {
+        (Some(label), Some(_)) => wrap::wrap(&p.text(label).0, &[], inner_w),
+        _ => Vec::new(),
+    };
     let has_input = usize::from(input.is_some());
+    let input_rows = if input.is_some() { 1 + label_lines.len() } else { 0 };
     let max_inner = usize::from(area.height).saturating_sub(2);
     // Whole body with its blank lines; else without them; else scrolling.
-    let full_need = 4 + full_rows + 2 * has_input + hint_lines.len();
-    let compact_need = 1 + compact_rows + has_input + hint_lines.len();
+    let full_need = 4 + full_rows + (input_rows + has_input) + hint_lines.len();
+    let compact_need = 1 + compact_rows + input_rows + hint_lines.len();
     let level = if full_need <= max_inner {
         1
     } else if compact_need <= max_inner {
@@ -361,12 +379,18 @@ fn draw(
         .map(|para| para.lines.len())
         .sum();
     if level == 3 {
-        let keys_text = SafeText::new(keys::UP_DOWN);
+        // While the field has the keyboard `j` and `k` are text: only the
+        // arrows scroll (UI review R2-P2-2).
+        let keys_text = if matches!(input, Some((_, true))) {
+            SafeText::new(&format!("{}/{}", keys::UP, keys::DOWN))
+        } else {
+            SafeText::new(keys::UP_DOWN)
+        };
         let scroll_hint = wrap::wrap(&p.text(&msg::common_dialog_scroll(&keys_text)).0, &[], inner_w);
         // The lines that must stay come before the key hint: when they do
         // not fit with it, only the scroll hint stays (the buttons work
         // with Tab and Enter).
-        let room_with_hints = max_inner.saturating_sub(has_input + 1 + hint_lines.len() + scroll_hint.len());
+        let room_with_hints = max_inner.saturating_sub(input_rows + 1 + hint_lines.len() + scroll_hint.len());
         if room_with_hints > kept_rows {
             hint_lines.extend(scroll_hint);
         } else {
@@ -430,7 +454,7 @@ fn draw(
             let mut ranked: Vec<&Para> = paras.iter().filter(|para| para.rank.is_some()).collect();
             let kept_in_order: Vec<&SafeText> = ranked.iter().flat_map(|para| &para.lines).collect();
             ranked.sort_by_key(|para| para.rank);
-            let room = max_inner.saturating_sub(has_input + 1 + hint_lines.len()).max(1);
+            let room = max_inner.saturating_sub(input_rows + 1 + hint_lines.len()).max(1);
             // The kept lines stay below a scrolling window of the others;
             // when they alone fill the room, they come first, the most
             // important first, and scroll with the rest.
@@ -468,6 +492,7 @@ fn draw(
         out.store(0, Ordering::Relaxed);
     }
     if let Some((input, focused)) = input {
+        lines.extend(label_lines.iter().map(|l| text_line(l, None)));
         let mut runs = vec![
             Run::Pad(1, raised),
             Run::Text(SafeText::new(keys::PROMPT), Token::KeyHint),

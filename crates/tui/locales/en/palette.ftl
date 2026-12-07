@@ -247,6 +247,9 @@ palette-reason-update-running = update running
 # Reason: the configuration names an update server, which only the CLI uses.
 palette-reason-legacy-server = update server set; use the CLI
 
+# Reason: the quarantine could not be read, so there is no entry to act on.
+palette-reason-quarantine-unreadable = quarantine not readable
+
 # Reason: no update can be cancelled now.
 palette-reason-no-update-to-cancel = nothing to cancel
 

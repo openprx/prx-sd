@@ -1693,3 +1693,25 @@ fn footer_shows_every_available_action_at_80_columns() {
     }
     assert!(checked > 50, "the states exercise the footer: {checked}");
 }
+
+/// UI review R2-P2-4: a footer that fits on one row without the global
+/// hints does not take a second row for them.
+#[test]
+fn footer_does_not_wrap_for_the_global_hints_alone() {
+    for locale in [Locale::En, Locale::ZhCn] {
+        let mut app = fixture(locale, sublime());
+        app.screen = Screen::Status;
+        let shown = text(&draw(&app, 80, 24));
+        let footer: Vec<&str> = shown
+            .lines()
+            .skip_while(|row| !row.starts_with('\u{2514}'))
+            .skip(1)
+            .collect();
+        let quits = footer.iter().filter(|r| r.contains("q ") || r.contains("退出")).count();
+        assert_eq!(quits, 1, "{locale:?}\n{shown}");
+        assert!(
+            footer.first().is_some_and(|r| r.contains("q ") || r.contains("退出")),
+            "q Quit is on the first footer row: {shown}"
+        );
+    }
+}
