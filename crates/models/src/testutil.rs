@@ -35,28 +35,20 @@ pub fn marker_pickle() -> Vec<u8> {
     v
 }
 
-/// Byte layout of a built archive.
-#[derive(Debug, Clone)]
-pub struct ZipLayout {
-    /// Local headers and data, to be placed at `local_base`.
-    pub locals: Vec<u8>,
-    /// Central directory and end records, to be placed at `cd_base`.
-    pub central: Vec<u8>,
-    /// Data range of each member as written (`local_base` + relative offset, length).
-    pub data: Vec<(u64, u64)>,
-    /// Central directory start and size as written.
-    pub cd: (u64, u64),
+/// CRC-32 (IEEE 802.3, as zip uses it), bitwise; test data only.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
-/// Builds stored (uncompressed) zip archives with exact control over the
-/// offsets written into the central directory.
-#[derive(Debug, Clone, Default)]
-pub struct ZipBuilder {
-    members: Vec<(String, Vec<u8>)>,
-    zip64: bool,
-}
-
-fn u16_of(n: usize) -> [u8; 2] {
+fn u16_of(n: u64) -> [u8; 2] {
     u16::try_from(n).unwrap_or(u16::MAX).to_le_bytes()
 }
 
@@ -68,12 +60,85 @@ fn len64(v: &[u8]) -> u64 {
     u64::try_from(v.len()).unwrap_or(u64::MAX)
 }
 
+/// A classic end record with the given fields (values above the field width
+/// are written as the escape value) and comment.
+pub fn eocd(entries: u64, cd_size: u64, cd_offset: u64, comment: &[u8]) -> Vec<u8> {
+    let mut v = b"PK\x05\x06".to_vec();
+    v.extend_from_slice(&[0, 0, 0, 0]); // disk numbers
+    v.extend_from_slice(&u16_of(entries));
+    v.extend_from_slice(&u16_of(entries));
+    v.extend_from_slice(&u32_of(cd_size));
+    v.extend_from_slice(&u32_of(cd_offset));
+    v.extend_from_slice(&u16_of(len64(comment)));
+    v.extend_from_slice(comment);
+    v
+}
+
+/// A ZIP64 end record (56 bytes).
+pub fn zip64_eocd(entries: u64, cd_size: u64, cd_offset: u64) -> Vec<u8> {
+    let mut v = b"PK\x06\x06".to_vec();
+    v.extend_from_slice(&44u64.to_le_bytes());
+    v.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // made, needed, disk, cd disk
+    v.extend_from_slice(&entries.to_le_bytes());
+    v.extend_from_slice(&entries.to_le_bytes());
+    v.extend_from_slice(&cd_size.to_le_bytes());
+    v.extend_from_slice(&cd_offset.to_le_bytes());
+    v
+}
+
+/// A ZIP64 end-record locator (20 bytes) pointing at `z64_pos`.
+pub fn zip64_locator(z64_pos: u64) -> Vec<u8> {
+    let mut v = b"PK\x06\x07".to_vec();
+    v.extend_from_slice(&[0, 0, 0, 0]);
+    v.extend_from_slice(&z64_pos.to_le_bytes());
+    v.extend_from_slice(&[1, 0, 0, 0]);
+    v
+}
+
+/// Byte layout of a built archive.
+#[derive(Debug, Clone)]
+pub struct ZipLayout {
+    /// Local headers and data, to be placed at `local_base`.
+    pub locals: Vec<u8>,
+    /// Central headers only, to be placed at `cd_base`.
+    pub headers: Vec<u8>,
+    /// Central headers followed by the end records.
+    pub central: Vec<u8>,
+    /// Data range of each member as written (`local_base` + relative offset, length).
+    pub data: Vec<(u64, u64)>,
+    /// Central directory start and size as written.
+    pub cd: (u64, u64),
+    /// Position of the primary end record (ZIP64 record in ZIP64 mode) when
+    /// `central` is placed at `cd_base`.
+    pub end_record: u64,
+}
+
+/// Field overrides of the primary end record (the ZIP64 record in ZIP64 mode).
+#[derive(Debug, Clone, Copy, Default)]
+struct Overrides {
+    entries: Option<u64>,
+    cd_size: Option<u64>,
+}
+
+/// Builds stored (uncompressed) zip archives with exact control over the
+/// offsets and counts written into the central directory and end records.
+#[derive(Debug, Clone, Default)]
+pub struct ZipBuilder {
+    members: Vec<(String, Vec<u8>)>,
+    zip64: bool,
+    /// In ZIP64 mode: the classic record carries real values instead of escapes.
+    classic_real: bool,
+    /// In ZIP64 mode: literal classic fields (`entries`, `cd_size`, `cd_offset`).
+    classic_fields: Option<(u64, u64, u64)>,
+    overrides: Overrides,
+}
+
 impl ZipBuilder {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Adds a stored member (CRC written as 0; readers that check it are not the subject here).
+    /// Adds a stored member with its CRC-32.
     #[must_use]
     pub fn stored(mut self, name: &str, data: &[u8]) -> Self {
         self.members.push((name.to_string(), data.to_vec()));
@@ -81,74 +146,96 @@ impl ZipBuilder {
     }
 
     /// Writes a ZIP64 end record and locator before the classic end record,
-    /// whose fields are then the ZIP64 markers.
+    /// whose fields are then the escape values (see [`ZipBuilder::classic_real`]).
     #[must_use]
     pub const fn zip64(mut self) -> Self {
         self.zip64 = true;
         self
     }
 
+    /// ZIP64 mode: real values in the classic record, as some writers do.
+    #[must_use]
+    pub const fn classic_real(mut self) -> Self {
+        self.classic_real = true;
+        self
+    }
+
+    /// ZIP64 mode: these literal fields in the classic record.
+    #[must_use]
+    pub const fn classic_fields(mut self, entries: u64, cd_size: u64, cd_offset: u64) -> Self {
+        self.classic_fields = Some((entries, cd_size, cd_offset));
+        self
+    }
+
+    /// Total entries written in the primary record.
+    #[must_use]
+    pub const fn entries_field(mut self, n: u64) -> Self {
+        self.overrides.entries = Some(n);
+        self
+    }
+
+    /// Directory size written in the primary record.
+    #[must_use]
+    pub const fn cd_size_field(mut self, n: u64) -> Self {
+        self.overrides.cd_size = Some(n);
+        self
+    }
+
     /// Locals written for `local_base`, central directory offset written as `cd_base`.
     pub fn layout(&self, local_base: u64, cd_base: u64) -> ZipLayout {
         let mut locals = Vec::new();
-        let mut central = Vec::new();
+        let mut headers = Vec::new();
         let mut data = Vec::new();
         for (name, body) in &self.members {
             let rel = len64(&locals);
+            let crc = crc32(body).to_le_bytes();
+            let name_len = u16_of(len64(name.as_bytes()));
             locals.extend_from_slice(b"PK\x03\x04");
-            locals.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // version, flags, method, time, date
-            locals.extend_from_slice(&[0, 0, 0, 0]); // crc
+            locals.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]); // version, flags, method, time, date
+            locals.extend_from_slice(&crc);
             locals.extend_from_slice(&u32_of(len64(body)));
             locals.extend_from_slice(&u32_of(len64(body)));
-            locals.extend_from_slice(&u16_of(name.len()));
+            locals.extend_from_slice(&name_len);
             locals.extend_from_slice(&[0, 0]); // extra length
             locals.extend_from_slice(name.as_bytes());
             data.push((local_base + len64(&locals), len64(body)));
             locals.extend_from_slice(body);
 
-            central.extend_from_slice(b"PK\x01\x02");
-            central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // made, needed, flags, method, time, date
-            central.extend_from_slice(&[0, 0, 0, 0]); // crc
-            central.extend_from_slice(&u32_of(len64(body)));
-            central.extend_from_slice(&u32_of(len64(body)));
-            central.extend_from_slice(&u16_of(name.len()));
-            central.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // extra, comment, disk, int attr, ext attr
-            central.extend_from_slice(&u32_of(local_base + rel));
-            central.extend_from_slice(name.as_bytes());
+            headers.extend_from_slice(b"PK\x01\x02");
+            headers.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]); // made, needed, flags, method, time, date
+            headers.extend_from_slice(&crc);
+            headers.extend_from_slice(&u32_of(len64(body)));
+            headers.extend_from_slice(&u32_of(len64(body)));
+            headers.extend_from_slice(&name_len);
+            headers.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // extra, comment, disk, int attr, ext attr
+            headers.extend_from_slice(&u32_of(local_base + rel));
+            headers.extend_from_slice(name.as_bytes());
         }
-        let cd_size = len64(&central);
-        let entries = u64::try_from(self.members.len()).unwrap_or(u64::MAX);
+        let cd_size = len64(&headers);
+        let count = u64::try_from(self.members.len()).unwrap_or(u64::MAX);
+        let entries = self.overrides.entries.unwrap_or(count);
+        let size_field = self.overrides.cd_size.unwrap_or(cd_size);
+        let mut central = headers.clone();
+        let end_record = cd_base + cd_size;
         if self.zip64 {
-            let z64_pos = cd_base + cd_size;
-            central.extend_from_slice(b"PK\x06\x06");
-            central.extend_from_slice(&44u64.to_le_bytes());
-            central.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // made, needed, disk, cd disk
-            central.extend_from_slice(&entries.to_le_bytes());
-            central.extend_from_slice(&entries.to_le_bytes());
-            central.extend_from_slice(&cd_size.to_le_bytes());
-            central.extend_from_slice(&cd_base.to_le_bytes());
-            central.extend_from_slice(b"PK\x06\x07");
-            central.extend_from_slice(&[0, 0, 0, 0]);
-            central.extend_from_slice(&z64_pos.to_le_bytes());
-            central.extend_from_slice(&[1, 0, 0, 0]);
-            central.extend_from_slice(b"PK\x05\x06");
-            central.extend_from_slice(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
-            central.extend_from_slice(&[0xFF; 8]);
-            central.extend_from_slice(&[0, 0]);
+            central.extend_from_slice(&zip64_eocd(entries, size_field, cd_base));
+            central.extend_from_slice(&zip64_locator(end_record));
+            let (e, z, o) = match (self.classic_fields, self.classic_real) {
+                (Some(fields), _) => fields,
+                (None, true) => (count, cd_size, cd_base),
+                (None, false) => (u64::from(u16::MAX), u64::from(u32::MAX), u64::from(u32::MAX)),
+            };
+            central.extend_from_slice(&eocd(e, z, o, b""));
         } else {
-            central.extend_from_slice(b"PK\x05\x06");
-            central.extend_from_slice(&[0, 0, 0, 0]);
-            central.extend_from_slice(&u16_of(self.members.len()));
-            central.extend_from_slice(&u16_of(self.members.len()));
-            central.extend_from_slice(&u32_of(cd_size));
-            central.extend_from_slice(&u32_of(cd_base));
-            central.extend_from_slice(&[0, 0]);
+            central.extend_from_slice(&eocd(entries, size_field, cd_base, b""));
         }
         ZipLayout {
             locals,
+            headers,
             central,
             data,
             cd: (cd_base, cd_size),
+            end_record,
         }
     }
 
@@ -190,5 +277,24 @@ mod tests {
         assert_eq!(l.data, vec![(100 + 31, 3), (100 + 34 + 32, 0)]);
         assert_eq!(l.cd.0, 100 + u64::try_from(l.locals.len()).unwrap());
         assert_eq!(l.cd.1, 47 + 48);
+        assert_eq!(l.headers.len(), 95);
+        assert_eq!(l.end_record, l.cd.0 + 95);
+        assert_eq!(l.central.len(), 95 + 22);
+    }
+
+    #[test]
+    fn crc32_known_answer() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn zip64_layout_places_records_in_order() {
+        let l = ZipBuilder::new().stored("a", b"x").zip64().classic_real().layout_at(0);
+        let end = usize::try_from(l.end_record - l.cd.0).unwrap();
+        assert_eq!(l.central.get(end..end + 4), Some(&b"PK\x06\x06"[..]));
+        assert_eq!(l.central.get(end + 56..end + 60), Some(&b"PK\x06\x07"[..]));
+        assert_eq!(l.central.get(end + 76..end + 80), Some(&b"PK\x05\x06"[..]));
+        assert_eq!(l.central.len(), end + 76 + 22);
     }
 }

@@ -31,13 +31,15 @@ pub mod zip_tail;
 use crate::budget::Budget;
 use crate::facts::ModelFormat;
 use crate::source::{ModelSource, SourceError};
-use zip_tail::{Buffers, TAIL_LEN, WalkStop, consistent_start, end_records, walk};
+use std::collections::BTreeMap;
+
+use zip_tail::{
+    Buffers, CENTRAL_DIR_CAP, HEADER_CAP, TAIL_LEN, WalkEnd, counts_agree, end_records, readings, walk_by_signature,
+};
 
 /// Bytes of the prefix identification reads (E0 `prefix()`).
 pub const PREFIX_LEN: usize = 64 * 1024;
 const PREFIX_LEN_U64: u64 = 64 * 1024;
-/// Central directory entries whose names identification reads per archive.
-const NAME_WALK_CAP: u64 = 4096;
 /// Window in which a pickle head is decoded.
 const PICKLE_WINDOW: usize = 256;
 
@@ -179,20 +181,41 @@ fn layout_of_first(name: &[u8]) -> Option<ModelFormat> {
     None
 }
 
-/// Model format of an archive from all its member names.
-fn layout_of_all(names: &[Vec<u8>]) -> Option<ModelFormat> {
-    let found: Vec<Option<ModelFormat>> = names.iter().map(|n| layout_of_first(n)).collect();
-    let any = |f: ModelFormat| found.contains(&Some(f));
-    if any(ModelFormat::Torchscript) {
-        Some(ModelFormat::Torchscript)
-    } else if any(ModelFormat::PytorchZip) {
-        Some(ModelFormat::PytorchZip)
-    } else if any(ModelFormat::Keras3) {
-        Some(ModelFormat::Keras3)
-    } else if !found.is_empty() && found.iter().all(|f| *f == Some(ModelFormat::Npz)) {
-        Some(ModelFormat::Npz)
-    } else {
-        None
+/// Layout evidence of one walked directory, accumulated name by name.
+#[derive(Debug, Clone, Copy, Default)]
+struct LayoutTally {
+    headers: u64,
+    npz: u64,
+    torchscript: bool,
+    pytorch: bool,
+    keras: bool,
+}
+
+impl LayoutTally {
+    fn add(&mut self, name: &[u8]) {
+        self.headers = self.headers.saturating_add(1);
+        match layout_of_first(name) {
+            Some(ModelFormat::Torchscript) => self.torchscript = true,
+            Some(ModelFormat::PytorchZip) => self.pytorch = true,
+            Some(ModelFormat::Keras3) => self.keras = true,
+            Some(ModelFormat::Npz) => self.npz = self.npz.saturating_add(1),
+            _ => {}
+        }
+    }
+
+    /// Model format of the archive from all its member names.
+    const fn format(&self) -> Option<ModelFormat> {
+        if self.torchscript {
+            Some(ModelFormat::Torchscript)
+        } else if self.pytorch {
+            Some(ModelFormat::PytorchZip)
+        } else if self.keras {
+            Some(ModelFormat::Keras3)
+        } else if self.headers > 0 && self.npz == self.headers {
+            Some(ModelFormat::Npz)
+        } else {
+            None
+        }
     }
 }
 
@@ -378,31 +401,42 @@ fn start_checks(id: &mut Identification, prefix: &[u8], size: u64, name: Option<
     }
 }
 
-/// Archives located from the end of the object.
+/// Archives located from the end of the object, with the walker of the
+/// excluded-region check (MF1-A, audit F-7): every candidate and reading,
+/// headers walked by signature. A reading whose headers disagree with its
+/// record, or that cannot be walked from the buffers, names nothing; any
+/// reading still counts as zip content for the polyglot flag.
 fn end_checks(id: &mut Identification, reader: &mut Buffers<'_>) {
     let (tail, tail_start) = (reader.tail, reader.tail_start);
-    let Ok(records) = end_records(reader, tail, tail_start) else {
+    let Ok(records) = end_records(reader, tail, tail_start, None) else {
         return;
     };
-    let mut entries_left = zip_tail::ENTRY_CAP;
+    let mut headers_left = HEADER_CAP;
+    let mut walked: BTreeMap<u64, Option<(WalkEnd, LayoutTally)>> = BTreeMap::new();
     let mut any_archive = false;
     for rec in records {
-        let Ok(Some(start)) = consistent_start(reader, &rec) else {
+        let Ok(found) = readings(reader, &rec) else {
             continue;
         };
-        id.family(Family::Zip);
-        any_archive = true;
-        let mut names: Vec<Vec<u8>> = Vec::new();
-        let mut walk_left = NAME_WALK_CAP.min(entries_left);
-        let before = walk_left;
-        let res = walk(reader, &rec, start, &mut walk_left, true, |_, e| {
-            names.push(e.name.clone());
-            Ok(())
-        });
-        entries_left = entries_left.saturating_sub(before.saturating_sub(walk_left));
-        // A partial walk (cap, bytes outside the buffers) still identifies by the names read.
-        if matches!(res, Ok(()) | Err(WalkStop::Cap | WalkStop::Unavailable)) {
-            if let Some(format) = layout_of_all(&names) {
+        for reading in found {
+            id.family(Family::Zip);
+            any_archive = true;
+            if rec.cd_size > CENTRAL_DIR_CAP {
+                continue;
+            }
+            let result = *walked.entry(reading.start).or_insert_with(|| {
+                let mut tally = LayoutTally::default();
+                walk_by_signature(reader, reading.start, &mut headers_left, None, true, |_, h| {
+                    tally.add(&h.name);
+                    Ok(())
+                })
+                .ok()
+                .map(|end| (end, tally))
+            });
+            if let Some((end, tally)) = result
+                && counts_agree(&rec, reading.start, &end)
+                && let Some(format) = tally.format()
+            {
                 id.add(format, Strength::Structure, Anchor::End, rec.pos);
             }
         }

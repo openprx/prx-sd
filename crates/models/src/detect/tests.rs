@@ -377,3 +377,35 @@ fn identify_source_reads_prefix_and_tail_through_the_budget() {
     let id = identify_source(&src, &b, None).unwrap();
     assert!(id.polyglot);
 }
+
+#[test]
+fn identification_names_nothing_from_failed_reading() {
+    // A PyTorch-shaped zip behind a GGUF header whose record claims one entry
+    // for two headers: the reading fails, names nothing, and still counts as
+    // zip content for the polyglot flag.
+    let zip = |entries: Option<u64>| {
+        let mut zb = ZipBuilder::new()
+            .stored("archive/data.pkl", EMPTY_DICT_PICKLE)
+            .stored("archive/version", b"3\n");
+        if let Some(n) = entries {
+            zb = zb.entries_field(n);
+        }
+        let mut file = gguf_header();
+        let base = size(&file);
+        file.extend_from_slice(&zb.build_at(base));
+        file
+    };
+    let bad = zip(Some(1));
+    let id = whole(&bad, None);
+    assert!(!formats(&id).contains(&ModelFormat::PytorchZip), "{id:?}");
+    assert!(id.polyglot && id.families.contains(&Family::Zip));
+    // Control: matching count names the layout from the end.
+    let good = zip(None);
+    let id = whole(&good, None);
+    let c = id
+        .candidates
+        .iter()
+        .find(|c| c.format == ModelFormat::PytorchZip)
+        .unwrap();
+    assert_eq!((c.strength, c.anchor), (Strength::Structure, Anchor::End));
+}
