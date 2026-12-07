@@ -12,6 +12,10 @@ use crate::output;
 /// Name of the daemon's PID file in the data directory.
 const PID_FILE: &str = "prx-sd.pid";
 
+/// What `sd status` shows for the signature database and the vault of a data
+/// directory that is not trusted, which it does not open.
+const NOT_READ: &str = "not read (data directory not trusted)";
+
 /// The most bytes of the PID file that are read: a PID and a line end fit
 /// many times over.
 const PID_FILE_CAP: u64 = 64;
@@ -74,7 +78,10 @@ fn is_process_running(pid: u32) -> bool {
 
 /// `sd status`: the daemon, the signature database and the vault of the
 /// data directory, read through one trust decision and the directory it
-/// judged; on a directory that is not trusted, after the read-only notice.
+/// judged. On a directory that is not trusted, after the read-only notice,
+/// only the PID file is read ([`read_pid`]); the signature database and the
+/// vault are shown as [`NOT_READ`], and nothing in the directory is opened
+/// for writing or created.
 #[allow(clippy::unnecessary_wraps)]
 pub fn run(data_dir: &Path) -> Result<()> {
     let trust = super::decide_data_dir(data_dir);
@@ -123,6 +130,16 @@ pub fn run(data_dir: &Path) -> Result<()> {
         None => {
             println!("  {:<22} {} (no PID file)", "Status:".bold(), "STOPPED".yellow());
         }
+    }
+
+    // On an untrusted data directory neither the signature database nor the
+    // vault is opened: opening the database creates and writes files by path
+    // through any link planted there (audit 2b-F2 MF-2), and the vault count
+    // would walk whatever the vault path names.
+    if !trust.is_trusted() {
+        println!("  {:<22} {}", "Signatures:".bold(), NOT_READ.yellow());
+        println!("  {:<22} {}", "Threats blocked:".bold(), NOT_READ.yellow());
+        return Ok(());
     }
 
     // Signature database info.
