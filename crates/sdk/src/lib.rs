@@ -39,6 +39,9 @@ pub use error::{
 pub use job::{CancelToken, EVENT_CAPACITY, Job, JobId, JobKind};
 pub use path::SdkPath;
 pub use privilege::{Capabilities, Privilege};
+/// Whether a scan used the signature database of the data directory
+/// (contract A33).
+pub use prx_sd_core::{HashDbOffReason, HashDbState};
 pub use quarantine::{
     DeleteAllReport, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions, RestoreReport, RestoreTarget,
 };

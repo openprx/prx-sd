@@ -7,8 +7,8 @@
 //! this version does not know renders a generic message and logs a warning.
 
 use prx_sd_sdk::{
-    ActionTaken, ConfigLayout, DetectOnlyReason, Enforcement, ErrorCode, HealthWarning, JobKind, Operation, Privilege,
-    Refusal, SdkError, ServiceProofFailure, ServiceState, Verdict,
+    ActionTaken, ConfigLayout, DetectOnlyReason, Enforcement, ErrorCode, HashDbOffReason, HealthWarning, JobKind,
+    Operation, Privilege, Refusal, SdkError, ServiceProofFailure, ServiceState, Verdict,
 };
 
 use super::{Msg, msg};
@@ -155,6 +155,10 @@ impl Localize for HealthWarning {
             Self::SignaturesStale { days } => msg::errors_health_warning_signatures_stale(*days),
             Self::NoYaraRules => msg::errors_health_warning_no_yara_rules(),
             Self::SignatureDbUnreadable => msg::errors_health_warning_signature_db_unreadable(),
+            // Contract A33, message M2 of P008 design 16.7.
+            Self::SignatureDbUntrusted => {
+                msg::errors_health_warning_signature_db_untrusted(&SafeText::new(UPDATE_COMMAND))
+            }
             Self::ServiceNotDetected => msg::errors_health_warning_service_not_detected(),
             Self::StalePidFile { pid } => msg::errors_health_warning_stale_pid_file(u64::from(*pid)),
             Self::DataDirNotWritable => msg::errors_health_warning_data_dir_not_writable(),
@@ -173,6 +177,22 @@ impl Localize for HealthWarning {
             Self::YaraCountsMissing => msg::errors_health_warning_yara_counts_missing(),
             Self::DataDirUntrusted => msg::errors_health_warning_data_dir_untrusted(),
             _ => unknown("HealthWarning"),
+        }
+    }
+}
+
+/// The update command named in a message. Never translated (plan 6.10).
+const UPDATE_COMMAND: &str = "sd update";
+
+/// Why a scan did not use the signature database of the data directory
+/// (contract A33): message M1 of P008 design 16.7, shown under a scan result
+/// whose `ScanSummary::hash_db` is `not_used`.
+impl Localize for HashDbOffReason {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::DataDirUntrusted => msg::scan_hash_db_not_used_untrusted_dir(),
+            Self::DatabaseUntrusted => msg::scan_hash_db_not_used_untrusted_db(),
+            _ => unknown("HashDbOffReason"),
         }
     }
 }
@@ -427,7 +447,11 @@ mod tests {
             HealthWarning::YaraCountsStale,
             HealthWarning::YaraCountsMissing,
             HealthWarning::DataDirUntrusted,
+            HealthWarning::SignatureDbUntrusted,
         ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [HashDbOffReason::DataDirUntrusted, HashDbOffReason::DatabaseUntrusted] {
             add(format!("{v:?}"), v.msg());
         }
         // Every reason, as the health line it gives: the five wire values
@@ -496,7 +520,12 @@ mod tests {
     #[test]
     fn every_sdk_value_has_a_message() {
         let values = every_value();
-        assert_eq!(values.len(), 14 + 8 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9);
+        // The last two terms: `HealthWarning::SignatureDbUntrusted` and the
+        // two `HashDbOffReason` values (contract A33).
+        assert_eq!(
+            values.len(),
+            14 + 8 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9 + 1 + 2
+        );
         // A reason's own message is its health line.
         for reason in ALL_REASONS {
             assert_eq!(

@@ -4,8 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use colored::Colorize;
 
-use prx_sd_core::DataDirTrust;
-use prx_sd_signatures::SignatureDatabase;
+use prx_sd_core::{DataDirTrust, SignatureDbOpen};
 
 use crate::output;
 
@@ -142,11 +141,19 @@ pub fn run(data_dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    // Signature database info.
+    // Signature database info, through the gate (design 16.4 and 16.5).
     let sig_dir = data_dir.join("signatures");
     if sig_dir.exists() {
-        match SignatureDatabase::open(&sig_dir) {
-            Ok(db) => match db.get_stats() {
+        match prx_sd_core::open_signature_db(&trust) {
+            Ok(SignatureDbOpen::NotUsed { detail, .. }) => {
+                let why = detail.map_or_else(|| NOT_READ.to_string(), prx_sd_core::describe_detail);
+                println!(
+                    "  {:<22} {}",
+                    "Signatures:".bold(),
+                    format!("not opened ({why})").yellow()
+                );
+            }
+            Ok(SignatureDbOpen::Opened(db)) => match db.get_stats() {
                 Ok(stats) => {
                     println!("  {:<22} v{}", "Signature version:".bold(), stats.version);
                     println!("  {:<22} {}", "Hash signatures:".bold(), stats.hash_count);

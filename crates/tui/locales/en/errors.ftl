@@ -324,6 +324,13 @@ errors-health-warning-yara-counts-missing = The YARA rules have not been counted
 # only the built-in rules load and automatic actions are off.
 errors-health-warning-data-dir-untrusted = The data directory is not trusted: only built-in rules load and automatic actions are off
 
+# Health warning (message M2 of P008 design 16.7): the signature database of
+# a trusted data directory was not opened, because a file in it can be
+# changed by another user or is linked elsewhere; scans use the built-in
+# hashes.
+# $command (Text) the update command, never translated (sd update)
+errors-health-warning-signature-db-untrusted = The signature database was not opened: a file in it can be changed by another user or is linked elsewhere. Run { $command } as the data directory's owner.
+
 ## Why the service could not be verified (after "Service: not verified")
 
 # The socket's directory is not owned by root or can be written by others.

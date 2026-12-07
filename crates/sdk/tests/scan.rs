@@ -348,6 +348,43 @@ async fn settings_exclude_paths_and_max_file_size_are_applied() {
     assert_eq!(run.finished.malicious, 2);
 }
 
+/// Contract A33: the summary says whether the data directory's signature
+/// database was used; on an untrusted data directory it is not opened, the
+/// hash it lists is not found, and EICAR is still found by the built-in
+/// rules and hashes.
+#[cfg(unix)]
+#[tokio::test]
+async fn scan_summary_reports_the_hash_database_state() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, sdk, target) = fixture(None);
+    write(&target.join("payload.bin"), PAYLOAD);
+    write(&target.join("eicar.com"), &eicar());
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+    assert_eq!(run.finished.hash_db, prx_sd_sdk::HashDbState::Used);
+    assert_eq!(run.finished.malicious, 2);
+
+    let (tmp, sdk, target) = fixture(None);
+    write(&target.join("payload.bin"), PAYLOAD);
+    write(&target.join("eicar.com"), &eicar());
+    let data_dir = tmp.path().canonicalize().unwrap().join("data");
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
+    assert_eq!(
+        run.finished.hash_db,
+        prx_sd_sdk::HashDbState::NotUsed {
+            reason: prx_sd_sdk::HashDbOffReason::DataDirUntrusted
+        }
+    );
+    let names: Vec<_> = run.findings().iter().map(|f| f.path.as_path().to_path_buf()).collect();
+    assert_eq!(names, vec![target.join("eicar.com")], "the planted hash was used");
+
+    // A summary without the field (an older producer) reads as "used".
+    let mut json = serde_json::to_value(&run.finished).unwrap();
+    json.as_object_mut().unwrap().remove("hash_db");
+    let old: ScanSummary = serde_json::from_value(json).unwrap();
+    assert_eq!(old.hash_db, prx_sd_sdk::HashDbState::Used);
+}
+
 #[tokio::test]
 async fn scan_summary_counts_default_exclusions() {
     // Contract P008-A15, A23: product data of the SDK's own data directory

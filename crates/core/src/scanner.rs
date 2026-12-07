@@ -1355,7 +1355,7 @@ mod tests {
         let (dir, engine) = engine_with_rules(&[("packer/levels.yar", &rules)]);
         // Hash hit returns early: one hash detection.
         let data = b"hash-hit MARK_INFO payload";
-        let db = engine.signatures.clone();
+        let db = engine.signatures.as_database().expect("database opened");
         db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(data), "Test.Hash".to_string())])
             .expect("import");
         let r = engine.scan_bytes(data, "hash");

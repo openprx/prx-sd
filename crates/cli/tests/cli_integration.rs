@@ -2056,6 +2056,317 @@ fn update_refused_for_untrusted_data_dir() {
     );
 }
 
+// ---- P008 batch 2b-F3: the signature database gate (design 16) ----------------
+
+/// A payload only the data directory's own signature database lists.
+#[cfg(unix)]
+const LISTED_PAYLOAD: &[u8] = b"prx-sd f3 payload listed only by the data directory's hash database";
+
+/// Note T1 of design 16.7, without the directory and the reason.
+#[cfg(unix)]
+const T1_TAIL: &str = "its signature database and rule files are not used. This scan uses only the built-in rules and \
+                       hashes, and results are reported, never acted on.";
+
+/// `setup_data_dir` whose signature database lists [`LISTED_PAYLOAD`].
+#[cfg(unix)]
+fn data_dir_listing_payload() -> tempfile::TempDir {
+    let data_dir = setup_data_dir();
+    let db = prx_sd_signatures::SignatureDatabase::open(&data_dir.path().join("signatures")).unwrap();
+    db.import_hashes(&[(
+        prx_sd_signatures::hash::sha256_hash(LISTED_PAYLOAD),
+        "Test.Listed".to_string(),
+    )])
+    .unwrap();
+    data_dir
+}
+
+/// [`tree_listing`] without the `home` directory `sd_in` gives the command.
+#[cfg(unix)]
+fn listing_outside_home(dd: &std::path::Path) -> Vec<String> {
+    tree_listing(dd).into_iter().filter(|l| !l.contains("\"home")).collect()
+}
+
+/// `sd` with colours off, so that lines can be matched as text.
+#[cfg(unix)]
+fn sd_plain(dd: &std::path::Path) -> Command {
+    let mut cmd = sd_in(dd);
+    cmd.env("NO_COLOR", "1")
+        .env("CLICOLOR", "0")
+        .env_remove("CLICOLOR_FORCE");
+    cmd
+}
+
+/// f3-8 (design 16.5 and 16.8): a scan of an untrusted data directory says
+/// once, on standard error, that its signature database is not used (also
+/// with `--json` and `--json-object`), does not find what only that
+/// database lists, still finds EICAR, and its JSON summary carries
+/// `hash_db`. A trusted data directory whose `signatures/` fails the entry
+/// check gets note T3, line S2 and `database_untrusted`, and keeps its
+/// automatic actions.
+#[cfg(unix)]
+#[test]
+fn scan_untrusted_data_dir_notes_and_json() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data_dir = data_dir_listing_payload();
+    let dd = data_dir.path();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("listed.bin"), LISTED_PAYLOAD).unwrap();
+    fs::write(target.path().join("eicar.com"), EICAR).unwrap();
+    let t = target.path().to_str().unwrap();
+
+    // Control: trusted, the database is used.
+    let output = sd_plain(dd).args(["scan", "--json-object", t]).output().unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["summary"]["hash_db"], "used", "{doc}");
+    assert_eq!(doc["summary"]["malicious"], 2, "{doc}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("signature database"),
+        "{output:?}"
+    );
+
+    // Untrusted, with `lock.mdb` hard-linked to a canary outside it.
+    let outside = tempfile::tempdir().unwrap();
+    let canary = outside.path().join("canary");
+    fs::write(&canary, b"CANARY-PRXSD-F3\n").unwrap();
+    fs::remove_file(dd.join("signatures/lock.mdb")).unwrap();
+    fs::hard_link(&canary, dd.join("signatures/lock.mdb")).unwrap();
+    let canary_facts = || {
+        let meta = fs::metadata(&canary).unwrap();
+        (fs::read(&canary).unwrap(), meta.len(), meta.modified().unwrap())
+    };
+    let canary_before = canary_facts();
+    fs::create_dir_all(dd.join("home")).unwrap();
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let output = sd_plain(dd).args(["scan", "--json-object", t]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches(T1_TAIL).count(), 1, "{stderr}");
+    assert_eq!(canary_facts(), canary_before, "the canary changed");
+    assert!(stderr.contains("note: Data directory "), "{stderr}");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        doc["summary"]["hash_db"],
+        serde_json::json!({"not_used": "data_dir_untrusted"}),
+        "{doc}"
+    );
+    let level_of = |name: &str| {
+        doc["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"].as_str().unwrap().ends_with(name))
+            .map(|r| r["threat_level"].clone())
+            .unwrap()
+    };
+    assert_eq!(
+        level_of("listed.bin"),
+        "Clean",
+        "the untrusted database was used: {doc}"
+    );
+    assert_eq!(level_of("eicar.com"), "Malicious", "{doc}");
+
+    let output = sd_plain(dd).args(["scan", "--json", t]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).matches(T1_TAIL).count(),
+        1,
+        "{output:?}"
+    );
+    let output = sd_plain(dd).args(["scan", t]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("Signature database not used: data directory not trusted (built-in hashes only)"),
+        "{output:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).matches(T1_TAIL).count(),
+        1,
+        "{output:?}"
+    );
+    assert_eq!(canary_facts(), canary_before, "the canary changed");
+
+    // Trusted again, but `signatures/` is writable by others.
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(dd.join("signatures/lock.mdb")).unwrap();
+    fs::set_permissions(dd.join("signatures"), fs::Permissions::from_mode(0o777)).unwrap();
+    let output = sd_plain(dd).args(["scan", "--json-object", t]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "is not opened: signatures/ is writable by group or others. This scan uses the built-in hashes; fix the \
+             entry or run sd update as the directory's owner."
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(T1_TAIL), "{stderr}");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        doc["summary"]["hash_db"],
+        serde_json::json!({"not_used": "database_untrusted"}),
+        "{doc}"
+    );
+    for r in doc["results"].as_array().unwrap() {
+        assert_eq!(r["report_only"], false, "a trusted directory keeps its actions: {r}");
+    }
+    let output = sd_plain(dd).args(["scan", t]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("Signature database not used: signatures/ is writable by group or others (built-in hashes only)"),
+        "{output:?}"
+    );
+}
+
+/// f3-9 (design 16.5 and 16.8): `sd info` on an untrusted data directory
+/// opens no signature database (a `lock.mdb` hard-linked to a canary keeps
+/// the canary unchanged), reads no vault and counts no rule file, reads the
+/// commit through the guarded, capped read, and changes nothing. On a
+/// trusted one whose `signatures/` fails the entry check, `sd info` and
+/// `sd status` say `not opened (<problem>)`.
+#[cfg(unix)]
+#[test]
+fn info_untrusted_data_dir_reads_nothing() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let data_dir = untrusted_data_dir();
+    let dd = data_dir.path();
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o700)).unwrap();
+    let sig = dd.join("signatures");
+    fs::remove_file(sig.join("lock.mdb")).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let canary = outside.path().join("canary");
+    fs::write(&canary, b"CANARY-PRXSD-F3\n").unwrap();
+    fs::hard_link(&canary, sig.join("lock.mdb")).unwrap();
+    fs::write(sig.join("commit_sha"), "abc\u{1b}[31mdef\n").unwrap();
+    fs::create_dir_all(dd.join("quarantine/vault")).unwrap();
+    fs::write(dd.join("quarantine/vault/blob"), b"inert").unwrap();
+    fs::create_dir_all(dd.join("home")).unwrap();
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let facts = || {
+        let meta = fs::metadata(&canary).unwrap();
+        (
+            fs::read(&canary).unwrap(),
+            meta.len(),
+            meta.modified().unwrap(),
+            meta.ino(),
+        )
+    };
+    let before = facts();
+    let tree_before = listing_outside_home(dd);
+
+    let json = info_json(dd);
+    assert!(json["signature_db"].is_null(), "{json}");
+    assert!(json["quarantine"].is_null(), "{json}");
+    assert_eq!(json["yara_rule_files"], 0, "{json}");
+    assert_eq!(
+        json["hash_db"],
+        serde_json::json!({"not_used": "data_dir_untrusted"}),
+        "{json}"
+    );
+    let commit = json["signatures_commit"].as_str().unwrap();
+    assert!(commit.starts_with("abc") && commit.ends_with("def"), "{commit:?}");
+    assert!(!commit.contains('\u{1b}'), "{commit:?}");
+
+    let output = sd_plain(dd).arg("info").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        text.matches("not read (data directory not trusted)").count(),
+        3,
+        "{text}"
+    );
+    for label in ["Signature database:", "Rule files on disk:", "Quarantine:"] {
+        assert!(text.contains(label), "{label}: {text}");
+    }
+    assert_eq!(facts(), before, "the canary changed");
+    assert_eq!(
+        listing_outside_home(dd),
+        tree_before,
+        "sd info changed the data directory"
+    );
+
+    // The commit file is not followed through a link, and not read past
+    // 256 bytes.
+    fs::remove_file(sig.join("commit_sha")).unwrap();
+    std::os::unix::fs::symlink(&canary, sig.join("commit_sha")).unwrap();
+    assert!(info_json(dd)["signatures_commit"].is_null());
+    fs::remove_file(sig.join("commit_sha")).unwrap();
+    fs::write(sig.join("commit_sha"), "a".repeat(257)).unwrap();
+    assert!(info_json(dd)["signatures_commit"].is_null());
+    // A FIFO there does not hang `sd info` (design 16.8: within 10 s).
+    fs::remove_file(sig.join("commit_sha")).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(sig.join("commit_sha"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let output = sd_plain(dd)
+        .args(["info", "--json"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["signatures_commit"].is_null(), "{json}");
+    assert!(json["signature_db"].is_null(), "{json}");
+    assert_eq!(facts(), before, "the canary changed");
+    fs::remove_file(sig.join("commit_sha")).unwrap();
+
+    // Trusted, `signatures/` writable by others: not opened, and said so.
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(sig.join("lock.mdb")).unwrap();
+    fs::set_permissions(&sig, fs::Permissions::from_mode(0o777)).unwrap();
+    let problem = "not opened (signatures/ is writable by group or others)";
+    let output = sd_plain(dd).arg("info").output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Signature database:") && text.contains(problem), "{text}");
+    assert_eq!(
+        info_json(dd)["hash_db"],
+        serde_json::json!({"not_used": "database_untrusted"})
+    );
+    let output = sd_plain(dd).arg("status").output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Signatures:") && text.contains(problem), "{text}");
+    assert!(!sig.join("lock.mdb").exists(), "the database was opened");
+}
+
+/// Design 16.4 and 16.7: `sd import`, `sd import-clamav` and `sd update`
+/// on a trusted data directory whose signature database fails the entry
+/// check fail with exit status 2 before they write anything.
+#[cfg(unix)]
+#[test]
+fn database_writers_refuse_a_database_that_fails_the_entry_check() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path();
+    let inputs = tempfile::tempdir().unwrap();
+    let blocklist = inputs.path().join("list.txt");
+    fs::write(&blocklist, format!("{} Test.Blocked\n", sha256_hex(b"blocked"))).unwrap();
+    let hdb = inputs.path().join("custom.hdb");
+    fs::write(&hdb, format!("{}:7:Test.Hdb\n", "0".repeat(32))).unwrap();
+    fs::create_dir_all(dd.join("home")).unwrap();
+    let sig = dd.join("signatures");
+    fs::set_permissions(&sig, fs::Permissions::from_mode(0o777)).unwrap();
+    let before = listing_outside_home(dd);
+    for (args, command) in [
+        (vec!["import", blocklist.to_str().unwrap()], "import"),
+        (vec!["import-clamav", hdb.to_str().unwrap()], "import-clamav"),
+        (vec!["update", "--server-url", "http://127.0.0.1:9"], "update"),
+        (vec!["update"], "update"),
+    ] {
+        let output = sd_plain(dd).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "is not opened: signatures/ is writable by group or others; sd {command} writes nothing"
+            )),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(
+            listing_outside_home(dd),
+            before,
+            "{args:?} wrote into the data directory"
+        );
+    }
+}
+
 // ---- P008 batch 2a: default exclusions and the self-match cap ------------------
 
 /// A critical built-in-source rule whose pattern literal is its own trigger.

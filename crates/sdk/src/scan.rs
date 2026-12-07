@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use prx_sd_core::{DetectionType, FileStamp, ScanEngine, ScanResult, ScannedFile, SkipReason, ThreatLevel, WalkPlan};
+use prx_sd_core::{
+    DetectionType, FileStamp, HashDbState, ScanEngine, ScanResult, ScannedFile, SkipReason, ThreatLevel, WalkPlan,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -206,6 +208,11 @@ pub struct ScanSummary {
     pub skipped_user_exclusion: u64,
     #[serde(default)]
     pub skipped_too_large: u64,
+    /// Whether the signature database of the data directory was used, or
+    /// only the built-in hashes (contract A33); `"used"` when absent, and
+    /// for a job cancelled before its engine was built.
+    #[serde(default)]
+    pub hash_db: HashDbState,
 }
 
 const fn verdict_of(level: ThreatLevel) -> Verdict {
@@ -281,7 +288,7 @@ impl Counters {
         }
     }
 
-    fn summary(&self, targets: &[PathBuf], elapsed: Duration, cancelled: bool) -> ScanSummary {
+    fn summary(&self, targets: &[PathBuf], elapsed: Duration, cancelled: bool, hash_db: HashDbState) -> ScanSummary {
         let s = self.snapshot();
         ScanSummary {
             targets: targets.iter().map(|t| SdkPath::from(t.as_path())).collect(),
@@ -296,6 +303,7 @@ impl Counters {
             skipped_default_exclusion: self.skipped_default_exclusion.load(Ordering::Relaxed),
             skipped_user_exclusion: self.skipped_user_exclusion.load(Ordering::Relaxed),
             skipped_too_large: self.skipped_too_large.load(Ordering::Relaxed),
+            hash_db,
         }
     }
 
@@ -591,10 +599,11 @@ impl Sdk {
                 let mut engine = tokio::select! {
                     engine = sdk.engine() => engine?,
                     () = ctx.cancel.cancelled() => {
-                        return Ok(counters.summary(&targets, started.elapsed(), true));
+                        return Ok(counters.summary(&targets, started.elapsed(), true, HashDbState::Used));
                     }
                 };
                 engine.config.exclude_paths.extend(extra_excludes);
+                let hash_db = engine.hash_db_state();
 
                 let stop = CancelToken::default();
                 let ticker = tokio::spawn(progress_loop(Arc::clone(&counters), ctx.events.clone(), stop.clone()));
@@ -616,7 +625,7 @@ impl Sdk {
                     context: "scan task".to_string(),
                     message: e.to_string(),
                 })?;
-                Ok(counters.summary(&targets, started.elapsed(), ctx.cancel.is_cancelled()))
+                Ok(counters.summary(&targets, started.elapsed(), ctx.cancel.is_cancelled(), hash_db))
             },
             ScanEvent::Finished,
         )

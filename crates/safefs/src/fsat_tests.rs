@@ -952,6 +952,9 @@ fn stamp_from_statat_equals_stamp_from_metadata() {
         assert_eq!(facts.kind, kind, "{name}");
         assert_eq!(Some(facts.stamp), crate::FileStamp::of(&meta), "{name}");
         assert_eq!(facts.nlink, std::os::unix::fs::MetadataExt::nlink(&meta), "{name}");
+        // Owner and mode of the entry itself (P008 design 16.4).
+        assert_eq!(facts.uid, std::os::unix::fs::MetadataExt::uid(&meta), "{name}");
+        assert_eq!(facts.mode, std::os::unix::fs::MetadataExt::mode(&meta), "{name}");
     }
     // The stamp of the opened descriptor equals the entry's.
     let file = open_file_nofollow(&walked.deepest, OsStr::new("f")).unwrap();

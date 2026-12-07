@@ -23,9 +23,10 @@ pub fn run(blocklist_path: &Path, data_dir: &Path) -> Result<()> {
     // refused before anything is read or written; otherwise every write goes
     // below the directory it judged, never through the path as given.
     let trust = super::decide_data_dir(data_dir);
-    let work = super::require_writable_data_dir(&trust, "import");
-    let sig_dir = work.join("signatures");
-    let db = prx_sd_signatures::SignatureDatabase::open(&sig_dir).context("failed to open signature database")?;
+    super::require_writable_data_dir(&trust, "import");
+    // Through the gate (design 16.4): a database that fails the entry check
+    // is refused with exit status 2.
+    let db = super::require_signature_db(&trust, "import")?;
 
     let content = std::fs::read_to_string(blocklist_path)
         .with_context(|| format!("failed to read {}", blocklist_path.display()))?;

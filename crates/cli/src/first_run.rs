@@ -80,7 +80,8 @@ fn setup(dir: &imp::Ready, shown: &Path) -> Result<()> {
     eprintln!("{}", crate::created_dirs_line(shown));
 
     // 2. Import embedded hash signatures (EICAR, WannaCry, etc.) into LMDB.
-    match crate::embedded_rules::import_embedded_hashes(&dir.work().join("signatures")) {
+    //    Through the gate (design 16.4).
+    match crate::embedded_rules::import_embedded_hashes(dir.trust()) {
         Ok(0) => {} // already populated or empty
         Ok(n) => eprintln!("  Imported {n} built-in hash signatures"),
         Err(e) => eprintln!("  Warning: failed to import embedded hashes: {e:#}"),
@@ -135,6 +136,8 @@ mod imp {
         /// Its descriptor: every entry is made relative to it.
         dir: Dir,
         euid: u32,
+        /// The trust decision that judged it.
+        trust: DataDirTrust,
     }
 
     /// `data_dir` as an absolute path whose existing part is resolved: the
@@ -203,10 +206,12 @@ mod imp {
             Ok(held) if held.missing.is_empty() && held.deepest.uid() == euid && held.deepest.trusted() => held,
             _ => return Ok(Opened::Skip("it changed while it was checked".to_string())),
         };
+        let work = work.to_path_buf();
         Ok(Opened::Ready(Ready {
-            work: work.to_path_buf(),
+            work,
             dir: held.deepest,
             euid,
+            trust,
         }))
     }
 
@@ -214,6 +219,11 @@ mod imp {
         /// The canonical path of the data directory.
         pub fn work(&self) -> &Path {
             &self.work
+        }
+
+        /// The trust decision that judged it.
+        pub const fn trust(&self) -> &DataDirTrust {
+            &self.trust
         }
 
         /// What is at `config.json`, without following a link.
@@ -265,6 +275,7 @@ mod imp {
     /// A trusted data directory.
     pub struct Ready {
         work: PathBuf,
+        trust: DataDirTrust,
     }
 
     /// Create `data_dir` when it is missing, then decide whether setup may
@@ -272,10 +283,8 @@ mod imp {
     pub fn open(data_dir: &Path) -> Result<Opened> {
         std::fs::create_dir_all(data_dir)?;
         let trust = DataDirTrust::assess(data_dir);
-        Ok(match trust.trusted_dir() {
-            Some(work) => Opened::Ready(Ready {
-                work: work.to_path_buf(),
-            }),
+        Ok(match trust.trusted_dir().map(Path::to_path_buf) {
+            Some(work) => Opened::Ready(Ready { work, trust }),
             None => Opened::Skip(
                 trust
                     .reason()
@@ -288,6 +297,10 @@ mod imp {
     impl Ready {
         pub fn work(&self) -> &Path {
             &self.work
+        }
+
+        pub const fn trust(&self) -> &DataDirTrust {
+            &self.trust
         }
 
         pub fn config_entry(&self) -> Result<ConfigEntry> {

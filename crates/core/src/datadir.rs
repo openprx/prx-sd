@@ -288,6 +288,29 @@ impl DataDirTrust {
             .map(Some)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
+
+    /// The text of the small file `name` in the judged directory, opened as
+    /// [`Self::open_file_nofollow`] opens it (no link, regular files only,
+    /// whatever the decision) and at most `cap` bytes long; `None` when it
+    /// does not exist. A larger file is an error and is not read past
+    /// `cap + 1` bytes (design 16.5: `signatures/commit_sha`).
+    pub fn read_small_file(&self, name: &str, cap: u64) -> io::Result<Option<String>> {
+        use std::io::Read as _;
+        let Some(file) = self.open_file_nofollow(name)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("larger than {cap} bytes; not read"),
+            ));
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
 }
 
 /// Open `name` in `dir`, a directory another user can change (see
@@ -555,6 +578,14 @@ mod tests {
         assert!(trust.open_file_nofollow("absent").unwrap().is_none());
         for name in ["linked", "device", "fifo", "sub"] {
             assert!(trust.open_file_nofollow(name).is_err(), "{name} was opened");
+        }
+        // Design 16.5: the capped read of a small file.
+        assert_eq!(trust.read_small_file("plain", 256).unwrap().as_deref(), Some("42\n"));
+        assert_eq!(trust.read_small_file("plain", 3).unwrap().as_deref(), Some("42\n"));
+        assert!(trust.read_small_file("plain", 2).is_err(), "over the cap");
+        assert!(trust.read_small_file("absent", 256).unwrap().is_none());
+        for name in ["linked", "device", "fifo"] {
+            assert!(trust.read_small_file(name, 256).is_err(), "{name} was read");
         }
     }
 }

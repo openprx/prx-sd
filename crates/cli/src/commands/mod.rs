@@ -33,6 +33,7 @@ pub mod webhook;
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::{Context as _, Result};
 use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, YaraLevels, untrusted_data_dir_message};
 
 /// The one trust decision of a command for its data directory (P008 batch
@@ -128,6 +129,93 @@ pub fn config_exclude_paths(trust: &DataDirTrust, doc: Option<&serde_json::Value
 
 /// The line shown when the data directory is not trusted (design 5.5).
 pub const UNTRUSTED_RULES_LINE: &str = "Rules from untrusted data directory not loaded";
+
+/// The effective uid of this process; `u32::MAX` (no root) where there is
+/// none to recognise.
+#[cfg(unix)]
+pub fn effective_uid() -> u32 {
+    prx_sd_safefs::fsat::effective_uid()
+}
+
+/// The effective uid of this process; `u32::MAX` (no root) where there is
+/// none to recognise.
+#[cfg(not(unix))]
+pub const fn effective_uid() -> u32 {
+    u32::MAX
+}
+
+/// Where root keeps a data directory only root can change, for note T2;
+/// `None` on platforms without a known one.
+const fn root_data_dir() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some("/var/root/.prx-sd")
+    } else if cfg!(target_os = "linux") {
+        Some("/root/.prx-sd")
+    } else {
+        None
+    }
+}
+
+/// The notes of design 16.7 about the hash database of an engine, in the
+/// order they are shown, without the `note:` prefix: T1 and, for root
+/// (`euid` 0), T2 when the data directory `trust` judged is not trusted; T3
+/// when the entry check of a trusted one failed (`detail`). Empty when the
+/// database is used.
+pub fn hash_db_notes(
+    state: prx_sd_core::HashDbState,
+    detail: Option<prx_sd_core::SignatureDbDetail>,
+    trust: Option<&DataDirTrust>,
+    euid: u32,
+) -> Vec<String> {
+    use prx_sd_core::{HashDbOffReason, HashDbState};
+    let shown = trust.map_or_else(String::new, shown_data_dir);
+    let mut notes = Vec::new();
+    match state {
+        HashDbState::NotUsed {
+            reason: HashDbOffReason::DataDirUntrusted,
+        } => {
+            let reason = trust.map_or("it cannot be opened", untrusted_reason);
+            notes.push(format!(
+                "Data directory {shown} is not trusted for this user ({reason}); its signature database and rule files \
+                 are not used. This scan uses only the built-in rules and hashes, and results are reported, never \
+                 acted on."
+            ));
+            if euid == 0 {
+                notes.push(root_data_dir().map_or_else(
+                    || "for a full scan as root, keep signatures in a directory only root can change.".to_string(),
+                    |dir| {
+                        format!(
+                            "for a full scan as root, keep signatures in a directory only root can change: sudo sd \
+                             --data-dir {dir} update, then add the same --data-dir to this command."
+                        )
+                    },
+                ));
+            }
+        }
+        HashDbState::NotUsed { .. } => {
+            let entry = detail.map_or_else(|| "signatures/".to_string(), prx_sd_core::describe_detail);
+            notes.push(format!(
+                "the signature database of {shown} is not opened: {entry}. This scan uses the built-in hashes; fix \
+                 the entry or run sd update as the directory's owner."
+            ));
+        }
+        _ => {}
+    }
+    notes
+}
+
+/// Print [`hash_db_notes`] of `engine` on standard error, each after
+/// `note:`, once before a scan or a monitor starts (design 16.5).
+pub fn print_hash_db_notes(engine: &ScanEngine) {
+    for note in hash_db_notes(
+        engine.hash_db_state(),
+        engine.hash_db_detail(),
+        engine.data_dir_trust(),
+        effective_uid(),
+    ) {
+        eprintln!("{} {note}", colored::Colorize::yellow("note:"));
+    }
+}
 
 /// The document and, when it is present but unusable, the warning to log.
 /// The warning names the file and the error position only; no file content
@@ -310,6 +398,46 @@ pub fn require_trusted_data_dir<'a>(trust: &'a DataDirTrust, command: &str, cons
     }
 }
 
+/// The refusal of a command that writes the signature database
+/// (`command`: `import`, `import-clamav`, `update`) when the gate of design
+/// 16.4 did not open it (design 16.7); `detail` is the entry that failed
+/// the check, `None` when the data directory is not trusted.
+pub fn signature_db_refusal(
+    trust: &DataDirTrust,
+    command: &str,
+    detail: Option<prx_sd_core::SignatureDbDetail>,
+) -> String {
+    detail.map_or_else(
+        || {
+            trusted_data_dir(trust, command, WRITES_NOTHING)
+                .err()
+                .unwrap_or_else(|| format!("the signature database is not opened; sd {command} writes nothing"))
+        },
+        |detail| {
+            format!(
+                "the signature database of {} is not opened: {}; sd {command} writes nothing",
+                shown_data_dir(trust),
+                prx_sd_core::describe_detail(detail)
+            )
+        },
+    )
+}
+
+/// The signature database of the data directory `trust` judged, opened
+/// through the gate of design 16.4 for a command that writes it
+/// (`command`); when the gate does not open it, the refusal of
+/// [`signature_db_refusal`] on standard error and exit status 2, before the
+/// command writes anything. An error of the open itself is returned.
+pub fn require_signature_db(trust: &DataDirTrust, command: &str) -> Result<prx_sd_signatures::SignatureDatabase> {
+    match prx_sd_core::open_signature_db(trust).context("failed to open signature database")? {
+        prx_sd_core::SignatureDbOpen::Opened(db) => Ok(db),
+        prx_sd_core::SignatureDbOpen::NotUsed { detail, .. } => {
+            eprintln!("Error: {}", signature_db_refusal(trust, command, detail));
+            std::process::exit(2);
+        }
+    }
+}
+
 /// The notice of a read-only command (listing, `show`) on a data directory
 /// that is not trusted: what it shows comes from a directory another user
 /// can change. `None` when the directory is trusted.
@@ -405,6 +533,67 @@ pub fn other_links_note(other_links: u64) -> Option<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    /// Notes T1, T2 and T3 and the writer refusal of design 16.7.
+    #[cfg(unix)]
+    #[test]
+    fn hash_db_notes_and_refusal_texts() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use prx_sd_core::{HashDbOffReason, HashDbState, SignatureDbProblem};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let untrusted = DataDirTrust::assess(dir.path());
+        let shown = shown_data_dir(&untrusted);
+        let off = HashDbState::NotUsed {
+            reason: HashDbOffReason::DataDirUntrusted,
+        };
+        let t1 = format!(
+            "Data directory {shown} is not trusted for this user ({}); its signature database and rule files are \
+             not used. This scan uses only the built-in rules and hashes, and results are reported, never acted on.",
+            untrusted_reason(&untrusted)
+        );
+        assert_eq!(hash_db_notes(off, None, Some(&untrusted), 501), [t1.clone()]);
+        let root = hash_db_notes(off, None, Some(&untrusted), 0);
+        assert_eq!(root.len(), 2);
+        assert_eq!(root[0], t1);
+        if let Some(root_dir) = root_data_dir() {
+            assert_eq!(
+                root[1],
+                format!(
+                    "for a full scan as root, keep signatures in a directory only root can change: sudo sd \
+                     --data-dir {root_dir} update, then add the same --data-dir to this command."
+                )
+            );
+        }
+
+        let db = HashDbState::NotUsed {
+            reason: HashDbOffReason::DatabaseUntrusted,
+        };
+        let detail = Some(("data.mdb", SignatureDbProblem::ForeignOwner { owner: 77 }));
+        for euid in [0, 501] {
+            assert_eq!(
+                hash_db_notes(db, detail, Some(&untrusted), euid),
+                [format!(
+                    "the signature database of {shown} is not opened: signatures/data.mdb belongs to uid 77. This \
+                     scan uses the built-in hashes; fix the entry or run sd update as the directory's owner."
+                )]
+            );
+        }
+        assert!(hash_db_notes(HashDbState::Used, None, Some(&untrusted), 0).is_empty());
+
+        assert_eq!(
+            signature_db_refusal(&untrusted, "import", detail),
+            format!(
+                "the signature database of {shown} is not opened: signatures/data.mdb belongs to uid 77; sd import \
+                 writes nothing"
+            )
+        );
+        assert!(
+            signature_db_refusal(&untrusted, "update", None).contains("sd update writes nothing into it"),
+            "the untrusted refusal"
+        );
+    }
 
     #[test]
     fn root_reads_exclude_paths_only_from_trusted_root_config() {
