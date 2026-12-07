@@ -405,6 +405,10 @@ pub struct RepoFacts {
     pub hydra_targets: Vec<String>,
     pub kernel_keys: Vec<(String, String)>,
     pub base_model: Option<String>,
+    /// Checks that needed context (sibling configs, directory entries, adapter
+    /// tensors) the caller did not supply; skipped, never reported as findings
+    /// (design 4.3).
+    pub context_checks_skipped: Vec<String>,
 }
 
 #[cfg(test)]

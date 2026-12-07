@@ -16,6 +16,8 @@
 //! - [`facts`]: the shared parsed result of one object;
 //! - [`finding`]: rule ids, findings, evidence and sanitisation;
 //! - [`catalogue`]: the rule catalogue (`catalogue/rules.toml`) and its invariants;
+//! - [`repo`]: model repository folders (configs, `auto_map`, Hydra YAML, code rules)
+//!   and the folder inventory;
 //! - [`detect`]: identification, polyglot ranking, and the excluded-region
 //!   check the view providers run (design 6.2.1).
 //!
@@ -28,6 +30,7 @@ pub mod catalogue;
 pub mod detect;
 pub mod facts;
 pub mod finding;
+pub mod repo;
 pub mod source;
 
 #[cfg(test)]

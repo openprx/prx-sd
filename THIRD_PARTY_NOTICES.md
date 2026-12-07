@@ -31,7 +31,10 @@ headers and carry a `NOTICE` and `LICENSE` beside them.
   lists ported from the Python detectors.
 - Files: none yet. The pickle virtual machine (`crates/models/src/pickle/vm/*.rs`)
   is added by a later batch, with `crates/models/src/pickle/vm/VENDORED.md`
-  listing the files, the commit and the local changes.
+  listing the files, the commit and the local changes. The operation lists of
+  `detectors/jit_script.py` (dangerous `torch.ops` entries, dynamic compilation)
+  are ported as data in `crates/models/src/repo/pycode.rs`, and the extension
+  and content checks as ideas in `crates/models/src/repo/weights.rs`.
 
 ```text
 MIT License
@@ -88,7 +91,8 @@ SOFTWARE.
 - Licence: MIT
 - Copyright: Copyright (c) 2026 Actual Intelligence LLC
 - Taken: checks reimplemented (credit). No code.
-- Files: none.
+- Files: `crates/models/src/repo/mod.rs` (remote-code notice) and
+  `crates/models/src/repo/weights.rs` (folder inventory).
 
 ## Credits without code
 
