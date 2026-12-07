@@ -1,0 +1,27 @@
+---
+source: crates/tui/src/screens/signatures.rs
+expression: "render_text(&checked, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan  3 Quar.  4 Prot. ▶5 Signatures  6 Network  7 Config  8 Logs 
+┌ Signatures ──────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Engine:             0.2.3                                                    │
+│ Signature database: version 7, 1200 SHA-256 and 300 MD5 hashes               │
+│ Last update:        2026-11-20 08:00  (12 days ago)                          │
+│ Local commit:       0123456789ab                                             │
+│ YARA rules:         38 rule files                                            │
+│ Health:             no problem found                                         │
+│                                                                              │
+│ Update                                                                       │
+│ A new version is available. Press u to update.                               │
+│ Remote commit: fedcba987654  2026-12-01 10:30                                │
+│ Message:       sync: update signatures (2026-12-01)                          │
+│ Local commit:  0123456789ab                                                  │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   c Check   u Update   ? Help   q Quit

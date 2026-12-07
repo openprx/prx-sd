@@ -1,0 +1,43 @@
+---
+source: crates/tui/src/screens/signatures.rs
+expression: "render_text(&signatures_app(locale), w, h)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+               ┌ Signatures ───────────────────────────────────────────────────────────────────────────────────────────┐
+ 1 Status      │                                                                                                       │
+ 2 Scan        │ Engine:             0.2.3                                                                             │
+ 3 Quarantine  │ Signature database: version 7, 1200 SHA-256 and 300 MD5 hashes                                        │
+ 4 Protection  │ Last update:        2026-11-20 08:00  (12 days ago)                                                   │
+▶5 Signatures  │ Local commit:       0123456789ab                                                                      │
+ 6 Network     │ YARA rules:         38 rule files                                                                     │
+ 7 Settings    │ Health:             no problem found                                                                  │
+ 8 Logs        │                                                                                                       │
+               │ Update                                                                                                │
+               │ Press c to compare with the public repository, u to update.                                           │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   x Cancel (nothing to cancel)   ? Help   q Quit

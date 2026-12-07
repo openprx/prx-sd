@@ -5,7 +5,7 @@ expression: "text(&draw(app, *w, *h))"
  PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
                ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
 ▶1 Status      │             ┌ Commands ────────────────────────────────────────────────────────────────┐              │
- 2 Scan        │ NOT CHECKED │ : Type to filter                                                   36/36 │              │
+ 2 Scan        │ NOT CHECKED │ : Type to filter                                                   55/55 │              │
  3 Quarantine  │             │                                                                          │              │
  4 Protection  │ Health      │▶ Status                                                                1 │              │
  5 Signatures  │   Reading th│  Scan                                                                  2 │              │
@@ -19,25 +19,25 @@ expression: "text(&draw(app, *w, *h))"
                │             │  Previous screen                                                       [ │              │
                │             │  Next screen                                                           ] │              │
                │             │  Refresh the status                                                    r │              │
-               │             │  Change the log level filter                                           l │              │
-               │             │  Follow new records                                                    f │              │
-               │             │  Dismiss message                                              no message │              │
-               │             │  Help: keys and commands                                               ? │              │
-               │             │  Quit                                                                  q │              │
-               │             │  Quit now                                                         Ctrl-C │              │
-               │             │  Redraw the screen                                                Ctrl-L │              │
-               │             │  Suspend to the shell                                             Ctrl-Z │              │
-               │             │  Go to the running scan                                  no scan running │              │
-               │             │  Go to the running signature update          no signature update running │              │
-               │             │  Go to the running ad-block list sync           no ad-block sync running │              │
-               │             │  Go to the session monitor                   session monitor not running │              │
-               │             │  Scan process memory                                 CLI: sd scan-memory │              │
-               │             │  Check for rootkits                                CLI: sd check-rootkit │              │
-               │             │  Scan a USB device                                      CLI: sd scan-usb │              │
-               │             │  Scheduled scans                                 CLI: sd schedule status │              │
-               │             │  Webhook alerts                                     CLI: sd webhook list │              │
-               │             │  Email alerts                              CLI: sd email-alert configure │              │
-               │             │  Response policy                                     CLI: sd policy show │              │
+               │             │  Start the scan                                                    Enter │              │
+               │             │  Cancel the running scan                                 no scan running │              │
+               │             │  Quarantine the selected finding                     no finding selected │              │
+               │             │  Edit the scan target                                                  t │              │
+               │             │  Show the details of the selected finding                              i │              │
+               │             │  Show the files that could not be scanned                              e │              │
+               │             │  Scan subdirectories                                                   r │              │
+               │             │  List clean files                                                      c │              │
+               │             │  Restore the selected file                             no entry selected │              │
+               │             │  Delete the selected file                              no entry selected │              │
+               │             │  Delete everything in the quarantine                    quarantine empty │              │
+               │             │  Filter the quarantine                                                 / │              │
+               │             │  Check for new signatures                                              c │              │
+               │             │  Update the signatures                                                 u │              │
+               │             │  Cancel the running update                             nothing to cancel │              │
+               │             │  Edit the selected setting                           settings not loaded │              │
+               │             │  Save the settings                                   settings not loaded │              │
+               │             │  Discard the changes                                          no changes │              │
+               │             │  Remove the stored VirusTotal key                    settings not loaded │              │
                │             └────────────────────────────────────────────────────────────────────────▼─┘              │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
  1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit

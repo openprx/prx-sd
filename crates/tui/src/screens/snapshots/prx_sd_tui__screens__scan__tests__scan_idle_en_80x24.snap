@@ -1,0 +1,27 @@
+---
+source: crates/tui/src/screens/scan.rs
+expression: "render_text(&idle, w, h)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status ▶2 Scan  3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    
+┌ Scan ────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Target: /home/user/Downloads                                                 │
+│ [x] Recursive (r)   [ ] List clean files (c)                                 │
+│                                                                              │
+│ Type or paste a path (files and folders), then press Enter to scan.          │
+│   Verdict    Threat               Path                                       │
+│   Findings appear here.                                                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   Enter Scan   ? Help   q Quit

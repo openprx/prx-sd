@@ -10,8 +10,8 @@ expression: tabs
    0-2:border 2-12:accent 12-80:border
 03 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
-04 |│ Not available in this build yet; use sd quarantine list.                     │|
-   0-1:border 1-2:surface 2-58:text_muted 58-79:surface 79-80:border
+04 |│ Reading the quarantine…                                                      │|
+   0-1:border 1-2:surface 2-25:progress 25-79:surface 79-80:border
 05 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
 06 |│                                                                              │|
@@ -30,7 +30,7 @@ expression: tabs
    0-1:border 1-79:surface 79-80:border
 13 |└──────────────────────────────────────────────────────────────────────────────┘|
    0-80:border
-14 | 1-8 Screens   : Commands   [ ] Prev/next   ? Help   q Quit                     |
-   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-16:key_hint/raised 16-17:surface_raised 17-25:text_muted/raised 25-28:surface_raised 28-31:key_hint/raised 31-32:surface_raised 32-41:text_muted/raised 41-44:surface_raised 44-45:key_hint/raised 45-46:surface_raised 46-50:text_muted/raised 50-53:surface_raised 53-54:key_hint/raised 54-55:surface_raised 55-59:text_muted/raised 59-80:surface_raised
+14 | 1-8 Screens   : Commands   r Restore (no entry selected)   ? Help   q Quit     |
+   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-16:key_hint/raised 16-17:surface_raised 17-25:text_muted/raised 25-28:surface_raised 28-29:border/raised 29-30:surface_raised 30-37:border/raised 37-38:surface_raised 38-57:border/raised 57-60:surface_raised 60-61:key_hint/raised 61-62:surface_raised 62-66:text_muted/raised 66-69:surface_raised 69-70:key_hint/raised 70-71:surface_raised 71-75:text_muted/raised 75-80:surface_raised
 15 |                                                                                |
    0-80:surface

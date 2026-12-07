@@ -10,8 +10,8 @@ expression: tabs
    0-2:text 2-12:accent 12-80:text
 03 |│                                                                              │|
    0-80:text
-04 |│ Not available in this build yet; use sd quarantine list.                     │|
-   0-80:text
+04 |│ Reading the quarantine…                                                      │|
+   0-2:text 2-25:badge 25-80:text
 05 |│                                                                              │|
    0-80:text
 06 |│                                                                              │|
@@ -30,7 +30,7 @@ expression: tabs
    0-80:text
 13 |└──────────────────────────────────────────────────────────────────────────────┘|
    0-80:text
-14 | 1-8 Screens   : Commands   [ ] Prev/next   ? Help   q Quit                     |
-   0-1:text 1-4:key_hint 4-15:text 15-16:key_hint 16-28:text 28-31:key_hint 31-44:text 44-45:key_hint 45-53:text 53-54:key_hint 54-80:text
+14 | 1-8 Screens   : Commands   r Restore (no entry selected)   ? Help   q Quit     |
+   0-1:text 1-4:key_hint 4-15:text 15-16:key_hint 16-28:text 28-29:text_dim 29-30:text 30-37:text_dim 37-38:text 38-57:text_dim 57-60:text 60-61:key_hint 61-69:text 69-70:key_hint 70-80:text
 15 |                                                                                |
    0-80:text
