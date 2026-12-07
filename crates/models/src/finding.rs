@@ -296,7 +296,9 @@ const fn must_escape(c: char) -> bool {
     )
 }
 
-/// Escapes control characters (C0, C1, DEL), bidi controls and marks
+/// Escapes characters that could hide or reorder text, then applies a cap.
+///
+/// Escaped are control characters (C0, C1, DEL), bidi controls and marks
 /// (U+061C, U+202A..U+202E, U+2066..U+2069), zero-width and format characters
 /// (U+200B..U+200F, U+2060..U+2064, U+FEFF), the separators U+2028 and U+2029
 /// and the tag characters U+E0000..U+E007F as `\u{XXXX}`, then applies `cap`
@@ -307,7 +309,9 @@ pub fn sanitise(input: &str, cap: LengthCap) -> String {
     sanitise_chars(input.chars(), input.len(), cap)
 }
 
-/// [`sanitise`] over file bytes decoded as lossy UTF-8 (each invalid sequence
+/// [`sanitise`] over file bytes decoded as lossy UTF-8.
+///
+/// Each invalid sequence
 /// becomes U+FFFD, as `String::from_utf8_lossy` does). The input is decoded
 /// lazily and decoding stops at the cap, so a large input is never copied
 /// whole.

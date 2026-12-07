@@ -292,9 +292,10 @@ pub enum DeclaredLenError {
     OverCap { declared: u64, cap: u64 },
 }
 
-/// Checks a length read from a file against the bytes remaining after
-/// `offset` in a source of `file_len` bytes and against `cap`, with checked
-/// arithmetic. Call it before [`Budget::alloc`] and before any allocation.
+/// Checks a length read from a file before anything is allocated.
+///
+/// The length is checked against the bytes remaining after `offset` in a
+/// source of `file_len` bytes and against `cap`, with checked arithmetic. Call it before [`Budget::alloc`] and before any allocation.
 pub const fn check_declared_len(declared: u64, offset: u64, file_len: u64, cap: u64) -> Result<u64, DeclaredLenError> {
     if declared > cap {
         return Err(DeclaredLenError::OverCap { declared, cap });
@@ -347,8 +348,9 @@ impl DeclaredBytes<'_> {
     }
 }
 
-/// Reads a byte string of `declared` bytes at `offset`, where `declared` comes
-/// from file data. Order (design 3 rules): checked arithmetic against the
+/// Reads a byte string of `declared` bytes at `offset`.
+///
+/// `declared` comes from file data. Order (design 3 rules): checked arithmetic against the
 /// remaining size and `cap`, then [`Budget::alloc`], then the allocation, then
 /// the read. A hostile length therefore allocates nothing.
 pub fn read_declared<'b>(

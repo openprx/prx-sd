@@ -474,7 +474,9 @@ where
 /// so they cover exactly `[start, end)`.
 pub(crate) fn counts_agree(rec: &EndRecord, start: u64, walk: &WalkEnd) -> bool {
     let record_end = rec.pos.saturating_add(rec.record_len());
-    let overlaps = start < record_end && rec.pos < walk.end;
+    // Half-open intervals [start, walk.end) and [pos, record_end) intersect
+    // when the later start lies before the earlier end.
+    let overlaps = start.max(rec.pos) < walk.end.min(record_end);
     walk.headers == rec.entries && start.checked_add(rec.cd_size) == Some(walk.end) && !overlaps
 }
 
@@ -577,8 +579,8 @@ mod tests {
         let rs = readings(&mut buffers(&zip), &rec).unwrap();
         assert_eq!(rs.len(), 1, "delta 0: the two readings coincide");
         let start = rs.first().unwrap().start;
-        let (res, names) = walk_all(&zip, start);
-        let end = res.unwrap();
+        let (walked, names) = walk_all(&zip, start);
+        let end = walked.unwrap();
         assert_eq!(names, ["archive/data.pkl", "archive/version"]);
         assert!(counts_agree(&rec, start, &end));
     }
@@ -621,10 +623,10 @@ mod tests {
         assert_eq!(recs.len(), 2);
         assert_eq!(recs.first().map(|r| (r.entries, r.cd_size)), Some((0, 3)));
         for rec in &recs {
-            assert!(readings(&mut buffers(&file), rec).unwrap().is_empty());
+            assert_eq!(readings(&mut buffers(&file), rec).unwrap(), Vec::<Reading>::new());
         }
         // A record cut off by the end of the tail is not a candidate.
-        assert!(records(b"xxPK\x05\x06\0\0").is_empty());
+        assert_eq!(records(b"xxPK\x05\x06\0\0"), Vec::<EndRecord>::new());
     }
 
     #[test]
