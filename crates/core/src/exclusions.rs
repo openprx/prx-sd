@@ -374,6 +374,15 @@ pub(crate) fn never_loaded_rule_path(rel: &Path) -> bool {
         .any(|e| e.rel_path == joined || e.supersedes == joined)
 }
 
+/// Whether the rule loader refuses a rule file with `metadata` in a
+/// directory owned by `dir_uid` (P008 2b-F audit F4), so it is never
+/// skipped as a file the build compiled or could compile.
+#[cfg(unix)]
+fn rule_file_refused(metadata: &std::fs::Metadata, dir_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    prx_sd_signatures::rule_walk::file_refusal(metadata.uid(), metadata.mode(), dir_uid).is_some()
+}
+
 /// R3: the content of an audit log file as the product writes it (design
 /// 4.3): valid UTF-8 without NUL, at least one line, every line an audit
 /// record without raw shell metacharacters or control characters.
@@ -514,6 +523,12 @@ impl Session<'_> {
         let file = fsat::open_file_nofollow(parent, file_name).ok()?;
         let metadata = file.metadata().ok()?;
         if walked.is_some() && dir_key(&metadata) != walked {
+            return None;
+        }
+        // A rule file the loader refuses (P008 2b-F audit F4: writable by
+        // group or others, or owned by neither root nor its directory's
+        // owner) is never product data.
+        if area == ExclusionArea::Rules && rule_file_refused(&metadata, parent.uid()) {
             return None;
         }
         (metadata.is_file() && self.content_ok(area, rel, &file, &metadata)).then_some(area)

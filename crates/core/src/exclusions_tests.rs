@@ -527,6 +527,30 @@ fn rule_identity_without_file_id_requires_content_hash() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn rule_file_the_loader_refuses_is_scanned() {
+    // P008 2b-F F4: a rule file writable by group or others is not loaded,
+    // so it is never skipped as product data, compiled before or not.
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let late = f.d().join("yara/vendor/late.yar");
+    write(&late, "rule Late_Test { strings: $a = \"LATE_MARK\" condition: $a }");
+    assert_eq!(skip(&engine, &late), RULES);
+    for mode in [0o664, 0o646] {
+        chmod(&late, mode);
+        assert_eq!(skip(&engine, &late), None, "{mode:o}");
+    }
+    let compiled = f.d().join("yara/r.yar");
+    assert_eq!(skip(&engine, &compiled), RULES);
+    chmod(&compiled, 0o666);
+    // Scanned; its bytes are still the compiled text, so the cap applies.
+    assert_capped(&scan(&engine, &compiled));
+    // Owned by neither root nor the directory's owner: refused too.
+    assert!(prx_sd_signatures::rule_walk::file_refusal(4242, 0o644, 501).is_some());
+    assert!(prx_sd_signatures::rule_walk::file_refusal(0, 0o644, 501).is_none());
+}
+
 #[test]
 fn rule_file_without_file_id_installed_after_build_is_excluded() {
     // Audit R2-F1: without a file id, a failed content-hash check has read
