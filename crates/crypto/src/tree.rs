@@ -50,7 +50,7 @@ fn node_hash(crypto: &Crypto, left: &[u8; 32], right: &[u8; 32]) -> Result<[u8; 
     let mut input = [0u8; 65];
     for (dst, src) in input
         .iter_mut()
-        .zip([0x01u8].iter().chain(left.iter()).chain(right.iter()))
+        .zip(std::iter::once(&0x01u8).chain(left.iter()).chain(right.iter()))
     {
         *dst = *src;
     }
