@@ -507,7 +507,11 @@ mod tests {
         };
         assert_eq!(det.on_file_event(&open), RansomwareVerdict::Clean);
         assert_eq!(det.on_file_event(&exec), RansomwareVerdict::Clean);
-        assert!(det.process_activity.is_empty());
+        assert_eq!(
+            det.process_activity.len(),
+            0,
+            "an open or an exec created a tracked process"
+        );
     }
 
     #[test]
