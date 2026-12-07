@@ -757,7 +757,11 @@ fn alert_and_adblock_commands_use_a_trusted_data_dir() {
     let default_log = fs::canonicalize(real).unwrap().join("dns-proxy.log");
     assert!(first.contains(default_log.to_str().unwrap()), "{first:?}");
     let meta = fs::symlink_metadata(&default_log).unwrap();
-    assert!(meta.is_file() && meta.permissions().mode() & 0o077 == 0, "{meta:?}");
+    // No group or other bits: the low six bits of the mode are clear.
+    assert!(
+        meta.is_file() && meta.permissions().mode().trailing_zeros() >= 6,
+        "{meta:?}"
+    );
 }
 
 /// `sd dns-proxy` never appends its query log through a link or to a
