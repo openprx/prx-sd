@@ -45,6 +45,9 @@ pub mod ebpf;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(target_os = "linux")]
+pub mod own_processes;
+
 #[cfg(target_os = "windows")]
 pub mod windows;
 

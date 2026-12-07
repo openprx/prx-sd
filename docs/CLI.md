@@ -268,9 +268,11 @@ sd monitor /home --daemon
 
 | Option | Description |
 |--------|-------------|
-| `--block` | Block malicious files before access (requires root + fanotify on Linux). Without fanotify, files whose verdict is `Malicious` are deleted after the scan, only while the file at the path is still the one that was scanned; a file that was replaced, modified or changed while it was scanned is left in place and the output says why (`NOT BLOCKED:`). When the deleted file has other hard links, the output says how many names remain. Refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) |
+| `--block` | Block malicious files before access (requires root + fanotify on Linux). With fanotify, a program start whose file hash is on the blocklist is denied, and a file whose verdict is `Malicious` when it is closed after a write is moved to the quarantine (the same rules as the daemon's auto-quarantine: only the file that was scanned, never larger than the scan size limit, `Suspicious` and lower left in place); nothing is deleted. Without fanotify, files whose verdict is `Malicious` are deleted after the scan, only while the file at the path is still the one that was scanned; a file that was replaced, modified or changed while it was scanned is left in place and the output says why (`NOT BLOCKED:`). When the deleted file has other hard links, the output says how many names remain. Refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) |
 | `--daemon` | Run as background daemon |
 | `--ebpf-policy <FILE>` | eBPF policy TOML with runtime response rules (Linux, build with the `ebpf` feature); see [eBPF policy actions](#ebpf-policy-actions) |
+
+With the fanotify back end, a file is scanned once each time a process closes it after writing, and a program is scanned when it starts; reading a file does not scan it. The monitor's own reads and writes (its scans, quarantine and logs) raise no scan. The ransomware detector counts writes per process (by PID) on this back end; it reports and does not act.
 
 ### `sd daemon [PATHS...]`
 

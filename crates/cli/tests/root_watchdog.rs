@@ -42,6 +42,18 @@ fn spawn_cat(path: &Path) -> Reaped {
     Reaped(Command::new("cat").arg(path).stdout(Stdio::null()).spawn().unwrap())
 }
 
+/// A child that appends one line to `path`: its close-write is what the
+/// monitor scans (P010 L1: opens are not scanned).
+fn spawn_append(path: &Path) -> Reaped {
+    Reaped(
+        Command::new("/bin/sh")
+            .args(["-c", "echo inert >> \"$0\""])
+            .arg(path)
+            .spawn()
+            .unwrap(),
+    )
+}
+
 fn stderr_of(path: &Path) -> String {
     let mut text = String::new();
     std::fs::File::open(path).unwrap().read_to_string(&mut text).unwrap();
@@ -101,12 +113,13 @@ fn root_sd_monitor_hung_reader_exits_70() {
         stderr_of(&log)
     );
 
-    // A: an external read, answered by the healthy reader. The loop's scan of
-    // A then raises an own-process event and the reader hangs on it.
-    let mut cat_a = spawn_cat(&file_a);
+    // A: an external write, answered by the healthy reader. The loop's scan
+    // of A (its close-write) then raises an own-process event and the reader
+    // hangs on it.
+    let mut write_a = spawn_append(&file_a);
     assert!(
-        wait_until(Duration::from_secs(1), || cat_a.0.try_wait().unwrap().is_some()),
-        "cat of A did not complete within 1 s"
+        wait_until(Duration::from_secs(1), || write_a.0.try_wait().unwrap().is_some()),
+        "the write of A did not complete within 1 s"
     );
     let a_done = Instant::now();
 

@@ -38,7 +38,10 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
             }
             notify::EventKind::Modify(_) => FileEvent::Modify { path: p.clone() },
             notify::EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)) => {
-                FileEvent::CloseWrite { path: p.clone() }
+                FileEvent::CloseWrite {
+                    path: p.clone(),
+                    pid: 0,
+                }
             }
             notify::EventKind::Remove(_) => FileEvent::Delete { path: p.clone() },
             _ => continue,
@@ -67,14 +70,15 @@ const UNTRUSTED_DAEMON_LINE: &str = "data directory not trusted for this user: t
      actions (no auto-quarantine or remediation from scan results; scan results are report-only); eBPF policy \
      actions are unchanged because they are driven by root's --ebpf-policy file, not by the data directory";
 
-/// Auto-quarantine step of the daemon: quarantine `path` when the policy is
-/// on and the result permits an automatic action. Returns whether it tried.
+/// Auto-quarantine step of the daemon (and of the fanotify monitor with
+/// `--block`, P010 L1): quarantine `path` when the policy is on and the
+/// result permits an automatic action. Returns whether it tried.
 ///
 /// The add is bound to the scanned file (`result.file_stamp`, design 14.2
 /// item 6) and accepts no file larger than `max_len`, the scan
 /// configuration's `max_file_size` (design 15.2 item 2): a detected file
 /// larger than that has grown since it was scanned.
-fn auto_quarantine_if_permitted(
+pub(super) fn auto_quarantine_if_permitted(
     auto_quarantine: bool,
     result: &prx_sd_core::ScanResult,
     path: &Path,
