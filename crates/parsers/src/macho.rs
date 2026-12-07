@@ -2685,24 +2685,110 @@ mod tests {
         assert!(format!("{error:#}").contains("fat64"), "{error:#}");
     }
 
+    // ── Guard against goblin's unchecked LC_MAIN entry-point arithmetic ──
+
+    /// `__TEXT` fields of the guard fixtures. `vmaddr`, `vmsize`, `fileoff` and
+    /// `filesize` are four distinct values, so a field read at the wrong offset changes
+    /// the outcome (audit F-5).
+    const TEXT_VMSIZE: u64 = 0x800;
+    const TEXT_FILEOFF: u64 = 0x1800;
+    const TEXT_FILESIZE: u64 = 0x400;
+    /// Above `vmsize` and `filesize`, below `fileoff`: only the true `fileoff` makes
+    /// `vmaddr - fileoff` underflow.
+    const VMADDR_BELOW_FILEOFF: u64 = 0x1000;
+    /// A `vmaddr` that maps in a 64-bit image (the usual image base plus `fileoff`).
+    const VMADDR_MAPPED_64: u64 = 0x1_0000_1800;
+    /// A `vmaddr` that maps in a 32-bit image.
+    const VMADDR_MAPPED_32: u64 = 0x10_1800;
+
+    fn put32_in(b: &mut [u8], off: usize, v: u32, little: bool) {
+        let bytes = if little { v.to_le_bytes() } else { v.to_be_bytes() };
+        b[off..off + 4].copy_from_slice(&bytes);
+    }
+
+    fn put64_in(b: &mut [u8], off: usize, v: u64, little: bool) {
+        let bytes = if little { v.to_le_bytes() } else { v.to_be_bytes() };
+        b[off..off + 8].copy_from_slice(&bytes);
+    }
+
+    /// A segment command named `name` over the fixture's `__TEXT` file range, mapped at
+    /// `vmaddr`: `LC_SEGMENT_64` with one `__text` section over that range when `wide`,
+    /// `LC_SEGMENT` without sections otherwise.
+    fn guard_segment(little: bool, wide: bool, name: &str, vmaddr: u64) -> Vec<u8> {
+        if wide {
+            let mut c = vec![0u8; 72 + 80];
+            put32_in(&mut c, 0, lc::LC_SEGMENT_64, little);
+            put32_in(&mut c, 4, 72 + 80, little);
+            put_name(&mut c, 8, name);
+            put64_in(&mut c, 24, vmaddr, little);
+            put64_in(&mut c, 32, TEXT_VMSIZE, little);
+            put64_in(&mut c, 40, TEXT_FILEOFF, little);
+            put64_in(&mut c, 48, TEXT_FILESIZE, little);
+            put32_in(&mut c, 56, 5, little);
+            put32_in(&mut c, 60, 5, little);
+            put32_in(&mut c, 64, 1, little);
+            put_name(&mut c, 72, "__text");
+            put_name(&mut c, 72 + 16, name);
+            put64_in(&mut c, 72 + 32, vmaddr, little);
+            put64_in(&mut c, 72 + 40, TEXT_FILESIZE, little);
+            put32_in(&mut c, 72 + 48, TEXT_FILEOFF as u32, little);
+            c
+        } else {
+            let mut c = vec![0u8; 56];
+            put32_in(&mut c, 0, lc::LC_SEGMENT, little);
+            put32_in(&mut c, 4, 56, little);
+            put_name(&mut c, 8, name);
+            put32_in(&mut c, 24, vmaddr as u32, little);
+            put32_in(&mut c, 28, TEXT_VMSIZE as u32, little);
+            put32_in(&mut c, 32, TEXT_FILEOFF as u32, little);
+            put32_in(&mut c, 36, TEXT_FILESIZE as u32, little);
+            put32_in(&mut c, 40, 5, little);
+            put32_in(&mut c, 44, 5, little);
+            c
+        }
+    }
+
     /// An `LC_MAIN` command with `entryoff`.
-    fn main_cmd(entryoff: u64) -> Vec<u8> {
+    fn guard_main(little: bool, entryoff: u64) -> Vec<u8> {
         let mut c = vec![0u8; 24];
-        put32(&mut c, 0, lc::LC_MAIN);
-        put32(&mut c, 4, 24);
-        put64(&mut c, 8, entryoff);
+        put32_in(&mut c, 0, lc::LC_MAIN, little);
+        put32_in(&mut c, 4, 24, little);
+        put64_in(&mut c, 8, entryoff, little);
         c
     }
 
-    /// A 64-bit executable with a `__TEXT` segment at `vmaddr` and `fileoff` 0x1000, and
-    /// an `LC_MAIN` with `entryoff`.
+    /// An `MH_EXECUTE` image of 0x2000 bytes, 64-bit when `is_64`, in the byte order
+    /// `little`, holding `cmds`, with code bytes in the `__TEXT` file range.
+    fn guard_image(little: bool, is_64: bool, cmds: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x2000];
+        let (magic, cputype, header) = if is_64 {
+            (0xFEED_FACF, 0x0100_0007, 32)
+        } else {
+            (0xFEED_FACE, 7, 28)
+        };
+        put32_in(&mut b, 0, magic, little);
+        put32_in(&mut b, 4, cputype, little);
+        put32_in(&mut b, 8, 3, little);
+        put32_in(&mut b, 12, 2, little);
+        put32_in(&mut b, 16, cmds.len() as u32, little);
+        put32_in(&mut b, 20, cmds.iter().map(Vec::len).sum::<usize>() as u32, little);
+        let mut o = header;
+        for c in cmds {
+            b[o..o + c.len()].copy_from_slice(c);
+            o += c.len();
+        }
+        let text = TEXT_FILEOFF as usize..(TEXT_FILEOFF + TEXT_FILESIZE) as usize;
+        b[text].copy_from_slice(&noise(TEXT_FILESIZE as usize, 41, 0x3F));
+        b
+    }
+
+    /// A little-endian 64-bit image with one `__TEXT` at `vmaddr` and an `LC_MAIN`.
     fn image_with_entry(vmaddr: u64, entryoff: u64) -> Vec<u8> {
-        let mut text = segment64_at("__TEXT", 0x1000, 0x1000, &[("__text", 0x1000, 0x1000, 0)]);
-        put64(&mut text, 24, vmaddr);
-        put64(&mut text, 32, 0x1000);
-        let mut data = macho64(&[text, main_cmd(entryoff)], 0x2000);
-        data[0x1000..].copy_from_slice(&noise(0x1000, 41, 0x3F));
-        data
+        guard_image(
+            true,
+            true,
+            &[guard_segment(true, true, "__TEXT", vmaddr), guard_main(true, entryoff)],
+        )
     }
 
     /// goblin 0.9.3 maps an `LC_MAIN` entry point as `vmaddr - fileoff + entryoff` of the
@@ -2711,15 +2797,15 @@ mod tests {
     /// partial; it never reaches that arithmetic (a panic would make this an error).
     #[test]
     fn parse_macho_unmappable_entry_point_is_partial_not_a_panic() {
-        // vmaddr below fileoff: the subtraction underflows.
-        let info = parse_macho(&image_with_entry(0, 0x10)).expect("parsed without the entry point");
+        // vmaddr below fileoff (but above vmsize and filesize): the subtraction underflows.
+        let info = parse_macho(&image_with_entry(VMADDR_BELOW_FILEOFF, 0x10)).expect("parsed without the entry point");
         assert!(info.truncated);
         assert_eq!(info.sections.len(), 1, "the rest of the image is still read");
         // vmaddr - fileoff + entryoff past u64::MAX: the addition overflows.
         let info = parse_macho(&image_with_entry(u64::MAX, 0x10_0000)).expect("parsed without the entry point");
         assert!(info.truncated);
         // A mappable entry point is left alone.
-        let info = parse_macho(&image_with_entry(0x1_0000_1000, 0x10)).expect("well-formed image");
+        let info = parse_macho(&image_with_entry(VMADDR_MAPPED_64, 0x10)).expect("well-formed image");
         assert!(!info.truncated);
         assert_eq!(info.sections.len(), 1);
     }
@@ -2727,34 +2813,110 @@ mod tests {
     /// The same check for a 32-bit image, whose `__TEXT` fields are 32-bit.
     #[test]
     fn parse_macho_unmappable_entry_point_32_bit_is_partial() {
-        let image = |vmaddr: u32| {
-            let mut b = vec![0u8; 0x2000];
-            put32(&mut b, 0, 0xFEED_FACE);
-            put32(&mut b, 4, 7);
-            put32(&mut b, 8, 3);
-            put32(&mut b, 12, 2);
-            put32(&mut b, 16, 2);
-            put32(&mut b, 20, 56 + 24);
-            let o = 28;
-            put32(&mut b, o, lc::LC_SEGMENT);
-            put32(&mut b, o + 4, 56);
-            put_name(&mut b, o + 8, "__TEXT");
-            put32(&mut b, o + 24, vmaddr);
-            put32(&mut b, o + 28, 0x1000);
-            put32(&mut b, o + 32, 0x1000);
-            put32(&mut b, o + 36, 0x1000);
-            put32(&mut b, o + 40, 5);
-            put32(&mut b, o + 44, 5);
-            let m = o + 56;
-            put32(&mut b, m, lc::LC_MAIN);
-            put32(&mut b, m + 4, 24);
-            put64(&mut b, m + 8, 0x10);
-            b
+        let image = |vmaddr: u64| {
+            guard_image(
+                true,
+                false,
+                &[guard_segment(true, false, "__TEXT", vmaddr), guard_main(true, 0x10)],
+            )
         };
-        let info = parse_macho(&image(0)).expect("parsed without the entry point");
+        let info = parse_macho(&image(VMADDR_BELOW_FILEOFF)).expect("parsed without the entry point");
         assert!(info.truncated);
-        let info = parse_macho(&image(0x1000)).expect("well-formed image");
+        let info = parse_macho(&image(VMADDR_MAPPED_32)).expect("well-formed image");
         assert!(!info.truncated);
+    }
+
+    /// Audit F-6: a big-endian image (64 and 32 bit) is checked in its own byte order.
+    #[test]
+    fn parse_macho_unmappable_entry_point_big_endian_is_partial() {
+        let wide = |vmaddr: u64| {
+            guard_image(
+                false,
+                true,
+                &[guard_segment(false, true, "__TEXT", vmaddr), guard_main(false, 0x10)],
+            )
+        };
+        let info = parse_macho(&wide(VMADDR_BELOW_FILEOFF)).expect("parsed without the entry point");
+        assert!(info.truncated);
+        assert_eq!(info.sections.len(), 1);
+        let info = parse_macho(&wide(VMADDR_MAPPED_64)).expect("well-formed image");
+        assert!(!info.truncated);
+        let narrow = |vmaddr: u64| {
+            guard_image(
+                false,
+                false,
+                &[guard_segment(false, false, "__TEXT", vmaddr), guard_main(false, 0x10)],
+            )
+        };
+        let info = parse_macho(&narrow(VMADDR_BELOW_FILEOFF)).expect("parsed without the entry point");
+        assert!(info.truncated);
+        let info = parse_macho(&narrow(VMADDR_MAPPED_32)).expect("well-formed image");
+        assert!(!info.truncated);
+    }
+
+    /// Audit F-6: an unmappable slice beside a good one in a fat file. Both are read, the
+    /// good slice keeps its section, and the file is partial.
+    #[test]
+    fn parse_macho_unmappable_entry_point_in_a_fat_slice_is_partial() {
+        let good = image_with_entry(VMADDR_MAPPED_64, 0x10);
+        let bad = image_with_entry(VMADDR_BELOW_FILEOFF, 0x10);
+        let info = parse_macho(&fat(&[(0x1000, &good)], 0x3000)).expect("well-formed fat binary");
+        assert!(!info.truncated);
+        let info = parse_macho(&fat(&[(0x1000, &good), (0x3000, &bad)], 0x5000)).expect("fat binary");
+        assert_eq!(info.slices.len(), 2);
+        assert_eq!(info.sections.len(), 2, "the good slice's section is read");
+        assert!(info.truncated);
+    }
+
+    /// Audit F-6: a 32-bit `LC_SEGMENT` named `__TEXT` inside a 64-bit image is the
+    /// segment goblin maps the entry point through; its 32-bit fields are read.
+    #[test]
+    fn parse_macho_unmappable_entry_point_through_a_32_bit_segment_in_a_64_bit_image() {
+        let data = guard_image(
+            true,
+            true,
+            &[
+                guard_segment(true, false, "__TEXT", VMADDR_BELOW_FILEOFF),
+                guard_main(true, 0x10),
+            ],
+        );
+        let info = parse_macho(&data).expect("parsed without the entry point");
+        assert!(info.truncated);
+    }
+
+    /// Audit F-6: every `LC_MAIN` is hidden, not only the first; goblin would otherwise
+    /// map the second one through the same unmappable `__TEXT`.
+    #[test]
+    fn parse_macho_unmappable_entry_point_hides_every_lc_main() {
+        let data = guard_image(
+            true,
+            true,
+            &[
+                guard_segment(true, true, "__TEXT", VMADDR_BELOW_FILEOFF),
+                guard_main(true, 0x10),
+                guard_main(true, 0x20),
+            ],
+        );
+        let info = parse_macho(&data).expect("parsed without the entry points");
+        assert!(info.truncated);
+        assert_eq!(info.sections.len(), 1);
+    }
+
+    /// Audit F-6: goblin maps through the first `__TEXT` segment, so an unmappable first
+    /// one is caught even when a later `__TEXT` would map.
+    #[test]
+    fn parse_macho_unmappable_entry_point_uses_the_first_text_segment() {
+        let data = guard_image(
+            true,
+            true,
+            &[
+                guard_segment(true, true, "__TEXT", VMADDR_BELOW_FILEOFF),
+                guard_segment(true, true, "__TEXT", VMADDR_MAPPED_64),
+                guard_main(true, 0x10),
+            ],
+        );
+        let info = parse_macho(&data).expect("parsed without the entry point");
+        assert!(info.truncated);
     }
 
     /// X7: data from before MS-8 (no `extents`, no `unmapped`) deserialises.

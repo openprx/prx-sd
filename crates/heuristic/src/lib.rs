@@ -2183,8 +2183,17 @@ mod tests {
         img.main = true;
         img.dylibs = 1;
         let mut data = img.build();
-        // The first load command is the `__TEXT` segment; its `vmaddr` is at 24.
-        data[32 + 24..32 + 32].copy_from_slice(&0u64.to_le_bytes());
+        // The first load command is the `__TEXT` segment: vmaddr at 24, vmsize at 32,
+        // fileoff at 40, filesize at 48. Four distinct values, with only the true fileoff
+        // above vmaddr (audit F-5).
+        let field = |data: &[u8], at: usize| u64::from_le_bytes(data[32 + at..32 + at + 8].try_into().unwrap());
+        let (fileoff, filesize) = (field(&data, 40), field(&data, 48));
+        assert!(
+            fileoff > 0x40 && filesize > fileoff,
+            "fileoff {fileoff:#x}, filesize {filesize:#x}"
+        );
+        data[32 + 24..32 + 32].copy_from_slice(&(fileoff - 0x10).to_le_bytes());
+        data[32 + 32..32 + 40].copy_from_slice(&0x20u64.to_le_bytes());
         let parsed = prx_sd_parsers::macho::parse_macho(&data).expect("parsed without the entry point");
         assert!(parsed.truncated);
         let result = analyze_bytes(&data);

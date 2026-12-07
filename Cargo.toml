@@ -69,7 +69,9 @@ zstd = "0.13"
 flate2 = "1"
 
 # Binary parsing
-goblin = "0.9"
+# Pinned: the Mach-O entry-point guard (`EntryPointCheck` in crates/parsers/src/macho.rs)
+# mirrors goblin 0.9.3 `mach/mod.rs` (`MachO::parse`); re-check it on any goblin bump.
+goblin = "=0.9.3"
 
 # File system
 walkdir = "2"
