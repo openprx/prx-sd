@@ -182,11 +182,13 @@ async fn hardened_mode_respawns_workers_with_zero_ready() {
     monitor.stop().await.unwrap();
 }
 
-/// L0 2.8 F2-L4: the spawner execs its held descriptor of the `sd` binary,
-/// so the identity the pre-pass allows stays the executed file after a
-/// package upgrade replaces the path. The child execs `/proc/self/fd/<n>`
-/// of the inherited descriptor, which is what `execveat(fd, "",
-/// AT_EMPTY_PATH)` does.
+/// L0 2.8 F2-L4 with amendment L1-A1 11.1: the spawner execs its held
+/// descriptor of the `sd` binary, whose `(dev, ino)` the pre-pass allows
+/// also after a package upgrade renamed a new file over the path (that
+/// changes the held inode's ctime, which is not part of the identity). The
+/// child's exec of `/proc/self/fd/<n>` of the inherited descriptor stands in
+/// for the real spawner's `execveat(fd, "", AT_EMPTY_PATH)` (L2 replaces
+/// it).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root only: fanotify; run in the root container"]
 async fn worker_respawn_after_binary_upgrade_in_hardened_mode() {

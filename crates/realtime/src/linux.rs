@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::event::FileEvent;
 use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 use crate::monitor::FileSystemMonitor;
-use crate::own_processes::{Origin, OwnProcesses, SelfBinary};
+use crate::own_processes::{Origin, OwnProcesses, SelfBinary, SelfMatch};
 
 // ── fanotify constants ──────────────────────────────────────────────────────
 
@@ -40,6 +40,10 @@ const FAN_DENY: u32 = 0x02;
 
 const FAN_EVENT_METADATA_LEN: usize = std::mem::size_of::<FanotifyEventMetadata>();
 const FANOTIFY_METADATA_VERSION: u8 = 3;
+/// `event_f_flags` of `fanotify_init` (P010 L0 2.2, amendment L1-A1 11.3):
+/// event descriptors are read-only and close-on-exec, so none leaks into a
+/// child process.
+const EVENT_F_FLAGS: libc::c_uint = (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC).cast_unsigned();
 /// Most events one `read` can return: the read buffer holds this many
 /// metadata records, and every event is at least one record long.
 const BATCH_EVENTS: usize = 4096;
@@ -192,17 +196,62 @@ fn write_response(fanotify_fd: i32, event_fd: i32, allow: bool) {
     }
 }
 
+/// What the reader passes on for an event of another process (P010 L0
+/// amendment L1-A1, 11.2): an exec and a close-write, the two events the
+/// monitor scans. A `FAN_OPEN_PERM` is answered and nothing is sent: a
+/// read-heavy workload must not fill the channel and push out close-writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Emit {
+    Execute,
+    CloseWrite,
+    Nothing,
+}
+
+const fn emit_kind(mask: u64) -> Emit {
+    if mask & FAN_OPEN_EXEC_PERM != 0 {
+        Emit::Execute
+    } else if mask & FAN_CLOSE_WRITE != 0 {
+        Emit::CloseWrite
+    } else {
+        Emit::Nothing
+    }
+}
+
+static POST_DROPS: LogLimiter = LogLimiter::new();
+
+/// Send `event` without blocking; a full (or closed) channel counts it in
+/// `post_dropped` (L0 2.5) and logs the count at most once per 10 s.
+fn send_post_event(tx: &mpsc::Sender<FileEvent>, event: FileEvent, post_dropped: &AtomicU64) {
+    if tx.try_send(event).is_err() {
+        let total = post_dropped.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if let Some(suppressed) = POST_DROPS.allow() {
+            tracing::warn!(
+                post_dropped = total,
+                suppressed,
+                "fanotify event channel full: a written or started file was not passed on for scanning"
+            );
+        }
+    }
+}
+
 /// Process a single fanotify event of another process (the second pass).
 fn process_fanotify_event(
     fanotify_fd: i32,
     meta: &FanotifyEventMetadata,
     hash_checker: Option<&HashChecker>,
     tx: &mpsc::Sender<FileEvent>,
+    post_dropped: &AtomicU64,
 ) {
     let pid = meta.pid.cast_unsigned();
-    let mask = meta.mask;
-    let is_exec_perm = (mask & FAN_OPEN_EXEC_PERM) != 0;
-    let is_perm = is_permission(mask);
+    let emit = emit_kind(meta.mask);
+    let is_perm = is_permission(meta.mask);
+    if emit == Emit::Nothing {
+        // FAN_OPEN_PERM (kept in the mask until L2): allowed, not passed on.
+        if is_perm {
+            write_response(fanotify_fd, meta.fd, true);
+        }
+        return;
+    }
     let Some(path) = fd_to_path(meta.fd) else {
         // No path resolved — still need to respond to perm events.
         if is_perm {
@@ -211,7 +260,7 @@ fn process_fanotify_event(
         return;
     };
 
-    if is_exec_perm {
+    if emit == Emit::Execute {
         // FAN_OPEN_EXEC_PERM: pre-execution blocking path.
         // Perform synchronous hash check if a checker is available.
         let allow =
@@ -222,25 +271,15 @@ fn process_fanotify_event(
         if !allow {
             tracing::warn!("BLOCKED execution of malicious file: {} (pid={})", path.display(), pid);
         }
-
-        let event = FileEvent::Execute { path, pid };
-        let _ = tx.try_send(event);
+        send_post_event(tx, FileEvent::Execute { path, pid }, post_dropped);
     } else {
-        // Non-exec permission events: always allow (for now).
+        // Not a permission event in this mask; answered if it ever is one.
         if is_perm {
             write_response(fanotify_fd, meta.fd, true);
         }
-
-        let event = if (mask & FAN_CLOSE_WRITE) != 0 {
-            // The writer's thread-group id: the ransomware detector counts
-            // per process (P010 L1).
-            FileEvent::CloseWrite { path, pid }
-        } else {
-            // FAN_OPEN_PERM, FAN_OPEN, or any other event — emit as Open.
-            FileEvent::Open { path, pid }
-        };
-
-        let _ = tx.try_send(event);
+        // The writer's thread-group id: the ransomware detector counts per
+        // process (P010 L1).
+        send_post_event(tx, FileEvent::CloseWrite { path, pid }, post_dropped);
     }
 }
 
@@ -299,6 +338,8 @@ struct ReaderContext {
     /// The `sd` binary worker spawns exec, when it passed the install trust
     /// boundary.
     self_binary: Option<Arc<SelfBinary>>,
+    /// Exec and close-write events the channel could not take (L0 2.5).
+    post_dropped: Arc<AtomicU64>,
     #[cfg(feature = "test-hooks")]
     fault: Arc<AtomicU8>,
 }
@@ -354,6 +395,8 @@ pub struct FanotifyMonitor {
     own: Arc<OwnProcesses>,
     /// The `sd` binary whose exec the pre-pass allows; set before `start`.
     self_binary: Option<Arc<SelfBinary>>,
+    /// Exec and close-write events the channel could not take.
+    post_dropped: Arc<AtomicU64>,
     #[cfg(feature = "test-hooks")]
     fault: Arc<AtomicU8>,
 }
@@ -372,6 +415,7 @@ impl FanotifyMonitor {
             liveness: None,
             own: Arc::new(OwnProcesses::new()),
             self_binary: None,
+            post_dropped: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         }
@@ -395,6 +439,7 @@ impl FanotifyMonitor {
             liveness: None,
             own: Arc::new(OwnProcesses::new()),
             self_binary: None,
+            post_dropped: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         }
@@ -403,6 +448,13 @@ impl FanotifyMonitor {
     /// Return a mutable reference to the event receiver for draining events.
     pub const fn event_receiver_mut(&mut self) -> &mut mpsc::Receiver<FileEvent> {
         &mut self.rx
+    }
+
+    /// Exec and close-write events dropped because the channel was full
+    /// (`post_dropped`, L0 2.5): files written or started that the monitor
+    /// did not get to scan.
+    pub fn post_dropped(&self) -> u64 {
+        self.post_dropped.load(Ordering::Relaxed)
     }
 
     /// The set the worker pool publishes the spawner and its workers in
@@ -530,6 +582,29 @@ fn pre_pass(origin: Origin, mask: u64, is_self_binary: impl FnOnce() -> bool) ->
     }
 }
 
+static SELF_BINARY_MODIFIED: LogLimiter = LogLimiter::new();
+
+/// Pre-pass rule 3 (P010 L0 amendment L1-A1, 11.1): the event fd is the
+/// recorded `sd` binary, unchanged. The recorded inode written in place
+/// (size or modification time changed) is not allowed: the exec goes to the
+/// second pass like any other, and the reader says so at most once per 10 s.
+fn is_self_binary(binary: Option<&SelfBinary>, fd: i32) -> bool {
+    match binary.map(|b| b.check_fd(fd)) {
+        Some(SelfMatch::Same) => true,
+        Some(SelfMatch::ModifiedInPlace) => {
+            if let Some(suppressed) = SELF_BINARY_MODIFIED.allow() {
+                tracing::warn!(
+                    suppressed,
+                    "the running sd binary was modified in place; its program starts are checked like any other \
+                     until the service restarts"
+                );
+            }
+            false
+        }
+        Some(SelfMatch::Other) | None => false,
+    }
+}
+
 /// One event of the current batch and whether the pre-pass answered and
 /// closed it.
 #[derive(Clone, Copy)]
@@ -546,7 +621,7 @@ fn run_pre_pass(fanotify_fd: i32, batch: &mut [Pending], context: &ReaderContext
         let meta = pending.meta;
         let origin = context.own.classify(meta.pid.cast_unsigned());
         let decision = pre_pass(origin, meta.mask, || {
-            context.self_binary.as_ref().is_some_and(|b| b.matches_fd(meta.fd))
+            is_self_binary(context.self_binary.as_deref(), meta.fd)
         });
         match decision {
             PrePass::Pass => continue,
@@ -644,7 +719,13 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
             if pending.done || meta.fd < 0 {
                 continue;
             }
-            process_fanotify_event(fanotify_fd, &meta, context.hash_checker.as_ref(), tx);
+            process_fanotify_event(
+                fanotify_fd,
+                &meta,
+                context.hash_checker.as_ref(),
+                tx,
+                &context.post_dropped,
+            );
             close_event_fd(meta.fd);
         }
     }
@@ -659,9 +740,8 @@ impl FileSystemMonitor for FanotifyMonitor {
 
         // Initialize fanotify with content class (for permission events) and non-blocking.
         let flags = FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK;
-        let event_f_flags = (libc::O_RDONLY | libc::O_LARGEFILE) as libc::c_uint;
         let fd =
-            fanotify_init(flags, event_f_flags).context("failed to initialize fanotify (requires CAP_SYS_ADMIN)")?;
+            fanotify_init(flags, EVENT_F_FLAGS).context("failed to initialize fanotify (requires CAP_SYS_ADMIN)")?;
 
         // Mark each path for monitoring.
         let mark_mask = FAN_OPEN_PERM | FAN_CLOSE_WRITE | FAN_OPEN_EXEC_PERM;
@@ -686,6 +766,7 @@ impl FileSystemMonitor for FanotifyMonitor {
             hash_checker: self.hash_checker.clone(),
             own: Arc::clone(&self.own),
             self_binary: self.self_binary.clone(),
+            post_dropped: Arc::clone(&self.post_dropped),
             #[cfg(feature = "test-hooks")]
             fault: Arc::clone(&self.fault),
         };
@@ -862,6 +943,7 @@ mod tests {
             hash_checker: None,
             own,
             self_binary: None,
+            post_dropped: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         };
@@ -881,5 +963,88 @@ mod tests {
         let done: Vec<bool> = batch.iter().map(|p| p.done).collect();
         assert_eq!(done, [false, true, true, false]);
         close_event_fd(foreign_fd);
+    }
+
+    /// L1-A1 11.2: an open permission event is answered and nothing is
+    /// passed on; an exec and a close-write are.
+    #[test]
+    fn fanotify_open_perm_is_answered_and_not_emitted() {
+        use std::os::fd::IntoRawFd as _;
+        assert_eq!(emit_kind(OPEN_PERM), Emit::Nothing);
+        assert!(is_permission(OPEN_PERM), "an open permission event needs an answer");
+        assert_eq!(emit_kind(EXEC_PERM), Emit::Execute);
+        assert_eq!(emit_kind(FAN_CLOSE_WRITE), Emit::CloseWrite);
+
+        // Through the second pass: no group fd (the ALLOW write to -1 fails
+        // and is only logged), a real event fd, a channel with room.
+        let (tx, mut rx) = mpsc::channel(8);
+        let dropped = AtomicU64::new(0);
+        let scratch = tempfile::tempfile().unwrap();
+        let fd = scratch.try_clone().unwrap().into_raw_fd();
+        let meta = |mask| FanotifyEventMetadata {
+            event_len: u32::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            vers: FANOTIFY_METADATA_VERSION,
+            reserved: 0,
+            metadata_len: u16::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            mask,
+            fd,
+            pid: 4321,
+        };
+        process_fanotify_event(-1, &meta(OPEN_PERM), None, &tx, &dropped);
+        assert!(rx.try_recv().is_err(), "an open was passed on");
+        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), None, &tx, &dropped);
+        assert!(matches!(rx.try_recv(), Ok(FileEvent::CloseWrite { pid: 4321, .. })));
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        close_event_fd(fd);
+    }
+
+    /// L1-A1 11.2 rule 3: a close-write the channel cannot take is counted.
+    #[test]
+    fn fanotify_dropped_close_write_is_counted() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let dropped = AtomicU64::new(0);
+        let close_write = |n: u32| FileEvent::CloseWrite {
+            path: std::path::PathBuf::from(format!("/watched/f{n}")),
+            pid: 77,
+        };
+        send_post_event(&tx, close_write(1), &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        send_post_event(&tx, close_write(2), &dropped);
+        send_post_event(
+            &tx,
+            FileEvent::Execute {
+                path: "/watched/x".into(),
+                pid: 77,
+            },
+            &dropped,
+        );
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert!(matches!(rx.try_recv(), Ok(FileEvent::CloseWrite { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// L1-A1 11.3: event descriptors are close-on-exec and read-only.
+    #[test]
+    fn event_fds_are_close_on_exec() {
+        assert_ne!(EVENT_F_FLAGS & libc::O_CLOEXEC.cast_unsigned(), 0);
+        assert_eq!(
+            EVENT_F_FLAGS & libc::O_ACCMODE.cast_unsigned(),
+            libc::O_RDONLY.cast_unsigned()
+        );
+    }
+
+    /// L1-A1 11.1: rule 3 allows only the unchanged recorded binary.
+    #[test]
+    fn rule_3_refuses_a_binary_modified_in_place() {
+        use std::os::fd::AsRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sd = dir.path().join("sd");
+        std::fs::write(&sd, b"inert binary stand-in").unwrap();
+        let binary = SelfBinary::from_file(std::fs::File::open(&sd).unwrap()).unwrap();
+        let event = std::fs::File::open(&sd).unwrap();
+        assert!(is_self_binary(Some(&binary), event.as_raw_fd()));
+        assert!(!is_self_binary(None, event.as_raw_fd()));
+        std::fs::write(&sd, b"inert binary stand-in, rewritten").unwrap();
+        assert!(!is_self_binary(Some(&binary), event.as_raw_fd()));
     }
 }

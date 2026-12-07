@@ -253,7 +253,7 @@ enum Commands {
         /// Paths to monitor for file system events.
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Block malicious files before access completes (requires root + fanotify).
+        /// Block malicious programs before they start (requires root + fanotify).
         #[arg(long)]
         block: bool,
         /// Run as a background daemon.

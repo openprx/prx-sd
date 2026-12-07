@@ -298,12 +298,15 @@ async fn fanotify_skips_own_pid_events() {
     std::fs::write(&child, b"inert").unwrap();
     let (mut monitor, _liveness) = started(dir.path()).await;
 
-    // Our own open: answered at once, not emitted.
+    // Our own open and write: answered at once, not emitted. (Opens are
+    // never emitted since L0 amendment L1-A1 11.2; the write's close-write
+    // would be, were it not ours.)
     let started = Instant::now();
     drop(std::fs::File::open(&own).unwrap());
+    std::fs::write(&own, b"inert, rewritten by the service").unwrap();
     assert!(
         started.elapsed() < Duration::from_millis(100),
-        "own open took {:?}",
+        "own open and write took {:?}",
         started.elapsed()
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -353,9 +356,15 @@ async fn fanotify_skips_own_pid_events() {
     }
     let _ack = own_set.worker_exited(worker.id());
 
-    // A child's open is emitted.
+    // A child's write is emitted (its close-write).
+    let child = child.canonicalize().unwrap();
     let rx = monitor.event_receiver_mut();
-    timed_cat(&child);
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", "echo inert >> \"$0\""])
+        .arg(&child)
+        .status()
+        .unwrap();
+    assert!(status.success());
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut seen = false;
     while Instant::now() < deadline && !seen {
@@ -365,6 +374,6 @@ async fn fanotify_skips_own_pid_events() {
             Err(_) => {}
         }
     }
-    assert!(seen, "the child's open was not emitted");
+    assert!(seen, "the child's close-write was not emitted");
     monitor.stop().await.unwrap();
 }

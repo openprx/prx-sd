@@ -1051,17 +1051,22 @@ fn print_fanotify_result(path: &Path, result: &prx_sd_core::ScanResult) {
 }
 
 /// Why the `sd` binary is outside the install trust boundary (P010 B8),
-/// `None` when it is inside: a file owned by root, not writable by group or
+/// `None` when it is inside: the file opened from the path is the running
+/// image (`running_image`: same `(dev, ino)` as `/proc/self/exe`, L0
+/// amendment L1-A1 11.1 rule 4), owned by root, not writable by group or
 /// others, on a mount whose ownership is believed, below directories that
 /// are owned by root and not writable by group or others unless sticky.
 #[cfg(any(target_os = "linux", test))]
 fn binary_untrusted_reason(
+    running_image: bool,
     file_uid: u32,
     file_mode: u32,
     mount_trusted: bool,
     dirs: impl IntoIterator<Item = (u32, u32)>,
 ) -> Option<&'static str> {
-    if !mount_trusted {
+    if !running_image {
+        Some("it is not the file this service runs from (replaced since the start, or the service runs from elsewhere)")
+    } else if !mount_trusted {
         Some("its file system does not enforce ownership")
     } else if file_uid != 0 {
         Some("it is not owned by root")
@@ -1077,9 +1082,10 @@ fn binary_untrusted_reason(
     }
 }
 
-/// The `sd` binary for the reader's pre-pass rule 3 (P010 L0 section 4),
-/// opened before `fanotify_init` without following links, when it passes
-/// the install trust boundary ([`binary_untrusted_reason`]). Outside it, the
+/// The `sd` binary for the reader's pre-pass rule 3 (P010 L0 section 4 and
+/// amendment L1-A1 11.1), opened before `fanotify_init` without following
+/// links and held for the life of the service, when it passes the install
+/// trust boundary ([`binary_untrusted_reason`]). Outside it, the
 /// binary is logged and nothing is recorded: its execs are checked like any
 /// other program's. (Hardened mode, which refuses to start instead, comes
 /// with P010 L2.)
@@ -1135,8 +1141,18 @@ fn trusted_self_binary() -> Option<prx_sd_realtime::own_processes::SelfBinary> {
             return None;
         }
     };
+    // The running image: stat follows the /proc/self/exe link to the inode
+    // this process was started from.
+    let running_image =
+        std::fs::metadata("/proc/self/exe").is_ok_and(|exe| (exe.dev(), exe.ino()) == (meta.dev(), meta.ino()));
     let dirs = walked.chain.iter().map(|d| (d.uid, d.mode));
-    if let Some(reason) = binary_untrusted_reason(meta.uid(), meta.mode(), walked.deepest.info().mount_trusted, dirs) {
+    if let Some(reason) = binary_untrusted_reason(
+        running_image,
+        meta.uid(),
+        meta.mode(),
+        walked.deepest.info().mount_trusted,
+        dirs,
+    ) {
         outside(reason);
         return None;
     }
@@ -1264,7 +1280,13 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
 
     drop(guard);
     monitor.stop().await.ok();
-    println!("{} fanotify monitor stopped.", ">>>".green().bold());
+    // `post_dropped` (L0 2.5): written or started files never passed on for
+    // scanning because the event channel was full.
+    println!(
+        "{} fanotify monitor stopped (post_dropped={}).",
+        ">>>".green().bold(),
+        monitor.post_dropped()
+    );
     Ok(())
 }
 
@@ -1581,15 +1603,28 @@ mod tests {
     fn binary_trust_boundary_rules() {
         let none = Vec::<(u32, u32)>::new;
         assert_eq!(
-            binary_untrusted_reason(0, 0o100_755, true, [(0, 0o40_755), (0, 0o41_777)]),
+            binary_untrusted_reason(true, 0, 0o100_755, true, [(0, 0o40_755), (0, 0o41_777)]),
             None
         );
-        assert!(binary_untrusted_reason(0, 0o100_755, false, none()).is_some());
-        assert!(binary_untrusted_reason(1000, 0o100_755, true, none()).is_some());
-        assert!(binary_untrusted_reason(0, 0o100_775, true, none()).is_some());
-        assert!(binary_untrusted_reason(0, 0o100_757, true, none()).is_some());
-        assert!(binary_untrusted_reason(0, 0o100_755, true, [(1000, 0o40_755)]).is_some());
-        assert!(binary_untrusted_reason(0, 0o100_755, true, [(0, 0o40_777)]).is_some());
+        assert!(binary_untrusted_reason(true, 0, 0o100_755, false, none()).is_some());
+        assert!(binary_untrusted_reason(true, 1000, 0o100_755, true, none()).is_some());
+        assert!(binary_untrusted_reason(true, 0, 0o100_775, true, none()).is_some());
+        assert!(binary_untrusted_reason(true, 0, 0o100_757, true, none()).is_some());
+        assert!(binary_untrusted_reason(true, 0, 0o100_755, true, [(1000, 0o40_755)]).is_some());
+        assert!(binary_untrusted_reason(true, 0, 0o100_755, true, [(0, 0o40_777)]).is_some());
+    }
+
+    /// L1-A1 11.1 rule 4: a file at the path that is not the running image
+    /// is outside the boundary, whatever its owner and mode.
+    #[test]
+    fn self_binary_must_be_the_running_image() {
+        let trusted_dirs = [(0, 0o40_755)];
+        assert_eq!(binary_untrusted_reason(true, 0, 0o100_755, true, trusted_dirs), None);
+        let reason = binary_untrusted_reason(false, 0, 0o100_755, true, trusted_dirs);
+        assert!(
+            reason.is_some_and(|r| r.contains("not the file this service runs from")),
+            "{reason:?}"
+        );
     }
 
     fn stamp_of(path: &Path) -> Option<FileStamp> {

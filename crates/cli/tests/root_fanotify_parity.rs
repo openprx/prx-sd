@@ -206,6 +206,46 @@ fn fanotify_close_write_malicious_is_quarantined_under_gate() {
     monitor.stop();
 }
 
+/// L0 amendment L1-A1 11.2: EICAR written once and read 1000 times by
+/// another process gives exactly one post scan, and no written or started
+/// file was dropped from the event channel (`post_dropped=0` at stop).
+#[test]
+#[ignore = "root only: fanotify; run in the root container"]
+fn reads_are_not_scanned_and_writes_are_scanned_once() {
+    let _serial = SERIAL.blocking_lock();
+    let setup = Setup::new();
+    let mut monitor = setup.start(false);
+    let eicar = setup.watched.join("read-often.com");
+    fs::write(&eicar, EICAR).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || setup.scans_of(&eicar) >= 1),
+        "no scan of the write:\n{}",
+        read(&setup.stdout)
+    );
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "i=0; while [ $i -lt 1000 ]; do cat \"$0\" > /dev/null || exit 1; i=$((i+1)); done",
+        ])
+        .arg(&eicar)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the reads failed");
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        setup.scans_of(&eicar),
+        1,
+        "reads were scanned, or the write more than once:\n{}",
+        read(&setup.stdout)
+    );
+    monitor.stop();
+    let out = read(&setup.stdout);
+    assert!(
+        out.contains("post_dropped=0"),
+        "events were dropped or no stop line:\n{out}"
+    );
+}
+
 /// L1 acceptance: EICAR written once gives exactly one post scan; the
 /// service's own scan and quarantine work raise none.
 #[test]

@@ -12,8 +12,9 @@
 //!   slot therefore always names a live worker or an unreaped zombie, never
 //!   an unrelated process that reused it.
 //! - [`SelfBinary`] and [`BinaryIdentity`]: the `sd` binary that worker
-//!   spawns exec, recorded before `fanotify_init`. Its exec is allowed by the
-//!   reader's pre-pass, so workers can always be re-spawned.
+//!   spawns exec, held open and recorded before `fanotify_init`. Its exec is
+//!   allowed by the reader's pre-pass, so workers can always be re-spawned,
+//!   also after an upgrade replaced the path (L0 amendment L1-A1, 11.1).
 
 use std::fs::File;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
@@ -254,14 +255,30 @@ impl HeldExit {
     }
 }
 
-/// Identity of a file as the pre-pass compares it: `(dev, ino, ctime_ns,
-/// size)` from `fstat` (P010 L0 section 4).
+/// Identity of the `sd` binary as the pre-pass compares it (P010 L0
+/// amendment L1-A1, 11.1): `(dev, ino)` names the inode, which the held
+/// descriptor pins for the life of the service; `(size, mtime_ns)` is the
+/// tripwire for a write into that inode. `ctime` is not part of it: it
+/// changes on a rename over the path, a hard link, `chmod`, `chown` and
+/// `setxattr`, none of which changes the content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BinaryIdentity {
     dev: u64,
     ino: u64,
-    ctime_ns: i128,
     size: u64,
+    mtime_ns: i128,
+}
+
+/// How an open file compares with the recorded `sd` binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfMatch {
+    /// The recorded inode, unchanged.
+    Same,
+    /// The recorded inode, but its size or modification time changed: it
+    /// was written in place.
+    ModifiedInPlace,
+    /// Another file, or `fstat` failed.
+    Other,
 }
 
 impl BinaryIdentity {
@@ -276,9 +293,20 @@ impl BinaryIdentity {
         Some(Self {
             dev: meta.dev(),
             ino: meta.ino(),
-            ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
             size: meta.size(),
+            mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
         })
+    }
+
+    /// Compare `self` (an `fstat` of a file) with the `recorded` identity.
+    pub const fn compare(&self, recorded: &Self) -> SelfMatch {
+        if self.dev != recorded.dev || self.ino != recorded.ino {
+            SelfMatch::Other
+        } else if self.size != recorded.size || self.mtime_ns != recorded.mtime_ns {
+            SelfMatch::ModifiedInPlace
+        } else {
+            SelfMatch::Same
+        }
     }
 }
 
@@ -286,8 +314,10 @@ impl BinaryIdentity {
 /// `fanotify_init` for the life of the service.
 ///
 /// The caller checks the install trust boundary first (P010 B8: owner root,
-/// no group or other write, trusted directory chain). Holding the file keeps
-/// its inode from being freed and its number reused.
+/// no group or other write, trusted directory chain, and the file is the
+/// running image). Holding the file keeps its inode from being freed and its
+/// number reused, so no other file can take its `(dev, ino)` while the
+/// service lives; workers keep spawning from it until the service restarts.
 #[derive(Debug)]
 pub struct SelfBinary {
     file: File,
@@ -313,9 +343,10 @@ impl SelfBinary {
         self.identity
     }
 
-    /// Whether the open file `fd` (an event fd) is the recorded binary.
-    pub(crate) fn matches_fd(&self, fd: RawFd) -> bool {
-        BinaryIdentity::of_fd(fd).is_some_and(|id| id == self.identity)
+    /// How the open file `fd` (an event fd) compares with the recorded
+    /// binary: one `fstat`, no open (rule S1).
+    pub(crate) fn check_fd(&self, fd: RawFd) -> SelfMatch {
+        BinaryIdentity::of_fd(fd).map_or(SelfMatch::Other, |id| id.compare(&self.identity))
     }
 
     /// The held descriptor.
@@ -419,15 +450,65 @@ mod tests {
         let binary = SelfBinary::from_file(File::open(&a).unwrap()).unwrap();
         let again = File::open(&a).unwrap();
         let copy = File::open(&b).unwrap();
-        assert!(binary.matches_fd(again.as_raw_fd()));
-        assert!(!binary.matches_fd(copy.as_raw_fd()));
+        assert_eq!(binary.check_fd(again.as_raw_fd()), SelfMatch::Same);
+        assert_eq!(binary.check_fd(copy.as_raw_fd()), SelfMatch::Other);
         assert_eq!(
             binary.identity(),
             BinaryIdentity::of_fd(binary.as_file().as_raw_fd()).unwrap()
         );
-        // A write changes size and ctime: no longer the recorded binary.
+        // A write that changes the size trips the tripwire.
         std::fs::write(&a, b"inert binary stand-in, rewritten").unwrap();
-        assert!(!binary.matches_fd(again.as_raw_fd()));
+        assert_eq!(binary.check_fd(again.as_raw_fd()), SelfMatch::ModifiedInPlace);
+    }
+
+    /// L1-A1 11.1: an upgrade (a hard link, then a new file renamed over the
+    /// path) and a `chmod` of the held inode change its ctime, not its
+    /// identity; the new file at the path is another file.
+    #[test]
+    fn self_binary_identity_survives_link_rename_and_chmod() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sd = dir.path().join("sd");
+        std::fs::write(&sd, b"inert binary stand-in").unwrap();
+        let held = File::open(&sd).unwrap();
+        let binary = SelfBinary::from_file(held.try_clone().unwrap()).unwrap();
+
+        std::fs::hard_link(&sd, dir.path().join("sd.dpkg-tmp")).unwrap();
+        let staged = dir.path().join("sd.new");
+        std::fs::write(&staged, b"inert binary stand-in").unwrap();
+        std::fs::rename(&staged, &sd).unwrap();
+        held.set_permissions(std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        let clone = held.try_clone().unwrap();
+        assert_eq!(binary.check_fd(clone.as_raw_fd()), SelfMatch::Same);
+        let new = File::open(&sd).unwrap();
+        assert_eq!(binary.check_fd(new.as_raw_fd()), SelfMatch::Other);
+    }
+
+    /// L1-A1 11.1: a write of the same length into the held inode is caught
+    /// by its modification time.
+    #[test]
+    fn self_binary_identity_detects_in_place_write() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sd = dir.path().join("sd");
+        std::fs::write(&sd, b"inert binary stand-in").unwrap();
+        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        File::options()
+            .write(true)
+            .open(&sd)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let binary = SelfBinary::from_file(File::open(&sd).unwrap()).unwrap();
+        let held = binary.as_file().try_clone().unwrap();
+        assert_eq!(binary.check_fd(held.as_raw_fd()), SelfMatch::Same);
+
+        let mut writer = File::options().write(true).open(&sd).unwrap();
+        writer.write_all(b"INERT BINARY STAND-IN").unwrap();
+        drop(writer);
+        assert_eq!(std::fs::metadata(&sd).unwrap().len(), 21, "same length");
+        assert_eq!(binary.check_fd(held.as_raw_fd()), SelfMatch::ModifiedInPlace);
     }
 
     #[test]
