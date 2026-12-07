@@ -2,12 +2,13 @@
 //! local (pinned) ones (design MF0 4.5.2).
 //!
 //! A Sylvode manifest is signed by a detached `prx-sd-sig/1` file over its
-//! exact bytes, label `model-manifest`, key role `Signatures`. Verification
-//! follows C0 2.3: size caps, parse of the signature file, `format` and
-//! `suite`, the label the caller expects (never taken from the file), then
-//! [`PinnedKeys::verify_pinned`]: the key id must be pinned, its pinned role
-//! must be the one bound to `model-manifest`, and the labelled signature must
-//! verify over the exact manifest bytes. Only then is that same buffer parsed.
+//! exact bytes, label `model-manifest`, key role `Signatures`. The manifest
+//! cap (32 MiB) is checked here; the rest of the C0 2.3 order (the signature
+//! file cap, its parse, `format` and `suite`, the label the caller expects,
+//! the pinned key and its role, the labelled signature over the exact
+//! manifest bytes) is [`PinnedKeys::verify_signed_file`] in prx-sd-crypto,
+//! the one implementation every signed artefact shares. Only then is that
+//! same buffer parsed.
 //! Each key's role is fixed when the caller builds the [`PinnedKeys`] from the
 //! trusted pin table; nothing at verify time can change it, and no setting
 //! can add a key.
@@ -15,16 +16,12 @@
 //! Local manifests (`sd model fingerprint --pin`) are unsigned local trust:
 //! they count only from a trusted data directory and never as signed.
 
-use prx_sd_crypto::{Crypto, CryptoError, KeyId, Label, PinnedKeys, SUITE_ID, Signature};
-use serde::Deserialize;
+use prx_sd_crypto::{Crypto, CryptoError, KeyId, Label, PinnedKeys};
+pub use prx_sd_crypto::{SIG_FILE_MAX, SIG_FORMAT};
 
-use super::manifest::{Hex32, MANIFEST_MAX, Manifest};
+use super::manifest::{MANIFEST_MAX, Manifest};
 use crate::finding::{LengthCap, sanitise};
 
-/// Largest signature file read.
-pub const SIG_FILE_MAX: usize = 4096;
-/// The `format` value of a signature file.
-pub const SIG_FORMAT: &str = "prx-sd-sig/1";
 /// Longest reference name kept.
 const NAME_MAX_BYTES: usize = 256;
 
@@ -61,17 +58,6 @@ pub enum ManifestError {
     /// The crypto provider failed.
     #[error("crypto provider: {0}")]
     Crypto(CryptoError),
-}
-
-/// The signature file (C0 2.3).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SigFile {
-    format: String,
-    suite: u64,
-    label: String,
-    key_id: String,
-    signature: String,
 }
 
 /// A manifest whose signature verified, parsed from the verified bytes.
@@ -114,23 +100,11 @@ pub fn verify_reference(
             len: manifest_bytes.len() as u64,
         });
     }
-    if sig_bytes.len() > SIG_FILE_MAX {
-        return Err(ManifestError::SignatureFile);
-    }
-    let sig: SigFile = serde_json::from_slice(sig_bytes).map_err(|_| ManifestError::SignatureFile)?;
-    if sig.format != SIG_FORMAT || sig.suite != u64::from(SUITE_ID) {
-        return Err(ManifestError::SignatureFile);
-    }
-    let label = Label::ModelManifest;
-    if sig.label != label.as_str() {
-        return Err(ManifestError::WrongLabel);
-    }
-    let id = Hex32::parse(&sig.key_id).ok_or(ManifestError::SignatureFile)?;
-    let raw = base64_decode(&sig.signature).ok_or(ManifestError::SignatureFile)?;
-    let signature = Signature::from_slice(&raw).map_err(|_| ManifestError::SignatureFile)?;
     let key_id = pins
-        .verify_pinned(crypto, label, &id.0, manifest_bytes, &signature)
+        .verify_signed_file(crypto, Label::ModelManifest, manifest_bytes, sig_bytes)
         .map_err(|e| match e {
+            CryptoError::SigFileMalformed => ManifestError::SignatureFile,
+            CryptoError::LabelMismatch => ManifestError::WrongLabel,
             CryptoError::KeyNotPinned => ManifestError::UnknownKey,
             CryptoError::RoleMismatch => ManifestError::WrongRole,
             CryptoError::BadSignature => ManifestError::BadSignature,
@@ -183,7 +157,8 @@ impl Reference {
     }
 
     /// A mismatch is PM-FP-004 instead of PM-FP-001 to 003 (decision O-7),
-    /// and so is a fingerprint that ends `Unsupported` (fail closed).
+    /// and so is a missing fingerprint for any reason (fail closed, see
+    /// [`super::check`]).
     pub const fn require_match(&self) -> bool {
         self.require_match
     }
@@ -227,6 +202,13 @@ impl Reference {
     }
 
     /// Sets `require_match` (a pin policy of the caller).
+    ///
+    /// Fail closed: under `require_match`, a file without a fingerprint
+    /// raises PM-FP-004 (High) with the reason, whatever the reason. That
+    /// includes facts cut at a cap: a large legitimate model whose analysis
+    /// hits a cap (tensor or key count, metadata size) has no fingerprint,
+    /// so pinning it with `require_match` reports PM-FP-004 until the caps
+    /// allow its full analysis.
     #[must_use]
     pub const fn requiring_match(mut self, yes: bool) -> Self {
         self.require_match = yes;
@@ -237,57 +219,4 @@ impl Reference {
     pub const fn is_signed(&self) -> bool {
         matches!(self.origin, ReferenceOrigin::Sylvode { .. })
     }
-}
-
-/// The value of one standard base64 character.
-const fn b64_value(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-/// Strict standard base64 with padding (RFC 4648 section 4): the length is a
-/// multiple of four, padding only at the end, unused bits zero.
-pub(super) fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let quads = bytes.len() / 4;
-    let mut out = Vec::with_capacity(quads.saturating_mul(3));
-    for (i, quad) in bytes.chunks_exact(4).enumerate() {
-        let [c0, c1, c2, c3] = <[u8; 4]>::try_from(quad).ok()?;
-        let last = i.saturating_add(1) == quads;
-        let v0 = b64_value(c0)?;
-        let v1 = b64_value(c1)?;
-        match (c2, c3) {
-            (b'=', b'=') if last => {
-                if v1 & 15 != 0 {
-                    return None;
-                }
-                out.push((v0 << 2) | (v1 >> 4));
-            }
-            (_, b'=') if last => {
-                let v2 = b64_value(c2)?;
-                if v2 & 3 != 0 {
-                    return None;
-                }
-                out.push((v0 << 2) | (v1 >> 4));
-                out.push((v1 << 4) | (v2 >> 2));
-            }
-            _ => {
-                let v2 = b64_value(c2)?;
-                let v3 = b64_value(c3)?;
-                out.push((v0 << 2) | (v1 >> 4));
-                out.push((v1 << 4) | (v2 >> 2));
-                out.push((v2 << 6) | v3);
-            }
-        }
-    }
-    Some(out)
 }
