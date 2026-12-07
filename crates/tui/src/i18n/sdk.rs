@@ -576,10 +576,9 @@ mod tests {
     #[test]
     fn every_sdk_value_has_a_message() {
         let values = every_value();
-        assert_eq!(values.len(), 14 + 8 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9);
         assert_eq!(
             values.len(),
-            15 + 17 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9
+            15 + 18 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9
         );
         // A reason's own message is its health line.
         for reason in ALL_REASONS {
