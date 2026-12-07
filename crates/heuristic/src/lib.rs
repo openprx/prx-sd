@@ -2050,16 +2050,37 @@ mod tests {
     }
 
     /// M2 (F2, shift): ten headers shifted over `__text` own only bytes no earlier
-    /// section claims.
+    /// section claims, so the payload keeps its share and is the one `PackedSection`.
+    ///
+    /// Each shifted header is a distinct 16 KiB range, so the section entropy pass would
+    /// read about 216 KiB from a file of about 57 KiB. Its byte budget (the file length)
+    /// runs out and the parse is partial (`StructureTruncated` 30), on top of the 55 and
+    /// 75 the share gives (capped at 100). The extents have their own budget and still
+    /// measure every byte once.
     #[test]
     fn macho_shifted_section_headers_do_not_dilute_the_share() {
-        assert_ms8_scores(|img, payload| {
+        let place = |img: Img, payload: Vec<u8>| {
             let mut img = img;
             for i in 1..=10 {
                 img.last_seg().repeats.push((format!("__t{i}"), 0, 64 * i));
             }
             img.seg("__DATA", 3, vec![("__data", payload)])
-        });
+        };
+        for (dlopen, score) in [(false, 85), (true, 100)] {
+            let data = ms8_image(dlopen, place);
+            let parsed = prx_sd_parsers::macho::parse_macho(&data).expect("shifted section headers");
+            assert!(parsed.truncated, "the section entropy budget runs out");
+            assert_ne!(parsed.entropy_skipped, [] as [usize; 0]);
+            let result = analyze_bytes(&data);
+            assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+            assert_eq!(packed_name(&result), Some("__DATA,__data"));
+            assert!(
+                result
+                    .findings
+                    .contains(&Finding::StructureTruncated("Mach-O".to_string()))
+            );
+            assert_eq!(result.score, score, "{:?}", result.findings);
+        }
     }
 
     /// M3 (F3): a payload in a segment without sections is measured.
