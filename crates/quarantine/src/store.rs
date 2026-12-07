@@ -99,6 +99,18 @@ pub const fn vault_trusted(euid: u32, vault: &DirInfo, meta: &DirInfo, key_uid: 
             && meta.mode & 0o022 == 0)
 }
 
+/// Whether a process with effective uid `euid` may migrate the vault with
+/// `facts` (P010 C0 design 4.5, audit C2 SF-1): root only a vault it
+/// trusts ([`vault_trusted`], `meta/` and the key included); any other
+/// process only a vault whose single owner ([`single_owner`]) it is.
+pub const fn migrate_permitted(euid: u32, facts: &VaultOwnerFacts) -> bool {
+    if euid == 0 {
+        vault_trusted(0, &facts.vault, &facts.meta, facts.key_uid)
+    } else {
+        matches!(single_owner(facts), Some(owner) if owner == euid)
+    }
+}
+
 /// The facts of a vault the root-add rule decides on (design 15.3), all from
 /// the held directory descriptors and the key's `fstat` of one
 /// [`Store::open`].
@@ -462,6 +474,9 @@ impl Store {
     /// Durable sync of the directory of `area` (`fsat::sync_dir_durable`);
     /// an error is returned, never only logged.
     pub fn sync_durable(&self, area: Area) -> io::Result<()> {
+        prx_sd_safefs::hook::hook(prx_sd_safefs::hook::Hook::BeforeAreaSync {
+            meta: matches!(area, Area::Meta),
+        })?;
         fsat::sync_dir_durable(self.dir(area))
     }
 
@@ -469,6 +484,12 @@ impl Store {
     /// directory; blocks until granted.
     pub fn lock(&self) -> io::Result<VaultLock> {
         fsat::lock_dir_exclusive(&self.vault).map(|held| VaultLock { _held: held })
+    }
+
+    /// [`Self::lock`] without waiting: [`io::ErrorKind::WouldBlock`] when
+    /// another process holds it.
+    pub fn try_lock(&self) -> io::Result<VaultLock> {
+        fsat::try_lock_dir_exclusive(&self.vault).map(|held| VaultLock { _held: held })
     }
 
     /// Remove a file [`Self::create`] made, while its name still refers to

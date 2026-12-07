@@ -93,6 +93,10 @@ pub enum Hook {
     /// `fsat::sync_dir_durable` is about to sync a directory; an error
     /// injected here is the sync's error.
     BeforeDurableSync,
+    /// A quarantine vault is about to sync one of its directories durably:
+    /// `meta` for its metadata directory, otherwise the vault directory. An
+    /// error injected here is the sync's error.
+    BeforeAreaSync { meta: bool },
     /// A vault migration step finished (P010 C0 design 4.5). An error
     /// injected here stops the migration at that point without any cleanup,
     /// which is how tests simulate a crash after the step.

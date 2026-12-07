@@ -221,16 +221,19 @@ impl Quarantine {
         Ok(report)
     }
 
-    /// Only a process whose effective uid owns the vault directory migrates
-    /// it (P002 1e rules: root never rewrites a user's vault).
+    /// Only the vault's owner migrates it (P002 1e rules, P010 C0 design
+    /// 4.5 with Amendment C2-MF1): root only a vault it trusts as a whole,
+    /// `meta/` and the key included; any other process only a vault whose
+    /// single owner it is ([`crate::store::migrate_permitted`]).
     fn check_migrate_owner(&self) -> Result<()> {
         #[cfg(unix)]
         {
             let euid = crate::vault::rule_euid();
-            let owner = self.store.owner_facts().vault.uid;
-            if euid != owner {
+            let facts = self.store.owner_facts();
+            if !crate::store::migrate_permitted(euid, facts) {
+                let owner = facts.vault.uid;
                 anyhow::bail!(
-                    "not migrated: only the vault's owner (uid {owner}) migrates it, this process runs as uid {euid}: {}",
+                    "not migrated: only the vault's owner (uid {owner}, with the vault, its metadata directory and key owned by it and writable by nobody else) migrates it, this process runs as uid {euid}: {}",
                     self.store.path().display()
                 );
             }
@@ -316,6 +319,9 @@ impl Quarantine {
                         "ciphertext invalid; stray legacy file kept",
                     ));
                 }
+                // I3a: the format-3 record is durable before the legacy
+                // file goes (Amendment C2-MF1).
+                self.sync_meta(id)?;
                 self.remove_legacy(id, &enc)?;
                 Ok(EntryOutcome::StrayLegacyRemoved)
             }
@@ -463,7 +469,19 @@ impl Quarantine {
     /// M6 to M8 for the switched record `meta`, whose verified ciphertext is
     /// `e3` and whose legacy ciphertext is `enc`.
     fn finish(&self, id: QuarantineId, meta: &QuarantineMeta, enc: &Opened, e3: &File) -> Step<EntryOutcome> {
+        // M6, I3a (Amendment C2-MF1): the format-3 record is durable before
+        // anything relies on it. Redundant right after a fresh M5; required
+        // when a resumed run read the record from disk (R3), where it may be
+        // a rename whose meta sync failed or never ran.
+        self.sync_meta(id)?;
         // M6: the verified ciphertext is still at its name, at its length.
+        //
+        // Accepted risk on Windows (P010 C0 design 4.6, Amendment C2-MF1,
+        // under 2.8): there the `same_file` checks of M4, M6 and M7 compare
+        // size only, so a same-size swap of `<id>.e3` or `<id>.enc` between
+        // M4 and M7 by someone who can write the vault is not detected and
+        // can lose that entry. Restore is refused on Windows, and that actor
+        // already holds the vault and its key.
         let len = self.store.len_if_same(Area::Vault, &e3_name(id), e3).map_err(kept(
             id,
             KeptReason::Io,
@@ -484,6 +502,14 @@ impl Quarantine {
 
         // M8.
         self.drop_migrated_from(id, meta)
+    }
+
+    /// A durable sync of `meta/`; its failure keeps the entry
+    /// (`Kept(Durability)`, I3a).
+    fn sync_meta(&self, id: QuarantineId) -> Step<()> {
+        self.store
+            .sync_durable(Area::Meta)
+            .map_err(|e| kept(id, KeptReason::Durability, "metadata directory sync failed")(e.into()))
     }
 
     /// Unlink `<id>.enc` while it is `enc`, then sync the vault directory.

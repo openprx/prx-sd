@@ -163,13 +163,15 @@ pub(crate) enum RecordCrypto {
 
 /// The ciphertext rules of `meta`, or the format to report as
 /// [`crate::RestoreDenied::UnsupportedFormat`]: a format newer than this
-/// version, a format-1 or format-2 record without `nonce`, a format-3 record
+/// version, a format-1 or format-2 record without `nonce` or with a
+/// `crypto` or `migrated_from` section (no version writes one; audit C2
+/// FU-1), a format-3 record
 /// with a top-level `nonce`, without `crypto`, with another suite or segment
 /// size, or with a `migrated_from` of another format (design 4.4).
 pub(crate) fn record_crypto(meta: &QuarantineMeta) -> Result<RecordCrypto, u32> {
     let version = meta.format_version;
     match (version, meta.nonce, meta.crypto) {
-        (1 | 2, Some(nonce), _) => Ok(RecordCrypto::V1 { nonce }),
+        (1 | 2, Some(nonce), None) if meta.migrated_from.is_none() => Ok(RecordCrypto::V1 { nonce }),
         (3, None, Some(crypto))
             if crypto.suite == VAULT_SUITE
                 && crypto.segment_size == crypto_v2::SEGMENT_SIZE
@@ -183,6 +185,15 @@ pub(crate) fn record_crypto(meta: &QuarantineMeta) -> Result<RecordCrypto, u32> 
         _ => Err(version),
     }
 }
+
+/// Retries of root's non-blocking lock on a vault it does not own (Lead
+/// decision, Amendment C2-MF1).
+#[cfg(unix)]
+pub(crate) const ROOT_LOCK_RETRIES: u32 = 5;
+
+/// Delay between two of those attempts.
+#[cfg(unix)]
+pub(crate) const ROOT_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Name of the crypto-v1 ciphertext of entry `id`.
 pub(crate) fn enc_name(id: QuarantineId) -> String {
@@ -262,7 +273,9 @@ impl ListLimits {
     /// at most 10 000 names and 1 000 records; [`Quarantine::stats_limited`]
     /// reads the metadata directory twice (for the records, then for the
     /// orphan count) and the vault directory once, so at most 30 000 names,
-    /// 1 000 records and 10 000 type checks of vault entries. A record the
+    /// 1 000 records and 10 000 type checks of vault entries, plus at most
+    /// two `statat` lookups per record read (the entry's `.enc` and `.e3`
+    /// for the legacy and damaged counts), so 2 000 more. A record the
     /// product writes is well under 64 KiB (a path, a threat name, a hash
     /// and a few numbers).
     pub const UNTRUSTED: Self = Self {
@@ -640,6 +653,13 @@ pub(crate) fn read_opened(mut reader: impl Read, size: u64, shown: &Path, buffer
 
 #[cfg(test)]
 thread_local! {
+    /// The entry whose inspection by the statistics fails in tests on this
+    /// thread (an error other than "not found" from a `statat`).
+    pub(crate) static INSPECT_FAILS_FOR: std::cell::Cell<Option<QuarantineId>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Effective uid used instead of the real one by the root-add rule
     /// (design 15.3) in tests on this thread, so the rule is driven through
     /// `add` without root.
@@ -870,6 +890,10 @@ impl Quarantine {
         self.check_free_space(sealed_or_max(file_size).saturating_add(meta_json.len() as u64))
             .map_err(at_stage(AddStage::WriteVault))?;
 
+        // The vault lock covers both creates and the removal of the source,
+        // so `clear` or a delete never sees the new `.e3` without its record
+        // (P010 C0 design 4.5, Amendment C2-MF1).
+        let _lock = self.lock_foreground().map_err(at_stage(AddStage::WriteVault))?;
         // The plaintext buffer is sealed segment by segment straight into the
         // file: one buffer of the file size plus one segment per add.
         let enc = self
@@ -1169,13 +1193,52 @@ impl Quarantine {
     }
 
     /// The vault lock; under `cfg(test)` a thread-local seam reports it
-    /// unavailable.
+    /// unavailable. Root acting on a vault it does not trust (one it does
+    /// not own) takes it without waiting, retried [`ROOT_LOCK_RETRIES`]
+    /// times [`ROOT_LOCK_RETRY_DELAY`] apart, so the vault's owner cannot
+    /// stall a root thread; when the retries run out the error is of kind
+    /// [`io::ErrorKind::WouldBlock`] (P010 C0 design 4.5, Amendment C2-MF1).
     pub(crate) fn lock(&self) -> io::Result<VaultLock> {
         #[cfg(test)]
         if LOCK_UNAVAILABLE.with(std::cell::Cell::get) {
             return Err(unavailable_for_test());
         }
+        #[cfg(unix)]
+        if self.root_on_foreign_vault() {
+            return self.lock_bounded();
+        }
         self.store.lock()
+    }
+
+    /// Whether this process acts as root on a vault root does not trust.
+    #[cfg(unix)]
+    fn root_on_foreign_vault(&self) -> bool {
+        let facts = self.store.owner_facts();
+        rule_euid() == 0 && !crate::store::vault_trusted(0, &facts.vault, &facts.meta, facts.key_uid)
+    }
+
+    /// The non-blocking lock with its bounded retry.
+    #[cfg(unix)]
+    fn lock_bounded(&self) -> io::Result<VaultLock> {
+        let mut retries = 0u32;
+        loop {
+            match self.store.try_lock() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && retries < ROOT_LOCK_RETRIES => {
+                    retries += 1;
+                    std::thread::sleep(ROOT_LOCK_RETRY_DELAY);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "the vault is busy: another process holds its lock (tried {} times)",
+                            ROOT_LOCK_RETRIES + 1
+                        ),
+                    ));
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Permanently delete a quarantined file and its metadata.
@@ -1260,7 +1323,13 @@ impl Quarantine {
         let mut legacy_entries = 0u64;
         let mut damaged_entries = 0u64;
         for (id, meta) in &listing.entries {
-            match self.entry_health(*id, meta)? {
+            // An entry whose files cannot be inspected counts as damaged; it
+            // never fails the statistics of the whole vault (audit C2 SF-2).
+            let health = self.entry_health(*id, meta).unwrap_or_else(|e| {
+                tracing::warn!(id = %id, error = %format!("{e:#}"), "quarantine entry cannot be inspected");
+                EntryHealth::Damaged
+            });
+            match health {
                 EntryHealth::Legacy => legacy_entries += 1,
                 EntryHealth::Damaged => damaged_entries += 1,
                 EntryHealth::Current | EntryHealth::Unsupported => {}
@@ -1284,6 +1353,10 @@ impl Quarantine {
     /// nothing is decrypted, so an `.e3` of the recorded length counts as
     /// current.
     fn entry_health(&self, id: QuarantineId, meta: &QuarantineMeta) -> Result<EntryHealth> {
+        #[cfg(test)]
+        if INSPECT_FAILS_FOR.with(std::cell::Cell::get) == Some(id) {
+            anyhow::bail!("inspection of entry {id} failed (test seam)");
+        }
         let Ok(rules) = record_crypto(meta) else {
             return Ok(EntryHealth::Unsupported);
         };

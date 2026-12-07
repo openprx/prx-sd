@@ -18,7 +18,10 @@ use uuid::Uuid;
 
 use super::*;
 use crate::RestoreDenied;
-use crate::vault::{LOCK_UNAVAILABLE, RULE_EUID_OVERRIDE, SourceAttributes};
+use crate::store::{VaultOwnerFacts, migrate_permitted};
+use crate::vault::{
+    INSPECT_FAILS_FOR, LOCK_UNAVAILABLE, ROOT_LOCK_RETRIES, ROOT_LOCK_RETRY_DELAY, RULE_EUID_OVERRIDE, SourceAttributes,
+};
 
 const MIB: usize = 1 << 20;
 
@@ -508,14 +511,15 @@ fn migrate_step_order_is_fixed() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let log = Rc::clone(&seen);
     let guard = set_hook(move |point| {
-        if matches!(point, Hook::Migrate(_) | Hook::BeforeDurableSync) {
+        if matches!(point, Hook::Migrate(_) | Hook::BeforeAreaSync { .. }) {
             log.borrow_mut().push(point);
         }
         Ok(())
     });
     v.migrate().unwrap();
     drop(guard);
-    let sync = Hook::BeforeDurableSync;
+    let vault_sync = Hook::BeforeAreaSync { meta: false };
+    let meta_sync = Hook::BeforeAreaSync { meta: true };
     let m = Hook::Migrate;
     assert_eq!(
         *seen.borrow(),
@@ -523,15 +527,17 @@ fn migrate_step_order_is_fixed() {
             m(MigrateStep::Classified),
             m(MigrateStep::LegacyVerified),
             m(MigrateStep::CiphertextWritten),
-            sync,
+            vault_sync,
             m(MigrateStep::VaultSynced),
             m(MigrateStep::CiphertextVerified),
-            sync,
+            meta_sync,
             m(MigrateStep::RecordSwitched),
+            // M6 (I3a): redundant after a fresh M5, required on resume.
+            meta_sync,
             m(MigrateStep::PreDeleteChecked),
-            sync,
+            vault_sync,
             m(MigrateStep::LegacyRemoved),
-            sync,
+            meta_sync,
             m(MigrateStep::Finished),
         ]
     );
@@ -955,4 +961,317 @@ fn source_attributes_survive_migration_of_format_1() {
     let meta = record(&v, id);
     assert_eq!(meta.source, None::<SourceAttributes>);
     assert_eq!(restored(&v, id, &base), b"inert");
+}
+
+// ---- Audit C2 fixes (Amendment C2-MF1) ----
+
+/// Records the migration steps and the area syncs while it lives.
+fn record_steps() -> (prx_sd_safefs::hook::HookGuard, Rc<RefCell<Vec<Hook>>>) {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&seen);
+    let guard = set_hook(move |point| {
+        if matches!(point, Hook::Migrate(_) | Hook::BeforeAreaSync { .. }) {
+            log.borrow_mut().push(point);
+        }
+        Ok(())
+    });
+    (guard, seen)
+}
+
+fn position(seen: &[Hook], point: Hook) -> Option<usize> {
+    seen.iter().position(|p| *p == point)
+}
+
+/// A hook that fails every durable sync of `meta/`.
+fn fail_meta_sync() -> prx_sd_safefs::hook::HookGuard {
+    set_hook(|point| {
+        if point == (Hook::BeforeAreaSync { meta: true }) {
+            Err(io::Error::other("metadata directory sync refused"))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[test]
+fn r3_resume_syncs_meta_before_removing_legacy() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let id = write_v1_entry(&v, b"inert", 2);
+    let guard = crash_after(MigrateStep::RecordSwitched);
+    v.migrate().unwrap_err();
+    drop(guard);
+    // State R3 with a valid `.e3`: the resumed run continues at M6.
+    let (guard, seen) = record_steps();
+    let report = v.migrate().unwrap();
+    drop(guard);
+    assert_eq!(report.entries, vec![(id, EntryOutcome::Migrated)]);
+    let seen = seen.borrow();
+    let meta_sync = position(&seen, Hook::BeforeAreaSync { meta: true });
+    let pre_delete = position(&seen, Hook::Migrate(MigrateStep::PreDeleteChecked));
+    let removed = position(&seen, Hook::Migrate(MigrateStep::LegacyRemoved));
+    assert!(
+        meta_sync.is_some() && pre_delete.is_some() && removed.is_some(),
+        "{seen:?}"
+    );
+    assert!(meta_sync < pre_delete && pre_delete < removed, "{seen:?}");
+    assert_eq!(
+        position(&seen, Hook::Migrate(MigrateStep::LegacyVerified)),
+        None,
+        "nothing resealed: {seen:?}"
+    );
+    assert_r7(&v, id);
+}
+
+#[test]
+fn meta_sync_failure_never_removes_enc() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let id = write_v1_entry(&v, b"inert", 2);
+    let guard = fail_meta_sync();
+    // Run 1: the record is switched (M5) but its sync fails: state R3.
+    let first = v.migrate().unwrap();
+    // Run 2: the record read back is format 3 with a valid `.e3`, but it
+    // is not durable; the legacy file stays.
+    let second = v.migrate().unwrap();
+    drop(guard);
+    for report in [&first, &second] {
+        assert_eq!(report.entries, vec![(id, EntryOutcome::Kept(KeptReason::Durability))]);
+    }
+    assert!(enc_path(&v, id).exists(), "the legacy file survives both runs");
+    assert!(record(&v, id).migrated_from.is_some());
+    assert_eq!(restored(&v, id, &base), b"inert");
+}
+
+#[test]
+fn meta_sync_failure_keeps_entry_until_a_sync_succeeds() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let id = write_v1_entry(&v, b"inert", 2);
+    let guard = fail_meta_sync();
+    v.migrate().unwrap();
+    drop(guard);
+    assert!(enc_path(&v, id).exists());
+    let report = v.migrate().unwrap();
+    assert_eq!(report.entries, vec![(id, EntryOutcome::Migrated)]);
+    assert_r7(&v, id);
+    assert_eq!(restored(&v, id, &base), b"inert");
+}
+
+#[test]
+fn r6_syncs_meta_before_removing_legacy() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let id = quarantine_bytes(&v, &base, b"inert r6");
+    write_private(&enc_path(&v, id), b"legacy bytes");
+    // A failing meta sync keeps the stray legacy file.
+    let guard = fail_meta_sync();
+    let report = v.migrate().unwrap();
+    drop(guard);
+    assert_eq!(report.entries, vec![(id, EntryOutcome::Kept(KeptReason::Durability))]);
+    assert!(enc_path(&v, id).exists());
+    // With the sync, it comes before the removal (whose vault sync follows).
+    let (guard, seen) = record_steps();
+    let report = v.migrate().unwrap();
+    drop(guard);
+    assert_eq!(report.entries, vec![(id, EntryOutcome::StrayLegacyRemoved)]);
+    let seen = seen.borrow();
+    let meta_sync = position(&seen, Hook::BeforeAreaSync { meta: true });
+    let vault_sync = position(&seen, Hook::BeforeAreaSync { meta: false });
+    assert!(meta_sync.is_some() && meta_sync < vault_sync, "{seen:?}");
+    assert!(!enc_path(&v, id).exists());
+    assert_eq!(restored(&v, id, &base), b"inert r6");
+}
+
+fn info(uid: u32, mode: u32, mount_trusted: bool) -> prx_sd_safefs::fsat::DirInfo {
+    prx_sd_safefs::fsat::DirInfo {
+        id: prx_sd_safefs::fsat::FileId { dev: 1, ino: 2 },
+        uid,
+        gid: 0,
+        mode: 0o040_000 | mode,
+        mount_trusted,
+        trusted: true,
+    }
+}
+
+#[test]
+fn root_does_not_migrate_untrusted_root_vault() {
+    let facts = |vault, meta, key_uid| VaultOwnerFacts { vault, meta, key_uid };
+    // Root: only a vault it trusts as a whole.
+    assert!(migrate_permitted(
+        0,
+        &facts(info(0, 0o700, true), info(0, 0o700, true), 0)
+    ));
+    for untrusted in [
+        facts(info(0, 0o700, true), info(0, 0o777, true), 0), // meta writable by others
+        facts(info(0, 0o700, true), info(1000, 0o700, true), 0), // meta another user's
+        facts(info(0, 0o700, true), info(0, 0o700, true), 1000), // key another user's
+        facts(info(0, 0o700, false), info(0, 0o700, true), 0), // untrusted mount
+        facts(info(0, 0o770, true), info(0, 0o700, true), 0), // group-writable vault
+        facts(info(1000, 0o700, true), info(1000, 0o700, true), 1000), // a user's vault
+    ] {
+        assert!(!migrate_permitted(0, &untrusted), "{untrusted:?}");
+    }
+    // Another process: only as the vault's single owner.
+    let owned = facts(info(1000, 0o700, true), info(1000, 0o700, true), 1000);
+    assert!(migrate_permitted(1000, &owned));
+    assert!(!migrate_permitted(1001, &owned));
+    assert!(!migrate_permitted(
+        1000,
+        &facts(info(1000, 0o700, true), info(1000, 0o777, true), 1000)
+    ));
+    assert!(!migrate_permitted(
+        1000,
+        &facts(info(1000, 0o700, true), info(0, 0o700, true), 1000)
+    ));
+
+    // Through the vault: its owner, as root or not, does not migrate it
+    // while `meta/` is writable by others.
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let id = write_v1_entry(&v, b"inert", 2);
+    let owner = fs::metadata(v.vault_dir()).unwrap().uid();
+    let meta_dir = v.vault_dir().join("meta");
+    fs::set_permissions(&meta_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let reopened = open_vault(&base);
+    let _euid = EuidOverride::set(owner);
+    let err = reopened.migrate().unwrap_err();
+    fs::set_permissions(&meta_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(format!("{err:#}").contains("only the vault's owner"), "{err:#}");
+    assert_eq!(record(&v, id).format_version, 2);
+    assert!(!e3_path(&v, id).exists());
+}
+
+#[test]
+fn format_2_with_crypto_or_migrated_from_refused() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    for format in [1, 2] {
+        let id = write_v1_entry(&v, b"inert", format);
+        let original = json_of(&v, id);
+        let edits: [(&str, fn(&mut serde_json::Value)); 2] = [
+            ("crypto", |j| {
+                j["crypto"] = serde_json::json!({"suite": 1, "segment_size": 1_048_576, "entry_salt": "00".repeat(32)});
+            }),
+            ("migrated_from", |j| {
+                j["migrated_from"] = serde_json::json!({"format_version": 2, "nonce": "00".repeat(12)});
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut json = original.clone();
+            edit(&mut json);
+            set_json(&v, id, &json);
+            let err = restore_refused(&v, id, &base);
+            assert_eq!(
+                err.downcast_ref::<RestoreDenied>(),
+                Some(&RestoreDenied::UnsupportedFormat {
+                    path: meta_path(&v, id),
+                    version: format
+                }),
+                "format {format} with {what}: {err:#}"
+            );
+            let report = v.migrate().unwrap();
+            assert!(
+                report
+                    .entries
+                    .contains(&(id, EntryOutcome::Kept(KeptReason::Unsupported))),
+                "{report:?}"
+            );
+            assert!(enc_path(&v, id).exists());
+        }
+        set_json(&v, id, &original);
+        assert_eq!(restored(&v, id, &base), b"inert");
+    }
+}
+
+#[test]
+fn add_holds_vault_lock() {
+    let (_tmp, base) = base();
+    let vault_dir = base.join("vault");
+    let v = Quarantine::new(vault_dir.clone()).unwrap();
+    let source = base.join("source.bin");
+    fs::write(&source, b"inert content").unwrap();
+    let held = v.lock().unwrap();
+    let adding = {
+        let source = source.clone();
+        std::thread::spawn(move || Quarantine::new(vault_dir).unwrap().quarantine(&source, "Test.Lock"))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    // While another holder has the lock, the add has written nothing.
+    let names: Vec<String> = fs::read_dir(v.vault_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".e3"))
+        .collect();
+    assert_eq!(names, Vec::<String>::new());
+    assert!(source.exists());
+    assert_eq!(v.list().unwrap().len(), 0);
+    drop(held);
+    let id = adding.join().unwrap().unwrap();
+    assert!(e3_path(&v, id).exists() && meta_path(&v, id).exists());
+    assert!(!source.exists());
+}
+
+#[test]
+fn root_lock_on_foreign_vault_is_bounded() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let id = quarantine_bytes(&v, &base, b"inert");
+    let owner = fs::metadata(v.vault_dir()).unwrap().uid();
+    if owner == 0 {
+        // As root the test vault is root's: there is no foreign vault here.
+        return;
+    }
+    // The vault's owner holds the lock (another descriptor, another thread).
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let vault_dir = v.vault_dir().to_path_buf();
+    let holder = std::thread::spawn(move || {
+        let owner_view = Quarantine::new(vault_dir).unwrap();
+        let lock = owner_view.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(30));
+        drop(lock);
+    });
+    locked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Root acting on it gives up after the bounded retry instead of waiting.
+    let root = EuidOverride::set(0);
+    let start = Instant::now();
+    let err = v.delete(id).unwrap_err();
+    let waited = start.elapsed();
+    drop(root);
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let bound = ROOT_LOCK_RETRY_DELAY * ROOT_LOCK_RETRIES;
+    assert!(waited >= bound, "retried for {waited:?}");
+    assert!(waited < bound + Duration::from_secs(5), "bounded: {waited:?}");
+    assert!(
+        err.chain()
+            .filter_map(|c| c.downcast_ref::<io::Error>())
+            .any(|e| e.kind() == io::ErrorKind::WouldBlock),
+        "{err:#}"
+    );
+    assert!(
+        meta_path(&v, id).exists() && e3_path(&v, id).exists(),
+        "nothing deleted"
+    );
+    // Once the lock is free, root's delete proceeds.
+    let _euid = EuidOverride::set(0);
+    v.delete(id).unwrap();
+    assert!(!meta_path(&v, id).exists());
+}
+
+#[test]
+fn stats_counts_uninspectable_entry_as_damaged() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    write_v1_entry(&v, b"inert", 2);
+    let odd = write_v1_entry(&v, b"inert odd", 2);
+    // Inspecting `odd` fails with an error other than "not found".
+    INSPECT_FAILS_FOR.with(|c| c.set(Some(odd)));
+    let stats = v.stats();
+    INSPECT_FAILS_FOR.with(|c| c.set(None));
+    let stats = stats.unwrap();
+    assert_eq!(stats.count, 2);
+    assert_eq!((stats.legacy_entries, stats.damaged_entries), (1, 1), "{stats:?}");
 }

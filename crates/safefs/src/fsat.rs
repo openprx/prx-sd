@@ -1350,6 +1350,19 @@ pub fn lock_dir_exclusive(dir: &Dir) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
+/// [`lock_dir_exclusive`] without waiting: an error of kind
+/// [`io::ErrorKind::WouldBlock`] when another descriptor holds the lock.
+pub fn try_lock_dir_exclusive(dir: &Dir) -> io::Result<File> {
+    let fd = rustix::fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::fs::flock(&fd, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    Ok(File::from(fd))
+}
+
 /// Whether an error of [`lock_dir_exclusive`] means that the file system
 /// offers no usable lock (as opposed to any other failure).
 pub fn lock_unavailable(err: &io::Error) -> bool {
