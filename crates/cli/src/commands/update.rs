@@ -131,6 +131,11 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
     } else {
         run_github_update(check_only, force, work).await
     };
+    // And again after the install, also a partial one: the archive's modes
+    // (GitHub's are 0664) must not reach the loader (audit MF-1).
+    if !check_only {
+        super::install_modes::repair(work);
+    }
     if result.is_ok() && !check_only {
         refresh_yara_summary(work, &trust);
     }
@@ -153,7 +158,7 @@ async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Re
 
     // 1. Fetch latest commit from GitHub API.
     let commits: Vec<GitHubCommit> = client
-        .get(GITHUB_API_COMMITS)
+        .get(github_url(GITHUB_API_COMMITS))
         .send()
         .await
         .context("failed to reach GitHub API")?
@@ -208,7 +213,7 @@ async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Re
     pb.enable_steady_tick(std::time::Duration::from_millis(100));
 
     let response = client
-        .get(TARBALL_URL)
+        .get(github_url(TARBALL_URL))
         .send()
         .await
         .context("failed to download signatures tarball")?
@@ -533,10 +538,147 @@ fn write_local_version(data_dir: &Path, version: u64) -> Result<()> {
     Ok(())
 }
 
+/// `url` (a GitHub URL above).
+#[cfg(not(test))]
+const fn github_url(url: &str) -> &str {
+    url
+}
+
+/// Unit tests serve GitHub from a local server: `url` with its scheme and
+/// host replaced by [`TEST_GITHUB_ORIGIN`], when a test set it.
+#[cfg(test)]
+fn github_url(url: &str) -> String {
+    TEST_GITHUB_ORIGIN.get().map_or_else(
+        || url.to_string(),
+        |origin| {
+            let path = url.splitn(4, '/').nth(3).unwrap_or_default();
+            format!("{origin}/{path}")
+        },
+    )
+}
+
+/// Origin (`http://127.0.0.1:port`) of the local server that stands in for
+/// GitHub in unit tests.
+#[cfg(test)]
+static TEST_GITHUB_ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A tarball laid out like GitHub's, every entry with GitHub's modes
+    /// (files 0664, directories 0775).
+    #[cfg(unix)]
+    fn github_like_tarball() -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        let mut dir = |path: &str| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o775);
+            header.set_size(0);
+            header.set_cksum();
+            builder.append_data(&mut header, path, std::io::empty()).unwrap();
+        };
+        for path in [
+            "prx-sd-signatures-main/",
+            "prx-sd-signatures-main/yara/",
+            "prx-sd-signatures-main/yara/feed/",
+            "prx-sd-signatures-main/ioc/",
+        ] {
+            dir(path);
+        }
+        for (path, body) in [
+            (
+                "prx-sd-signatures-main/yara/feed/one.yar",
+                "rule Tar_One { strings: $m = \"TAR_ONE\" condition: $m }",
+            ),
+            (
+                "prx-sd-signatures-main/yara/feed/two.yar",
+                "rule Tar_Two { strings: $m = \"TAR_TWO\" condition: $m }",
+            ),
+            (
+                "prx-sd-signatures-main/yara/top.yar",
+                "rule Tar_Top { strings: $m = \"TAR_TOP\" condition: $m }",
+            ),
+            ("prx-sd-signatures-main/ioc/ips.txt", "192.0.2.1\n"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o664);
+            header.set_size(u64::try_from(body.len()).unwrap());
+            header.set_cksum();
+            builder.append_data(&mut header, path, body.as_bytes()).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// Serve `count` requests from `listener`: the commit list for the API
+    /// path, the tarball for anything else.
+    #[cfg(unix)]
+    fn serve_github(listener: std::net::TcpListener, tarball: Vec<u8>, count: usize) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead as _, Write as _};
+        std::thread::spawn(move || {
+            let commits = br#"[{"sha":"0123456789abcdef0123456789abcdef01234567","commit":{"committer":{"date":"2026-12-07T00:00:00Z"},"message":"sync"}}]"#;
+            for stream in listener.incoming().take(count) {
+                let mut stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let (kind, body): (&str, &[u8]) = if request.contains("/repos/") {
+                    ("application/json", commits)
+                } else {
+                    ("application/gzip", &tarball)
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        })
+    }
+
+    /// Audit MF-1: the first update of a fresh data directory, from a
+    /// tarball with GitHub's 0664/0775 modes, leaves every rule file
+    /// loadable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_update_from_a_0664_tarball_loads_every_rule_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        TEST_GITHUB_ORIGIN
+            .set(format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
+        let server = serve_github(listener, github_like_tarball(), 2);
+        let dir = tempfile::tempdir().unwrap();
+        run(false, false, None, dir.path()).await.unwrap();
+        server.join().unwrap();
+        let mode = |rel: &str| std::fs::metadata(dir.path().join(rel)).unwrap().permissions().mode() & 0o022;
+        for rel in [
+            "yara",
+            "yara/feed",
+            "yara/feed/one.yar",
+            "yara/feed/two.yar",
+            "yara/top.yar",
+            "ioc/ips.txt",
+        ] {
+            assert_eq!(mode(rel), 0, "{rel} writable by group or others");
+        }
+        let written = summary::read_summary(dir.path()).unwrap();
+        assert_eq!(written.report.failed_count, 0, "{:?}", written.report.failed_files);
+        assert_eq!(
+            written.report.compiled_files,
+            u64::try_from(EMBEDDED_RULE_FILES.len()).unwrap() + 3
+        );
+    }
 
     #[test]
     fn update_writes_summary() {

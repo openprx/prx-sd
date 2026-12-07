@@ -13,8 +13,6 @@ pub mod clamav;
 pub mod database;
 pub mod embedded;
 pub mod formats;
-#[cfg(unix)]
-pub mod group_db;
 pub mod hash;
 pub mod rule_digest;
 pub mod rule_walk;

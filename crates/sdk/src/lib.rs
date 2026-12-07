@@ -21,6 +21,7 @@ mod scan;
 mod service_link;
 mod settings;
 mod status;
+mod test_pause;
 mod update;
 
 use std::path::PathBuf;
@@ -51,6 +52,7 @@ pub use status::{
     FailedRuleFileInfo, HealthWarning, MAX_FAILED_RULE_FILES_INFO, Platform, ServiceProof, ServiceProofFailure,
     ServiceState, ServiceStatus, SignatureDbInfo, SystemService, Verdict, YaraRulesInfo, yara_rules_info,
 };
+pub use test_pause::pause_point;
 pub use update::{InstallStage, SignatureSource, UpdateEvent, UpdateJob, UpdateLimits, UpdateOutcome, UpdateRequest};
 
 /// Options for [`Sdk::open`]; build with [`SdkOptions::new`], or field by

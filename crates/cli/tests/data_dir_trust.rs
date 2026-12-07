@@ -248,3 +248,73 @@ fn update_repairs_installed_modes_before_the_network() {
     assert_eq!(mode("yara/feed/r.yar"), 0o644);
     assert_eq!(mode("yara/feed"), 0o755);
 }
+
+/// Run `sd --data-dir <link> <args>` with `link` pointing at `a`, and point
+/// the link at `b` once the command has made its trust decision (the
+/// pause point of test builds). Returns the command's output.
+fn run_while_the_link_moves(link: &Path, a: &Path, b: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+    let scratch = tempfile::tempdir().unwrap();
+    let fifo = scratch.path().join("pause");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _ = fs::remove_file(link);
+    std::os::unix::fs::symlink(a, link).unwrap();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("sd"))
+        .env("HOME", home)
+        .env("PRX_SD_TEST_PAUSE_AFTER_DATA_DIR_DECISION", &fifo)
+        .arg("--data-dir")
+        .arg(link)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Opening the FIFO for writing returns once sd opened it for reading,
+    // that is, once it is past the decision.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fs::OpenOptions::new().write(true).open(fifo).unwrap());
+    });
+    let Ok(writer) = rx.recv_timeout(std::time::Duration::from_secs(60)) else {
+        // Never reached the pause point: the caller sees the failed output.
+        let _ = child.kill();
+        return child.wait_with_output().unwrap();
+    };
+    fs::remove_file(link).unwrap();
+    std::os::unix::fs::symlink(b, link).unwrap();
+    drop(writer);
+    child.wait_with_output().unwrap()
+}
+
+/// Audit FU-3: a writing command writes into the directory it judged, not
+/// through the path as given, even when that path is moved after the
+/// decision.
+#[test]
+fn writing_commands_write_into_the_judged_directory_when_the_link_moves() {
+    let base = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let inputs = inputs();
+    let link = base.path().join("dd");
+    for (args, written) in [
+        (vec!["import", inputs.blocklist.to_str().unwrap()], "signatures"),
+        (vec!["import-clamav", inputs.hdb.to_str().unwrap()], "signatures"),
+        (vec!["config", "set", "scan.threads", "8"], "config.json"),
+        (
+            vec!["policy", "set", "kill_processes", "false"],
+            "remediation_policy.json",
+        ),
+    ] {
+        let a = tempfile::tempdir_in(base.path()).unwrap();
+        let b = tempfile::tempdir_in(base.path()).unwrap();
+        let untouched = tree(b.path());
+        let output = run_while_the_link_moves(&link, a.path(), b.path(), home.path(), &args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(a.path().join(written).exists(), "{args:?}: {:?}", tree(a.path()));
+        assert_eq!(tree(b.path()), untouched, "{args:?} wrote through the moved link");
+    }
+}

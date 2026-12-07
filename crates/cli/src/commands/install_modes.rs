@@ -19,8 +19,9 @@ pub const INSTALLED_TREES: [&str; 2] = ["yara", "ioc"];
 /// On Unix the trees are walked with directory descriptors: every entry is
 /// opened relative to its parent without following a link, its mode comes
 /// from `fstat` of that descriptor and is changed with `fchmod` on it, so a
-/// link is never followed and never changed. Failures are logged and the
-/// repair goes on.
+/// link is never followed and never changed. Only entries owned by the
+/// effective user are changed, and a directory owned by anyone else is not
+/// entered. Failures are logged and the repair goes on.
 #[cfg(unix)]
 pub fn repair(data_dir: &Path) -> u64 {
     use prx_sd_safefs::fsat;
@@ -92,6 +93,11 @@ fn repair_dir(dir: &prx_sd_safefs::fsat::Dir, rel: &Path, depth: usize, euid: u3
     use prx_sd_safefs::fsat::{self, EntryKind};
 
     let mut changed = 0;
+    // Only what this user owns is changed, and a directory owned by anyone
+    // else is not entered: the loader does not read it either (audit FU-4).
+    if dir.uid() != euid {
+        return 0;
+    }
     if dir.mode() & 0o022 != 0 {
         // `fchmod` on the held descriptor, through a duplicate of it.
         match dir.as_fd().try_clone_to_owned() {
@@ -115,7 +121,9 @@ fn repair_dir(dir: &prx_sd_safefs::fsat::Dir, rel: &Path, depth: usize, euid: u3
             },
             Ok(EntryKind::RegularFile) => match fsat::open_file_nofollow(dir, name) {
                 Ok(file) => match file.metadata() {
-                    Ok(meta) if meta.is_file() => changed += u64::from(strip_write(&file, meta.mode(), &at)),
+                    Ok(meta) if meta.is_file() && meta.uid() == euid => {
+                        changed += u64::from(strip_write(&file, meta.mode(), &at));
+                    }
                     Ok(_) => {}
                     Err(e) => tracing::warn!(entry = ?at, error = %e, "cannot inspect an installed file"),
                 },
@@ -196,5 +204,30 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("yara")).unwrap();
         assert_eq!(repair(dir.path()), 0);
         assert_eq!(mode(&outside.path().join("x.yar")), 0o666);
+    }
+
+    /// As root: entries another user owns are left alone (the premise needs
+    /// `chown`).
+    #[test]
+    fn repair_changes_only_what_the_effective_user_owns() {
+        if prx_sd_safefs::fsat::effective_uid() != 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dd = dir.path();
+        std::fs::create_dir_all(dd.join("yara/theirs")).unwrap();
+        for rel in ["yara/mine.yar", "yara/foreign.yar", "yara/theirs/inner.yar"] {
+            std::fs::write(dd.join(rel), "x").unwrap();
+            chmod(&dd.join(rel), 0o664);
+        }
+        chmod(&dd.join("yara/theirs"), 0o775);
+        for rel in ["yara/foreign.yar", "yara/theirs"] {
+            std::os::unix::fs::chown(dd.join(rel), Some(1000), None).unwrap();
+        }
+        assert_eq!(repair(dd), 1);
+        assert_eq!(mode(&dd.join("yara/mine.yar")), 0o644);
+        assert_eq!(mode(&dd.join("yara/foreign.yar")), 0o664);
+        assert_eq!(mode(&dd.join("yara/theirs")), 0o775);
+        assert_eq!(mode(&dd.join("yara/theirs/inner.yar")), 0o664, "not entered");
     }
 }

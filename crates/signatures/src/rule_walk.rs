@@ -45,17 +45,10 @@ pub enum RuleFileRefusal {
         /// Size seen, in bytes.
         size: u64,
     },
-    /// Writable by others.
+    /// Writable by group or others.
     WritableByOthers {
         /// Permission bits.
         mode: u32,
-    },
-    /// Writable by a group that is not the owner's private group.
-    WritableByGroup {
-        /// Permission bits.
-        mode: u32,
-        /// Group of the file.
-        gid: u32,
     },
     /// Owned by neither root nor the owner of its directory.
     ForeignOwner {
@@ -72,22 +65,53 @@ impl std::fmt::Display for RuleFileRefusal {
                 "not loaded: {size} bytes, larger than the {} MiB limit for a rule file",
                 MAX_RULE_FILE_BYTES / (1024 * 1024)
             ),
-            Self::WritableByOthers { mode } => write!(
-                f,
-                "not loaded: writable by others (mode {:04o}); remove that write permission",
-                mode & 0o7777
-            ),
-            Self::WritableByGroup { mode, gid } => write!(
-                f,
-                "not loaded: writable by group {gid}, which is not the private group of the file's owner (mode \
-                 {:04o}); remove that write permission",
-                mode & 0o7777
-            ),
+            Self::WritableByOthers { mode } => {
+                let who = match (mode & 0o020 != 0, mode & 0o002 != 0) {
+                    (true, true) => "group- and world-writable",
+                    (true, false) => "group-writable",
+                    (false, _) => "world-writable",
+                };
+                write!(f, "not loaded: {who} (mode {:04o})", mode & 0o7777)
+            }
             Self::ForeignOwner { uid } => write!(
                 f,
-                "not loaded: owned by uid {uid}, which is neither root nor the owner of its directory"
+                "not loaded: owned by uid {uid}, which is neither root nor the owner of its directory; replace it \
+                 with a copy owned by the directory's owner"
             ),
         }
+    }
+}
+
+impl RuleFileRefusal {
+    /// The command that removes the cause, for the file at `path`: `chmod`
+    /// for a file another user can write; `None` for the other causes. The
+    /// path has control and bidirectional characters replaced and is quoted
+    /// for a POSIX shell when it needs to be.
+    pub fn remedy(&self, path: &Path) -> Option<String> {
+        let Self::WritableByOthers { mode } = self else {
+            return None;
+        };
+        let bits = match (mode & 0o020 != 0, mode & 0o002 != 0) {
+            (true, true) => "go-w",
+            (true, false) => "g-w",
+            (false, _) => "o-w",
+        };
+        let shown = crate::summary::display_text(&path.to_string_lossy());
+        Some(format!("chmod {bits} {}", shell_word(&shown)))
+    }
+}
+
+/// `word` as one word for a POSIX shell: unchanged when it has only
+/// characters that need no quoting, otherwise in single quotes.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ',' | ':' | '@' | '%'));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
@@ -99,28 +123,17 @@ pub fn refusal(err: &io::Error) -> Option<&RuleFileRefusal> {
     err.get_ref().and_then(|inner| inner.downcast_ref())
 }
 
-/// Why a rule file with owner `uid`, group `gid` and mode `mode`, in a
-/// directory owned by `dir_uid`, may not be read (P008 batch 2b audit F4);
-/// `None` when it may.
+/// Why a rule file with owner `uid` and mode `mode`, in a directory owned
+/// by `dir_uid`, may not be read (P008 batch 2b audit F4); `None` when it
+/// may.
 ///
 /// The rule of a trusted directory, applied to the file itself: owned by
-/// root or by the directory's owner, not writable by others, and writable
-/// by its group only when that group is the owner's private group
-/// ([`crate::group_db::is_private_group`], asked of `groups` only then).
-#[cfg(unix)]
-pub fn file_refusal(
-    uid: u32,
-    gid: u32,
-    mode: u32,
-    dir_uid: u32,
-    groups: &dyn crate::group_db::GroupDb,
-) -> Option<RuleFileRefusal> {
-    if mode & 0o002 != 0 {
+/// root or by the directory's owner, and not writable by group or others.
+pub const fn file_refusal(uid: u32, mode: u32, dir_uid: u32) -> Option<RuleFileRefusal> {
+    if mode & 0o022 != 0 {
         Some(RuleFileRefusal::WritableByOthers { mode })
     } else if uid != 0 && uid != dir_uid {
         Some(RuleFileRefusal::ForeignOwner { uid })
-    } else if mode & 0o020 != 0 && !crate::group_db::is_private_group(groups, uid, gid) {
-        Some(RuleFileRefusal::WritableByGroup { mode, gid })
     } else {
         None
     }
@@ -194,25 +207,6 @@ pub struct WalkSkips {
     pub untrusted_dirs: u64,
 }
 
-/// State that the file checks of one rule load share: on Unix, the answers
-/// of the user and group databases, which are read at most once per load
-/// ([`crate::group_db::LoadGroups`]).
-#[derive(Debug, Default)]
-pub struct LoadChecks {
-    #[cfg(unix)]
-    groups: crate::group_db::LoadGroups,
-}
-
-impl LoadChecks {
-    /// Checks that take their group answers from `source`.
-    #[cfg(unix)]
-    pub fn with_groups(source: Box<dyn crate::group_db::GroupSource + Send + Sync>) -> Self {
-        Self {
-            groups: crate::group_db::LoadGroups::new(source),
-        }
-    }
-}
-
 /// Whether `name` has a rule file extension.
 fn has_rule_extension(name: &OsStr) -> bool {
     Path::new(name)
@@ -257,8 +251,8 @@ mod imp {
     use std::os::unix::fs::MetadataExt as _;
 
     use super::{
-        FileIdentity, LoadChecks, MAX_DEPTH, OsStr, Path, PathBuf, WalkSkips, file_refusal, has_rule_extension, io,
-        not_regular, read_whole,
+        FileIdentity, MAX_DEPTH, OsStr, Path, PathBuf, WalkSkips, file_refusal, has_rule_extension, io, not_regular,
+        read_whole,
     };
 
     /// A rule file found by the walk; opened only on request.
@@ -288,20 +282,12 @@ mod imp {
 
         /// The content and the identity, from one descriptor. A file that
         /// another user can change (owned by neither root nor the owner of
-        /// its directory, writable by others, or writable by a group that is
-        /// not its owner's private group) or that is larger
+        /// its directory, or writable by group or others) or that is larger
         /// than [`super::MAX_RULE_FILE_BYTES`] is refused with a
-        /// [`super::RuleFileRefusal`], from `fstat` of that descriptor. The
-        /// group answers come from `checks`, shared by the whole load.
-        pub fn read(&self, checks: &LoadChecks) -> io::Result<(Vec<u8>, FileIdentity)> {
+        /// [`super::RuleFileRefusal`], from `fstat` of that descriptor.
+        pub fn read(&self) -> io::Result<(Vec<u8>, FileIdentity)> {
             let (file, metadata) = self.open()?;
-            if let Some(refused) = file_refusal(
-                metadata.uid(),
-                metadata.gid(),
-                metadata.mode(),
-                self.dir.uid(),
-                &checks.groups,
-            ) {
+            if let Some(refused) = file_refusal(metadata.uid(), metadata.mode(), self.dir.uid()) {
                 return Err(io::Error::other(refused));
             }
             let identity = FileIdentity::of(&metadata);
@@ -443,9 +429,7 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use super::{
-        FileIdentity, LoadChecks, MAX_DEPTH, Path, PathBuf, WalkSkips, has_rule_extension, io, not_regular, read_whole,
-    };
+    use super::{FileIdentity, MAX_DEPTH, Path, PathBuf, WalkSkips, has_rule_extension, io, not_regular, read_whole};
 
     /// A rule file found by the walk; opened only on request.
     pub struct RuleFile<'a> {
@@ -474,7 +458,7 @@ mod imp {
         }
 
         /// The content and the identity, from one handle.
-        pub fn read(&self, _checks: &LoadChecks) -> io::Result<(Vec<u8>, FileIdentity)> {
+        pub fn read(&self) -> io::Result<(Vec<u8>, FileIdentity)> {
             let (file, identity) = self.open()?;
             Ok((read_whole(&file, identity)?, identity))
         }
@@ -622,7 +606,7 @@ mod tests {
         let mut got = None;
         let mut skips = WalkSkips::default();
         walk(dir.path(), &mut skips, &mut |_, file| {
-            got = Some((file.read(&LoadChecks::default()).unwrap(), file.identity().unwrap()));
+            got = Some((file.read().unwrap(), file.identity().unwrap()));
         })
         .unwrap();
         let ((bytes, identity), again) = got.unwrap();

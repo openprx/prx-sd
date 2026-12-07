@@ -251,7 +251,12 @@ pub fn writable_data_dir<'a>(trust: &'a DataDirTrust, command: &str) -> Result<&
 /// untrusted data directory (design 5.5).
 pub fn require_writable_data_dir<'a>(trust: &'a DataDirTrust, command: &str) -> &'a Path {
     match writable_data_dir(trust, command) {
-        Ok(dir) => dir,
+        Ok(dir) => {
+            // Test builds only: lets a test move the data directory link
+            // after this decision (audit FU-3).
+            prx_sd_sdk::pause_point("AFTER_DATA_DIR_DECISION");
+            dir
+        }
         Err(message) => {
             eprintln!("Error: {message}");
             std::process::exit(2);
@@ -338,7 +343,24 @@ fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String>
 
 /// Read `name` in `dir`, a directory another user can change (see
 /// [`read_data_dir_file`]): a link at the name is not followed.
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`: open a link or junction itself,
+    /// never its target.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // The check is made on the handle that is read (audit FU-5).
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir.join(name))?;
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(std::io::Error::other("a symbolic link; not followed"));
+    }
+    read_capped_regular(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_untrusted(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<String> {
     let path = dir.join(name);
     if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
