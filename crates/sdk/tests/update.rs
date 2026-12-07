@@ -612,6 +612,32 @@ async fn valid_tarball_installs_yara_ioc_imports_hashes_and_writes_commit_last()
     assert_eq!(server.hits("/tarball.tar.gz"), 1);
 }
 
+/// Audit MF-1: a status read on a database that nothing in this process
+/// holds open (as at a TUI start), then an update install in the same
+/// process: the read closes its read-only environment, so the install's
+/// read-write open (the hashes stage) neither waits for it nor fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_read_then_update_install_in_one_process() {
+    let server = valid_server().await;
+    let (_tmp, sdk, data) = fixture(&server, None);
+    let db = SignatureDatabase::open(&data.join("signatures")).unwrap();
+    db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(b"inert"), "Test.Inert".into())])
+        .unwrap();
+    assert!(db.close(), "the fixture's database did not close");
+    let info = sdk.engine_info().await.unwrap();
+    assert_eq!(info.signature_db.map(|d| d.sha256_count), Some(1));
+
+    // With the read-only handle left open, the hashes stage waits 5 s for
+    // it and then fails the install.
+    let (_events, result) = run(&sdk, install_req()).await;
+    match result {
+        Ok(UpdateOutcome::Updated { hashes_imported, .. }) => assert_eq!(hashes_imported, 1),
+        other => panic!("the install failed after a status read: {other:?}"),
+    }
+    let info = sdk.engine_info().await.unwrap();
+    assert_eq!(info.signature_db.map(|d| d.sha256_count), Some(2));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_sha_is_not_written_when_a_later_stage_fails() {
     let server = Server::start().await;

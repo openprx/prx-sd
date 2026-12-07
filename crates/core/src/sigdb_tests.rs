@@ -594,4 +594,36 @@ mod on_disk {
             .unwrap();
         assert_eq!(stats.hash_count, 1);
     }
+
+    /// Audit MF-1: the read-only statistics close their environment, so the
+    /// gate's read-write open right after them in the same process (an
+    /// engine build, an update install) opens at once.
+    #[test]
+    fn status_read_then_gate_open_in_one_process() {
+        let Some(dir) = trusted_tempdir_for("status_read_then_gate_open_in_one_process") else {
+            return;
+        };
+        let trust = DataDirTrust::assess(dir.path());
+        let sig = dir.path().join("signatures");
+        std::fs::create_dir(&sig).unwrap();
+        std::fs::set_permissions(&sig, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = SignatureDatabase::open(&sig).unwrap();
+        db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(b"x"), "Sig.X".into())])
+            .unwrap();
+        assert!(db.close(), "the fixture's database did not close");
+        match read_signature_stats(&trust).unwrap() {
+            SignatureStatsRead::Read(Some(stats)) => assert_eq!(stats.hash_count, 1),
+            other => panic!("{other:?}"),
+        }
+        let started = std::time::Instant::now();
+        let opened = open_signature_db(&trust).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the gate's open waited for the read-only handle"
+        );
+        match opened {
+            SignatureDbOpen::Opened(db) => assert_eq!(db.get_stats().unwrap().hash_count, 1),
+            other => panic!("{other:?}"),
+        }
+    }
 }

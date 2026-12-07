@@ -19,16 +19,67 @@
 #   naming convention cannot hide production code from this script.
 # - A `#[path = ..]` attribute may name only a file in the same directory.
 # - An exemption line for a file that does not exist fails too.
+# - Batch 1e-4 adds two single files whose modules carry the deny, the SDK
+#   settings and the TUI preferences; a missing one fails.
+#
+# `--self-test` proves the check catches a silencing attribute in each of
+# the single files: it copies the checked sources and the exemption list
+# into a temporary tree, expects a clean run there, then adds
+# `#[allow(clippy::disallowed_methods)]` to a function in each single file
+# in turn and expects the run to fail. CI runs both modes.
 #
 # Bash 3.2 compatible (macOS).
 set -euo pipefail
 export LC_ALL=C
 
-cd "$(dirname "$0")/../.."
+script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+# CHECK_ALLOWS_ROOT: the tree to check (the self-test's copy); the
+# repository root by default.
+cd "${CHECK_ALLOWS_ROOT:-$(dirname "$0")/../..}"
 
 dirs=(crates/safefs/src crates/quarantine/src)
+single_files=(crates/sdk/src/settings.rs crates/tui/src/prefs.rs)
 list=tools/path-call-check/exemptions.txt
 status=0
+
+if [ "${1:-}" = "--self-test" ]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    for d in "${dirs[@]}"; do
+        mkdir -p "$tmp/$d"
+        cp -R "$d/." "$tmp/$d/"
+    done
+    for f in "${single_files[@]}" "$list"; do
+        mkdir -p "$tmp/$(dirname "$f")"
+        cp "$f" "$tmp/$f"
+    done
+    if ! CHECK_ALLOWS_ROOT="$tmp" bash "$script" > "$tmp/baseline.log" 2>&1; then
+        cat "$tmp/baseline.log"
+        echo "check-allows self-test: the unchanged copy did not pass"
+        exit 1
+    fi
+    for f in "${single_files[@]}"; do
+        cp "$f" "$tmp/$f"
+        printf '\n#[allow(clippy::disallowed_methods)]\nfn check_allows_self_test_probe() {}\n' >> "$tmp/$f"
+        if CHECK_ALLOWS_ROOT="$tmp" bash "$script" > "$tmp/probe.log" 2>&1 \
+            || ! grep -q "check-allows: $f names a silencing lint attribute" "$tmp/probe.log"; then
+            cat "$tmp/probe.log"
+            echo "check-allows self-test: an allow added to $f was not caught"
+            exit 1
+        fi
+        cp "$f" "$tmp/$f"
+        echo "check-allows self-test: an allow in $f is caught"
+    done
+    echo "check-allows self-test: ok"
+    exit 0
+fi
+
+for f in "${single_files[@]}"; do
+    if [ ! -f "$f" ]; then
+        echo "check-allows: checked file missing: $f"
+        status=1
+    fi
+done
 
 expected() {
     awk -F'\t' -v f="$1" '!/^#/ && NF >= 2 && $1 == f { print $2; found = 1; exit } END { if (!found) print 0 }' "$list"
@@ -41,7 +92,7 @@ count() {
         | wc -l | tr -d ' '
 }
 
-files=$(find "${dirs[@]}" -name '*.rs' ! -name '*_tests.rs' | sort)
+files=$({ find "${dirs[@]}" -name '*.rs' ! -name '*_tests.rs'; for f in "${single_files[@]}"; do if [ -f "$f" ]; then echo "$f"; fi; done; } | sort)
 
 for f in $files; do
     have=$(count "$f")

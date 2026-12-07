@@ -547,9 +547,9 @@ impl SdkError {
             OpError::Denied(Denied::Changed { path } | Denied::FileChanged { path }) => {
                 refused(Refusal::TargetChanged, &path)
             }
-            OpError::Denied(Denied::TooLarge { max, .. }) => Self::Corrupt {
+            OpError::Denied(Denied::TooLarge { len, max, .. }) => Self::Corrupt {
                 what,
-                detail: format!("larger than {max} bytes"),
+                detail: format!("larger than {max} bytes ({len} bytes); not read"),
             },
             OpError::Denied(denied) => Self::invalid("path", denied.to_string()),
             OpError::NotFound { path } => Self::io(

@@ -764,6 +764,40 @@ mod tests {
         assert!(rebuilt.signature_db().is_some());
     }
 
+    /// Audit MF-1: with a database on disk and nothing of it open in this
+    /// process (as at a TUI start), a status read opens it read-only and
+    /// closes it again, so the engine build right after opens it read-write
+    /// at once (heed would otherwise refuse the second open, and the build
+    /// would wait for a handle that never closes and fail). The status read
+    /// after the build uses the engine's handle.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // test fixture: builds the database directly
+    async fn status_read_then_engine_build_in_one_process() {
+        let (_tmp, sdk) = sdk();
+        let sig = sdk.inner.paths.signatures.as_path().to_path_buf();
+        let db = prx_sd_signatures::SignatureDatabase::open(&sig).unwrap();
+        db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(b"inert"), "Test.Inert".into())])
+            .unwrap();
+        assert!(db.close(), "the fixture's database did not close");
+        let reads = || sdk.inner.test_hooks.read_only_reads.load(Ordering::SeqCst);
+
+        let dash = sdk.dashboard().await.unwrap();
+        if dash.engine.hash_db != HashDbState::Used {
+            // The temporary directory is not trusted on this host.
+            return;
+        }
+        assert_eq!(dash.engine.signature_db.map(|d| d.sha256_count), Some(1));
+        assert_eq!(reads(), 1);
+        let engine = tokio::time::timeout(Duration::from_secs(3), sdk.engine())
+            .await
+            .expect("the engine build waited for the read-only handle")
+            .unwrap();
+        assert_eq!(engine.signature_db().unwrap().get_stats().unwrap().hash_count, 1);
+        let info = sdk.engine_info().await.unwrap();
+        assert_eq!(info.signature_db.map(|d| d.sha256_count), Some(1));
+        assert_eq!(reads(), 1, "the status read after the build opened the database again");
+    }
+
     #[tokio::test]
     async fn progress_loop_sends_nothing_until_a_counter_moves() {
         let counters = Arc::new(Counters::default());

@@ -570,8 +570,9 @@ struct EngineProbe {
 /// - otherwise the read-only gate, `prx_sd_core::read_signature_stats` (the
 ///   trust decision, the re-check of the judged directory and the entry
 ///   check of P008 design 16.4, then an `MDB_RDONLY` open that creates no
-///   file and is closed before the caller releases the cache lock). `None`
-///   without `signatures/`, `data.mdb` or `lock.mdb`.
+///   file and that `read_stats_read_only` closes, through heed's
+///   `prepare_for_closing`, before the caller releases the cache lock).
+///   `None` without `signatures/`, `data.mdb` or `lock.mdb`.
 fn signature_db_info(
     sdk: &Sdk,
     trust: &DataDirTrust,

@@ -837,4 +837,68 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
     }
+
+    /// Audit F-5: a refused `config.json` says which file and why, for the
+    /// engine build (`load_scan_config`) as for a save: a symbolic link and
+    /// a directory are refusals naming its path, a file over 1 MiB is
+    /// corrupt with the limit and its size.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn config_refusals_name_the_file_and_the_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().canonicalize().unwrap().join("data");
+        fs::create_dir(&data_dir).unwrap();
+        let file = data_dir.join("config.json");
+        let sdk = Sdk::open(crate::SdkOptions::new(data_dir.clone())).unwrap();
+        let save = || {
+            sdk.save_settings(SettingsPatch {
+                scan_archives: Some(false),
+                ..SettingsPatch::default()
+            })
+        };
+        let names_file = |e: &SdkError| {
+            let text = e.to_string();
+            assert!(text.contains("config.json"), "{text}");
+        };
+
+        std::os::unix::fs::symlink(data_dir.join("elsewhere.json"), &file).unwrap();
+        for err in [
+            save().await.unwrap_err(),
+            load_scan_config(&data_dir, &file).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, SdkError::Refused { reason: crate::Refusal::Symlink, path: Some(p), .. } if p.as_path() == file),
+                "{err:?}"
+            );
+            names_file(&err);
+        }
+        fs::remove_file(&file).unwrap();
+
+        fs::create_dir(&file).unwrap();
+        let err = save().await.unwrap_err();
+        assert!(
+            matches!(&err, SdkError::Refused { reason: crate::Refusal::NotARegularFile, path: Some(p), .. } if p.as_path() == file),
+            "{err:?}"
+        );
+        names_file(&err);
+        fs::remove_dir(&file).unwrap();
+
+        fs::File::create(&file).unwrap().set_len(CONFIG_MAX + 1).unwrap();
+        for err in [
+            save().await.unwrap_err(),
+            load_scan_config(&data_dir, &file).unwrap_err(),
+        ] {
+            match &err {
+                SdkError::Corrupt { what, detail } => {
+                    assert_eq!(*what, "config.json");
+                    assert!(detail.contains(&format!("larger than {CONFIG_MAX} bytes")), "{detail}");
+                    assert!(detail.contains(&format!("{} bytes", CONFIG_MAX + 1)), "{detail}");
+                }
+                other => panic!("{other:?}"),
+            }
+            names_file(&err);
+        }
+        // Nothing was written in any case.
+        assert_eq!(fs::metadata(&file).unwrap().len(), CONFIG_MAX + 1);
+    }
 }

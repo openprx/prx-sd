@@ -43,9 +43,9 @@ const META_KEY_LAST_UPDATE: &str = "last_update";
 const MAP_SIZE: usize = 1024 * 1024 * 1024;
 /// Named databases an environment may hold.
 const MAX_DBS: u32 = 10;
-/// How long [`SignatureDatabase::open`] waits for a read-only environment
-/// of the same directory, opened by [`read_stats_read_only`] in this
-/// process, to close.
+/// How long [`read_stats_read_only`] waits for its read-only environment
+/// to close, and [`SignatureDatabase::open`] for a read-only environment of
+/// the same directory in this process to close.
 const READ_ONLY_CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// The options of the read-write environment [`SignatureDatabase::open`]
@@ -131,17 +131,24 @@ fn regular_file_present(dir: &Path, name: &str) -> Result<bool> {
 /// `O_CREAT` even read-only, so a missing lock file must not reach it.
 /// Otherwise the environment is opened with `MDB_RDONLY` (`data.mdb` is
 /// opened read-only; readers never block on a writer) and the named
-/// databases are opened in a read transaction; a missing one counts 0. When
-/// this process already holds an environment of the same directory (the
-/// read-write one of a cached engine), that environment is read instead of
-/// opening another (heed refuses a second open with other flags).
+/// databases are opened in a read transaction; a missing one counts 0.
+///
+/// heed keeps every environment it opens in a process-wide registry, and so
+/// open, until `Env::prepare_for_closing` (heed 0.20.5): dropping the handle
+/// closes nothing. The read-only environment this call opens is therefore
+/// handed to `prepare_for_closing` after the read, and the call waits (at
+/// most [`READ_ONLY_CLOSE_WAIT`]) for LMDB to close it, so it is gone
+/// before the caller releases the SDK's engine-cache lock (design 6, audit
+/// MF-1). When this process already holds an environment of the same
+/// directory with other options (the read-write one of an engine, or of an
+/// update install), that environment is read instead (heed refuses a second
+/// open with other flags) and is left open: it is not this call's.
 ///
 /// Shipped binaries call this only through `prx_sd_core`'s gate
 /// (`read_signature_stats`), which applies the trust decision and the entry
-/// check of P008 design 16.4 first; the read-only environment must not
-/// overlap a read-write open of the same directory in this process, which
-/// the SDK's engine-cache lock ensures (an overlapping
-/// [`SignatureDatabase::open`] waits for it to close).
+/// check of P008 design 16.4 first. A read-write open that overlaps this
+/// call in the same process waits for the read-only environment to close
+/// ([`SignatureDatabase::open`]).
 // The read-only LMDB primitive; shipped code reaches it only through
 // prx_sd_core::read_signature_stats, the gate's read-only twin.
 #[allow(clippy::disallowed_methods)]
@@ -149,31 +156,83 @@ pub fn read_stats_read_only(dir: &Path) -> Result<Option<DbStats>> {
     if !regular_file_present(dir, "data.mdb")? || !regular_file_present(dir, "lock.mdb")? {
         return Ok(None);
     }
-    // SAFETY: `open` is unsafe because LMDB maps the data file into memory
-    // and assumes no other opener uses an incompatible configuration. The
-    // environment is opened read-only (`MDB_RDONLY`), so this process never
-    // writes the map; a writer in another process coordinates through
-    // LMDB's lock file, which this open keeps (no `MDB_NOLOCK`). A second
-    // open in this process with other flags is refused by heed
-    // (`BadOpenOptions`) and handled below by reading the environment that
-    // is already open.
-    let env = match unsafe { read_only_options().open(dir) } {
-        Ok(env) => env,
-        Err(heed::Error::BadOpenOptions { env, .. }) => env,
+    let open = || {
+        // SAFETY: `open` is unsafe because LMDB maps the data file into
+        // memory and assumes no other opener uses an incompatible
+        // configuration. The environment is opened read-only (`MDB_RDONLY`),
+        // so this process never writes the map; a writer in another process
+        // coordinates through LMDB's lock file, which this open keeps (no
+        // `MDB_NOLOCK`). A second open in this process with other flags is
+        // refused by heed (`BadOpenOptions`) and handled below by reading
+        // the environment that is already open.
+        unsafe { read_only_options().open(dir) }
+    };
+    let opened = match open() {
+        // Another read-only environment of this directory is closing: wait
+        // for it, then open again.
+        Err(heed::Error::DatabaseClosing) => {
+            wait_until_closed(dir);
+            open()
+        }
+        other => other,
+    };
+    let (env, ours) = match opened {
+        Ok(env) => (env, true),
+        Err(heed::Error::BadOpenOptions { env, .. }) => (env, false),
         Err(e) => {
             return Err(anyhow::Error::new(e).context(format!("failed to open LMDB env at {}", dir.display())));
         }
     };
-    let rtxn = env.read_txn().context("failed to create LMDB read transaction")?;
-    let stats = stats_in(&env, &rtxn)?;
-    drop(rtxn);
-    Ok(Some(stats))
+    let stats = read_stats(&env);
+    if ours {
+        close_read_only(env);
+    }
+    stats.map(Some)
 }
 
-/// Open the read-write environment at `path`. When the read-only
-/// environment of [`read_stats_read_only`] is open for the same directory
-/// in this process, wait (at most [`READ_ONLY_CLOSE_WAIT`]) for it to close
-/// and try once more.
+/// The statistics of `env` in a read transaction that ends before the
+/// caller can close the environment.
+fn read_stats(env: &Env) -> Result<DbStats> {
+    let rtxn = env.read_txn().context("failed to create LMDB read transaction")?;
+    stats_in(env, &rtxn)
+}
+
+/// Take the read-only environment out of heed's registry and wait, at most
+/// [`READ_ONLY_CLOSE_WAIT`], for LMDB to close it. Another concurrent
+/// read-only read of the same directory may still hold a copy; it then
+/// closes with that copy, and only a warning is logged here.
+fn close_read_only(env: Env) {
+    let path = env.path().to_path_buf();
+    let closing = env.prepare_for_closing();
+    if !closing.wait_timeout(READ_ONLY_CLOSE_WAIT) {
+        tracing::warn!(path = %path.display(), "read-only signature database handle still in use; it closes with its last user");
+    }
+}
+
+/// Wait, at most [`READ_ONLY_CLOSE_WAIT`], until the environment of `dir`
+/// that heed is closing has closed; at once when there is none.
+fn wait_until_closed(dir: &Path) {
+    // heed's registry is keyed by the canonical path.
+    let Ok(canonical) = dir.canonicalize() else {
+        return;
+    };
+    if let Some(closing) = heed::env_closing_event(&canonical)
+        && !closing.wait_timeout(READ_ONLY_CLOSE_WAIT)
+    {
+        tracing::warn!(path = %canonical.display(), "signature database handle still closing");
+    }
+}
+
+/// Open the read-write environment at `path`. When a read-only environment
+/// of [`read_stats_read_only`] is open, or closing, for the same directory
+/// in this process, wait (at most [`READ_ONLY_CLOSE_WAIT`]) for that call to
+/// close it and try once more.
+///
+/// The read-write environment itself stays in heed's registry, and open,
+/// for the life of the process (heed 0.20.5; nothing calls
+/// `prepare_for_closing` on it): dropping a [`SignatureDatabase`] closes
+/// nothing, and a later open of the same directory with the same options
+/// gets the same environment back.
 // Part of the LMDB primitive SignatureDatabase::open; callers go through prx_sd_core's gate.
 #[allow(clippy::disallowed_methods)]
 fn open_read_write_env(path: &Path) -> Result<Env> {
@@ -187,8 +246,11 @@ fn open_read_write_env(path: &Path) -> Result<Env> {
         // alongside a writer), and 1 GB is well within limits.
         unsafe { read_write_options().open(path) }
     };
+    let context = || format!("failed to open LMDB env at {}", path.display());
     match open() {
         Err(heed::Error::BadOpenOptions { env, options }) if options == read_only_options() => {
+            // A read-only read is in flight; it closes its environment
+            // when it is done.
             let closing = heed::env_closing_event(env.path());
             drop(env);
             if let Some(closing) = closing
@@ -196,9 +258,13 @@ fn open_read_write_env(path: &Path) -> Result<Env> {
             {
                 anyhow::bail!("a read-only handle of {} stayed open", path.display());
             }
-            open().with_context(|| format!("failed to open LMDB env at {}", path.display()))
+            open().with_context(context)
         }
-        other => other.with_context(|| format!("failed to open LMDB env at {}", path.display())),
+        Err(heed::Error::DatabaseClosing) => {
+            wait_until_closed(path);
+            open().with_context(context)
+        }
+        other => other.with_context(context),
     }
 }
 
@@ -348,6 +414,17 @@ impl SignatureDatabase {
         Ok(())
     }
 
+    /// Close the database now: take its environment out of heed's
+    /// process-wide registry and wait, at most [`READ_ONLY_CLOSE_WAIT`], for
+    /// LMDB to close it. Dropping a `SignatureDatabase` closes nothing (heed
+    /// 0.20.5 keeps a registered environment open for the life of the
+    /// process). `false` when another handle of the same directory in this
+    /// process still holds the environment; it then closes with that
+    /// handle.
+    pub fn close(self) -> bool {
+        self.env.prepare_for_closing().wait_timeout(READ_ONLY_CLOSE_WAIT)
+    }
+
     /// Gather statistics about the database.
     #[instrument(skip_all)]
     pub fn get_stats(&self) -> Result<DbStats> {
@@ -479,7 +556,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // read_stats_read_only (P002 batch 1e-4, design 6)
+    // read_stats_read_only (P002 batch 1e-4, design 6; audit MF-1)
     // -----------------------------------------------------------------------
 
     fn listing(dir: &Path) -> Vec<String> {
@@ -489,6 +566,35 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// Whether heed still has an environment of `dir` registered (and so
+    /// open) in this process.
+    fn registered(dir: &Path) -> bool {
+        heed::env_closing_event(dir.canonicalize().unwrap()).is_some()
+    }
+
+    /// Close an environment for real: heed keeps every environment open
+    /// until `prepare_for_closing` (dropping the handle closes nothing).
+    fn close(env: Env) {
+        assert!(
+            env.prepare_for_closing().wait_timeout(Duration::from_secs(5)),
+            "environment did not close"
+        );
+    }
+
+    /// A database in `dir` holding `hashes`, closed again, so that nothing
+    /// of it is open in this process (as for a database an update in
+    /// another process wrote).
+    fn create_closed(dir: &Path, hashes: &[&[u8]]) {
+        let db = SignatureDatabase::open(dir).unwrap();
+        let entries: Vec<_> = hashes
+            .iter()
+            .map(|h| (crate::hash::sha256_hash(h), "Sig.Test".to_string()))
+            .collect();
+        db.import_hashes(&entries).unwrap();
+        assert!(db.close(), "environment did not close");
+        assert!(!registered(dir));
     }
 
     #[test]
@@ -507,6 +613,34 @@ mod tests {
         assert_eq!(listing(tmp.path()), vec!["data.mdb".to_string()]);
     }
 
+    /// Audit MF-1: the read-only environment of a status read is closed
+    /// before the call returns (heed's registry holds nothing for the
+    /// directory afterwards), so a read-write open right after it succeeds
+    /// at once instead of waiting for a handle that never closes.
+    #[test]
+    fn read_stats_read_only_closes_its_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        create_closed(tmp.path(), &[b"a", b"b"]);
+        let stats = read_stats_read_only(tmp.path()).unwrap().unwrap();
+        assert_eq!((stats.hash_count, stats.md5_count), (2, 0));
+        assert!(stats.last_update.is_some());
+        assert!(!registered(tmp.path()), "the read-only environment stayed open");
+        // Again: a second read opens and closes its own environment too.
+        assert_eq!(read_stats_read_only(tmp.path()).unwrap().unwrap().hash_count, 2);
+        assert!(!registered(tmp.path()));
+        let started = std::time::Instant::now();
+        let db = SignatureDatabase::open(tmp.path()).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the read-write open waited for a read-only handle"
+        );
+        assert_eq!(db.get_stats().unwrap().hash_count, 2);
+        assert_eq!(
+            listing(tmp.path()),
+            vec!["data.mdb".to_string(), "lock.mdb".to_string()]
+        );
+    }
+
     #[test]
     fn read_stats_read_only_reuses_open_env() {
         let tmp = tempfile::tempdir().unwrap();
@@ -518,17 +652,26 @@ mod tests {
         .unwrap();
         db.set_version(7).unwrap();
         // The read-write environment is open in this process: it is read,
-        // not refused.
+        // not refused, and not closed by the reader (it is not its own).
         let stats = read_stats_read_only(tmp.path()).unwrap().unwrap();
         assert_eq!((stats.hash_count, stats.md5_count, stats.version), (2, 0, 7));
         assert!(stats.last_update.is_some());
+        assert!(registered(tmp.path()), "the reader closed the read-write environment");
         // The database is still usable for writing.
         db.import_md5_hashes(&[(crate::hash::md5_hash(b"c"), "Sig.C".into())])
             .unwrap();
-        drop(db);
-        // Closed: a read-only open of its own sees the same data.
+        // Dropping the handle closes nothing: the next read still reads the
+        // read-write environment.
+        let SignatureDatabase { env, .. } = db;
         let stats = read_stats_read_only(tmp.path()).unwrap().unwrap();
         assert_eq!((stats.hash_count, stats.md5_count, stats.version), (2, 1, 7));
+        assert!(registered(tmp.path()));
+        // Closed for real: a read-only open of its own sees the same data
+        // and closes again.
+        close(env);
+        let stats = read_stats_read_only(tmp.path()).unwrap().unwrap();
+        assert_eq!((stats.hash_count, stats.md5_count, stats.version), (2, 1, 7));
+        assert!(!registered(tmp.path()));
         assert_eq!(
             listing(tmp.path()),
             vec!["data.mdb".to_string(), "lock.mdb".to_string()]
@@ -546,10 +689,12 @@ mod tests {
             let sha: Database<Bytes, Str> = env.create_database(&mut wtxn, Some("sha256")).unwrap();
             sha.put(&mut wtxn, &crate::hash::sha256_hash(b"x"), "Sig.X").unwrap();
             wtxn.commit().unwrap();
+            close(env);
         }
         let stats = read_stats_read_only(tmp.path()).unwrap().unwrap();
         assert_eq!((stats.hash_count, stats.md5_count, stats.version), (1, 0, 0));
         assert!(stats.last_update.is_none());
+        assert!(!registered(tmp.path()));
     }
 
     #[cfg(unix)]
@@ -557,26 +702,31 @@ mod tests {
     fn read_stats_read_only_refuses_linked_database_files() {
         let tmp = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
-        drop(SignatureDatabase::open(elsewhere.path()).unwrap());
+        create_closed(elsewhere.path(), &[]);
         let dir = tmp.path().join("signatures");
         std::fs::create_dir(&dir).unwrap();
         std::os::unix::fs::symlink(elsewhere.path().join("data.mdb"), dir.join("data.mdb")).unwrap();
         std::os::unix::fs::symlink(elsewhere.path().join("lock.mdb"), dir.join("lock.mdb")).unwrap();
         assert!(read_stats_read_only(&dir).is_err());
+        assert!(!registered(elsewhere.path()), "the linked database was opened");
     }
 
+    /// A read-write open that overlaps a read-only read in this process
+    /// waits for the reader to close its environment, then opens.
     #[test]
     fn open_waits_for_read_only_env_to_close() {
         let tmp = tempfile::tempdir().unwrap();
-        drop(SignatureDatabase::open(tmp.path()).unwrap());
-        // SAFETY: a temporary database of this test, opened read-only.
+        create_closed(tmp.path(), &[b"a"]);
+        // SAFETY: a temporary database of this test, opened read-only, with
+        // nothing else of it open in this process.
         let env = unsafe { read_only_options().open(tmp.path()).unwrap() };
         let holder = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
-            drop(env);
+            // What `read_stats_read_only` does when its read is done.
+            close_read_only(env);
         });
         let db = SignatureDatabase::open(tmp.path()).unwrap();
-        assert_eq!(db.get_stats().unwrap().hash_count, 0);
+        assert_eq!(db.get_stats().unwrap().hash_count, 1);
         holder.join().unwrap();
     }
 }

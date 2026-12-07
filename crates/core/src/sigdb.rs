@@ -298,7 +298,9 @@ pub fn read_signature_stats(trust: &DataDirTrust) -> Result<SignatureStatsRead> 
             owner: failure.owner,
         });
     }
-    prx_sd_signatures::read_stats_read_only(&sig_dir).map(SignatureStatsRead::Read)
+    #[allow(clippy::disallowed_methods)] // the gate's read-only twin (audit F-1): the checks above have passed
+    let stats = prx_sd_signatures::read_stats_read_only(&sig_dir)?;
+    Ok(SignatureStatsRead::Read(stats))
 }
 
 /// The entry check, then the open, for the signature directory `sig_dir` of

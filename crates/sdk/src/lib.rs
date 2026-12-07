@@ -213,9 +213,16 @@ struct Inner {
 /// here: since P008 design 16 the engine owns the database it opened
 /// through the gate, and [`prx_sd_core::ScanEngine::signature_db`] hands out
 /// that handle, so the database slot is filled and cleared with the engine
-/// slot by construction. While an engine is cached its read-write LMDB
-/// environment stays open; a status read then takes its statistics from it
-/// and never opens the database a second time.
+/// slot by construction. While an engine is cached a status read takes its
+/// statistics from that handle and never opens the database a second time.
+///
+/// heed 0.20.5 keeps every LMDB environment it opened in a process-wide
+/// registry, and so open, until `prepare_for_closing`: a read-write
+/// environment stays open for the life of the process once an engine (or an
+/// update install) opened it, whether or not an engine is cached. Only the
+/// read-only environment of a status read is closed again, by
+/// `prx_sd_signatures::read_stats_read_only` itself, before the cache lock
+/// is released.
 #[derive(Default)]
 struct CacheState {
     /// The cached engine with the generation it was built for.
@@ -224,8 +231,9 @@ struct CacheState {
 
 impl CacheState {
     /// The cached engine when it was built for `generation`; a stale one is
-    /// dropped (its database handle with it, unless a running scan still
-    /// holds a clone).
+    /// dropped from the cache (its YARA rules and caches are freed once no
+    /// running scan holds a clone; its LMDB environment stays registered and
+    /// open in heed, and the next build of the same directory gets it back).
     fn current(&mut self, generation: u64) -> Option<&prx_sd_core::ScanEngine> {
         if self.engine.as_ref().is_some_and(|(built, _)| *built != generation) {
             self.engine = None;
