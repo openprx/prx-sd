@@ -331,6 +331,22 @@ description = "The pickle analysis budget was hit; the result is incomplete, nev
 fp_notes = ""
 
 [[rule]]
+id = "PM-NPY-001"
+name = "Model.Npy.MalformedHeader"
+engine = "model-pickle"
+level_source = "rule"
+severity_initial = "low"
+severity_calibrated = ""
+day_one = false
+act_alone = false
+maps_to = []
+provenance = "PRX (Lead decision 2026-12-07, MF2 review)"
+licence = "PRX"
+cves = []
+description = "A .npy header that NumPy's reader refuses: bad magic or version, a length past the file, or a header that is not the restricted dict literal; the analysis is also incomplete."
+fp_notes = ""
+
+[[rule]]
 id = "PM-CTR-001"
 name = "Model.Container.LocalCentralMismatch"
 engine = "model-container"
