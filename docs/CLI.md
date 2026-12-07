@@ -100,7 +100,7 @@ To let one source act, raise its cap in `config.json` with `"yara_levels": {"sou
 
 #### Untrusted data directory
 
-The data directory is trusted when only you (or root) can change it: on Unix it and every directory above it are owned by root or by you, and none is writable by group or others unless it has the sticky bit (as `/tmp` has); on Windows it lies inside your profile directory and is not a link or junction.
+The data directory is trusted when only you (or root) can change it: on Unix it and every directory above it are owned by root or by you, and none is writable by group or others unless it has the sticky bit (as `/tmp` has), and the data directory lies on a file system that enforces ownership: not FUSE (which includes virtiofs shares into virtual machines and containers), not mounted `nosuid`, and on macOS not a volume with ownership ignored; on Windows it lies inside your profile directory and is not a link or junction.
 
 Each command decides this once, when it starts, for the directory the path resolves to (links in the path are followed), and from then on reads and writes only that resolved directory, never the path as given: the configuration, the signature database, `yara/` and `yara-local/`, the quarantine vault, the YARA counts and the files `sd update` installs all come from it. Pointing a link at the path elsewhere while the command runs changes nothing for that command. A data directory that does not exist and was not created (see first-run setup below) makes the commands that scan fail with `data directory <D> does not exist or cannot be resolved`.
 

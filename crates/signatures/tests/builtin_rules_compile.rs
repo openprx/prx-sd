@@ -64,10 +64,47 @@ fn every_builtin_rule_file_compiles_on_its_own() {
     );
 }
 
+/// A copy of the built-in rule tree in a fresh temporary directory owned by
+/// the test, every directory mode 0700 on Unix. The loader reads only rule
+/// directories it trusts: owned by root or the effective user, not writable
+/// by group or others, on a file system whose ownership is believed (not
+/// FUSE, which includes virtiofs shares, and not `nosuid`). A source
+/// checkout need not be one, for example on the virtiofs share of a
+/// container or virtual machine, so the loader is given this copy.
+fn private_copy(files: &[PathBuf]) -> tempfile::TempDir {
+    let source = builtin_yara_dir();
+    let copy = tempfile::tempdir().expect("temporary directory");
+    for file in files {
+        let rel = file.strip_prefix(&source).expect("rule file below signatures-db/yara");
+        let target = copy.path().join(rel);
+        if let Some(parent) = target.parent() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(parent).expect("create directory of the copy");
+        }
+        std::fs::copy(file, &target).expect("copy rule file");
+    }
+    copy
+}
+
 #[test]
 fn product_loader_compiles_every_builtin_rule_file() {
     let files = builtin_rule_files();
-    let engine = YaraEngine::load_rules(&builtin_yara_dir()).expect("load built-in rules");
+    let copy = private_copy(&files);
+    let engine = YaraEngine::load_rules(copy.path()).expect("load built-in rules");
+    let report = engine.load_report();
+    assert_eq!(
+        (
+            report.untrusted_dirs_skipped,
+            report.symlinks_skipped,
+            report.failed_count
+        ),
+        (0, 0, 0),
+        "the loader skipped or failed built-in rule files in {}: {report:?}",
+        copy.path().display()
+    );
     assert_eq!(
         engine.rule_count(),
         files.len(),
