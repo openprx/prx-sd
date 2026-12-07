@@ -262,6 +262,10 @@ palette-reason-select-key-row = select the API key row
 # Reason: no key is stored.
 palette-reason-no-key = no key stored
 
+# Reason: the data directory is not trusted by this process (another user's
+# directory), so the action is not taken.
+palette-reason-untrusted-data-dir = data directory not trusted
+
 ## Commands that only the CLI offers
 
 # Palette and Help: CLI only, scan the memory of running processes.

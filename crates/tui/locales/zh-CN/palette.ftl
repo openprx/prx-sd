@@ -102,6 +102,8 @@ palette-reason-no-changes = 没有更改
 palette-reason-select-key-row = 请选择 API 密钥一行
 palette-reason-no-key = 没有已保存的密钥
 
+palette-reason-untrusted-data-dir = 数据目录不受信任
+
 ## 仅命令行提供的命令
 
 palette-cli-scan-memory-title = 扫描进程内存

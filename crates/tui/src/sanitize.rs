@@ -153,19 +153,6 @@ fn escape_char(c: char) -> String {
     }
 }
 
-/// Whether `rest` (the text after a backslash) starts like an escape of this
-/// sanitiser: `x` and two hexadecimal digits, or `u{`.
-fn starts_like_escape(rest: &str) -> bool {
-    let mut chars = rest.chars();
-    match chars.next() {
-        Some('x') => {
-            chars.next().is_some_and(|c| c.is_ascii_hexdigit()) && chars.next().is_some_and(|c| c.is_ascii_hexdigit())
-        }
-        Some('u') => chars.next() == Some('{'),
-        _ => false,
-    }
-}
-
 /// One unit of layout: a grapheme cluster of plain text, or a whole escape.
 /// Truncation works on units, so it never splits either.
 struct Unit<'a> {
@@ -356,25 +343,57 @@ impl SafeText {
         self.segments.iter().map(|s| s.text.as_str()).collect()
     }
 
-    /// The text as plain output on the normal screen (plan batch 4b, P2-3):
-    /// like [`Self::as_display_string`], but a literal backslash in the text
-    /// that starts what looks like one of this sanitiser's escapes (`\x1b`,
-    /// `\u{202e}`) is written twice, so that a name that literally contains
-    /// `\x1b` reads differently from one that contains an ESC character.
+    /// The text as plain output on the normal screen (plan batch 4b, P2-3;
+    /// audit MF-6): like [`Self::as_display_string`], but reversible. A run
+    /// of literal backslashes that is followed by something that reads as
+    /// one of this sanitiser's escapes (`\x1b`, `\u{202e}` as literal text,
+    /// or a real escape) is written twice, backslash by backslash. A pair is
+    /// one literal backslash, a single backslash followed by an escape's text
+    /// is a real escape, so `\` + ESC (`\\\x1b`) differs from the literal text
+    /// `\x1b` (`\\x1b`).
     pub fn as_plain_string(&self) -> String {
-        let mut out = String::new();
-        for seg in &self.segments {
-            if seg.escape {
-                out.push_str(&seg.text);
-                continue;
-            }
-            let text = seg.text.as_str();
-            for (at, c) in text.char_indices() {
-                out.push(c);
-                if c == '\\' && text.get(at + 1..).is_some_and(starts_like_escape) {
-                    out.push('\\');
+        enum Item<'a> {
+            Char(char),
+            Escape(&'a str),
+        }
+        let items: Vec<Item<'_>> = self
+            .segments
+            .iter()
+            .flat_map(|seg| {
+                if seg.escape {
+                    vec![Item::Escape(seg.text.as_str())]
+                } else {
+                    seg.text.chars().map(Item::Char).collect()
                 }
+            })
+            .collect();
+        let hex = |item: Option<&Item<'_>>| matches!(item, Some(Item::Char(c)) if c.is_ascii_hexdigit());
+        let mut out = String::new();
+        let mut at = 0;
+        while let Some(item) = items.get(at) {
+            match item {
+                Item::Escape(text) => out.push_str(text),
+                Item::Char('\\') => {
+                    let end = items
+                        .iter()
+                        .skip(at)
+                        .position(|i| !matches!(i, Item::Char('\\')))
+                        .map_or(items.len(), |n| at + n);
+                    let after = items.get(end);
+                    let reads_as_escape = match after {
+                        Some(Item::Escape(_)) => true,
+                        Some(Item::Char('x')) => hex(items.get(end + 1)) && hex(items.get(end + 2)),
+                        Some(Item::Char('u')) => matches!(items.get(end + 1), Some(Item::Char('{'))),
+                        _ => false,
+                    };
+                    let run = end - at;
+                    out.push_str(&"\\".repeat(if reads_as_escape { run * 2 } else { run }));
+                    at = end;
+                    continue;
+                }
+                Item::Char(c) => out.push(*c),
             }
+            at += 1;
         }
         out
     }

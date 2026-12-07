@@ -550,7 +550,9 @@ impl App {
     /// Ask for the settings (when the screen is shown); not while edits
     /// would be thrown away.
     pub(crate) fn settings_load(&mut self) {
-        if self.settings.pending || self.settings.dirty() {
+        // The configuration is read and written by path: not under the poll
+        // gate (audit MF-4).
+        if self.settings.pending || self.settings.dirty() || self.status_screen.gate.is_some() {
             return;
         }
         if !matches!(self.settings.load, Load::Loaded(_)) {
@@ -774,6 +776,9 @@ impl App {
 
 /// Why an action that needs the form is unavailable, if it is.
 fn needs_form(app: &App) -> Option<Msg> {
+    if let Some(reason) = crate::screens::gate_reason(app) {
+        return Some(reason);
+    }
     if app.settings.saving {
         return Some(msg::palette_reason_busy());
     }
@@ -996,7 +1001,11 @@ fn form_lines(app: &App, p: &Painter<'_>, w: usize, draft: &Draft, original: &Se
 /// Every line of the body for `area`'s size.
 pub fn lines(app: &App, p: &Painter<'_>, w: usize, h: usize) -> Vec<Painted> {
     let s = &app.settings;
-    let mut out: Vec<Painted> = Vec::new();
+    let mut out: Vec<Painted> = crate::screens::gate_block(app, p, w);
+    if !out.is_empty() {
+        out.truncate(h);
+        return out;
+    }
     match (&s.load, &s.draft) {
         (Load::NotLoaded | Load::Loading, _) => {
             out.push(p.fit(vec![p.run(&msg::settings_loading(), Token::Progress)], w));
@@ -1848,5 +1857,39 @@ pub mod tests {
         assert_eq!(file["future_key"]["keep"], true);
         assert_eq!(file["scan"]["max_file_size"], 2048);
         assert_eq!(file["vt_api_key"], TEST_KEY);
+    }
+
+    /// Audit MF-4: under the poll gate the Settings screen neither reads nor
+    /// writes `config.json` by path: no load, no save, the actions say why,
+    /// and the screen shows the gate's explanation.
+    #[test]
+    fn settings_gated_sends_no_load_or_save() {
+        use crate::owner::Gate;
+        let catalog = Catalog::new();
+        for gate in [Gate::ForeignOwner { owner: 1000 }, Gate::OwnerUnknown, Gate::ReadOnly] {
+            let mut app = fixture(Locale::En, sublime());
+            app.status_screen.gate = Some(gate);
+            app.handle_key(ch('7'), &catalog);
+            assert!(app.take_requests().is_empty(), "{gate:?}: a load was sent");
+            let shown = render_text(&app, 100, 30);
+            assert!(!shown.contains("Reading the settings"), "{shown}");
+            for key in [press(KeyCode::Enter), ch('s'), ch('X')] {
+                app.handle_key(key, &catalog);
+                assert!(matches!(app.modal, Modal::None));
+                assert!(app.take_requests().is_empty(), "{gate:?}");
+                assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Warning));
+            }
+        }
+        let mut app = fixture(Locale::En, sublime());
+        app.status_screen.gate = Some(Gate::ForeignOwner { owner: 1000 });
+        app.handle_key(ch('7'), &catalog);
+        assert!(render_text(&app, 100, 30).contains("1000"));
+        // Even with a form that was loaded before, and edited: no save.
+        let mut app = settings_app(Locale::En);
+        app.settings.draft.as_mut().unwrap().heuristic.set("70");
+        app.status_screen.gate = Some(Gate::ForeignOwner { owner: 1000 });
+        app.handle_key(ch('s'), &catalog);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.take_requests().is_empty());
     }
 }

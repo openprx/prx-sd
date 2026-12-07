@@ -434,18 +434,45 @@ async fn next_signal(signals: &mut Option<mpsc::Receiver<SignalEvent>>) -> Signa
 
 /// Run until the user quits, a signal arrives, the input ends or a task
 /// panics.
+/// Run until the user quits, a signal arrives, the input ends or a task
+/// panics. On every way out, an error included, the jobs are asked to stop
+/// and a state-changing call that is still running gets the time to return
+/// before the tasks are dropped and the process can end (plan batch 4b:
+/// nothing cuts such a call).
 pub async fn run<B: Backend, S: Source>(
     terminal: &mut Terminal<B>,
     host: &mut impl Host,
     app: &mut App,
     catalog: &Catalog,
     source: Option<&S>,
-    mut sources: Sources,
+    sources: Sources,
 ) -> io::Result<ExitStatus>
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
+    let in_flight = Arc::clone(&sources.in_flight);
     let mut tasks = JoinSet::new();
+    let result = run_loop(terminal, host, app, catalog, source, sources, &mut tasks).await;
+    app.cancel_jobs();
+    if !in_flight.wait_idle(inflight::BOUND).await {
+        tracing::warn!(running = in_flight.count(), "ending with a state change still running");
+    }
+    tasks.abort_all();
+    result
+}
+
+async fn run_loop<B: Backend, S: Source>(
+    terminal: &mut Terminal<B>,
+    host: &mut impl Host,
+    app: &mut App,
+    catalog: &Catalog,
+    source: Option<&S>,
+    mut sources: Sources,
+    tasks: &mut JoinSet<()>,
+) -> io::Result<ExitStatus>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ticks: u32 = 0;
@@ -455,9 +482,9 @@ where
     let mut owner_pending = false;
     let owner_busy = Arc::new(AtomicBool::new(false));
     if let Some(source) = source {
-        spawn_service(&mut tasks, source, &sources.message_tx);
+        spawn_service(tasks, source, &sources.message_tx);
         service_pending = true;
-        spawn_status(&mut tasks, app, source, &sources.message_tx);
+        spawn_status(tasks, app, source, &sources.message_tx);
     }
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
@@ -468,7 +495,7 @@ where
 
     // What the first screen asked for when it was set up.
     let first = app.take_requests();
-    carry_out_all(first, app, source, &mut tasks, &sources);
+    carry_out_all(first, app, source, tasks, &sources);
 
     let status = loop {
         log_status(app, catalog);
@@ -529,7 +556,7 @@ where
                 // review P1-1). The first answer needs no second read: the
                 // dashboard was fetched at the same moment.
                 if let Some(source) = source.filter(|_| reread_status(service_before.as_ref(), &app.header.service)) {
-                    spawn_status(&mut tasks, app, source, &sources.message_tx);
+                    spawn_status(tasks, app, source, &sources.message_tx);
                 }
                 // After a probe result only, so a failed lookup is tried
                 // again at the next poll, not in a loop.
@@ -537,7 +564,7 @@ where
                     && !owner_pending
                     && let Some(dir) = app.owner_lookup_due()
                 {
-                    spawn_owner_lookup(&mut tasks, dir, &owner_busy, &sources.message_tx);
+                    spawn_owner_lookup(tasks, dir, &owner_busy, &sources.message_tx);
                     owner_pending = true;
                 }
                 effect
@@ -551,7 +578,7 @@ where
                 if live {
                     let due = !service_pending && ticks.is_multiple_of(SERVICE_REFRESH_TICKS);
                     if let Some(source) = source.filter(|_| due) {
-                        spawn_service(&mut tasks, source, &sources.message_tx);
+                        spawn_service(tasks, source, &sources.message_tx);
                         service_pending = true;
                     }
                     let generation = app.logs.buffer.generation();
@@ -576,7 +603,7 @@ where
         if !requests.is_empty() {
             dirty = true;
         }
-        carry_out_all(requests, app, source, &mut tasks, &sources);
+        carry_out_all(requests, app, source, tasks, &sources);
         match effect {
             Effect::None => {}
             Effect::Redraw => dirty = true,
@@ -587,9 +614,9 @@ where
             }
             Effect::Refresh => {
                 if let Some(source) = source {
-                    spawn_service(&mut tasks, source, &sources.message_tx);
+                    spawn_service(tasks, source, &sources.message_tx);
                     service_pending = true;
-                    spawn_status(&mut tasks, app, source, &sources.message_tx);
+                    spawn_status(tasks, app, source, &sources.message_tx);
                 }
                 dirty = true;
             }
@@ -612,18 +639,6 @@ where
         }
     };
     log_status(app, catalog);
-    // Ask the jobs to stop, and give a state-changing call that is still
-    // running the time to return before the process can end (plan batch
-    // 4b: nothing cuts such a call).
-    app.cancel_jobs();
-    if !sources.in_flight.wait_idle(inflight::BOUND).await {
-        tracing::warn!(
-            running = sources.in_flight.count(),
-            "ending with a state change still running"
-        );
-    }
-    // Cancel everything still running before the terminal is restored.
-    tasks.abort_all();
     Ok(status)
 }
 
@@ -1904,5 +1919,53 @@ pub mod tests {
         .unwrap();
         assert_eq!(result.unwrap(), ExitStatus::Quit);
         assert!(matches!(app.status_screen.dashboard, Load::Loaded(_)));
+    }
+
+    /// Audit MF-3: a terminal read error ends the loop with an error, but
+    /// not before a state-changing call in flight has returned.
+    #[tokio::test]
+    async fn input_error_waits_for_a_state_change_in_flight() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let (sources, ch) = make_sources(8);
+        let call = sources.in_flight.begin();
+        ch.input
+            .try_send(Input::Closed(Some(io::Error::from_raw_os_error(5))))
+            .unwrap();
+        let mut host = NoHost(0);
+        let ended = run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources);
+        tokio::pin!(ended);
+        tokio::select! {
+            _ = &mut ended => panic!("the loop ended on an input error with a state change in flight"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+        drop(call);
+        let result = tokio::time::timeout(Duration::from_secs(5), ended).await.unwrap();
+        assert!(result.is_err());
+    }
+
+    /// Audit MF-3: the same when a background task panics.
+    #[tokio::test]
+    async fn task_panic_waits_for_a_state_change_in_flight() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let source = FakeSource {
+            panic_in_service: true,
+            ..FakeSource::default()
+        };
+        let (sources, _ch) = make_sources(8);
+        let call = sources.in_flight.begin();
+        let mut host = NoHost(0);
+        let ended = run(&mut terminal, &mut host, &mut app, &catalog, Some(&source), sources);
+        tokio::pin!(ended);
+        tokio::select! {
+            _ = &mut ended => panic!("the loop ended on a task panic with a state change in flight"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+        drop(call);
+        let result = tokio::time::timeout(Duration::from_secs(5), ended).await.unwrap();
+        assert!(result.is_err());
     }
 }

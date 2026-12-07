@@ -427,6 +427,7 @@ impl Start {
                 owner: facts.owner,
             },
             outbox: Vec::new(),
+            pending_dialogs: std::collections::VecDeque::new(),
         };
         // The screen that opens first reads what it shows.
         app.screen_shown();

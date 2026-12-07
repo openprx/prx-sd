@@ -289,7 +289,12 @@ impl App {
                     remote: remote.clone(),
                 };
                 if std::mem::take(&mut self.signatures.confirm_after_check) {
-                    self.open_update_dialog(local, remote, false);
+                    // After a check: never over what the user is doing.
+                    self.offer_dialog(Dialog::new(DialogKind::UpdateConfirm {
+                        local,
+                        remote,
+                        force: false,
+                    }));
                 }
             }
             UpdateOutcome::Updated {
@@ -363,6 +368,9 @@ fn legacy_server(app: &App) -> bool {
 
 /// Why `c` and `u` are unavailable, if they are.
 fn update_blocked(app: &App) -> Option<Msg> {
+    if let Some(reason) = crate::screens::gate_reason(app) {
+        return Some(reason);
+    }
     if app.signatures.update.active() {
         return Some(msg::palette_reason_update_running());
     }
@@ -1388,5 +1396,53 @@ pub mod tests {
             }))));
             render_text(&app, 80, 24);
         }
+    }
+
+    /// Audit MF-4: under the poll gate the Signatures screen reads no
+    /// settings and starts no check or update.
+    #[test]
+    fn signatures_gated_sends_no_settings_load_and_no_update() {
+        use crate::owner::Gate;
+        let catalog = Catalog::new();
+        for gate in [Gate::ForeignOwner { owner: 1000 }, Gate::OwnerUnknown, Gate::ReadOnly] {
+            let mut app = fixture(Locale::En, sublime());
+            app.status_screen.gate = Some(gate);
+            app.handle_key(ch('5'), &catalog);
+            assert!(app.take_requests().is_empty(), "{gate:?}: a read was sent");
+            for key in ['c', 'u'] {
+                app.handle_key(ch(key), &catalog);
+                assert!(app.take_requests().is_empty(), "{gate:?} {key}");
+                assert!(matches!(app.modal, Modal::None));
+            }
+        }
+    }
+
+    /// Audit MF-2: the update confirmation after a check never opens over
+    /// the palette; it waits for it to close.
+    #[test]
+    fn update_confirm_after_a_check_waits_for_the_palette() {
+        let catalog = Catalog::new();
+        let mut app = signatures_app(Locale::En);
+        app.handle_key(ch('u'), &catalog);
+        app.take_requests();
+        app.signatures_started(CancelToken::default());
+        app.handle_key(ch(':'), &catalog);
+        assert!(matches!(app.modal, Modal::Palette(_)));
+        event(&mut app, remote_version(REMOTE, Some(LOCAL)));
+        event(
+            &mut app,
+            UpdateEvent::Finished(UpdateOutcome::UpdateAvailable {
+                local: Some(LOCAL.into()),
+                remote: REMOTE.into(),
+            }),
+        );
+        assert!(matches!(app.modal, Modal::Palette(_)), "the palette was replaced");
+        assert_eq!(app.pending_dialogs.len(), 1);
+        // A `y` typed in the palette's filter is text, not an answer.
+        app.handle_key(ch('y'), &catalog);
+        assert!(app.take_requests().is_empty());
+        app.handle_key(crate::app::tests::press(crossterm::event::KeyCode::Esc), &catalog);
+        assert!(matches!(&app.modal, Modal::Dialog(d) if matches!(d.kind, DialogKind::UpdateConfirm { .. })));
+        assert!(app.take_requests().is_empty());
     }
 }

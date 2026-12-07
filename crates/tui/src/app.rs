@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Utc};
 use crossterm::event::{KeyEvent, KeyEventKind};
@@ -259,6 +259,8 @@ pub struct Dialog {
     pub(crate) typed: Option<TextInput>,
     /// The text field has the keyboard.
     pub(crate) field: bool,
+    /// From this time on `y` and `Enter` may confirm (see [`ARM_DELAY`]).
+    pub(crate) armed_at: Instant,
 }
 
 /// One step of a restore: the entry, where it goes and what the user has
@@ -327,12 +329,23 @@ pub enum DialogKind {
     DiscardSettings,
 }
 
+/// How long a confirmation dialog ignores `y` and `Enter` after it appears,
+/// so that a key typed before it showed cannot answer it (audit MF-2). Long
+/// enough for key repeat and type-ahead, short enough not to be noticed.
+/// Tests run without it; the guard is tested by setting `armed_at`.
+#[cfg(not(test))]
+pub const ARM_DELAY: Duration = Duration::from_millis(400);
+#[cfg(test)]
+pub const ARM_DELAY: Duration = Duration::ZERO;
+
 /// A confirmation dialog (plan 6.6): focus starts on Cancel, `y` confirms,
 /// `n` or `Esc` cancels, `Enter` activates the focused button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Confirm {
     pub(crate) kind: ConfirmKind,
     pub(crate) focus: Button,
+    /// From this time on `y` and `Enter` may confirm.
+    pub(crate) armed_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,6 +495,10 @@ pub struct App {
     /// Calls and jobs the screens asked for; the event loop carries them
     /// out ([`Self::take_requests`]).
     pub(crate) outbox: Vec<Request>,
+    /// Dialogs that arrived while another modal or an input had the
+    /// keyboard (an SDK follow-up, the update confirmation after a check);
+    /// opened one at a time when the keyboard is free (audit MF-2).
+    pub(crate) pending_dialogs: VecDeque<Dialog>,
 }
 
 impl App {
@@ -498,6 +515,42 @@ impl App {
 
     /// Handle a key press.
     pub(crate) fn handle_key(&mut self, key: KeyEvent, catalog: &Catalog) -> Effect {
+        let effect = self.handle_key_now(key, catalog);
+        self.with_queued_dialog(effect)
+    }
+
+    /// Open the next queued dialog when nothing else has the keyboard.
+    fn with_queued_dialog(&mut self, effect: Effect) -> Effect {
+        if self.flush_dialogs() && effect == Effect::None {
+            Effect::Redraw
+        } else {
+            effect
+        }
+    }
+
+    /// Show a dialog that was not asked for by the key just pressed (it
+    /// follows an SDK reply): at once only when no modal is open, no input
+    /// has the keyboard and none is queued before it; else after them.
+    pub(crate) fn offer_dialog(&mut self, dialog: Dialog) {
+        self.pending_dialogs.push_back(dialog);
+        self.flush_dialogs();
+    }
+
+    /// Open the first queued dialog if the keyboard is free; `true` when one
+    /// opened. It is armed from the moment it opens.
+    pub(crate) fn flush_dialogs(&mut self) -> bool {
+        if !matches!(self.modal, Modal::None) || self.input_focused() {
+            return false;
+        }
+        let Some(mut dialog) = self.pending_dialogs.pop_front() else {
+            return false;
+        };
+        dialog.armed_at = Instant::now() + ARM_DELAY;
+        self.modal = Modal::Dialog(Box::new(dialog));
+        true
+    }
+
+    fn handle_key_now(&mut self, key: KeyEvent, catalog: &Catalog) -> Effect {
         if key.kind != KeyEventKind::Press {
             return Effect::None;
         }
@@ -616,6 +669,7 @@ impl App {
             self.modal = Modal::Confirm(Confirm {
                 kind: ConfirmKind::QuitDuringJob(status),
                 focus: Button::Cancel,
+                armed_at: Instant::now() + ARM_DELAY,
             });
             return Effect::Redraw;
         }
@@ -766,6 +820,12 @@ impl App {
             return Effect::None;
         };
         let ConfirmKind::QuitDuringJob(status) = confirm.kind;
+        // A key typed before the dialog showed must not answer it.
+        if Instant::now() < confirm.armed_at
+            && (name == keys::YES || (name == keys::ENTER && confirm.focus == Button::Confirm))
+        {
+            return Effect::None;
+        }
         let toggle = |b: Button| match b {
             Button::Cancel => Button::Confirm,
             Button::Confirm => Button::Cancel,
@@ -822,6 +882,7 @@ impl App {
         }
         let has_field = dialog.typed.is_some();
         let enabled = dialog.confirm_enabled();
+        let armed = Instant::now() >= dialog.armed_at;
         let confirm = match name {
             keys::YES => true,
             keys::NO | keys::ESC => return self.close_modal(),
@@ -842,7 +903,8 @@ impl App {
             }
             _ => return Effect::None,
         };
-        if confirm && !enabled {
+        // A key typed before the dialog showed must not answer it.
+        if confirm && (!enabled || !armed) {
             return Effect::None;
         }
         match std::mem::take(&mut self.modal) {
@@ -906,6 +968,11 @@ impl App {
 
     /// Handle the result of background work.
     pub(crate) fn handle_message(&mut self, message: Message) -> Effect {
+        let effect = self.handle_message_now(message);
+        self.with_queued_dialog(effect)
+    }
+
+    fn handle_message_now(&mut self, message: Message) -> Effect {
         match message {
             Message::Service(Ok(view)) => {
                 if self.header.service == view {
@@ -1026,22 +1093,24 @@ impl Dialog {
     pub(crate) const DELETE_WORD: &'static str = "delete";
 
     /// A dialog with focus on Cancel and no text field.
-    pub(crate) const fn new(kind: DialogKind) -> Self {
+    pub(crate) fn new(kind: DialogKind) -> Self {
         Self {
             kind,
             focus: Button::Cancel,
             typed: None,
             field: false,
+            armed_at: Instant::now() + ARM_DELAY,
         }
     }
 
     /// A dialog with a text field; `field`: it starts with the keyboard.
-    pub(crate) const fn with_field(kind: DialogKind, field: bool) -> Self {
+    pub(crate) fn with_field(kind: DialogKind, field: bool) -> Self {
         Self {
             kind,
             focus: Button::Cancel,
             typed: Some(TextInput::new(crate::input::MAX_CHARS)),
             field,
+            armed_at: Instant::now() + ARM_DELAY,
         }
     }
 
@@ -1065,7 +1134,7 @@ impl Dialog {
     /// `Tab`: Cancel, Confirm, then the field (when there is one), round.
     fn cycle(&mut self, has_field: bool, back: bool) {
         let order: &[Option<Button>] = if has_field {
-            &[Some(Button::Cancel), Some(Button::Confirm), None]
+            &[None, Some(Button::Cancel), Some(Button::Confirm)]
         } else {
             &[Some(Button::Cancel), Some(Button::Confirm)]
         };
@@ -1098,7 +1167,8 @@ impl App {
 
     /// A tick of the event loop: what shows elapsed time moves on.
     pub(crate) fn on_tick(&mut self, now: Instant) -> Effect {
-        self.scan_tick(now)
+        let effect = self.scan_tick(now);
+        self.with_queued_dialog(effect)
     }
 
     /// Ask every running job to stop (the TUI is ending).
@@ -1196,6 +1266,7 @@ pub mod tests {
                 owner: Some(1000),
             },
             outbox: Vec::new(),
+            pending_dialogs: VecDeque::new(),
         }
     }
 

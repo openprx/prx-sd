@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, FixedOffset, Utc};
 
+use crate::app::App;
 use crate::i18n::render::{Painted, Painter, Run};
 use crate::i18n::{Msg, msg};
 use crate::sanitize::SafeText;
@@ -45,6 +46,42 @@ pub(crate) fn size(bytes: u64) -> (SafeText, SafeText) {
         SafeText::new(&shown),
         SafeText::new(UNITS.get(unit).copied().unwrap_or("B")),
     )
+}
+
+/// Why an action that reads or writes the data directory by path is
+/// unavailable while the poll gate holds (`--read-only`, or a data directory
+/// the effective user does not own): the short reason, else `None`. Until
+/// batch 1e-4 these paths are not hardened, so the TUI does not take them
+/// (audit MF-4 and F-1).
+pub(crate) fn gate_reason(app: &App) -> Option<Msg> {
+    app.status_screen.gate.map(|gate| match gate {
+        crate::owner::Gate::ReadOnly => msg::palette_reason_read_only(),
+        _ => msg::palette_reason_untrusted_data_dir(),
+    })
+}
+
+/// The gate's explanation as a block with a mark, for the screens that show
+/// it in place of what they would read.
+pub(crate) fn gate_block(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
+    let Some(gate) = app.status_screen.gate else {
+        return Vec::new();
+    };
+    let (text, _) = p.text(&status::gate_msg(app, gate));
+    crate::wrap::wrap(&text, &crate::cli_commands::KEEP_WHOLE, w.saturating_sub(2).max(1))
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let lead = if i == 0 {
+                Run::Text(SafeText::new("!"), Token::Warning)
+            } else {
+                Run::Pad(1, Token::Surface)
+            };
+            p.fit(
+                vec![lead, Run::Pad(1, Token::Surface), Run::Text(line, Token::Warning)],
+                w,
+            )
+        })
+        .collect()
 }
 
 /// An error as a block: the "Error:" label, then the headline and details

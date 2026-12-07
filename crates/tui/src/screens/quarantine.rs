@@ -193,12 +193,14 @@ impl App {
         let Some(entry) = self.quarantine.selected_entry().cloned() else {
             return Effect::None;
         };
+        // The target field has the keyboard from the start: a path typed
+        // for it never reaches the dialog's own keys (audit MF-1).
         self.modal = Modal::Dialog(Box::new(Dialog::with_field(
             DialogKind::RestoreStart {
                 entry: Box::new(entry),
                 untrusted_vault: false,
             },
-            false,
+            true,
         )));
         Effect::Redraw
     }
@@ -302,7 +304,7 @@ impl App {
             }
             Err(SdkError::NeedsConfirmation { confirmation, path }) => {
                 match confirmation_dialog(&step, confirmation, path) {
-                    Some(kind) => self.modal = Modal::Dialog(Box::new(Dialog::new(kind))),
+                    Some(kind) => self.offer_dialog(Dialog::new(kind)),
                     None => {
                         tracing::warn!("a restore needs a confirmation this version does not know");
                         self.push_status(
@@ -313,7 +315,7 @@ impl App {
                 }
             }
             Err(SdkError::AlreadyExists { path }) if !step.options.overwrite => {
-                self.modal = Modal::Dialog(Box::new(Dialog::new(DialogKind::RestoreOverwrite { step, path })));
+                self.offer_dialog(Dialog::new(DialogKind::RestoreOverwrite { step, path }));
             }
             Err(
                 err @ SdkError::Refused {
@@ -325,13 +327,13 @@ impl App {
                 // ask again with an empty target field that has the
                 // keyboard (never prefilled with the recorded path).
                 self.restore_failed(&name, &err);
-                self.modal = Modal::Dialog(Box::new(Dialog::with_field(
+                self.offer_dialog(Dialog::with_field(
                     DialogKind::RestoreStart {
                         entry: step.entry,
                         untrusted_vault: true,
                     },
                     true,
-                )));
+                ));
             }
             Err(err) => {
                 self.restore_failed(&name, &err);
@@ -1139,8 +1141,11 @@ pub mod tests {
                 panic!("no dialog");
             };
             assert_eq!(dialog.focus, crate::app::Button::Cancel);
-            assert!(!dialog.field);
-            // Keys that are not answers do nothing, a paste changes nothing.
+            assert!(dialog.field, "the target field has the keyboard from the start");
+            // Leave the field: then keys that are not answers do nothing and
+            // a paste changes nothing.
+            app.handle_key(press(KeyCode::Esc), &catalog);
+            assert!(matches!(app.modal, Modal::Dialog(_)));
             assert_eq!(app.handle_key(ch('3'), &catalog), Effect::None);
             assert_eq!(app.handle_paste("y"), Effect::None);
             assert_eq!(app.handle_paste("\n"), Effect::None);
@@ -1153,6 +1158,7 @@ pub mod tests {
         // `y` asks for the restore to the recorded path.
         let mut app = loaded_app(Locale::En);
         app.handle_key(ch('r'), &catalog);
+        app.handle_key(press(KeyCode::Esc), &catalog);
         assert_eq!(app.handle_key(ch('y'), &catalog), Effect::Redraw);
         let Call::QuarantineRestore { entry, target, options } = only_call(&mut app) else {
             panic!("not a restore");
@@ -1172,9 +1178,6 @@ pub mod tests {
         let catalog = Catalog::new();
         let mut app = loaded_app(Locale::En);
         app.handle_key(ch('r'), &catalog);
-        // Tab: Confirm, Tab: the field.
-        app.handle_key(press(KeyCode::Tab), &catalog);
-        app.handle_key(press(KeyCode::Tab), &catalog);
         let Modal::Dialog(dialog) = &app.modal else {
             panic!("no dialog");
         };
@@ -1354,8 +1357,7 @@ pub mod tests {
         app.handle_key(ch('y'), &catalog);
         assert!(app.take_requests().is_empty());
         assert!(matches!(app.modal, Modal::Dialog(_)));
-        // With one it works.
-        app.handle_key(press(KeyCode::Tab), &catalog);
+        // With one it works (Tab from Confirm goes to the field).
         app.handle_key(press(KeyCode::Tab), &catalog);
         for c in "/home/me/back".chars() {
             app.handle_key(ch(c), &catalog);
@@ -1529,6 +1531,12 @@ pub mod tests {
         for key in ['r', 'd'] {
             let mut app = loaded_app(Locale::En);
             app.handle_key(ch(key), &catalog);
+            // The restore dialog's target field has the keyboard: leave it.
+            app.handle_key(press(KeyCode::Esc), &catalog);
+            if key == 'd' {
+                assert!(matches!(app.modal, Modal::None), "Esc closes the delete dialog");
+                app.handle_key(ch(key), &catalog);
+            }
             for text in ["y", "n", "\n", "\r\n", "delete"] {
                 assert_eq!(app.handle_paste(text), Effect::None, "{key} {text:?}");
             }
@@ -1575,6 +1583,7 @@ pub mod tests {
         // The restore dialog is of the entry that is shown.
         app.handle_key(ch('r'), &catalog);
         assert!(render_text(&app, 100, 30).contains("Suspicious.Script"));
+        app.handle_key(press(KeyCode::Esc), &catalog);
         app.handle_key(ch('n'), &catalog);
         // `Esc` clears the filter before it dismisses anything.
         app.push_status(StatusKind::Warning, vec![msg::common_badge_read_only()]);
@@ -1706,6 +1715,62 @@ pub mod tests {
             catalog.plain(Locale::En, &m(&SafeText::new("C:\\Users\\x\\xyz"))),
             "Restored to C:\\Users\\x\\xyz"
         );
+        // Audit MF-6: a literal backslash directly before a real escape is
+        // not the literal text `\x1b` (both used to print `a\\x1b[31m`).
+        let backslash_then_esc = catalog.plain(Locale::En, &m(&SafeText::new("a\\\u{1b}[31m")));
+        let literal_text = catalog.plain(Locale::En, &m(&SafeText::new("a\\x1b[31m")));
+        assert_ne!(backslash_then_esc, literal_text);
+        assert_eq!(backslash_then_esc, "Restored to a\\\\\\x1b[31m");
+        let backslash_then_rlo = catalog.plain(Locale::En, &m(&SafeText::new("\\\u{202e}")));
+        assert_ne!(backslash_then_rlo, literal_u);
+        // The output reads back to the input: a pair is one backslash, a
+        // single backslash starts a real escape.
+        let read_back = |plain: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            let chars: Vec<char> = plain.chars().collect();
+            let mut at = 0;
+            while at < chars.len() {
+                if chars[at] == '\\' && chars.get(at + 1) == Some(&'\\') {
+                    out.push("\\".to_string());
+                    at += 2;
+                } else if chars[at] == '\\' && {
+                    let rest: String = chars[at..].iter().take(5).collect();
+                    let hex = |i: usize| chars.get(at + i).is_some_and(char::is_ascii_hexdigit);
+                    (rest.starts_with("\\x") && hex(2) && hex(3)) || rest.starts_with("\\u{")
+                } {
+                    let rest: String = chars[at..].iter().collect();
+                    let end = if rest.starts_with("\\x") {
+                        4
+                    } else {
+                        rest.find('}').map_or(rest.len(), |n| n + 1)
+                    };
+                    out.push(format!("ESC:{}", &rest[..end]));
+                    at += end;
+                } else if chars[at] == '\\' {
+                    out.push("\\".to_string());
+                    at += 1;
+                } else {
+                    out.push(chars[at].to_string());
+                    at += 1;
+                }
+            }
+            out
+        };
+        for input in ["\\\u{1b}", "\\x1b", "\\\\x1b", "\\\\\u{1b}", "\u{1b}\\", "\\\\"] {
+            let plain = SafeText::new(input).as_plain_string();
+            let decoded = read_back(&plain);
+            let expected: Vec<String> = input
+                .chars()
+                .map(|c| {
+                    if c == '\u{1b}' {
+                        "ESC:\\x1b".to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            assert_eq!(decoded, expected, "{input:?} printed as {plain:?}");
+        }
         // Plain text never holds a raw control character.
         for text in [&literal, &real] {
             assert!(!catalog.plain(Locale::En, &m(text)).contains('\u{1b}'));
@@ -1756,8 +1821,6 @@ pub mod tests {
         app.quarantine.selected = index;
         let alt = root.join("restored").join("one.bin");
         app.handle_key(ch('r'), &catalog);
-        app.handle_key(press(KeyCode::Tab), &catalog);
-        app.handle_key(press(KeyCode::Tab), &catalog);
         for c in alt.to_str().unwrap().chars() {
             app.handle_key(ch(c), &catalog);
         }
@@ -1793,5 +1856,185 @@ pub mod tests {
         assert!(matches!(only_call(&mut app), Call::QuarantineLoad));
         assert!(sdk.quarantine_list().await.unwrap().is_empty());
         assert!(!target.join("two.bin").exists());
+    }
+
+    /// Restore (audit MF-1): the target field has the keyboard when the
+    /// dialog opens, so a path typed for it, with a `y` and an odd number of
+    /// `h` and `l`, never confirms, never moves the focus, and `Enter` only
+    /// leaves the field.
+    #[test]
+    fn restore_target_typing_never_acts_as_dialog_keys() {
+        let catalog = Catalog::new();
+        let mut app = loaded_app(Locale::En);
+        app.handle_key(ch('r'), &catalog);
+        let path = "/home/yuki/hl/Desktop/a.txt";
+        assert_eq!(path.chars().filter(|c| matches!(c, 'h' | 'l')).count() % 2, 1);
+        for c in path.chars() {
+            app.handle_key(ch(c), &catalog);
+        }
+        assert!(app.take_requests().is_empty(), "a `y` in the path confirmed");
+        let Modal::Dialog(dialog) = &app.modal else {
+            panic!("the dialog closed");
+        };
+        assert_eq!(dialog.typed_text(), path);
+        assert_eq!(dialog.focus, crate::app::Button::Cancel);
+        // A pasted path lands in the field too.
+        assert_eq!(app.handle_paste("-pasted"), Effect::Redraw);
+        let Modal::Dialog(dialog) = &app.modal else {
+            panic!("the dialog closed");
+        };
+        assert_eq!(dialog.typed_text(), format!("{path}-pasted"));
+        // Enter leaves the field to Cancel and restores nothing.
+        app.handle_key(press(KeyCode::Enter), &catalog);
+        assert!(app.take_requests().is_empty());
+        assert!(matches!(&app.modal, Modal::Dialog(d) if !d.field && d.focus == crate::app::Button::Cancel));
+        // Tab order: the field comes first.
+        app.handle_key(press(KeyCode::Tab), &catalog);
+        app.handle_key(press(KeyCode::Tab), &catalog);
+        assert!(matches!(&app.modal, Modal::Dialog(d) if d.field));
+    }
+
+    fn quit_confirmation(app: &mut App) {
+        app.jobs.push(crate::app::Job {
+            kind: prx_sd_sdk::JobKind::Scan,
+            progress: None,
+        });
+        app.handle_key(ch('q'), &Catalog::new());
+        assert!(matches!(app.modal, Modal::Confirm(_)));
+    }
+
+    fn overwrite_refusal(app: &mut App) {
+        restore_reply(
+            app,
+            RestoreTarget::Original,
+            RestoreOptions::new(),
+            Err(SdkError::AlreadyExists {
+                path: SdkPath::from(PathBuf::from("/var/www")),
+            }),
+        );
+    }
+
+    /// Audit MF-2: a follow-up dialog from an SDK reply never replaces the
+    /// quit confirmation; it waits, and the `y` meant for the quit does not
+    /// answer it.
+    #[test]
+    fn follow_up_dialog_waits_for_the_quit_confirmation() {
+        let catalog = Catalog::new();
+        let mut app = loaded_app(Locale::En);
+        quit_confirmation(&mut app);
+        overwrite_refusal(&mut app);
+        assert!(
+            matches!(app.modal, Modal::Confirm(_)),
+            "the quit confirmation was replaced"
+        );
+        assert_eq!(app.pending_dialogs.len(), 1);
+        // `n` cancels the quit; only then does the queued dialog open, and
+        // nothing was restored on the way.
+        assert_eq!(app.handle_key(ch('n'), &catalog), Effect::Redraw);
+        assert!(app.take_requests().is_empty());
+        assert!(matches!(&app.modal, Modal::Dialog(d) if matches!(d.kind, DialogKind::RestoreOverwrite { .. })));
+        assert!(app.pending_dialogs.is_empty());
+        // `y` for the quit, instead, quits and restores nothing.
+        let mut app = loaded_app(Locale::En);
+        quit_confirmation(&mut app);
+        overwrite_refusal(&mut app);
+        assert_eq!(app.handle_key(ch('y'), &catalog), Effect::Quit(crate::ExitStatus::Quit));
+        assert!(app.take_requests().is_empty());
+    }
+
+    /// Audit MF-2: nor does it take the keyboard from a focused input; a
+    /// `y` typed into the filter stays text.
+    #[test]
+    fn follow_up_dialog_waits_for_a_focused_input() {
+        let catalog = Catalog::new();
+        let mut app = loaded_app(Locale::En);
+        app.handle_key(ch('/'), &catalog);
+        assert!(app.quarantine.filtering);
+        overwrite_refusal(&mut app);
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.pending_dialogs.len(), 1);
+        app.handle_key(ch('y'), &catalog);
+        assert_eq!(app.quarantine.filter.text(), "y");
+        assert!(app.take_requests().is_empty());
+        // Enter leaves the filter: the dialog opens.
+        app.handle_key(press(KeyCode::Enter), &catalog);
+        assert!(matches!(&app.modal, Modal::Dialog(d) if matches!(d.kind, DialogKind::RestoreOverwrite { .. })));
+        // Two replies queue in order.
+        let mut app = loaded_app(Locale::En);
+        overwrite_refusal(&mut app);
+        overwrite_refusal(&mut app);
+        assert!(matches!(app.modal, Modal::Dialog(_)));
+        assert_eq!(app.pending_dialogs.len(), 1);
+        app.handle_key(ch('n'), &catalog);
+        assert!(
+            matches!(app.modal, Modal::Dialog(_)),
+            "the second one opens after the first closes"
+        );
+        assert!(app.pending_dialogs.is_empty());
+    }
+
+    /// Audit MF-2: a confirmation ignores `y` and `Enter` until it has been
+    /// on screen for the guard interval; `n` and `Esc` work at once.
+    #[test]
+    fn dialog_ignores_y_and_enter_until_armed() {
+        let catalog = Catalog::new();
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let mut app = loaded_app(Locale::En);
+        app.handle_key(ch('d'), &catalog);
+        if let Modal::Dialog(d) = &mut app.modal {
+            d.armed_at = later;
+        }
+        assert_eq!(app.handle_key(ch('y'), &catalog), Effect::None);
+        app.handle_key(press(KeyCode::Tab), &catalog);
+        assert_eq!(app.handle_key(press(KeyCode::Enter), &catalog), Effect::None);
+        assert!(app.take_requests().is_empty());
+        assert!(matches!(app.modal, Modal::Dialog(_)));
+        // Armed: the same keys answer.
+        if let Modal::Dialog(d) = &mut app.modal {
+            d.armed_at = std::time::Instant::now();
+        }
+        assert_eq!(app.handle_key(ch('y'), &catalog), Effect::Redraw);
+        assert!(matches!(only_call(&mut app), Call::QuarantineDelete(_)));
+        // `n` works during the guard.
+        let mut app = loaded_app(Locale::En);
+        app.handle_key(ch('d'), &catalog);
+        if let Modal::Dialog(d) = &mut app.modal {
+            d.armed_at = later;
+        }
+        assert_eq!(app.handle_key(ch('n'), &catalog), Effect::Redraw);
+        assert!(matches!(app.modal, Modal::None));
+        // The quit confirmation has the guard too.
+        let mut app = loaded_app(Locale::En);
+        quit_confirmation(&mut app);
+        if let Modal::Confirm(c) = &mut app.modal {
+            c.armed_at = later;
+        }
+        assert_eq!(app.handle_key(ch('y'), &catalog), Effect::None);
+        app.handle_key(press(KeyCode::Tab), &catalog);
+        assert_eq!(app.handle_key(press(KeyCode::Enter), &catalog), Effect::None);
+        if let Modal::Confirm(c) = &mut app.modal {
+            c.armed_at = std::time::Instant::now();
+        }
+        assert_eq!(app.handle_key(ch('y'), &catalog), Effect::Quit(crate::ExitStatus::Quit));
+        // A queued dialog is armed when it opens, not when it arrived.
+        let mut app = loaded_app(Locale::En);
+        quit_confirmation(&mut app);
+        overwrite_refusal(&mut app);
+        app.handle_key(ch('n'), &catalog);
+        assert!(
+            matches!(&app.modal, Modal::Dialog(d) if d.armed_at >= std::time::Instant::now() - std::time::Duration::from_secs(1))
+        );
+    }
+
+    /// Plan 4b, P2-3 (audit MF-6): the delete dialog shows the SHA-256 next
+    /// to the name.
+    #[test]
+    fn delete_dialog_shows_the_sha256_next_to_the_name() {
+        let catalog = Catalog::new();
+        let mut app = loaded_app(Locale::En);
+        app.handle_key(ch('d'), &catalog);
+        let shown = render_text(&app, 120, 40);
+        assert!(shown.contains("Trojan.GenericKD.1"), "{shown}");
+        assert!(shown.contains("SHA-256: 1234567890"), "{shown}");
     }
 }

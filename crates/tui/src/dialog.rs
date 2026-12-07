@@ -164,6 +164,9 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 vec![msg::quarantine_dialog_path(&SafeText::from_path(
                     entry.original_path.as_path(),
                 ))],
+                // Next to the name, so that two names that look alike are told
+                // apart (plan batch 4b, P2-3).
+                vec![msg::quarantine_restore_sha(&SafeText::new_capped(&entry.sha256))],
                 vec![msg::quarantine_delete_warning()],
             ],
             confirm: msg::quarantine_delete_confirm(),

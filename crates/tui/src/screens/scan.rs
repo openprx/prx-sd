@@ -558,6 +558,11 @@ impl ScanScreen {
 
 /// Why `Enter` cannot start a scan now.
 pub fn start_unavailable(app: &App) -> Option<Msg> {
+    // A scan opens the signature database by path and may create it: not
+    // under the poll gate (audit F-1).
+    if let Some(reason) = crate::screens::gate_reason(app) {
+        return Some(reason);
+    }
     app.scan.phase.active().then(msg::palette_reason_scan_running)
 }
 
@@ -1791,5 +1796,44 @@ pub mod tests {
         let entries = sdk.quarantine_list().await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries.first().map(|e| e.threat_name.as_str()), Some("EICAR-Test-File"));
+    }
+
+    /// Audit F-1: under the poll gate (`--read-only`, or a data directory the
+    /// effective user does not own) a scan does not start: it would create
+    /// `signatures/` and open the database by path.
+    #[test]
+    fn scan_does_not_start_under_the_poll_gate() {
+        use crate::owner::Gate;
+        let catalog = Catalog::new();
+        for gate in [Gate::ReadOnly, Gate::ForeignOwner { owner: 1000 }, Gate::OwnerUnknown] {
+            let mut app = scan_app(Locale::En);
+            app.status_screen.gate = Some(gate);
+            app.scan.target.set("/srv/data");
+            assert_eq!(
+                app.handle_key(press(KeyCode::Enter), &catalog),
+                Effect::Redraw,
+                "{gate:?}"
+            );
+            assert!(app.take_requests().is_empty(), "{gate:?}");
+            assert!(matches!(app.scan.phase, Phase::Idle));
+            assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Warning));
+            // From the input, too.
+            app.handle_key(ch('t'), &catalog);
+            app.handle_key(press(KeyCode::Enter), &catalog);
+            assert!(app.take_requests().is_empty(), "{gate:?}");
+        }
+        let hints = crate::registry::footer_hints(&{
+            let mut app = scan_app(Locale::En);
+            app.status_screen.gate = Some(Gate::ForeignOwner { owner: 1000 });
+            app
+        });
+        assert!(
+            hints
+                .iter()
+                .find(|h| h.key == keys::ENTER)
+                .unwrap()
+                .unavailable
+                .is_some()
+        );
     }
 }

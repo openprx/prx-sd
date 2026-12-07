@@ -53,6 +53,10 @@ errors-refusal-vault-full = 隔离区所在的文件系统已满
 errors-refusal-too-large = 文件太大，隔离区无法接收
 errors-refusal-untrusted-vault = 隔离区属于其他用户，不使用记录的路径
 errors-refusal-ownership-not-applied = 文件系统没有应用所有者或权限
+errors-refusal-untrusted-data-dir-foreign-owner = 以 root 运行时不使用该数据目录：其路径属于 uid { $owner }（{ $path }）。请以该用户身份运行 sd tui 或 sd update。
+errors-refusal-untrusted-data-dir-writable-by-others = 以 root 运行时不使用该数据目录：其他用户可以写入其路径（{ $path }）。请以该目录所有者的身份运行 sd tui 或 sd update。
+errors-refusal-untrusted-data-dir-untrusted-mount = 以 root 运行时不使用该数据目录：其文件系统不能可靠地保存所有者（{ $path }）。请以该目录所有者的身份运行 sd tui 或 sd update。
+errors-refusal-untrusted-data-dir-hard-linked = 以 root 运行时不使用该数据目录：特征库文件有其他硬链接（{ $path }）。请以该目录所有者的身份运行 sd tui 或 sd update。
 
 ## 需要更高权限的操作
 

@@ -168,6 +168,25 @@ errors-refusal-untrusted-vault = The quarantine belongs to another user; the rec
 # Refusal: the file system did not apply the owner or the permissions.
 errors-refusal-ownership-not-applied = The file system did not apply the owner or the permissions
 
+# Refusal (root): the path of the data directory belongs to a user, so root
+# does not work in it. Never suggests sudo.
+# $owner (Number) the user ID that owns a directory on the path
+# $path (Text) the directory that was judged
+errors-refusal-untrusted-data-dir-foreign-owner = Running as root, the data directory is not used: its path belongs to uid { $owner } ({ $path }). Run sd tui or sd update as that user.
+
+# Refusal (root): other users can write to the data directory's path.
+# $path (Text) the directory that was judged
+errors-refusal-untrusted-data-dir-writable-by-others = Running as root, the data directory is not used: other users can write to its path ({ $path }). Run sd tui or sd update as the directory's owner.
+
+# Refusal (root): the data directory is on a file system whose ownership is
+# not trusted.
+# $path (Text) the directory that was judged
+errors-refusal-untrusted-data-dir-untrusted-mount = Running as root, the data directory is not used: its file system does not keep owners reliably ({ $path }). Run sd tui or sd update as the directory's owner.
+
+# Refusal (root): a signature database file has other hard links.
+# $path (Text) the file that was judged
+errors-refusal-untrusted-data-dir-hard-linked = Running as root, the data directory is not used: a signature database file has other hard links ({ $path }). Run sd tui or sd update as the directory's owner.
+
 ## Operations that need more privilege
 
 # Permission denied: changing the hosts file.
