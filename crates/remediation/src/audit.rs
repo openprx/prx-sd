@@ -5,6 +5,7 @@
 //! range and generating summary statistics.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,65 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::{RemediationAction, ThreatAuditRecord};
+
+/// Characters that make a JSON line meaningful to a shell; the audit writer
+/// never emits them raw (P008 batch 2 design 4.3 R3, audit N4).
+pub const SHELL_METACHARACTERS: &[char] = &['`', '$', ';', '|', '&', '<', '>'];
+
+/// Longest audit line [`is_product_record_line`] accepts, in bytes (P002
+/// contract A7).
+pub const MAX_RECORD_LINE: usize = 64 * 1024;
+
+/// Whether `c` is written as a `\u` escape by the audit writer.
+fn escaped_in_record(c: char) -> bool {
+    SHELL_METACHARACTERS.contains(&c) || c.is_control()
+}
+
+/// The JSON line (without its newline) the audit writer emits for `record`.
+///
+/// The shell metacharacters and every control character are
+/// written as `\u` escapes (valid JSON, the same decoded data), so a line
+/// the product wrote never holds them raw, whatever a file name contains
+/// (audit N4).
+pub fn record_line(record: &ThreatAuditRecord) -> Result<String> {
+    let json = serde_json::to_string(record).context("failed to serialize audit record")?;
+    // These characters occur only inside JSON strings (never in the
+    // structure or in numbers), so escaping them in place keeps the JSON
+    // valid and its decoded data unchanged.
+    let mut line = String::with_capacity(json.len());
+    for c in json.chars() {
+        if escaped_in_record(c) {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                let _ = write!(line, "\\u{unit:04x}");
+            }
+        } else {
+            line.push(c);
+        }
+    }
+    Ok(line)
+}
+
+/// Whether `line` (without its newline) is an audit record exactly as the
+/// audit writer emits it (design 4.3 R3).
+///
+/// At most [`MAX_RECORD_LINE`] bytes,
+/// no raw shell metacharacter or control character, and a JSON object that
+/// deserialises as a [`ThreatAuditRecord`] with no field the record type
+/// does not write (unknown or extra fields are rejected by comparing the
+/// line with the record written back).
+pub fn is_product_record_line(line: &str) -> bool {
+    if line.len() > MAX_RECORD_LINE || line.chars().any(escaped_in_record) {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_value::<ThreatAuditRecord>(value.clone()) else {
+        return false;
+    };
+    serde_json::to_value(&record).is_ok_and(|written| written == value)
+}
 
 /// Audit logger that writes threat records to date-partitioned JSONL files.
 pub struct AuditLogger {
@@ -116,7 +176,7 @@ impl AuditLogger {
     pub fn log(&self, record: &ThreatAuditRecord) -> Result<()> {
         let date = record.timestamp.format("%Y-%m-%d");
         let filename = format!("audit-{date}.jsonl");
-        let mut line = serde_json::to_string(record).context("failed to serialize audit record")?;
+        let mut line = record_line(record)?;
         line.push('\n');
         append_guarded(&self.log_dir, &filename, line.as_bytes())?;
         tracing::debug!(id = record.id.as_str(), file = ?self.log_dir.join(&filename), "wrote audit record");
@@ -396,6 +456,58 @@ mod tests {
             platform: "linux".to_string(),
             hostname: "testhost".to_string(),
         }
+    }
+
+    #[test]
+    fn audit_record_with_dollar_in_path_stays_excluded() {
+        // Audit N4: a hostile file name cannot put a raw shell metacharacter
+        // or control character into the log, so the log keeps passing R3.
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let logger = AuditLogger::new(dir.path().to_path_buf()).expect("create logger");
+        let mut record = make_record(
+            "malicious",
+            vec![RemediationResult::failure(
+                RemediationAction::ReportOnly,
+                "e;r|r\u{7}".to_string(),
+            )],
+            "2025-06-15",
+        );
+        record.file_path = "/tmp/a$(id)`b`;c|d&e<f>g\u{1b}[2J\u{85}\n.sh".to_string();
+        record.threat_name = "Linux_Trojan_Kinsing".to_string();
+        logger.log(&record).expect("log record");
+        let content = std::fs::read_to_string(dir.path().join("audit-2025-06-15.jsonl")).expect("read log");
+        let line = content.strip_suffix('\n').expect("one line");
+        assert!(!line.contains('\n'));
+        for c in SHELL_METACHARACTERS {
+            assert!(!line.contains(*c), "raw {c:?} in {line}");
+        }
+        assert!(!line.chars().any(char::is_control), "{line}");
+        assert!(line.contains("\\u0024"), "{line}");
+        assert!(is_product_record_line(line), "{line}");
+        // Same decoded data.
+        let parsed: ThreatAuditRecord = serde_json::from_str(line).expect("parse");
+        assert_eq!(parsed.file_path, record.file_path);
+        assert_eq!(parsed.actions_taken[0].error, record.actions_taken[0].error);
+    }
+
+    #[test]
+    fn foreign_or_raw_lines_are_not_product_records() {
+        let line = record_line(&make_record("malicious", vec![], "2025-06-15")).expect("line");
+        assert!(is_product_record_line(&line));
+        // A raw metacharacter (not escaped as the writer does).
+        let raw = line.replace("/tmp/malware.exe", "/tmp/$(id)");
+        assert!(serde_json::from_str::<ThreatAuditRecord>(&raw).is_ok());
+        assert!(!is_product_record_line(&raw));
+        // An unknown field.
+        let extra = line.replacen('{', "{\"cmd\":\"x\",", 1);
+        assert!(serde_json::from_str::<ThreatAuditRecord>(&extra).is_ok());
+        assert!(!is_product_record_line(&extra));
+        // Not a record, too long, or a control character.
+        assert!(!is_product_record_line("{\"a\": 1}"));
+        assert!(!is_product_record_line("echo hi"));
+        assert!(!is_product_record_line(&format!("{line}\t")));
+        let long = line.replace("testhost", &"h".repeat(MAX_RECORD_LINE));
+        assert!(!is_product_record_line(&long));
     }
 
     #[test]

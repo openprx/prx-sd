@@ -93,6 +93,24 @@ pub const fn ancestor_trusted(uid: u32, mode: u32, euid: u32) -> bool {
     (uid == 0 || uid == euid) && (mode & 0o022 == 0 || mode & 0o1000 != 0)
 }
 
+/// Why a data directory with this owner, mode and mount verdict is not
+/// trusted by a process with effective uid `euid`; `None` when trusted.
+///
+/// Design 4.4 (1), the rule of `prx_sd_safefs::fsat::dir_trusted`. The first reason that applies: a mount whose ownership is not believed,
+/// an owner other than root and `euid`, write access for group or others.
+#[allow(clippy::verbose_bit_mask)] // the group and other write bits, spelled as the design states them
+pub const fn data_dir_untrusted_reason(uid: u32, mode: u32, mount_trusted: bool, euid: u32) -> Option<UntrustedReason> {
+    if !mount_trusted {
+        Some(UntrustedReason::UntrustedMount)
+    } else if uid != 0 && uid != euid {
+        Some(UntrustedReason::ForeignOwner)
+    } else if mode & 0o022 != 0 {
+        Some(UntrustedReason::WritableByOthers)
+    } else {
+        None
+    }
+}
+
 impl DataDirTrust {
     /// Decide trust of `dir` for this process.
     pub fn assess(dir: &Path) -> Self {
@@ -204,7 +222,6 @@ pub fn untrusted_data_dir_message(dir: &Path) -> String {
 /// Trust of a canonical directory: `Ok(owner)` when trusted.
 #[cfg(unix)]
 fn assess_canonical(canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
-    use prx_sd_safefs::error::SymlinkReason;
     use prx_sd_safefs::fsat;
 
     let euid = fsat::effective_uid();
@@ -213,12 +230,8 @@ fn assess_canonical(canonical: &Path) -> Result<Option<u32>, UntrustedReason> {
         return Err(UntrustedReason::Unavailable);
     }
     let dir = walked.deepest.info();
-    if let Some(reason) = fsat::untrusted_reason(dir.uid, dir.mode, dir.mount_trusted, euid) {
-        return Err(match reason {
-            SymlinkReason::UntrustedMount => UntrustedReason::UntrustedMount,
-            SymlinkReason::UntrustedOwner => UntrustedReason::ForeignOwner,
-            _ => UntrustedReason::WritableByOthers,
-        });
+    if let Some(reason) = data_dir_untrusted_reason(dir.uid, dir.mode, dir.mount_trusted, euid) {
+        return Err(reason);
     }
     if let Some((_, ancestors)) = walked.chain.split_last()
         && ancestors.iter().any(|a| !ancestor_trusted(a.uid, a.mode, euid))
@@ -279,6 +292,46 @@ mod tests {
         assert!(!ancestor_trusted(0, 0o40775, 501), "group-writable");
         assert!(!ancestor_trusted(502, 0o40755, 501), "another user's directory");
         assert!(!ancestor_trusted(501, 0o40755, 0), "a user's directory for root");
+    }
+
+    #[test]
+    fn user_owned_data_dir_untrusted_for_root() {
+        // Design 4.1 (iii): root with a user's data directory.
+        assert_eq!(
+            data_dir_untrusted_reason(501, 0o40700, true, 0),
+            Some(UntrustedReason::ForeignOwner)
+        );
+        assert_eq!(data_dir_untrusted_reason(501, 0o40700, true, 501), None);
+        assert_eq!(data_dir_untrusted_reason(0, 0o40755, true, 0), None);
+        assert_eq!(data_dir_untrusted_reason(0, 0o40755, true, 501), None);
+        assert_eq!(
+            data_dir_untrusted_reason(502, 0o40700, true, 501),
+            Some(UntrustedReason::ForeignOwner)
+        );
+    }
+
+    #[test]
+    fn untrusted_mount_disables_exclusion() {
+        assert_eq!(
+            data_dir_untrusted_reason(501, 0o40700, false, 501),
+            Some(UntrustedReason::UntrustedMount)
+        );
+        assert_eq!(
+            data_dir_untrusted_reason(0, 0o40755, false, 0),
+            Some(UntrustedReason::UntrustedMount)
+        );
+    }
+
+    #[test]
+    fn writable_data_dir_mode_is_untrusted() {
+        for mode in [0o40777, 0o40770, 0o40707, 0o40720, 0o40702] {
+            assert_eq!(
+                data_dir_untrusted_reason(501, mode, true, 501),
+                Some(UntrustedReason::WritableByOthers),
+                "{mode:o}"
+            );
+        }
+        assert_eq!(data_dir_untrusted_reason(501, 0o40750, true, 501), None);
     }
 
     #[test]

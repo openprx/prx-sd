@@ -11,6 +11,7 @@
 //! disabled in both sets.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,6 +114,60 @@ pub struct YaraMatch {
     /// at most [`MAX_META_ENTRIES`] entries.
     /// Untrusted text: sanitise before display.
     pub meta: Vec<(String, RuleMetaValue)>,
+    /// The matches of every pattern of the rule, private patterns included,
+    /// for the self-match cap (P008 batch 2 design 4.7).
+    pub patterns: Vec<PatternMatches>,
+}
+
+/// Most matches YARA-X records per pattern ([`yara_x::Scanner::max_matches_per_pattern`];
+/// the YARA-X default, set explicitly so that reaching it can be told).
+pub const MAX_MATCHES_PER_PATTERN: usize = 1_000_000;
+
+/// Most match ranges copied per pattern into [`PatternMatches::ranges`].
+pub const MAX_RECORDED_MATCHES_PER_PATTERN: usize = 1024;
+
+/// The matches of one pattern of a matching rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PatternMatches {
+    /// The pattern identifier (`$a`).
+    pub identifier: String,
+    /// Byte ranges of the matches in the scanned data, at most
+    /// [`MAX_RECORDED_MATCHES_PER_PATTERN`].
+    pub ranges: Vec<Range<usize>>,
+    /// `ranges` is not every match of the pattern: YARA-X stopped recording
+    /// at [`MAX_MATCHES_PER_PATTERN`], or there were more matches than
+    /// [`MAX_RECORDED_MATCHES_PER_PATTERN`]. Where the other matches lie is
+    /// then unknown (audit N8).
+    pub limit_reached: bool,
+}
+
+impl PatternMatches {
+    /// Matches of a pattern, with the limit flag computed from the number of
+    /// matches YARA-X reported.
+    pub fn new(identifier: impl Into<String>, ranges: Vec<Range<usize>>, total: usize) -> Self {
+        Self {
+            identifier: identifier.into(),
+            limit_reached: total >= MAX_MATCHES_PER_PATTERN || total > ranges.len(),
+            ranges,
+        }
+    }
+}
+
+/// The matches of every pattern of `rule`, private patterns included.
+fn pattern_matches(rule: &yara_x::Rule<'_, '_>) -> Vec<PatternMatches> {
+    rule.patterns()
+        .include_private(true)
+        .map(|pattern| {
+            let matches = pattern.matches();
+            let total = matches.len();
+            let ranges = matches
+                .take(MAX_RECORDED_MATCHES_PER_PATTERN)
+                .map(|m| m.range())
+                .collect();
+            PatternMatches::new(pattern.identifier(), ranges, total)
+        })
+        .collect()
 }
 
 /// Source name of a rule file: [`SOURCE_LOCAL`] for a file directly in the
@@ -433,6 +488,7 @@ impl RuleSet {
 
     fn scan(&self, tier: RuleTier, data: &[u8], limit: Option<Duration>) -> TierScan {
         let mut scanner = yara_x::Scanner::new(&self.rules);
+        scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
         if let Some(limit) = limit {
             scanner.set_timeout(limit);
         }
@@ -470,6 +526,7 @@ impl RuleSet {
                     source,
                     file_stem,
                     meta: allowlisted_meta(rule.metadata()),
+                    patterns: pattern_matches(&rule),
                 }
             })
             .collect();
@@ -599,6 +656,8 @@ struct Loader {
     by_sha256: HashMap<[u8; 32], Vec<RuleIdentity>>,
     /// `None` marks two compiled definitions of one identity that differ.
     digests: HashMap<RuleIdentity, Option<[u8; 32]>>,
+    /// Every definition digest of every compiled file.
+    loaded_digests: HashSet<[u8; 32]>,
 }
 
 impl Loader {
@@ -652,6 +711,7 @@ impl Loader {
             if !defined.contains(&identity) {
                 defined.push(identity.clone());
             }
+            self.loaded_digests.insert(definition.digest);
             self.digests
                 .entry(identity)
                 .and_modify(|d| {
@@ -779,6 +839,7 @@ impl Loader {
             compiled_identities: self.compiled_identities,
             by_sha256: self.by_sha256,
             digests: self.digests,
+            loaded_digests: self.loaded_digests,
         }
     }
 }
@@ -800,6 +861,30 @@ pub struct YaraEngine {
     compiled_identities: HashSet<FileIdentity>,
     by_sha256: HashMap<[u8; 32], Vec<RuleIdentity>>,
     digests: HashMap<RuleIdentity, Option<[u8; 32]>>,
+    loaded_digests: HashSet<[u8; 32]>,
+}
+
+/// Largest rule source [`compiles_alone`] accepts (design 4.3 R1 (b)).
+pub const MAX_STANDALONE_RULE_SOURCE: usize = 4 * 1024 * 1024;
+
+/// Whether `src` is a rule file on its own (design 4.3 R1 (b) and R2).
+///
+/// Audit N3: at most [`MAX_STANDALONE_RULE_SOURCE`] bytes, parses without errors
+/// with at least one rule, and compiles alone with includes disabled.
+pub fn compiles_alone(src: &[u8]) -> bool {
+    if src.len() > MAX_STANDALONE_RULE_SOURCE {
+        return false;
+    }
+    let parsed = parse_rule_source(src);
+    if parsed.has_errors || parsed.rules == 0 {
+        return false;
+    }
+    let mut compiler = yara_x::Compiler::new();
+    compiler.enable_includes(false);
+    if compiler.add_source(src).is_err() {
+        return false;
+    }
+    compiler.build().iter().len() > 0
 }
 
 impl YaraEngine {
@@ -893,6 +978,13 @@ impl YaraEngine {
     /// audit N1).
     pub fn compiled_file_by_sha256(&self, sha256: &[u8; 32]) -> Option<&[RuleIdentity]> {
         self.by_sha256.get(sha256).map(Vec::as_slice)
+    }
+
+    /// Whether `digest` is the definition digest of a rule in any file this
+    /// build compiled (design 4.7: a verified definition). The digest covers
+    /// the rule's identifier, so it names one rule identifier.
+    pub fn is_loaded_definition_digest(&self, digest: &[u8; 32]) -> bool {
+        self.loaded_digests.contains(digest)
     }
 
     /// Warnings of the load that built this engine about namespaces fed by
@@ -1909,5 +2001,65 @@ rule EICAR_Test_File {
         assert_eq!(result.tiers.len(), 1);
         assert_eq!(result.tiers[0].status, YaraScanStatus::TimedOut { limit_secs: 1 });
         assert!(result.tiers[0].matches.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // one match range, not a range of values
+    fn matches_carry_pattern_ranges_private_patterns_included() {
+        let rule = "rule Ranges { strings: $a = \"RANGE_MARK\" $p = \"PRIVATE_MARK\" private condition: $a and $p }";
+        let (_dir, engine) = engine_with(&[("r.yar", rule)]);
+        let data = b"xx RANGE_MARK yy PRIVATE_MARK RANGE_MARK";
+        let matches = scan(&engine, data);
+        let m = find(&matches, "Ranges");
+        assert_eq!(m.patterns.len(), 2);
+        let a = m.patterns.iter().find(|p| p.identifier == "$a").unwrap();
+        assert_eq!(a.ranges, [3..13, 30..40]);
+        assert!(!a.limit_reached);
+        let p = m.patterns.iter().find(|p| p.identifier == "$p").unwrap();
+        assert_eq!(p.ranges, [17..29]);
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // one match range, not a range of values
+    fn pattern_over_recording_cap_is_marked_limit_reached() {
+        // Audit N8: a pattern whose matches are not all known is marked.
+        let rule = "rule Many { strings: $a = \"MANY_MARK\" condition: $a }";
+        let (_dir, engine) = engine_with(&[("m.yar", rule)]);
+        let data = b"MANY_MARK ".repeat(MAX_RECORDED_MATCHES_PER_PATTERN + 1);
+        let matches = scan(&engine, &data);
+        let a = &find(&matches, "Many").patterns[0];
+        assert!(a.limit_reached);
+        assert_eq!(a.ranges.len(), MAX_RECORDED_MATCHES_PER_PATTERN);
+        let data = b"MANY_MARK ".repeat(MAX_RECORDED_MATCHES_PER_PATTERN);
+        let matches = scan(&engine, &data);
+        assert!(!find(&matches, "Many").patterns[0].limit_reached);
+        // The YARA-X limit itself is a limit reached.
+        assert!(PatternMatches::new("$a", vec![0..1], MAX_MATCHES_PER_PATTERN).limit_reached);
+        assert!(!PatternMatches::new("$a", vec![0..1], 1).limit_reached);
+    }
+
+    #[test]
+    fn compiles_alone_requires_a_compiling_rule() {
+        assert!(compiles_alone(b"rule A { strings: $a = \"x\" condition: $a }"));
+        // Parses but does not compile (undefined pattern, audit N3).
+        assert!(!compiles_alone(b"/* echo hi */ rule A { condition: $x }"));
+        // Not YARA, or no rule.
+        assert!(!compiles_alone(b"#!/bin/sh\necho hi\n"));
+        assert!(!compiles_alone(b"// only a comment\n"));
+        assert!(!compiles_alone(b"include \"other.yar\"\nrule A { condition: true }"));
+        // Too large.
+        let mut big = b"rule A { condition: true }\n".to_vec();
+        big.resize(MAX_STANDALONE_RULE_SOURCE + 1, b' ');
+        assert!(!compiles_alone(&big));
+    }
+
+    #[test]
+    fn loaded_definition_digests_are_known() {
+        let src = "rule Known { strings: $a = \"KNOWN_MARK\" condition: $a }";
+        let (_dir, engine) = engine_with(&[("k.yar", src)]);
+        let digest = parse_rule_source(src.as_bytes()).definitions[0].digest;
+        assert!(engine.is_loaded_definition_digest(&digest));
+        let other = parse_rule_source(b"rule Known { strings: $a = \"OTHER\" condition: $a }").definitions[0].digest;
+        assert!(!engine.is_loaded_definition_digest(&other));
     }
 }

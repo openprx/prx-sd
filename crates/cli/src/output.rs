@@ -1,5 +1,6 @@
 use colored::Colorize;
-use prx_sd_core::{ScanResult, Severity, ThreatLevel};
+use prx_sd_core::{ExclusionArea, ExclusionState, ScanResult, Severity, SkipReason, ThreatLevel, WalkPlan};
+use serde::Serialize;
 
 /// Print a single scan result to stdout with optional ANSI colour.
 pub fn print_scan_result(result: &ScanResult, colored: bool) {
@@ -45,18 +46,120 @@ pub fn print_scan_result(result: &ScanResult, colored: bool) {
     }
 }
 
-/// Print a summary line for a batch of scan results.
-pub fn print_scan_summary(results: &[ScanResult], elapsed_ms: u64) {
-    let total = results.len();
-    let clean = results.iter().filter(|r| r.threat_level == ThreatLevel::Clean).count();
-    let suspicious = results
-        .iter()
-        .filter(|r| r.threat_level == ThreatLevel::Suspicious)
-        .count();
-    let malicious = results
-        .iter()
-        .filter(|r| r.threat_level == ThreatLevel::Malicious)
-        .count();
+/// The counts of one scan run: the `summary` object of `sd scan
+/// --json-object` and the text summary (P008 batch 2 design 4.9). Skipped
+/// files are counted by reason and are not part of `scanned`, so
+/// `scanned == clean + suspicious + malicious + errors`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanTotals {
+    pub scanned: usize,
+    pub clean: usize,
+    pub suspicious: usize,
+    pub malicious: usize,
+    pub errors: usize,
+    pub skipped_default_exclusion: usize,
+    pub skipped_user_exclusion: usize,
+    pub skipped_too_large: usize,
+    /// YARA scans stopped at a time limit; batch 2c, always 0 before.
+    pub incomplete: usize,
+    pub exclusions: ExclusionState,
+}
+
+impl ScanTotals {
+    /// Totals of `results` (skipped results included, counted as skipped),
+    /// the skips of the walks in `plan`, and `errors` files that could not
+    /// be scanned.
+    pub fn new(results: &[ScanResult], plan: WalkPlan, errors: usize, exclusions: ExclusionState) -> Self {
+        let mut totals = Self {
+            scanned: errors,
+            clean: 0,
+            suspicious: 0,
+            malicious: 0,
+            errors,
+            skipped_default_exclusion: plan.skipped_default_exclusion,
+            skipped_user_exclusion: plan.skipped_user_exclusion,
+            skipped_too_large: plan.skipped_too_large,
+            incomplete: 0,
+            exclusions,
+        };
+        for r in results {
+            match &r.skipped {
+                Some(SkipReason::DefaultExclusion { .. }) => totals.skipped_default_exclusion += 1,
+                Some(SkipReason::UserExclusion) => totals.skipped_user_exclusion += 1,
+                Some(_) => totals.skipped_too_large += 1,
+                None => {
+                    totals.scanned += 1;
+                    match r.threat_level {
+                        ThreatLevel::Clean => totals.clean += 1,
+                        ThreatLevel::Suspicious => totals.suspicious += 1,
+                        ThreatLevel::Malicious => totals.malicious += 1,
+                    }
+                }
+            }
+        }
+        totals
+    }
+
+    /// The summary lines about skipped files and the exclusion state, each
+    /// only when it has something to say (design 4.9).
+    pub fn skip_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (label, n) in [
+            ("Skipped (default exclusions)", self.skipped_default_exclusion),
+            ("Skipped (excluded)", self.skipped_user_exclusion),
+            ("Skipped (too large)", self.skipped_too_large),
+        ] {
+            if n > 0 {
+                lines.push(format!("{label}: {n}"));
+            }
+        }
+        if let ExclusionState::Off { reason } = self.exclusions {
+            lines.push(format!("Default exclusions off: {}", reason.describe()));
+        }
+        lines
+    }
+}
+
+/// The text line for an explicit target that was not scanned (design 4.9).
+pub fn skipped_target_line(result: &ScanResult) -> Option<String> {
+    let shown = untrusted_path(result.path.as_os_str());
+    Some(match result.skipped.as_ref()? {
+        SkipReason::DefaultExclusion { area } => format!(
+            "Skipped: {shown} is product data ({}); use --no-default-exclusions to scan it",
+            area_label(*area)
+        ),
+        SkipReason::UserExclusion => format!("Skipped: {shown} matches an exclude pattern"),
+        SkipReason::TooLarge { limit } => {
+            format!(
+                "Skipped: {shown} is larger than the size limit ({})",
+                format_bytes(*limit)
+            )
+        }
+        _ => format!("Skipped: {shown}"),
+    })
+}
+
+/// The words for an excluded area in text output.
+const fn area_label(area: ExclusionArea) -> &'static str {
+    match area {
+        ExclusionArea::Rules => "rule files",
+        ExclusionArea::UpdateStaging => "update staging",
+        ExclusionArea::AuditLog => "audit log",
+        ExclusionArea::AppleRuleStore => "Apple rule store",
+        _ => "product data",
+    }
+}
+
+/// Print the summary of a scan run: `results` are the scanned results (no
+/// skipped ones), `totals` the counts of the run.
+pub fn print_scan_summary(results: &[ScanResult], totals: &ScanTotals, elapsed_ms: u64) {
+    let ScanTotals {
+        scanned: total,
+        clean,
+        suspicious,
+        malicious,
+        ..
+    } = *totals;
 
     println!("{}", "Scan Summary".cyan().bold());
     println!("  Total scanned: {total}");
@@ -71,9 +174,15 @@ pub fn print_scan_summary(results: &[ScanResult], elapsed_ms: u64) {
     } else {
         println!("  Malicious:     {malicious}");
     }
+    if totals.errors > 0 {
+        println!("  Errors:        {}", totals.errors);
+    }
     let observations = observation_only_count(results);
     if observations > 0 {
         println!("  Observations (info only): {observations}");
+    }
+    for line in totals.skip_lines() {
+        println!("  {line}");
     }
     println!("  Time elapsed:  {}", format_duration(elapsed_ms));
 }
@@ -248,6 +357,7 @@ pub fn untrusted_path(path: &std::ffi::OsStr) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
     #[test]
@@ -271,6 +381,69 @@ mod tests {
                 .with_detection(info),
         ];
         assert_eq!(observation_only_count(&results), 1);
+    }
+
+    #[test]
+    fn totals_count_skips_apart_from_scanned() {
+        use prx_sd_core::{DetectionType, ExclusionOffReason};
+        let mut plan = WalkPlan::default();
+        plan.skipped_default_exclusion = 4;
+        plan.skipped_user_exclusion = 1;
+        let skipped = ScanResult::skipped(
+            "/d/yara/r.yar",
+            SkipReason::DefaultExclusion {
+                area: ExclusionArea::Rules,
+            },
+        );
+        let results = vec![
+            ScanResult::clean("/a", 0),
+            ScanResult::detected("/c", ThreatLevel::Suspicious, DetectionType::YaraRule, "S", vec![], 0),
+            skipped.clone(),
+            ScanResult::skipped("/big", SkipReason::TooLarge { limit: 10 }),
+        ];
+        let totals = ScanTotals::new(&results, plan, 1, ExclusionState::Active);
+        assert_eq!(
+            (
+                totals.scanned,
+                totals.clean,
+                totals.suspicious,
+                totals.malicious,
+                totals.errors
+            ),
+            (3, 1, 1, 0, 1)
+        );
+        assert_eq!(totals.skipped_default_exclusion, 5);
+        assert_eq!(totals.skipped_user_exclusion, 1);
+        assert_eq!(totals.skipped_too_large, 1);
+        assert_eq!(
+            totals.skip_lines(),
+            [
+                "Skipped (default exclusions): 5",
+                "Skipped (excluded): 1",
+                "Skipped (too large): 1"
+            ]
+        );
+        let json = serde_json::to_value(&totals).unwrap();
+        assert_eq!(json["exclusions"], "active");
+        assert_eq!(json["incomplete"], 0);
+        let off = ScanTotals::new(
+            &[],
+            WalkPlan::default(),
+            0,
+            ExclusionState::Off {
+                reason: ExclusionOffReason::DisabledForRun,
+            },
+        );
+        assert_eq!(off.skip_lines(), ["Default exclusions off: disabled for this run"]);
+        assert_eq!(
+            serde_json::to_value(&off).unwrap()["exclusions"],
+            serde_json::json!({"off": "disabled_for_run"})
+        );
+        assert_eq!(
+            skipped_target_line(&skipped).unwrap(),
+            "Skipped: \"/d/yara/r.yar\" is product data (rule files); use --no-default-exclusions to scan it"
+        );
+        assert!(skipped_target_line(&results[0]).is_none());
     }
 
     #[test]

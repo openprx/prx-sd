@@ -22,20 +22,44 @@ sd scan /path/to/file
 sd scan /home --recursive
 sd scan /tmp --auto-quarantine --remediate
 sd scan /path --json
+sd scan /path --json-object
 sd scan /path --report report.html
 ```
 
 | Option | Description | Default |
 |--------|-------------|---------|
 | `-r, --recursive <BOOL>` | Recurse into subdirectories | `true` for directories |
-| `--json` | Output results as JSON | |
+| `--json` | Output results as JSON (an array of results) | |
+| `--json-object` | Output one JSON object with the results and a summary that counts skipped files; see [JSON output](#json-output) | |
 | `-t, --threads <NUM>` | Number of scanner threads | CPU count |
 | `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious`; refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) | |
 | `--remediate` | Auto-remediate: kill processes, quarantine, report persistence entries (report-only, see [Remediation Policy](#remediation-policy)); refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) | |
 | `-e, --exclude <PATTERN>` | Glob patterns to exclude (repeatable) | |
+| `--no-default-exclusions` | Scan the product's own data for this run; see [Default exclusions](#default-exclusions) | |
 | `--report <PATH>` | Export results as self-contained HTML report | |
 
 With `--json`, each result of a file scanned on Unix carries a `file_stamp` object (`dev`, `ino`, `size`, `ctime_sec`, `ctime_nsec`): the identity of the scanned file, used to refuse acting on a file that changed after the scan. It is absent on Windows, for archive members, and when the file changed while it was read.
+
+#### Default exclusions
+
+A scan does not read the product's own data in its data directory: the rule files would otherwise match the rules compiled from them, and the audit log names the threats it recorded. These areas are skipped:
+
+| Area | What is skipped |
+|------|-----------------|
+| Rule files (`yara/`, `yara-local/`) | Files with a `.yar`, `.yara` or `.rule` extension that the running engine compiled, or that arrived after the engine was built and compile on their own as YARA. Any other file there (a script named `.yar`, a file that does not compile) is scanned. |
+| Audit log (`audit/`) | `.jsonl` files in which every line is an audit record the product wrote. A file with any other line is scanned. |
+| Update staging (`.update-staging-*`) | Rule files in a staging directory of a running `sd update`: owned by you, less than an hour old, not a link, and the file compiles on its own as YARA. |
+| Apple rule stores (macOS) | Rule files (`.yara`, `.yr`, `.yar`, at most 4 MiB, not executable) in Apple's XProtect bundles, only when every directory on the way is owned by root, not writable by group or others and has no ACL entries. |
+
+Everything else in the data directory (`ioc/`, `adblock/`, `quarantine/`, `signatures/`, `config.json` and any other file) is scanned. The exclusions apply only to the data directory of the running command (`--data-dir`), only when that directory is [trusted](#untrusted-data-directory) and was not replaced since the engine was built, and only to directories inside it that are themselves trusted; a copy of the same files anywhere else is scanned. Paths are compared after links are resolved, so a link to a rule file is skipped and a link inside the rule area that points elsewhere is scanned.
+
+Skipped files are counted, never reported as Clean. The text summary adds `Skipped (default exclusions): N`, `Skipped (excluded): M` (files matching `--exclude`) and `Skipped (too large): K` (files over `max_file_size`) when they are not zero, and `Default exclusions off: <reason>` when the exclusions do not apply (disabled for this run, data directory not trusted, data directory replaced). A file named on the command line that is product data is not scanned: `Skipped: <path> is product data (rule files); use --no-default-exclusions to scan it`.
+
+`--no-default-exclusions` scans these areas for one run. It has no configuration key; `sd monitor`, `sd daemon` and `sd scan-usb` always apply the exclusions.
+
+**Copies of the product's rule text.** A YARA detection on a file that carries a byte-identical copy of a loaded rule, with every match of that rule inside the copied rule text, is capped at `Suspicious`: the result carries `"signature_source": true` and the detail `self-match: file contains PRX-SD's own rule text; YARA verdict capped at Suspicious`. Such a result is never quarantined, deleted or remediated on the strength of that detection. A match outside the rule text (in a comment, in appended data, in an edited rule), a rule that matched without a pattern, a file over 4 MiB, and a hash or heuristic detection keep their full severity.
+
+**Exclusions from `config.json`.** `sd scan`, `sd monitor` and `sd daemon` read `exclude_paths` from `<data-dir>/config.json` only when they run as root and the data directory is root's own (trusted and owned by root), for example to keep a root service from reporting other users' rule stores. A user's `config.json` is not read for exclusions by the CLI; use `--exclude`.
 
 #### Acting on the file that was scanned
 
@@ -151,6 +175,10 @@ Text output lists the details of each threat with the rule's severity, for examp
 | `capped` | `true` when a cap (low `confidence`, the cap of a third-party source, or a `max` in `yara_levels`) lowered the severity |
 | `uncapped_severity` | The severity before the cap; present only when `capped` is `true` |
 
+A file that was not scanned carries `skipped`: `{"reason": "default_exclusion", "area": "rules" | "update_staging" | "audit_log" | "apple_rule_store"}`, `{"reason": "user_exclusion"}` or `{"reason": "too_large", "limit": N}`. Only a file named on the command line appears as such a result; files skipped during a directory walk are counted, not listed. A self-match (see [Default exclusions](#default-exclusions)) carries `"signature_source": true`.
+
+`--json-object` prints `{"results": [...], "summary": {...}}`. The summary has `scanned`, `clean`, `suspicious`, `malicious`, `errors` (`scanned` is their sum; skipped files are not part of it), `skipped_default_exclusion`, `skipped_user_exclusion`, `skipped_too_large`, `incomplete` (always `0` in this version) and `exclusions`: `"active"` or `{"off": "disabled_for_run" | "data_dir_untrusted" | "data_dir_replaced" | "no_data_dir"}`.
+
 Results written before this field existed still parse; `detections` is then empty. A result of a scan with an [untrusted data directory](#untrusted-data-directory) also carries `"report_only": true`; the field is absent otherwise.
 
 ### `sd scan-memory`
@@ -168,6 +196,8 @@ sudo sd scan-memory --json
 | `--pid <PID>` | Scan a specific process (omit to scan all) |
 | `--json` | Output as JSON |
 
+The scan of all processes skips only its own process and counts it (`Skipped (own process): 1`). Other `sd` processes are scanned at full severity; their results carry the detail `process runs the PRX-SD executable; loaded rule text in memory can match`.
+
 ### `sd scan-usb [DEVICE]`
 
 Scan USB/removable devices.
@@ -180,6 +210,8 @@ sd scan-usb /dev/sdb1 --auto-quarantine
 | Option | Description |
 |--------|-------------|
 | `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious`; refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) |
+
+The [default exclusions](#default-exclusions) apply, and the summary counts skipped files as `sd scan` does.
 
 ### `sd check-rootkit`
 
@@ -350,7 +382,7 @@ sd update --server-url https://custom-server.example.com
 | `--force` | Force re-download even if already up to date |
 | `--server-url <URL>` | Override the update server URL |
 
-`sd update` refuses an [untrusted data directory](#untrusted-data-directory) (exit code 2) and writes nothing into it. Otherwise it downloads into a temporary directory and installs only below the data directory it checked when it started, resolved, so a link at the data directory path cannot redirect its writes. The update copies the downloaded `yara/` and `ioc/` trees; it never writes `yara-local/`. After an update that changed the rule files, it builds the scan engine once and writes the YARA counts that `sd info` shows.
+`sd update` refuses an [untrusted data directory](#untrusted-data-directory) (exit code 2) and writes nothing into it. Otherwise it unpacks the download into a staging directory inside the data directory (`.update-staging-*`, mode `0700`, removed when the update ends) and installs only below the data directory it checked when it started, resolved, so a link at the data directory path cannot redirect its writes. Only regular files and directories are unpacked, with modes `0644` and `0755` whatever the archive says; links, devices, FIFOs and paths that leave the staging directory are rejected and counted, and links are never followed when the trees are copied. Staging directories an interrupted update left behind are removed at the next update, only when they are directories owned by you; a link with such a name is left in place. The update copies the downloaded `yara/` and `ioc/` trees; it never writes `yara-local/`. After an update that changed the rule files, it builds the scan engine once and writes the YARA counts that `sd info` shows.
 
 ### `sd import <PATH>`
 

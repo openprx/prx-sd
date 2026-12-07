@@ -82,6 +82,13 @@ pub struct ScanConfig {
     /// `config.json`; default `true`.
     #[serde(skip, default = "default_true")]
     pub builtin_rules: bool,
+
+    /// Default exclusions: the product areas of the trusted data directory
+    /// and, on macOS, Apple's rule stores (P008 batch 2 design 4.9). Off
+    /// only per run (`sd scan --no-default-exclusions`). Not in
+    /// `config.json`; default `true`.
+    #[serde(skip, default = "default_true")]
+    pub default_exclusions: bool,
 }
 
 const fn default_true() -> bool {
@@ -109,6 +116,7 @@ impl Default for ScanConfig {
             data_dir_trust: None,
             yara_local_dir: None,
             builtin_rules: true,
+            default_exclusions: true,
         }
     }
 }
@@ -295,7 +303,13 @@ mod tests {
         assert_eq!(cfg.quarantine_dir, PathBuf::from("/data/d/quarantine"));
         assert!(cfg.builtin_rules);
         let v = serde_json::to_value(&cfg).unwrap();
-        for key in ["product_data_dir", "yara_local_dir", "builtin_rules"] {
+        assert!(cfg.default_exclusions);
+        for key in [
+            "product_data_dir",
+            "yara_local_dir",
+            "builtin_rules",
+            "default_exclusions",
+        ] {
             assert!(v.get(key).is_none(), "{key}");
         }
         // A config.json cannot set them.
@@ -303,9 +317,11 @@ mod tests {
         let obj = doc.as_object_mut().unwrap();
         obj.insert("product_data_dir".into(), serde_json::json!("/elsewhere"));
         obj.insert("builtin_rules".into(), serde_json::json!(false));
+        obj.insert("default_exclusions".into(), serde_json::json!(false));
         let read: ScanConfig = serde_json::from_value(doc).unwrap();
         assert!(read.product_data_dir.is_none());
         assert!(read.builtin_rules);
+        assert!(read.default_exclusions);
     }
 
     #[test]

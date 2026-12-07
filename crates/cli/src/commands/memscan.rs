@@ -27,14 +27,18 @@ pub fn run(pid: Option<u32>, json: bool, data_dir: &Path) -> Result<()> {
 
     let start = Instant::now();
 
-    let results: Vec<MemScanResult> = if let Some(pid) = pid {
+    // Design 4.8: only this process is skipped (and counted); other `sd`
+    // processes are scanned and labelled.
+    let (results, skipped_own_process): (Vec<MemScanResult>, usize) = if let Some(pid) = pid {
         eprintln!("Scanning process {pid}...");
-        let result = memscan::scan_process(pid, &engine.yara, &engine.signatures, &engine.level_policy)
-            .with_context(|| format!("failed to scan PID {pid}"))?;
-        vec![result]
+        match memscan::scan_process_unless_own(pid, &engine.yara, &engine.signatures, &engine.level_policy) {
+            None => (Vec::new(), 1),
+            Some(result) => (vec![result.with_context(|| format!("failed to scan PID {pid}"))?], 0),
+        }
     } else {
         eprintln!("Scanning all processes (requires root)...");
-        memscan::scan_all_processes(&engine.yara, &engine.signatures, &engine.level_policy)
+        let summary = memscan::scan_all_processes(&engine.yara, &engine.signatures, &engine.level_policy);
+        (summary.results, summary.skipped_own_process)
     };
 
     #[allow(clippy::cast_possible_truncation)] // Scan duration won't exceed u64::MAX ms.
@@ -45,7 +49,7 @@ pub fn run(pid: Option<u32>, json: bool, data_dir: &Path) -> Result<()> {
         println!("{out}");
     } else {
         print_results(&results);
-        print_summary(&results, elapsed);
+        print_summary(&results, skipped_own_process, elapsed);
     }
 
     // Exit with non-zero status if any threats were found.
@@ -73,6 +77,9 @@ fn print_results(results: &[MemScanResult]) {
             r.pid, r.process_name, r.scan_time_ms,
         );
 
+        for detail in &r.details {
+            println!("         {}", detail.dimmed());
+        }
         for m in &r.matched_regions {
             let severity = m.severity.map_or_else(String::new, |s| format!(" ({s})"));
             println!(
@@ -88,7 +95,7 @@ fn print_results(results: &[MemScanResult]) {
 }
 
 /// Print a summary of the memory scan.
-fn print_summary(results: &[MemScanResult], elapsed_ms: u64) {
+fn print_summary(results: &[MemScanResult], skipped_own_process: usize, elapsed_ms: u64) {
     let total = results.len();
     let clean = results.iter().filter(|r| r.threat_level == ThreatLevel::Clean).count();
     let malicious = results
@@ -113,6 +120,9 @@ fn print_summary(results: &[MemScanResult], elapsed_ms: u64) {
         println!("  Malicious:         {}", format!("{malicious}").red().bold());
     } else {
         println!("  Malicious:         {malicious}");
+    }
+    if skipped_own_process > 0 {
+        println!("  Skipped (own process): {skipped_own_process}");
     }
     println!("  Time elapsed:      {elapsed_ms} ms");
 }

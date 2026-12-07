@@ -56,6 +56,62 @@ pub struct MemScanResult {
     pub matched_regions: Vec<MemRegionMatch>,
     /// Wall-clock time for the scan in milliseconds.
     pub scan_time_ms: u64,
+    /// Notes on the process, for example [`SAME_EXECUTABLE_DETAIL`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+}
+
+/// The detail of a process that runs the scanner's own executable (P008
+/// batch 2 design 4.8); its severity is not changed.
+pub const SAME_EXECUTABLE_DETAIL: &str = "process runs the PRX-SD executable; loaded rule text in memory can match";
+
+/// The scan of every process ([`scan_all_processes`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MemScanSummary {
+    /// One result per process that was scanned.
+    pub results: Vec<MemScanResult>,
+    /// The scanning process itself, which is never scanned (0 or 1).
+    pub skipped_own_process: usize,
+}
+
+/// Device and inode of an executable.
+pub type ExeId = (u64, u64);
+
+/// What a memory scan does with one process (design 4.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProcessDisposition {
+    /// The scanning process itself: skipped and counted.
+    SkipOwnProcess,
+    /// Another process running the same executable (another `sd`): scanned
+    /// at full severity and labelled with [`SAME_EXECUTABLE_DETAIL`].
+    ScanLabelled,
+    /// Any other process: scanned.
+    Scan,
+}
+
+/// The disposition of process `pid` with executable `exe` for a scanner
+/// with process id `own_pid` and executable `own_exe`. Only the scanner
+/// itself is skipped; a process is never skipped or capped because it runs
+/// the same executable, since that would hide code injected into a genuine
+/// `sd` process (audit F3).
+pub fn process_disposition(pid: u32, own_pid: u32, exe: Option<ExeId>, own_exe: Option<ExeId>) -> ProcessDisposition {
+    if pid == own_pid {
+        ProcessDisposition::SkipOwnProcess
+    } else if exe.is_some() && exe == own_exe {
+        ProcessDisposition::ScanLabelled
+    } else {
+        ProcessDisposition::Scan
+    }
+}
+
+/// Device and inode of the executable of `/proc/<pid>/exe` (`self` for the
+/// scanner); `None` when it cannot be read.
+fn exe_id(pid: &str) -> Option<ExeId> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }
 
 /// A YARA or hash match found in a specific memory region.
@@ -240,6 +296,7 @@ pub fn scan_process(
                 threat_name: None,
                 matched_regions: Vec::new(),
                 scan_time_ms: start.elapsed().as_millis() as u64,
+                details: Vec::new(),
             });
         }
     };
@@ -310,21 +367,42 @@ pub fn scan_process(
         threat_name: worst_name,
         matched_regions: matches,
         scan_time_ms: start.elapsed().as_millis() as u64,
+        details: Vec::new(),
     })
 }
 
+/// [`scan_process`], with the disposition of design 4.8: `None` for the
+/// scanning process itself, which is not scanned.
+pub fn scan_process_unless_own(
+    pid: u32,
+    yara: &YaraEngine,
+    db: &SignatureDatabase,
+    levels: &LevelPolicy,
+) -> Option<Result<MemScanResult>> {
+    let disposition = process_disposition(pid, std::process::id(), exe_id(&pid.to_string()), exe_id("self"));
+    match disposition {
+        ProcessDisposition::SkipOwnProcess => None,
+        ProcessDisposition::ScanLabelled => Some(scan_process(pid, yara, db, levels).map(|mut result| {
+            result.details.push(SAME_EXECUTABLE_DETAIL.to_string());
+            result
+        })),
+        ProcessDisposition::Scan => Some(scan_process(pid, yara, db, levels)),
+    }
+}
+
 /// Enumerate all numeric directories in `/proc` (i.e. running PIDs) and scan
-/// each process. Processes that cannot be accessed are silently skipped.
-pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase, levels: &LevelPolicy) -> Vec<MemScanResult> {
+/// each process except the scanner itself, which is counted
+/// ([`MemScanSummary::skipped_own_process`]). Processes that cannot be
+/// accessed are silently skipped.
+pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase, levels: &LevelPolicy) -> MemScanSummary {
+    let mut summary = MemScanSummary::default();
     let entries = match fs::read_dir("/proc") {
         Ok(e) => e,
         Err(e) => {
             tracing::error!("failed to read /proc: {e}");
-            return Vec::new();
+            return summary;
         }
     };
-
-    let mut results = Vec::new();
 
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else {
@@ -334,15 +412,16 @@ pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase, levels: &Le
             continue;
         };
 
-        match scan_process(pid, yara, db, levels) {
-            Ok(result) => results.push(result),
-            Err(e) => {
+        match scan_process_unless_own(pid, yara, db, levels) {
+            None => summary.skipped_own_process += 1,
+            Some(Ok(result)) => summary.results.push(result),
+            Some(Err(e)) => {
                 tracing::debug!(pid, "skipping process: {e}");
             }
         }
     }
 
-    results
+    summary
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +431,48 @@ pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase, levels: &Le
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_own_process_is_skipped() {
+        let own = Some((1, 2));
+        assert_eq!(
+            process_disposition(100, 100, own, own),
+            ProcessDisposition::SkipOwnProcess
+        );
+        assert_eq!(
+            process_disposition(100, 100, None, None),
+            ProcessDisposition::SkipOwnProcess
+        );
+        assert_eq!(
+            process_disposition(101, 100, Some((1, 3)), own),
+            ProcessDisposition::Scan
+        );
+        assert_eq!(process_disposition(101, 100, None, own), ProcessDisposition::Scan);
+        assert_eq!(process_disposition(101, 100, None, None), ProcessDisposition::Scan);
+    }
+
+    #[test]
+    fn same_executable_process_is_scanned_and_labelled() {
+        // Another `sd` process: scanned at full severity, only labelled.
+        let own = Some((1, 2));
+        assert_eq!(
+            process_disposition(101, 100, own, own),
+            ProcessDisposition::ScanLabelled
+        );
+        // The real scanner: /proc/self/exe is this test binary; this process
+        // is skipped by pid, never by executable.
+        let me = std::process::id();
+        let mine = exe_id("self");
+        assert!(mine.is_some());
+        assert_eq!(
+            process_disposition(me, me, mine, mine),
+            ProcessDisposition::SkipOwnProcess
+        );
+        assert_eq!(
+            process_disposition(me + 1, me, mine, mine),
+            ProcessDisposition::ScanLabelled
+        );
+    }
 
     #[test]
     fn test_parse_maps_line_basic() {

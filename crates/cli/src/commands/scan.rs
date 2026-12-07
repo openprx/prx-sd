@@ -7,7 +7,7 @@ use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use walkdir::WalkDir;
 
-use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ScanResult, ThreatLevel};
+use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ScanResult, SkipReason, ThreatLevel, WalkPlan};
 use prx_sd_remediation::actions::RemediationEngine;
 use prx_sd_remediation::policy::RemediationPolicy;
 
@@ -15,17 +15,27 @@ use crate::output;
 
 /// Build a `ScanConfig` rooted in the data directory `trust` judged;
 /// `config.json` is read only when it is trusted (P008 batch 2 design 5.5).
-fn build_config(trust: &Arc<DataDirTrust>, threads: Option<usize>, exclude: Vec<String>) -> ScanConfig {
+fn build_config(
+    trust: &Arc<DataDirTrust>,
+    threads: Option<usize>,
+    exclude: Vec<String>,
+    default_exclusions: bool,
+) -> ScanConfig {
     let mut config = super::data_dir_config(trust);
 
     if let Some(t) = threads {
         config = config.with_scan_threads(t);
     }
-
-    config.exclude_paths = exclude;
+    config.default_exclusions = default_exclusions;
 
     // Load the VT API key and YARA level overrides from config.json if present.
     let doc = super::read_config_json(trust);
+    // `--exclude`, plus `exclude_paths` of root's own configuration only
+    // (design 4.9, audit P2-4).
+    config.exclude_paths = exclude;
+    config
+        .exclude_paths
+        .extend(super::config_exclude_paths(trust, doc.as_ref()));
     if let Some(key) = doc.as_ref().and_then(|d| d.get("vt_api_key")).and_then(|v| v.as_str()) {
         config.vt_api_key = key.to_string();
     }
@@ -100,6 +110,9 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
         .filter(|r| r.threat_level == ThreatLevel::Malicious || r.threat_level == ThreatLevel::Suspicious)
         // A report-only result never leads to an action (design 5.5).
         .filter(|r| !r.report_only)
+        // A self-match (the product's own rule text, design 4.7) leads to an
+        // action only through a detection the cap did not lower.
+        .filter(|r| !r.signature_source || r.permits_automatic_action())
         .collect();
 
     if threats.is_empty() {
@@ -167,8 +180,37 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
     Ok(())
 }
 
+/// Count one skipped file of a walk in `plan`.
+const fn count_skip(plan: &mut WalkPlan, reason: Option<&SkipReason>) {
+    match reason {
+        Some(SkipReason::DefaultExclusion { .. }) => plan.skipped_default_exclusion += 1,
+        Some(SkipReason::UserExclusion) => plan.skipped_user_exclusion += 1,
+        Some(_) => plan.skipped_too_large += 1,
+        None => {}
+    }
+}
+
+/// How `sd scan` prints its results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanOutput {
+    /// Human-readable text.
+    Text,
+    /// `--json`: the array of results.
+    Json,
+    /// `--json-object`: `{"results": [...], "summary": {...}}` (design 4.9).
+    JsonObject,
+}
+
+/// The `--json-object` document.
+#[derive(serde::Serialize)]
+struct JsonObject<'a> {
+    results: &'a [ScanResult],
+    summary: &'a output::ScanTotals,
+}
+
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     clippy::fn_params_excessive_bools,
     clippy::similar_names,
     clippy::cast_precision_loss
@@ -176,28 +218,34 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
 pub async fn run(
     path: PathBuf,
     recursive: bool,
-    json_output: bool,
+    output_form: ScanOutput,
     threads: Option<usize>,
     auto_quarantine: bool,
     remediate: bool,
     exclude: Vec<String>,
+    default_exclusions: bool,
     report: Option<PathBuf>,
     data_dir: &Path,
 ) -> Result<()> {
+    let json_output = output_form != ScanOutput::Text;
     // Trust of the data directory first, decided once (design 5.5, audit
     // M1): automatic actions are refused for an untrusted one, its
     // config.json is not read, and everything below works on the directory
     // this decision judged.
     let trust = super::decide_data_dir(data_dir);
     super::refuse_automatic_actions_if_untrusted(&trust, auto_quarantine || remediate);
-    let config = build_config(&trust, threads, exclude);
+    let config = build_config(&trust, threads, exclude, default_exclusions);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
 
     let start = Instant::now();
+    // Skips of the walks (design 4.9); walked skipped files are not returned.
+    let mut plan = WalkPlan::default();
+    let mut errors = 0usize;
 
     let results: Vec<ScanResult> = if path.is_file() {
-        // Single-file scan.
+        // Single-file scan. A skipped explicit target is one result with
+        // `skipped` set.
         if !json_output {
             println!("{} {}", "Scanning".cyan().bold(), path.display());
         }
@@ -234,7 +282,8 @@ pub async fn run(
             };
 
             // Use the engine's parallel directory scanner.
-            let results = engine.scan_directory(&path);
+            let (results, walked) = engine.scan_directory_counted(&path);
+            plan = walked;
 
             if let Some(pb) = &pb {
                 pb.finish_and_clear();
@@ -261,8 +310,12 @@ pub async fn run(
             let mut results = Vec::with_capacity(entries.len());
             for entry in &entries {
                 match engine.scan_file(entry).await {
+                    // Walked, not named: counted, not returned, as in a
+                    // recursive walk.
+                    Ok(r) if r.skipped.is_some() => count_skip(&mut plan, r.skipped.as_ref()),
                     Ok(r) => results.push(r),
                     Err(e) => {
+                        errors += 1;
                         tracing::error!(path = %entry.display(), error = %e, "scan failed");
                     }
                 }
@@ -276,39 +329,58 @@ pub async fn run(
     #[allow(clippy::cast_possible_truncation)] // Scan duration won't exceed u64::MAX ms.
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
+    let totals = output::ScanTotals::new(&results, plan, errors, engine.exclusion_state());
+    // Everything below (text, report, actions) uses the scanned results; a
+    // skipped target is never shown as Clean (design 4.9).
+    let scanned: Vec<ScanResult> = results.iter().filter(|r| r.skipped.is_none()).cloned().collect();
+
     // Print results.
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&results)?);
-    } else {
-        // Show individual threat/suspicious results.
-        for r in &results {
-            if r.is_threat() {
-                output::print_scan_result(r, true);
+    match output_form {
+        ScanOutput::Json => println!("{}", serde_json::to_string_pretty(&results)?),
+        ScanOutput::JsonObject => {
+            let doc = JsonObject {
+                results: &results,
+                summary: &totals,
+            };
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        }
+        ScanOutput::Text => {
+            for r in &results {
+                if let Some(line) = output::skipped_target_line(r) {
+                    println!("{}", line.yellow());
+                }
+            }
+            // Show individual threat/suspicious results.
+            for r in &scanned {
+                if r.is_threat() {
+                    output::print_scan_result(r, true);
+                }
+            }
+            println!();
+            output::print_scan_summary(&scanned, &totals, elapsed_ms);
+            if engine.report_only() {
+                println!("  {}", super::UNTRUSTED_RULES_LINE.yellow());
+            }
+
+            // Print scan speed statistics.
+            if !scanned.is_empty() {
+                let total_bytes: u64 = scanned
+                    .iter()
+                    .map(|r| std::fs::metadata(&r.path).map_or(0, |m| m.len()))
+                    .sum();
+                #[allow(clippy::cast_precision_loss)] // Acceptable for display stats.
+                let mb = total_bytes as f64 / (1024.0 * 1024.0);
+                #[allow(clippy::cast_precision_loss)] // Acceptable for display stats.
+                let secs = elapsed_ms as f64 / 1000.0;
+                println!(
+                    "  Speed: {:.1} MB/s ({:.0} files/sec)",
+                    mb / secs.max(0.001),
+                    scanned.len() as f64 / secs.max(0.001)
+                );
             }
         }
-        println!();
-        output::print_scan_summary(&results, elapsed_ms);
-        if engine.report_only() {
-            println!("  {}", super::UNTRUSTED_RULES_LINE.yellow());
-        }
-
-        // Print scan speed statistics.
-        if !results.is_empty() {
-            let total_bytes: u64 = results
-                .iter()
-                .map(|r| std::fs::metadata(&r.path).map_or(0, |m| m.len()))
-                .sum();
-            #[allow(clippy::cast_precision_loss)] // Acceptable for display stats.
-            let mb = total_bytes as f64 / (1024.0 * 1024.0);
-            #[allow(clippy::cast_precision_loss)] // Acceptable for display stats.
-            let secs = elapsed_ms as f64 / 1000.0;
-            println!(
-                "  Speed: {:.1} MB/s ({:.0} files/sec)",
-                mb / secs.max(0.001),
-                results.len() as f64 / secs.max(0.001)
-            );
-        }
     }
+    let results = scanned;
 
     // Generate HTML report if requested.
     if let Some(report_path) = &report {
@@ -489,6 +561,36 @@ mod tests {
         remediate_threats(&results, data.path(), LIMIT).await.unwrap();
         assert!(!files.path().join("malicious.bin").exists());
         assert!(data.path().join("quarantine").exists());
+    }
+
+    /// Design 4.7: a self-match (capped rule text) is kept away from
+    /// remediation even when the policy acts on Suspicious results.
+    #[tokio::test]
+    async fn remediate_takes_no_action_on_self_match() {
+        let files = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let policy = RemediationPolicy {
+            on_malicious: vec![prx_sd_remediation::policy::ActionType::Quarantine],
+            on_suspicious: vec![prx_sd_remediation::policy::ActionType::Quarantine],
+            kill_processes: false,
+            clean_persistence: false,
+            ..RemediationPolicy::default()
+        };
+        policy.save(&data.path().join("remediation_policy.json")).unwrap();
+        let mut results: Vec<ScanResult> = three_results(files.path()).into_iter().skip(1).collect();
+        for r in &mut results {
+            r.signature_source = true;
+        }
+        remediate_threats(&results, data.path(), LIMIT).await.unwrap();
+        assert!(files.path().join("suspicious.bin").exists());
+        assert!(files.path().join("malicious.bin").exists());
+        // Control: the same results without the self-match mark are acted on.
+        for r in &mut results {
+            r.signature_source = false;
+        }
+        remediate_threats(&results, data.path(), LIMIT).await.unwrap();
+        assert!(!files.path().join("suspicious.bin").exists());
+        assert!(!files.path().join("malicious.bin").exists());
     }
 
     #[test]

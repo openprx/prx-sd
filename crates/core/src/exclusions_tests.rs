@@ -1,0 +1,878 @@
+//! Tests of the default exclusions and the self-match cap (P008 batch 2
+//! design 8.1). Inert data only: rule text, buffers built from a rule's own
+//! strings, temporary data directories.
+
+#![allow(clippy::indexing_slicing, clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use crate::config::ScanConfig;
+use crate::engine::ScanEngine;
+use crate::exclusions::{self, ExclusionOffReason, ExclusionState, apple};
+use crate::result::{
+    Detection, DetectionType, ExclusionArea, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason,
+    ThreatLevel,
+};
+
+/// A critical rule whose pattern literal is its own trigger.
+const RULE: &str = "rule Self_Test_Rule {\n    meta:\n        severity = \"critical\"\n    strings:\n        \
+                    $a = \"SELF_TEST_PAYLOAD_MARK\"\n    condition:\n        $a\n}\n";
+
+/// Text that the rule detects, and nothing else does.
+const PAYLOAD: &str = "inert marker SELF_TEST_PAYLOAD_MARK for the test rule\n";
+
+/// A condition-only rule: matches files that start with `----`.
+const COND_RULE: &str = "rule Cond_Only_Test {\n    meta:\n        severity = \"critical\"\n    condition:\n        \
+                         uint32(0) == 0x2D2D2D2D\n}\n";
+
+fn write(path: &Path, content: impl AsRef<[u8]>) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(path, content).expect("write");
+}
+
+#[cfg(unix)]
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// A temporary directory holding a data directory `d` with `files`.
+struct Fixture {
+    tmp: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let fixture = Self { tmp };
+        std::fs::create_dir_all(fixture.d().join("signatures")).expect("signatures");
+        for (rel, content) in files {
+            write(&fixture.d().join(rel), content);
+        }
+        fixture
+    }
+
+    /// The default fixture: one compiled rule file in `yara/`.
+    fn with_rule() -> Self {
+        Self::new(&[("yara/r.yar", RULE)])
+    }
+
+    fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn d(&self) -> PathBuf {
+        self.tmp.path().join("d")
+    }
+
+    fn engine(&self) -> ScanEngine {
+        engine_for(&self.d())
+    }
+
+    fn engine_with(&self, edit: impl FnOnce(&mut ScanConfig)) -> ScanEngine {
+        let mut config = ScanConfig::default().with_product_data_dir(self.d());
+        edit(&mut config);
+        ScanEngine::new(config).expect("engine")
+    }
+}
+
+fn engine_for(d: &Path) -> ScanEngine {
+    ScanEngine::new(ScanConfig::default().with_product_data_dir(d)).expect("engine")
+}
+
+fn scan(engine: &ScanEngine, path: &Path) -> ScanResult {
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
+    rt.block_on(engine.scan_file(path)).expect("scan")
+}
+
+fn skip(engine: &ScanEngine, path: &Path) -> Option<SkipReason> {
+    scan(engine, path).skipped
+}
+
+const RULES: Option<SkipReason> = Some(SkipReason::DefaultExclusion {
+    area: ExclusionArea::Rules,
+});
+
+fn walk(engine: &ScanEngine, root: &Path) -> crate::scanner::WalkPlan {
+    let never = AtomicBool::new(false);
+    let mut plan = None;
+    engine.scan_directory_with(root, None, &never, |p| plan = Some(p), |_| {});
+    plan.expect("planned")
+}
+
+/// A Malicious result from the test rule, not capped.
+fn assert_full_severity(result: &ScanResult) {
+    assert_eq!(result.threat_level, ThreatLevel::Malicious, "{result:?}");
+    assert!(!result.signature_source, "{result:?}");
+    assert!(result.skipped.is_none());
+    let d = result
+        .detections
+        .iter()
+        .find(|d| d.name == "Self_Test_Rule")
+        .expect("detection");
+    assert_eq!(d.severity, Severity::Critical);
+    assert!(!d.capped);
+}
+
+/// A Suspicious result whose test-rule detection the self-match cap lowered.
+fn assert_capped(result: &ScanResult) {
+    assert_eq!(result.threat_level, ThreatLevel::Suspicious, "{result:?}");
+    assert!(result.signature_source, "{result:?}");
+    assert!(result.details.iter().any(|d| d == SELF_MATCH_DETAIL), "{result:?}");
+    let d = result
+        .detections
+        .iter()
+        .find(|d| d.name == "Self_Test_Rule")
+        .expect("detection");
+    assert_eq!(d.severity, Severity::Medium);
+    assert!(d.capped);
+    assert_eq!(d.uncapped_severity, Some(Severity::Critical));
+    assert!(!result.permits_automatic_action());
+}
+
+// ---- Location and trust ---------------------------------------------------------
+
+#[test]
+fn rule_file_in_data_dir_is_default_excluded() {
+    let f = Fixture::new(&[
+        ("yara/r.yar", RULE),
+        ("yara-local/l.yar", "rule Local_Test { condition: false }"),
+    ]);
+    let engine = f.engine();
+    assert_eq!(engine.exclusion_state(), ExclusionState::Active);
+    assert_eq!(skip(&engine, &f.d().join("yara/r.yar")), RULES);
+    assert_eq!(skip(&engine, &f.d().join("yara-local/l.yar")), RULES);
+    let plan = walk(&engine, &f.d());
+    assert_eq!(plan.skipped_default_exclusion, 2);
+}
+
+#[test]
+fn sibling_sharing_prefix_is_scanned() {
+    let f = Fixture::with_rule();
+    let sibling = f.root().join("d2/yara/r.yar");
+    write(&sibling, RULE);
+    let engine = f.engine();
+    let result = scan(&engine, &sibling);
+    assert!(result.skipped.is_none(), "{result:?}");
+    // A byte copy of a loaded rule file: capped, not skipped.
+    assert_capped(&result);
+    assert_eq!(walk(&engine, &f.root().join("d2")).skipped_default_exclusion, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_data_dir_is_recognised() {
+    let f = Fixture::with_rule();
+    let link = f.root().join("link");
+    std::os::unix::fs::symlink(f.d(), &link).expect("symlink");
+    // The engine is built on the link; the file is named through it or not.
+    let engine = engine_for(&link);
+    assert_eq!(skip(&engine, &link.join("yara/r.yar")), RULES);
+    assert_eq!(skip(&engine, &f.d().join("yara/r.yar")), RULES);
+    let engine = f.engine();
+    assert_eq!(skip(&engine, &link.join("yara/r.yar")), RULES);
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_from_symlinked_root_is_recognised() {
+    let f = Fixture::with_rule();
+    let link = f.root().join("link");
+    std::os::unix::fs::symlink(f.d(), &link).expect("symlink");
+    let rules_link = f.root().join("rules-link");
+    std::os::unix::fs::symlink(f.d().join("yara"), &rules_link).expect("symlink");
+    let engine = f.engine();
+    for root in [&link, &rules_link] {
+        let plan = walk(&engine, root);
+        assert_eq!(plan.skipped_default_exclusion, 1, "{root:?}");
+    }
+    assert_eq!(walk(&engine, &rules_link).files, 0);
+}
+
+#[test]
+fn unknown_directory_in_data_dir_is_scanned() {
+    let f = Fixture::new(&[("yara/r.yar", RULE), ("other/r.yar", RULE), ("r.yar", RULE)]);
+    let engine = f.engine();
+    for rel in ["other/r.yar", "r.yar"] {
+        let result = scan(&engine, &f.d().join(rel));
+        assert!(result.skipped.is_none(), "{rel}");
+        assert_capped(&result);
+    }
+}
+
+#[test]
+fn ioc_and_quarantine_files_are_scanned() {
+    let f = Fixture::new(&[
+        ("yara/r.yar", RULE),
+        ("ioc/list.txt", PAYLOAD),
+        ("quarantine/x.meta.json", PAYLOAD),
+        ("adblock/list.txt", PAYLOAD),
+        ("config.json", PAYLOAD),
+    ]);
+    let engine = f.engine();
+    for rel in [
+        "ioc/list.txt",
+        "quarantine/x.meta.json",
+        "adblock/list.txt",
+        "config.json",
+    ] {
+        assert_full_severity(&scan(&engine, &f.d().join(rel)));
+    }
+    let plan = walk(&engine, &f.d());
+    assert_eq!(plan.skipped_default_exclusion, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn untrusted_data_dir_disables_exclusion() {
+    let f = Fixture::with_rule();
+    chmod(&f.d(), 0o777);
+    let engine = f.engine();
+    assert_eq!(
+        engine.exclusion_state(),
+        ExclusionState::Off {
+            reason: ExclusionOffReason::DataDirUntrusted
+        }
+    );
+    assert_eq!(skip(&engine, &f.d().join("yara/r.yar")), None);
+    assert_eq!(walk(&engine, &f.d()).skipped_default_exclusion, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_ancestor_without_sticky_disables_exclusion() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let open = tmp.path().join("open");
+    let d = open.join("d");
+    write(&d.join("yara/r.yar"), RULE);
+    std::fs::create_dir_all(d.join("signatures")).expect("signatures");
+    chmod(&open, 0o777);
+    let engine = engine_for(&d);
+    assert!(matches!(engine.exclusion_state(), ExclusionState::Off { .. }));
+    assert_eq!(skip(&engine, &d.join("yara/r.yar")), None);
+    // With the sticky bit, the same ancestor is acceptable.
+    chmod(&open, 0o1777);
+    let engine = engine_for(&d);
+    assert_eq!(engine.exclusion_state(), ExclusionState::Active);
+    assert_eq!(skip(&engine, &d.join("yara/r.yar")), RULES);
+}
+
+#[cfg(unix)]
+#[test]
+fn untrusted_subdirectory_is_not_excluded() {
+    let f = Fixture::new(&[("yara/x/r.yar", RULE)]);
+    let engine = f.engine();
+    assert_eq!(skip(&engine, &f.d().join("yara/x/r.yar")), RULES);
+    // The compiled file stays the same; its directory becomes writable by
+    // others after the build.
+    chmod(&f.d().join("yara/x"), 0o777);
+    assert_eq!(skip(&engine, &f.d().join("yara/x/r.yar")), None);
+    assert_eq!(walk(&engine, &f.d()).skipped_default_exclusion, 0);
+}
+
+#[test]
+fn replaced_data_dir_disables_exclusion() {
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    assert_eq!(skip(&engine, &f.d().join("yara/r.yar")), RULES);
+    // A new directory at the judged location, holding the very rule
+    // directory (and compiled file) of the old one.
+    let fresh = f.root().join("fresh");
+    std::fs::create_dir(&fresh).expect("fresh");
+    std::fs::rename(f.d().join("yara"), fresh.join("yara")).expect("move yara");
+    std::fs::rename(f.d(), f.root().join("old")).expect("move d");
+    std::fs::rename(&fresh, f.d()).expect("replace d");
+    assert_eq!(skip(&engine, &f.d().join("yara/r.yar")), None);
+    assert_eq!(
+        engine.exclusion_state(),
+        ExclusionState::Off {
+            reason: ExclusionOffReason::DataDirReplaced
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_link_classified_by_target() {
+    let f = Fixture::with_rule();
+    let outside = f.root().join("out/r.yar");
+    write(&outside, RULE);
+    // A link in the rule area pointing outside: classified by its target.
+    let inside_link = f.d().join("yara/link.yar");
+    std::os::unix::fs::symlink(&outside, &inside_link).expect("symlink");
+    let engine = f.engine();
+    let result = scan(&engine, &inside_link);
+    assert!(result.skipped.is_none());
+    // A link outside pointing at the compiled file: classified by its target.
+    let outside_link = f.root().join("out/to-rule.yar");
+    std::os::unix::fs::symlink(f.d().join("yara/r.yar"), &outside_link).expect("symlink");
+    assert_eq!(skip(&engine, &outside_link), RULES);
+}
+
+// ---- Content rules ---------------------------------------------------------------
+
+#[test]
+fn shell_script_named_yar_is_scanned() {
+    let script = format!("#!/bin/sh\necho {PAYLOAD}");
+    let f = Fixture::new(&[("yara/r.yar", RULE), ("yara/x.yar", &script)]);
+    let engine = f.engine();
+    assert_full_severity(&scan(&engine, &f.d().join("yara/x.yar")));
+    assert_eq!(walk(&engine, &f.d()).skipped_default_exclusion, 1);
+}
+
+#[test]
+fn compiled_rule_file_is_excluded() {
+    let f = Fixture::new(&[("yara/r.yar", RULE), ("yara/sub/s.yara", COND_RULE)]);
+    let engine = f.engine();
+    assert_eq!(skip(&engine, &f.d().join("yara/r.yar")), RULES);
+    assert_eq!(skip(&engine, &f.d().join("yara/sub/s.yara")), RULES);
+    // Candidate extensions compare case-insensitively (a later arrival that
+    // compiles alone).
+    write(
+        &f.d().join("yara/sub/late.YAR"),
+        COND_RULE.replace("Cond_Only_Test", "Late_Upper"),
+    );
+    assert_eq!(skip(&engine, &f.d().join("yara/sub/late.YAR")), RULES);
+    // Not a candidate extension: scanned.
+    write(&f.d().join("yara/notes.txt"), RULE);
+    assert_eq!(skip(&engine, &f.d().join("yara/notes.txt")), None);
+}
+
+#[test]
+fn rule_file_changed_after_build_and_not_yara_is_scanned() {
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let late = f.d().join("yara/late.yar");
+    write(&late, format!("#!/bin/sh\necho {PAYLOAD}"));
+    assert_full_severity(&scan(&engine, &late));
+    // Parses, but does not compile alone (audit N3): scanned.
+    write(&late, format!("/* {PAYLOAD} */\nrule Late {{ condition: $x }}\n"));
+    assert_full_severity(&scan(&engine, &late));
+}
+
+#[test]
+fn rule_file_installed_after_build_and_valid_yara_is_excluded() {
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let late = f.d().join("yara/vendor/late.yar");
+    write(&late, "rule Late_Test { strings: $a = \"LATE_MARK\" condition: $a }");
+    assert_eq!(skip(&engine, &late), RULES);
+}
+
+#[test]
+fn staging_dir_older_than_an_hour_is_scanned() {
+    let minute = std::time::Duration::from_secs(60);
+    assert!(exclusions::staging_dir_ok(501, 501, Some(minute * 10)));
+    assert!(!exclusions::staging_dir_ok(501, 501, Some(minute * 61)));
+    assert!(!exclusions::staging_dir_ok(501, 501, Some(minute * 120)));
+    assert!(
+        !exclusions::staging_dir_ok(501, 501, None),
+        "a birth time in the future"
+    );
+    // A fresh staging directory of this user: its rule files are skipped.
+    let f = Fixture::with_rule();
+    let staged = f.d().join(".update-staging-abc/yara/vendor/x.yar");
+    write(&staged, "rule Staged_Test { strings: $a = \"STAGED\" condition: $a }");
+    let engine = f.engine();
+    assert_eq!(
+        skip(&engine, &staged),
+        Some(SkipReason::DefaultExclusion {
+            area: ExclusionArea::UpdateStaging
+        })
+    );
+    // Not valid YARA: scanned.
+    let script = f.d().join(".update-staging-abc/yara/run.yar");
+    write(&script, format!("#!/bin/sh\necho {PAYLOAD}"));
+    assert_full_severity(&scan(&engine, &script));
+    // The prefix alone is not a staging directory.
+    write(&f.d().join(".update-staging-/x.yar"), RULE);
+    assert_eq!(skip(&engine, &f.d().join(".update-staging-/x.yar")), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn staging_dir_link_or_foreign_owner_is_scanned() {
+    assert!(!exclusions::staging_dir_ok(
+        0,
+        501,
+        Some(std::time::Duration::from_secs(1))
+    ));
+    assert!(!exclusions::staging_dir_ok(
+        502,
+        501,
+        Some(std::time::Duration::from_secs(1))
+    ));
+    let f = Fixture::with_rule();
+    let real = f.root().join("elsewhere");
+    write(&real.join("x.yar"), RULE);
+    std::os::unix::fs::symlink(&real, f.d().join(".update-staging-link")).expect("symlink");
+    let engine = f.engine();
+    let result = scan(&engine, &f.d().join(".update-staging-link/x.yar"));
+    assert!(result.skipped.is_none());
+    // A staging directory writable by others: scanned.
+    let open = f.d().join(".update-staging-open/x.yar");
+    write(&open, "rule Open_Test { strings: $a = \"OPEN\" condition: $a }");
+    chmod(&f.d().join(".update-staging-open"), 0o777);
+    assert_eq!(skip(&engine, &open), None);
+}
+
+#[test]
+fn staging_txt_is_scanned() {
+    let f = Fixture::new(&[("yara/r.yar", RULE), (".update-staging-abc/ioc/list.txt", PAYLOAD)]);
+    let engine = f.engine();
+    assert_full_severity(&scan(&engine, &f.d().join(".update-staging-abc/ioc/list.txt")));
+}
+
+/// Write an audit log in `d/audit/` with the product's writer: one record
+/// naming the built-in Kinsing rule, with `path` as the file path.
+fn write_audit(d: &Path, path: &str) -> PathBuf {
+    let logger = prx_sd_remediation::audit::AuditLogger::new(d.join("audit")).expect("logger");
+    let record = prx_sd_remediation::ThreatAuditRecord::new(
+        Path::new(path),
+        "Linux_Trojan_Kinsing",
+        "malicious",
+        "YaraRule",
+        Vec::new(),
+    );
+    logger.log(&record).expect("log");
+    let name = format!("audit-{}.jsonl", record.timestamp.format("%Y-%m-%d"));
+    d.join("audit").join(name)
+}
+
+const AUDIT: Option<SkipReason> = Some(SkipReason::DefaultExclusion {
+    area: ExclusionArea::AuditLog,
+});
+
+#[test]
+fn audit_log_with_records_is_excluded() {
+    let f = Fixture::with_rule();
+    let log = write_audit(&f.d(), "/tmp/kdevtmpfsi");
+    write_audit(&f.d(), "/tmp/other SELF_TEST_PAYLOAD_MARK");
+    let engine = f.engine();
+    assert_eq!(skip(&engine, &log), AUDIT);
+    // Not a candidate extension: scanned.
+    write(&f.d().join("audit/notes.txt"), PAYLOAD);
+    assert_full_severity(&scan(&engine, &f.d().join("audit/notes.txt")));
+    // Empty: nothing to skip, scanned.
+    write(&f.d().join("audit/empty.jsonl"), "");
+    assert_eq!(skip(&engine, &f.d().join("audit/empty.jsonl")), None);
+}
+
+#[test]
+fn audit_record_with_dollar_in_path_stays_excluded() {
+    // Audit N4: the writer escapes what R3 refuses raw.
+    let f = Fixture::with_rule();
+    let log = write_audit(&f.d(), "/tmp/a$(id)`x`;b|c&d<e>f\u{1b}[2J SELF_TEST_PAYLOAD_MARK");
+    assert_eq!(skip(&f.engine(), &log), AUDIT);
+}
+
+#[test]
+fn audit_log_with_shell_metacharacter_is_scanned() {
+    let f = Fixture::with_rule();
+    let log = write_audit(&f.d(), "/tmp/x SELF_TEST_PAYLOAD_MARK");
+    let text = std::fs::read_to_string(&log).expect("read");
+    for (from, to) in [
+        ("/tmp/x", "/tmp/$(x)"),
+        ("/tmp/x", "/tmp/x;y"),
+        ("/tmp/x", "/tmp/x\\u0007`y`"),
+    ] {
+        write(&log, text.replacen(from, to, 1));
+        assert!(serde_json::from_str::<serde_json::Value>(text.replacen(from, to, 1).trim()).is_ok());
+        assert_full_severity(&scan(&f.engine(), &log));
+    }
+}
+
+#[test]
+fn audit_log_with_foreign_line_is_scanned() {
+    let f = Fixture::with_rule();
+    let log = write_audit(&f.d(), "/tmp/x SELF_TEST_PAYLOAD_MARK");
+    let text = std::fs::read_to_string(&log).expect("read");
+    write(&log, format!("{text}{{\"note\": \"SELF_TEST_PAYLOAD_MARK\"}}\n"));
+    assert_full_severity(&scan(&f.engine(), &log));
+    // A record with an extra field is foreign too.
+    write(&log, text.replacen('{', "{\"cmd\":\"x\",", 1));
+    assert_full_severity(&scan(&f.engine(), &log));
+}
+
+// ---- Apple rule stores -----------------------------------------------------------
+
+fn root_dir() -> apple::ComponentFacts {
+    apple::ComponentFacts {
+        is_dir: true,
+        is_link: false,
+        uid: 0,
+        mode: 0o40755,
+        acl_entries: 0,
+    }
+}
+
+#[test]
+fn apple_store_requires_root_owned_chain() {
+    let chain = vec![root_dir(); 6];
+    assert!(apple::chain_trusted(&chain));
+    let mut foreign = chain.clone();
+    foreign[2].uid = 501;
+    assert!(!apple::chain_trusted(&foreign));
+    let mut link = chain.clone();
+    link[1].is_link = true;
+    assert!(!apple::chain_trusted(&link));
+    let mut file = chain;
+    file[0].is_dir = false;
+    assert!(!apple::chain_trusted(&file));
+    assert!(!apple::chain_trusted(&[]));
+    // The file itself: no execute bit, no NUL in the header, at most 4 MiB.
+    assert!(apple::file_ok(1000, 0o100_644, false));
+    assert!(!apple::file_ok(1000, 0o100_755, false));
+    assert!(!apple::file_ok(1000, 0o100_644, true));
+    assert!(!apple::file_ok(exclusions::MAX_RULE_TEXT + 1, 0o100_644, false));
+}
+
+#[test]
+fn apple_store_group_writable_component_is_scanned() {
+    for mode in [0o40775, 0o40757, 0o40777, 0o40770] {
+        let mut chain = vec![root_dir(); 4];
+        chain[3].mode = mode;
+        assert!(!apple::chain_trusted(&chain), "{mode:o}");
+    }
+}
+
+#[test]
+fn apple_store_acl_entry_fails_closed() {
+    let mut chain = vec![root_dir(); 4];
+    chain[1].acl_entries = 1;
+    assert!(!apple::chain_trusted(&chain));
+    chain[1].acl_entries = 3;
+    assert!(!apple::chain_trusted(&chain));
+}
+
+#[test]
+fn apple_store_inner_directory_checked() {
+    let file = Path::new("/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Resources/XProtect.yara");
+    let chain = apple::chain_of(file);
+    let bundle = "/Library/Apple/System/Library/CoreServices/XProtect.bundle";
+    for dir in [
+        "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Resources",
+        "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents",
+        bundle,
+        "/Library/Apple",
+        "/",
+    ] {
+        assert!(chain.contains(&Path::new(dir)), "{dir} not checked");
+    }
+    assert!(!chain.contains(&file));
+    // A failing inner directory fails the chain.
+    let mut facts = vec![root_dir(); chain.len()];
+    facts[0].uid = 501;
+    assert!(!apple::chain_trusted(&facts));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn apple_exclusion_absent_on_other_platforms() {
+    assert!(apple::APPLE_RULE_STORES.is_empty());
+    let f = Fixture::with_rule();
+    let similar = f
+        .root()
+        .join("Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Resources/XProtect.yara");
+    write(&similar, RULE);
+    let result = scan(&f.engine(), &similar);
+    assert!(result.skipped.is_none());
+}
+
+// ---- Skips -------------------------------------------------------------------------
+
+#[test]
+fn default_exclusions_off_scans_product_areas() {
+    let f = Fixture::with_rule();
+    let log = write_audit(&f.d(), "/tmp/x SELF_TEST_PAYLOAD_MARK");
+    let engine = f.engine_with(|c| c.default_exclusions = false);
+    assert_eq!(
+        engine.exclusion_state(),
+        ExclusionState::Off {
+            reason: ExclusionOffReason::DisabledForRun
+        }
+    );
+    // The rule file is scanned; the self-match cap still applies.
+    assert_capped(&scan(&engine, &f.d().join("yara/r.yar")));
+    assert_full_severity(&scan(&engine, &log));
+    assert_eq!(walk(&engine, &f.d()).skipped_default_exclusion, 0);
+}
+
+#[test]
+fn scan_file_reports_skip_reason() {
+    let f = Fixture::with_rule();
+    let result = scan(&f.engine(), &f.d().join("yara/r.yar"));
+    assert_eq!(result.skipped, RULES);
+    assert_eq!(result.threat_level, ThreatLevel::Clean);
+    assert_eq!(result.detections.len(), 0);
+    let json = serde_json::to_value(&result).expect("json");
+    assert_eq!(
+        json.get("skipped"),
+        Some(&serde_json::json!({"reason": "default_exclusion", "area": "rules"}))
+    );
+    // A scanned file has no `skipped` key.
+    let other = f.root().join("plain.txt");
+    write(&other, "plain");
+    let json = serde_json::to_value(scan(&f.engine(), &other)).expect("json");
+    assert!(json.get("skipped").is_none());
+    assert!(json.get("signature_source").is_none());
+}
+
+#[test]
+fn walk_plan_counts_skips() {
+    let f = Fixture::new(&[
+        ("yara/r.yar", RULE),
+        ("yara-local/l.yar", COND_RULE),
+        ("ioc/list.txt", "inert"),
+        ("excluded/x.txt", "inert"),
+        ("big.bin", "this file is larger than the limit set below"),
+    ]);
+    write_audit(&f.d(), "/tmp/x");
+    let engine = f.engine_with(|c| {
+        c.exclude_paths = vec!["/excluded/".to_string(), "/signatures/".to_string()];
+        c.max_file_size = 40;
+    });
+    let plan = walk(&engine, &f.d());
+    assert_eq!(plan.skipped_default_exclusion, 3, "{plan:?}");
+    // `excluded/x.txt` and the two LMDB files.
+    assert_eq!(plan.skipped_user_exclusion, 3, "{plan:?}");
+    assert_eq!(plan.skipped_too_large, 1, "{plan:?}");
+    assert_eq!(plan.files, 1, "{plan:?}");
+    // The remaining file is scanned: the IOC list.
+    let (results, counted) = engine.scan_directory_counted(&f.d());
+    assert_eq!(counted, plan);
+    assert_eq!(results.len(), plan.files);
+    assert!(results.iter().all(|r| r.skipped.is_none()));
+    assert!(results.iter().any(|r| r.path.ends_with("ioc/list.txt")));
+    // An explicit target over the limit is reported as skipped.
+    assert_eq!(
+        skip(&engine, &f.d().join("big.bin")),
+        Some(SkipReason::TooLarge { limit: 40 })
+    );
+}
+
+#[test]
+fn monitor_path_classifies() {
+    // The monitor, the daemon and the eBPF trigger call `scan_file` with the
+    // event path; product data is classified there, not only in a walk.
+    let f = Fixture::with_rule();
+    let log = write_audit(&f.d(), "/tmp/x");
+    let engine = f.engine();
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
+    for (path, expected) in [(f.d().join("yara/r.yar"), RULES), (log, AUDIT)] {
+        let result = rt.block_on(engine.scan_file(&path)).expect("scan");
+        assert_eq!(result.skipped, expected);
+        assert!(!result.permits_automatic_action());
+    }
+}
+
+// ---- Self-match ----------------------------------------------------------------------
+
+#[test]
+fn copy_of_loaded_rule_file_is_capped() {
+    let f = Fixture::with_rule();
+    let copy = f.root().join("copies/r.yar");
+    write(&copy, RULE);
+    assert_capped(&scan(&f.engine(), &copy));
+    // Copies of the built-in rule files (compiled from the binary) too: no
+    // YARA detection stays above medium, and at least one was lowered.
+    let engine = f.engine();
+    let mut lowered = 0;
+    for builtin in prx_sd_signatures::EMBEDDED_RULE_FILES {
+        let copy = f.root().join("copies").join(builtin.rel_path);
+        write(&copy, builtin.content);
+        let result = scan(&engine, &copy);
+        assert!(
+            result
+                .detections
+                .iter()
+                .all(|d| d.layer != DetectionType::YaraRule || d.severity <= Severity::Medium),
+            "{result:?}"
+        );
+        assert!(!result.permits_automatic_action(), "{result:?}");
+        lowered += usize::from(result.signature_source);
+    }
+    assert!(lowered > 0);
+}
+
+#[test]
+fn rule_text_embedded_in_larger_file_is_capped() {
+    let f = Fixture::with_rule();
+    let notes = f.root().join("notes.md");
+    write(
+        &notes,
+        format!("# Notes\n\nThe rule we use:\n\n{RULE}\n// end of the rule\nMore notes.\n"),
+    );
+    assert_capped(&scan(&f.engine(), &notes));
+}
+
+#[test]
+fn edited_pattern_is_not_capped_for_that_rule() {
+    let f = Fixture::with_rule();
+    let edited = f.root().join("edited.yar");
+    write(
+        &edited,
+        RULE.replace("SELF_TEST_PAYLOAD_MARK", "SELF_TEST_PAYLOAD_MARK_EDITED"),
+    );
+    assert_full_severity(&scan(&f.engine(), &edited));
+}
+
+#[test]
+fn polyglot_comment_payload_keeps_full_severity() {
+    // Audit probe 1, inert: lines meant for a shell sit in a YARA comment
+    // with a detected payload; the rule text itself is byte-exact.
+    let f = Fixture::with_rule();
+    let polyglot = f.root().join("polyglot.yar");
+    write(&polyglot, format!("/*\necho start\n{PAYLOAD}*/\n{RULE}"));
+    assert_full_severity(&scan(&f.engine(), &polyglot));
+}
+
+#[test]
+fn polyglot_literal_payload_keeps_full_severity() {
+    // Audit probe 2, inert: `$(...)` inside a string literal of the rule.
+    let f = Fixture::with_rule();
+    let polyglot = f.root().join("literal.yar");
+    let with_meta = RULE.replace(
+        "severity = \"critical\"",
+        "severity = \"critical\"\n        description = \"$(echo SELF_TEST_PAYLOAD_MARK)\"",
+    );
+    write(&polyglot, with_meta);
+    assert_full_severity(&scan(&f.engine(), &polyglot));
+}
+
+#[test]
+fn payload_outside_verified_region_keeps_full_severity() {
+    let f = Fixture::with_rule();
+    let file = f.root().join("two.yar");
+    write(
+        &file,
+        format!("{RULE}\nrule Not_Loaded {{ strings: $x = \"SELF_TEST_PAYLOAD_MARK\" condition: $x }}\n"),
+    );
+    assert_full_severity(&scan(&f.engine(), &file));
+}
+
+#[test]
+fn condition_only_match_is_not_capped() {
+    let f = Fixture::new(&[("yara/c.yar", COND_RULE)]);
+    let file = f.root().join("cond.txt");
+    write(&file, format!("----\n{COND_RULE}"));
+    let result = scan(&f.engine(), &file);
+    assert_eq!(result.threat_level, ThreatLevel::Malicious, "{result:?}");
+    assert!(!result.signature_source);
+}
+
+#[test]
+fn self_match_skipped_over_4_mib() {
+    let f = Fixture::with_rule();
+    let big = f.root().join("big.yar");
+    let mut content = RULE.as_bytes().to_vec();
+    content.resize(crate::selfmatch::MAX_SELF_MATCH_SIZE + 1, b' ');
+    write(&big, &content);
+    assert_full_severity(&scan(&f.engine(), &big));
+    // At the limit, the same text is capped.
+    content.truncate(crate::selfmatch::MAX_SELF_MATCH_SIZE);
+    write(&big, &content);
+    assert_capped(&scan(&f.engine(), &big));
+}
+
+#[test]
+fn self_match_requires_utf8_without_nul() {
+    let f = Fixture::with_rule();
+    let file = f.root().join("nul.yar");
+    write(&file, format!("{RULE}\0"));
+    assert_full_severity(&scan(&f.engine(), &file));
+    let mut bytes = format!("// \u{fffd}\n{RULE}").into_bytes();
+    bytes[3] = 0xFF;
+    write(&file, &bytes);
+    assert_full_severity(&scan(&f.engine(), &file));
+}
+
+#[test]
+fn hash_match_on_rule_copy_stays_malicious() {
+    let f = Fixture::with_rule();
+    let db = prx_sd_signatures::SignatureDatabase::open(&f.d().join("signatures")).expect("db");
+    db.import_hashes(&[(
+        prx_sd_signatures::hash::sha256_hash(RULE.as_bytes()),
+        "Test.Hash.RuleCopy".to_string(),
+    )])
+    .expect("import");
+    drop(db);
+    let copy = f.root().join("copy.yar");
+    write(&copy, RULE);
+    let result = scan(&f.engine(), &copy);
+    assert_eq!(result.threat_level, ThreatLevel::Malicious);
+    assert_eq!(result.detection_type, Some(DetectionType::Hash));
+    assert!(!result.signature_source);
+    assert!(result.permits_automatic_action());
+}
+
+#[test]
+fn capped_result_never_permits_automatic_action() {
+    let f = Fixture::with_rule();
+    let copy = f.root().join("copy.yar");
+    write(&copy, RULE);
+    let result = scan(&f.engine(), &copy);
+    assert_capped(&result);
+    assert!(!result.permits_automatic_action());
+    // A result marked as a self-match whose only detection is the capped
+    // YARA one never permits an action, whatever its level says.
+    let mut capped = Detection::new(
+        DetectionType::YaraRule,
+        Severity::Medium,
+        LevelSource::RuleSeverity,
+        "Self_Test_Rule",
+    );
+    capped.capped = true;
+    capped.uncapped_severity = Some(Severity::Critical);
+    let mut forged = ScanResult::detected(
+        "/x",
+        ThreatLevel::Malicious,
+        DetectionType::YaraRule,
+        "Self_Test_Rule",
+        vec![],
+        0,
+    )
+    .with_detection(capped);
+    forged.signature_source = true;
+    assert!(!forged.permits_automatic_action());
+    // A payload detection beside the self-match still acts.
+    let mut with_payload = forged.clone();
+    with_payload.detections.push(Detection::new(
+        DetectionType::Heuristic,
+        Severity::High,
+        LevelSource::HeuristicScore,
+        "Heuristic.Score.80",
+    ));
+    assert!(with_payload.permits_automatic_action());
+    // Other caps (P008 1s) do not change what is acted on.
+    let mut source_capped = forged;
+    source_capped.signature_source = false;
+    assert!(source_capped.permits_automatic_action());
+}
+
+#[test]
+fn fast_path_does_not_cap_same_named_rule_from_other_namespace() {
+    // Audit N1: a loaded file in another namespace defines a rule with the
+    // same name (never matching) and carries the payload in a comment.
+    let evil = format!("/* {PAYLOAD} */\nrule Self_Test_Rule {{ condition: false }}\n");
+    let f = Fixture::new(&[("yara/r.yar", RULE), ("yara-local/evil.yar", &evil)]);
+    let engine = f.engine();
+    let copy = f.root().join("run.sh");
+    write(&copy, &evil);
+    assert_full_severity(&scan(&engine, &copy));
+}
+
+#[test]
+fn polyglot_in_rule_area_is_skipped_but_scanned_elsewhere_at_full_severity() {
+    // The stated residual (design 4.3, 12): a compiling polyglot in the
+    // user's own rule area is skipped there; its copy elsewhere is not a
+    // self-match for the payload's detection.
+    let poly = format!("/* {PAYLOAD} */\nrule Poly_Test {{ condition: false }}\n");
+    let f = Fixture::new(&[("yara/r.yar", RULE), ("yara-local/poly.yar", &poly)]);
+    let engine = f.engine();
+    assert_eq!(skip(&engine, &f.d().join("yara-local/poly.yar")), RULES);
+    let copy = f.root().join("poly.sh");
+    write(&copy, &poly);
+    assert_full_severity(&scan(&engine, &copy));
+}

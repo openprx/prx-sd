@@ -25,6 +25,6 @@ pub use embedded::{EMBEDDED_RULE_FILES, EmbeddedRuleFile};
 pub use rule_walk::FileIdentity;
 pub use summary::{SummaryStatus, YaraSummary};
 pub use yara::{
-    FailedRuleFile, RuleIdentity, RuleTier, ScanLimits, TierScan, YaraEngine, YaraLoadReport, YaraMatch, YaraRoots,
-    YaraScan, YaraScanStatus,
+    FailedRuleFile, PatternMatches, RuleIdentity, RuleTier, ScanLimits, TierScan, YaraEngine, YaraLoadReport,
+    YaraMatch, YaraRoots, YaraScan, YaraScanStatus, compiles_alone,
 };

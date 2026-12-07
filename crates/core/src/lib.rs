@@ -26,6 +26,7 @@
 pub mod config;
 pub mod datadir;
 pub mod engine;
+pub mod exclusions;
 pub mod magic;
 #[cfg(target_os = "linux")]
 pub mod memscan;
@@ -33,6 +34,7 @@ pub mod result;
 #[cfg(target_os = "linux")]
 pub mod rootkit;
 pub mod scanner;
+mod selfmatch;
 pub mod virustotal;
 pub mod yara_levels;
 
@@ -40,8 +42,15 @@ pub mod yara_levels;
 pub use config::ScanConfig;
 pub use datadir::{DataDirTrust, UntrustedReason, untrusted_data_dir_message};
 pub use engine::ScanEngine;
+pub use exclusions::{ExclusionOffReason, ExclusionState};
 pub use magic::{FileType, detect_magic};
 pub use prx_sd_safefs::FileStamp;
-pub use result::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
-pub use scanner::ScannedFile;
+pub use result::{
+    Detection, DetectionType, ExclusionArea, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason,
+    ThreatLevel,
+};
+pub use scanner::{ScannedFile, WalkPlan};
 pub use yara_levels::{LevelPolicy, YaraLevels};
+
+#[cfg(test)]
+mod exclusions_tests;

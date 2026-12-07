@@ -940,26 +940,53 @@ pub struct YaraOutcome {
 
 /// Classify every match of one scan (design section 5).
 pub fn classify_matches(policy: &LevelPolicy, matches: &[YaraMatch]) -> YaraOutcome {
-    let mut detections: Vec<Detection> = matches.iter().map(|m| policy.detection(m)).collect();
-    detections.sort_by(detection_order);
-    let level = detections
-        .iter()
-        .map(|d| d.severity.verdict())
-        .max()
-        .unwrap_or(ThreatLevel::Clean);
-    let threat_name = detections
-        .iter()
-        .find(|d| d.severity > Severity::Info)
-        .map(|d| d.name.clone());
-    let details = detections
-        .iter()
-        .map(|d| format!("yara rule: {} ({})", d.name, d.severity))
-        .collect();
-    YaraOutcome {
-        level,
-        threat_name,
-        details,
-        detections,
+    YaraOutcome::from_detections(matches.iter().map(|m| policy.detection(m)).collect())
+}
+
+impl YaraOutcome {
+    /// The outcome of these detections: sorted in [`detection_order`], the
+    /// level from the highest verdict, the name from the first non-info
+    /// detection.
+    pub fn from_detections(mut detections: Vec<Detection>) -> Self {
+        detections.sort_by(detection_order);
+        let level = detections
+            .iter()
+            .map(|d| d.severity.verdict())
+            .max()
+            .unwrap_or(ThreatLevel::Clean);
+        let threat_name = detections
+            .iter()
+            .find(|d| d.severity > Severity::Info)
+            .map(|d| d.name.clone());
+        let details = detections
+            .iter()
+            .map(|d| format!("yara rule: {} ({})", d.name, d.severity))
+            .collect();
+        Self {
+            level,
+            threat_name,
+            details,
+            detections,
+        }
+    }
+
+    /// Cap at medium every detection above medium for which `is_self_match`
+    /// holds (the self-match cap, P008 batch 2 design 4.7), keeping the
+    /// severity before any cap in `uncapped_severity`, and classify again.
+    /// Returns whether a detection was lowered.
+    pub fn cap_self_matches(&mut self, is_self_match: impl Fn(&Detection) -> bool) -> bool {
+        let mut lowered = false;
+        let mut detections = std::mem::take(&mut self.detections);
+        for d in &mut detections {
+            if d.severity > Severity::Medium && is_self_match(d) {
+                d.uncapped_severity = d.uncapped_severity.or(Some(d.severity));
+                d.severity = Severity::Medium;
+                d.capped = true;
+                lowered = true;
+            }
+        }
+        *self = Self::from_detections(detections);
+        lowered
     }
 }
 
@@ -998,6 +1025,7 @@ mod tests {
             source: source.to_string(),
             file_stem: stem.to_string(),
             meta: meta.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect(),
+            patterns: Vec::new(),
         }
     }
 

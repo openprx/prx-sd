@@ -2055,3 +2055,207 @@ fn update_refused_for_untrusted_data_dir() {
         before.iter().filter(|l| outside_home(l)).count()
     );
 }
+
+// ---- P008 batch 2a: default exclusions and the self-match cap ------------------
+
+/// A critical built-in-source rule whose pattern literal is its own trigger.
+const SELF_RULE: &str = "rule Cli_Self_Test {\n    meta:\n        severity = \"critical\"\n    strings:\n        \
+                         $a = \"CLI_SELF_TEST_MARK\"\n    condition:\n        $a\n}\n";
+
+/// Run `sd --data-dir <data> <args>` and parse stdout as JSON.
+fn sd_json(data: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let out = sd_cmd().arg("--data-dir").arg(data).args(args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).expect("stdout is one JSON document")
+}
+
+/// Copy the rule files under `src` into `dst`; returns how many.
+fn copy_rule_tree(src: &std::path::Path, dst: &std::path::Path) -> usize {
+    let mut copied = 0;
+    for entry in walkdir::WalkDir::new(src).min_depth(1) {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.path().strip_prefix(src).unwrap());
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target).unwrap();
+        } else {
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::copy(entry.path(), &target).unwrap();
+            copied += 1;
+        }
+    }
+    copied
+}
+
+#[test]
+fn first_run_then_scan_parent_reports_no_threats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let d = root.join("d");
+    // First run creates the data directory.
+    sd_cmd().arg("--data-dir").arg(&d).arg("info").assert().success();
+    let rules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../signatures-db/yara");
+    let mut compiled = copy_rule_tree(&rules, &d.join("yara/builtin"));
+    compiled += copy_rule_tree(&rules, &d.join("yara-local"));
+    assert!(compiled >= 20, "{compiled}");
+    // One scan, so an engine compiles them.
+    fs::write(root.join("plain.txt"), "plain").unwrap();
+    sd_cmd()
+        .arg("--data-dir")
+        .arg(&d)
+        .arg("scan")
+        .arg(root.join("plain.txt"))
+        .assert()
+        .success();
+    // An audit line naming a built-in rule.
+    let logger = prx_sd_remediation::audit::AuditLogger::new(d.join("audit")).unwrap();
+    let record = prx_sd_remediation::ThreatAuditRecord::new(
+        std::path::Path::new("/tmp/kdevtmpfsi"),
+        "Linux_Trojan_Kinsing",
+        "malicious",
+        "YaraRule",
+        Vec::new(),
+    );
+    logger.log(&record).unwrap();
+
+    let doc = sd_json(&d, &["scan", root.to_str().unwrap(), "--json-object"]);
+    let summary = &doc["summary"];
+    assert_eq!(summary["suspicious"], 0, "{doc:#}");
+    assert_eq!(summary["malicious"], 0, "{doc:#}");
+    assert_eq!(summary["skipped_default_exclusion"], compiled + 1, "{summary:#}");
+    assert_eq!(summary["exclusions"], "active");
+    assert_eq!(summary["incomplete"], 0);
+    for r in doc["results"].as_array().unwrap() {
+        assert_eq!(r["threat_level"], "Clean", "{r:#}");
+        assert!(r.get("skipped").is_none(), "walked skips are counted, not returned");
+    }
+}
+
+/// A data directory with `yara/malware/cli_self.yar` holding [`SELF_RULE`].
+fn data_dir_with_self_rule() -> (tempfile::TempDir, std::path::PathBuf) {
+    let data = setup_data_dir();
+    let rule = data.path().join("yara/malware/cli_self.yar");
+    fs::create_dir_all(rule.parent().unwrap()).unwrap();
+    fs::write(&rule, SELF_RULE).unwrap();
+    (data, rule)
+}
+
+#[test]
+fn explicit_product_file_is_skipped_with_message() {
+    let (data, rule) = data_dir_with_self_rule();
+    sd_cmd()
+        .arg("--data-dir")
+        .arg(data.path())
+        .arg("scan")
+        .arg(&rule)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Skipped: "))
+        .stdout(predicate::str::contains(
+            "is product data (rule files); use --no-default-exclusions to scan it",
+        ))
+        .stdout(predicate::str::contains("Total scanned: 0"))
+        .stdout(predicate::str::contains("Skipped (default exclusions): 1"));
+    // Both JSON forms: one result with `skipped` set.
+    let json = sd_json(data.path(), &["scan", rule.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        json[0]["skipped"],
+        serde_json::json!({"reason": "default_exclusion", "area": "rules"})
+    );
+    let doc = sd_json(data.path(), &["scan", rule.to_str().unwrap(), "--json-object"]);
+    assert_eq!(doc["results"][0]["skipped"]["area"], "rules");
+    assert_eq!(doc["summary"]["scanned"], 0);
+    assert_eq!(doc["summary"]["skipped_default_exclusion"], 1);
+    // Per run, the file is scanned: a self-match, capped at Suspicious.
+    let json = sd_json(
+        data.path(),
+        &["scan", rule.to_str().unwrap(), "--json", "--no-default-exclusions"],
+    );
+    assert_eq!(json[0]["threat_level"], "Suspicious", "{json:#}");
+    assert_eq!(json[0]["signature_source"], true);
+    assert!(json[0].get("skipped").is_none());
+    let doc = sd_json(
+        data.path(),
+        &[
+            "scan",
+            rule.to_str().unwrap(),
+            "--json-object",
+            "--no-default-exclusions",
+        ],
+    );
+    assert_eq!(
+        doc["summary"]["exclusions"],
+        serde_json::json!({"off": "disabled_for_run"})
+    );
+    assert_eq!(doc["summary"]["suspicious"], 1);
+}
+
+#[test]
+fn sibling_data_dir_rule_copy_is_scanned_and_capped() {
+    let (data, _rule) = data_dir_with_self_rule();
+    let sibling = tempfile::tempdir().unwrap();
+    let copy = sibling.path().join("yara/malware/cli_self.yar");
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::write(&copy, SELF_RULE).unwrap();
+    let json = sd_json(data.path(), &["scan", copy.to_str().unwrap(), "--json"]);
+    assert!(json[0].get("skipped").is_none());
+    assert_eq!(json[0]["threat_level"], "Suspicious", "{json:#}");
+    assert_eq!(json[0]["signature_source"], true);
+    // The payload itself, outside rule text, keeps its full severity.
+    let payload = sibling.path().join("payload.txt");
+    fs::write(&payload, "inert CLI_SELF_TEST_MARK").unwrap();
+    let json = sd_json(data.path(), &["scan", payload.to_str().unwrap(), "--json"]);
+    assert_eq!(json[0]["threat_level"], "Malicious", "{json:#}");
+    assert!(json[0].get("signature_source").is_none());
+}
+
+#[test]
+fn json_object_reports_skip_counts() {
+    let (data, _rule) = data_dir_with_self_rule();
+    fs::create_dir_all(data.path().join("ioc")).unwrap();
+    fs::write(data.path().join("ioc/list.txt"), "inert").unwrap();
+    let d = data.path().to_str().unwrap();
+    let doc = sd_json(data.path(), &["scan", d, "--json-object", "--exclude", "/ioc/"]);
+    let summary = &doc["summary"];
+    // `yara/stub.yar` and `yara/malware/cli_self.yar`.
+    assert_eq!(summary["skipped_default_exclusion"], 2, "{summary:#}");
+    assert_eq!(summary["skipped_user_exclusion"], 1, "{summary:#}");
+    assert_eq!(summary["skipped_too_large"], 0);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(summary["scanned"], results.len());
+    assert!(results.iter().all(|r| r.get("skipped").is_none()));
+    assert_eq!(
+        summary["scanned"].as_u64().unwrap(),
+        ["clean", "suspicious", "malicious", "errors"]
+            .iter()
+            .map(|k| summary[k].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    // The array form is unchanged: results only.
+    assert!(sd_json(data.path(), &["scan", d, "--json"]).is_array());
+    // Text: the skip lines.
+    sd_cmd()
+        .args(["--data-dir", d, "scan", d, "--exclude", "/ioc/"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Skipped (default exclusions): 2"))
+        .stdout(predicate::str::contains("Skipped (excluded): 1"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn xprotect_bundle_scan_reports_no_threats() {
+    // Hosts without a bundle have nothing to check.
+    let data = setup_data_dir();
+    for bundle in [
+        "/Library/Apple/System/Library/CoreServices/XProtect.bundle",
+        "/System/Library/CoreServices/XProtect.bundle",
+    ] {
+        if !std::path::Path::new(bundle).is_dir() {
+            continue;
+        }
+        let doc = sd_json(data.path(), &["scan", bundle, "--json-object"]);
+        let summary = &doc["summary"];
+        assert_eq!(summary["suspicious"], 0, "{bundle}: {doc:#}");
+        assert_eq!(summary["malicious"], 0, "{bundle}: {doc:#}");
+    }
+}

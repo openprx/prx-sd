@@ -11,6 +11,7 @@ use prx_sd_signatures::{SignatureDatabase, YaraEngine, YaraRoots};
 
 use crate::config::ScanConfig;
 use crate::datadir::DataDirTrust;
+use crate::exclusions::{ExclusionState, Exclusions};
 use crate::virustotal::VtClient;
 use crate::yara_levels::LevelPolicy;
 
@@ -39,6 +40,19 @@ pub struct ScanEngine {
     /// Summary fingerprint of the rule files, taken before they were loaded;
     /// `None` unless the data directory is trusted.
     yara_fingerprint: Option<String>,
+    /// Default exclusions of this build (P008 batch 2 design 4).
+    pub(crate) exclusions: Arc<Exclusions>,
+    /// When the YARA rules of this engine started loading, in nanoseconds
+    /// since the Unix epoch: a rule file changed later is skipped only when
+    /// it compiles on its own (design 4.3 R1 (b)).
+    pub(crate) yara_built_at_ns: i64,
+}
+
+/// Now, in nanoseconds since the Unix epoch (0 before the epoch).
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
 }
 
 /// The YARA rules of `config`, loaded as design 5.2 and 5.5 say, and the
@@ -66,15 +80,26 @@ fn load_yara(config: &ScanConfig, trust: Option<&DataDirTrust>) -> Result<(YaraE
     Ok((yara, fingerprint))
 }
 
+/// Whether `rest` is a plain relative path: only normal components, so it
+/// can neither climb out of a directory (`..`) nor replace it when joined
+/// (an absolute path or a prefix).
+fn plain_relative(rest: &Path) -> bool {
+    rest.components()
+        .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+}
+
 /// `path` moved from below one of `bases` to below `work`; `None` when it is
-/// below none of them.
+/// below none of them, or when the part below would leave `work` (a `..`
+/// component, an absolute path or a prefix; 2b audit R2-1).
 fn rebase(path: &Path, bases: &[&Path], work: &Path) -> Option<PathBuf> {
-    if path.starts_with(work) {
-        return Some(path.to_path_buf());
+    if let Ok(rest) = path.strip_prefix(work) {
+        return plain_relative(rest).then(|| path.to_path_buf());
     }
     bases
         .iter()
+        .filter(|base| !base.as_os_str().is_empty())
         .find_map(|base| path.strip_prefix(base).ok())
+        .filter(|rest| plain_relative(rest))
         .map(|rest| work.join(rest))
 }
 
@@ -140,8 +165,10 @@ impl ScanEngine {
         let signatures =
             SignatureDatabase::open(&config.signatures_dir).context("failed to open signature database")?;
 
+        let yara_built_at_ns = now_ns();
         let (yara, yara_fingerprint) =
             load_yara(&config, data_dir_trust.as_deref()).context("failed to initialise YARA engine")?;
+        let exclusions = Arc::new(Exclusions::new(config.default_exclusions, data_dir_trust.as_deref()));
 
         let heuristic = HeuristicEngine::new();
 
@@ -163,7 +190,15 @@ impl ScanEngine {
             level_policy,
             data_dir_trust,
             yara_fingerprint,
+            exclusions,
+            yara_built_at_ns,
         })
+    }
+
+    /// Whether the default exclusions apply now (design 4.9): the identity
+    /// of the data directory is checked again.
+    pub fn exclusion_state(&self) -> ExclusionState {
+        self.exclusions.state()
     }
 
     /// Whether this engine is report-only: its data directory is not trusted
@@ -205,6 +240,7 @@ impl ScanEngine {
         let signatures =
             SignatureDatabase::open(&self.config.signatures_dir).context("failed to reload signature database")?;
 
+        let yara_built_at_ns = now_ns();
         let (yara, yara_fingerprint) =
             load_yara(&self.config, self.data_dir_trust.as_deref()).context("failed to reload YARA engine")?;
 
@@ -213,6 +249,7 @@ impl ScanEngine {
         self.signatures = sig_arc;
         self.yara = Arc::new(yara);
         self.yara_fingerprint = yara_fingerprint;
+        self.yara_built_at_ns = yara_built_at_ns;
 
         info!("signature reload complete");
         Ok(())
@@ -433,6 +470,35 @@ mod tests {
         let result = engine.scan_bytes(PLANTED, "planted");
         assert_eq!(result.threat_level, crate::result::ThreatLevel::Malicious, "{result:?}");
         assert!(result.report_only && !result.permits_automatic_action());
+    }
+
+    #[test]
+    fn rebase_rejects_parent_components_and_absolute_joins() {
+        // 2b audit R2-1.
+        let work = Path::new("/work/d");
+        let given = Path::new("/given/d");
+        let bases = [given];
+        assert_eq!(
+            rebase(Path::new("/given/d/signatures"), &bases, work),
+            Some(PathBuf::from("/work/d/signatures"))
+        );
+        assert_eq!(
+            rebase(Path::new("/work/d/yara"), &bases, work),
+            Some(PathBuf::from("/work/d/yara"))
+        );
+        assert_eq!(rebase(Path::new("/given/d/../../etc"), &bases, work), None);
+        assert_eq!(rebase(Path::new("/work/d/../../etc"), &bases, work), None);
+        assert_eq!(rebase(Path::new("/given/d/a/../../x"), &bases, work), None);
+        // An empty base would let an absolute path through as the part below.
+        assert_eq!(rebase(Path::new("/etc/passwd"), &[Path::new("")], work), None);
+        assert_eq!(rebase(Path::new("/elsewhere/x"), &bases, work), None);
+        // The engine refuses such a location.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = ScanConfig::default()
+            .with_product_data_dir(dir.path())
+            .with_quarantine_dir(dir.path().join("..").join("escape"));
+        let err = ScanEngine::new(config).err().expect("refused");
+        assert!(format!("{err:#}").contains("not inside the data directory"), "{err:#}");
     }
 
     #[test]

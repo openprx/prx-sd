@@ -15,7 +15,10 @@ use walkdir::WalkDir;
 
 use crate::engine::ScanEngine;
 use crate::magic;
-use crate::result::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
+use crate::result::{
+    Detection, DetectionType, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason, ThreatLevel,
+};
+use crate::selfmatch;
 use crate::virustotal::VtVerdict;
 use crate::yara_levels;
 
@@ -32,6 +35,22 @@ pub struct ScannedFile<'a> {
     pub outcome: Result<ScanResult>,
     /// Wall-clock time spent on this file, in milliseconds.
     pub elapsed_ms: u64,
+}
+
+/// What a walk found before any file was scanned (P008 batch 2 design
+/// 4.9): the files that will be scanned and the files skipped, by reason.
+/// Skipped files are counted here and never reach the sink.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct WalkPlan {
+    /// Files that will be scanned.
+    pub files: usize,
+    /// Product data skipped by a default exclusion.
+    pub skipped_default_exclusion: usize,
+    /// Files matching `exclude_paths`.
+    pub skipped_user_exclusion: usize,
+    /// Files larger than `max_file_size`.
+    pub skipped_too_large: usize,
 }
 
 /// What [`read_for_scan`] got from one file.
@@ -125,9 +144,11 @@ impl ScanEngine {
         let path = path.to_path_buf();
 
         // -- Pre-checks -----------------------------------------------------------
-        if self.config.is_excluded(&path) {
-            debug!(path = %path.display(), "skipping excluded path");
-            return Ok(ScanResult::clean(&path, 0));
+        if let Some(reason) = self.skip_reason(&path) {
+            debug!(path = %path.display(), ?reason, "not scanned");
+            let mut result = ScanResult::skipped(&path, reason);
+            result.report_only = self.report_only();
+            return Ok(result);
         }
 
         let (read, file_stamp) = read_for_scan(&path, self.config.max_file_size)?;
@@ -139,7 +160,8 @@ impl ScanEngine {
                     limit = self.config.max_file_size,
                     "skipping oversized file"
                 );
-                let mut result = ScanResult::clean(&path, elapsed_ms(&start));
+                let mut result = self.too_large(&path);
+                result.scan_time_ms = elapsed_ms(&start);
                 result.file_stamp = file_stamp;
                 return Ok(result);
             }
@@ -230,16 +252,25 @@ impl ScanEngine {
     /// Uses `walkdir` for traversal and `rayon` for parallel scanning. A thin
     /// wrapper over [`ScanEngine::scan_directory_with`]: results come back in
     /// walk order, and a file that fails to scan yields a clean result whose
-    /// details start with `scan error:`.
+    /// details start with `scan error:`. Skipped files are not returned (see
+    /// [`ScanEngine::scan_directory_counted`]).
     pub fn scan_directory(&self, dir: &Path) -> Vec<ScanResult> {
+        self.scan_directory_counted(dir).0
+    }
+
+    /// [`ScanEngine::scan_directory`], with the walk's counts of scanned and
+    /// skipped files.
+    pub fn scan_directory_counted(&self, dir: &Path) -> (Vec<ScanResult>, WalkPlan) {
         let slots: OnceLock<Vec<OnceLock<ScanResult>>> = OnceLock::new();
         let never = AtomicBool::new(false);
+        let mut walk_plan = WalkPlan::default();
         self.scan_directory_with(
             dir,
             None,
             &never,
-            |count| {
-                let _ = slots.set((0..count).map(|_| OnceLock::new()).collect());
+            |plan| {
+                walk_plan = plan;
+                let _ = slots.set((0..plan.files).map(|_| OnceLock::new()).collect());
             },
             |file| {
                 let result = match file.outcome {
@@ -255,25 +286,29 @@ impl ScanEngine {
                 }
             },
         );
-        slots
+        let results = slots
             .into_inner()
             .unwrap_or_default()
             .into_iter()
             .filter_map(OnceLock::into_inner)
-            .collect()
+            .collect();
+        (results, walk_plan)
     }
 
     /// Scan every file under `root` with a progress and cancellation hook.
     ///
     /// Walks like [`ScanEngine::scan_directory`]: `walkdir` without following
     /// symbolic links below the root, regular files only, the configured
-    /// exclusions applied, then a `rayon` pool sized by `scan_threads`. A
+    /// exclusions applied (`exclude_paths`, the default exclusions of
+    /// design 4.2 classified at `canonical root + relative path`, and
+    /// `max_file_size`), then a `rayon` pool sized by `scan_threads`. A
     /// `root` that is a regular file yields that one file. `max_depth` limits
     /// the walk (`Some(1)`: the directory's own entries only; `None`: no
     /// limit).
     ///
     /// `on_planned` is called once, after the walk and before any file is
-    /// scanned, with the number of files that will be scanned. `sink` is
+    /// scanned, with the files that will be scanned and the files skipped
+    /// ([`WalkPlan`]); skipped files never reach `sink`. `sink` is
     /// called once per scanned file, from the pool's threads, in no
     /// particular order; [`ScannedFile::index`] is the file's position in
     /// walk order (`0..planned`). `cancel` is checked during the walk and
@@ -292,23 +327,12 @@ impl ScanEngine {
         on_planned: P,
         sink: S,
     ) where
-        P: FnOnce(usize),
+        P: FnOnce(WalkPlan),
         S: Fn(ScannedFile<'_>) + Sync,
     {
-        let mut walker = WalkDir::new(root).follow_links(false);
-        if let Some(depth) = max_depth {
-            walker = walker.max_depth(depth);
-        }
-        let entries: Vec<_> = walker
-            .into_iter()
-            .take_while(|_| !cancel.load(Ordering::Relaxed))
-            .filter_map(std::result::Result::ok)
-            .filter(|e| e.file_type().is_file())
-            .filter(|e| !self.config.is_excluded(e.path()))
-            .collect();
-
-        debug!(count = entries.len(), dir = %root.display(), "scanning directory");
-        on_planned(entries.len());
+        let (entries, plan) = self.plan_walk(root, max_depth, cancel);
+        debug!(count = entries.len(), ?plan, dir = %root.display(), "scanning directory");
+        on_planned(plan);
 
         // Build a custom thread pool with the configured parallelism.
         let pool = match rayon::ThreadPoolBuilder::new()
@@ -366,18 +390,134 @@ impl ScanEngine {
 
     // ---- internal helpers -------------------------------------------------------
 
+    /// The walk of [`ScanEngine::scan_directory_with`]: the files to scan,
+    /// in walk order, and the plan with the skips.
+    fn plan_walk(
+        &self,
+        root: &Path,
+        max_depth: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> (Vec<walkdir::DirEntry>, WalkPlan) {
+        let mut walker = WalkDir::new(root).follow_links(false);
+        if let Some(depth) = max_depth {
+            walker = walker.max_depth(depth);
+        }
+        // Design 4.4 "Matching": the root is canonicalised once; each walked
+        // file is classified at the canonical root joined with its relative
+        // path (the walk follows no link below the root).
+        let session = self.exclusions.session(&self.yara, self.yara_built_at_ns);
+        let canonical_root = session.as_ref().and_then(|_| std::fs::canonicalize(root).ok());
+        let mut plan = WalkPlan::default();
+        let mut entries = Vec::new();
+        for entry in walker
+            .into_iter()
+            .take_while(|_| !cancel.load(Ordering::Relaxed))
+            .filter_map(std::result::Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if self.config.is_excluded(entry.path()) {
+                plan.skipped_user_exclusion += 1;
+                continue;
+            }
+            if let (Some(session), Some(canonical_root), Ok(rel)) =
+                (&session, &canonical_root, entry.path().strip_prefix(root))
+            {
+                let canonical = canonical_root.join(rel);
+                if let Some(area) = session.classify(&canonical) {
+                    debug!(path = %entry.path().display(), %area, "default exclusion");
+                    plan.skipped_default_exclusion += 1;
+                    continue;
+                }
+            }
+            if entry.metadata().is_ok_and(|m| m.len() > self.config.max_file_size) {
+                plan.skipped_too_large += 1;
+                continue;
+            }
+            entries.push(entry);
+        }
+        plan.files = entries.len();
+        (entries, plan)
+    }
+
+    /// Why the explicit target `path` (a file given directly, a monitor
+    /// event, an eBPF trigger) is not scanned: it matches `exclude_paths`,
+    /// or the whole path, canonicalised so that a link is classified by
+    /// where it points, is product data under a default exclusion.
+    fn skip_reason(&self, path: &Path) -> Option<SkipReason> {
+        if self.config.is_excluded(path) {
+            return Some(SkipReason::UserExclusion);
+        }
+        let session = self.exclusions.session(&self.yara, self.yara_built_at_ns)?;
+        let canonical = std::fs::canonicalize(path).ok()?;
+        session
+            .classify(&canonical)
+            .map(|area| SkipReason::DefaultExclusion { area })
+    }
+
+    /// The result for a file over `max_file_size`.
+    fn too_large(&self, path: &Path) -> ScanResult {
+        let mut result = ScanResult::skipped(
+            path,
+            SkipReason::TooLarge {
+                limit: self.config.max_file_size,
+            },
+        );
+        result.report_only = self.report_only();
+        result
+    }
+
     /// Synchronous version of `scan_file` used inside the rayon thread pool
-    /// (avoids the need for a tokio runtime on every rayon worker).
+    /// (avoids the need for a tokio runtime on every rayon worker). The walk
+    /// has classified the file already.
     fn scan_file_sync(&self, path: &Path) -> Result<ScanResult> {
         let start = Instant::now();
 
         let (read, file_stamp) = read_for_scan(path, self.config.max_file_size)?;
         let mut result = match read {
-            FileRead::Oversized { .. } => ScanResult::clean(path, elapsed_ms(&start)),
+            FileRead::Oversized { .. } => {
+                let mut result = self.too_large(path);
+                result.scan_time_ms = elapsed_ms(&start);
+                result
+            }
             FileRead::Data(data) => self.scan_data_inner(&data, path, &start)?,
         };
         result.file_stamp = file_stamp;
         Ok(result)
+    }
+
+    /// The self-match cap of design 4.7 on the classified YARA layer:
+    /// detections above medium that are self-matches are capped at medium.
+    /// Returns whether a detection was lowered.
+    fn cap_self_matches(
+        &self,
+        outcome: &mut yara_levels::YaraOutcome,
+        data: &[u8],
+        matches: &[prx_sd_signatures::YaraMatch],
+        scan_complete: bool,
+    ) -> bool {
+        let above: Vec<(Option<&str>, Option<&str>, &str)> = outcome
+            .detections
+            .iter()
+            .filter(|d| d.severity > Severity::Medium)
+            .map(|d| (d.source.as_deref(), d.namespace.as_deref(), d.name.as_str()))
+            .collect();
+        let candidates: Vec<&prx_sd_signatures::YaraMatch> = matches
+            .iter()
+            .filter(|m| above.contains(&(Some(m.source.as_str()), Some(m.namespace.as_str()), m.name.as_str())))
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        let found = selfmatch::self_matches(&self.yara, data, &candidates, scan_complete);
+        if found.is_empty() {
+            return false;
+        }
+        outcome.cap_self_matches(|d| match (&d.source, &d.namespace) {
+            (Some(source), Some(namespace)) => found.contains(&(source.clone(), namespace.clone(), d.name.clone())),
+            _ => false,
+        })
     }
 
     /// Core scanning logic shared by all entry points: the detection layers,
@@ -432,20 +572,27 @@ impl ScanEngine {
             for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
                 warn!(path = %path.display(), tier = ?tier.tier, status = ?tier.status, "YARA rule set scan incomplete");
             }
+            let scan_complete = scan.tiers.iter().all(|t| t.status == YaraScanStatus::Complete);
             let matches = scan.matches();
             if !matches.is_empty() {
-                let outcome = yara_levels::classify_matches(&self.level_policy, &matches);
+                let mut outcome = yara_levels::classify_matches(&self.level_policy, &matches);
+                let self_match = self.cap_self_matches(&mut outcome, data, &matches, scan_complete);
                 match outcome.threat_name {
                     Some(threat) if outcome.level != ThreatLevel::Clean => {
+                        let mut details = outcome.details;
+                        if self_match {
+                            details.push(SELF_MATCH_DETAIL.to_string());
+                        }
                         let mut sub = ScanResult::detected(
                             path,
                             outcome.level,
                             DetectionType::YaraRule,
                             threat,
-                            outcome.details,
+                            details,
                             elapsed_ms(&yara_start),
                         );
                         sub.detections = outcome.detections;
+                        sub.signature_source = self_match;
                         sub_results.push(sub);
                     }
                     _ => observations = Some((outcome.details, outcome.detections)),
@@ -687,6 +834,7 @@ mod tests {
         let result = engine.scan_file(&file).await.expect("scan");
         assert_eq!(result.threat_level, ThreatLevel::Clean);
         assert_eq!(result.details, [] as [String; 0]);
+        assert_eq!(result.skipped, Some(SkipReason::UserExclusion));
     }
 
     #[tokio::test]
@@ -862,12 +1010,13 @@ mod tests {
         std::fs::write(scan_dir.join("small.txt"), "hi").expect("write"); // 2 bytes, under limit
         std::fs::write(scan_dir.join("big.txt"), "this is way too long").expect("write"); // over limit
 
-        let results = engine.scan_directory(&scan_dir);
-        // Both files should appear in results (oversized ones just get Clean).
-        assert_eq!(results.len(), 2);
-        for r in &results {
-            assert_eq!(r.threat_level, ThreatLevel::Clean);
-        }
+        let (results, plan) = engine.scan_directory_counted(&scan_dir);
+        // The oversized file is counted as skipped, not returned as Clean.
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].threat_level, ThreatLevel::Clean);
+        assert!(results[0].skipped.is_none());
+        assert_eq!(plan.files, 1);
+        assert_eq!(plan.skipped_too_large, 1);
     }
 
     /// Engine with the given exclusions and thread count, plus a directory
@@ -908,7 +1057,7 @@ mod tests {
             root,
             max_depth,
             cancel,
-            |n| planned.set(Some(n)),
+            |plan: WalkPlan| planned.set(Some(plan.files)),
             |file| {
                 if cancel_after_first {
                     cancel.store(true, Ordering::SeqCst);

@@ -211,20 +211,18 @@ fn test_scan_respects_max_file_size() {
     // Write a small clean file.
     fs::write(target.join("small_clean.txt"), b"hello").unwrap();
 
-    let results = engine.scan_directory(&target);
+    let (results, plan) = engine.scan_directory_counted(&target);
 
-    assert_eq!(results.len(), 2, "both files should appear in results");
-
-    let big_result = results
-        .iter()
-        .find(|r| r.path.to_string_lossy().contains("big_evil.bin"))
-        .expect("big_evil.bin should be in results");
-
-    assert_eq!(
-        big_result.threat_level,
-        ThreatLevel::Clean,
-        "oversized file should be returned as Clean (skipped)"
+    // P008 batch 2 design 4.9: the oversized file is counted as skipped,
+    // never returned as a Clean verdict.
+    assert_eq!(results.len(), 1, "only the small file is scanned");
+    assert_eq!(plan.skipped_too_large, 1);
+    assert!(
+        results
+            .iter()
+            .all(|r| !r.path.to_string_lossy().contains("big_evil.bin"))
     );
+    assert_eq!(results[0].threat_level, ThreatLevel::Clean);
 }
 
 #[test]

@@ -224,8 +224,11 @@ enum Commands {
         #[arg(short, long, default_value_t = true)]
         recursive: bool,
         /// Output results as JSON instead of human-readable text.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json_object")]
         json: bool,
+        /// Output one JSON object with the results and a summary that counts skipped files.
+        #[arg(long)]
+        json_object: bool,
         /// Number of scanner threads (defaults to CPU count).
         #[arg(short, long)]
         threads: Option<usize>,
@@ -238,6 +241,9 @@ enum Commands {
         /// Glob patterns to exclude from scanning.
         #[arg(short, long)]
         exclude: Vec<String>,
+        /// Scan the product's own data (rule files, audit log, update staging, Apple rule stores) for this run.
+        #[arg(long)]
+        no_default_exclusions: bool,
         /// Export results as HTML report to this path.
         #[arg(long)]
         report: Option<PathBuf>,
@@ -533,20 +539,30 @@ async fn main() -> Result<()> {
             path,
             recursive,
             json,
+            json_object,
             threads,
             auto_quarantine,
             remediate,
             exclude,
+            no_default_exclusions,
             report,
         } => {
+            let output_form = if json_object {
+                commands::scan::ScanOutput::JsonObject
+            } else if json {
+                commands::scan::ScanOutput::Json
+            } else {
+                commands::scan::ScanOutput::Text
+            };
             commands::scan::run(
                 path,
                 recursive,
-                json,
+                output_form,
                 threads,
                 auto_quarantine,
                 remediate,
                 exclude,
+                !no_default_exclusions,
                 report,
                 &data_dir,
             )

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use prx_sd_core::{DetectionType, FileStamp, ScanEngine, ScanResult, ScannedFile, ThreatLevel};
+use prx_sd_core::{DetectionType, FileStamp, ScanEngine, ScanResult, ScannedFile, SkipReason, ThreatLevel, WalkPlan};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -185,8 +185,9 @@ pub struct Finding {
 ///
 /// `scanned` counts every file the job finished, so it equals
 /// `clean + suspicious + malicious + errors`. `bytes` is the size of the
-/// files that were read (files over `max_file_size` are counted as clean but
-/// not read).
+/// files that were read. Skipped files are not part of `scanned`; they are
+/// counted by reason (contract P008-A15, A23): product data under a default
+/// exclusion, files matching `exclude_paths`, files over `max_file_size`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ScanSummary {
@@ -199,6 +200,12 @@ pub struct ScanSummary {
     pub bytes: u64,
     pub elapsed_ms: u64,
     pub cancelled: bool,
+    #[serde(default)]
+    pub skipped_default_exclusion: u64,
+    #[serde(default)]
+    pub skipped_user_exclusion: u64,
+    #[serde(default)]
+    pub skipped_too_large: u64,
 }
 
 const fn verdict_of(level: ThreatLevel) -> Verdict {
@@ -232,6 +239,9 @@ struct Counters {
     malicious: AtomicU64,
     errors: AtomicU64,
     bytes: AtomicU64,
+    skipped_default_exclusion: AtomicU64,
+    skipped_user_exclusion: AtomicU64,
+    skipped_too_large: AtomicU64,
     current: parking_lot::Mutex<Option<PathBuf>>,
 }
 
@@ -283,7 +293,31 @@ impl Counters {
             bytes: s.bytes,
             elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             cancelled,
+            skipped_default_exclusion: self.skipped_default_exclusion.load(Ordering::Relaxed),
+            skipped_user_exclusion: self.skipped_user_exclusion.load(Ordering::Relaxed),
+            skipped_too_large: self.skipped_too_large.load(Ordering::Relaxed),
         }
+    }
+
+    /// Count the skips of one walk.
+    fn add_skips(&self, plan: &WalkPlan) {
+        let add = |counter: &AtomicU64, n: usize| {
+            counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        };
+        add(&self.skipped_default_exclusion, plan.skipped_default_exclusion);
+        add(&self.skipped_user_exclusion, plan.skipped_user_exclusion);
+        add(&self.skipped_too_large, plan.skipped_too_large);
+    }
+
+    /// Count one file the scan skipped after the walk (it grew over the
+    /// size limit).
+    fn add_skipped(&self, reason: &SkipReason) {
+        let counter = match reason {
+            SkipReason::DefaultExclusion { .. } => &self.skipped_default_exclusion,
+            SkipReason::UserExclusion => &self.skipped_user_exclusion,
+            _ => &self.skipped_too_large,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -310,8 +344,9 @@ impl ScanWork {
                 target,
                 max_depth,
                 self.cancel.flag(),
-                |files| {
-                    let files = u64::try_from(files).unwrap_or(u64::MAX);
+                |plan: WalkPlan| {
+                    self.counters.add_skips(&plan);
+                    let files = u64::try_from(plan.files).unwrap_or(u64::MAX);
                     self.counters.planned.fetch_add(files, Ordering::Relaxed);
                     self.send(ScanEvent::Planned {
                         target: SdkPath::from(target.as_path()),
@@ -327,6 +362,13 @@ impl ScanWork {
     fn on_file(&self, file: ScannedFile<'_>) {
         *self.counters.current.lock() = Some(file.path.to_path_buf());
         match file.outcome {
+            Ok(result) if result.skipped.is_some() => {
+                if let Some(reason) = &result.skipped {
+                    self.counters.add_skipped(reason);
+                }
+                // Planned as a file to scan, then skipped: not scanned.
+                self.counters.planned.fetch_sub(1, Ordering::Relaxed);
+            }
             Ok(result) => {
                 if let Ok(meta) = fs::metadata(file.path)
                     && meta.len() <= self.engine.config.max_file_size

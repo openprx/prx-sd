@@ -5,7 +5,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use colored::Colorize;
 
-use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ScanResult};
+use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ScanResult, WalkPlan};
 
 use crate::output;
 
@@ -173,9 +173,16 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64) -
 }
 
 /// Scan a single mount point and return the scan results.
-fn scan_mount(mount_path: &Path, engine: &ScanEngine) -> Vec<ScanResult> {
+fn scan_mount(mount_path: &Path, engine: &ScanEngine) -> (Vec<ScanResult>, WalkPlan) {
     println!("\n{} scanning USB mount: {}", ">>>".cyan().bold(), mount_path.display());
-    engine.scan_directory(mount_path)
+    engine.scan_directory_counted(mount_path)
+}
+
+/// Add the skips of one walk to `total`.
+const fn add_skips(total: &mut WalkPlan, walk: &WalkPlan) {
+    total.skipped_default_exclusion += walk.skipped_default_exclusion;
+    total.skipped_user_exclusion += walk.skipped_user_exclusion;
+    total.skipped_too_large += walk.skipped_too_large;
 }
 
 /// Entry point for the `sd scan-usb` command.
@@ -245,9 +252,13 @@ pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -
 
     let start = Instant::now();
     let mut all_results: Vec<ScanResult> = Vec::new();
+    // Skipped files are counted, never reported as clean (P008 batch 2
+    // design 4.9).
+    let mut skips = WalkPlan::default();
 
     for (_dev, mount) in &mounts {
-        let results = scan_mount(mount, &engine);
+        let (results, plan) = scan_mount(mount, &engine);
+        add_skips(&mut skips, &plan);
         all_results.extend(results);
     }
 
@@ -262,7 +273,8 @@ pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -
     }
 
     println!();
-    output::print_scan_summary(&all_results, elapsed_ms);
+    let totals = output::ScanTotals::new(&all_results, skips, 0, engine.exclusion_state());
+    output::print_scan_summary(&all_results, &totals, elapsed_ms);
 
     // Auto-quarantine malicious files if requested.
     if auto_quarantine && let Some(work) = trust.trusted_dir() {

@@ -323,19 +323,22 @@ async fn settings_exclude_paths_and_max_file_size_are_applied() {
     write(&target.join("small.txt"), b"small");
 
     let run = drain(sdk.start_scan(request(&[&target])).unwrap(), Duration::ZERO).await;
-    // The excluded file is not walked; the oversized one is counted clean and
-    // not read, so its listed hash does not match.
-    assert_eq!(run.planned(), vec![(target.clone(), 2)]);
+    // The excluded file and the oversized one are not scanned, and are
+    // counted as skipped, not as clean (contract P008-A15, A23).
+    assert_eq!(run.planned(), vec![(target.clone(), 1)]);
     assert_eq!(run.findings().len(), 0);
     let s = &run.finished;
-    assert_eq!((s.scanned, s.clean, s.malicious), (2, 2, 0));
+    assert_eq!((s.scanned, s.clean, s.malicious), (1, 1, 0));
+    assert_eq!((s.skipped_user_exclusion, s.skipped_too_large), (1, 1));
+    assert_eq!(s.skipped_default_exclusion, 0);
     assert_eq!(s.bytes, 5);
 
     // extra_excludes add to the settings for one job.
     let mut req = request(&[&target]);
     req.extra_excludes = vec!["small".to_string()];
     let run = drain(sdk.start_scan(req).unwrap(), Duration::ZERO).await;
-    assert_eq!(run.planned(), vec![(target.clone(), 1)]);
+    assert_eq!(run.planned(), vec![(target.clone(), 0)]);
+    assert_eq!(run.finished.skipped_user_exclusion, 2);
 
     // Without the limits both threats are found (control).
     let (_tmp2, plain, target2) = fixture(None);
@@ -343,6 +346,29 @@ async fn settings_exclude_paths_and_max_file_size_are_applied() {
     write(&target2.join("big.bin"), &big_payload());
     let run = drain(plain.start_scan(request(&[&target2])).unwrap(), Duration::ZERO).await;
     assert_eq!(run.finished.malicious, 2);
+}
+
+#[tokio::test]
+async fn scan_summary_counts_default_exclusions() {
+    // Contract P008-A15, A23: product data of the SDK's own data directory
+    // is skipped and counted; a target inside an area yields no files.
+    let (tmp, sdk, _target) = fixture(None);
+    let data_dir = tmp.path().canonicalize().unwrap().join("data");
+    let rule =
+        "rule Sdk_Self_Test { meta: severity = \"critical\" strings: $a = \"SDK_SELF_TEST_MARK\" condition: $a }";
+    write(&data_dir.join("yara").join("sdk.yar"), rule.as_bytes());
+    write(&data_dir.join("ioc").join("list.txt"), b"inert SDK_SELF_TEST_MARK");
+    let run = drain(sdk.start_scan(request(&[&data_dir])).unwrap(), Duration::ZERO).await;
+    let s = &run.finished;
+    assert_eq!(s.skipped_default_exclusion, 1, "{s:?}");
+    assert_eq!(s.scanned, s.clean + s.suspicious + s.malicious + s.errors);
+    // The IOC list is scanned and detected.
+    assert_eq!(s.malicious, 1, "{s:?}");
+    let rules = data_dir.join("yara");
+    let run = drain(sdk.start_scan(request(&[&rules])).unwrap(), Duration::ZERO).await;
+    assert_eq!(run.planned(), vec![(rules.clone(), 0)]);
+    assert_eq!(run.finished.skipped_default_exclusion, 1);
+    assert_eq!(run.finished.scanned, 0);
 }
 
 #[tokio::test]

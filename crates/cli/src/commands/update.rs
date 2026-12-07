@@ -9,6 +9,8 @@ use prx_sd_signatures::embedded::EMBEDDED_RULE_FILES;
 use prx_sd_signatures::summary::{self, PRODUCT_VERSION, SummaryStatus};
 use serde::Deserialize;
 
+use super::update_staging;
+
 /// GitHub repository that hosts the signature database.
 const SIGNATURES_REPO: &str = "openprx/prx-sd-signatures";
 
@@ -228,10 +230,26 @@ async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Re
     let decoder = flate2::read::GzDecoder::new(&bytes[..]);
     let mut archive = tar::Archive::new(decoder);
 
-    let tmp_dir = tempfile::tempdir().context("failed to create temporary directory")?;
-    archive
-        .unpack(tmp_dir.path())
+    // Inside the data directory, never the system temporary directory, and
+    // normalised: regular files and directories only (P008 batch 2 design
+    // 4.6). Leftovers of an interrupted update go first.
+    match update_staging::cleanup_stale_staging(data_dir) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(removed = n, "stale update staging removed"),
+        Err(e) => tracing::warn!(error = %format!("{e:#}"), "stale update staging not removed"),
+    }
+    let tmp_dir = update_staging::staging_dir(data_dir)?;
+    let extracted = update_staging::extract_normalised(&mut archive, tmp_dir.path())
         .context("failed to extract signatures tarball")?;
+    if extracted.rejected > 0 {
+        pb.suspend(|| {
+            println!(
+                "  {} {} tarball entries rejected (links, devices or unsafe paths)",
+                "warning:".yellow(),
+                extracted.rejected
+            );
+        });
+    }
 
     // GitHub tarballs extract to a directory like `prx-sd-signatures-main/`
     let extracted_root = find_extracted_root(tmp_dir.path())?;
@@ -240,7 +258,7 @@ async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Re
     let yara_src = extracted_root.join("yara");
     let yara_dst = data_dir.join("yara");
     if yara_src.exists() {
-        copy_dir_recursive(&yara_src, &yara_dst)?;
+        update_staging::copy_dir_recursive(&yara_src, &yara_dst)?;
         let rule_count = count_files_with_ext(&yara_dst, "yar") + count_files_with_ext(&yara_dst, "yara");
         println!("  {} {rule_count} YARA rules synced", "OK".green());
     }
@@ -250,7 +268,7 @@ async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Re
     let ioc_dst = data_dir.join("ioc");
     if ioc_src.exists() {
         std::fs::create_dir_all(&ioc_dst)?;
-        copy_dir_recursive(&ioc_src, &ioc_dst)?;
+        update_staging::copy_dir_recursive(&ioc_src, &ioc_dst)?;
         let ioc_count = count_files(&ioc_dst);
         println!("  {} {ioc_count} IOC blocklists synced", "OK".green());
     }
@@ -283,26 +301,6 @@ fn find_extracted_root(tmp_dir: &Path) -> Result<std::path::PathBuf> {
         .context("extracted tarball is empty")?
         .context("failed to read extracted directory")?;
     Ok(first.path())
-}
-
-/// Recursively copy a directory, overwriting existing files.
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in walkdir::WalkDir::new(src).min_depth(1) {
-        let entry = entry?;
-        let rel = entry.path().strip_prefix(src).context("path strip_prefix failed")?;
-        let target = dst.join(rel);
-
-        if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target)?;
-        } else {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(entry.path(), &target)?;
-        }
-    }
-    Ok(())
 }
 
 /// Count files in a directory tree with a given extension.

@@ -187,6 +187,59 @@ impl std::fmt::Display for DetectionType {
     }
 }
 
+/// A product area excluded by default (P008 batch 2 design 4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ExclusionArea {
+    /// `yara/` and `yara-local/` of the data directory: rule files.
+    Rules,
+    /// A fresh `.update-staging-*` directory of the data directory.
+    UpdateStaging,
+    /// `audit/` of the data directory: the audit log.
+    AuditLog,
+    /// Apple's root-owned `XProtect.bundle` rule text (macOS only).
+    AppleRuleStore,
+}
+
+impl ExclusionArea {
+    /// The serde word (`"rules"`, `"update_staging"`, `"audit_log"`,
+    /// `"apple_rule_store"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::UpdateStaging => "update_staging",
+            Self::AuditLog => "audit_log",
+            Self::AppleRuleStore => "apple_rule_store",
+        }
+    }
+}
+
+impl std::fmt::Display for ExclusionArea {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a file was not scanned (design 4.9). A skipped file is never a Clean
+/// verdict on its content: it is counted and reported as skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// A default exclusion: product data in an excluded area.
+    DefaultExclusion { area: ExclusionArea },
+    /// Matched `exclude_paths`.
+    UserExclusion,
+    /// Larger than `max_file_size`.
+    TooLarge { limit: u64 },
+}
+
+/// The detail of a result whose YARA verdict the self-match cap lowered
+/// (design 4.7).
+pub const SELF_MATCH_DETAIL: &str =
+    "self-match: file contains PRX-SD's own rule text; YARA verdict capped at Suspicious";
+
 /// The outcome of scanning a single file (or byte buffer).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanResult {
@@ -219,6 +272,15 @@ pub struct ScanResult {
     /// reported, but no automatic action may follow from it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub report_only: bool,
+    /// The file was not scanned, and why (design 4.9). Its verdict is Clean
+    /// only because nothing was looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<SkipReason>,
+    /// A YARA detection was capped at Suspicious because the file holds a
+    /// byte-identical copy of the loaded rule and every match lies inside
+    /// verified rule text (the self-match cap, design 4.7).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signature_source: bool,
 }
 
 impl ScanResult {
@@ -234,7 +296,17 @@ impl ScanResult {
             detections: Vec::new(),
             file_stamp: None,
             report_only: false,
+            skipped: None,
+            signature_source: false,
         }
+    }
+
+    /// A result for a file that was not scanned: verdict Clean, `skipped`
+    /// set.
+    pub fn skipped(path: impl AsRef<Path>, reason: SkipReason) -> Self {
+        let mut result = Self::clean(path, 0);
+        result.skipped = Some(reason);
+        result
     }
 
     /// Produce a result that records a positive detection.
@@ -256,6 +328,8 @@ impl ScanResult {
             detections: Vec::new(),
             file_stamp: None,
             report_only: false,
+            skipped: None,
+            signature_source: false,
         }
     }
 
@@ -311,6 +385,8 @@ impl ScanResult {
             detections,
             file_stamp: None,
             report_only: results.iter().any(|r| r.report_only),
+            skipped: None,
+            signature_source: results.iter().any(|r| r.signature_source),
         }
     }
 
@@ -334,9 +410,19 @@ impl ScanResult {
     /// pre-execution blocking, which do not act on scan verdicts.
     ///
     /// Never true for a result of a report-only engine
-    /// ([`ScanResult::report_only`]).
+    /// ([`ScanResult::report_only`]). Never true either for a result with a
+    /// self-match cap ([`ScanResult::signature_source`]) unless a detection
+    /// that gives Malicious on its own remains: a capped self-match is at
+    /// most Suspicious (design 4.7), so it can never be the reason for an
+    /// action. Other caps (P008 1s) do not change what is acted on.
     pub fn permits_automatic_action(&self) -> bool {
-        self.threat_level == ThreatLevel::Malicious && !self.report_only
+        self.threat_level == ThreatLevel::Malicious
+            && !self.report_only
+            && (!self.signature_source
+                || self
+                    .detections
+                    .iter()
+                    .any(|d| d.severity.verdict() == ThreatLevel::Malicious))
     }
 }
 

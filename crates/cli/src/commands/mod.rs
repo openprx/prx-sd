@@ -25,6 +25,7 @@ pub mod self_update;
 pub mod status;
 pub mod tui;
 pub mod update;
+pub mod update_staging;
 #[cfg(unix)]
 pub mod watchdog;
 pub mod webhook;
@@ -91,6 +92,39 @@ pub fn write_yara_summary(engine: &ScanEngine) {
         Ok(written) => tracing::debug!(written, "YARA summary"),
         Err(e) => tracing::warn!(error = %e, "failed to write the YARA summary"),
     }
+}
+
+/// Whether `exclude_paths` of `config.json` is read for scan exclusions
+/// (P008 batch 2 design 4.9, audit P2-4): only by a root process whose data
+/// directory is trusted and owned by root, so the file is root's own system
+/// configuration. A user-owned `config.json` is writable by user-level
+/// malware and is never read for exclusions by the CLI.
+pub const fn reads_config_exclude_paths(euid: u32, data_dir_owner: Option<u32>, trusted: bool) -> bool {
+    euid == 0 && trusted && matches!(data_dir_owner, Some(0))
+}
+
+/// The `exclude_paths` entries of `config.json` that apply to this process:
+/// empty unless [`reads_config_exclude_paths`] holds.
+pub fn config_exclude_paths(trust: &DataDirTrust, doc: Option<&serde_json::Value>) -> Vec<String> {
+    #[cfg(unix)]
+    let euid = prx_sd_safefs::fsat::effective_uid();
+    // No root-owned system configuration is recognised elsewhere.
+    #[cfg(not(unix))]
+    let euid = u32::MAX;
+    if !reads_config_exclude_paths(euid, trust.owner(), trust.is_trusted()) {
+        return Vec::new();
+    }
+    doc.and_then(|d| d.get("exclude_paths"))
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|e| !e.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The line shown when the data directory is not trusted (design 5.5).
@@ -410,6 +444,40 @@ pub fn other_links_note(other_links: u64) -> Option<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn root_reads_exclude_paths_only_from_trusted_root_config() {
+        // Design 4.9, audit P2-4; mutation a32.
+        assert!(reads_config_exclude_paths(0, Some(0), true));
+        assert!(
+            !reads_config_exclude_paths(501, Some(501), true),
+            "user-owned config.json"
+        );
+        assert!(
+            !reads_config_exclude_paths(0, Some(501), true),
+            "root with a user's directory"
+        );
+        assert!(!reads_config_exclude_paths(0, Some(0), false), "untrusted directory");
+        assert!(!reads_config_exclude_paths(0, None, true), "owner unknown");
+        assert!(
+            !reads_config_exclude_paths(501, Some(0), true),
+            "root's directory, user process"
+        );
+        // A non-root process ignores the key of its own trusted config.json.
+        let dir = tempfile::tempdir().unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        let doc = serde_json::json!({"exclude_paths": ["/home/other/.prx-sd/", ""]});
+        #[cfg(unix)]
+        let root = prx_sd_safefs::fsat::effective_uid() == 0;
+        #[cfg(not(unix))]
+        let root = false;
+        let read = config_exclude_paths(&trust, Some(&doc));
+        if root {
+            assert_eq!(read, ["/home/other/.prx-sd/"]);
+        } else {
+            assert_eq!(read.len(), 0);
+        }
+    }
 
     #[test]
     fn vault_check_at_start_reports_unopenable_vault() {
