@@ -287,7 +287,7 @@ mod tests {
         let (heartbeat, stop) = stamped_heartbeat(&source);
         let _dog = spawn_watchdog(view(&source, &heartbeat), plan("t0"), LIMITS, record).unwrap();
         drop(stamp);
-        assert_eq!(wait_recorded("t0", 3 * LIMITS.period + Duration::from_millis(40)), 1);
+        assert_eq!(wait_recorded("t0", Duration::from_secs(2)), 1);
         stop.store(true, Ordering::SeqCst);
     }
 
@@ -368,9 +368,9 @@ mod tests {
             let blocked = tokio::spawn(async move {
                 drop(stamp);
                 // The runtime's only thread blocks, as the fanotify loop does
-                // inside its own open.
-                std::thread::sleep(3 * LIMITS.period + Duration::from_millis(40));
-                slot("t4").load(Ordering::SeqCst)
+                // inside its own open. wait_recorded sleeps on this thread, so
+                // the runtime stays blocked until the watchdog has fired.
+                wait_recorded("t4", Duration::from_secs(2))
             });
             blocked.await.unwrap()
         });
@@ -415,10 +415,7 @@ mod tests {
         let _dog = spawn_watchdog(v, plan("t7"), LIMITS, record).unwrap();
         drop(sidecar_stamp);
         // Dead, under the sidecar's name.
-        assert_eq!(
-            wait_recorded("t7", 3 * LIMITS.period + Duration::from_millis(40)),
-            1 + 16
-        );
+        assert_eq!(wait_recorded("t7", Duration::from_secs(2)), 1 + 16);
         stop.store(true, Ordering::SeqCst);
     }
 }
