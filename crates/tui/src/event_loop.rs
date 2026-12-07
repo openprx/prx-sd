@@ -658,8 +658,12 @@ async fn bounded_owner_lookup(
     let dir = dir.to_path_buf();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let started = std::thread::Builder::new().name("sd-tui-owner".into()).spawn(move || {
-        let _in_flight = in_flight;
-        let _ = tx.send(lookup(&dir));
+        let result = lookup(&dir);
+        // Clear the mark before the result is visible, so a caller that has
+        // the answer never finds the mark still set; the guard also clears it
+        // when `lookup` panics.
+        drop(in_flight);
+        let _ = tx.send(result);
     });
     if started.is_err() {
         return None;
@@ -1526,8 +1530,15 @@ pub mod tests {
     #[tokio::test]
     async fn owner_lookup_is_bounded_and_single_flight() {
         static FAST_CALLS: AtomicUsize = AtomicUsize::new(0);
+        // The slow lookup stays in the file system until the test releases it,
+        // so nothing here depends on wall-clock speed under CPU load. The cap
+        // only keeps a failed test from leaking the thread.
+        static RELEASE: AtomicBool = AtomicBool::new(false);
         let slow: fn(&Path) -> Option<u32> = |_| {
-            std::thread::sleep(Duration::from_millis(600));
+            let cap = std::time::Instant::now() + Duration::from_secs(30);
+            while !RELEASE.load(Ordering::SeqCst) && std::time::Instant::now() < cap {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             Some(0)
         };
         let fast: fn(&Path) -> Option<u32> = |_| {
@@ -1537,13 +1548,9 @@ pub mod tests {
         let busy = Arc::new(AtomicBool::new(false));
         let dir = Path::new("/srv/hung");
         let bound = Duration::from_millis(50);
-        let started = std::time::Instant::now();
+        // Bounded: the call answers `None` at the bound while the lookup is
+        // still blocked, so it cannot have waited for the lookup.
         assert_eq!(bounded_owner_lookup(dir, &busy, bound, slow).await, None);
-        assert!(
-            started.elapsed() < Duration::from_millis(400),
-            "{:?}",
-            started.elapsed()
-        );
         assert!(busy.load(Ordering::SeqCst), "the slow thread is still running");
         assert_eq!(bounded_owner_lookup(dir, &busy, bound, fast).await, None);
         assert_eq!(
@@ -1551,6 +1558,7 @@ pub mod tests {
             0,
             "second thread while one is in flight"
         );
+        RELEASE.store(true, Ordering::SeqCst);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while busy.load(Ordering::SeqCst) {
             assert!(std::time::Instant::now() < deadline, "in-flight mark never cleared");
