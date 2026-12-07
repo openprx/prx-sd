@@ -21,6 +21,16 @@
 //! 4,950 buffers took 0.40 s (`.ssh/id_` followed by a space, scanned with
 //! `cross_platform.yar`), so `BOUND` (2.5 s) leaves six times headroom. The
 //! whole test took 51 s in debug.
+//!
+//! Re-scan rule: each buffer is scanned once, and only when that first scan
+//! exceeds `BOUND` is it scanned again, up to two more times; the buffer is
+//! judged on the minimum of its measured times. A load spike on a shared
+//! host (two gate jobs in parallel pushed five buffers to 3 to 5 s while
+//! the same test passed elsewhere) rarely hits the same buffer three scans
+//! in a row, whereas a pathological pattern stays slow on every scan, so
+//! the bound still catches it. Any scan that times out fails the buffer at
+//! once, with no re-scan. The slowest list shows the minimum times and how
+//! many buffers needed a re-scan.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::print_stdout)]
 
@@ -97,6 +107,31 @@ fn scan_seconds(rules: &yara_x::Rules, data: &[u8]) -> Option<f64> {
     }
 }
 
+/// Scans allowed per buffer when the first one is over `BOUND`.
+const MAX_SCANS: usize = 3;
+
+/// Minimum time over up to `MAX_SCANS` scans of `scan`, which returns `None`
+/// on a scanner timeout. Later scans run only while the best time so far is
+/// over `BOUND`. Returns the best time (`None` when any scan timed out) and
+/// whether a re-scan was needed.
+fn min_of_rescans(mut scan: impl FnMut() -> Option<f64>) -> (Option<f64>, bool) {
+    let Some(mut best) = scan() else {
+        return (None, false);
+    };
+    let mut rescanned = false;
+    for _ in 1..MAX_SCANS {
+        if best <= BOUND.as_secs_f64() {
+            break;
+        }
+        rescanned = true;
+        let Some(secs) = scan() else {
+            return (None, true);
+        };
+        best = best.min(secs);
+    }
+    (Some(best), rescanned)
+}
+
 /// The distinct literals of every string in one rule file.
 fn file_literals(source: &str) -> (BTreeSet<Vec<u8>>, Vec<String>) {
     let mut literals = BTreeSet::new();
@@ -131,7 +166,7 @@ fn every_regex_has_a_literal_for_the_dense_buffers() {
         without.extend(file_literals(&source).1);
     }
     assert!(regexes >= 40, "the reader found only {regexes} regexes");
-    assert!(without.is_empty(), "no literal of 3+ bytes found in: {without:?}");
+    assert_eq!(without, Vec::<String>::new(), "regexes with no literal of 3+ bytes");
 }
 
 #[test]
@@ -139,6 +174,7 @@ fn dense_literal_buffers_scan_in_bounded_time() {
     let mut failures = Vec::new();
     let mut worst: Vec<(f64, String)> = Vec::new();
     let mut buffers = 0usize;
+    let mut rescanned = 0usize;
     for path in builtin_rule_files() {
         let source = std::fs::read_to_string(&path).expect("read rule file");
         let mut compiler = yara_x::Compiler::new();
@@ -160,7 +196,9 @@ fn dense_literal_buffers_scan_in_bounded_time() {
                     String::from_utf8_lossy(&literal),
                     String::from_utf8_lossy(filler)
                 );
-                match scan_seconds(&rules, &data) {
+                let (best, again) = min_of_rescans(|| scan_seconds(&rules, &data));
+                rescanned += usize::from(again);
+                match best {
                     Some(secs) => {
                         if secs > BOUND.as_secs_f64() {
                             failures.push(format!("{shape}: {secs:.2}s"));
@@ -173,17 +211,20 @@ fn dense_literal_buffers_scan_in_bounded_time() {
         }
     }
     worst.sort_by(|a, b| b.0.total_cmp(&a.0));
-    println!("{buffers} dense buffers of {} KiB; slowest:", DENSE_SIZE / 1024);
+    println!(
+        "{buffers} dense buffers of {} KiB, {rescanned} needed a re-scan; slowest (minimum times):",
+        DENSE_SIZE / 1024
+    );
     for (secs, shape) in worst.iter().take(10) {
         println!("  {secs:.3}s {shape}");
     }
     assert!(buffers > 500, "only {buffers} dense buffers were built");
-    assert!(
-        failures.is_empty(),
-        "{} buffer(s) over {:?}:\n{}",
+    assert_eq!(
+        failures,
+        Vec::<String>::new(),
+        "{} buffer(s) over {:?} after up to {MAX_SCANS} scans",
         failures.len(),
-        BOUND,
-        failures.join("\n")
+        BOUND
     );
 }
 
@@ -199,15 +240,22 @@ fn generic_adversarial_buffers_scan_in_bounded_time() {
     ];
     let mut failures = Vec::new();
     for (name, data) in &buffers {
-        let t = Instant::now();
-        let _ = all.scan(data, &ScanLimits::default());
-        let secs = t.elapsed().as_secs_f64();
-        println!("{name}: {secs:.3}s");
+        let (best, again) = min_of_rescans(|| {
+            let t = Instant::now();
+            let _ = all.scan(data, &ScanLimits::default());
+            Some(t.elapsed().as_secs_f64())
+        });
+        let secs = best.unwrap_or(f64::INFINITY);
+        println!("{name}: {secs:.3}s (minimum; re-scanned: {again})");
         if secs > BOUND.as_secs_f64() {
             failures.push(format!("{name}: {secs:.2}s"));
         }
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(
+        failures,
+        Vec::<String>::new(),
+        "buffer(s) over {BOUND:?} after up to {MAX_SCANS} scans"
+    );
 }
 
 /// The slowest dense buffer of `size` bytes over `literals` and `FILLERS`,
