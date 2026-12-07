@@ -480,6 +480,16 @@ impl ServiceGuard {
         self.heartbeat.hold(lease);
     }
 
+    /// Renew the loop lease ([`SCAN_HOLD`]), then run `action`, an automatic
+    /// quarantine after a scan. The scan may have used most of its own
+    /// lease; the vault add then still has a whole one, and the loop-stall
+    /// watchdog does not end the service in the middle of it (P010 L1
+    /// audit F7).
+    pub(super) fn with_action_lease<R>(&self, action: impl FnOnce() -> R) -> R {
+        self.hold(SCAN_HOLD);
+        action()
+    }
+
     /// Fail closed: drop the status socket first (the probe then says
     /// absent), remove the PID file, and log the cause.
     pub(super) fn fail(&mut self, reason: SourceFailure) {
@@ -1259,7 +1269,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
                     Ok(result) => {
                         print_fanotify_result(file_path, &result);
                         if post_scan == PostScan::QuarantineUnderGate {
-                            response.quarantine_if_permitted(&result, file_path);
+                            guard.with_action_lease(|| response.quarantine_if_permitted(&result, file_path));
                         }
                     }
                     Err(e) => {
@@ -1732,6 +1742,24 @@ mod tests {
             None,
             limits,
         )
+    }
+
+    /// Audit F7: the quarantine after a scan runs under a lease renewed for
+    /// it, not under what is left of the scan's.
+    #[tokio::test]
+    async fn quarantine_runs_under_a_renewed_lease() {
+        let heartbeat = Heartbeat::new();
+        let guard = ServiceGuard::new(heartbeat.clone(), None, None, BeaconBackend::Fanotify, None, LONG);
+        // A scan that used up its lease.
+        guard.hold(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(heartbeat.loop_age_ms() >= 40, "the scan lease did not run out");
+        // The action sees a fresh lease that outlasts it.
+        let age_during_action = guard.with_action_lease(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            heartbeat.loop_age_ms()
+        });
+        assert_eq!(age_during_action, 0, "the quarantine ran without a renewed lease");
     }
 
     /// The first step that is not a tick, within `limit`.

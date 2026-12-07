@@ -584,47 +584,68 @@ fn pre_pass(origin: Origin, mask: u64, is_self_binary: impl FnOnce() -> bool) ->
 
 static SELF_BINARY_MODIFIED: LogLimiter = LogLimiter::new();
 
-/// Pre-pass rule 3 (P010 L0 amendment L1-A1, 11.1): the event fd is the
-/// recorded `sd` binary, unchanged. The recorded inode written in place
-/// (size or modification time changed) is not allowed: the exec goes to the
-/// second pass like any other, and the reader says so at most once per 10 s.
-fn is_self_binary(binary: Option<&SelfBinary>, fd: i32) -> bool {
-    match binary.map(|b| b.check_fd(fd)) {
-        Some(SelfMatch::Same) => true,
-        Some(SelfMatch::ModifiedInPlace) => {
-            if let Some(suppressed) = SELF_BINARY_MODIFIED.allow() {
-                tracing::warn!(
-                    suppressed,
-                    "the running sd binary was modified in place; its program starts are checked like any other \
-                     until the service restarts"
-                );
-            }
-            false
-        }
-        Some(SelfMatch::Other) | None => false,
+/// Pre-pass rule 3 (P010 L0 amendment L1-A1, 11.1): how the event fd
+/// compares with the recorded `sd` binary. Only [`SelfMatch::Same`] is
+/// allowed. The recorded inode written in place (size or modification time
+/// changed) goes to the second pass like any other exec, which answers it
+/// and then says so ([`warn_self_binary_modified`]).
+fn self_binary_match(binary: Option<&SelfBinary>, fd: i32) -> SelfMatch {
+    binary.map_or(SelfMatch::Other, |b| b.check_fd(fd))
+}
+
+/// The warning for an exec of the recorded `sd` binary written in place, at
+/// most once per 10 s. Called by the second pass only after that event has
+/// been answered: a log line takes a lock, allocates and can block, so it
+/// never runs before an answer (audit F3, rule S1).
+fn warn_self_binary_modified() {
+    if let Some(suppressed) = SELF_BINARY_MODIFIED.allow() {
+        tracing::warn!(
+            suppressed,
+            "the running sd binary was modified in place; its program starts are checked like any other \
+             until the service restarts"
+        );
     }
 }
 
-/// One event of the current batch and whether the pre-pass answered and
-/// closed it.
+/// One event of the current batch: whether the pre-pass answered and closed
+/// it, and whether it is an exec of the recorded `sd` binary written in
+/// place (warned about after the second pass answers it).
 #[derive(Clone, Copy)]
 struct Pending {
     meta: FanotifyEventMetadata,
     done: bool,
+    self_modified: bool,
+}
+
+impl Pending {
+    const fn new(meta: FanotifyEventMetadata) -> Self {
+        Self {
+            meta,
+            done: false,
+            self_modified: false,
+        }
+    }
 }
 
 /// The pre-pass over one batch: every event its rules cover is answered,
 /// closed and marked done. Loads of atomics and, for exec events only, one
-/// `fstat` of the event fd: no lock, no allocation, no open (rule S1).
+/// `fstat` of the event fd: no lock, no allocation, no open, no log line
+/// before an answer (rule S1). An exec of the recorded binary written in
+/// place is only marked; the second pass warns after answering it.
 fn run_pre_pass(fanotify_fd: i32, batch: &mut [Pending], context: &ReaderContext) {
     for pending in batch.iter_mut().filter(|p| p.meta.fd >= 0) {
         let meta = pending.meta;
         let origin = context.own.classify(meta.pid.cast_unsigned());
+        let mut matched = SelfMatch::Other;
         let decision = pre_pass(origin, meta.mask, || {
-            is_self_binary(context.self_binary.as_deref(), meta.fd)
+            matched = self_binary_match(context.self_binary.as_deref(), meta.fd);
+            matched == SelfMatch::Same
         });
         match decision {
-            PrePass::Pass => continue,
+            PrePass::Pass => {
+                pending.self_modified = matched == SelfMatch::ModifiedInPlace;
+                continue;
+            }
             PrePass::Allow => {
                 if is_permission(meta.mask) {
                     #[cfg(feature = "test-hooks")]
@@ -698,7 +719,7 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
 
         // At most BATCH_EVENTS events fit in buf: no reallocation here.
         batch.clear();
-        batch.extend(events(&buf, total).map(|meta| Pending { meta, done: false }));
+        batch.extend(events(&buf, total).map(Pending::new));
 
         run_pre_pass(fanotify_fd, &mut batch, context);
 
@@ -727,6 +748,9 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
                 &context.post_dropped,
             );
             close_event_fd(meta.fd);
+            if pending.self_modified {
+                warn_self_binary_modified();
+            }
         }
     }
 }
@@ -956,9 +980,7 @@ mod tests {
         buf.extend(record(FAN_CLOSE_WRITE, dup(), me));
         buf.extend(record(FAN_CLOSE_WRITE, dup(), 4242));
         buf.extend(record(FAN_CLOSE_WRITE, foreign_fd, 4243));
-        let mut batch: Vec<Pending> = events(&buf, buf.len())
-            .map(|meta| Pending { meta, done: false })
-            .collect();
+        let mut batch: Vec<Pending> = events(&buf, buf.len()).map(Pending::new).collect();
         run_pre_pass(-1, &mut batch, &context);
         let done: Vec<bool> = batch.iter().map(|p| p.done).collect();
         assert_eq!(done, [false, true, true, false]);
@@ -1042,9 +1064,48 @@ mod tests {
         std::fs::write(&sd, b"inert binary stand-in").unwrap();
         let binary = SelfBinary::from_file(std::fs::File::open(&sd).unwrap()).unwrap();
         let event = std::fs::File::open(&sd).unwrap();
-        assert!(is_self_binary(Some(&binary), event.as_raw_fd()));
-        assert!(!is_self_binary(None, event.as_raw_fd()));
+        assert_eq!(self_binary_match(Some(&binary), event.as_raw_fd()), SelfMatch::Same);
+        assert_eq!(self_binary_match(None, event.as_raw_fd()), SelfMatch::Other);
         std::fs::write(&sd, b"inert binary stand-in, rewritten").unwrap();
-        assert!(!is_self_binary(Some(&binary), event.as_raw_fd()));
+        assert_eq!(
+            self_binary_match(Some(&binary), event.as_raw_fd()),
+            SelfMatch::ModifiedInPlace
+        );
+    }
+
+    /// Audit F3: the pre-pass neither answers nor warns about an exec of the
+    /// recorded binary written in place; it marks the event, and the second
+    /// pass answers it first and warns after. An unchanged binary's exec is
+    /// answered in the pre-pass and not marked.
+    #[test]
+    fn modified_self_binary_is_marked_for_a_warning_after_its_answer() {
+        use std::os::fd::IntoRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sd = dir.path().join("sd");
+        std::fs::write(&sd, b"inert binary stand-in").unwrap();
+        let binary = SelfBinary::from_file(std::fs::File::open(&sd).unwrap()).unwrap();
+        let context = ReaderContext {
+            running: Arc::new(AtomicBool::new(true)),
+            hash_checker: None,
+            own: Arc::new(OwnProcesses::new()),
+            self_binary: Some(Arc::new(binary)),
+            post_dropped: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "test-hooks")]
+            fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
+        };
+        let foreign = 4243;
+        let unchanged_fd = std::fs::File::open(&sd).unwrap().into_raw_fd();
+        let mut buf = record(EXEC_PERM, unchanged_fd, foreign);
+        let mut batch: Vec<Pending> = events(&buf, buf.len()).map(Pending::new).collect();
+        run_pre_pass(-1, &mut batch, &context);
+        assert!(batch.iter().all(|p| p.done && !p.self_modified));
+
+        std::fs::write(&sd, b"inert binary stand-in, rewritten").unwrap();
+        let modified_fd = std::fs::File::open(&sd).unwrap().into_raw_fd();
+        buf = record(EXEC_PERM, modified_fd, foreign);
+        batch = events(&buf, buf.len()).map(Pending::new).collect();
+        run_pre_pass(-1, &mut batch, &context);
+        assert!(batch.iter().all(|p| !p.done && p.self_modified));
+        close_event_fd(modified_fd);
     }
 }

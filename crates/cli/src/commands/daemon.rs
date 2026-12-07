@@ -683,15 +683,18 @@ pub async fn run(
                                     &format!("{}: {}", file_path.display(), threat_name),
                                 );
 
-                                // Auto-quarantine if policy says so and the result permits it.
-                                auto_quarantine_if_permitted(
-                                    auto_quarantine,
-                                    &result,
-                                    file_path,
-                                    threat_name,
-                                    &action_dir,
-                                    engine.config().max_file_size,
-                                );
+                                // Auto-quarantine if policy says so and the result permits it,
+                                // under a lease renewed for it (P010 L1 audit F7).
+                                guard.with_action_lease(|| {
+                                    auto_quarantine_if_permitted(
+                                        auto_quarantine,
+                                        &result,
+                                        file_path,
+                                        threat_name,
+                                        &action_dir,
+                                        engine.config().max_file_size,
+                                    );
+                                });
                             }
                         }
                         Err(e) => {
