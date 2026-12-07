@@ -1287,7 +1287,7 @@ mod tests {
                     "thin: {sum} of {}",
                     data.len()
                 );
-                assert_eq!(info.unmapped, []);
+                assert!(info.unmapped.is_empty(), "{:?}", info.unmapped);
             }
             Some(entries) if entries.len() == info.slices.len() => {
                 for (slice, (_, size)) in info.slices.iter().zip(&entries) {
@@ -2342,7 +2342,7 @@ mod tests {
     fn macho_info_without_slices_deserialises() {
         let json = r#"{"is_64bit":true,"cpu_type":"arm64","file_type":"execute","sections":[],"imports":["_printf"]}"#;
         let info: MachOInfo = serde_json::from_str(json).expect("old MachOInfo JSON");
-        assert_eq!(info.slices, []);
+        assert!(info.slices.is_empty(), "{:?}", info.slices);
         assert!(!info.truncated);
         assert_eq!(info.imports, ["_printf"]);
     }
@@ -2519,7 +2519,7 @@ mod tests {
         assert!(info.truncated, "the extent budget must run out");
         // Both slices were charged; the remainder (0x1000 bytes) no longer fits.
         assert_eq!(budget.extent_bytes, data.len() - 0x800 - 0x7F0);
-        assert_eq!(info.unmapped, []);
+        assert!(info.unmapped.is_empty(), "{:?}", info.unmapped);
 
         // Disjoint entries fit: the slices and the remainder add up to the file length.
         let data = fat(&[(0x1000, &image), (0x2000, &image)], 0x2000 + image.len());
@@ -2545,7 +2545,7 @@ mod tests {
         let data = fat(&[(0x40, &image), (0x40, &image[..0x7F0])], 0x40 + image.len());
         let (info, budget) = super::parse_bounded(&data).expect("well-formed fat binary");
         assert_eq!(info.slices.len(), 2);
-        assert_eq!(info.slices[1].extents, [], "the second slice's charge must fail");
+        assert!(info.slices[1].extents.is_empty(), "the second slice's charge must fail");
         let remainder: u64 = info.unmapped.iter().map(|e| e.bytes).sum();
         assert_eq!(remainder, 0x40, "the fat remainder fits");
         assert_eq!(budget.extent_bytes, 0);
@@ -2596,8 +2596,8 @@ mod tests {
             "slices":[{"cpu_type":"arm64","file_type":"execute","first_section":0,"section_count":0,
             "segment_count":1,"dylib_count":1,"has_thread_command":false,"has_wx_segment":false}]}"#;
         let info: MachOInfo = serde_json::from_str(json).expect("MachOInfo JSON from before MS-8");
-        assert_eq!(info.slices[0].extents, []);
-        assert_eq!(info.unmapped, []);
+        assert!(info.slices[0].extents.is_empty(), "{:?}", info.slices[0].extents);
+        assert!(info.unmapped.is_empty(), "{:?}", info.unmapped);
     }
 
     /// X8: with the file's full 2,048 sections the extent count stays bounded by the

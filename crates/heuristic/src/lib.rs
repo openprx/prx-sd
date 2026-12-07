@@ -1636,7 +1636,7 @@ mod tests {
     }
 
     impl Img {
-        fn new(cputype: u32, filetype: u32) -> Self {
+        const fn new(cputype: u32, filetype: u32) -> Self {
             Self {
                 cputype,
                 filetype,
@@ -1918,7 +1918,7 @@ mod tests {
 
         let parsed = thin_info("execute", vec![sec("__TEXT,__text", 100 * 1024, 6.0)], facts, &[]);
         let result = analyze_parsed(&plain_bytes(&[]), &parsed);
-        assert_eq!(result.findings, [], "{:?}", result.findings);
+        assert!(result.findings.is_empty(), "{:?}", result.findings);
     }
 
     /// F5 T1: a thread command corroborates only in an `MH_EXECUTE`; in an `MH_DYLIB` or
@@ -2219,7 +2219,7 @@ mod tests {
             unmapped: vec![],
         });
         let result = analyze_parsed(&plain_bytes(&[]), &parsed);
-        assert_eq!(result.findings, [], "{:?}", result.findings);
+        assert!(result.findings.is_empty(), "{:?}", result.findings);
     }
 
     /// A packed-grade section in the second slice of a two-slice value counts against

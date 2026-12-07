@@ -132,13 +132,9 @@ pub fn detect_magic(data: &[u8]) -> FileType {
                 return FileType::MachO;
             }
             // FAT_MAGIC (0xCAFEBABE) is shared by fat Mach-O and Java .class, see
-            // `is_fat_macho`.
-            0xCAFE_BABE => {
-                if data.len() < 8 || is_fat_macho(data) {
-                    return FileType::MachO; // fewer than 8 bytes: conservative guess
-                }
-                // A Java .class or unknown data: fall through.
-            }
+            // `is_fat_macho`; fewer than 8 bytes is a conservative guess. A Java .class
+            // or unknown data falls through.
+            0xCAFE_BABE if data.len() < 8 || is_fat_macho(data) => return FileType::MachO,
             _ => {}
         }
     }
