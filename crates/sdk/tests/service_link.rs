@@ -153,6 +153,74 @@ async fn read_all(stream: &mut UnixStream, limit: Duration) -> Vec<u8> {
     bytes
 }
 
+/// A beacon built from a trust decision reports the directory the decision
+/// judged, as it is: neither the given link nor the judged path is resolved
+/// again when the beacon starts, though both have moved since. A beacon
+/// given the path resolves it at start (P008 batch 2b, audit M1).
+#[tokio::test]
+async fn judged_beacon_reports_the_judged_data_dir() {
+    let fx = fixture();
+    let other = fx.root.join("other");
+    mkdir_private(&other);
+    let given = fx.root.join("given");
+    symlink(&fx.data, &given).unwrap();
+    let trust = prx_sd_core::DataDirTrust::assess(&given);
+    assert_eq!(trust.work_dir(), Some(fx.data.as_path()));
+    // The enforcement a caller sets is carried as with `BeaconInfo::new`.
+    let info = BeaconInfo::judged(&trust, 1, BeaconBackend::Fanotify)
+        .with_enforcement(EnforcementCell::detect_only(DetectOnlyReason::BlockOff));
+    std::fs::remove_file(&given).unwrap();
+    symlink(&other, &given).unwrap();
+    std::fs::rename(&fx.data, fx.root.join("moved")).unwrap();
+    symlink(&other, &fx.data).unwrap();
+
+    let link = own_link(&fx.run);
+    let beacon = ServiceBeacon::start_at(&link, info, Heartbeat::new()).await.unwrap();
+    match system_service(&other, link.clone()).await {
+        SystemService::Verified(proof) => {
+            assert_eq!(proof.data_dir.as_path(), fx.data);
+            assert_eq!(proof.backend, "fanotify");
+            assert_eq!(proof.enforcement, Enforcement::DetectOnly);
+            assert_eq!(proof.detect_only_reason, Some(DetectOnlyReason::BlockOff));
+        }
+        other => panic!("expected Verified, got {other:?}"),
+    }
+    drop(beacon);
+
+    // Without `with_enforcement` the judged beacon fails safe like a new one.
+    let beacon = ServiceBeacon::start_at(
+        &link,
+        BeaconInfo::judged(&trust, 1, BeaconBackend::Notify),
+        Heartbeat::new(),
+    )
+    .await
+    .unwrap();
+    match system_service(&other, link.clone()).await {
+        SystemService::Verified(proof) => {
+            assert_eq!(proof.enforcement, Enforcement::DetectOnly);
+            assert_eq!(proof.detect_only_reason, Some(DetectOnlyReason::NoAuthSource));
+        }
+        other => panic!("expected Verified, got {other:?}"),
+    }
+    drop(beacon);
+
+    let beacon = ServiceBeacon::start_at(
+        &link,
+        BeaconInfo::new(&given, 1, BeaconBackend::Notify),
+        Heartbeat::new(),
+    )
+    .await
+    .unwrap();
+    match system_service(&other, link).await {
+        SystemService::Verified(proof) => {
+            assert_eq!(proof.data_dir.as_path(), other);
+            assert!(proof.data_dir_matches);
+        }
+        other => panic!("expected Verified, got {other:?}"),
+    }
+    drop(beacon);
+}
+
 #[tokio::test]
 async fn service_link_round_trip_reports_pid_start_and_data_dir() {
     let fx = fixture();

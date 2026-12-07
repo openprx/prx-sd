@@ -60,7 +60,15 @@ impl UntrustedReason {
     }
 }
 
-/// The trust decision for one data directory, made once per engine build.
+/// The trust decision for one data directory, made once per command or
+/// engine build.
+///
+/// The decision judges the canonical location of the directory, and every
+/// read and write that follows it goes through that location
+/// ([`DataDirTrust::work_dir`]), never through the path as the caller named
+/// it: a link at the given path can be swapped after the decision, but a
+/// trusted canonical directory and its ancestors can only be changed by root
+/// or the effective user (P008 batch 2b audit M1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDirTrust {
     /// The directory as the caller named it.
@@ -139,6 +147,21 @@ impl DataDirTrust {
         self.canonical.as_deref()
     }
 
+    /// The directory every read and write under this decision goes through:
+    /// the canonical location that was judged. `None` when the directory
+    /// could not be resolved; then nothing may be read from or written to
+    /// it.
+    pub fn work_dir(&self) -> Option<&Path> {
+        self.canonical.as_deref()
+    }
+
+    /// [`DataDirTrust::work_dir`] of a trusted directory; `None` when it is
+    /// not trusted. Writes that act for the user (updates, quarantine,
+    /// first-run setup) go only here.
+    pub fn trusted_dir(&self) -> Option<&Path> {
+        self.canonical.as_deref().filter(|_| self.is_trusted())
+    }
+
     /// Owner uid of a trusted directory (Unix); `None` elsewhere or when
     /// not trusted.
     pub const fn owner(&self) -> Option<u32> {
@@ -149,11 +172,10 @@ impl DataDirTrust {
     /// only when the data directory is trusted (design 5.5). `None` when it
     /// is not trusted; `Some(Err(NotFound))` when trusted and absent.
     pub fn read_config_json(&self) -> Option<io::Result<String>> {
-        if !self.is_trusted() {
+        let Some(dir) = self.trusted_dir() else {
             tracing::debug!(data_dir = ?self.given, "config.json of an untrusted data directory not read");
             return None;
-        }
-        let dir = self.canonical.as_deref().unwrap_or(&self.given);
+        };
         Some(std::fs::read_to_string(dir.join("config.json")))
     }
 }

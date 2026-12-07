@@ -13,7 +13,6 @@ serde = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
-walkdir = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 tokio = { workspace = true }
@@ -29,6 +28,7 @@ ignored = ["md-5"]  # imported as `md5` (crate rename), used in hash.rs
 
 [dev-dependencies]
 tempfile = "3"
+walkdir = { workspace = true }
 
 [lints]
 workspace = true

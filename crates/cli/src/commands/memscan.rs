@@ -1,6 +1,7 @@
 //! CLI handler for the `scan-memory` subcommand.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -9,22 +10,18 @@ use colored::Colorize;
 use prx_sd_core::memscan::{self, MemScanResult};
 use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ThreatLevel};
 
-/// Build a `ScanConfig` rooted in the given data directory, with the YARA
-/// level overrides of `config.json`.
-/// `config.json` is read only when the data directory is trusted (P008
-/// batch 2 design 5.5).
-fn build_config(data_dir: &Path) -> ScanConfig {
-    let mut config = super::data_dir_config(data_dir);
-    super::apply_yara_levels(
-        &mut config,
-        super::read_config_json(&DataDirTrust::assess(data_dir)).as_ref(),
-    );
+/// Build a `ScanConfig` rooted in the data directory `trust` judged, with
+/// the YARA level overrides of `config.json`, which is read only when the
+/// data directory is trusted (P008 batch 2 design 5.5).
+fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
+    let mut config = super::data_dir_config(trust);
+    super::apply_yara_levels(&mut config, super::read_config_json(trust).as_ref());
     config
 }
 
 /// Run the memory scan command.
 pub fn run(pid: Option<u32>, json: bool, data_dir: &Path) -> Result<()> {
-    let config = build_config(data_dir);
+    let config = build_config(&super::decide_data_dir(data_dir));
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
 

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::datadir::DataDirTrust;
 use crate::yara_levels::YaraLevels;
 
 /// Configuration for the scan engine.
@@ -63,6 +65,14 @@ pub struct ScanConfig {
     #[serde(skip)]
     pub product_data_dir: Option<PathBuf>,
 
+    /// The trust decision for the data directory, when the caller already
+    /// made it ([`ScanConfig::with_data_dir_trust`]); the engine then uses
+    /// this decision instead of making its own, so that the command and the
+    /// engine act on one decision and one directory (P008 batch 2b audit
+    /// M1). Not read from or written to `config.json`.
+    #[serde(skip)]
+    pub data_dir_trust: Option<Arc<DataDirTrust>>,
+
     /// The user's own rule directory, `<data_dir>/yara-local` (P008 batch 2
     /// design 5.6). Not read from or written to `config.json`.
     #[serde(skip)]
@@ -96,6 +106,7 @@ impl Default for ScanConfig {
             vt_api_key: String::new(),
             yara_levels: YaraLevels::default(),
             product_data_dir: None,
+            data_dir_trust: None,
             yara_local_dir: None,
             builtin_rules: true,
         }
@@ -169,6 +180,19 @@ impl ScanConfig {
         self.quarantine_dir = data_dir.join("quarantine");
         self.product_data_dir = Some(data_dir);
         self
+    }
+
+    /// [`ScanConfig::with_product_data_dir`] for a data directory whose trust
+    /// the caller has decided: every location is taken from the directory
+    /// the decision judged ([`DataDirTrust::work_dir`]), and the engine uses
+    /// `trust` instead of deciding again. A directory that could not be
+    /// resolved keeps the given path; the engine refuses to build on it.
+    #[must_use]
+    pub fn with_data_dir_trust(self, trust: Arc<DataDirTrust>) -> Self {
+        let work = trust.work_dir().unwrap_or_else(|| trust.given()).to_path_buf();
+        let mut config = self.with_product_data_dir(work);
+        config.data_dir_trust = Some(trust);
+        config
     }
 
     /// Returns `true` if `path` matches any exclude pattern.

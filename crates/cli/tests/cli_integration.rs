@@ -1699,6 +1699,147 @@ fn first_run_runs_once() {
     );
 }
 
+/// Audit F1: first-run setup writes nothing into an untrusted data
+/// directory, and in particular does not create the target of a dangling
+/// `config.json` link there (as root that target could be any file, for
+/// example `/etc/nologin`).
+#[cfg(unix)]
+#[test]
+fn first_run_skips_untrusted_data_dir_and_dangling_config_link() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let parent = tempfile::tempdir().unwrap();
+    let dd = parent.path().join("open");
+    let home = parent.path().join("home");
+    fs::create_dir_all(&dd).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("created-through-the-link");
+    std::os::unix::fs::symlink(&target, dd.join("config.json")).unwrap();
+    fs::set_permissions(&dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let before = tree_listing(&dd);
+    let output = sd_cmd()
+        .env("HOME", &home)
+        .args(["--data-dir", dd.to_str().unwrap(), "info"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("Welcome"),
+        "{output:?}"
+    );
+    assert!(fs::symlink_metadata(&target).is_err(), "link target created");
+    assert_eq!(tree_listing(&dd), before, "untrusted data directory changed");
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+
+    // The directory itself is the user's and closed, but the one above it
+    // is open to everyone: untrusted as well, nothing written.
+    let inner = dd.join("inner");
+    fs::create_dir(&inner).unwrap();
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&target, inner.join("config.json")).unwrap();
+    let before = tree_listing(&inner);
+    let output = sd_cmd()
+        .env("HOME", &home)
+        .args(["--data-dir", inner.to_str().unwrap(), "info"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(tree_listing(&inner), before, "data directory below an open one changed");
+    assert!(fs::symlink_metadata(&target).is_err(), "link target created");
+}
+
+/// Audit F1: in a trusted data directory, setup creates its entries but
+/// never writes through a link: a dangling `config.json` link stays a
+/// dangling link, and a link where `signatures/` belongs is not followed
+/// (the hash import would otherwise create a database at its target).
+#[cfg(unix)]
+#[test]
+fn first_run_never_writes_through_links() {
+    let parent = tempfile::tempdir().unwrap();
+    let home = parent.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("created-through-the-link");
+    // `quarantine list` does not open the signature database itself, so
+    // whatever appears at a link's target was written by setup.
+    let run = |dd: &std::path::Path| {
+        let output = sd_cmd()
+            .env("HOME", &home)
+            .args(["--data-dir", dd.to_str().unwrap(), "quarantine", "list"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    // A dangling config.json link: reported, left as it is, nothing created
+    // at its target; the directories are made.
+    let dd = parent.path().join("d1");
+    fs::create_dir_all(&dd).unwrap();
+    std::os::unix::fs::symlink(&target, dd.join("config.json")).unwrap();
+    let stderr = run(&dd);
+    assert!(stderr.contains("Welcome"), "{stderr}");
+    assert!(
+        stderr.contains("config.json is a symbolic link; left as it is"),
+        "{stderr}"
+    );
+    assert!(fs::symlink_metadata(&target).is_err(), "link target created");
+    assert!(
+        fs::symlink_metadata(dd.join("config.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    for sub in ["signatures", "yara", "yara-local", "quarantine"] {
+        assert!(!dd.join(sub).is_symlink() && dd.join(sub).is_dir(), "{sub}");
+    }
+
+    // A link where signatures/ belongs: setup stops there and nothing is
+    // written at the link's target.
+    let dd = parent.path().join("d2");
+    fs::create_dir_all(&dd).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), dd.join("signatures")).unwrap();
+    let stderr = run(&dd);
+    assert!(
+        stderr.contains("first-run setup incomplete") && stderr.contains("signatures"),
+        "{stderr}"
+    );
+    assert!(
+        fs::symlink_metadata(dd.join("signatures"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!dd.join("config.json").exists());
+    assert_eq!(
+        fs::read_dir(elsewhere.path()).unwrap().count(),
+        0,
+        "written through a link"
+    );
+}
+
+/// Audit F1: a missing data directory below a directory others can change
+/// is not created.
+#[cfg(unix)]
+#[test]
+fn first_run_does_not_create_data_dir_below_untrusted_parent() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let parent = tempfile::tempdir().unwrap();
+    let open = parent.path().join("open");
+    let home = parent.path().join("home");
+    fs::create_dir_all(&open).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+    let dd = open.join("d");
+    let output = sd_cmd()
+        .env("HOME", &home)
+        .args(["--data-dir", dd.to_str().unwrap(), "info"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!dd.exists(), "data directory created below an untrusted parent");
+}
+
 /// `sd info` (text) in `dd`, with `extra` flags.
 fn info_text(dd: &std::path::Path, extra: &[&str]) -> String {
     let output = sd_in(dd).arg("info").args(extra).output().unwrap();

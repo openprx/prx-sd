@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -13,11 +14,10 @@ const MOUNT_RETRIES: u32 = 3;
 /// Delay between mount-check retries.
 const MOUNT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Build a `ScanConfig` rooted in the given data directory; `config.json`
-/// is read only when `trust` says the directory is trusted (P008 batch 2
-/// design 5.5).
-fn build_config(data_dir: &Path, trust: &DataDirTrust) -> ScanConfig {
-    let mut config = super::data_dir_config(data_dir);
+/// Build a `ScanConfig` rooted in the data directory `trust` judged;
+/// `config.json` is read only when it is trusted (P008 batch 2 design 5.5).
+fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
+    let mut config = super::data_dir_config(trust);
 
     // Load the VT API key and YARA level overrides from config.json if present.
     let doc = super::read_config_json(trust);
@@ -184,9 +184,11 @@ fn scan_mount(mount_path: &Path, engine: &ScanEngine) -> Vec<ScanResult> {
 /// and scan it. When `device` is `None`, we discover all mounted USB devices
 /// and scan each one.
 pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -> Result<()> {
-    let trust = DataDirTrust::assess(data_dir);
+    // One trust decision (design 5.5, audit M1); everything below works on
+    // the directory it judged.
+    let trust = super::decide_data_dir(data_dir);
     super::refuse_automatic_actions_if_untrusted(&trust, auto_quarantine);
-    let config = build_config(data_dir, &trust);
+    let config = build_config(&trust);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
 
@@ -263,8 +265,8 @@ pub async fn run(device: Option<&str>, auto_quarantine: bool, data_dir: &Path) -
     output::print_scan_summary(&all_results, elapsed_ms);
 
     // Auto-quarantine malicious files if requested.
-    if auto_quarantine {
-        quarantine_permitted(&all_results, data_dir, engine.config().max_file_size);
+    if auto_quarantine && let Some(work) = trust.trusted_dir() {
+        quarantine_permitted(&all_results, work, engine.config().max_file_size);
     }
 
     Ok(())

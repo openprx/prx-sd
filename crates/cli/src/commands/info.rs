@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use colored::Colorize;
@@ -187,9 +188,10 @@ fn severity_holds() -> Vec<serde_json::Value> {
 }
 
 /// Statistics of the signature database, or `None` when `signatures/`
-/// does not exist; an error is returned as text.
-fn signature_stats(data_dir: &Path) -> Option<Result<prx_sd_signatures::DbStats, String>> {
-    let sig_dir = data_dir.join("signatures");
+/// does not exist; an error is returned as text. `work` is the directory
+/// the trust decision judged (`None`: it could not be resolved).
+fn signature_stats(work: Option<&Path>) -> Option<Result<prx_sd_signatures::DbStats, String>> {
+    let sig_dir = work?.join("signatures");
     if !sig_dir.exists() {
         return None;
     }
@@ -201,8 +203,11 @@ fn signature_stats(data_dir: &Path) -> Option<Result<prx_sd_signatures::DbStats,
 }
 
 /// `.yar` and `.yara` files under `yara/` (files on disk, compiled or not).
-fn yara_rule_files(data_dir: &Path) -> u64 {
-    let count = walkdir::WalkDir::new(data_dir.join("yara"))
+fn yara_rule_files(work: Option<&Path>) -> u64 {
+    let Some(work) = work else {
+        return 0;
+    };
+    let count = walkdir::WalkDir::new(work.join("yara"))
         .into_iter()
         .filter_map(std::result::Result::ok)
         .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|ext| ext == "yar" || ext == "yara"))
@@ -212,8 +217,8 @@ fn yara_rule_files(data_dir: &Path) -> u64 {
 
 /// Files and bytes in the quarantine vault, or `None` when it does not
 /// exist.
-fn quarantine_stats(data_dir: &Path) -> Option<(u64, u64)> {
-    let vault_dir = data_dir.join("quarantine").join("vault");
+fn quarantine_stats(work: Option<&Path>) -> Option<(u64, u64)> {
+    let vault_dir = work?.join("quarantine").join("vault");
     if !vault_dir.exists() {
         return None;
     }
@@ -233,16 +238,17 @@ fn quarantine_stats(data_dir: &Path) -> Option<(u64, u64)> {
 }
 
 /// The installed signature commit (`signatures/commit_sha`), sanitised.
-fn signatures_commit(data_dir: &Path) -> Option<String> {
-    std::fs::read_to_string(data_dir.join("signatures").join("commit_sha"))
+fn signatures_commit(work: Option<&Path>) -> Option<String> {
+    std::fs::read_to_string(work?.join("signatures").join("commit_sha"))
         .ok()
         .map(|s| display_text(s.trim()))
         .filter(|s| !s.is_empty())
 }
 
-/// The `sd info --json` object (design 6.4).
-fn info_json(data_dir: &Path, yara: Option<&YaraRulesInfo>) -> serde_json::Value {
-    let signature_db = match signature_stats(data_dir) {
+/// The `sd info --json` object (design 6.4): `data_dir` as given, the rest
+/// read from `work`, the directory the trust decision judged.
+fn info_json(data_dir: &Path, work: Option<&Path>, yara: Option<&YaraRulesInfo>) -> serde_json::Value {
+    let signature_db = match signature_stats(work) {
         Some(Ok(stats)) => serde_json::json!({
             "version": stats.version,
             "sha256_count": stats.hash_count,
@@ -255,7 +261,7 @@ fn info_json(data_dir: &Path, yara: Option<&YaraRulesInfo>) -> serde_json::Value
         }
         None => serde_json::Value::Null,
     };
-    let quarantine = quarantine_stats(data_dir).map_or(
+    let quarantine = quarantine_stats(work).map_or(
         serde_json::Value::Null,
         |(count, total_size)| serde_json::json!({ "count": count, "total_size": total_size }),
     );
@@ -263,8 +269,8 @@ fn info_json(data_dir: &Path, yara: Option<&YaraRulesInfo>) -> serde_json::Value
         "version": env!("CARGO_PKG_VERSION"),
         "data_dir": data_dir.display().to_string(),
         "signature_db": signature_db,
-        "signatures_commit": signatures_commit(data_dir),
-        "yara_rule_files": yara_rule_files(data_dir),
+        "signatures_commit": signatures_commit(work),
+        "yara_rule_files": yara_rule_files(work),
         "yara": yara,
         "yara_severity_holds": severity_holds(),
         "quarantine": quarantine,
@@ -275,12 +281,12 @@ fn info_json(data_dir: &Path, yara: Option<&YaraRulesInfo>) -> serde_json::Value
 /// `sd info --refresh`: build an engine once and write the summary (design
 /// 6.2). Only a trusted data directory owned by this user gets one; a
 /// failure is reported and the exit status stays 0.
-fn refresh(data_dir: &Path, trust: &DataDirTrust) {
+fn refresh(trust: &Arc<DataDirTrust>) {
     if !trust.is_trusted() {
         eprintln!("{} {UNTRUSTED_RULES_LINE}; no counts written", "note:".yellow());
         return;
     }
-    let mut config = super::data_dir_config(data_dir);
+    let mut config = super::data_dir_config(trust);
     super::apply_yara_levels(&mut config, super::read_config_json(trust).as_ref());
     match ScanEngine::new(config) {
         Ok(engine) => match engine.write_yara_summary() {
@@ -297,14 +303,20 @@ fn refresh(data_dir: &Path, trust: &DataDirTrust) {
 
 #[allow(clippy::unnecessary_wraps)]
 pub fn run(data_dir: &Path, json: bool, refresh_counts: bool) -> Result<()> {
-    let trust = DataDirTrust::assess(data_dir);
+    // One trust decision (audit M1): everything shown is read from the
+    // directory it judged; the path itself is shown as given.
+    let trust = super::decide_data_dir(data_dir);
     if refresh_counts {
-        refresh(data_dir, &trust);
+        refresh(&trust);
     }
-    let yara = yara_rules_info(data_dir, &trust).map(|info| sanitized(&info));
+    let work = trust.work_dir();
+    let yara = yara_rules_info(&trust).map(|info| sanitized(&info));
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&info_json(data_dir, yara.as_ref()))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&info_json(data_dir, work, yara.as_ref()))?
+        );
         return Ok(());
     }
 
@@ -318,7 +330,7 @@ pub fn run(data_dir: &Path, json: bool, refresh_counts: bool) -> Result<()> {
     println!("  {:<22} {}", "Data directory:".bold(), data_dir.display());
 
     // Signature database info.
-    match signature_stats(data_dir) {
+    match signature_stats(work) {
         Some(Ok(stats)) => {
             println!("  {:<22} {}", "Signature DB version:".bold(), stats.version);
             println!("  {:<22} {}", "SHA-256 hash count:".bold(), stats.hash_count);
@@ -351,7 +363,7 @@ pub fn run(data_dir: &Path, json: bool, refresh_counts: bool) -> Result<()> {
     }
 
     // Quarantine stats.
-    match quarantine_stats(data_dir) {
+    match quarantine_stats(work) {
         Some((file_count, total_size)) => println!(
             "  {:<22} {} file(s), {}",
             "Quarantine:".bold(),

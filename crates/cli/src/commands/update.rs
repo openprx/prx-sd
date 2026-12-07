@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -73,8 +74,9 @@ fn build_client() -> Result<reqwest::Client> {
 
 /// After an update, build an engine once and write the YARA counts (P008
 /// batch 2 design 6.2), unless the counts already match the rule files as
-/// they are now (nothing was installed that changes them).
-fn refresh_yara_summary(data_dir: &Path, trust: &DataDirTrust) {
+/// they are now (nothing was installed that changes them). `data_dir` is the
+/// trusted directory `trust` judged.
+fn refresh_yara_summary(data_dir: &Path, trust: &Arc<DataDirTrust>) {
     let fingerprint = summary::fingerprint(
         PRODUCT_VERSION,
         EMBEDDED_RULE_FILES,
@@ -88,7 +90,7 @@ fn refresh_yara_summary(data_dir: &Path, trust: &DataDirTrust) {
         return;
     }
     println!("{} Counting YARA rules...", ">>>".cyan().bold());
-    let mut config = super::data_dir_config(data_dir);
+    let mut config = super::data_dir_config(trust);
     super::apply_yara_levels(&mut config, super::read_config_json(trust).as_ref());
     match ScanEngine::new(config) {
         Ok(engine) => {
@@ -105,20 +107,26 @@ fn refresh_yara_summary(data_dir: &Path, trust: &DataDirTrust) {
 
 pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data_dir: &Path) -> Result<()> {
     // An untrusted data directory is never updated (audit N2): as root with a
-    // user's data directory, nothing is written into it.
-    let trust = DataDirTrust::assess(data_dir);
+    // user's data directory, nothing is written into it. The decision is
+    // made once, and every read and write of the update goes below the
+    // directory it judged, never through the path as given, which a link
+    // could redirect while the download runs (audit M1).
+    let trust = super::decide_data_dir(data_dir);
     super::refuse_automatic_actions_if_untrusted(&trust, true);
+    let Some(work) = trust.trusted_dir() else {
+        anyhow::bail!("{}", prx_sd_core::untrusted_data_dir_message(data_dir));
+    };
 
     // If a custom server URL is provided (CLI flag or config), use the legacy
     // update-server protocol. Otherwise, use GitHub-based updates.
     let custom_url = server_url.or_else(|| load_custom_server_url(&trust));
     let result = if let Some(url) = custom_url {
-        run_legacy_server(check_only, force, &url, data_dir).await
+        run_legacy_server(check_only, force, &url, work).await
     } else {
-        run_github_update(check_only, force, data_dir).await
+        run_github_update(check_only, force, work).await
     };
     if result.is_ok() && !check_only {
-        refresh_yara_summary(data_dir, &trust);
+        refresh_yara_summary(work, &trust);
     }
     result
 }
@@ -534,7 +542,7 @@ mod tests {
             "rule Update_Rule { strings: $m = \"UPDATE_MARK\" condition: $m }",
         )
         .unwrap();
-        let trust = DataDirTrust::assess(dir.path());
+        let trust = super::super::decide_data_dir(dir.path());
         refresh_yara_summary(dir.path(), &trust);
         let written = summary::read_summary(dir.path()).unwrap();
         assert_eq!(written.report.compiled_files, 6);

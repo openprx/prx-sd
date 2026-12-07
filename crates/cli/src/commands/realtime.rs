@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -70,17 +71,18 @@ pub(super) async fn shutdown_signal() {
 /// `source` (4g-F1), so the socket reports the older of the loop and the
 /// source age, and a dead source as stalled. The caller stamps the returned
 /// heartbeat from its event loop and drops the beacon on shutdown, which
-/// removes the socket. The socket reports `enforcement` as the service's
-/// blocking state (contract A29b).
+/// removes the socket. The socket reports the data directory `trust` judged,
+/// the one the service works in (P008 batch 2b, audit M1), and `enforcement`
+/// as the service's blocking state (contract A29b).
 pub(super) async fn start_beacon(
-    data_dir: &Path,
+    trust: &DataDirTrust,
     watching: u32,
     backend: BeaconBackend,
     enforcement: EnforcementCell,
     source: SourceLiveness,
 ) -> (Heartbeat, Option<ServiceBeacon>) {
     let heartbeat = Heartbeat::with_source(source);
-    let info = BeaconInfo::new(data_dir, watching, backend).with_enforcement(enforcement);
+    let info = BeaconInfo::judged(trust, watching, backend).with_enforcement(enforcement);
     let beacon = ServiceBeacon::start(info, heartbeat.clone()).await;
     (heartbeat, beacon)
 }
@@ -336,7 +338,7 @@ impl ServiceGuard {
     /// On Unix the watchdog thread starts once the beacon has bound; if it
     /// cannot be spawned, the beacon is dropped and the start fails.
     pub(super) async fn start(
-        data_dir: &Path,
+        trust: &DataDirTrust,
         watching: u32,
         backend: BeaconBackend,
         enforcement: EnforcementCell,
@@ -344,7 +346,7 @@ impl ServiceGuard {
         pid_file: Option<PathBuf>,
         sidecar: Option<(&'static str, SourceLiveness, bool)>,
     ) -> Result<Self> {
-        let (heartbeat, beacon) = start_beacon(data_dir, watching, backend, enforcement, source.clone()).await;
+        let (heartbeat, beacon) = start_beacon(trust, watching, backend, enforcement, source.clone()).await;
         let mut guard = Self::new(
             heartbeat,
             Some(source),
@@ -561,16 +563,13 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
     out
 }
 
-/// Create a `ScanConfig` for the real-time monitor, with the YARA level
-/// overrides of `config.json`.
-/// `config.json` is read only when the data directory is trusted (P008
-/// batch 2 design 5.5).
-fn build_config(data_dir: &Path) -> ScanConfig {
-    let mut config = super::data_dir_config(data_dir);
-    super::apply_yara_levels(
-        &mut config,
-        super::read_config_json(&DataDirTrust::assess(data_dir)).as_ref(),
-    );
+/// Create a `ScanConfig` for the real-time monitor, rooted in the data
+/// directory `trust` judged, with the YARA level overrides of
+/// `config.json`, which is read only when the data directory is trusted
+/// (P008 batch 2 design 5.5).
+fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
+    let mut config = super::data_dir_config(trust);
+    super::apply_yara_levels(&mut config, super::read_config_json(trust).as_ref());
     config
 }
 
@@ -672,14 +671,17 @@ pub async fn run(
     #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
     let _ = &ebpf_policy;
 
-    // `--block` is refused up front for an untrusted data directory (P008
-    // batch 2 design 5.5): its hash database and rules must not delete or
-    // block files. The engines built below are report-only there as well.
-    super::refuse_automatic_actions_if_untrusted(&DataDirTrust::assess(data_dir), block_mode);
+    // One trust decision for the whole run (audit M1). `--block` is refused
+    // up front for an untrusted data directory (P008 batch 2 design 5.5):
+    // its hash database and rules must not delete or block files. The
+    // engines built below use this decision and are report-only there as
+    // well.
+    let trust = super::decide_data_dir(data_dir);
+    super::refuse_automatic_actions_if_untrusted(&trust, block_mode);
 
     // Open the quarantine vault once (P002 batch 1e design 2.7): a failure is
     // logged with the path and the reason, and monitoring continues.
-    super::check_vault_at_start(data_dir);
+    super::check_vault_at_start(&trust);
 
     // Try the back ends in order; `--backend auto` falls through to the next
     // one when a back end is unavailable, an explicit back end fails.
@@ -694,7 +696,7 @@ pub async fn run(
             // ── eBPF backend (Linux only) ─────────────────────────────
             MonitorBackend::Ebpf => {
                 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-                if let Some(result) = try_ebpf_monitor(&backend, ebpf_policy.as_deref(), data_dir).await {
+                if let Some(result) = try_ebpf_monitor(&backend, ebpf_policy.as_deref(), &trust).await {
                     return result;
                 }
                 #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
@@ -708,7 +710,7 @@ pub async fn run(
             // ── fanotify backend (Linux only, pre-execution blocking) ─
             MonitorBackend::Fanotify => {
                 #[cfg(target_os = "linux")]
-                match try_fanotify_monitor(&paths, block_mode, data_dir).await {
+                match try_fanotify_monitor(&paths, block_mode, &trust).await {
                     Ok(()) => return Ok(()),
                     Err(e) => {
                         if matches!(backend, MonitorBackend::Fanotify) {
@@ -735,7 +737,7 @@ pub async fn run(
     }
 
     // ── notify backend (default / fallback) ───────────────────────────
-    let config = build_config(data_dir);
+    let config = build_config(&trust);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
 
@@ -771,7 +773,7 @@ pub async fn run(
     let protected_dirs = ProtectedDirsEnforcer::new(ProtectedDirsConfig::default());
 
     let mut guard = ServiceGuard::start(
-        data_dir,
+        &trust,
         watched_count(&paths),
         BeaconBackend::Notify,
         detect_only_no_auth_source(),
@@ -933,23 +935,34 @@ pub async fn run(
     Ok(())
 }
 
+/// Whether the fanotify monitor installs its pre-execution hash checker:
+/// only with `--block` and an engine that is not report-only, so a hash
+/// database of an untrusted data directory never blocks a program (P008
+/// batch 2 design 5.5, audit M1).
+#[cfg(any(target_os = "linux", test))]
+fn blocks_before_execution(block_mode: bool, engine: &ScanEngine) -> bool {
+    block_mode && !engine.report_only()
+}
+
 /// Try to start the fanotify-based monitor with pre-execution blocking support.
 ///
 /// Returns `Ok(())` if fanotify started and ran until Ctrl+C.
 /// Returns `Err` if fanotify is unavailable (no `CAP_SYS_ADMIN`, etc.).
 #[cfg(target_os = "linux")]
-async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Path) -> Result<()> {
+async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<DataDirTrust>) -> Result<()> {
     use prx_sd_realtime::linux::FanotifyMonitor;
     use prx_sd_realtime::monitor::FileSystemMonitor;
 
-    let config = build_config(data_dir);
+    let config = build_config(trust);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
 
-    // When block_mode is enabled, set up a hash checker for pre-execution blocking.
-    let mut monitor = if block_mode {
-        let sigs_db = prx_sd_signatures::SignatureDatabase::open(&data_dir.join("signatures"))
-            .context("failed to open signature database for fanotify blocking")?;
+    // When block_mode is enabled, set up a hash checker for pre-execution
+    // blocking. It looks up the engine's own signature database, the one of
+    // the directory the trust decision judged, and a report-only engine
+    // (untrusted data directory) never blocks (audit M1).
+    let mut monitor = if blocks_before_execution(block_mode, &engine) {
+        let sigs_db = Arc::clone(&engine.signatures);
         let checker: prx_sd_realtime::linux::HashChecker = std::sync::Arc::new(move |hash: &[u8]| {
             match sigs_db.sha256_lookup_raw(hash) {
                 Ok(Some(_)) => true,
@@ -989,7 +1002,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
         .liveness()
         .context("fanotify monitor started without a source liveness")?;
     let mut guard = ServiceGuard::start(
-        data_dir,
+        trust,
         watched_count(paths),
         BeaconBackend::Fanotify,
         EnforcementCell::detect_only(fanotify_detect_only_reason(block_mode)),
@@ -1066,7 +1079,11 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, data_dir: &Pa
 /// explicitly requested or successfully started; `None` if auto-detect should
 /// fall through to the notify backend.
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, data_dir: &Path) -> Option<Result<()>> {
+async fn try_ebpf_monitor(
+    backend: &MonitorBackend,
+    policy_path: Option<&Path>,
+    trust: &Arc<DataDirTrust>,
+) -> Option<Result<()>> {
     use prx_sd_realtime::ebpf;
 
     // Capability pre-check.
@@ -1095,7 +1112,7 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
         );
         policy_rules = Some(engine.rule_count());
 
-        let executor: std::sync::Arc<dyn ebpf::ActionExecutor> = match super::daemon::create_sd_executor(data_dir) {
+        let executor: std::sync::Arc<dyn ebpf::ActionExecutor> = match super::daemon::create_sd_executor(trust) {
             Ok(e) => e,
             Err(e) => {
                 return Some(Err(e.context("failed to create action executor")));
@@ -1131,7 +1148,7 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
     let source = pipeline.liveness();
     let started = when_source_ready(&source, SOURCE_READY_TIMEOUT, || {
         ServiceGuard::start(
-            data_dir,
+            trust,
             ebpf_watching(policy_rules),
             BeaconBackend::Ebpf,
             detect_only_no_auth_source(),
@@ -1214,6 +1231,23 @@ async fn try_ebpf_monitor(backend: &MonitorBackend, policy_path: Option<&Path>, 
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// Audit M1: the fanotify hash checker is installed only for `--block`
+    /// with an engine that is not report-only.
+    #[cfg(unix)]
+    #[test]
+    fn hash_checker_only_for_block_with_a_trusted_data_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("signatures")).unwrap();
+        let trusted = ScanEngine::new(build_config(&super::super::decide_data_dir(dir.path()))).unwrap();
+        assert!(blocks_before_execution(true, &trusted));
+        assert!(!blocks_before_execution(false, &trusted));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let untrusted = ScanEngine::new(build_config(&super::super::decide_data_dir(dir.path()))).unwrap();
+        assert!(untrusted.report_only());
+        assert!(!blocks_before_execution(true, &untrusted));
+    }
     use prx_sd_core::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
 
     #[test]
@@ -1304,7 +1338,7 @@ mod tests {
         }
         let (_stamp, source) = source_liveness(false);
         let (heartbeat, beacon) = start_beacon(
-            dir.path(),
+            &DataDirTrust::assess(dir.path()),
             1,
             BeaconBackend::Notify,
             detect_only_no_auth_source(),

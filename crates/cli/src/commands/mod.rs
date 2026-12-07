@@ -29,8 +29,18 @@ pub mod watchdog;
 pub mod webhook;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, YaraLevels, untrusted_data_dir_message};
+
+/// The one trust decision of a command for its data directory (P008 batch
+/// 2b audit M1). Every read and write of the command goes through the
+/// directory this decision judged ([`DataDirTrust::work_dir`] and
+/// [`DataDirTrust::trusted_dir`]), and its scan engine is built on the same
+/// decision ([`data_dir_config`]), never on the path as given.
+pub fn decide_data_dir(data_dir: &Path) -> Arc<DataDirTrust> {
+    Arc::new(DataDirTrust::assess(data_dir))
+}
 
 /// Read `config.json` of the data directory as JSON, only when the data
 /// directory is trusted for this user (P008 batch 2 design 5.5): the trust
@@ -40,7 +50,7 @@ use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, YaraLevels, untrusted_da
 /// syntax slip never drops the settings (`yara_levels` included) silently.
 pub fn read_config_json(trust: &DataDirTrust) -> Option<serde_json::Value> {
     let read = trust.read_config_json()?;
-    let path = trust.given().join("config.json");
+    let path = trust.work_dir().unwrap_or_else(|| trust.given()).join("config.json");
     let (doc, warning) = parse_config_json(&path, read);
     if let Some(warning) = warning {
         tracing::warn!("{warning}");
@@ -48,11 +58,12 @@ pub fn read_config_json(trust: &DataDirTrust) -> Option<serde_json::Value> {
     doc
 }
 
-/// The scan configuration of `data_dir` before `config.json`: its
-/// locations, and the data directory itself, whose trust the engine decides
-/// (design 5.5).
-pub fn data_dir_config(data_dir: &Path) -> ScanConfig {
-    ScanConfig::default().with_product_data_dir(data_dir)
+/// The scan configuration of the data directory `trust` judged, before
+/// `config.json`: its locations, all below that directory, and the decision
+/// itself, which the engine uses instead of deciding again (design 5.5,
+/// audit M1).
+pub fn data_dir_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
+    ScanConfig::default().with_data_dir_trust(Arc::clone(trust))
 }
 
 /// The refusal of the automatic actions `requested` names (for example
@@ -158,13 +169,19 @@ pub fn untrusted_vault_message(vault: &Path, single_owner: Option<u32>) -> Strin
     )
 }
 
-/// Open the quarantine vault of `data_dir` once at start (P002 batch 1e
-/// design 2.7). A vault that cannot be opened is logged at `error` with its
-/// path and the reason, and the caller keeps running so detection
+/// Open the quarantine vault of the data directory once at start (P002
+/// batch 1e design 2.7). A vault that cannot be opened is logged at `error`
+/// with its path and the reason, and the caller keeps running so detection
 /// continues; as root, a vault that is not root's is logged at `error` with
-/// what root will still quarantine into it (design 15.3).
+/// what root will still quarantine into it (design 15.3). An untrusted data
+/// directory gets no automatic action, so its vault is not opened (P008
+/// batch 2 design 5.5, audit M1).
 /// Returns whether the vault could be opened.
-pub fn check_vault_at_start(data_dir: &Path) -> bool {
+pub fn check_vault_at_start(trust: &DataDirTrust) -> bool {
+    let Some(data_dir) = trust.trusted_dir() else {
+        tracing::debug!("data directory not trusted; quarantine vault not opened");
+        return false;
+    };
     let vault_dir = data_dir.join("quarantine");
     match prx_sd_quarantine::Quarantine::new(vault_dir.clone()) {
         Ok(vault) => {
@@ -214,10 +231,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // A regular file where the vault directory should be.
         std::fs::write(dir.path().join("quarantine"), b"not a directory").unwrap();
-        assert!(!check_vault_at_start(dir.path()));
+        assert!(!check_vault_at_start(&DataDirTrust::assess(dir.path())));
         assert!(dir.path().join("quarantine").is_file(), "left as it was");
         let ok = tempfile::tempdir().unwrap();
-        assert!(check_vault_at_start(ok.path()));
+        assert!(check_vault_at_start(&DataDirTrust::assess(ok.path())));
+        // An untrusted data directory's vault is not opened (nor created).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let open = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(!check_vault_at_start(&DataDirTrust::assess(open.path())));
+            assert!(!open.path().join("quarantine").exists());
+        }
     }
 
     #[cfg(unix)]
@@ -329,7 +355,8 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let untrusted = DataDirTrust::assess(dir.path());
         assert_eq!(read_config_json(&untrusted), None);
-        let mut config = data_dir_config(dir.path());
+        let untrusted = Arc::new(untrusted);
+        let mut config = data_dir_config(&untrusted);
         apply_yara_levels(&mut config, read_config_json(&untrusted).as_ref());
         assert!(config.yara_levels.is_empty());
         assert_eq!(automatic_action_refusal(&untrusted, false), None);

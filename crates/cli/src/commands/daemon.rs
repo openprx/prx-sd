@@ -1,5 +1,6 @@
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -47,24 +48,13 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
     out
 }
 
-/// Create a `ScanConfig` for the daemon, with the YARA level overrides of
-/// `config.json`.
-/// `config.json` is read only when the data directory is trusted (P008
-/// batch 2 design 5.5).
-fn build_config(data_dir: &Path) -> ScanConfig {
-    let mut config = super::data_dir_config(data_dir);
-    super::apply_yara_levels(
-        &mut config,
-        super::read_config_json(&DataDirTrust::assess(data_dir)).as_ref(),
-    );
+/// Create a `ScanConfig` for the daemon, rooted in the data directory
+/// `trust` judged, with the YARA level overrides of `config.json`, which is
+/// read only when the data directory is trusted (P008 batch 2 design 5.5).
+fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
+    let mut config = super::data_dir_config(trust);
+    super::apply_yara_levels(&mut config, super::read_config_json(trust).as_ref());
     config
-}
-
-/// The daemon's automatic-action settings from `config.json`, read only for
-/// a trusted data directory (P008 batch 2 design 5.5): `None` for an
-/// untrusted one, so the daemon runs without automatic actions.
-fn trusted_config(data_dir: &Path) -> Option<serde_json::Value> {
-    super::read_config_json(&DataDirTrust::assess(data_dir))
 }
 
 /// The start-up line of a daemon whose data directory is not trusted
@@ -108,33 +98,34 @@ fn auto_quarantine_if_permitted(
     true
 }
 
-/// Path of the daemon's PID file.
-fn pid_file_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("prx-sd.pid")
+/// Path of the daemon's PID file: `prx-sd.pid` in the directory `trust`
+/// judged, and only when it is trusted. As root, a write through an
+/// untrusted data directory could land anywhere (audit M1), so there is no
+/// PID file there.
+fn pid_file_path(trust: &DataDirTrust) -> Option<PathBuf> {
+    trust.trusted_dir().map(|dir| dir.join("prx-sd.pid"))
 }
 
-/// Write PID file to data_dir/prx-sd.pid.
-fn write_pid_file(data_dir: &Path) -> Result<()> {
-    let pid_path = pid_file_path(data_dir);
+/// Write the PID file at `pid_path`.
+fn write_pid_file(pid_path: &Path) -> Result<()> {
     let pid = std::process::id();
-    std::fs::write(&pid_path, pid.to_string())
+    std::fs::write(pid_path, pid.to_string())
         .with_context(|| format!("failed to write PID file: {}", pid_path.display()))?;
 
     // Restrict PID file to owner-only read/write.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(pid_path, std::fs::Permissions::from_mode(0o600));
     }
 
     tracing::info!(pid, path = %pid_path.display(), "wrote PID file");
     Ok(())
 }
 
-/// Remove PID file on shutdown.
-fn remove_pid_file(data_dir: &Path) {
-    let pid_path = pid_file_path(data_dir);
-    if let Err(e) = std::fs::remove_file(&pid_path) {
+/// Remove the PID file at `pid_path` on shutdown.
+fn remove_pid_file(pid_path: &Path) {
+    if let Err(e) = std::fs::remove_file(pid_path) {
         tracing::debug!(error = %e, "could not remove PID file (may already be gone)");
     }
 }
@@ -209,7 +200,7 @@ fn send_notification(title: &str, body: &str) {
 ///
 /// Returns `Ok(true)` if new signatures were downloaded, `Ok(false)` if
 /// already up to date, or an error on failure.
-async fn auto_update_signatures(data_dir: &Path) -> Result<bool> {
+async fn auto_update_signatures(trust: &DataDirTrust) -> Result<bool> {
     #[derive(serde::Deserialize)]
     struct UpdateManifest {
         version: u64,
@@ -219,12 +210,12 @@ async fn auto_update_signatures(data_dir: &Path) -> Result<bool> {
     }
 
     // An untrusted data directory is never updated (audit N2), and its
-    // config.json is not read.
-    let trust = DataDirTrust::assess(data_dir);
-    if !trust.is_trusted() {
+    // config.json is not read. The update writes only below the trusted
+    // directory the daemon's decision judged (audit M1).
+    let Some(data_dir) = trust.trusted_dir() else {
         tracing::debug!("data directory not trusted; daemon auto-update skipped");
         return Ok(false);
-    }
+    };
 
     let sig_dir = data_dir.join("signatures");
     std::fs::create_dir_all(&sig_dir)?;
@@ -239,7 +230,7 @@ async fn auto_update_signatures(data_dir: &Path) -> Result<bool> {
     // Read server URL from config. If not configured, skip auto-update
     // (users should run `sd update` manually or set up a custom server).
     let server_url = {
-        if let Some(url) = super::read_config_json(&trust).and_then(|val| {
+        if let Some(url) = super::read_config_json(trust).and_then(|val| {
             val.get("update_server_url")
                 .and_then(|v| v.as_str())
                 .map(std::string::ToString::to_string)
@@ -412,8 +403,19 @@ pub async fn run(
     #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
     let _ = &ebpf_policy;
 
-    // 1. Write PID file.
-    write_pid_file(data_dir)?;
+    // One trust decision for the whole run (P008 batch 2 design 5.5, audit
+    // M1): the PID file, the engine, the vault, the updates and the
+    // auto-quarantine all use the directory it judged.
+    let trust = super::decide_data_dir(data_dir);
+
+    // 1. Write PID file, only into a trusted data directory: as root, a
+    // write through an untrusted one could land anywhere.
+    let pid_file = pid_file_path(&trust);
+    if let Some(path) = &pid_file {
+        write_pid_file(path)?;
+    } else {
+        tracing::warn!("data directory not trusted for this user: PID file not written");
+    }
 
     println!(
         "{} PRX-SD daemon starting (PID {})",
@@ -422,7 +424,7 @@ pub async fn run(
     );
 
     // 2. Initialize scan engine.
-    let config = build_config(data_dir);
+    let config = build_config(&trust);
     let mut engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
     if engine.report_only() {
@@ -433,12 +435,12 @@ pub async fn run(
 
     // 2a. Open the quarantine vault once (design 2.7): a failure is logged and
     // the daemon keeps running so detection continues.
-    super::check_vault_at_start(data_dir);
+    super::check_vault_at_start(&trust);
 
     // 2b. Optionally start eBPF runtime.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     let _ebpf_handle = if ebpf_enabled {
-        match start_ebpf_sidecar(ebpf_policy.as_deref(), data_dir).await {
+        match start_ebpf_sidecar(ebpf_policy.as_deref(), &trust).await {
             Ok(handle) => {
                 println!("{} eBPF runtime attached", ">>>".green().bold());
                 Some(handle)
@@ -484,22 +486,26 @@ pub async fn run(
     #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
     let sidecar = None;
     let mut guard = ServiceGuard::start(
-        data_dir,
+        &trust,
         realtime::watched_count(&paths),
         prx_sd_sdk::BeaconBackend::Notify,
         // No authorisation of program starts: detection only (A29b C6).
         realtime::detect_only_no_auth_source(),
         source,
-        Some(pid_file_path(data_dir)),
+        pid_file.clone(),
         sidecar,
     )
     .await
-    .inspect_err(|_| remove_pid_file(data_dir))?;
+    .inspect_err(|_| {
+        if let Some(path) = &pid_file {
+            remove_pid_file(path);
+        }
+    })?;
     let shutdown = super::realtime::shutdown_signal();
     tokio::pin!(shutdown);
 
     // 4. Spawn signature update task.
-    let update_data_dir = data_dir.to_path_buf();
+    let update_trust = Arc::clone(&trust);
     let update_interval = std::time::Duration::from_secs(u64::from(update_interval_hours) * 3600);
     let (update_tx, mut update_rx) = tokio::sync::mpsc::channel::<bool>(1);
 
@@ -511,7 +517,7 @@ pub async fn run(
         loop {
             interval.tick().await;
             tracing::info!("checking for signature updates...");
-            match auto_update_signatures(&update_data_dir).await {
+            match auto_update_signatures(&update_trust).await {
                 Ok(updated) => {
                     if updated {
                         // Notify the main loop to reload.
@@ -531,7 +537,7 @@ pub async fn run(
 
     // Read auto-quarantine policy from config.
     let auto_quarantine = !engine.report_only() && {
-        trusted_config(data_dir)
+        super::read_config_json(&trust)
             .and_then(|val| {
                 val.get("quarantine")
                     .and_then(|q| q.get("auto_quarantine"))
@@ -553,7 +559,11 @@ pub async fn run(
     // Protected directory enforcer (blocks unauthorised writes to sensitive paths).
     let protected_dirs = ProtectedDirsEnforcer::new(ProtectedDirsConfig::default());
 
-    let data_dir_owned = data_dir.to_path_buf();
+    // Quarantine and audit records go only into the trusted directory the
+    // decision judged; without one there is no auto-quarantine.
+    let action_dir = trust.trusted_dir().map(Path::to_path_buf);
+    let auto_quarantine = auto_quarantine && action_dir.is_some();
+    let action_dir = action_dir.unwrap_or_default();
 
     // 5. Main event loop.
     let mut updates_open = true;
@@ -664,7 +674,7 @@ pub async fn run(
                                     &result,
                                     file_path,
                                     threat_name,
-                                    &data_dir_owned,
+                                    &action_dir,
                                     engine.config().max_file_size,
                                 );
                             }
@@ -711,7 +721,9 @@ pub async fn run(
         println!("{} eBPF pipeline detached", ">>>".green().bold());
     }
 
-    remove_pid_file(&data_dir_owned);
+    if let Some(path) = &pid_file {
+        remove_pid_file(path);
+    }
     println!("{} Daemon stopped.", ">>>".green().bold());
     Ok(())
 }
@@ -725,7 +737,7 @@ struct EbpfHandle {
 /// Start the eBPF pipeline in a background tokio task that logs events +
 /// alerts, once its programs are attached (P002 batch 4g-F1).
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-async fn start_ebpf_sidecar(policy_path: Option<&Path>, data_dir: &Path) -> Result<EbpfHandle> {
+async fn start_ebpf_sidecar(policy_path: Option<&Path>, trust: &Arc<DataDirTrust>) -> Result<EbpfHandle> {
     use prx_sd_realtime::ebpf;
 
     ebpf::loader::check_capabilities().context("eBPF capability check failed")?;
@@ -739,7 +751,7 @@ async fn start_ebpf_sidecar(policy_path: Option<&Path>, data_dir: &Path) -> Resu
             "loaded eBPF policy"
         );
 
-        let executor = std::sync::Arc::new(SdActionExecutor::new(data_dir)?);
+        let executor = std::sync::Arc::new(SdActionExecutor::new(trust)?);
         let config = ebpf::PolicyConfig {
             engine,
             executor: executor as std::sync::Arc<dyn ebpf::ActionExecutor>,
@@ -783,8 +795,10 @@ async fn start_ebpf_sidecar(policy_path: Option<&Path>, data_dir: &Path) -> Resu
 
 /// Create a shared [`ActionExecutor`] for use in eBPF pipeline policy mode.
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-pub fn create_sd_executor(data_dir: &Path) -> Result<std::sync::Arc<dyn prx_sd_realtime::ebpf::ActionExecutor>> {
-    let executor = SdActionExecutor::new(data_dir)?;
+pub fn create_sd_executor(
+    trust: &Arc<DataDirTrust>,
+) -> Result<std::sync::Arc<dyn prx_sd_realtime::ebpf::ActionExecutor>> {
+    let executor = SdActionExecutor::new(trust)?;
     Ok(std::sync::Arc::new(executor))
 }
 
@@ -797,8 +811,8 @@ struct SdActionExecutor {
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 impl SdActionExecutor {
-    fn new(data_dir: &Path) -> Result<Self> {
-        let config = build_config(data_dir);
+    fn new(trust: &Arc<DataDirTrust>) -> Result<Self> {
+        let config = build_config(trust);
         let scan_engine =
             prx_sd_core::ScanEngine::new(config).context("failed to create eBPF action executor scan engine")?;
         Ok(Self { scan_engine })
@@ -873,6 +887,30 @@ mod tests {
     use super::*;
     use prx_sd_core::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
 
+    /// The PID file lies in the directory the trust decision judged, not
+    /// below the given path, and there is none for an untrusted data
+    /// directory (P008 batch 2b, audit M1).
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_only_in_the_judged_trusted_directory() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let data = root.join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let given = root.join("given");
+        symlink(&data, &given).unwrap();
+        let trust = super::super::decide_data_dir(&given);
+        assert_eq!(pid_file_path(&trust), Some(data.join("prx-sd.pid")));
+
+        let open = root.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(pid_file_path(&super::super::decide_data_dir(&open)), None);
+    }
+
     /// eBPF policy actions do not execute: a live process survives a
     /// `kill_process` request and a file stays in place on `quarantine_path`
     /// (P010 decision L0-D1).
@@ -884,7 +922,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("signatures")).unwrap();
         std::fs::create_dir_all(dir.path().join("yara")).unwrap();
-        let executor = create_sd_executor(dir.path()).unwrap();
+        let executor = create_sd_executor(&super::super::decide_data_dir(dir.path())).unwrap();
 
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let result = executor.kill_process(child.id()).await.unwrap();

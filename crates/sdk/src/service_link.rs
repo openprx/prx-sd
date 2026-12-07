@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use chrono::{DateTime, Utc};
+use prx_sd_core::DataDirTrust;
 pub use prx_sd_realtime::liveness::SourceLiveness;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
@@ -353,7 +354,8 @@ impl Eq for EnforcementCell {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BeaconInfo {
-    /// Data directory of the service; canonicalised when the beacon starts.
+    /// Data directory of the service. Canonicalised when the beacon starts,
+    /// unless it is the directory a trust decision judged ([`Self::judged`]).
     pub data_dir: PathBuf,
     /// Number of watched paths.
     pub watching: u32,
@@ -361,6 +363,10 @@ pub struct BeaconInfo {
     /// Read at reply time (contract A29b). Default: detection only, no
     /// authorisation source (fail-safe).
     pub enforcement: EnforcementCell,
+    /// `data_dir` is the resolved directory a trust decision judged: it is
+    /// reported as it is and not resolved a second time, so the beacon names
+    /// the directory the service works in even if a link has changed since.
+    judged: bool,
 }
 
 impl BeaconInfo {
@@ -370,6 +376,7 @@ impl BeaconInfo {
             watching,
             backend,
             enforcement: EnforcementCell::detect_only(DetectOnlyReason::NoAuthSource),
+            judged: false,
         }
     }
 
@@ -378,6 +385,20 @@ impl BeaconInfo {
     pub fn with_enforcement(mut self, enforcement: EnforcementCell) -> Self {
         self.enforcement = enforcement;
         self
+    }
+
+    /// The beacon of a service working in the directory `trust` judged (P008
+    /// batch 2b, audit M1), with the default enforcement of [`Self::new`]. A
+    /// directory that could not be resolved falls back to [`Self::new`] with
+    /// the given path, which the beacon then fails to resolve.
+    pub fn judged(trust: &DataDirTrust, watching: u32, backend: BeaconBackend) -> Self {
+        trust.work_dir().map_or_else(
+            || Self::new(trust.given(), watching, backend),
+            |work| Self {
+                judged: true,
+                ..Self::new(work, watching, backend)
+            },
+        )
     }
 }
 
@@ -646,7 +667,11 @@ mod unix {
     }
 
     pub(super) async fn start(link: &ServiceLink, info: BeaconInfo, heartbeat: Heartbeat) -> io::Result<ServiceBeacon> {
-        let data_dir = tokio::fs::canonicalize(&info.data_dir).await?;
+        let data_dir = if info.judged {
+            info.data_dir
+        } else {
+            tokio::fs::canonicalize(&info.data_dir).await?
+        };
         let data_dir = data_dir
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "data directory path is not UTF-8"))?

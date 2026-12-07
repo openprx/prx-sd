@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 
 use prx_sd_core::{DataDirTrust, ScanConfig, YaraLevels};
 use serde::{Deserialize, Serialize};
@@ -537,16 +538,25 @@ fn save_blocking(data_dir: &Path, file: &Path, patch: SettingsPatch) -> Result<S
 /// deliberately left out: SDK scans do not use it, so it is not kept in the
 /// long-lived cached engine either.
 ///
-/// The trust of the data directory is decided first (P008 batch 2 design
-/// 5.5): for an untrusted data directory `config.json` is not read, the
-/// defaults apply, and the engine built from the configuration compiles the
-/// built-in rules only and is report-only.
+/// The trust of the data directory is decided first, once (P008 batch 2
+/// design 5.5, audit M1): for an untrusted data directory `config.json` is
+/// not read, the defaults apply, and the engine built from the configuration
+/// compiles the built-in rules only and is report-only. For a trusted one,
+/// `file` is read below the directory the decision judged, and the
+/// configuration carries that decision and its locations, so the engine
+/// neither decides again nor reads through the path as given.
 pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkError> {
-    let doc = if DataDirTrust::assess(data_dir).is_trusted() {
-        load(file)?.unwrap_or_default()
-    } else {
-        tracing::debug!("config.json of an untrusted data directory not read");
-        Map::new()
+    let trust = Arc::new(DataDirTrust::assess(data_dir));
+    let doc = match (trust.trusted_dir(), file.strip_prefix(data_dir)) {
+        (Some(work), Ok(rest)) => load(&work.join(rest))?.unwrap_or_default(),
+        (Some(_), Err(_)) => {
+            tracing::warn!(file = ?file, "configuration file outside the data directory not read");
+            Map::new()
+        }
+        (None, _) => {
+            tracing::debug!("config.json of an untrusted data directory not read");
+            Map::new()
+        }
     };
     let defaults = ScanConfig::default();
     let threads: u32 = typed(
@@ -555,7 +565,7 @@ pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkE
         u32::try_from(defaults.scan_threads).unwrap_or(u32::MAX),
     );
     let mut config = ScanConfig::default()
-        .with_product_data_dir(data_dir)
+        .with_data_dir_trust(trust)
         .with_max_file_size(typed(&doc, &MAX_FILE_SIZE, defaults.max_file_size))
         // The file is not validated on read; keep a hand-edited value sane.
         .with_scan_threads(usize::try_from(threads.min(MAX_SCAN_THREADS)).unwrap_or(1))
@@ -690,6 +700,29 @@ mod tests {
             }
             other => panic!("expected Corrupt, got {other:?}"),
         }
+    }
+
+    /// Audit M1: given a data directory path through a link, the SDK's
+    /// configuration carries one trust decision and takes every location
+    /// from the directory it judged.
+    #[cfg(unix)]
+    #[test]
+    fn scan_config_locations_come_from_the_judged_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("config.json"), r#"{"max_file_size": 7}"#).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let config = load_scan_config(&link, &link.join("config.json")).unwrap();
+        assert_eq!(config.max_file_size, 7);
+        assert_eq!(config.product_data_dir.as_deref(), Some(real.as_path()));
+        assert_eq!(config.signatures_dir, real.join("signatures"));
+        assert_eq!(config.yara_rules_dir, real.join("yara"));
+        assert_eq!(config.quarantine_dir, real.join("quarantine"));
+        let trust = config.data_dir_trust.as_deref().unwrap();
+        assert!(trust.is_trusted());
+        assert_eq!(trust.work_dir(), Some(real.as_path()));
     }
 
     #[cfg(unix)]

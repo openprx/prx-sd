@@ -2,11 +2,12 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod commands;
 mod embedded_rules;
+mod first_run;
 mod output;
 
 /// Subcommands for quarantine management.
@@ -483,94 +484,22 @@ impl Cli {
 }
 
 /// Create the data directory and run first-time initialization if it is
-/// empty or missing essential subdirectories. A failed initialization is a
-/// warning; a data directory that cannot be created is an error.
+/// empty or missing essential subdirectories ([`first_run::prepare`]): only
+/// in a data directory that is trusted for this user and owned by it, and
+/// never through a link.
 fn prepare_data_dir(data_dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(data_dir)?;
-    if let Err(e) = first_run_setup(data_dir) {
-        tracing::warn!("First-run setup encountered an error: {e:#}");
-        eprintln!("Warning: first-run setup incomplete ({e:#}). Some features may be limited.");
-    }
-    Ok(())
+    first_run::prepare(data_dir)
 }
 
 /// The first-run line that names the data directory. The path is printed
 /// with control characters, escape sequences and bidi controls shown as
 /// visible escapes: it is chosen by whoever named the directory and is
 /// printed on the user's terminal (just before the TUI starts, for `sd tui`).
-fn created_dirs_line(data_dir: &Path) -> String {
+pub(crate) fn created_dirs_line(data_dir: &Path) -> String {
     format!(
         "  Created data directories at {}",
         prx_sd_tui::terminal_safe_path(data_dir)
     )
-}
-
-/// Whether first-run setup has been done for `data_dir`: `config.json` and
-/// `signatures/` exist.
-fn setup_done(data_dir: &Path) -> bool {
-    data_dir.join("config.json").exists() && data_dir.join("signatures").exists()
-}
-
-/// Perform first-run initialization when the data directory is missing
-/// essential parts. This ensures that the engine is usable immediately after
-/// installation, even without a network connection: the built-in YARA rules
-/// are compiled from the binary, so no rule file is written (P008 batch 2
-/// design 5.7). Setup counts as done when `config.json` and `signatures/`
-/// exist.
-fn first_run_setup(data_dir: &Path) -> Result<()> {
-    let signatures_dir = data_dir.join("signatures");
-    let yara_dir = data_dir.join("yara");
-    let yara_local_dir = data_dir.join("yara-local");
-    let quarantine_dir = data_dir.join("quarantine");
-    let config_path = data_dir.join("config.json");
-
-    if setup_done(data_dir) {
-        return Ok(());
-    }
-
-    eprintln!("Welcome to PRX-SD! Setting up for first use...");
-
-    // 1. Create directory structure; `yara-local/` is the user's own rule
-    //    directory, never written by an update.
-    for (name, dir) in [
-        ("signatures", &signatures_dir),
-        ("yara", &yara_dir),
-        ("yara-local", &yara_local_dir),
-        ("quarantine", &quarantine_dir),
-    ] {
-        std::fs::create_dir_all(dir).with_context(|| format!("failed to create {name} directory"))?;
-    }
-    eprintln!("{}", created_dirs_line(data_dir));
-
-    // 2. Import embedded hash signatures (EICAR, WannaCry, etc.) into LMDB.
-    match embedded_rules::import_embedded_hashes(&signatures_dir) {
-        Ok(0) => {} // already populated or empty
-        Ok(n) => eprintln!("  Imported {n} built-in hash signatures"),
-        Err(e) => eprintln!("  Warning: failed to import embedded hashes: {e:#}"),
-    }
-
-    // 3. Create default configuration if none exists.
-    if !config_path.exists() {
-        let config = prx_sd_core::ScanConfig::default()
-            .with_signatures_dir(signatures_dir)
-            .with_yara_rules_dir(yara_dir)
-            .with_quarantine_dir(quarantine_dir);
-        let json = serde_json::to_string_pretty(&config).context("failed to serialize default config")?;
-        std::fs::write(&config_path, json).context("failed to write default config")?;
-        eprintln!("  Created default configuration");
-    }
-
-    // 4. Attempt to download the latest signatures. This is non-fatal
-    //    so that offline installation still works.
-    eprintln!("  Downloading latest threat signatures...");
-    // We print a hint rather than actually running the async update here,
-    // since first_run_setup is called synchronously before the tokio
-    // runtime dispatches the user's chosen command. The `update` command
-    // is the canonical way to fetch signatures.
-    eprintln!("  (Run 'sd update' to download the latest signature database)");
-
-    eprintln!("  Setup complete! Run 'sd scan <path>' to start scanning.");
-    Ok(())
 }
 
 #[tokio::main]

@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -65,13 +66,71 @@ fn load_yara(config: &ScanConfig, trust: Option<&DataDirTrust>) -> Result<(YaraE
     Ok((yara, fingerprint))
 }
 
+/// `path` moved from below one of `bases` to below `work`; `None` when it is
+/// below none of them.
+fn rebase(path: &Path, bases: &[&Path], work: &Path) -> Option<PathBuf> {
+    if path.starts_with(work) {
+        return Some(path.to_path_buf());
+    }
+    bases
+        .iter()
+        .find_map(|base| path.strip_prefix(base).ok())
+        .map(|rest| work.join(rest))
+}
+
+/// The trust decision for the data directory of `config`, made before
+/// anything is opened (P008 batch 2b audit M1): the caller's decision
+/// ([`ScanConfig::data_dir_trust`]) or, without one, a decision made here for
+/// [`ScanConfig::product_data_dir`]. Every location of the data directory in
+/// `config` is then moved to the directory the decision judged, so that the
+/// signature database, the rule directories and the quarantine are those of
+/// that directory and not of whatever the given path names later. A location
+/// outside the data directory, or a data directory that could not be
+/// resolved, is an error. `Ok(None)` without a data directory.
+fn decide_data_dir(config: &mut ScanConfig) -> Result<Option<Arc<DataDirTrust>>> {
+    let trust = match (&config.data_dir_trust, &config.product_data_dir) {
+        (Some(trust), _) => Arc::clone(trust),
+        (None, Some(dir)) => Arc::new(DataDirTrust::assess(dir)),
+        (None, None) => return Ok(None),
+    };
+    let work = trust.work_dir().map(Path::to_path_buf).with_context(|| {
+        format!(
+            "data directory {} does not exist or cannot be resolved; nothing is read from it",
+            trust.given().display()
+        )
+    })?;
+    let given = config
+        .product_data_dir
+        .clone()
+        .unwrap_or_else(|| trust.given().to_path_buf());
+    let bases = [given.as_path(), trust.given()];
+    let moved = |what: &str, path: &Path| {
+        rebase(path, &bases, &work)
+            .with_context(|| format!("{what} {} is not inside the data directory", path.display()))
+    };
+    config.signatures_dir = moved("signature directory", &config.signatures_dir)?;
+    config.yara_rules_dir = moved("YARA rule directory", &config.yara_rules_dir)?;
+    config.quarantine_dir = moved("quarantine directory", &config.quarantine_dir)?;
+    if let Some(local) = config.yara_local_dir.take() {
+        config.yara_local_dir = Some(moved("local YARA rule directory", &local)?);
+    }
+    config.product_data_dir = Some(work);
+    config.data_dir_trust = Some(Arc::clone(&trust));
+    Ok(Some(trust))
+}
+
 impl ScanEngine {
     /// Initialise the engine, loading signatures and YARA rules from the paths
     /// specified in `config`.
     ///
+    /// With a data directory, its trust is decided first and every location
+    /// is taken from the directory that was judged (see
+    /// [`ScanConfig::with_data_dir_trust`]).
+    ///
     /// Returns an error if any sub-engine fails to initialise (e.g. corrupt
     /// signature database, invalid YARA rules).
-    pub fn new(config: ScanConfig) -> Result<Self> {
+    pub fn new(mut config: ScanConfig) -> Result<Self> {
+        let data_dir_trust = decide_data_dir(&mut config)?;
         info!(
             signatures_dir = %config.signatures_dir.display(),
             yara_rules_dir = %config.yara_rules_dir.display(),
@@ -81,10 +140,6 @@ impl ScanEngine {
         let signatures =
             SignatureDatabase::open(&config.signatures_dir).context("failed to open signature database")?;
 
-        let data_dir_trust = config
-            .product_data_dir
-            .as_deref()
-            .map(|dir| Arc::new(DataDirTrust::assess(dir)));
         let (yara, yara_fingerprint) =
             load_yara(&config, data_dir_trust.as_deref()).context("failed to initialise YARA engine")?;
 
@@ -139,6 +194,9 @@ impl ScanEngine {
 
     /// Hot-reload signatures and YARA rules from disk without restarting.
     ///
+    /// The trust decision of the build stands, and the locations are the
+    /// ones it fixed: a reload reads the same directory again.
+    ///
     /// This acquires new `Arc` instances so in-flight scans continue using the
     /// previous data until they finish.
     pub fn reload_signatures(&mut self) -> Result<()> {
@@ -147,19 +205,13 @@ impl ScanEngine {
         let signatures =
             SignatureDatabase::open(&self.config.signatures_dir).context("failed to reload signature database")?;
 
-        let data_dir_trust = self
-            .config
-            .product_data_dir
-            .as_deref()
-            .map(|dir| Arc::new(DataDirTrust::assess(dir)));
         let (yara, yara_fingerprint) =
-            load_yara(&self.config, data_dir_trust.as_deref()).context("failed to reload YARA engine")?;
+            load_yara(&self.config, self.data_dir_trust.as_deref()).context("failed to reload YARA engine")?;
 
         let sig_arc = Arc::new(signatures);
         self.vt_client = VtClient::new(&self.config.vt_api_key, Arc::clone(&sig_arc)).map(Arc::new);
         self.signatures = sig_arc;
         self.yara = Arc::new(yara);
-        self.data_dir_trust = data_dir_trust;
         self.yara_fingerprint = yara_fingerprint;
 
         info!("signature reload complete");
@@ -288,6 +340,118 @@ mod tests {
         // No summary is written for an untrusted data directory.
         assert!(!engine.write_yara_summary().expect("write"));
         assert!(!untrusted.path().join("yara-summary.json").exists());
+    }
+
+    /// Inert content whose hash is planted in a signature database.
+    const PLANTED: &[u8] = b"inert content planted in a hash database by its owner";
+
+    /// A data directory whose signature database lists [`PLANTED`] when
+    /// `planted` is set, with `mode` on the directory.
+    #[cfg(unix)]
+    fn hash_dir(mode: u32, planted: bool) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = SignatureDatabase::open(&dir.path().join("signatures")).expect("db");
+        if planted {
+            db.import_hashes(&[(
+                prx_sd_signatures::hash::sha256_hash(PLANTED),
+                "Test.Planted.Hash".to_string(),
+            )])
+            .expect("import");
+        }
+        drop(db);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).expect("chmod");
+        dir
+    }
+
+    /// Point the link `link` at `target`, replacing it atomically.
+    #[cfg(unix)]
+    fn point(link: &Path, target: &Path) {
+        let tmp = link.with_extension("new");
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(target, &tmp).expect("symlink");
+        std::fs::rename(&tmp, link).expect("rename");
+    }
+
+    /// Audit M1: every location comes from the directory that was judged,
+    /// never from the given path, which here is a link.
+    #[cfg(unix)]
+    #[test]
+    fn engine_paths_come_from_the_judged_directory() {
+        let real = hash_dir(0o700, false);
+        let links = tempfile::tempdir().expect("temp dir");
+        let link = links.path().join("d");
+        point(&link, real.path());
+        let engine = ScanEngine::new(ScanConfig::default().with_product_data_dir(&link)).expect("engine");
+        let canonical = std::fs::canonicalize(real.path()).expect("canonical");
+        let config = engine.config();
+        assert_eq!(config.product_data_dir.as_deref(), Some(canonical.as_path()));
+        assert_eq!(config.signatures_dir, canonical.join("signatures"));
+        assert_eq!(config.yara_rules_dir, canonical.join("yara"));
+        assert_eq!(config.yara_local_dir, Some(canonical.join("yara-local")));
+        assert_eq!(config.quarantine_dir, canonical.join("quarantine"));
+        assert_eq!(
+            engine.data_dir_trust().and_then(DataDirTrust::work_dir),
+            Some(canonical.as_path())
+        );
+        // The caller's decision is used as made: the same locations.
+        let trust = Arc::new(DataDirTrust::assess(&link));
+        let config = ScanConfig::default().with_data_dir_trust(Arc::clone(&trust));
+        assert_eq!(config.signatures_dir, canonical.join("signatures"));
+        let engine = ScanEngine::new(config).expect("engine");
+        assert!(engine.data_dir_trust().is_some_and(|t| std::ptr::eq(t, trust.as_ref())));
+    }
+
+    /// Audit M1: after the decision, swapping the link at the given path
+    /// changes nothing. A trusted decision keeps reading the trusted
+    /// directory (the hash planted in the other one is not seen); an
+    /// untrusted decision stays report-only even when the link now names a
+    /// trusted directory.
+    #[cfg(unix)]
+    #[test]
+    fn engine_does_not_follow_a_link_swapped_after_the_decision() {
+        let trusted = hash_dir(0o700, false);
+        let untrusted = hash_dir(0o777, true);
+        let links = tempfile::tempdir().expect("temp dir");
+        let link = links.path().join("d");
+
+        point(&link, trusted.path());
+        let trust = Arc::new(DataDirTrust::assess(&link));
+        assert!(trust.is_trusted());
+        point(&link, untrusted.path());
+        let engine = ScanEngine::new(ScanConfig::default().with_data_dir_trust(trust)).expect("engine");
+        assert!(!engine.report_only());
+        let result = engine.scan_bytes(PLANTED, "planted");
+        assert_eq!(result.threat_level, crate::result::ThreatLevel::Clean, "{result:?}");
+
+        point(&link, untrusted.path());
+        let trust = Arc::new(DataDirTrust::assess(&link));
+        assert!(!trust.is_trusted());
+        point(&link, trusted.path());
+        let engine = ScanEngine::new(ScanConfig::default().with_data_dir_trust(trust)).expect("engine");
+        assert!(engine.report_only());
+        let result = engine.scan_bytes(PLANTED, "planted");
+        assert_eq!(result.threat_level, crate::result::ThreatLevel::Malicious, "{result:?}");
+        assert!(result.report_only && !result.permits_automatic_action());
+    }
+
+    #[test]
+    fn engine_refuses_locations_outside_or_an_unresolvable_data_dir() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let elsewhere = tempfile::tempdir().expect("temp dir");
+        let config = ScanConfig::default()
+            .with_product_data_dir(dir.path())
+            .with_signatures_dir(elsewhere.path().join("signatures"));
+        let err = ScanEngine::new(config).err().expect("refused");
+        assert!(format!("{err:#}").contains("not inside the data directory"), "{err:#}");
+        assert!(!elsewhere.path().join("signatures").exists());
+
+        let missing = dir.path().join("absent");
+        let err = ScanEngine::new(ScanConfig::default().with_product_data_dir(&missing))
+            .err()
+            .expect("refused");
+        assert!(format!("{err:#}").contains("cannot be resolved"), "{err:#}");
+        assert!(!missing.exists(), "nothing created at the given path");
     }
 
     #[cfg(unix)]

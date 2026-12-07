@@ -13,11 +13,10 @@ use prx_sd_remediation::policy::RemediationPolicy;
 
 use crate::output;
 
-/// Build a `ScanConfig` rooted in the given data directory; `config.json`
-/// is read only when `trust` says the directory is trusted (P008 batch 2
-/// design 5.5).
-fn build_config(data_dir: &Path, trust: &DataDirTrust, threads: Option<usize>, exclude: Vec<String>) -> ScanConfig {
-    let mut config = super::data_dir_config(data_dir);
+/// Build a `ScanConfig` rooted in the data directory `trust` judged;
+/// `config.json` is read only when it is trusted (P008 batch 2 design 5.5).
+fn build_config(trust: &Arc<DataDirTrust>, threads: Option<usize>, exclude: Vec<String>) -> ScanConfig {
+    let mut config = super::data_dir_config(trust);
 
     if let Some(t) = threads {
         config = config.with_scan_threads(t);
@@ -185,11 +184,13 @@ pub async fn run(
     report: Option<PathBuf>,
     data_dir: &Path,
 ) -> Result<()> {
-    // Trust of the data directory first (design 5.5): automatic actions are
-    // refused for an untrusted one, and its config.json is not read.
-    let trust = DataDirTrust::assess(data_dir);
+    // Trust of the data directory first, decided once (design 5.5, audit
+    // M1): automatic actions are refused for an untrusted one, its
+    // config.json is not read, and everything below works on the directory
+    // this decision judged.
+    let trust = super::decide_data_dir(data_dir);
     super::refuse_automatic_actions_if_untrusted(&trust, auto_quarantine || remediate);
-    let config = build_config(data_dir, &trust, threads, exclude);
+    let config = build_config(&trust, threads, exclude);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
 
@@ -318,12 +319,19 @@ pub async fn run(
 
     // Remediation (--remediate) takes precedence over --auto-quarantine
     // since remediation already includes quarantine in its default policy.
-    if remediate {
-        if let Err(e) = remediate_threats(&results, data_dir, engine.config().max_file_size).await {
-            eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold());
+    // Both act only in the trusted directory the decision judged; an
+    // untrusted one was refused above.
+    let max_len = engine.config().max_file_size;
+    match trust.trusted_dir() {
+        Some(work) if remediate => {
+            if let Err(e) = remediate_threats(&results, work, max_len).await {
+                eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold());
+            }
         }
-    } else if auto_quarantine {
-        quarantine_permitted(&results, data_dir, engine.config().max_file_size);
+        Some(work) if auto_quarantine => {
+            quarantine_permitted(&results, work, max_len);
+        }
+        _ => {}
     }
 
     Ok(())
@@ -441,6 +449,46 @@ mod tests {
             std::slice::from_ref(&unchanged.path)
         );
         assert!(!unchanged.path.exists());
+    }
+
+    /// Audit M2: `--remediate` takes no action on a report-only result
+    /// (untrusted data directory, design 5.5), Malicious or Suspicious;
+    /// the filter in `remediate_threats` is the only result-level guard.
+    #[tokio::test]
+    async fn remediate_takes_no_action_on_report_only_results() {
+        let files = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        // Quarantine only, so the control acts on nothing but the vault.
+        let policy = RemediationPolicy {
+            on_malicious: vec![prx_sd_remediation::policy::ActionType::Quarantine],
+            kill_processes: false,
+            clean_persistence: false,
+            ..RemediationPolicy::default()
+        };
+        policy.save(&data.path().join("remediation_policy.json")).unwrap();
+        let mut results: Vec<ScanResult> = three_results(files.path()).into_iter().skip(1).collect();
+        for r in &mut results {
+            r.report_only = true;
+        }
+        remediate_threats(&results, data.path(), LIMIT).await.unwrap();
+        assert!(files.path().join("suspicious.bin").exists());
+        assert!(files.path().join("malicious.bin").exists());
+        assert!(
+            !data.path().join("quarantine").exists(),
+            "vault opened for report-only results"
+        );
+        assert!(
+            !data.path().join("audit").exists(),
+            "audit written for report-only results"
+        );
+
+        // Control: the same results, not report-only, are remediated.
+        for r in &mut results {
+            r.report_only = false;
+        }
+        remediate_threats(&results, data.path(), LIMIT).await.unwrap();
+        assert!(!files.path().join("malicious.bin").exists());
+        assert!(data.path().join("quarantine").exists());
     }
 
     #[test]

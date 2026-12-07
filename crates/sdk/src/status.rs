@@ -171,18 +171,19 @@ impl YaraRulesInfo {
     }
 }
 
-/// The YARA counts of `data_dir` as the SDK shows them, without compiling
-/// and without writing (design 6.4).
+/// The YARA counts of the data directory `trust` judged, as the SDK shows
+/// them, without compiling and without writing (design 6.4).
 ///
-/// For a trusted directory, the advisory
-/// summary judged against the fingerprint of the rule files as they are now
-/// (`None` when not yet counted); for an untrusted one, the built-in rules
-/// only, which is all an engine there loads.
-pub fn yara_rules_info(data_dir: &Path, trust: &DataDirTrust) -> Option<YaraRulesInfo> {
-    if !trust.is_trusted() {
+/// For a trusted directory, the advisory summary judged against the
+/// fingerprint of the rule files as they are now (`None` when not yet
+/// counted), both read below the directory the decision judged (audit M1);
+/// for an untrusted one, the built-in rules only, which is all an engine
+/// there loads.
+pub fn yara_rules_info(trust: &DataDirTrust) -> Option<YaraRulesInfo> {
+    let Some(data_dir) = trust.trusted_dir() else {
         let report = summary::builtin_only_report(EMBEDDED_RULE_FILES);
         return Some(YaraRulesInfo::from_report(&report, Utc::now(), false));
-    }
+    };
     let fingerprint = summary::fingerprint(
         PRODUCT_VERSION,
         EMBEDDED_RULE_FILES,
@@ -600,7 +601,7 @@ fn probe_engine(paths: &DataPaths, privilege: Privilege) -> EngineProbe {
     };
     let (signatures_commit, commit_written) = read_commit(paths.signatures.as_path());
     let trust = DataDirTrust::assess(paths.data_dir.as_path());
-    let yara = yara_rules_info(paths.data_dir.as_path(), &trust);
+    let yara = yara_rules_info(&trust);
     EngineProbe {
         info: EngineInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
