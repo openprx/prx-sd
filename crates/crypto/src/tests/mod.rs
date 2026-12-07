@@ -5,6 +5,7 @@
 
 mod api;
 mod kat;
+mod sigfile;
 mod tree;
 
 /// Decodes a hex string (test data only).

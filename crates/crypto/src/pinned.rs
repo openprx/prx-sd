@@ -2,7 +2,9 @@
 //! the role of the key (design 2.3, F-C4; C1 audit follow-up F1-2).
 //!
 //! A key's role is fixed when the set is built from the trusted pin table
-//! (the per-role keys compiled into the updater crate). A verify call names
+//! (the per-role keys compiled into the updater crate); operator plugin keys
+//! are added only through [`PinnedKeys::with_plugin_operators`], which pins
+//! them for `Plugins`. A verify call names
 //! only the label it expects; the key named by the signature file must be
 //! pinned for the role bound to that label, so no input at verify time can
 //! make a key of one role count for another.
@@ -38,6 +40,29 @@ impl PinnedKeys {
             out.push((id, *pin));
         }
         Ok(Self { pins: out })
+    }
+
+    /// Adds operator plugin keys (P006), each pinned for [`Role::Plugins`].
+    ///
+    /// The one way to add keys that come from an operator's key file rather
+    /// than the compiled pin table: the role is fixed here, so such a key can
+    /// never verify a label bound to `Signatures` or `Releases`. A key that is
+    /// already pinned, under any role, is [`CryptoError::PinConflict`].
+    pub fn with_plugin_operators(mut self, crypto: &Crypto, keys: &[PublicKey]) -> Result<Self, CryptoError> {
+        for key in keys {
+            let id = crypto.key_id(key)?;
+            if self.pins.iter().any(|(known, _)| *known == id) {
+                return Err(CryptoError::PinConflict);
+            }
+            self.pins.push((
+                id,
+                Pin {
+                    role: Role::Plugins,
+                    key: *key,
+                },
+            ));
+        }
+        Ok(self)
     }
 
     /// The role a key id is pinned for, if it is pinned.

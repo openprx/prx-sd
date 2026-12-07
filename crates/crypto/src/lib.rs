@@ -10,7 +10,8 @@
 //!
 //! - labelled signatures ([`Crypto::verify_labeled`], `SignWithLabel`), and
 //!   [`PinnedKeys::verify_pinned`], which accepts a key only for the label
-//!   its pinned role is bound to,
+//!   its pinned role is bound to, and [`PinnedKeys::verify_signed_file`], the
+//!   whole verification order of a detached `prx-sd-sig/1` signature file,
 //! - key IDs ([`Crypto::key_id`], `RefHash` over the canonical public key),
 //! - the labelled hash ([`Crypto::hash_labeled`], [`Crypto::hash_labeled_digest`]):
 //!   `RefHash` over a 44-byte content record that carries the content length and
@@ -32,6 +33,7 @@ mod keys;
 mod labels;
 mod pinned;
 mod provider;
+mod sigfile;
 mod tree;
 mod wire;
 
@@ -43,6 +45,7 @@ pub use keys::{AeadKey, HpkePrivateKey, HpkeSealed, KeyId, Prk, PublicKey, Secre
 pub use labels::{HashLabel, HpkeInfo, KdfLabel, Label, Role};
 pub use pinned::{Pin, PinnedKeys};
 pub use provider::{Crypto, crypto};
+pub use sigfile::{SIG_FILE_MAX, SIG_FORMAT};
 pub use tree::{CHUNK_SIZE, ContentDigest, TreeHasher};
 
 use openmls_traits::types::Ciphersuite;
