@@ -34,6 +34,8 @@ mod pycode;
 mod weights;
 mod yaml;
 
+pub(crate) use weights::magic_label;
+
 #[cfg(test)]
 mod tests;
 
@@ -713,7 +715,7 @@ impl<'a> AdapterSpec<'a> {
 /// Whether `c` hides or reorders text: bidi controls, zero-width and format
 /// characters, the tag block, and control characters other than line breaks
 /// and tabs.
-const fn is_invisible(c: char) -> bool {
+pub(crate) const fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{0}'..='\u{8}'
