@@ -428,6 +428,20 @@ fn staging_dir_link_or_foreign_owner_is_scanned() {
     let engine = f.engine();
     let result = scan(&engine, &f.d().join(".update-staging-link/x.yar"));
     assert!(result.skipped.is_none());
+    // The classifier itself never follows the link, even when handed a
+    // path through it (a link swapped in after the path was resolved).
+    let session = engine
+        .exclusions
+        .session(&engine.yara, engine.yara_built_at_ns)
+        .expect("session");
+    let canonical_d = f.d().canonicalize().expect("canonical");
+    assert_eq!(session.classify(&canonical_d.join(".update-staging-link/x.yar")), None);
+    // Control: a real staging directory with the same file is skipped.
+    write(&canonical_d.join(".update-staging-real/x.yar"), RULE);
+    assert_eq!(
+        session.classify(&canonical_d.join(".update-staging-real/x.yar")),
+        Some(ExclusionArea::UpdateStaging)
+    );
     // A staging directory writable by others: scanned.
     let open = f.d().join(".update-staging-open/x.yar");
     write(&open, "rule Open_Test { strings: $a = \"OPEN\" condition: $a }");
