@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::pe::SectionInfo;
-use crate::shannon_entropy;
+use crate::{add_to_histogram, histogram_entropy, shannon_entropy};
 
 /// Information about a Mach-O executable file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +38,11 @@ pub struct MachOInfo {
     /// only for values built by hand or deserialised from before this field existed.
     #[serde(default)]
     pub slices: Vec<MachOSlice>,
+    /// The bytes of a fat file outside every fat entry (the fat header and table, gaps
+    /// and trailing data), as extents built like a slice's unsectioned runs (MS-8). Empty
+    /// for a thin file, for values built by hand and for data from before this field.
+    #[serde(default)]
+    pub unmapped: Vec<MachOExtent>,
 }
 
 impl MachOInfo {
@@ -54,12 +60,13 @@ impl MachOInfo {
             truncated: true,
             entropy_skipped: Vec::new(),
             slices: Vec::new(),
+            unmapped: Vec::new(),
         }
     }
 }
 
 /// One architecture of a Mach-O file (one entry for a thin file).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MachOSlice {
     pub cpu_type: String,
     pub file_type: String,
@@ -75,6 +82,32 @@ pub struct MachOSlice {
     pub has_thread_command: bool,
     /// A segment's `initprot` has both `VM_PROT_WRITE` (2) and `VM_PROT_EXECUTE` (4).
     pub has_wx_segment: bool,
+    /// The slice image cut into extents that measure each byte once (MS-8): one per
+    /// section that owns bytes, one per run of bytes no section owns (with its zero edges
+    /// split off). Their `bytes` add up to the slice length unless `truncated` is set
+    /// because the extent budget ran out. Empty for values built by hand and data from
+    /// before this field.
+    #[serde(default)]
+    pub extents: Vec<MachOExtent>,
+}
+
+/// A part of a slice image measured once (MS-8).
+///
+/// A section extent holds the bytes of its section that no earlier section (in parse
+/// order) claims; they may be non-contiguous. An unsectioned extent is a run of bytes no
+/// section owns, inside one segment or outside every segment, or the zero bytes split off
+/// the edges of such a run (entropy 0.0).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MachOExtent {
+    /// The section name, `<segname>,(no section)` or `(no segment)`; `(fat remainder)` in
+    /// [`MachOInfo::unmapped`].
+    pub name: String,
+    /// Index into [`MachOInfo::sections`] of the section that owns these bytes, if any.
+    pub section: Option<usize>,
+    /// Bytes measured.
+    pub bytes: u64,
+    /// Shannon entropy of those bytes, in bits per byte.
+    pub entropy: f64,
 }
 
 /// Most load commands read from one file, over all fat architectures. goblin keeps
@@ -202,6 +235,8 @@ struct Budget {
     symbol_records: usize,
     name_bytes: usize,
     imports: usize,
+    /// Bytes left for the extent histogram pass (MS-8).
+    extent_bytes: usize,
 }
 
 impl Budget {
@@ -213,6 +248,7 @@ impl Budget {
             symbol_records: file_len / symbols::SIZEOF_NLIST_32,
             name_bytes: file_len,
             imports: MAX_IMPORTS,
+            extent_bytes: file_len,
         }
     }
 }
@@ -309,6 +345,8 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
     let mut seen_slices: HashSet<(u32, u32)> = HashSet::new();
     let mut first_error: Option<anyhow::Error> = None;
     let mut archives = 0usize;
+    // File ranges of the entries read, for the fat remainder.
+    let mut entry_ranges: Vec<(usize, usize)> = Vec::new();
 
     for index in 0..narches.min(MAX_FAT_ARCHES) {
         let entry = index
@@ -326,6 +364,9 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
             truncated = true;
             continue;
         };
+        if let Ok(start) = usize::try_from(offset) {
+            entry_ranges.push((start, start.saturating_add(slice.len())));
+        }
         if slice.starts_with(AR_MAGIC) {
             archives += 1;
             continue;
@@ -345,16 +386,19 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
                     truncated: false,
                     entropy_skipped: Vec::new(),
                     slices: Vec::new(),
+                    unmapped: Vec::new(),
                 });
                 target.truncated |= arch.truncated;
                 let base = target.sections.len();
                 target
                     .entropy_skipped
                     .extend(arch.entropy_skipped.iter().map(|i| base + i));
-                target.slices.push(MachOSlice {
-                    first_section: base,
-                    ..arch.slice
-                });
+                let mut slice = arch.slice;
+                slice.first_section = base;
+                for extent in &mut slice.extents {
+                    extent.section = extent.section.map(|i| base + i);
+                }
+                target.slices.push(slice);
                 target.sections.extend(arch.sections);
                 for name in arch.imports {
                     if seen_names.insert(name.clone()) {
@@ -371,7 +415,9 @@ fn parse_fat(data: &[u8], budget: &mut Budget) -> Result<MachOInfo> {
 
     match merged {
         Some(mut info) => {
-            info.truncated |= truncated;
+            let (unmapped, cut_short) = fat_remainder(data, &entry_ranges, budget);
+            info.unmapped = unmapped;
+            info.truncated |= truncated | cut_short;
             Ok(info)
         }
         None => match first_error {
@@ -406,6 +452,7 @@ impl ArchInfo {
             truncated: self.truncated,
             entropy_skipped: self.entropy_skipped,
             slices: vec![self.slice],
+            unmapped: Vec::new(),
         }
     }
 }
@@ -474,6 +521,8 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
     let mut sections = Vec::new();
     let mut entropy_skipped = Vec::new();
     let mut entropy_memo: HashMap<(u32, u64), f64> = HashMap::new();
+    // File ranges of the sections that have bytes, by index into `sections` (MS-8).
+    let mut section_ranges: Vec<Interval> = Vec::new();
     'segments: for (segment, &limit) in macho.segments.iter().zip(&plan.section_limits) {
         for item in segment.into_iter().take(limit) {
             if budget.sections == 0 {
@@ -501,6 +550,17 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
                     0.0
                 }
             };
+            // goblin hands out a section's bytes only when all of
+            // `[offset, offset + size)` lies inside the image, and none for zero fill.
+            if !section_data.is_empty()
+                && let Ok(start) = usize::try_from(section.offset)
+            {
+                section_ranges.push(Interval {
+                    start,
+                    end: start.saturating_add(section_data.len()),
+                    owner: Owner::Section(sections.len()),
+                });
+            }
             sections.push(SectionInfo {
                 name: format!("{},{}", fixed_name(&section.segname), fixed_name(&section.sectname)),
                 virtual_size: section.size,
@@ -521,6 +581,20 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
         truncated |= read_imports(&image, plan.layout, symtab, budget, &mut seen_names, &mut imports);
     }
 
+    let segments: Vec<(String, u64, u64)> = macho
+        .segments
+        .iter()
+        .map(|segment| {
+            (
+                fixed_name(&segment.segname).to_string(),
+                segment.fileoff,
+                segment.filesize,
+            )
+        })
+        .collect();
+    let (extents, cut_short) = slice_extents(&image, &sections, section_ranges, &segments, budget);
+    truncated |= cut_short;
+
     let slice = MachOSlice {
         cpu_type: cpu_type.clone(),
         file_type: file_type.clone(),
@@ -530,6 +604,7 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
         dylib_count: plan.facts.dylib_count,
         has_thread_command: plan.facts.has_thread_command,
         has_wx_segment: plan.facts.has_wx_segment,
+        extents,
     };
     Ok(ArchInfo {
         is_64bit: macho.is_64,
@@ -541,6 +616,217 @@ fn parse_arch(slice: &[u8], budget: &mut Budget) -> Result<ArchInfo> {
         entropy_skipped,
         slice,
     })
+}
+
+/// What an interval of a slice image belongs to.
+#[derive(Debug, Clone, Copy)]
+enum Owner {
+    /// Index into the slice's sections.
+    Section(usize),
+    /// Index into the slice's segments.
+    Segment(usize),
+}
+
+/// A half-open byte range `[start, end)` of a slice image.
+#[derive(Debug, Clone, Copy)]
+struct Interval {
+    start: usize,
+    end: usize,
+    owner: Owner,
+}
+
+/// Take `bytes` from the extent budget; `false` when it does not hold them.
+const fn charge_extent_bytes(budget: &mut Budget, bytes: usize) -> bool {
+    if bytes > budget.extent_bytes {
+        return false;
+    }
+    budget.extent_bytes -= bytes;
+    true
+}
+
+/// The lengths of the leading and the trailing run of zero bytes of `data`; for an
+/// all-zero `data` the leading run is all of it.
+fn zero_edges(data: &[u8]) -> (usize, usize) {
+    let lead = data.iter().take_while(|&&b| b == 0).count();
+    let trail = data
+        .get(lead..)
+        .map_or(0, |rest| rest.iter().rev().take_while(|&&b| b == 0).count());
+    (lead, trail)
+}
+
+/// Push the extents of one run of unowned bytes: the run without its zero edges, then
+/// the zero edges as one extent with entropy 0.0.
+fn push_run_extents(extents: &mut Vec<MachOExtent>, name: &str, data: &[u8]) {
+    let (lead, trail) = zero_edges(data);
+    let body = data.get(lead..data.len().saturating_sub(trail)).unwrap_or(&[]);
+    if !body.is_empty() {
+        extents.push(MachOExtent {
+            name: name.to_string(),
+            section: None,
+            bytes: body.len() as u64,
+            entropy: shannon_entropy(body),
+        });
+    }
+    let zeros = data.len() - body.len();
+    if zeros > 0 {
+        extents.push(MachOExtent {
+            name: name.to_string(),
+            section: None,
+            bytes: zeros as u64,
+            entropy: 0.0,
+        });
+    }
+}
+
+/// Cut one slice image into extents that measure each byte once (MS-8).
+///
+/// The intervals are the sections that have bytes (`section_ranges`, in parse order) and
+/// the segments' file ranges, clamped to the image. The cut points are 0, the image
+/// length and every interval end; each atom between two cut points belongs to the
+/// covering section with the lowest index, or, when no section covers it, to a run in
+/// the covering segment with the lowest index (or outside every segment). A sweep over
+/// min-heaps makes it O(n log n) in the number of intervals. Each extent's bytes are
+/// charged to `budget.extent_bytes` before its histogram pass; when the budget runs out
+/// the remaining extents are not emitted and the second value is `true`.
+fn slice_extents(
+    image: &[u8],
+    sections: &[SectionInfo],
+    section_ranges: Vec<Interval>,
+    segments: &[(String, u64, u64)],
+    budget: &mut Budget,
+) -> (Vec<MachOExtent>, bool) {
+    let len = image.len();
+    let mut intervals = section_ranges;
+    for (index, &(_, fileoff, filesize)) in segments.iter().enumerate() {
+        let Ok(start) = usize::try_from(fileoff) else {
+            continue;
+        };
+        if filesize == 0 || start >= len {
+            continue;
+        }
+        let end = usize::try_from(filesize).map_or(len, |size| start.saturating_add(size).min(len));
+        intervals.push(Interval {
+            start,
+            end,
+            owner: Owner::Segment(index),
+        });
+    }
+    for interval in &mut intervals {
+        interval.end = interval.end.min(len);
+    }
+    intervals.retain(|interval| interval.start < interval.end);
+
+    let mut cuts: Vec<usize> = Vec::with_capacity(2 * intervals.len() + 2);
+    cuts.extend([0, len]);
+    for interval in &intervals {
+        cuts.extend([interval.start, interval.end]);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    intervals.sort_unstable_by_key(|interval| interval.start);
+
+    // (rank, end, index): the lowest rank owns the atom.
+    let mut active_sections: BinaryHeap<Reverse<(usize, usize, usize)>> = BinaryHeap::new();
+    let mut active_segments: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+    let mut owned: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut runs: Vec<(Option<usize>, usize, usize)> = Vec::new();
+    let mut next = 0;
+    for pair in cuts.windows(2) {
+        let &[start, end] = pair else {
+            continue;
+        };
+        while let Some(interval) = intervals.get(next).filter(|interval| interval.start <= start) {
+            match interval.owner {
+                Owner::Section(index) => {
+                    let rank = index;
+                    active_sections.push(Reverse((rank, interval.end, index)));
+                }
+                Owner::Segment(index) => active_segments.push(Reverse((index, interval.end))),
+            }
+            next += 1;
+        }
+        while active_sections.peek().is_some_and(|Reverse((_, e, _))| *e <= start) {
+            active_sections.pop();
+        }
+        while active_segments.peek().is_some_and(|Reverse((_, e))| *e <= start) {
+            active_segments.pop();
+        }
+        let owners: Vec<usize> = active_sections
+            .peek()
+            .map(|Reverse((_, _, index))| *index)
+            .into_iter()
+            .collect();
+        if owners.is_empty() {
+            let segment = active_segments.peek().map(|Reverse((index, _))| *index);
+            match runs.last_mut() {
+                Some((run_segment, _, run_end)) if *run_segment == segment && *run_end == start => *run_end = end,
+                _ => runs.push((segment, start, end)),
+            }
+        } else {
+            for index in owners {
+                owned.entry(index).or_default().push((start, end));
+            }
+        }
+    }
+
+    let mut extents = Vec::new();
+    let mut freq = [0u64; 256];
+    for (index, ranges) in owned {
+        let bytes: usize = ranges.iter().map(|(s, e)| e - s).sum();
+        if !charge_extent_bytes(budget, bytes) {
+            return (extents, true);
+        }
+        freq.fill(0);
+        for (s, e) in ranges {
+            add_to_histogram(&mut freq, image.get(s..e).unwrap_or(&[]));
+        }
+        extents.push(MachOExtent {
+            name: sections
+                .get(index)
+                .map_or_else(String::new, |section| section.name.clone()),
+            section: Some(index),
+            bytes: bytes as u64,
+            entropy: histogram_entropy(&freq, bytes),
+        });
+    }
+    for (segment, start, end) in runs {
+        if !charge_extent_bytes(budget, end - start) {
+            return (extents, true);
+        }
+        let name = segment.and_then(|index| segments.get(index)).map_or_else(
+            || "(no segment)".to_string(),
+            |(segname, _, _)| format!("{segname},(no section)"),
+        );
+        push_run_extents(&mut extents, &name, image.get(start..end).unwrap_or(&[]));
+    }
+    (extents, false)
+}
+
+/// The bytes of a fat file outside every entry range read (`entry_ranges`), as runs with
+/// their zero edges split off (MS-8, fat remainder). The second value is `true` when the
+/// extent budget ran out.
+fn fat_remainder(data: &[u8], entry_ranges: &[(usize, usize)], budget: &mut Budget) -> (Vec<MachOExtent>, bool) {
+    let mut ranges: Vec<(usize, usize)> = entry_ranges.to_vec();
+    ranges.sort_unstable();
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    let mut covered = 0usize;
+    for (start, end) in ranges {
+        if start > covered {
+            gaps.push((covered, start));
+        }
+        covered = covered.max(end);
+    }
+    if covered < data.len() {
+        gaps.push((covered, data.len()));
+    }
+    let mut extents = Vec::new();
+    for (start, end) in gaps {
+        if !charge_extent_bytes(budget, end - start) {
+            return (extents, true);
+        }
+        push_run_extents(&mut extents, "(fat remainder)", data.get(start..end).unwrap_or(&[]));
+    }
+    (extents, false)
 }
 
 /// A 16-byte, NUL-padded name field as text.
@@ -911,6 +1197,97 @@ fn slice_at(data: &[u8], offset: u32, size: u32) -> Option<&[u8]> {
 )]
 mod tests {
     use super::*;
+
+    /// [`super::parse_macho`], checking the MS-8 extent invariants (X1) on every
+    /// successful parse. Every fixture below goes through it.
+    fn parse_macho(data: &[u8]) -> Result<MachOInfo> {
+        let result = super::parse_macho(data);
+        if let Ok(info) = &result {
+            assert_extents(info, data);
+        }
+        result
+    }
+
+    /// [`super::parse_bounded`], checking the MS-8 extent invariants (X1).
+    fn parse_bounded(data: &[u8]) -> Result<(MachOInfo, Budget)> {
+        let result = super::parse_bounded(data);
+        if let Ok((info, _)) = &result {
+            assert_extents(info, data);
+        }
+        result
+    }
+
+    /// The distinct in-file fat entries of `data` whose slice starts with a Mach-O magic,
+    /// as `(offset, size)` in table order; `None` for a thin file.
+    fn macho_entries(data: &[u8]) -> Option<Vec<(usize, usize)>> {
+        if be_u32(data, 0) != Some(fat::FAT_MAGIC) {
+            return None;
+        }
+        let narches = be_u32(data, 4).map_or(0, |n| n as usize).min(MAX_FAT_ARCHES);
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for index in 0..narches {
+            let e = 8 + 20 * index;
+            let (Some(offset), Some(size)) = (be_u32(data, e + 8), be_u32(data, e + 12)) else {
+                break;
+            };
+            if !seen.insert((offset, size)) {
+                continue;
+            }
+            if let Some(slice) = slice_at(data, offset, size)
+                && slice.len() >= 4
+                && Layout::from_magic(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])).is_some()
+            {
+                entries.push((offset as usize, size as usize));
+            }
+        }
+        Some(entries)
+    }
+
+    /// X1: extents partition each slice. A section extent points at a section of its own
+    /// slice and carries its name; the extents of a slice add up to its length, and with
+    /// the fat remainder to the file length, unless the parse is partial.
+    fn assert_extents(info: &MachOInfo, data: &[u8]) {
+        let mut total = 0u64;
+        for (i, slice) in info.slices.iter().enumerate() {
+            for extent in &slice.extents {
+                if let Some(index) = extent.section {
+                    assert!(
+                        (slice.first_section..slice.first_section + slice.section_count).contains(&index),
+                        "slice {i}: extent {extent:?} outside the slice's sections"
+                    );
+                    assert_eq!(extent.name, info.sections[index].name, "slice {i}");
+                }
+                assert!(extent.bytes > 0, "slice {i}: empty extent {extent:?}");
+                assert!((0.0..=8.0).contains(&extent.entropy), "slice {i}: {extent:?}");
+            }
+            total += slice.extents.iter().map(|e| e.bytes).sum::<u64>();
+        }
+        total += info.unmapped.iter().map(|e| e.bytes).sum::<u64>();
+        assert!(
+            total <= data.len() as u64 || info.truncated,
+            "{total} extent bytes for {}",
+            data.len()
+        );
+        match macho_entries(data) {
+            None => {
+                let sum: u64 = info.slices.iter().flat_map(|s| &s.extents).map(|e| e.bytes).sum();
+                assert!(
+                    sum == data.len() as u64 || info.truncated,
+                    "thin: {sum} of {}",
+                    data.len()
+                );
+                assert_eq!(info.unmapped, []);
+            }
+            Some(entries) if entries.len() == info.slices.len() => {
+                for (slice, (_, size)) in info.slices.iter().zip(&entries) {
+                    let sum: u64 = slice.extents.iter().map(|e| e.bytes).sum();
+                    assert!(sum == *size as u64 || info.truncated, "slice: {sum} of {size}");
+                }
+            }
+            Some(_) => {}
+        }
+    }
 
     /// Build a minimal 64-bit Mach-O (x86_64, `MH_EXECUTE`).
     /// Magic: 0xFEEDFACF, ncmds=0, sizeofcmds=0
@@ -1812,8 +2189,16 @@ mod tests {
             0x900,
         );
         let thin = parse_macho(&first).expect("well-formed image");
+        let without_extents: Vec<MachOSlice> = thin
+            .slices
+            .iter()
+            .map(|s| MachOSlice {
+                extents: vec![],
+                ..s.clone()
+            })
+            .collect();
         assert_eq!(
-            thin.slices,
+            without_extents,
             [MachOSlice {
                 cpu_type: "x86_64".to_string(),
                 file_type: "execute".to_string(),
@@ -1950,5 +2335,239 @@ mod tests {
         assert_eq!(info.slices, []);
         assert!(!info.truncated);
         assert_eq!(info.imports, ["_printf"]);
+    }
+
+    // ── MS-8: extents measure each byte of a slice once ──
+
+    /// An `LC_SEGMENT_64` with a file range (`fileoff`, `filesize`) holding `sections`
+    /// (name, file offset, size, flags).
+    fn segment64_at(segname: &str, fileoff: usize, filesize: usize, sections: &[(&str, usize, usize, u32)]) -> Vec<u8> {
+        let mut c = vec![0u8; 72 + 80 * sections.len()];
+        let cmdsize = c.len() as u32;
+        put32(&mut c, 0, 0x19);
+        put32(&mut c, 4, cmdsize);
+        put_name(&mut c, 8, segname);
+        put64(&mut c, 40, fileoff as u64);
+        put64(&mut c, 48, filesize as u64);
+        put32(&mut c, 56, 7);
+        put32(&mut c, 60, 5);
+        put32(&mut c, 64, sections.len() as u32);
+        for (i, &(sectname, offset, size, flags)) in sections.iter().enumerate() {
+            let s = 72 + 80 * i;
+            put_name(&mut c, s, sectname);
+            put_name(&mut c, s + 16, segname);
+            put64(&mut c, s + 40, size as u64);
+            put32(&mut c, s + 48, offset as u32);
+            put32(&mut c, s + 64, flags);
+        }
+        c
+    }
+
+    /// Fixed-seed xorshift64 bytes masked with `mask`, never zero (so no zero edges).
+    fn noise(len: usize, seed: u64, mask: u8) -> Vec<u8> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 24) as u8 & mask).max(1)
+            })
+            .collect()
+    }
+
+    fn extent_named<'a>(info: &'a MachOInfo, name: &str) -> Vec<&'a MachOExtent> {
+        info.slices[0].extents.iter().filter(|e| e.name == name).collect()
+    }
+
+    fn section_extent(info: &MachOInfo, index: usize) -> Option<&MachOExtent> {
+        info.slices[0].extents.iter().find(|e| e.section == Some(index))
+    }
+
+    /// X1: the extents of a well-formed image add up to its length exactly.
+    #[test]
+    fn extents_add_up_to_the_slice_length() {
+        let mut data = macho64(
+            &[segment64_at(
+                "__TEXT",
+                DATA,
+                0x200,
+                &[("__text", DATA, 0x100, 0), ("__const", DATA + 0x100, 0x100, 0)],
+            )],
+            DATA + 0x400,
+        );
+        data[DATA..DATA + 0x400].copy_from_slice(&noise(0x400, 3, 0xFF));
+        let info = parse_macho(&data).expect("well-formed image");
+        let sum: u64 = info.slices[0].extents.iter().map(|e| e.bytes).sum();
+        assert_eq!(sum, data.len() as u64);
+        assert!(!info.truncated);
+        assert_eq!(section_extent(&info, 0).map(|e| e.bytes), Some(0x100));
+        assert_eq!(section_extent(&info, 1).map(|e| e.bytes), Some(0x100));
+        // The 0x200 bytes after the segment are outside every segment.
+        let outside: u64 = extent_named(&info, "(no segment)").iter().map(|e| e.bytes).sum();
+        assert!(outside >= 0x200, "{outside}");
+    }
+
+    /// X2: section headers that repeat an earlier section's range own no bytes.
+    #[test]
+    fn extents_repeated_section_headers_own_nothing() {
+        let mut data = macho64(
+            &[segment64_at(
+                "__TEXT",
+                DATA,
+                0x400,
+                &[
+                    ("__text", DATA, 0x400, 0),
+                    ("__again", DATA, 0x400, 0),
+                    ("__more", DATA, 0x400, 0),
+                ],
+            )],
+            DATA + 0x400,
+        );
+        data[DATA..].copy_from_slice(&noise(0x400, 5, 0x3F));
+        let info = parse_macho(&data).expect("well-formed image");
+        assert_eq!(info.sections.len(), 3);
+        assert_eq!(section_extent(&info, 0).map(|e| e.bytes), Some(0x400));
+        assert_eq!(section_extent(&info, 1), None);
+        assert_eq!(section_extent(&info, 2), None);
+    }
+
+    /// X3: an overlap belongs to the section with the lowest index; a shifted header owns
+    /// only what lies past the earlier section.
+    #[test]
+    fn extents_overlap_goes_to_the_lowest_index() {
+        let mut data = macho64(
+            &[segment64_at(
+                "__TEXT",
+                DATA,
+                0x500,
+                &[("__text", DATA, 0x400, 0), ("__shift", DATA + 0x40, 0x400, 0)],
+            )],
+            DATA + 0x500,
+        );
+        data[DATA..].copy_from_slice(&noise(0x500, 7, 0x3F));
+        let info = parse_macho(&data).expect("well-formed image");
+        assert_eq!(section_extent(&info, 0).map(|e| e.bytes), Some(0x400));
+        assert_eq!(section_extent(&info, 1).map(|e| e.bytes), Some(0x40));
+        // What neither section covers in the segment is an unsectioned run.
+        assert_eq!(
+            extent_named(&info, "__TEXT,(no section)")
+                .iter()
+                .map(|e| e.bytes)
+                .sum::<u64>(),
+            0xC0
+        );
+    }
+
+    /// X4: a segment without sections, bytes under a zero-fill section header, and bytes
+    /// after the last segment are measured as named runs.
+    #[test]
+    fn extents_measure_bytes_outside_sections() {
+        let len = DATA + 0x3000;
+        let mut data = macho64(
+            &[
+                segment64_at("__TEXT", DATA, 0x1000, &[("__text", DATA, 0x1000, 0)]),
+                segment64_at("__PAY", DATA + 0x1000, 0x800, &[]),
+                segment64_at("__DATA", DATA + 0x1800, 0x800, &[("__bss", DATA + 0x1800, 0x800, 0x1)]),
+            ],
+            len,
+        );
+        data[DATA..].copy_from_slice(&noise(0x3000, 9, 0xFF));
+        let info = parse_macho(&data).expect("well-formed image");
+        assert_eq!(info.sections.len(), 2);
+        assert_eq!(section_extent(&info, 1), None, "a zero-fill section owns no bytes");
+        let bytes = |name: &str| extent_named(&info, name).iter().map(|e| e.bytes).sum::<u64>();
+        assert_eq!(bytes("__PAY,(no section)"), 0x800);
+        assert_eq!(bytes("__DATA,(no section)"), 0x800);
+        assert!(bytes("(no segment)") >= 0x1000, "overlay after the last segment");
+        let pay = extent_named(&info, "__PAY,(no section)");
+        assert!(pay[0].entropy > 7.5, "{pay:?}");
+    }
+
+    /// X5: the zero bytes at both edges of a run are split off as one extent at 0.0.
+    #[test]
+    fn extents_split_zero_edges_off_a_run() {
+        let mut data = macho64(&[segment64_at("__PAY", DATA, 0x1000, &[])], DATA + 0x1000);
+        data[DATA + 0x100..DATA + 0xE00].copy_from_slice(&noise(0xD00, 11, 0xFF));
+        let info = parse_macho(&data).expect("well-formed image");
+        let runs = extent_named(&info, "__PAY,(no section)");
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_eq!(runs[0].bytes, 0xD00);
+        assert!(runs[0].entropy > 7.5);
+        assert_eq!(runs[1].bytes, 0x100 + 0x200);
+        assert!(runs[1].entropy.abs() < f64::EPSILON);
+    }
+
+    /// X6: overlapping fat entries read the same bytes twice; the extent budget (the
+    /// file length) runs out and the parse is partial.
+    #[test]
+    fn extents_overlapping_fat_entries_spend_the_budget() {
+        let image = macho64(&[], 0x800);
+        let data = fat(&[(0x1000, &image), (0x1000, &image[..0x7F0])], 0x1000 + image.len());
+        let (info, budget) = super::parse_bounded(&data).expect("well-formed fat binary");
+        assert_eq!(info.slices.len(), 2);
+        assert!(info.truncated, "the extent budget must run out");
+        // Both slices were charged; the remainder (0x1000 bytes) no longer fits.
+        assert_eq!(budget.extent_bytes, data.len() - 0x800 - 0x7F0);
+        assert_eq!(info.unmapped, []);
+
+        // Disjoint entries fit: the slices and the remainder add up to the file length.
+        let data = fat(&[(0x1000, &image), (0x2000, &image)], 0x2000 + image.len());
+        let info = parse_macho(&data).expect("well-formed fat binary");
+        assert!(!info.truncated);
+        let total: u64 = info
+            .slices
+            .iter()
+            .flat_map(|s| &s.extents)
+            .chain(&info.unmapped)
+            .map(|e| e.bytes)
+            .sum();
+        assert_eq!(total, data.len() as u64);
+        assert!(info.unmapped.iter().all(|e| e.name == "(fat remainder)"));
+    }
+
+    /// X7: data from before MS-8 (no `extents`, no `unmapped`) deserialises.
+    #[test]
+    fn macho_info_without_extents_deserialises() {
+        let json = r#"{"is_64bit":true,"cpu_type":"arm64","file_type":"execute","sections":[],"imports":[],
+            "slices":[{"cpu_type":"arm64","file_type":"execute","first_section":0,"section_count":0,
+            "segment_count":1,"dylib_count":1,"has_thread_command":false,"has_wx_segment":false}]}"#;
+        let info: MachOInfo = serde_json::from_str(json).expect("MachOInfo JSON from before MS-8");
+        assert_eq!(info.slices[0].extents, []);
+        assert_eq!(info.unmapped, []);
+    }
+
+    /// X8: with the file's full 2,048 sections the extent count stays bounded by the
+    /// interval count, and the extents still add up to the file length.
+    #[test]
+    fn extents_stay_bounded_at_2048_sections() {
+        let per_segment = [255usize, 255, 255, 255, 255, 255, 255, 255, 8];
+        let nsections: usize = per_segment.iter().sum();
+        assert_eq!(nsections, MAX_SECTIONS);
+        let cmds_len: usize = per_segment.iter().map(|n| 72 + 80 * n).sum();
+        let base = (32 + cmds_len + 0xFFF) & !0xFFF;
+        let mut cmds = Vec::new();
+        let mut next = 0usize;
+        for &n in &per_segment {
+            let start = base + 32 * next;
+            let names: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+            let specs: Vec<(&str, usize, usize, u32)> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.as_str(), base + 32 * (next + i), 16, 0))
+                .collect();
+            cmds.push(segment64_at("__DATA", start, 32 * n, &specs));
+            next += n;
+        }
+        let len = base + 32 * nsections;
+        let mut data = macho64(&cmds, len);
+        data[base..].copy_from_slice(&noise(32 * nsections, 13, 0xFF));
+        let info = parse_macho(&data).expect("well-formed image");
+        assert_eq!(info.sections.len(), MAX_SECTIONS);
+        assert!(!info.truncated);
+        let intervals = MAX_SECTIONS + per_segment.len();
+        let extents = info.slices[0].extents.len();
+        assert!(extents <= 2 * (2 * intervals + 1), "{extents} extents");
+        assert!(extents >= MAX_SECTIONS, "{extents} extents");
     }
 }

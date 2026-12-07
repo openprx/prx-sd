@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, trace};
 
 use prx_sd_parsers::ParsedFile;
-use prx_sd_parsers::pe::SectionInfo;
 
 use crate::entropy::shannon_entropy;
 use crate::packer::{check_entry_point_anomaly, detect_packer};
@@ -200,6 +199,92 @@ const MACHO_PACKED_MIN_SIZE: u64 = 512;
 /// reports as 0.0) are left out of the bytes a packed-grade section is measured against,
 /// so padding cannot dilute a packed slice.
 const MACHO_PADDING_ENTROPY: f64 = 1.0;
+
+/// One measured part of a Mach-O slice: a section, or an extent (MS-8).
+#[derive(Debug, Clone, Copy)]
+struct MachOUnit<'a> {
+    name: &'a str,
+    bytes: u64,
+    entropy: f64,
+    /// A section (or a section extent), not a run of bytes no section owns.
+    in_section: bool,
+}
+
+impl<'a> MachOUnit<'a> {
+    fn from_extent(extent: &'a prx_sd_parsers::macho::MachOExtent) -> Self {
+        Self {
+            name: &extent.name,
+            bytes: extent.bytes,
+            entropy: extent.entropy,
+            in_section: extent.section.is_some(),
+        }
+    }
+}
+
+/// The units a slice is measured in: its extents, or, when it has none (hand-built
+/// values and data from before MS-8), its sections whose entropy was computed.
+fn macho_slice_units<'a>(
+    macho: &'a prx_sd_parsers::macho::MachOInfo,
+    slice: &'a prx_sd_parsers::macho::MachOSlice,
+    skipped: &std::collections::HashSet<usize>,
+) -> Vec<MachOUnit<'a>> {
+    if slice.extents.is_empty() {
+        let end = slice.first_section.saturating_add(slice.section_count);
+        macho
+            .sections
+            .iter()
+            .enumerate()
+            .take(end)
+            .skip(slice.first_section)
+            .filter(|(index, _)| !skipped.contains(index))
+            .map(|(_, section)| MachOUnit {
+                name: &section.name,
+                bytes: section.raw_size,
+                entropy: section.entropy,
+                in_section: true,
+            })
+            .collect()
+    } else {
+        slice.extents.iter().map(MachOUnit::from_extent).collect()
+    }
+}
+
+/// The packed-grade units of one group (a slice, or a fat file's remainder) that may
+/// score: all of them when packed-grade bytes make up at least half of the group's
+/// measured bytes (units below [`MACHO_PADDING_ENTROPY`] are not measured), else, when
+/// the group is `structural`, its packed-grade sections, else none.
+fn macho_qualifying_units<'a>(units: &[MachOUnit<'a>], structural: bool, group: &str) -> Vec<MachOUnit<'a>> {
+    let mut measured: u64 = 0;
+    let mut packed_bytes: u64 = 0;
+    let mut packed: Vec<MachOUnit<'a>> = Vec::new();
+    for unit in units {
+        if unit.entropy >= MACHO_PADDING_ENTROPY {
+            measured = measured.saturating_add(unit.bytes);
+        }
+        if unit.entropy >= MACHO_PACKED_ENTROPY && unit.bytes > MACHO_PACKED_MIN_SIZE {
+            packed_bytes = packed_bytes.saturating_add(unit.bytes);
+            packed.push(*unit);
+        }
+    }
+    if packed.is_empty() {
+        return packed;
+    }
+    let dominant = packed_bytes.saturating_mul(2) >= measured;
+    if dominant {
+        return packed;
+    }
+    if structural {
+        packed.retain(|unit| unit.in_section);
+        if !packed.is_empty() {
+            return packed;
+        }
+    }
+    debug!(
+        group,
+        packed_bytes, measured, "packed-grade Mach-O bytes in a group they do not dominate; not scored"
+    );
+    Vec::new()
+}
 
 // ─── Engine ──────────────────────────────────────────────────────────────────
 
@@ -639,18 +724,21 @@ impl HeuristicEngine {
     }
 
     /// Mach-O packed-section and structural checks (P010 Mach-O scoring amendment, MS-1
-    /// to MS-4).
+    /// to MS-4 and MS-8).
     ///
     /// Section entropy is corroborating evidence, not a verdict per section: legitimate
     /// code reaches 7.25 and small high-entropy data (images, constant tables) sits in
     /// ordinary binaries, while a packer or an encrypted payload is the bulk of its image.
-    /// So a packed-grade section ([`MACHO_PACKED_ENTROPY`], [`MACHO_PACKED_MIN_SIZE`])
-    /// scores only when packed-grade bytes make up at least half of its slice's measured
-    /// section bytes, or when the slice carries a structural packer indicator (a W+X
-    /// segment outside `MH_OBJECT`; an `MH_EXECUTE` with a thread command, or with segments
-    /// and no dylib command). At most one `PackedSection` is reported per file, the
-    /// highest-entropy qualifying section over all slices. Sections whose entropy the
-    /// parser skipped carry no value and are left out.
+    /// Each slice is measured in its extents (MS-8: every byte once, sections and the runs
+    /// no section owns), or in its sections when it has no extents (hand-built values and
+    /// data from before them). A packed-grade unit ([`MACHO_PACKED_ENTROPY`],
+    /// [`MACHO_PACKED_MIN_SIZE`]) qualifies when packed-grade bytes make up at least half
+    /// of its slice's measured bytes. When the slice carries a structural packer indicator
+    /// (a W+X segment outside `MH_OBJECT`; an `MH_EXECUTE` with a thread command, or with
+    /// segments and no dylib command), a packed-grade section qualifies without that, but
+    /// an unsectioned run does not (code signatures in `__LINKEDIT` reach 7.75). The bytes
+    /// of a fat file outside its slices are one more group, with no structural facts. At
+    /// most one `PackedSection` is reported per file, the highest-entropy qualifying unit.
     fn analyze_macho_structure(macho: &prx_sd_parsers::macho::MachOInfo, findings: &mut Vec<Finding>) {
         use prx_sd_parsers::macho::MachOSlice;
 
@@ -671,7 +759,7 @@ impl HeuristicEngine {
             &macho.slices
         };
 
-        let mut best: Option<&SectionInfo> = None;
+        let mut qualifying: Vec<MachOUnit<'_>> = Vec::new();
         let mut writable_code = false;
         let mut no_imports = false;
         for slice in slices {
@@ -680,53 +768,21 @@ impl HeuristicEngine {
             writable_code |= wx;
             no_imports |= bare_execute;
 
-            let mut measured: u64 = 0;
-            let mut packed_bytes: u64 = 0;
-            let mut slice_best: Option<&SectionInfo> = None;
-            let end = slice.first_section.saturating_add(slice.section_count);
-            for (_, section) in macho
-                .sections
-                .iter()
-                .enumerate()
-                .take(end)
-                .skip(slice.first_section)
-                .filter(|(index, _)| !skipped.contains(index))
-            {
-                if section.entropy >= MACHO_PADDING_ENTROPY {
-                    measured = measured.saturating_add(section.raw_size);
-                }
-                if section.entropy >= MACHO_PACKED_ENTROPY && section.raw_size > MACHO_PACKED_MIN_SIZE {
-                    packed_bytes = packed_bytes.saturating_add(section.raw_size);
-                    if slice_best.is_none_or(|b| section.entropy > b.entropy) {
-                        slice_best = Some(section);
-                    }
-                }
-            }
-            let Some(candidate) = slice_best else {
-                continue;
-            };
-            let dominant = packed_bytes.saturating_mul(2) >= measured;
+            let units = macho_slice_units(macho, slice, &skipped);
             let structural = wx || (slice.file_type == "execute" && (slice.has_thread_command || bare_execute));
-            if dominant || structural {
-                if best.is_none_or(|b| candidate.entropy > b.entropy) {
-                    best = Some(candidate);
-                }
-            } else {
-                debug!(
-                    section = %candidate.name,
-                    entropy = candidate.entropy,
-                    packed_bytes,
-                    measured,
-                    cpu_type = %slice.cpu_type,
-                    "packed-grade Mach-O section in a slice it does not dominate; not scored"
-                );
-            }
+            qualifying.extend(macho_qualifying_units(&units, structural, &slice.cpu_type));
         }
+        let remainder: Vec<MachOUnit<'_>> = macho.unmapped.iter().map(MachOUnit::from_extent).collect();
+        qualifying.extend(macho_qualifying_units(&remainder, false, "fat remainder"));
 
-        if let Some(section) = best {
+        let best = qualifying
+            .iter()
+            .copied()
+            .reduce(|best, unit| if unit.entropy > best.entropy { unit } else { best });
+        if let Some(unit) = best {
             findings.push(Finding::PackedSection {
-                name: section.name.clone(),
-                entropy: section.entropy,
+                name: unit.name.to_string(),
+                entropy: unit.entropy,
             });
         }
         if writable_code {
@@ -1113,6 +1169,7 @@ mod tests {
             truncated,
             entropy_skipped,
             slices: vec![],
+            unmapped: vec![],
         })
     }
 
@@ -1283,6 +1340,7 @@ mod tests {
                 truncated: false,
                 entropy_skipped: vec![],
                 slices: vec![],
+                unmapped: vec![],
             })
         };
         let api_findings = |parsed: &ParsedFile| {
@@ -1401,6 +1459,7 @@ mod tests {
             dylib_count: facts.dylibs,
             has_thread_command: facts.thread,
             has_wx_segment: facts.wx,
+            extents: vec![],
         }
     }
 
@@ -1416,6 +1475,7 @@ mod tests {
             truncated: false,
             entropy_skipped: vec![],
             slices,
+            unmapped: vec![],
         })
     }
 
@@ -1554,6 +1614,13 @@ mod tests {
         name: &'static str,
         initprot: u32,
         sections: Vec<(&'static str, Vec<u8>)>,
+        /// Extra section headers `(name, k, shift)` over this segment's section `k`,
+        /// shifted by `shift` bytes (F2 fixtures).
+        repeats: Vec<(String, usize, usize)>,
+        /// Mark the sections zero-fill (`S_ZEROFILL`) while their bytes stay in the file.
+        zerofill: bool,
+        /// Bytes after the sections that no section covers.
+        extra: Vec<u8>,
     }
 
     struct Img {
@@ -1564,6 +1631,8 @@ mod tests {
         thread: bool,
         main: bool,
         imports: Vec<&'static str>,
+        /// Bytes after everything else, outside every segment.
+        overlay: Vec<u8>,
     }
 
     impl Img {
@@ -1576,6 +1645,7 @@ mod tests {
                 thread: false,
                 main: false,
                 imports: Vec::new(),
+                overlay: Vec::new(),
             }
         }
 
@@ -1584,15 +1654,27 @@ mod tests {
                 name,
                 initprot,
                 sections,
+                repeats: Vec::new(),
+                zerofill: false,
+                extra: Vec::new(),
             });
             self
         }
 
-        /// A 64-bit little-endian image: header, load commands, then section bytes in
-        /// order, then the symbol table.
+        fn last_seg(&mut self) -> &mut Seg {
+            self.segments.last_mut().expect("a segment")
+        }
+
+        /// A 64-bit little-endian image: header, load commands, then each segment's
+        /// section bytes and extra bytes in order (the segment's file range), then the
+        /// symbol table, then the overlay.
         fn build(&self) -> Vec<u8> {
             let symtab = !self.imports.is_empty();
-            let seg_sizes: Vec<usize> = self.segments.iter().map(|s| 72 + 80 * s.sections.len()).collect();
+            let seg_sizes: Vec<usize> = self
+                .segments
+                .iter()
+                .map(|s| 72 + 80 * (s.sections.len() + s.repeats.len()))
+                .collect();
             let sizeofcmds = seg_sizes.iter().sum::<usize>()
                 + 56 * self.dylibs
                 + if self.thread { 184 } else { 0 }
@@ -1612,12 +1694,15 @@ mod tests {
             put32(&mut b, 20, sizeofcmds as u32);
             let mut o = 32;
             for (seg, &size) in self.segments.iter().zip(&seg_sizes) {
+                let fileoff = b.len();
                 put32(&mut b, o, 0x19);
                 put32(&mut b, o + 4, size as u32);
                 b[o + 8..o + 8 + seg.name.len()].copy_from_slice(seg.name.as_bytes());
                 put32(&mut b, o + 56, 7);
                 put32(&mut b, o + 60, seg.initprot);
-                put32(&mut b, o + 64, seg.sections.len() as u32);
+                put32(&mut b, o + 64, (seg.sections.len() + seg.repeats.len()) as u32);
+                let flags = u32::from(seg.zerofill);
+                let mut placed = Vec::new();
                 for (i, (name, bytes)) in seg.sections.iter().enumerate() {
                     let s = o + 72 + 80 * i;
                     let at = b.len();
@@ -1625,8 +1710,22 @@ mod tests {
                     b[s + 16..s + 16 + seg.name.len()].copy_from_slice(seg.name.as_bytes());
                     b[s + 40..s + 48].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
                     put32(&mut b, s + 48, at as u32);
+                    put32(&mut b, s + 64, flags);
+                    placed.push((at, bytes.len()));
                     b.extend_from_slice(bytes);
                 }
+                for (j, (name, k, shift)) in seg.repeats.iter().enumerate() {
+                    let s = o + 72 + 80 * (seg.sections.len() + j);
+                    let (at, len) = placed[*k];
+                    b[s..s + name.len()].copy_from_slice(name.as_bytes());
+                    b[s + 16..s + 16 + seg.name.len()].copy_from_slice(seg.name.as_bytes());
+                    b[s + 40..s + 48].copy_from_slice(&(len as u64).to_le_bytes());
+                    put32(&mut b, s + 48, (at + shift) as u32);
+                }
+                b.extend_from_slice(&seg.extra);
+                let filesize = b.len() - fileoff;
+                b[o + 40..o + 48].copy_from_slice(&(fileoff as u64).to_le_bytes());
+                b[o + 48..o + 56].copy_from_slice(&(filesize as u64).to_le_bytes());
                 o += size;
             }
             for _ in 0..self.dylibs {
@@ -1670,6 +1769,7 @@ mod tests {
                 b.extend_from_slice(&records);
                 b.extend_from_slice(&strtab);
             }
+            b.extend_from_slice(&self.overlay);
             b
         }
     }
@@ -1896,6 +1996,165 @@ mod tests {
         assert_eq!(result.threat_level, ThreatLevel::Clean);
     }
 
+    // ── MS-8: every byte of a slice measured once (audit F2, F3) ──
+
+    /// The H8 image (`LC_MAIN`, libSystem, r-x `__TEXT` with 16 KiB of code at about 6
+    /// bits), with `payload` placed by `place`, and `_dlopen` imported when `dlopen`.
+    fn ms8_image(dlopen: bool, place: impl FnOnce(Img, Vec<u8>) -> Img) -> Vec<u8> {
+        let img = Img::new(CPU_X86_64, MH_EXECUTE).seg("__TEXT", 5, vec![("__text", noise(16 * 1024, 11, 0x3F))]);
+        let mut img = place(img, noise(40 * 1024, 13, 0xFF));
+        img.main = true;
+        img.dylibs = 1;
+        if dlopen {
+            img.imports = vec!["_dlopen"];
+        }
+        img.build()
+    }
+
+    /// Scores of `ms8_image` without and with `_dlopen`: 55 and 75 (`HighEntropy` 30,
+    /// one `PackedSection` 25, `dlopen` 20), with exactly one `PackedSection`.
+    fn assert_ms8_scores(place: impl Fn(Img, Vec<u8>) -> Img) -> HeuristicResult {
+        let plain = analyze_bytes(&ms8_image(false, &place));
+        assert_eq!(packed_count(&plain), 1, "{:?}", plain.findings);
+        assert_eq!(plain.score, 55, "{:?}", plain.findings);
+        let with_dlopen = analyze_bytes(&ms8_image(true, &place));
+        assert_eq!(packed_count(&with_dlopen), 1, "{:?}", with_dlopen.findings);
+        assert_eq!(with_dlopen.score, 75, "{:?}", with_dlopen.findings);
+        plain
+    }
+
+    fn packed_name(result: &HeuristicResult) -> Option<&str> {
+        result.findings.iter().find_map(|f| match f {
+            Finding::PackedSection { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
+    /// M1 (F2, repeat): ten more section headers over `__text` own no bytes, so they
+    /// do not dilute the payload's share.
+    #[test]
+    fn macho_repeated_section_headers_do_not_dilute_the_share() {
+        let result = assert_ms8_scores(|img, payload| {
+            let mut img = img;
+            for i in 0..10 {
+                img.last_seg().repeats.push((format!("__r{i}"), 0, 0));
+            }
+            img.seg("__DATA", 3, vec![("__data", payload)])
+        });
+        assert_eq!(packed_name(&result), Some("__DATA,__data"));
+    }
+
+    /// M2 (F2, shift): ten headers shifted over `__text` own only bytes no earlier
+    /// section claims.
+    #[test]
+    fn macho_shifted_section_headers_do_not_dilute_the_share() {
+        assert_ms8_scores(|img, payload| {
+            let mut img = img;
+            for i in 1..=10 {
+                img.last_seg().repeats.push((format!("__t{i}"), 0, 64 * i));
+            }
+            img.seg("__DATA", 3, vec![("__data", payload)])
+        });
+    }
+
+    /// M3 (F3): a payload in a segment without sections is measured.
+    #[test]
+    fn macho_payload_in_a_sectionless_segment_is_measured() {
+        let result = assert_ms8_scores(|img, payload| {
+            let mut img = img.seg("__PAY", 3, vec![]);
+            img.last_seg().extra = payload;
+            img
+        });
+        assert_eq!(packed_name(&result), Some("__PAY,(no section)"));
+    }
+
+    /// M4 (F3): a payload under a zero-fill section header is measured as the
+    /// segment's unsectioned bytes.
+    #[test]
+    fn macho_payload_under_a_zero_fill_header_is_measured() {
+        let result = assert_ms8_scores(|img, payload| {
+            let mut img = img.seg("__DATA", 3, vec![("__bss", payload)]);
+            img.last_seg().zerofill = true;
+            img
+        });
+        assert_eq!(packed_name(&result), Some("__DATA,(no section)"));
+    }
+
+    /// M5 (F3): a payload after the last segment (overlay) is measured.
+    #[test]
+    fn macho_overlay_payload_is_measured() {
+        let result = assert_ms8_scores(|img, payload| {
+            let mut img = img;
+            img.overlay = payload;
+            img
+        });
+        assert_eq!(packed_name(&result), Some("(no segment)"));
+    }
+
+    /// M6: the structural path rescues section extents only. A W+X slice with a
+    /// non-dominant high-entropy run outside sections gets no `PackedSection`; the same
+    /// bytes as a section do.
+    #[test]
+    fn macho_structural_path_does_not_rescue_unsectioned_runs() {
+        let blob = noise(8 * 1024, 17, 0xFF);
+        let mut run = Img::new(CPU_X86_64, MH_DYLIB)
+            .seg("__TEXT", 7, vec![("__text", noise(100 * 1024, 19, 0x3F))])
+            .seg("__BLOB", 1, vec![]);
+        run.last_seg().extra = blob.clone();
+        run.dylibs = 1;
+        let result = analyze_bytes(&run.build());
+        assert!(
+            result.findings.contains(&Finding::WritableCodeSection),
+            "{:?}",
+            result.findings
+        );
+        assert_eq!(packed_count(&result), 0, "{:?}", result.findings);
+
+        let mut section = Img::new(CPU_X86_64, MH_DYLIB)
+            .seg("__TEXT", 7, vec![("__text", noise(100 * 1024, 19, 0x3F))])
+            .seg("__BLOB", 1, vec![("__blob", blob)]);
+        section.dylibs = 1;
+        let result = analyze_bytes(&section.build());
+        assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+    }
+
+    /// M7: a 40 KiB payload with a 14 KiB zero tail in a sectionless segment is packed:
+    /// the zero edge is split off and left out of the share. (The zero tail pulls the
+    /// file's entropy below the `HighEntropy` line, so only the packed finding is pinned.)
+    #[test]
+    fn macho_zero_tail_is_split_off_an_unsectioned_payload() {
+        let data = ms8_image(false, |img, payload| {
+            let mut img = img.seg("__LINKEDIT", 1, vec![]);
+            let mut extra = payload;
+            extra.extend(std::iter::repeat_n(0u8, 14 * 1024));
+            img.last_seg().extra = extra;
+            img
+        });
+        let parsed = prx_sd_parsers::macho::parse_macho(&data).expect("synthetic Mach-O");
+        let zero_edge = parsed.slices[0]
+            .extents
+            .iter()
+            .any(|e| e.name == "__LINKEDIT,(no section)" && e.entropy == 0.0 && e.bytes >= 14 * 1024);
+        assert!(zero_edge, "{:?}", parsed.slices[0].extents);
+        let result = analyze_bytes(&data);
+        assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+        assert_eq!(packed_name(&result), Some("__LINKEDIT,(no section)"));
+    }
+
+    /// M8: random bytes in a fat file outside every slice (the fat remainder) score.
+    #[test]
+    fn macho_fat_remainder_blob_is_measured() {
+        let mut benign = Img::new(CPU_ARM64, MH_DYLIB).seg("__TEXT", 5, vec![("__text", noise(16 * 1024, 23, 0x0F))]);
+        benign.dylibs = 1;
+        let benign = benign.build();
+        let mut data = fat_of(&[&benign], 0x8000);
+        let clean = analyze_bytes(&data);
+        assert_eq!(packed_count(&clean), 0, "{:?}", clean.findings);
+        data.extend_from_slice(&noise(64 * 1024, 29, 0xFF));
+        let result = analyze_bytes(&data);
+        assert_eq!(packed_name(&result), Some("(fat remainder)"), "{:?}", result.findings);
+    }
+
     fn packed_in(sections: Vec<SectionInfo>) -> bool {
         let parsed = thin_info("dylib", sections, LINKED, &[]);
         has_packed(&analyze_parsed(&plain_bytes(&[]), &parsed))
@@ -1943,6 +2202,7 @@ mod tests {
             truncated: false,
             entropy_skipped: vec![],
             slices: vec![],
+            unmapped: vec![],
         });
         let result = analyze_parsed(&plain_bytes(&[]), &parsed);
         assert_eq!(result.findings, [], "{:?}", result.findings);
@@ -1967,6 +2227,7 @@ mod tests {
             truncated: false,
             entropy_skipped: vec![],
             slices,
+            unmapped: vec![],
         });
         let result = analyze_parsed(&plain_bytes(&[]), &parsed);
         assert_eq!(packed_count(&result), 1, "{:?}", result.findings);

@@ -248,11 +248,13 @@ fn is_ooxml_zip(data: &[u8]) -> bool {
 /// uniform data (all identical bytes) and 8.0 indicates maximum randomness.
 /// Used to detect packed, encrypted, or compressed sections in executables.
 pub fn shannon_entropy(data: &[u8]) -> f64 {
-    if data.is_empty() {
-        return 0.0;
-    }
-
     let mut freq = [0u64; 256];
+    add_to_histogram(&mut freq, data);
+    histogram_entropy(&freq, data.len())
+}
+
+/// Count each byte of `data` into `freq`.
+pub(crate) fn add_to_histogram(freq: &mut [u64; 256], data: &[u8]) {
     for &byte in data {
         // `byte as usize` is always in 0..=255, which is within bounds of `freq[256]`.
         #[allow(clippy::indexing_slicing)]
@@ -260,9 +262,15 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
             freq[byte as usize] += 1;
         }
     }
+}
 
+/// Shannon entropy, in bits per byte, of `total` bytes counted in `freq`; 0.0 for none.
+pub(crate) fn histogram_entropy(freq: &[u64; 256], total: usize) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
     #[allow(clippy::cast_precision_loss)]
-    let len = data.len() as f64;
+    let len = total as f64;
     freq.iter()
         .filter(|&&f| f > 0)
         .map(|&f| {
