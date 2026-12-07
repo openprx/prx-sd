@@ -1974,12 +1974,13 @@ pub mod tests {
             detail: "expected value".into(),
         }))));
         let shown = render_text(&failed, 80, 24);
-        let footer: Vec<&str> = shown
+        let escs = shown
             .lines()
             .skip_while(|row| !row.starts_with('\u{2514}'))
             .flat_map(str::split_whitespace)
-            .collect();
-        assert_eq!(footer.iter().filter(|t| **t == "Esc").count(), 1, "{shown}");
+            .filter(|token| *token == "Esc")
+            .count();
+        assert_eq!(escs, 1, "{shown}");
     }
 
     /// UI review P2-17: a corrupt configuration file is named, with what to
