@@ -19,7 +19,8 @@
 //! - [`detect`]: identification, polyglot ranking, and the excluded-region
 //!   check the view providers run (design 6.2.1).
 //!
-//! Format batches add one module each: [`gguf`] (MF5).
+//! Format batches add one module each: [`gguf`] (MF5); [`template`] and
+//! [`tokenizer`] (MF6).
 //!
 //! The engine adapters (MF11) map these types onto the P010 engine contract;
 //! the library itself does not depend on the engine crate.
@@ -32,6 +33,8 @@ pub mod facts;
 pub mod finding;
 pub mod gguf;
 pub mod source;
+pub mod template;
+pub mod tokenizer;
 
 #[cfg(test)]
 mod testutil;

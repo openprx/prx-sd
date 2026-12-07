@@ -79,8 +79,14 @@ SOFTWARE.
   `signatures-db/yara-third-party/gguf-radar/` with its own `LICENSE` and
   `NOTICE.md`.
 - Files: `crates/models/src/gguf/*.rs` (reimplemented ideas: caps, overlay and
-  padding checks, syscall stubs, dead quantisation blocks); the rule file
-  arrives with a later batch.
+  padding checks, syscall stubs, dead quantisation blocks);
+  `crates/models/src/template/*.rs` (reimplemented ideas: SSTI names and
+  gadget strings, directive categories and combinations, constant folding,
+  known-template matching); `crates/models/catalogue/directives.toml`
+  (categories after `DIRECTIVE_RULES`, expressions rewritten),
+  `crates/models/catalogue/benign-domains.toml` and
+  `crates/models/catalogue/known-templates.toml` (hosts and hashes are facts);
+  the rule file arrives with a later batch.
 
 ## canary
 
@@ -89,8 +95,14 @@ SOFTWARE.
 - Commit: `8e41017`
 - Licence: MIT
 - Copyright: Copyright (c) 2026 Actual Intelligence LLC
-- Taken: checks reimplemented (credit). No code.
-- Files: `crates/models/src/gguf/meta.rs` (metadata against tensor shapes).
+- Taken: checks reimplemented (credit), no code; four known chat templates
+  copied unmodified as test data, with the MIT notice beside them.
+- Files: `crates/models/src/gguf/meta.rs` (metadata against tensor shapes);
+  `crates/models/src/template/*.rs` (logic-bomb branches, concealing
+  codepoints, shell readings); `crates/models/src/tokenizer/*.rs` (tokenizer,
+  special-token and generation-config checks);
+  `crates/models/tests/data/known-templates/` (the four templates and
+  `NOTICE.md`).
 
 ## Credits without code
 

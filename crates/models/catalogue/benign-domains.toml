@@ -1,0 +1,23 @@
+# Hosts (optionally with a path prefix) whose URLs in a chat template are not
+# PM-TPL-016: documentation and schema links that clean upstream templates
+# carry (gguf-radar `BENIGN_URL_DOMAINS`, MIT, reimplemented). A host matches
+# itself and its subdomains; a path prefix must match the start of the path.
+#
+# A signed `model-rules` set may add entries.
+
+schema = "prx-benign-domains/1"
+
+domains = [
+    "huggingface.co",
+    "github.com/meta-llama",
+    "llama.meta.com",
+    "qwenlm.github.io",
+    "mistral.ai",
+    "json-schema.org",
+    "apache.org/licenses",
+    "openai.com",
+    "anthropic.com",
+    "ai.google.dev",
+    "deepseek.com",
+    "example.com",
+]

@@ -3927,9 +3927,12 @@ dependencies = [
 name = "prx-sd-models"
 version = "0.2.3"
 dependencies = [
+ "minijinja",
  "parking_lot",
  "prx-sd-safefs",
+ "regex",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",

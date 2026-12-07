@@ -87,6 +87,7 @@ mod rules {
     pub(super) const OVERLAY_HIGH_ENTROPY: &str = "PM-GGUF-013";
     pub(super) const OVERLAY: &str = "PM-GGUF-014";
     pub(super) const SYSCALL_STUBS: &str = "PM-GGUF-015";
+    pub(super) const SLACK_SCRIPT: &str = "PM-GGUF-016";
     pub(super) const DEAD_BLOCK: &str = "PM-GGUF-020";
     pub(super) const IMPOSSIBLE_BLOCKS: &str = "PM-GGUF-021";
     pub(super) const NEGATIVE_ZERO: &str = "PM-GGUF-022";
@@ -99,7 +100,7 @@ mod rules {
 
     /// Every id above, for the catalogue test.
     #[cfg(test)]
-    pub(super) const ALL: [&str; 22] = [
+    pub(super) const ALL: [&str; 23] = [
         MAGIC_VERSION,
         IMPLAUSIBLE,
         DUPLICATE,
@@ -113,6 +114,7 @@ mod rules {
         OVERLAY_HIGH_ENTROPY,
         OVERLAY,
         SYSCALL_STUBS,
+        SLACK_SCRIPT,
         DEAD_BLOCK,
         IMPOSSIBLE_BLOCKS,
         NEGATIVE_ZERO,
@@ -678,7 +680,12 @@ impl Run<'_> {
         }
         if let Some((label, at)) = seen.stubs {
             let text = format!("{label} stubs, first at offset {at}");
-            self.sink.push(rules::SYSCALL_STUBS, e.with_excerpt(text.as_bytes()));
+            self.sink
+                .push(rules::SYSCALL_STUBS, e.clone().with_excerpt(text.as_bytes()));
+        }
+        if let Some((category, at)) = &seen.script {
+            let text = format!("{category} text at offset {at}");
+            self.sink.push(rules::SLACK_SCRIPT, e.with_excerpt(text.as_bytes()));
         }
     }
 
