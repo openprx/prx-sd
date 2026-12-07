@@ -19,7 +19,9 @@
 //! audit R3-1).
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -46,6 +48,10 @@ const TICK: Duration = Duration::from_millis(250);
 const FRAME: Duration = Duration::from_millis(33);
 /// The service state is refreshed every this many ticks (5 s).
 const SERVICE_REFRESH_TICKS: u32 = 20;
+/// Longest wait for the owner of a service's other data directory (one
+/// `lstat`, batch 4g TUI audit F1); past it the hint goes without `sudo`
+/// until a later poll finds the owner.
+const OWNER_LOOKUP_BOUND: Duration = Duration::from_millis(250);
 
 /// What the input task forwards.
 #[derive(Debug)]
@@ -439,6 +445,10 @@ where
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ticks: u32 = 0;
     let mut service_pending = false;
+    // One owner lookup in flight per loop; `owner_busy` stays set while its
+    // thread is still in the file system, even past the bound.
+    let mut owner_pending = false;
+    let owner_busy = Arc::new(AtomicBool::new(false));
     if let Some(source) = source {
         spawn_service(&mut tasks, source, &sources.message_tx);
         service_pending = true;
@@ -497,10 +507,23 @@ where
                 None => Effect::Quit(HANGUP),
             },
             message = sources.messages.recv() => message.map_or(Effect::None, |message| {
-                if matches!(message, Message::Service(_)) {
-                    service_pending = false;
+                let probe_result = matches!(message, Message::Service(_) | Message::Dashboard(_));
+                match message {
+                    Message::Service(_) => service_pending = false,
+                    Message::ServiceDirOwner { .. } => owner_pending = false,
+                    _ => {}
                 }
-                app.handle_message(message)
+                let effect = app.handle_message(message);
+                // After a probe result only, so a failed lookup is tried
+                // again at the next poll, not in a loop.
+                if probe_result
+                    && !owner_pending
+                    && let Some(dir) = app.owner_lookup_due()
+                {
+                    spawn_owner_lookup(&mut tasks, dir, &owner_busy, &sources.message_tx);
+                    owner_pending = true;
+                }
+                effect
             }),
             _ = tick.tick() => {
                 ticks = ticks.wrapping_add(1);
@@ -582,6 +605,55 @@ fn spawn_service<S: Source>(tasks: &mut JoinSet<()>, source: &S, tx: &mpsc::Send
         let result = source.service().await;
         let _ = tx.send(Message::Service(result)).await;
     });
+}
+
+/// Look up the owner of `dir` off the UI thread and send the result.
+fn spawn_owner_lookup(tasks: &mut JoinSet<()>, dir: PathBuf, busy: &Arc<AtomicBool>, tx: &mpsc::Sender<Message>) {
+    let busy = Arc::clone(busy);
+    let tx = tx.clone();
+    tasks.spawn(async move {
+        let owner = bounded_owner_lookup(&dir, &busy, OWNER_LOOKUP_BOUND, crate::owner::path_owner).await;
+        let _ = tx.send(Message::ServiceDirOwner { dir, owner }).await;
+    });
+}
+
+/// Clears the in-flight mark when the lookup thread ends (or never starts).
+struct InFlight(Arc<AtomicBool>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// `lookup(dir)` on a detached thread, waited for at most `bound`: `None`
+/// past the bound, on failure, or while an earlier lookup is still in the
+/// file system (`busy`), so a hung mount holds at most one thread and never
+/// the UI or the process exit (batch 4g TUI audit F1).
+async fn bounded_owner_lookup(
+    dir: &Path,
+    busy: &Arc<AtomicBool>,
+    bound: Duration,
+    lookup: fn(&Path) -> Option<u32>,
+) -> Option<u32> {
+    if busy.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let in_flight = InFlight(Arc::clone(busy));
+    let dir = dir.to_path_buf();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let started = std::thread::Builder::new().name("sd-tui-owner".into()).spawn(move || {
+        let _in_flight = in_flight;
+        let _ = tx.send(lookup(&dir));
+    });
+    if started.is_err() {
+        return None;
+    }
+    tokio::time::timeout(bound, rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
 }
 
 /// Fetch the capabilities and, when the poll gate allows it, the dashboard.
@@ -1009,6 +1081,8 @@ pub mod tests {
         pub dashboard: Arc<AtomicUsize>,
         pub capabilities: Arc<AtomicUsize>,
         pub panic_in_service: bool,
+        /// The service view to report; not detected when `None`.
+        pub view: Option<ServiceView>,
     }
 
     fn boom() {
@@ -1023,7 +1097,7 @@ pub mod tests {
                 if this.panic_in_service {
                     boom();
                 }
-                Ok(ServiceView::Known(ServiceState::NotDetected))
+                Ok(this.view.unwrap_or(ServiceView::Known(ServiceState::NotDetected)))
             }
         }
 
@@ -1424,5 +1498,90 @@ pub mod tests {
         assert_eq!(status, ExitStatus::Signal(3));
         assert_eq!(status.code(), 131);
         assert_eq!(host.0, usize::from(cfg!(unix)));
+    }
+    /// The owner lookup runs on a thread of its own and is waited for at
+    /// most the bound; while that thread is still in the file system no
+    /// second one starts; once it ends, lookups work again (batch 4g TUI
+    /// audit F1).
+    #[tokio::test]
+    async fn owner_lookup_is_bounded_and_single_flight() {
+        static FAST_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let slow: fn(&Path) -> Option<u32> = |_| {
+            std::thread::sleep(Duration::from_millis(600));
+            Some(0)
+        };
+        let fast: fn(&Path) -> Option<u32> = |_| {
+            FAST_CALLS.fetch_add(1, Ordering::SeqCst);
+            Some(7)
+        };
+        let busy = Arc::new(AtomicBool::new(false));
+        let dir = Path::new("/srv/hung");
+        let bound = Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        assert_eq!(bounded_owner_lookup(dir, &busy, bound, slow).await, None);
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(busy.load(Ordering::SeqCst), "the slow thread is still running");
+        assert_eq!(bounded_owner_lookup(dir, &busy, bound, fast).await, None);
+        assert_eq!(
+            FAST_CALLS.load(Ordering::SeqCst),
+            0,
+            "second thread while one is in flight"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while busy.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "in-flight mark never cleared");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            bounded_owner_lookup(dir, &busy, Duration::from_secs(5), fast).await,
+            Some(7)
+        );
+        assert_eq!(FAST_CALLS.load(Ordering::SeqCst), 1);
+        assert!(!busy.load(Ordering::SeqCst));
+    }
+
+    /// The loop looks up the owner of the service's other data directory
+    /// itself and hands it to the app as a message.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn service_dir_owner_arrives_from_the_loop() {
+        use std::os::unix::fs::MetadataExt;
+        let catalog = Catalog::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = crate::app::tests::proof(false, 1, "blocking", None);
+        p.data_dir = prx_sd_sdk::SdkPath::from(dir.path());
+        let source = FakeSource {
+            view: Some(ServiceView::Verified(p)),
+            ..FakeSource::default()
+        };
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let (sources, ch) = make_sources(8);
+        let calls = Arc::clone(&source.service);
+        let driver = async move {
+            while calls.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            ch.input.send(key('q')).await.unwrap();
+            ch
+        };
+        let mut host = NoHost(0);
+        let (result, _ch) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                run(&mut terminal, &mut host, &mut app, &catalog, Some(&source), sources),
+                driver
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), ExitStatus::Quit);
+        let own = std::fs::symlink_metadata(dir.path()).unwrap().uid();
+        assert_eq!(app.status_screen.owner_of(dir.path()), Some(own));
+        assert_eq!(app.owner_lookup_due(), None);
     }
 }

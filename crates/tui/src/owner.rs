@@ -108,20 +108,26 @@ pub const fn poll_gate(read_only: bool, euid: Option<u32>, owner: Option<u32>) -
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HintContext {
     /// The data directory, for `sudo sd tui --data-dir <dir>`.
-    pub(crate) data_dir: SafeText,
+    pub(crate) data_dir: std::path::PathBuf,
     /// Owner uid of the data directory (or its nearest existing ancestor).
     pub(crate) owner: Option<u32>,
 }
 
 /// `sudo sd tui --data-dir <dir>`: offered only when root owns the data
-/// directory (batch 3b `sudo` rule).
-pub fn sudo_tui_command(data_dir: &SafeText) -> SafeText {
-    let mut command = SafeText::new(&format!(
-        "{} {} ",
-        crate::cli_commands::SUDO_TUI,
-        crate::cli_commands::DATA_DIR_FLAG
-    ));
-    command.append(data_dir);
+/// directory (batch 3b `sudo` rule). The directory is one shell word
+/// ([`SafeText::shell_quoted_path`], batch 4g TUI audit F2).
+pub fn sudo_tui_command(data_dir: &Path) -> SafeText {
+    command_on_dir(crate::cli_commands::SUDO_TUI, data_dir)
+}
+
+/// `sd tui --data-dir <dir>`, the directory as one shell word.
+pub fn tui_command(data_dir: &Path) -> SafeText {
+    command_on_dir(crate::cli_commands::TUI, data_dir)
+}
+
+fn command_on_dir(program: &str, data_dir: &Path) -> SafeText {
+    let mut command = SafeText::new(&format!("{program} {} ", crate::cli_commands::DATA_DIR_FLAG));
+    command.append(&SafeText::shell_quoted_path(data_dir));
     command
 }
 
@@ -159,5 +165,57 @@ mod tests {
         );
         assert_eq!(poll_gate(false, Some(0), None), Some(Gate::OwnerUnknown));
         assert_eq!(poll_gate(false, None, None), None);
+    }
+    /// The run and `sudo` hints put the data directory into the command as
+    /// one shell word (batch 4g TUI audit F2): a plain path stays as is, a
+    /// path with spaces or shell characters is single-quoted, and a real
+    /// `sh` reads the word back as the original path.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "tests compare the visible text")]
+    fn hint_commands_quote_the_data_directory() {
+        let shown = SafeText::as_display_string;
+        let cases = [
+            ("/data", "/data"),
+            ("/srv/prx sd", "'/srv/prx sd'"),
+            ("/srv/a'b", r"'/srv/a'\''b'"),
+            (
+                "/tmp/x;rm -rf ~ $(id) `id` \"q\" *?&|<>#!{}",
+                "'/tmp/x;rm -rf ~ $(id) `id` \"q\" *?&|<>#!{}'",
+            ),
+            ("~root", "'~root'"),
+            ("", "''"),
+        ];
+        for (path, word) in cases {
+            let path = Path::new(path);
+            assert_eq!(
+                shown(&tui_command(path)),
+                format!("sd tui --data-dir {word}"),
+                "{path:?}"
+            );
+            assert_eq!(
+                shown(&sudo_tui_command(path)),
+                format!("sudo sd tui --data-dir {word}"),
+                "{path:?}"
+            );
+            #[cfg(unix)]
+            {
+                let out = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("printf '%s' {word}"))
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{path:?}");
+                assert_eq!(out.stdout, path.as_os_str().as_encoded_bytes(), "{path:?}");
+            }
+        }
+        // A control character stays a visible escape, inside the quotes.
+        let hostile = tui_command(Path::new("/srv/a\u{1b}[2Jb"));
+        let shown = shown(&hostile);
+        assert!(shown.starts_with("sd tui --data-dir '/srv/a"), "{shown}");
+        assert!(shown.ends_with("b'"), "{shown}");
+        assert!(
+            hostile.segments().iter().any(crate::sanitize::Segment::is_escape),
+            "{shown}"
+        );
     }
 }

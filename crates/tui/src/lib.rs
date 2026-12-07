@@ -374,7 +374,7 @@ impl Start {
 
     fn open_sdk(&self, opts: &TuiOptions) -> Result<Sdk, TuiError> {
         let ctx = HintContext {
-            data_dir: SafeText::from_path(&opts.data_dir),
+            data_dir: opts.data_dir.clone(),
             owner: owner::nearest_owner(&opts.data_dir),
         };
         Sdk::open(SdkOptions::new(opts.data_dir.clone())).map_err(|e| self.failed(&i18n::sdk::error_parts(&e, &ctx)))
@@ -398,7 +398,7 @@ impl Start {
             read_only: opts.read_only,
             header: Header {
                 version: SafeText::new(env!("CARGO_PKG_VERSION")),
-                data_dir: data_dir.clone(),
+                data_dir,
                 privilege: sdk.privilege(),
                 service: ServiceView::Checking,
             },
@@ -409,7 +409,7 @@ impl Start {
             status_screen: StatusScreen::new(gate, utc_offset),
             logs: LogsView::new(logs),
             hint: HintContext {
-                data_dir,
+                data_dir: opts.data_dir.clone(),
                 owner: facts.owner,
             },
         };
@@ -441,15 +441,11 @@ impl Start {
             app.status_screen.notes.push(msg::common_no_color_theme_locked());
         }
         if facts.system_dir {
+            let system_dir = std::path::Path::new(cli_commands::SYSTEM_DATA_DIR);
             let command = if facts.system_dir_owner == Some(0) {
-                owner::sudo_tui_command(&SafeText::new(cli_commands::SYSTEM_DATA_DIR))
+                owner::sudo_tui_command(system_dir)
             } else {
-                SafeText::new(&format!(
-                    "{} {} {}",
-                    cli_commands::TUI,
-                    cli_commands::DATA_DIR_FLAG,
-                    cli_commands::SYSTEM_DATA_DIR
-                ))
+                owner::tui_command(system_dir)
             };
             app.status_screen.system_note = Some(msg::common_system_data_dir(
                 &SafeText::new(cli_commands::SYSTEM_DATA_DIR),

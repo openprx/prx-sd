@@ -329,7 +329,7 @@ mod tests {
 
     fn ctx(owner: Option<u32>) -> HintContext {
         HintContext {
-            data_dir: SafeText::new("/srv/prx-sd"),
+            data_dir: "/srv/prx-sd".into(),
             owner,
         }
     }

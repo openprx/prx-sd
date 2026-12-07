@@ -30,7 +30,7 @@ use crate::{cli_commands, keys, widgets};
 /// The permission-hint context of the fixtures (a user-owned directory).
 fn hint() -> HintContext {
     HintContext {
-        data_dir: SafeText::new("/home/user/.prx-sd"),
+        data_dir: "/home/user/.prx-sd".into(),
         owner: Some(1000),
     }
 }
@@ -949,7 +949,7 @@ fn status_app(locale: Locale, theme: Theme, state: &str) -> App {
             // On a host with /etc/prx-sd, owned by root: the note is left out.
             app.status_screen.system_note = Some(msg::common_system_data_dir(
                 &SafeText::new(crate::cli_commands::SYSTEM_DATA_DIR),
-                &crate::owner::sudo_tui_command(&SafeText::new(crate::cli_commands::SYSTEM_DATA_DIR)),
+                &crate::owner::sudo_tui_command(std::path::Path::new(crate::cli_commands::SYSTEM_DATA_DIR)),
             ));
             app.status_screen.service_dir_owner = Some(("/etc/prx-sd".into(), Some(0)));
             (

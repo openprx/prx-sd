@@ -16,7 +16,7 @@ use crate::cli_commands;
 use crate::i18n::render::{Painted, Painter, Run};
 use crate::i18n::sdk::{Localize, owner_hint};
 use crate::i18n::{Msg, msg};
-use crate::owner::{Gate, sudo_tui_command};
+use crate::owner::{Gate, sudo_tui_command, tui_command};
 use crate::sanitize::SafeText;
 use crate::theme::Token;
 use crate::wrap::wrap_styled;
@@ -91,13 +91,10 @@ pub fn fix(warning: &HealthWarning, app: &App) -> Option<Fix> {
 /// The command that opens the TUI on `dir`: with `sudo` when root owns the
 /// directory and the TUI is not root, else as is.
 fn run_on_dir(app: &App, dir: &std::path::Path) -> SafeText {
-    let dir_text = SafeText::from_path(dir);
     if app.status_screen.owner_of(dir) == Some(0) && app.header.privilege != Privilege::Root {
-        sudo_tui_command(&dir_text)
+        sudo_tui_command(dir)
     } else {
-        let mut command = SafeText::new(&format!("{} {} ", cli_commands::TUI, cli_commands::DATA_DIR_FLAG));
-        command.append(&dir_text);
-        command
+        tui_command(dir)
     }
 }
 
@@ -1265,7 +1262,7 @@ pub mod tests {
         for locale in [Locale::En, Locale::ZhCn] {
             let note = msg::common_system_data_dir(
                 &SafeText::new(cli_commands::SYSTEM_DATA_DIR),
-                &sudo_tui_command(&SafeText::new(cli_commands::SYSTEM_DATA_DIR)),
+                &sudo_tui_command(std::path::Path::new(cli_commands::SYSTEM_DATA_DIR)),
             );
             let mut app = verdict_app(&verified(false, 2, "blocking", None), &[OTHER_DIR], false);
             app.locale = locale;
@@ -1314,6 +1311,124 @@ pub mod tests {
         ] {
             assert_eq!(fix(&warning, &app), Some(Fix::Keys("4", None)), "{warning:?}");
         }
+    }
+
+    /// The run hint and the `sudo` hints carry the directory as one shell
+    /// word (batch 4g TUI audit F2): a path with spaces and one with shell
+    /// characters are single-quoted, with and without `sudo`.
+    #[test]
+    fn status_run_hints_quote_the_directory() {
+        let catalog = Catalog::new();
+        let spaced = "/srv/prx sd";
+        let hostile = "/srv/a;$(id)`x`";
+        for (dir, owner, privilege, expect) in [
+            (
+                spaced,
+                Some(0),
+                prx_sd_sdk::Privilege::User { uid: 1000 },
+                "sudo sd tui --data-dir '/srv/prx sd'",
+            ),
+            (
+                spaced,
+                Some(0),
+                prx_sd_sdk::Privilege::Root,
+                "sd tui --data-dir '/srv/prx sd'",
+            ),
+            (
+                hostile,
+                Some(0),
+                prx_sd_sdk::Privilege::User { uid: 1000 },
+                "sudo sd tui --data-dir '/srv/a;$(id)`x`'",
+            ),
+            (
+                hostile,
+                None,
+                prx_sd_sdk::Privilege::User { uid: 1000 },
+                "sd tui --data-dir '/srv/a;$(id)`x`'",
+            ),
+        ] {
+            let mut app = fixture(Locale::En, sublime());
+            app.header.privilege = privilege;
+            let mut p = crate::app::tests::proof(false, 2, "blocking", None);
+            p.data_dir = prx_sd_sdk::SdkPath::from(std::path::Path::new(dir));
+            app.header.service = ServiceView::Verified(p);
+            app.status_screen.service_dir_owner = Some((dir.into(), owner));
+            let warning = HealthWarning::ServiceUsesOtherDataDir {
+                data_dir: prx_sd_sdk::SdkPath::from(std::path::Path::new(dir)),
+            };
+            let Some(Fix::Hint(hint)) = fix(&warning, &app) else {
+                panic!("{dir}: no hint");
+            };
+            let text = catalog.plain(Locale::En, &hint);
+            assert!(text.contains(expect), "{dir} {owner:?}: {text}");
+            if !expect.starts_with("sudo") {
+                assert!(!text.contains("sudo"), "{text}");
+            }
+        }
+        // The gate line for a root-owned data directory.
+        let mut app = fixture(Locale::En, sublime());
+        app.hint.data_dir = spaced.into();
+        app.hint.owner = Some(0);
+        app.status_screen.gate = Some(Gate::ForeignOwner { owner: 0 });
+        app.status_screen.dashboard = Load::NotLoaded;
+        let shown = crate::render_tests::render_text(&app, 160, 40);
+        assert!(shown.contains("sudo sd tui --data-dir '/srv/prx sd'"), "{shown}");
+    }
+
+    /// NOT CHECKED always says why (batch 4g TUI part rework): gated by
+    /// owner or `--read-only`, still loading, failed, or loaded while the
+    /// service check is pending; each shows a problem line or the "reading"
+    /// line, never an empty health list and never "No problems found.".
+    #[test]
+    fn status_not_checked_always_shows_a_reason() {
+        let catalog = Catalog::new();
+        let loading = catalog.plain(Locale::En, &msg::status_loading());
+        let ok = catalog.plain(Locale::En, &msg::status_health_ok());
+        let gates = [
+            Some(Gate::ForeignOwner { owner: 0 }),
+            Some(Gate::ForeignOwner { owner: 1000 }),
+            Some(Gate::ReadOnly),
+            Some(Gate::OwnerUnknown),
+            None,
+        ];
+        let loads = || {
+            [
+                Load::NotLoaded,
+                Load::Loading,
+                Load::Failed(vec![msg::status_no()]),
+                Load::Loaded(dashboard("", "")),
+                Load::Loaded(dashboard(DETECT_BLOCK_OFF, "")),
+            ]
+        };
+        let services = [
+            ServiceView::Checking,
+            verified(true, 2, "detect_only", Some("block_off")),
+            blocking_service(),
+        ];
+        let mut seen = 0;
+        for gate in gates {
+            for load in loads() {
+                for service in &services {
+                    let mut app = fixture(Locale::En, sublime());
+                    app.status_screen.gate = gate;
+                    app.status_screen.dashboard = load.clone();
+                    app.header.service = service.clone();
+                    if overall(&app) != Overall::NotChecked {
+                        continue;
+                    }
+                    seen += 1;
+                    let shown = crate::render_tests::render_text(&app, 160, 40);
+                    assert!(
+                        problem_lines(&shown) >= 1 || shown.contains(&loading),
+                        "{gate:?} {service:?}: no reason\n{shown}"
+                    );
+                    assert!(!shown.contains(&ok), "{shown}");
+                }
+            }
+        }
+        // 5 gates x 3 unloaded states x 3 services, plus 5 x 2 loaded with
+        // the service check pending.
+        assert_eq!(seen, 55);
     }
 
     /// A PID file that names a live process which could not be verified as

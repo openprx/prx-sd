@@ -191,6 +191,30 @@ impl SafeText {
         out
     }
 
+    /// A path as one POSIX shell word, for a command the user may copy
+    /// (batch 4g TUI audit F2): unchanged when it is not empty and every
+    /// byte is in the portable safe set (`A-Z a-z 0-9 _ @ % + = : , . / -`),
+    /// else in single quotes with each `'` written as `'\''`. Sanitised like
+    /// [`Self::from_path`]: a control character or a byte that is not UTF-8
+    /// still shows as a visible escape, inside the quotes.
+    pub fn shell_quoted_path(path: &Path) -> Self {
+        const SAFE: &[u8] = b"_@%+=:,./-";
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_alphanumeric() || SAFE.contains(b)) {
+            return Self::from_path(path);
+        }
+        let mut out = Self::default();
+        out.push_str("'");
+        for chunk in bytes.utf8_chunks() {
+            out.push_str(&chunk.valid().replace('\'', r"'\''"));
+            for byte in chunk.invalid() {
+                out.push_escape(format!("\\x{byte:02x}"));
+            }
+        }
+        out.push_str("'");
+        out
+    }
+
     fn push_str(&mut self, raw: &str) {
         let mut plain = String::new();
         for c in raw.chars() {

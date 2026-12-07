@@ -54,6 +54,13 @@ pub enum Message {
     Dashboard(Result<Box<Dashboard>, SdkError>),
     /// Result of `Sdk::capabilities`.
     Capabilities(Capabilities),
+    /// Owner of the data directory of a service verified for another one,
+    /// read off the UI thread within a bound; `None` when the lookup failed
+    /// or ran out of time (batch 4g TUI audit F1).
+    ServiceDirOwner {
+        dir: std::path::PathBuf,
+        owner: Option<u32>,
+    },
 }
 
 /// The service state shown in the header and judged by the verdict (plan
@@ -278,9 +285,10 @@ pub struct StatusScreen {
     /// not shown while the health already names the service's other data
     /// directory.
     pub(crate) system_note: Option<Msg>,
-    /// Owner of the data directory of a service verified for another one,
-    /// read with one `lstat` when that directory first appears (so drawing
-    /// stays a pure function of the state): the directory and its owner.
+    /// Owner of the data directory of a service verified for another one:
+    /// the directory and the result of the last lookup, which the event loop
+    /// runs off the UI thread ([`App::owner_lookup_due`]); a failed lookup
+    /// (`None`) is tried again at the next service poll.
     pub(crate) service_dir_owner: Option<(std::path::PathBuf, Option<u32>)>,
     /// Offset of local time, for the dates shown.
     pub(crate) utc_offset: FixedOffset,
@@ -632,28 +640,48 @@ impl App {
                 }
                 self.status_screen.capabilities = Some(capabilities);
             }
+            Message::ServiceDirOwner { dir, owner } => {
+                // A result for a directory the screen no longer names is
+                // stale.
+                if self.status_screen.other_service_dir(&self.header.service) != Some(dir.as_path()) {
+                    return Effect::None;
+                }
+                let known = Some((dir, owner));
+                if self.status_screen.service_dir_owner == known {
+                    return Effect::None;
+                }
+                self.status_screen.service_dir_owner = known;
+                return Effect::Redraw;
+            }
         }
-        self.refresh_service_dir_owner();
+        self.forget_stale_service_dir_owner();
         Effect::Redraw
     }
 
-    /// Read the owner of the service's other data directory (one `lstat`)
-    /// when that directory changes; forget it when there is none.
-    pub(crate) fn refresh_service_dir_owner(&mut self) {
-        let Some(dir) = self.status_screen.other_service_dir(&self.header.service) else {
-            self.status_screen.service_dir_owner = None;
-            return;
-        };
+    /// Forget the owner once the screen no longer names that directory.
+    fn forget_stale_service_dir_owner(&mut self) {
+        let current = self.status_screen.other_service_dir(&self.header.service);
         if self
             .status_screen
             .service_dir_owner
             .as_ref()
-            .is_some_and(|(known, _)| known == dir)
+            .is_some_and(|(known, _)| current != Some(known.as_path()))
         {
-            return;
+            self.status_screen.service_dir_owner = None;
         }
-        let owner = crate::owner::path_owner(dir);
-        self.status_screen.service_dir_owner = Some((dir.to_path_buf(), owner));
+    }
+
+    /// The directory whose owner the event loop should look up: the
+    /// service's other data directory while its owner is not known, also
+    /// after a failed lookup (which is not kept as an answer).
+    pub(crate) fn owner_lookup_due(&self) -> Option<std::path::PathBuf> {
+        let dir = self.status_screen.other_service_dir(&self.header.service)?;
+        let known = self
+            .status_screen
+            .service_dir_owner
+            .as_ref()
+            .is_some_and(|(known, owner)| known == dir && owner.is_some());
+        (!known).then(|| dir.to_path_buf())
     }
 
     /// The header's service text and its style (P3-1: warning style when the
@@ -744,7 +772,7 @@ pub mod tests {
             read_only: false,
             header: Header {
                 version: SafeText::new("9.9.9"),
-                data_dir: data_dir.clone(),
+                data_dir,
                 privilege: Privilege::User { uid: 1000 },
                 service: ServiceView::Known(ServiceState::NotDetected),
             },
@@ -755,7 +783,7 @@ pub mod tests {
             status_screen: StatusScreen::new(None, FixedOffset::east_opt(0).unwrap()),
             logs: LogsView::new(LogBuffer::new(crate::log::CAPACITY)),
             hint: HintContext {
-                data_dir,
+                data_dir: "/home/user/.prx-sd".into(),
                 owner: Some(1000),
             },
         }
@@ -1077,22 +1105,45 @@ pub mod tests {
         }
     }
 
-    /// The owner of a service's other data directory is read once, when the
-    /// directory first appears, and forgotten when there is none.
-    #[cfg(unix)]
+    /// The owner of a service's other data directory comes from a lookup
+    /// the event loop runs (batch 4g TUI audit F1): the app itself reads
+    /// nothing, a failed lookup leaves the lookup due (tried again at the
+    /// next poll), a result for another directory is ignored, and the owner
+    /// is forgotten when the service no longer uses another directory.
     #[test]
-    fn service_dir_owner_read_once_per_directory() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
+    fn service_dir_owner_lookup_retries_after_failure() {
+        let dir = Path::new("/srv/other");
         let mut app = fixture(Locale::En, sublime());
+        assert_eq!(app.owner_lookup_due(), None);
         let mut p = proof(false, 1, "blocking", None);
-        p.data_dir = prx_sd_sdk::SdkPath::from(dir.path());
+        p.data_dir = prx_sd_sdk::SdkPath::from(dir);
         app.handle_message(Message::Service(Ok(ServiceView::Verified(p))));
-        let own = std::fs::symlink_metadata(dir.path()).unwrap().uid();
-        assert_eq!(app.status_screen.owner_of(dir.path()), Some(own));
+        assert_eq!(app.status_screen.owner_of(dir), None, "looked up on the UI thread");
+        assert_eq!(app.owner_lookup_due().as_deref(), Some(dir));
+        let failed = Message::ServiceDirOwner {
+            dir: dir.to_path_buf(),
+            owner: None,
+        };
+        assert_eq!(app.handle_message(failed), Effect::Redraw);
+        assert_eq!(app.status_screen.owner_of(dir), None);
+        assert_eq!(app.owner_lookup_due().as_deref(), Some(dir), "failure cached");
+        let stale = Message::ServiceDirOwner {
+            dir: "/elsewhere".into(),
+            owner: Some(0),
+        };
+        assert_eq!(app.handle_message(stale), Effect::None);
         assert_eq!(app.status_screen.owner_of(Path::new("/elsewhere")), None);
+        let found = || Message::ServiceDirOwner {
+            dir: dir.to_path_buf(),
+            owner: Some(0),
+        };
+        assert_eq!(app.handle_message(found()), Effect::Redraw);
+        assert_eq!(app.handle_message(found()), Effect::None);
+        assert_eq!(app.status_screen.owner_of(dir), Some(0));
+        assert_eq!(app.owner_lookup_due(), None);
         app.handle_message(Message::Service(Ok(blocking_service())));
         assert_eq!(app.status_screen.service_dir_owner, None);
+        assert_eq!(app.owner_lookup_due(), None);
     }
 
     #[test]
