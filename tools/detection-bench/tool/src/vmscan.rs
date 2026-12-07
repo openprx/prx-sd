@@ -441,5 +441,13 @@ mod tests {
         assert_eq!(r.results.iter().map(|x| x.stats.files).sum::<u64>(), 3);
         std::fs::create_dir_all(base.join("vols/prx-corpus-enc")).unwrap();
         assert!(vm_locations(base, true).is_err());
+        // No /vols at all (no prx-* volume in the rootful store): the fixed locations only, and the scan
+        // still runs and passes.
+        std::fs::remove_dir_all(base.join("vols")).unwrap();
+        let locs = vm_locations(base, true).unwrap();
+        assert!(locs.iter().all(|l| !l.name.starts_with("vol:")));
+        assert_eq!(locs.len(), 7);
+        let r = sweep(&locs, &hashes);
+        assert!(r.ok(), "{}", r.render("hits"));
     }
 }

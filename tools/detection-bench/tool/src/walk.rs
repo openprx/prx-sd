@@ -191,10 +191,14 @@ pub fn vm_locations(base: &Path, persistent_journal: bool) -> io::Result<Vec<Loc
         content_implied: true,
         exclude: vec![enc],
     });
-    let mut vols: Vec<PathBuf> = std::fs::read_dir(base.join("vols"))?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
+    // run-step mounts the prx-* volumes of the store the container runs in at /vols. The vm-scan container
+    // runs rootful, while the harness volumes live in the run user's rootless store, which is already read
+    // under storage-rootless; with no such volume podman creates no /vols, and that is not an error.
+    let mut vols: Vec<PathBuf> = match std::fs::read_dir(base.join("vols")) {
+        Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
     vols.sort();
     for v in vols {
         let name = v.file_name().and_then(|n| n.to_str()).unwrap_or("invalid").to_owned();

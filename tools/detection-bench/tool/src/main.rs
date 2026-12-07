@@ -523,7 +523,8 @@ fn vm_scan(leak: bool, journal: Journal) -> Result<Outcome> {
     require_selfcheck()?;
     let kind = if leak { FrameType::Patterns } else { FrameType::Hashes };
     let payload = read_stdin_frame(kind, &Deadlines::default()).map_err(|e| anyhow::anyhow!("frame: {e}"))?;
-    let locations = walk::vm_locations(Path::new("/"), matches!(journal, Journal::Persistent))?;
+    let locations =
+        walk::vm_locations(Path::new("/"), matches!(journal, Journal::Persistent)).context("vm-scan locations")?;
     let report = if leak {
         let patterns = vmscan::parse_patterns(payload.bytes()).map_err(anyhow::Error::msg)?;
         vmscan::leak_scan(&locations, &patterns)?
