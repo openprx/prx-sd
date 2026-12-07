@@ -7,6 +7,7 @@ pub mod email_alert;
 pub mod import;
 pub mod import_clamav;
 pub mod info;
+pub mod install_modes;
 pub mod integration;
 #[cfg(target_os = "linux")]
 pub mod memscan;

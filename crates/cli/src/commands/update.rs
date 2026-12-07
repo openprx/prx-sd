@@ -116,6 +116,12 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
     let Some(work) = trust.trusted_dir() else {
         anyhow::bail!("{}", prx_sd_core::untrusted_data_dir_message(data_dir));
     };
+    // Every run, even when already current, repairs the modes of what an
+    // earlier version installed (P008 2b-F): the loader skips rule files
+    // writable by group or others.
+    if !check_only {
+        super::install_modes::repair(work);
+    }
 
     // If a custom server URL is provided (CLI flag or config), use the legacy
     // update-server protocol. Otherwise, use GitHub-based updates.

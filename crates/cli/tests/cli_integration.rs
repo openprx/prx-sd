@@ -1086,7 +1086,11 @@ fn setup_data_dir_with_builtin_rules() -> tempfile::TempDir {
     ] {
         let dest = yara_dir.join(rel);
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        fs::copy(src.join(rel), dest).unwrap();
+        fs::copy(src.join(rel), &dest).unwrap();
+        // Mode 0644 whatever the checkout's umask gave the source: the
+        // loader does not load a rule file writable by group or others.
+        #[cfg(unix)]
+        fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
     }
     data_dir
 }

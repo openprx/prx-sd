@@ -697,7 +697,11 @@ impl Loader {
         let (bytes, identity) = match file.read() {
             Ok(read) => read,
             Err(e) => {
-                self.fail(&shown, &format!("cannot read: {e}"));
+                // A refused file (too large, or one another user can
+                // change) is counted as failed with the reason (audit F3,
+                // F4); it is never dropped silently.
+                let reason = rule_walk::refusal(&e).map_or_else(|| format!("cannot read: {e}"), ToString::to_string);
+                self.fail(&shown, &reason);
                 return;
             }
         };
@@ -1560,6 +1564,250 @@ rule EICAR_Test_File {
         let engine = YaraEngine::load_rules(&yara).unwrap();
         assert_eq!(engine.rule_count(), 0);
         assert_eq!(engine.load_report().untrusted_dirs_skipped, 1);
+    }
+
+    /// Load `yara/` and `yara-local/` of `dir` with no built-in files.
+    fn load_both(dir: &Path) -> YaraEngine {
+        YaraEngine::load(&YaraRoots {
+            managed: Some(&dir.join("yara")),
+            local: Some(&dir.join("yara-local")),
+            embedded: &[],
+            untrusted_data_dir: false,
+        })
+        .unwrap()
+    }
+
+    /// The failed files of `engine` as (path, error).
+    fn failures(engine: &YaraEngine) -> Vec<(String, String)> {
+        engine
+            .load_report()
+            .failed_files
+            .iter()
+            .map(|f| (f.path.clone(), f.error.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn oversize_rule_file_is_failed_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        // A valid rule padded with spaces to one byte over the cap: without
+        // the cap it would compile.
+        let mut big = marker_rule("Oversize_Rule", "OVERSIZE_MARK").into_bytes();
+        big.resize(usize::try_from(rule_walk::MAX_RULE_FILE_BYTES).unwrap() + 1, b' ');
+        let at_cap = &big[..usize::try_from(rule_walk::MAX_RULE_FILE_BYTES).unwrap()];
+        for root in ["yara", "yara-local"] {
+            std::fs::create_dir_all(dir.path().join(root)).unwrap();
+            std::fs::write(dir.path().join(root).join("big.yar"), &big).unwrap();
+            std::fs::write(
+                dir.path().join(root).join("at_cap.yar"),
+                at_cap
+                    .iter()
+                    .map(|&b| if b == b'O' { b'C' } else { b })
+                    .collect::<Vec<u8>>(),
+            )
+            .unwrap();
+        }
+        let engine = load_both(dir.path());
+        let reason = format!(
+            "not loaded: {} bytes, larger than the 16 MiB limit for a rule file",
+            rule_walk::MAX_RULE_FILE_BYTES + 1
+        );
+        assert_eq!(
+            failures(&engine),
+            [
+                ("yara/big.yar".to_string(), reason.clone()),
+                ("yara-local/big.yar".to_string(), reason)
+            ]
+        );
+        assert_eq!(engine.load_report().failed_count, 2);
+        assert_eq!(engine.load_report().compiled_files, 2, "files at the cap load");
+        assert!(scan(&engine, b"OVERSIZE_MARK").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rule_file_another_user_can_change_is_failed_with_the_reason() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, mode) in [
+            ("yara/feed/world.yar", 0o666),
+            ("yara/feed/group.yar", 0o664),
+            ("yara-local/world.yar", 0o646),
+            ("yara/feed/ok.yar", 0o644),
+        ] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+            std::fs::write(
+                &path,
+                marker_rule(&format!("Mode_{stem}"), &format!("MODE_MARK_{stem}")),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        // Whether the group-writable file loads depends on whether its group
+        // is its owner's private group on this host (Debian user-group-modes
+        // rule); the rule itself is tested with fixed databases below.
+        let group_file = std::fs::metadata(dir.path().join("yara/feed/group.yar")).unwrap();
+        let private =
+            crate::group_db::is_private_group(&crate::group_db::SystemGroups, group_file.uid(), group_file.gid());
+        let engine = load_both(dir.path());
+        let mut expected = Vec::new();
+        if !private {
+            expected.push((
+                "yara/feed/group.yar".to_string(),
+                format!(
+                    "not loaded: writable by group {}, which is not the private group of the file's owner (mode \
+                     0664); remove that write permission",
+                    group_file.gid()
+                ),
+            ));
+        }
+        expected.push((
+            "yara/feed/world.yar".to_string(),
+            "not loaded: writable by others (mode 0666); remove that write permission".to_string(),
+        ));
+        expected.push((
+            "yara-local/world.yar".to_string(),
+            "not loaded: writable by others (mode 0646); remove that write permission".to_string(),
+        ));
+        assert_eq!(failures(&engine), expected);
+        let names: Vec<String> = scan(&engine, b"MODE_MARK_world MODE_MARK_group MODE_MARK_ok")
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        let want: &[&str] = if private {
+            &["Mode_group", "Mode_ok"]
+        } else {
+            &["Mode_ok"]
+        };
+        assert_eq!(names, want);
+    }
+
+    /// A fixed answer of the group databases.
+    #[cfg(unix)]
+    struct FixedGroups(Option<crate::group_db::GroupFacts>);
+
+    #[cfg(unix)]
+    impl crate::group_db::GroupDb for FixedGroups {
+        fn facts(&self, _uid: u32, _gid: u32) -> Option<crate::group_db::GroupFacts> {
+            self.0.clone()
+        }
+    }
+
+    /// Owner `alice` (uid 501) whose primary group 501 is hers alone.
+    #[cfg(unix)]
+    fn private_group_of_alice() -> FixedGroups {
+        FixedGroups(Some(crate::group_db::GroupFacts {
+            owner_name: "alice".into(),
+            owner_primary_gid: 501,
+            members: Vec::new(),
+            other_primary_users: false,
+        }))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rule_file_owner_and_mode_rules() {
+        use rule_walk::{RuleFileRefusal, file_refusal};
+        let private = private_group_of_alice();
+        assert_eq!(file_refusal(501, 501, 0o100_644, 501, &private), None);
+        assert_eq!(
+            file_refusal(0, 0, 0o100_644, 501, &private),
+            None,
+            "root's file in a user's directory"
+        );
+        assert_eq!(file_refusal(0, 0, 0o100_600, 0, &private), None);
+        assert_eq!(
+            file_refusal(502, 502, 0o100_644, 501, &private),
+            Some(RuleFileRefusal::ForeignOwner { uid: 502 })
+        );
+        assert_eq!(
+            file_refusal(501, 501, 0o100_644, 0, &private),
+            Some(RuleFileRefusal::ForeignOwner { uid: 501 }),
+            "a user's file in root's directory"
+        );
+        assert_eq!(
+            RuleFileRefusal::ForeignOwner { uid: 502 }.to_string(),
+            "not loaded: owned by uid 502, which is neither root nor the owner of its directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_writable_rule_file_only_with_the_owners_private_group() {
+        use rule_walk::{RuleFileRefusal, file_refusal};
+        // Private group: accepted.
+        assert_eq!(file_refusal(501, 501, 0o100_664, 501, &private_group_of_alice()), None);
+        // Shared groups: refused.
+        let shared = |edit: &dyn Fn(&mut crate::group_db::GroupFacts)| {
+            let mut facts = private_group_of_alice().0.unwrap();
+            edit(&mut facts);
+            file_refusal(501, 501, 0o100_664, 501, &FixedGroups(Some(facts)))
+        };
+        let refused = Some(RuleFileRefusal::WritableByGroup {
+            mode: 0o100_664,
+            gid: 501,
+        });
+        assert_eq!(shared(&|f| f.members = vec!["alice".into(), "bob".into()]), refused);
+        assert_eq!(shared(&|f| f.other_primary_users = true), refused);
+        assert_eq!(shared(&|f| f.owner_primary_gid = 20), refused, "not her primary group");
+        assert_eq!(
+            file_refusal(501, 20, 0o100_664, 501, &private_group_of_alice()),
+            Some(RuleFileRefusal::WritableByGroup {
+                mode: 0o100_664,
+                gid: 20
+            }),
+            "a group-writable file whose group is not hers"
+        );
+        // A group database that cannot be read: refused.
+        assert_eq!(file_refusal(501, 501, 0o100_664, 501, &FixedGroups(None)), refused);
+        // World-writable: refused even with a private group.
+        assert_eq!(
+            file_refusal(501, 501, 0o100_666, 501, &private_group_of_alice()),
+            Some(RuleFileRefusal::WritableByOthers { mode: 0o100_666 })
+        );
+        assert_eq!(
+            file_refusal(0, 0, 0o100_602, 0, &private_group_of_alice()),
+            Some(RuleFileRefusal::WritableByOthers { mode: 0o100_602 })
+        );
+        assert_eq!(
+            RuleFileRefusal::WritableByGroup {
+                mode: 0o100_664,
+                gid: 501
+            }
+            .to_string(),
+            "not loaded: writable by group 501, which is not the private group of the file's owner (mode 0664); \
+             remove that write permission"
+        );
+    }
+
+    /// As root: a rule file owned by another user in root's rule directory
+    /// is refused on the real file (the premise needs `chown`).
+    #[cfg(unix)]
+    #[test]
+    fn foreign_owned_rule_file_is_failed_as_root() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if prx_sd_safefs::fsat::effective_uid() != 0 {
+            // Covered without chown by rule_file_owner_must_be_root_or_the_directory_owner.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let feed = dir.path().join("yara/feed");
+        std::fs::create_dir_all(&feed).unwrap();
+        std::fs::create_dir_all(dir.path().join("yara-local")).unwrap();
+        std::fs::write(feed.join("user.yar"), marker_rule("Foreign_Owned", "FOREIGN_MARK")).unwrap();
+        std::fs::set_permissions(feed.join("user.yar"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::chown(feed.join("user.yar"), Some(1000), None).unwrap();
+        let engine = load_both(dir.path());
+        assert_eq!(
+            failures(&engine),
+            [(
+                "yara/feed/user.yar".to_string(),
+                "not loaded: owned by uid 1000, which is neither root nor the owner of its directory".to_string()
+            )]
+        );
+        assert!(scan(&engine, b"FOREIGN_MARK").is_empty());
     }
 
     #[test]

@@ -27,6 +27,105 @@ const RULE_EXTENSIONS: &[&str] = &["yar", "yara", "rule"];
 /// are skipped with a warning.
 const MAX_DEPTH: usize = 64;
 
+/// Largest rule file read from disk (P008 batch 2b audit F3).
+///
+/// The largest file of the downloaded set is about 2.7 MB
+/// (`yara-rules/peid.yar`, measured 2026-12-07); a larger file is not read
+/// and counts as failed.
+pub const MAX_RULE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Why a rule file found by the walk was not read (P008 batch 2b audit F3,
+/// F4). It reaches the caller inside the [`io::Error`] of
+/// [`RuleFile::read`]; [`refusal`] takes it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuleFileRefusal {
+    /// Larger than [`MAX_RULE_FILE_BYTES`].
+    TooLarge {
+        /// Size seen, in bytes.
+        size: u64,
+    },
+    /// Writable by others.
+    WritableByOthers {
+        /// Permission bits.
+        mode: u32,
+    },
+    /// Writable by a group that is not the owner's private group.
+    WritableByGroup {
+        /// Permission bits.
+        mode: u32,
+        /// Group of the file.
+        gid: u32,
+    },
+    /// Owned by neither root nor the owner of its directory.
+    ForeignOwner {
+        /// Owner of the file.
+        uid: u32,
+    },
+}
+
+impl std::fmt::Display for RuleFileRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { size } => write!(
+                f,
+                "not loaded: {size} bytes, larger than the {} MiB limit for a rule file",
+                MAX_RULE_FILE_BYTES / (1024 * 1024)
+            ),
+            Self::WritableByOthers { mode } => write!(
+                f,
+                "not loaded: writable by others (mode {:04o}); remove that write permission",
+                mode & 0o7777
+            ),
+            Self::WritableByGroup { mode, gid } => write!(
+                f,
+                "not loaded: writable by group {gid}, which is not the private group of the file's owner (mode \
+                 {:04o}); remove that write permission",
+                mode & 0o7777
+            ),
+            Self::ForeignOwner { uid } => write!(
+                f,
+                "not loaded: owned by uid {uid}, which is neither root nor the owner of its directory"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RuleFileRefusal {}
+
+/// The refusal inside an error of [`RuleFile::read`]; `None` for an I/O
+/// error.
+pub fn refusal(err: &io::Error) -> Option<&RuleFileRefusal> {
+    err.get_ref().and_then(|inner| inner.downcast_ref())
+}
+
+/// Why a rule file with owner `uid`, group `gid` and mode `mode`, in a
+/// directory owned by `dir_uid`, may not be read (P008 batch 2b audit F4);
+/// `None` when it may.
+///
+/// The rule of a trusted directory, applied to the file itself: owned by
+/// root or by the directory's owner, not writable by others, and writable
+/// by its group only when that group is the owner's private group
+/// ([`crate::group_db::is_private_group`], asked of `groups` only then).
+#[cfg(unix)]
+pub fn file_refusal(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    dir_uid: u32,
+    groups: &dyn crate::group_db::GroupDb,
+) -> Option<RuleFileRefusal> {
+    if mode & 0o002 != 0 {
+        Some(RuleFileRefusal::WritableByOthers { mode })
+    } else if uid != 0 && uid != dir_uid {
+        Some(RuleFileRefusal::ForeignOwner { uid })
+    } else if mode & 0o020 != 0 && !crate::group_db::is_private_group(groups, uid, gid) {
+        Some(RuleFileRefusal::WritableByGroup { mode, gid })
+    } else {
+        None
+    }
+}
+
 /// Identity of a file: device, inode, size, modification and change time in
 /// nanoseconds, from the descriptor that was read (design 4.3 R1 (a)).
 ///
@@ -103,12 +202,22 @@ fn has_rule_extension(name: &OsStr) -> bool {
         .is_some_and(|ext| RULE_EXTENSIONS.contains(&ext))
 }
 
-/// Read everything from `file`, then check that `file` still has the
-/// identity `before` (design N9: identity and bytes come from the same
-/// descriptor, and a file that changed while it was read is refused).
-fn read_whole(mut file: &std::fs::File, before: FileIdentity) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(usize::try_from(before.size).unwrap_or(0));
-    file.read_to_end(&mut bytes)?;
+/// Read everything from `file`, at most [`MAX_RULE_FILE_BYTES`], then
+/// check that `file` still has the identity `before` (design N9: identity
+/// and bytes come from the same descriptor, and a file that changed while it
+/// was read is refused). The buffer is never sized from the file's metadata
+/// (audit F3).
+fn read_whole(file: &std::fs::File, before: FileIdentity) -> io::Result<Vec<u8>> {
+    let too_large = |size| io::Error::other(RuleFileRefusal::TooLarge { size });
+    if before.size > MAX_RULE_FILE_BYTES {
+        return Err(too_large(before.size));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RULE_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read > MAX_RULE_FILE_BYTES {
+        return Err(too_large(read));
+    }
     let after = FileIdentity::of(&file.metadata()?);
     if after != before {
         return Err(io::Error::other("file changed while it was read"));
@@ -126,8 +235,11 @@ mod imp {
 
     use prx_sd_safefs::fsat::{self, Dir, EntryKind, OpenError};
 
+    use std::os::unix::fs::MetadataExt as _;
+
     use super::{
-        FileIdentity, MAX_DEPTH, OsStr, Path, PathBuf, WalkSkips, has_rule_extension, io, not_regular, read_whole,
+        FileIdentity, MAX_DEPTH, OsStr, Path, PathBuf, WalkSkips, file_refusal, has_rule_extension, io, not_regular,
+        read_whole,
     };
 
     /// A rule file found by the walk; opened only on request.
@@ -137,7 +249,7 @@ mod imp {
     }
 
     impl RuleFile<'_> {
-        fn open(&self) -> io::Result<(std::fs::File, FileIdentity)> {
+        fn open(&self) -> io::Result<(std::fs::File, std::fs::Metadata)> {
             let file = fsat::open_file_nofollow(self.dir, self.name).map_err(|e| match e {
                 fsat::OpenFileError::Io(e) => e,
                 other => io::Error::other(other.to_string()),
@@ -146,19 +258,30 @@ mod imp {
             if !metadata.is_file() {
                 return Err(not_regular());
             }
-            let identity = FileIdentity::of(&metadata);
-            Ok((file, identity))
+            Ok((file, metadata))
         }
 
         /// The identity of the file, from `fstat` of a descriptor opened
         /// without following a link.
         pub fn identity(&self) -> io::Result<FileIdentity> {
-            self.open().map(|(_, identity)| identity)
+            self.open().map(|(_, metadata)| FileIdentity::of(&metadata))
         }
 
-        /// The content and the identity, from one descriptor.
+        /// The content and the identity, from one descriptor. A file that
+        /// another user can change (owned by neither root nor the owner of
+        /// its directory, writable by others, or writable by a group that is
+        /// not its owner's private group) or that is larger
+        /// than [`super::MAX_RULE_FILE_BYTES`] is refused with a
+        /// [`super::RuleFileRefusal`], from `fstat` of that descriptor.
         pub fn read(&self) -> io::Result<(Vec<u8>, FileIdentity)> {
-            let (file, identity) = self.open()?;
+            let (file, metadata) = self.open()?;
+            let groups = crate::group_db::SystemGroups;
+            if let Some(refused) =
+                file_refusal(metadata.uid(), metadata.gid(), metadata.mode(), self.dir.uid(), &groups)
+            {
+                return Err(io::Error::other(refused));
+            }
+            let identity = FileIdentity::of(&metadata);
             Ok((read_whole(&file, identity)?, identity))
         }
     }

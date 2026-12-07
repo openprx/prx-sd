@@ -220,3 +220,31 @@ fn writing_commands_use_the_judged_directory_of_a_trusted_data_dir() {
     let db = prx_sd_signatures::SignatureDatabase::open(&real.join("signatures")).unwrap();
     assert_eq!(db.get_stats().unwrap().hash_count, 1);
 }
+
+#[test]
+fn update_repairs_installed_modes_before_the_network() {
+    let (dir, _) = populated_data_dir();
+    let dd = dir.path();
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dd.join("yara/feed")).unwrap();
+    fs::write(dd.join("yara/feed/r.yar"), "rule R { condition: false }").unwrap();
+    // What an earlier version installed from a GitHub tarball.
+    fs::set_permissions(dd.join("yara/feed/r.yar"), fs::Permissions::from_mode(0o664)).unwrap();
+    fs::set_permissions(dd.join("yara/feed"), fs::Permissions::from_mode(0o775)).unwrap();
+    let mode = |rel: &str| fs::metadata(dd.join(rel)).unwrap().permissions().mode() & 0o7777;
+    // --check-only changes nothing.
+    let output = sd_in(dd, home.path())
+        .args(["update", "--check-only", "--server-url", "http://127.0.0.1:9"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(mode("yara/feed/r.yar"), 0o664);
+    // A run that cannot reach the server still repairs, first.
+    let output = sd_in(dd, home.path())
+        .args(["update", "--server-url", "http://127.0.0.1:9"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "nothing listens: {output:?}");
+    assert_eq!(mode("yara/feed/r.yar"), 0o644);
+    assert_eq!(mode("yara/feed"), 0o755);
+}

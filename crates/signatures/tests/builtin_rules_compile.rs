@@ -65,7 +65,7 @@ fn every_builtin_rule_file_compiles_on_its_own() {
 }
 
 /// A copy of the built-in rule tree in a fresh temporary directory owned by
-/// the test, every directory mode 0700 on Unix. The loader reads only rule
+/// the test, every directory mode 0700 and every file 0644 on Unix. The loader reads only rule
 /// directories it trusts: owned by root or the effective user, not writable
 /// by group or others, on a file system whose ownership is believed (not
 /// FUSE, which includes virtiofs shares, and not `nosuid`). A source
@@ -85,6 +85,11 @@ fn private_copy(files: &[PathBuf]) -> tempfile::TempDir {
             builder.create(parent).expect("create directory of the copy");
         }
         std::fs::copy(file, &target).expect("copy rule file");
+        // Mode 0644 whatever the checkout's umask gave the source: the
+        // loader does not load a rule file writable by group or others.
+        #[cfg(unix)]
+        std::fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .expect("set mode of the copy");
     }
     copy
 }
