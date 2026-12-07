@@ -11,7 +11,7 @@ expression: "render_text(&key, 80, 24)"
 │   Maxi│                                                              │ 4 GiB │
 │   Scan│ Scan archives: on -> off                                     │       │
 │   Time│                                                              │       │
-│   Heur│ Excluded paths: /proc, *.iso -> /proc, /sys                  │       │
+│   Heur│ Excluded paths: /proc:*.iso -> /proc:/sys                    │       │
 │   Scan│                                                              │       │
 │   Arch│ VirusTotal API key: changed                                  │       │
 │   Excl│                                                              │       │
@@ -24,4 +24,3 @@ expression: "render_text(&key, 80, 24)"
 │       └──────────────────────────────────────────────────────────────┘       │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   Enter Edit   s Save   Esc Discard   ? Help   q Quit

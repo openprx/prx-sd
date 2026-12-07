@@ -15,7 +15,6 @@ expression: "render_text(&loaded_app(locale), w, h)"
 │   8c9d0e1f 2026-12-03 09:30 Miner.Linux.… 4.0 MiB /tmp/.cache/miner          │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 │ Details                                                                      │
 │   ID: 0a1b2c3d-0000-4000-8000-000000000001                                   │
 │   SHA-256: 1234567890123456789012345678901234567890123456789012345678901234  │
@@ -24,4 +23,5 @@ expression: "render_text(&loaded_app(locale), w, h)"
 │   Quarantined: 2026-12-03 09:30                                              │
 │   Size: 1.5 MiB                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   r Restore   d Delete   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   r Restore   d Delete   D Delete all 
+ / Filter   ? Help   q Quit

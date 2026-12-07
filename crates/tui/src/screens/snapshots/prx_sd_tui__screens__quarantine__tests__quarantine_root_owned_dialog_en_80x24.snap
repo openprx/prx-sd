@@ -24,4 +24,3 @@ expression: "render_text(&root, 80, 24)"
 │   Quarantined: 2026-12-03 09:30                                              │
 │   Size: 1.5 MiB                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   r Restore   d Delete   ? Help   q Quit

@@ -1,0 +1,18 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&app, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+  1 Status  2 Scan ▶3 Quar.  4 Prot.  5 Sigs.  6…  7…  8…   
+┌ Quarantine ──────────────────────────────────────────────┐
+│  ┌ Restore this file? ────────────────────────────────┐  │
+│ 3│ This writes a file detected as malicious back to   │  │
+│ F│ disk.                                              │  │
+│  │ Another target (leave empty for the recorded       │  │
+│  │ path):                                             │  │
+│ ▶│ Restore to: /home/user/Downloads/invoice.exe      ▼│e │
+│  │ > _                                                │h │
+│  │             ▶[ Cancel ]   [ Restore ]              │  │
+│  │ Up/Down j/k scroll the text (more is hidden)       │  │
+│  └────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────┘

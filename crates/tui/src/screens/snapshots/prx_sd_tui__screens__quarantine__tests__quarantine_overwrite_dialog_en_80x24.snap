@@ -11,7 +11,7 @@ expression: "render_text(&overwrite, 80, 24)"
 │                                                                              │
 │   ID  ┌ Replace the existing file? ──────────────────────────────────┐       │
 │ ▶ 0a1b│                                                              │ce.exe │
-│   4e5f│ A file already exists at /var/www                            │n.sh   │
+│   4e5f│ A file already exists at /var/www/index.php                  │n.sh   │
 │   8c9d│                                                              │       │
 │       │ Restoring replaces it with the quarantined file.             │       │
 │       │                                                              │       │
@@ -24,4 +24,3 @@ expression: "render_text(&overwrite, 80, 24)"
 │   Quarantined: 2026-12-03 09:30                                              │
 │   Size: 1.5 MiB                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   r Restore   d Delete   ? Help   q Quit

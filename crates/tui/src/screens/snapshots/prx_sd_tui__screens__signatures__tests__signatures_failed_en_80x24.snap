@@ -14,9 +14,8 @@ expression: "render_text(&failed, 80, 24)"
 │ Health:             no problem found                                         │
 │                                                                              │
 │ Update                                                                       │
-│ Error: Network error: Details: github: connection refused                    │
-│                                                                              │
-│                                                                              │
+│ Error: Network error                                                         │
+│        Details: github: connection refused                                   │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -24,5 +23,6 @@ expression: "render_text(&failed, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   Esc Dismiss    
+ ? Help   q Quit                                                                
  Error: Network error: Details: github: connection refused

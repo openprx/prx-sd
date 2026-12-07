@@ -22,6 +22,6 @@ expression: "render_text(&loading, 80, 24)"
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   Enter Edit (settings not loaded)   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   Enter s X (settings not loaded)     
+ Esc Discard (no changes)   ? Help   q Quit

@@ -7,8 +7,8 @@ expression: "render_text(&nested, 80, 24)"
 ┌ Settings ────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 │ Configuration file: /home/user/.prx-sd/config.json                           │
-│   Settings are stored in the nested "scan" section. Saving changes both      │
-│   places that hold a setting.                                                │
+│   Settings are stored in the nested "scan" section. Saving updates the       │
+│   setting in both places.                                                    │
 │ ▶ Maximum file size    104857600                       bytes, 1 KiB to 4 GiB │
 │   Scan threads         4                               1 to 1024             │
 │   Time per file (ms)   30000                           100 to 600000         │
@@ -22,6 +22,6 @@ expression: "render_text(&nested, 80, 24)"
 │ bytes, 1 KiB to 4 GiB                                                        │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   Enter Edit   s Save (no changes)   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   Enter Edit   s Esc (no changes)     
+ X Remove key (select the API key row)   ? Help   q Quit

@@ -24,4 +24,3 @@ expression: "render_text(&app, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   x Cancel   ? Help   q Quit

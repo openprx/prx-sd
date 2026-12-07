@@ -14,7 +14,6 @@ expression: "render_text(&changed, 80, 24)"
 │   4e5f6a7b 2026-12-03 09:30 Suspicious.S… 2.0 KiB /srv/data/scripts/run.sh   │
 │   8c9d0e1f 2026-12-03 09:30 Miner.Linux.… 4.0 MiB /tmp/.cache/miner          │
 │                                                                              │
-│                                                                              │
 │ Details                                                                      │
 │   ID: 0a1b2c3d-0000-4000-8000-000000000001                                   │
 │   SHA-256: 1234567890123456789012345678901234567890123456789012345678901234  │
@@ -23,6 +22,7 @@ expression: "render_text(&changed, 80, 24)"
 │   Quarantined: 2026-12-03 09:30                                              │
 │   Size: 1.5 MiB                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   r Restore   d Delete   ? Help   q Quit              
+ 1-8 Screens   : Commands   [ ] Prev/next   r Restore   d Delete   D Delete all 
+ / Filter   Esc Dismiss   ? Help   q Quit                                       
  Error: Could not restore Trojan.GenericKD.1: Refused: The file changed during  
         the operation; it was left as it was: Path: /var/www

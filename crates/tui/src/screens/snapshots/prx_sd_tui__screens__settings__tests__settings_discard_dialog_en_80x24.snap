@@ -24,4 +24,3 @@ expression: "render_text(&discard, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   Enter Edit   s Save   Esc Discard   ? Help   q Quit

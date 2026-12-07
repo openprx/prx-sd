@@ -17,7 +17,7 @@ expression: "render_text(&checked, 80, 24)"
 │ A new version is available. Press u to update.                               │
 │ Remote commit: fedcba987654  2026-12-01 10:30                                │
 │ Message:       sync: update signatures (2026-12-01)                          │
-│ Local commit:  0123456789ab                                                  │
+│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │

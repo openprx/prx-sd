@@ -32,7 +32,6 @@ expression: "render_text(&app, 120, 40)"
                │                                                                                                       │
                │                                                                                                       │
                │                                                                                                       │
-               │                                                                                                       │
                │ Details                                                                                               │
                │   Path: /srv/data/a/invoice.exe                                                                       │
                │   Threat: Trojan.GenericKD.1                                                                          │
@@ -40,4 +39,5 @@ expression: "render_text(&app, 120, 40)"
                │   Note: matched string at offset 4                                                                    │
                │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter Scan   Q Quarantine   t Target   i Details   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   Enter Scan   Q Quarantine   t Target   i Details   e Errors   r Recursive   
+ c Clean files   ? Help   q Quit

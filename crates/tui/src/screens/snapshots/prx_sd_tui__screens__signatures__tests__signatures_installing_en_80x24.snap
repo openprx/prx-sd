@@ -15,13 +15,13 @@ expression: "render_text(&running, 80, 24)"
 │                                                                              │
 │ Update                                                                       │
 │ Installing the YARA rules (12 files)…                                        │
+│ This step cannot be stopped; it finishes in a moment.                        │
 │ Remote commit: fedcba987654  2026-12-01 10:30                                │
 │ Message:       sync: update signatures (2026-12-01)                          │
-│ Local commit:  0123456789ab                                                  │
-│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   c Check (update running)   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   c u (update running)   ? Help       
+ q Quit

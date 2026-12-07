@@ -9,7 +9,7 @@ expression: "render_text(&idle, w, h)"
 │ Target: /home/user/Downloads                                                 │
 │ [x] Recursive (r)   [ ] List clean files (c)                                 │
 │                                                                              │
-│ Type or paste a path (files and folders), then press Enter to scan.          │
+│ Press t to type or paste a path (files and folders), then Enter to scan.     │
 │   Verdict    Threat               Path                                       │
 │   Findings appear here.                                                      │
 │                                                                              │
@@ -22,6 +22,6 @@ expression: "render_text(&idle, w, h)"
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   Enter Scan   ? Help   q Quit
+ 1-8 Screens   : Commands   Enter Scan   Q Quarantine (no finding selected)     
+ t Target   i Details   e Errors   r Recursive   c Clean files   ? Help   q Quit

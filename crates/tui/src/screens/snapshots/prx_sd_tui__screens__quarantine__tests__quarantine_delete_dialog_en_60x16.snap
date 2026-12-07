@@ -1,0 +1,18 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&app, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+  1 Status  2 Scan ▶3 Quar.  4 Prot.  5 Sigs.  6…  7…  8…   
+┌ Quarantine ──────────────────────────────────────────────┐
+│  ┌ Delete this file for good? ────────────────────────┐  │
+│ 3│ Threat: Trojan.GenericKD.1                         │  │
+│ F│ Path: /home/user/Downloads/invoice.exe             │  │
+│  │ SHA-256:                                           │  │
+│  │ 12345678901234567890123456789012345678901234567890 │  │
+│ ▶│ 12345678901234                                     │e │
+│  │ This cannot be undone.                             │h │
+│  │              ▶[ Cancel ]   [ Delete ]              │  │
+│  │ y confirm · n or Esc cancel · Tab moves            │  │
+│  └────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────┘

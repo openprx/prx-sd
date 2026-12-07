@@ -22,6 +22,6 @@ expression: "render_text(&app, 80, 24)"
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   Enter Scan   ? Help   q Quit
+ 1-8 Screens   : Commands   Enter Scan   Q Quarantine (no finding selected)     
+ t Target   i Details   e Errors   r Recursive   c Clean files   ? Help   q Quit

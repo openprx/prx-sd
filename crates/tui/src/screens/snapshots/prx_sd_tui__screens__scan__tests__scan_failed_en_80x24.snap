@@ -9,7 +9,8 @@ expression: "render_text(&failed, 80, 24)"
 │ Target: no path yet; press t to type one                                     │
 │ [x] Recursive (r)   [ ] List clean files (c)                                 │
 │                                                                              │
-│ Error: Invalid input: targets: no such file                                  │
+│ Error: Invalid input                                                         │
+│        Scan target: no such file                                             │
 │   Verdict    Threat               Path                                       │
 │   Findings appear here.                                                      │
 │                                                                              │
@@ -21,8 +22,7 @@ expression: "render_text(&failed, 80, 24)"
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   Enter Scan   ? Help   q Quit                        
- Error: Invalid input: targets: no such file
+ Enter Scan   Q Quarantine (no finding selected)   t Target   i Details         
+ e Errors   r Recursive   c Clean files   Esc Dismiss   ? Help   q Quit         
+ Error: Invalid input: Scan target: no such file

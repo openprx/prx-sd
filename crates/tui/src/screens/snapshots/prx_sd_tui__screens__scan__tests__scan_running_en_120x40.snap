@@ -38,6 +38,6 @@ expression: "render_text(&running_app(locale), w, h)"
                │                                                                                                       │
                │                                                                                                       │
                │                                                                                                       │
-               │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter Scan (scan running)   x Cancel   Q Quarantine   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   Enter r c (scan running)   x Cancel   Q Quarantine   t Target   i Details   
+ e Errors   ? Help   q Quit

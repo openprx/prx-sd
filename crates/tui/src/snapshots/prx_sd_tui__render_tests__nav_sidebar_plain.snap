@@ -26,11 +26,11 @@ expression: sidebar
    0-100:text
 11 |               │                                                                                   │|
    0-100:text
-12 |               │                                                                                   │|
+12 |               └───────────────────────────────────────────────────────────────────────────────────┘|
    0-100:text
-13 |               └───────────────────────────────────────────────────────────────────────────────────┘|
-   0-100:text
-14 | 1-8 Screens   : Commands   r Restore (no entry selected)   ? Help   q Quit                         |
-   0-1:text 1-4:key_hint 4-15:text 15-16:key_hint 16-28:text 28-29:text_dim 29-30:text 30-37:text_dim 37-38:text 38-57:text_dim 57-60:text 60-61:key_hint 61-69:text 69-70:key_hint 70-100:text
+13 | 1-8 Screens   : Commands   [ ] Prev/next   r d (no entry selected)                                 |
+   0-1:text 1-4:key_hint 4-15:text 15-16:key_hint 16-28:text 28-31:key_hint 31-44:text 44-47:text_dim 47-48:text 48-67:text_dim 67-100:text
+14 | D Delete all (quarantine empty)   / Filter   ? Help   q Quit                                       |
+   0-1:text 1-2:text_dim 2-3:text 3-13:text_dim 13-14:text 14-32:text_dim 32-35:text 35-36:key_hint 36-46:text 46-47:key_hint 47-55:text 55-56:key_hint 56-100:text
 15 |                                                                                                    |
    0-100:text

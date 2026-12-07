@@ -40,12 +40,12 @@ expression: dump
    0-80:text
 18 |│                                                                              │|
    0-80:text
-19 |│                                                                              │|
+19 |└──────────────────────────────────────────────────────────────────────────────┘|
    0-80:text
-20 |└──────────────────────────────────────────────────────────────────────────────┘|
-   0-80:text
-21 | 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit         |
-   0-1:text 1-4:key_hint 4-15:text 15-16:key_hint 16-28:text 28-31:key_hint 31-44:text 44-45:key_hint 45-56:text 56-57:key_hint 57-65:text 65-66:key_hint 66-80:text
+20 | 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   Esc Dismiss   ? Help    |
+   0-1:text 1-4:key_hint 4-15:text 15-16:key_hint 16-28:text 28-31:key_hint 31-44:text 44-45:key_hint 45-56:text 56-59:key_hint 59-70:text 70-71:key_hint 71-80:text
+21 | q Quit                                                                         |
+   0-1:text 1-2:key_hint 2-80:text
 22 | Error: Permission denied: The data directory belongs to another user: run      |
    0-1:text 1-7:error 7-80:text
 23 |        sd tui as its owner (uid 1000)                                          |

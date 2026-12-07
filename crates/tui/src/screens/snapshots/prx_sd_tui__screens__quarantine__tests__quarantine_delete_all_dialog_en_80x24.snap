@@ -14,8 +14,8 @@ expression: "render_text(&all, 80, 24)"
 │   4e5f│                                                              │n.sh   │
 │   8c9d│ Type delete below, then confirm.                             │       │
 │       │                                                              │       │
-│       │                                                              │       │
 │       │ > _                                                          │       │
+│       │                                                              │       │
 │ Detail│                 ▶[ Cancel ]   [ Delete all ]                 │       │
 │   ID: │                                                              │       │
 │   SHA-│ Typing: Enter or Esc leaves the field for the buttons · Tab  │01234  │
@@ -24,4 +24,3 @@ expression: "render_text(&all, 80, 24)"
 │   Quarantined: 2026-12-03 09:30                                              │
 │   Size: 1.5 MiB                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   r Restore   d Delete   ? Help   q Quit

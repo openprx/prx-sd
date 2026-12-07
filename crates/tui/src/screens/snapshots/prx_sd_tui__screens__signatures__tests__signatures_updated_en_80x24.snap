@@ -16,13 +16,13 @@ expression: "render_text(&running, 80, 24)"
 │ Update                                                                       │
 │ Updated to commit fedcba987654                                               │
 │ 40 YARA rule files, 5 indicator files, 1234 hashes imported                  │
-│ Remote commit: fedcba987654  2026-12-01 10:30                                │
-│ Message:       sync: update signatures (2026-12-01)                          │
-│ Local commit:  0123456789ab                                                  │
+│ Remote commit:   fedcba987654  2026-12-01 10:30                              │
+│ Message:         sync: update signatures (2026-12-01)                        │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   Esc Dismiss    
+ ? Help   q Quit                                                                
  Note: Signatures updated to commit fedcba987654

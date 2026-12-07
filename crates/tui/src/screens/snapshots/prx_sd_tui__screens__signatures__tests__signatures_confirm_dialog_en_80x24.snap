@@ -17,11 +17,10 @@ expression: "render_text(&dialog, 80, 24)"
 │ A new │ Source: https://github.com/openprx/prx-sd-signatures         │       │
 │ Remote│                                                              │       │
 │ Messag│                   ▶[ Cancel ]   [ Update ]                   │       │
-│ Local │                                                              │       │
+│       │                                                              │       │
 │       │ y confirm · n or Esc cancel · Tab moves                      │       │
 │       └──────────────────────────────────────────────────────────────┘       │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   ? Help   q Quit

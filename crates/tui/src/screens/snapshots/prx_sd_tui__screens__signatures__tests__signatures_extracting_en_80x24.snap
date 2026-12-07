@@ -17,11 +17,11 @@ expression: "render_text(&running, 80, 24)"
 │ Checking and unpacking the archive…                                          │
 │ Remote commit: fedcba987654  2026-12-01 10:30                                │
 │ Message:       sync: update signatures (2026-12-01)                          │
-│ Local commit:  0123456789ab                                                  │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   x Cancel   ? Help   q Quit
+ 1-8 Screens   : Commands   [ ] Prev/next   c u (update running)   x Cancel     
+ ? Help   q Quit
