@@ -356,7 +356,29 @@ fn cmd_clean(
     Ok(())
 }
 
+/// The start-up self-check (design 9.4, Amendment H1-A2, A2.2.6): it runs
+/// before the command reads any input, prints its lines, and aborts the
+/// command unless every line has its required value.
+fn selfcheck() -> Result<(), Fail> {
+    let r = detection_bench_selfcheck::run();
+    for l in &r.lines {
+        say(l);
+    }
+    for f in &r.failures {
+        say(&format!("selfcheck_failure={f}"));
+    }
+    if r.passed() {
+        say("selfcheck=pass");
+        Ok(())
+    } else {
+        Err(Fail("selfcheck=fail".to_owned(), 1))
+    }
+}
+
 fn run(cli: Cli) -> Result<(), Fail> {
+    // Every mode runs in a `default` container, `seal` too (in the
+    // `clean-fetch` step).
+    selfcheck()?;
     match cli.cmd {
         Cmd::Fetch {
             source,

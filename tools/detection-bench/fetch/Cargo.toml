@@ -19,6 +19,7 @@ path = "src/main.rs"
 clap = { workspace = true }
 detection-bench-frame = { path = "../frame" }
 detection-bench-schema = { path = "../schema" }
+detection-bench-selfcheck = { path = "../selfcheck" }
 parking_lot = { workspace = true }
 percent-encoding = "2.3.2"
 reqwest = { workspace = true }

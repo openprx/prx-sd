@@ -1532,6 +1532,7 @@ dependencies = [
  "clap",
  "detection-bench-frame",
  "detection-bench-schema",
+ "detection-bench-selfcheck",
  "parking_lot",
  "percent-encoding",
  "reqwest",

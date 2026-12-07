@@ -161,10 +161,16 @@ fn dispatch(cmd: Cmd) -> Result<bool> {
             Ok(ok)
         }
         Cmd::SelftestCrash => {
+            if !selfcheck(false) {
+                bail!("isolation self-check failed");
+            }
             let e = selftest_crash::crash();
             bail!("selftest-crash did not crash: {e}")
         }
         Cmd::GenModels { seed, count, out } => {
+            if !selfcheck(false) {
+                bail!("isolation self-check failed");
+            }
             let models = gen_models::generate(seed, count);
             for (i, g) in models.iter().enumerate() {
                 gen_models::check_generated(g).map_err(|e| anyhow::anyhow!("{e:?}"))?;

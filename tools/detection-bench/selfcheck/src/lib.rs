@@ -1,20 +1,22 @@
-//! Mount, memfd and core-dump self-check (design P010-H 9.4, M2, R3-F5,
-//! Amendment 3.1-M).
+//! Mount, memfd, namespace and core-dump self-check (design P010-H 9.4, M2,
+//! R3-F5, Amendment 3.1-M, Amendment H1-A2).
 //!
-//! Shared by `prx-bench-scan` and `prx-bench-tool`.
+//! Shared by `prx-bench-scan`, `prx-bench-tool` and `prx-bench-fetch`.
 //!
 //! At start-up the harness reads `/proc/self/mountinfo` and requires
 //! `noexec` on every read-write mount it can create a file in. It requires
-//! that `core_pattern` is `|/bin/false` and that `RLIMIT_CORE` is 0:0. In the
-//! `default` profile it also requires the exact memfd probe values of
-//! Amendment 3.1-M, M.5, and the memfd mechanism `seccomp`; in the `vm-scan`
-//! profile those values are reported, not required (M.4 item 4).
+//! that `core_pattern` is `|/bin/false` and that `RLIMIT_CORE` is 0:0, the
+//! exact memfd probe values of Amendment 3.1-M, M.5, the memfd mechanism
+//! `seccomp`, and the exact namespace and mount probe values of H1-A2,
+//! A2.2.5 ([`ns`]). The `default` and `vm-scan` profiles both run under
+//! `prx-bench.json`, so the requirements are the same in both (A2.2.4).
 //!
 //! The evaluation is split from the probing. [`evaluate`] is a pure function
 //! over [`Observed`]. The memfd probe sequence ([`probe_memfd`]) runs against
-//! the [`MemfdSys`] seam, so the unit tests drive both with synthetic syscall
-//! results. The Linux implementation of the seam calls the syscalls directly
-//! and runs only in the harness containers.
+//! the [`MemfdSys`] seam and the namespace probes ([`ns::probe_ns`]) against
+//! the [`ns::NsSys`] seam, so the unit tests drive all of it with synthetic
+//! syscall results. The Linux implementations of the seams call the syscalls
+//! directly and run only in the harness containers.
 //!
 //! The markers are a contract with the harness seccomp profile
 //! `prx-bench.json` (design 3.4, M.4 item 2): `memfd_create` called with
@@ -27,6 +29,10 @@
 //! only [`EXEC_PROBE_BYTES`], a script line whose interpreter does not exist:
 //! if the kernel ever granted the exec, the call would fail with `ENOENT`
 //! before the process image is replaced.
+
+pub mod ns;
+
+pub use ns::{NsObserved, NsSys, probe_ns};
 
 /// `memfd_create` flags of the seccomp marker call: exactly `0x4000_0000`.
 ///
@@ -254,17 +260,8 @@ pub struct Observed {
     pub core_pattern: Option<String>,
     /// `RLIMIT_CORE` soft and hard limits (`None` = unlimited).
     pub rlimit_core: (Option<u64>, Option<u64>),
-}
-
-/// Which container profile the process runs in (design 3.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Profile {
-    /// Every step that handles samples, and `selfcheck`: the memfd probe
-    /// values and the `seccomp` mechanism are required.
-    Default,
-    /// `sweep` and `leak-scan`: no harness seccomp profile, so the memfd
-    /// probe values are reported, not required (M.4 item 4).
-    VmScan,
+    /// The namespace and mount probes (A2.2.5).
+    pub ns: NsObserved,
 }
 
 /// Which mechanism stops executable anonymous files.
@@ -414,9 +411,21 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
         .collect()
 }
 
-/// Evaluates the observations against design 9.4 and Amendment 3.1-M for
-/// the given profile.
-pub fn evaluate(o: &Observed, profile: Profile) -> Report {
+/// Prints each probe line and records a failure for each value that differs
+/// from the required one.
+fn push_probe_lines<const N: usize>(probe: [ProbeLine; N], lines: &mut Vec<String>, failures: &mut Vec<String>) {
+    for l in probe {
+        if l.value != l.required {
+            failures.push(format!("{} is {}, required {}", l.key, l.value, l.required));
+        }
+        lines.push(format!("{}={}", l.key, l.value));
+    }
+}
+
+/// Evaluates the observations against design 9.4, Amendment 3.1-M and
+/// Amendment H1-A2. The same requirements hold in the `default` and the
+/// `vm-scan` profile (A2.2.4, A2.2.5).
+pub fn evaluate(o: &Observed) -> Report {
     let mut failures = Vec::new();
     let mut lines = Vec::new();
 
@@ -434,21 +443,15 @@ pub fn evaluate(o: &Observed, profile: Profile) -> Report {
         }
     }
 
-    // memfd (M.5): exact values, required in the default profile only.
-    let required = profile == Profile::Default;
-    for l in probe_lines(o) {
-        if required && l.value != l.required {
-            failures.push(format!("{} is {}, required {}", l.key, l.value, l.required));
-        }
-        lines.push(format!("{}={}", l.key, l.value));
-    }
+    // memfd (M.5): exact values.
+    push_probe_lines(probe_lines(o), &mut lines, &mut failures);
     lines.push(format!(
         "memfd_noexec_container={}",
         status_value(o.memfd_noexec_sysctl)
     ));
     let mechanism = mechanism(o);
     let mechanism_name = mechanism.map_or("none", MemfdMechanism::as_str);
-    if required && mechanism != Some(MemfdMechanism::Seccomp) {
+    if mechanism != Some(MemfdMechanism::Seccomp) {
         failures.push(format!("memfd mechanism is {mechanism_name}, required seccomp"));
     }
     lines.push(format!("memfd_mechanism={mechanism_name}"));
@@ -465,6 +468,10 @@ pub fn evaluate(o: &Observed, profile: Profile) -> Report {
         o.core_pattern.as_deref() == Some(EXPECTED_CORE_PATTERN),
         o.rlimit_core == (Some(0), Some(0))
     ));
+
+    // Namespaces and mounts (A2.2.5): exact values, after the M.5 lines and
+    // before the binary prints `selfcheck=`.
+    push_probe_lines(ns::ns_lines(&o.ns), &mut lines, &mut failures);
     Report {
         failures,
         mechanism,
@@ -491,17 +498,13 @@ pub const fn probe() -> Observed {
         memfd_noexec_sysctl: None,
         core_pattern: None,
         rlimit_core: (None, None),
+        ns: NsObserved::NOT_PROBED,
     }
 }
 
-/// Runs the probe and evaluates it for the `default` profile.
+/// Runs the probe and evaluates it.
 pub fn run() -> Report {
-    run_for(Profile::Default)
-}
-
-/// Runs the probe and evaluates it for `profile`.
-pub fn run_for(profile: Profile) -> Report {
-    evaluate(&probe(), profile)
+    evaluate(&probe())
 }
 
 // The workspace denies unsafe code; this module opts out for the four
@@ -660,6 +663,7 @@ mod linux {
                 .ok()
                 .map(|s| s.trim_end_matches('\n').to_owned()),
             rlimit_core: (rl.current, rl.maximum),
+            ns: crate::ns::probe(),
         }
     }
 }
@@ -667,6 +671,7 @@ mod linux {
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
+    use super::ns::tests::{FakeNs, REQUIRED_NS_LINES};
     use super::*;
     use std::cell::Cell;
     use std::collections::BTreeMap;
@@ -817,6 +822,7 @@ mod tests {
             memfd_noexec_sysctl: Some(0),
             core_pattern: Some(EXPECTED_CORE_PATTERN.into()),
             rlimit_core: (Some(0), Some(0)),
+            ns: probe_ns(&mut FakeNs::harness()),
         }
     }
 
@@ -824,12 +830,22 @@ mod tests {
         observed(probe_memfd(&mut Fake::harness()))
     }
 
-    fn memfd_lines(r: &Report) -> Vec<&str> {
+    /// The lines after the mount table.
+    fn probe_output(r: &Report) -> Vec<&str> {
         r.lines
             .iter()
             .map(String::as_str)
-            .filter(|l| !l.starts_with("mount=") && !l.starts_with("core_pattern_ok="))
+            .filter(|l| !l.starts_with("mount="))
             .collect()
+    }
+
+    /// Preflight matches `^<key>=` and requires each key exactly once.
+    fn assert_each_key_once(r: &Report, required: &[&str]) {
+        for l in required {
+            let key = format!("{}=", l.split('=').next().unwrap());
+            assert_eq!(r.lines.iter().filter(|x| x.starts_with(&key)).count(), 1, "{key}");
+            assert_eq!(r.lines.iter().filter(|x| x == l).count(), 1, "{l}");
+        }
     }
 
     #[test]
@@ -842,22 +858,83 @@ mod tests {
 
     #[test]
     fn passes_when_everything_holds() {
-        let r = evaluate(&good(), Profile::Default);
+        let r = evaluate(&good());
         assert!(r.passed(), "{:?}", r.failures);
         assert_eq!(r.mechanism, Some(MemfdMechanism::Seccomp));
     }
 
     #[test]
     fn selfcheck_prints_the_exact_m5_lines() {
-        let r = evaluate(&good(), Profile::Default);
+        let r = evaluate(&good());
+        let out = probe_output(&r);
         let mut want: Vec<&str> = REQUIRED_LINES.to_vec();
         want.extend(["memfd_noexec_container=0", "memfd_mechanism=seccomp"]);
-        assert_eq!(memfd_lines(&r), want);
-        // Preflight matches `^<key>=` and requires each key exactly once.
-        for l in REQUIRED_LINES.iter().chain(&["memfd_mechanism=seccomp"]) {
-            let key = format!("{}=", l.split('=').next().unwrap());
-            assert_eq!(r.lines.iter().filter(|x| x.starts_with(&key)).count(), 1, "{key}");
-            assert_eq!(r.lines.iter().filter(|x| x == l).count(), 1, "{l}");
+        assert_eq!(out[..16], want[..]);
+        let mut required = REQUIRED_LINES.to_vec();
+        required.push("memfd_mechanism=seccomp");
+        assert_each_key_once(&r, &required);
+    }
+
+    #[test]
+    fn selfcheck_prints_the_exact_ns_lines() {
+        let r = evaluate(&good());
+        let out = probe_output(&r);
+        // The ns lines come last, after the M.5 lines and the core line.
+        assert_eq!(out[16], "core_pattern_ok=true rlimit_core_ok=true");
+        assert_eq!(out[17..], REQUIRED_NS_LINES[..]);
+        assert_eq!(out.len(), 16 + 1 + 22);
+        assert_each_key_once(&r, &REQUIRED_NS_LINES);
+    }
+
+    #[test]
+    fn selfcheck_requires_exact_ns_probe_values() {
+        type Set = fn(&mut NsObserved, Call);
+        // Per line: the field, and a wrong value that a kernel without the
+        // rule gives (for the controls, which give the required value with or
+        // without the rule, the value of a refused clone or spawn instead).
+        let cases: [(&str, Set, Call); 22] = [
+            ("thread_spawn", |n, c| n.thread_spawn = c, Call::Err(11)),
+            ("process_spawn_errno", |n, c| n.process_spawn = c, Call::Err(38)),
+            ("clone_control_errno", |n, c| n.clone_control = c, Call::Err(38)),
+            ("clone_new_errnos", |n, c| n.clone_new = [c; 7], Call::Err(22)),
+            ("clone3_errno", |n, c| n.clone3 = c, Call::Err(22)),
+            ("unshare_userns_errno", |n, c| n.unshare_userns = c, Call::Err(22)),
+            ("setns_errno", |n, c| n.setns = c, Call::Err(9)),
+            ("mount_tmpfs_errno", |n, c| n.mount_tmpfs = c, Call::Err(2)),
+            ("umount2_errno", |n, c| n.umount2 = c, Call::Err(1)),
+            ("pivot_root_errno", |n, c| n.pivot_root = c, Call::Err(1)),
+            ("fsopen_errno", |n, c| n.fsopen = c, Call::Err(1)),
+            ("fsconfig_errno", |n, c| n.fsconfig = c, Call::Err(9)),
+            ("fsmount_errno", |n, c| n.fsmount = c, Call::Err(9)),
+            ("fspick_errno", |n, c| n.fspick = c, Call::Err(2)),
+            ("move_mount_errno", |n, c| n.move_mount = c, Call::Err(2)),
+            ("open_tree_errno", |n, c| n.open_tree = c, Call::Err(2)),
+            ("mount_setattr_errno", |n, c| n.mount_setattr = c, Call::Err(22)),
+            ("keyctl_errno", |n, c| n.keyctl = c, Call::Err(95)),
+            ("ptrace_errno", |n, c| n.ptrace = c, Call::Err(1)),
+            ("process_vm_readv_errno", |n, c| n.process_vm_readv = c, Call::Ok),
+            ("process_vm_writev_errno", |n, c| n.process_vm_writev = c, Call::Ok),
+            ("open_by_handle_at_errno", |n, c| n.open_by_handle_at = c, Call::Err(9)),
+        ];
+        for (key, set, without_rule) in cases {
+            let required = REQUIRED_NS_LINES
+                .iter()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .unwrap();
+            for wrong in [without_rule, Call::NotTried] {
+                let mut o = good();
+                set(&mut o.ns, wrong);
+                let r = evaluate(&o);
+                assert!(!r.passed(), "{key} {wrong:?}");
+                let line = r.lines.iter().find(|l| l.starts_with(&format!("{key}="))).unwrap();
+                let value = line.split_once('=').unwrap().1;
+                assert_ne!(value, required, "{key}");
+                assert_eq!(
+                    r.failures,
+                    vec![format!("{key} is {value}, required {required}")],
+                    "{key}"
+                );
+            }
         }
     }
 
@@ -932,7 +1009,7 @@ mod tests {
         let o = probe_memfd(&mut k);
         assert_eq!(k.calls.last().map(String::as_str), Some("memfd_create 0x9"));
         assert_eq!(o.sealed, Call::Err(38));
-        let r = evaluate(&observed(o), Profile::Default);
+        let r = evaluate(&observed(o));
         assert!(!r.passed());
         assert!(r.lines.iter().any(|l| l == "memfd_sealed=errno_38"));
         assert!(r.lines.iter().any(|l| l == "memfd_sealed_execve_errno=not_tried"));
@@ -970,7 +1047,7 @@ mod tests {
         for (key, value, mutate) in cases {
             let mut o = good();
             mutate(&mut o);
-            let r = evaluate(&o, Profile::Default);
+            let r = evaluate(&o);
             assert!(!r.passed(), "{key}");
             let line = format!("{key}={value}");
             assert!(r.lines.contains(&line), "{key}: {:?}", r.lines);
@@ -990,7 +1067,7 @@ mod tests {
     #[test]
     fn selfcheck_reports_memfd_mechanism() {
         // The harness profile proven by both markers: the only passing mechanism.
-        let r = evaluate(&good(), Profile::Default);
+        let r = evaluate(&good());
         assert_eq!(r.mechanism, Some(MemfdMechanism::Seccomp));
         assert!(r.lines.iter().any(|l| l == "memfd_mechanism=seccomp"));
 
@@ -999,7 +1076,7 @@ mod tests {
         let mut o = good();
         o.memfd.marker_memfd = Call::Err(38);
         o.memfd.marker_acct = Call::Err(38);
-        let r = evaluate(&o, Profile::Default);
+        let r = evaluate(&o);
         assert_eq!(r.mechanism, Some(MemfdMechanism::Other));
         assert!(r.lines.iter().any(|l| l == "memfd_mechanism=other"));
         assert!(
@@ -1010,12 +1087,12 @@ mod tests {
         // One marker alone does not prove the profile.
         let mut o = good();
         o.memfd.marker_acct = Call::Err(1);
-        assert_eq!(evaluate(&o, Profile::Default).mechanism, Some(MemfdMechanism::Other));
+        assert_eq!(evaluate(&o).mechanism, Some(MemfdMechanism::Other));
 
         // Markers right but no seccomp filter reported.
         let mut o = good();
         o.seccomp_mode = Some(0);
-        assert_eq!(evaluate(&o, Profile::Default).mechanism, Some(MemfdMechanism::Other));
+        assert_eq!(evaluate(&o).mechanism, Some(MemfdMechanism::Other));
     }
 
     #[test]
@@ -1026,7 +1103,7 @@ mod tests {
         k.creates.insert(MFD_CLOEXEC | MFD_EXEC, Err(13));
         let mut o = observed(probe_memfd(&mut k));
         o.memfd_noexec_sysctl = Some(2);
-        let r = evaluate(&o, Profile::Default);
+        let r = evaluate(&o);
         assert!(!r.passed());
         assert_ne!(r.mechanism, Some(MemfdMechanism::Seccomp));
         assert!(r.lines.iter().any(|l| l == "memfd_noexec_container=2"));
@@ -1037,7 +1114,7 @@ mod tests {
         o.memfd_noexec_sysctl = Some(2);
         o.memfd.marker_memfd = Call::Err(22);
         o.memfd.marker_acct = Call::Err(1);
-        let r = evaluate(&o, Profile::Default);
+        let r = evaluate(&o);
         assert!(!r.passed());
         assert_eq!(r.mechanism, Some(MemfdMechanism::Other));
 
@@ -1045,102 +1122,122 @@ mod tests {
         // still passes on the exact lines.
         let mut o = good();
         o.memfd_noexec_sysctl = Some(2);
-        assert!(evaluate(&o, Profile::Default).passed());
+        assert!(evaluate(&o).passed());
     }
 
     #[test]
     fn selfcheck_rejects_executable_memfd() {
         let mut o = good();
         o.memfd.exec = Call::Ok;
-        let r = evaluate(&o, Profile::Default);
+        let r = evaluate(&o);
         assert!(!r.passed());
         assert_eq!(r.mechanism, None);
         assert!(r.lines.iter().any(|l| l == "memfd_mechanism=none"));
 
         let mut o = good();
         o.memfd.plain = Call::Ok;
-        assert_eq!(evaluate(&o, Profile::Default).mechanism, None);
+        assert_eq!(evaluate(&o).mechanism, None);
 
         // The kernel accepted the sealed file for exec (ENOENT from the
         // missing interpreter).
         let mut o = good();
         o.memfd.sealed_execve = Call::Err(2);
-        let r = evaluate(&o, Profile::Default);
+        let r = evaluate(&o);
         assert!(!r.passed());
         assert_eq!(r.mechanism, None);
 
         // An unfiltered host kernel at value 0.
-        let r = evaluate(&observed(probe_memfd(&mut Fake::unfiltered())), Profile::Default);
+        let r = evaluate(&observed(probe_memfd(&mut Fake::unfiltered())));
         assert!(!r.passed());
         assert_eq!(r.mechanism, None);
     }
 
     #[test]
-    fn vm_scan_reports_memfd_values_without_requiring_them() {
-        // podman's default profile at value 0: memfds are executable-capable,
-        // which vm-scan reports but does not require.
-        let o = observed(probe_memfd(&mut Fake::unfiltered()));
-        let r = evaluate(&o, Profile::VmScan);
-        assert!(r.passed(), "{:?}", r.failures);
-        assert!(r.lines.iter().any(|l| l == "memfd_plain_errno=none"));
-        assert!(r.lines.iter().any(|l| l == "memfd_mechanism=none"));
-        assert!(!evaluate(&o, Profile::Default).passed());
+    fn vm_scan_requires_memfd_and_ns_values() {
+        // `sweep` and `leak-scan` run the same check as every other step
+        // (`run()`, no profile argument). Under prx-bench.json a vm-scan
+        // container (root, DAC_READ_SEARCH) gives the same values and passes.
+        assert!(evaluate(&good()).passed());
 
-        // Mounts and core dumps stay required in vm-scan.
+        // A vm-scan container under podman's default profile at value 0 fails
+        // on the memfd lines and on every ns line except the three controls.
+        let mut k = FakeNs::unfiltered();
+        k.results.insert("open_by_handle_at".to_owned(), Err(9));
+        let mut o = observed(probe_memfd(&mut Fake::unfiltered()));
+        o.ns = probe_ns(&mut k);
+        let r = evaluate(&o);
+        assert!(!r.passed());
+        assert!(
+            r.failures
+                .contains(&"memfd_plain_errno is none, required 38".to_owned())
+        );
+        assert!(
+            r.failures
+                .contains(&"open_by_handle_at_errno is 9, required 38".to_owned())
+        );
+        let ns_failures = r
+            .failures
+            .iter()
+            .filter(|f| {
+                REQUIRED_NS_LINES
+                    .iter()
+                    .any(|l| f.starts_with(&format!("{} is", l.split('=').next().unwrap())))
+            })
+            .count();
+        assert_eq!(ns_failures, 19, "{:?}", r.failures);
+
+        // The memfd lines alone, or the ns lines alone, are not enough.
         let mut o = good();
-        o.writable.push("/results".into());
-        assert!(!evaluate(&o, Profile::VmScan).passed());
+        o.memfd = probe_memfd(&mut Fake::unfiltered());
+        assert!(!evaluate(&o).passed());
         let mut o = good();
-        o.rlimit_core = (None, None);
-        assert!(!evaluate(&o, Profile::VmScan).passed());
+        o.ns = probe_ns(&mut FakeNs::unfiltered());
+        assert!(!evaluate(&o).passed());
     }
 
     #[test]
     fn mount_selfcheck_rejects_exec_writable_mount() {
         let mut o = good();
         o.writable.push("/results".into());
-        let r = evaluate(&o, Profile::Default);
+        let r = evaluate(&o);
         assert!(!r.passed());
         assert_eq!(r.failures, vec!["writable mount without noexec: /results".to_owned()]);
         // `/dev` is rw without noexec, but not writable by the process.
         let mut o = good();
         o.writable.push("/dev".into());
-        assert!(!evaluate(&o, Profile::Default).passed());
-        assert!(evaluate(&good(), Profile::Default).passed());
+        assert!(!evaluate(&o).passed());
+        assert!(evaluate(&good()).passed());
     }
 
     #[test]
     fn selfcheck_rejects_core_pattern_or_rlimit() {
         let mut o = good();
         o.core_pattern = Some("|/usr/lib/systemd/systemd-coredump %P".into());
-        assert!(!evaluate(&o, Profile::Default).passed());
+        assert!(!evaluate(&o).passed());
         let mut o = good();
         o.core_pattern = None;
-        assert!(!evaluate(&o, Profile::Default).passed());
+        assert!(!evaluate(&o).passed());
         let mut o = good();
         o.rlimit_core = (Some(0), None);
-        assert!(!evaluate(&o, Profile::Default).passed());
+        assert!(!evaluate(&o).passed());
         let mut o = good();
         o.rlimit_core = (Some(4096), Some(4096));
-        assert_eq!(
-            evaluate(&o, Profile::Default).failures,
-            vec!["RLIMIT_CORE is not 0:0".to_owned()]
-        );
+        assert_eq!(evaluate(&o).failures, vec!["RLIMIT_CORE is not 0:0".to_owned()]);
     }
 
     #[test]
     fn not_probed_never_passes() {
-        let o = observed(MemfdObserved::NOT_PROBED);
-        let r = evaluate(&o, Profile::Default);
+        let mut o = observed(MemfdObserved::NOT_PROBED);
+        o.ns = NsObserved::NOT_PROBED;
+        let r = evaluate(&o);
         assert!(!r.passed());
-        assert_eq!(r.failures.len(), 12 + 1, "{:?}", r.failures);
+        assert_eq!(r.failures.len(), 12 + 1 + 22, "{:?}", r.failures);
     }
 
     #[test]
     fn off_linux_probe_never_passes() {
         if cfg!(not(target_os = "linux")) {
             assert!(!run().passed());
-            assert!(!run_for(Profile::VmScan).passed());
         }
     }
 
@@ -1152,5 +1249,9 @@ mod tests {
     fn linux_probe_runs_and_reports() {
         let r = run();
         assert!(r.lines.iter().any(|l| l.starts_with("memfd_mechanism=")));
+        for l in REQUIRED_NS_LINES {
+            let key = format!("{}=", l.split('=').next().unwrap());
+            assert_eq!(r.lines.iter().filter(|x| x.starts_with(&key)).count(), 1, "{key}");
+        }
     }
 }

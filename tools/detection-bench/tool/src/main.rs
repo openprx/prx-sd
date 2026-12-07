@@ -17,7 +17,6 @@ use detection_bench_schema::canonical::{parse_document, write_document};
 use detection_bench_schema::forms::Date;
 use detection_bench_schema::results::{ResultsFile, SplitId};
 use detection_bench_schema::sources::{SourcesFile, extract_front_matter};
-use detection_bench_selfcheck::Profile;
 use detection_bench_tool::{baseline, compare, features, names, report, retain, rules, validate, waivers};
 
 /// Fixed container paths (design 3.4, `ops/bench/run-step.sh`).
@@ -213,8 +212,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 const DOC_CAP: u64 = 256 * 1024 * 1024;
 
-fn selfcheck(profile: Profile) -> Outcome {
-    let r = detection_bench_selfcheck::run_for(profile);
+fn selfcheck() -> Outcome {
+    let r = detection_bench_selfcheck::run();
     for l in &r.lines {
         println!("{l}");
     }
@@ -230,10 +229,11 @@ fn selfcheck(profile: Profile) -> Outcome {
     }
 }
 
-/// The start-up self-check for the commands design 3.4 lists, for the
-/// container profile the command runs in (Amendment 3.1-M, M.4 item 4).
-fn require_selfcheck(profile: Profile) -> Result<()> {
-    if matches!(selfcheck(profile), Outcome::Fail) {
+/// The start-up self-check (design 9.4) for every command whose process runs
+/// in a `default` or `vm-scan` container, before it reads any input
+/// (Amendment H1-A2, A2.2.6).
+fn require_selfcheck() -> Result<()> {
+    if matches!(selfcheck(), Outcome::Fail) {
         bail!("isolation self-check failed");
     }
     Ok(())
@@ -246,7 +246,7 @@ fn is_hex(s: &str, len: usize) -> bool {
 #[allow(clippy::too_many_lines)]
 fn run(cmd: Cmd) -> Result<Outcome> {
     match cmd {
-        Cmd::Selfcheck => Ok(selfcheck(Profile::Default)),
+        Cmd::Selfcheck => Ok(selfcheck()),
         Cmd::Import { kind, size, sha256 } => import(kind, size, sha256.as_deref()),
         Cmd::Export { run } => export(&run),
         Cmd::HostImport {
@@ -319,7 +319,7 @@ fn run(cmd: Cmd) -> Result<Outcome> {
             Ok(Outcome::Pass)
         }
         Cmd::Retain { dry_run } => {
-            require_selfcheck(Profile::Default)?;
+            require_selfcheck()?;
             let c = retain::retain(Path::new(CORPUS), Path::new(META), dry_run)?;
             print!("{}", c.render());
             Ok(Outcome::Pass)
@@ -361,6 +361,7 @@ fn run(cmd: Cmd) -> Result<Outcome> {
 #[cfg(unix)]
 fn import(kind: ImportKind, size: u64, sha256: Option<&str>) -> Result<Outcome> {
     use detection_bench_tool::import as imp;
+    require_selfcheck()?;
     let target = Path::new(TARGET);
     let mut stdin = std::io::stdin().lock();
     let r = match kind {
@@ -451,6 +452,7 @@ fn host_import(kind: HostKind, date: &str, batch: &str, run_id: &str, reports: &
 }
 
 fn index_names(prxsd: &str, sd: &str, clamav_dir: &str) -> Result<Outcome> {
+    require_selfcheck()?;
     if !is_hex(prxsd, 40) || !is_hex(sd, 40) {
         bail!("commits must be 40 lower-case hex");
     }
@@ -494,10 +496,11 @@ fn index_names(prxsd: &str, sd: &str, clamav_dir: &str) -> Result<Outcome> {
 fn vm_scan(leak: bool, journal: Journal) -> Result<Outcome> {
     use detection_bench_frame::{Deadlines, FrameType, read_stdin_frame};
     use detection_bench_tool::{vmscan, walk};
-    // Read the frame first: stdin is closed (redirected) right after.
+    // The self-check runs before any input is read (A2.2.6). The frame
+    // reader closes (redirects) stdin right after the frame.
+    require_selfcheck()?;
     let kind = if leak { FrameType::Patterns } else { FrameType::Hashes };
     let payload = read_stdin_frame(kind, &Deadlines::default()).map_err(|e| anyhow::anyhow!("frame: {e}"))?;
-    require_selfcheck(Profile::VmScan)?;
     let locations = walk::vm_locations(Path::new("/"), matches!(journal, Journal::Persistent))?;
     let report = if leak {
         let patterns = vmscan::parse_patterns(payload.bytes()).map_err(anyhow::Error::msg)?;
@@ -512,6 +515,7 @@ fn vm_scan(leak: bool, journal: Journal) -> Result<Outcome> {
 
 #[cfg(unix)]
 fn snapshot_rootfs(image_ref: &str) -> Result<Outcome> {
+    require_selfcheck()?;
     let own = std::fs::read_link("/proc/self/exe").unwrap_or_else(|_| PathBuf::from("/usr/local/bin/prx-bench-tool"));
     let (c, sha) = detection_bench_tool::rootfs::snapshot(Path::new("/"), Path::new(CLEAN), image_ref, &own)?;
     println!(
