@@ -2,13 +2,17 @@
 # Reader confirmations of P011 amendment MF1-A (design 6.2.1, last paragraph).
 # QA host only; nothing here runs on the development machine.
 #
-# 1. Write the fixtures (files A to E and their controls) outside the repository:
-#      PRX_READER_FIXTURES_DIR=/tmp/prx-readers \
+# 1. Write the fixtures (files A to E and their controls) into a fresh
+#    directory of your own, outside the repository; never a fixed path in a
+#    shared /tmp, where something planted could sit next to `python3 <file>`:
+#      dir=$(mktemp -d)
+#      PRX_READER_FIXTURES_DIR="$dir" \
 #        cargo test -p prx-sd-models -- --ignored write_reader_confirmation_fixtures
 #    The test also asserts the provider outcome on the same bytes: Partial for
 #    A to E, Complete for every control.
 # 2. Run the readers and keep the log for the acceptance record:
-#      crates/models/tests/reader-confirmation/run-readers.sh /tmp/prx-readers > readers.log 2>&1
+#      crates/models/tests/reader-confirmation/run-readers.sh "$dir" > readers.log 2>&1
+# 3. Remove the directory: rm -rf "$dir"
 #
 # Every file is inert: its only script is print('prx-sd-test-marker').
 #

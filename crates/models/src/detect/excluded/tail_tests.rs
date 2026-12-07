@@ -12,7 +12,7 @@ use super::fixtures::{
 };
 use super::{ExcludedCheck, NotInert, OwnDirectory, check_excluded_regions};
 use crate::budget::{Budget, BudgetLimits, Limit, StepCaps};
-use crate::detect::zip_tail::{CANDIDATE_CAP, CANDIDATE_RESERVE_BYTES};
+use crate::detect::zip_tail::{CANDIDATE_CAP, CANDIDATE_RESERVE_BYTES, TAIL_LEN};
 use crate::source::SliceSource;
 use crate::testutil::{MARKER, ZipBuilder, eocd, zip64_eocd, zip64_locator};
 
@@ -404,21 +404,84 @@ fn end_record_dedupe_is_not_quadratic() {
     for _ in 0..3_000 {
         file.extend_from_slice(&zip64_locator(z64));
     }
-    let t = Instant::now();
-    assert_eq!(check(&file, &ext), ExcludedCheck::Inert);
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    // Work, not wall time (audit R2-F3): at most two 56-byte record reads per
+    // locator besides the head, the tail and the two 4-byte reading probes.
+    let b = budget();
+    assert_eq!(run(file.clone(), &ext, &b), ExcludedCheck::Inert);
+    assert!(
+        b.bytes_read() <= 64 + len(&file) + 2 * 3_000 * 56 + 8,
+        "{}",
+        b.bytes_read()
+    );
 
     // A tail packed with classic records stops at the candidate cap.
     let (mut file, ext) = model(1);
     for _ in 0..2_900 {
         file.extend_from_slice(&eocd(0, 0, 0, b""));
     }
-    let t = Instant::now();
+    let b = budget();
     assert_eq!(
-        check(&file, &ext),
+        run(file, &ext, &b),
         ExcludedCheck::NotInert(NotInert::EndRecordCandidateCap)
     );
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    // Nothing is read beyond the head and the tail.
+    assert!(b.bytes_read() <= 64 + TAIL_LEN, "{}", b.bytes_read());
+}
+
+/// A `ModelZip` whose storage data (256 bytes) is excluded, with an optional
+/// uncounted central header after its own directory naming a local header
+/// written 64 bytes into that data, and the record fields given.
+fn own_with(extra: bool, entries: u64, cd_size_delta: u64) -> (Vec<u8>, Vec<(u64, u64)>, OwnDirectory) {
+    let l = ZipBuilder::new()
+        .stored("archive/data.pkl", PKL)
+        .stored("archive/data/0", &[0x3Cu8; 256])
+        .layout_at(0);
+    let (data, data_len) = *l.data.get(1).unwrap();
+    let hidden = ZipBuilder::new().stored("m.py", MAIN_PY).layout(data + 64, 0);
+    let mut file = l.locals.clone();
+    if extra {
+        put(&mut file, data + 64, &hidden.locals);
+    }
+    file.extend_from_slice(&l.headers);
+    if extra {
+        file.extend_from_slice(&hidden.headers);
+    }
+    let end_record = len(&file);
+    file.extend_from_slice(&eocd(entries, l.cd.1 + cd_size_delta, l.cd.0, b""));
+    let own = OwnDirectory {
+        end_record,
+        cd_start: l.cd.0,
+    };
+    (file, vec![(data, data_len)], own)
+}
+
+#[test]
+fn own_reading_is_held_to_its_count_and_size() {
+    // Audit R2-F1: the exempt directory still has to agree with its record.
+    // An uncounted header hidden after the own directory:
+    let (file, ext, own) = own_with(true, 2, 0);
+    assert_eq!(
+        check_with(&file, &ext, Some(own)),
+        ExcludedCheck::NotInert(NotInert::CentralDirectoryMismatch {
+            end_record: own.end_record
+        })
+    );
+    assert!(tail_not_inert(&check_with(&file, &ext, None)));
+    // A count below the headers, and a size above them:
+    for (entries, cd_size_delta) in [(1, 0), (3, 0), (2, 1)] {
+        let (file, ext, own) = own_with(false, entries, cd_size_delta);
+        assert_eq!(
+            check_with(&file, &ext, Some(own)),
+            ExcludedCheck::NotInert(NotInert::CentralDirectoryMismatch {
+                end_record: own.end_record
+            }),
+            "{entries} {cd_size_delta}"
+        );
+    }
+    // Control: matching count and size, storage data exempt.
+    let (file, ext, own) = own_with(false, 2, 0);
+    assert_eq!(check_with(&file, &ext, Some(own)), ExcludedCheck::Inert);
+    assert!(is_entry_in_excluded(&check_with(&file, &ext, None)));
 }
 
 #[test]
