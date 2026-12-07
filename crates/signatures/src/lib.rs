@@ -20,8 +20,9 @@ pub mod summary;
 pub mod yara;
 
 pub use clamav::{ClamavImportStats, import_cvd, import_cvd_bytes, import_hash_file};
-pub use database::{DbStats, SignatureDatabase};
+pub use database::{DbStats, HashImportCounts, SignatureDatabase};
 pub use embedded::{EMBEDDED_RULE_FILES, EmbeddedRuleFile};
+pub use hash::{FileDigests, HashEntry, HashKind, HashListParse, file_digests, parse_hash_list};
 pub use rule_walk::FileIdentity;
 pub use summary::{SummaryStatus, YaraSummary};
 pub use yara::{

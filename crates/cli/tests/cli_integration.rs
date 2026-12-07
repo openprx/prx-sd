@@ -161,6 +161,46 @@ fn import_valid_blocklist() {
         .stdout(predicate::str::contains("Imported"));
 }
 
+/// P007 batch 3: `sd import` routes each hash by its hex length and counts
+/// the lines it rejects; a file listed by its MD5 alone is then detected.
+#[test]
+fn import_routes_md5_and_sha1_and_counts_rejected_lines() {
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path().to_str().unwrap();
+    let md5_sample = b"synthetic_cli_md5_listed_sample";
+    let sha1_sample = b"synthetic_cli_sha1_listed_sample";
+    let blocklist = data_dir.path().join("routed.txt");
+    fs::write(
+        &blocklist,
+        format!(
+            "{} Test.Cli.Md5\n{} Test.Cli.Sha1\n{} Test.Cli.Rejected\n",
+            prx_sd_signatures::hash::md5_hex(md5_sample),
+            prx_sd_signatures::hash::sha1_hex(sha1_sample),
+            "a".repeat(48),
+        ),
+    )
+    .unwrap();
+
+    sd_cmd()
+        .args(["--data-dir", dd, "import", blocklist.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Imported 2 hash entries"))
+        .stdout(predicate::str::contains("SHA-256: 0, SHA-1: 1, MD5: 1"))
+        .stderr(predicate::str::contains("skipped 1 line(s)"));
+
+    for (sample, name) in [(&md5_sample[..], "Test.Cli.Md5"), (&sha1_sample[..], "Test.Cli.Sha1")] {
+        let file = data_dir.path().join(format!("{name}.bin"));
+        fs::write(&file, sample).unwrap();
+        sd_cmd()
+            .args(["--data-dir", dd, "scan", file.to_str().unwrap()])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("MALICIOUS"))
+            .stdout(predicate::str::contains(name));
+    }
+}
+
 #[test]
 fn import_nonexistent_file_fails() {
     let data_dir = setup_data_dir();

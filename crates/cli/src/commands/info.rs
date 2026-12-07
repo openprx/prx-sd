@@ -252,6 +252,7 @@ fn info_json(data_dir: &Path, work: Option<&Path>, yara: Option<&YaraRulesInfo>)
         Some(Ok(stats)) => serde_json::json!({
             "version": stats.version,
             "sha256_count": stats.hash_count,
+            "sha1_count": stats.sha1_count,
             "md5_count": stats.md5_count,
             "last_update": stats.last_update.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0)),
         }),
@@ -334,6 +335,7 @@ pub fn run(data_dir: &Path, json: bool, refresh_counts: bool) -> Result<()> {
         Some(Ok(stats)) => {
             println!("  {:<22} {}", "Signature DB version:".bold(), stats.version);
             println!("  {:<22} {}", "SHA-256 hash count:".bold(), stats.hash_count);
+            println!("  {:<22} {}", "SHA-1 hash count:".bold(), stats.sha1_count);
             println!("  {:<22} {}", "MD5 hash count:".bold(), stats.md5_count);
             if let Some(ts) = stats.last_update {
                 let dt = chrono::DateTime::from_timestamp(ts, 0)

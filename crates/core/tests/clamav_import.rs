@@ -39,7 +39,41 @@
 use std::fs;
 
 use prx_sd_core::{DetectionType, ScanConfig, ScanEngine, ThreatLevel};
-use prx_sd_signatures::{SignatureDatabase, import_cvd_bytes};
+use prx_sd_signatures::{SignatureDatabase, import_cvd_bytes, import_hash_file};
+
+/// The EICAR test string (inert).
+const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/clamav");
+
+/// Import one standalone `.hdb`/`.hsb` file into a fresh data directory,
+/// then scan a file holding `content` with the full engine.
+async fn import_hash_file_and_scan(
+    hash_file: &std::path::Path,
+    content: &[u8],
+) -> (prx_sd_signatures::ClamavImportStats, prx_sd_core::ScanResult) {
+    let tmp = tempfile::tempdir().unwrap();
+    let sigs_dir = tmp.path().join("signatures");
+    let yara_dir = tmp.path().join("yara");
+    let quarantine_dir = tmp.path().join("quarantine");
+    fs::create_dir_all(&yara_dir).unwrap();
+    fs::create_dir_all(&quarantine_dir).unwrap();
+
+    let db = SignatureDatabase::open(&sigs_dir).expect("open db");
+    let stats = import_hash_file(hash_file, &db).expect("import hash file");
+    drop(db);
+
+    let config = ScanConfig::new()
+        .with_signatures_dir(&sigs_dir)
+        .with_yara_rules_dir(&yara_dir)
+        .with_quarantine_dir(&quarantine_dir)
+        .with_scan_threads(1);
+    let engine = ScanEngine::new(config).expect("create engine");
+    let path = tmp.path().join("sample.bin");
+    fs::write(&path, content).unwrap();
+    let result = engine.scan_file(&path).await.expect("scan");
+    (stats, result)
+}
 
 /// Build a minimal CVD byte blob with a single `.hdb` (MD5) entry.
 ///
@@ -225,4 +259,44 @@ fn import_cvd_with_hsb_sha256_entries() {
     // Verify SHA-256 lookup.
     let result = db.hash_lookup(sample).unwrap();
     assert_eq!(result, Some("ClamAV.SHA256.Test".to_string()));
+}
+
+#[tokio::test]
+async fn clamav_hdb_entry_detects_file() {
+    let fixture = std::path::Path::new(FIXTURES).join("eicar.hdb");
+    let (stats, result) = import_hash_file_and_scan(&fixture, EICAR).await;
+    assert_eq!((stats.md5_imported, stats.parse_errors), (1, 0));
+    assert_eq!(result.threat_level, ThreatLevel::Malicious);
+    // The hash layer answers before YARA: the name is the `.hdb` entry's.
+    assert_eq!(result.detection_type, Some(DetectionType::Hash));
+    assert_eq!(result.threat_name.as_deref(), Some("Test.Eicar.Hdb"));
+}
+
+#[tokio::test]
+async fn clamav_hsb_sha1_entry_detects_file() {
+    let fixture = std::path::Path::new(FIXTURES).join("eicar.hsb");
+    let (stats, result) = import_hash_file_and_scan(&fixture, EICAR).await;
+    assert_eq!((stats.sha1_imported, stats.parse_errors), (1, 0));
+    assert_eq!(result.threat_level, ThreatLevel::Malicious);
+    assert_eq!(result.detection_type, Some(DetectionType::Hash));
+    assert_eq!(result.threat_name.as_deref(), Some("Test.Eicar.Hsb.Sha1"));
+}
+
+#[tokio::test]
+async fn clamav_hdb_size_field_is_checked() {
+    let sample = b"__synthetic_clamav_sized_sample__";
+    let md5_hex = prx_sd_signatures::hash::md5_hex(sample);
+    let dir = tempfile::tempdir().unwrap();
+
+    let right = dir.path().join("right.hdb");
+    fs::write(&right, format!("{md5_hex}:{}:Test.Sized.Right\n", sample.len())).unwrap();
+    let (_, result) = import_hash_file_and_scan(&right, sample).await;
+    assert_eq!(result.threat_name.as_deref(), Some("Test.Sized.Right"));
+
+    let wrong = dir.path().join("wrong.hdb");
+    fs::write(&wrong, format!("{md5_hex}:{}:Test.Sized.Wrong\n", sample.len() + 1)).unwrap();
+    let (stats, result) = import_hash_file_and_scan(&wrong, sample).await;
+    assert_eq!(stats.md5_imported, 1);
+    assert_eq!(result.threat_level, ThreatLevel::Clean);
+    assert_eq!(result.detection_type, None);
 }

@@ -569,7 +569,10 @@ impl ScanEngine {
         let mut sub_results: Vec<ScanResult> = Vec::with_capacity(3);
 
         // -- 1. Hash lookup (fast path) -------------------------------------------
-        if let Some(threat_name) = self.signatures.hash_lookup(data)? {
+        // MD5, SHA-1 and SHA-256 in one pass, looked up SHA-256 first.
+        let digests = prx_sd_signatures::file_digests(data);
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if let Some(threat_name) = self.signatures.lookup_digests(&digests, size)? {
             debug!(path = %path.display(), threat = %threat_name, "hash match");
             let detection = Detection::new(
                 DetectionType::Hash,

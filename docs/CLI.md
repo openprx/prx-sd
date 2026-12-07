@@ -422,7 +422,7 @@ Import hash signatures from a blocklist file.
 sd import /path/to/blocklist.txt
 ```
 
-File format: one entry per line as `hex_hash malware_name`. Lines starting with `#` are comments.
+File format: one entry per line as `hex_hash malware_name` (the separator may also be a tab or a comma; a bare `hex_hash` is named `malware`). Lines starting with `#` are comments. Each hash goes into the table of its length: 32 hex digits are MD5, 40 are SHA-1, 64 are SHA-256. Any other line (not hex, or another length) is rejected; the command prints how many lines it skipped. `sd update` imports the `hashes/` tree of the signature download with the same rules. A scan computes all three digests of each file and checks SHA-256 first, then SHA-1, then MD5.
 
 ```
 # Example blocklist
@@ -441,7 +441,7 @@ sd import-clamav main.cvd daily.cvd
 sd import-clamav custom.hdb custom.hsb
 ```
 
-Supported formats: `.cvd`, `.cld`, `.hdb`, `.hsb`.
+Supported formats: `.cvd`, `.cld`, `.hdb`, `.hsb`. `.hdb` entries are MD5; `.hsb` entries are SHA-1 or SHA-256, by hash length. An MD5 or SHA-1 entry with a numeric size field matches only a file of exactly that size; `*` matches any size. SHA-256 entries match by hash alone. Entries of a hash length the file type does not allow are skipped and counted as parse errors.
 
 As with `sd import`, an [untrusted data directory](#untrusted-data-directory) is refused (exit code 2).
 
@@ -475,7 +475,7 @@ Shows: version, hash signature count, the YARA rule counts, the YARA severity ca
 
 **YARA counts.** `sd info` does not compile the rules. It shows the counts of the last engine build, which every scan, `sd scan-usb`, `sd monitor`, `sd daemon`, `sd scan-memory`, `sd update`, `sd info --refresh` and the scan engine of SDK clients (the TUI) write to `<data-dir>/yara-summary.json`: compiled rules and files (and how many are built in), the files that failed with their first error line (the first five; `--json` has the first twenty), superseded and legacy copies, skipped index files, links and untrusted directories. The counts are **advisory**: the file lies in your data directory, so anything running as you could change it, and nothing but this display depends on it. When rule files or the `sd` version changed since, the time line reads `as of <time>; rule files changed since`; before any engine build it reads `not yet counted; run `sd info --refresh` or any scan`. Only a process for which the data directory is trusted and that owns it writes the file. With an [untrusted data directory](#untrusted-data-directory) the counts are those of the built-in rules and the line `Rules from untrusted data directory not loaded` follows.
 
-**`--json`** prints one object with `version`, `data_dir`, `signature_db` (`version`, `sha256_count`, `md5_count`, `last_update`, or `null`), `signatures_commit`, `yara_rule_files` (rule files on disk under `yara/`), `yara` (the counts: `compiled_rules`, `compiled_files`, `embedded_files`, `failed_count`, `failed_files` with `path` and `error`, `superseded_files`, `legacy_files_ignored`, `legacy_files_modified`, `index_files_skipped`, `symlinks_skipped`, `untrusted_dirs_skipped`, `untrusted_data_dir`, `counted_at`, `stale`; `null` when not yet counted), `yara_severity_holds` (the shipped level holds on downloaded copies of built-in files, with `file`, `severity` and `reason`), `quarantine` (`count`, `total_size`, or `null`) and `platform` (`os`, `arch`). Strings from rule files are shown with control characters replaced.
+**`--json`** prints one object with `version`, `data_dir`, `signature_db` (`version`, `sha256_count`, `sha1_count`, `md5_count`, `last_update`, or `null`), `signatures_commit`, `yara_rule_files` (rule files on disk under `yara/`), `yara` (the counts: `compiled_rules`, `compiled_files`, `embedded_files`, `failed_count`, `failed_files` with `path` and `error`, `superseded_files`, `legacy_files_ignored`, `legacy_files_modified`, `index_files_skipped`, `symlinks_skipped`, `untrusted_dirs_skipped`, `untrusted_data_dir`, `counted_at`, `stale`; `null` when not yet counted), `yara_severity_holds` (the shipped level holds on downloaded copies of built-in files, with `file`, `severity` and `reason`), `quarantine` (`count`, `total_size`, or `null`) and `platform` (`os`, `arch`). Strings from rule files are shown with control characters replaced.
 
 ---
 

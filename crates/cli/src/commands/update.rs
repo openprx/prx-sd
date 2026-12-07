@@ -331,6 +331,7 @@ fn import_hash_directory(hashes_dir: &Path, data_dir: &Path) -> Result<()> {
     let db = prx_sd_signatures::SignatureDatabase::open(&sig_dir).context("failed to open signature database")?;
 
     let mut total_imported: usize = 0;
+    let mut total_rejected: usize = 0;
 
     for entry in walkdir::WalkDir::new(hashes_dir)
         .into_iter()
@@ -348,28 +349,13 @@ fn import_hash_directory(hashes_dir: &Path, data_dir: &Path) -> Result<()> {
             continue;
         };
 
-        let mut entries: Vec<(Vec<u8>, String)> = Vec::new();
-
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-
-            // Support formats: "hex_hash name" or bare "hex_hash"
-            let (hex_hash, name) = line
-                .split_once([' ', '\t', ','])
-                .map_or((line, "malware"), |(h, n)| (h.trim(), n.trim()));
-
-            let name = if name.is_empty() { "malware" } else { name };
-
-            if let Ok(hash_bytes) = decode_hex(hex_hash) {
-                entries.push((hash_bytes, name.to_string()));
-            }
-        }
-
-        if !entries.is_empty() {
-            let count = db.import_hashes(&entries).unwrap_or(0);
+        // Routed by hex length (32 MD5, 40 SHA-1, 64 SHA-256), as `sd import`.
+        let parsed = prx_sd_signatures::parse_hash_list(&content);
+        total_rejected += parsed.rejected;
+        if !parsed.entries.is_empty() {
+            let count = db
+                .import_entries(&parsed.entries)
+                .map_or(0, prx_sd_signatures::HashImportCounts::total);
             total_imported += count;
         }
     }
@@ -377,22 +363,14 @@ fn import_hash_directory(hashes_dir: &Path, data_dir: &Path) -> Result<()> {
     if total_imported > 0 {
         println!("  {} {total_imported} hash entries imported", "OK".green());
     }
+    if total_rejected > 0 {
+        eprintln!(
+            "  {} {total_rejected} hash lines rejected (not 32, 40 or 64 hex digits)",
+            "warning:".yellow()
+        );
+    }
 
     Ok(())
-}
-
-/// Decode a hex string to bytes.
-fn decode_hex(s: &str) -> Result<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        anyhow::bail!("odd length hex string");
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| {
-            let pair = s.get(i..i + 2).context("index out of bounds")?;
-            u8::from_str_radix(pair, 16).context("invalid hex digit")
-        })
-        .collect()
 }
 
 // ── Legacy update-server protocol ──────────────────────────────────────────
