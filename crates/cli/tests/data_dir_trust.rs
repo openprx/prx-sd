@@ -8,11 +8,15 @@
 //! Inert data only, in temporary directories.
 
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use assert_cmd::Command;
 
@@ -20,11 +24,36 @@ const REFUSAL_TAIL: &str = "writes nothing into it. Run as its owner, or pass --
 const NOTICE: &str = "is not trusted for this user (it is writable by group or others); shown read-only, nothing \
                       in it is used or changed";
 
+/// A temporary directory for a data directory fixture. Run as root, it is
+/// placed where the data directory rule holds for root (every directory
+/// above it owned by root and not writable by group or others, or sticky):
+/// the system temporary directory when it qualifies, otherwise `HOME` or the
+/// directory of the test binary (the pattern of `crates/sdk/tests`).
+fn root_safe_tempdir() -> tempfile::TempDir {
+    if prx_sd_safefs::fsat::effective_uid() != 0 {
+        return tempfile::tempdir().unwrap();
+    }
+    let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let candidates = [
+        Some(std::env::temp_dir()),
+        std::env::var_os("HOME").map(PathBuf::from),
+        Some(exe_dir),
+    ];
+    let base = candidates
+        .into_iter()
+        .flatten()
+        .find(|dir| prx_sd_core::DataDirTrust::assess(dir).is_trusted())
+        .unwrap_or_else(|| {
+            panic!("run as root, the test needs TMPDIR, HOME or the target directory on a path only root can change")
+        });
+    tempfile::tempdir_in(base).unwrap()
+}
+
 /// A data directory with a signature database, a quarantine vault holding
 /// one entry, `config.json` and a remediation policy. Returns the directory
 /// and the entry's ID.
 fn populated_data_dir() -> (tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = root_safe_tempdir();
     let dd = dir.path();
     fs::create_dir_all(dd.join("signatures")).unwrap();
     fs::create_dir_all(dd.join("yara")).unwrap();
@@ -308,6 +337,8 @@ fn writing_commands_write_into_the_judged_directory_when_the_link_moves() {
             vec!["policy", "set", "kill_processes", "false"],
             "remediation_policy.json",
         ),
+        (vec!["webhook", "add", "n", "http://127.0.0.1:9/"], "webhooks.json"),
+        (vec!["email-alert", "configure"], "email_config.json"),
     ] {
         let a = tempfile::tempdir_in(base.path()).unwrap();
         let b = tempfile::tempdir_in(base.path()).unwrap();
@@ -317,4 +348,427 @@ fn writing_commands_write_into_the_judged_directory_when_the_link_moves() {
         assert!(a.path().join(written).exists(), "{args:?}: {:?}", tree(a.path()));
         assert_eq!(tree(b.path()), untouched, "{args:?} wrote through the moved link");
     }
+}
+
+// ── Alerting and adblock (P008 batch 2b-F2, audit FU-2) ─────────────────────
+
+/// A local HTTP server that answers every request with `200 OK` and `body`,
+/// and counts the connections it accepted. It stands for every endpoint a
+/// planted file could name: a webhook, an SMTP server, a filter list URL.
+struct Server {
+    port: u16,
+    hits: Arc<AtomicUsize>,
+}
+
+impl Server {
+    fn start(body: &'static str) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                counted.fetch_add(1, Ordering::SeqCst);
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { port, hits }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}/{path}", self.port)
+    }
+
+    /// Connections accepted so far, after a moment for a pending one.
+    fn hits(&self) -> usize {
+        std::thread::sleep(Duration::from_millis(300));
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+/// The list the server hands out, which blocks `ads.example.com`.
+const LIST: &str = "||ads.example.com^\n";
+
+/// [`populated_data_dir`] with `webhooks.json`, `email_config.json` and an
+/// adblock configuration whose one list is not cached yet, each naming
+/// `server`, and a block log entry. Names and log text carry a terminal
+/// control.
+fn alerting_data_dir(server: &Server) -> tempfile::TempDir {
+    let (dir, _) = populated_data_dir();
+    let dd = dir.path();
+    let webhooks = serde_json::json!({"webhooks": [{
+        "name": "planted\u{1b}[31m", "url": server.url("hook"), "format": "Generic", "enabled": true
+    }]});
+    fs::write(dd.join("webhooks.json"), webhooks.to_string()).unwrap();
+    let email = serde_json::json!({
+        "smtp_host": "127.0.0.1", "smtp_port": server.port, "username": "", "password": "",
+        "from": "sender@example.com", "to": ["recipient@example.com"], "use_tls": false, "enabled": true
+    });
+    fs::write(dd.join("email_config.json"), email.to_string()).unwrap();
+    fs::create_dir(dd.join("adblock")).unwrap();
+    let adblock = serde_json::json!({
+        "sources": [{"name": "Local", "url": server.url("list.txt"), "category": "Ads", "enabled": true}],
+        "sync_interval_secs": 999_999,
+        "enabled": true
+    });
+    fs::write(dd.join("adblock/adblock_config.json"), adblock.to_string()).unwrap();
+    let record = serde_json::json!({
+        "timestamp": "2026-12-07T10:00:00+00:00", "domain": "logged\u{1b}[2J.example.com", "url": "https://x/",
+        "category": "Ads", "source": "manual_check", "action": "blocked"
+    });
+    fs::write(dd.join("adblock/blocked_log.jsonl"), format!("{record}\n")).unwrap();
+    dir
+}
+
+/// `sd --data-dir <dd>` as [`sd_in`], with no proxy between it and the
+/// local server.
+fn sd_net(dd: &Path, home: &Path) -> Command {
+    let mut cmd = sd_in(dd, home);
+    for var in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.timeout(Duration::from_secs(120));
+    cmd
+}
+
+/// The commands that write into the data directory or act on what it holds
+/// refuse an untrusted one with exit status 2 before anything is read,
+/// written or sent: nothing reaches the endpoints its files name.
+#[test]
+fn alert_and_adblock_commands_refuse_an_untrusted_data_dir_and_use_nothing_in_it() {
+    let server = Server::start(LIST);
+    let dir = alerting_data_dir(&server);
+    let dd = dir.path();
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let before = tree(dd);
+    let other = server.url("other.txt");
+    let writes = "writes nothing into it";
+    let webhook = "sends nothing to the endpoints its webhooks.json names";
+    let email = "sends nothing to the server its email_config.json names";
+    let cases: Vec<(Vec<&str>, &str, &str)> = vec![
+        (vec!["webhook", "add", "new", &other], "sd webhook add", writes),
+        (vec!["webhook", "remove", "planted"], "sd webhook remove", writes),
+        (vec!["webhook", "test"], "sd webhook test", webhook),
+        (vec!["email-alert", "configure"], "sd email-alert configure", writes),
+        (vec!["email-alert", "test"], "sd email-alert test", email),
+        (
+            vec!["email-alert", "send", "T", "high", "/x"],
+            "sd email-alert send",
+            email,
+        ),
+        (vec!["adblock", "enable"], "sd adblock enable", writes),
+        (vec!["adblock", "disable"], "sd adblock disable", writes),
+        (vec!["adblock", "sync"], "sd adblock sync", writes),
+        (vec!["adblock", "check", "ads.example.com"], "sd adblock check", writes),
+        (vec!["adblock", "add", "new", &other], "sd adblock add", writes),
+        (vec!["adblock", "remove", "Local"], "sd adblock remove", writes),
+        (
+            vec!["dns-proxy", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:9"],
+            "sd dns-proxy",
+            "loads no filter list from it and writes nothing into it",
+        ),
+    ];
+    for (args, command, consequence) in cases {
+        let output = sd_net(dd, home.path()).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "is not trusted for this user (it is writable by group or others); {command} {consequence}. Run as \
+                 its owner, or pass --data-dir with a directory owned by you"
+            )),
+            "{args:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{args:?}: nothing ran: {output:?}");
+        assert_eq!(tree(dd), before, "{args:?} changed the data directory");
+    }
+    assert_eq!(server.hits(), 0, "an endpoint named by a planted file was contacted");
+}
+
+/// The listings show an untrusted data directory read-only after the
+/// notice, escape its text, and load, download and write nothing.
+#[test]
+fn alert_and_adblock_listings_of_an_untrusted_data_dir_say_so_and_use_nothing() {
+    let server = Server::start(LIST);
+    let dir = alerting_data_dir(&server);
+    let dd = dir.path();
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let before = tree(dd);
+    for (args, shown) in [
+        (&["webhook", "list"][..], &["planted\\x1b[31m", "/hook"][..]),
+        (
+            &["adblock", "stats"][..],
+            &["not loaded", "Local (http://127.0.0.1:"][..],
+        ),
+        (&["adblock", "log"][..], &["logged\\x1b[2J.example.com"][..]),
+    ] {
+        let output = sd_net(dd, home.path()).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(NOTICE), "{args:?}: {stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for text in shown {
+            assert!(stdout.contains(text), "{args:?}: {text} in {stdout}");
+        }
+        assert!(!stdout.contains('\u{1b}'), "{args:?}: unescaped control: {stdout:?}");
+        assert_eq!(tree(dd), before, "{args:?} changed the data directory");
+    }
+    assert_eq!(server.hits(), 0, "adblock stats downloaded a planted list");
+}
+
+/// An untrusted data directory's alert and adblock files are not read
+/// through a link another user could have put there.
+#[test]
+fn untrusted_alert_and_adblock_files_are_not_read_through_links() {
+    let server = Server::start(LIST);
+    let dir = alerting_data_dir(&server);
+    let dd = dir.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let secret_hooks = serde_json::json!({"webhooks": [{
+        "name": "secret_marker_9a1f", "url": "http://127.0.0.1:9/", "format": "Generic", "enabled": true
+    }]});
+    fs::write(elsewhere.path().join("webhooks.json"), secret_hooks.to_string()).unwrap();
+    fs::write(
+        elsewhere.path().join("blocked_log.jsonl"),
+        "{\"domain\": \"secret_marker_9a1f\"}\n",
+    )
+    .unwrap();
+    fs::remove_file(dd.join("webhooks.json")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("webhooks.json"), dd.join("webhooks.json")).unwrap();
+    fs::remove_dir_all(dd.join("adblock")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), dd.join("adblock")).unwrap();
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for args in [&["webhook", "list"][..], &["adblock", "log"][..]] {
+        let output = sd_net(dd, home.path()).args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("secret_marker_9a1f"), "{args:?}: {stdout}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(NOTICE),
+            "{args:?}: {output:?}"
+        );
+    }
+}
+
+/// On a trusted data directory, named through a link, the same commands
+/// work as before, in the directory the decision judged.
+///
+/// The adblock list is cached first: `adblock add`, `sync`, and a `stats`
+/// or `check` that must download, run the blocking HTTP client inside the
+/// CLI's async runtime and panic, on `next` as here, so they are not run.
+#[test]
+fn alert_and_adblock_commands_use_a_trusted_data_dir() {
+    let server = Server::start(LIST);
+    let dir = alerting_data_dir(&server);
+    let real = dir.path();
+    fs::create_dir(real.join("adblock/lists")).unwrap();
+    fs::write(real.join("adblock/lists/Local.txt"), LIST).unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("dd");
+    std::os::unix::fs::symlink(real, &link).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = sd_net(&link, home.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("not trusted"), "{args:?}: {stderr}");
+        assert_ne!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        output
+    };
+    let ok = |args: &[&str], shown: &str| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(shown), "{args:?}: {shown} in {stdout}");
+    };
+    let hooks = |dd: &Path| {
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dd.join("webhooks.json")).unwrap()).unwrap();
+        doc["webhooks"].as_array().unwrap().len()
+    };
+
+    ok(&["webhook", "list"], "planted\\x1b[31m");
+    let other = server.url("other");
+    ok(&["webhook", "add", "second", &other], "Added webhook 'second'.");
+    assert_eq!(hooks(real), 2);
+    ok(&["webhook", "remove", "second"], "Removed webhook 'second'.");
+    assert_eq!(hooks(real), 1);
+    let hits = server.hits();
+    ok(&["webhook", "test"], "Test alert sent successfully.");
+    assert!(server.hits() > hits, "the test alert reached the endpoint");
+
+    ok(&["email-alert", "configure"], "already exists");
+    let hits = server.hits();
+    // The local server is no SMTP server: the send fails after connecting.
+    run(&["email-alert", "test"]);
+    assert!(server.hits() > hits, "email-alert test contacted the server");
+
+    ok(&["adblock", "stats"], "Lists loaded:  1");
+    assert!(
+        real.join("adblock/last_sync").is_file(),
+        "written in the judged directory"
+    );
+    ok(&["adblock", "check", "ads.example.com"], "BLOCKED");
+    ok(&["adblock", "log"], "ads.example.com");
+    assert_eq!(
+        fs::read_to_string(real.join("adblock/blocked_log.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "check appended to the log"
+    );
+    ok(&["adblock", "remove", "Local"], "Removed 'Local'");
+    // `enable` and `disable` edit the hosts file: past the trust decision, a
+    // user without write access to it fails there (never run as root here).
+    if prx_sd_safefs::fsat::effective_uid() != 0 {
+        for args in [&["adblock", "enable"][..], &["adblock", "disable"][..]] {
+            let output = run(args);
+            assert!(!output.status.success(), "{args:?} wrote the hosts file: {output:?}");
+        }
+    }
+
+    // dns-proxy starts (it serves until stopped).
+    let scratch = tempfile::tempdir().unwrap();
+    let log = scratch.path().join("dns.log");
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("sd"))
+        .env("HOME", home.path())
+        .arg("--data-dir")
+        .arg(&link)
+        .args([
+            "dns-proxy",
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "127.0.0.1:9",
+            "--log-path",
+        ])
+        .arg(&log)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut byte = [0u8; 1];
+    while !first.ends_with('\n') && stdout.read(&mut byte).unwrap() == 1 {
+        first.push(char::from(byte[0]));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(first.contains("Starting DNS proxy"), "{first:?}");
+}
+
+// ── Bounded listing of an untrusted vault (audit FU-6) ──────────────────────
+
+/// Copy the metadata record of the vault's one entry `count` times under
+/// new IDs, and write one valid record padded past 64 KiB.
+fn plant_records(dd: &Path, id: &str, count: usize) {
+    let meta = dd.join("quarantine/meta");
+    let record = fs::read_to_string(meta.join(format!("{id}.json"))).unwrap();
+    let name = |n: usize| format!("{n:08x}-0000-4000-8000-00000000f006.json");
+    for n in 0..count {
+        fs::write(meta.join(name(n)), &record).unwrap();
+    }
+    let padded = format!("{}{record}", " ".repeat(65 * 1024));
+    fs::write(meta.join(name(count)), padded).unwrap();
+}
+
+#[test]
+fn listing_an_untrusted_vault_is_bounded_and_says_so() {
+    let (dir, id) = populated_data_dir();
+    let dd = dir.path();
+    let home = tempfile::tempdir().unwrap();
+    // 1 + 1 000 records of normal size, and one of 65 KiB.
+    plant_records(dd, &id, 1000);
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let before = tree(dd);
+    for args in [&["quarantine", "list"][..], &["quarantine", "stats"][..]] {
+        let output = sd_in(dd, home.path()).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(NOTICE), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(
+                "note: the vault of the untrusted data directory is shown in part: reading stopped at 1000 entries \
+                 or 10000 names per directory, so more entries exist than are shown"
+            ),
+            "{args:?}: {stderr}"
+        );
+        // 1 000 records were read; the padded one is skipped when it was
+        // among them.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let shown = stdout
+            .lines()
+            .find_map(|l| {
+                l.strip_suffix(" quarantined file(s)")
+                    .or_else(|| l.trim().strip_prefix("Total files:"))
+            })
+            .map(|n| n.trim().parse::<usize>().unwrap());
+        assert!(shown.is_some_and(|n| (999..=1000).contains(&n)), "{args:?}: {stdout}");
+        assert_eq!(tree(dd), before, "{args:?} changed the data directory");
+    }
+    // The same vault, trusted: read whole, no note.
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = sd_in(dd, home.path()).args(["quarantine", "list"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1002 quarantined file(s)"),
+        "{output:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("shown in part"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn an_oversized_record_of_an_untrusted_vault_is_skipped_and_counted() {
+    let (dir, id) = populated_data_dir();
+    let dd = dir.path();
+    let home = tempfile::tempdir().unwrap();
+    plant_records(dd, &id, 0);
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let output = sd_in(dd, home.path()).args(["quarantine", "list"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 quarantined file(s)"),
+        "{output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "note: the vault of the untrusted data directory is shown in part: 1 record(s) skipped (unreadable, \
+             larger than 64 KiB, or not valid)"
+        ),
+        "{stderr}"
+    );
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = sd_in(dd, home.path()).args(["quarantine", "list"]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("2 quarantined file(s)"),
+        "{output:?}"
+    );
 }

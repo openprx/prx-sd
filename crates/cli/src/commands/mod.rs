@@ -302,26 +302,39 @@ fn untrusted_reason(trust: &DataDirTrust) -> &'static str {
         .map_or("it cannot be opened", prx_sd_core::UntrustedReason::describe)
 }
 
-/// The directory a command that writes into the data directory (`command`,
-/// for example `import`) writes into: the judged directory of a trusted
-/// data directory; otherwise the refusal, and nothing may be written (P008
-/// batch 2b-F, audit R2-2).
-pub fn writable_data_dir<'a>(trust: &'a DataDirTrust, command: &str) -> Result<&'a Path, String> {
+/// What a writing command refused on an untrusted data directory does not
+/// do, as its refusal says it.
+pub const WRITES_NOTHING: &str = "writes nothing into it";
+
+/// The directory a command that writes into the data directory or acts on
+/// what it holds (`command`, for example `import` or `webhook test`) uses:
+/// the judged directory of a trusted data directory; otherwise the refusal,
+/// which says what the command does not do (`consequence`, for example
+/// [`WRITES_NOTHING`]), and nothing in the directory may be written or used
+/// (P008 batch 2b-F, audit R2-2; batch 2b-F2, audit FU-2).
+pub fn trusted_data_dir<'a>(trust: &'a DataDirTrust, command: &str, consequence: &str) -> Result<&'a Path, String> {
     trust.trusted_dir().ok_or_else(|| {
         format!(
-            "Data directory {} is not trusted for this user ({}); sd {command} writes nothing into it. Run as its \
-             owner, or pass --data-dir with a directory owned by you",
+            "Data directory {} is not trusted for this user ({}); sd {command} {consequence}. Run as its owner, or \
+             pass --data-dir with a directory owned by you",
             shown_data_dir(trust),
             untrusted_reason(trust)
         )
     })
 }
 
-/// [`writable_data_dir`], or the refusal on standard error and exit status
-/// 2 before anything is read or written, as the other refusals of an
-/// untrusted data directory (design 5.5).
+/// [`trusted_data_dir`] for a command that writes into the data directory,
+/// or the refusal on standard error and exit status 2 before anything is
+/// read or written, as the other refusals of an untrusted data directory
+/// (design 5.5).
 pub fn require_writable_data_dir<'a>(trust: &'a DataDirTrust, command: &str) -> &'a Path {
-    match writable_data_dir(trust, command) {
+    require_trusted_data_dir(trust, command, WRITES_NOTHING)
+}
+
+/// [`trusted_data_dir`], or the refusal on standard error and exit status 2
+/// before anything is read, written or sent.
+pub fn require_trusted_data_dir<'a>(trust: &'a DataDirTrust, command: &str, consequence: &str) -> &'a Path {
+    match trusted_data_dir(trust, command, consequence) {
         Ok(dir) => {
             // Test builds only: lets a test move the data directory link
             // after this decision (audit FU-3).
@@ -368,14 +381,16 @@ pub fn readable_data_dir(trust: &DataDirTrust) -> anyhow::Result<&Path> {
 const UNTRUSTED_READ_CAP: u64 = 4 * 1024 * 1024;
 
 /// The text of `name` in the data directory `trust` judged, for a command
-/// that shows or edits it; `None` when it does not exist.
+/// that shows or edits it; `None` when it does not exist. `name` is a file
+/// of the data directory or of one of its subdirectories, with `/` between
+/// the components (for example `adblock/blocked_log.jsonl`).
 ///
 /// A trusted directory is read by path, as the scan commands read
 /// `config.json`. A directory that is not trusted can be changed by another
-/// user while it is read, so on Unix it is walked with descriptors (no link
-/// is followed in a directory another user can change), `name` is opened
-/// without following a link and without blocking, and only a regular file
-/// of at most 4 MiB is read.
+/// user while it is read, so on Unix it is walked with descriptors down to
+/// the directory holding the file (no link is followed in a directory
+/// another user can change), the file is opened without following a link
+/// and without blocking, and only a regular file of at most 4 MiB is read.
 pub fn read_data_dir_file(trust: &DataDirTrust, name: &str) -> std::io::Result<Option<String>> {
     let not_found = |r: std::io::Result<String>| match r {
         Ok(text) => Ok(Some(text)),
@@ -391,7 +406,13 @@ pub fn read_data_dir_file(trust: &DataDirTrust, name: &str) -> std::io::Result<O
     if trust.is_trusted() {
         return not_found(std::fs::read_to_string(work.join(name)));
     }
-    not_found(read_untrusted(work, std::ffi::OsStr::new(name)))
+    let (subdir, file) = name.rsplit_once('/').unwrap_or(("", name));
+    let dir = if subdir.is_empty() {
+        work.to_path_buf()
+    } else {
+        work.join(subdir)
+    };
+    not_found(read_untrusted(&dir, std::ffi::OsStr::new(file)))
 }
 
 /// Read `name` in `dir`, a directory another user can change (see
@@ -694,10 +715,13 @@ mod tests {
     fn writes_only_into_a_trusted_judged_directory() {
         let dir = tempfile::tempdir().unwrap();
         let trust = DataDirTrust::assess(dir.path());
-        assert_eq!(writable_data_dir(&trust, "import"), Ok(trust.work_dir().unwrap()));
+        assert_eq!(
+            trusted_data_dir(&trust, "import", WRITES_NOTHING),
+            Ok(trust.work_dir().unwrap())
+        );
         assert_eq!(untrusted_listing_notice(&trust), None);
         let missing = DataDirTrust::assess(&dir.path().join("absent\u{1b}[2J"));
-        let refusal = writable_data_dir(&missing, "config set").unwrap_err();
+        let refusal = trusted_data_dir(&missing, "config set", WRITES_NOTHING).unwrap_err();
         assert!(
             refusal.ends_with(
                 "is not trusted for this user (it cannot be opened); sd config set writes nothing into it. Run as \
@@ -735,12 +759,51 @@ mod tests {
         assert!(link.to_string().contains("symbolic link"), "{link}");
         let big = read_data_dir_file(&trust, "big.json").unwrap_err();
         assert!(big.to_string().contains("larger than 4 MiB"), "{big}");
+        // A file in a subdirectory: the subdirectory is walked without
+        // following a link too.
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/plain.json"), "[]").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
+        assert_eq!(
+            read_data_dir_file(&trust, "sub/plain.json").unwrap().as_deref(),
+            Some("[]")
+        );
+        assert_eq!(read_data_dir_file(&trust, "sub/absent.json").unwrap(), None);
+        assert_eq!(read_data_dir_file(&trust, "absent/plain.json").unwrap(), None);
+        assert!(
+            read_data_dir_file(&trust, "linked/secret").is_err(),
+            "linked subdirectory"
+        );
         // A trusted directory is read by path, as the scan commands read it.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let trust = DataDirTrust::assess(dir.path());
         assert_eq!(
             read_data_dir_file(&trust, "link.json").unwrap().as_deref(),
             Some("secret")
+        );
+        assert_eq!(
+            read_data_dir_file(&trust, "linked/secret").unwrap().as_deref(),
+            Some("secret")
+        );
+    }
+
+    #[test]
+    fn refusals_say_what_the_command_does_not_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        let consequence = "sends nothing to the endpoints its webhooks.json names";
+        assert_eq!(
+            trusted_data_dir(&trust, "webhook test", consequence),
+            Ok(trust.work_dir().unwrap())
+        );
+        let missing = DataDirTrust::assess(&dir.path().join("absent"));
+        let refusal = trusted_data_dir(&missing, "webhook test", consequence).unwrap_err();
+        assert!(
+            refusal.ends_with(
+                "is not trusted for this user (it cannot be opened); sd webhook test sends nothing to the endpoints \
+                 its webhooks.json names. Run as its owner, or pass --data-dir with a directory owned by you"
+            ),
+            "{refusal}"
         );
     }
 }

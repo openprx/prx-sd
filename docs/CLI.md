@@ -137,8 +137,11 @@ When it is not trusted, for example `sudo sd scan` on macOS, which keeps your `H
 - `sd daemon` runs without automatic actions and logs it, writes no PID file and does not open the quarantine vault (the [eBPF policy actions](#ebpf-policy-actions) are unaffected: they come from root's own `--ebpf-policy` file, not from the data directory);
 - first-run setup writes nothing into it, and logs that it was skipped;
 - no YARA counts are written, and the scan summary and `sd info` say `Rules from untrusted data directory not loaded`;
-- the commands that change it, `sd import`, `sd import-clamav`, `sd config set`, `sd config reset`, `sd policy set`, `sd policy reset`, `sd quarantine restore`, `sd quarantine delete` and `sd quarantine delete-all`, are refused before anything is read or written, with exit code 2 and `Data directory <D> is not trusted for this user (<reason>); sd <command> writes nothing into it. Run as its owner, or pass --data-dir with a directory owned by you`;
-- the commands that only show it, `sd quarantine list`, `sd quarantine stats`, `sd config show` and `sd policy show`, still show it, after `note: Data directory <D> is not trusted for this user (<reason>); shown read-only, nothing in it is used or changed` on standard error. They create nothing in it (a missing vault is shown as empty), and on Unix they follow no link that another user could have put in it and read no file larger than 4 MiB.
+- the commands that change it, `sd import`, `sd import-clamav`, `sd config set`, `sd config reset`, `sd policy set`, `sd policy reset`, `sd quarantine restore`, `sd quarantine delete`, `sd quarantine delete-all`, `sd webhook add`, `sd webhook remove`, `sd email-alert configure` and `sd adblock enable`, `disable`, `sync`, `check`, `add` and `remove`, are refused before anything is read or written, with exit code 2 and `Data directory <D> is not trusted for this user (<reason>); sd <command> writes nothing into it. Run as its owner, or pass --data-dir with a directory owned by you`;
+- the commands that would act on what it holds are refused the same way before anything is read or sent, because another user could have planted the file they use: `sd webhook test` (`... sd webhook test sends nothing to the endpoints its webhooks.json names. ...`), `sd email-alert test` and `sd email-alert send` (`... sends nothing to the server its email_config.json names. ...`) and `sd dns-proxy` (`... sd dns-proxy loads no filter list from it and writes nothing into it. ...`). On macOS, `sudo` keeps your `HOME`, so `sudo sd adblock enable` and `sudo sd dns-proxy` on your own data directory are refused: pass `--data-dir` with a directory owned by root;
+- the commands that only show it, `sd quarantine list`, `sd quarantine stats`, `sd config show`, `sd policy show`, `sd webhook list`, `sd adblock stats` and `sd adblock log`, still show it, after `note: Data directory <D> is not trusted for this user (<reason>); shown read-only, nothing in it is used or changed` on standard error. They create nothing in it (a missing vault is shown as empty), and on Unix they follow no link that another user could have put in it and read no file larger than 4 MiB. Text from its files (webhook names and URLs, list names, log entries) is shown with control characters escaped. `sd adblock stats` shows only the configured lists and whether blocking was enabled: it loads, downloads and counts no list. `sd quarantine list` and `stats` read the vault only in part, so that a planted vault cannot exhaust memory or time: at most 10 000 names of each of its two directories, at most 1 000 metadata records, and at most 64 KiB of each record. When a bound is reached or a record is skipped, a second note says so: `note: the vault of the untrusted data directory is shown in part: reading stopped at 1000 entries or 10000 names per directory, so more entries exist than are shown; <N> record(s) skipped (unreadable, larger than 64 KiB, or not valid)` (either part alone when only one applies).
+
+`sd daemon` and `sd monitor` read none of the webhook, email or adblock files.
 
 **First-run setup.** Before the first command, `sd` creates the data directory and its `signatures/`, `yara/`, `yara-local/` and `quarantine/` directories (on Unix with mode `0700`), imports the built-in hash signatures and writes a default `config.json`. It does so only in a data directory that is trusted and owned by the user running `sd`; a missing data directory is created only when every directory above it is one only that user or root can change. On Unix every entry is created inside the data directory without following a link and nothing that exists is replaced: a `config.json` that is a symbolic link, dangling or not, is left as it is and no default configuration is written, and a link where one of the directories belongs is not followed: setup reports it and stops there. As root on a data directory that another user owns, setup is skipped.
 
@@ -318,7 +321,7 @@ sd quarantine stats
 | `delete-all` | Delete all quarantined files and orphaned encrypted files (`--yes` to skip confirmation) |
 | `stats` | Show quarantine statistics, including orphaned encrypted files |
 
-All subcommands work in the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `restore`, `delete` and `delete-all` are refused (exit code 2), and `list` and `stats` show the vault read-only with a note.
+All subcommands work in the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `restore`, `delete` and `delete-all` are refused (exit code 2), and `list` and `stats` show the vault read-only with a note, reading at most 1 000 entries (see [untrusted data directory](#untrusted-data-directory) for the bounds).
 
 #### When a detected file is not quarantined
 
@@ -625,6 +628,8 @@ sd webhook test
 | `remove <NAME>` | Remove a webhook by name |
 | `test` | Send a test alert to all webhooks |
 
+The endpoints are kept in `webhooks.json` of the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `add`, `remove` and `test` are refused (exit code 2), and `list` shows the endpoints read-only with a note.
+
 ### `sd email-alert <SUBCOMMAND>`
 
 Manage email alert configuration.
@@ -640,6 +645,8 @@ sd email-alert send "Trojan.Generic" "high" "/tmp/malware.exe"
 | `configure` | Create or show SMTP email configuration |
 | `test` | Send a test alert email |
 | `send <NAME> <LEVEL> <PATH>` | Send a custom alert email |
+
+The configuration is `email_config.json` of the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, every subcommand is refused (exit code 2): `configure` writes into it, and `test` and `send` would send to the server it names.
 
 ---
 
@@ -671,6 +678,8 @@ sd adblock remove custom-list
 | `add <NAME> <URL>` | Add a custom filter list (`--category`: `ads`, `tracking`, `malware`, `social`) |
 | `remove <NAME>` | Remove a filter list |
 
+The lists, their configuration, the `enabled` flag and the block log are kept in `adblock/` of the data directory that the command's [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `enable`, `disable`, `sync`, `check`, `add` and `remove` are refused (exit code 2), and `stats` and `log` show it read-only with a note; no list is loaded or downloaded.
+
 ### `sd dns-proxy`
 
 Start a local DNS proxy with adblock, IOC, and custom blocklist filtering.
@@ -685,6 +694,8 @@ sudo sd dns-proxy --listen 127.0.0.1:5353 --upstream 1.1.1.1:53
 | `--listen <ADDR>` | Listen address | `127.0.0.1:53` |
 | `--upstream <ADDR>` | Upstream DNS server | `8.8.8.8:53` |
 | `--log-path <PATH>` | JSONL query log path | `/tmp/prx-sd-dns.log` |
+
+The filter lists (`adblock/`, `dns_blocklist.txt`, `ioc_domains.txt`) come from the data directory that the command's [trust decision](#untrusted-data-directory) judged. An untrusted data directory is refused (exit code 2) before any list is read.
 
 ---
 
