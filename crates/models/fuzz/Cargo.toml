@@ -53,3 +53,10 @@ path = "fuzz_targets/sanitise.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "container"
+path = "fuzz_targets/container.rs"
+test = false
+doc = false
+bench = false

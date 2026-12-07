@@ -406,3 +406,16 @@ fn joblib_array_bytes_are_skipped() {
     assert_eq!(ids(&a), Vec::<&str>::new());
     assert_eq!(a.incomplete, None);
 }
+
+#[test]
+fn malformed_npy_header_is_reported_and_incomplete() {
+    let mut npy = b"\x93NUMPY\x01\x00".to_vec();
+    let header = b"{'descr': __import__('os'), }\n";
+    npy.extend_from_slice(&u16::try_from(header.len()).unwrap().to_le_bytes());
+    npy.extend_from_slice(header);
+    let src = SliceSource::new(npy, "bad.npy");
+    let b = budget(StepCaps::DEFAULT);
+    let a = analyse_npy(&src, &b);
+    assert_eq!(ids(&a), vec!["PM-NPY-001"]);
+    assert!(matches!(a.incomplete, Some(Limit::Unsupported(_))));
+}

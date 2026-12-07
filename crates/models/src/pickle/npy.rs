@@ -15,6 +15,8 @@ use crate::finding::{Analysis, Evidence, ModelFinding, RuleId, RuleKey};
 use crate::source::{ModelSource, read_declared};
 
 const MAGIC: &[u8; 6] = b"\x93NUMPY";
+/// Rule of a header the reader refuses.
+pub const MALFORMED_HEADER: &str = "PM-NPY-001";
 /// Largest header accepted (`NumPy` itself refuses headers above 10,000 bytes
 /// unless told otherwise; 1 MiB leaves room for wide structured dtypes).
 const MAX_HEADER: u64 = 1024 * 1024;
@@ -186,12 +188,16 @@ fn itemsize(descr: &str) -> Option<u64> {
     }
 }
 
-/// A header the parser refuses: the analysis cannot go on (no rule names a
-/// malformed `.npy` header; the analysis is incomplete, never clean).
+/// A header the parser refuses (PM-NPY-001): the analysis cannot go on and
+/// stays incomplete, never clean.
 fn unsupported(facts: ModelFacts, detail: &str) -> Analysis<ModelFacts> {
+    let findings = RuleId::new(MALFORMED_HEADER)
+        .map(|id| ModelFinding::new(RuleKey::Compiled(id), Evidence::default().at(0, None).with_key(detail)))
+        .into_iter()
+        .collect();
     Analysis {
         facts,
-        findings: Vec::new(),
+        findings,
         incomplete: Some(Limit::unsupported(detail)),
     }
 }

@@ -40,7 +40,7 @@ pub const ENGINE_IDS: [&str; 14] = [
 const ENGINE_ID_SEGMENTS: [(&str, &[&str]); 14] = [
     ("model-container", &["CTR"]),
     ("model-unpack", &[]),
-    ("model-pickle", &["PKL"]),
+    ("model-pickle", &["PKL", "NPY"]),
     ("model-gguf", &["GGUF"]),
     ("model-carve", &[]),
     ("model-safetensors", &["ST"]),

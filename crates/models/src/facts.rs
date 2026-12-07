@@ -173,6 +173,9 @@ pub enum CoverageGap {
     StructureInvalid,
     AnalysisLimit,
     FormatHasNoView,
+    /// The excluded-region check of design 6.2.1 found an excluded extent that
+    /// is not inert (coverage `Partial { reason: "excluded region not inert" }`).
+    ExcludedNotInert,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
