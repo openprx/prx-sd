@@ -2257,5 +2257,16 @@ fn xprotect_bundle_scan_reports_no_threats() {
         let summary = &doc["summary"];
         assert_eq!(summary["suspicious"], 0, "{bundle}: {doc:#}");
         assert_eq!(summary["malicious"], 0, "{bundle}: {doc:#}");
+        // The rule text is skipped, not merely undetected: the chain (ACL
+        // entries included) was read and passed.
+        if std::path::Path::new(bundle)
+            .join("Contents/Resources/XProtect.yara")
+            .is_file()
+        {
+            assert!(
+                summary["skipped_default_exclusion"].as_u64().unwrap() >= 1,
+                "{bundle}: {summary:#}"
+            );
+        }
     }
 }

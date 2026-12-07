@@ -158,6 +158,24 @@ fn sibling_sharing_prefix_is_scanned() {
     // A byte copy of a loaded rule file: capped, not skipped.
     assert_capped(&result);
     assert_eq!(walk(&engine, &f.root().join("d2")).skipped_default_exclusion, 0);
+    // A file that arrives after the build and compiles alone is skipped
+    // inside an area (R1 (b)) ...
+    let late_rule = "rule Late_Sibling { strings: $a = \"LATE_SIBLING\" condition: $a }";
+    let inside = f.d().join("yara/late.yar");
+    write(&inside, late_rule);
+    assert_eq!(skip(&engine, &inside), RULES);
+    // ... while the same file under names that share a string prefix with
+    // the data directory or an area is not in it.
+    for rel in [
+        "d2/yara/late.yar",
+        "dyara/late.yar",
+        "d/yara2/late.yar",
+        "d/yara-old/late.yar",
+    ] {
+        let late = f.root().join(rel);
+        write(&late, late_rule);
+        assert_eq!(skip(&engine, &late), None, "{rel}");
+    }
 }
 
 #[cfg(unix)]
