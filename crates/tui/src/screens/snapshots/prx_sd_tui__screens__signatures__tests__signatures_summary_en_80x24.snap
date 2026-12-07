@@ -24,4 +24,4 @@ expression: "render_text(&signatures_app(locale), w, h)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   c Check   u Update   ? Help   q Quit
+ 1-8 Screens   : Commands   x Cancel (nothing to cancel)   ? Help   q Quit

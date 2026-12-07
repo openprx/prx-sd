@@ -1,0 +1,43 @@
+---
+source: crates/tui/src/screens/scan.rs
+expression: "render_text(&app, 120, 40)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+               ┌ Scan ─────────────────────────────────────────────────────────────────────────────────────────────────┐
+ 1 Status      │                                                                                                       │
+▶2 Scan        │ Target: /srv/data                                                                                     │
+ 3 Quarantine  │ [x] Recursive (r)   [ ] List clean files (c)                                                          │
+ 4 Protection  │                                                                                                       │
+ 5 Signatures  │ Scan finished: threats found                                                                          │
+ 6 Network     │ 42 files scanned (3.0 MiB) in 1:05 · 2 malicious · 0 suspicious · 1 error                             │
+ 7 Settings    │   Verdict    Threat                        Path                                                       │
+ 8 Logs        │ ▶ MALICIOUS  Trojan.GenericKD.1            /srv/data/a/invoice.exe                                    │
+               │   SUSPICIOUS Suspicious.Script             /srv/data/b/script.sh                                      │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │ Details                                                                                               │
+               │   Path: /srv/data/a/invoice.exe                                                                       │
+               │   Threat: Trojan.GenericKD.1                                                                          │
+               │   Detected by: YARA rule                                                                              │
+               │   Note: matched string at offset 4                                                                    │
+               │                                                                                                       │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   Enter Scan   x Cancel (no scan running)   Q Quarantine   ? Help   q Quit

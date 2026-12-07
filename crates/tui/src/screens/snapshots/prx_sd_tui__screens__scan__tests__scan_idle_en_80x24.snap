@@ -24,4 +24,4 @@ expression: "render_text(&idle, w, h)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   Enter Scan   ? Help   q Quit
+ 1-8 Screens   : Commands   x Cancel (no scan running)   ? Help   q Quit

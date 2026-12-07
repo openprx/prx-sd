@@ -1,0 +1,27 @@
+---
+source: crates/tui/src/screens/scan.rs
+expression: "render_text(&running_app(locale), w, h)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd            扫描 42%   普通用户   服务：未运行 
+  1 状态 ▶2 扫描  3 隔离区  4 防护  5 特征库  6 网络  7 设置  8 日志            
+┌ 扫描 ────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ 目标： /srv/data                                                             │
+│ [x] 递归 (r)   [ ] 列出无威胁文件 (c)                                        │
+│                                                                              │
+│ [##########--------------] 42%  42 / 100 个文件                              │
+│ 2.0 个文件/秒 · 0.1 MiB/秒 · 已用 0:21 · 剩余 0:29                           │
+│ 当前： /srv/data/archive/2026/very/long/directory/name/file.bin              │
+│ 威胁：2 · 错误：1                                                            │
+│   结论   威胁                   路径                                         │
+│ ▶ 恶意   Trojan.GenericKD.1     /srv/data/a/invoice.exe                      │
+│   可疑   Suspicious.Script      /srv/data/b/script.sh                        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-8 切换页面   : 命令   Enter 扫描 （扫描正在运行）   x 取消   ? 帮助   q 退出

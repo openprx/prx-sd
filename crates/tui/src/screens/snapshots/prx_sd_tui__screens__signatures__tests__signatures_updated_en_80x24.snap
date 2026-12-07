@@ -24,5 +24,5 @@ expression: "render_text(&running, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   c Check   u Update   ? Help   q Quit                
+ 1-8 Screens   : Commands   x Cancel (nothing to cancel)   ? Help   q Quit      
  Note: Signatures updated to commit fedcba987654
