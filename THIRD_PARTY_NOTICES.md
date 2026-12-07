@@ -34,7 +34,12 @@ headers and carry a `NOTICE` and `LICENSE` beside them.
   `crates/models/src/repo/pycode.rs`, the extension and content checks as ideas
   in `crates/models/src/repo/weights.rs`, and the Python operator types and
   standard operator domains of `scanners/onnx_scanner.py` as lists in
-  `crates/models/src/onnx/mod.rs`.
+  `crates/models/src/onnx/mod.rs`. The TensorFlow dangerous-op families of
+  `detectors/suspicious_symbols.py` and the asset magics of
+  `scanners/tf_savedmodel_scanner.py` are ported as lists in
+  `crates/models/src/keras_tf/mod.rs`, and the Lambda-code name list and
+  gadget references of `scanners/keras_utils.py` as lists in
+  `crates/models/src/keras_tf/config.rs`.
 - Files: `crates/models/src/pickle/vm/*.rs` (the pickle virtual machine;
   `crates/models/src/pickle/vm/VENDORED.md` lists the upstream file of each,
   the commit and the local changes), `crates/models/catalogue/pickle-deny.toml`
@@ -111,6 +116,20 @@ SOFTWARE.
   reference for the field numbers of the wire walker in
   `crates/models/src/onnx/wire.rs`; nothing is generated from it at build time.
 - Files: `crates/models/proto/onnx.proto`, `crates/models/proto/LICENSE-ONNX`.
+
+## TensorFlow and Keras protobuf definitions
+
+- Upstream: <https://github.com/tensorflow/tensorflow> (`v2.18.0`, files under
+  `tensorflow/core/protobuf/` and `tensorflow/core/framework/`) and
+  <https://github.com/keras-team/keras> (`v2.15.0`, `keras/protobuf/`)
+- Licence: Apache-2.0 (`crates/models/proto/tf/LICENSE`; the Keras files keep
+  their own header)
+- Copyright: Copyright The TensorFlow Authors
+- Taken: the files are vendored unmodified in `crates/models/proto/tf/`
+  (`VENDORED.md` lists each). They are the reference for the field numbers of
+  the walker in `crates/models/src/keras_tf/tf.rs`; nothing is generated from
+  them at build time.
+- Files: `crates/models/proto/tf/*`.
 
 ## Credits without code
 
