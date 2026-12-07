@@ -84,13 +84,20 @@ fn auto_quarantine_if_permitted(
     if !(auto_quarantine && result.permits_automatic_action()) {
         return false;
     }
-    // Same words as `sd scan --remediate` writes into the audit log.
-    let threat_level = match result.threat_level {
+    // Same words as `sd scan --remediate` writes into the audit log, from
+    // the detections that are not self-matches (audit MF-2).
+    let basis = result.action_basis();
+    let threat_level = match basis.level {
         ThreatLevel::Malicious => "malicious",
         ThreatLevel::Suspicious => "suspicious",
         ThreatLevel::Clean => "clean",
     };
-    let detection_type = result
+    let threat_name = if result.signature_source {
+        basis.threat_name.unwrap_or(threat_name)
+    } else {
+        threat_name
+    };
+    let detection_type = basis
         .detection_type
         .as_ref()
         .map_or_else(|| "Unknown".to_string(), |d| format!("{d:?}"));
@@ -1071,6 +1078,56 @@ mod tests {
             panic!("expected one action: {:?}", record.actions_taken);
         };
         action.clone()
+    }
+
+    #[test]
+    fn daemon_audit_names_detection_beside_self_match() {
+        // Audit MF-2: the record carries the independent detection, never
+        // the capped self-match. The add is refused (size limit), so the
+        // file stays and one record is written.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("poly.txt");
+        std::fs::write(&path, b"inert content longer than the scan limit").unwrap();
+        let mut capped = Detection::new(
+            DetectionType::YaraRule,
+            Severity::Medium,
+            LevelSource::RuleSeverity,
+            "Self_Rule",
+        );
+        capped.capped = true;
+        capped.self_match = true;
+        let independent = Detection::new(
+            DetectionType::Hash,
+            Severity::High,
+            LevelSource::HashMatch,
+            "Payload.Hash",
+        );
+        let mut result = ScanResult::detected(
+            &path,
+            ThreatLevel::Malicious,
+            DetectionType::YaraRule,
+            "Self_Rule",
+            vec![],
+            0,
+        )
+        .with_detection(capped)
+        .with_detection(independent);
+        result.signature_source = true;
+        assert!(auto_quarantine_if_permitted(
+            true,
+            &result,
+            &path,
+            "Self_Rule",
+            dir.path(),
+            10
+        ));
+        let audit = dir.path().join("audit");
+        let file = std::fs::read_dir(&audit).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(file).unwrap();
+        let record: prx_sd_remediation::ThreatAuditRecord = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(record.threat_name, "Payload.Hash");
+        assert_eq!(record.detection_type, "Hash");
+        assert_eq!(record.threat_level, "malicious");
     }
 
     #[test]

@@ -160,6 +160,13 @@ const fn nanos(secs: i64, nsec: i64) -> i64 {
 }
 
 impl FileIdentity {
+    /// Whether the identity names the file (device and inode); off Unix
+    /// [`FileIdentity::of`] has neither, and the identity is only size and
+    /// times, which the owner can forge (P008 batch 2 design 15.2).
+    pub const fn has_file_id(&self) -> bool {
+        self.dev != 0 || self.ino != 0
+    }
+
     /// The identity in `metadata`.
     #[cfg(unix)]
     pub fn of(metadata: &std::fs::Metadata) -> Self {

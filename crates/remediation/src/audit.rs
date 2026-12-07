@@ -72,7 +72,38 @@ pub fn is_product_record_line(line: &str) -> bool {
     let Ok(record) = serde_json::from_value::<ThreatAuditRecord>(value.clone()) else {
         return false;
     };
-    serde_json::to_value(&record).is_ok_and(|written| written == value)
+    record_fields_as_written(&record) && serde_json::to_value(&record).is_ok_and(|written| written == value)
+}
+
+/// Verdict words the product writes into `threat_level`.
+pub const RECORD_THREAT_LEVELS: &[&str] = &["malicious", "suspicious", "clean"];
+
+/// Words the product writes into `detection_type`: the detection layers of
+/// `prx-sd-core` (`DetectionType`, written with `{:?}`) and `Unknown`.
+pub const RECORD_DETECTION_TYPES: &[&str] = &["Hash", "YaraRule", "Heuristic", "Behavioral", "Unknown"];
+
+/// Longest `threat_name` a product record carries, in bytes.
+pub const MAX_RECORD_THREAT_NAME: usize = 1024;
+/// Longest `file_path` a product record carries, in bytes.
+pub const MAX_RECORD_FILE_PATH: usize = 4096;
+/// Longest `hostname` a product record carries, in bytes.
+pub const MAX_RECORD_HOSTNAME: usize = 255;
+/// Longest `platform` a product record carries, in bytes.
+pub const MAX_RECORD_PLATFORM: usize = 64;
+
+/// Whether the fields of `record` have the forms the product writes (audit
+/// F2): known verdict and layer words, an `id` in canonical UUID form, and
+/// bounded free-text fields. This narrows what text the audit log can hold
+/// while skipped; `threat_name` and `file_path` still hold free text by
+/// necessity (a detected name, a file path).
+fn record_fields_as_written(record: &ThreatAuditRecord) -> bool {
+    RECORD_THREAT_LEVELS.contains(&record.threat_level.as_str())
+        && RECORD_DETECTION_TYPES.contains(&record.detection_type.as_str())
+        && uuid::Uuid::parse_str(&record.id).is_ok_and(|id| id.hyphenated().to_string() == record.id)
+        && record.threat_name.len() <= MAX_RECORD_THREAT_NAME
+        && record.file_path.len() <= MAX_RECORD_FILE_PATH
+        && record.hostname.len() <= MAX_RECORD_HOSTNAME
+        && record.platform.len() <= MAX_RECORD_PLATFORM
 }
 
 /// Audit logger that writes threat records to date-partitioned JSONL files.
@@ -474,6 +505,7 @@ mod tests {
         );
         record.file_path = "/tmp/a$(id)`b`;c|d&e<f>g\u{1b}[2J\u{85}\n.sh".to_string();
         record.threat_name = "Linux_Trojan_Kinsing".to_string();
+        record.detection_type = "YaraRule".to_string();
         logger.log(&record).expect("log record");
         let content = std::fs::read_to_string(dir.path().join("audit-2025-06-15.jsonl")).expect("read log");
         let line = content.strip_suffix('\n').expect("one line");
@@ -492,7 +524,9 @@ mod tests {
 
     #[test]
     fn foreign_or_raw_lines_are_not_product_records() {
-        let line = record_line(&make_record("malicious", vec![], "2025-06-15")).expect("line");
+        let mut record = make_record("malicious", vec![], "2025-06-15");
+        record.detection_type = "Hash".to_string();
+        let line = record_line(&record).expect("line");
         assert!(is_product_record_line(&line));
         // A raw metacharacter (not escaped as the writer does).
         let raw = line.replace("/tmp/malware.exe", "/tmp/$(id)");
@@ -508,6 +542,50 @@ mod tests {
         assert!(!is_product_record_line(&format!("{line}\t")));
         let long = line.replace("testhost", &"h".repeat(MAX_RECORD_LINE));
         assert!(!is_product_record_line(&long));
+    }
+
+    #[test]
+    fn record_fields_must_have_the_written_forms() {
+        // Audit F2: values the product never writes are foreign.
+        let mut base = make_record("malicious", vec![], "2025-06-15");
+        base.detection_type = "YaraRule".to_string();
+        let ok = |r: &ThreatAuditRecord| is_product_record_line(&record_line(r).expect("line"));
+        assert!(ok(&base));
+        for level in RECORD_THREAT_LEVELS {
+            let mut r = base.clone();
+            r.threat_level = (*level).to_string();
+            assert!(ok(&r), "{level}");
+        }
+        for kind in RECORD_DETECTION_TYPES {
+            let mut r = base.clone();
+            r.detection_type = (*kind).to_string();
+            assert!(ok(&r), "{kind}");
+        }
+        type Edit = fn(&mut ThreatAuditRecord);
+        let edits: [(&str, Edit); 9] = [
+            ("level word", |r| r.threat_level = "payload text".to_string()),
+            ("layer word", |r| r.detection_type = "hash".to_string()),
+            ("id not a UUID", |r| r.id = "payload text".to_string()),
+            ("id upper case", |r| r.id = r.id.to_uppercase()),
+            ("id simple form", |r| r.id = r.id.replace('-', "")),
+            ("threat name", |r| {
+                r.threat_name = "n".repeat(MAX_RECORD_THREAT_NAME + 1);
+            }),
+            ("file path", |r| r.file_path = "p".repeat(MAX_RECORD_FILE_PATH + 1)),
+            ("hostname", |r| r.hostname = "h".repeat(MAX_RECORD_HOSTNAME + 1)),
+            ("platform", |r| r.platform = "p".repeat(MAX_RECORD_PLATFORM + 1)),
+        ];
+        for (what, edit) in edits {
+            let mut r = base.clone();
+            edit(&mut r);
+            assert!(!ok(&r), "{what}");
+        }
+        let mut at_bounds = base;
+        at_bounds.threat_name = "n".repeat(MAX_RECORD_THREAT_NAME);
+        at_bounds.file_path = "p".repeat(MAX_RECORD_FILE_PATH);
+        at_bounds.hostname = "h".repeat(MAX_RECORD_HOSTNAME);
+        at_bounds.platform = "p".repeat(MAX_RECORD_PLATFORM);
+        assert!(ok(&at_bounds));
     }
 
     #[test]

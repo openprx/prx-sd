@@ -91,19 +91,39 @@ pub enum ProcessDisposition {
     Scan,
 }
 
-/// The disposition of process `pid` with executable `exe` for a scanner
-/// with process id `own_pid` and executable `own_exe`. Only the scanner
+/// The disposition of process `pid` with executable `exe`.
+///
+/// `own_pid` and `own_exe` are the scanner's. Only the scanner
 /// itself is skipped; a process is never skipped or capped because it runs
 /// the same executable, since that would hide code injected into a genuine
 /// `sd` process (audit F3).
-pub fn process_disposition(pid: u32, own_pid: u32, exe: Option<ExeId>, own_exe: Option<ExeId>) -> ProcessDisposition {
-    if pid == own_pid {
+pub fn process_disposition(
+    pid: u32,
+    own_pid: Option<u32>,
+    exe: Option<ExeId>,
+    own_exe: Option<ExeId>,
+) -> ProcessDisposition {
+    if Some(pid) == own_pid {
         ProcessDisposition::SkipOwnProcess
     } else if exe.is_some() && exe == own_exe {
         ProcessDisposition::ScanLabelled
     } else {
         ProcessDisposition::Scan
     }
+}
+
+/// This process's pid as the mounted `/proc` numbers it (audit F7).
+///
+/// It is the target of `/proc/self`: `/proc` may belong to another PID
+/// namespace than `std::process::id()`. `None` when this process has no pid
+/// there, and then no process of that `/proc` is skipped.
+fn own_pid_in_proc() -> Option<u32> {
+    own_pid_from_link(fs::read_link("/proc/self").ok()?.as_os_str())
+}
+
+/// The pid named by the target of `/proc/self`.
+fn own_pid_from_link(target: &std::ffi::OsStr) -> Option<u32> {
+    target.to_str()?.parse().ok()
 }
 
 /// Device and inode of the executable of `/proc/<pid>/exe` (`self` for the
@@ -379,7 +399,7 @@ pub fn scan_process_unless_own(
     db: &SignatureDatabase,
     levels: &LevelPolicy,
 ) -> Option<Result<MemScanResult>> {
-    let disposition = process_disposition(pid, std::process::id(), exe_id(&pid.to_string()), exe_id("self"));
+    let disposition = process_disposition(pid, own_pid_in_proc(), exe_id(&pid.to_string()), exe_id("self"));
     match disposition {
         ProcessDisposition::SkipOwnProcess => None,
         ProcessDisposition::ScanLabelled => Some(scan_process(pid, yara, db, levels).map(|mut result| {
@@ -390,8 +410,9 @@ pub fn scan_process_unless_own(
     }
 }
 
-/// Enumerate all numeric directories in `/proc` (i.e. running PIDs) and scan
-/// each process except the scanner itself, which is counted
+/// Scan every running process except the scanner itself.
+///
+/// Every numeric directory in `/proc` is a process; the scanner is counted
 /// ([`MemScanSummary::skipped_own_process`]). Processes that cannot be
 /// accessed are silently skipped.
 pub fn scan_all_processes(yara: &YaraEngine, db: &SignatureDatabase, levels: &LevelPolicy) -> MemScanSummary {
@@ -436,19 +457,35 @@ mod tests {
     fn only_own_process_is_skipped() {
         let own = Some((1, 2));
         assert_eq!(
-            process_disposition(100, 100, own, own),
+            process_disposition(100, Some(100), own, own),
             ProcessDisposition::SkipOwnProcess
         );
         assert_eq!(
-            process_disposition(100, 100, None, None),
+            process_disposition(100, Some(100), None, None),
             ProcessDisposition::SkipOwnProcess
         );
         assert_eq!(
-            process_disposition(101, 100, Some((1, 3)), own),
+            process_disposition(101, Some(100), Some((1, 3)), own),
             ProcessDisposition::Scan
         );
-        assert_eq!(process_disposition(101, 100, None, own), ProcessDisposition::Scan);
-        assert_eq!(process_disposition(101, 100, None, None), ProcessDisposition::Scan);
+        assert_eq!(process_disposition(101, Some(100), None, own), ProcessDisposition::Scan);
+        assert_eq!(
+            process_disposition(101, Some(100), None, None),
+            ProcessDisposition::Scan
+        );
+    }
+
+    #[test]
+    fn own_pid_comes_from_the_mounted_proc() {
+        // Audit F7: in this test's own PID namespace both agree.
+        assert_eq!(own_pid_in_proc(), Some(std::process::id()));
+        assert_eq!(own_pid_from_link(std::ffi::OsStr::new("4242")), Some(4242));
+        assert_eq!(own_pid_from_link(std::ffi::OsStr::new("self")), None);
+        assert_eq!(
+            process_disposition(7, None, None, None),
+            ProcessDisposition::Scan,
+            "no pid in this /proc: nothing is skipped"
+        );
     }
 
     #[test]
@@ -456,7 +493,7 @@ mod tests {
         // Another `sd` process: scanned at full severity, only labelled.
         let own = Some((1, 2));
         assert_eq!(
-            process_disposition(101, 100, own, own),
+            process_disposition(101, Some(100), own, own),
             ProcessDisposition::ScanLabelled
         );
         // The real scanner: /proc/self/exe is this test binary; this process
@@ -465,11 +502,11 @@ mod tests {
         let mine = exe_id("self");
         assert!(mine.is_some());
         assert_eq!(
-            process_disposition(me, me, mine, mine),
+            process_disposition(me, Some(me), mine, mine),
             ProcessDisposition::SkipOwnProcess
         );
         assert_eq!(
-            process_disposition(me + 1, me, mine, mine),
+            process_disposition(me + 1, Some(me), mine, mine),
             ProcessDisposition::ScanLabelled
         );
     }

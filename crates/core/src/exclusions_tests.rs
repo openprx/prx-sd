@@ -127,8 +127,10 @@ fn assert_capped(result: &ScanResult) {
         .expect("detection");
     assert_eq!(d.severity, Severity::Medium);
     assert!(d.capped);
+    assert!(d.self_match);
     assert_eq!(d.uncapped_severity, Some(Severity::Critical));
     assert!(!result.permits_automatic_action());
+    assert_eq!(result.action_basis().level, ThreatLevel::Clean);
 }
 
 // ---- Location and trust ---------------------------------------------------------
@@ -289,6 +291,24 @@ fn untrusted_subdirectory_is_not_excluded() {
     assert_eq!(walk(&engine, &f.d()).skipped_default_exclusion, 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn walked_entry_must_be_the_file_classified() {
+    // Audit F3: a walked entry is classified only when the file opened
+    // relative to the data directory is the one the walk saw.
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let canonical = f.d().canonicalize().expect("canonical").join("yara/r.yar");
+    let seen = crate::exclusions::dir_key(&std::fs::metadata(&canonical).expect("metadata"));
+    let session = engine
+        .exclusions
+        .session(&engine.yara, engine.yara_built_at_ns)
+        .expect("session");
+    assert_eq!(session.classify_walked(&canonical, seen), Some(ExclusionArea::Rules));
+    let other = seen.map(|(dev, ino)| (dev, ino.wrapping_add(1)));
+    assert_eq!(session.classify_walked(&canonical, other), None);
+}
+
 #[test]
 fn replaced_data_dir_disables_exclusion() {
     let f = Fixture::with_rule();
@@ -370,6 +390,176 @@ fn rule_file_changed_after_build_and_not_yara_is_scanned() {
 }
 
 #[test]
+fn compiling_file_at_superseded_or_legacy_path_older_than_build_is_scanned() {
+    // The loader never compiles files at the superseded and legacy built-in
+    // paths, so neither R1 (a) nor R1 (b) skips one that compiles alone (a
+    // sh/YARA polyglot, inert here).
+    let polyglot = polyglot("Poly_Superseded");
+    let f = Fixture::new(&[
+        ("yara/r.yar", RULE),
+        ("yara/builtin/eicar.yar", &polyglot),
+        ("yara/test/eicar.yar", &polyglot),
+    ]);
+    let engine = f.engine();
+    let report = engine.yara.load_report();
+    assert!(
+        report.superseded_files.iter().any(|p| p == "builtin/eicar.yar"),
+        "{report:?}"
+    );
+    assert!(
+        report.legacy_files_ignored.iter().any(|p| p == "test/eicar.yar"),
+        "{report:?}"
+    );
+    assert!(prx_sd_signatures::compiles_alone(polyglot.as_bytes()));
+    for rel in ["yara/builtin/eicar.yar", "yara/test/eicar.yar"] {
+        assert_full_severity(&scan(&engine, &f.d().join(rel)));
+    }
+    assert_eq!(walk(&engine, &f.d()).skipped_default_exclusion, 1);
+}
+
+/// A file that compiles alone and carries the test payload (a sh/YARA
+/// polyglot; inert, never executed).
+fn polyglot(rule: &str) -> String {
+    format!("//bin/true; echo {PAYLOAD}rule {rule} {{ condition: false }}\n")
+}
+
+#[test]
+fn compiling_file_older_than_build_is_scanned() {
+    // Audit MF-4: in a loadable rule area, only R1 (b)'s "changed after the
+    // engine was built" condition keeps a compiling file the build did not
+    // compile from being skipped.
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let late = f.d().join("yara/vendor/late.yar");
+    write(&late, polyglot("Poly_Late"));
+    let canonical = late.canonicalize().expect("canonical");
+    let session = |built_at_ns| engine.exclusions.session(&engine.yara, built_at_ns).expect("session");
+    // Written after the build: skipped.
+    assert_eq!(
+        session(engine.yara_built_at_ns).classify(&canonical),
+        Some(ExclusionArea::Rules)
+    );
+    // The same file judged by an engine built after it changed: scanned.
+    assert_eq!(session(i64::MAX).classify(&canonical), None);
+}
+
+#[test]
+fn compiling_file_at_superseded_path_newer_than_build_is_scanned() {
+    // Amendment N10 (closes F4): R1 (b) never applies at a superseded or
+    // legacy path, even for a file written after the build.
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    for rel in ["yara/builtin/eicar.yar", "yara/test/eicar.yar"] {
+        let path = f.d().join(rel);
+        write(&path, polyglot("Poly_Newer"));
+        assert!(exclusions::never_loaded_rule_path(Path::new(rel)), "{rel}");
+        assert_eq!(skip(&engine, &path), None, "{rel}");
+        assert_full_severity(&scan(&engine, &path));
+    }
+    // An ordinary path in the same directory still has R1 (b).
+    let other = f.d().join("yara/builtin/extra.yar");
+    write(&other, polyglot("Poly_Extra"));
+    assert!(!exclusions::never_loaded_rule_path(Path::new("yara/builtin/extra.yar")));
+    assert_eq!(skip(&engine, &other), RULES);
+    for not_managed in [
+        "yara-local/builtin/eicar.yar",
+        "builtin/eicar.yar",
+        "yara/../yara/test/eicar.yar",
+    ] {
+        assert!(
+            !exclusions::never_loaded_rule_path(Path::new(not_managed)),
+            "{not_managed}"
+        );
+    }
+}
+
+#[test]
+fn rule_identity_without_file_id_requires_content_hash() {
+    // Amendment N10 (audit MF-1): without a file id (Windows), size and
+    // times are forgeable; only the content's SHA-256 pins a compiled file.
+    let compiled_bytes = RULE.as_bytes();
+    let compiled_sha: [u8; 32] = prx_sd_signatures::hash::sha256_hash(compiled_bytes)
+        .try_into()
+        .expect("sha256");
+    let tmp = tempfile::NamedTempFile::new().expect("temp file");
+    let mut no_id = prx_sd_signatures::FileIdentity::of(&tmp.as_file().metadata().expect("metadata"));
+    no_id.dev = 0;
+    no_id.ino = 0;
+    no_id.size = compiled_bytes.len() as u64;
+    // The identity recorded for the compiled file is exactly this one.
+    let identity_compiled = |id: &prx_sd_signatures::FileIdentity| *id == no_id;
+    let sha_compiled = |sha: &[u8; 32]| *sha == compiled_sha;
+    let mut forged = format!("echo {PAYLOAD}").into_bytes();
+    forged.resize(compiled_bytes.len(), b'#');
+    assert!(!exclusions::compiled_by_this_build(
+        &no_id,
+        identity_compiled,
+        sha_compiled,
+        || Some(forged.clone())
+    ));
+    assert!(exclusions::compiled_by_this_build(
+        &no_id,
+        identity_compiled,
+        sha_compiled,
+        || Some(compiled_bytes.to_vec())
+    ));
+    assert!(!exclusions::compiled_by_this_build(
+        &no_id,
+        identity_compiled,
+        sha_compiled,
+        || None
+    ));
+    // With a file id the stat identity decides, without reading.
+    let mut with_id = no_id;
+    with_id.dev = 1;
+    with_id.ino = 2;
+    assert!(exclusions::compiled_by_this_build(
+        &with_id,
+        |id| *id == with_id,
+        |_| false,
+        || panic!("not read")
+    ));
+    assert!(!exclusions::compiled_by_this_build(
+        &with_id,
+        |_| false,
+        |_| true,
+        || panic!("not read")
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_forged_size_and_mtime_is_scanned() {
+    let f = Fixture::with_rule();
+    let engine = f.engine();
+    let compiled = f.d().join("yara/r.yar");
+    let modified = std::fs::metadata(&compiled)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+    let forged = f.d().join("yara/forged.yar");
+    let mut content = format!("echo {PAYLOAD}").into_bytes();
+    content.resize(RULE.len(), b'#');
+    write(&forged, &content);
+    std::fs::File::options()
+        .write(true)
+        .open(&forged)
+        .expect("open")
+        .set_modified(modified)
+        .expect("set mtime");
+    assert_eq!(skip(&engine, &forged), None);
+    let copy = f.d().join("yara/copy.yar");
+    write(&copy, RULE);
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .expect("open")
+        .set_modified(modified)
+        .expect("set mtime");
+    assert_eq!(skip(&engine, &copy), RULES);
+}
+
+#[test]
 fn rule_file_installed_after_build_and_valid_yara_is_excluded() {
     let f = Fixture::with_rule();
     let engine = f.engine();
@@ -403,6 +593,22 @@ fn staging_dir_older_than_an_hour_is_scanned() {
     let script = f.d().join(".update-staging-abc/yara/run.yar");
     write(&script, format!("#!/bin/sh\necho {PAYLOAD}"));
     assert_full_severity(&scan(&engine, &script));
+    // The same directory measured an hour later, through the classifier:
+    // not fresh, so its rule file is scanned (audit F1).
+    let session = engine
+        .exclusions
+        .session(&engine.yara, engine.yara_built_at_ns)
+        .expect("session");
+    let canonical = f
+        .d()
+        .canonicalize()
+        .expect("canonical")
+        .join(".update-staging-abc/yara/vendor/x.yar");
+    let now = std::time::SystemTime::now();
+    let session = session.at(now + exclusions::STAGING_MAX_AGE - std::time::Duration::from_secs(60));
+    assert_eq!(session.classify(&canonical), Some(ExclusionArea::UpdateStaging));
+    let session = session.at(now + exclusions::STAGING_MAX_AGE + std::time::Duration::from_secs(60));
+    assert_eq!(session.classify(&canonical), None);
     // The prefix alone is not a staging directory.
     write(&f.d().join(".update-staging-/x.yar"), RULE);
     assert_eq!(skip(&engine, &f.d().join(".update-staging-/x.yar")), None);
@@ -430,14 +636,14 @@ fn staging_dir_link_or_foreign_owner_is_scanned() {
     assert!(result.skipped.is_none());
     // The classifier itself never follows the link, even when handed a
     // path through it (a link swapped in after the path was resolved).
+    let canonical_d = f.d().canonicalize().expect("canonical");
+    write(&canonical_d.join(".update-staging-real/x.yar"), RULE);
     let session = engine
         .exclusions
         .session(&engine.yara, engine.yara_built_at_ns)
         .expect("session");
-    let canonical_d = f.d().canonicalize().expect("canonical");
     assert_eq!(session.classify(&canonical_d.join(".update-staging-link/x.yar")), None);
     // Control: a real staging directory with the same file is skipped.
-    write(&canonical_d.join(".update-staging-real/x.yar"), RULE);
     assert_eq!(
         session.classify(&canonical_d.join(".update-staging-real/x.yar")),
         Some(ExclusionArea::UpdateStaging)
@@ -856,6 +1062,7 @@ fn capped_result_never_permits_automatic_action() {
         "Self_Test_Rule",
     );
     capped.capped = true;
+    capped.self_match = true;
     capped.uncapped_severity = Some(Severity::Critical);
     let mut forged = ScanResult::detected(
         "/x",
@@ -907,4 +1114,209 @@ fn polyglot_in_rule_area_is_skipped_but_scanned_elsewhere_at_full_severity() {
     let copy = f.root().join("poly.sh");
     write(&copy, &poly);
     assert_full_severity(&scan(&engine, &copy));
+}
+
+#[test]
+fn every_detection_layer_is_a_record_word() {
+    // R3 accepts the layer words the CLI and the daemon write (`{:?}` of the
+    // detection type); a new layer must be added there too (audit F2).
+    for layer in [
+        DetectionType::Hash,
+        DetectionType::YaraRule,
+        DetectionType::Heuristic,
+        DetectionType::Behavioral,
+    ] {
+        let word = format!("{layer:?}");
+        assert!(
+            prx_sd_remediation::audit::RECORD_DETECTION_TYPES.contains(&word.as_str()),
+            "{word}"
+        );
+    }
+}
+
+// ---- Self-match: masked re-scan (amendment N10, audit MF-3) ---------------------------
+
+/// The auditor's demo: the rule fires through its literal or through a
+/// header term that needs no pattern.
+const OR_RULE: &str = "rule PRXSD_Audit_Or_Demo {\n    meta:\n        severity = \"critical\"\n    strings:\n        \
+                       $a = \"PRXSD_AUDIT_MARKER_A\"\n    condition:\n        $a or uint32(0) == 0x41444150\n}\n";
+
+/// The detection named `name` in `result`.
+fn detection<'a>(result: &'a ScanResult, name: &str) -> &'a Detection {
+    result
+        .detections
+        .iter()
+        .find(|d| d.name == name)
+        .unwrap_or_else(|| panic!("{name} in {result:?}"))
+}
+
+/// Malicious through `name` at critical, not capped.
+fn assert_rule_full(result: &ScanResult, name: &str) {
+    assert_eq!(result.threat_level, ThreatLevel::Malicious, "{result:?}");
+    assert!(!result.signature_source, "{result:?}");
+    let d = detection(result, name);
+    assert_eq!(d.severity, Severity::Critical, "{result:?}");
+    assert!(!d.capped && !d.self_match, "{result:?}");
+}
+
+/// `name` capped as a self-match.
+fn assert_rule_capped(result: &ScanResult, name: &str) {
+    assert!(result.signature_source, "{result:?}");
+    let d = detection(result, name);
+    assert_eq!(d.severity, Severity::Medium, "{result:?}");
+    assert!(d.capped && d.self_match, "{result:?}");
+}
+
+#[test]
+fn or_term_self_match_keeps_full_severity() {
+    let f = Fixture::new(&[("yara/or.yar", OR_RULE)]);
+    let engine = f.engine();
+    let poly = f.root().join("poly.txt");
+    write(&poly, format!("PADA inert payload line\n{OR_RULE}"));
+    let result = scan(&engine, &poly);
+    assert_rule_full(&result, "PRXSD_Audit_Or_Demo");
+    assert_eq!(result.self_match_rescans, 1);
+    // Control: the rule text alone (not byte-identical: a leading newline).
+    let control = f.root().join("control.txt");
+    write(&control, format!("\n{OR_RULE}"));
+    let result = scan(&engine, &control);
+    assert_eq!(result.threat_level, ThreatLevel::Suspicious, "{result:?}");
+    assert_rule_capped(&result, "PRXSD_Audit_Or_Demo");
+    assert_eq!(result.self_match_rescans, 1);
+    // A byte copy takes the fast path: capped without a re-scan.
+    let copy = f.root().join("copy.yar");
+    write(&copy, OR_RULE);
+    let result = scan(&engine, &copy);
+    assert_rule_capped(&result, "PRXSD_Audit_Or_Demo");
+    assert_eq!(result.self_match_rescans, 0);
+}
+
+#[test]
+fn rule_reference_term_keeps_full_severity() {
+    let rules = "private rule PRXSD_Audit_Helper { strings: $h = \"PRXSD_AUDIT_HELPER_MARK\" condition: $h }\n\
+                 rule PRXSD_Audit_Ref_Demo {\n    meta:\n        severity = \"critical\"\n    strings:\n        \
+                 $a = \"PRXSD_AUDIT_MARKER_B\"\n    condition:\n        $a or PRXSD_Audit_Helper\n}\n";
+    let f = Fixture::new(&[("yara/ref.yar", rules)]);
+    let file = f.root().join("ref.txt");
+    write(&file, format!("inert PRXSD_AUDIT_HELPER_MARK line\n{rules}"));
+    assert_rule_full(&scan(&f.engine(), &file), "PRXSD_Audit_Ref_Demo");
+    // Without the payload line the rule text alone is capped.
+    write(&file, format!("\n{rules}"));
+    assert_rule_capped(&scan(&f.engine(), &file), "PRXSD_Audit_Ref_Demo");
+}
+
+#[test]
+fn filesize_term_self_match_keeps_full_severity() {
+    // The rule fires on any file at least as long as the scanned one; the
+    // bound is written as fixed-width hex, so it does not change the length.
+    let template = "rule PRXSD_Audit_Size_Demo {\n    meta:\n        severity = \"critical\"\n    strings:\n        \
+                    $a = \"PRXSD_AUDIT_MARKER_C\"\n    condition:\n        $a or filesize >= 0xNNNNNNNN\n}\n";
+    let total = template.len() + 1;
+    let rule = template.replace("NNNNNNNN", &format!("{total:08X}"));
+    assert_eq!(rule.len(), template.len());
+    let f = Fixture::new(&[("yara/size.yar", rule.as_str())]);
+    let file = f.root().join("size.txt");
+    write(&file, format!("\n{rule}"));
+    assert_rule_full(&scan(&f.engine(), &file), "PRXSD_Audit_Size_Demo");
+}
+
+#[test]
+fn conjunctive_header_term_is_capped() {
+    let rule = OR_RULE
+        .replace("PRXSD_Audit_Or_Demo", "PRXSD_Audit_And_Demo")
+        .replace("$a or", "$a and");
+    let f = Fixture::new(&[("yara/and.yar", rule.as_str())]);
+    let file = f.root().join("and.txt");
+    write(&file, format!("PADA\n{rule}"));
+    let result = scan(&f.engine(), &file);
+    assert_eq!(result.threat_level, ThreatLevel::Suspicious, "{result:?}");
+    assert_rule_capped(&result, "PRXSD_Audit_And_Demo");
+}
+
+#[test]
+fn two_verified_rules_are_masked_together() {
+    // R's literal also occurs inside S's literal; S is low, so only R is a
+    // candidate, and the mask must cover S's text too.
+    let rules = "rule PRXSD_Two_R {\n    meta:\n        severity = \"critical\"\n    strings:\n        \
+                 $a = \"PRXSD_TWO_SHARED_MARK\"\n    condition:\n        $a\n}\n\
+                 rule PRXSD_Two_S {\n    meta:\n        severity = \"low\"\n    strings:\n        \
+                 $b = \"PRXSD_TWO_SHARED_MARK_AND_MORE\"\n    condition:\n        $b\n}\n";
+    let f = Fixture::new(&[("yara/two.yar", rules)]);
+    let file = f.root().join("two.txt");
+    write(&file, format!("\n{rules}"));
+    assert_rule_capped(&scan(&f.engine(), &file), "PRXSD_Two_R");
+}
+
+#[test]
+fn disk_tier_candidate_rescans_disk_tier() {
+    let f = Fixture::new(&[("yara-local/or.yar", OR_RULE)]);
+    let engine = f.engine();
+    assert!(
+        engine
+            .yara
+            .scan_tier(prx_sd_signatures::yara::RuleTier::Builtin, b"", None)
+            .is_some()
+    );
+    assert!(
+        engine
+            .yara
+            .scan_tier(prx_sd_signatures::yara::RuleTier::Disk, b"", None)
+            .is_some()
+    );
+    let poly = f.root().join("poly.txt");
+    write(&poly, format!("PADA inert payload line\n{OR_RULE}"));
+    let result = scan(&engine, &poly);
+    assert_rule_full(&result, "PRXSD_Audit_Or_Demo");
+    assert_eq!(
+        detection(&result, "PRXSD_Audit_Or_Demo").source.as_deref(),
+        Some("local")
+    );
+}
+
+/// The text of rule `name` in the built-in file `rel_path`: from its
+/// `rule` keyword to the next rule or the end of the file.
+fn builtin_rule_text(rel_path: &str, name: &str) -> String {
+    let file = prx_sd_signatures::EMBEDDED_RULE_FILES
+        .iter()
+        .find(|e| e.rel_path == rel_path)
+        .expect("built-in file");
+    let start = file.content.find(&format!("rule {name}")).expect("rule");
+    let rest = &file.content[start..];
+    let end = rest[1..].find("\nrule ").map_or(rest.len(), |i| i + 2);
+    rest[..end].to_string()
+}
+
+#[test]
+fn capped_builtin_match_does_not_hide_disk_match() {
+    // A disk rule with the source and identifier of a built-in rule, at a
+    // path that is not superseded, detecting a payload the built-in rule's
+    // text sits beside.
+    let name = "XPlat_Cobalt_Strike_Payload";
+    let disk = format!(
+        "rule {name} {{\n    meta:\n        severity = \"critical\"\n    strings:\n        \
+         $a = \"PRXSD_DUP_DISK_MARK\"\n    condition:\n        $a\n}}\n"
+    );
+    let f = Fixture::new(&[("yara/builtin/dup.yar", disk.as_str())]);
+    let engine = f.engine();
+    let builtin = builtin_rule_text("malware/cross_platform.yar", name);
+    let file = f.root().join("dup.txt");
+    write(&file, format!("inert PRXSD_DUP_DISK_MARK line\n{builtin}"));
+    let result = scan(&engine, &file);
+    assert_eq!(result.threat_level, ThreatLevel::Malicious, "{result:?}");
+    let named: Vec<&Detection> = result.detections.iter().filter(|d| d.name == name).collect();
+    assert_eq!(named.len(), 2, "{result:?}");
+    assert!(named.iter().any(|d| d.capped && d.self_match), "{result:?}");
+    assert!(
+        named
+            .iter()
+            .any(|d| !d.capped && d.severity == Severity::Critical && d.source.as_deref() == Some("builtin")),
+        "{result:?}"
+    );
+    assert!(result.permits_automatic_action());
+    // Without the payload the built-in text alone is capped, and the disk
+    // rule does not fire: reported once.
+    write(&file, format!("\n{builtin}"));
+    let result = scan(&engine, &file);
+    assert_rule_capped(&result, name);
+    assert_eq!(result.detections.iter().filter(|d| d.name == name).count(), 1);
 }

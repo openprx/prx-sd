@@ -116,7 +116,7 @@ pub fn config_exclude_paths(trust: &DataDirTrust, doc: Option<&serde_json::Value
     }
     doc.and_then(|d| d.get("exclude_paths"))
         .and_then(serde_json::Value::as_array)
-        .map(|entries| {
+        .map_or_else(Vec::new, |entries| {
             entries
                 .iter()
                 .filter_map(serde_json::Value::as_str)
@@ -124,7 +124,6 @@ pub fn config_exclude_paths(trust: &DataDirTrust, doc: Option<&serde_json::Value
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// The line shown when the data directory is not trusted (design 5.5).

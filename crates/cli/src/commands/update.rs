@@ -293,14 +293,16 @@ async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Re
     Ok(())
 }
 
-/// Find the single top-level directory inside the extracted tarball.
-fn find_extracted_root(tmp_dir: &Path) -> Result<std::path::PathBuf> {
-    let mut entries = std::fs::read_dir(tmp_dir)?;
-    let first = entries
-        .next()
-        .context("extracted tarball is empty")?
-        .context("failed to read extracted directory")?;
-    Ok(first.path())
+/// Find the top-level directory inside the extracted tarball (the staging
+/// directory also holds its lock file).
+pub(super) fn find_extracted_root(tmp_dir: &Path) -> Result<std::path::PathBuf> {
+    for entry in std::fs::read_dir(tmp_dir).context("failed to read extracted directory")? {
+        let entry = entry.context("failed to read extracted directory")?;
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            return Ok(entry.path());
+        }
+    }
+    anyhow::bail!("extracted tarball is empty")
 }
 
 /// Count files in a directory tree with a given extension.

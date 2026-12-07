@@ -157,6 +157,11 @@ pub struct Detection {
     /// lowered it; set exactly when `capped` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncapped_severity: Option<Severity>,
+    /// The self-match cap (P008 batch 2 design 4.7) lowered this detection:
+    /// the file carries the rule's own text. Such a detection never leads to
+    /// an action or an audit record ([`ScanResult::action_basis`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_match: bool,
 }
 
 impl Detection {
@@ -172,6 +177,7 @@ impl Detection {
             score: None,
             capped: false,
             uncapped_severity: None,
+            self_match: false,
         }
     }
 }
@@ -281,6 +287,16 @@ pub struct ScanResult {
     /// verified rule text (the self-match cap, design 4.7).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signature_source: bool,
+    /// Masked re-scans the self-match check ran on this file (design 15.1),
+    /// at most one per YARA tier.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub self_match_rescans: u32,
+}
+
+/// Serde helper: leave a zero count out.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+const fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl ScanResult {
@@ -298,6 +314,7 @@ impl ScanResult {
             report_only: false,
             skipped: None,
             signature_source: false,
+            self_match_rescans: 0,
         }
     }
 
@@ -330,6 +347,7 @@ impl ScanResult {
             report_only: false,
             skipped: None,
             signature_source: false,
+            self_match_rescans: 0,
         }
     }
 
@@ -387,6 +405,7 @@ impl ScanResult {
             report_only: results.iter().any(|r| r.report_only),
             skipped: None,
             signature_source: results.iter().any(|r| r.signature_source),
+            self_match_rescans: results.iter().map(|r| r.self_match_rescans).sum(),
         }
     }
 
@@ -410,20 +429,47 @@ impl ScanResult {
     /// pre-execution blocking, which do not act on scan verdicts.
     ///
     /// Never true for a result of a report-only engine
-    /// ([`ScanResult::report_only`]). Never true either for a result with a
-    /// self-match cap ([`ScanResult::signature_source`]) unless a detection
-    /// that gives Malicious on its own remains: a capped self-match is at
-    /// most Suspicious (design 4.7), so it can never be the reason for an
-    /// action. Other caps (P008 1s) do not change what is acted on.
+    /// ([`ScanResult::report_only`]). Decided on [`ScanResult::action_basis`]:
+    /// a self-match detection is never the reason for an action, an
+    /// independent detection beside it keeps its full weight. Other caps
+    /// (P008 1s) do not change what is acted on.
     pub fn permits_automatic_action(&self) -> bool {
-        self.threat_level == ThreatLevel::Malicious
-            && !self.report_only
-            && (!self.signature_source
-                || self
-                    .detections
-                    .iter()
-                    .any(|d| d.severity.verdict() == ThreatLevel::Malicious))
+        self.action_basis().level == ThreatLevel::Malicious && !self.report_only
     }
+
+    /// What this result may be acted on and audited as (design 4.7, audit
+    /// MF-2): its own verdict, detection type and threat name, unless a
+    /// detection is a self-match ([`Detection::self_match`]); then those of
+    /// the strongest detection that is not one, so an independent detection
+    /// keeps its full weight and the capped one never counts.
+    pub fn action_basis(&self) -> ActionBasis<'_> {
+        if !self.signature_source {
+            return ActionBasis {
+                level: self.threat_level,
+                detection_type: self.detection_type.clone(),
+                threat_name: self.threat_name.as_deref(),
+            };
+        }
+        let strongest = self
+            .detections
+            .iter()
+            .filter(|d| !d.self_match && d.severity.verdict() != ThreatLevel::Clean)
+            .reduce(|best, d| if d.severity > best.severity { d } else { best });
+        ActionBasis {
+            level: strongest.map_or(ThreatLevel::Clean, |d| d.severity.verdict()),
+            detection_type: strongest.map(|d| d.layer.clone()),
+            threat_name: strongest.map(|d| d.name.as_str()),
+        }
+    }
+}
+
+/// The verdict, detection type and threat name a result is acted on and
+/// audited as ([`ScanResult::action_basis`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionBasis<'a> {
+    pub level: ThreatLevel,
+    pub detection_type: Option<DetectionType>,
+    pub threat_name: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -470,6 +516,66 @@ mod tests {
         d.source = Some("builtin".into());
         d.namespace = Some("ns".into());
         d
+    }
+
+    #[test]
+    fn action_basis_ignores_self_match_detections_only() {
+        // Audit MF-2: the capped self-match never counts, an independent
+        // detection beside it keeps its full weight.
+        let mut own = yara_detection("Own_Rule", Severity::Medium);
+        own.capped = true;
+        own.uncapped_severity = Some(Severity::Critical);
+        own.self_match = true;
+        let mut r = ScanResult::detected(
+            "/x",
+            ThreatLevel::Suspicious,
+            DetectionType::YaraRule,
+            "Own_Rule",
+            vec![],
+            0,
+        )
+        .with_detection(own.clone());
+        r.signature_source = true;
+        assert_eq!(r.action_basis().level, ThreatLevel::Clean);
+        assert_eq!(r.action_basis().threat_name, None);
+        r.detections.push(yara_detection("Independent", Severity::Medium));
+        r.detections.push(yara_detection("Observation", Severity::Info));
+        let basis = r.action_basis();
+        assert_eq!(basis.level, ThreatLevel::Suspicious);
+        assert_eq!(basis.threat_name, Some("Independent"));
+        assert_eq!(basis.detection_type, Some(DetectionType::YaraRule));
+        assert!(!r.permits_automatic_action());
+        // A high heuristic beside it: Malicious, acted on.
+        r.threat_level = ThreatLevel::Malicious;
+        r.detections.push(Detection::new(
+            DetectionType::Heuristic,
+            Severity::High,
+            LevelSource::HeuristicScore,
+            "Heuristic.Score.80",
+        ));
+        let basis = r.action_basis();
+        assert_eq!(basis.level, ThreatLevel::Malicious);
+        assert_eq!(basis.threat_name, Some("Heuristic.Score.80"));
+        assert_eq!(basis.detection_type, Some(DetectionType::Heuristic));
+        assert!(r.permits_automatic_action());
+        // Without a self-match the result's own fields are the basis.
+        let plain = ScanResult::detected("/y", ThreatLevel::Suspicious, DetectionType::Heuristic, "H", vec![], 0);
+        assert_eq!(
+            plain.action_basis(),
+            ActionBasis {
+                level: ThreatLevel::Suspicious,
+                detection_type: Some(DetectionType::Heuristic),
+                threat_name: Some("H"),
+            }
+        );
+        // The flag serialises only when set.
+        assert_eq!(serde_json::to_value(&own).unwrap()["self_match"], true);
+        assert!(
+            serde_json::to_value(yara_detection("P", Severity::Low))
+                .unwrap()
+                .get("self_match")
+                .is_none()
+        );
     }
 
     #[test]

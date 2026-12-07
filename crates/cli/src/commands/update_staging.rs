@@ -13,8 +13,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
+use std::time::{Duration, SystemTime};
+
 use anyhow::{Context, Result};
-use prx_sd_core::exclusions::STAGING_PREFIX;
+#[cfg(unix)]
+use prx_sd_core::exclusions::staging_dir_age;
+use prx_sd_core::exclusions::{STAGING_MAX_AGE, STAGING_PREFIX};
 
 /// Mode of the staging directory itself.
 #[cfg(unix)]
@@ -34,9 +38,30 @@ pub struct ExtractReport {
     pub rejected: usize,
 }
 
-/// A fresh staging directory in `data_dir` (mode `0700`), removed when
-/// dropped.
-pub fn staging_dir(data_dir: &Path) -> Result<tempfile::TempDir> {
+/// Name of the lock file inside a staging directory: the run that created
+/// the directory holds an exclusive lock on it until the update ends, so
+/// another run's cleanup leaves the directory alone (audit F6).
+pub const STAGING_LOCK: &str = ".lock";
+
+/// The staging directory of this run, locked while it exists.
+#[derive(Debug)]
+pub struct Staging {
+    /// Holds the exclusive lock on [`STAGING_LOCK`]; closed before the
+    /// directory is removed.
+    _lock: File,
+    dir: tempfile::TempDir,
+}
+
+impl Staging {
+    /// The staging directory.
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// A fresh staging directory in `data_dir` (mode `0700`), locked by this
+/// run and removed when dropped.
+pub fn staging_dir(data_dir: &Path) -> Result<Staging> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(STAGING_PREFIX);
     #[cfg(unix)]
@@ -44,9 +69,31 @@ pub fn staging_dir(data_dir: &Path) -> Result<tempfile::TempDir> {
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(fs::Permissions::from_mode(STAGING_ROOT_MODE));
     }
-    builder
+    let dir = builder
         .tempdir_in(data_dir)
-        .context("failed to create the update staging directory")
+        .context("failed to create the update staging directory")?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.path().join(STAGING_LOCK))
+        .context("failed to create the update staging lock")?;
+    lock.try_lock()
+        .map_err(|e| anyhow::anyhow!("failed to lock the update staging directory: {e}"))?;
+    Ok(Staging { _lock: lock, dir })
+}
+
+/// Whether `lock`, the lock file of a staging directory, is held by another
+/// run. An error other than "held" counts as held: the directory is left
+/// alone.
+fn lock_held(lock: &File) -> bool {
+    match lock.try_lock() {
+        Ok(()) => false,
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(e)) => {
+            tracing::debug!(error = %e, "staging lock not readable; directory left in place");
+            true
+        }
+    }
 }
 
 /// What to do with one tar entry.
@@ -245,13 +292,21 @@ fn remove_tree(
     fsat::remove_dir_if_same(parent, name, dir)
 }
 
-/// Remove staging directories an interrupted update left in `data_dir`.
-/// Returns how many were removed. Only directories owned by the effective
-/// user are removed; a link with a staging name is left in place and
-/// logged. Every step is relative to descriptors of the directories that
-/// were checked, never by path (design 4.6, audit P2-5).
-#[cfg(unix)]
+/// Remove staging directories an interrupted update left in `data_dir`;
+/// see [`cleanup_stale_staging_at`].
 pub fn cleanup_stale_staging(data_dir: &Path) -> Result<usize> {
+    cleanup_stale_staging_at(data_dir, SystemTime::now())
+}
+
+/// Remove staging directories an interrupted update left in `data_dir`,
+/// judged at `now`. Returns how many were removed. Only directories owned
+/// by the effective user, older than the staging bound, and whose lock no
+/// running update holds are removed (audit F6); a link with a staging name
+/// is left in place and logged. Every step is relative to descriptors of
+/// the directories that were checked, never by path (design 4.6, audit
+/// P2-5).
+#[cfg(unix)]
+pub fn cleanup_stale_staging_at(data_dir: &Path, now: SystemTime) -> Result<usize> {
     use prx_sd_safefs::fsat::{self, EntryKind};
     let euid = fsat::effective_uid();
     let walked = fsat::walk(data_dir, euid).context("failed to open the data directory")?;
@@ -281,6 +336,27 @@ pub fn cleanup_stale_staging(data_dir: &Path) -> Result<usize> {
             tracing::warn!(name = ?name, owner = dir.uid(), "staging directory of another user left in place");
             continue;
         }
+        if !staging_expired(staging_dir_age(&dir, now)) {
+            tracing::debug!(name = ?name, "staging directory younger than the bound left in place");
+            continue;
+        }
+        // Held for the removal, so a run starting now cannot take it over.
+        let lock = match fsat::open_file_nofollow(&dir, std::ffi::OsStr::new(STAGING_LOCK)) {
+            Ok(lock) if lock.metadata().is_ok_and(|m| m.is_file()) => Some(lock),
+            Ok(_) => {
+                tracing::warn!(name = ?name, "staging lock is not a regular file; directory left in place");
+                continue;
+            }
+            Err(fsat::OpenFileError::Missing) => None,
+            Err(e) => {
+                tracing::debug!(name = ?name, error = %e, "staging lock not readable; directory left in place");
+                continue;
+            }
+        };
+        if lock.as_ref().is_some_and(lock_held) {
+            tracing::info!(name = ?name, "staging directory in use by another update left in place");
+            continue;
+        }
         if remove_tree(&parent, &name, &dir, 0, euid)? {
             removed += 1;
         }
@@ -288,11 +364,21 @@ pub fn cleanup_stale_staging(data_dir: &Path) -> Result<usize> {
     Ok(removed)
 }
 
+/// Whether a staging directory of this age may be removed: older than the
+/// bound within which a running update may still use it. An unknown age
+/// keeps the directory.
+const fn staging_expired(age: Option<Duration>) -> bool {
+    match age {
+        Some(age) => age.as_secs() >= STAGING_MAX_AGE.as_secs(),
+        None => false,
+    }
+}
+
 /// Remove staging directories an interrupted update left in `data_dir`
 /// (path-based: no descriptor-relative primitives on this platform; links
 /// and reparse points are left in place).
 #[cfg(not(unix))]
-pub fn cleanup_stale_staging(data_dir: &Path) -> Result<usize> {
+pub fn cleanup_stale_staging_at(data_dir: &Path, now: SystemTime) -> Result<usize> {
     let mut removed = 0;
     for entry in fs::read_dir(data_dir)? {
         let entry = entry?;
@@ -301,6 +387,13 @@ pub fn cleanup_stale_staging(data_dir: &Path) -> Result<usize> {
         }
         let meta = fs::symlink_metadata(entry.path())?;
         if !stale_staging_removable(meta.is_dir(), meta.file_type().is_symlink(), 0, 0) {
+            continue;
+        }
+        let age = meta.created().ok().and_then(|born| now.duration_since(born).ok());
+        if !staging_expired(age) {
+            continue;
+        }
+        if File::open(entry.path().join(STAGING_LOCK)).is_ok_and(|lock| lock_held(&lock)) {
             continue;
         }
         fs::remove_dir_all(entry.path())?;
@@ -474,7 +567,7 @@ mod tests {
         // Not staging names: untouched.
         fs::create_dir_all(data.join(".update-staging-")).unwrap();
         fs::create_dir_all(data.join("yara")).unwrap();
-        assert_eq!(cleanup_stale_staging(&data).unwrap(), 1);
+        assert_eq!(cleanup_stale_staging_at(&data, later()).unwrap(), 1);
         assert!(fs::symlink_metadata(data.join(".update-staging-old")).is_err());
         assert!(
             fs::symlink_metadata(data.join(".update-staging-link"))
@@ -485,6 +578,56 @@ mod tests {
         assert_eq!(fs::read(outside.join("keep/file")).unwrap(), b"keep");
         assert!(data.join(".update-staging-").is_dir());
         assert!(data.join("yara").is_dir());
+    }
+
+    /// Two hours from now: every staging directory made by a test is older
+    /// than the bound.
+    fn later() -> SystemTime {
+        SystemTime::now() + 2 * STAGING_MAX_AGE
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_staging_cleanup_keeps_fresh_or_locked_directories() {
+        // Audit F6: another run's staging directory survives the cleanup.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("d");
+        fs::create_dir_all(data.join(".update-staging-young/root")).unwrap();
+        fs::create_dir_all(data.join(".update-staging-old/root")).unwrap();
+        let running = staging_dir(&data).unwrap();
+        assert!(running.path().join(STAGING_LOCK).is_file());
+        // At once: everything is younger than the bound.
+        assert_eq!(cleanup_stale_staging_at(&data, SystemTime::now()).unwrap(), 0);
+        assert!(data.join(".update-staging-young").is_dir());
+        // Later: unlocked leftovers go, the running update's directory stays.
+        assert_eq!(cleanup_stale_staging_at(&data, later()).unwrap(), 2);
+        assert!(running.path().is_dir());
+        assert!(!data.join(".update-staging-young").exists());
+        assert!(!data.join(".update-staging-old").exists());
+        // Once that update ended (lock released, directory kept), it goes too.
+        let kept = running.path().to_path_buf();
+        let Staging { _lock: lock, dir } = running;
+        drop(lock);
+        let kept_dir = dir.keep();
+        assert_eq!(kept_dir, kept);
+        assert_eq!(cleanup_stale_staging_at(&data, later()).unwrap(), 1);
+        assert!(!kept.exists());
+        assert!(!staging_expired(None));
+        assert!(!staging_expired(Some(Duration::from_secs(
+            STAGING_MAX_AGE.as_secs() - 1
+        ))));
+        assert!(staging_expired(Some(STAGING_MAX_AGE)));
+    }
+
+    #[test]
+    fn extracted_root_is_the_directory_beside_the_lock() {
+        let data = tempfile::tempdir().unwrap();
+        let staging = staging_dir(data.path()).unwrap();
+        fs::create_dir(staging.path().join("prx-sd-signatures-main")).unwrap();
+        assert_eq!(
+            super::super::update::find_extracted_root(staging.path()).unwrap(),
+            staging.path().join("prx-sd-signatures-main")
+        );
     }
 
     #[test]

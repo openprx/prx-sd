@@ -46,8 +46,8 @@ pub use exclusions::{ExclusionOffReason, ExclusionState};
 pub use magic::{FileType, detect_magic};
 pub use prx_sd_safefs::FileStamp;
 pub use result::{
-    Detection, DetectionType, ExclusionArea, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason,
-    ThreatLevel,
+    ActionBasis, Detection, DetectionType, ExclusionArea, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity,
+    SkipReason, ThreatLevel,
 };
 pub use scanner::{ScannedFile, WalkPlan};
 pub use yara_levels::{LevelPolicy, YaraLevels};

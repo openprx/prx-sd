@@ -7,7 +7,7 @@ use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use walkdir::WalkDir;
 
-use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ScanResult, SkipReason, ThreatLevel, WalkPlan};
+use prx_sd_core::{ActionBasis, DataDirTrust, ScanConfig, ScanEngine, ScanResult, SkipReason, ThreatLevel, WalkPlan};
 use prx_sd_remediation::actions::RemediationEngine;
 use prx_sd_remediation::policy::RemediationPolicy;
 
@@ -105,14 +105,15 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64) -
 /// file (`ScanResult::file_stamp`, design 14.2); a quarantine accepts at most
 /// `max_len` bytes, the scan configuration's `max_file_size` (design 15.2).
 async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64) -> Result<()> {
-    let threats: Vec<&ScanResult> = results
+    // Each result is decided on its action basis: a self-match detection
+    // (the product's own rule text, design 4.7) never counts, any other
+    // detection keeps its full weight (audit MF-2).
+    let threats: Vec<(&ScanResult, ActionBasis<'_>)> = results
         .iter()
-        .filter(|r| r.threat_level == ThreatLevel::Malicious || r.threat_level == ThreatLevel::Suspicious)
         // A report-only result never leads to an action (design 5.5).
         .filter(|r| !r.report_only)
-        // A self-match (the product's own rule text, design 4.7) leads to an
-        // action only through a detection the cap did not lower.
-        .filter(|r| !r.signature_source || r.permits_automatic_action())
+        .map(|r| (r, r.action_basis()))
+        .filter(|(_, basis)| basis.level != ThreatLevel::Clean)
         .collect();
 
     if threats.is_empty() {
@@ -141,14 +142,14 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
 
     println!("\n{} remediating {} threat(s)...", ">>>".yellow().bold(), threats.len());
 
-    for r in threats {
-        let threat_name = r.threat_name.as_deref().unwrap_or("Unknown");
-        let threat_level = match r.threat_level {
+    for (r, basis) in threats {
+        let threat_name = basis.threat_name.unwrap_or("Unknown");
+        let threat_level = match basis.level {
             ThreatLevel::Malicious => "malicious",
             ThreatLevel::Suspicious => "suspicious",
             ThreatLevel::Clean => "clean",
         };
-        let detection_type = r
+        let detection_type = basis
             .detection_type
             .as_ref()
             .map_or_else(|| "Unknown".to_string(), |d| format!("{d:?}"));
@@ -188,6 +189,19 @@ const fn count_skip(plan: &mut WalkPlan, reason: Option<&SkipReason>) {
         Some(_) => plan.skipped_too_large += 1,
         None => {}
     }
+}
+
+/// The stderr note of `--json` when a walk skipped files, which the array
+/// does not list; `None` when nothing was skipped.
+fn walk_skip_note(plan: &WalkPlan) -> Option<String> {
+    let total = plan.skipped_default_exclusion + plan.skipped_user_exclusion + plan.skipped_too_large;
+    (total > 0).then(|| {
+        format!(
+            "note: {total} file(s) not scanned and not listed (default exclusions: {}, excluded: {}, too large: {}); \
+             --json-object reports the counts",
+            plan.skipped_default_exclusion, plan.skipped_user_exclusion, plan.skipped_too_large
+        )
+    })
 }
 
 /// How `sd scan` prints its results.
@@ -336,7 +350,14 @@ pub async fn run(
 
     // Print results.
     match output_form {
-        ScanOutput::Json => println!("{}", serde_json::to_string_pretty(&results)?),
+        ScanOutput::Json => {
+            println!("{}", serde_json::to_string_pretty(&results)?);
+            // The array lists no file skipped during a walk; say so on stderr
+            // (audit F9).
+            if let Some(note) = walk_skip_note(&plan) {
+                eprintln!("{note}");
+            }
+        }
         ScanOutput::JsonObject => {
             let doc = JsonObject {
                 results: &results,
@@ -591,6 +612,20 @@ mod tests {
         remediate_threats(&results, data.path(), LIMIT).await.unwrap();
         assert!(!files.path().join("suspicious.bin").exists());
         assert!(!files.path().join("malicious.bin").exists());
+    }
+
+    #[test]
+    fn json_array_notes_walk_skips_on_stderr() {
+        assert_eq!(walk_skip_note(&WalkPlan::default()), None);
+        let mut plan = WalkPlan::default();
+        plan.skipped_default_exclusion = 2;
+        plan.skipped_too_large = 1;
+        let note = walk_skip_note(&plan).unwrap();
+        assert!(note.starts_with("note: 3 file(s) not scanned"), "{note}");
+        assert!(
+            note.contains("default exclusions: 2, excluded: 0, too large: 1"),
+            "{note}"
+        );
     }
 
     #[test]

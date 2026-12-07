@@ -14,15 +14,20 @@
 //!    definitions. R is a self-match when the file has a verified definition
 //!    of R with R's own source and namespace, R matched at least one
 //!    pattern, every pattern's match list is complete (no limit reached),
-//!    and every match lies inside the verified region.
+//!    every match lies inside the verified region, and (amendment N10, audit
+//!    MF-3) R no longer fires when the tier that reported it scans the file
+//!    with the verified region overwritten by spaces. A re-scan that times
+//!    out or fails, or a missing tier, caps nothing.
 //!
 //! Only YARA detections are capped, at medium; every other detection keeps
 //! its full severity.
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::time::Duration;
 
 use prx_sd_signatures::rule_digest::parse_rule_source;
+use prx_sd_signatures::yara::{RuleTier, TierScan, YaraScanStatus};
 use prx_sd_signatures::{YaraEngine, YaraMatch};
 
 /// Largest file the definition check parses (design 4.7 step 2).
@@ -77,12 +82,76 @@ pub fn matches_inside_region(m: &YaraMatch, region: &[Range<usize>]) -> bool {
     any
 }
 
-/// The rules among `matches` whose detection is a self-match on `data`.
+/// `data` with every byte of the merged `region` replaced by a space: the
+/// same length, every byte outside the region unchanged (design 15.1 M).
+pub fn mask_region(data: &[u8], region: &[Range<usize>]) -> Vec<u8> {
+    let mut masked = data.to_vec();
+    for span in region {
+        if let Some(bytes) = masked.get_mut(span.clone()) {
+            bytes.fill(b' ');
+        }
+    }
+    masked
+}
+
+/// How the self-match re-scan of one tier ended.
+#[derive(Debug, Clone, Copy)]
+pub enum Rescan<'a> {
+    /// The re-scan finished with these matches.
+    Complete(&'a [YaraMatch]),
+    /// It hit its time limit.
+    TimedOut,
+    /// It failed.
+    Failed,
+    /// The engine has no set for the tier.
+    NoTier,
+}
+
+impl<'a> Rescan<'a> {
+    /// The outcome of [`YaraEngine::scan_tier`].
+    pub fn of(scan: Option<&'a TierScan>) -> Self {
+        scan.map_or(Self::NoTier, |scan| match scan.status {
+            YaraScanStatus::Complete => Self::Complete(&scan.matches),
+            YaraScanStatus::TimedOut { .. } => Self::TimedOut,
+            _ => Self::Failed,
+        })
+    }
+
+    /// Condition (d) of design 4.7 step 2 (amendment N10): rule `key` is
+    /// capped only when the re-scan completed and `key` did not fire.
+    pub fn caps(&self, key: &RuleKey) -> bool {
+        match self {
+            Self::Complete(matches) => !matches.iter().any(|m| key_of(m) == *key),
+            Self::TimedOut | Self::Failed | Self::NoTier => false,
+        }
+    }
+}
+
+/// What the self-match check of one tier found.
+#[derive(Debug, Default)]
+pub struct SelfMatches {
+    /// The rules whose detection is a self-match.
+    pub found: HashSet<RuleKey>,
+    /// Re-scans of the masked buffer run (0 or 1).
+    pub rescans: u32,
+}
+
+/// The rules among `matches`, all reported by `tier`, whose detection is a
+/// self-match on `data`.
 ///
 /// `scan_complete` is false when a YARA tier did not finish: the definition
-/// check is then not run (design 4.7 step 3).
-pub fn self_matches(yara: &YaraEngine, data: &[u8], matches: &[&YaraMatch], scan_complete: bool) -> HashSet<RuleKey> {
-    let mut found = HashSet::new();
+/// check is then not run (design 4.7 step 3). The re-scan of the masked
+/// buffer uses `limit`, the limit of the original scan of `tier`.
+pub fn self_matches(
+    yara: &YaraEngine,
+    tier: RuleTier,
+    data: &[u8],
+    matches: &[&YaraMatch],
+    scan_complete: bool,
+    limit: Option<Duration>,
+) -> SelfMatches {
+    let mut out = SelfMatches::default();
+    let found = &mut out.found;
     let sha256 = prx_sd_signatures::hash::sha256_hash(data);
     let mut remaining: Vec<&YaraMatch> = Vec::new();
     match <[u8; 32]>::try_from(sha256.as_slice())
@@ -106,10 +175,10 @@ pub fn self_matches(yara: &YaraEngine, data: &[u8], matches: &[&YaraMatch], scan
         None => remaining.extend_from_slice(matches),
     }
     if remaining.is_empty() || !scan_complete || data.len() > MAX_SELF_MATCH_SIZE || data.contains(&0) {
-        return found;
+        return out;
     }
     if std::str::from_utf8(data).is_err() {
-        return found;
+        return out;
     }
     let parsed = parse_rule_source(data);
     let verified: Vec<_> = parsed
@@ -118,9 +187,10 @@ pub fn self_matches(yara: &YaraEngine, data: &[u8], matches: &[&YaraMatch], scan
         .filter(|d| yara.is_loaded_definition_digest(&d.digest))
         .collect();
     if verified.is_empty() {
-        return found;
+        return out;
     }
     let region = merge_spans(verified.iter().flat_map(|d| d.spans.iter().cloned()).collect());
+    let mut pending: Vec<&YaraMatch> = Vec::new();
     for m in remaining {
         // Audit N1: the verified definition must be R's own, with R's
         // source and namespace.
@@ -129,10 +199,29 @@ pub fn self_matches(yara: &YaraEngine, data: &[u8], matches: &[&YaraMatch], scan
         };
         let has_definition = verified.iter().any(|d| d.identifier == m.name && d.digest == own);
         if has_definition && matches_inside_region(m, &region) {
-            found.insert(key_of(m));
+            pending.push(m);
         }
     }
-    found
+    if pending.is_empty() {
+        return out;
+    }
+    // Condition (d): one re-scan of the masked buffer by the reporting tier.
+    let masked = mask_region(data, &region);
+    let rescan = yara.scan_tier(tier, &masked, limit);
+    if rescan.is_some() {
+        out.rescans = 1;
+    }
+    let outcome = Rescan::of(rescan.as_ref());
+    if matches!(outcome, Rescan::TimedOut | Rescan::Failed) {
+        tracing::debug!(?tier, ?outcome, "self-match re-scan incomplete; no cap");
+    }
+    for m in pending {
+        let key = key_of(m);
+        if outcome.caps(&key) {
+            out.found.insert(key);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -151,6 +240,39 @@ mod tests {
             meta: Vec::new(),
             patterns,
         }
+    }
+
+    #[test]
+    fn masked_buffer_keeps_length_and_outside_bytes() {
+        let data = "head rule R { strings: $a = \"é\" condition: $a } tail".as_bytes();
+        let start = 5;
+        let end = data.len() - 5;
+        let masked = mask_region(data, &[start..end]);
+        assert_eq!(masked.len(), data.len());
+        assert_eq!(&masked[..start], &data[..start]);
+        assert_eq!(&masked[end..], &data[end..]);
+        assert!(masked[start..end].iter().all(|b| *b == b' '));
+        assert!(std::str::from_utf8(&masked).is_ok());
+        // Several intervals; a span past the end changes nothing.
+        let masked = mask_region(b"abcdef", &[0..1, 3..5, 4..100]);
+        assert_eq!(masked, b" bc  f");
+    }
+
+    #[test]
+    fn rescan_outcome_caps_only_when_rule_absent() {
+        let key: RuleKey = ("builtin".into(), "ns".into(), "R".into());
+        let other = YaraMatch {
+            name: "Other".into(),
+            ..with_patterns(Vec::new())
+        };
+        let same = with_patterns(Vec::new());
+        assert!(Rescan::Complete(&[]).caps(&key));
+        assert!(Rescan::Complete(std::slice::from_ref(&other)).caps(&key));
+        assert!(!Rescan::Complete(&[other, same]).caps(&key), "still fires");
+        assert!(!Rescan::TimedOut.caps(&key));
+        assert!(!Rescan::Failed.caps(&key));
+        assert!(!Rescan::NoTier.caps(&key));
+        assert!(matches!(Rescan::of(None), Rescan::NoTier));
     }
 
     #[test]

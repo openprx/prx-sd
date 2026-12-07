@@ -467,6 +467,16 @@ pub struct ScanLimits {
     pub disk: Option<Duration>,
 }
 
+impl ScanLimits {
+    /// The limit of `tier`.
+    pub const fn for_tier(&self, tier: RuleTier) -> Option<Duration> {
+        match tier {
+            RuleTier::Builtin => self.builtin,
+            RuleTier::Disk => self.disk,
+        }
+    }
+}
+
 /// One compiled rule set and the attribution of its namespaces.
 struct RuleSet {
     rules: Arc<yara_x::Rules>,
@@ -946,6 +956,17 @@ impl YaraEngine {
             tiers.push(set.scan(RuleTier::Disk, data, limits.disk));
         }
         YaraScan { tiers }
+    }
+
+    /// Scan `data` with the set of `tier` alone, exactly as [`Self::scan`]
+    /// scans with it (same scanner settings); `None` when this engine has no
+    /// set for that tier. The self-match re-scan (P008 batch 2 design 15.1).
+    pub fn scan_tier(&self, tier: RuleTier, data: &[u8], limit: Option<Duration>) -> Option<TierScan> {
+        let set = match tier {
+            RuleTier::Builtin => self.builtin.as_ref(),
+            RuleTier::Disk => self.disk.as_ref(),
+        }?;
+        Some(set.scan(tier, data, limit))
     }
 
     /// What the build that made this engine loaded and skipped.

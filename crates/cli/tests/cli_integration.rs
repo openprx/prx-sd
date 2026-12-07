@@ -2270,3 +2270,96 @@ fn xprotect_bundle_scan_reports_no_threats() {
         }
     }
 }
+
+/// Audit MF-2: a file with an independent Suspicious detection beside a
+/// self-match is remediated and audited on that detection, exactly like the
+/// same detection alone. Inert data: rule text and a marker string.
+#[test]
+fn self_match_beside_independent_detection_is_still_remediated() {
+    let data = setup_data_dir();
+    let medium = "rule Cli_Medium_Marker { meta: severity = \"medium\" strings: $m = \"PRXSD_PAYLOAD_MARK_M3\" \
+                  condition: $m }\n";
+    let local = data.path().join("yara-local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("medium.yar"), medium).unwrap();
+    fs::write(local.join("self.yar"), SELF_RULE).unwrap();
+    let policy = prx_sd_remediation::policy::RemediationPolicy {
+        on_suspicious: vec![prx_sd_remediation::policy::ActionType::Quarantine],
+        kill_processes: false,
+        clean_persistence: false,
+        ..prx_sd_remediation::policy::RemediationPolicy::default()
+    };
+    policy.save(&data.path().join("remediation_policy.json")).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let control = target.path().join("control.txt");
+    let poly = target.path().join("poly.txt");
+    fs::write(&control, "inert PRXSD_PAYLOAD_MARK_M3\n").unwrap();
+    fs::write(&poly, format!("inert PRXSD_PAYLOAD_MARK_M3\n{SELF_RULE}")).unwrap();
+
+    // Both are Suspicious; poly.txt also carries the capped self-match.
+    let json = sd_json(data.path(), &["scan", target.path().to_str().unwrap(), "--json"]);
+    let poly_result = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["path"].as_str().unwrap().ends_with("poly.txt"))
+        .unwrap();
+    assert_eq!(poly_result["threat_level"], "Suspicious", "{poly_result:#}");
+    assert_eq!(poly_result["signature_source"], true);
+
+    sd_cmd()
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["scan", target.path().to_str().unwrap(), "--remediate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("remediating 2 threat(s)"));
+    assert!(!control.exists(), "control.txt quarantined");
+    assert!(!poly.exists(), "poly.txt quarantined on its independent detection");
+    // The audit record names the independent detection, never the self-match.
+    let mut audit = String::new();
+    for entry in fs::read_dir(data.path().join("audit")).unwrap() {
+        audit.push_str(&fs::read_to_string(entry.unwrap().path()).unwrap());
+    }
+    let records: Vec<serde_json::Value> = audit.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let poly_record = records
+        .iter()
+        .find(|r| r["file_path"].as_str().unwrap().ends_with("poly.txt"))
+        .expect("audit record for poly.txt");
+    assert_eq!(poly_record["threat_name"], "Cli_Medium_Marker");
+    assert_eq!(poly_record["threat_level"], "suspicious");
+    assert!(records.iter().all(|r| r["threat_name"] != "Cli_Self_Test"));
+}
+
+/// Amendment N10 (audit MF-3), the auditor's end-to-end probe with the
+/// built-in set loaded: a rule that fires through a header term needing no
+/// pattern keeps its full severity on a file that also carries its text.
+/// Inert data: rule text and a marker line.
+#[test]
+fn or_term_rule_in_yara_local_is_not_capped() {
+    let data = setup_data_dir();
+    let rule = "rule PRXSD_Audit_Or_Demo {\n    meta:\n        severity = \"critical\"\n    strings:\n        \
+                $a = \"PRXSD_AUDIT_MARKER_A\"\n    condition:\n        $a or uint32(0) == 0x41444150\n}\n";
+    let local = data.path().join("yara-local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("or.yar"), rule).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("plain.txt"), "PADA inert payload line\n").unwrap();
+    fs::write(
+        target.path().join("poly.txt"),
+        format!("PADA inert payload line\n{rule}"),
+    )
+    .unwrap();
+    let doc = sd_json(data.path(), &["scan", target.path().to_str().unwrap(), "--json-object"]);
+    let results = doc["results"].as_array().unwrap();
+    for name in ["plain.txt", "poly.txt"] {
+        let r = results
+            .iter()
+            .find(|r| r["path"].as_str().unwrap().ends_with(name))
+            .unwrap();
+        assert_eq!(r["threat_level"], "Malicious", "{r:#}");
+        assert!(r.get("signature_source").is_none_or(|v| v == false), "{r:#}");
+        assert_eq!(r["threat_name"], "PRXSD_Audit_Or_Demo", "{r:#}");
+    }
+    assert_eq!(doc["summary"]["self_match_rescans"], 1, "{doc:#}");
+}

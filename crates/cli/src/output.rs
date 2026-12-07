@@ -62,6 +62,8 @@ pub struct ScanTotals {
     pub skipped_too_large: usize,
     /// YARA scans stopped at a time limit; batch 2c, always 0 before.
     pub incomplete: usize,
+    /// Masked re-scans run by the self-match check (design 15.1).
+    pub self_match_rescans: u64,
     pub exclusions: ExclusionState,
 }
 
@@ -80,9 +82,11 @@ impl ScanTotals {
             skipped_user_exclusion: plan.skipped_user_exclusion,
             skipped_too_large: plan.skipped_too_large,
             incomplete: 0,
+            self_match_rescans: 0,
             exclusions,
         };
         for r in results {
+            totals.self_match_rescans += u64::from(r.self_match_rescans);
             match &r.skipped {
                 Some(SkipReason::DefaultExclusion { .. }) => totals.skipped_default_exclusion += 1,
                 Some(SkipReason::UserExclusion) => totals.skipped_user_exclusion += 1,
@@ -395,9 +399,12 @@ mod tests {
                 area: ExclusionArea::Rules,
             },
         );
+        let mut rescanned =
+            ScanResult::detected("/c", ThreatLevel::Suspicious, DetectionType::YaraRule, "S", vec![], 0);
+        rescanned.self_match_rescans = 2;
         let results = vec![
             ScanResult::clean("/a", 0),
-            ScanResult::detected("/c", ThreatLevel::Suspicious, DetectionType::YaraRule, "S", vec![], 0),
+            rescanned,
             skipped.clone(),
             ScanResult::skipped("/big", SkipReason::TooLarge { limit: 10 }),
         ];
@@ -426,6 +433,7 @@ mod tests {
         let json = serde_json::to_value(&totals).unwrap();
         assert_eq!(json["exclusions"], "active");
         assert_eq!(json["incomplete"], 0);
+        assert_eq!(json["self_match_rescans"], 2);
         let off = ScanTotals::new(
             &[],
             WalkPlan::default(),

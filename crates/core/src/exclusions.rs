@@ -48,6 +48,10 @@ pub const MAX_RULE_TEXT: u64 = prx_sd_signatures::yara::MAX_STANDALONE_RULE_SOUR
 /// Extensions of rule files in the rule and staging areas.
 const RULE_EXTENSIONS: &[&str] = &["yar", "yara", "rule"];
 
+/// The data directory's managed rule directory, which holds the legacy and
+/// superseded copies of built-in rule files.
+const MANAGED_RULES_DIR: &str = "yara";
+
 /// Extensions of audit log files.
 const AUDIT_EXTENSIONS: &[&str] = &["jsonl"];
 
@@ -117,18 +121,18 @@ impl Serialize for ExclusionState {
     }
 }
 
-/// Device and inode of the data directory (Unix); `None` elsewhere.
-type DirKey = Option<(u64, u64)>;
+/// Device and inode of a directory or file (Unix); `None` elsewhere.
+pub(crate) type DirKey = Option<(u64, u64)>;
 
 #[cfg(unix)]
 #[allow(clippy::unnecessary_wraps)] // `None` on other platforms
-fn dir_key(metadata: &std::fs::Metadata) -> DirKey {
+pub(crate) fn dir_key(metadata: &std::fs::Metadata) -> DirKey {
     use std::os::unix::fs::MetadataExt as _;
     Some((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(unix))]
-const fn dir_key(_metadata: &std::fs::Metadata) -> DirKey {
+pub(crate) const fn dir_key(_metadata: &std::fs::Metadata) -> DirKey {
     None
 }
 
@@ -219,6 +223,7 @@ impl Exclusions {
             root,
             yara,
             built_at_ns,
+            now: std::time::SystemTime::now(),
         })
     }
 }
@@ -286,7 +291,7 @@ pub(crate) fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
 /// The area named by the first component below the data directory.
 fn area_of(first: &str) -> Option<ExclusionArea> {
     match first {
-        "yara" | "yara-local" => Some(ExclusionArea::Rules),
+        MANAGED_RULES_DIR | "yara-local" => Some(ExclusionArea::Rules),
         "audit" => Some(ExclusionArea::AuditLog),
         name if name.starts_with(STAGING_PREFIX) && name.len() > STAGING_PREFIX.len() => {
             Some(ExclusionArea::UpdateStaging)
@@ -319,6 +324,51 @@ fn read_bounded(file: &std::fs::File, limit: u64) -> Option<Vec<u8>> {
     (data.len() as u64 <= limit).then_some(data)
 }
 
+/// R1 (a): the rule file with `identity` holds bytes this build compiled
+/// (design 4.3, amendment N10 15.2). With a file id (Unix: device and
+/// inode, plus size and times the owner cannot all set) the identity of a
+/// compiled file decides. Without one (Windows) size and times are
+/// forgeable, so the content read by `read` (at most [`MAX_RULE_TEXT`]
+/// bytes) must have the SHA-256 of a compiled file.
+pub(crate) fn compiled_by_this_build(
+    identity: &FileIdentity,
+    identity_compiled: impl FnOnce(&FileIdentity) -> bool,
+    sha256_compiled: impl FnOnce(&[u8; 32]) -> bool,
+    read: impl FnOnce() -> Option<Vec<u8>>,
+) -> bool {
+    if identity.has_file_id() {
+        return identity_compiled(identity);
+    }
+    identity.size <= MAX_RULE_TEXT
+        && read().is_some_and(|data| {
+            <[u8; 32]>::try_from(prx_sd_signatures::hash::sha256_hash(&data).as_slice())
+                .is_ok_and(|sha| sha256_compiled(&sha))
+        })
+}
+
+/// Whether `rel` (relative to the data directory) is a legacy or superseded
+/// copy of a built-in rule file in `yara/` (design 5.2, 5.3): no build
+/// loads it, so R1 (b) never applies there (amendment N10 15.2).
+pub(crate) fn never_loaded_rule_path(rel: &Path) -> bool {
+    let mut names = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(name) => match name.to_str() {
+                Some(name) => names.push(name),
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    let Some((&MANAGED_RULES_DIR, below)) = names.split_first() else {
+        return false;
+    };
+    let joined = below.join("/");
+    prx_sd_signatures::EMBEDDED_RULE_FILES
+        .iter()
+        .any(|e| e.rel_path == joined || e.supersedes == joined)
+}
+
 /// R3: the content of an audit log file as the product writes it (design
 /// 4.3): valid UTF-8 without NUL, at least one line, every line an audit
 /// record without raw shell metacharacters or control characters.
@@ -337,6 +387,7 @@ pub(crate) fn audit_log_content_ok(data: &[u8]) -> bool {
 /// birth time, or its change time where the platform reports no birth
 /// time) for a process with effective uid `euid`. A time in the future is
 /// not fresh.
+#[cfg(any(unix, test))]
 pub(crate) fn staging_dir_ok(owner: u32, euid: u32, age: Option<std::time::Duration>) -> bool {
     owner == euid && age.is_some_and(|age| age < STAGING_MAX_AGE)
 }
@@ -347,14 +398,33 @@ pub(crate) struct Session<'a> {
     root: BaseDir,
     yara: &'a YaraEngine,
     built_at_ns: i64,
+    /// The time the staging age is measured against (R2).
+    now: std::time::SystemTime,
 }
 
 impl Session<'_> {
+    /// The same session measuring the staging age at `now` (tests of R2
+    /// through the classifier).
+    #[cfg(test)]
+    pub(crate) const fn at(mut self, now: std::time::SystemTime) -> Self {
+        self.now = now;
+        self
+    }
+
     /// The area that excludes the file at the canonical location
     /// `canonical`, when its content rule holds; `None` when it is scanned.
     pub(crate) fn classify(&self, canonical: &Path) -> Option<ExclusionArea> {
+        self.classify_walked(canonical, None)
+    }
+
+    /// [`Session::classify`] for a walked entry whose device and inode the
+    /// walk saw (`walked`, Unix): in the data directory the file opened
+    /// relative to the data directory must be that same file, so a tree
+    /// swapped in after the session opened is never classified against the
+    /// old directory's files (audit F3).
+    pub(crate) fn classify_walked(&self, canonical: &Path, walked: DirKey) -> Option<ExclusionArea> {
         if let Some(rel) = relative_to(canonical, &self.base.dir) {
-            return self.classify_in_data_dir(&rel);
+            return self.classify_in_data_dir(&rel, walked);
         }
         apple::classify(canonical)
     }
@@ -378,15 +448,24 @@ impl Session<'_> {
         has_extension(Path::new(file), candidate_extensions(area)).then_some((area, names))
     }
 
-    /// The content rule of `area` for an opened regular file.
-    fn content_ok(&self, area: ExclusionArea, file: &std::fs::File, metadata: &std::fs::Metadata) -> bool {
+    /// The content rule of `area` for the opened regular file at `rel`
+    /// (relative to the data directory).
+    fn content_ok(&self, area: ExclusionArea, rel: &Path, file: &std::fs::File, metadata: &std::fs::Metadata) -> bool {
         match area {
             ExclusionArea::Rules => {
                 let identity = FileIdentity::of(metadata);
-                if self.yara.compiled_file_by_identity(&identity) {
+                let compiled = compiled_by_this_build(
+                    &identity,
+                    |id| self.yara.compiled_file_by_identity(id),
+                    |sha| self.yara.compiled_file_by_sha256(sha).is_some(),
+                    || read_bounded(file, MAX_RULE_TEXT),
+                );
+                if compiled {
                     return true;
                 }
-                identity.ctime_ns > self.built_at_ns
+                // R1 (b): never at a path no build loads (amendment N10).
+                !never_loaded_rule_path(rel)
+                    && identity.ctime_ns > self.built_at_ns
                     && metadata.len() <= MAX_RULE_TEXT
                     && read_bounded(file, MAX_RULE_TEXT).is_some_and(|data| compiles_alone(&data))
             }
@@ -403,7 +482,7 @@ impl Session<'_> {
     }
 
     #[cfg(unix)]
-    fn classify_in_data_dir(&self, rel: &Path) -> Option<ExclusionArea> {
+    fn classify_in_data_dir(&self, rel: &Path, walked: DirKey) -> Option<ExclusionArea> {
         use prx_sd_safefs::fsat;
         let (area, names) = Self::candidate(rel)?;
         let (file_name, dirs) = names.split_last()?;
@@ -415,7 +494,7 @@ impl Session<'_> {
             if !dir.trusted() {
                 return None;
             }
-            if depth == 0 && area == ExclusionArea::UpdateStaging && !staging_dir_fresh(&dir, euid) {
+            if depth == 0 && area == ExclusionArea::UpdateStaging && !staging_dir_fresh(&dir, euid, self.now) {
                 return None;
             }
             current = Some(dir);
@@ -423,7 +502,10 @@ impl Session<'_> {
         let parent = current.as_ref().unwrap_or(&self.root);
         let file = fsat::open_file_nofollow(parent, file_name).ok()?;
         let metadata = file.metadata().ok()?;
-        (metadata.is_file() && self.content_ok(area, &file, &metadata)).then_some(area)
+        if walked.is_some() && dir_key(&metadata) != walked {
+            return None;
+        }
+        (metadata.is_file() && self.content_ok(area, rel, &file, &metadata)).then_some(area)
     }
 
     /// Without descriptor-relative opens (Windows): every directory on the
@@ -431,7 +513,7 @@ impl Session<'_> {
     /// directory's trust comes from its location (design 4.4 "Windows").
     /// Ownership cannot be checked, so update staging is never skipped.
     #[cfg(not(unix))]
-    fn classify_in_data_dir(&self, rel: &Path) -> Option<ExclusionArea> {
+    fn classify_in_data_dir(&self, rel: &Path, _walked: DirKey) -> Option<ExclusionArea> {
         let _ = &self.root;
         let (area, names) = Self::candidate(rel)?;
         if area == ExclusionArea::UpdateStaging {
@@ -453,29 +535,32 @@ impl Session<'_> {
         }
         let file = std::fs::File::open(&path).ok()?;
         let metadata = file.metadata().ok()?;
-        (metadata.is_file() && self.content_ok(area, &file, &metadata)).then_some(area)
+        (metadata.is_file() && self.content_ok(area, rel, &file, &metadata)).then_some(area)
     }
 }
 
-/// R2 for an opened staging directory: owned by the effective user and
-/// younger than [`STAGING_MAX_AGE`].
+/// Age of an opened update staging directory at `now`: now minus its
+/// birth time, or its change time where the platform reports no birth
+/// time. `None` when neither can be read or the time lies after `now`.
 #[cfg(unix)]
-fn staging_dir_fresh(dir: &prx_sd_safefs::fsat::Dir, euid: u32) -> bool {
+pub fn staging_dir_age(dir: &prx_sd_safefs::fsat::Dir, now: std::time::SystemTime) -> Option<std::time::Duration> {
     use std::os::fd::AsFd as _;
-    let Ok(owned) = dir.as_fd().try_clone_to_owned() else {
-        return false;
-    };
-    let Ok(metadata) = std::fs::File::from(owned).metadata() else {
-        return false;
-    };
+    let owned = dir.as_fd().try_clone_to_owned().ok()?;
+    let metadata = std::fs::File::from(owned).metadata().ok()?;
     let born = metadata.created().ok().or_else(|| {
         use std::os::unix::fs::MetadataExt as _;
         let secs = u64::try_from(metadata.ctime()).ok()?;
         let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
         std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
-    });
-    let age = born.and_then(|born| std::time::SystemTime::now().duration_since(born).ok());
-    staging_dir_ok(dir.uid(), euid, age)
+    })?;
+    now.duration_since(born).ok()
+}
+
+/// R2 for an opened staging directory at `now`: owned by the effective
+/// user and younger than [`STAGING_MAX_AGE`].
+#[cfg(unix)]
+fn staging_dir_fresh(dir: &prx_sd_safefs::fsat::Dir, euid: u32, now: std::time::SystemTime) -> bool {
+    staging_dir_ok(dir.uid(), euid, staging_dir_age(dir, now))
 }
 
 /// Apple's `XProtect` rule stores (design 4.2 and 4.5): the table exists on
@@ -501,8 +586,9 @@ pub(crate) mod apple {
         "/private/var/protected/xprotect/XProtect.bundle",
     ];
 
-    /// No Apple rule stores outside macOS.
-    #[cfg(not(target_os = "macos"))]
+    /// No Apple rule stores outside macOS (read only by the Unix
+    /// classifier).
+    #[cfg(all(any(unix, test), not(target_os = "macos")))]
     pub const APPLE_RULE_STORES: &[&str] = &[];
 
     /// What the chain rule needs to know about one directory on the way to

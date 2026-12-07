@@ -938,6 +938,20 @@ pub struct YaraOutcome {
     pub detections: Vec<Detection>,
 }
 
+/// Cap the self-match `d` at medium when it is above medium, keeping the
+/// severity before any cap in `uncapped_severity` (design 4.7). Returns
+/// whether it was lowered.
+pub fn cap_self_match(d: &mut Detection) -> bool {
+    if d.severity <= Severity::Medium {
+        return false;
+    }
+    d.uncapped_severity = d.uncapped_severity.or(Some(d.severity));
+    d.severity = Severity::Medium;
+    d.capped = true;
+    d.self_match = true;
+    true
+}
+
 /// Classify every match of one scan (design section 5).
 pub fn classify_matches(policy: &LevelPolicy, matches: &[YaraMatch]) -> YaraOutcome {
     YaraOutcome::from_detections(matches.iter().map(|m| policy.detection(m)).collect())
@@ -978,11 +992,8 @@ impl YaraOutcome {
         let mut lowered = false;
         let mut detections = std::mem::take(&mut self.detections);
         for d in &mut detections {
-            if d.severity > Severity::Medium && is_self_match(d) {
-                d.uncapped_severity = d.uncapped_severity.or(Some(d.severity));
-                d.severity = Severity::Medium;
-                d.capped = true;
-                lowered = true;
+            if is_self_match(d) {
+                lowered |= cap_self_match(d);
             }
         }
         *self = Self::from_detections(detections);

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::Read as _;
@@ -425,7 +426,8 @@ impl ScanEngine {
                 (&session, &canonical_root, entry.path().strip_prefix(root))
             {
                 let canonical = canonical_root.join(rel);
-                if let Some(area) = session.classify(&canonical) {
+                let seen = entry.metadata().ok().and_then(|m| crate::exclusions::dir_key(&m));
+                if let Some(area) = session.classify_walked(&canonical, seen) {
                     debug!(path = %entry.path().display(), %area, "default exclusion");
                     plan.skipped_default_exclusion += 1;
                     continue;
@@ -487,37 +489,66 @@ impl ScanEngine {
         Ok(result)
     }
 
-    /// The self-match cap of design 4.7 on the classified YARA layer:
-    /// detections above medium that are self-matches are capped at medium.
-    /// Returns whether a detection was lowered.
-    fn cap_self_matches(
+    /// The classified YARA layer of `scan` with the self-match cap of
+    /// design 4.7 (amendment N10). The cap is decided per tier, then a disk
+    /// match with the (source, rule) of a built-in match is dropped only
+    /// when that built-in match was not capped, so a capped built-in rule
+    /// never hides a disk detection. Returns the outcome, whether a
+    /// detection was lowered, and the number of masked re-scans run.
+    fn yara_outcome(
         &self,
-        outcome: &mut yara_levels::YaraOutcome,
+        scan: &prx_sd_signatures::yara::YaraScan,
         data: &[u8],
-        matches: &[prx_sd_signatures::YaraMatch],
-        scan_complete: bool,
-    ) -> bool {
-        let above: Vec<(Option<&str>, Option<&str>, &str)> = outcome
-            .detections
-            .iter()
-            .filter(|d| d.severity > Severity::Medium)
-            .map(|d| (d.source.as_deref(), d.namespace.as_deref(), d.name.as_str()))
-            .collect();
-        let candidates: Vec<&prx_sd_signatures::YaraMatch> = matches
-            .iter()
-            .filter(|m| above.contains(&(Some(m.source.as_str()), Some(m.namespace.as_str()), m.name.as_str())))
-            .collect();
-        if candidates.is_empty() {
-            return false;
+        limits: &ScanLimits,
+    ) -> (yara_levels::YaraOutcome, bool, u32) {
+        use prx_sd_signatures::yara::RuleTier;
+        let scan_complete = scan.tiers.iter().all(|t| t.status == YaraScanStatus::Complete);
+        let mut capped: HashSet<(RuleTier, selfmatch::RuleKey)> = HashSet::new();
+        let mut rescans = 0;
+        let mut classified = Vec::new();
+        for tier in &scan.tiers {
+            let detections: Vec<(&prx_sd_signatures::YaraMatch, Detection)> = tier
+                .matches
+                .iter()
+                .map(|m| (m, self.level_policy.detection(m)))
+                .collect();
+            let candidates: Vec<&prx_sd_signatures::YaraMatch> = detections
+                .iter()
+                .filter(|(_, d)| d.severity > Severity::Medium)
+                .map(|(m, _)| *m)
+                .collect();
+            if !candidates.is_empty() {
+                let check = selfmatch::self_matches(
+                    &self.yara,
+                    tier.tier,
+                    data,
+                    &candidates,
+                    scan_complete,
+                    limits.for_tier(tier.tier),
+                );
+                rescans += check.rescans;
+                capped.extend(check.found.into_iter().map(|key| (tier.tier, key)));
+            }
+            classified.extend(detections.into_iter().map(|(m, d)| (tier.tier, m, d)));
         }
-        let found = selfmatch::self_matches(&self.yara, data, &candidates, scan_complete);
-        if found.is_empty() {
-            return false;
+        let key = |m: &prx_sd_signatures::YaraMatch| (m.source.clone(), m.namespace.clone(), m.name.clone());
+        let builtin_reported: HashSet<(String, String)> = classified
+            .iter()
+            .filter(|(tier, m, _)| *tier == RuleTier::Builtin && !capped.contains(&(RuleTier::Builtin, key(m))))
+            .map(|(_, m, _)| (m.source.clone(), m.name.clone()))
+            .collect();
+        let mut lowered = false;
+        let mut detections = Vec::with_capacity(classified.len());
+        for (tier, m, mut d) in classified {
+            if tier != RuleTier::Builtin && builtin_reported.contains(&(m.source.clone(), m.name.clone())) {
+                continue;
+            }
+            if capped.contains(&(tier, key(m))) {
+                lowered |= yara_levels::cap_self_match(&mut d);
+            }
+            detections.push(d);
         }
-        outcome.cap_self_matches(|d| match (&d.source, &d.namespace) {
-            (Some(source), Some(namespace)) => found.contains(&(source.clone(), namespace.clone(), d.name.clone())),
-            _ => false,
-        })
+        (yara_levels::YaraOutcome::from_detections(detections), lowered, rescans)
     }
 
     /// Core scanning logic shared by all entry points: the detection layers,
@@ -566,17 +597,17 @@ impl ScanEngine {
         // the highest verdict of its matches. When every match is info, no
         // sub-result is pushed and the observations go into the final result.
         let mut observations: Option<(Vec<String>, Vec<Detection>)> = None;
+        let mut self_match_rescans = 0;
         {
             let yara_start = Instant::now();
-            let scan = self.yara.scan(data, &ScanLimits::default());
+            let limits = ScanLimits::default();
+            let scan = self.yara.scan(data, &limits);
             for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
                 warn!(path = %path.display(), tier = ?tier.tier, status = ?tier.status, "YARA rule set scan incomplete");
             }
-            let scan_complete = scan.tiers.iter().all(|t| t.status == YaraScanStatus::Complete);
-            let matches = scan.matches();
-            if !matches.is_empty() {
-                let mut outcome = yara_levels::classify_matches(&self.level_policy, &matches);
-                let self_match = self.cap_self_matches(&mut outcome, data, &matches, scan_complete);
+            if scan.tiers.iter().any(|t| !t.matches.is_empty()) {
+                let (outcome, self_match, rescans) = self.yara_outcome(&scan, data, &limits);
+                self_match_rescans = rescans;
                 match outcome.threat_name {
                     Some(threat) if outcome.level != ThreatLevel::Clean => {
                         let mut details = outcome.details;
@@ -652,6 +683,7 @@ impl ScanEngine {
             detections.append(&mut result.detections);
             result.detections = detections;
         }
+        result.self_match_rescans = self_match_rescans;
         Ok(result)
     }
 }
