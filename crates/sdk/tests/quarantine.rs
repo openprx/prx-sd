@@ -594,6 +594,6 @@ fn quarantine_stats_read_without_the_bound_fields() {
         serde_json::from_str(r#"{"count": 2, "total_size": 10, "orphaned_files": 0}"#).unwrap();
     assert_eq!((stats.count, stats.truncated, stats.skipped), (2, false, 0));
     let back = serde_json::to_value(stats).unwrap();
-    assert_eq!(back["truncated"], false);
-    assert_eq!(back["skipped"], 0);
+    assert_eq!(back.get("truncated"), Some(&serde_json::json!(false)), "{back}");
+    assert_eq!(back.get("skipped"), Some(&serde_json::json!(0)), "{back}");
 }
