@@ -385,12 +385,17 @@ impl Store {
         }
     }
 
-    /// Names in the vault directory that are valid UTF-8, read through its
-    /// descriptor.
-    pub fn vault_names(&self) -> Result<Vec<String>> {
-        let names = fsat::list_names(&self.vault)
-            .with_context(|| format!("failed to read vault directory: {}", self.path.display()))?;
-        Ok(names.into_iter().filter_map(|n| n.into_string().ok()).collect())
+    /// The names in `area` that are valid UTF-8, read through its held
+    /// descriptor: of the first `max` names in directory order, with
+    /// whether the directory holds more (audit FU-6).
+    pub fn names(&self, area: Area, max: usize) -> Result<(Vec<String>, bool)> {
+        let shown = match area {
+            Area::Vault => &self.path,
+            Area::Meta => &self.meta_path,
+        };
+        let (names, more) = fsat::list_names_limited(self.dir(area), max)
+            .with_context(|| format!("failed to read directory: {}", shown.display()))?;
+        Ok((names.into_iter().filter_map(|n| n.into_string().ok()).collect(), more))
     }
 
     /// Whether `name` in `area` is a regular file, inspected without
@@ -419,14 +424,6 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(anyhow::Error::new(e).context(format!("failed to delete: {}", shown.display()))),
         }
-    }
-
-    /// Names in the metadata directory that are valid UTF-8, read through
-    /// its descriptor.
-    pub fn meta_names(&self) -> Result<Vec<String>> {
-        let names = fsat::list_names(&self.meta)
-            .with_context(|| format!("failed to read metadata directory: {}", self.meta_path.display()))?;
-        Ok(names.into_iter().filter_map(|n| n.into_string().ok()).collect())
     }
 }
 

@@ -1460,15 +1460,29 @@ pub fn free_space(dir: &Dir) -> io::Result<FreeSpace> {
 /// The names in a directory, read through its descriptor (`.` and `..`
 /// left out).
 pub fn list_names(dir: &Dir) -> io::Result<Vec<OsString>> {
+    list_names_limited(dir, usize::MAX).map(|(names, _)| names)
+}
+
+/// At most `max` names of a directory, and whether it holds more.
+///
+/// The names are read in directory order through its descriptor (`.` and
+/// `..` left out). Reading stops at the first name past `max`, so a
+/// directory with any number of entries costs at most `max + 1` entries of
+/// time and `max` names of memory.
+pub fn list_names_limited(dir: &Dir, max: usize) -> io::Result<(Vec<OsString>, bool)> {
     let mut names = Vec::new();
     for entry in rustix::fs::Dir::read_from(dir)? {
         let entry = entry?;
         let n = entry.file_name().to_bytes();
-        if n != b"." && n != b".." {
-            names.push(OsStr::from_bytes(n).to_os_string());
+        if n == b"." || n == b".." {
+            continue;
         }
+        if names.len() >= max {
+            return Ok((names, true));
+        }
+        names.push(OsStr::from_bytes(n).to_os_string());
     }
-    Ok(names)
+    Ok((names, false))
 }
 
 /// The effective uid of this process.

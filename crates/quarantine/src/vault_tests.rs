@@ -2111,3 +2111,97 @@ fn open_existing_lists_what_new_wrote() {
     assert_eq!(read_only.stats().unwrap().count, 1);
     assert_eq!(tree(&base), before);
 }
+
+/// Audit FU-6: a bounded listing reads at most the names, records and
+/// bytes per record its limits allow, says when it stopped, and counts the
+/// records it skipped; the unbounded listing is unchanged.
+#[test]
+fn limited_listing_stops_at_its_bounds_and_counts_skipped_records() {
+    let (_tmp, base) = base();
+    let file = base.join("f.txt");
+    write(&file, b"inert");
+    let v = open_vault(&base);
+    let id = v.quarantine(&file, "Test").unwrap();
+    let meta_dir = base.join("vault/meta");
+    let record = fs::read_to_string(meta_dir.join(format!("{id}.json"))).unwrap();
+    for _ in 0..5 {
+        write(&meta_dir.join(format!("{}.json", Uuid::new_v4())), record.as_bytes());
+    }
+    // A valid record larger than the bound below, and names that are not records.
+    let padded = format!("{}{record}", " ".repeat(2048));
+    write(&meta_dir.join(format!("{}.json", Uuid::new_v4())), padded.as_bytes());
+    write(&meta_dir.join("notes.txt"), b"");
+    write(&meta_dir.join("not-a-uuid.json"), b"{}");
+    let limits = ListLimits {
+        max_names: 100,
+        max_entries: 100,
+        max_meta_len: 1024,
+    };
+
+    let all = v.list_limited(limits).unwrap();
+    assert_eq!((all.entries.len(), all.skipped, all.truncated), (6, 1, false));
+    assert_eq!(
+        v.list().unwrap().len(),
+        7,
+        "unbounded: the 1 MiB cap reads the padded record"
+    );
+    let none = v.list_limited(ListLimits::NONE).unwrap();
+    assert_eq!((none.entries.len(), none.skipped, none.truncated), (7, 0, false));
+
+    // At most three records are read.
+    let few = v
+        .list_limited(ListLimits {
+            max_entries: 3,
+            ..limits
+        })
+        .unwrap();
+    assert!(few.truncated);
+    assert_eq!(few.entries.len() as u64 + few.skipped, 3);
+
+    // At most four of the nine names are read.
+    let names = v.list_limited(ListLimits { max_names: 4, ..limits }).unwrap();
+    assert!(names.truncated);
+    assert!(names.entries.len() as u64 + names.skipped <= 4);
+
+    // Exactly the number of names: complete.
+    let exact = v.list_limited(ListLimits { max_names: 9, ..limits }).unwrap();
+    assert!(!exact.truncated);
+}
+
+/// Audit FU-6: bounded statistics count what the bounded listing read, and
+/// count orphaned files only when the metadata directory was read whole.
+#[test]
+fn limited_stats_count_orphans_only_with_the_whole_metadata_directory() {
+    let (_tmp, base) = base();
+    let file = base.join("f.txt");
+    write(&file, b"inert");
+    let v = open_vault(&base);
+    v.quarantine(&file, "Test").unwrap();
+    let orphan = Uuid::new_v4();
+    write(&base.join(format!("vault/{orphan}.enc")), b"inert ciphertext");
+    let limits = ListLimits {
+        max_names: 100,
+        max_entries: 100,
+        max_meta_len: 1024 * 1024,
+    };
+
+    let (stats, listing) = v.stats_limited(limits).unwrap();
+    assert_eq!((stats.count, stats.orphaned_files, listing.truncated), (1, 1, false));
+    let whole = v.stats().unwrap();
+    assert_eq!(
+        (whole.count, whole.total_size, whole.orphaned_files),
+        (1, stats.total_size, 1)
+    );
+
+    // meta/ holds more names than the bound: no orphan is counted.
+    write(&base.join("vault/meta/notes.txt"), b"");
+    let (stats, listing) = v.stats_limited(ListLimits { max_names: 1, ..limits }).unwrap();
+    assert!(listing.truncated);
+    assert_eq!(stats.orphaned_files, 0);
+
+    // The vault directory holds more names than the bound (.key, the entry,
+    // the orphan, meta): truncated, orphans counted among those read only.
+    let (stats, listing) = v.stats_limited(ListLimits { max_names: 2, ..limits }).unwrap();
+    assert!(listing.truncated);
+    assert!(stats.orphaned_files <= 1);
+}

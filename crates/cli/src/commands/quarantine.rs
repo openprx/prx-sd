@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use colored::Colorize;
-use prx_sd_quarantine::{OwnerChangeReason, RestoreDenied, RestoreOptions, RestoreStage, RestoreTo};
+use prx_sd_quarantine::{
+    ListLimits, OwnerChangeReason, RestoreDenied, RestoreOptions, RestoreStage, RestoreTo, VaultListing,
+};
 use prx_sd_safefs::error::SymlinkReason;
 
 use crate::QuarantineAction;
@@ -33,16 +35,54 @@ fn confirm(prompt: &str) -> bool {
 }
 
 /// The vault of the data directory `trust` judged, for a command that only
-/// reads it (`list`, `stats`). A trusted directory's vault is opened as
-/// every command opens it. In a directory that is not trusted, the command
-/// says so and opens an existing vault read-only, so nothing is created or
-/// changed in it; `None` when it has no vault.
-fn open_for_reading(trust: &prx_sd_core::DataDirTrust) -> Result<Option<prx_sd_quarantine::Quarantine>> {
+/// reads it (`list`, `stats`), with the bounds its listing is read within.
+/// A trusted directory's vault is opened as every command opens it and is
+/// read whole. In a directory that is not trusted, the command says so and
+/// opens an existing vault read-only, so nothing is created or changed in
+/// it, and reads it within [`ListLimits::UNTRUSTED`] (audit FU-6); `None`
+/// when it has no vault.
+fn open_for_reading(trust: &prx_sd_core::DataDirTrust) -> Result<Option<(prx_sd_quarantine::Quarantine, ListLimits)>> {
     let work = super::readable_data_dir(trust)?;
     if trust.is_trusted() {
-        return open_quarantine(work).map(Some);
+        return open_quarantine(work).map(|q| Some((q, ListLimits::NONE)));
     }
-    prx_sd_quarantine::Quarantine::open_existing(&work.join("quarantine")).context("failed to open quarantine vault")
+    let vault = prx_sd_quarantine::Quarantine::open_existing(&work.join("quarantine"))
+        .context("failed to open quarantine vault")?;
+    Ok(vault.map(|q| (q, ListLimits::UNTRUSTED)))
+}
+
+/// The note after a bounded listing of an untrusted vault that did not
+/// show all of it: where it stopped, and how many records it skipped.
+/// `None` when the listing is complete or was not bounded.
+fn partial_listing_note(listing: &VaultListing, limits: ListLimits) -> Option<String> {
+    if limits == ListLimits::NONE || (!listing.truncated && listing.skipped == 0) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if listing.truncated {
+        parts.push(format!(
+            "reading stopped at {} entries or {} names per directory, so more entries exist than are shown",
+            limits.max_entries, limits.max_names
+        ));
+    }
+    if listing.skipped > 0 {
+        parts.push(format!(
+            "{} record(s) skipped (unreadable, larger than {} KiB, or not valid)",
+            listing.skipped,
+            limits.max_meta_len / 1024
+        ));
+    }
+    Some(format!(
+        "the vault of the untrusted data directory is shown in part: {}",
+        parts.join("; ")
+    ))
+}
+
+/// Print [`partial_listing_note`] on standard error, when there is one.
+fn print_partial_listing_note(listing: &VaultListing, limits: ListLimits) {
+    if let Some(note) = partial_listing_note(listing, limits) {
+        eprintln!("{} {note}", "note:".yellow());
+    }
 }
 
 pub fn run(action: QuarantineAction, data_dir: &Path) -> Result<()> {
@@ -78,7 +118,11 @@ pub fn run(action: QuarantineAction, data_dir: &Path) -> Result<()> {
 
 fn cmd_list(trust: &prx_sd_core::DataDirTrust) -> Result<()> {
     let entries = match open_for_reading(trust)? {
-        Some(q) => q.list()?,
+        Some((q, limits)) => {
+            let listing = q.list_limited(limits)?;
+            print_partial_listing_note(&listing, limits);
+            listing.entries
+        }
         None => Vec::new(),
     };
 
@@ -616,12 +660,13 @@ fn cmd_delete_all(data_dir: &Path, skip_confirm: bool) -> Result<()> {
 }
 
 fn cmd_stats(trust: &prx_sd_core::DataDirTrust) -> Result<()> {
-    let Some(q) = open_for_reading(trust)? else {
+    let Some((q, limits)) = open_for_reading(trust)? else {
         println!("{}", "Quarantine Statistics".cyan().bold());
         println!("  Total files:  0");
         return Ok(());
     };
-    let stats = q.stats()?;
+    let (stats, listing) = q.stats_limited(limits)?;
+    print_partial_listing_note(&listing, limits);
 
     println!("{}", "Quarantine Statistics".cyan().bold());
     println!("  Total files:  {}", stats.count);
@@ -633,7 +678,7 @@ fn cmd_stats(trust: &prx_sd_core::DataDirTrust) -> Result<()> {
         );
     }
 
-    let entries = q.list()?;
+    let entries = listing.entries;
     if let Some((_, newest)) = entries.first() {
         println!("  Newest entry: {}", newest.quarantine_time);
     }
@@ -681,6 +726,34 @@ mod tests {
             Next::Stop(text) => text,
             Next::Retry(o) => panic!("expected a stop, got a retry with {o:?}"),
         }
+    }
+
+    #[test]
+    fn partial_listing_note_names_where_it_stopped_and_what_it_skipped() {
+        let listing = |truncated, skipped| VaultListing {
+            entries: Vec::new(),
+            truncated,
+            skipped,
+        };
+        let limits = ListLimits::UNTRUSTED;
+        assert_eq!(partial_listing_note(&listing(false, 0), limits), None);
+        assert_eq!(
+            partial_listing_note(&listing(true, 3), ListLimits::NONE),
+            None,
+            "trusted"
+        );
+        assert_eq!(
+            partial_listing_note(&listing(true, 0), limits).unwrap(),
+            "the vault of the untrusted data directory is shown in part: reading stopped at 1000 entries or 10000 \
+             names per directory, so more entries exist than are shown"
+        );
+        assert_eq!(
+            partial_listing_note(&listing(false, 2), limits).unwrap(),
+            "the vault of the untrusted data directory is shown in part: 2 record(s) skipped (unreadable, larger \
+             than 64 KiB, or not valid)"
+        );
+        let both = partial_listing_note(&listing(true, 1), limits).unwrap();
+        assert!(both.contains("shown; 1 record(s) skipped"), "{both}");
     }
 
     #[test]
