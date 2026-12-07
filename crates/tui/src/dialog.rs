@@ -6,6 +6,8 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Clear};
 
+use prx_sd_sdk::OwnerChangeReason;
+
 use crate::app::{App, Button, Confirm, ConfirmKind, Dialog, DialogKind};
 use crate::i18n::render::{Painted, Painter, Run};
 use crate::i18n::sdk::Localize;
@@ -69,6 +71,93 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 confirm: msg::scan_quarantine_confirm(),
             }
         }
+        DialogKind::RestoreStart { entry, untrusted_vault } => {
+            let typed = dialog.typed_text().trim();
+            let target = if *untrusted_vault {
+                msg::quarantine_restore_untrusted()
+            } else if typed.is_empty() {
+                msg::quarantine_restore_target(&SafeText::from_path(entry.original_path.as_path()))
+            } else {
+                msg::quarantine_restore_target(&SafeText::new_capped(typed))
+            };
+            Texts {
+                title: msg::quarantine_restore_title(),
+                body: vec![
+                    vec![msg::quarantine_dialog_threat(&SafeText::new_capped(&entry.threat_name))],
+                    vec![msg::quarantine_restore_sha(&SafeText::new_capped(&entry.sha256))],
+                    vec![target],
+                    vec![msg::quarantine_restore_warning()],
+                    vec![msg::quarantine_restore_field_label()],
+                ],
+                confirm: msg::quarantine_restore_confirm(),
+            }
+        }
+        DialogKind::RestoreOverwrite { path, .. } => Texts {
+            title: msg::quarantine_overwrite_title(),
+            body: vec![
+                vec![msg::quarantine_overwrite_exists(&SafeText::from_path(path.as_path()))],
+                vec![msg::quarantine_overwrite_warning()],
+            ],
+            confirm: msg::quarantine_overwrite_confirm(),
+        },
+        DialogKind::RestoreRootOwned { dir, .. } => Texts {
+            title: msg::quarantine_root_dir_title(),
+            body: vec![
+                vec![msg::quarantine_root_dir_owned(&SafeText::from_path(dir.as_path()))],
+                vec![msg::quarantine_root_dir_warning()],
+            ],
+            confirm: msg::quarantine_root_dir_confirm(),
+        },
+        DialogKind::RestoreOwnerChange { dir, change, .. } => {
+            let uid = u64::from(change.to);
+            let owner = change.from.map_or_else(msg::quarantine_owner_not_recorded, |from| {
+                msg::quarantine_owner_recorded(u64::from(from))
+            });
+            let mode = change
+                .recorded_mode
+                .map_or_else(msg::quarantine_mode_not_recorded, |mode| {
+                    msg::quarantine_mode_recorded(&SafeText::new(&format!("{mode:04o}")))
+                });
+            let reason = match change.reason {
+                OwnerChangeReason::NotReadable => msg::quarantine_owner_reason_not_readable(uid),
+                OwnerChangeReason::NoRecord => msg::quarantine_owner_reason_no_record(),
+                OwnerChangeReason::UntrustedMount => msg::quarantine_owner_reason_untrusted_mount(),
+            };
+            Texts {
+                title: msg::quarantine_owner_title(),
+                body: vec![
+                    vec![msg::quarantine_owner_dir(&SafeText::from_path(dir.as_path()))],
+                    vec![msg::quarantine_owner_new(uid)],
+                    vec![owner],
+                    vec![mode],
+                    vec![reason],
+                ],
+                confirm: msg::quarantine_owner_confirm(),
+            }
+        }
+        DialogKind::DeleteOne { entry } => Texts {
+            title: msg::quarantine_delete_title(),
+            body: vec![
+                vec![msg::quarantine_dialog_threat(&SafeText::new_capped(&entry.threat_name))],
+                vec![msg::quarantine_dialog_path(&SafeText::from_path(
+                    entry.original_path.as_path(),
+                ))],
+                vec![msg::quarantine_delete_warning()],
+            ],
+            confirm: msg::quarantine_delete_confirm(),
+        },
+        DialogKind::DeleteAll { count, total_size } => {
+            let (value, unit) = crate::screens::size(*total_size);
+            Texts {
+                title: msg::quarantine_delete_all_title(),
+                body: vec![
+                    vec![msg::quarantine_delete_all_count(*count, &value, &unit)],
+                    vec![msg::quarantine_delete_all_warning()],
+                    vec![msg::quarantine_delete_all_type(&SafeText::new(Dialog::DELETE_WORD))],
+                ],
+                confirm: msg::quarantine_delete_all_confirm(),
+            }
+        }
     }
 }
 
@@ -94,8 +183,15 @@ pub fn render(app: &App, confirm: &Confirm, p: &Painter<'_>, frame: &mut Frame<'
 
 /// Draw a screen's confirmation dialog.
 pub fn render_dialog(app: &App, dialog: &Dialog, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
-    let hint = if dialog.typed.is_some() {
+    let hint = if matches!(dialog.kind, DialogKind::DeleteAll { .. }) {
         msg::common_dialog_keys_typed(&SafeText::new(Dialog::DELETE_WORD), &SafeText::new(keys::ESC))
+    } else if dialog.typed.is_some() {
+        msg::common_dialog_keys_field(
+            &SafeText::new(keys::YES),
+            &SafeText::new(keys::NO),
+            &SafeText::new(keys::ESC),
+            &SafeText::new(keys::TAB),
+        )
     } else {
         msg::common_dialog_keys(
             &SafeText::new(keys::YES),
@@ -112,7 +208,7 @@ pub fn render_dialog(app: &App, dialog: &Dialog, p: &Painter<'_>, frame: &mut Fr
         dialog.focus,
         dialog.confirm_enabled(),
         &hint,
-        dialog.typed.as_ref(),
+        dialog.typed.as_ref().map(|input| (input, dialog.field)),
     );
 }
 
@@ -129,7 +225,7 @@ fn draw(
     focus: Button,
     enabled: bool,
     hint: &Msg,
-    input: Option<&TextInput>,
+    input: Option<(&TextInput, bool)>,
 ) {
     let width = area.width.saturating_sub(4).clamp(20, 64);
     let inner_w = usize::from(width.saturating_sub(4));
@@ -186,14 +282,14 @@ fn draw(
     while lines.len() < rows.saturating_sub(fixed) {
         lines.push(Painted::default());
     }
-    if let Some(input) = input {
+    if let Some((input, focused)) = input {
         lines.push(Painted::default());
         let mut runs = vec![
             Run::Pad(1, Token::SurfaceRaised),
             Run::Text(SafeText::new(keys::PROMPT), Token::KeyHint),
             Run::Pad(1, Token::SurfaceRaised),
         ];
-        runs.extend(input.runs(true, w.saturating_sub(4), p.marker()));
+        runs.extend(input.runs(focused, w.saturating_sub(4), p.marker()));
         lines.push(p.fit(runs, w));
     }
     lines.push(buttons(p, focus, &t.confirm, enabled, w));

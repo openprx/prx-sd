@@ -71,6 +71,7 @@ impl Localize for ErrorCode {
             Self::AlreadyExists => msg::errors_error_code_already_exists(),
             Self::PermissionDenied => msg::errors_error_code_permission_denied(),
             Self::Refused => msg::errors_error_code_refused(),
+            Self::NeedsConfirmation => msg::errors_error_code_needs_confirmation(),
             Self::NotSupported => msg::errors_error_code_not_supported(),
             Self::Busy => msg::errors_error_code_busy(),
             Self::Cancelled => msg::errors_error_code_cancelled(),
@@ -372,6 +373,7 @@ mod tests {
             ErrorCode::AlreadyExists,
             ErrorCode::PermissionDenied,
             ErrorCode::Refused,
+            ErrorCode::NeedsConfirmation,
             ErrorCode::NotSupported,
             ErrorCode::Busy,
             ErrorCode::Cancelled,
@@ -535,7 +537,7 @@ mod tests {
         assert_eq!(values.len(), 14 + 8 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9);
         assert_eq!(
             values.len(),
-            14 + 13 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9
+            15 + 13 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9
         );
         // A reason's own message is its health line.
         for reason in ALL_REASONS {

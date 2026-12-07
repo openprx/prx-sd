@@ -13,7 +13,8 @@ use std::time::Instant;
 use chrono::{DateTime, FixedOffset, Utc};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use prx_sd_sdk::{
-    Capabilities, Dashboard, Enforcement, Finding, HealthWarning, JobKind, Privilege, SdkError, ServiceProof,
+    Capabilities, Dashboard, DirConfirmation, Enforcement, Finding, HealthWarning, JobKind, OwnerChangeConfirmation,
+    OwnerChangeReason, Privilege, QuarantineEntry, RestoreOptions, RestoreTarget, SdkError, SdkPath, ServiceProof,
     ServiceProofFailure, ServiceState,
 };
 
@@ -29,6 +30,7 @@ use crate::registry::{self, Action, Command};
 use crate::requests::{Reply, Request, ScanItem};
 use crate::sanitize::SafeText;
 use crate::screen::Screen;
+use crate::screens::quarantine::QuarantineScreen;
 use crate::screens::scan::ScanScreen;
 use crate::theme::{Theme, Token};
 
@@ -241,14 +243,38 @@ pub enum Modal {
 }
 
 /// A confirmation dialog of a screen's action: the same buttons as
-/// [`Confirm`], focus on Cancel, `y` confirms, `n` or `Esc` cancels. With
-/// `typed`, the confirm button stays disabled until the word is typed, and
-/// `y` and `n` are text.
+/// [`Confirm`], focus on Cancel, `y` confirms, `n` or `Esc` cancels. A dialog
+/// can have a text field (`typed`): the word that enables the confirm button
+/// of "delete all", the alternate target of a restore. While the field has
+/// the keyboard (`field`), every printable key is text; `Tab` cycles through
+/// the buttons and the field, and `Esc` or `Enter` leave the field.
 #[derive(Debug, Clone)]
 pub struct Dialog {
     pub(crate) kind: DialogKind,
     pub(crate) focus: Button,
     pub(crate) typed: Option<TextInput>,
+    /// The text field has the keyboard.
+    pub(crate) field: bool,
+}
+
+/// One step of a restore: the entry, where it goes and what the user has
+/// confirmed so far. A refusal that needs another answer opens the next
+/// dialog with the options extended by its token.
+#[derive(Debug, Clone)]
+pub struct RestoreStep {
+    pub(crate) entry: Box<QuarantineEntry>,
+    pub(crate) target: RestoreTarget,
+    pub(crate) options: RestoreOptions,
+}
+
+/// The facts of a `NeedsConfirmation { OwnerChange }` refusal.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnerChange {
+    pub(crate) from: Option<u32>,
+    pub(crate) to: u32,
+    pub(crate) recorded_mode: Option<u32>,
+    pub(crate) reason: OwnerChangeReason,
+    pub(crate) token: OwnerChangeConfirmation,
 }
 
 /// What a [`Dialog`] confirms, with the data it needs.
@@ -256,6 +282,31 @@ pub struct Dialog {
 pub enum DialogKind {
     /// Quarantine the file of the finding in row `row` of the table.
     QuarantineFinding { row: usize, finding: Box<Finding> },
+    /// Restore an entry; the dialog's field is the alternate target (empty:
+    /// the recorded path). `untrusted_vault`: the vault is not root's, so
+    /// the recorded path is not used and a target is required.
+    RestoreStart {
+        entry: Box<QuarantineEntry>,
+        untrusted_vault: bool,
+    },
+    /// The target exists: replace it?
+    RestoreOverwrite { step: RestoreStep, path: SdkPath },
+    /// The target directory is owned by root.
+    RestoreRootOwned {
+        step: RestoreStep,
+        dir: SdkPath,
+        token: DirConfirmation,
+    },
+    /// The restored file would change owner.
+    RestoreOwnerChange {
+        step: RestoreStep,
+        dir: SdkPath,
+        change: OwnerChange,
+    },
+    /// Delete one entry for good.
+    DeleteOne { entry: Box<QuarantineEntry> },
+    /// Delete every entry; the field takes the word `delete`.
+    DeleteAll { count: u64, total_size: u64 },
 }
 
 /// A confirmation dialog (plan 6.6): focus starts on Cancel, `y` confirms,
@@ -404,6 +455,7 @@ pub struct App {
     pub(crate) focus: Option<usize>,
     pub(crate) status_screen: StatusScreen,
     pub(crate) scan: ScanScreen,
+    pub(crate) quarantine: QuarantineScreen,
     pub(crate) logs: LogsView,
     /// What permission hints may suggest.
     pub(crate) hint: HintContext,
@@ -450,6 +502,9 @@ impl App {
         if let Some(effect) = self.focus_key(&name) {
             return effect;
         }
+        if name == keys::ESC && self.screen == Screen::Quarantine && self.quarantine_clear_filter() {
+            return Effect::Redraw;
+        }
         match registry::action_for_key(self.screen, &name) {
             Some(action) => self.invoke(action),
             None => self.scroll_key(&name),
@@ -470,14 +525,14 @@ impl App {
             // Only a dialog that asks for a typed word has an input; a
             // pasted `y`, `n` or newline never answers any dialog.
             Modal::Dialog(dialog) => match &mut dialog.typed {
-                Some(input) => {
+                Some(input) if dialog.field => {
                     let capped = input.insert(text);
                     if capped {
                         self.push_input_capped();
                     }
                     Effect::Redraw
                 }
-                None => Effect::None,
+                _ => Effect::None,
             },
             _ => Effect::None,
         }
@@ -495,6 +550,7 @@ impl App {
     fn input_focused(&self) -> bool {
         match self.screen {
             Screen::Scan => self.scan.editing,
+            Screen::Quarantine => self.quarantine.filtering,
             _ => false,
         }
     }
@@ -504,6 +560,7 @@ impl App {
     fn input_key(&mut self, name: &str, key: &KeyEvent) -> Option<Effect> {
         match self.screen {
             Screen::Scan if self.scan.editing => self.scan_input_key(name, key),
+            Screen::Quarantine if self.quarantine.filtering => self.quarantine_filter_key(name, key),
             _ => None,
         }
     }
@@ -511,6 +568,7 @@ impl App {
     fn input_paste(&mut self, text: &str) -> Effect {
         match self.screen {
             Screen::Scan => self.scan_paste(text),
+            Screen::Quarantine => self.quarantine_paste(text),
             _ => Effect::None,
         }
     }
@@ -574,6 +632,10 @@ impl App {
             Command::ScanQuarantine => self.scan_quarantine(),
             Command::ScanDetails => self.scan_toggle_details(),
             Command::ScanErrors => self.scan_toggle_errors(),
+            Command::QuarantineRestore => self.quarantine_restore(),
+            Command::QuarantineDelete => self.quarantine_delete(),
+            Command::QuarantineDeleteAll => self.quarantine_delete_all(),
+            Command::QuarantineFilter => self.quarantine_filter(),
             Command::LogsLevel => {
                 self.logs.level = self.logs.level.next();
                 self.logs.offset = 0;
@@ -591,8 +653,22 @@ impl App {
         if screen == self.screen {
             Effect::None
         } else {
-            self.screen = screen;
+            self.switch_to(screen);
             Effect::Redraw
+        }
+    }
+
+    /// Show `screen`; a screen that reads from the SDK asks for its data
+    /// when it is shown.
+    pub(crate) fn switch_to(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.screen_shown();
+    }
+
+    /// The current screen was shown (switched to, or the first screen).
+    pub(crate) fn screen_shown(&mut self) {
+        if self.screen == Screen::Quarantine {
+            self.quarantine_load();
         }
     }
 
@@ -678,15 +754,18 @@ impl App {
     }
 
     /// Keys while a screen's confirmation dialog is open: `y` confirms and
-    /// `n` or `Esc` cancels (unless the dialog asks for a typed word, which
-    /// makes both text), `Enter` activates the focused button, `Tab` and the
-    /// arrows move the focus. Any other key does nothing.
+    /// `n` or `Esc` cancels, `Enter` activates the focused button, `Tab`
+    /// cycles through the buttons and the text field, the arrows and `h` `l`
+    /// move between the buttons. While the text field has the keyboard,
+    /// printable keys are text, `Esc` or `Enter` leave it (to Cancel) and
+    /// nothing confirms or cancels. Any other key does nothing.
     fn dialog_key(&mut self, name: &str, key: &KeyEvent) -> Effect {
         let Modal::Dialog(dialog) = &mut self.modal else {
             return Effect::None;
         };
-        let typed = dialog.typed.is_some();
-        if let Some(input) = &mut dialog.typed {
+        if dialog.field
+            && let Some(input) = &mut dialog.typed
+        {
             let mut capped = false;
             if input.key(key, &mut capped) {
                 if capped {
@@ -694,26 +773,33 @@ impl App {
                 }
                 return Effect::Redraw;
             }
+            return match name {
+                keys::ESC | keys::ENTER | keys::TAB | keys::SHIFT_TAB => {
+                    dialog.field = false;
+                    dialog.focus = Button::Cancel;
+                    Effect::Redraw
+                }
+                _ => Effect::None,
+            };
         }
+        let has_field = dialog.typed.is_some();
         let enabled = dialog.confirm_enabled();
-        let toggle = |b: Button| match b {
-            Button::Cancel => Button::Confirm,
-            Button::Confirm => Button::Cancel,
-        };
         let confirm = match name {
-            keys::YES if !typed => true,
-            keys::NO if !typed => return self.close_modal(),
-            keys::ESC => return self.close_modal(),
+            keys::YES => true,
+            keys::NO | keys::ESC => return self.close_modal(),
             keys::ENTER => match dialog.focus {
                 Button::Confirm => true,
                 Button::Cancel => return self.close_modal(),
             },
-            keys::TAB | keys::SHIFT_TAB | "Left" | "Right" => {
-                dialog.focus = toggle(dialog.focus);
+            keys::TAB | keys::SHIFT_TAB => {
+                dialog.cycle(has_field, name == keys::SHIFT_TAB);
                 return Effect::Redraw;
             }
-            "h" | "l" if !typed => {
-                dialog.focus = toggle(dialog.focus);
+            "Left" | "Right" | "h" | "l" => {
+                dialog.focus = match dialog.focus {
+                    Button::Cancel => Button::Confirm,
+                    Button::Confirm => Button::Cancel,
+                };
                 return Effect::Redraw;
             }
             _ => return Effect::None,
@@ -737,8 +823,24 @@ impl App {
 
     /// The user confirmed: carry the action out.
     fn dialog_confirmed(&mut self, dialog: Dialog) -> Effect {
+        let target_text = dialog.typed.as_ref().map(|input| input.text().to_string());
         match dialog.kind {
             DialogKind::QuarantineFinding { row, finding } => self.scan_quarantine_confirmed(row, finding),
+            DialogKind::RestoreStart { entry, .. } => self.restore_confirmed(entry, target_text.as_deref()),
+            DialogKind::RestoreOverwrite { mut step, .. } => {
+                step.options = step.options.overwrite(true);
+                self.restore_again(step)
+            }
+            DialogKind::RestoreRootOwned { mut step, token, .. } => {
+                step.options = step.options.confirm_root_owned_directory(token);
+                self.restore_again(step)
+            }
+            DialogKind::RestoreOwnerChange { mut step, change, .. } => {
+                step.options = step.options.confirm_owner_change(change.token);
+                self.restore_again(step)
+            }
+            DialogKind::DeleteOne { entry } => self.delete_confirmed(entry),
+            DialogKind::DeleteAll { .. } => self.delete_all_confirmed(),
         }
     }
 
@@ -746,6 +848,7 @@ impl App {
     fn scroll_key(&mut self, name: &str) -> Effect {
         let moved = match self.screen {
             Screen::Scan => self.scan_scroll(name),
+            Screen::Quarantine => self.quarantine_scroll(name),
             Screen::Status => scroll(&mut self.status_screen.offset, name, false),
             Screen::Logs => {
                 let moved = scroll(&mut self.logs.offset, name, true);
@@ -876,14 +979,71 @@ impl App {
 }
 
 impl Dialog {
-    /// The word a dialog with typed confirmation asks for.
+    /// The word that enables the confirm button of "delete all".
     pub(crate) const DELETE_WORD: &'static str = "delete";
 
-    /// Whether the confirm button may be activated.
+    /// A dialog with focus on Cancel and no text field.
+    pub(crate) const fn new(kind: DialogKind) -> Self {
+        Self {
+            kind,
+            focus: Button::Cancel,
+            typed: None,
+            field: false,
+        }
+    }
+
+    /// A dialog with a text field; `field`: it starts with the keyboard.
+    pub(crate) const fn with_field(kind: DialogKind, field: bool) -> Self {
+        Self {
+            kind,
+            focus: Button::Cancel,
+            typed: Some(TextInput::new(crate::input::MAX_CHARS)),
+            field,
+        }
+    }
+
+    /// The text of the field.
+    pub(crate) fn typed_text(&self) -> &str {
+        self.typed.as_ref().map_or("", TextInput::text)
+    }
+
+    /// Whether the confirm button may be activated: "delete all" needs the
+    /// word, a restore from an untrusted vault needs a target.
     pub(crate) fn confirm_enabled(&self) -> bool {
-        self.typed
-            .as_ref()
-            .is_none_or(|input| input.text() == Self::DELETE_WORD)
+        match &self.kind {
+            DialogKind::DeleteAll { .. } => self.typed_text() == Self::DELETE_WORD,
+            DialogKind::RestoreStart {
+                untrusted_vault: true, ..
+            } => !self.typed_text().trim().is_empty(),
+            _ => true,
+        }
+    }
+
+    /// `Tab`: Cancel, Confirm, then the field (when there is one), round.
+    fn cycle(&mut self, has_field: bool, back: bool) {
+        let order: &[Option<Button>] = if has_field {
+            &[Some(Button::Cancel), Some(Button::Confirm), None]
+        } else {
+            &[Some(Button::Cancel), Some(Button::Confirm)]
+        };
+        let at = if self.field {
+            order.iter().position(Option::is_none)
+        } else {
+            order.iter().position(|b| *b == Some(self.focus))
+        }
+        .unwrap_or(0);
+        let next = if back {
+            at.checked_sub(1).unwrap_or(order.len() - 1)
+        } else {
+            (at + 1) % order.len()
+        };
+        match order.get(next).copied().flatten() {
+            Some(button) => {
+                self.focus = button;
+                self.field = false;
+            }
+            None => self.field = true,
+        }
     }
 }
 
@@ -983,6 +1143,7 @@ pub mod tests {
             focus: None,
             status_screen: StatusScreen::new(None, FixedOffset::east_opt(0).unwrap()),
             scan: ScanScreen::new(&[]).0,
+            quarantine: QuarantineScreen::new(FixedOffset::east_opt(0).unwrap()),
             logs: LogsView::new(LogBuffer::new(crate::log::CAPACITY)),
             hint: HintContext {
                 data_dir: "/home/user/.prx-sd".into(),

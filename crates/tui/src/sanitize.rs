@@ -145,6 +145,19 @@ fn escape_char(c: char) -> String {
     }
 }
 
+/// Whether `rest` (the text after a backslash) starts like an escape of this
+/// sanitiser: `x` and two hexadecimal digits, or `u{`.
+fn starts_like_escape(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some('x') => {
+            chars.next().is_some_and(|c| c.is_ascii_hexdigit()) && chars.next().is_some_and(|c| c.is_ascii_hexdigit())
+        }
+        Some('u') => chars.next() == Some('{'),
+        _ => false,
+    }
+}
+
 /// One unit of layout: a grapheme cluster of plain text, or a whole escape.
 /// Truncation works on units, so it never splits either.
 struct Unit<'a> {
@@ -333,6 +346,29 @@ impl SafeText {
     /// The text as drawn, escapes included.
     pub fn as_display_string(&self) -> String {
         self.segments.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    /// The text as plain output on the normal screen (plan batch 4b, P2-3):
+    /// like [`Self::as_display_string`], but a literal backslash in the text
+    /// that starts what looks like one of this sanitiser's escapes (`\x1b`,
+    /// `\u{202e}`) is written twice, so that a name that literally contains
+    /// `\x1b` reads differently from one that contains an ESC character.
+    pub fn as_plain_string(&self) -> String {
+        let mut out = String::new();
+        for seg in &self.segments {
+            if seg.escape {
+                out.push_str(&seg.text);
+                continue;
+            }
+            let text = seg.text.as_str();
+            for (at, c) in text.char_indices() {
+                out.push(c);
+                if c == '\\' && text.get(at + 1..).is_some_and(starts_like_escape) {
+                    out.push('\\');
+                }
+            }
+        }
+        out
     }
 
     fn units(&self) -> Vec<Unit<'_>> {

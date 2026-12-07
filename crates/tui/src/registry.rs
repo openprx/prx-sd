@@ -11,7 +11,7 @@ use crate::cli_commands;
 use crate::i18n::{Msg, msg};
 use crate::keys;
 use crate::screen::Screen;
-use crate::screens::scan;
+use crate::screens::{quarantine, scan};
 
 /// Where an action applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +47,10 @@ pub enum Command {
     ScanQuarantine,
     ScanDetails,
     ScanErrors,
+    QuarantineRestore,
+    QuarantineDelete,
+    QuarantineDeleteAll,
+    QuarantineFilter,
 }
 
 /// How an action appears in the footer.
@@ -215,7 +219,7 @@ const fn go_job(id: &'static str, kind: JobKind, title: fn() -> Msg, available: 
 }
 
 /// Every action, in footer and palette order.
-pub static ACTIONS: [Action; 32] = [
+pub static ACTIONS: [Action; 36] = [
     go(
         "screen.status",
         Screen::Status,
@@ -415,6 +419,58 @@ pub static ACTIONS: [Action; 32] = [
         state_changing: false,
         available: scan::toggle_unavailable,
         aliases: &["clean files"],
+    },
+    Action {
+        id: "quarantine.restore",
+        scope: Scope::Screen(Screen::Quarantine),
+        keys: &[keys::RESTORE],
+        title: msg::palette_quarantine_restore_title,
+        hint: Some(msg::palette_quarantine_restore_hint),
+        command: Command::QuarantineRestore,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: true,
+        available: quarantine::restore_unavailable,
+        aliases: &["quarantine restore"],
+    },
+    Action {
+        id: "quarantine.delete",
+        scope: Scope::Screen(Screen::Quarantine),
+        keys: &[keys::ENTRY_DELETE],
+        title: msg::palette_quarantine_delete_title,
+        hint: Some(msg::palette_quarantine_delete_hint),
+        command: Command::QuarantineDelete,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: true,
+        available: quarantine::delete_unavailable,
+        aliases: &["quarantine delete"],
+    },
+    Action {
+        id: "quarantine.delete-all",
+        scope: Scope::Screen(Screen::Quarantine),
+        keys: &[keys::DELETE_ALL],
+        title: msg::palette_quarantine_delete_all_title,
+        hint: Some(msg::palette_quarantine_delete_all_hint),
+        command: Command::QuarantineDeleteAll,
+        footer: Footer::Shown(3),
+        destructive: false,
+        state_changing: true,
+        available: quarantine::delete_all_unavailable,
+        aliases: &["quarantine clear"],
+    },
+    Action {
+        id: "quarantine.filter",
+        scope: Scope::Screen(Screen::Quarantine),
+        keys: &[keys::FILTER],
+        title: msg::palette_quarantine_filter_title,
+        hint: Some(msg::palette_quarantine_filter_hint),
+        command: Command::QuarantineFilter,
+        footer: Footer::Shown(3),
+        destructive: false,
+        state_changing: false,
+        available: always,
+        aliases: &["search"],
     },
     Action {
         id: "logs.level",

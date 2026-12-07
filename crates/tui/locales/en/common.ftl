@@ -328,3 +328,10 @@ common-dialog-keys = { $yes } confirm · { $no } or { $esc } cancel · Tab moves
 # $word (Text) the word to type, never translated (delete)
 # $esc (Text) the close key, never translated (Esc)
 common-dialog-keys-typed = Type { $word } to enable the button · { $esc } cancels · Tab moves
+
+# Dialog footer: the keys of a dialog with a text field.
+# $yes (Text) the confirm key, never translated (y)
+# $no (Text) the cancel key, never translated (n)
+# $esc (Text) the close key, never translated (Esc)
+# $tab (Text) the key that moves to the field, never translated (Tab)
+common-dialog-keys-field = { $yes } confirm · { $no } or { $esc } cancel · { $tab } moves to the field and the buttons

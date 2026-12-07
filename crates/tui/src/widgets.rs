@@ -638,6 +638,7 @@ fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
         }
         Screen::Logs => screens::logs::render(app, p, frame, body),
         Screen::Scan => screens::scan::render(app, p, frame, body),
+        Screen::Quarantine => screens::quarantine::render(app, p, frame, body),
         screen => {
             // The placeholder names the screen's CLI equivalent (batch 3a UI
             // review P3-3) and wraps.

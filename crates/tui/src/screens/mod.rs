@@ -6,6 +6,7 @@ use chrono::{DateTime, FixedOffset, Utc};
 use crate::sanitize::SafeText;
 
 pub mod logs;
+pub mod quarantine;
 pub mod scan;
 pub mod status;
 

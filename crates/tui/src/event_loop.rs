@@ -466,6 +466,10 @@ where
     #[cfg(unix)]
     let mut liveness = Liveness::default();
 
+    // What the first screen asked for when it was set up.
+    let first = app.take_requests();
+    carry_out_all(first, app, source, &mut tasks, &sources);
+
     let status = loop {
         log_status(app, catalog);
         if dirty {
@@ -572,11 +576,7 @@ where
         if !requests.is_empty() {
             dirty = true;
         }
-        for request in requests {
-            if let Some(source) = source {
-                carry_out(request, app, source, &mut tasks, &sources);
-            }
-        }
+        carry_out_all(requests, app, source, &mut tasks, &sources);
         match effect {
             Effect::None => {}
             Effect::Redraw => dirty = true,
@@ -633,6 +633,22 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     crate::terminal::clear_screen(terminal)
+}
+
+/// Carry out the requests of the screens; without a source (tests of the
+/// loop alone) they are dropped.
+fn carry_out_all<S: Source>(
+    requests: Vec<Request>,
+    app: &mut App,
+    source: Option<&S>,
+    tasks: &mut JoinSet<()>,
+    sources: &Sources,
+) {
+    if let Some(source) = source {
+        for request in requests {
+            carry_out(request, app, source, tasks, sources);
+        }
+    }
 }
 
 /// Carry out a request of a screen: a scan job is started and its items are
@@ -1208,11 +1224,25 @@ pub mod tests {
 
         fn call(&self, call: Call) -> impl Future<Output = crate::requests::Reply> + Send {
             async move {
+                // Every call fails with `Cancelled`.
+                let err = SdkError::Cancelled;
                 match call {
                     Call::QuarantineFinding(finding) => crate::requests::Reply::QuarantineFinding {
                         finding,
-                        result: Err(SdkError::Cancelled),
+                        result: Err(err),
                     },
+                    Call::QuarantineLoad => crate::requests::Reply::QuarantineLoaded(Err(err)),
+                    Call::QuarantineRestore { entry, target, options } => crate::requests::Reply::QuarantineRestored {
+                        entry,
+                        target,
+                        options,
+                        result: Err(err),
+                    },
+                    Call::QuarantineDelete(entry) => crate::requests::Reply::QuarantineDeleted {
+                        entry,
+                        result: Err(err),
+                    },
+                    Call::QuarantineDeleteAll => crate::requests::Reply::QuarantineDeletedAll(Err(err)),
                 }
             }
         }

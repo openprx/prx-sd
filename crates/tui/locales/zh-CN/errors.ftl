@@ -7,6 +7,7 @@ errors-error-code-already-exists = 已存在
 errors-error-code-permission-denied = 权限不足
 errors-error-code-refused = 操作被拒绝
 errors-error-code-not-supported = 不支持
+errors-error-code-needs-confirmation = 需要确认
 errors-error-code-busy = 已在运行
 errors-error-code-cancelled = 已取消
 errors-error-code-network = 网络错误

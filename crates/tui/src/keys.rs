@@ -46,6 +46,11 @@ pub const CANCEL: &str = "x";
 pub const QUARANTINE: &str = "Q";
 pub const DETAILS: &str = "i";
 pub const ERRORS: &str = "e";
+/// Quarantine screen.
+pub const RESTORE: &str = "r";
+pub const ENTRY_DELETE: &str = "d";
+pub const DELETE_ALL: &str = "D";
+pub const FILTER: &str = "/";
 pub const UP: &str = "Up";
 pub const DOWN: &str = "Down";
 pub const PAGE_UP: &str = "PgUp";

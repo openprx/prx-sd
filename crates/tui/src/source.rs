@@ -9,7 +9,7 @@ use prx_sd_sdk::{Capabilities, Dashboard, ScanRequest, Sdk, SdkError, ServiceSta
 use tokio::sync::mpsc;
 
 use crate::app::ServiceView;
-use crate::requests::{Call, Reply, ScanItem, ScanRun};
+use crate::requests::{Call, QuarantineData, Reply, ScanItem, ScanRun};
 
 /// Items of a scan buffered between the job's forwarder and the loop.
 const SCAN_ITEMS: usize = 256;
@@ -77,7 +77,31 @@ impl Source for SdkSource {
                 let result = self.sdk.quarantine_finding(&finding).await;
                 Reply::QuarantineFinding { finding, result }
             }
+            Call::QuarantineLoad => Reply::QuarantineLoaded(self.load_quarantine().await.map(Box::new)),
+            Call::QuarantineRestore { entry, target, options } => {
+                let result = self.sdk.quarantine_restore(entry.id, target.clone(), options).await;
+                Reply::QuarantineRestored {
+                    entry,
+                    target,
+                    options,
+                    result,
+                }
+            }
+            Call::QuarantineDelete(entry) => {
+                let result = self.sdk.quarantine_delete(entry.id).await;
+                Reply::QuarantineDeleted { entry, result }
+            }
+            Call::QuarantineDeleteAll => Reply::QuarantineDeletedAll(self.sdk.quarantine_delete_all().await),
         }
+    }
+}
+
+impl SdkSource {
+    /// The entries and the totals of the quarantine.
+    async fn load_quarantine(&self) -> Result<QuarantineData, SdkError> {
+        let entries = self.sdk.quarantine_list().await?;
+        let stats = self.sdk.quarantine_stats().await?;
+        Ok(QuarantineData { entries, stats })
     }
 }
 

@@ -93,3 +93,4 @@ common-verdict-clean = 无威胁
 common-input-capped = 输入最多保留 { $max } 个字符，其余已丢弃。
 common-dialog-keys = { $yes } 确认 · { $no } 或 { $esc } 取消 · Tab 切换
 common-dialog-keys-typed = 输入 { $word } 以启用按钮 · { $esc } 取消 · Tab 切换
+common-dialog-keys-field = { $yes } 确认 · { $no } 或 { $esc } 取消 · { $tab } 在输入框和按钮之间切换

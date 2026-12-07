@@ -61,6 +61,7 @@ use crate::i18n::{Catalog, Locale, Msg, msg};
 use crate::log::{LogBuffer, LogLayer};
 use crate::owner::HintContext;
 use crate::sanitize::SafeText;
+use crate::screens::quarantine::QuarantineScreen;
 use crate::screens::scan::ScanScreen;
 use crate::source::SdkSource;
 use crate::terminal::{Crossterm, TerminalGuard};
@@ -415,6 +416,7 @@ impl Start {
             focus: None,
             status_screen: StatusScreen::new(gate, utc_offset),
             scan,
+            quarantine: QuarantineScreen::new(utc_offset),
             logs: LogsView::new(logs),
             hint: HintContext {
                 data_dir: opts.data_dir.clone(),
@@ -422,6 +424,8 @@ impl Start {
             },
             outbox: Vec::new(),
         };
+        // The screen that opens first reads what it shows.
+        app.screen_shown();
         if scan_paths_dropped > 0 {
             app.push_status(
                 StatusKind::Warning,

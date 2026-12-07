@@ -120,6 +120,30 @@ palette-scan-report-clean-title = List clean files
 # Footer key hint, Scan screen: toggle the list of clean files. At most 12 cells.
 palette-scan-report-clean-hint = Clean files
 
+# Palette and Help, Quarantine screen: restore the selected file.
+palette-quarantine-restore-title = Restore the selected file
+
+# Footer key hint, Quarantine screen: restore. One word.
+palette-quarantine-restore-hint = Restore
+
+# Palette and Help, Quarantine screen: delete the selected file for good.
+palette-quarantine-delete-title = Delete the selected file
+
+# Footer key hint, Quarantine screen: delete. One word.
+palette-quarantine-delete-hint = Delete
+
+# Palette and Help, Quarantine screen: delete every quarantined file.
+palette-quarantine-delete-all-title = Delete everything in the quarantine
+
+# Footer key hint, Quarantine screen: delete all. At most 12 cells.
+palette-quarantine-delete-all-hint = Delete all
+
+# Palette and Help, Quarantine screen: filter the table.
+palette-quarantine-filter-title = Filter the quarantine
+
+# Footer key hint, Quarantine screen: filter. One word.
+palette-quarantine-filter-hint = Filter
+
 ## Running jobs
 
 # Palette and Help: go to the running scan.
@@ -165,6 +189,15 @@ palette-reason-no-finding = no finding selected
 
 # Reason: the finding is in the quarantine already.
 palette-reason-already-quarantined = already quarantined
+
+# Reason: a change to the quarantine is under way.
+palette-reason-busy = working
+
+# Reason: no entry is selected.
+palette-reason-no-entry = no entry selected
+
+# Reason: nothing is quarantined.
+palette-reason-quarantine-empty = quarantine empty
 
 ## Commands that only the CLI offers
 

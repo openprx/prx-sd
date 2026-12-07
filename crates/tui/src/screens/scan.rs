@@ -18,7 +18,7 @@ use prx_sd_sdk::{
 use ratatui::Frame;
 use ratatui::layout::Rect;
 
-use crate::app::{App, Button, Dialog, DialogKind, Effect, Modal, StatusKind};
+use crate::app::{App, Dialog, DialogKind, Effect, Modal, StatusKind};
 use crate::i18n::render::{Painted, Painter, Run};
 use crate::i18n::sdk::{Localize, error_parts};
 use crate::i18n::{Msg, msg};
@@ -319,11 +319,7 @@ impl App {
             return Effect::None;
         };
         let finding = Box::new(finding.clone());
-        self.modal = Modal::Dialog(Box::new(Dialog {
-            kind: DialogKind::QuarantineFinding { row, finding },
-            focus: Button::Cancel,
-            typed: None,
-        }));
+        self.modal = Modal::Dialog(Box::new(Dialog::new(DialogKind::QuarantineFinding { row, finding })));
         Effect::Redraw
     }
 
@@ -516,6 +512,7 @@ impl App {
     pub(crate) fn handle_reply(&mut self, reply: Reply) -> Effect {
         match reply {
             Reply::QuarantineFinding { finding, result } => self.handle_quarantine_finding_reply(&finding, result),
+            other => self.handle_quarantine_reply(other),
         }
     }
 
@@ -1120,8 +1117,8 @@ pub mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::app::Message;
     use crate::app::tests::{ch, ctrl, fixture, press, sublime};
+    use crate::app::{Button, Message};
     use crate::i18n::{Catalog, Locale};
     use crate::render_tests::render_text;
     use crate::requests::ScanRun;

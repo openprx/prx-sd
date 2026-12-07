@@ -20,6 +20,9 @@ errors-error-code-already-exists = Already exists
 # Error headline. Short.
 errors-error-code-permission-denied = Permission denied
 
+# Error headline: the operation needs a confirmation that this screen cannot give.
+errors-error-code-needs-confirmation = Confirmation needed
+
 # Error headline: the SDK refused an unsafe operation. Short.
 errors-error-code-refused = Refused
 

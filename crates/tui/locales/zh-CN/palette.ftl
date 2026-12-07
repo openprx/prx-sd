@@ -45,6 +45,15 @@ palette-scan-recursive-hint = 递归
 palette-scan-report-clean-title = 列出无威胁文件
 palette-scan-report-clean-hint = 无威胁文件
 
+palette-quarantine-restore-title = 恢复所选文件
+palette-quarantine-restore-hint = 恢复
+palette-quarantine-delete-title = 删除所选文件
+palette-quarantine-delete-hint = 删除
+palette-quarantine-delete-all-title = 删除隔离区中的所有内容
+palette-quarantine-delete-all-hint = 全部删除
+palette-quarantine-filter-title = 筛选隔离区
+palette-quarantine-filter-hint = 筛选
+
 ## 运行中的任务
 
 palette-job-scan-title = 转到正在运行的扫描
@@ -65,6 +74,10 @@ palette-reason-no-session-monitor = 会话监控未运行
 palette-reason-scan-running = 扫描正在运行
 palette-reason-no-finding = 未选择发现
 palette-reason-already-quarantined = 已在隔离区
+
+palette-reason-busy = 正在处理
+palette-reason-no-entry = 未选择条目
+palette-reason-quarantine-empty = 隔离区为空
 
 ## 仅命令行提供的命令
 

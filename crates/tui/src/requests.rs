@@ -7,7 +7,10 @@
 //! ([`Call::changes_state`]), so that the watchdog and the quit path wait
 //! for it (plan batch 4b).
 
-use prx_sd_sdk::{CancelToken, Finding, QuarantineId, ScanEvent, ScanRequest, ScanSummary, SdkError};
+use prx_sd_sdk::{
+    CancelToken, DeleteAllReport, Finding, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions,
+    RestoreReport, RestoreTarget, ScanEvent, ScanRequest, ScanSummary, SdkError,
+};
 use tokio::sync::mpsc;
 
 /// A one-shot SDK call.
@@ -15,6 +18,18 @@ use tokio::sync::mpsc;
 pub enum Call {
     /// Move the file of a finding into the vault.
     QuarantineFinding(Box<Finding>),
+    /// Read the quarantine: its entries and its totals.
+    QuarantineLoad,
+    /// Restore an entry (and remove it from the vault).
+    QuarantineRestore {
+        entry: Box<QuarantineEntry>,
+        target: RestoreTarget,
+        options: RestoreOptions,
+    },
+    /// Delete one entry for good.
+    QuarantineDelete(Box<QuarantineEntry>),
+    /// Delete every entry.
+    QuarantineDeleteAll,
 }
 
 impl Call {
@@ -22,9 +37,21 @@ impl Call {
     /// counts as in flight while it runs.
     pub const fn changes_state(&self) -> bool {
         match self {
-            Self::QuarantineFinding(_) => true,
+            Self::QuarantineFinding(_)
+            | Self::QuarantineRestore { .. }
+            | Self::QuarantineDelete(_)
+            | Self::QuarantineDeleteAll => true,
+            Self::QuarantineLoad => false,
         }
     }
+}
+
+/// What the Quarantine screen shows.
+#[derive(Debug, Clone)]
+pub struct QuarantineData {
+    /// Newest first.
+    pub entries: Vec<QuarantineEntry>,
+    pub stats: QuarantineStats,
 }
 
 /// The result of a [`Call`], with what the screen needs to show it.
@@ -35,6 +62,23 @@ pub enum Reply {
         finding: Box<Finding>,
         result: Result<QuarantineId, SdkError>,
     },
+    /// `quarantine_list` and `quarantine_stats`.
+    QuarantineLoaded(Result<Box<QuarantineData>, SdkError>),
+    /// `quarantine_restore`, with the step that was tried: a refusal that
+    /// needs another answer continues from it.
+    QuarantineRestored {
+        entry: Box<QuarantineEntry>,
+        target: RestoreTarget,
+        options: RestoreOptions,
+        result: Result<RestoreReport, SdkError>,
+    },
+    /// `quarantine_delete`.
+    QuarantineDeleted {
+        entry: Box<QuarantineEntry>,
+        result: Result<(), SdkError>,
+    },
+    /// `quarantine_delete_all`.
+    QuarantineDeletedAll(Result<DeleteAllReport, SdkError>),
 }
 
 /// A request the loop carries out.

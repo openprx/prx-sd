@@ -236,7 +236,7 @@ impl App {
                 }
                 self.modal = Modal::None;
                 if let Scope::Screen(screen) = action.scope {
-                    self.screen = screen;
+                    self.switch_to(screen);
                 }
                 match self.invoke(action) {
                     Effect::None => Effect::Redraw,
