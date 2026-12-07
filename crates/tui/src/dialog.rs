@@ -227,7 +227,14 @@ pub fn render(app: &App, confirm: &Confirm, p: &Painter<'_>, frame: &mut Frame<'
 
 /// Draw a screen's confirmation dialog.
 pub fn render_dialog(app: &App, dialog: &Dialog, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect) {
-    let hint = if matches!(dialog.kind, DialogKind::DeleteAll { .. }) {
+    let hint = if dialog.field && dialog.typed.is_some() {
+        // `y` and `n` are text now: say what the keys do.
+        msg::common_dialog_keys_typing(
+            &SafeText::new(keys::ENTER),
+            &SafeText::new(keys::ESC),
+            &SafeText::new(keys::TAB),
+        )
+    } else if matches!(dialog.kind, DialogKind::DeleteAll { .. }) {
         msg::common_dialog_keys_typed(&SafeText::new(Dialog::DELETE_WORD), &SafeText::new(keys::ESC))
     } else if dialog.typed.is_some() {
         msg::common_dialog_keys_field(

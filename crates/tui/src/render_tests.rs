@@ -589,6 +589,8 @@ fn pseudo_locale_shows_no_untranslated_text() {
         "miner",
         "sh",
         "MiB",
+        "KiB",
+        "GiB",
         "cli",
         // The word a dialog asks to type before deleting everything.
         "delete",

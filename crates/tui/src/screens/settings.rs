@@ -411,7 +411,7 @@ impl Draft {
 
     fn apply_excludes(&self, original: &Settings, patch: &mut SettingsPatch) -> Change {
         let entries = self.exclude_entries();
-        let joined = |list: &[String]| list.join(&format!("{} ", separator()));
+        let joined = |list: &[String]| list.join(", ");
         let change = value_change(&joined(&original.exclude_paths), &joined(&entries));
         patch.exclude_paths = Some(entries);
         change
@@ -985,8 +985,10 @@ fn form_lines(app: &App, p: &Painter<'_>, w: usize, draft: &Draft, original: &Se
             .iter()
             .map(|field| form_row(app, p, (draft, original), *field, &cols, w)),
     );
-    // The selected row's problem, in full, when the hint column was short.
-    if let Some(problem) = draft.problem(app.settings.field(), original) {
+    // The selected row's problem, else what it accepts, in full: the hint
+    // column cuts a long text.
+    let field = app.settings.field();
+    if let Some(problem) = draft.problem(field, original) {
         out.push(Painted::default());
         out.push(p.fit(
             vec![
@@ -996,6 +998,9 @@ fn form_lines(app: &App, p: &Painter<'_>, w: usize, draft: &Draft, original: &Se
             ],
             w,
         ));
+    } else if let Some(limits) = field.limits() {
+        out.push(Painted::default());
+        out.push(p.fit(vec![p.run(&limits, Token::TextMuted)], w));
     }
     out
 }

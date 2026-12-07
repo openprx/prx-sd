@@ -95,3 +95,4 @@ common-dialog-keys = { $yes } 确认 · { $no } 或 { $esc } 取消 · Tab 切�
 common-dialog-keys-typed = 输入 { $word } 以启用按钮 · { $esc } 取消 · Tab 切换
 common-dialog-keys-field = { $yes } 确认 · { $no } 或 { $esc } 取消 · { $tab } 在输入框和按钮之间切换
 common-confirm-unsaved = 设置有未保存的更改。退出会丢弃它们。
+common-dialog-keys-typing = 输入中：{ $enter } 或 { $esc } 离开输入框并转到按钮 · { $tab } 切换

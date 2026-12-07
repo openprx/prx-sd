@@ -551,10 +551,15 @@ fn update_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     }
     let line = |m: Msg, token: Token| p.fit(vec![p.run(&m, token)], w);
     match &s.update {
-        Update::Idle => out.push(line(
-            msg::signatures_idle(&SafeText::new(keys::CHECK), &SafeText::new(keys::UPDATE)),
-            Token::TextMuted,
-        )),
+        Update::Idle => {
+            // The notice above says why `c` and `u` do nothing.
+            if !legacy_server(app) {
+                out.push(line(
+                    msg::signatures_idle(&SafeText::new(keys::CHECK), &SafeText::new(keys::UPDATE)),
+                    Token::TextMuted,
+                ));
+            }
+        }
         Update::Checking => out.push(line(msg::signatures_checking(), Token::Progress)),
         Update::Available { .. } => out.push(line(
             msg::signatures_available(&SafeText::new(keys::UPDATE)),
@@ -1075,7 +1080,7 @@ pub mod tests {
         let shown = render_text(&app, 120, 40);
         assert!(shown.contains("A new version is available"), "{shown}");
         assert!(
-            shown.contains("fedcba987654") && shown.contains("012345678901"),
+            shown.contains("fedcba987654") && shown.contains("0123456789ab"),
             "{shown}"
         );
         assert!(shown.contains("sync: update signatures"), "{shown}");
@@ -1084,7 +1089,7 @@ pub mod tests {
         assert_eq!(app.handle_key(ch('u'), &catalog), Effect::Redraw);
         let shown = render_text(&app, 120, 40);
         for expected in [
-            "Local commit: 012345678901",
+            "Local commit: 0123456789ab",
             "Remote commit: fedcba987654",
             "https://github.com/openprx/prx-sd-signatures",
         ] {

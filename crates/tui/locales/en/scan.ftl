@@ -83,7 +83,10 @@ scan-finished-threats = Scan finished: threats found
 scan-summary = { $scanned ->
     [one] 1 file
    *[other] { $scanned } files
-} scanned ({ $size } { $unit }) in { $elapsed } · { $malicious } malicious · { $suspicious } suspicious · { $errors } errors
+} scanned ({ $size } { $unit }) in { $elapsed } · { $malicious } malicious · { $suspicious } suspicious · { $errors ->
+    [one] 1 error
+   *[other] { $errors } errors
+}
 
 # Scan screen, result: files that were not scanned on purpose.
 # $skipped (Number) files skipped in all

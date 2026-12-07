@@ -338,3 +338,10 @@ common-dialog-keys-field = { $yes } confirm · { $no } or { $esc } cancel · { $
 
 # Dialog body, when the settings have unsaved changes: quitting loses them.
 common-confirm-unsaved = The settings have unsaved changes. Quitting discards them.
+
+# Dialog footer, while the text field has the keyboard: keys are text, and
+# these keys leave the field.
+# $enter (Text) the accept key, never translated (Enter)
+# $esc (Text) the close key, never translated (Esc)
+# $tab (Text) the key that moves on, never translated (Tab)
+common-dialog-keys-typing = Typing: { $enter } or { $esc } leaves the field for the buttons · { $tab } moves
