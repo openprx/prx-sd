@@ -32,6 +32,6 @@ pub use target::{
     RestoreStage, RestoreTo, final_mode, suggestion_allowed,
 };
 pub use vault::{
-    AddOptions, AddReport, AddStage, META_FORMAT_VERSION, Quarantine, QuarantineDenied, QuarantineId, QuarantineMeta,
-    QuarantineStats, SourceAttributes,
+    AddOptions, AddReport, AddStage, ListLimits, META_FORMAT_VERSION, Quarantine, QuarantineDenied, QuarantineId,
+    QuarantineMeta, QuarantineStats, SourceAttributes, VaultListing,
 };

@@ -113,6 +113,61 @@ pub struct QuarantineStats {
     pub orphaned_files: u64,
 }
 
+/// Bounds of a listing of a vault (P008 batch 2b-F2, audit FU-6).
+///
+/// A vault in a data directory that is not trusted can hold whatever
+/// another user planted there, so its read-only listing reads only a
+/// bounded part of it: at most [`Self::max_names`] names of each of its two
+/// directories (in directory order), at most [`Self::max_entries`]
+/// metadata records of those, and at most [`Self::max_meta_len`] bytes of
+/// each record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListLimits {
+    /// Most names read from the metadata directory, and from the vault
+    /// directory for the count of orphaned files.
+    pub max_names: usize,
+    /// Most metadata records read.
+    pub max_entries: usize,
+    /// Most bytes read from one metadata record; a larger record is
+    /// skipped.
+    pub max_meta_len: u64,
+}
+
+impl ListLimits {
+    /// The bounds of a read-only listing of a vault in a data directory
+    /// that is not trusted: 10 000 names per directory, 1 000 records,
+    /// 64 KiB per record. At most about 64 MiB is read and the time is
+    /// bounded by the 20 000 names and 1 000 records, whatever the vault
+    /// holds. A record the product writes is well under 64 KiB (a path, a
+    /// threat name, a hash and a few numbers).
+    pub const UNTRUSTED: Self = Self {
+        max_names: 10_000,
+        max_entries: 1_000,
+        max_meta_len: 64 * 1024,
+    };
+
+    /// No bound but [`MAX_META_LEN`] per record: the listing of a vault the
+    /// caller trusts.
+    pub const NONE: Self = Self {
+        max_names: usize::MAX,
+        max_entries: usize::MAX,
+        max_meta_len: MAX_META_LEN,
+    };
+}
+
+/// A listing of a vault under [`ListLimits`].
+#[derive(Debug, Clone)]
+pub struct VaultListing {
+    /// The entries read, newest first.
+    pub entries: Vec<(QuarantineId, QuarantineMeta)>,
+    /// A bound of the [`ListLimits`] was reached: the vault holds more than
+    /// was read.
+    pub truncated: bool,
+    /// Records that were read but skipped: a link, a FIFO, larger than the
+    /// bound, or unparsable.
+    pub skipped: u64,
+}
+
 /// The stage of an add at which a non-refusal error happened (design 15.5).
 ///
 /// Attached as context so that front ends can map a permission error to the
@@ -813,7 +868,7 @@ impl Quarantine {
     ) -> Result<RestoreReport> {
         #[cfg(unix)]
         {
-            let meta = self.load_meta(id)?;
+            let meta = self.load_meta(id, MAX_META_LEN)?;
             if meta.format_version > META_FORMAT_VERSION {
                 return Err(anyhow::Error::new(crate::RestoreDenied::UnsupportedFormat {
                     path: self.store.meta_path().join(format!("{id}.json")),
@@ -877,34 +932,71 @@ impl Quarantine {
     /// metadata cannot be read (a link, a FIFO, oversized, unparsable) is
     /// skipped with a warning.
     pub fn list(&self) -> Result<Vec<(QuarantineId, QuarantineMeta)>> {
+        Ok(self.list_limited(ListLimits::NONE)?.entries)
+    }
+
+    /// [`Self::list`] within `limits` (audit FU-6): at most
+    /// `limits.max_names` names of the metadata directory are read, and of
+    /// the metadata records among them (`<uuid>.json`) at most
+    /// `limits.max_entries`, each up to `limits.max_meta_len` bytes. The
+    /// entries are those read, newest first.
+    pub fn list_limited(&self, limits: ListLimits) -> Result<VaultListing> {
+        let (names, mut truncated) = self.store.names(Area::Meta, limits.max_names)?;
         let mut entries = Vec::new();
-        for name in self.store.meta_names()? {
+        let mut read = 0usize;
+        let mut skipped = 0u64;
+        for name in names {
             let Some(stem) = name.strip_suffix(".json") else {
                 continue;
             };
             let Ok(id) = stem.parse::<QuarantineId>() else {
                 continue;
             };
-            match self.load_meta(id) {
+            if read >= limits.max_entries {
+                truncated = true;
+                break;
+            }
+            read += 1;
+            match self.load_meta(id, limits.max_meta_len) {
                 Ok(meta) => entries.push((id, meta)),
-                Err(e) => tracing::warn!(id = %id, error = %format!("{e:#}"), "failed to load quarantine metadata"),
+                Err(e) => {
+                    skipped += 1;
+                    tracing::warn!(id = %id, error = %format!("{e:#}"), "failed to load quarantine metadata");
+                }
             }
         }
         entries.sort_by_key(|e| std::cmp::Reverse(e.1.quarantine_time));
-        Ok(entries)
+        Ok(VaultListing {
+            entries,
+            truncated,
+            skipped,
+        })
     }
 
     /// Get summary statistics for the quarantine vault.
     pub fn stats(&self) -> Result<QuarantineStats> {
-        let entries = self.list()?;
-        let count = entries.len();
-        let total_size: u64 = entries.iter().map(|(_, m)| m.file_size).sum();
-        let orphaned_files = self.orphaned_files()?.len() as u64;
-        Ok(QuarantineStats {
-            count,
-            total_size,
-            orphaned_files,
-        })
+        Ok(self.stats_limited(ListLimits::NONE)?.0)
+    }
+
+    /// [`Self::stats`] within `limits` (audit FU-6), with the listing it
+    /// counted. The listing is truncated when either directory holds more
+    /// names than `limits.max_names`; orphaned files are then counted only
+    /// among the names read, and not at all when the metadata directory
+    /// holds more (an entry file whose record was not read is not an
+    /// orphan).
+    pub fn stats_limited(&self, limits: ListLimits) -> Result<(QuarantineStats, VaultListing)> {
+        let mut listing = self.list_limited(limits)?;
+        let (orphans, more) = self.orphans_within(limits)?;
+        listing.truncated |= more;
+        let stats = QuarantineStats {
+            count: listing.entries.len(),
+            total_size: listing
+                .entries
+                .iter()
+                .fold(0u64, |sum, (_, m)| sum.saturating_add(m.file_size)),
+            orphaned_files: orphans.len() as u64,
+        };
+        Ok((stats, listing))
     }
 
     /// Encrypted entry files without metadata (design 15.4): regular files
@@ -915,15 +1007,27 @@ impl Quarantine {
     /// [`Self::delete_orphaned_files`] removes (a link or a directory with
     /// such a name is neither counted nor removed; audit 1e-3 F-4).
     pub fn orphaned_files(&self) -> Result<Vec<QuarantineId>> {
-        let with_meta: std::collections::HashSet<String> = self.store.meta_names()?.into_iter().collect();
+        Ok(self.orphans_within(ListLimits::NONE)?.0)
+    }
+
+    /// [`Self::orphaned_files`] among the first `limits.max_names` names of
+    /// each directory, and whether either holds more. Nothing is counted
+    /// when the metadata directory holds more.
+    fn orphans_within(&self, limits: ListLimits) -> Result<(Vec<QuarantineId>, bool)> {
+        let (meta, meta_more) = self.store.names(Area::Meta, limits.max_names)?;
+        if meta_more {
+            return Ok((Vec::new(), true));
+        }
+        let with_meta: std::collections::HashSet<String> = meta.into_iter().collect();
+        let (vault, vault_more) = self.store.names(Area::Vault, limits.max_names)?;
         let mut orphans = Vec::new();
-        for id in self.store.vault_names()?.iter().filter_map(|name| enc_entry_id(name)) {
+        for id in vault.iter().filter_map(|name| enc_entry_id(name)) {
             if !with_meta.contains(&format!("{id}.json")) && self.store.is_regular(Area::Vault, &format!("{id}.enc"))? {
                 orphans.push(id);
             }
         }
         orphans.sort_unstable();
-        Ok(orphans)
+        Ok((orphans, vault_more))
     }
 
     /// Remove the encrypted entry files without metadata (design 15.4), each
@@ -941,10 +1045,10 @@ impl Quarantine {
         Ok(removed)
     }
 
-    /// Load metadata for a specific quarantine ID.
-    fn load_meta(&self, id: QuarantineId) -> Result<QuarantineMeta> {
+    /// Load metadata for a specific quarantine ID, at most `cap` bytes.
+    fn load_meta(&self, id: QuarantineId, cap: u64) -> Result<QuarantineMeta> {
         let name = format!("{id}.json");
-        let data = self.store.read(Area::Meta, &name, MAX_META_LEN)?;
+        let data = self.store.read(Area::Meta, &name, cap)?;
         serde_json::from_slice(&data).with_context(|| {
             format!(
                 "failed to parse quarantine metadata: {}",

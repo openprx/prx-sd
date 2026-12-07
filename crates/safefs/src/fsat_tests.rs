@@ -1011,3 +1011,21 @@ fn list_names_reads_through_the_descriptor() {
     names.sort();
     assert_eq!(names, vec![OsString::from("a"), OsString::from("b")]);
 }
+
+#[test]
+fn list_names_limited_stops_past_the_bound() {
+    let (_tmp, base) = base();
+    fs::create_dir(base.join("d")).unwrap();
+    for i in 0..5 {
+        fs::write(base.join("d").join(format!("n{i}")), b"").unwrap();
+    }
+    let dir = walk(&base.join("d"), euid()).unwrap().deepest;
+    let (names, more) = list_names_limited(&dir, 3).unwrap();
+    assert_eq!((names.len(), more), (3, true));
+    assert!(names.iter().all(|n| n.to_string_lossy().starts_with('n')), "no . or ..");
+    let (names, more) = list_names_limited(&dir, 5).unwrap();
+    assert_eq!((names.len(), more), (5, false), "exactly the bound is complete");
+    let (names, more) = list_names_limited(&dir, 0).unwrap();
+    assert_eq!((names.len(), more), (0, true));
+    assert_eq!(list_names(&dir).unwrap().len(), 5);
+}
