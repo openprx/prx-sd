@@ -1304,10 +1304,10 @@ pub mod tests {
             })
         }
 
-        async fn call(&self, call: Call) -> crate::requests::Reply {
+        fn call(&self, call: Call) -> impl Future<Output = crate::requests::Reply> + Send {
             // Every call fails with `Cancelled`.
             let err = SdkError::Cancelled;
-            match call {
+            std::future::ready(match call {
                 Call::QuarantineFinding(finding) => crate::requests::Reply::QuarantineFinding {
                     finding,
                     result: Err(err),
@@ -1327,7 +1327,7 @@ pub mod tests {
                 Call::EngineInfo => crate::requests::Reply::EngineInfoLoaded(Err(err)),
                 Call::SettingsLoad => crate::requests::Reply::SettingsLoaded(Err(err)),
                 Call::SaveSettings(_) => crate::requests::Reply::SettingsSaved(Err(err)),
-            }
+            })
         }
 
         fn capabilities(&self) -> impl Future<Output = Capabilities> + Send {
