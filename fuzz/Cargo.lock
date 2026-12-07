@@ -2040,6 +2040,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "prx-sd-safefs"
+version = "0.2.3"
+dependencies = [
+ "rustix 1.1.6",
+ "tracing",
+]
+
+[[package]]
 name = "prx-sd-signatures"
 version = "0.2.3"
 dependencies = [
@@ -2048,13 +2056,15 @@ dependencies = [
  "flate2",
  "heed",
  "md-5 0.10.6",
+ "prx-sd-safefs",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tar",
  "tokio",
  "tracing",
- "walkdir",
  "yara-x",
+ "yara-x-parser",
 ]
 
 [[package]]
