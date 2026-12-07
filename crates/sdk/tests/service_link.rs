@@ -690,17 +690,26 @@ async fn service_beacon_reports_enforcement_changes() {
     );
 
     // Flip as fast as possible while probing: every reply is one whole state.
+    // The probes start only once the flipper has replaced the state set
+    // above, so from then on the cell holds one of the two flipped states.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (flipping_tx, flipping) = tokio::sync::oneshot::channel();
     let flipper = {
         let cell = cell.clone();
         let stop = std::sync::Arc::clone(&stop);
         std::thread::spawn(move || {
+            cell.set_blocking();
+            let _ = flipping_tx.send(());
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                cell.set_blocking();
                 cell.set_detect_only(DetectOnlyReason::PartialCoverage);
+                cell.set_blocking();
             }
         })
     };
+    tokio::time::timeout(Duration::from_secs(30), flipping)
+        .await
+        .expect("flipper never started")
+        .unwrap();
     let mut seen = std::collections::HashSet::new();
     for _ in 0..50 {
         let got = state(&probe().await);
