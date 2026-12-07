@@ -13,6 +13,13 @@
 //!   written with `O_CREAT|O_EXCL|O_NOFOLLOW` and directories created one
 //!   component at a time relative to open directory descriptors. On any
 //!   failure, everything written is removed again.
+//! - `builtin` (Amendment H1-A3, A3.2): `git archive <commit> signatures-db`,
+//!   checked like `src`, every entry below `signatures-db/` (stripped), at most
+//!   5 000 entries and 64 MiB, written without exec bits into a staging
+//!   directory of `prxsd-builtin/` in `prx-bench-sigs`, `SOURCE_SHA256` last,
+//!   then renamed to `<commit>`. An existing `<commit>` passes without writing
+//!   only when its `SOURCE_SHA256` matches (`builtin_exists_differs`
+//!   otherwise).
 //! - `sources`: the TOML front matter of `SOURCES.md`, written to
 //!   `inbox/sources.toml`.
 //! - `resolved`: `resolved.jsonl` lines, each referring to a delivery in a
@@ -49,6 +56,7 @@ pub enum ImportError {
     Name,
     Duplicate,
     Limit,
+    BuiltinExistsDiffers,
     Invalid(String),
     Io(String),
 }
@@ -62,6 +70,7 @@ impl std::fmt::Display for ImportError {
             Self::Name => f.write_str("import=refused reason=name"),
             Self::Duplicate => f.write_str("import=refused reason=duplicate"),
             Self::Limit => f.write_str("import=refused reason=limit"),
+            Self::BuiltinExistsDiffers => f.write_str("import=refused reason=builtin_exists_differs"),
             Self::Invalid(r) => write!(f, "import=refused reason=invalid detail={r}"),
             Self::Io(k) => write!(f, "import=refused reason=io detail={k}"),
         }
@@ -201,14 +210,45 @@ pub fn import_src<R: Read>(reader: R, size: u64, sha256: &str, target: &Path) ->
         root: open_dir(target)?,
         items: Vec::new(),
     };
-    let result = import_src_inner(reader, size, sha256, &mut created);
+    let walk = Walk {
+        map: &|parts, _| Ok(Some(parts.to_vec())),
+        keep_exec: true,
+        max_entries: MAX_SRC_ENTRIES,
+        max_bytes: MAX_SRC_BYTES,
+        write: true,
+    };
+    let result = import_tar_inner(reader, size, sha256, &mut created, &walk);
     if result.is_err() {
         created.undo();
     }
     result
 }
 
-fn import_src_inner<R: Read>(reader: R, size: u64, sha256: &str, created: &mut Created) -> Result<u64, ImportError> {
+/// Where the shared tar walker writes one checked entry name (`None`: skip it).
+type MapName<'a> = &'a dyn Fn(&[String], bool) -> Result<Option<Vec<String>>, ImportError>;
+
+/// How the shared tar walker treats a tar.
+struct Walk<'a> {
+    /// The destination of each checked name.
+    map: MapName<'a>,
+    /// Whether a file keeps an exec bit from its tar header.
+    keep_exec: bool,
+    /// The most entries, and the most file bytes, accepted.
+    max_entries: usize,
+    max_bytes: u64,
+    /// `false`: every check runs, nothing is written.
+    write: bool,
+}
+
+/// Walks a tar of exactly `size` bytes whose SHA-256 is `sha256`, checks every
+/// entry (11.6) and writes the ones `walk.map` places. Returns their number.
+fn import_tar_inner<R: Read>(
+    reader: R,
+    size: u64,
+    sha256: &str,
+    created: &mut Created,
+    walk: &Walk<'_>,
+) -> Result<u64, ImportError> {
     let mut hashing = Hashing {
         inner: reader.take(size),
         hasher: Sha256::new(),
@@ -217,6 +257,7 @@ fn import_src_inner<R: Read>(reader: R, size: u64, sha256: &str, created: &mut C
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut folded: BTreeSet<String> = BTreeSet::new();
     let mut entries = 0usize;
+    let mut written = 0u64;
     let mut bytes = 0u64;
     {
         let mut archive = tar::Archive::new(&mut hashing);
@@ -227,7 +268,7 @@ fn import_src_inner<R: Read>(reader: R, size: u64, sha256: &str, created: &mut C
                 continue;
             }
             entries += 1;
-            if entries > MAX_SRC_ENTRIES {
+            if entries > walk.max_entries {
                 return Err(ImportError::Limit);
             }
             let is_dir = et.is_dir();
@@ -240,16 +281,26 @@ fn import_src_inner<R: Read>(reader: R, size: u64, sha256: &str, created: &mut C
             if !names.insert(joined.clone()) || !folded.insert(joined.to_lowercase()) {
                 return Err(ImportError::Duplicate);
             }
+            let Some(dest) = (walk.map)(&parts, is_dir)? else {
+                continue;
+            };
+            written += 1;
             if is_dir {
-                created.dir(&parts)?;
+                if walk.write {
+                    created.dir(&dest)?;
+                }
                 continue;
             }
             bytes = bytes.saturating_add(entry.size());
-            if bytes > MAX_SRC_BYTES {
+            if bytes > walk.max_bytes {
                 return Err(ImportError::Limit);
             }
-            let exec = entry.header().mode().is_ok_and(|m| m & 0o111 != 0);
-            created.file(&parts, exec, &mut entry)?;
+            if walk.write {
+                let exec = walk.keep_exec && entry.header().mode().is_ok_and(|m| m & 0o111 != 0);
+                created.file(&dest, exec, &mut entry)?;
+            } else {
+                io::copy(&mut entry, &mut io::sink()).map_err(io_err)?;
+            }
         }
     }
     // The rest of the stream (end-of-archive padding) belongs to the hash.
@@ -260,7 +311,191 @@ fn import_src_inner<R: Read>(reader: R, size: u64, sha256: &str, created: &mut C
     if hex_lower(&hashing.hasher.finalize()) != sha256 {
         return Err(ImportError::Hash);
     }
-    Ok(entries as u64)
+    Ok(written)
+}
+
+/// The file a `builtin` import writes last into its staging directory: the
+/// archive's SHA-256, one line (Amendment H1-A3, A3.2).
+pub const BUILTIN_SOURCE: &str = "SOURCE_SHA256";
+/// The directory of `sd`'s built-in rule set in the repository; every entry of a
+/// `builtin` tar lies below it, and it is stripped.
+pub const BUILTIN_PREFIX: &str = "signatures-db";
+/// The directory in `prx-bench-sigs` that holds one built-in set per commit (4.1).
+pub const BUILTIN_DIR: &str = "prxsd-builtin";
+/// The most entries of a `builtin` tar (A3.2).
+pub const MAX_BUILTIN_ENTRIES: usize = 5_000;
+/// The most bytes of a `builtin` tar, and of its files (A3.2).
+pub const MAX_BUILTIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The outcome of a `builtin` import.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BuiltinImport {
+    /// The entries of the tar below the prefix.
+    pub entries: u64,
+    /// `true`: `<commit>` already held this very archive, and nothing was written.
+    pub existing: bool,
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// The `SOURCE_SHA256` of `<commit>` under `parent` (`prxsd-builtin`):
+/// `Ok(None)` when `<commit>` does not exist, `Ok(Some(hash))` when it does (an
+/// empty string when it is not a directory, or has no 64-hex `SOURCE_SHA256`
+/// line). Never follows a link.
+fn existing_source(parent: &OwnedFd, commit: &str) -> Result<Option<String>, ImportError> {
+    let dir_flags = DIR_FLAGS;
+    match rustix::fs::statat(parent, commit, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => {}
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(io_err(e)),
+    }
+    let Ok(dir) = rustix::fs::openat(parent, commit, dir_flags, Mode::empty()) else {
+        return Ok(Some(String::new()));
+    };
+    let Ok(fd) = rustix::fs::openat(
+        &dir,
+        BUILTIN_SOURCE,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return Ok(Some(String::new()));
+    };
+    let mut text = String::new();
+    if File::from(fd).take(128).read_to_string(&mut text).is_err() {
+        return Ok(Some(String::new()));
+    }
+    let label = text.strip_suffix('\n').unwrap_or_default();
+    Ok(Some(if is_lower_hex(label, 64) {
+        label.to_owned()
+    } else {
+        String::new()
+    }))
+}
+
+/// The destination of one `builtin` entry: below `signatures-db/`, which is
+/// stripped. The prefix directory itself is skipped; any other name, and the
+/// name `SOURCE_SHA256` at the top, fails.
+fn builtin_map(parts: &[String], is_dir: bool) -> Result<Option<Vec<String>>, ImportError> {
+    let (first, rest) = parts.split_first().ok_or(ImportError::Name)?;
+    if first != BUILTIN_PREFIX {
+        return Err(ImportError::Name);
+    }
+    if rest.is_empty() {
+        return if is_dir { Ok(None) } else { Err(ImportError::Name) };
+    }
+    if rest.len() == 1 && rest.first().is_some_and(|n| n == BUILTIN_SOURCE) {
+        return Err(ImportError::Name);
+    }
+    Ok(Some(rest.to_vec()))
+}
+
+/// Imports `git archive <commit> signatures-db` into `prxsd-builtin/<commit>/`
+/// of `target`, the mounted `prx-bench-sigs` (Amendment H1-A3, A3.2).
+///
+/// The tar has exactly `size` bytes and SHA-256 `sha256`. Every entry check of
+/// `src` applies (11.6), every name must start with `signatures-db/`, which is
+/// stripped, and the caps are 5 000 entries and 64 MiB. Files are written
+/// without exec bits into a staging directory `.<commit>.tmp-<pid>`,
+/// `SOURCE_SHA256` last, and the staging directory is then renamed to
+/// `<commit>`. If `<commit>` exists, the import passes without writing only
+/// when its `SOURCE_SHA256` is `sha256` (the tar is still checked in full);
+/// otherwise it fails with `builtin_exists_differs`. On failure only the
+/// staging directory is removed.
+pub fn import_builtin<R: Read>(
+    reader: R,
+    size: u64,
+    sha256: &str,
+    commit: &str,
+    target: &Path,
+) -> Result<BuiltinImport, ImportError> {
+    if size == 0 || size > MAX_BUILTIN_BYTES {
+        return Err(ImportError::Size);
+    }
+    if !is_lower_hex(commit, 40) {
+        return Err(ImportError::Invalid("commit".into()));
+    }
+    if !is_lower_hex(sha256, 64) {
+        return Err(ImportError::Invalid("sha256".into()));
+    }
+    let root = open_dir(target)?;
+    match rustix::fs::mkdirat(&root, BUILTIN_DIR, Mode::from_raw_mode(0o755)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(io_err(e)),
+    }
+    let parent = rustix::fs::openat(&root, BUILTIN_DIR, DIR_FLAGS, Mode::empty()).map_err(io_err)?;
+    let mut walk = Walk {
+        map: &builtin_map,
+        keep_exec: false,
+        max_entries: MAX_BUILTIN_ENTRIES,
+        max_bytes: MAX_BUILTIN_BYTES,
+        write: true,
+    };
+    if let Some(found) = existing_source(&parent, commit)? {
+        if found != sha256 {
+            return Err(ImportError::BuiltinExistsDiffers);
+        }
+        // The same archive: every check runs, nothing is written.
+        walk.write = false;
+        let mut none = Created {
+            root: parent,
+            items: Vec::new(),
+        };
+        let entries = import_tar_inner(reader, size, sha256, &mut none, &walk)?;
+        return Ok(BuiltinImport {
+            entries,
+            existing: true,
+        });
+    }
+    let staging = format!(".{commit}.tmp-{}", std::process::id());
+    rustix::fs::mkdirat(&parent, staging.as_str(), Mode::from_raw_mode(0o755)).map_err(io_err)?;
+    let result = rustix::fs::openat(&parent, staging.as_str(), DIR_FLAGS, Mode::empty())
+        .map_err(io_err)
+        .and_then(|sdir| {
+            let mut created = Created {
+                root: sdir,
+                items: Vec::new(),
+            };
+            let r = import_builtin_staged(reader, size, sha256, &mut created, &walk).and_then(|n| {
+                rustix::fs::renameat(&parent, staging.as_str(), &parent, commit)
+                    .map(|()| n)
+                    .map_err(io_err)
+            });
+            if r.is_err() {
+                created.undo();
+            }
+            r
+        });
+    if result.is_err() {
+        let _ = rustix::fs::unlinkat(&parent, staging.as_str(), AtFlags::REMOVEDIR);
+    }
+    result.map(|entries| BuiltinImport {
+        entries,
+        existing: false,
+    })
+}
+
+/// Writes the checked tar into the staging directory, then `SOURCE_SHA256`.
+fn import_builtin_staged<R: Read>(
+    reader: R,
+    size: u64,
+    sha256: &str,
+    created: &mut Created,
+    walk: &Walk<'_>,
+) -> Result<u64, ImportError> {
+    let entries = import_tar_inner(reader, size, sha256, created, walk)?;
+    created.file(
+        &[BUILTIN_SOURCE.to_owned()],
+        false,
+        &mut format!("{sha256}\n").as_bytes(),
+    )?;
+    Ok(entries)
 }
 
 /// Writes `bytes` to `rel` under `target` through a temporary name.
@@ -440,6 +675,185 @@ pub(crate) mod tests {
         let sha = hex_lower(&Sha256::digest(&tar));
         assert!(import_src(&tar[..], tar.len() as u64, &sha, d.path()).is_err());
         assert!(is_empty(outside.path()));
+    }
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// `git archive <commit> signatures-db`, in miniature, plus `extra` entries.
+    fn builtin_tar(extra: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+        let mut t = Vec::new();
+        raw_entry(&mut t, b"pax_global_header", b'g', b"52 comment=8d108070\n");
+        raw_entry(&mut t, b"signatures-db/", b'5', b"");
+        raw_entry(&mut t, b"signatures-db/yara/", b'5', b"");
+        raw_entry(
+            &mut t,
+            b"signatures-db/yara/a.yar",
+            b'0',
+            b"rule a { condition: false }",
+        );
+        raw_entry(&mut t, b"signatures-db/hashes/", b'5', b"");
+        raw_entry(&mut t, b"signatures-db/hashes/b.txt", b'0', b"# none");
+        for (name, ty, data) in extra {
+            raw_entry(&mut t, name, *ty, data);
+        }
+        finish(t)
+    }
+
+    fn run_builtin(d: &Path, tar: &[u8]) -> Result<BuiltinImport, ImportError> {
+        let sha = hex_lower(&Sha256::digest(tar));
+        import_builtin(tar, tar.len() as u64, &sha, COMMIT, d)
+    }
+
+    const WRITTEN: Result<BuiltinImport, ImportError> = Ok(BuiltinImport {
+        entries: 4,
+        existing: false,
+    });
+    const EXISTING: Result<BuiltinImport, ImportError> = Ok(BuiltinImport {
+        entries: 4,
+        existing: true,
+    });
+
+    /// `prxsd-builtin/` holds exactly `names`: no staging directory is left.
+    fn builtin_dir_holds(d: &Path, names: &[&str]) -> bool {
+        let mut found: Vec<String> = std::fs::read_dir(d.join(BUILTIN_DIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        found == names
+    }
+
+    #[test]
+    fn import_builtin_strips_the_prefix_writes_source_sha256_and_passes_when_identical() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let tar = builtin_tar(&[]);
+        let sha = hex_lower(&Sha256::digest(&tar));
+        assert_eq!(run_builtin(d.path(), &tar), WRITTEN);
+        assert!(
+            builtin_dir_holds(d.path(), &[COMMIT]),
+            "the staging directory was renamed"
+        );
+        let base = d.path().join(BUILTIN_DIR).join(COMMIT);
+        assert_eq!(
+            std::fs::read(base.join("yara/a.yar")).unwrap(),
+            b"rule a { condition: false }"
+        );
+        assert_eq!(std::fs::read(base.join("hashes/b.txt")).unwrap(), b"# none");
+        assert!(!base.join(BUILTIN_PREFIX).exists(), "the prefix is stripped");
+        let mode = std::fs::metadata(base.join("yara/a.yar")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0, "no exec bits");
+        assert_eq!(
+            std::fs::read_to_string(base.join(BUILTIN_SOURCE)).unwrap(),
+            format!("{sha}\n")
+        );
+
+        // The same archive again: checked in full, passes, nothing written.
+        assert_eq!(run_builtin(d.path(), &tar), EXISTING);
+        assert!(builtin_dir_holds(d.path(), &[COMMIT]));
+        // The same SOURCE_SHA256 but a short stream: refused.
+        assert!(import_builtin(&tar[..100], tar.len() as u64, &sha, COMMIT, d.path()).is_err());
+        // Another archive for the same commit: builtin_exists_differs, nothing added.
+        let other = builtin_tar(&[(b"signatures-db/c.txt", b'0', b"c")]);
+        assert_eq!(run_builtin(d.path(), &other), Err(ImportError::BuiltinExistsDiffers));
+        assert!(!base.join("c.txt").exists());
+        assert!(builtin_dir_holds(d.path(), &[COMMIT]));
+        assert_eq!(
+            ImportError::BuiltinExistsDiffers.to_string(),
+            "import=refused reason=builtin_exists_differs"
+        );
+    }
+
+    #[test]
+    fn import_builtin_refuses_a_differing_or_unmarked_directory_and_links() {
+        let tar = builtin_tar(&[]);
+        // An existing directory without SOURCE_SHA256: it differs, and it is left as it was.
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().join(BUILTIN_DIR).join(COMMIT);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("x.yar"), b"x").unwrap();
+        assert_eq!(run_builtin(d.path(), &tar), Err(ImportError::BuiltinExistsDiffers));
+        assert!(!base.join(BUILTIN_SOURCE).exists());
+        assert!(!base.join("yara").exists());
+        assert!(base.join("x.yar").exists(), "nothing else is deleted");
+        // A SOURCE_SHA256 that is not a SHA-256 line differs too.
+        std::fs::write(base.join(BUILTIN_SOURCE), b"anything\n").unwrap();
+        assert_eq!(run_builtin(d.path(), &tar), Err(ImportError::BuiltinExistsDiffers));
+        assert!(builtin_dir_holds(d.path(), &[COMMIT]));
+
+        // A planted link as the commit directory, and as prxsd-builtin itself.
+        let outside = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(BUILTIN_DIR)).unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join(BUILTIN_DIR).join(COMMIT)).unwrap();
+        assert_eq!(run_builtin(d.path(), &tar), Err(ImportError::BuiltinExistsDiffers));
+        let d = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join(BUILTIN_DIR)).unwrap();
+        assert!(run_builtin(d.path(), &tar).is_err());
+        assert!(is_empty(outside.path()));
+    }
+
+    #[test]
+    fn import_builtin_caps_entries_and_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let mut t = Vec::new();
+        raw_entry(&mut t, b"signatures-db/", b'5', b"");
+        for i in 0..MAX_BUILTIN_ENTRIES {
+            raw_entry(&mut t, format!("signatures-db/f{i}").as_bytes(), b'0', b"");
+        }
+        assert_eq!(run_builtin(d.path(), &finish(t)), Err(ImportError::Limit));
+        assert!(builtin_dir_holds(d.path(), &[]), "the staging directory is removed");
+        let tar = builtin_tar(&[]);
+        let sha = hex_lower(&Sha256::digest(&tar));
+        assert_eq!(
+            import_builtin(&tar[..], MAX_BUILTIN_BYTES + 1, &sha, COMMIT, d.path()),
+            Err(ImportError::Size)
+        );
+    }
+
+    #[test]
+    fn import_builtin_rejects_entries_outside_the_prefix_and_removes_its_staging() {
+        let cases: Vec<(&[u8], u8, ImportError)> = vec![
+            (b"README.md", b'0', ImportError::Name),
+            (b"signatures-dbx/a.yar", b'0', ImportError::Name),
+            (b"signatures-db/../escape", b'0', ImportError::Name),
+            (b"signatures-db/SOURCE_SHA256", b'0', ImportError::Name),
+            (b"signatures-db/yara/A.YAR", b'0', ImportError::Duplicate),
+            (b"signatures-db/link", b'2', ImportError::EntryType),
+            (b"signatures-db/hard", b'1', ImportError::EntryType),
+        ];
+        for (name, ty, want) in cases {
+            let d = tempfile::tempdir().unwrap();
+            let tar = builtin_tar(&[(name, ty, b"x")]);
+            assert_eq!(
+                run_builtin(d.path(), &tar),
+                Err(want),
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+            assert!(builtin_dir_holds(d.path(), &[]), "nothing stays after a refusal");
+        }
+        // The prefix as a plain file is not a rule set.
+        let mut t = Vec::new();
+        raw_entry(&mut t, b"signatures-db", b'0', b"x");
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(run_builtin(d.path(), &finish(t)), Err(ImportError::Name));
+        assert!(builtin_dir_holds(d.path(), &[]));
+        // A wrong SHA-256: refused, nothing stays.
+        let tar = builtin_tar(&[]);
+        assert_eq!(
+            import_builtin(&tar[..], tar.len() as u64, &"0".repeat(64), COMMIT, d.path()),
+            Err(ImportError::Hash)
+        );
+        assert!(builtin_dir_holds(d.path(), &[]));
+        // A bad commit is refused before anything is created.
+        let sha = hex_lower(&Sha256::digest(&tar));
+        let d = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            import_builtin(&tar[..], tar.len() as u64, &sha, "ABC", d.path()),
+            Err(ImportError::Invalid(_))
+        ));
+        assert!(is_empty(d.path()));
     }
 
     #[test]

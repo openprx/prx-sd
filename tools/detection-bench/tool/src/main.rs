@@ -37,6 +37,7 @@ struct Cli {
 #[derive(Clone, Copy, ValueEnum)]
 enum ImportKind {
     Src,
+    Builtin,
     Sources,
     Resolved,
     Baseline,
@@ -65,9 +66,12 @@ enum Cmd {
         /// Exact byte count on stdin.
         #[arg(long)]
         size: u64,
-        /// SHA-256 of the `src` tar.
+        /// SHA-256 of the `src` or `builtin` tar.
         #[arg(long)]
         sha256: Option<String>,
+        /// The 40-hex commit of a `builtin` tar (its directory name).
+        #[arg(long)]
+        commit: Option<String>,
     },
     /// Validated tar of the run volume to stdout (design 11.6).
     Export {
@@ -247,7 +251,12 @@ fn is_hex(s: &str, len: usize) -> bool {
 fn run(cmd: Cmd) -> Result<Outcome> {
     match cmd {
         Cmd::Selfcheck => Ok(selfcheck()),
-        Cmd::Import { kind, size, sha256 } => import(kind, size, sha256.as_deref()),
+        Cmd::Import {
+            kind,
+            size,
+            sha256,
+            commit,
+        } => import(kind, size, sha256.as_deref(), commit.as_deref()),
         Cmd::Export { run } => export(&run),
         Cmd::HostImport {
             kind,
@@ -359,8 +368,11 @@ fn run(cmd: Cmd) -> Result<Outcome> {
 }
 
 #[cfg(unix)]
-fn import(kind: ImportKind, size: u64, sha256: Option<&str>) -> Result<Outcome> {
+fn import(kind: ImportKind, size: u64, sha256: Option<&str>, commit: Option<&str>) -> Result<Outcome> {
     use detection_bench_tool::import as imp;
+    if commit.is_some() && !matches!(kind, ImportKind::Builtin) {
+        bail!("--commit is accepted only with --kind builtin");
+    }
     require_selfcheck()?;
     let target = Path::new(TARGET);
     let mut stdin = std::io::stdin().lock();
@@ -370,6 +382,16 @@ fn import(kind: ImportKind, size: u64, sha256: Option<&str>) -> Result<Outcome> 
                 .filter(|s| is_hex(s, 64))
                 .context("--sha256 of 64 lower-case hex is required for src")?;
             imp::import_src(&mut stdin, size, sha, target).map(|n| format!("import=ok kind=src entries={n}"))
+        }
+        ImportKind::Builtin => {
+            let sha = sha256
+                .filter(|s| is_hex(s, 64))
+                .context("--sha256 of 64 lower-case hex is required for builtin")?;
+            let commit = commit
+                .filter(|c| is_hex(c, 40))
+                .context("--commit of 40 lower-case hex is required for builtin")?;
+            imp::import_builtin(&mut stdin, size, sha, commit, target)
+                .map(|o| format!("import=ok kind=builtin entries={} existing={}", o.entries, o.existing))
         }
         ImportKind::Sources => imp::read_exact_size(&mut stdin, size, imp::MAX_DOC_BYTES)
             .and_then(|b| imp::import_sources(&b, target))
@@ -529,7 +551,7 @@ fn snapshot_rootfs(image_ref: &str) -> Result<Outcome> {
 }
 
 #[cfg(not(unix))]
-fn import(_: ImportKind, _: u64, _: Option<&str>) -> Result<Outcome> {
+fn import(_: ImportKind, _: u64, _: Option<&str>, _: Option<&str>) -> Result<Outcome> {
     bail!("import needs a unix host")
 }
 
