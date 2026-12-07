@@ -17,17 +17,17 @@ pub mod signatures;
 pub mod status;
 
 /// A count as `u64` (saturating), for the catalogue's number arguments.
-pub(crate) fn count(n: usize) -> u64 {
+pub fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// `YYYY-MM-DD HH:MM` in local time (plan 6.10).
-pub(crate) fn when(time: DateTime<Utc>, offset: FixedOffset) -> SafeText {
+pub fn when(time: DateTime<Utc>, offset: FixedOffset) -> SafeText {
     SafeText::new(&time.with_timezone(&offset).format("%Y-%m-%d %H:%M").to_string())
 }
 
 /// A size in binary units, one decimal: value and unit symbol.
-pub(crate) fn size(bytes: u64) -> (SafeText, SafeText) {
+pub fn size(bytes: u64) -> (SafeText, SafeText) {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes;
     let mut tenths = 0u64;
@@ -53,7 +53,7 @@ pub(crate) fn size(bytes: u64) -> (SafeText, SafeText) {
 /// the effective user does not own): the short reason, else `None`. Until
 /// batch 1e-4 these paths are not hardened, so the TUI does not take them
 /// (audit MF-4 and F-1).
-pub(crate) fn gate_reason(app: &App) -> Option<Msg> {
+pub fn gate_reason(app: &App) -> Option<Msg> {
     app.status_screen.gate.map(|gate| match gate {
         crate::owner::Gate::ReadOnly => msg::palette_reason_read_only(),
         _ => msg::palette_reason_untrusted_data_dir(),
@@ -62,7 +62,7 @@ pub(crate) fn gate_reason(app: &App) -> Option<Msg> {
 
 /// The gate's explanation as a block with a mark, for the screens that show
 /// it in place of what they would read.
-pub(crate) fn gate_block(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
+pub fn gate_block(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     let Some(gate) = app.status_screen.gate else {
         return Vec::new();
     };
@@ -86,7 +86,7 @@ pub(crate) fn gate_block(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
 
 /// An error as a block: the "Error:" label, then the headline and details
 /// joined by the catalogue's joiner, wrapped under the first line's text.
-pub(crate) fn error_block(p: &Painter<'_>, parts: &[Msg], w: usize) -> Vec<Painted> {
+pub fn error_block(p: &Painter<'_>, parts: &[Msg], w: usize) -> Vec<Painted> {
     let mut text = SafeText::default();
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {

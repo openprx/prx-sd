@@ -627,7 +627,7 @@ impl App {
     }
 
     /// Whether a text input of the current screen has the keyboard.
-    fn input_focused(&self) -> bool {
+    const fn input_focused(&self) -> bool {
         match self.screen {
             Screen::Scan => self.scan.editing,
             Screen::Quarantine => self.quarantine.filtering,
@@ -1220,7 +1220,7 @@ impl App {
 /// Apply a movement key to a scroll offset; `true` when it changed.
 /// `from_bottom`: the offset counts rows up from the end (the Logs screen),
 /// so "up" increases it.
-pub(crate) fn scroll(offset: &mut usize, name: &str, from_bottom: bool) -> bool {
+pub fn scroll(offset: &mut usize, name: &str, from_bottom: bool) -> bool {
     const PAGE: usize = 10;
     let before = *offset;
     let back: fn(usize, usize) -> usize = usize::saturating_sub;

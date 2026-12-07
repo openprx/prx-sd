@@ -507,7 +507,7 @@ where
 
     // What the first screen asked for when it was set up.
     let first = app.take_requests();
-    carry_out_all(first, app, source, tasks, &sources);
+    carry_out_all(first, app, source, tasks, sources);
 
     let status = loop {
         log_status(app, catalog);
@@ -615,7 +615,7 @@ where
         if !requests.is_empty() {
             dirty = true;
         }
-        carry_out_all(requests, app, source, tasks, &sources);
+        carry_out_all(requests, app, source, tasks, sources);
         match effect {
             Effect::None => {}
             Effect::Redraw => dirty = true,
@@ -1304,31 +1304,29 @@ pub mod tests {
             })
         }
 
-        fn call(&self, call: Call) -> impl Future<Output = crate::requests::Reply> + Send {
-            async move {
-                // Every call fails with `Cancelled`.
-                let err = SdkError::Cancelled;
-                match call {
-                    Call::QuarantineFinding(finding) => crate::requests::Reply::QuarantineFinding {
-                        finding,
-                        result: Err(err),
-                    },
-                    Call::QuarantineLoad => crate::requests::Reply::QuarantineLoaded(Err(err)),
-                    Call::QuarantineRestore { entry, target, options } => crate::requests::Reply::QuarantineRestored {
-                        entry,
-                        target,
-                        options,
-                        result: Err(err),
-                    },
-                    Call::QuarantineDelete(entry) => crate::requests::Reply::QuarantineDeleted {
-                        entry,
-                        result: Err(err),
-                    },
-                    Call::QuarantineDeleteAll => crate::requests::Reply::QuarantineDeletedAll(Err(err)),
-                    Call::EngineInfo => crate::requests::Reply::EngineInfoLoaded(Err(err)),
-                    Call::SettingsLoad => crate::requests::Reply::SettingsLoaded(Err(err)),
-                    Call::SaveSettings(_) => crate::requests::Reply::SettingsSaved(Err(err)),
-                }
+        async fn call(&self, call: Call) -> crate::requests::Reply {
+            // Every call fails with `Cancelled`.
+            let err = SdkError::Cancelled;
+            match call {
+                Call::QuarantineFinding(finding) => crate::requests::Reply::QuarantineFinding {
+                    finding,
+                    result: Err(err),
+                },
+                Call::QuarantineLoad => crate::requests::Reply::QuarantineLoaded(Err(err)),
+                Call::QuarantineRestore { entry, target, options } => crate::requests::Reply::QuarantineRestored {
+                    entry,
+                    target,
+                    options,
+                    result: Err(err),
+                },
+                Call::QuarantineDelete(entry) => crate::requests::Reply::QuarantineDeleted {
+                    entry,
+                    result: Err(err),
+                },
+                Call::QuarantineDeleteAll => crate::requests::Reply::QuarantineDeletedAll(Err(err)),
+                Call::EngineInfo => crate::requests::Reply::EngineInfoLoaded(Err(err)),
+                Call::SettingsLoad => crate::requests::Reply::SettingsLoaded(Err(err)),
+                Call::SaveSettings(_) => crate::requests::Reply::SettingsSaved(Err(err)),
             }
         }
 
@@ -1440,7 +1438,7 @@ pub mod tests {
             carry_out(request, &mut app, &source, &mut tasks, &sources);
         }
         assert!(matches!(app.scan.phase, crate::screens::scan::Phase::Failed(_)));
-        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs, Vec::new());
 
         // A signature update that cannot start ends its job with the error,
         // and does not stay registered as a state change in flight.
@@ -1453,7 +1451,7 @@ pub mod tests {
             app.signatures.update,
             crate::screens::signatures::Update::Failed(_)
         ));
-        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs, Vec::new());
         assert_eq!(sources.in_flight.count(), 0);
     }
 

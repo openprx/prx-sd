@@ -114,14 +114,29 @@ pub enum View {
     Errors,
 }
 
+/// The two switches of a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanOptions {
+    pub(crate) recursive: bool,
+    pub(crate) report_clean: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            recursive: true,
+            report_clean: false,
+        }
+    }
+}
+
 /// The Scan screen's state.
 #[derive(Debug, Clone)]
 pub struct ScanScreen {
     pub(crate) target: TextInput,
     /// The target input has the keyboard.
     pub(crate) editing: bool,
-    pub(crate) recursive: bool,
-    pub(crate) report_clean: bool,
+    pub(crate) options: ScanOptions,
     pub(crate) phase: Phase,
     pub(crate) counters: Counters,
     pub(crate) current: Option<SdkPath>,
@@ -152,8 +167,7 @@ impl ScanScreen {
             Self {
                 target,
                 editing: false,
-                recursive: true,
-                report_clean: false,
+                options: ScanOptions::default(),
                 phase: Phase::Idle,
                 counters: Counters::default(),
                 current: None,
@@ -262,8 +276,8 @@ impl App {
         self.set_job(JobKind::Scan, None);
         self.outbox.push(Request::StartScan(ScanRequest {
             targets,
-            recursive: self.scan.recursive,
-            report_clean: self.scan.report_clean,
+            recursive: self.scan.options.recursive,
+            report_clean: self.scan.options.report_clean,
             ..ScanRequest::default()
         }));
         Effect::Redraw
@@ -285,27 +299,27 @@ impl App {
         Effect::Redraw
     }
 
-    pub(crate) fn scan_target(&mut self) -> Effect {
+    pub(crate) const fn scan_target(&mut self) -> Effect {
         self.scan.editing = true;
         Effect::Redraw
     }
 
-    pub(crate) fn scan_toggle_recursive(&mut self) -> Effect {
-        self.scan.recursive = !self.scan.recursive;
+    pub(crate) const fn scan_toggle_recursive(&mut self) -> Effect {
+        self.scan.options.recursive = !self.scan.options.recursive;
         Effect::Redraw
     }
 
-    pub(crate) fn scan_toggle_report_clean(&mut self) -> Effect {
-        self.scan.report_clean = !self.scan.report_clean;
+    pub(crate) const fn scan_toggle_report_clean(&mut self) -> Effect {
+        self.scan.options.report_clean = !self.scan.options.report_clean;
         Effect::Redraw
     }
 
-    pub(crate) fn scan_toggle_details(&mut self) -> Effect {
+    pub(crate) const fn scan_toggle_details(&mut self) -> Effect {
         self.scan.details = !self.scan.details;
         Effect::Redraw
     }
 
-    pub(crate) fn scan_toggle_errors(&mut self) -> Effect {
+    pub(crate) const fn scan_toggle_errors(&mut self) -> Effect {
         self.scan.view = match self.scan.view {
             View::Findings => View::Errors,
             View::Errors => View::Findings,
@@ -407,7 +421,6 @@ impl App {
             self.scan.phase = Phase::Running;
         }
         match event {
-            ScanEvent::Planned { .. } => {}
             ScanEvent::Progress {
                 scanned,
                 planned,
@@ -499,7 +512,7 @@ impl App {
     }
 
     /// A tick: the running scan's elapsed time moves on.
-    pub(crate) fn scan_tick(&mut self, now: Instant) -> Effect {
+    pub(crate) const fn scan_tick(&mut self, now: Instant) -> Effect {
         if self.scan.phase.active() {
             self.scan.now = Some(now);
             Effect::Redraw
@@ -567,7 +580,7 @@ pub fn start_unavailable(app: &App) -> Option<Msg> {
 }
 
 /// Why the cancel action is unavailable.
-pub fn cancel_unavailable(app: &App) -> Option<Msg> {
+pub const fn cancel_unavailable(app: &App) -> Option<Msg> {
     if matches!(app.scan.phase, Phase::Starting | Phase::Running) {
         None
     } else {
@@ -601,11 +614,11 @@ pub fn quarantine_unavailable(app: &App) -> Option<Msg> {
 // Drawing
 // ---------------------------------------------------------------------
 
-fn verdict_token(verdict: Verdict) -> Token {
+const fn verdict_token(verdict: Verdict) -> Token {
     match verdict {
         Verdict::Malicious => Token::VerdictMalicious,
         Verdict::Suspicious => Token::VerdictSuspicious,
-        _ => Token::VerdictClean,
+        Verdict::Clean => Token::VerdictClean,
     }
 }
 
@@ -668,11 +681,11 @@ fn toggle(p: &Painter<'_>, on: bool, label: &Msg, key: &str) -> Vec<Run> {
 }
 
 fn options_line(s: &ScanScreen, p: &Painter<'_>, w: usize) -> Painted {
-    let mut runs = toggle(p, s.recursive, &msg::scan_option_recursive(), keys::RECURSIVE);
+    let mut runs = toggle(p, s.options.recursive, &msg::scan_option_recursive(), keys::RECURSIVE);
     runs.push(Run::Pad(3, Token::Surface));
     runs.extend(toggle(
         p,
-        s.report_clean,
+        s.options.report_clean,
         &msg::scan_option_report_clean(),
         keys::REPORT_CLEAN,
     ));
@@ -778,7 +791,7 @@ fn finished_lines(summary: &ScanSummary, p: &Painter<'_>, w: usize, out: &mut Ve
     } else {
         p.run(&msg::scan_finished_threats(), Token::VerdictMalicious)
     };
-    out.push((0, p.fit(vec![headline.clone()], w).bold()));
+    out.push((0, p.fit(vec![headline], w).bold()));
     let (size, unit) = size(summary.bytes);
     out.push((
         0,
@@ -865,12 +878,11 @@ fn finding_row(p: &Painter<'_>, row: &Row, widths: (usize, usize), selected: boo
         path.truncate_middle(path_room, p.marker()),
         token_of(Token::Text),
     ));
+    let used: usize = runs.iter().map(Run::width).sum();
     if let Some((text, token)) = state_text {
-        let used: usize = runs.iter().map(Run::width).sum();
         runs.push(Run::Pad(w.saturating_sub(used + text.width()), base));
         runs.push(Run::Text(text, token_of(token)));
     } else {
-        let used: usize = runs.iter().map(Run::width).sum();
         runs.push(Run::Pad(w.saturating_sub(used), base));
     }
     p.fit(runs, w)
@@ -1339,7 +1351,7 @@ pub mod tests {
         }))));
         let shown = render_text(&app, 80, 24);
         assert!(shown.contains("Error:") && shown.contains("scan"), "{shown}");
-        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs, Vec::new());
         // A refusal of the quarantine call, shown with its reason.
         let mut app = running_app(Locale::En);
         let f = finding("/srv/data/a/invoice.exe", "Trojan.GenericKD.1", "malicious");
@@ -1415,8 +1427,8 @@ pub mod tests {
         let catalog = Catalog::new();
         let mut app = scan_app(Locale::En);
         app.scan.target.set(&format!("/srv/a{}/srv/b", separator()));
-        app.scan.recursive = false;
-        app.scan.report_clean = true;
+        app.scan.options.recursive = false;
+        app.scan.options.report_clean = true;
         assert_eq!(app.handle_key(press(KeyCode::Enter), &catalog), Effect::Redraw);
         let requests = app.take_requests();
         assert_eq!(requests.len(), 1);
@@ -1431,13 +1443,13 @@ pub mod tests {
         assert_eq!(app.handle_key(press(KeyCode::Enter), &catalog), Effect::Redraw);
         assert!(app.take_requests().is_empty());
         app.handle_key(ch('c'), &catalog);
-        assert!(app.scan.report_clean);
+        assert!(app.scan.options.report_clean);
         // The job's failure at start ends the job and shows the error.
         app.handle_message(Message::Scan(ScanItem::Ended(Err(SdkError::Busy {
             job: JobKind::Scan,
         }))));
         assert!(matches!(app.scan.phase, Phase::Failed(_)));
-        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs, Vec::new());
         assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Error));
     }
 
@@ -1490,7 +1502,7 @@ pub mod tests {
         assert_eq!(app.scan.errors.len(), 1);
         send(&mut app, ScanEvent::Finished(summary(100, 1, 1, false)));
         assert!(matches!(app.scan.phase, Phase::Finished(_)));
-        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs, Vec::new());
         // The job's own end after `Finished` changes nothing.
         assert_eq!(
             app.handle_message(Message::Scan(ScanItem::Ended(Ok(summary(100, 1, 1, false))))),
@@ -1664,7 +1676,7 @@ pub mod tests {
         let (screen, dropped) = ScanScreen::new(&[PathBuf::from("/srv/a"), odd]);
         assert_eq!(dropped, 1);
         assert_eq!(screen.target.text(), "/srv/a");
-        assert!(split_targets(" ").is_empty());
+        assert_eq!(split_targets(" "), Vec::<PathBuf>::new());
     }
 
     /// Hostile names in findings, the current file, the error list and the
@@ -1674,7 +1686,7 @@ pub mod tests {
         for raw in hostile_paths() {
             let mut app = running_app(Locale::En);
             let name = raw.to_string_lossy().into_owned();
-            let hostile = SdkPath::from(raw.clone());
+            let hostile = SdkPath::from(raw);
             app.scan.current = Some(hostile.clone());
             app.scan.target.set(&name);
             let mut f = finding("/x", &name, "malicious");

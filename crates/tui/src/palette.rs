@@ -695,10 +695,18 @@ mod tests {
             // The keys do what the registry says.
             for action in ACTIONS.iter().filter(|a| a.applies_on(screen)) {
                 for key in action.keys {
-                    assert_eq!(
-                        crate::registry::action_for_key(screen, key).map(|a| a.id),
-                        Some(action.id)
-                    );
+                    let found = crate::registry::action_for_key(screen, key).unwrap();
+                    // A screen's own action goes before a global one on the
+                    // same key (`Esc` discards the Settings edits before it
+                    // dismisses a message); nothing else may shadow.
+                    if found.id != action.id {
+                        assert!(
+                            matches!(found.scope, Scope::Screen(_)) && action.scope == Scope::Global,
+                            "{} shadows {} on {key}",
+                            found.id,
+                            action.id
+                        );
+                    }
                 }
             }
         }

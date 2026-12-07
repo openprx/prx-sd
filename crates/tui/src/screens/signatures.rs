@@ -128,7 +128,8 @@ impl SignaturesScreen {
 }
 
 fn short(commit: &str) -> SafeText {
-    SafeText::new_capped(commit).truncate_end(COMMIT_CHARS, crate::sanitize::Marker::Unicode)
+    // The first characters of the commit, sanitised after the cut.
+    SafeText::new(&commit.chars().take(COMMIT_CHARS).collect::<String>())
 }
 
 impl App {
@@ -201,7 +202,7 @@ impl App {
     }
 
     /// `x`: cancel the running check or download.
-    pub(crate) fn signatures_cancel(&mut self) -> Effect {
+    pub(crate) fn signatures_cancel(&self) -> Effect {
         if let Some(cancel) = &self.signatures.cancel {
             cancel.cancel();
         }
@@ -243,7 +244,6 @@ impl App {
             return Effect::None;
         }
         match event {
-            UpdateEvent::Checking => {}
             UpdateEvent::RemoteVersion {
                 commit,
                 committed_at,
@@ -402,7 +402,7 @@ fn field_line(p: &Painter<'_>, label: &Msg, label_width: usize, value: Vec<Run>,
     p.fit(runs, w)
 }
 
-fn text_run(text: SafeText) -> Run {
+const fn text_run(text: SafeText) -> Run {
     Run::Text(text, Token::Text)
 }
 
@@ -436,8 +436,9 @@ fn info_lines(app: &App, p: &Painter<'_>, w: usize, info: &EngineInfo) -> Vec<Pa
     );
     out.push(field_line(p, &msg::signatures_label_database(), lw, vec![db], w));
     // Last update, with its age.
-    let updated = match info.signature_db.as_ref().and_then(|d| d.last_update) {
-        Some(at) => {
+    let updated = info.signature_db.as_ref().and_then(|d| d.last_update).map_or_else(
+        || vec![p.run(&msg::signatures_never(), Token::Warning)],
+        |at| {
             let mut runs = vec![text_run(when(at, s.utc_offset))];
             if let Some(now) = s.info_at {
                 let days = u64::try_from((now - at).num_days().max(0)).unwrap_or(0);
@@ -445,9 +446,8 @@ fn info_lines(app: &App, p: &Painter<'_>, w: usize, info: &EngineInfo) -> Vec<Pa
                 runs.push(p.run(&msg::signatures_age_days(days), Token::TextMuted));
             }
             runs
-        }
-        None => vec![p.run(&msg::signatures_never(), Token::Warning)],
-    };
+        },
+    );
     out.push(field_line(p, &msg::signatures_label_updated(), lw, updated, w));
     let commit = info.signatures_commit.as_deref().map_or_else(
         || p.run(&msg::signatures_commit_none(), Token::Warning),
@@ -527,10 +527,10 @@ fn wrapped(p: &Painter<'_>, parts: &[Msg], token: Token, w: usize, lead: Option<
     wrap(&text, &cli_commands::KEEP_WHOLE, w.saturating_sub(lead_width).max(1))
         .into_iter()
         .map(|line| {
-            let mut runs = match lead.take() {
-                Some(first) => vec![first, Run::Pad(1, Token::Surface)],
-                None => vec![Run::Pad(lead_width, Token::Surface)],
-            };
+            let mut runs = lead.take().map_or_else(
+                || vec![Run::Pad(lead_width, Token::Surface)],
+                |first| vec![first, Run::Pad(1, Token::Surface)],
+            );
             runs.push(Run::Text(line, token));
             p.fit(runs, w)
         })
@@ -742,12 +742,12 @@ pub mod tests {
         app.signatures.info_at = DateTime::parse_from_rfc3339("2026-12-02T08:00:00Z")
             .ok()
             .map(|t| t.with_timezone(&Utc));
-        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "flat",
             true,
             None,
             &[],
-        )))));
+        ))))));
         app
     }
 
@@ -894,12 +894,12 @@ pub mod tests {
         cancelled.handle_message(Message::Update(UpdateItem::Ended(Err(SdkError::Cancelled))));
         states.push(cancelled);
         let mut legacy = base;
-        legacy.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        legacy.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "flat",
             false,
             Some("https://\u{436}.\u{436}/"),
             &[],
-        )))));
+        ))))));
         states.push(legacy);
         states
     }
@@ -981,12 +981,12 @@ pub mod tests {
         insta::assert_snapshot!("signatures_up_to_date_en_80x24", render_text(&up, 80, 24));
         // The legacy-server notice.
         let mut legacy = signatures_app(Locale::En);
-        legacy.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        legacy.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "flat",
             false,
             Some("https://updates.example.org/"),
             &[],
-        )))));
+        ))))));
         insta::assert_snapshot!("signatures_legacy_server_en_80x24", render_text(&legacy, 80, 24));
         // Failure.
         let mut failed = signatures_app(Locale::En);
@@ -1060,8 +1060,7 @@ pub mod tests {
         assert_eq!(app.handle_key(ch('c'), &catalog), Effect::Redraw);
         assert_eq!(app.handle_key(ch('u'), &catalog), Effect::Redraw);
         assert!(app.take_requests().is_empty());
-        let token = CancelToken::default();
-        app.signatures_started(token.clone());
+        app.signatures_started(CancelToken::default());
         event(&mut app, UpdateEvent::Checking);
         event(&mut app, remote_version(REMOTE, Some(LOCAL)));
         event(
@@ -1072,7 +1071,7 @@ pub mod tests {
             }),
         );
         assert!(matches!(app.signatures.update, Update::Available { .. }));
-        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs, Vec::new());
         let shown = render_text(&app, 120, 40);
         assert!(shown.contains("A new version is available"), "{shown}");
         assert!(
@@ -1151,7 +1150,7 @@ pub mod tests {
             }),
         );
         assert!(matches!(app.signatures.update, Update::Updated { .. }));
-        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs, Vec::new());
         assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Info));
         // The summary is read again.
         assert!(matches!(only_request(&mut app), Request::Call(Call::EngineInfo)));
@@ -1206,7 +1205,11 @@ pub mod tests {
         assert!(matches!(app.modal, Modal::None));
         assert!(render_text(&app, 100, 30).contains("up to date"));
         app.handle_key(ch('u'), &catalog);
-        assert!(render_text(&app, 100, 30).contains("downloads and installs them again"));
+        // The dialog wraps its text: look at the dialog, and at a word of it.
+        assert!(
+            matches!(&app.modal, Modal::Dialog(d) if matches!(d.kind, DialogKind::UpdateConfirm { force: true, .. }))
+        );
+        assert!(render_text(&app, 100, 30).contains("again"));
         app.handle_key(ch('y'), &catalog);
         let Request::StartUpdate(req) = only_request(&mut app) else {
             panic!("no update request");
@@ -1226,7 +1229,7 @@ pub mod tests {
         assert!(token.is_cancelled());
         app.handle_message(Message::Update(UpdateItem::Ended(Err(SdkError::Cancelled))));
         assert!(matches!(app.signatures.update, Update::Cancelled));
-        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs, Vec::new());
         assert!(render_text(&app, 100, 30).contains("Update cancelled; nothing was changed"));
         // Nothing to cancel any more.
         assert!(cancel_unavailable(&app).is_some());
@@ -1250,7 +1253,7 @@ pub mod tests {
         app.handle_message(Message::Update(UpdateItem::Ended(Err(SdkError::Busy {
             job: JobKind::SignatureUpdate,
         }))));
-        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs, Vec::new());
         // Ending the TUI cancels the job.
         let mut app = signatures_app(Locale::En);
         app.handle_key(ch('c'), &catalog);
@@ -1264,12 +1267,12 @@ pub mod tests {
     fn an_update_server_in_the_configuration_blocks_both_actions_and_is_explained() {
         let catalog = Catalog::new();
         let mut app = signatures_app(Locale::En);
-        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "flat",
             false,
             Some("https://updates.example.org/"),
             &[],
-        )))));
+        ))))));
         let shown = render_text(&app, 100, 30);
         assert!(
             shown.contains("update_server_url") && shown.contains("sd update"),
@@ -1290,12 +1293,12 @@ pub mod tests {
                 .is_some()
         );
         // An empty URL is no server.
-        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "flat",
             false,
             Some(""),
             &[],
-        )))));
+        ))))));
         assert!(!render_text(&app, 100, 30).contains("update_server_url"));
         app.handle_key(ch('c'), &catalog);
         assert_eq!(app.take_requests().len(), 1);
@@ -1392,7 +1395,7 @@ pub mod tests {
             app.modal = Modal::None;
             app.handle_message(Message::Update(UpdateItem::Ended(Err(SdkError::Network {
                 context: name.clone(),
-                message: name.clone(),
+                message: name,
             }))));
             render_text(&app, 80, 24);
         }

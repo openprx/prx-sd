@@ -77,7 +77,7 @@ impl Field {
         Self::VtKey,
     ];
 
-    pub fn label(self) -> Msg {
+    pub const fn label(self) -> Msg {
         match self {
             Self::MaxFileSize => msg::settings_field_max_file_size(),
             Self::ScanThreads => msg::settings_field_scan_threads(),
@@ -215,7 +215,9 @@ impl Draft {
             archive_depth: TextInput::new(NUMBER_CHARS),
             excludes: TextInput::new(crate::input::MAX_CHARS),
             excludes_locked: false,
-            update_url: TextInput::new(MAX_URL_LEN),
+            // One more than the limit, so that a too long address can be typed
+            // and then told so, not cut silently.
+            update_url: TextInput::new(MAX_URL_LEN + 1),
             key: KeyDraft::Unchanged,
             key_input: TextInput::masked(MAX_KEY_LEN),
         };
@@ -241,7 +243,7 @@ impl Draft {
     }
 
     /// The input of a text field.
-    fn input(&self, field: Field) -> Option<&TextInput> {
+    const fn input(&self, field: Field) -> Option<&TextInput> {
         match field {
             Field::MaxFileSize => Some(&self.max_file_size),
             Field::ScanThreads => Some(&self.scan_threads),
@@ -255,7 +257,7 @@ impl Draft {
         }
     }
 
-    fn input_mut(&mut self, field: Field) -> Option<&mut TextInput> {
+    const fn input_mut(&mut self, field: Field) -> Option<&mut TextInput> {
         match field {
             Field::MaxFileSize => Some(&mut self.max_file_size),
             Field::ScanThreads => Some(&mut self.scan_threads),
@@ -1046,33 +1048,31 @@ pub mod tests {
     const TEST_KEY: &str = "VT-test-key-0123456789abcdef";
 
     /// Settings from JSON (the SDK type is non-exhaustive).
-    pub fn settings(layout: &str, key_set: bool, update_url: Option<&str>, excludes: &[&str]) -> Box<Settings> {
-        Box::new(
-            serde_json::from_value(serde_json::json!({
-                "max_file_size": 104_857_600u64,
-                "scan_threads": 4,
-                "timeout_per_file_ms": 30_000u64,
-                "heuristic_threshold": 60,
-                "scan_archives": true,
-                "max_archive_depth": 3,
-                "exclude_paths": excludes,
-                "update_server_url": update_url,
-                "vt_api_key_set": key_set,
-                "source": {"file": "/home/user/.prx-sd/config.json", "exists": true, "layout": layout},
-            }))
-            .unwrap(),
-        )
+    pub fn settings(layout: &str, key_set: bool, update_url: Option<&str>, excludes: &[&str]) -> Settings {
+        serde_json::from_value(serde_json::json!({
+            "max_file_size": 104_857_600u64,
+            "scan_threads": 4,
+            "timeout_per_file_ms": 30_000u64,
+            "heuristic_threshold": 60,
+            "scan_archives": true,
+            "max_archive_depth": 3,
+            "exclude_paths": excludes,
+            "update_server_url": update_url,
+            "vt_api_key_set": key_set,
+            "source": {"file": "/home/user/.prx-sd/config.json", "exists": true, "layout": layout},
+        }))
+        .unwrap()
     }
 
     pub fn settings_app(locale: Locale) -> App {
         let mut app = fixture(locale, sublime());
         app.screen = Screen::Settings;
-        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "flat",
             true,
             None,
             &["/proc", "*.iso"],
-        )))));
+        ))))));
         app
     }
 
@@ -1092,12 +1092,12 @@ pub mod tests {
         }))));
         states.push(failed);
         let mut loaded = app;
-        loaded.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        loaded.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "mixed",
             true,
             Some("https://\u{436}.\u{436}/"),
             &["/\u{436}", "*.\u{436}"],
-        )))));
+        ))))));
         states.push(loaded.clone());
         // A row with a problem, one being typed, the masked key, the key
         // staged, the dialogs.
@@ -1126,12 +1126,12 @@ pub mod tests {
         discard.handle_key(press(KeyCode::Esc), &catalog);
         states.push(discard);
         let mut locked = loaded;
-        locked.handle_message(Message::Reply(Reply::SettingsSaved(Ok(settings(
+        locked.handle_message(Message::Reply(Reply::SettingsSaved(Ok(Box::new(settings(
             "flat",
             false,
             None,
             &["/a:b"],
-        )))));
+        ))))));
         states.push(locked);
         states
     }
@@ -1179,12 +1179,12 @@ pub mod tests {
             );
         }
         let mut nested = settings_app(Locale::En);
-        nested.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        nested.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "nested",
             false,
             Some("https://updates.example.org/"),
             &[],
-        )))));
+        ))))));
         insta::assert_snapshot!("settings_nested_layout_en_80x24", render_text(&nested, 80, 24));
 
         let mut problem = settings_app(Locale::En);
@@ -1225,7 +1225,7 @@ pub mod tests {
         loading.screen = Screen::Settings;
         loading.settings.load = Load::Loading;
         insta::assert_snapshot!("settings_loading_en_80x24", render_text(&loading, 80, 24));
-        let mut failed = loading.clone();
+        let mut failed = loading;
         failed.handle_message(Message::Reply(Reply::SettingsLoaded(Err(SdkError::Corrupt {
             what: "config.json",
             detail: "expected value at line 1 column 1".into(),
@@ -1244,7 +1244,7 @@ pub mod tests {
         assert!(matches!(only_call(&mut app), Call::SettingsLoad));
         assert!(render_text(&app, 80, 24).contains("Reading the settings"));
         // No file: the defaults, which the form shows like any others.
-        let mut absent = settings("absent", false, None, &[]);
+        let mut absent = Box::new(settings("absent", false, None, &[]));
         absent.source.exists = false;
         app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(absent))));
         let shown = render_text(&app, 100, 30);
@@ -1284,10 +1284,10 @@ pub mod tests {
 
     #[test]
     fn form_validates_against_the_sdk_limits_and_shows_each_problem() {
-        let original = settings("flat", true, None, &["/proc"]);
+        let original = Box::new(settings("flat", true, None, &["/proc"]));
         let draft = Draft::from_settings(&original);
         assert!(!draft.dirty(&original));
-        assert!(draft.problems(&original).is_empty());
+        assert_eq!(draft.problems(&original), Vec::new());
         let cases: [(Field, &str, Option<Problem>); 22] = [
             (Field::MaxFileSize, "1024", None),
             (
@@ -1357,12 +1357,14 @@ pub mod tests {
         );
 
         // An unchanged value is never a problem, whatever it is.
-        let odd = settings("flat", false, None, &[]);
+        let odd = Box::new(settings("flat", false, None, &[]));
         let mut odd_json = serde_json::to_value(&*odd).unwrap();
-        odd_json["scan_threads"] = serde_json::json!(0);
+        if let Some(object) = odd_json.as_object_mut() {
+            object.insert("scan_threads".to_string(), serde_json::json!(0));
+        }
         let odd: Settings = serde_json::from_value(odd_json).unwrap();
         let draft = Draft::from_settings(&odd);
-        assert!(draft.problems(&odd).is_empty());
+        assert_eq!(draft.problems(&odd), Vec::new());
 
         // Each problem is told in the row, and `s` with a problem opens no
         // dialog, selects the first row with one, and says so.
@@ -1465,7 +1467,12 @@ pub mod tests {
         app.handle_key(press(KeyCode::Enter), &catalog);
         assert!(!app.settings.editing);
         // The reply: saved, the form is the saved settings.
-        let mut saved = settings("flat", true, Some("https://updates.example.org/"), &["/proc", "*.iso"]);
+        let mut saved = Box::new(settings(
+            "flat",
+            true,
+            Some("https://updates.example.org/"),
+            &["/proc", "*.iso"],
+        ));
         saved.scan_threads = 8;
         saved.scan_archives = false;
         app.handle_message(Message::Reply(Reply::SettingsSaved(Ok(saved))));
@@ -1482,12 +1489,12 @@ pub mod tests {
         assert_eq!(app.current_status().map(|s| s.kind), Some(StatusKind::Error));
         // An emptied URL removes the server; an excluded-path list is split.
         let mut app = settings_app(Locale::En);
-        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "flat",
             false,
             Some("https://old.example.org/"),
             &["/a", "/b"],
-        )))));
+        ))))));
         {
             let draft = app.settings.draft.as_mut().unwrap();
             draft.update_url.set("");
@@ -1625,12 +1632,12 @@ pub mod tests {
             seen.push(format!("{:?}", Call::SaveSettings(patch)));
             capture(&mut seen, &staged);
             // Saved: "set", the staged key is gone from the state.
-            staged.handle_message(Message::Reply(Reply::SettingsSaved(Ok(settings(
+            staged.handle_message(Message::Reply(Reply::SettingsSaved(Ok(Box::new(settings(
                 "flat",
                 true,
                 None,
                 &["/proc"],
-            )))));
+            ))))));
             capture(&mut seen, &staged);
             assert_eq!(staged.settings.draft.as_ref().unwrap().key, KeyDraft::Unchanged);
             assert!(render_text(&staged, 100, 30).contains("set"));
@@ -1646,7 +1653,7 @@ pub mod tests {
             assert!(!text.contains("pasted-key"), "the pasted key is in the output");
         }
         logs.with_records(LogLevel::Info, |records, _| {
-            assert!(!records.is_empty());
+            assert_ne!(records.len(), 0);
             for record in records {
                 for part in [&record.message, &record.target] {
                     let text = part.as_display_string();
@@ -1704,12 +1711,12 @@ pub mod tests {
         app.settings.selected = 0;
         app.handle_key(ch('X'), &catalog);
         assert_eq!(app.settings.draft.as_ref().unwrap().key, KeyDraft::Unchanged);
-        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "flat",
             false,
             None,
             &[],
-        )))));
+        ))))));
         app.settings.selected = row(Field::VtKey);
         app.handle_key(ch('X'), &catalog);
         assert_eq!(app.settings.draft.as_ref().unwrap().key, KeyDraft::Unchanged);
@@ -1720,12 +1727,12 @@ pub mod tests {
         let catalog = Catalog::new();
         let sep = separator();
         let mut app = settings_app(Locale::En);
-        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(settings(
+        app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(Box::new(settings(
             "flat",
             false,
             None,
             &["/ok", &format!("/odd{sep}name")],
-        )))));
+        ))))));
         let draft = app.settings.draft.as_ref().unwrap();
         assert!(draft.excludes_locked);
         assert!(!draft.dirty(app.settings.original().unwrap()));
@@ -1783,8 +1790,8 @@ pub mod tests {
         for raw in crate::sanitize::tests::hostile_paths() {
             let name = raw.to_string_lossy().into_owned();
             let mut app = settings_app(Locale::En);
-            let mut hostile = settings("mixed", true, Some(&name), &[&name, "/ok"]);
-            hostile.source.file = prx_sd_sdk::SdkPath::from(raw.clone());
+            let mut hostile = Box::new(settings("mixed", true, Some(&name), &[&name, "/ok"]));
+            hostile.source.file = prx_sd_sdk::SdkPath::from(raw);
             app.handle_message(Message::Reply(Reply::SettingsLoaded(Ok(hostile))));
             for (w, h) in [(120, 40), (80, 24), (60, 16)] {
                 render_text(&app, w, h);
@@ -1798,7 +1805,7 @@ pub mod tests {
             render_text(&app, 80, 24);
             app.handle_message(Message::Reply(Reply::SettingsLoaded(Err(SdkError::Corrupt {
                 what: "config.json",
-                detail: name.clone(),
+                detail: name,
             }))));
             render_text(&app, 80, 24);
         }
@@ -1853,10 +1860,10 @@ pub mod tests {
 
         let file: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(data_dir.join("config.json")).unwrap()).unwrap();
-        assert_eq!(file["scan_threads"], 2);
-        assert_eq!(file["future_key"]["keep"], true);
-        assert_eq!(file["scan"]["max_file_size"], 2048);
-        assert_eq!(file["vt_api_key"], TEST_KEY);
+        assert_eq!(file.get("scan_threads"), Some(&serde_json::json!(2)));
+        assert_eq!(file.pointer("/future_key/keep"), Some(&serde_json::json!(true)));
+        assert_eq!(file.pointer("/scan/max_file_size"), Some(&serde_json::json!(2048)));
+        assert_eq!(file.get("vt_api_key"), Some(&serde_json::json!(TEST_KEY)));
     }
 
     /// Audit MF-4: under the poll gate the Settings screen neither reads nor

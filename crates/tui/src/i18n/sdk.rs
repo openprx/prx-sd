@@ -819,7 +819,11 @@ mod tests {
                 let text = catalog.plain(locale, detail);
                 assert!(text.contains("/home/u/.prx-sd"), "{cause:?} {locale:?}: {text}");
                 assert!(!text.contains("sudo"), "{cause:?} {locale:?}: {text}");
-                assert!(text.contains("sd update"), "{cause:?} {locale:?}: {text}");
+                // The pseudo-locale accents the words; the commands stay as
+                // they are only in the real languages.
+                if locale != Locale::EnXa {
+                    assert!(text.contains("sd update"), "{cause:?} {locale:?}: {text}");
+                }
                 assert_eq!(text.contains("1234"), cause == DataDirCause::ForeignOwner, "{cause:?}");
                 assert!(
                     !catalog

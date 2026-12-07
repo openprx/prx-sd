@@ -925,13 +925,25 @@ pub mod tests {
             } else {
                 out.extend(std::iter::repeat_n('\\', (run - 1) / 2));
                 let (digits, next) = if x_escape {
-                    (chars[end + 1..end + 3].iter().collect::<String>(), end + 3)
+                    (
+                        chars
+                            .get(end + 1..end + 3)
+                            .unwrap_or_default()
+                            .iter()
+                            .collect::<String>(),
+                        end + 3,
+                    )
                 } else {
-                    let close = chars[end..]
+                    let close = chars
+                        .get(end..)
+                        .unwrap_or_default()
                         .iter()
                         .position(|c| *c == '}')
                         .map_or(chars.len(), |n| end + n);
-                    (chars[end + 2..close].iter().collect::<String>(), close + 1)
+                    (
+                        chars.get(end + 2..close).unwrap_or_default().iter().collect::<String>(),
+                        close + 1,
+                    )
                 };
                 out.extend(u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32));
                 at = next;

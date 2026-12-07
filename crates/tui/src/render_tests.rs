@@ -590,6 +590,8 @@ fn pseudo_locale_shows_no_untranslated_text() {
         "sh",
         "MiB",
         "cli",
+        // The word a dialog asks to type before deleting everything.
+        "delete",
         // The verified service's back end (batch 4g).
         "fanotify",
         // Settings: the file of the fixture, an address of the update server.

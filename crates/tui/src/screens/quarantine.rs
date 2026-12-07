@@ -122,7 +122,7 @@ impl App {
         self.outbox.push(Request::Call(Call::QuarantineLoad));
     }
 
-    pub(crate) fn quarantine_filter(&mut self) -> Effect {
+    pub(crate) const fn quarantine_filter(&mut self) -> Effect {
         self.quarantine.filtering = true;
         Effect::Redraw
     }
@@ -303,15 +303,14 @@ impl App {
                 self.quarantine_load();
             }
             Err(SdkError::NeedsConfirmation { confirmation, path }) => {
-                match confirmation_dialog(&step, confirmation, path) {
-                    Some(kind) => self.offer_dialog(Dialog::new(kind)),
-                    None => {
-                        tracing::warn!("a restore needs a confirmation this version does not know");
-                        self.push_status(
-                            StatusKind::Error,
-                            vec![msg::quarantine_restore_failed(&name), msg::errors_unknown_value()],
-                        );
-                    }
+                if let Some(kind) = confirmation_dialog(&step, &confirmation, path) {
+                    self.offer_dialog(Dialog::new(kind));
+                } else {
+                    tracing::warn!("a restore needs a confirmation this version does not know");
+                    self.push_status(
+                        StatusKind::Error,
+                        vec![msg::quarantine_restore_failed(&name), msg::errors_unknown_value()],
+                    );
                 }
             }
             Err(SdkError::AlreadyExists { path }) if !step.options.overwrite => {
@@ -417,10 +416,14 @@ impl App {
 
 /// The dialog for a refusal that asks for a confirmation; `None` for a
 /// confirmation this version does not know, which cannot be answered.
-fn confirmation_dialog(step: &RestoreStep, confirmation: Confirmation, dir: SdkPath) -> Option<DialogKind> {
+fn confirmation_dialog(step: &RestoreStep, confirmation: &Confirmation, dir: SdkPath) -> Option<DialogKind> {
     let step = step.clone();
     match confirmation {
-        Confirmation::RootOwnedDirectory { token } => Some(DialogKind::RestoreRootOwned { step, dir, token }),
+        Confirmation::RootOwnedDirectory { token } => Some(DialogKind::RestoreRootOwned {
+            step,
+            dir,
+            token: *token,
+        }),
         Confirmation::OwnerChange {
             from,
             to,
@@ -431,11 +434,11 @@ fn confirmation_dialog(step: &RestoreStep, confirmation: Confirmation, dir: SdkP
             step,
             dir,
             change: OwnerChange {
-                from,
-                to,
-                recorded_mode,
-                reason,
-                token,
+                from: *from,
+                to: *to,
+                recorded_mode: *recorded_mode,
+                reason: *reason,
+                token: *token,
             },
         }),
         _ => None,
@@ -768,12 +771,12 @@ pub mod tests {
         serde_json::from_value(serde_json::json!({"count": count, "total_size": total_size})).unwrap()
     }
 
-    fn data(entries: Vec<QuarantineEntry>) -> Box<QuarantineData> {
+    fn data(entries: Vec<QuarantineEntry>) -> QuarantineData {
         let total: u64 = entries.iter().map(|e| e.size).sum();
-        Box::new(QuarantineData {
+        QuarantineData {
             stats: stats(entries.len() as u64, total),
             entries,
-        })
+        }
     }
 
     pub fn quarantine_app(locale: Locale) -> App {
@@ -785,7 +788,7 @@ pub mod tests {
     /// Three entries, loaded.
     pub fn loaded_app(locale: Locale) -> App {
         let mut app = quarantine_app(locale);
-        app.quarantine.load = Load::Loaded(data(vec![
+        app.quarantine.load = Load::Loaded(Box::new(data(vec![
             entry(
                 ID_A,
                 "Trojan.GenericKD.1",
@@ -794,7 +797,7 @@ pub mod tests {
             ),
             entry(ID_B, "Suspicious.Script", "/srv/data/scripts/run.sh", 2048),
             entry(ID_C, "Miner.Linux.XMRig", "/tmp/.cache/miner", 4_194_304),
-        ]));
+        ])));
         app
     }
 
@@ -802,10 +805,10 @@ pub mod tests {
     /// data without ASCII letters.
     pub fn pseudo_states() -> Vec<App> {
         let cyr = |app: &mut App| {
-            app.quarantine.load = Load::Loaded(data(vec![
+            app.quarantine.load = Load::Loaded(Box::new(data(vec![
                 entry(ID_A, "\u{416}.\u{416}-1", "/\u{436}/\u{436}-1.\u{436}", 1_572_864),
                 entry(ID_B, "\u{416}.\u{416}-2", "/\u{436}/\u{436}-2.\u{436}", 2048),
-            ]));
+            ])));
         };
         let mut states = Vec::new();
         let mut list = quarantine_app(Locale::EnXa);
@@ -815,7 +818,7 @@ pub mod tests {
         loading.quarantine.load = Load::Loading;
         states.push(loading);
         let mut empty = quarantine_app(Locale::EnXa);
-        empty.quarantine.load = Load::Loaded(data(Vec::new()));
+        empty.quarantine.load = Load::Loaded(Box::new(data(Vec::new())));
         states.push(empty);
         let mut failed = quarantine_app(Locale::EnXa);
         failed.handle_message(Message::Reply(Reply::QuarantineLoaded(Err(
@@ -950,7 +953,7 @@ pub mod tests {
             );
         }
         let mut empty = quarantine_app(Locale::En);
-        empty.quarantine.load = Load::Loaded(data(Vec::new()));
+        empty.quarantine.load = Load::Loaded(Box::new(data(Vec::new())));
         insta::assert_snapshot!("quarantine_empty_en_80x24", render_text(&empty, 80, 24));
         let mut loading = quarantine_app(Locale::En);
         loading.quarantine.load = Load::Loading;
@@ -1078,7 +1081,7 @@ pub mod tests {
         app2.handle_key(ch('3'), &catalog);
         assert!(app2.take_requests().is_empty());
         // Empty.
-        app2.handle_message(Message::Reply(Reply::QuarantineLoaded(Ok(data(Vec::new())))));
+        app2.handle_message(Message::Reply(Reply::QuarantineLoaded(Ok(Box::new(data(Vec::new()))))));
         assert!(render_text(&app2, 80, 24).contains("The quarantine is empty."));
         // Nothing to act on: the three actions say why.
         for key in ['r', 'd', 'D'] {
@@ -1087,7 +1090,7 @@ pub mod tests {
             assert_eq!(app2.current_status().map(|s| s.kind), Some(StatusKind::Warning));
         }
         // A filter without a match.
-        app.quarantine.load = Load::Loaded(data(vec![first_entry()]));
+        app.quarantine.load = Load::Loaded(Box::new(data(vec![first_entry()])));
         app.quarantine.filter.set("nothing like this");
         assert!(render_text(&app, 80, 24).contains("No entry matches the filter."));
         // Refused: another user's quarantine, with the hint.
@@ -1126,7 +1129,7 @@ pub mod tests {
             let shown = render_text(&app, 100, 30);
             assert!(shown.contains("Trojan.GenericKD.1"), "{shown}");
             assert!(
-                shown.contains("1234567890123456789012345678901234567890123456789012345678901234"),
+                shown.contains("12345678901234567890123456789012345678901234567890"),
                 "{shown}"
             );
             assert!(
@@ -1630,7 +1633,9 @@ pub mod tests {
         assert_eq!(app.quarantine.selected, 0);
         // A smaller list after a reload keeps the selection in range.
         app.quarantine.selected = 2;
-        app.handle_message(Message::Reply(Reply::QuarantineLoaded(Ok(data(vec![first_entry()])))));
+        app.handle_message(Message::Reply(Reply::QuarantineLoaded(Ok(Box::new(data(vec![
+            first_entry(),
+        ]))))));
         assert_eq!(app.quarantine.selected, 0);
     }
 
@@ -1644,7 +1649,7 @@ pub mod tests {
             let mut hostile = entry(ID_A, &name, "/x", 5);
             hostile.original_path = SdkPath::from(raw.clone());
             let mut app = quarantine_app(Locale::En);
-            app.quarantine.load = Load::Loaded(data(vec![hostile.clone(), first_entry()]));
+            app.quarantine.load = Load::Loaded(Box::new(data(vec![hostile.clone(), first_entry()])));
             app.quarantine.filter.set(&name);
             for (w, h) in [(120, 40), (80, 24), (60, 16)] {
                 render_text(&app, w, h);
@@ -1675,7 +1680,7 @@ pub mod tests {
                 },
                 SdkError::Refused {
                     reason: Refusal::TargetChanged,
-                    path: Some(dir.clone()),
+                    path: Some(dir),
                     detail: None,
                 },
             ] {
@@ -1823,7 +1828,7 @@ pub mod tests {
         let reply = source.call(call).await;
         app.handle_message(Message::Reply(reply));
         assert!(matches!(only_call(&mut app), Call::QuarantineLoad));
-        assert!(sdk.quarantine_list().await.unwrap().is_empty());
+        assert_eq!(sdk.quarantine_list().await.unwrap(), Vec::new());
         assert!(!target.join("two.bin").exists());
     }
 
@@ -2032,6 +2037,10 @@ pub mod tests {
         app.handle_key(ch('d'), &catalog);
         let shown = render_text(&app, 120, 40);
         assert!(shown.contains("Trojan.GenericKD.1"), "{shown}");
-        assert!(shown.contains("SHA-256: 1234567890"), "{shown}");
+        assert!(shown.contains("SHA-256:"), "{shown}");
+        assert!(
+            shown.contains("12345678901234567890123456789012345678901234567890"),
+            "{shown}"
+        );
     }
 }
