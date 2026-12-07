@@ -1592,6 +1592,7 @@ dependencies = [
 name = "detection-bench-selfcheck"
 version = "0.2.3"
 dependencies = [
+ "libc",
  "rustix 1.1.6",
 ]
 

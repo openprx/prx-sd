@@ -17,6 +17,7 @@ use detection_bench_schema::canonical::{parse_document, write_document};
 use detection_bench_schema::forms::Date;
 use detection_bench_schema::results::{ResultsFile, SplitId};
 use detection_bench_schema::sources::{SourcesFile, extract_front_matter};
+use detection_bench_selfcheck::Profile;
 use detection_bench_tool::{baseline, compare, features, names, report, retain, rules, validate, waivers};
 
 /// Fixed container paths (design 3.4, `ops/bench/run-step.sh`).
@@ -212,8 +213,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 const DOC_CAP: u64 = 256 * 1024 * 1024;
 
-fn selfcheck() -> Outcome {
-    let r = detection_bench_selfcheck::run();
+fn selfcheck(profile: Profile) -> Outcome {
+    let r = detection_bench_selfcheck::run_for(profile);
     for l in &r.lines {
         println!("{l}");
     }
@@ -229,9 +230,10 @@ fn selfcheck() -> Outcome {
     }
 }
 
-/// The start-up self-check for the commands design 3.4 lists.
-fn require_selfcheck() -> Result<()> {
-    if matches!(selfcheck(), Outcome::Fail) {
+/// The start-up self-check for the commands design 3.4 lists, for the
+/// container profile the command runs in (Amendment 3.1-M, M.4 item 4).
+fn require_selfcheck(profile: Profile) -> Result<()> {
+    if matches!(selfcheck(profile), Outcome::Fail) {
         bail!("isolation self-check failed");
     }
     Ok(())
@@ -244,7 +246,7 @@ fn is_hex(s: &str, len: usize) -> bool {
 #[allow(clippy::too_many_lines)]
 fn run(cmd: Cmd) -> Result<Outcome> {
     match cmd {
-        Cmd::Selfcheck => Ok(selfcheck()),
+        Cmd::Selfcheck => Ok(selfcheck(Profile::Default)),
         Cmd::Import { kind, size, sha256 } => import(kind, size, sha256.as_deref()),
         Cmd::Export { run } => export(&run),
         Cmd::HostImport {
@@ -317,7 +319,7 @@ fn run(cmd: Cmd) -> Result<Outcome> {
             Ok(Outcome::Pass)
         }
         Cmd::Retain { dry_run } => {
-            require_selfcheck()?;
+            require_selfcheck(Profile::Default)?;
             let c = retain::retain(Path::new(CORPUS), Path::new(META), dry_run)?;
             print!("{}", c.render());
             Ok(Outcome::Pass)
@@ -495,7 +497,7 @@ fn vm_scan(leak: bool, journal: Journal) -> Result<Outcome> {
     // Read the frame first: stdin is closed (redirected) right after.
     let kind = if leak { FrameType::Patterns } else { FrameType::Hashes };
     let payload = read_stdin_frame(kind, &Deadlines::default()).map_err(|e| anyhow::anyhow!("frame: {e}"))?;
-    require_selfcheck()?;
+    require_selfcheck(Profile::VmScan)?;
     let locations = walk::vm_locations(Path::new("/"), matches!(journal, Journal::Persistent))?;
     let report = if leak {
         let patterns = vmscan::parse_patterns(payload.bytes()).map_err(anyhow::Error::msg)?;

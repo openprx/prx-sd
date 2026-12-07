@@ -12,6 +12,8 @@ publish = false
 # Design P010-H 4.4: no zip, aes, tar or HTTP code in this package.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["std", "fs", "process"] }
+# Raw syscalls rustix does not wrap: acct, memfd_secret, execveat, execve (Amendment 3.1-M, M.5).
+libc = "0.2"
 
 [lints]
 workspace = true
