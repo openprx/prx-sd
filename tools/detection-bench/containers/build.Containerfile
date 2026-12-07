@@ -10,7 +10,12 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian
     && apt-get update \
     && apt-get install -y --no-install-recommends musl-tools \
     && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /var/cache/apt /var/log/apt /var/log/dpkg.log /var/log/alternatives.log \
+        /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old \
     && rustup target add aarch64-unknown-linux-musl
+# The second rm line removes what apt, dpkg and ldconfig write with the wall-clock time of the build
+# (history.log and term.log, dpkg.log, alternatives.log, the ldconfig aux-cache), as in
+# freshclam.Containerfile; two builds from the same inputs then give the same image ID.
 
 ENV CARGO_INCREMENTAL=0 \
     CARGO_TERM_COLOR=never \
