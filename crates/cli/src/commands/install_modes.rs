@@ -9,8 +9,10 @@
 
 use std::path::Path;
 
-/// The trees of the data directory that `sd update` installs.
-pub const INSTALLED_TREES: [&str; 2] = ["yara", "ioc"];
+/// The trees of the data directory that `sd update` installs (repaired on
+/// Unix only).
+#[cfg(unix)]
+const INSTALLED_TREES: [&str; 2] = ["yara", "ioc"];
 
 /// Strip the group and other write bits from every directory and regular
 /// file of the installed trees below `data_dir` (the judged, trusted data

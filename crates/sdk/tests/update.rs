@@ -334,7 +334,37 @@ fn valid_archive() -> Archive {
 /// A data directory with a previous signature set (commit [`LOCAL`]), user
 /// rules in `yara-local/`, and an SDK pointed at `server`.
 fn fixture(server: &Server, limits: Option<UpdateLimits>) -> (tempfile::TempDir, prx_sd_sdk::Sdk, PathBuf) {
-    fixture_in(server, limits, tempfile::tempdir().unwrap())
+    fixture_in(server, limits, root_safe_tempdir())
+}
+
+/// A temporary directory for a data directory fixture. Run as root, it is
+/// placed where the root rule (contract A28: every directory from `/` owned
+/// by root and not writable by group or others, no sticky exception) holds:
+/// the system temporary directory when it qualifies, otherwise `HOME` or the
+/// directory of the test binary. A `TMPDIR` below `/tmp` (mode 1777) does
+/// not qualify, and the product rightly refuses it as root.
+fn root_safe_tempdir() -> tempfile::TempDir {
+    if prx_sd_safefs::fsat::effective_uid() != 0 {
+        return tempfile::tempdir().unwrap();
+    }
+    let qualifies = |dir: &std::path::Path| {
+        prx_sd_safefs::fsat::walk(dir, 0)
+            .is_ok_and(|walked| walked.missing.is_empty() && walked.chain.iter().all(|info| info.trusted))
+    };
+    let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let candidates = [
+        Some(std::env::temp_dir()),
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+        Some(exe_dir),
+    ];
+    let base = candidates
+        .into_iter()
+        .flatten()
+        .find(|dir| qualifies(dir))
+        .unwrap_or_else(|| {
+            panic!("run as root, the test needs TMPDIR, HOME or the target directory on a path only root can change")
+        });
+    tempfile::tempdir_in(base).unwrap()
 }
 
 /// [`fixture`] with the data directory at `<tmp>/data`.

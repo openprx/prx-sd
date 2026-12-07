@@ -463,6 +463,39 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
+    /// A temporary directory for a data directory fixture. Run as root, it is
+    /// placed where the root rule (contract A28: every directory from `/` owned
+    /// by root and not writable by group or others, no sticky exception) holds:
+    /// the system temporary directory when it qualifies, otherwise `HOME` or the
+    /// directory of the test binary. A `TMPDIR` below `/tmp` (mode 1777) does
+    /// not qualify, and the product rightly refuses it as root.
+    fn root_safe_tempdir() -> tempfile::TempDir {
+        if prx_sd_safefs::fsat::effective_uid() != 0 {
+            return tempfile::tempdir().unwrap();
+        }
+        let qualifies = |dir: &std::path::Path| {
+            prx_sd_safefs::fsat::walk(dir, 0)
+                .is_ok_and(|walked| walked.missing.is_empty() && walked.chain.iter().all(|info| info.trusted))
+        };
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let candidates = [
+            Some(std::env::temp_dir()),
+            std::env::var_os("HOME").map(std::path::PathBuf::from),
+            Some(exe_dir),
+        ];
+        let base = candidates
+            .into_iter()
+            .flatten()
+            .find(|dir| qualifies(dir))
+            .unwrap_or_else(|| {
+                panic!(
+                    "run as root, the test needs TMPDIR, HOME or the target directory on a path only root can change"
+                )
+            });
+        tempfile::tempdir_in(base).unwrap()
+    }
+
     /// MF-1 with an injected effective uid of 0 (the rule only; every file
     /// operation still runs as the real user): a data directory owned by
     /// another user is refused before any request, and nothing changes.
@@ -471,7 +504,7 @@ mod tests {
     async fn root_on_a_user_owned_data_directory_is_refused_before_any_request() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = root_safe_tempdir();
         let data = tmp.path().canonicalize().unwrap().join("data");
         std::fs::create_dir_all(data.join("signatures")).unwrap();
         std::fs::create_dir_all(data.join("yara")).unwrap();
