@@ -917,9 +917,31 @@ mod tests {
         std::fs::write(&file, b"inert").unwrap();
         let id = q.quarantine(&file, "Test").unwrap();
         let to = absolute_target(Path::new("../out.txt"), &sub).unwrap();
-        q.restore_with_options(id, RestoreTo::Path(&to), RestoreOptions::new())
-            .unwrap();
+        restore_answering_root_question(&q, id, &to);
         assert_eq!(std::fs::read(base.join("out.txt")).unwrap(), b"inert");
+    }
+
+    /// Restore `id` to `to`. Run as root, a restore into the temporary
+    /// directory (owned by root) first asks the root-owned-directory
+    /// question of design 4.3; it is answered with its token, as `sd
+    /// quarantine restore --allow-root-owned-directory` does, because the
+    /// tests using this are about the target path, not that question. Any
+    /// other refusal fails the test.
+    fn restore_answering_root_question(
+        q: &prx_sd_quarantine::Quarantine,
+        id: prx_sd_quarantine::QuarantineId,
+        to: &Path,
+    ) -> prx_sd_quarantine::RestoreReport {
+        let options = RestoreOptions::new();
+        match q.restore_with_options(id, RestoreTo::Path(to), options) {
+            Ok(report) => report,
+            Err(e) => match e.downcast_ref::<RestoreDenied>() {
+                Some(RestoreDenied::RootOwnedDirectory { confirm, .. }) if effective_uid() == 0 => q
+                    .restore_with_options(id, RestoreTo::Path(to), options.confirm_root_owned_directory(*confirm))
+                    .unwrap(),
+                _ => panic!("restore refused: {e:#}"),
+            },
+        }
     }
 
     #[test]

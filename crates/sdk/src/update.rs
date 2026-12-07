@@ -517,7 +517,16 @@ mod tests {
         assert!(!target.exists());
 
         // The same data directory without the injected uid updates as usual
-        // up to the network (here: nothing listens any more).
+        // up to the network (here: nothing listens any more). Run as root
+        // (container), the directory is first given back to root and the
+        // planted link removed: for the real root they are what the first
+        // half refused, at the start of the job.
+        if prx_sd_safefs::fsat::effective_uid() == 0 {
+            for p in [&data, &data.join("signatures"), &data.join("yara")] {
+                std::os::unix::fs::chown(p, Some(0), Some(0)).unwrap();
+            }
+            std::fs::remove_file(data.join("signatures/data.mdb")).unwrap();
+        }
         drop(listener);
         *sdk.inner.guard_euid.lock() = None;
         let job = sdk.start_signature_update(UpdateRequest::default()).unwrap();

@@ -48,6 +48,12 @@ enum Reply {
     Chunked(Vec<u8>),
     /// Headers with a length, part of the body, then silence.
     Stall { prefix: Vec<u8>, total: u64 },
+    /// 200 with the body and its length, after running `act`: a change to
+    /// the data directory while the update runs, after its start checks.
+    BodyAfter {
+        body: Vec<u8>,
+        act: Arc<dyn Fn() + Send + Sync>,
+    },
 }
 
 struct Server {
@@ -135,6 +141,15 @@ async fn serve(
             } else {
                 "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
             };
+            let _ = sock.write_all(head.as_bytes()).await;
+            sock.write_all(&body).await
+        }
+        Some(Reply::BodyAfter { body, act }) => {
+            act();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
             let _ = sock.write_all(head.as_bytes()).await;
             sock.write_all(&body).await
         }
@@ -585,7 +600,22 @@ async fn commit_sha_is_not_written_when_a_later_stage_fails() {
     let (_tmp, sdk, data) = fixture(&server, None);
     // The database cannot be opened: the hashes stage, which follows the
     // yara and ioc swaps, fails.
-    fs::create_dir(data.join("signatures/data.mdb")).unwrap();
+    let db = data.join("signatures/data.mdb");
+    if nix::unistd::geteuid().is_root() {
+        // Run as root (container), the root rule refuses a directory there
+        // at the start of the job, before any request; it is put there
+        // after the start checks, while the archive downloads, so that the
+        // hashes stage is still the one that fails.
+        server.set(
+            "/tarball.tar.gz",
+            Reply::BodyAfter {
+                body: valid_archive().gzip(),
+                act: Arc::new(move || fs::create_dir(&db).unwrap()),
+            },
+        );
+    } else {
+        fs::create_dir(&db).unwrap();
+    }
 
     let (_events, result) = run(&sdk, install_req()).await;
     assert!(result.is_err(), "{result:?}");
@@ -1669,6 +1699,7 @@ async fn planted_data_mdb_symlink_is_refused_before_the_database_opens() {
         &format!("{ROOT}/hashes/list.txt"),
         format!("{LISTED_HASH} Test.Listed\n").as_bytes(),
     );
+    let gz = archive.gzip();
     let server = Server::start().await;
     server.set(
         "/commits",
@@ -1680,7 +1711,7 @@ async fn planted_data_mdb_symlink_is_refused_before_the_database_opens() {
     server.set(
         "/tarball.tar.gz",
         Reply::Body {
-            body: archive.gzip(),
+            body: gz.clone(),
             content_length: true,
         },
     );
@@ -1688,8 +1719,27 @@ async fn planted_data_mdb_symlink_is_refused_before_the_database_opens() {
     let victim_dir = tmp.path().canonicalize().unwrap().join("victim");
     fs::create_dir(&victim_dir).unwrap();
     let victim = victim_dir.join("data.mdb");
-    std::os::unix::fs::symlink(&victim, data.join("signatures/data.mdb")).unwrap();
+    let link = data.join("signatures/data.mdb");
+    let plant = {
+        let (victim, link) = (victim.clone(), link.clone());
+        move || std::os::unix::fs::symlink(&victim, &link).unwrap()
+    };
+    plant();
     let before = snapshot(&data);
+    if nix::unistd::geteuid().is_root() {
+        // Run as root (container), the root rule refuses the link at the
+        // start of the job, before any request; it is planted after the
+        // start checks instead, while the archive downloads, so that the
+        // refusal under test is still the one before the database opens.
+        fs::remove_file(&link).unwrap();
+        server.set(
+            "/tarball.tar.gz",
+            Reply::BodyAfter {
+                body: gz,
+                act: Arc::new(plant),
+            },
+        );
+    }
 
     let (_events, result) = run(&sdk, install_req()).await;
     match &result {

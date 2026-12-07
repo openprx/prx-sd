@@ -991,9 +991,24 @@ mod tests {
         fs::write(&file, b"inert").unwrap();
         let id = vault.quarantine(&file, "Test").unwrap();
         let to = base.join("d").join("x");
-        let mut report = vault
-            .restore_with_options(id, RestoreTo::Path(&to), prx_sd_quarantine::RestoreOptions::new())
-            .unwrap();
+        let options = prx_sd_quarantine::RestoreOptions::new();
+        // Run as root, a restore into the temporary directory (owned by
+        // root) first asks the root-owned-directory question (design 4.3);
+        // it is answered with its token, as a client does after asking,
+        // because only the report's shape matters here.
+        let mut report = match vault.restore_with_options(id, RestoreTo::Path(&to), options) {
+            Ok(report) => report,
+            Err(e) => match e.downcast_ref::<RestoreDenied>() {
+                Some(RestoreDenied::RootOwnedDirectory { confirm, .. })
+                    if prx_sd_safefs::fsat::effective_uid() == 0 =>
+                {
+                    vault
+                        .restore_with_options(id, RestoreTo::Path(&to), options.confirm_root_owned_directory(*confirm))
+                        .unwrap()
+                }
+                _ => panic!("restore refused: {e:#}"),
+            },
+        };
         report.path = PathBuf::from("/home/u/x");
         report.uid = Some(1000);
         report.gid = Some(20);
