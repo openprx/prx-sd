@@ -1084,15 +1084,42 @@ fn setup_data_dir_with_builtin_rules() -> tempfile::TempDir {
         "packer/common_packers.yar",
         "pua/potentially_unwanted.yar",
     ] {
-        let dest = yara_dir.join(rel);
-        fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        fs::copy(src.join(rel), &dest).unwrap();
-        // Mode 0644 whatever the checkout's umask gave the source: the
-        // loader does not load a rule file writable by group or others.
-        #[cfg(unix)]
-        fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        copy_rule_file(&src.join(rel), &yara_dir.join(rel));
     }
     data_dir
+}
+
+/// Set `path` to `mode` (Unix), whatever the umask or the checkout gave it.
+fn set_mode(path: &std::path::Path, mode: u32) {
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// Create the rule directory `dir` with every missing parent, each mode
+/// 0755. The rule loader skips a directory writable by group or others, and
+/// a source tree unpacked from `git archive` as root has mode 0775.
+fn create_rule_dir(dir: &std::path::Path) {
+    let missing: Vec<_> = dir
+        .ancestors()
+        .take_while(|d| !d.exists())
+        .map(std::path::Path::to_path_buf)
+        .collect();
+    fs::create_dir_all(dir).unwrap();
+    for created in missing {
+        set_mode(&created, 0o755);
+    }
+}
+
+/// Copy the rule file `from` to `to` (parents created by
+/// [`create_rule_dir`]) with mode 0644: the rule loader refuses a rule file
+/// writable by group or others, and `fs::copy` keeps the source's mode,
+/// which is 0664 in a source tree unpacked from `git archive` as root.
+fn copy_rule_file(from: &std::path::Path, to: &std::path::Path) {
+    create_rule_dir(to.parent().unwrap());
+    fs::copy(from, to).unwrap();
+    set_mode(to, 0o644);
 }
 
 /// A buffer with an MZ header that satisfies `PECompact_Packed` (info).
@@ -1921,8 +1948,7 @@ fn info_lists_superseded_and_legacy_paths() {
     let data_dir = setup_data_dir_with_builtin_rules();
     let dd = data_dir.path();
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../signatures-db/yara");
-    fs::create_dir_all(dd.join("yara/builtin")).unwrap();
-    fs::copy(src.join("test/eicar.yar"), dd.join("yara/builtin/eicar.yar")).unwrap();
+    copy_rule_file(&src.join("test/eicar.yar"), &dd.join("yara/builtin/eicar.yar"));
     let text = info_text(dd, &["--refresh"]);
     assert!(text.contains("Superseded:"), "{text}");
     assert!(text.contains("builtin/eicar.yar"), "{text}");
@@ -2069,17 +2095,19 @@ fn sd_json(data: &std::path::Path, args: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).expect("stdout is one JSON document")
 }
 
-/// Copy the rule files under `src` into `dst`; returns how many.
+/// Copy the rule files under `src` into `dst`; returns how many. Files get
+/// mode 0644 and created directories 0755 whatever the checkout or the umask
+/// gave them ([`copy_rule_file`]): the loader refuses group-writable rule
+/// files, which are then neither compiled nor skipped as product data.
 fn copy_rule_tree(src: &std::path::Path, dst: &std::path::Path) -> usize {
     let mut copied = 0;
     for entry in walkdir::WalkDir::new(src).min_depth(1) {
         let entry = entry.unwrap();
         let target = dst.join(entry.path().strip_prefix(src).unwrap());
         if entry.file_type().is_dir() {
-            fs::create_dir_all(&target).unwrap();
+            create_rule_dir(&target);
         } else {
-            fs::create_dir_all(target.parent().unwrap()).unwrap();
-            fs::copy(entry.path(), &target).unwrap();
+            copy_rule_file(entry.path(), &target);
             copied += 1;
         }
     }

@@ -33,6 +33,18 @@ fn repo_rules_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../signatures-db/yara")
 }
 
+/// Set `path` to `mode` (Unix), whatever the umask or the checkout gave it.
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// Copy the tree `from` to `to`: directories mode 0755, files 0644, whatever
+/// the checkout or the umask gave the source (a tree unpacked from
+/// `git archive` as root has 0775 and 0664). The loader skips a rule
+/// directory and refuses a rule file writable by group or others.
 fn copy_tree(from: &Path, to: &Path) {
     for entry in walkdir::WalkDir::new(from) {
         let entry = entry.unwrap();
@@ -40,12 +52,10 @@ fn copy_tree(from: &Path, to: &Path) {
         let dest = to.join(rel);
         if entry.file_type().is_dir() {
             fs::create_dir_all(&dest).unwrap();
+            set_mode(&dest, 0o755);
         } else if entry.file_type().is_file() {
             fs::copy(entry.path(), &dest).unwrap();
-            // Mode 0644 whatever the checkout's umask gave the source: the
-            // loader does not load a rule file writable by group or others.
-            #[cfg(unix)]
-            fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+            set_mode(&dest, 0o644);
         }
     }
 }
