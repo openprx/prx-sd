@@ -467,7 +467,7 @@ fn alert_and_adblock_commands_refuse_an_untrusted_data_dir_and_use_nothing_in_it
     let writes = "writes nothing into it";
     let webhook = "sends nothing to the endpoints its webhooks.json names";
     let email = "sends nothing to the server its email_config.json names";
-    let cases: Vec<(Vec<&str>, &str, &str)> = vec![
+    let mut cases: Vec<(Vec<&str>, &str, &str)> = vec![
         (vec!["webhook", "add", "new", &other], "sd webhook add", writes),
         (vec!["webhook", "remove", "planted"], "sd webhook remove", writes),
         (vec!["webhook", "test"], "sd webhook test", webhook),
@@ -490,6 +490,11 @@ fn alert_and_adblock_commands_refuse_an_untrusted_data_dir_and_use_nothing_in_it
             "loads no filter list from it and writes nothing into it",
         ),
     ];
+    // As root, `adblock disable` cleans the real hosts file instead (audit
+    // F-5; covered with an injected hosts file in `crates/sdk/tests`).
+    if prx_sd_safefs::fsat::effective_uid() == 0 {
+        cases.retain(|(args, _, _)| args.as_slice() != ["adblock", "disable"]);
+    }
     for (args, command, consequence) in cases {
         let output = sd_net(dd, home.path()).args(&args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
@@ -537,6 +542,66 @@ fn alert_and_adblock_listings_of_an_untrusted_data_dir_say_so_and_use_nothing() 
         assert_eq!(tree(dd), before, "{args:?} changed the data directory");
     }
     assert_eq!(server.hits(), 0, "adblock stats downloaded a planted list");
+}
+
+/// A planted file of an untrusted data directory that does not parse puts
+/// none of its text on the terminal (audit MF-1): serde quotes an unknown
+/// enum value as it is, so a value carrying terminal controls would reach
+/// standard error raw. The commands fail, and neither output stream holds
+/// ESC (0x1b) or BEL (0x07).
+#[test]
+fn a_planted_file_of_an_untrusted_data_dir_that_does_not_parse_writes_no_control_to_the_terminal() {
+    let server = Server::start(LIST);
+    let dir = alerting_data_dir(&server);
+    let dd = dir.path();
+    let hooks = "{\"webhooks\":[{\"name\":\"a\",\"url\":\"u\",\"format\":\"\\u001b[2J\\u001b]52;c;aGk=\\u0007\",\
+                 \"enabled\":true}]}";
+    fs::write(dd.join("webhooks.json"), hooks).unwrap();
+    let adblock = "{\"sources\":[{\"name\":\"Local\",\"url\":\"u\",\"category\":\"\\u001b]0;x\\u0007\",\"enabled\":true}],\
+                   \"sync_interval_secs\":1,\"enabled\":true}";
+    fs::write(dd.join("adblock/adblock_config.json"), adblock).unwrap();
+    let mut policy = serde_json::to_value(prx_sd_remediation::policy::RemediationPolicy::default()).unwrap();
+    policy["on_malicious"] = serde_json::json!(["\u{1b}[2J"]);
+    fs::write(dd.join("remediation_policy.json"), policy.to_string()).unwrap();
+    assert!(
+        fs::read_to_string(dd.join("remediation_policy.json"))
+            .unwrap()
+            .contains("\\u001b[2J")
+    );
+    fs::set_permissions(dd, fs::Permissions::from_mode(0o777)).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let before = tree(dd);
+    for (args, file) in [
+        (&["webhook", "list"][..], "webhooks.json"),
+        (&["adblock", "stats"][..], "adblock/adblock_config.json"),
+        (&["policy", "show"][..], "remediation_policy.json"),
+    ] {
+        let output = sd_net(dd, home.path())
+            .env("NO_COLOR", "1")
+            .env("CLICOLOR", "0")
+            .env_remove("CLICOLOR_FORCE")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(
+                !stream.iter().any(|b| *b == 0x1b || *b == 0x07),
+                "{args:?}: a control reached the terminal: {output:?}"
+            );
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(NOTICE), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "failed to parse {file}: it does not have the expected fields and values (line 1, column "
+            )) && stderr.contains("its content is not shown because the data directory is not trusted"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("unknown variant"), "{args:?}: {stderr}");
+        assert_eq!(tree(dd), before, "{args:?} changed the data directory");
+    }
+    assert_eq!(server.hits(), 0);
 }
 
 /// An untrusted data directory's alert and adblock files are not read
@@ -658,35 +723,90 @@ fn alert_and_adblock_commands_use_a_trusted_data_dir() {
         }
     }
 
-    // dns-proxy starts (it serves until stopped).
+    // dns-proxy starts (it serves until stopped), its query log by default
+    // in the judged directory (audit F-1), or where --log-path names.
+    let start_proxy = |log_args: &[&std::ffi::OsStr]| {
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("sd"))
+            .env("HOME", home.path())
+            .arg("--data-dir")
+            .arg(&link)
+            .args(["dns-proxy", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:9"])
+            .args(log_args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut first = String::new();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut byte = [0u8; 1];
+        while !first.ends_with('\n') && stdout.read(&mut byte).unwrap() == 1 {
+            first.push(char::from(byte[0]));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        first
+    };
     let scratch = tempfile::tempdir().unwrap();
     let log = scratch.path().join("dns.log");
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("sd"))
-        .env("HOME", home.path())
-        .arg("--data-dir")
-        .arg(&link)
-        .args([
-            "dns-proxy",
-            "--listen",
-            "127.0.0.1:0",
-            "--upstream",
-            "127.0.0.1:9",
-            "--log-path",
-        ])
-        .arg(&log)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut first = String::new();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut byte = [0u8; 1];
-    while !first.ends_with('\n') && stdout.read(&mut byte).unwrap() == 1 {
-        first.push(char::from(byte[0]));
-    }
-    child.kill().unwrap();
-    child.wait().unwrap();
+    let first = start_proxy(&["--log-path".as_ref(), log.as_os_str()]);
     assert!(first.contains("Starting DNS proxy"), "{first:?}");
+    assert!(log.is_file(), "the named query log was opened at start");
+    assert!(!real.join("dns-proxy.log").exists());
+    let first = start_proxy(&[]);
+    assert!(first.contains("Starting DNS proxy"), "{first:?}");
+    let default_log = fs::canonicalize(real).unwrap().join("dns-proxy.log");
+    assert!(first.contains(default_log.to_str().unwrap()), "{first:?}");
+    let meta = fs::symlink_metadata(&default_log).unwrap();
+    assert!(meta.is_file() && meta.permissions().mode() & 0o077 == 0, "{meta:?}");
+}
+
+/// `sd dns-proxy` never appends its query log through a link or to a
+/// second name of another file put at the log path (audit F-1): it stops
+/// before serving, and the other file is unchanged.
+#[test]
+fn dns_proxy_refuses_a_query_log_that_is_a_link_or_a_hard_link() {
+    let (dir, _) = populated_data_dir();
+    let dd = dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let target = scratch.path().join("target");
+    fs::write(&target, "untouched").unwrap();
+    let linked = scratch.path().join("linked.log");
+    std::os::unix::fs::symlink(&target, &linked).unwrap();
+    let dangling = scratch.path().join("dangling.log");
+    std::os::unix::fs::symlink(scratch.path().join("created"), &dangling).unwrap();
+    let hard = scratch.path().join("hard.log");
+    fs::hard_link(&target, &hard).unwrap();
+    for (log, why) in [
+        (&linked, "symbolic link not followed"),
+        (&dangling, "symbolic link not followed"),
+        (&hard, "more than one name"),
+    ] {
+        let output = sd_net(dd, home.path())
+            .args([
+                "dns-proxy",
+                "--listen",
+                "127.0.0.1:0",
+                "--upstream",
+                "127.0.0.1:9",
+                "--log-path",
+            ])
+            .arg(log)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{log:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(why),
+            "{log:?}: {output:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("Starting DNS proxy"),
+            "{log:?}: {output:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    assert!(!scratch.path().join("created").exists());
+    assert!(!dd.join("dns-proxy.log").exists());
 }
 
 // ── Bounded listing of an untrusted vault (audit FU-6) ──────────────────────
@@ -876,4 +996,48 @@ fn community_commands_use_a_trusted_data_dir() {
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(real.join("community.json")).unwrap()).unwrap();
     assert_eq!(saved["enabled"], false, "written in the judged directory");
+}
+
+/// `sd status` reads the PID file of an untrusted data directory without
+/// following a link and only from a regular file (audit F-2): a planted
+/// link to `/dev/zero` or a FIFO neither exhausts memory nor hangs it, and
+/// the read-only notice is shown.
+#[test]
+fn status_never_reads_a_planted_pid_file_through_a_link_or_from_a_fifo() {
+    let (dir, _) = untrusted_data_dir();
+    let dd = dir.path();
+    let home = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/dev/zero", dd.join("prx-sd.pid")).unwrap();
+    let run = || {
+        let mut cmd = sd_in(dd, home.path());
+        cmd.timeout(Duration::from_secs(60)).arg("status");
+        cmd.output().unwrap()
+    };
+    let output = run();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains(NOTICE), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("(no PID file)"),
+        "{output:?}"
+    );
+    fs::remove_file(dd.join("prx-sd.pid")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(dd.join("prx-sd.pid"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let output = run();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("(no PID file)"),
+        "{output:?}"
+    );
+    // A regular PID file is still read (the PID of no running process).
+    fs::remove_file(dd.join("prx-sd.pid")).unwrap();
+    fs::write(dd.join("prx-sd.pid"), "4194303\n").unwrap();
+    let output = run();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("stale PID file, PID 4194303"),
+        "{output:?}"
+    );
 }

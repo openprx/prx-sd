@@ -216,15 +216,29 @@ impl DataDirTrust {
     /// without following a link and without blocking, and only a regular
     /// file is returned (P008 batch 2b-F, audit R2-2; batch 2b-F2, FU-2).
     pub fn open_file(&self, name: &str) -> io::Result<Option<std::fs::File>> {
+        self.open_in_work_dir(name, !self.is_trusted())
+    }
+
+    /// Open `name` as [`Self::open_file`] opens it in a directory that is
+    /// not trusted, whatever the decision: walked with descriptors, the file
+    /// opened without following a link and without blocking, and only a
+    /// regular file returned. For a small file a command reads by itself,
+    /// such as the daemon's PID file, where a link to a device or a FIFO
+    /// must never be opened (audit 2b-F2 F-2).
+    pub fn open_file_nofollow(&self, name: &str) -> io::Result<Option<std::fs::File>> {
+        self.open_in_work_dir(name, true)
+    }
+
+    /// [`Self::open_file`], guarded as for a directory that is not trusted
+    /// when `guarded`.
+    fn open_in_work_dir(&self, name: &str, guarded: bool) -> io::Result<Option<std::fs::File>> {
         let Some(work) = self.work_dir() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "the data directory cannot be resolved",
             ));
         };
-        let opened = if self.is_trusted() {
-            std::fs::File::open(work.join(name))
-        } else {
+        let opened = if guarded {
             let (subdir, file) = name.rsplit_once('/').unwrap_or(("", name));
             let dir = if subdir.is_empty() {
                 work.to_path_buf()
@@ -238,6 +252,8 @@ impl DataDirTrust {
                     Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"))
                 }
             })
+        } else {
+            std::fs::File::open(work.join(name))
         };
         match opened {
             Ok(file) => Ok(Some(file)),
@@ -512,5 +528,33 @@ mod tests {
         ));
         assert!(!within_case_insensitive(Path::new("/users/ab"), Path::new("/users/a")));
         assert!(!within_case_insensitive(Path::new("/users"), Path::new("/users/a")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_file_nofollow_follows_no_link_and_opens_only_a_regular_file_even_when_trusted() {
+        // Audit 2b-F2 F-2: the PID file of `sd status`.
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("secret"), "1234").unwrap();
+        std::fs::write(dir.path().join("plain"), "42\n").unwrap();
+        std::os::unix::fs::symlink(other.path().join("secret"), dir.path().join("linked")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", dir.path().join("device")).unwrap();
+        let fifo = std::ffi::CString::new(dir.path().join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        if !trust.is_trusted() {
+            // TMPDIR on a path another user can change: nothing to compare.
+            return;
+        }
+        // The ordinary open of a trusted directory follows the link.
+        assert!(trust.open_file("linked").unwrap().is_some());
+        assert!(trust.open_file_nofollow("plain").unwrap().is_some());
+        assert!(trust.open_file_nofollow("absent").unwrap().is_none());
+        for name in ["linked", "device", "fifo", "sub"] {
+            assert!(trust.open_file_nofollow(name).is_err(), "{name} was opened");
+        }
     }
 }

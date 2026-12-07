@@ -348,6 +348,43 @@ pub fn read_data_dir_file(trust: &DataDirTrust, name: &str) -> std::io::Result<O
     trust.read_file(name)
 }
 
+/// `text`, the content of the file `name` of the data directory `trust`
+/// judged, parsed as JSON. serde's message for a file that does not parse
+/// quotes the offending value as it is (an unknown enum variant, for
+/// example), so it is never shown as it is (P008 batch 2b-F2, audit MF-1):
+/// for a directory that is not trusted, the error is a fixed message with
+/// the file name, the kind of error, and its line and column only; for a
+/// trusted one, serde's message with its hidden characters escaped.
+pub fn parse_data_dir_json<T: serde::de::DeserializeOwned>(
+    trust: &DataDirTrust,
+    name: &str,
+    text: &str,
+) -> anyhow::Result<T> {
+    serde_json::from_str(text).map_err(|e| anyhow::anyhow!(json_error_message(trust.is_trusted(), name, &e)))
+}
+
+/// The message of [`parse_data_dir_json`] for `error`.
+fn json_error_message(trusted: bool, name: &str, error: &serde_json::Error) -> String {
+    if trusted {
+        return format!(
+            "failed to parse {name}: {}",
+            crate::output::untrusted_text(&error.to_string())
+        );
+    }
+    let kind = match error.classify() {
+        serde_json::error::Category::Io => "cannot be read",
+        serde_json::error::Category::Syntax => "is not valid JSON",
+        serde_json::error::Category::Data => "does not have the expected fields and values",
+        serde_json::error::Category::Eof => "ends early",
+    };
+    format!(
+        "failed to parse {name}: it {kind} (line {}, column {}); its content is not shown because the data \
+         directory is not trusted",
+        error.line(),
+        error.column()
+    )
+}
+
 /// Text for a failed quarantine of a detected file: the vault's refusal as it
 /// is (it names the file and says it was left in place), or the whole error
 /// chain; and the refusal class when it is a refusal.
@@ -639,5 +676,75 @@ mod tests {
             ),
             "{refusal}"
         );
+    }
+
+    #[test]
+    fn a_planted_file_that_does_not_parse_puts_none_of_its_text_in_the_error() {
+        // Audit MF-1: serde quotes an unknown enum variant as it is.
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        enum Format {
+            Slack,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Doc {
+            format: Format,
+        }
+        let planted = "{\n  \"format\": \"\\u001b[2J\\u001b]52;c;aGk=\\u0007\\u202eevil\"\n}";
+        let error = serde_json::from_str::<Doc>(planted).unwrap_err();
+        assert!(
+            error.to_string().contains('\u{1b}'),
+            "serde shows the value raw: {error}"
+        );
+
+        let untrusted = json_error_message(false, "webhooks.json", &error);
+        assert_eq!(
+            untrusted,
+            format!(
+                "failed to parse webhooks.json: it does not have the expected fields and values (line 2, column {}); \
+                 its content is not shown because the data directory is not trusted",
+                error.column()
+            )
+        );
+        let trusted = json_error_message(true, "webhooks.json", &error);
+        for message in [&untrusted, &trusted] {
+            assert!(
+                !message
+                    .chars()
+                    .any(|c| c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c)),
+                "{message:?}"
+            );
+        }
+        assert!(
+            trusted.contains("unknown variant") && trusted.contains("\\x1b[2J"),
+            "{trusted}"
+        );
+
+        let syntax = serde_json::from_str::<Doc>("{\"format\": \u{1b}}").unwrap_err();
+        assert!(json_error_message(false, "x.json", &syntax).contains("is not valid JSON (line 1, column "));
+        let eof = serde_json::from_str::<Doc>("{\"format\": ").unwrap_err();
+        assert!(json_error_message(false, "x.json", &eof).contains("ends early"));
+
+        // Through the trust decision of a real directory.
+        let dir = tempfile::tempdir().unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        let err = parse_data_dir_json::<Doc>(&trust, "webhooks.json", planted).unwrap_err();
+        assert!(!format!("{err:?}").contains('\u{1b}'), "{err:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let open = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+            let open_trust = DataDirTrust::assess(open.path());
+            if !open_trust.is_trusted() {
+                let err = parse_data_dir_json::<Doc>(&open_trust, "webhooks.json", planted).unwrap_err();
+                let shown = format!("{err:?}");
+                assert!(
+                    shown.contains("its content is not shown") && !shown.contains("unknown variant"),
+                    "{shown}"
+                );
+            }
+        }
     }
 }

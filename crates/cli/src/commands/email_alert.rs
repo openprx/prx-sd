@@ -67,7 +67,7 @@ impl EmailConfig {
         else {
             return Ok(Self::default());
         };
-        let config: Self = serde_json::from_str(&content).context("failed to parse email_config.json")?;
+        let config: Self = super::parse_data_dir_json(trust, EMAIL_CONFIG_FILE, &content)?;
         Ok(config)
     }
 
