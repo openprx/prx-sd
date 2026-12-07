@@ -41,9 +41,10 @@ const OWN_ENTRY_RESERVE_BYTES: u64 = 64;
 
 /// The directory a `ModelZip` provider (`model-container`) parsed itself,
 /// identified by its end record's position and its directory start (MF1-A),
-/// never by the record's `cd_offset`. `model-container` and `model-unpack`
-/// walk it by the same byte-and-signature rule and refuse a count or extent
-/// mismatch themselves (MF3).
+/// never by the record's `cd_offset`. Only its entries are exempt: the check
+/// walks it by signature and holds it to its record's count and size like
+/// every other reading (audit R2-F1), so the exemption does not rest on
+/// `model-container` and `model-unpack` (MF3) refusing a mismatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnDirectory {
     /// Position of the end record the provider used (`PK\x05\x06`, or
@@ -146,8 +147,8 @@ impl Merged {
 /// offset and length of every excluded extent: tensor extents, the
 /// safetensors data area and each tensor in it, storage-member data, ONNX
 /// `raw_data` payloads, `Npy` data). `own` is the directory a `ModelZip`
-/// provider parsed itself ([`OwnDirectory`]); every other reading is walked
-/// in full.
+/// provider parsed itself ([`OwnDirectory`]): its entries are exempt but its
+/// count and size must agree; every other reading is walked in full.
 ///
 /// Budget refusals and caps yield [`NotInert`]; i/o errors and a changed
 /// source are returned, and the provider reports the view as not complete.
@@ -245,7 +246,8 @@ struct TailPass<'a, 's> {
 }
 
 impl TailPass<'_, '_> {
-    /// Walks the own reading and remembers where its headers and local headers are.
+    /// Walks the own reading, holds it to its record's count and size (audit
+    /// R2-F1), and remembers where its headers and local headers are.
     fn walk_own(&mut self, rec: &EndRecord, start: u64, base: i128) -> Result<Option<NotInert>, SourceError> {
         let mut locals = BTreeMap::new();
         let walked = walk_by_signature(
@@ -262,6 +264,9 @@ impl TailPass<'_, '_> {
             },
         );
         match walked {
+            Ok(end) if !counts_agree(rec, start, &end) => {
+                Ok(Some(NotInert::CentralDirectoryMismatch { end_record: rec.pos }))
+            }
             Ok(_) => {
                 self.own_locals = Some(locals);
                 Ok(None)

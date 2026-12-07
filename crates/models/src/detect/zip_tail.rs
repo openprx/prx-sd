@@ -521,8 +521,6 @@ pub(crate) fn local_ranges<R: RangeReader>(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
     use crate::testutil::{ZipBuilder, eocd, zip64_eocd, zip64_locator};
 
@@ -532,6 +530,23 @@ mod tests {
             tail: file,
             tail_start: 0,
             size: u64::try_from(file.len()).unwrap(),
+        }
+    }
+
+    /// Counts the reads a scan makes.
+    struct Counting<'a> {
+        inner: Buffers<'a>,
+        fills: u64,
+    }
+
+    impl RangeReader for Counting<'_> {
+        fn total_len(&self) -> u64 {
+            self.inner.total_len()
+        }
+
+        fn fill(&mut self, offset: u64, buf: &mut [u8]) -> Result<bool, SourceError> {
+            self.fills += 1;
+            self.inner.fill(offset, buf)
         }
     }
 
@@ -713,10 +728,14 @@ mod tests {
         for _ in 0..3000 {
             file.extend_from_slice(&zip64_locator(0));
         }
-        let t = Instant::now();
-        let recs = records(&file);
-        assert!(t.elapsed() < Duration::from_secs(2));
+        // Work, not wall time (audit R2-F3): at most two record reads per locator.
+        let mut counting = Counting {
+            inner: buffers(&file),
+            fills: 0,
+        };
+        let recs = end_records(&mut counting, &file, 0, None).unwrap();
         assert_eq!(recs.len(), 1);
+        assert!(counting.fills <= 2 * 3000, "{}", counting.fills);
     }
 
     #[test]

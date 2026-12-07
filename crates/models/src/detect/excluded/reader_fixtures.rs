@@ -5,7 +5,8 @@
 //! The ignored test below builds each file with the same builders as the unit
 //! tests, asserts the provider's outcome on exactly those bytes (`Partial` for
 //! A to E, `Complete` for every control), and writes them to the directory
-//! named by `PRX_READER_FIXTURES_DIR`, which must lie outside the repository.
+//! named by `PRX_READER_FIXTURES_DIR`: a fresh `mktemp -d` directory outside
+//! the repository, never a fixed path in a shared `/tmp`.
 //! `crates/models/tests/reader-confirmation/run-readers.sh` then runs the five
 //! readers on them. Every file is inert: its only script is
 //! `print('prx-sd-test-marker')`.
