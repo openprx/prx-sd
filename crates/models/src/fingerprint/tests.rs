@@ -1069,7 +1069,9 @@ fn manifest_roundtrip_canonical() {
         "\"layout\"",
         "\"metadata\"",
         "\"physical\"",
-        "\"root\"",
+        // Every digest is `{len, root}` (model engine design 4.5.1), so the top-level root
+        // is the one right after the `physical` object closes.
+        "},\"root\"",
         "\"schema\":\"prx-model-manifest/1\"",
         "\"source\":{\"hf_repo\"",
         "\"tensors\":[{\"digest\"",

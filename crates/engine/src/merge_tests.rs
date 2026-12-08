@@ -377,6 +377,38 @@ fn merge_row_14_child_folds_into_parent() {
     assert_eq!(r.children[0].lineage, ["a.zip", "x"]);
 }
 
+/// A Malicious child keeps its weight when another child is incomplete:
+/// the incomplete marker never carries a verdict above Suspicious, so it
+/// never takes the action away from the child's detection.
+#[test]
+fn merge_row_14_malicious_child_beside_incomplete_child_still_acts() {
+    let mut case = Case::new(today(), vec![heuristic(Severity::Medium)]);
+    let mut child_hit = hash(Severity::High);
+    child_hit.name = "Test.Child.Bad".into();
+    case.children = vec![
+        ChildResult::new(
+            vec!["a.zip".into(), "x".into()],
+            ThreatLevel::Malicious,
+            vec![child_hit],
+            Vec::new(),
+        ),
+        ChildResult::new(
+            vec!["a.zip".into(), "slow.bin".into()],
+            ThreatLevel::Clean,
+            Vec::new(),
+            vec![disk_time_limit()],
+        ),
+    ];
+    let r = case.merge();
+    assert_eq!(r.threat_level, ThreatLevel::Malicious);
+    assert_eq!(r.incomplete, [disk_time_limit()]);
+    assert!(r.detections.iter().any(|d| d.level_source == LevelSource::ScanLimit));
+    let basis = r.action_basis();
+    assert_eq!(basis.level, ThreatLevel::Malicious);
+    assert_eq!(basis.threat_name, Some("Test.Child.Bad"));
+    assert!(r.permits_automatic_action());
+}
+
 #[test]
 fn merge_row_15_disabled_mandatory_engine_is_incomplete() {
     let mut case = Case::new(vec![complete("hash"), complete("heuristic")], Vec::new());

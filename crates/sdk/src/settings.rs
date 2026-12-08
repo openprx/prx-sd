@@ -801,7 +801,9 @@ mod tests {
     /// held by the blocking write, not by the caller's future: dropping the
     /// future while the write waits keeps the lock until the write ends, and
     /// the next save sees the first one's result.
-    #[tokio::test]
+    // The test thread blocks on the gate while the spawned caller runs: a
+    // current-thread runtime would never poll that caller.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn save_settings_lock_outlives_dropped_future() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().canonicalize().unwrap().join("data");

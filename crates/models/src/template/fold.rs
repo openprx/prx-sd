@@ -318,6 +318,11 @@ impl<'t> Folder<'t> {
                 out
             }
             Expr::Bin(op, a, b) => self.binary(*op, a, b),
+            // A negative index or step (`s[::-1]`) parses as a negation.
+            Expr::Neg(inner) => match self.fold(inner)? {
+                Val::Int(i) => i.checked_neg().map(Val::Int),
+                _ => None,
+            },
             Expr::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for i in items {
@@ -586,13 +591,17 @@ mod tests {
 
     #[test]
     fn set_once_variables_and_methods() {
+        // The value of a `set` is itself a computed string (as in
+        // `tests::reverse_filter_folds_to_curl`), then followed into its use.
         let src = "{% set a = 'wg' %}{% set b = a ~ 'et' %}{{ (b ~ ' -O x').upper() }}";
-        assert_eq!(computed(src), vec!["WGET -O X".to_owned()]);
+        assert_eq!(computed(src), vec!["wget".to_owned(), "WGET -O X".to_owned()]);
         // Assigned twice: not followed.
         let src = "{% set a = 'wg' %}{% set a = 'x' %}{{ a ~ 'et http' }}";
         assert_eq!(computed(src), Vec::<String>::new());
         assert_eq!(computed("{{ '{}{}'.format('cu', 'rl') }}"), vec!["curl".to_owned()]);
-        assert_eq!(computed("{{ '%s-%s' | format('a', 'b') }}"), vec!["a-b".to_owned()]);
+        // At least `COMPUTED_MIN` bytes.
+        assert_eq!(computed("{{ '%s-%s' | format('a', 'bc') }}"), vec!["a-bc".to_owned()]);
+        assert_eq!(computed("{{ '%s-%s' | format('a', 'b') }}"), Vec::<String>::new());
         assert_eq!(computed("{{ 'xcurlx' | replace('x', '') }}"), vec!["curl".to_owned()]);
     }
 

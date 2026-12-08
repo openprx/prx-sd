@@ -1162,7 +1162,7 @@ mod tests {
                 euid: 0,
             }));
         assert!(
-            matches!(MigrationLog::of(&denied), MigrationLog::NotOwner(text) if text.contains("only the vault's owner (uid 1000)"))
+            matches!(MigrationLog::of(&denied), MigrationLog::NotOwner(text) if text.contains("only the vault's owner (uid 1000,") && text.contains("runs as uid 0"))
         );
         let mut no_lock = prx_sd_quarantine::MigrateReport::default();
         no_lock.lock_unavailable = true;

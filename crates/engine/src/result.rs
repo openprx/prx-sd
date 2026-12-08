@@ -757,11 +757,18 @@ impl ScanResult {
     /// ([`LevelSource::ScanLimit`]) never counts, so a result that is
     /// Suspicious only because the scan stopped or an engine failed gives a
     /// Clean basis, whatever the remediation policy does on Suspicious. A
-    /// real detection beside it keeps its full weight.
+    /// real detection beside it keeps its full weight, and so does a verdict
+    /// above the marker's own (the marker never raises above Suspicious,
+    /// P010 engine contract 6.2 step 7), such as a Malicious verdict from
+    /// a child.
     pub fn action_basis(&self) -> ActionBasis<'_> {
         let is_marker = |d: &Detection| d.level_source == LevelSource::ScanLimit;
-        // The verdict stands on its own unless only the marker carries it.
-        let own_verdict_stands = !self.detections.iter().any(is_marker)
+        // The verdict stands on its own unless only the marker carries it:
+        // a marker can carry only a verdict equal to its own.
+        let own_verdict_stands = !self
+            .detections
+            .iter()
+            .any(|d| is_marker(d) && d.severity.verdict() == self.threat_level)
             || self
                 .detections
                 .iter()
