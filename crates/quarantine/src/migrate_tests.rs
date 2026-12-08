@@ -408,14 +408,14 @@ fn format_3_with_top_level_nonce_refused() {
     let original = json_of(&v, id);
     let edits: [(&str, Edit); 5] = [
         ("top-level nonce", |j| {
-            put(j, "nonce", serde_json::json!([0u8; 12].to_vec()))
+            put(j, "nonce", serde_json::json!([0u8; 12].to_vec()));
         }),
         ("no crypto", |j| {
             j.as_object_mut().unwrap().remove("crypto");
         }),
         ("suite 2", |j| put_at(j, "/crypto/suite", serde_json::json!(2))),
         ("segment size", |j| {
-            put_at(j, "/crypto/segment_size", serde_json::json!(65_536))
+            put_at(j, "/crypto/segment_size", serde_json::json!(65_536));
         }),
         ("migrated_from format 3", |j| {
             put(

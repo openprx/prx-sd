@@ -782,7 +782,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         // An empty directory: no database, nothing created.
         assert!(read_stats_read_only(tmp.path()).unwrap().is_none());
-        assert!(listing(tmp.path()).is_empty());
+        assert_eq!(listing(tmp.path()), Vec::<String>::new());
         // A missing directory is not created.
         let missing = tmp.path().join("signatures");
         assert!(read_stats_read_only(&missing).unwrap().is_none());

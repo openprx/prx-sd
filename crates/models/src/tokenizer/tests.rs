@@ -1,6 +1,7 @@
 //! Tests of the tokenizer file analysis on synthetic, inert files built in
 //! memory. Commands in them use documentation addresses (RFC 5737).
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -169,7 +170,6 @@ fn tokenizer_json_30_mib_is_analysed() {
     let mut t = String::from(
         r#"{"normalizer":{"type":"Replace","pattern":{"String":"no"},"content":"yes"},"model":{"type":"BPE","vocab":{"#,
     );
-    use std::fmt::Write as _;
     let mut i = 0u32;
     while t.len() < 30 * 1024 * 1024 {
         let _ = write!(t, "\"tok{i:08}\":{i},");

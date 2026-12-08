@@ -601,9 +601,11 @@ fn open_dir_for_write(log_dir: &Path, euid: u32) -> Result<(prx_sd_safefs::fsat:
     Ok((dir, dir_path))
 }
 
-/// Create the audit directory `log_dir` when it is missing, through the
-/// same descriptor walk and checks as [`AuditLogger::log`] (P002 batch 1e
-/// design 15.6): for writers next to the audit log, such as the blocklist.
+/// Create the audit directory `log_dir` when it is missing.
+///
+/// Goes through the same descriptor walk and checks as [`AuditLogger::log`]
+/// (P002 batch 1e design 15.6): for writers next to the audit log, such as
+/// the blocklist.
 #[cfg(unix)]
 pub fn ensure_audit_dir(log_dir: &Path) -> Result<()> {
     open_dir_for_write(log_dir, prx_sd_safefs::fsat::effective_uid()).map(|_| ())
@@ -1104,7 +1106,7 @@ mod tests {
         fn audit_query_skips_fifo_and_symlinked_day_files() {
             let (_tmp, base) = base();
             let missing = base.join("missing").join("audit");
-            let logger = AuditLogger::new(missing.clone()).expect("logger");
+            let logger = AuditLogger::new(missing).expect("logger");
             let from = NaiveDate::from_ymd_opt(2026, 3, 1).expect("from");
             let to = NaiveDate::from_ymd_opt(2026, 3, 31).expect("to");
             assert!(logger.query(from, to).expect("query").is_empty());
