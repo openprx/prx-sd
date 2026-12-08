@@ -6,7 +6,7 @@ If you discover a security vulnerability in PRX-SD, please report it responsibly
 
 **Do NOT open a public GitHub issue for security vulnerabilities.**
 
-Instead, please email: **info@sylvode.org**
+Instead, please email: **soc@sylvode.org**
 
 You may also use GitHub private vulnerability reporting: open the repository's Security tab and choose "Report a vulnerability", or go to <https://github.com/openprx/prx-sd/security/advisories/new>.
 
