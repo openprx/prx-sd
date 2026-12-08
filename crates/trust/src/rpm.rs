@@ -44,8 +44,8 @@ use crate::writegen::WriteGenSource;
 mod guard;
 
 pub use guard::{
-    EnvSnapshot, LOADER_CACHE, LOADER_CONF, LOADER_PRELOAD, RPM_CONFIG_PATHS, RpmGuard, RpmPolicy, prepare_home,
-    system_lib_dirs,
+    ANCHOR_SCOPE, EnvSnapshot, LOADER_CACHE, LOADER_CONF, LOADER_PRELOAD, RPM_CONFIG_PATHS, RpmGuard, RpmPolicy,
+    prepare_home, system_lib_dirs,
 };
 
 /// The rpm binary: an absolute path, never one found through `PATH`.
@@ -340,7 +340,9 @@ fn expand(value: &str, vars: &HashMap<String, String>) -> Option<String> {
 
 /// The local key files named by `gpgkey=` of the enabled repositories with
 /// `gpgcheck=1` in the repository files under `root` (`etc/yum.repos.d`,
-/// `etc/zypp/repos.d`). Only `file://` keys inside [`KEY_LOCATIONS`] are
+/// `etc/zypp/repos.d`).
+///
+/// Only `file://` keys inside [`KEY_LOCATIONS`] are
 /// used: nothing is fetched, and nothing is read from where governed writes
 /// are not recorded (audit R2-S2).
 pub fn repo_key_files(root: &Path) -> Vec<PathBuf> {
@@ -381,9 +383,12 @@ pub fn repo_key_files(root: &Path) -> Vec<PathBuf> {
     out.into_iter().collect()
 }
 
-/// The real path of a key file named under `root`: links resolved, and the
-/// result still inside [`KEY_LOCATIONS`] (a distribution key is often a
-/// link to another file of the same directory); `None` otherwise.
+/// The real path of a key file named under `root`.
+///
+/// Links are resolved, and the result must still be inside [`KEY_LOCATIONS`] (a
+/// distribution key is often a link to another file of the same directory);
+/// `None` otherwise.
+///
 pub fn protected_key_file(root: &Path, path: &Path) -> Option<PathBuf> {
     let real = std::fs::canonicalize(path).ok()?;
     let root = std::fs::canonicalize(root).ok()?;
@@ -507,11 +512,14 @@ fn os(s: &str) -> OsString {
 }
 
 /// The macros every run pins on the command line, after rpm read its
-/// macro files (audit R2-M1): signature checking required with nothing
+/// macro files (audit R2-M1).
+///
+/// Signature checking is required with nothing
 /// disabled (`_pkgverify_level`, `_pkgverify_flags`, `_vsflags_verify`,
 /// `_vsflags_query`), and the keystore in the database being opened
 /// (`_keyring rpmdb`, `_keyringpath` under `dbpath`; rpm 4.19 and later,
 /// ignored by older versions).
+///
 pub fn pinned_macros(dbpath: &Path) -> Vec<(&'static str, String)> {
     vec![
         ("_pkgverify_level", "signature".to_owned()),
@@ -564,9 +572,12 @@ pub fn pubkey_query(home: &Path, dbpath: &Path) -> Invocation {
     )
 }
 
-/// The query format of [`installed_query`]: one line per file, led by the
-/// header instance the debug lines of the header check name.
-pub const INSTALLED_QUERY_FORMAT: &str = "[%{DBINSTANCE}\\t%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{ARCH}\\t%{FILEDIGESTALGO}\\t%{FILENAMES}\\t%{FILEDIGESTS}\\n]";
+/// The query format of [`installed_query`] (audit R3-S1).
+///
+/// Per header, one line `H<tab><instance><tab><file count>` (no array, so
+/// header data cannot frame it), then one line per file led by the header
+/// instance the debug lines of the header check name ([`framed_lines`]).
+pub const INSTALLED_QUERY_FORMAT: &str = "H\\t%{DBINSTANCE}\\t%{#FILENAMES}\\n[%{DBINSTANCE}\\t%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{ARCH}\\t%{FILEDIGESTALGO}\\t%{FILENAMES}\\t%{FILEDIGESTS}\\n]";
 
 /// Every installed package of the system database with rpm's header check
 /// on each database read reported (`-vv`, KC-19) and nothing disabled.
@@ -678,7 +689,9 @@ fn message_check(msg: &str) -> HeaderCheck {
 }
 
 /// The header checks rpm reported in its debug output (`-vv`), by header
-/// instance. Only lines of rpm's own shape count ([`read_line`]): `D:  read
+/// instance.
+///
+/// Only lines of rpm's own shape count ([`read_line`]): `D:  read
 /// h#     123 Header V4 RSA/SHA256 Signature, key ID fd431d51: OK`. A line
 /// naming `skipping h#` (a header rpm refused) can only make a header
 /// fail, so it is accepted anywhere.
@@ -736,20 +749,82 @@ impl KeyringView {
     }
 }
 
+/// The value rpm prints for a tag the header does not carry.
+const RPM_NONE: &str = "(none)";
+
+/// The per-file lines of the [`installed_query`] output, each split into
+/// its seven fields, when the output is framed as the query format says
+/// (audit R3-S1). A file name holding a newline and a tab could otherwise
+/// make a complete line that carries another header's instance. So:
+///
+/// - every line is a header line (`H`, instance, file count) or a file
+///   line of seven fields whose path is absolute or `(none)`;
+/// - no instance has two header lines, and every file line's instance has
+///   one;
+/// - each instance has exactly as many file lines as its file count; a
+///   header with no files may have one `(none)` line (rpm prints the
+///   scalars once).
+///
+/// `None` on anything else: the whole result is refused.
+fn framed_lines(output: &str) -> Option<Vec<[&str; 7]>> {
+    let mut declared: HashMap<u64, u64> = HashMap::new();
+    let mut found: HashMap<u64, (u64, u64)> = HashMap::new();
+    let mut lines = Vec::new();
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields.as_slice() {
+            ["H", instance, count] => {
+                let instance = instance.parse::<u64>().ok()?;
+                let count = if *count == RPM_NONE {
+                    0
+                } else {
+                    count.parse::<u64>().ok()?
+                };
+                if declared.insert(instance, count).is_some() {
+                    return None;
+                }
+            }
+            [instance, name, version, arch, algo, path, digest] => {
+                let entry = found.entry(instance.parse::<u64>().ok()?).or_default();
+                if *path == RPM_NONE {
+                    entry.1 = entry.1.saturating_add(1);
+                } else if path.starts_with('/') {
+                    entry.0 = entry.0.saturating_add(1);
+                } else {
+                    return None;
+                }
+                lines.push([*instance, *name, *version, *arch, *algo, *path, *digest]);
+            }
+            _ => return None,
+        }
+    }
+    let framed = found.iter().all(|(instance, &(files, none))| {
+        declared
+            .get(instance)
+            .is_some_and(|&count| files == count && (none == 0 || (none == 1 && count == 0)))
+    }) && declared
+        .iter()
+        .all(|(instance, &count)| count == 0 || found.contains_key(instance));
+    framed.then_some(lines)
+}
+
 /// Installed packages from the output of [`installed_query`] and its debug
-/// lines. A package has a signed origin only when its header check
+/// lines.
+///
+/// A package has a signed origin only when its header check
 /// verified with a key [`KeyringView::signed_by`] accepts. Without any
 /// per-header result in `debug` (KC-19 does not hold), no package does.
+/// Output that is not framed as the query format says ([`framed_lines`])
+/// gives no packages at all.
 pub fn installed_packages(output: &str, debug: &str, keyring: &KeyringView) -> (Vec<InstalledPackage>, bool) {
+    let Some(lines) = framed_lines(output) else {
+        return (Vec::new(), false);
+    };
     let checks = header_checks(debug);
     let kc19_holds = checks.values().any(|c| matches!(c, HeaderCheck::Verified { .. }));
     let mut by_pkg: HashMap<(String, String, String), InstalledPackage> = HashMap::new();
-    for line in output.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [instance, name, version, arch, algo, path, digest] = fields.as_slice() else {
-            continue;
-        };
-        if *name == "gpg-pubkey" {
+    for [instance, name, version, arch, algo, path, digest] in lines {
+        if name == "gpg-pubkey" {
             continue;
         }
         let signed = kc19_holds
@@ -758,24 +833,24 @@ pub fn installed_packages(output: &str, debug: &str, keyring: &KeyringView) -> (
                 .ok()
                 .and_then(|i| checks.get(&i))
                 .is_some_and(|c| matches!(c, HeaderCheck::Verified { key_id } if keyring.signed_by(key_id)));
-        let digest = match *algo {
+        let digest = match algo {
             "8" => Sha256::from_hex(digest).map(FileDigest::Sha256),
             "1" => crate::pkgdb::md5_from_hex(digest).map(FileDigest::Md5),
             _ => None,
         };
-        let key = ((*name).to_owned(), (*version).to_owned(), (*arch).to_owned());
+        let key = (name.to_owned(), version.to_owned(), arch.to_owned());
         let entry = by_pkg.entry(key).or_insert_with(|| InstalledPackage {
             manager: PkgManager::Rpm,
-            name: (*name).to_owned(),
-            version: (*version).to_owned(),
-            arch: (*arch).to_owned(),
+            name: name.to_owned(),
+            version: version.to_owned(),
+            arch: arch.to_owned(),
             signed_origin: signed,
             record_file: None,
             files: Vec::new(),
             scripts: Vec::new(),
         });
         entry.signed_origin &= signed;
-        if digest.is_some() || !path.is_empty() {
+        if path != RPM_NONE {
             entry.files.push((PathBuf::from(path), digest));
         }
     }
@@ -850,10 +925,14 @@ pub struct PrivateKeyring {
 }
 
 /// Builds the private keyring in `dir` (under sd's data directory, in
-/// `security-tools`): the repository key files inside [`KEY_LOCATIONS`]
+/// `security-tools`).
+///
+/// It holds the repository key files inside [`KEY_LOCATIONS`]
 /// and, when the database was not written by a governed process, its
 /// `gpg-pubkey` records, each imported with `rpmkeys --import` into a fresh
-/// database that replaces the previous one. `gov_written` answers `true`
+/// database that replaces the previous one.
+///
+/// `gov_written` answers `true`
 /// when it cannot tell. Also returns the fingerprints of the whole system
 /// keyring (KC-19). Every run goes through `guard`.
 pub fn build_private_keyring(
@@ -956,7 +1035,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Installed rpm packages at the baseline (KC-19): rpm's header check on
-/// each database read, judged with [`installed_packages`]. When any file
+/// each database read, judged with [`installed_packages`].
+///
+/// When any file
 /// of the database was written by a governed process, or the run does not
 /// count ([`RpmGuard::run`]), no package has a signed origin (R2-7, X-12).
 /// Returns the packages and whether KC-19 held.
@@ -984,12 +1065,15 @@ pub fn installed_system(
 }
 
 /// Verifies a downloaded rpm archive for `pkgfile` (design 1.1, TR-11,
-/// R3-5): never while open for writing, never in a manager path, never a
+/// R3-5).
+///
+/// Never while open for writing, never in a manager path, never a
 /// `gov_written` object; the write generation read before hashing
 /// (R2-S6); hashed from the descriptor; `rpmkeys --checksig` against the
 /// private keyring with that descriptor as standard input, through
 /// `guard`; the identity equal before and after; inserted by the
 /// write-generation protocol.
+///
 pub fn verify_rpm_archive(
     guard: &RpmGuard<'_>,
     write_gen: &dyn WriteGenSource,

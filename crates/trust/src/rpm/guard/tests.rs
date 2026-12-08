@@ -20,6 +20,11 @@ fn policy(fx: &Fixture) -> RpmPolicy {
         loader_cache: None,
         loader_preload: None,
         plugin_dirs: Vec::new(),
+        anchor_scope: vec![fx.root.clone()],
+        nsswitch: None,
+        openssl_conf: Vec::new(),
+        openssl_module_dirs: Vec::new(),
+        dlopen_names: Vec::new(),
         owner_uid: fx.uid(),
         require_trusted: false,
     }
@@ -222,4 +227,247 @@ fn closure_reads_needed_libraries_of_elf() {
         .or_else(|_| File::open("/etc/passwd"))
         .unwrap();
     assert!(elf_deps(&text, 10).is_none());
+}
+
+/// Audit R3-S2: a run counts only while the home is still the same empty
+/// directory: a file planted in it, or another directory put in its place,
+/// discards the output.
+#[test]
+fn rpm_home_rechecked_after_run() {
+    use std::os::unix::fs::DirBuilderExt;
+    let fx = Fixture::new();
+    config(&fx);
+    let home = home(&fx);
+    let guard = RpmGuard::with_policy(&fx.store, &fx.table, policy(&fx), &home, None).unwrap();
+    assert!(guard.accept(&child()));
+    std::fs::write(home.join(".rpmmacros"), b"%_pkgverify_level none\n").unwrap();
+    assert!(!guard.accept(&child()));
+    std::fs::remove_file(home.join(".rpmmacros")).unwrap();
+    assert!(guard.accept(&child()));
+    // Another empty 0700 directory in its place (made while the home still
+    // exists, so it has another inode).
+    let other = fx.root.join("rpm-home.other");
+    std::fs::DirBuilder::new().mode(0o700).create(&other).unwrap();
+    std::fs::remove_dir(&home).unwrap();
+    std::fs::rename(&other, &home).unwrap();
+    assert!(is_empty_dir(&home));
+    assert!(!guard.accept(&child()));
+}
+
+/// A policy whose OpenSSL configuration is `etc/pki/tls/openssl.cnf` of
+/// the fixture, with the module directory `usr/lib64/ossl-modules`.
+fn openssl_policy(fx: &Fixture) -> RpmPolicy {
+    let mut p = policy(fx);
+    p.anchor_scope = vec![
+        fx.root.join("etc/pki/tls"),
+        fx.root.join("etc/crypto-policies"),
+        fx.root.join("usr/share/crypto-policies"),
+    ];
+    p.openssl_conf = vec![fx.root.join("etc/pki/tls/openssl.cnf")];
+    p.openssl_module_dirs = vec![fx.root.join("usr/lib64/ossl-modules")];
+    p
+}
+
+/// Audit R3-M1: OpenSSL's configuration is in the snapshot (with its
+/// includes, through the crypto-policies link), and a configuration that
+/// names a module outside the module directory, or includes a file outside
+/// the configuration locations, refuses the guard; so does a governed
+/// write to an included file. Modules in the module directory and every
+/// module the configuration names are closure roots.
+#[test]
+fn openssl_module_outside_module_dir_refuses_guard() {
+    let fx = Fixture::new();
+    config(&fx);
+    let root = fx.root.display().to_string();
+    let backend = format!("{root}/etc/crypto-policies/back-ends/opensslcnf.config");
+    fx.file(
+        "usr/share/crypto-policies/DEFAULT/opensslcnf.txt",
+        b"CipherString = @SECLEVEL=2\n",
+    );
+    std::fs::create_dir_all(fx.root.join("etc/crypto-policies/back-ends")).unwrap();
+    std::os::unix::fs::symlink(
+        fx.root.join("usr/share/crypto-policies/DEFAULT/opensslcnf.txt"),
+        &backend,
+    )
+    .unwrap();
+    std::fs::create_dir_all(fx.root.join("usr/lib64/ossl-modules")).unwrap();
+    fx.file("var/tmp/x.so", b"\x7fELF planted module");
+    let base = format!(
+        "openssl_conf = openssl_init\n.include = {backend}\n[openssl_init]\nproviders = provider_sect\n\
+         [provider_sect]\ndefault = default_sect\nlegacy = legacy_sect\n[legacy_sect]\nmodule = legacy\nactivate = 1\n"
+    );
+    let write = |extra: &str| {
+        std::fs::write(fx.root.join("etc/pki/tls/openssl.cnf"), format!("{base}{extra}")).unwrap();
+    };
+    let make = || RpmGuard::with_policy(&fx.store, &fx.table, openssl_policy(&fx), &home(&fx), None);
+    fx.file("etc/pki/tls/openssl.cnf", b"");
+    write("");
+    let guard = make().unwrap();
+    let snap: Vec<&Path> = guard.snapshot().paths().collect();
+    assert!(snap.iter().any(|p| p.ends_with("etc/pki/tls/openssl.cnf")), "{snap:?}");
+    assert!(
+        snap.iter()
+            .any(|p| p.ends_with("usr/share/crypto-policies/DEFAULT/opensslcnf.txt")),
+        "{snap:?}"
+    );
+    assert!(guard.accept(&child()));
+    // The attack: a provider section naming a planted module.
+    write(&format!("[evil_sect]\nmodule = {root}/var/tmp/x.so\n"));
+    assert!(!guard.accept(&child()));
+    assert!(matches!(make(), Err(RpmUnavailable::Refused { .. })));
+    let refused_by = |extra: String| {
+        write(&extra);
+        make().is_err()
+    };
+    for extra in [
+        format!("[e]\nmodule = {root}/usr/lib64/ossl-modules/../../../var/tmp/x.so\n"),
+        format!("[e]\ndynamic_path = {root}/var/tmp/x.so\n"),
+        format!("[e]\n0.SO_PATH = {root}/var/tmp/x.so\n"),
+        format!("[e]\nDIR_ADD = {root}/var/tmp\n"),
+        format!("[e]\nmod\\\nule = {root}/var/tmp/x.so\n"),
+        "[e]\nmodule = $ENV::HOME/x.so\n".to_owned(),
+        "[e]\nmodule = sub/x.so\n".to_owned(),
+        format!(".include {root}/var/tmp/x.cnf\n"),
+        ".include x.cnf\n".to_owned(),
+    ] {
+        assert!(refused_by(extra.clone()), "{extra}");
+    }
+    // A module the configuration names inside the module directory, and
+    // every shared object there, is a closure root (here not ELF: refused).
+    fx.file("usr/lib64/ossl-modules/pkcs11.so", b"not an ELF object");
+    assert!(refused_by(format!(
+        "[e]\nmodule = {root}/usr/lib64/ossl-modules/pkcs11.so\n"
+    )));
+    assert!(refused_by(String::new()));
+    std::fs::remove_file(fx.root.join("usr/lib64/ossl-modules/pkcs11.so")).unwrap();
+    assert!(!refused_by(format!(
+        "[e]\nmodule = {root}/usr/lib64/ossl-modules/absent.so\n"
+    )));
+    // A governed write to an included file.
+    write("");
+    let obj = fx
+        .table
+        .obj_key(&fx.open("usr/share/crypto-policies/DEFAULT/opensslcnf.txt"))
+        .unwrap();
+    fx.store
+        .record_gov_written(obj, GovWritten { tree_id: 9, at_ms: 1 })
+        .unwrap();
+    assert!(make().is_err());
+}
+
+/// The OpenSSL directives that load files, and the values this check
+/// refuses to resolve.
+#[test]
+fn openssl_directives_parsed_strictly() {
+    use OpensslDirective::{Include, Module, ModuleDir};
+    let text = "# comment module = /x\n.include /etc/crypto-policies/back-ends/opensslcnf.config\n\
+                .include=/etc/pki/tls/openssl.d\n[provider_sect]\nfips = fips_sect\n[fips_sect]\n\
+                MODULE = fips\nactivate = 1\n[engine]\nsec::dynamic_path = /usr/lib64/engines-3/afalg.so\n\
+                1.dir_add = /usr/lib64/engines-3\nmodule-mac = 00:11\n";
+    assert_eq!(
+        openssl_directives(text).unwrap(),
+        vec![
+            Include("/etc/crypto-policies/back-ends/opensslcnf.config".to_owned()),
+            Include("/etc/pki/tls/openssl.d".to_owned()),
+            Module("fips".to_owned()),
+            Module("/usr/lib64/engines-3/afalg.so".to_owned()),
+            ModuleDir("/usr/lib64/engines-3".to_owned()),
+        ]
+    );
+    // A continuation joins the key; a value with a quote, an escape, an
+    // expansion or `..` is not resolved.
+    assert_eq!(
+        openssl_directives("so_\\\npath = /tmp/x.so\n").unwrap(),
+        vec![Module("/tmp/x.so".to_owned())]
+    );
+    for bad in [
+        "module = \"/tmp/x.so\"\n",
+        "module = /a\\#/../x.so\n",
+        "module = ${dir}/x.so\n",
+        "module = /usr/lib64/ossl-modules/../x.so\n",
+        "module = a b\n",
+        ".include /etc/pki/tls/../../tmp\n",
+    ] {
+        assert!(openssl_directives(bad).is_none(), "{bad}");
+    }
+}
+
+/// R3-2: the modules of every service the name service switch names are
+/// closure roots (a fake one, not ELF, refuses the guard), a service name
+/// that would make another module path refuses, and a governed write to
+/// the configuration refuses.
+#[test]
+fn nss_modules_are_closure_roots() {
+    assert_eq!(
+        nss_services("passwd: files sss\nhosts: files [NOTFOUND=return] dns myhostname\n# x: y\nbad line\n")
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec!["dns", "files", "myhostname", "sss"]
+    );
+    assert!(nss_services("passwd: files ../../tmp/x\n").is_none());
+    assert!(nss_services("passwd: files [NOTFOUND=return\n").is_none());
+    let fx = Fixture::new();
+    config(&fx);
+    fx.file(
+        "etc/nsswitch.conf",
+        b"passwd: files sss\ngroup: files [SUCCESS=merge] systemd\n",
+    );
+    std::fs::create_dir_all(fx.root.join("lib64")).unwrap();
+    let mut p = policy(&fx);
+    p.nsswitch = Some(fx.root.join("etc/nsswitch.conf"));
+    p.lib_dirs = vec![fx.root.join("lib64")];
+    let make = |p: &RpmPolicy| RpmGuard::with_policy(&fx.store, &fx.table, p.clone(), &home(&fx), None);
+    let guard = make(&p).unwrap();
+    assert!(guard.snapshot().paths().any(|q| q.ends_with("etc/nsswitch.conf")));
+    fx.file("lib64/libnss_systemd.so.2", b"not an ELF object");
+    assert!(!guard.accept(&child()));
+    assert!(make(&p).is_err());
+    std::fs::remove_file(fx.root.join("lib64/libnss_systemd.so.2")).unwrap();
+    assert!(make(&p).is_ok());
+    std::fs::write(fx.root.join("etc/nsswitch.conf"), b"passwd: files x/../../evil\n").unwrap();
+    assert!(make(&p).is_err());
+    std::fs::write(fx.root.join("etc/nsswitch.conf"), b"passwd: files\n").unwrap();
+    let obj = fx.table.obj_key(&fx.open("etc/nsswitch.conf")).unwrap();
+    fx.store
+        .record_gov_written(obj, GovWritten { tree_id: 9, at_ms: 1 })
+        .unwrap();
+    assert!(make(&p).is_err());
+    // Outside the configuration locations.
+    p.anchor_scope = vec![fx.root.join("etc/ld.so.conf")];
+    fx.store.remove_gov_written(obj).unwrap();
+    assert!(make(&p).is_err());
+}
+
+/// The loader's files must lie in the configuration locations in
+/// trust-anchors, as named and after links are resolved: an `include`
+/// outside them, or a preload list linked out of them, refuses.
+#[test]
+fn loader_files_outside_trust_anchors_refuse() {
+    let fx = Fixture::new();
+    config(&fx);
+    let root = fx.root.display().to_string();
+    let mut p = policy(&fx);
+    p.anchor_scope = vec![
+        fx.root.join("etc/ld.so.conf"),
+        fx.root.join("etc/ld.so.conf.d"),
+        fx.root.join("etc/ld.so.preload"),
+    ];
+    p.loader_conf = Some(fx.root.join("etc/ld.so.conf"));
+    p.loader_preload = Some(fx.root.join("etc/ld.so.preload"));
+    let make = |p: &RpmPolicy| RpmGuard::with_policy(&fx.store, &fx.table, p.clone(), &home(&fx), None);
+    fx.file("etc/ld.so.conf", b"include ld.so.conf.d/*.conf\n");
+    fx.file("etc/ld.so.conf.d/a.conf", b"/opt/a/lib\n");
+    assert!(make(&p).is_ok());
+    fx.file("opt/conf.d/b.conf", b"/opt/b/lib\n");
+    std::fs::write(
+        fx.root.join("etc/ld.so.conf"),
+        format!("include ld.so.conf.d/*.conf\ninclude {root}/opt/conf.d/*.conf\n"),
+    )
+    .unwrap();
+    assert!(make(&p).is_err());
+    fx.file("etc/ld.so.conf", b"include ld.so.conf.d/*.conf\n");
+    fx.file("opt/preload", b"\n");
+    std::os::unix::fs::symlink(fx.root.join("opt/preload"), fx.root.join("etc/ld.so.preload")).unwrap();
+    assert!(make(&p).is_err());
 }

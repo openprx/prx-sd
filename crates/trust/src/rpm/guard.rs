@@ -8,14 +8,17 @@
 //! - the verification macros are pinned on the command line
 //!   ([`super::pinned_macros`]);
 //! - every file of rpm's configuration ([`RPM_CONFIG_PATHS`], in
-//!   `trust-anchors`), the dynamic loader's configuration, and every shared
-//!   object in the library closure of the two binaries and of rpm's plugins
-//!   is owned by root, not writable by group or other, never
-//!   `gov_written`, and (once objects are indexed) trusted
-//!   ([`EnvSnapshot`]);
+//!   `trust-anchors`), the configuration of the dynamic loader, the name
+//!   service switch and OpenSSL ([`ANCHOR_SCOPE`], in `trust-anchors`), and
+//!   every shared object in the library closure is owned by root, not
+//!   writable by group or other, never `gov_written`, and (once objects are
+//!   indexed) trusted ([`EnvSnapshot`]). The closure starts from the two
+//!   binaries and from everything rpm's libraries load with `dlopen`
+//!   ([`Checker::closure`]);
 //! - after the run the same snapshot is taken again and is equal, so both
 //!   binaries kept their identity and nothing in the closure was replaced
-//!   or governed-written meanwhile;
+//!   or governed-written meanwhile, and the home is still the same empty
+//!   directory;
 //! - when a [`ChildGovernance`] is given (B0-L2, wired at the integration
 //!   step), it reports that the child ran ungoverned.
 //!
@@ -47,6 +50,44 @@ pub const LOADER_CONF: &str = "/etc/ld.so.conf";
 pub const LOADER_CACHE: &str = "/etc/ld.so.cache";
 /// Libraries the loader maps into every process.
 pub const LOADER_PRELOAD: &str = "/etc/ld.so.preload";
+/// The name service switch configuration: glibc loads
+/// `libnss_<service>.so.2` for every service it names (B0-L1 R3-2).
+pub const NSSWITCH_CONF: &str = "/etc/nsswitch.conf";
+/// The OpenSSL configuration files libcrypto loads when it initialises:
+/// the default of the RHEL and Fedora builds, and of the Debian family
+/// (B0-L1 audit R3-M1).
+pub const OPENSSL_CONF_FILES: [&str; 2] = ["/etc/pki/tls/openssl.cnf", "/etc/ssl/openssl.cnf"];
+/// Where the loader, name service switch and OpenSSL configuration may
+/// lie, every location in `trust-anchors`.
+///
+/// A file of that configuration the guard reads, and an OpenSSL
+/// `.include`, must be inside these both as named and after links are
+/// resolved. `/etc/authselect` holds the target
+/// of `/etc/nsswitch.conf` where authselect manages it as a link, and
+/// `/usr/share/crypto-policies` the targets of the crypto-policies
+/// back-end links.
+pub const ANCHOR_SCOPE: [&str; 11] = [
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.preload",
+    "/etc/nsswitch.conf",
+    "/etc/authselect",
+    "/etc/pki/tls",
+    "/etc/ssl/openssl.cnf",
+    "/etc/ssl/openssl.cnf.d",
+    "/etc/crypto-policies",
+    "/usr/share/crypto-policies",
+];
+/// Libraries glibc itself loads with `dlopen` (the unwinder, for thread
+/// cancellation and backtraces).
+pub const GLIBC_DLOPEN: [&str; 1] = ["libgcc_s.so.1"];
+/// OpenSSL configuration keys that name code to load: the provider
+/// `module`, the engine `dynamic_path`, and the dynamic engine's `SO_PATH`
+/// control command (compared without case).
+const OPENSSL_MODULE_KEYS: [&str; 3] = ["module", "dynamic_path", "so_path"];
+/// The OpenSSL key that adds a directory the dynamic engine loads from.
+const OPENSSL_DIR_KEY: &str = "dir_add";
 /// Largest shared object parsed for its dependencies.
 const ELF_MAX: u64 = 256 << 20;
 /// Largest number of objects in the library closure.
@@ -91,6 +132,22 @@ pub struct RpmPolicy {
     /// rpm's plugin directories; every shared object in them is a closure
     /// root.
     pub plugin_dirs: Vec<PathBuf>,
+    /// Where the loader, name service switch and OpenSSL configuration may
+    /// lie ([`ANCHOR_SCOPE`]).
+    pub anchor_scope: Vec<PathBuf>,
+    /// The name service switch configuration; the modules of the services
+    /// it names are closure roots.
+    pub nsswitch: Option<PathBuf>,
+    /// The OpenSSL configuration files; each existing one and everything it
+    /// includes is checked, and every module it names must lie in
+    /// `openssl_module_dirs`.
+    pub openssl_conf: Vec<PathBuf>,
+    /// The OpenSSL provider and engine directories; every shared object in
+    /// them is a closure root.
+    pub openssl_module_dirs: Vec<PathBuf>,
+    /// Library names loaded with `dlopen` through the loader's search
+    /// ([`GLIBC_DLOPEN`]); every candidate is a closure root.
+    pub dlopen_names: Vec<String>,
     /// The owner every object must have (root).
     pub owner_uid: u32,
     /// Require every object to be a trusted object of the index. The
@@ -106,6 +163,14 @@ impl RpmPolicy {
             binaries: vec![PathBuf::from(RPM_BINARY), PathBuf::from(RPMKEYS_BINARY)],
             config_roots: RPM_CONFIG_PATHS.iter().map(PathBuf::from).collect(),
             plugin_dirs: lib_dirs.iter().map(|d| d.join("rpm-plugins")).collect(),
+            anchor_scope: ANCHOR_SCOPE.iter().map(PathBuf::from).collect(),
+            nsswitch: Some(PathBuf::from(NSSWITCH_CONF)),
+            openssl_conf: OPENSSL_CONF_FILES.iter().map(PathBuf::from).collect(),
+            openssl_module_dirs: lib_dirs
+                .iter()
+                .flat_map(|d| [d.join("ossl-modules"), d.join("engines-3")])
+                .collect(),
+            dlopen_names: GLIBC_DLOPEN.iter().map(|n| (*n).to_owned()).collect(),
             lib_dirs,
             loader_conf: Some(PathBuf::from(LOADER_CONF)),
             loader_cache: Some(PathBuf::from(LOADER_CACHE)),
@@ -282,10 +347,8 @@ impl Checker<'_> {
         if depth > CONF_DEPTH {
             return Err(refused(conf, "includes nest too deep"));
         }
-        let real = match std::fs::canonicalize(conf) {
-            Ok(real) => real,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => return Err(refused(conf, "cannot be resolved")),
+        let Some(real) = self.anchored(conf)? else {
+            return Ok(());
         };
         let text = String::from_utf8_lossy(&self.read_checked(&real, LOADER_FILE_MAX)?).into_owned();
         let base = real.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -318,10 +381,8 @@ impl Checker<'_> {
     /// The paths the loader cache names, by file name (cached by the
     /// cache's identity).
     fn loader_cache(&mut self, path: &Path) -> Result<Arc<HashMap<String, Vec<PathBuf>>>, RpmUnavailable> {
-        let real = match std::fs::canonicalize(path) {
-            Ok(real) => real,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::default()),
-            Err(_) => return Err(refused(path, "cannot be resolved")),
+        let Some(real) = self.anchored(path)? else {
+            return Ok(Arc::default());
         };
         let (id, file) = self.check_open(&real)?;
         let cached = self
@@ -371,10 +432,9 @@ impl Checker<'_> {
         let Some(preload) = &self.policy.loader_preload else {
             return Ok(out);
         };
-        if std::fs::symlink_metadata(preload).is_err() {
+        let Some(real) = self.anchored(preload)? else {
             return Ok(out);
-        }
-        let real = std::fs::canonicalize(preload).map_err(|_| refused(preload, "cannot be resolved"))?;
+        };
         let text = String::from_utf8_lossy(&self.read_checked(&real, LOADER_FILE_MAX)?).into_owned();
         for token in text.split(|ch: char| ch.is_whitespace() || ch == ':') {
             if token.starts_with('/') {
@@ -386,26 +446,200 @@ impl Checker<'_> {
         Ok(out)
     }
 
-    /// The shared objects in rpm's plugin directories.
-    fn plugin_roots(&self) -> Result<Vec<PathBuf>, RpmUnavailable> {
+    /// The shared objects (`*.so`) in each existing directory of `dirs`,
+    /// each directory checked.
+    fn shared_objects(&self, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, RpmUnavailable> {
         let mut out = Vec::new();
-        for dir in &self.policy.plugin_dirs {
+        for dir in dirs {
             let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };
             self.check_dir(dir)?;
-            let mut plugins: Vec<PathBuf> = entries
+            let mut objects: Vec<PathBuf> = entries
                 .filter_map(Result::ok)
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|e| e == "so"))
                 .collect();
-            plugins.sort();
-            out.extend(plugins);
+            objects.sort();
+            out.extend(objects);
         }
         Ok(out)
     }
 
+    /// Resolves a loader, name service switch or OpenSSL configuration
+    /// path: refused when it names a `..` component or lies outside the
+    /// policy's [`RpmPolicy::anchor_scope`] as named; `None` when it does
+    /// not exist (or is a dangling link, which nothing can read); refused
+    /// when its resolved form lies outside the scope.
+    fn anchored(&self, path: &Path) -> Result<Option<PathBuf>, RpmUnavailable> {
+        let outside = || refused(path, "outside the configuration locations in trust-anchors");
+        if path.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(refused(path, "names a parent directory"));
+        }
+        let scope = &self.policy.anchor_scope;
+        if !within(path, scope) {
+            return Err(outside());
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(refused(path, "cannot be inspected")),
+        }
+        let Ok(real) = std::fs::canonicalize(path) else {
+            return Ok(None);
+        };
+        if !within(&real, scope) {
+            return Err(outside());
+        }
+        Ok(Some(real))
+    }
+
+    /// The modules of the services the name service switch configuration
+    /// names (R3-2): glibc loads `libnss_<service>.so.2` through the
+    /// loader's search, so every candidate is a closure root. A service
+    /// with no candidate is skipped, as glibc skips it.
+    fn nss_roots(
+        &mut self,
+        dirs: &[PathBuf],
+        cache: &HashMap<String, Vec<PathBuf>>,
+    ) -> Result<Vec<PathBuf>, RpmUnavailable> {
+        let mut out = Vec::new();
+        let Some(conf) = &self.policy.nsswitch else {
+            return Ok(out);
+        };
+        let Some(real) = self.anchored(conf)? else {
+            return Ok(out);
+        };
+        let text = String::from_utf8_lossy(&self.read_checked(&real, LOADER_FILE_MAX)?).into_owned();
+        let services =
+            nss_services(&text).ok_or_else(|| refused(&real, "a service name this check does not resolve"))?;
+        for service in services {
+            out.extend(candidates(&format!("libnss_{service}.so.2"), dirs, cache));
+        }
+        Ok(out)
+    }
+
+    /// The OpenSSL modules and configuration (R3-M1): every shared object in
+    /// the provider and engine directories, every configuration file and
+    /// what it includes, and the modules the configuration names.
+    fn openssl_roots(&mut self) -> Result<Vec<PathBuf>, RpmUnavailable> {
+        let mut out = self.shared_objects(&self.policy.openssl_module_dirs)?;
+        for conf in &self.policy.openssl_conf {
+            self.openssl_file(conf, 0, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// One OpenSSL configuration path (a file, or a directory whose `*.cnf`
+    /// and `*.conf` files are read), its includes and the modules it names.
+    fn openssl_file(&mut self, path: &Path, depth: u32, roots: &mut Vec<PathBuf>) -> Result<(), RpmUnavailable> {
+        if depth > CONF_DEPTH {
+            return Err(refused(path, "includes nest too deep"));
+        }
+        let Some(real) = self.anchored(path)? else {
+            return Ok(());
+        };
+        if real.is_dir() {
+            self.check_dir(&real)?;
+            let entries = std::fs::read_dir(&real).map_err(|_| refused(&real, "cannot be listed"))?;
+            let mut names: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name())
+                .filter(|n| Path::new(n).extension().is_some_and(|e| e == "cnf" || e == "conf"))
+                .map(|n| path.join(n))
+                .collect();
+            names.sort();
+            for name in names {
+                self.openssl_file(&name, depth + 1, roots)?;
+            }
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&self.read_checked(&real, LOADER_FILE_MAX)?).into_owned();
+        let directives = openssl_directives(&text)
+            .ok_or_else(|| refused(&real, "an OpenSSL directive this check does not resolve"))?;
+        for directive in directives {
+            match directive {
+                OpensslDirective::Include(target) => {
+                    let target = PathBuf::from(target);
+                    if !target.is_absolute() {
+                        return Err(refused(&real, "a relative OpenSSL include"));
+                    }
+                    self.openssl_file(&target, depth + 1, roots)?;
+                }
+                OpensslDirective::Module(module) => roots.extend(self.openssl_module(&real, &module)?),
+                OpensslDirective::ModuleDir(dir) => {
+                    if !self.in_module_dir(Path::new(&dir)) {
+                        return Err(refused(
+                            &real,
+                            "an OpenSSL module directory outside the module directories",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `path` (absolute) lies in one of the OpenSSL module
+    /// directories, as named and, when it exists, after links are resolved.
+    fn in_module_dir(&self, path: &Path) -> bool {
+        let dirs = &self.policy.openssl_module_dirs;
+        path.is_absolute() && within(path, dirs) && std::fs::canonicalize(path).map_or(true, |real| within(&real, dirs))
+    }
+
+    /// The closure roots of a module the OpenSSL configuration at `conf`
+    /// names: an absolute path must lie in a module directory; a bare name
+    /// resolves in the module directories (with or without `.so`).
+    fn openssl_module(&self, conf: &Path, module: &str) -> Result<Vec<PathBuf>, RpmUnavailable> {
+        let path = Path::new(module);
+        if path.is_absolute() {
+            if !self.in_module_dir(path) {
+                return Err(refused(conf, "an OpenSSL module outside the module directories"));
+            }
+            let exists = std::fs::symlink_metadata(path).is_ok();
+            return Ok(if exists { vec![path.to_path_buf()] } else { Vec::new() });
+        }
+        if module.contains('/') {
+            return Err(refused(conf, "a relative OpenSSL module path"));
+        }
+        Ok(self
+            .policy
+            .openssl_module_dirs
+            .iter()
+            .flat_map(|d| [d.join(module), d.join(format!("{module}.so"))])
+            .filter(|p| std::fs::symlink_metadata(p).is_ok())
+            .collect())
+    }
+
     /// The library closure of `roots`.
+    ///
+    /// The closure follows `PT_INTERP` and `DT_NEEDED`. Code that rpm's
+    /// libraries load with `dlopen` is not named there, so the rule is:
+    /// every `dlopen` site brings the configuration that names what it
+    /// loads into the snapshot (and into `trust-anchors`), and every module
+    /// it can load into the roots. The sites, and how each is covered:
+    ///
+    /// - rpm plugins (`%__plugindir`): every `*.so` in the `rpm-plugins`
+    ///   directories ([`RpmPolicy::plugin_dirs`]); the macro files are rpm's
+    ///   configuration ([`RPM_CONFIG_PATHS`]).
+    /// - The loader's preload list (`/etc/ld.so.preload`), its
+    ///   configuration and cache ([`LOADER_CONF`], [`LOADER_CACHE`],
+    ///   [`LOADER_PRELOAD`]), which decide where every name resolves.
+    /// - NSS (R3-2): `libnss_<service>.so.2` for every service
+    ///   `/etc/nsswitch.conf` names ([`Checker::nss_roots`]).
+    /// - OpenSSL providers and engines (R3-M1): every `*.so` in the
+    ///   `ossl-modules` and `engines-3` directories, `openssl.cnf` and its
+    ///   includes, and every module the configuration names, which must lie
+    ///   in those directories ([`Checker::openssl_roots`]).
+    /// - glibc's unwinder (`libgcc_s.so.1`, [`GLIBC_DLOPEN`]).
+    /// - gconv modules: not loaded, because every run has `LC_ALL=C`
+    ///   ([`super::RPM_ENV`]). A run with another charset must add
+    ///   `gconv-modules` and its directory here first.
+    ///
+    /// What a module loaded this way loads in turn from configuration of
+    /// its own (such as a PKCS #11 provider through p11-kit) is not
+    /// followed; such a module is not configured on the matrix images, and
+    /// the B0-L2 `ChildGovernance` answer is the gate for it (R3-M2).
     fn closure(
         &mut self,
         roots: Vec<PathBuf>,
@@ -443,6 +677,19 @@ impl Checker<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether `path` lies at or below one of `scope`, compared with each scope
+/// entry as given and with its parent directories resolved (never its last
+/// component, so a link planted at a scope entry does not widen the scope).
+fn within(path: &Path, scope: &[PathBuf]) -> bool {
+    scope.iter().any(|s| {
+        path.starts_with(s)
+            || s.parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok())
+                .zip(s.file_name())
+                .is_some_and(|(parent, name)| path.starts_with(parent.join(name)))
+    })
 }
 
 /// The files matching an `include` pattern: a path whose last component
@@ -524,6 +771,129 @@ fn cache_paths(bytes: &[u8]) -> HashMap<String, Vec<PathBuf>> {
     out
 }
 
+/// The services a name service switch configuration names, from every
+/// `database: service [ACTION] ...` line; `None` when a service name holds
+/// anything but letters, digits, `_` and `-` (glibc would build a module
+/// path from it).
+fn nss_services(text: &str) -> Option<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or_default();
+        let Some((_, sources)) = line.split_once(':') else {
+            continue;
+        };
+        let mut depth = 0u32;
+        let mut word = String::new();
+        for ch in sources.chars().chain(std::iter::once(' ')) {
+            match ch {
+                '[' => depth = depth.saturating_add(1),
+                ']' => depth = depth.saturating_sub(1),
+                _ if depth > 0 => {}
+                c if c.is_whitespace() => {
+                    if !word.is_empty() {
+                        out.insert(std::mem::take(&mut word));
+                    }
+                }
+                c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => word.push(c),
+                _ => return None,
+            }
+        }
+        if depth > 0 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// An OpenSSL configuration directive that loads a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpensslDirective {
+    /// `.include` of a file or directory.
+    Include(String),
+    /// A module to load ([`OPENSSL_MODULE_KEYS`]).
+    Module(String),
+    /// A directory the dynamic engine loads from ([`OPENSSL_DIR_KEY`]).
+    ModuleDir(String),
+}
+
+/// The logical lines of an OpenSSL configuration text: a line that ends
+/// in an odd number of backslashes continues on the next.
+fn joined_lines(text: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut joined = String::new();
+    for raw in text.lines() {
+        let trailing = raw.len() - raw.trim_end_matches('\\').len();
+        if let Some(head) = raw.strip_suffix('\\')
+            && trailing % 2 == 1
+        {
+            joined.push_str(head);
+            continue;
+        }
+        joined.push_str(raw);
+        logical.push(std::mem::take(&mut joined));
+    }
+    logical.push(joined);
+    logical
+}
+
+/// `value`, trimmed, when it is a plain path: letters, digits and
+/// `/._-+@` only, and no `..` component.
+fn plain_path(value: &str) -> Option<String> {
+    let value = value.trim();
+    let ok = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@'))
+        && !Path::new(value)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir);
+    ok.then(|| value.to_owned())
+}
+
+/// The directives of an OpenSSL configuration text that load files.
+/// Lines ending in a backslash are joined first, as OpenSSL joins them, so
+/// a key cannot be split across lines. A key is matched without case, after
+/// any `section::` prefix and, as the engine code does, after a leading
+/// `<n>.`. `None` when such a directive's value is not a plain path (a
+/// quote, an escape, a `$` expansion, whitespace or a `..` component), which
+/// this check cannot resolve.
+fn openssl_directives(text: &str) -> Option<Vec<OpensslDirective>> {
+    let logical = joined_lines(text);
+    let mut out = Vec::new();
+    for line in &logical {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix(".include")
+            && rest.starts_with(|c: char| c.is_whitespace() || c == '=')
+        {
+            let value = line.get(".include".len()..).unwrap_or_default().trim_start();
+            let value = value.strip_prefix('=').unwrap_or(value);
+            out.push(OpensslDirective::Include(plain_path(value)?));
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().replace('\\', "").to_ascii_lowercase();
+        let key = key.rsplit("::").next().unwrap_or_default();
+        let forms = [
+            Some(key),
+            key.split_once('.').map(|(_, k)| k),
+            key.rsplit_once('.').map(|(_, k)| k),
+        ];
+        let names = |wanted: &str| forms.iter().flatten().any(|k| *k == wanted);
+        if OPENSSL_MODULE_KEYS.iter().any(|k| names(k)) {
+            out.push(OpensslDirective::Module(plain_path(value)?));
+        } else if names(OPENSSL_DIR_KEY) {
+            out.push(OpensslDirective::ModuleDir(plain_path(value)?));
+        }
+    }
+    Some(out)
+}
+
 /// The interpreter, needed libraries and run paths of an ELF object.
 fn elf_deps(file: &File, len: u64) -> Option<ElfDeps> {
     if len > ELF_MAX {
@@ -587,7 +957,12 @@ fn take_snapshot(
     };
     let mut closure_roots = policy.binaries.clone();
     closure_roots.extend(c.preload_roots(&dirs, &cache)?);
-    closure_roots.extend(c.plugin_roots()?);
+    closure_roots.extend(c.shared_objects(&policy.plugin_dirs)?);
+    closure_roots.extend(c.nss_roots(&dirs, &cache)?);
+    closure_roots.extend(c.openssl_roots()?);
+    for name in &policy.dlopen_names {
+        closure_roots.extend(candidates(name, &dirs, &cache));
+    }
     c.closure(closure_roots, &dirs, &cache)?;
     Ok(EnvSnapshot(c.out))
 }
@@ -597,13 +972,30 @@ fn is_empty_dir(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 }
 
+/// The identity (device, inode) of sd's rpm home, when it is a directory
+/// (not a link) owned by the effective uid that no one else can use.
+#[cfg(unix)]
+fn home_identity(dir: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    let euid = rustix::process::geteuid().as_raw();
+    (meta.is_dir() && meta.uid() == euid && meta.mode() & 0o077 == 0).then(|| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+const fn home_identity(_dir: &Path) -> Option<(u64, u64)> {
+    None
+}
+
 /// Makes `dir` sd's rpm home: removed if present (a link is removed, never
 /// followed) and created again empty, mode 0700, owned by the effective
-/// uid. rpm then reads no `~/.rpmmacros`, `~/.rpmrc`, `~/.popt` or
+/// uid.
+///
+/// rpm then reads no `~/.rpmmacros`, `~/.rpmrc`, `~/.popt` or
 /// `$XDG_CONFIG_HOME/rpm/macros`.
 #[cfg(unix)]
 pub fn prepare_home(dir: &Path) -> Result<(), RpmUnavailable> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::DirBuilderExt;
     let refuse = || RpmUnavailable::Home(dir.to_path_buf());
     match std::fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(dir).map_err(|_| refuse())?,
@@ -615,9 +1007,7 @@ pub fn prepare_home(dir: &Path) -> Result<(), RpmUnavailable> {
         .mode(0o700)
         .create(dir)
         .map_err(|_| refuse())?;
-    let meta = std::fs::symlink_metadata(dir).map_err(|_| refuse())?;
-    let euid = rustix::process::geteuid().as_raw();
-    if !meta.is_dir() || meta.uid() != euid || meta.mode() & 0o077 != 0 || !is_empty_dir(dir) {
+    if home_identity(dir).is_none() || !is_empty_dir(dir) {
         return Err(refuse());
     }
     Ok(())
@@ -636,6 +1026,8 @@ pub struct RpmGuard<'a> {
     table: &'a FsTable,
     policy: RpmPolicy,
     home: PathBuf,
+    /// The home's (device, inode) when it was made.
+    home_id: (u64, u64),
     snapshot: EnvSnapshot,
     caches: Mutex<Caches>,
     governance: Option<Arc<dyn ChildGovernance>>,
@@ -676,6 +1068,7 @@ impl<'a> RpmGuard<'a> {
         governance: Option<Arc<dyn ChildGovernance>>,
     ) -> Result<Self, RpmUnavailable> {
         prepare_home(home)?;
+        let home_id = home_identity(home).ok_or_else(|| RpmUnavailable::Home(home.to_path_buf()))?;
         let caches = Mutex::new(Caches::default());
         let snapshot = take_snapshot(store, table, &policy, &caches)?;
         Ok(Self {
@@ -683,6 +1076,7 @@ impl<'a> RpmGuard<'a> {
             table,
             policy,
             home: home.to_path_buf(),
+            home_id,
             snapshot,
             caches,
             governance,
@@ -755,11 +1149,15 @@ impl<'a> RpmGuard<'a> {
         ))
     }
 
-    /// Whether a finished run counts: the snapshot taken now equals the
-    /// first (both binaries kept their identity, nothing in the
-    /// configuration or the closure was replaced, added or governed-written)
-    /// and, with a [`ChildGovernance`], the child ran ungoverned.
+    /// Whether a finished run counts: the home is still the same empty
+    /// directory (audit R3-S2), the snapshot taken now equals the first
+    /// (both binaries kept their identity, nothing in the configuration or
+    /// the closure was replaced, added or governed-written) and, with a
+    /// [`ChildGovernance`], the child ran ungoverned.
     pub fn accept(&self, child: &ChildRun) -> bool {
+        if home_identity(&self.home) != Some(self.home_id) || !is_empty_dir(&self.home) {
+            return false;
+        }
         let Ok(now) = take_snapshot(self.store, self.table, &self.policy, &self.caches) else {
             return false;
         };

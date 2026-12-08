@@ -1,6 +1,6 @@
 # Compiled floor of the trust-anchors set (B0 design 1.6, A6 semantics).
 format = "prx-sd-object-set/2"
-version = 2026120804
+version = 2026120805
 id = "trust-anchors"
 os = ["linux"]
 access = "write"
@@ -19,7 +19,13 @@ paths = ["/var/lib/dpkg/**", "/var/lib/rpm/**", "/usr/lib/sysimage/rpm/**", "/va
          # what sd's rpm runs read: rpm's macro, rc, platform and popt files,
          # and the repository key locations (B0-L1 audit R2-M1, R2-S2)
          "/etc/rpm/**", "/usr/lib/rpm/**", "/etc/rpmrc", "/etc/popt", "/etc/popt.d/**",
-         "/usr/share/distribution-gpg-keys/**"]
+         "/usr/share/distribution-gpg-keys/**",
+         # what the dynamic loader, the name service switch and OpenSSL read
+         # in sd's rpm runs (B0-L1 round 3: R3-2 Lead decision, audit R3-M1)
+         "/etc/ld.so.conf", "/etc/ld.so.conf.d/**", "/etc/ld.so.cache", "/etc/ld.so.preload",
+         "/etc/nsswitch.conf", "/etc/authselect/**",
+         "/etc/pki/tls/**", "/etc/ssl/openssl.cnf", "/etc/ssl/openssl.cnf.d/**",
+         "/etc/crypto-policies/**", "/usr/share/crypto-policies/**"]
 # The repository-metadata part of the set: refused for governed writers in
 # tier 1, recorded as gov_written in tier 2 (design 3.5).
 repository-metadata = ["/var/lib/apt/lists/**", "/var/lib/pacman/sync/**", "/var/cache/dnf/*/repodata/**",
