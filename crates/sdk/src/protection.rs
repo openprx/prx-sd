@@ -135,7 +135,7 @@ const fn reason_code(reason: TrustReason) -> &'static str {
     }
 }
 
-fn time_of(ms: i64) -> Option<DateTime<Utc>> {
+const fn time_of(ms: i64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis(ms)
 }
 
@@ -254,7 +254,7 @@ fn open_store(data_dir: &Path) -> Result<Option<(TrustStore, PathBuf)>, SdkError
         .map_err(|e| store_error(&e, &dir))
 }
 
-fn view_of(e: Explanation) -> TrustExplanation {
+fn view_of(e: &Explanation) -> TrustExplanation {
     let p: Option<&Provenance> = e.provenance.as_ref();
     TrustExplanation {
         class: e.class.into(),
@@ -306,7 +306,7 @@ impl Sdk {
             // set loader arrives with the update kind (P007), so none is
             // active here and `signed-allowlist` reads as `untrusted`.
             match explain::explain(&store, &sets, ActiveAllowlist::default(), &path, caller_uid()) {
-                Ok(e) => Ok(view_of(e)),
+                Ok(e) => Ok(view_of(&e)),
                 Err(prx_sd_trust::index::IndexError::Io(e)) => {
                     Err(SdkError::io("open", e, Operation::ReadFile, Some(&path)))
                 }

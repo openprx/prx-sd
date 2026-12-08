@@ -355,7 +355,7 @@ const fn rank(rule: RefuseRule) -> u8 {
     }
 }
 
-fn stronger(current: Option<RefuseRule>, candidate: RefuseRule) -> Option<RefuseRule> {
+const fn stronger(current: Option<RefuseRule>, candidate: RefuseRule) -> Option<RefuseRule> {
     match current {
         Some(c) if rank(c) <= rank(candidate) => Some(c),
         _ => Some(candidate),

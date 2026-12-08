@@ -127,9 +127,11 @@ impl<'de, const N: usize> Deserialize<'de> for BoundedStr<N> {
     }
 }
 
-/// A sanitised path of at most `N` bytes (design 1.3 `first_path`): control
-/// characters and backslashes are escaped (`\xNN`, `\\`), bytes that are not
+/// A sanitised path of at most `N` bytes (design 1.3 `first_path`).
+///
+/// Control characters and backslashes are escaped (`\xNN`, `\\`), bytes that are not
 /// UTF-8 are escaped, and the result is truncated on a character boundary.
+///
 /// The stored text is for display and audit; it is never opened.
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct BoundedPath<const N: usize>(String);

@@ -435,11 +435,15 @@ impl<'a> TrustIndex<'a> {
 }
 
 /// Inserts the trusted record `p` of `id` by the write-generation protocol
-/// of TR-7 (revision 6.1, G1): `gen_before` was read through `file` before
+/// of TR-7 (revision 6.1, G1).
+///
+/// `gen_before` was read through `file` before
 /// the content was hashed and is stored with the record; after the insert
 /// the generation is read again, and when it moved, or a writer has the
 /// object open, the record is rewritten `untrusted` (`Modified`) and the
-/// write-generation reservation released. Returns whether the trust stands.
+/// write-generation reservation released.
+///
+/// Returns whether the trust stands.
 pub fn insert_by_generation(
     store: &TrustStore,
     source: &dyn WriteGenSource,

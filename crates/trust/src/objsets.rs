@@ -715,9 +715,11 @@ impl ObjectSets {
     }
 }
 
-/// Reads the root-owned local extension directory (S4): only files that are
-/// owned by root and not writable by group or other, in a directory that is
+/// Reads the root-owned local extension directory (S4).
+///
+/// Only files that are owned by root and not writable by group or other, in a directory that is
 /// the same, are read; any other file is skipped and named in the result.
+///
 pub fn read_local_dir(dir: &Path) -> (Vec<(SetId, SetFile)>, Vec<String>) {
     let mut accepted = Vec::new();
     let mut skipped = Vec::new();
@@ -756,7 +758,7 @@ fn root_owned_not_writable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn root_owned_not_writable(_path: &Path) -> bool {
+const fn root_owned_not_writable(_path: &Path) -> bool {
     false
 }
 

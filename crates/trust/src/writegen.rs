@@ -60,7 +60,9 @@ pub fn none() -> Arc<dyn WriteGenSource> {
 
 /// Whether a stored entry's generation still holds for the object's current
 /// generation: an entry recorded with a generation is valid only while the
-/// current one is equal. An entry recorded without one (indexed while no
+/// current one is equal.
+///
+/// An entry recorded without one (indexed while no
 /// kernel program kept generations), or a lookup without a current one, is
 /// judged by its identity alone; the kernel map entry the service loads for
 /// it carries the generation of that load.
@@ -71,7 +73,9 @@ pub const fn entry_holds(entry: Option<u64>, current: Option<u64>) -> bool {
     }
 }
 
-/// The generation of an object read for a trust decision. B0-L2 answers
+/// The generation of an object read for a trust decision.
+///
+/// B0-L2 answers
 /// with an error when its generation table is full and the object has no
 /// entry (the floor case); that error, like any other, means "do not
 /// trust", so it maps to `None` here and the caller refuses or untrusts.

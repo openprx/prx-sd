@@ -68,10 +68,12 @@ pub fn device_name(sys: &Path, major: u64, minor: u64) -> String {
     }
 }
 
-/// The backing block devices of a filesystem whose files report `st_dev`:
-/// `st_dev` itself when it is a block device number (major other than 0),
+/// The backing block devices of a filesystem whose files report `st_dev`.
+///
+/// They are `st_dev` itself when it is a block device number (major other than 0),
 /// else, for btrfs (anonymous device numbers), the devices listed under
 /// `fs/btrfs/<uuid>/devices`.
+///
 pub fn backing_devices(sys: &Path, st_dev: u64, uuid: &[u8; 16]) -> Vec<(u64, u64)> {
     let (major, minor) = major_minor(st_dev);
     if major != 0 {
@@ -126,7 +128,7 @@ pub fn identity_under(sys: &Path, st_dev: u64, uuid: &[u8; 16]) -> Option<[u8; 3
 mod tests {
     use super::*;
 
-    fn mkdev(major: u64, minor: u64) -> u64 {
+    const fn mkdev(major: u64, minor: u64) -> u64 {
         ((major & 0xffff_f000) << 32) | ((major & 0x0fff) << 8) | ((minor & 0xffff_ff00) << 12) | (minor & 0xff)
     }
 

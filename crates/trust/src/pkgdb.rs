@@ -315,7 +315,9 @@ fn trusted_yes_prefixes(etc_apt: &Path) -> Vec<String> {
 }
 
 /// Loads the signed apt indices under `root` (`var/lib/apt/lists`, with
-/// the configuration in `etc/apt`). `gov_written` names files a governed
+/// the configuration in `etc/apt`).
+///
+/// `gov_written` names files a governed
 /// process wrote; the caller answers `true` when it cannot tell (audit M5).
 /// Nothing is loaded when apt accepts insecure repositories, and the lists
 /// of `trusted=yes` sources are skipped (audit S4).
@@ -751,11 +753,15 @@ fn record_state(store: &TrustStore, table: &FsTable, record: &Path) -> Result<Op
     Ok(Some(id.ctime_ns))
 }
 
-/// Indexes `packages`: each owned regular file gets a `pkg` record and a
-/// provenance record, `package-verified` only when the package has a signed
+/// Indexes `packages`.
+///
+/// Each owned regular file gets a `pkg` record and a provenance record,
+/// `package-verified` only when the package has a signed
 /// origin, its record file and the file were never written by a governed
 /// process, the file is owned by `owner_uid` and not writable by group or
-/// other, and its content matches the database digest. Files are opened
+/// other, and its content matches the database digest.
+///
+/// Files are opened
 /// without following links; owner, mode and identity come from the
 /// descriptor, and the identity must be equal before and after hashing.
 /// Afterwards the `pkg` rows of packages of these managers that are no
@@ -1050,11 +1056,13 @@ pub const MANAGER_PATHS: [&str; 10] = [
     "/lib/apk/db",
 ];
 
-/// Verifies a downloaded archive (R3-5): hashed from the open descriptor,
-/// identity equal before and after, never while open for writing, never a
-/// `gov_written` object; a SHA-256 found in a signed apt index adds it to
-/// `pkgfile` by the write-generation protocol ([`archive_precheck`],
-/// [`insert_archive`]).
+/// Verifies a downloaded archive (R3-5).
+///
+/// It is hashed from the open descriptor, with the identity equal before and
+/// after, never while open for writing, never a `gov_written` object; a SHA-256
+/// found in a signed apt index adds it to `pkgfile` by the write-generation
+/// protocol ([`archive_precheck`], [`insert_archive`]).
+///
 pub fn verify_archive(
     store: &TrustStore,
     table: &FsTable,

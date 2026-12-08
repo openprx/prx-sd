@@ -5,7 +5,9 @@ use std::path::Path;
 
 /// Opens `path` read-only without following a symbolic link at the last
 /// component and without blocking on a FIFO or device:
-/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`. Callers take type, owner, mode
+/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
+///
+/// Callers take type, owner, mode
 /// and size from the returned descriptor, never from the path.
 #[cfg(unix)]
 pub fn open_nofollow(path: &Path) -> std::io::Result<File> {

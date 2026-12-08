@@ -29,7 +29,9 @@ pub const MAX_MAP_SIZE: usize = 1 << 36;
 /// layout change of an existing table; adding a table does not change it.
 pub const STORE_SCHEMA: u32 = 1;
 /// The named tables of this layout with their per-table layout versions,
-/// recorded in `meta` under `layout/<name>`. A later layout (the macOS
+/// recorded in `meta` under `layout/<name>`.
+///
+/// A later layout (the macOS
 /// design, 15.3) appends tables here: [`TrustStore::open`] creates the
 /// missing ones and leaves tables it does not know untouched, so no existing
 /// table is migrated.

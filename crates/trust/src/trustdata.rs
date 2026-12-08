@@ -153,7 +153,7 @@ pub fn validate_trust_tree(files: &BTreeMap<String, Vec<u8>>) -> Result<TrustTre
         let (dir, name) = path
             .split_once('/')
             .ok_or_else(|| TrustDataError::UnknownFile(path.clone()))?;
-        if name.contains('/') || !name.ends_with(".toml") {
+        if name.contains('/') || !std::path::Path::new(name).extension().is_some_and(|e| e == "toml") {
             return Err(TrustDataError::UnknownFile(path.clone()));
         }
         match dir {

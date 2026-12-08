@@ -187,7 +187,9 @@ fn code_extension(path: &Path) -> bool {
 
 /// The scanner: it scans the content of the open descriptor it is given
 /// (from offset 0), never the file by its path, so the identity recorded is
-/// that of the bytes scanned (audit M8). The path is for display only.
+/// that of the bytes scanned (audit M8).
+///
+/// The path is for display only.
 pub type Scanner<'a> = &'a dyn Fn(&File, &Path) -> ScanOutcome;
 
 /// Runs the baseline: packages first, then the application locations.

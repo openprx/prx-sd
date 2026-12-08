@@ -104,7 +104,9 @@ pub enum Signer {
     },
 }
 
-/// Trust classes (design 1.1). The discriminants are the kernel's `TC_*`
+/// Trust classes (design 1.1).
+///
+/// The discriminants are the kernel's `TC_*`
 /// numbers of B0-L2 `taint.h` ([`TrustClass::kernel_code`]); the stored
 /// encoding is the variant order below, which only ever grows at the end.
 #[non_exhaustive]

@@ -122,7 +122,7 @@ impl RuleMValues {
 
 /// The values in force: the shipped ones while the relaxing data is in
 /// force, else the compiled ones.
-pub fn effective_rule_m(shipped: Option<RuleM>, relaxing_in_force: bool) -> RuleM {
+pub const fn effective_rule_m(shipped: Option<RuleM>, relaxing_in_force: bool) -> RuleM {
     match shipped {
         Some(values) if relaxing_in_force => values,
         _ => COMPILED_RULE_M,
