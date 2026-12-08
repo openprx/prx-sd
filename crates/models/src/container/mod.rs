@@ -321,7 +321,9 @@ fn same_kind(facts: &ModelFacts, found: ContainerKind) -> Result<(), Limit> {
 }
 
 /// Hands the members of the archive in `src` that other engines analyse to
-/// `sink`. The layout is read again from the bytes (the central directory
+/// `sink`.
+///
+/// The layout is read again from the bytes (the central directory
 /// for a zip, never the first local header, R-4) and must agree with
 /// `facts`. A member over its cap or a refused directory makes the run end
 /// with that limit after every other child is out.

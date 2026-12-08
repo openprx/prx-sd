@@ -102,8 +102,8 @@ fn scale_bits(block: &[u8], scale: Scale, big_endian: bool) -> Option<u32> {
 /// Whether the scale is plus or minus zero.
 const fn is_zero(scale: Scale, bits: u32) -> bool {
     match scale {
-        Scale::F16(_) => bits & 0x7FFF == 0,
-        Scale::F32(_) => bits & 0x7FFF_FFFF == 0,
+        Scale::F16(_) => bits.trailing_zeros() >= 15,
+        Scale::F32(_) => bits.trailing_zeros() >= 31,
     }
 }
 

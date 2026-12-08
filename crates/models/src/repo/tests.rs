@@ -296,11 +296,12 @@ fn yaml_without_target_token_is_complete_without_findings() {
 
 #[test]
 fn yaml_anchor_bomb_bounded() {
+    use std::fmt::Write as _;
     let mut y = String::from("_target_: torch.nn.Linear\na0: &a0 [x, x, x, x, x, x, x, x, x]\n");
     for i in 1..60 {
         let prev = i - 1;
         let items = vec![format!("*a{prev}"); 9].join(", ");
-        y.push_str(&format!("a{i}: &a{i} [{items}]\n"));
+        let _ = writeln!(y, "a{i}: &a{i} [{items}]");
     }
     let b = budget();
     let src = SliceSource::new(y.into_bytes(), "bomb.yaml");
@@ -317,7 +318,11 @@ fn yaml_anchor_bomb_bounded() {
 
 #[test]
 fn yaml_step_and_depth_caps_make_it_incomplete() {
-    let lines: String = (0..50).map(|i| format!("k{i}: v\n")).collect();
+    use std::fmt::Write as _;
+    let lines = (0..50).fold(String::new(), |mut acc, i| {
+        let _ = writeln!(acc, "k{i}: v");
+        acc
+    });
     let y = format!("_target_: torch.nn.Linear\n{lines}");
     let b = budget_with(StepCaps::DEFAULT.with_steps(StepKind::YamlNodes, 10));
     let src = SliceSource::new(y.into_bytes(), "c.yaml");

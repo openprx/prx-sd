@@ -38,7 +38,7 @@ const VIEW_CAP: u64 = 64 * MIB;
 /// Operator domains that need no native library.
 const STANDARD_DOMAINS: [&str; 4] = ["", "ai.onnx", "ai.onnx.ml", "ai.onnx.preview.training"];
 /// Contrib operators ONNX Runtime's optimiser emits in public exports
-/// (ModelAudit low-noise list): exempt from PM-ONNX-003.
+/// (`ModelAudit` low-noise list): exempt from PM-ONNX-003.
 const COMMON_CONTRIB: [(&str, &str); 2] = [
     ("com.microsoft", "FastGelu"),
     ("com.microsoft", "SkipLayerNormalization"),

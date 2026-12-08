@@ -196,7 +196,7 @@ impl<'p> Value<'p> {
             return None;
         };
         let items = seq.items()?;
-        items.chunks_exact(2).find_map(|pair| match pair {
+        items.as_chunks::<2>().0.iter().find_map(|pair| match pair {
             [k, v] if k.text_blob().is_some_and(|b| b.as_bytes() == key.as_bytes()) => Some(v),
             _ => None,
         })

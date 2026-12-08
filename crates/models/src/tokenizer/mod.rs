@@ -64,6 +64,8 @@ enum Kind {
     GenerationConfig,
 }
 
+// `lower` is already ASCII-lower-cased; `Path::extension` would treat a bare `.jinja` as having no extension.
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
 fn kind_of(name: &str) -> Option<Kind> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
@@ -173,7 +175,7 @@ impl Run<'_> {
                     file: self.name.clone(),
                 }
             };
-            let facts = self.template(bytes, source, None);
+            let facts = self.template(bytes, &source, None);
             self.facts.detail = FormatFacts::Template(facts);
             return Ok(());
         }
@@ -205,7 +207,7 @@ impl Run<'_> {
     }
 
     /// Analyses one template and merges its findings and facts.
-    fn template(&mut self, text: &[u8], source: TemplateSource, label: Option<&str>) -> TemplateFacts {
+    fn template(&mut self, text: &[u8], source: &TemplateSource, label: Option<&str>) -> TemplateFacts {
         let a = analyse_template(text, source, self.budget);
         for f in a.findings {
             self.sink.findings.push(match label {
@@ -233,7 +235,7 @@ impl Run<'_> {
                     TemplateKind::Json => TemplateSource::ChatTemplateJson,
                     TemplateKind::Config => TemplateSource::TokenizerConfig { name: None },
                 };
-                let _ = self.template(text.as_bytes(), source, None);
+                let _ = self.template(text.as_bytes(), &source, None);
             }
             Some(Value::Array(list)) => {
                 for item in list {
@@ -246,7 +248,7 @@ impl Run<'_> {
                     let source = TemplateSource::TokenizerConfig {
                         name: Some(name.to_owned()),
                     };
-                    let _ = self.template(text.as_bytes(), source, Some(name));
+                    let _ = self.template(text.as_bytes(), &source, Some(name));
                 }
             }
             _ => {}
@@ -451,7 +453,7 @@ fn strip_regex_syntax(pattern: &str) -> String {
 }
 
 /// Whether a `Replace` touches letters, not only white space and the
-/// SentencePiece meta-space.
+/// `SentencePiece` meta-space.
 fn rewrites_letters(pattern: &str, content: &str, regex: bool) -> bool {
     let pattern = if regex {
         strip_regex_syntax(pattern)

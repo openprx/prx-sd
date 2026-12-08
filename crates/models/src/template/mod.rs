@@ -199,7 +199,7 @@ fn blank_generation_tags(text: &str) -> String {
 }
 
 /// Analyses one chat template.
-pub fn analyse_template(text: &[u8], source: TemplateSource, b: &Budget) -> Analysis<TemplateFacts> {
+pub fn analyse_template(text: &[u8], source: &TemplateSource, b: &Budget) -> Analysis<TemplateFacts> {
     let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
     let sha256: [u8; 32] = Sha256::digest(text).into();
     let known = KnownTemplates::compiled().ok().and_then(|k| k.find(text));
@@ -220,16 +220,13 @@ pub fn analyse_template(text: &[u8], source: TemplateSource, b: &Budget) -> Anal
     }
     let mut run = Run {
         budget: b,
-        key: source_key(&source),
+        key: source_key(source),
         sink: Sink::default(),
         limits: BTreeSet::new(),
         categories: BTreeMap::new(),
         ssti_seen: BTreeSet::new(),
     };
-    let incomplete = match run.go(text, known, &mut facts) {
-        Ok(()) => None,
-        Err(l) => Some(l),
-    };
+    let incomplete = run.go(text, known, &mut facts).err();
     Analysis {
         facts,
         findings: run.sink.findings,
@@ -631,6 +628,8 @@ fn token_pieces(tokens: &Tokens) -> Vec<Piece> {
 }
 
 /// The default template's name for pairing (`None`) or a named template's.
+// The outer `None` is "no pairing name"; the inner `None` is the default template.
+#[allow(clippy::option_option)]
 fn pairing_name(source: &TemplateSource) -> Option<Option<String>> {
     match source {
         TemplateSource::GgufKv { key } => {

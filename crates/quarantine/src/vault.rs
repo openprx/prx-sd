@@ -98,7 +98,9 @@ impl CryptoSection {
 }
 
 /// The crypto-v1 parameters a format-3 record carries while its migration
-/// is incomplete (P010 C0 design 4.4, 4.5 invariant I2): the legacy `.enc`
+/// is incomplete.
+///
+/// (P010 C0 design 4.4, 4.5 invariant I2): the legacy `.enc`
 /// still exists and this nonce decrypts it. Not bound to the ciphertext.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigratedFrom {

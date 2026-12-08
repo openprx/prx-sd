@@ -82,10 +82,14 @@ fn write_v1_entry(v: &Quarantine, data: &[u8], format: u32) -> QuarantineId {
         "nonce": nonce,
     });
     if format == 2 {
-        record["format_version"] = serde_json::json!(2);
-        record["source"] = serde_json::json!({
-            "uid": 1000, "gid": 1000, "mode": 0o640, "mtime": "2026-11-30T10:20:00Z"
-        });
+        put(&mut record, "format_version", serde_json::json!(2));
+        put(
+            &mut record,
+            "source",
+            serde_json::json!({
+                "uid": 1000, "gid": 1000, "mode": 0o640, "mtime": "2026-11-30T10:20:00Z"
+            }),
+        );
     }
     let json = serde_json::to_vec_pretty(&record).unwrap();
     write_private(&v.vault_dir().join("meta").join(format!("{id}.json")), &json);
@@ -106,6 +110,19 @@ fn enc_path(v: &Quarantine, id: QuarantineId) -> PathBuf {
 
 fn record(v: &Quarantine, id: QuarantineId) -> QuarantineMeta {
     serde_json::from_slice(&fs::read(meta_path(v, id)).unwrap()).unwrap()
+}
+
+/// A test edit of a record's JSON.
+type Edit = fn(&mut serde_json::Value);
+
+/// Sets the member `key` of the JSON object `json`, adding it when absent.
+fn put(json: &mut serde_json::Value, key: &str, value: serde_json::Value) {
+    json.as_object_mut().unwrap().insert(key.to_owned(), value);
+}
+
+/// Sets the value at the JSON pointer `path`, which must exist.
+fn put_at(json: &mut serde_json::Value, path: &str, value: serde_json::Value) {
+    *json.pointer_mut(path).unwrap() = value;
 }
 
 fn json_of(v: &Quarantine, id: QuarantineId) -> serde_json::Value {
@@ -234,7 +251,7 @@ fn aad_binds_original_sha256() {
 
     // An edited hash is refused by restore, and nothing is written.
     let mut json = json_of(&v, id);
-    json["sha256"] = serde_json::json!(other);
+    put(&mut json, "sha256", serde_json::json!(other));
     set_json(&v, id, &json);
     let err = restore_refused(&v, id, &base);
     assert!(is_decrypt(&err), "{err:#}");
@@ -269,7 +286,11 @@ fn edited_original_path_refused() {
     let v = open_vault(&base);
     let id = quarantine_bytes(&v, &base, b"inert");
     let mut json = json_of(&v, id);
-    json["original_path"] = serde_json::json!(base.join("elsewhere").display().to_string());
+    put(
+        &mut json,
+        "original_path",
+        serde_json::json!(base.join("elsewhere").display().to_string()),
+    );
     set_json(&v, id, &json);
     let err = restore_refused(&v, id, &base);
     assert!(is_decrypt(&err), "{err:#}");
@@ -283,10 +304,10 @@ fn edited_owner_mode_refused() {
     for (field, value) in [("mode", 0o4755), ("uid", 0), ("gid", 0)] {
         let original = json_of(&v, id);
         let mut json = original.clone();
-        if json["source"][field] == serde_json::json!(value) {
+        if json.pointer(&format!("/source/{field}")) == Some(&serde_json::json!(value)) {
             continue;
         }
-        json["source"][field] = serde_json::json!(value);
+        put_at(&mut json, &format!("/source/{field}"), serde_json::json!(value));
         set_json(&v, id, &json);
         let err = restore_refused(&v, id, &base);
         assert!(is_decrypt(&err), "{field}: {err:#}");
@@ -295,7 +316,7 @@ fn edited_owner_mode_refused() {
     // The threat name and size are bound too.
     let original = json_of(&v, id);
     let mut json = original.clone();
-    json["threat_name"] = serde_json::json!("Renamed");
+    put(&mut json, "threat_name", serde_json::json!("Renamed"));
     set_json(&v, id, &json);
     assert!(is_decrypt(&restore_refused(&v, id, &base)));
     set_json(&v, id, &original);
@@ -308,7 +329,7 @@ fn display_fields_are_not_bound() {
     let v = open_vault(&base);
     let id = quarantine_bytes(&v, &base, b"inert");
     let mut json = json_of(&v, id);
-    json["source"]["mtime"] = serde_json::json!("2001-01-01T00:00:00Z");
+    put_at(&mut json, "/source/mtime", serde_json::json!("2001-01-01T00:00:00Z"));
     set_json(&v, id, &json);
     assert_eq!(restored(&v, id, &base), b"inert");
 }
@@ -385,19 +406,23 @@ fn format_3_with_top_level_nonce_refused() {
     let v = open_vault(&base);
     let id = quarantine_bytes(&v, &base, b"inert");
     let original = json_of(&v, id);
-    let edits: [(&str, fn(&mut serde_json::Value)); 5] = [
+    let edits: [(&str, Edit); 5] = [
         ("top-level nonce", |j| {
-            j["nonce"] = serde_json::json!([0u8; 12].to_vec())
+            put(j, "nonce", serde_json::json!([0u8; 12].to_vec()))
         }),
         ("no crypto", |j| {
             j.as_object_mut().unwrap().remove("crypto");
         }),
-        ("suite 2", |j| j["crypto"]["suite"] = serde_json::json!(2)),
+        ("suite 2", |j| put_at(j, "/crypto/suite", serde_json::json!(2))),
         ("segment size", |j| {
-            j["crypto"]["segment_size"] = serde_json::json!(65_536)
+            put_at(j, "/crypto/segment_size", serde_json::json!(65_536))
         }),
         ("migrated_from format 3", |j| {
-            j["migrated_from"] = serde_json::json!({"format_version": 3, "nonce": "00".repeat(12)});
+            put(
+                j,
+                "migrated_from",
+                serde_json::json!({"format_version": 3, "nonce": "00".repeat(12)}),
+            );
         }),
     ];
     for (what, edit) in edits {
@@ -461,7 +486,7 @@ fn legacy_restore_checks_sha256() {
     let v = open_vault(&base);
     let id = write_v1_entry(&v, b"inert legacy", 2);
     let mut json = json_of(&v, id);
-    json["sha256"] = serde_json::json!(sha256_hex(b"something else"));
+    put(&mut json, "sha256", serde_json::json!(sha256_hex(b"something else")));
     set_json(&v, id, &json);
     let err = restore_refused(&v, id, &base);
     assert!(is_decrypt(&err), "{err:#}");
@@ -1135,11 +1160,11 @@ fn root_does_not_migrate_untrusted_root_vault() {
     let (_tmp, base) = base();
     let v = open_vault(&base);
     let id = write_v1_entry(&v, b"inert", 2);
-    let owner = fs::metadata(v.vault_dir()).unwrap().uid();
+    let vault_uid = fs::metadata(v.vault_dir()).unwrap().uid();
     let meta_dir = v.vault_dir().join("meta");
     fs::set_permissions(&meta_dir, fs::Permissions::from_mode(0o777)).unwrap();
     let reopened = open_vault(&base);
-    let _euid = EuidOverride::set(owner);
+    let _euid = EuidOverride::set(vault_uid);
     let err = reopened.migrate().unwrap_err();
     fs::set_permissions(&meta_dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(format!("{err:#}").contains("only the vault's owner"), "{err:#}");
@@ -1154,12 +1179,20 @@ fn format_2_with_crypto_or_migrated_from_refused() {
     for format in [1, 2] {
         let id = write_v1_entry(&v, b"inert", format);
         let original = json_of(&v, id);
-        let edits: [(&str, fn(&mut serde_json::Value)); 2] = [
+        let edits: [(&str, Edit); 2] = [
             ("crypto", |j| {
-                j["crypto"] = serde_json::json!({"suite": 1, "segment_size": 1_048_576, "entry_salt": "00".repeat(32)});
+                put(
+                    j,
+                    "crypto",
+                    serde_json::json!({"suite": 1, "segment_size": 1_048_576, "entry_salt": "00".repeat(32)}),
+                );
             }),
             ("migrated_from", |j| {
-                j["migrated_from"] = serde_json::json!({"format_version": 2, "nonce": "00".repeat(12)});
+                put(
+                    j,
+                    "migrated_from",
+                    serde_json::json!({"format_version": 2, "nonce": "00".repeat(12)}),
+                );
             }),
         ];
         for (what, edit) in edits {
@@ -1206,7 +1239,7 @@ fn add_holds_vault_lock() {
     let names: Vec<String> = fs::read_dir(v.vault_dir())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".e3"))
+        .filter(|n| Path::new(n).extension().is_some_and(|e| e.eq_ignore_ascii_case("e3")))
         .collect();
     assert_eq!(names, Vec::<String>::new());
     assert!(source.exists());
@@ -1326,8 +1359,7 @@ fn cancelled_migration_stops_between_entries() {
         .unwrap();
     assert!(report.cancelled);
     assert_eq!(report.migrated(), 1, "{report:?}");
-    let migrated: Vec<_> = ids.iter().filter(|id| record(&v, **id).format_version == 3).collect();
-    assert_eq!(migrated.len(), 1);
+    assert_eq!(ids.iter().filter(|id| record(&v, **id).format_version == 3).count(), 1);
     // Every entry still restores, and a later run finishes the others.
     for (n, id) in ids.iter().enumerate() {
         assert_eq!(restored(&v, *id, &base), content(64, u8::try_from(n).unwrap()));

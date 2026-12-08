@@ -540,14 +540,14 @@ fn view(
     let view = complement(src.len(), &all);
     let regions = regions(&view, &delegated);
     let gap = partial(src, b, z, &excluded, &view, incomplete);
-    let coverage = match gap {
-        Some(reason) => no_view(reason),
-        None => CoverageFacts::Validated {
+    let coverage = gap.map_or_else(
+        || CoverageFacts::Validated {
             tensor_bytes: excluded.iter().map(|(_, (_, len))| *len).sum(),
             view,
             delegated: delegated.iter().map(|&(_, r)| r).collect(),
         },
-    };
+        no_view,
+    );
     (coverage, regions)
 }
 

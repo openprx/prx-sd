@@ -441,7 +441,7 @@ fn le(v: u64, n: usize) -> Vec<u8> {
 }
 
 fn pad8(mut v: Vec<u8>) -> Vec<u8> {
-    while v.len() % 8 != 0 {
+    while !v.len().is_multiple_of(8) {
         v.push(0);
     }
     v
@@ -549,7 +549,7 @@ impl H5 {
     }
 
     fn add(&mut self, data: &[u8]) -> u64 {
-        while self.bytes.len() % 8 != 0 {
+        while !self.bytes.len().is_multiple_of(8) {
             self.bytes.push(0);
         }
         let at = u64::try_from(self.bytes.len()).unwrap();
@@ -573,7 +573,7 @@ impl H5 {
             } else {
                 None
             };
-            while heap_data.len() % 8 != 0 {
+            while !heap_data.len().is_multiple_of(8) {
                 heap_data.push(0);
             }
             names.push((off, soft));
@@ -790,7 +790,7 @@ fn h5_hostile_structures_are_bounded() {
         let a = run("m.h5", good.get(..cut).unwrap());
         assert!(a.incomplete.is_some(), "cut at {cut}");
     }
-    let mut bad = good.clone();
+    let mut bad = good;
     patch(&mut bad, 64, &le(u64::from(u32::MAX), O));
     assert!(run("m.h5", &bad).incomplete.is_some());
     // A group that lists the superblock address as a child object is bounded.

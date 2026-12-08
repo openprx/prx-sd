@@ -289,9 +289,10 @@ pub fn raw_unicode(value: &[u8]) -> String {
             (b'\\', [b'U', more @ ..]) => more.get(..8).and_then(codepoint).map(|c| (c, 10)),
             _ => None,
         };
-        let (c, next) = escape.map_or((char::from(b), tail), |(c, used)| {
-            (c, rest.get(used..).unwrap_or_default())
-        });
+        let (c, next) = escape.map_or_else(
+            || (char::from(b), tail),
+            |(c, used)| (c, rest.get(used..).unwrap_or_default()),
+        );
         out.push(c);
         rest = next;
     }

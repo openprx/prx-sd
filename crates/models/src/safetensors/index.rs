@@ -82,7 +82,7 @@ fn run(
     let _dom = b.alloc(bytes.reserved().saturating_mul(JSON_FACTOR))?;
     let entries = match header::parse(bytes.as_slice(), false) {
         Ok(e) => e,
-        Err(HeaderError::Padding { .. }) | Err(HeaderError::NotObject | HeaderError::Json) => {
+        Err(HeaderError::Padding { .. } | HeaderError::NotObject | HeaderError::Json) => {
             return Err(Stop::Limit(Limit::unsupported("index is not a JSON object")));
         }
     };

@@ -9,8 +9,9 @@ use crate::ctx::Limit;
 use crate::id::EngineId;
 use crate::outcome::EngineRun;
 
-/// The two compiled YARA rule sets (P008 batch 2 design 7.2). Moved here from
-/// `prx-sd-signatures`, which re-exports it, so that [`Incomplete`] can name
+/// The two compiled YARA rule sets.
+///
+/// P008 batch 2 design 7.2. Moved here from `prx-sd-signatures`, which re-exports it, so that [`Incomplete`] can name
 /// a tier without this crate depending on the YARA engine. Exhaustive: the
 /// design has exactly two sets, and the YARA engine matches on both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -391,7 +392,9 @@ pub const INCOMPLETE_TIME_LIMIT_NAME: &str = "Scan.Incomplete.YaraTimeLimit";
 /// scan (design 7.3).
 pub const INCOMPLETE_ERROR_NAME: &str = "Scan.Incomplete.YaraError";
 
-/// The name for a set of incomplete entries. With a P008 entry (YARA tier,
+/// The name for a set of incomplete entries.
+///
+/// With a P008 entry (YARA tier,
 /// memory scan budget) among them, P008's names: the time-limit name when
 /// any P008 entry is a time limit, else the error name. Otherwise
 /// `Scan.Incomplete.<Reason>` of the first entry (merge step 7).

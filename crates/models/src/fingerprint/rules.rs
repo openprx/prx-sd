@@ -139,8 +139,9 @@ pub fn diff(local: &Manifest, reference: &Manifest) -> FingerprintDiff {
     }
 }
 
-/// Whether a signed manifest selects itself as the reference of a file
-/// (plan P011 9.1): the layout and the source revision match and the file
+/// Whether a signed manifest selects itself as the reference of a file.
+///
+/// Plan P011 9.1: the layout and the source revision match and the file
 /// digest does not (a re-uploaded or edited copy). A name match alone never
 /// selects a reference. Pinned local references apply by path (the caller).
 pub fn applies(local: &Manifest, reference: &Manifest, revision: Option<&str>) -> bool {

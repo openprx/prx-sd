@@ -1,6 +1,6 @@
 //! A small Python token scanner and the code rules built on it: the
 //! primitives of repository code referenced by `auto_map` (PM-REPO-003) and
-//! the TorchScript code members of an archive (PM-REPO-009, PM-REPO-013).
+//! the `TorchScript` code members of an archive (PM-REPO-009, PM-REPO-013).
 //!
 //! Nothing is parsed into a syntax tree and nothing is run. The scanner splits
 //! each line into dotted names, punctuation, numbers and strings; strings and
@@ -100,7 +100,7 @@ fn lex_line<'a>(line: &'a str, state: &mut Triple, out: &mut Vec<Tok<'a>>) {
 }
 
 /// A string literal starting at `at`; returns the index after it.
-fn lex_string<'a>(bytes: &[u8], at: usize, state: &mut Triple, out: &mut Vec<Tok<'a>>) -> usize {
+fn lex_string(bytes: &[u8], at: usize, state: &mut Triple, out: &mut Vec<Tok<'_>>) -> usize {
     let Some(&q) = bytes.get(at) else {
         return at.saturating_add(1);
     };
@@ -109,15 +109,12 @@ fn lex_string<'a>(bytes: &[u8], at: usize, state: &mut Triple, out: &mut Vec<Tok
         .is_some_and(|w| w.iter().all(|&x| x == q));
     out.push(Tok::Str);
     let body = at.saturating_add(if triple { 3 } else { 1 });
-    match string_end(bytes, body, q, triple) {
-        Some(end) => end,
-        None => {
-            if triple {
-                state.0 = Some(q);
-            }
-            bytes.len()
+    string_end(bytes, body, q, triple).unwrap_or_else(|| {
+        if triple {
+            state.0 = Some(q);
         }
-    }
+        bytes.len()
+    })
 }
 
 /// A dotted name starting at `at` (a string prefix such as `r` or `b` before a
@@ -292,7 +289,7 @@ fn note(hits: &mut Vec<String>, cap: usize, yes: bool, what: &str) {
     }
 }
 
-/// A TorchScript code member read against what the serializer writes.
+/// A `TorchScript` code member read against what the serializer writes.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TorchscriptReport {
     /// Why the code is not generator-shaped: reason and the offending line.
@@ -302,7 +299,7 @@ pub struct TorchscriptReport {
 }
 
 /// Dangerous `torch.ops` entries, dynamic compilation and native loading
-/// (ModelAudit `jit_script.py` lists, ported as data).
+/// (`ModelAudit` `jit_script.py` lists, ported as data).
 fn dangerous_op(chain: &str) -> bool {
     const ATEN: [&str; 15] = [
         "system",
@@ -367,7 +364,7 @@ const CLASS_BASES: [&str; 9] = [
     "Dict",
 ];
 
-/// The first reason a line is not what the TorchScript serializer writes.
+/// The first reason a line is not what the `TorchScript` serializer writes.
 fn line_reason(toks: &[Tok<'_>]) -> Option<&'static str> {
     let first = toks.first()?;
     let chains = toks
@@ -415,7 +412,7 @@ fn class_reason(toks: &[Tok<'_>]) -> Option<&'static str> {
     bad.then_some("unexpected base class")
 }
 
-/// Reads one TorchScript code member.
+/// Reads one `TorchScript` code member.
 pub fn torchscript(text: &str, b: &Budget, cap: usize) -> Result<TorchscriptReport, Limit> {
     let mut report = TorchscriptReport::default();
     if text

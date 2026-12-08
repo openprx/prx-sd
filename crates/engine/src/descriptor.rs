@@ -157,7 +157,7 @@ impl Platform {
 }
 
 /// Per-engine limits. `0` in `max_input_bytes` means "no byte cap" (Stream
-/// and RandomAccess only).
+/// and `RandomAccess` only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Limits {

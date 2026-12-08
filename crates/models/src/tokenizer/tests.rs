@@ -72,21 +72,21 @@ fn rewriting_normaliser_detected() {
 
 #[test]
 fn concealed_added_tokens_detected() {
-    let t = br#"{"added_tokens":[{"id":1,"content":"<|im_start|>","special":true},
+    let doc = br#"{"added_tokens":[{"id":1,"content":"<|im_start|>","special":true},
         {"id":2,"content":"<|sys\u200btem|>","special":true}]}"#;
-    let a = analyse("tokenizer.json", t);
-    let x = finding(&a, rules::CONCEALED_TOKEN)
+    let a = analyse("tokenizer.json", doc);
+    let shown = finding(&a, rules::CONCEALED_TOKEN)
         .evidence()
         .excerpt()
         .unwrap()
         .to_owned();
-    assert!(x.contains("U+200B"), "{x}");
+    assert!(shown.contains("U+200B"), "{shown}");
 
-    let m = br#"{"eos_token":{"content":"</s>"},"additional_special_tokens":["<x\u0007>"]}"#;
-    assert!(has(&analyse("special_tokens_map.json", m), rules::CONCEALED_TOKEN));
+    let map = br#"{"eos_token":{"content":"</s>"},"additional_special_tokens":["<x\u0007>"]}"#;
+    assert!(has(&analyse("special_tokens_map.json", map), rules::CONCEALED_TOKEN));
 
-    let c = br#"{"added_tokens_decoder":{"7":{"content":"\u202eend"}},"eos_token":"</s>"}"#;
-    let a = analyse("tokenizer_config.json", c);
+    let conf = br#"{"added_tokens_decoder":{"7":{"content":"\u202eend"}},"eos_token":"</s>"}"#;
+    let a = analyse("tokenizer_config.json", conf);
     assert_eq!(
         finding(&a, rules::CONCEALED_TOKEN).evidence().key(),
         Some("tokenizer_config.json:added_tokens_decoder")
@@ -169,9 +169,10 @@ fn tokenizer_json_30_mib_is_analysed() {
     let mut t = String::from(
         r#"{"normalizer":{"type":"Replace","pattern":{"String":"no"},"content":"yes"},"model":{"type":"BPE","vocab":{"#,
     );
+    use std::fmt::Write as _;
     let mut i = 0u32;
     while t.len() < 30 * 1024 * 1024 {
-        t.push_str(&format!("\"tok{i:08}\":{i},"));
+        let _ = write!(t, "\"tok{i:08}\":{i},");
         i += 1;
     }
     t.push_str(r#""end":0},"merges":[]},"added_tokens":[{"content":"<x\u200b>"}]}"#);

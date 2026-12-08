@@ -1044,23 +1044,20 @@ impl<'b> Scope<'b> {
                 };
                 st.consume(&name);
                 st.consume(&module);
-                match (module.text_blob(), name.text_blob()) {
-                    (Some(m), Some(n)) => {
-                        let built = module.is_built_text() || name.is_built_text();
-                        let g = self.global(m.text(), n.text(), op.pos, built)?;
-                        if built {
-                            self.check_built(g, op.pos);
-                        }
-                        self.push(st, Value::Global(g))?;
+                if let (Some(m), Some(n)) = (module.text_blob(), name.text_blob()) {
+                    let built = module.is_built_text() || name.is_built_text();
+                    let g = self.global(m.text(), n.text(), op.pos, built)?;
+                    if built {
+                        self.check_built(g, op.pos);
                     }
-                    _ => {
-                        self.findings.add(
-                            Rule::UnresolvedStackGlobal,
-                            self.at(op.pos),
-                            "STACK_GLOBAL operands are not string constants",
-                        );
-                        self.push(st, Value::Opaque)?;
-                    }
+                    self.push(st, Value::Global(g))?;
+                } else {
+                    self.findings.add(
+                        Rule::UnresolvedStackGlobal,
+                        self.at(op.pos),
+                        "STACK_GLOBAL operands are not string constants",
+                    );
+                    self.push(st, Value::Opaque)?;
                 }
             }
             (_, Operand::Int(code)) => {
@@ -1114,7 +1111,7 @@ impl<'b> Scope<'b> {
             }
             _ => return Ok(Flow::Broken),
         };
-        let result = self.call(st, callee, args, use_, op.pos)?;
+        let result = self.call(st, &callee, args, use_, op.pos)?;
         self.push_new(st, result)?;
         Ok(Flow::Continue)
     }
@@ -1123,16 +1120,16 @@ impl<'b> Scope<'b> {
     fn call<'p>(
         &mut self,
         st: &mut Stream<'p>,
-        callee: Value<'p>,
+        callee: &Value<'p>,
         args: Option<Vec<Value<'p>>>,
         use_: Use,
         pos: usize,
     ) -> Result<Value<'p>, Limit> {
-        st.consume(&callee);
+        st.consume(callee);
         if let Some(a) = &args {
             st.consume_all(a);
         }
-        let class = match &callee {
+        let class = match callee {
             Value::Global(g) => {
                 self.use_global(g.id, use_, pos);
                 self.invoke_args(*g, args.as_deref(), pos);

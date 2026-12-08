@@ -116,19 +116,16 @@ pub fn base64_decode(text: &[u8], limit: usize) -> Option<(Vec<u8>, bool)> {
 
 /// Decodes hex text (even length), stopping after `limit` output bytes.
 pub fn hex_decode(text: &[u8], limit: usize) -> Option<(Vec<u8>, bool)> {
-    if text.len() % 2 != 0 || !text.iter().all(u8::is_ascii_hexdigit) {
+    if !text.len().is_multiple_of(2) || !text.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let mut out = Vec::with_capacity((text.len() / 2).min(limit));
-    for pair in text.chunks_exact(2) {
+    for &[h, l] in text.as_chunks::<2>().0 {
         if out.len() >= limit {
             return Some((out, true));
         }
-        let [h, l] = pair else {
-            return None;
-        };
-        let hi = super::opcode::hex_value(*h)?;
-        let lo = super::opcode::hex_value(*l)?;
+        let hi = super::opcode::hex_value(h)?;
+        let lo = super::opcode::hex_value(l)?;
         out.push((hi << 4) | lo);
     }
     Some((out, false))

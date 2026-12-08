@@ -85,7 +85,7 @@ impl<'a> Reader<'a> {
     /// Counts one field; polls the budget every 4,096.
     pub fn tick(&mut self) -> Result<(), Stop> {
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks % POLL_EVERY == 0 {
+        if self.ticks.is_multiple_of(POLL_EVERY) {
             self.b.check()?;
         }
         Ok(())
@@ -148,7 +148,7 @@ impl<'a> Reader<'a> {
     }
 
     /// `len` bytes at `start`, reserved in the budget while they are read.
-    pub fn bytes(&mut self, start: u64, len: u64) -> Result<Vec<u8>, Stop> {
+    pub fn bytes(&self, start: u64, len: u64) -> Result<Vec<u8>, Stop> {
         let _held = self.b.alloc(len)?;
         let mut bytes = vec![0u8; usize::try_from(len).unwrap_or(0)];
         self.src.read_exact_at(start, &mut bytes)?;

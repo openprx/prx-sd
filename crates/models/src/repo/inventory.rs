@@ -78,11 +78,12 @@ pub fn inventory(dir: &Dir, b: &Budget) -> Result<Analysis<RepoInventory>, Sourc
 pub fn inventory_capped(dir: &Dir, b: &Budget, cap: usize) -> Result<Analysis<RepoInventory>, SourceError> {
     let mut names = list_names(dir)?;
     names.sort();
-    let mut incomplete = None;
-    if names.len() > cap {
+    let mut incomplete = if names.len() > cap {
         names.truncate(cap);
-        incomplete = Some(Limit::unsupported(&format!("directory over {cap} entries")));
-    }
+        Some(Limit::unsupported(&format!("directory over {cap} entries")))
+    } else {
+        None
+    };
     let mut inv = RepoInventory::default();
     let mut sink = Sink::default();
     let run = fill(dir, &names, b, &mut inv, &mut sink);

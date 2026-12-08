@@ -245,9 +245,9 @@ fn trailing_central_directory_is_pm_st_005() {
     let central = zip.layout(0, base).central;
     assert_eq!(ids(&analyse(&with_trailing(&central))), vec!["PM-ST-005"]);
     // A bare central header with no consistent end record is trailing bytes only.
-    let mut bare = b"PK\x01\x02".to_vec();
-    bare.resize(100, 0);
-    assert_eq!(ids(&analyse(&with_trailing(&bare))), vec!["PM-ST-006"]);
+    let mut lone = b"PK\x01\x02".to_vec();
+    lone.resize(100, 0);
+    assert_eq!(ids(&analyse(&with_trailing(&lone))), vec!["PM-ST-006"]);
 }
 
 /// A file whose only tensor is `pad` bytes then `zip.locals`, and whose

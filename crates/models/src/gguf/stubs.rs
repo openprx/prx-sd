@@ -34,9 +34,9 @@ const X86_LOADS: &[&[Masked]] = &[
     &[(0xFD, 0x31), (0xFF, 0xC0), (0xFF, 0xB0), ANY],
 ];
 
-/// AArch64 `movz` of a value below 2048 into x8 (Linux).
+/// `AArch64` `movz` of a value below 2048 into x8 (Linux).
 const A64_X8: &[&[Masked]] = &[&[(0x1F, 0x08), ANY, (0xFF, 0x80), (0x7F, 0x52)]];
-/// AArch64 `movz` of a value below 2048 into x16 (macOS).
+/// `AArch64` `movz` of a value below 2048 into x16 (macOS).
 const A64_X16: &[&[Masked]] = &[&[(0x1F, 0x10), ANY, (0xFF, 0x80), (0x7F, 0x52)]];
 
 /// One call convention.
@@ -46,7 +46,7 @@ struct Convention {
     kernel: &'static [u8],
     /// Greatest number of bytes between the end of the load and the kernel instruction.
     max_gap: usize,
-    /// 1 on x86; 4 on AArch64, where every instruction has four bytes.
+    /// 1 on x86; 4 on `AArch64`, where every instruction has four bytes.
     gap_step: usize,
 }
 

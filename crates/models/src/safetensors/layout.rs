@@ -32,6 +32,8 @@ pub struct Problem {
 }
 
 /// The result of [`check`].
+// One flag per problem class the check can raise; a state machine would not model them.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default)]
 pub struct Report {
     pub problems: Vec<Problem>,

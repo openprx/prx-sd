@@ -201,7 +201,9 @@ pub fn fingerprint(
 }
 
 /// Computes the fingerprint of the object `facts` describe and checks it
-/// against an applicable reference: the combined entry point for callers
+/// against an applicable reference.
+///
+/// The combined entry point for callers
 /// (`sd model`, the scan integration), so the fail-closed rule of [`check`]
 /// always applies. Returns the fingerprint result (to show or pin) with the
 /// check. Under a `require_match` reference, no fingerprint for any reason,

@@ -9,11 +9,11 @@
 //!   repositories or to files the folder lacks, kernel-loading and
 //!   implementation-selection keys, and, for `adapter_config.json`, the
 //!   adapter tensors against the declared rank;
-//! - `.yaml` and `.yml`: a bounded reader for the subset Hydra and NeMo use,
+//! - `.yaml` and `.yml`: a bounded reader for the subset Hydra and `NeMo` use,
 //!   which finds `_target_` callables and python tags ([`yaml`]);
 //! - `.py`: repository code that a sibling `auto_map` references, scanned for
 //!   process, network, native-loading and package-install primitives, and the
-//!   code members of a TorchScript archive, read against what the serializer
+//!   code members of a `TorchScript` archive, read against what the serializer
 //!   writes ([`pycode`]);
 //! - a file named as weights: whether its first bytes say executable, script
 //!   or archive ([`weights`]).
@@ -24,7 +24,7 @@
 //! listed in [`RepoFacts::context_checks_skipped`] and is never a finding.
 //!
 //! Ideas: canary (MIT) for the remote-code notice and the folder inventory;
-//! ModelAudit (MIT) for the TorchScript operation lists and the extension
+//! `ModelAudit` (MIT) for the `TorchScript` operation lists and the extension
 //! checks. See `THIRD_PARTY_NOTICES.md`.
 
 mod hydra;
@@ -93,7 +93,7 @@ pub enum RepoParent {
     /// A file of the repository folder.
     #[default]
     TopLevel,
-    /// A member of a PyTorch or TorchScript archive.
+    /// A member of a `PyTorch` or `TorchScript` archive.
     ModelZip,
     /// A member of another zip.
     Zip,
@@ -434,7 +434,7 @@ impl<'a> Run<'a> {
         let present = if module.contains('.') {
             entries.iter().any(|e| e == wanted)
         } else {
-            entries.iter().any(|e| *e == file)
+            entries.contains(&file)
         };
         !present
     }
@@ -555,18 +555,18 @@ impl<'a> Run<'a> {
         }
         let bytes = self.read_file(FILE_MAX)?;
         let text = String::from_utf8_lossy(bytes.as_slice());
-        let _copy = self.copy_reservation(&text, &bytes)?;
+        let _copy = self.copy_reservation(matches!(text, Cow::Owned(_)), &bytes)?;
         for hit in pycode::repository_code_hits(&text, self.b, LIST_CAP)? {
             self.sink.push("PM-REPO-003", evidence("code", &hit));
         }
         Ok(())
     }
 
-    /// PM-REPO-009 and PM-REPO-013: a code member of a TorchScript archive.
+    /// PM-REPO-009 and PM-REPO-013: a code member of a `TorchScript` archive.
     fn torchscript(&mut self) -> Result<(), Stop> {
         let bytes = self.read_file(FILE_MAX)?;
         let text = String::from_utf8_lossy(bytes.as_slice());
-        let _copy = self.copy_reservation(&text, &bytes)?;
+        let _copy = self.copy_reservation(matches!(text, Cow::Owned(_)), &bytes)?;
         let report = pycode::torchscript(&text, self.b, LIST_CAP)?;
         if let Some((reason, line)) = report.not_generated {
             self.sink.push("PM-REPO-009", evidence(reason, &line));
@@ -580,10 +580,10 @@ impl<'a> Run<'a> {
     /// Reserves the lossy copy `String::from_utf8_lossy` makes of invalid text.
     fn copy_reservation(
         &self,
-        text: &Cow<'_, str>,
+        lossy: bool,
         bytes: &DeclaredBytes<'_>,
     ) -> Result<Option<crate::budget::Reservation<'a>>, Stop> {
-        if matches!(text, Cow::Owned(_)) {
+        if lossy {
             return Ok(Some(self.b.alloc(bytes.reserved())?));
         }
         Ok(None)
@@ -595,7 +595,7 @@ impl<'a> Run<'a> {
     fn card(&mut self) -> Result<(), Stop> {
         let bytes = self.read_file(CARD_MAX)?;
         let text = String::from_utf8_lossy(bytes.as_slice());
-        let _copy = self.copy_reservation(&text, &bytes)?;
+        let _copy = self.copy_reservation(matches!(text, Cow::Owned(_)), &bytes)?;
         let hit = text
             .char_indices()
             .find(|&(i, c)| is_invisible(c) && !(i == 0 && c == '\u{FEFF}'));
@@ -654,15 +654,11 @@ struct AdapterSpec<'a> {
 
 impl<'a> AdapterSpec<'a> {
     fn of(obj: &'a Map<String, Value>) -> Self {
-        let pattern = obj
-            .get("rank_pattern")
-            .and_then(Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_u64().map(|r| (k.as_str(), r)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pattern = obj.get("rank_pattern").and_then(Value::as_object).map_or_default(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_u64().map(|r| (k.as_str(), r)))
+                .collect()
+        });
         Self {
             rank: obj.get("r").and_then(Value::as_u64),
             pattern,
@@ -686,7 +682,7 @@ impl<'a> AdapterSpec<'a> {
             .or(self.rank)
     }
 
-    /// Evidence of the first inconsistency of a LoRA tensor with the config.
+    /// Evidence of the first inconsistency of a `LoRA` tensor with the config.
     fn problem(&self, t: &AdapterTensor, side: usize) -> Option<Evidence> {
         if let (Some(want), Some(have)) = (self.expected(&t.name), t.shape.get(side).copied())
             && want != have
@@ -732,7 +728,7 @@ pub(crate) const fn is_invisible(c: char) -> bool {
     )
 }
 
-/// The dimension of a LoRA tensor that holds the rank
+/// The dimension of a `LoRA` tensor that holds the rank
 /// (`lora_A` is `[r, in]`, `lora_B` is `[out, r]`).
 fn lora_side(name: &str) -> Option<usize> {
     if name.contains("lora_A") {
