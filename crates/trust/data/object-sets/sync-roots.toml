@@ -1,0 +1,9 @@
+# Compiled floor of the sync-roots set (B0 design 4.5, S9).
+format = "prx-sd-object-set/2"
+version = 2026120802
+id = "sync-roots"
+os = ["linux"]
+access = "write"
+paths = ["~/Public/**", "~/Dropbox/**", "~/Nextcloud/**", "~/ownCloud/**", "~/OneDrive/**", "~/pCloudDrive/**",
+         "~/MEGA/**", "~/Google Drive/**", "~/GoogleDrive/**", "~/Insync/**"]
+dynamic = ["syncthing-folders"]

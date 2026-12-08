@@ -1,0 +1,892 @@
+//! Object sets (design 1.6): file format, the compiled floor, union with
+//! shipped `trust-data` sets and local additions, and the userspace path
+//! matcher that may only add membership.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::pattern::{self, Homes, Pattern, PatternError};
+use crate::provenance::bits;
+
+/// The `format` value of every object-set and command-pattern file.
+pub const SET_FORMAT: &str = "prx-sd-object-set/2";
+
+/// Identifiers of the sets this crate knows. A file naming another id is
+/// refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SetId {
+    CredentialStores,
+    CredentialAgents,
+    Backups,
+    Persistence,
+    SecurityTools,
+    TrustAnchors,
+    KernelCode,
+    KernelControl,
+    UserFiles,
+    OwnFiles,
+    SyncRoots,
+    NetFetchers,
+    Interpreters,
+    CommandServers,
+    Forwarders,
+    SocketObjects,
+    CredentialProcesses,
+    SecurityProcesses,
+    CommandPatterns,
+}
+
+impl SetId {
+    pub const ALL: [Self; 19] = [
+        Self::CredentialStores,
+        Self::CredentialAgents,
+        Self::Backups,
+        Self::Persistence,
+        Self::SecurityTools,
+        Self::TrustAnchors,
+        Self::KernelCode,
+        Self::KernelControl,
+        Self::UserFiles,
+        Self::OwnFiles,
+        Self::SyncRoots,
+        Self::NetFetchers,
+        Self::Interpreters,
+        Self::CommandServers,
+        Self::Forwarders,
+        Self::SocketObjects,
+        Self::CredentialProcesses,
+        Self::SecurityProcesses,
+        Self::CommandPatterns,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CredentialStores => "credential-stores",
+            Self::CredentialAgents => "credential-agents",
+            Self::Backups => "backups",
+            Self::Persistence => "persistence",
+            Self::SecurityTools => "security-tools",
+            Self::TrustAnchors => "trust-anchors",
+            Self::KernelCode => "kernel-code",
+            Self::KernelControl => "kernel-control",
+            Self::UserFiles => "user-files",
+            Self::OwnFiles => "own-files",
+            Self::SyncRoots => "sync-roots",
+            Self::NetFetchers => "net-fetchers",
+            Self::Interpreters => "interpreters",
+            Self::CommandServers => "command-servers",
+            Self::Forwarders => "forwarders",
+            Self::SocketObjects => "socket-objects",
+            Self::CredentialProcesses => "credential-processes",
+            Self::SecurityProcesses => "security-processes",
+            Self::CommandPatterns => "command-patterns",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|id| id.as_str() == s)
+    }
+
+    /// The membership bit of a path set; `None` for sets of names,
+    /// interpreters, sockets or command patterns.
+    pub const fn mask(self) -> Option<SetMask> {
+        let bit = match self {
+            Self::CredentialStores => SetMask::CREDENTIAL_STORES,
+            Self::CredentialAgents => SetMask::CREDENTIAL_AGENTS,
+            Self::Backups => SetMask::BACKUPS,
+            Self::Persistence => SetMask::PERSISTENCE,
+            Self::SecurityTools => SetMask::SECURITY_TOOLS,
+            Self::TrustAnchors => SetMask::TRUST_ANCHORS,
+            Self::KernelCode => SetMask::KERNEL_CODE,
+            Self::KernelControl => SetMask::KERNEL_CONTROL,
+            Self::UserFiles => SetMask::USER_FILES,
+            Self::OwnFiles => SetMask::OWN_FILES,
+            Self::SyncRoots => SetMask::SYNC_ROOTS,
+            _ => return None,
+        };
+        Some(SetMask(bit))
+    }
+
+    /// Whether data for the set may only add protection (P007 5.8.2:
+    /// `object-sets/` and `command-patterns/` are tightening). `own-files`
+    /// is an exemption, not protection, and is never extended by data or
+    /// by users (S4).
+    pub const fn is_tightening(self) -> bool {
+        !matches!(self, Self::OwnFiles)
+    }
+}
+
+/// Membership of an object in the path sets (design 1.7 `SetMask`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SetMask(pub u32);
+
+impl SetMask {
+    pub const CREDENTIAL_STORES: u32 = 1 << 0;
+    pub const CREDENTIAL_AGENTS: u32 = 1 << 1;
+    pub const BACKUPS: u32 = 1 << 2;
+    pub const PERSISTENCE: u32 = 1 << 3;
+    pub const SECURITY_TOOLS: u32 = 1 << 4;
+    pub const TRUST_ANCHORS: u32 = 1 << 5;
+    pub const KERNEL_CODE: u32 = 1 << 6;
+    pub const KERNEL_CONTROL: u32 = 1 << 7;
+    pub const USER_FILES: u32 = 1 << 8;
+    pub const OWN_FILES: u32 = 1 << 9;
+    pub const SYNC_ROOTS: u32 = 1 << 10;
+    /// A holding directory of credential stores (M4).
+    pub const HOLDING: u32 = 1 << 11;
+    /// The system manager's control FIFO `/run/initctl` (Lead decision 3).
+    pub const INITCTL: u32 = 1 << 12;
+
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn has(self, bit: u32) -> bool {
+        self.0 & bit != 0
+    }
+
+    #[must_use]
+    pub const fn with(self, bit: u32) -> Self {
+        Self(self.0 | bit)
+    }
+
+    /// Union (membership is only ever added, M4).
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The names of the sets in the mask.
+    pub fn names(self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = SetId::ALL
+            .into_iter()
+            .filter(|id| id.mask().is_some_and(|m| self.has(m.0)))
+            .map(SetId::as_str)
+            .collect();
+        if self.has(Self::HOLDING) {
+            out.push("credential-stores (holding directory)");
+        }
+        out
+    }
+}
+
+/// One `[[interpreter]]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterpreterEntry {
+    pub names: Vec<String>,
+    pub class: Vec<String>,
+    #[serde(default)]
+    pub inline: Vec<String>,
+    #[serde(default)]
+    pub stdin: Vec<String>,
+    #[serde(default)]
+    pub takes_value: Vec<String>,
+    #[serde(default)]
+    pub module: Vec<String>,
+    #[serde(default)]
+    pub operand: Vec<String>,
+    #[serde(default)]
+    pub inline_program: bool,
+    #[serde(default)]
+    pub applet: bool,
+}
+
+/// One `[[implicit]]` entry (R2-6).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImplicitEntry {
+    pub tool: Vec<String>,
+    #[serde(default)]
+    pub subcommands: Vec<String>,
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub option: Option<String>,
+}
+
+/// One `[[socket]]` entry (R3-2).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SocketEntry {
+    pub class: String,
+    pub paths: Vec<String>,
+}
+
+/// One command pattern (3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandPattern {
+    pub binary: String,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+/// One object-set or command-pattern file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetFile {
+    pub format: String,
+    pub version: u64,
+    pub id: String,
+    #[serde(default)]
+    pub os: Vec<String>,
+    #[serde(default)]
+    pub access: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub dynamic: Vec<String>,
+    #[serde(default)]
+    pub holding_dirs: Vec<String>,
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub priority_types: Vec<String>,
+    #[serde(default)]
+    pub units: Option<String>,
+    #[serde(default)]
+    pub interpreter: Vec<InterpreterEntry>,
+    #[serde(default)]
+    pub implicit: Vec<ImplicitEntry>,
+    #[serde(default)]
+    pub socket: Vec<SocketEntry>,
+    #[serde(default)]
+    pub patterns: Vec<CommandPattern>,
+}
+
+/// Why a set file is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SetFileError {
+    #[error("{file}: not a valid object-set file: {detail}")]
+    Parse { file: String, detail: String },
+    #[error("{file}: format is not {SET_FORMAT}")]
+    Format { file: String },
+    #[error("{file}: unknown set id `{id}`")]
+    UnknownSet { file: String, id: String },
+    #[error("{file}: set `{id}` cannot be changed by data")]
+    NotTightening { file: String, id: String },
+    #[error("{file}: pattern `{pattern}`: {error}")]
+    Pattern {
+        file: String,
+        pattern: String,
+        error: PatternError,
+    },
+    #[error("{file}: unknown interpreter class `{class}`")]
+    Class { file: String, class: String },
+}
+
+impl SetFile {
+    /// Parses and validates a set file; every pattern must compile.
+    pub fn parse(file: &str, text: &str) -> Result<(SetId, Self), SetFileError> {
+        let parsed: Self = toml::from_str(text).map_err(|e| SetFileError::Parse {
+            file: file.to_owned(),
+            detail: e.message().to_owned(),
+        })?;
+        if parsed.format != SET_FORMAT {
+            return Err(SetFileError::Format { file: file.to_owned() });
+        }
+        let id = SetId::parse(&parsed.id).ok_or_else(|| SetFileError::UnknownSet {
+            file: file.to_owned(),
+            id: parsed.id.clone(),
+        })?;
+        let probe = Homes {
+            homes: vec!["/root".to_owned()],
+        };
+        let all_patterns = parsed
+            .paths
+            .iter()
+            .chain(&parsed.holding_dirs)
+            .chain(parsed.socket.iter().flat_map(|s| &s.paths));
+        for p in all_patterns {
+            let source = p.strip_prefix('!').unwrap_or(p);
+            pattern::compile(source, &probe).map_err(|error| SetFileError::Pattern {
+                file: file.to_owned(),
+                pattern: p.clone(),
+                error,
+            })?;
+        }
+        for entry in &parsed.interpreter {
+            for class in &entry.class {
+                if class != "INTERP" && class != "SHELL" {
+                    return Err(SetFileError::Class {
+                        file: file.to_owned(),
+                        class: class.clone(),
+                    });
+                }
+            }
+        }
+        Ok((id, parsed))
+    }
+}
+
+/// The compiled floor: every set file compiled into the binary.
+pub const COMPILED_FILES: [(&str, &str); 13] = [
+    (
+        "object-sets/credential-stores.toml",
+        include_str!("../data/object-sets/credential-stores.toml"),
+    ),
+    (
+        "object-sets/persistence.toml",
+        include_str!("../data/object-sets/persistence.toml"),
+    ),
+    (
+        "object-sets/trust-anchors.toml",
+        include_str!("../data/object-sets/trust-anchors.toml"),
+    ),
+    (
+        "object-sets/kernel-code.toml",
+        include_str!("../data/object-sets/kernel-code.toml"),
+    ),
+    (
+        "object-sets/kernel-control.toml",
+        include_str!("../data/object-sets/kernel-control.toml"),
+    ),
+    (
+        "object-sets/user-files.toml",
+        include_str!("../data/object-sets/user-files.toml"),
+    ),
+    (
+        "object-sets/sync-roots.toml",
+        include_str!("../data/object-sets/sync-roots.toml"),
+    ),
+    (
+        "object-sets/net-fetchers.toml",
+        include_str!("../data/object-sets/net-fetchers.toml"),
+    ),
+    (
+        "object-sets/command-servers.toml",
+        include_str!("../data/object-sets/command-servers.toml"),
+    ),
+    (
+        "object-sets/forwarders.toml",
+        include_str!("../data/object-sets/forwarders.toml"),
+    ),
+    (
+        "object-sets/socket-objects.toml",
+        include_str!("../data/object-sets/socket-objects.toml"),
+    ),
+    (
+        "object-sets/interpreters.toml",
+        include_str!("../data/object-sets/interpreters.toml"),
+    ),
+    (
+        "command-patterns/linux.toml",
+        include_str!("../data/command-patterns/linux.toml"),
+    ),
+];
+
+/// Package managers (TR-11), identity bit `PKGMGR`.
+pub const PACKAGE_MANAGERS: [&str; 12] = [
+    "dpkg",
+    "rpm",
+    "apt",
+    "apt-get",
+    "dnf",
+    "yum",
+    "zypper",
+    "pacman",
+    "apk",
+    "snap",
+    "flatpak",
+    "packagekitd",
+];
+
+/// Helper identities of the package-manager family (TR-11), identity bit
+/// `PKGHELPER`: the apt methods are matched by their directory.
+pub const PACKAGE_HELPERS: [&str; 6] = [
+    "unattended-upgrade",
+    "unattended-upgrades",
+    "snapd",
+    "gnome-software",
+    "plasma-discover",
+    "packagekit-direct",
+];
+
+/// Shared libraries whose linkage makes a binary an interpreter (1.1, M2).
+pub const INTERPRETER_RUNTIMES: [&str; 7] = [
+    "libpython",
+    "libnode",
+    "libruby",
+    "libperl",
+    "libjvm",
+    "liblua",
+    "libtcl",
+];
+
+/// One tier of a set: includes, and exclusions that apply only to this
+/// tier's includes (so a shipped `!` never removes a compiled entry).
+#[derive(Debug, Clone, Default)]
+struct Tier {
+    includes: Vec<Pattern>,
+    excludes: Vec<Pattern>,
+}
+
+impl Tier {
+    fn matches(&self, path: &Path) -> bool {
+        self.includes.iter().any(|p| p.matches(path)) && !self.excludes.iter().any(|p| p.matches(path))
+    }
+}
+
+/// Where a set file comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Compiled into the binary.
+    Compiled,
+    /// A verified `trust-data` set.
+    Shipped,
+    /// `/etc/prx-sd/object-sets.d/*.toml` or a per-user addition: may only
+    /// add; `!` entries are ignored (S4).
+    Local,
+}
+
+/// The effective object sets: compiled floor, plus shipped data, plus local
+/// additions, by union (design 1.6).
+#[derive(Debug, Clone, Default)]
+pub struct ObjectSets {
+    paths: BTreeMap<SetId, Vec<Tier>>,
+    holding: Vec<Tier>,
+    names: BTreeMap<SetId, Vec<String>>,
+    interpreters: Vec<InterpreterEntry>,
+    implicit: Vec<ImplicitEntry>,
+    sockets: Vec<SocketEntry>,
+    command_patterns: Vec<CommandPattern>,
+    versions: BTreeMap<SetId, u64>,
+}
+
+impl ObjectSets {
+    /// The compiled floor alone.
+    pub fn compiled(homes: &Homes) -> Self {
+        let mut sets = Self::default();
+        for (file, text) in COMPILED_FILES {
+            // The compiled files are covered by `compiled_floor_parses`; a
+            // file that failed would leave its set empty, never wider.
+            if let Ok((id, parsed)) = SetFile::parse(file, text) {
+                sets.add(id, &parsed, Source::Compiled, homes);
+            }
+        }
+        sets
+    }
+
+    /// Adds one file's content as a new tier. Local files contribute
+    /// includes only.
+    pub fn add(&mut self, id: SetId, file: &SetFile, source: Source, homes: &Homes) {
+        let tier = |patterns: &[String]| {
+            let mut t = Tier::default();
+            for p in patterns {
+                if let Some(excluded) = p.strip_prefix('!') {
+                    if source != Source::Local {
+                        t.excludes.extend(pattern::compile(excluded, homes).unwrap_or_default());
+                    }
+                } else {
+                    t.includes.extend(pattern::compile(p, homes).unwrap_or_default());
+                }
+            }
+            t
+        };
+        if !file.paths.is_empty() {
+            self.paths.entry(id).or_default().push(tier(&file.paths));
+        }
+        if id == SetId::CredentialStores && !file.holding_dirs.is_empty() {
+            self.holding.push(tier(&file.holding_dirs));
+        }
+        if !file.names.is_empty() {
+            self.names.entry(id).or_default().extend(file.names.iter().cloned());
+        }
+        if source != Source::Local {
+            self.interpreters.extend(file.interpreter.iter().cloned());
+            self.implicit.extend(file.implicit.iter().cloned());
+            self.sockets.extend(file.socket.iter().cloned());
+            self.command_patterns.extend(file.patterns.iter().cloned());
+        } else {
+            self.command_patterns.extend(file.patterns.iter().cloned());
+        }
+        if source == Source::Shipped {
+            let v = self.versions.entry(id).or_default();
+            *v = (*v).max(file.version);
+        }
+    }
+
+    /// The path sets `path` belongs to by the path matcher. The answer may
+    /// only add to object membership (M4); it is never used to remove.
+    pub fn sets_of(&self, path: &Path) -> SetMask {
+        let mut mask = SetMask::EMPTY;
+        for (id, tiers) in &self.paths {
+            if let Some(bit) = id.mask()
+                && tiers.iter().any(|t| t.matches(path))
+            {
+                mask = mask.union(bit);
+            }
+        }
+        if self.holding.iter().any(|t| t.matches(path)) {
+            mask = mask.with(SetMask::HOLDING);
+        }
+        if path == Path::new("/run/initctl") {
+            mask = mask.with(SetMask::INITCTL);
+        }
+        mask
+    }
+
+    /// Names listed by a name set (net fetchers, command servers,
+    /// forwarders).
+    pub fn names(&self, id: SetId) -> &[String] {
+        self.names.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn interpreters(&self) -> &[InterpreterEntry] {
+        &self.interpreters
+    }
+
+    pub fn implicit_operands(&self) -> &[ImplicitEntry] {
+        &self.implicit
+    }
+
+    pub fn sockets(&self) -> &[SocketEntry] {
+        &self.sockets
+    }
+
+    pub fn command_patterns(&self) -> &[CommandPattern] {
+        &self.command_patterns
+    }
+
+    /// Highest shipped version per set.
+    pub fn shipped_version(&self, id: SetId) -> Option<u64> {
+        self.versions.get(&id).copied()
+    }
+
+    /// Identity bits for an executable by its resolved basename and the
+    /// libraries it links (design 1.1). The SHA-256 list of interpreters is
+    /// matched by the caller through [`crate::TrustIndex`].
+    pub fn identity_bits(&self, path: &Path, needed: &[String]) -> u16 {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+            return 0;
+        };
+        let mut out = 0u16;
+        for entry in &self.interpreters {
+            if entry.names.iter().any(|p| pattern::name_matches(p, &name)) {
+                for class in &entry.class {
+                    out |= match class.as_str() {
+                        "INTERP" => bits::INTERP,
+                        "SHELL" => bits::SHELL,
+                        _ => 0,
+                    };
+                }
+            }
+        }
+        if needed
+            .iter()
+            .any(|lib| INTERPRETER_RUNTIMES.iter().any(|rt| lib.starts_with(rt)))
+        {
+            out |= bits::INTERP;
+        }
+        let in_names = |id: SetId| self.names(id).iter().any(|p| pattern::name_matches(p, &name));
+        if in_names(SetId::NetFetchers) {
+            out |= bits::NETFETCH;
+        }
+        if in_names(SetId::CommandServers) {
+            out |= bits::CMDSRV;
+        }
+        if in_names(SetId::Forwarders) {
+            out |= bits::FWD;
+        }
+        if self.command_patterns.iter().any(|c| c.binary == name) {
+            out |= bits::CMDPAT;
+        }
+        if PACKAGE_MANAGERS.contains(&name.as_ref()) {
+            out |= bits::PKGMGR;
+        }
+        if PACKAGE_HELPERS.contains(&name.as_ref()) || path.starts_with("/usr/lib/apt/methods") {
+            out |= bits::PKGHELPER;
+        }
+        out
+    }
+}
+
+/// Reads the root-owned local extension directory (S4): only files that are
+/// owned by root and not writable by group or other, in a directory that is
+/// the same, are read; any other file is skipped and named in the result.
+pub fn read_local_dir(dir: &Path) -> (Vec<(SetId, SetFile)>, Vec<String>) {
+    let mut accepted = Vec::new();
+    let mut skipped = Vec::new();
+    if !root_owned_not_writable(dir) {
+        if dir.exists() {
+            skipped.push(dir.display().to_string());
+        }
+        return (accepted, skipped);
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (accepted, skipped);
+    };
+    let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.extension().is_none_or(|e| e != "toml") {
+            continue;
+        }
+        let shown = path.display().to_string();
+        if !root_owned_not_writable(&path) {
+            skipped.push(shown);
+            continue;
+        }
+        match std::fs::read_to_string(&path).map(|text| SetFile::parse(&shown, &text)) {
+            Ok(Ok((id, file))) if id.is_tightening() => accepted.push((id, file)),
+            _ => skipped.push(shown),
+        }
+    }
+    (accepted, skipped)
+}
+
+#[cfg(unix)]
+fn root_owned_not_writable(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+#[cfg(not(unix))]
+fn root_owned_not_writable(_path: &Path) -> bool {
+    false
+}
+
+/// Why `sd protection add-path` refuses (S4, 5.4).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AddPathError {
+    #[error("the calling process is governed; protection settings are never changed by it")]
+    CallerGoverned,
+    #[error("unknown set `{0}`")]
+    UnknownSet(String),
+    #[error("`{0}` is a tuning value that relaxes protection; it cannot be changed by users")]
+    RelaxingValue(String),
+    #[error("set `{0}` only takes data that adds protection")]
+    NotTightening(String),
+    #[error("set `{0}` is not a set of paths")]
+    NotPathSet(String),
+    #[error("exclusions cannot be added")]
+    Exclusion,
+    #[error("invalid path pattern: {0}")]
+    Pattern(PatternError),
+}
+
+/// The `b0-tuning` value names (relaxing, X-14); never accepted by
+/// `add-path`.
+pub const TUNING_VALUES: [&str; 5] = ["rule-m", "mirror-exclusions", "dns", "origin-sets", "local-services"];
+
+/// Validates a per-user addition before it is stored (S4): only tightening
+/// path sets, never `own-files` or a `b0-tuning` value, never an exclusion,
+/// never from a governed caller.
+pub fn validate_add_path(caller_governed: bool, set: &str, path: &str) -> Result<SetId, AddPathError> {
+    if caller_governed {
+        return Err(AddPathError::CallerGoverned);
+    }
+    let set_name = set.trim_end_matches(".toml");
+    if TUNING_VALUES.contains(&set_name) {
+        return Err(AddPathError::RelaxingValue(set.to_owned()));
+    }
+    let id = SetId::parse(set_name).ok_or_else(|| AddPathError::UnknownSet(set.to_owned()))?;
+    if !id.is_tightening() {
+        return Err(AddPathError::NotTightening(set.to_owned()));
+    }
+    if id.mask().is_none() {
+        return Err(AddPathError::NotPathSet(set.to_owned()));
+    }
+    if path.starts_with('!') {
+        return Err(AddPathError::Exclusion);
+    }
+    let probe = Homes {
+        homes: vec!["/root".to_owned()],
+    };
+    pattern::compile(path, &probe).map_err(AddPathError::Pattern)?;
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn homes() -> Homes {
+        Homes {
+            homes: vec!["/root".to_owned(), "/home/alice".to_owned()],
+        }
+    }
+
+    #[test]
+    fn compiled_floor_parses() {
+        for (file, text) in COMPILED_FILES {
+            let parsed = SetFile::parse(file, text);
+            assert!(parsed.is_ok(), "{file}: {parsed:?}");
+        }
+        let sets = ObjectSets::compiled(&homes());
+        assert!(
+            sets.sets_of(Path::new("/home/alice/.ssh/id_ed25519"))
+                .has(SetMask::CREDENTIAL_STORES)
+        );
+        assert!(
+            !sets
+                .sets_of(Path::new("/home/alice/.ssh/id_ed25519.pub"))
+                .has(SetMask::CREDENTIAL_STORES)
+        );
+        assert!(sets.sets_of(Path::new("/home/alice/.ssh")).has(SetMask::HOLDING));
+        assert!(sets.sets_of(Path::new("/root/.bashrc")).has(SetMask::PERSISTENCE));
+        assert!(
+            sets.sets_of(Path::new("/var/lib/dpkg/status"))
+                .has(SetMask::TRUST_ANCHORS)
+        );
+        assert!(
+            sets.sets_of(Path::new("/etc/sysctl.d/99-x.conf"))
+                .has(SetMask::KERNEL_CODE)
+        );
+        assert!(
+            sets.sets_of(Path::new("/proc/sys/kernel/core_pattern"))
+                .has(SetMask::KERNEL_CONTROL)
+        );
+        assert!(
+            sets.sets_of(Path::new("/home/alice/Documents/a.odt"))
+                .has(SetMask::USER_FILES)
+        );
+        assert!(
+            sets.sets_of(Path::new("/home/alice/Dropbox/a"))
+                .has(SetMask::SYNC_ROOTS)
+        );
+        assert!(sets.sets_of(Path::new("/run/initctl")).has(SetMask::INITCTL));
+        assert_eq!(sets.sets_of(Path::new("/usr/bin/ls")), SetMask::EMPTY);
+        assert!(!sets.command_patterns().is_empty());
+        assert!(!sets.implicit_operands().is_empty());
+        assert!(sets.sockets().iter().any(|s| s.class == "credential-agent"));
+    }
+
+    #[test]
+    fn trust_data_union_cannot_remove_compiled_entries() {
+        let mut sets = ObjectSets::compiled(&homes());
+        // A shipped file that tries to exclude compiled members and to drop
+        // an interpreter only adds what it lists.
+        let shipped = r#"
+            format = "prx-sd-object-set/2"
+            version = 2026120900
+            id = "credential-stores"
+            paths = ["!~/.ssh/**", "!**/*.kdbx", "~/.config/newwallet/**"]
+        "#;
+        let (id, file) = SetFile::parse("object-sets/credential-stores.toml", shipped).unwrap();
+        sets.add(id, &file, Source::Shipped, &homes());
+        let interp = r#"
+            format = "prx-sd-object-set/2"
+            version = 2026120900
+            id = "interpreters"
+            [[interpreter]]
+            names = ["mylang"]
+            class = ["INTERP"]
+        "#;
+        let (id, file) = SetFile::parse("object-sets/interpreters.toml", interp).unwrap();
+        sets.add(id, &file, Source::Shipped, &homes());
+        let cred = |p: &str| sets.sets_of(Path::new(p)).has(SetMask::CREDENTIAL_STORES);
+        assert!(cred("/home/alice/.ssh/id_rsa"));
+        assert!(cred("/srv/x.kdbx"));
+        assert!(cred("/home/alice/.config/newwallet/k"));
+        assert_ne!(sets.identity_bits(Path::new("/usr/bin/python3"), &[]) & bits::INTERP, 0);
+        assert_ne!(
+            sets.identity_bits(Path::new("/opt/mylang/bin/mylang"), &[]) & bits::INTERP,
+            0
+        );
+        assert_eq!(sets.shipped_version(SetId::CredentialStores), Some(2_026_120_900));
+    }
+
+    #[test]
+    fn object_sets_local_file_cannot_exclude() {
+        let mut sets = ObjectSets::compiled(&homes());
+        let local = r#"
+            format = "prx-sd-object-set/2"
+            version = 1
+            id = "credential-stores"
+            paths = ["!~/.ssh/id_*", "!**", "/srv/secrets/**"]
+        "#;
+        let (id, file) = SetFile::parse("/etc/prx-sd/object-sets.d/local.toml", local).unwrap();
+        sets.add(id, &file, Source::Local, &homes());
+        assert!(
+            sets.sets_of(Path::new("/home/alice/.ssh/id_rsa"))
+                .has(SetMask::CREDENTIAL_STORES)
+        );
+        assert!(
+            sets.sets_of(Path::new("/srv/secrets/db.key"))
+                .has(SetMask::CREDENTIAL_STORES)
+        );
+        // A local file cannot add to own-files.
+        assert!(!SetId::OwnFiles.is_tightening());
+    }
+
+    #[test]
+    fn set_files_are_strict() {
+        let bad_format = "format = \"other\"\nversion = 1\nid = \"persistence\"";
+        assert!(matches!(
+            SetFile::parse("f", bad_format),
+            Err(SetFileError::Format { .. })
+        ));
+        let unknown = "format = \"prx-sd-object-set/2\"\nversion = 1\nid = \"nope\"";
+        assert!(matches!(
+            SetFile::parse("f", unknown),
+            Err(SetFileError::UnknownSet { .. })
+        ));
+        let field = "format = \"prx-sd-object-set/2\"\nversion = 1\nid = \"persistence\"\nextra = 1";
+        assert!(matches!(SetFile::parse("f", field), Err(SetFileError::Parse { .. })));
+        let pat = "format = \"prx-sd-object-set/2\"\nversion = 1\nid = \"persistence\"\npaths = [\"rel\"]";
+        assert!(matches!(SetFile::parse("f", pat), Err(SetFileError::Pattern { .. })));
+    }
+
+    #[test]
+    fn add_path_refuses_own_files_and_relaxing_values() {
+        assert_eq!(
+            validate_add_path(false, "persistence", "~/.myrc"),
+            Ok(SetId::Persistence)
+        );
+        assert_eq!(
+            validate_add_path(false, "credential-stores", "~/vault/**"),
+            Ok(SetId::CredentialStores)
+        );
+        assert_eq!(
+            validate_add_path(false, "own-files", "~/x"),
+            Err(AddPathError::NotTightening("own-files".to_owned()))
+        );
+        for value in TUNING_VALUES {
+            assert_eq!(
+                validate_add_path(false, value, "~/x"),
+                Err(AddPathError::RelaxingValue(value.to_owned()))
+            );
+        }
+        assert_eq!(
+            validate_add_path(false, "mirror-exclusions.toml", "~/.cache/**"),
+            Err(AddPathError::RelaxingValue("mirror-exclusions.toml".to_owned()))
+        );
+        assert_eq!(
+            validate_add_path(false, "persistence", "!~/.bashrc"),
+            Err(AddPathError::Exclusion)
+        );
+        assert_eq!(
+            validate_add_path(true, "persistence", "~/.myrc"),
+            Err(AddPathError::CallerGoverned)
+        );
+        assert!(matches!(
+            validate_add_path(false, "interpreters", "/x"),
+            Err(AddPathError::NotPathSet(_))
+        ));
+        assert!(matches!(
+            validate_add_path(false, "nope", "/x"),
+            Err(AddPathError::UnknownSet(_))
+        ));
+    }
+
+    #[test]
+    fn identity_bits_by_name_and_linkage() {
+        let sets = ObjectSets::compiled(&homes());
+        let b = |p: &str| sets.identity_bits(Path::new(p), &[]);
+        assert_eq!(
+            b("/bin/bash") & (bits::INTERP | bits::SHELL),
+            bits::INTERP | bits::SHELL
+        );
+        assert_ne!(b("/usr/bin/curl") & bits::NETFETCH, 0);
+        assert_ne!(b("/usr/bin/tmux") & bits::CMDSRV, 0);
+        assert_ne!(b("/usr/bin/dpkg") & bits::PKGMGR, 0);
+        assert_ne!(b("/usr/lib/apt/methods/http") & bits::PKGHELPER, 0);
+        assert_ne!(b("/usr/bin/btrfs") & bits::CMDPAT, 0);
+        assert_ne!(b("/usr/bin/ssh") & bits::FWD, 0);
+        assert_eq!(b("/usr/bin/ls"), 0);
+        let linked = sets.identity_bits(Path::new("/opt/app/bin/tool"), &["libpython3.12.so.1.0".to_owned()]);
+        assert_ne!(linked & bits::INTERP, 0);
+    }
+}

@@ -1,0 +1,351 @@
+//! The first-run baseline (design 1.1 `learned`, S1; P010 B6.2; F-4).
+//!
+//! The baseline indexes the installed packages (`package-verified`),
+//! verifies the package caches into `pkgfile`, and learns the executables
+//! and scripts of application locations that the scanner finds clean. It is
+//! restricted (S1) to files whose change time precedes the baseline start,
+//! in application locations only, never under downloads, temporary
+//! directories, mail attachments or browser caches, and never a file that
+//! carries `user.xdg.origin.url`.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use crate::index::IndexError;
+use crate::key::FsTable;
+use crate::objsets::ObjectSets;
+use crate::pkgdb::{self, IndexMode, IndexOptions};
+use crate::provenance::{Origin, Provenance, TrustClass, TrustReason};
+use crate::records::{BaselineRecord, Verdict};
+use crate::store::TrustStore;
+
+/// System application locations, relative to the root.
+pub const SYSTEM_LOCATIONS: [&str; 5] = ["usr/local", "opt", "var/lib/flatpak/app", "snap", "var/lib/snapd/snap"];
+
+/// Application locations in each home.
+pub const HOME_LOCATIONS: [&str; 12] = [
+    ".local/bin",
+    "bin",
+    "Applications",
+    ".local/share/flatpak/app",
+    ".pyenv",
+    ".nvm",
+    ".conda",
+    "miniconda3",
+    "anaconda3",
+    ".rbenv",
+    ".cargo/bin",
+    "go/bin",
+];
+
+/// Never learned, relative to the root.
+pub const SYSTEM_EXCLUSIONS: [&str; 4] = ["tmp", "var/tmp", "dev/shm", "var/cache"];
+
+/// Never learned, relative to each home: downloads, mail attachments,
+/// browser caches, trash.
+pub const HOME_EXCLUSIONS: [&str; 13] = [
+    "Downloads",
+    ".cache",
+    ".mozilla",
+    ".thunderbird",
+    ".local/share/evolution",
+    ".local/share/Trash",
+    "Mail",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    "snap/firefox",
+    ".var/app",
+];
+
+/// The xattr browsers and download tools set on downloaded files.
+pub const ORIGIN_URL_XATTR: &str = "user.xdg.origin.url";
+
+/// File name extensions of code an interpreter or loader opens.
+const CODE_EXTENSIONS: [&str; 18] = [
+    "py", "pyc", "pyo", "rb", "pl", "pm", "js", "mjs", "cjs", "sh", "bash", "lua", "php", "jar", "so", "node", "tcl",
+    "AppImage",
+];
+
+/// What the scanner says about one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanOutcome {
+    Clean,
+    Detected,
+    /// The scan could not complete (size limit, read error, timeout).
+    Incomplete,
+}
+
+/// Options of a baseline run.
+#[derive(Debug, Clone)]
+pub struct BaselineOptions {
+    /// `/`, or a directory standing in for it.
+    pub root: PathBuf,
+    /// Home directories (absolute, under `root`).
+    pub homes: Vec<PathBuf>,
+    /// The baseline start; a learned file's change time precedes it.
+    pub started_ms: i64,
+    pub id: u32,
+    /// Largest file inspected for `learned`.
+    pub max_file: u64,
+    /// Owner a package file must have (root).
+    pub package_owner_uid: u32,
+    /// Index the installed packages and verify the package caches.
+    pub packages: bool,
+}
+
+impl BaselineOptions {
+    /// The options for the running system.
+    pub fn system(homes: Vec<PathBuf>, started_ms: i64, id: u32) -> Self {
+        Self {
+            root: PathBuf::from("/"),
+            homes,
+            started_ms,
+            id,
+            max_file: 256 << 20,
+            package_owner_uid: 0,
+            packages: true,
+        }
+    }
+}
+
+/// Whether a file carries `user.xdg.origin.url`.
+pub type OriginProbe = fn(&File) -> bool;
+
+/// The real probe: the attribute is present (any size).
+#[cfg(unix)]
+pub fn has_origin_url(file: &File) -> bool {
+    match rustix::fs::fgetxattr_query(file, ORIGIN_URL_XATTR) {
+        Ok(_) => true,
+        Err(err) => err == rustix::io::Errno::RANGE,
+    }
+}
+
+/// The real probe: no attributes on this platform.
+#[cfg(not(unix))]
+pub const fn has_origin_url(_file: &File) -> bool {
+    false
+}
+
+fn excluded(opts: &BaselineOptions, path: &Path) -> bool {
+    SYSTEM_EXCLUSIONS.iter().any(|e| path.starts_with(opts.root.join(e)))
+        || opts
+            .homes
+            .iter()
+            .any(|h| HOME_EXCLUSIONS.iter().any(|e| path.starts_with(h.join(e))))
+}
+
+/// The locations walked, existing ones only.
+pub fn locations(opts: &BaselineOptions) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = SYSTEM_LOCATIONS.iter().map(|l| opts.root.join(l)).collect();
+    for home in &opts.homes {
+        out.extend(HOME_LOCATIONS.iter().map(|l| home.join(l)));
+    }
+    out.retain(|p| p.is_dir());
+    out
+}
+
+/// The path as the system sees it (without the stand-in root).
+fn system_path(opts: &BaselineOptions, path: &Path) -> PathBuf {
+    path.strip_prefix(&opts.root)
+        .map_or_else(|_| path.to_path_buf(), |rel| Path::new("/").join(rel))
+}
+
+#[cfg(unix)]
+fn executable_bits(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+const fn executable_bits(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn code_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| CODE_EXTENSIONS.contains(&e))
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains(".so."))
+}
+
+/// Runs the baseline: packages first, then the application locations.
+/// `scan` is the B1 scanner; `progress` sees the record as it grows.
+pub fn run(
+    store: &TrustStore,
+    table: &FsTable,
+    sets: &ObjectSets,
+    opts: &BaselineOptions,
+    scan: &dyn Fn(&Path) -> ScanOutcome,
+    origin_probe: OriginProbe,
+    progress: &mut dyn FnMut(&BaselineRecord),
+) -> Result<BaselineRecord, IndexError> {
+    let mut rec = BaselineRecord {
+        id: opts.id,
+        started_ms: opts.started_ms,
+        ..BaselineRecord::default()
+    };
+    store.put_baseline(rec)?;
+    if opts.packages {
+        index_system_packages(store, table, sets, opts, &mut rec)?;
+        progress(&rec);
+    }
+    let start_ns = opts.started_ms.saturating_mul(1_000_000);
+    for location in locations(opts) {
+        let walker = walkdir::WalkDir::new(&location)
+            .follow_links(false)
+            .same_file_system(true)
+            .into_iter()
+            .filter_entry(|e| !excluded(opts, e.path()));
+        for entry in walker.filter_map(Result::ok) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            learn_one(
+                store,
+                table,
+                sets,
+                opts,
+                entry.path(),
+                start_ns,
+                scan,
+                origin_probe,
+                &mut rec,
+            )?;
+            if rec.inspected % 256 == 0 {
+                progress(&rec);
+            }
+        }
+    }
+    rec.finished_ms = Some(crate::now_ms().max(opts.started_ms));
+    store.put_baseline(rec)?;
+    progress(&rec);
+    Ok(rec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn learn_one(
+    store: &TrustStore,
+    table: &FsTable,
+    sets: &ObjectSets,
+    opts: &BaselineOptions,
+    path: &Path,
+    start_ns: i64,
+    scan: &dyn Fn(&Path) -> ScanOutcome,
+    origin_probe: OriginProbe,
+    rec: &mut BaselineRecord,
+) -> Result<(), IndexError> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let Ok(file) = File::open(path) else { return Ok(()) };
+    let mut head = [0u8; 4];
+    let head_len = std::io::Read::read(&mut &file, &mut head).unwrap_or(0);
+    let head = head.get(..head_len).unwrap_or_default();
+    let candidate =
+        head.starts_with(b"\x7fELF") || head.starts_with(b"#!") || executable_bits(&meta) || code_extension(path);
+    if !candidate {
+        return Ok(());
+    }
+    rec.inspected += 1;
+    let Ok(before) = table.identity(&file) else {
+        rec.skipped_incomplete += 1;
+        return Ok(());
+    };
+    if before.ctime_ns >= start_ns || origin_probe(&file) || meta.len() > opts.max_file {
+        rec.skipped_not_eligible += 1;
+        return Ok(());
+    }
+    if store.provenance(&before)?.is_some_and(|p| p.trust.is_trusted()) || store.gov_written(before.obj)?.is_some() {
+        rec.skipped_not_eligible += 1;
+        return Ok(());
+    }
+    let Ok(found) = pkgdb::inspect(&file) else {
+        rec.skipped_incomplete += 1;
+        return Ok(());
+    };
+    let outcome = scan(path);
+    let after = table.identity(&file).ok();
+    let shown = system_path(opts, path);
+    if after != Some(before) || outcome == ScanOutcome::Incomplete {
+        rec.skipped_incomplete += 1;
+        store.record_sighting(found.digests.sha256, &shown, Some(Verdict::Incomplete), crate::now_ms())?;
+        return Ok(());
+    }
+    let mut p = Provenance::untrusted(Origin::Baseline { baseline_id: opts.id }, opts.started_ms, &shown);
+    p.sha256 = Some(found.digests.sha256);
+    let verdict = if outcome == ScanOutcome::Clean {
+        rec.learned += 1;
+        p.trust = TrustClass::Learned;
+        p.reason = TrustReason::Learned;
+        p.bits = sets.identity_bits(&shown, &found.needed);
+        Verdict::Clean
+    } else {
+        rec.skipped_detected += 1;
+        p.reason = TrustReason::BaselineDetected;
+        Verdict::Malicious
+    };
+    store.put_provenance(before, &p)?;
+    store.record_sighting(found.digests.sha256, &shown, Some(verdict), crate::now_ms())?;
+    Ok(())
+}
+
+fn index_system_packages(
+    store: &TrustStore,
+    table: &FsTable,
+    sets: &ObjectSets,
+    opts: &BaselineOptions,
+    rec: &mut BaselineRecord,
+) -> Result<(), IndexError> {
+    let gov = |path: &Path| -> bool {
+        File::open(path)
+            .ok()
+            .and_then(|f| table.obj_key(&f).ok())
+            .and_then(|obj| store.gov_written(obj).ok().flatten())
+            .is_some()
+    };
+    let apt = pkgdb::load_apt_index(&opts.root.join("var/lib/apt/lists"), &gov);
+    let mut packages = pkgdb::dpkg_packages(&opts.root, &apt);
+    packages.extend(pkgdb::pacman_packages(&opts.root));
+    packages.extend(pkgdb::apk_packages(&opts.root));
+    if opts.root == Path::new("/") {
+        packages.extend(pkgdb::rpm_packages_system());
+    }
+    let index_opts = IndexOptions {
+        root: opts.root.clone(),
+        owner_uid: opts.package_owner_uid,
+    };
+    let counts = pkgdb::index_packages(store, table, sets, &packages, &index_opts, &IndexMode::Baseline)?;
+    rec.package_files = counts.files;
+    rec.package_verified = counts.verified;
+    // Archives cached before sd carry no manager-written mark: verify them
+    // now (F-4).
+    let cache = opts.root.join("var/cache/apt/archives");
+    if let Ok(entries) = std::fs::read_dir(&cache) {
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let is_deb = path.extension().is_some_and(|e| e == "deb");
+            let Ok(file) = File::open(&path) else { continue };
+            if is_deb
+                && file.metadata().is_ok_and(|m| m.is_file())
+                && matches!(
+                    pkgdb::verify_archive(store, table, &apt, &file, &system_path(opts, &path), false)?,
+                    Ok(_)
+                )
+            {
+                rec.package_archives_verified += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests;

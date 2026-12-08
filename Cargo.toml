@@ -18,6 +18,7 @@ members = [
     "crates/sdk",
     "crates/tui",
     "crates/models",
+    "crates/trust",
     "update-server",
     "tools/detection-bench/schema",
     "tools/detection-bench/selfcheck",
@@ -159,6 +160,7 @@ prx-sd-sandbox = { path = "crates/sandbox" }
 prx-sd-updater = { path = "crates/updater" }
 prx-sd-sdk = { path = "crates/sdk" }
 prx-sd-tui = { path = "crates/tui" }
+prx-sd-trust = { path = "crates/trust" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

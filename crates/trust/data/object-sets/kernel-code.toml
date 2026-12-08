@@ -1,0 +1,11 @@
+# Compiled floor of the kernel-code set (B0 design 1.6, A5).
+format = "prx-sd-object-set/2"
+version = 2026120802
+id = "kernel-code"
+os = ["linux"]
+access = "write"
+paths = ["/{lib,usr/lib}/modules/**", "/{lib,usr/lib}/firmware/**", "/etc/modprobe.d/**", "/{lib,usr/lib}/modprobe.d/**",
+         "/etc/modules-load.d/**", "/{lib,usr/lib}/modules-load.d/**", "/etc/modules",
+         "/etc/sysctl.conf", "/etc/sysctl.d/**", "/{lib,usr/lib}/sysctl.d/**", "/run/sysctl.d/**",
+         "/etc/binfmt.d/**", "/{lib,usr/lib}/binfmt.d/**", "/run/binfmt.d/**",
+         "/etc/request-key.conf", "/etc/request-key.d/**"]

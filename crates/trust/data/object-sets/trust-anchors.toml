@@ -1,0 +1,12 @@
+# Compiled floor of the trust-anchors set (B0 design 1.6, A6 semantics).
+format = "prx-sd-object-set/2"
+version = 2026120802
+id = "trust-anchors"
+os = ["linux"]
+access = "write"
+paths = ["/var/lib/dpkg/**", "/var/lib/rpm/**", "/usr/lib/sysimage/rpm/**", "/var/lib/pacman/local/**", "/lib/apk/db/**",
+         "/etc/apt/sources.list", "/etc/apt/sources.list.d/**", "/etc/apt/trusted.gpg", "/etc/apt/trusted.gpg.d/**",
+         "/usr/share/keyrings/**", "/etc/yum.repos.d/**", "/etc/zypp/repos.d/**", "/etc/pki/rpm-gpg/**",
+         "/etc/pacman.conf", "/etc/pacman.d/**", "/etc/apk/repositories",
+         "/boot/**", "/efi/**", "/etc/default/grub", "/etc/default/grub.d/**", "/etc/grub.d/**",
+         "/boot/loader/entries/**", "/etc/kernel/cmdline", "/etc/kernel/install.d/**"]

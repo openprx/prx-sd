@@ -5021,6 +5021,7 @@ dependencies = [
  "prx-sd-safefs",
  "prx-sd-sdk",
  "prx-sd-signatures",
+ "prx-sd-trust",
  "reqwest",
  "serde",
  "serde_json",
@@ -5056,6 +5057,27 @@ dependencies = [
  "walkdir",
  "yara-x",
  "yara-x-parser",
+]
+
+[[package]]
+name = "prx-sd-trust"
+version = "0.2.3"
+dependencies = [
+ "flate2",
+ "goblin",
+ "heed",
+ "md-5 0.10.6",
+ "parking_lot",
+ "postcard",
+ "prx-sd-crypto",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+ "walkdir",
 ]
 
 [[package]]
@@ -5834,6 +5856,7 @@ dependencies = [
  "prx-sd-safefs",
  "prx-sd-sdk",
  "prx-sd-signatures",
+ "prx-sd-trust",
  "prx-sd-tui",
  "prx-sd-updater",
  "reqwest",

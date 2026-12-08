@@ -1,0 +1,30 @@
+# Compiled floor of the socket-objects set (B0 design 1.6, R3-2).
+format = "prx-sd-object-set/2"
+version = 2026120802
+id = "socket-objects"
+units = "read"
+[[socket]]
+class = "bus-system"
+paths = ["/run/dbus/system_bus_socket"]
+[[socket]]
+class = "bus-session"
+paths = ["$XDG_RUNTIME_DIR/bus"]
+[[socket]]
+class = "credential-agent"
+paths = ["$XDG_RUNTIME_DIR/gnupg/S.gpg-agent*", "$XDG_RUNTIME_DIR/gcr/ssh", "$XDG_RUNTIME_DIR/keyring/*",
+         "$XDG_RUNTIME_DIR/openssh_agent", "/tmp/ssh-*/agent.*", "$XDG_RUNTIME_DIR/kcm/*", "/run/.heim_org.h5l.kcm-socket"]
+[[socket]]
+class = "privileged-control"
+paths = ["/run/docker.sock", "/var/run/docker.sock", "/run/podman/podman.sock", "$XDG_RUNTIME_DIR/podman/podman.sock",
+         "$XDG_RUNTIME_DIR/docker.sock", "/run/containerd/containerd.sock", "/run/libvirt/libvirt-sock",
+         "/var/run/libvirt/libvirt-sock"]
+[[socket]]
+class = "root-daemon"
+paths = ["/run/snapd.socket", "/run/snapd-snap.socket", "/var/snap/lxd/common/lxd/unix.socket",
+         "/var/lib/incus/unix.socket", "/var/lib/lxd/unix.socket", "/run/crio/crio.sock",
+         "/run/k3s/containerd/containerd.sock", "/run/systemd/io.systemd.*"]
+[[socket]]
+class = "root-allowed"
+paths = ["/run/systemd/journal/stdout", "/run/systemd/journal/socket", "/run/systemd/journal/dev-log", "/dev/log",
+         "/run/systemd/notify", "/run/nscd/socket", "/run/systemd/resolve/io.systemd.Resolve",
+         "/run/systemd/userdb/io.systemd.UserDatabase", "/run/systemd/userdb/io.systemd.Multiplexer"]

@@ -1,0 +1,5 @@
+# Compiled floor of the forwarders set (B0 design 4.5, Lead decision 4; identity bit FWD).
+format = "prx-sd-object-set/2"
+version = 2026120802
+id = "forwarders"
+names = ["ssh"]

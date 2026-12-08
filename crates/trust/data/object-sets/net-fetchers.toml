@@ -1,0 +1,7 @@
+# Compiled floor of the net-fetchers set (B0 design 1.6, R2-5; identity bit NETFETCH).
+format = "prx-sd-object-set/2"
+version = 2026120802
+id = "net-fetchers"
+names = ["curl", "wget", "wget2", "aria2c", "axel", "http", "https", "xh", "lftp", "ftp", "tftp", "scp", "sftp", "rsync",
+         "rclone", "nc", "ncat", "netcat", "socat", "openssl", "git", "git-remote-http", "git-remote-https", "svn", "hg",
+         "busybox"]

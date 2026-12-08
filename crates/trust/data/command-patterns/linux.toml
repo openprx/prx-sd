@@ -1,0 +1,16 @@
+# Compiled floor of the Linux command patterns (B0 design 1.6, 3.3, 3.4.1; identity bit CMDPAT).
+format = "prx-sd-object-set/2"
+version = 2026120802
+id = "command-patterns"
+os = ["linux"]
+patterns = [
+  { binary = "btrfs",  argv = ["subvolume", "delete"] }, { binary = "btrfs", argv = ["property", "set", "*", "ro", "false"] },
+  { binary = "zfs",    argv = ["destroy", "*@*"] },      { binary = "lvremove", argv = [] },
+  { binary = "timeshift", argv = ["--delete*"] },        { binary = "snapper", argv = ["delete"] },
+  { binary = "restic", argv = ["forget"] },              { binary = "borg", argv = ["{delete,prune,compact}"] },
+  { binary = "fusermount", argv = [], target = "protected" }, { binary = "fusermount3", argv = [], target = "protected" },
+  { binary = "mount", argv = [], target = "protected" },      { binary = "umount", argv = [], target = "protected" },
+  { binary = "mount.ntfs", argv = [], target = "protected" }, { binary = "ntfs-3g", argv = [], target = "protected" },
+  { binary = "mount.cifs", argv = [], target = "protected" }, { binary = "mount.nfs", argv = [], target = "protected" },
+  { binary = "mount.ecryptfs_private", argv = [], target = "protected" },
+]

@@ -1,0 +1,348 @@
+//! The object-set pattern language (design 1.6) and its deterministic
+//! matcher.
+//!
+//! `~/` is the home of every account with a login shell plus `/root`;
+//! `$XDG_RUNTIME_DIR` is `/run/user/*`; `**` is any depth, `*` any part of one
+//! component, `{a,b}` alternatives, `!` an exclusion. No regular expressions.
+//! Patterns are matched component by component; `**` is a state that may
+//! consume any number of components, so matching is linear in the number of
+//! components times the pattern length, with no backtracking blow-up.
+
+use std::path::{Component, Path};
+
+/// Most patterns one source pattern may expand to (brace alternatives times
+/// homes); a pattern beyond it is refused.
+pub const MAX_EXPANSION: usize = 4096;
+/// Longest pattern accepted, in bytes.
+pub const MAX_PATTERN_LEN: usize = 1024;
+
+/// A pattern that cannot be compiled.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PatternError {
+    #[error("pattern is empty or too long")]
+    Length,
+    #[error("pattern is not absolute (must start with `/`, `~/`, `$XDG_RUNTIME_DIR/` or `**/`)")]
+    NotAbsolute,
+    #[error("unbalanced or nested braces")]
+    Braces,
+    #[error("pattern expands to too many alternatives")]
+    Expansion,
+    #[error("`.` and `..` are not allowed in patterns")]
+    DotComponent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Comp {
+    /// `**`: any number of components, including none.
+    AnyDepth,
+    /// One component; `*` matches any run of characters.
+    Glob(String),
+}
+
+/// One compiled pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pattern {
+    comps: Vec<Comp>,
+}
+
+impl Pattern {
+    /// Whether `path` (absolute) matches.
+    pub fn matches(&self, path: &Path) -> bool {
+        let mut parts = Vec::new();
+        for c in path.components() {
+            match c {
+                Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+                Component::ParentDir => return false,
+                Component::Normal(s) => parts.push(s.to_string_lossy()),
+            }
+        }
+        // `states[i]` is true when the first `i` pattern components have
+        // matched the components read so far.
+        let n = self.comps.len();
+        let mut states = vec![false; n + 1];
+        if let Some(first) = states.first_mut() {
+            *first = true;
+        }
+        self.close(&mut states);
+        for part in &parts {
+            let mut next = vec![false; n + 1];
+            for (i, comp) in self.comps.iter().enumerate() {
+                if !states.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                match comp {
+                    Comp::AnyDepth => set(&mut next, i),
+                    Comp::Glob(g) => {
+                        if glob_component(g, part) {
+                            set(&mut next, i + 1);
+                        }
+                    }
+                }
+            }
+            self.close(&mut next);
+            if !next.iter().any(|s| *s) {
+                return false;
+            }
+            states = next;
+        }
+        states.get(n).copied().unwrap_or(false)
+    }
+
+    /// Epsilon closure: a `**` may match no component.
+    fn close(&self, states: &mut [bool]) {
+        for (i, comp) in self.comps.iter().enumerate() {
+            if *comp == Comp::AnyDepth && states.get(i).copied().unwrap_or(false) {
+                set(states, i + 1);
+            }
+        }
+    }
+
+    /// The literal leading components before the first wildcard, as a path
+    /// (the nearest existing ancestor a resolver starts from).
+    pub fn literal_prefix(&self) -> std::path::PathBuf {
+        let mut out = std::path::PathBuf::from("/");
+        for comp in &self.comps {
+            match comp {
+                Comp::Glob(g) if !g.contains('*') => out.push(g),
+                _ => break,
+            }
+        }
+        out
+    }
+}
+
+fn set(states: &mut [bool], i: usize) {
+    if let Some(s) = states.get_mut(i) {
+        *s = true;
+    }
+}
+
+/// `*` glob over one component, linear-time two-pointer algorithm.
+fn glob_component(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        match p.get(pi) {
+            Some('*') => {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            }
+            Some(c) if Some(c) == t.get(ti) => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => match star {
+                Some(s) => {
+                    pi = s + 1;
+                    mark += 1;
+                    ti = mark;
+                }
+                None => return false,
+            },
+        }
+    }
+    while p.get(pi) == Some(&'*') {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Expands `{a,b}` alternatives (not nested).
+fn expand_braces(pattern: &str) -> Result<Vec<String>, PatternError> {
+    let mut out = vec![String::new()];
+    let mut rest = pattern;
+    while let Some(open) = rest.find('{') {
+        let (before, after) = rest.split_at(open);
+        let after = after.get(1..).unwrap_or_default();
+        let close = after.find('}').ok_or(PatternError::Braces)?;
+        let (inner, tail) = after.split_at(close);
+        if inner.contains('{') {
+            return Err(PatternError::Braces);
+        }
+        let alternatives: Vec<&str> = inner.split(',').collect();
+        let mut next = Vec::with_capacity(out.len().saturating_mul(alternatives.len()));
+        for prefix in &out {
+            for alt in &alternatives {
+                next.push(format!("{prefix}{before}{alt}"));
+            }
+        }
+        if next.len() > MAX_EXPANSION {
+            return Err(PatternError::Expansion);
+        }
+        out = next;
+        rest = tail.get(1..).unwrap_or_default();
+    }
+    if rest.contains('}') {
+        return Err(PatternError::Braces);
+    }
+    for s in &mut out {
+        s.push_str(rest);
+    }
+    Ok(out)
+}
+
+/// Where `~/` and `$XDG_RUNTIME_DIR` point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Homes {
+    /// Home directories of accounts with a login shell, plus `/root`.
+    pub homes: Vec<String>,
+}
+
+impl Homes {
+    /// Homes read from the passwd database text: accounts whose shell is not
+    /// `nologin` or `false`, plus `/root` (design 1.6, M8).
+    pub fn from_passwd(passwd: &str) -> Self {
+        let mut homes = vec!["/root".to_owned()];
+        for line in passwd.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            let (Some(home), Some(shell)) = (fields.get(5), fields.get(6)) else {
+                continue;
+            };
+            let shell_name = shell.rsplit('/').next().unwrap_or_default();
+            if shell.is_empty() || shell_name == "nologin" || shell_name == "false" || !home.starts_with('/') {
+                continue;
+            }
+            let home = home.trim_end_matches('/');
+            if !home.is_empty() && !homes.iter().any(|h| h == home) {
+                homes.push(home.to_owned());
+            }
+        }
+        Self { homes }
+    }
+
+    /// Homes of this host (`/etc/passwd`); only `/root` when it is unreadable.
+    pub fn system() -> Self {
+        std::fs::read_to_string("/etc/passwd").map_or_else(|_| Self::from_passwd(""), |text| Self::from_passwd(&text))
+    }
+}
+
+/// Compiles one source pattern (without a leading `!`) into the patterns it
+/// stands for.
+pub fn compile(source: &str, homes: &Homes) -> Result<Vec<Pattern>, PatternError> {
+    if source.is_empty() || source.len() > MAX_PATTERN_LEN {
+        return Err(PatternError::Length);
+    }
+    let mut out = Vec::new();
+    for alt in expand_braces(source)? {
+        let roots: Vec<String> = if let Some(rest) = alt.strip_prefix("~/") {
+            homes.homes.iter().map(|h| format!("{h}/{rest}")).collect()
+        } else if let Some(rest) = alt.strip_prefix("$XDG_RUNTIME_DIR/") {
+            vec![format!("/run/user/*/{rest}")]
+        } else if alt.starts_with('/') {
+            vec![alt.clone()]
+        } else if alt.starts_with("**/") {
+            vec![format!("/{alt}")]
+        } else {
+            return Err(PatternError::NotAbsolute);
+        };
+        for root in roots {
+            let mut comps = Vec::new();
+            for part in root.split('/').filter(|p| !p.is_empty()) {
+                if part == "." || part == ".." {
+                    return Err(PatternError::DotComponent);
+                }
+                comps.push(if part == "**" {
+                    Comp::AnyDepth
+                } else {
+                    Comp::Glob(part.to_owned())
+                });
+            }
+            out.push(Pattern { comps });
+            if out.len() > MAX_EXPANSION {
+                return Err(PatternError::Expansion);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A name pattern (`python*`) against a basename.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    glob_component(pattern, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn homes() -> Homes {
+        Homes::from_passwd(
+            "root:x:0:0:root:/root:/bin/bash\n\
+             daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
+             alice:x:1000:1000::/home/alice:/bin/zsh\n\
+             svc:x:999:999::/var/lib/svc:/bin/false\n",
+        )
+    }
+
+    fn m(pattern: &str, path: &str) -> bool {
+        compile(pattern, &homes())
+            .unwrap()
+            .iter()
+            .any(|p| p.matches(Path::new(path)))
+    }
+
+    #[test]
+    fn homes_are_login_accounts_and_root() {
+        assert_eq!(homes().homes, vec!["/root".to_owned(), "/home/alice".to_owned()]);
+    }
+
+    #[test]
+    fn globs_and_depth() {
+        assert!(m("~/.ssh/id_*", "/home/alice/.ssh/id_ed25519"));
+        assert!(m("~/.ssh/id_*", "/root/.ssh/id_rsa"));
+        assert!(!m("~/.ssh/id_*", "/var/lib/svc/.ssh/id_rsa"));
+        assert!(!m("~/.ssh/id_*", "/home/alice/.ssh/sub/id_rsa"));
+        assert!(m("**/*.kdbx", "/srv/vault/passwords.kdbx"));
+        assert!(m("**/*.kdbx", "/a.kdbx"));
+        assert!(m("/etc/cron*/**", "/etc/cron.d/job"));
+        assert!(m("/etc/cron*/**", "/etc/crontab/x"));
+        assert!(m("/etc/systemd/**", "/etc/systemd"));
+        assert!(m(
+            "~/.mozilla/firefox/*/{logins.json,key4.db}",
+            "/home/alice/.mozilla/firefox/ab.default/key4.db"
+        ));
+        assert!(m(
+            "$XDG_RUNTIME_DIR/systemd/user/**",
+            "/run/user/1000/systemd/user/x.service"
+        ));
+        assert!(m(
+            "~/{.config,snap/*/common/.config}/{chromium,opera}/*/{Login Data,Cookies}",
+            "/home/alice/snap/chromium/common/.config/chromium/Default/Login Data"
+        ));
+        assert!(!m("/etc/passwd", "/etc/passwd/../shadow"));
+    }
+
+    #[test]
+    fn star_matching_is_linear_on_hostile_input() {
+        let pattern = format!("/{}", "*a".repeat(30));
+        let p = compile(&pattern, &homes()).unwrap();
+        let name = format!("/{}b", "a".repeat(5000));
+        let start = std::time::Instant::now();
+        assert!(!p.iter().any(|p| p.matches(Path::new(&name))));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        let deep = format!("/{}/x", "d/".repeat(2000));
+        assert!(m("/**/**/**/x", &deep));
+    }
+
+    #[test]
+    fn malformed_patterns_are_refused() {
+        assert_eq!(compile("relative/x", &homes()), Err(PatternError::NotAbsolute));
+        assert_eq!(compile("/a/{b", &homes()), Err(PatternError::Braces));
+        assert_eq!(compile("/a/{b,{c}}", &homes()), Err(PatternError::Braces));
+        assert_eq!(compile("/a/../b", &homes()), Err(PatternError::DotComponent));
+        assert_eq!(compile("", &homes()), Err(PatternError::Length));
+        let many = "/{a,b,c,d}".repeat(8);
+        assert_eq!(compile(&many, &homes()), Err(PatternError::Expansion));
+    }
+
+    #[test]
+    fn name_patterns() {
+        assert!(name_matches("python*", "python3.12"));
+        assert!(name_matches("lua*", "lua"));
+        assert!(!name_matches("python*", "ipython"));
+    }
+}

@@ -1,0 +1,38 @@
+[package]
+name = "prx-sd-trust"
+description = "PRX-SD trust index and provenance store: object keys, trust classes, object sets and the B0 decision function"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+prx-sd-crypto = { workspace = true }
+flate2 = { workspace = true }
+goblin = { workspace = true }
+heed = { workspace = true }
+md-5 = { workspace = true }
+parking_lot = { workspace = true }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+walkdir = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["std", "fs"] }
+
+[dev-dependencies]
+# Labelled signing for the tests that build a trust-data set with test keys.
+prx-sd-crypto = { workspace = true, features = ["signing"] }
+tempfile = "3"
+
+[package.metadata.cargo-machete]
+ignored = ["md-5"]  # imported as `md5` (crate rename), used for dpkg and rpm digests
+
+[lints]
+workspace = true

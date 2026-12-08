@@ -1,0 +1,8 @@
+# Compiled floor of the user-files set (B0 design 1.6, V1).
+format = "prx-sd-object-set/2"
+version = 2026120802
+id = "user-files"
+os = ["linux"]
+access = "write"
+paths = ["~/**", "/media/*/**", "/run/media/*/**"]
+priority_types = ["office", "image", "audio", "video", "pdf", "text", "archive"]

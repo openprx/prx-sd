@@ -1,0 +1,7 @@
+# Compiled floor of the command-servers set (B0 design 1.12; identity bit CMDSRV).
+format = "prx-sd-object-set/2"
+version = 2026120802
+id = "command-servers"
+names = ["tmux", "screen", "emacs", "emacs-*", "nvim", "vim", "kitty", "wezterm", "wezterm-mux-server", "code", "codium",
+         "ssh", "podman", "dockerd", "containerd", "rootlesskit", "systemd", "sshd", "xrdp", "Xvnc", "x0vncserver",
+         "vncserver", "Xtigervnc"]
