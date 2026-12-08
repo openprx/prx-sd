@@ -376,6 +376,19 @@ fn hash_engine_finds_sha1_and_sized_md5_entries() {
     let sha1_data = b"synthetic object known by its sha-1".to_vec();
     let md5_data = b"synthetic object known by its md5 and size".to_vec();
     let md5_size = u64::try_from(md5_data.len()).expect("size");
+    let md5_entry = |size: u64, name: &str| prx_sd_signatures::HashEntry {
+        kind: prx_sd_signatures::HashKind::Md5,
+        digest: prx_sd_signatures::hash::md5_hash(&md5_data),
+        size: Some(size),
+        name: name.to_string(),
+    };
+    let hash_names = |r: &ScanResult| -> Vec<String> {
+        r.detections
+            .iter()
+            .filter(|d| d.layer == DetectionType::Hash)
+            .map(|d| d.name.clone())
+            .collect()
+    };
     let db = engine.signatures.as_database().expect("database opened");
     db.import_entries(&[
         prx_sd_signatures::HashEntry {
@@ -384,12 +397,7 @@ fn hash_engine_finds_sha1_and_sized_md5_entries() {
             size: None,
             name: "Test.Sha1.Bad".to_string(),
         },
-        prx_sd_signatures::HashEntry {
-            kind: prx_sd_signatures::HashKind::Md5,
-            digest: prx_sd_signatures::hash::md5_hash(&md5_data),
-            size: Some(md5_size),
-            name: "Test.Md5.Sized".to_string(),
-        },
+        md5_entry(md5_size + 1, "Test.Md5.WrongSize"),
     ])
     .expect("import");
     let r = engine
@@ -397,13 +405,19 @@ fn hash_engine_finds_sha1_and_sized_md5_entries() {
         .scan(&mut object(&sha1_data), ScanOptions::default());
     assert_eq!(r.threat_level, ThreatLevel::Malicious, "{r:#?}");
     assert_eq!(r.threat_name.as_deref(), Some("Test.Sha1.Bad"));
+
+    // The digest of `md5_data` under another size does not match it.
+    let r = engine.orchestrator.scan(&mut object(&md5_data), ScanOptions::default());
+    assert_eq!(hash_names(&r), Vec::<String>::new(), "{r:#?}");
+    assert_eq!(r.threat_level, ThreatLevel::Clean, "{r:#?}");
+
+    // The same digest at the right size does, and the wrongly sized entry
+    // still does not.
+    db.import_entries(&[md5_entry(md5_size, "Test.Md5.Sized")])
+        .expect("import");
     let r = engine.orchestrator.scan(&mut object(&md5_data), ScanOptions::default());
     assert_eq!(r.threat_name.as_deref(), Some("Test.Md5.Sized"), "{r:#?}");
-    // The same MD5 digest under another size is not this entry.
-    let mut longer = md5_data.clone();
-    longer.push(b'!');
-    let r = engine.orchestrator.scan(&mut object(&longer), ScanOptions::default());
-    assert_ne!(r.threat_name.as_deref(), Some("Test.Md5.Sized"), "{r:#?}");
+    assert_eq!(hash_names(&r), vec!["Test.Md5.Sized".to_string()], "{r:#?}");
 }
 
 /// Merge train: the engine `heuristic` scores a Mach-O it cannot parse as a
