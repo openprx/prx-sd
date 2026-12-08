@@ -357,6 +357,11 @@ impl ModelSource for Padded {
     fn identity(&self) -> &SourceIdentity {
         &self.id
     }
+
+    fn verify_unchanged(&self) -> Result<(), SourceError> {
+        // Synthetic bytes computed from immutable fields.
+        Ok(())
+    }
 }
 
 #[test]
