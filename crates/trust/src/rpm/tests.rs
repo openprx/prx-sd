@@ -91,7 +91,9 @@ fn repo_key_files_from_enabled_gpgcheck_repositories() {
          [nocheck]\nenabled=1\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/NOCHECK\n\
          [disabled]\nenabled=0\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/DISABLED\n\
          [remote]\ngpgcheck=1\ngpgkey=https://example.org/key https://example.org/other\n\
-         [unknownvar]\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/KEY-$nosuchvar\n",
+         [unknownvar]\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/KEY-$nosuchvar\n\
+         [unprotected]\ngpgcheck=1\ngpgkey=file:///opt/vendor/KEY file:///srv/KEY\n\
+         [suse]\ngpgcheck=1\ngpgkey=file:///usr/lib/rpm/gnupg/gpg-pubkey-1.asc\n",
     )
     .unwrap();
     let keys = repo_key_files(root);
@@ -101,8 +103,73 @@ fn repo_key_files_from_enabled_gpgcheck_repositories() {
         vec![
             root.join("etc/pki/rpm-gpg/RPM-GPG-KEY-extra"),
             root.join(format!("etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-40-{arch}")),
+            root.join("usr/lib/rpm/gnupg/gpg-pubkey-1.asc"),
         ]
     );
+}
+
+/// Audit R2-S2: key files are read only inside the protected key
+/// locations. A distribution key that links to another file of the same
+/// directory resolves; a link out of the locations does not.
+#[test]
+fn repo_key_files_only_from_protected_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let gpg = root.join("etc/pki/rpm-gpg");
+    std::fs::create_dir_all(&gpg).unwrap();
+    std::fs::create_dir_all(root.join("opt")).unwrap();
+    std::fs::write(gpg.join("RPM-GPG-KEY-fedora-40-primary"), b"key").unwrap();
+    std::fs::write(root.join("opt/planted"), b"key").unwrap();
+    std::os::unix::fs::symlink(
+        "RPM-GPG-KEY-fedora-40-primary",
+        gpg.join("RPM-GPG-KEY-fedora-40-x86_64"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(root.join("opt/planted"), gpg.join("RPM-GPG-KEY-planted")).unwrap();
+    let real = std::fs::canonicalize(gpg.join("RPM-GPG-KEY-fedora-40-primary")).unwrap();
+    assert_eq!(
+        protected_key_file(root, &gpg.join("RPM-GPG-KEY-fedora-40-x86_64")),
+        Some(real.clone())
+    );
+    assert_eq!(protected_key_file(root, &real), Some(real));
+    assert_eq!(protected_key_file(root, &gpg.join("RPM-GPG-KEY-planted")), None);
+    assert_eq!(protected_key_file(root, &root.join("opt/planted")), None);
+    assert_eq!(protected_key_file(root, &gpg.join("missing")), None);
+}
+
+/// Every location sd's rpm runs read from is in the compiled
+/// `trust-anchors` set, so governed writes there are refused or recorded
+/// (audit R2-M1, R2-S2).
+#[test]
+fn rpm_configuration_and_key_locations_are_trust_anchors() {
+    let sets = crate::objsets::ObjectSets::compiled(&crate::pattern::Homes {
+        homes: vec!["/root".to_owned()],
+    });
+    let probes = [
+        "/etc/rpm/macros.dist",
+        "/etc/rpm/x86_64-linux/macros",
+        "/usr/lib/rpm/macros",
+        "/usr/lib/rpm/macros.d/macros.python",
+        "/usr/lib/rpm/rpmrc",
+        "/usr/lib/rpm/platform/x86_64-linux/macros",
+        "/usr/lib/rpm/redhat/macros",
+        "/etc/rpmrc",
+        "/etc/popt",
+        "/etc/popt.d/local",
+        "/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora",
+        "/usr/share/distribution-gpg-keys/fedora/RPM-GPG-KEY-fedora-40-primary",
+        "/usr/lib/rpm/gnupg/gpg-pubkey-1.asc",
+    ];
+    for probe in probes {
+        assert!(
+            sets.sets_of(Path::new(probe))
+                .has(crate::objsets::SetMask::TRUST_ANCHORS),
+            "{probe}"
+        );
+    }
+    for root in RPM_CONFIG_PATHS.iter().chain(KEY_LOCATIONS.iter()) {
+        assert!(probes.iter().any(|p| p.starts_with(root)), "{root} has no probe");
+    }
 }
 
 /// Design 1.1 (revision 6.1): keyring records and key files a governed
@@ -145,24 +212,53 @@ fn rpm_key_from_governed_transaction_not_in_private_keyring() {
     assert_eq!(pubkey_records(&out).len(), 2);
 }
 
-/// Design 1.1: rpmkeys by absolute path, environment cleared to
-/// `HOME=/root`, `LC_ALL=C`, `PATH=/usr/bin:/bin`, signature checking
-/// required, the archive passed as standard input.
+/// Design 1.1 and audit R2-M1: rpmkeys by absolute path; the environment
+/// cleared to `LC_ALL=C`, `PATH=/usr/bin:/bin` and `HOME` and
+/// `XDG_CONFIG_HOME` naming sd's own rpm home (never `/root`); every
+/// verification macro pinned on the command line; the archive passed as
+/// standard input.
 #[test]
 fn rpmkeys_run_with_clean_env_and_absolute_path() {
+    let home = Path::new("/var/lib/prx-sd/rpm-home");
     let keyring = Path::new("/var/lib/prx-sd/rpm-keyring");
-    let inv = checksig_invocation(keyring);
+    let inv = checksig_invocation(home, keyring);
     assert_eq!(inv.program, Path::new("/usr/bin/rpmkeys"));
     assert!(inv.program.is_absolute());
+    let env: Vec<(&str, String)> = inv
+        .env
+        .iter()
+        .map(|(k, v)| (*k, v.to_string_lossy().into_owned()))
+        .collect();
     assert_eq!(
-        inv.env,
-        vec![("HOME", "/root"), ("LC_ALL", "C"), ("PATH", "/usr/bin:/bin")]
+        env,
+        vec![
+            ("LC_ALL", "C".to_owned()),
+            ("PATH", "/usr/bin:/bin".to_owned()),
+            ("HOME", home.to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME", home.to_string_lossy().into_owned()),
+        ]
     );
     let args: Vec<String> = inv.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let pos = |a: &str| args.iter().position(|x| x == a).unwrap();
     assert_eq!(args[pos("--dbpath") + 1], keyring.to_string_lossy());
-    assert_eq!(args[pos("--define") + 1], "_pkgverify_level signature");
-    assert!(args.contains(&"--checksig".to_owned()));
+    let defines: Vec<&str> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--define")
+        .map(|(i, _)| args[i + 1].as_str())
+        .collect();
+    for pinned in [
+        "_pkgverify_level signature",
+        "_pkgverify_flags 0",
+        "_vsflags_verify 0",
+        "_vsflags_query 0",
+        "_keyring rpmdb",
+        "_keyringpath /var/lib/prx-sd/rpm-keyring/pubkeys/",
+    ] {
+        assert!(defines.contains(&pinned), "{pinned} not pinned: {defines:?}");
+    }
+    // The pinned macros come before the operation.
+    assert!(pos("--checksig") > args.iter().rposition(|a| a == "--define").unwrap());
     assert_eq!(args.last().map(String::as_str), Some(ARCHIVE_ARG));
     let cmd = inv.command();
     assert_eq!(cmd.get_program(), "/usr/bin/rpmkeys");
@@ -175,19 +271,22 @@ fn rpmkeys_run_with_clean_env_and_absolute_path() {
             )
         })
         .collect();
-    assert_eq!(envs.len(), 3);
-    assert!(envs.contains(&("HOME".to_owned(), Some("/root".to_owned()))));
+    assert_eq!(envs.len(), 4);
+    assert!(envs.contains(&("HOME".to_owned(), Some(home.to_string_lossy().into_owned()))));
+    assert!(!envs.iter().any(|(_, v)| v.as_deref() == Some("/root")));
     // Every other rpm run uses the same discipline.
     for other in [
-        archive_query_invocation(keyring),
-        pubkey_query(Path::new("/var/lib/rpm")),
-        installed_query(Path::new("/var/lib/rpm")),
-        initdb_invocation(keyring),
-        import_invocation(keyring, Path::new("/k.asc")),
+        archive_query_invocation(home, keyring),
+        pubkey_query(home, Path::new("/var/lib/rpm")),
+        installed_query(home, Path::new("/var/lib/rpm")),
+        initdb_invocation(home, keyring),
+        import_invocation(home, keyring, Path::new("/k.asc")),
     ] {
         assert!(other.program.is_absolute());
-        assert_eq!(other.env, RPM_ENV.to_vec());
+        assert_eq!(other.env, inv.env);
         assert!(other.args.iter().any(|a| a == "--dbpath"));
+        assert!(other.args.iter().any(|a| a == "_pkgverify_flags 0"));
+        assert!(other.args.iter().any(|a| a == "_vsflags_verify 0"));
     }
 }
 
@@ -210,7 +309,10 @@ fn rpm_archive_verified_against_private_keyring_only() {
     let unsigned = "/proc/self/fd/0:\n    Header SHA256 digest: OK\n    Payload SHA256 digest: OK\n";
     assert!(!checksig_passed(true, unsigned));
     assert!(!checksig_passed(true, "/proc/self/fd/0: digests SIGNATURES NOT OK\n"));
-    let inv = checksig_invocation(Path::new("/var/lib/prx-sd/rpm-keyring"));
+    let inv = checksig_invocation(
+        Path::new("/var/lib/prx-sd/rpm-home"),
+        Path::new("/var/lib/prx-sd/rpm-keyring"),
+    );
     for system in RPM_DB_PATHS {
         assert!(!inv.args.iter().any(|a| a.to_string_lossy().contains(system)));
     }
@@ -261,6 +363,38 @@ fn rpm_nosignature_install_gives_no_signed_origin() {
     assert!(pkgs.iter().all(|p| !p.signed_origin));
 }
 
+/// Audit R2-S1: only lines of rpm's own `D: read h# <n> <message>` shape
+/// count, and only rpm's own message shapes verify. A stray line that
+/// merely contains `h#` and a verified-looking message cannot upgrade a
+/// digest-only header; `skipping h#` anywhere can only make it fail.
+#[test]
+fn header_check_lines_are_parsed_strictly() {
+    let id = "fd431d51";
+    let debug = format!(
+        "D:  read h#      21 Header SHA256 digest: OK\n\
+         warning: package h#      21 Header V4 RSA/SHA256 Signature, key ID {id}: OK\n\
+         D: loaded h#      21 Header V4 RSA/SHA256 Signature, key ID {id}: OK\n\
+         xD:  read h#      21 Header V4 RSA/SHA256 Signature, key ID {id}: OK\n\
+         D:  read h#22 Header V4 RSA/SHA256 Signature, key ID {id}: OK\n\
+         D:  read h#      23 Header V4 RSA/SHA256 Signature, key ID {id}: OK\n\
+         D:  read h#      24 Header V4 RSA/SHA256 Signature, key ID zz431d51: OK\n\
+         D:  read h#      25 Header V4 RSA/SHA256 Signature, key ID {id}: OK trailing\n\
+         D:  read h#      26 Header V4 RSA/SHA256 Signature, key ID {id}: OK\n\
+         error: rpmdbNextIterator: skipping h#      26 Header V4 RSA/SHA256 Signature, key ID {id}: BAD\n\
+         D:  read h#      27 Header V4 RSA/SHA256 Signature, key ID {id}: NOKEY\n\
+         D:  read h#      28 Header SHA256 digest: BAD\n"
+    );
+    let checks = header_checks(&debug);
+    assert_eq!(checks.get(&21), Some(&HeaderCheck::Unsigned));
+    assert_eq!(checks.get(&22), None);
+    assert_eq!(checks.get(&23), Some(&HeaderCheck::Verified { key_id: id.to_owned() }));
+    assert_eq!(checks.get(&24), Some(&HeaderCheck::Failed));
+    assert_eq!(checks.get(&25), Some(&HeaderCheck::Failed));
+    assert_eq!(checks.get(&26), Some(&HeaderCheck::Failed));
+    assert_eq!(checks.get(&27), Some(&HeaderCheck::NoKey { key_id: id.to_owned() }));
+    assert_eq!(checks.get(&28), Some(&HeaderCheck::Failed));
+}
+
 /// The key-ID uniqueness rule of KC-19: a header verified by a key ID that
 /// two system keys share, or by a system key outside the private keyring,
 /// is not signed.
@@ -300,12 +434,23 @@ fn rpm_baseline_header_signature_verified_or_no_origin() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (keyring, system) = build_private_keyring(&dir.path().join("rpm-keyring"), &|_| false).unwrap();
+    let store = crate::store::TrustStore::open(&dir.path().join("trust")).unwrap();
+    let table = crate::testutil::table_for(dir.path(), &store);
+    let dirs = RpmDirs::under(dir.path());
+    // The guard needs root-owned objects and a calibrated table for every
+    // filesystem of the closure; where the image cannot give that (the
+    // fixture table holds only the temporary directory's filesystem), the
+    // fail-safe result is no rpm signed origin at all, which is not what
+    // this test measures.
+    let Ok(guard) = RpmGuard::system(&store, &table, &dirs.home, false, None) else {
+        return;
+    };
+    let (keyring, system) = build_private_keyring(&guard, &dirs.keyring, &|_| false).unwrap();
     let view = KeyringView {
         private: keyring.fingerprints.clone(),
         system,
     };
-    let (pkgs, holds) = installed_system(&view, &|_| false);
+    let (pkgs, holds) = installed_system(&guard, &view, &|_| false);
     assert!(!pkgs.is_empty());
     if holds {
         // The distribution's own packages verify against its repository key.
@@ -317,6 +462,6 @@ fn rpm_baseline_header_signature_verified_or_no_origin() {
         assert!(pkgs.iter().all(|p| !p.signed_origin));
     }
     // A governed database gives no package a signed origin.
-    let (pkgs, _) = installed_system(&view, &|_| true);
+    let (pkgs, _) = installed_system(&guard, &view, &|_| true);
     assert!(pkgs.iter().all(|p| !p.signed_origin));
 }

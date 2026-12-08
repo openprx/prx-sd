@@ -52,7 +52,8 @@ fn opts(fx: &Fixture, homes: &[&str], started_ms: i64) -> BaselineOptions {
         max_file: 1 << 20,
         package_owner_uid: fx.uid(),
         packages: true,
-        rpm_keyring: None,
+        rpm: None,
+        child_governance: None,
         write_gen: crate::writegen::none(),
     }
 }

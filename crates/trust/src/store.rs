@@ -47,13 +47,16 @@ pub const TABLES: [(&str, u32); 9] = [
 const META_FS_NEXT: &[u8] = b"fs_stable_next";
 const META_FS_STABLE_PREFIX: &str = "fs_stable/";
 
-fn stable_fs_key(uuid: [u8; 16], subvol: u64) -> String {
+fn stable_fs_key(uuid: [u8; 16], subvol: u64, device: &[u8; 32]) -> String {
     use std::fmt::Write as _;
     let mut key = String::from(META_FS_STABLE_PREFIX);
     for b in uuid {
         let _ = write!(key, "{b:02x}");
     }
-    let _ = write!(key, "/{subvol}");
+    let _ = write!(key, "/{subvol}/");
+    for b in device {
+        let _ = write!(key, "{b:02x}");
+    }
     key
 }
 
@@ -783,11 +786,15 @@ impl TrustStore {
         })
     }
 
-    /// The persistent number of filesystem `uuid` (and btrfs `subvol`),
-    /// assigned on first sight from a counter that never goes back, so a
-    /// number never names two filesystems (revision 6.1, G4).
-    pub fn stable_fs_id(&self, uuid: [u8; 16], subvol: u64) -> Result<u32, StoreError> {
-        let key = stable_fs_key(uuid, subvol);
+    /// The persistent number of filesystem `uuid` (and btrfs `subvol`) on
+    /// the device with identity `device` ([`crate::devid`]), assigned on
+    /// first sight from a counter that never goes back, so a number never
+    /// names two filesystems (revision 6.1, G4). The device identity is
+    /// recorded with the UUID in the key: the same UUID on another device
+    /// (a clone, a snapshot) gets another number, so trust recorded on one
+    /// device is never applied on another (B0-L2 re-audit G-R2-2).
+    pub fn stable_fs_id(&self, uuid: [u8; 16], subvol: u64, device: &[u8; 32]) -> Result<u32, StoreError> {
+        let key = stable_fs_key(uuid, subvol, device);
         if let Some(found) = self.read(|r, d| Ok(d.meta.get(r, key.as_bytes())?.map(<[u8]>::to_vec)))? {
             return <[u8; 4]>::try_from(found.as_slice())
                 .map(u32::from_be_bytes)
@@ -1009,6 +1016,21 @@ fn create_private_dir(dir: &Path) -> Result<(), StoreError> {
         }
         if meta.uid() != euid {
             return Err(refuse("owned by another user"));
+        }
+        // The parent directory: a parent another user can write lets the
+        // store directory be swapped between this check and the open
+        // (audit R2-S5). It must be owned by the effective uid or root and
+        // not writable by group or other.
+        let parent = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let parent_meta = std::fs::metadata(parent)?;
+        if parent_meta.uid() != euid && parent_meta.uid() != 0 {
+            return Err(refuse("the parent directory is owned by another user"));
+        }
+        if parent_meta.mode() & 0o022 != 0 {
+            return Err(refuse("the parent directory is writable by group or other"));
         }
         if meta.permissions().mode() & 0o077 != 0 {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
@@ -1262,7 +1284,7 @@ mod tests {
                 .bind_persistent(
                     &store,
                     dev,
-                    crate::key::FsEntry::from_calibration(5, 0, 0, Some([5; 16])),
+                    crate::key::FsEntry::from_calibration(5, 0, 0, Some([5; 16])).with_device([5; 32]),
                 )
                 .unwrap();
         }
@@ -1298,6 +1320,24 @@ mod tests {
         let linked = dir.path().join("linked");
         std::os::unix::fs::symlink(&real, &linked).unwrap();
         assert!(matches!(TrustStore::open(&linked), Err(StoreError::Ownership { .. })));
+    }
+
+    /// Audit R2-S5: a store whose parent directory group or other can write
+    /// is refused, since the store directory could be swapped there.
+    #[cfg(unix)]
+    #[test]
+    fn store_refuses_parent_others_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("data");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("trust");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(TrustStore::open(&path), Err(StoreError::Ownership { .. })));
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(TrustStore::open(&path), Err(StoreError::Ownership { .. })));
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(TrustStore::open(&path).unwrap());
     }
 
     /// Audit M4: a malformed schema value, or a missing one in a store that
@@ -1410,11 +1450,13 @@ mod tests {
     fn stable_filesystem_numbers_are_never_reused() {
         let dir = tempfile::tempdir().unwrap();
         let store = TrustStore::open(&dir.path().join("trust")).unwrap();
-        let a = store.stable_fs_id([1; 16], 0).unwrap();
-        let b = store.stable_fs_id([2; 16], 0).unwrap();
-        let a_sub = store.stable_fs_id([1; 16], 256).unwrap();
-        assert_eq!(store.stable_fs_id([1; 16], 0).unwrap(), a);
-        let all = [a, b, a_sub];
+        let dev = [9; 32];
+        let a = store.stable_fs_id([1; 16], 0, &dev).unwrap();
+        let b = store.stable_fs_id([2; 16], 0, &dev).unwrap();
+        let a_sub = store.stable_fs_id([1; 16], 256, &dev).unwrap();
+        let a_other_device = store.stable_fs_id([1; 16], 0, &[8; 32]).unwrap();
+        assert_eq!(store.stable_fs_id([1; 16], 0, &dev).unwrap(), a);
+        let all = [a, b, a_sub, a_other_device];
         assert!(all.iter().all(|n| all.iter().filter(|m| *m == n).count() == 1));
     }
 

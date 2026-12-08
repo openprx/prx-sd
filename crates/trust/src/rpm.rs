@@ -11,9 +11,14 @@
 //!   the rpm database when no governed transaction wrote it (R2-7).
 //! - An archive is verified at `pkgfile` insertion by `rpmkeys` (by
 //!   absolute path) against the private keyring with signature checking
-//!   required (`_pkgverify_level signature`), the descriptor sd hashed as
-//!   standard input (`/proc/self/fd/0`) and a cleared environment; it
-//!   passes only on exit status 0 with every signature reported `OK`.
+//!   required and every verification macro pinned ([`pinned_macros`]), the
+//!   descriptor sd hashed as standard input (`/proc/self/fd/0`) and a
+//!   cleared environment whose home is sd's own empty directory; it passes
+//!   only on exit status 0 with every signature reported `OK`.
+//! - Every run goes through [`RpmGuard`], which checks rpm's
+//!   configuration, the loader's configuration and the library closure of
+//!   the binaries and plugins before the run and again after it, and
+//!   discards the output otherwise (audit R2-M1).
 //! - Installed packages at the baseline use rpm's own header-signature check
 //!   on database reads (claim KC-19): a package counts as signed only when
 //!   rpm reports its header signature verified by a key whose ID is the low
@@ -31,11 +36,17 @@ use sha2::Digest as _;
 
 use crate::bounded::{BoundedStr, Sha256};
 use crate::index::IndexError;
-use crate::key::FsTable;
-use crate::pkgdb::{ArchiveRefusal, InstalledPackage, MANAGER_PATHS};
+use crate::pkgdb::{ArchiveRefusal, InstalledPackage};
 use crate::provenance::PkgManager;
 use crate::records::{FileDigest, PkgFileRecord};
-use crate::store::TrustStore;
+use crate::writegen::WriteGenSource;
+
+mod guard;
+
+pub use guard::{
+    EnvSnapshot, LOADER_CACHE, LOADER_CONF, LOADER_PRELOAD, RPM_CONFIG_PATHS, RpmGuard, RpmPolicy, prepare_home,
+    system_lib_dirs,
+};
 
 /// The rpm binary: an absolute path, never one found through `PATH`.
 pub const RPM_BINARY: &str = "/usr/bin/rpm";
@@ -43,9 +54,16 @@ pub const RPM_BINARY: &str = "/usr/bin/rpm";
 pub const RPMKEYS_BINARY: &str = "/usr/bin/rpmkeys";
 /// rpm database locations, newest layout first.
 pub const RPM_DB_PATHS: [&str; 2] = ["/usr/lib/sysimage/rpm", "/var/lib/rpm"];
-/// The environment every rpm run gets, after the environment is cleared: no
-/// `~/.rpmmacros` of a user can redirect the database or the checks.
-pub const RPM_ENV: [(&str, &str); 3] = [("HOME", "/root"), ("LC_ALL", "C"), ("PATH", "/usr/bin:/bin")];
+/// The fixed part of the environment every rpm run gets, after the
+/// environment is cleared.
+pub const RPM_ENV: [(&str, &str); 2] = [("LC_ALL", "C"), ("PATH", "/usr/bin:/bin")];
+/// The variables that name sd's empty rpm home ([`prepare_home`]), so no
+/// `~/.rpmmacros`, `~/.rpmrc`, `~/.popt` or `$XDG_CONFIG_HOME/rpm/macros`
+/// is read (audit R2-M1).
+pub const RPM_HOME_VARS: [&str; 2] = ["HOME", "XDG_CONFIG_HOME"];
+/// Where repository key files are accepted from: inside `trust-anchors`
+/// only, where governed writes are recorded (audit R2-S2).
+pub const KEY_LOCATIONS: [&str; 3] = ["/etc/pki/rpm-gpg", "/usr/share/distribution-gpg-keys", "/usr/lib/rpm"];
 /// The archive argument: standard input, which is the hashed descriptor.
 pub const ARCHIVE_ARG: &str = "/proc/self/fd/0";
 /// Largest key file read.
@@ -322,7 +340,9 @@ fn expand(value: &str, vars: &HashMap<String, String>) -> Option<String> {
 
 /// The local key files named by `gpgkey=` of the enabled repositories with
 /// `gpgcheck=1` in the repository files under `root` (`etc/yum.repos.d`,
-/// `etc/zypp/repos.d`). Only `file://` keys are used: nothing is fetched.
+/// `etc/zypp/repos.d`). Only `file://` keys inside [`KEY_LOCATIONS`] are
+/// used: nothing is fetched, and nothing is read from where governed writes
+/// are not recorded (audit R2-S2).
 pub fn repo_key_files(root: &Path) -> Vec<PathBuf> {
     let vars = repo_vars(root);
     let mut out = BTreeSet::new();
@@ -350,6 +370,7 @@ pub fn repo_key_files(root: &Path) -> Vec<PathBuf> {
                     if let Some(path) = expand(path, &vars)
                         && path.starts_with('/')
                         && !crate::fsutil::has_parent_component(Path::new(&path))
+                        && KEY_LOCATIONS.iter().any(|l| Path::new(&path).starts_with(l))
                     {
                         out.insert(root.join(path.trim_start_matches('/')));
                     }
@@ -358,6 +379,16 @@ pub fn repo_key_files(root: &Path) -> Vec<PathBuf> {
         }
     }
     out.into_iter().collect()
+}
+
+/// The real path of a key file named under `root`: links resolved, and the
+/// result still inside [`KEY_LOCATIONS`] (a distribution key is often a
+/// link to another file of the same directory); `None` otherwise.
+pub fn protected_key_file(root: &Path, path: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    let shown = Path::new("/").join(real.strip_prefix(&root).ok()?);
+    KEY_LOCATIONS.iter().any(|l| shown.starts_with(l)).then_some(real)
 }
 
 /// The `key=value` sections of an INI repository file; continuation lines
@@ -438,22 +469,35 @@ pub fn pubkey_records(output: &str) -> Vec<String> {
 pub struct Invocation {
     pub program: PathBuf,
     pub args: Vec<OsString>,
-    pub env: Vec<(&'static str, &'static str)>,
+    pub env: Vec<(&'static str, OsString)>,
 }
 
 impl Invocation {
-    fn new(program: &str, args: Vec<OsString>) -> Self {
+    /// `program --dbpath <dbpath>`, every pinned macro, then `rest`; the
+    /// environment is [`RPM_ENV`] plus [`RPM_HOME_VARS`] naming `home`.
+    fn new(program: &str, home: &Path, dbpath: &Path, rest: Vec<OsString>) -> Self {
+        let mut args = vec![os("--dbpath"), dbpath.as_os_str().to_owned()];
+        for (name, value) in pinned_macros(dbpath) {
+            args.push(os("--define"));
+            args.push(OsString::from(format!("{name} {value}")));
+        }
+        args.extend(rest);
+        let mut env: Vec<(&'static str, OsString)> = RPM_ENV.iter().map(|(k, v)| (*k, OsString::from(v))).collect();
+        env.extend(RPM_HOME_VARS.iter().map(|k| (*k, home.as_os_str().to_owned())));
         Self {
             program: PathBuf::from(program),
             args,
-            env: RPM_ENV.to_vec(),
+            env,
         }
     }
 
-    /// The command: cleared environment plus [`RPM_ENV`], no `PATH` lookup.
+    /// The command: cleared environment plus [`Invocation::env`], no `PATH`
+    /// lookup.
     pub fn command(&self) -> std::process::Command {
         let mut cmd = std::process::Command::new(&self.program);
-        cmd.env_clear().envs(self.env.iter().copied()).args(&self.args);
+        cmd.env_clear()
+            .envs(self.env.iter().map(|(k, v)| (*k, v.as_os_str())))
+            .args(&self.args);
         cmd
     }
 }
@@ -462,32 +506,41 @@ fn os(s: &str) -> OsString {
     OsString::from(s)
 }
 
+/// The macros every run pins on the command line, after rpm read its
+/// macro files (audit R2-M1): signature checking required with nothing
+/// disabled (`_pkgverify_level`, `_pkgverify_flags`, `_vsflags_verify`,
+/// `_vsflags_query`), and the keystore in the database being opened
+/// (`_keyring rpmdb`, `_keyringpath` under `dbpath`; rpm 4.19 and later,
+/// ignored by older versions).
+pub fn pinned_macros(dbpath: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("_pkgverify_level", "signature".to_owned()),
+        ("_pkgverify_flags", "0".to_owned()),
+        ("_vsflags_verify", "0".to_owned()),
+        ("_vsflags_query", "0".to_owned()),
+        ("_keyring", "rpmdb".to_owned()),
+        ("_keyringpath", format!("{}/pubkeys/", dbpath.display())),
+    ]
+}
+
 /// `rpmkeys --checksig` of the archive on standard input against the private
-/// keyring only, with signature checking required.
-pub fn checksig_invocation(keyring: &Path) -> Invocation {
+/// keyring only.
+pub fn checksig_invocation(home: &Path, keyring: &Path) -> Invocation {
     Invocation::new(
         RPMKEYS_BINARY,
-        vec![
-            os("--dbpath"),
-            keyring.as_os_str().to_owned(),
-            os("--define"),
-            os("_pkgverify_level signature"),
-            os("-v"),
-            os("--checksig"),
-            os(ARCHIVE_ARG),
-        ],
+        home,
+        keyring,
+        vec![os("-v"), os("--checksig"), os(ARCHIVE_ARG)],
     )
 }
 
 /// Name, version-release and architecture of the archive on standard input.
-pub fn archive_query_invocation(keyring: &Path) -> Invocation {
+pub fn archive_query_invocation(home: &Path, keyring: &Path) -> Invocation {
     Invocation::new(
         RPM_BINARY,
+        home,
+        keyring,
         vec![
-            os("--dbpath"),
-            keyring.as_os_str().to_owned(),
-            os("--define"),
-            os("_pkgverify_level signature"),
             os("-qp"),
             os("--qf"),
             os("%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{ARCH}\\n"),
@@ -497,12 +550,12 @@ pub fn archive_query_invocation(keyring: &Path) -> Invocation {
 }
 
 /// The `gpg-pubkey` records of database `dbpath`, armored, one per record.
-pub fn pubkey_query(dbpath: &Path) -> Invocation {
+pub fn pubkey_query(home: &Path, dbpath: &Path) -> Invocation {
     Invocation::new(
         RPM_BINARY,
+        home,
+        dbpath,
         vec![
-            os("--dbpath"),
-            dbpath.as_os_str().to_owned(),
             os("-q"),
             os("gpg-pubkey"),
             os("--qf"),
@@ -517,42 +570,27 @@ pub const INSTALLED_QUERY_FORMAT: &str = "[%{DBINSTANCE}\\t%{NAME}\\t%{VERSION}-
 
 /// Every installed package of the system database with rpm's header check
 /// on each database read reported (`-vv`, KC-19) and nothing disabled.
-pub fn installed_query(dbpath: &Path) -> Invocation {
+pub fn installed_query(home: &Path, dbpath: &Path) -> Invocation {
     Invocation::new(
         RPM_BINARY,
-        vec![
-            os("--dbpath"),
-            dbpath.as_os_str().to_owned(),
-            os("--define"),
-            os("_vsflags_query 0"),
-            os("--define"),
-            os("_pkgverify_level signature"),
-            os("-vv"),
-            os("-qa"),
-            os("--qf"),
-            os(INSTALLED_QUERY_FORMAT),
-        ],
+        home,
+        dbpath,
+        vec![os("-vv"), os("-qa"), os("--qf"), os(INSTALLED_QUERY_FORMAT)],
     )
 }
 
 /// Initialises an empty database (the private keyring).
-pub fn initdb_invocation(dbpath: &Path) -> Invocation {
-    Invocation::new(
-        RPM_BINARY,
-        vec![os("--dbpath"), dbpath.as_os_str().to_owned(), os("--initdb")],
-    )
+pub fn initdb_invocation(home: &Path, dbpath: &Path) -> Invocation {
+    Invocation::new(RPM_BINARY, home, dbpath, vec![os("--initdb")])
 }
 
 /// Imports one key file into the private keyring.
-pub fn import_invocation(dbpath: &Path, key_file: &Path) -> Invocation {
+pub fn import_invocation(home: &Path, dbpath: &Path, key_file: &Path) -> Invocation {
     Invocation::new(
         RPMKEYS_BINARY,
-        vec![
-            os("--dbpath"),
-            dbpath.as_os_str().to_owned(),
-            os("--import"),
-            key_file.as_os_str().to_owned(),
-        ],
+        home,
+        dbpath,
+        vec![os("--import"), key_file.as_os_str().to_owned()],
     )
 }
 
@@ -589,37 +627,76 @@ pub enum HeaderCheck {
     Unsigned,
 }
 
+/// One header check line of rpm's debug output, strictly: `D:` and
+/// whitespace, `read h#`, whitespace, the instance, whitespace, the
+/// message (audit R2-S1). Any other line yields `None`.
+fn read_line(line: &str) -> Option<(u64, &str)> {
+    let rest = line.strip_prefix("D:")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix("read h#")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    let instance = rest.get(..end)?.parse::<u64>().ok()?;
+    let msg = rest.get(end..)?;
+    if !msg.starts_with(' ') {
+        return None;
+    }
+    Some((instance, msg.trim()))
+}
+
+/// The result of one strict header check message: `Header V<n> <algo>
+/// Signature, key ID <8 or 16 hex digits>: OK` verifies; `: NOKEY` names
+/// a missing key; `Header <algo> digest: OK` is digest-only; anything else
+/// is a failure.
+fn message_check(msg: &str) -> HeaderCheck {
+    if let Some(sig) = msg.strip_prefix("Header V")
+        && let Some((_, tail)) = sig.split_once(" Signature, key ID ")
+        && let Some((key_id, result)) = tail.split_once(": ")
+        && matches!(key_id.len(), 8 | 16)
+        && key_id.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        let key_id = key_id.to_ascii_lowercase();
+        return match result {
+            "OK" => HeaderCheck::Verified { key_id },
+            "NOKEY" => HeaderCheck::NoKey { key_id },
+            _ => HeaderCheck::Failed,
+        };
+    }
+    if let Some(digest) = msg.strip_prefix("Header ")
+        && let Some((algo, "OK")) = digest.split_once(" digest: ")
+        && !algo.is_empty()
+        && algo.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return HeaderCheck::Unsigned;
+    }
+    HeaderCheck::Failed
+}
+
 /// The header checks rpm reported in its debug output (`-vv`), by header
-/// instance: lines of the form `D:  read h#     123 Header V4 RSA/SHA256
-/// Signature, key ID fd431d51: OK` (or `NOKEY`, `BAD`, `NOTTRUSTED`), and
-/// `... skipping h# ...` for a header rpm refused.
+/// instance. Only lines of rpm's own shape count ([`read_line`]): `D:  read
+/// h#     123 Header V4 RSA/SHA256 Signature, key ID fd431d51: OK`. A line
+/// naming `skipping h#` (a header rpm refused) can only make a header
+/// fail, so it is accepted anywhere.
 pub fn header_checks(debug: &str) -> HashMap<u64, HeaderCheck> {
     let mut out: HashMap<u64, HeaderCheck> = HashMap::new();
     for line in debug.lines() {
-        let Some(at) = line.find("h#") else { continue };
-        let rest = line.get(at + 2..).unwrap_or_default().trim_start();
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        let Ok(instance) = digits.parse::<u64>() else { continue };
-        let msg = rest.get(digits.len()..).unwrap_or_default().trim();
-        let skipping = line.contains("skipping");
-        let check = if skipping {
-            HeaderCheck::Failed
-        } else if msg.contains("Signature") {
-            let key_id = msg
-                .split("key ID")
-                .nth(1)
-                .and_then(|r| r.trim().split(':').next())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            if msg.ends_with(": OK") && !key_id.is_empty() {
-                HeaderCheck::Verified { key_id }
-            } else if msg.contains("NOKEY") {
-                HeaderCheck::NoKey { key_id }
-            } else {
-                HeaderCheck::Failed
-            }
+        let line = line.trim_end();
+        let parsed = if let Some((instance, msg)) = read_line(line) {
+            Some((instance, message_check(msg)))
         } else {
-            HeaderCheck::Unsigned
+            line.split_once("skipping h#").and_then(|(_, rest)| {
+                let rest = rest.trim_start();
+                let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                rest.get(..end)?.parse::<u64>().ok().map(|i| (i, HeaderCheck::Failed))
+            })
+        };
+        let Some((instance, check)) = parsed else {
+            continue;
         };
         // Several lines for one header (signature and digests, or several
         // reads) combine to the weakest: a failure or a missing key wins over
@@ -712,50 +789,20 @@ pub fn installed_packages(output: &str, debug: &str, keyring: &KeyringView) -> (
 /// Why rpm is not used.
 #[derive(Debug, thiserror::Error)]
 pub enum RpmUnavailable {
-    #[error("{0} is absent, not root-owned or writable by group or other")]
-    Binary(&'static str),
-    #[error("{0} is not a trusted object, or a governed process wrote it")]
-    Untrusted(&'static str),
+    /// A binary, configuration file, loader file or library breaks a rule
+    /// of [`RpmGuard`].
+    #[error("{path}: {why}", path = path.display())]
+    Refused { path: PathBuf, why: &'static str },
+    #[error("no library {name} for {by}", by = by.display())]
+    MissingLibrary { name: String, by: PathBuf },
+    #[error("the rpm home {} could not be made private and empty", .0.display())]
+    Home(PathBuf),
     #[error("no rpm database")]
     NoDatabase,
     #[error("rpm is only run on Linux")]
     Platform,
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
-}
-
-/// Checks the rpm binaries: root-owned regular files not writable by group
-/// or other, never `gov_written`, and, with `require_trusted`, trusted
-/// objects in the index (design 1.1). The baseline, which runs before any
-/// object is indexed, checks owner, mode and `gov_written` only.
-pub fn check_tools(store: &TrustStore, table: &FsTable, require_trusted: bool) -> Result<(), RpmUnavailable> {
-    if !cfg!(target_os = "linux") {
-        return Err(RpmUnavailable::Platform);
-    }
-    for bin in [RPM_BINARY, RPMKEYS_BINARY] {
-        let (file, meta) = crate::fsutil::open_regular(Path::new(bin)).map_err(|_| RpmUnavailable::Binary(bin))?;
-        if !root_owned(&meta) {
-            return Err(RpmUnavailable::Binary(bin));
-        }
-        let Ok(id) = table.identity(&file) else {
-            if require_trusted {
-                return Err(RpmUnavailable::Untrusted(bin));
-            }
-            continue;
-        };
-        if store.gov_written(id.obj)?.is_some() {
-            return Err(RpmUnavailable::Untrusted(bin));
-        }
-        if require_trusted
-            && !crate::index::TrustIndex::new(store, crate::index::ActiveAllowlist::default())
-                .classify(&id, 0)?
-                .class
-                .is_trusted()
-        {
-            return Err(RpmUnavailable::Untrusted(bin));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -770,20 +817,24 @@ const fn root_owned(_meta: &std::fs::Metadata) -> bool {
 }
 
 /// Output of one run: success, standard output, standard error.
-type RunOutput = (bool, String, String);
+pub type RunOutput = (bool, String, String);
 
-fn run(inv: &Invocation, stdin: Option<&File>) -> Option<RunOutput> {
-    let mut cmd = inv.command();
-    cmd.stdin(match stdin {
-        Some(f) => std::process::Stdio::from(f.try_clone().ok()?),
-        None => std::process::Stdio::null(),
-    });
-    let out = cmd.output().ok()?;
-    Some((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
+/// sd's rpm directories under its data directory: the private keyring and
+/// the empty home every run gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmDirs {
+    pub keyring: PathBuf,
+    pub home: PathBuf,
+}
+
+impl RpmDirs {
+    /// `rpm-keyring` and `rpm-home` under `dir`.
+    pub fn under(dir: &Path) -> Self {
+        Self {
+            keyring: dir.join("rpm-keyring"),
+            home: dir.join("rpm-home"),
+        }
+    }
 }
 
 /// The system rpm database directory.
@@ -799,21 +850,27 @@ pub struct PrivateKeyring {
 }
 
 /// Builds the private keyring in `dir` (under sd's data directory, in
-/// `security-tools`): the repository key files and, when the database was
-/// not written by a governed process, its `gpg-pubkey` records, each
-/// imported with `rpmkeys --import` into a fresh database that replaces the
-/// previous one. `gov_written` answers `true` when it cannot tell. Also
-/// returns the fingerprints of the whole system keyring (KC-19).
+/// `security-tools`): the repository key files inside [`KEY_LOCATIONS`]
+/// and, when the database was not written by a governed process, its
+/// `gpg-pubkey` records, each imported with `rpmkeys --import` into a fresh
+/// database that replaces the previous one. `gov_written` answers `true`
+/// when it cannot tell. Also returns the fingerprints of the whole system
+/// keyring (KC-19). Every run goes through `guard`.
 pub fn build_private_keyring(
+    guard: &RpmGuard<'_>,
     dir: &Path,
     gov_written: &dyn Fn(&Path) -> bool,
 ) -> Result<(PrivateKeyring, Vec<Fingerprint>), RpmUnavailable> {
     let dbpath = system_dbpath().ok_or(RpmUnavailable::NoDatabase)?;
+    let home = guard.home();
     let db_governed = std::fs::read_dir(dbpath).map_or(true, |entries| {
         entries.filter_map(Result::ok).any(|e| gov_written(&e.path()))
     });
     let mut sources = Vec::new();
-    for path in repo_key_files(Path::new("/")) {
+    for named in repo_key_files(Path::new("/")) {
+        let Some(path) = protected_key_file(Path::new("/"), &named) else {
+            continue;
+        };
         let Ok((file, meta)) = crate::fsutil::open_regular(&path) else {
             continue;
         };
@@ -827,7 +884,8 @@ pub fn build_private_keyring(
             material,
         });
     }
-    let records = run(&pubkey_query(dbpath), None)
+    let records = guard
+        .run(&pubkey_query(home, dbpath), None)
         .filter(|(ok, _, _)| *ok)
         .map(|(_, out, _)| pubkey_records(&out))
         .unwrap_or_default();
@@ -842,13 +900,19 @@ pub fn build_private_keyring(
     let _ = std::fs::remove_dir_all(&fresh);
     create_private(&fresh).map_err(|_| RpmUnavailable::NoDatabase)?;
     let mut fingerprints = BTreeSet::new();
-    if run(&initdb_invocation(&fresh), None).is_some_and(|(ok, _, _)| ok) {
+    if guard
+        .run(&initdb_invocation(home, &fresh), None)
+        .is_some_and(|(ok, _, _)| ok)
+    {
         for (n, (source, fps)) in selected.iter().enumerate() {
             let key_file = fresh.join(format!("key-{n}.asc"));
             if write_private(&key_file, &source.material).is_err() {
                 continue;
             }
-            if run(&import_invocation(&fresh, &key_file), None).is_some_and(|(ok, _, _)| ok) {
+            if guard
+                .run(&import_invocation(home, &fresh, &key_file), None)
+                .is_some_and(|(ok, _, _)| ok)
+            {
                 fingerprints.extend(fps.iter().cloned());
             }
             let _ = std::fs::remove_file(&key_file);
@@ -893,13 +957,18 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Installed rpm packages at the baseline (KC-19): rpm's header check on
 /// each database read, judged with [`installed_packages`]. When any file
-/// of the database was written by a governed process, no package has a
-/// signed origin (R2-7, X-12). Returns the packages and whether KC-19 held.
-pub fn installed_system(keyring: &KeyringView, gov_written: &dyn Fn(&Path) -> bool) -> (Vec<InstalledPackage>, bool) {
+/// of the database was written by a governed process, or the run does not
+/// count ([`RpmGuard::run`]), no package has a signed origin (R2-7, X-12).
+/// Returns the packages and whether KC-19 held.
+pub fn installed_system(
+    guard: &RpmGuard<'_>,
+    keyring: &KeyringView,
+    gov_written: &dyn Fn(&Path) -> bool,
+) -> (Vec<InstalledPackage>, bool) {
     let Some(dbpath) = system_dbpath() else {
         return (Vec::new(), false);
     };
-    let Some((true, out, debug)) = run(&installed_query(dbpath), None) else {
+    let Some((true, out, debug)) = guard.run(&installed_query(guard.home(), dbpath), None) else {
         return (Vec::new(), false);
     };
     let (mut pkgs, holds) = installed_packages(&out, &debug, keyring);
@@ -916,34 +985,33 @@ pub fn installed_system(keyring: &KeyringView, gov_written: &dyn Fn(&Path) -> bo
 
 /// Verifies a downloaded rpm archive for `pkgfile` (design 1.1, TR-11,
 /// R3-5): never while open for writing, never in a manager path, never a
-/// `gov_written` object; hashed from the descriptor; `rpmkeys --checksig`
-/// against the private keyring with that descriptor as standard input; the
-/// identity equal before and after.
+/// `gov_written` object; the write generation read before hashing
+/// (R2-S6); hashed from the descriptor; `rpmkeys --checksig` against the
+/// private keyring with that descriptor as standard input, through
+/// `guard`; the identity equal before and after; inserted by the
+/// write-generation protocol.
 pub fn verify_rpm_archive(
-    store: &TrustStore,
-    table: &FsTable,
+    guard: &RpmGuard<'_>,
+    write_gen: &dyn WriteGenSource,
     keyring: &Path,
     file: &File,
     path: &Path,
     writers_open: bool,
 ) -> Result<Result<PkgFileRecord, ArchiveRefusal>, IndexError> {
-    if writers_open {
-        return Ok(Err(ArchiveRefusal::WriterOpen));
-    }
-    if MANAGER_PATHS.iter().any(|p| path.starts_with(p)) {
-        return Ok(Err(ArchiveRefusal::ManagerPath));
-    }
-    let before = table.identity(file)?;
-    if store.gov_written(before.obj)?.is_some() {
-        return Ok(Err(ArchiveRefusal::GovWritten));
-    }
+    let (store, table) = (guard.store(), guard.table());
+    let (before, gen_before) = match crate::pkgdb::archive_precheck(store, table, write_gen, file, path, writers_open)?
+    {
+        Ok(checked) => checked,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let digests = crate::index::hash_file(file)?;
-    let verified = run(&checksig_invocation(keyring), Some(file))
+    let verified = guard
+        .run(&checksig_invocation(guard.home(), keyring), Some(file))
         .is_some_and(|(ok, out, err)| checksig_passed(ok, &format!("{out}\n{err}")));
     if !verified {
         return Ok(Err(ArchiveRefusal::SignatureNotVerified));
     }
-    let Some((true, nvra, _)) = run(&archive_query_invocation(keyring), Some(file)) else {
+    let Some((true, nvra, _)) = guard.run(&archive_query_invocation(guard.home(), keyring), Some(file)) else {
         return Ok(Err(ArchiveRefusal::SignatureNotVerified));
     };
     let after = table.identity(file)?;
@@ -964,8 +1032,7 @@ pub fn verify_rpm_archive(
         ctime_ns: after.ctime_ns,
         size: after.size,
     };
-    store.put_pkgfile(after.obj, &rec)?;
-    Ok(Ok(rec))
+    crate::pkgdb::insert_archive(store, write_gen, file, after, rec, gen_before)
 }
 
 #[cfg(all(test, unix))]

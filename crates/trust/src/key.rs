@@ -163,8 +163,12 @@ pub struct FsEntry {
     /// when the filesystem has no stable UUID, which then holds no
     /// persistent trust (G4).
     pub uuid: Option<[u8; 16]>,
-    /// The store's persistent number of `(uuid, subvol)`, carried in
-    /// [`ObjKey::fs`] of every stored key; assigned by
+    /// The identity of the device the filesystem lives on
+    /// ([`crate::devid`]); `None` without one, which then holds no
+    /// persistent trust (B0-L2 re-audit G-R2-2).
+    pub device: Option<[u8; 32]>,
+    /// The store's persistent number of `(uuid, subvol, device)`, carried
+    /// in [`ObjKey::fs`] of every stored key; assigned by
     /// [`crate::TrustStore::stable_fs_id`], never reused.
     pub stable: Option<u32>,
 }
@@ -191,8 +195,16 @@ impl FsEntry {
             versioned_fs: kernel_flags & KERNEL_FS_VERSIONED != 0,
             notrust: kernel_flags & KERNEL_FS_NOTRUST != 0,
             uuid,
+            device: None,
             stable: None,
         }
+    }
+
+    /// The entry with the identity of its device ([`crate::devid`]).
+    #[must_use]
+    pub const fn with_device(mut self, device: [u8; 32]) -> Self {
+        self.device = Some(device);
+        self
     }
 }
 
@@ -225,12 +237,18 @@ pub enum BindError {
     Retired(u32),
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
+    /// The calibrated descriptor could not be inspected.
+    #[error("the calibrated file could not be inspected: {0}")]
+    Io(std::io::Error),
 }
 
 #[derive(Debug, Default)]
 struct TableState {
     by_dev: HashMap<u64, FsEntry>,
     retired: std::collections::BTreeSet<u32>,
+    /// `(uuid, subvol)` seen on two live superblocks in this boot: every
+    /// binding of it is `notrust` (audit R2-S4, G-R2-2).
+    duplicated: std::collections::BTreeSet<([u8; 16], u64)>,
 }
 
 /// The userspace view of the filesystem table: userspace device number
@@ -272,6 +290,23 @@ impl FsTable {
                     state.by_dev.insert(*dev, *entry);
                 }
             }
+            // Two live superblocks sharing a persistent number hold no trust
+            // (audit R2-S4), also in a table rebuilt from the store.
+            let mut first: HashMap<([u8; 16], u64), u32> = HashMap::new();
+            let mut duplicated = std::collections::BTreeSet::new();
+            for e in state.by_dev.values() {
+                if let Some(uuid) = e.uuid
+                    && *first.entry((uuid, e.subvol)).or_insert(e.fs) != e.fs
+                {
+                    duplicated.insert((uuid, e.subvol));
+                }
+            }
+            for e in state.by_dev.values_mut() {
+                if e.uuid.is_some_and(|uuid| duplicated.contains(&(uuid, e.subvol))) {
+                    e.notrust = true;
+                }
+            }
+            state.duplicated = duplicated;
         }
         table
     }
@@ -305,8 +340,26 @@ impl FsTable {
     }
 
     /// Records the calibrated entry of userspace device `st_dev`, resolving
-    /// the persistent number of its `(uuid, subvol)` in `store` (assigned on
-    /// first sight). An entry without a UUID is bound without one.
+    /// the persistent number of its `(uuid, subvol, device)` in `store`
+    /// (assigned on first sight). An entry without a UUID or without a
+    /// device identity is bound without one and holds no persistent trust,
+    /// and so is an `FS_NOTRUST` entry.
+    ///
+    /// The pairing is the caller's (B0-L2 interface): `st_dev` is what
+    /// userspace sees (`fstat`), while `entry` comes from the kernel's
+    /// calibration of a descriptor on that same device
+    /// (`TaintMaps::fs_calibration`: runtime number, `FS_*` flags, UUID).
+    /// [`FsTable::bind_calibrated`] takes both from one descriptor and adds
+    /// the device identity. The `FS_NOTRUST` flag is B0-L2's decision
+    /// (overlay, FUSE, network, the block devices of G3) and is only read
+    /// here.
+    ///
+    /// A `(uuid, subvol)` mounted more than once in this boot (two live
+    /// superblocks: a cloned disk, an LVM snapshot, a copied image; ext4
+    /// accepts duplicate UUIDs) marks every binding of it `notrust`, so
+    /// none of them holds trust (audit R2-S4, B0-L2 re-audit G-R2-2); the
+    /// mark stays for the rest of the boot, even after one of them is
+    /// retired.
     pub fn bind_persistent(
         &self,
         store: &crate::store::TrustStore,
@@ -316,12 +369,52 @@ impl FsTable {
         if self.state.lock().retired.contains(&entry.fs) {
             return Err(BindError::Retired(entry.fs));
         }
-        entry.stable = match entry.uuid {
-            Some(uuid) => Some(store.stable_fs_id(uuid, entry.subvol)?),
-            None => None,
+        entry.stable = match (entry.uuid, entry.device, entry.notrust) {
+            (Some(uuid), Some(device), false) => Some(store.stable_fs_id(uuid, entry.subvol, &device)?),
+            _ => None,
         };
-        self.bind(st_dev, entry)?;
+        let mut state = self.state.lock();
+        if state.retired.contains(&entry.fs) {
+            return Err(BindError::Retired(entry.fs));
+        }
+        if let Some(uuid) = entry.uuid {
+            let mut duplicate = false;
+            for other in state.by_dev.values_mut() {
+                if other.uuid == Some(uuid) && other.subvol == entry.subvol && other.fs != entry.fs {
+                    other.notrust = true;
+                    duplicate = true;
+                }
+            }
+            if duplicate || state.duplicated.contains(&(uuid, entry.subvol)) {
+                state.duplicated.insert((uuid, entry.subvol));
+                entry.notrust = true;
+            }
+        }
+        state.by_dev.insert(st_dev, entry);
         Ok(entry)
+    }
+
+    /// [`FsTable::bind_persistent`] for the device of `file`: the userspace
+    /// device number is read from the descriptor with `fstat`, `entry` must
+    /// be the kernel calibration of that same descriptor, and the device
+    /// identity is read from sysfs when `entry` carries none
+    /// ([`crate::devid::device_identity`]). This is the pairing seam the
+    /// service uses after both batches are integrated.
+    pub fn bind_calibrated(
+        &self,
+        store: &crate::store::TrustStore,
+        file: &File,
+        mut entry: FsEntry,
+    ) -> Result<FsEntry, BindError> {
+        let meta = file.metadata().map_err(BindError::Io)?;
+        let (st_dev, _) =
+            dev_ino(&meta).map_err(|_| BindError::Io(std::io::Error::from(std::io::ErrorKind::Unsupported)))?;
+        if entry.device.is_none()
+            && let Some(uuid) = entry.uuid
+        {
+            entry.device = crate::devid::device_identity(st_dev, &uuid);
+        }
+        self.bind_persistent(store, st_dev, entry)
     }
 
     /// Retires runtime number `fs` (its superblock was torn down,
@@ -648,5 +741,125 @@ mod tests {
         let reloaded = FsTable::with_entries(&[(10, entry)], &table.retired());
         assert!(reloaded.entry(10).is_none());
         assert!(matches!(reloaded.bind(12, entry), Err(BindError::Retired(4))));
+    }
+
+    fn store() -> (tempfile::TempDir, crate::store::TrustStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::TrustStore::open(&dir.path().join("trust")).unwrap();
+        (dir, store)
+    }
+
+    const UUID: Option<[u8; 16]> = Some([0x42; 16]);
+    const DISK: [u8; 32] = [0xd1; 32];
+    const CLONE: [u8; 32] = [0xc1; 32];
+
+    fn stored(stable: u32) -> ObjKey {
+        ObjKey {
+            fs: stable,
+            subvol: 0,
+            ino: 9,
+            generation: 1,
+        }
+    }
+
+    /// G-R2-2 (1) and audit R2-S4: a `(uuid, subvol)` mounted more than once
+    /// (two live superblocks: a cloned disk, an LVM snapshot) holds no
+    /// trust on any of its bindings, also in a table rebuilt from the store
+    /// and after one of them is retired. The same superblock seen under a
+    /// second device number is not a second mount.
+    #[test]
+    fn uuid_mounted_twice_holds_no_trust() {
+        let (_dir, store) = store();
+        let table = FsTable::new();
+        let calibrated = |fs, device| FsEntry::from_calibration(fs, 0, KERNEL_FS_HAS_GEN, UUID).with_device(device);
+        let first = table.bind_persistent(&store, 10, calibrated(3, DISK)).unwrap();
+        assert!(!first.notrust);
+        assert!(!table.bind_persistent(&store, 11, calibrated(3, DISK)).unwrap().notrust);
+        let other_uuid = FsEntry::from_calibration(4, 0, 0, Some([0x43; 16])).with_device([0x43; 32]);
+        assert!(!table.bind_persistent(&store, 12, other_uuid).unwrap().notrust);
+        assert_eq!(table.kernel_key(stored(first.stable.unwrap())).map(|k| k.fs), Some(3));
+        // The clone, on another device.
+        let clone = table.bind_persistent(&store, 20, calibrated(5, CLONE)).unwrap();
+        assert!(clone.notrust);
+        assert!(table.entry(10).unwrap().notrust);
+        assert!(table.entry(11).unwrap().notrust);
+        assert!(!table.entry(12).unwrap().notrust);
+        assert_eq!(table.kernel_key(stored(first.stable.unwrap())), None);
+        // Retiring one keeps the other untrusted for the rest of the boot.
+        table.retire(5);
+        assert!(table.entry(10).unwrap().notrust);
+        assert!(table.bind_persistent(&store, 13, calibrated(6, DISK)).unwrap().notrust);
+        // A rebuilt table marks both of a twice-mounted pair.
+        let mut a = first;
+        a.notrust = false;
+        let b = FsEntry {
+            fs: 5,
+            notrust: false,
+            ..a
+        };
+        let rebuilt = FsTable::with_entries(&[(10, a), (20, b)], &[]);
+        assert!(rebuilt.entry(10).unwrap().notrust);
+        assert!(rebuilt.entry(20).unwrap().notrust);
+    }
+
+    /// G-R2-2 (2): trust recorded on one device is never applied on another
+    /// device with the same UUID: the stored number names the device
+    /// identity too. Back on the original device (another boot, another
+    /// runtime number) the trust applies again; an entry without a device
+    /// identity holds no persistent trust.
+    #[test]
+    fn same_uuid_on_another_device_gets_no_recorded_trust() {
+        let (_dir, store) = store();
+        let boot1 = FsTable::new();
+        let original = boot1
+            .bind_persistent(&store, 10, FsEntry::from_calibration(3, 0, 0, UUID).with_device(DISK))
+            .unwrap();
+        let key = stored(original.stable.unwrap());
+        // Next boot: only the clone is attached.
+        let boot2 = FsTable::new();
+        let clone = boot2
+            .bind_persistent(&store, 10, FsEntry::from_calibration(3, 0, 0, UUID).with_device(CLONE))
+            .unwrap();
+        assert!(!clone.notrust);
+        assert_ne!(clone.stable, original.stable);
+        assert_eq!(boot2.kernel_key(key), None);
+        // The original again, numbered differently by the kernel.
+        let boot3 = FsTable::new();
+        let back = boot3
+            .bind_persistent(&store, 10, FsEntry::from_calibration(7, 0, 0, UUID).with_device(DISK))
+            .unwrap();
+        assert_eq!(back.stable, original.stable);
+        assert_eq!(boot3.kernel_key(key).map(|k| k.fs), Some(7));
+        // No device identity: no persistent number.
+        let boot4 = FsTable::new();
+        let unknown = boot4
+            .bind_persistent(&store, 10, FsEntry::from_calibration(3, 0, 0, UUID))
+            .unwrap();
+        assert_eq!(unknown.stable, None);
+        assert_eq!(boot4.kernel_key(key), None);
+    }
+
+    /// G-R2-2 (3): nothing is loaded or applied onto an `FS_NOTRUST`
+    /// filesystem, even when its UUID and device match recorded trust.
+    #[test]
+    fn notrust_filesystem_gets_no_recorded_trust() {
+        let (_dir, store) = store();
+        let boot1 = FsTable::new();
+        let trusted = boot1
+            .bind_persistent(&store, 10, FsEntry::from_calibration(3, 0, 0, UUID).with_device(DISK))
+            .unwrap();
+        let key = stored(trusted.stable.unwrap());
+        let boot2 = FsTable::new();
+        let flagged = boot2
+            .bind_persistent(
+                &store,
+                10,
+                FsEntry::from_calibration(3, 0, KERNEL_FS_NOTRUST, UUID).with_device(DISK),
+            )
+            .unwrap();
+        assert!(flagged.notrust);
+        assert_eq!(flagged.stable, None);
+        assert_eq!(boot2.kernel_key(key), None);
+        assert_eq!(boot2.stored_key(ObjKey { fs: 3, ..key }), None);
     }
 }

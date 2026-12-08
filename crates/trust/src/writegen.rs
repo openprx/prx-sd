@@ -54,3 +54,25 @@ pub const fn entry_holds(entry: Option<u64>, current: Option<u64>) -> bool {
         (None, _) | (_, None) => true,
     }
 }
+
+/// The generation of an object read for a trust decision. B0-L2 answers
+/// with an error when its generation table is full and the object has no
+/// entry (the floor case); that error, like any other, means "do not
+/// trust", so it maps to `None` here and the caller refuses or untrusts.
+/// `Some(None)` is a source that keeps no generations.
+pub fn trust_generation(source: &dyn WriteGenSource, file: &File, obj: ObjKey) -> Option<Option<u64>> {
+    source.generation(file, obj).ok()
+}
+
+/// Whether the object is open for writing, for a trust decision: an error
+/// counts as open (do not trust).
+pub fn writers_open_or_unknown(source: &dyn WriteGenSource, file: &File, obj: ObjKey) -> bool {
+    source.writers_open(file, obj).unwrap_or(true)
+}
+
+/// Whether trust inserted with generation `before` still stands after the
+/// insert: the generation read again equals it and no writer has the
+/// object open. A failed read is a moved generation.
+pub fn still_holds(source: &dyn WriteGenSource, file: &File, obj: ObjKey, before: Option<u64>) -> bool {
+    trust_generation(source, file, obj) == Some(before) && !writers_open_or_unknown(source, file, obj)
+}

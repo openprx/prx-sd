@@ -371,6 +371,60 @@ fn insert_racing_write_open_never_trusts_changed_content() {
     assert_eq!(class_of(&fx, &idx, "usr/bin/tool", 0).class, TrustClass::Untrusted);
 }
 
+/// B0-L2 interface: the kernel answers an error when its generation table
+/// is full and the object has no entry. That error means "do not trust":
+/// re-admission is refused, a lookup through the descriptor reads
+/// untrusted, the package indexer verifies nothing, and an insert whose
+/// re-read fails is taken back.
+#[derive(Debug)]
+struct FullTable;
+
+impl WriteGenSource for FullTable {
+    fn generation(&self, _file: &File, _obj: ObjKey) -> std::io::Result<Option<u64>> {
+        Err(std::io::Error::other("generation table full"))
+    }
+}
+
+#[test]
+fn full_generation_table_never_trusts() {
+    let fx = indexed_package();
+    let file = fx.open("usr/bin/tool");
+    let id = fx.table.identity(&file).unwrap();
+    let plain = TrustIndex::new(&fx.store, ActiveAllowlist::default()).with_package_owner(fx.uid());
+    assert_eq!(plain.classify(&id, 0).unwrap().class, TrustClass::PackageVerified);
+    let full = TrustIndex::new(&fx.store, ActiveAllowlist::default())
+        .with_package_owner(fx.uid())
+        .with_write_gen(std::sync::Arc::new(FullTable));
+    let c = full.classify_open(&id, 0, &file).unwrap();
+    assert_eq!((c.class, c.reason), (TrustClass::Untrusted, TrustReason::Modified));
+    rewrite(&fx, "usr/bin/tool", b"other");
+    rewrite(&fx, "usr/bin/tool", TOOL);
+    let file = fx.open("usr/bin/tool");
+    let r = full
+        .readmit(&fx.table, &file, &fx.root.join("usr/bin/tool"), false)
+        .unwrap();
+    assert_eq!(r, Readmission::Refused(ReadmitRefusal::GenerationUnknown));
+    // An insert whose re-read fails does not stand.
+    let id = fx.table.identity(&file).unwrap();
+    let mut p = Provenance::untrusted(Origin::Unknown, 1, Path::new("/usr/bin/tool"));
+    p.trust = TrustClass::Learned;
+    assert!(!insert_by_generation(&fx.store, &FullTable, &file, id, p, None).unwrap());
+    assert_eq!(fx.store.provenance(&id).unwrap().unwrap().trust, TrustClass::Untrusted);
+    // The package indexer records the files but verifies none.
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", b"archive bytes");
+    fx.dpkg("tool", "1.0", &[("usr/bin/tool", TOOL)], None);
+    let apt = pkgdb::load_apt_index(&fx.root, &|_| false);
+    let pkgs = pkgdb::dpkg_packages(&fx.root, &apt);
+    let opts = IndexOptions {
+        root: fx.root.clone(),
+        owner_uid: fx.uid(),
+        write_gen: std::sync::Arc::new(FullTable),
+    };
+    let counts = pkgdb::index_packages(&fx.store, &fx.table, &fx.sets, &pkgs, &opts, &IndexMode::Baseline).unwrap();
+    assert_eq!(counts.verified, 0);
+}
+
 /// Revision 6.1, G1: a writer that opened before the hash is refused while
 /// it is seen open; one that is not seen and closes after the insert moves
 /// the generation at its final release, and the lookup with the current

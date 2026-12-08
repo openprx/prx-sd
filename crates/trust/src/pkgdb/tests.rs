@@ -4,6 +4,7 @@ use super::*;
 use crate::index::{ActiveAllowlist, TrustIndex};
 use crate::records::GovWritten;
 use crate::testutil::Fixture;
+use crate::writegen::NoWriteGen;
 
 const BIN: &[u8] = b"\x7fELF fake binary body";
 const ARCHIVE: &[u8] = b"!<arch>\ndebian-binary synthetic archive";
@@ -191,7 +192,7 @@ fn apt_method_downloaded_archive_verified_before_dpkg_open() {
     fx.file("var/cache/apt/archives/tool_1.0_amd64.deb", ARCHIVE);
     let file = fx.open("var/cache/apt/archives/tool_1.0_amd64.deb");
     let path = Path::new("/var/cache/apt/archives/tool_1.0_amd64.deb");
-    let rec = verify_archive(&fx.store, &fx.table, &index, &file, path, false)
+    let rec = verify_archive(&fx.store, &fx.table, &index, &NoWriteGen, &file, path, false)
         .unwrap()
         .unwrap();
     assert_eq!(rec.package.as_str(), "tool");
@@ -202,7 +203,7 @@ fn apt_method_downloaded_archive_verified_before_dpkg_open() {
     fx.file("var/cache/apt/archives/evil.deb", b"tampered archive");
     let file = fx.open("var/cache/apt/archives/evil.deb");
     assert_eq!(
-        verify_archive(&fx.store, &fx.table, &index, &file, path, false).unwrap(),
+        verify_archive(&fx.store, &fx.table, &index, &NoWriteGen, &file, path, false).unwrap(),
         Err(ArchiveRefusal::NoMatch)
     );
     assert!(fx.store.pkgfile(fx.table.obj_key(&file).unwrap()).unwrap().is_none());
@@ -214,7 +215,7 @@ fn apt_method_downloaded_archive_verified_before_dpkg_open() {
         .record_gov_written(obj, GovWritten { tree_id: 4, at_ms: 1 })
         .unwrap();
     assert_eq!(
-        verify_archive(&fx.store, &fx.table, &index, &file, path, false).unwrap(),
+        verify_archive(&fx.store, &fx.table, &index, &NoWriteGen, &file, path, false).unwrap(),
         Err(ArchiveRefusal::GovWritten)
     );
     // Nothing in the managers' own database paths.
@@ -223,6 +224,7 @@ fn apt_method_downloaded_archive_verified_before_dpkg_open() {
             &fx.store,
             &fx.table,
             &index,
+            &NoWriteGen,
             &file,
             Path::new("/var/lib/dpkg/x.deb"),
             false
@@ -240,10 +242,60 @@ fn pkgfile_verify_refused_while_writer_open() {
     let file = fx.open("var/cache/apt/archives/partial/tool.deb");
     let path = Path::new("/var/cache/apt/archives/partial/tool.deb");
     assert_eq!(
-        verify_archive(&fx.store, &fx.table, &apt(&fx), &file, path, true).unwrap(),
+        verify_archive(&fx.store, &fx.table, &apt(&fx), &NoWriteGen, &file, path, true).unwrap(),
         Err(ArchiveRefusal::WriterOpen)
     );
     assert!(fx.store.pkgfile(fx.table.obj_key(&file).unwrap()).unwrap().is_none());
+}
+
+/// B0-L1 audit R2-S6: archive verification follows the write-generation
+/// protocol. A generation that moves between the read before hashing and
+/// the re-read after the insert, or a failed read (the kernel's table is
+/// full), leaves no `pkgfile` entry.
+#[test]
+fn archive_verification_uses_write_generation() {
+    #[derive(Debug)]
+    struct Moving(parking_lot::Mutex<Vec<std::io::Result<Option<u64>>>>);
+    impl WriteGenSource for Moving {
+        fn generation(&self, _f: &File, _o: crate::key::ObjKey) -> std::io::Result<Option<u64>> {
+            let mut left = self.0.lock();
+            if left.is_empty() { Ok(Some(1)) } else { left.remove(0) }
+        }
+    }
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    fx.file("var/cache/apt/archives/tool_1.0_amd64.deb", ARCHIVE);
+    let file = fx.open("var/cache/apt/archives/tool_1.0_amd64.deb");
+    let path = Path::new("/var/cache/apt/archives/tool_1.0_amd64.deb");
+    let obj = fx.table.obj_key(&file).unwrap();
+    let moved = Moving(parking_lot::Mutex::new(vec![Ok(Some(7)), Ok(Some(8))]));
+    assert_eq!(
+        verify_archive(&fx.store, &fx.table, &apt(&fx), &moved, &file, path, false).unwrap(),
+        Err(ArchiveRefusal::IdentityChanged)
+    );
+    assert!(fx.store.pkgfile(obj).unwrap().is_none());
+    let full = Moving(parking_lot::Mutex::new(vec![Err(std::io::Error::other("table full"))]));
+    assert_eq!(
+        verify_archive(&fx.store, &fx.table, &apt(&fx), &full, &file, path, false).unwrap(),
+        Err(ArchiveRefusal::WriterOpen)
+    );
+    let failed_reread = Moving(parking_lot::Mutex::new(vec![
+        Ok(Some(7)),
+        Err(std::io::Error::other("table full")),
+    ]));
+    assert!(
+        verify_archive(&fx.store, &fx.table, &apt(&fx), &failed_reread, &file, path, false)
+            .unwrap()
+            .is_err()
+    );
+    assert!(fx.store.pkgfile(obj).unwrap().is_none());
+    let steady = Moving(parking_lot::Mutex::new(vec![Ok(Some(7)), Ok(Some(7))]));
+    assert!(
+        verify_archive(&fx.store, &fx.table, &apt(&fx), &steady, &file, path, false)
+            .unwrap()
+            .is_ok()
+    );
+    assert!(fx.store.pkgfile(obj).unwrap().is_some());
 }
 
 #[test]
@@ -274,7 +326,7 @@ fn apt_package_verified_requires_verified_archive() {
     fx.file("var/cache/apt/archives/tool_1.0_amd64.deb", ARCHIVE);
     let file = fx.open("var/cache/apt/archives/tool_1.0_amd64.deb");
     let path = Path::new("/var/cache/apt/archives/tool_1.0_amd64.deb");
-    verify_archive(&fx.store, &fx.table, &apt(&fx), &file, path, false)
+    verify_archive(&fx.store, &fx.table, &apt(&fx), &NoWriteGen, &file, path, false)
         .unwrap()
         .unwrap();
     let archive = fx.table.identity(&file).unwrap();
@@ -386,7 +438,7 @@ fn pkgfile_record_requires_the_verified_identity() {
     fx.file("var/cache/apt/archives/tool.deb", ARCHIVE);
     let file = fx.open("var/cache/apt/archives/tool.deb");
     let path = Path::new("/var/cache/apt/archives/tool.deb");
-    verify_archive(&fx.store, &fx.table, &apt(&fx), &file, path, false)
+    verify_archive(&fx.store, &fx.table, &apt(&fx), &NoWriteGen, &file, path, false)
         .unwrap()
         .unwrap();
     let verified = fx.table.identity(&file).unwrap();
@@ -485,4 +537,42 @@ fn release_without_gpg_gives_no_signed_origin() {
     // A governed-written Release.gpg does not count either.
     let index = load_apt_index(&fx.root, &|p| p.to_string_lossy().ends_with(".gpg"));
     assert!(index.packages.is_empty());
+}
+
+/// B0-L1 audit R2-S3: list names follow apt's `URItoFileName`, so a
+/// `[trusted=yes]` source with a `file:/` or `copy:/` URI (no `//`) is
+/// skipped as well.
+#[test]
+fn trusted_yes_local_uri_gives_no_signed_origin() {
+    assert_eq!(
+        uri_to_file_name("http://deb.example.org/debian/"),
+        "deb.example.org_debian"
+    );
+    assert_eq!(uri_to_file_name("https://user:pw@host:8080/a_b"), "host:8080_a%5fb");
+    for uri in [
+        "file:/srv/repo",
+        "copy:/srv/repo",
+        "file:///srv/repo",
+        "copy:///srv/repo/",
+    ] {
+        assert_eq!(uri_to_file_name(uri), "_srv_repo", "{uri}");
+    }
+    for (uri, line) in [
+        ("copy:/srv/repo", "deb [trusted=yes] copy:/srv/repo stable main\n"),
+        ("file:/srv/repo", "deb [trusted=yes] file:/srv/repo stable main\n"),
+    ] {
+        let mut fx = Fixture::new();
+        fx.apt_entry("tool", "1.0", ARCHIVE);
+        let lists = fx.root.join("var/lib/apt/lists");
+        for name in [
+            "deb.example.org_debian_dists_stable_InRelease",
+            "deb.example.org_debian_dists_stable_main_binary-amd64_Packages",
+        ] {
+            let local = name.replace("deb.example.org_debian", "_srv_repo");
+            std::fs::rename(lists.join(name), lists.join(local)).unwrap();
+        }
+        assert!(!apt(&fx).packages.is_empty(), "{uri}");
+        fx.file("etc/apt/sources.list", line.as_bytes());
+        assert!(apt(&fx).packages.is_empty(), "{uri}");
+    }
 }

@@ -46,6 +46,9 @@ pub fn uid_of(path: &Path) -> u32 {
 /// The UUID the fixture's filesystem is calibrated with.
 pub const FIXTURE_UUID: [u8; 16] = [0x5d; 16];
 
+/// The device identity the fixture's filesystem is calibrated with.
+pub const FIXTURE_DEVICE: [u8; 32] = [0x5e; 32];
+
 /// A filesystem table holding the device of `dir`, as the service's
 /// calibration would bind it (runtime number 1, [`FIXTURE_UUID`]).
 pub fn table_for(dir: &Path, store: &TrustStore) -> FsTable {
@@ -59,7 +62,7 @@ pub fn table_for(dir: &Path, store: &TrustStore) -> FsTable {
         .bind_persistent(
             store,
             std::fs::metadata(dir).unwrap().dev(),
-            crate::key::FsEntry::from_calibration(1, 0, flags, Some(FIXTURE_UUID)),
+            crate::key::FsEntry::from_calibration(1, 0, flags, Some(FIXTURE_UUID)).with_device(FIXTURE_DEVICE),
         )
         .unwrap();
     table

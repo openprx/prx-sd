@@ -40,6 +40,9 @@ pub enum ReadmitRefusal {
     /// The object has no stored key: its filesystem is `FS_NOTRUST`, has no
     /// stable UUID or is not calibrated (revision 6.1, G3 and G4).
     NoKey,
+    /// The object's write generation could not be read (B0-L2 answers an
+    /// error when its generation table is full): never trusted then.
+    GenerationUnknown,
     /// The content matches no trusted digest.
     NoMatch,
 }
@@ -189,6 +192,22 @@ impl<'a> TrustIndex<'a> {
         })
     }
 
+    /// [`TrustIndex::classify_at`] with the current write generation read
+    /// from `file` through the index's [`WriteGenSource`]. A failed read
+    /// (B0-L2 answers an error when its generation table is full and the
+    /// object has no entry) is never trusted: the result is `untrusted`
+    /// (`Modified`), grants included.
+    pub fn classify_open(&self, id: &IdentityKey, uid: u32, file: &File) -> Result<Classification, StoreError> {
+        match crate::writegen::trust_generation(&*self.write_gen, file, id.obj) {
+            Some(current) => self.classify_at(id, uid, current),
+            None => Ok(Classification {
+                class: TrustClass::Untrusted,
+                reason: TrustReason::Modified,
+                provenance: self.store.provenance(id)?,
+            }),
+        }
+    }
+
     /// Re-admission by digest after a change (S20, TR-7): refused while the
     /// object is open for writing, when the identity changed during hashing,
     /// for an object a governed process wrote, and for every object while
@@ -208,7 +227,7 @@ impl<'a> TrustIndex<'a> {
             }
             Err(e) => return Err(e.into()),
         };
-        if writers_open || self.write_gen.writers_open(file, before.obj)? {
+        if writers_open || crate::writegen::writers_open_or_unknown(&*self.write_gen, file, before.obj) {
             return Ok(Readmission::Refused(ReadmitRefusal::WriterOpen));
         }
         if self.store.gov_written(before.obj)?.is_some() {
@@ -217,7 +236,9 @@ impl<'a> TrustIndex<'a> {
         if self.store.gov_written_full()? {
             return Ok(Readmission::Refused(ReadmitRefusal::GovWrittenFull));
         }
-        let gen_before = self.write_gen.generation(file, before.obj)?;
+        let Some(gen_before) = crate::writegen::trust_generation(&*self.write_gen, file, before.obj) else {
+            return Ok(Readmission::Refused(ReadmitRefusal::GenerationUnknown));
+        };
         let digests = hash_file(file)?;
         let after = table.identity(file)?;
         if before != after {
@@ -427,8 +448,7 @@ pub fn insert_by_generation(
 ) -> Result<bool, IndexError> {
     p.write_gen = gen_before;
     store.put_provenance(id, &p)?;
-    let gen_after = source.generation(file, id.obj)?;
-    if gen_after == gen_before && !source.writers_open(file, id.obj)? {
+    if crate::writegen::still_holds(source, file, id.obj, gen_before) {
         return Ok(true);
     }
     untrust_moved(store, id, p)?;

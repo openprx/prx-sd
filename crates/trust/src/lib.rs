@@ -10,11 +10,15 @@
 //! - [`index`]: classification, re-admission and grants (1.1, 5.3);
 //! - [`pkgdb`]: package trust (TR-11, TR-12);
 //! - [`baseline`]: the first-run baseline (1.1 `learned`, TR-5);
+//! - [`rpm`]: rpm signed origin, and [`child`]: the seam for B0-L2's
+//!   answer on whether a child sd ran stayed ungoverned;
 //! - [`explain`]: what `sd trust explain` shows (5.4).
 
 pub mod baseline;
 pub mod bounded;
+pub mod child;
 pub mod decide;
+pub mod devid;
 pub mod explain;
 pub mod fsutil;
 pub mod index;

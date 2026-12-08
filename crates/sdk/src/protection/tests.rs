@@ -26,7 +26,7 @@ fn learn(data_dir: &Path, path: &Path) -> prx_sd_trust::IdentityKey {
             .bind_persistent(
                 &store,
                 dev,
-                prx_sd_trust::FsEntry::from_calibration(1, 0, 0, Some([1; 16])),
+                prx_sd_trust::FsEntry::from_calibration(1, 0, 0, Some([1; 16])).with_device([1; 32]),
             )
             .unwrap();
     }

@@ -30,6 +30,7 @@ use crate::objsets::ObjectSets;
 use crate::provenance::{Origin, PkgManager, Provenance, Signer, TrustClass, TrustReason};
 use crate::records::{DbWriter, FileDigest, PkgFileRecord, PkgRecord, PkgScriptRecord, ScriptKind};
 use crate::store::TrustStore;
+use crate::writegen::WriteGenSource;
 
 /// Largest file read whole for ELF inspection; larger files are hashed in a
 /// stream and get no linkage-derived identity bits.
@@ -207,12 +208,49 @@ fn apt_allows_insecure(etc_apt: &Path) -> bool {
         })
 }
 
-/// apt's file-name form of a URI (`URItoFileName`): scheme and credentials
-/// dropped, `/` replaced by `_`.
+/// The characters apt's `URItoFileName` quotes as `%xx` (apt-pkg
+/// `strutl.cc`).
+const APT_QUOTED: &str = "\\|{}[]<>\"^~_=!@#$%^&*";
+
+/// apt's file-name form of a URI (`URItoFileName`, B0-L1 audit R2-S3):
+/// the scheme (`scheme:`) is dropped, then the `//` and the credentials of
+/// an authority when there is one, so `file:/srv/repo`, `copy:/srv/repo`
+/// and `file:///srv/repo` all give `_srv_repo`; the rest is quoted like
+/// apt (`%xx` in lower case) and `/` becomes `_`.
 fn uri_to_file_name(uri: &str) -> String {
-    let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
-    rest.trim_end_matches('/').replace('/', "_")
+    let rest = match uri.split_once(':') {
+        Some((scheme, rest))
+            if !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            rest
+        }
+        _ => uri,
+    };
+    let joined = match rest.strip_prefix("//") {
+        Some(authority_and_path) => {
+            let (authority, path) = authority_and_path
+                .find('/')
+                .map_or((authority_and_path, ""), |at| authority_and_path.split_at(at));
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            format!("{host}{path}")
+        }
+        None => rest.to_owned(),
+    };
+    let mut out = String::with_capacity(joined.len());
+    for b in joined.trim_end_matches('/').bytes() {
+        if b == b'/' {
+            out.push('_');
+        } else if b <= 0x20 || b >= 0x7f || APT_QUOTED.as_bytes().contains(&b) {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02x}");
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
 }
 
 /// The URIs of deb822 source paragraphs with `Trusted: yes`.
@@ -759,8 +797,12 @@ pub fn index_packages(
         for f in opened {
             // The write generation before the content is read (TR-7, G1);
             // a file open for writing is not verified now.
-            let writers = opts.write_gen.writers_open(&f.file, f.id.obj)?;
-            let gen_before = opts.write_gen.generation(&f.file, f.id.obj)?;
+            // A failed read (the kernel's generation table is full) counts
+            // as a writer: the file is recorded but not verified.
+            let gen_read = crate::writegen::trust_generation(&*opts.write_gen, &f.file, f.id.obj);
+            let writers =
+                crate::writegen::writers_open_or_unknown(&*opts.write_gen, &f.file, f.id.obj) || gen_read.is_none();
+            let gen_before = gen_read.flatten();
             let Ok(found) = inspect(&f.file) else { continue };
             let Ok(after) = table.identity(&f.file) else { continue };
             if after != f.id {
@@ -908,7 +950,7 @@ fn recheck_generations(
 ) -> Result<u64, IndexError> {
     let mut lost = 0;
     for (file, id, p, gen_before) in inserted {
-        if source.generation(&file, id.obj)? != gen_before || source.writers_open(&file, id.obj)? {
+        if !crate::writegen::still_holds(source, &file, id.obj, gen_before) {
             lost += 1;
             crate::index::untrust_moved(store, id, p)?;
         }
@@ -998,25 +1040,21 @@ pub const MANAGER_PATHS: [&str; 10] = [
 /// Verifies a downloaded archive (R3-5): hashed from the open descriptor,
 /// identity equal before and after, never while open for writing, never a
 /// `gov_written` object; a SHA-256 found in a signed apt index adds it to
-/// `pkgfile`.
+/// `pkgfile` by the write-generation protocol ([`archive_precheck`],
+/// [`insert_archive`]).
 pub fn verify_archive(
     store: &TrustStore,
     table: &FsTable,
     apt: &AptIndex,
+    write_gen: &dyn WriteGenSource,
     file: &File,
     path: &Path,
     writers_open: bool,
 ) -> Result<Result<PkgFileRecord, ArchiveRefusal>, IndexError> {
-    if writers_open {
-        return Ok(Err(ArchiveRefusal::WriterOpen));
-    }
-    if MANAGER_PATHS.iter().any(|p| path.starts_with(p)) {
-        return Ok(Err(ArchiveRefusal::ManagerPath));
-    }
-    let before = table.identity(file)?;
-    if store.gov_written(before.obj)?.is_some() {
-        return Ok(Err(ArchiveRefusal::GovWritten));
-    }
+    let (before, gen_before) = match archive_precheck(store, table, write_gen, file, path, writers_open)? {
+        Ok(checked) => checked,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let digests = crate::index::hash_file(file)?;
     let after = table.identity(file)?;
     if before != after {
@@ -1040,8 +1078,59 @@ pub fn verify_archive(
         ctime_ns: after.ctime_ns,
         size: after.size,
     };
-    store.put_pkgfile(after.obj, &rec)?;
-    Ok(Ok(rec))
+    insert_archive(store, write_gen, file, after, rec, gen_before)
+}
+
+/// The checks before an archive is hashed (R3-5, TR-7 G1): never while open
+/// for writing, never in a manager path, never a `gov_written` object; then
+/// the write generation is read through the descriptor. A failed read (the
+/// kernel's generation table is full) refuses as an open writer. Returns
+/// the identity and the generation read.
+pub(crate) fn archive_precheck(
+    store: &TrustStore,
+    table: &FsTable,
+    write_gen: &dyn WriteGenSource,
+    file: &File,
+    path: &Path,
+    writers_open: bool,
+) -> Result<Result<(IdentityKey, Option<u64>), ArchiveRefusal>, IndexError> {
+    if writers_open {
+        return Ok(Err(ArchiveRefusal::WriterOpen));
+    }
+    if MANAGER_PATHS.iter().any(|p| path.starts_with(p)) {
+        return Ok(Err(ArchiveRefusal::ManagerPath));
+    }
+    let before = table.identity(file)?;
+    if store.gov_written(before.obj)?.is_some() {
+        return Ok(Err(ArchiveRefusal::GovWritten));
+    }
+    if crate::writegen::writers_open_or_unknown(write_gen, file, before.obj) {
+        return Ok(Err(ArchiveRefusal::WriterOpen));
+    }
+    let Some(gen_before) = crate::writegen::trust_generation(write_gen, file, before.obj) else {
+        return Ok(Err(ArchiveRefusal::WriterOpen));
+    };
+    Ok(Ok((before, gen_before)))
+}
+
+/// Inserts a verified archive by the write-generation protocol (TR-7, G1,
+/// B0-L1 audit R2-S6): the record goes in, the generation is read again,
+/// and when it moved (or a writer has the archive open, or the read fails)
+/// the record is removed and the archive refused.
+pub(crate) fn insert_archive(
+    store: &TrustStore,
+    write_gen: &dyn WriteGenSource,
+    file: &File,
+    id: IdentityKey,
+    rec: PkgFileRecord,
+    gen_before: Option<u64>,
+) -> Result<Result<PkgFileRecord, ArchiveRefusal>, IndexError> {
+    store.put_pkgfile(id.obj, &rec)?;
+    if crate::writegen::still_holds(write_gen, file, id.obj, gen_before) {
+        return Ok(Ok(rec));
+    }
+    store.remove_pkgfile(id.obj)?;
+    Ok(Err(ArchiveRefusal::IdentityChanged))
 }
 
 #[cfg(all(test, unix))]

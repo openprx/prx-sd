@@ -93,10 +93,10 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
         }
         let sets = effective_sets();
         let id = store.baseline()?.map_or(1, |b| b.id.saturating_add(1));
-        // sd's private rpm keyring, in the data directory (security-tools);
-        // only root reads the system rpm database (design 1.1).
-        let rpm_keyring = root.then(|| trust_dir.join("rpm-keyring"));
-        let opts = BaselineOptions::system(homes, prx_sd_trust::now_ms(), id, rpm_keyring);
+        // sd's private rpm keyring and empty rpm home, in the data directory
+        // (security-tools); only root reads the system rpm database (design 1.1).
+        let rpm_dirs = root.then(|| prx_sd_trust::rpm::RpmDirs::under(&trust_dir));
+        let opts = BaselineOptions::system(homes, prx_sd_trust::now_ms(), id, rpm_dirs);
         // The engine scans the bytes of the descriptor the baseline keyed,
         // never the file by its path again (audit M8).
         let max_file = opts.max_file;

@@ -93,16 +93,20 @@ pub struct BaselineOptions {
     pub package_owner_uid: u32,
     /// Index the installed packages and verify the package caches.
     pub packages: bool,
-    /// sd's private rpm keyring directory (under the data directory, in
-    /// `security-tools`); `None` gives rpm packages no signed origin.
-    pub rpm_keyring: Option<PathBuf>,
+    /// sd's rpm directories (private keyring and empty home, under the
+    /// data directory, in `security-tools`); `None` gives rpm packages no
+    /// signed origin.
+    pub rpm: Option<crate::rpm::RpmDirs>,
+    /// B0-L2's answer on whether an rpm child ran ungoverned (wired at the
+    /// integration step); `None` relies on the guard's own checks.
+    pub child_governance: Option<std::sync::Arc<dyn crate::child::ChildGovernance>>,
     /// Write generations for the insertion protocol (TR-7, G1).
     pub write_gen: std::sync::Arc<dyn crate::writegen::WriteGenSource>,
 }
 
 impl BaselineOptions {
     /// The options for the running system.
-    pub fn system(homes: Vec<PathBuf>, started_ms: i64, id: u32, rpm_keyring: Option<PathBuf>) -> Self {
+    pub fn system(homes: Vec<PathBuf>, started_ms: i64, id: u32, rpm: Option<crate::rpm::RpmDirs>) -> Self {
         Self {
             root: PathBuf::from("/"),
             homes,
@@ -111,7 +115,8 @@ impl BaselineOptions {
             max_file: 256 << 20,
             package_owner_uid: 0,
             packages: true,
-            rpm_keyring,
+            rpm,
+            child_governance: None,
             write_gen: crate::writegen::none(),
         }
     }
@@ -277,12 +282,16 @@ fn learn_one(
         rec.skipped_not_eligible += 1;
         return Ok(());
     }
-    if opts.write_gen.writers_open(&file, before.obj)? {
+    if crate::writegen::writers_open_or_unknown(&*opts.write_gen, &file, before.obj) {
         rec.skipped_incomplete += 1;
         return Ok(());
     }
-    // The write generation before the content is read (TR-7, G1).
-    let gen_before = opts.write_gen.generation(&file, before.obj)?;
+    // The write generation before the content is read (TR-7, G1); a failed
+    // read (the kernel's generation table is full) is never learned.
+    let Some(gen_before) = crate::writegen::trust_generation(&*opts.write_gen, &file, before.obj) else {
+        rec.skipped_incomplete += 1;
+        return Ok(());
+    };
     let Ok(found) = pkgdb::inspect(&file) else {
         rec.skipped_incomplete += 1;
         return Ok(());
@@ -343,26 +352,31 @@ fn index_system_packages(
         }
     };
     let apt = pkgdb::load_apt_index(&opts.root, &gov);
-    // rpm (design 1.1, revision 6.1): only on the running system, with the
-    // binaries root-owned and never governed-written, against sd's private
-    // keyring; installed packages by rpm's header check (KC-19).
+    // rpm (design 1.1, revision 6.1; audit R2-M1): only on the running
+    // system, every run through the guard (binaries, configuration and
+    // library closure root-owned and never governed-written, checked before
+    // and after each run), against sd's private keyring; installed packages
+    // by rpm's header check (KC-19). Nothing is indexed yet, so the guard
+    // cannot require trusted objects here.
     let mut rpm_keyring = None;
     let mut rpm = Vec::new();
     if opts.root == Path::new("/")
         && crate::rpm::system_dbpath().is_some()
         && Path::new(crate::rpm::RPM_BINARY).exists()
     {
-        let built = opts.rpm_keyring.as_deref().and_then(|dir| {
-            crate::rpm::check_tools(store, table, false).ok()?;
-            crate::rpm::build_private_keyring(dir, &gov).ok()
+        let built = opts.rpm.as_ref().and_then(|dirs| {
+            let guard =
+                crate::rpm::RpmGuard::system(store, table, &dirs.home, false, opts.child_governance.clone()).ok()?;
+            let (keyring, system) = crate::rpm::build_private_keyring(&guard, &dirs.keyring, &gov).ok()?;
+            let view = crate::rpm::KeyringView {
+                private: keyring.fingerprints.clone(),
+                system,
+            };
+            let (pkgs, holds) = crate::rpm::installed_system(&guard, &view, &gov);
+            Some((keyring, pkgs, holds))
         });
         match built {
-            Some((keyring, system)) => {
-                let view = crate::rpm::KeyringView {
-                    private: keyring.fingerprints.clone(),
-                    system,
-                };
-                let (pkgs, holds) = crate::rpm::installed_system(&view, &gov);
+            Some((keyring, pkgs, holds)) => {
                 rec.rpm_no_signed_origin = !holds;
                 rpm = pkgs;
                 rpm_keyring = Some(keyring);
@@ -397,7 +411,15 @@ fn index_system_packages(
             };
             if is_deb
                 && matches!(
-                    pkgdb::verify_archive(store, table, &apt, &file, &system_path(opts, &path), false)?,
+                    pkgdb::verify_archive(
+                        store,
+                        table,
+                        &apt,
+                        &*opts.write_gen,
+                        &file,
+                        &system_path(opts, &path),
+                        false
+                    )?,
                     Ok(_)
                 )
             {
@@ -405,9 +427,11 @@ fn index_system_packages(
             }
         }
     }
-    // Cached rpm archives, once the rpm binaries are trusted objects.
+    // Cached rpm archives, once every object the guard checks is a trusted
+    // object.
     if let Some(keyring) = rpm_keyring
-        && crate::rpm::check_tools(store, table, true).is_ok()
+        && let Some(dirs) = &opts.rpm
+        && let Ok(guard) = crate::rpm::RpmGuard::system(store, table, &dirs.home, true, opts.child_governance.clone())
     {
         for cache in RPM_CACHES {
             let walker = walkdir::WalkDir::new(opts.root.join(cache))
@@ -425,7 +449,7 @@ fn index_system_packages(
                 };
                 let shown = system_path(opts, path);
                 if matches!(
-                    crate::rpm::verify_rpm_archive(store, table, &keyring.dir, &file, &shown, false)?,
+                    crate::rpm::verify_rpm_archive(&guard, &*opts.write_gen, &keyring.dir, &file, &shown, false)?,
                     Ok(_)
                 ) {
                     rec.package_archives_verified += 1;
