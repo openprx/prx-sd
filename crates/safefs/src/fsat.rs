@@ -1308,10 +1308,11 @@ pub fn sync_dir(dir: &Dir) -> io::Result<()> {
     rustix::fs::fsync(fd).map_err(io::Error::from)
 }
 
-/// Durable sync of a directory (P010 C0 design 4.5): on Apple targets
-/// `fcntl(F_FULLFSYNC)` on a descriptor opened relative to `dir`, falling
-/// back to `fsync` when the file system refuses it (`ENOTSUP`, `EINVAL`);
-/// elsewhere `fsync`.
+/// Durable sync of a directory (P010 C0 design 4.5).
+///
+/// On Apple targets `fcntl(F_FULLFSYNC)` on a descriptor opened relative to
+/// `dir`, falling back to `fsync` when the file system refuses it
+/// (`ENOTSUP`, `EINVAL`); elsewhere `fsync`.
 ///
 /// Unlike callers of [`sync_dir`], which may only warn, a caller that later
 /// deletes data treats an error as a failure.
@@ -1332,9 +1333,10 @@ pub fn sync_dir_durable(dir: &Dir) -> io::Result<()> {
     rustix::fs::fsync(fd).map_err(io::Error::from)
 }
 
-/// Take an exclusive advisory lock (`flock(LOCK_EX)`) on the directory
-/// `dir`, through a descriptor opened relative to it; blocks until the lock
-/// is granted. The lock is held until the returned file is dropped.
+/// Take an exclusive advisory lock (`flock(LOCK_EX)`) on the directory `dir`.
+///
+/// The lock is taken through a descriptor opened relative to `dir` and blocks
+/// until it is granted. It is held until the returned file is dropped.
 ///
 /// File systems without `flock` support report `ENOLCK`, `ENOTSUP`,
 /// `EOPNOTSUPP` or `EBADF` (Linux NFS emulation refuses an exclusive lock on

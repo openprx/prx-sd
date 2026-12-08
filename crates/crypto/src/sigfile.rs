@@ -84,14 +84,13 @@ const fn nibble(c: u8) -> Option<u8> {
 }
 
 /// Exactly 64 lower-case hex characters.
-pub(super) fn hex32(s: &str) -> Option<[u8; 32]> {
+pub fn hex32(s: &str) -> Option<[u8; 32]> {
     let bytes = s.as_bytes();
     if bytes.len() != 64 {
         return None;
     }
     let mut out = [0u8; 32];
-    for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let [hi, lo] = <[u8; 2]>::try_from(pair).ok()?;
+    for (dst, &[hi, lo]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
         *dst = (nibble(hi)? << 4) | nibble(lo)?;
     }
     Some(out)
@@ -111,15 +110,14 @@ const fn b64_value(c: u8) -> Option<u8> {
 
 /// Strict standard base64 with padding (RFC 4648 section 4): the length is a
 /// multiple of four, padding only at the end, unused bits zero.
-pub(super) fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let quads = bytes.len() / 4;
     let mut out = Vec::with_capacity(quads.saturating_mul(3));
-    for (i, quad) in bytes.chunks_exact(4).enumerate() {
-        let [c0, c1, c2, c3] = <[u8; 4]>::try_from(quad).ok()?;
+    for (i, &[c0, c1, c2, c3]) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let last = i.saturating_add(1) == quads;
         let v0 = b64_value(c0)?;
         let v1 = b64_value(c1)?;

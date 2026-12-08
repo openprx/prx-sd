@@ -194,14 +194,14 @@ pub fn create_dir_all(path: &Path) -> Result<PathBuf, OpError> {
 /// regular file it replaces has mode `existing` (`st_mode`).
 pub const fn resolve_mode(rule: ModeRule, existing: Option<u32>) -> u32 {
     match (rule, existing) {
-        (ModeRule::Fixed(mode), _) => mode & 0o7777,
         (ModeRule::KeepExistingElse(_), Some(existing)) => existing & 0o755,
-        (ModeRule::KeepExistingElse(mode), None) => mode & 0o7777,
+        (ModeRule::Fixed(mode), _) | (ModeRule::KeepExistingElse(mode), None) => mode & 0o7777,
     }
 }
 
-/// The owner and group [`write_file_atomically`] gives a file under `rule`
-/// for a process with effective uid `euid`; `None` for no `fchown`.
+/// The owner and group [`write_file_atomically`] gives a file under `rule`.
+///
+/// `euid` is the effective uid of the process; `None` means no `fchown`.
 /// `existing` is the owner and group of the regular file being replaced,
 /// `dir` those of the directory it is written into.
 pub fn resolve_owner(rule: OwnerRule, euid: u32, existing: Option<(u32, u32)>, dir: (u32, u32)) -> Option<(u32, u32)> {
@@ -211,19 +211,24 @@ pub fn resolve_owner(rule: OwnerRule, euid: u32, existing: Option<(u32, u32)>, d
     }
 }
 
-/// Whether root may append to an existing file owned by `file_uid` in a
-/// directory owned by `dir_uid` with mode `dir_mode` (design 12.1, the hard
-/// link rule P1-2): the file is root's, or it is the directory owner's and
-/// no one else can write the directory. A file another user put into `/tmp`
-/// or any shared directory is never written by root.
+/// Whether root may append to an existing file (design 12.1, the hard link
+/// rule P1-2).
+///
+/// The file is owned by `file_uid`, in a directory owned by `dir_uid` with
+/// mode `dir_mode`. Root may append when the file is root's, or when it is
+/// the directory owner's and no one else can write the directory. A file
+/// another user put into `/tmp` or any shared directory is never written by
+/// root.
 pub const fn root_may_append(file_uid: u32, dir_uid: u32, dir_mode: u32) -> bool {
     file_uid == 0 || (file_uid == dir_uid && dir_mode & 0o022 == 0)
 }
 
-/// Whether [`append_line_no_follow`] skips an opened regular file with
-/// `nlink` names owned by `file_uid`, in a directory owned by `dir_uid` with
-/// mode `dir_mode`, for a process with effective uid `euid`; `None` when it
-/// writes.
+/// Whether [`append_line_no_follow`] skips an opened regular file; `None`
+/// when it writes.
+///
+/// The file has `nlink` names and is owned by `file_uid`, in a directory
+/// owned by `dir_uid` with mode `dir_mode`; the process has effective uid
+/// `euid`.
 pub const fn append_skip(euid: u32, nlink: u64, file_uid: u32, dir_uid: u32, dir_mode: u32) -> Option<AppendOutcome> {
     if nlink != 1 {
         Some(AppendOutcome::SkippedHardLinked { links: nlink })

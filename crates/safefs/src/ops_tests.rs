@@ -647,7 +647,7 @@ fn append_refuses_symlink_and_fifo() {
     };
     let f = fifo.clone();
     let result = within_timeout(move || append_line_no_follow(&f, "x", 0o600));
-    assert_eq!(denied(result), Denied::NotARegularFile { path: fifo.clone() });
+    assert_eq!(denied(result), Denied::NotARegularFile { path: fifo });
     let mut got = Vec::new();
     let _ = std::io::Read::read_to_end(&mut &reader, &mut got);
     assert!(got.is_empty(), "written into the FIFO: {got:?}");
@@ -693,7 +693,7 @@ fn read_regular_file_refuses_fifo_symlink_and_oversize() {
     let f = fifo.clone();
     assert_eq!(
         denied(within_timeout(move || read_regular_file(&f, 16))),
-        Denied::NotARegularFile { path: fifo.clone() }
+        Denied::NotARegularFile { path: fifo }
     );
     let big = base.join("big");
     fs::write(&big, [b'x'; 17]).unwrap();
@@ -723,7 +723,7 @@ fn read_regular_file_refuses_fifo_symlink_and_oversize() {
         })
     };
     let swapped = base.join("swapped-link");
-    let result = swap(swapped.clone(), |p| {
+    let result = swap(swapped, |p| {
         symlink(p.with_file_name("outside"), p).unwrap();
     });
     assert!(
@@ -809,7 +809,7 @@ fn create_dir_all_creates_private_levels_and_refuses_untrusted_links() {
         denied(create_dir_all(&shared.join("l").join("x"))),
         Denied::Symlink { .. }
     ));
-    assert!(names(&elsewhere).is_empty());
+    assert_eq!(names(&elsewhere), Vec::<String>::new());
     assert!(matches!(
         denied(create_dir_all(Path::new("relative/dir"))),
         Denied::RelativePath { .. }

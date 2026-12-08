@@ -2859,8 +2859,10 @@ mod tests {
     /// D9: R6 and W-3. `dlopen` counts under packer structure only in an executable.
     #[test]
     fn macho_capability_under_packer_structure() {
+        /// File type, import, high entropy, expected score, expected behaviour.
+        type Case = (&'static str, &'static str, bool, u32, Option<(MachOShape, u32)>);
         let r6 = Some((MachOShape::CapabilityUnderPackerStructure, 20));
-        let cases: [(&str, &str, bool, u32, Option<(MachOShape, u32)>); 5] = [
+        let cases: [Case; 5] = [
             ("dylib", "_OBJC_CLASS_$_NSTask", false, 45, r6),
             ("dylib", "_dlopen", false, 25, None),
             // The Widevine CDM profile.
