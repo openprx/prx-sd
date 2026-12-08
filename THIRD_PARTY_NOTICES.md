@@ -36,7 +36,10 @@ headers and carry a `NOTICE` and `LICENSE` beside them.
   ported from `policy.rs` and the Python detectors). The operation lists of
   `detectors/jit_script.py` (dangerous `torch.ops` entries, dynamic compilation)
   are ported as data in `crates/models/src/repo/pycode.rs`, and the extension
-  and content checks as ideas in `crates/models/src/repo/weights.rs`.
+  and content checks as ideas in `crates/models/src/repo/weights.rs`. The
+  Python operator types and the standard operator domains of
+  `scanners/onnx_scanner.py` are ported as lists in
+  `crates/models/src/onnx/mod.rs`.
 
 ```text
 MIT License
@@ -112,13 +115,27 @@ SOFTWARE.
   `crates/models/tests/data/known-templates/` (the four templates and
   `NOTICE.md`).
 
+## ONNX
+
+- Upstream: <https://github.com/onnx/onnx>
+- Version: `v1.17.0`, file `onnx/onnx.proto`
+- Licence: Apache-2.0 (`SPDX-License-Identifier` header kept in the file)
+- Copyright: Copyright (c) ONNX Project Contributors
+- Taken: the file is vendored unmodified as `crates/models/proto/onnx.proto`,
+  with the licence text in `crates/models/proto/LICENSE-ONNX`. It is the
+  reference for the field numbers of the wire walker in
+  `crates/models/src/onnx/wire.rs`; nothing is generated from it at build time.
+- Files: `crates/models/proto/onnx.proto`, `crates/models/proto/LICENSE-ONNX`.
+
 ## Credits without code
 
 These projects informed the design. Nothing of their code or lists is copied
 into PRX-SD, so no file carries their licence.
 
 - **safetensors** (<https://github.com/huggingface/safetensors>, Apache-2.0):
-  behaviour of the reference reader, matched.
+  behaviour of the reference reader, matched
+  (`crates/models/src/safetensors/layout.rs` reimplements its offset, size and
+  dtype checks from the specification; no code is copied).
 - **gguf-guard** (<https://github.com/SecAI-Hub/gguf-guard>, commit `882ed70`,
   Apache-2.0): ideas (limits, statistics of weights), reimplemented.
 - **weightscan** (<https://github.com/burkesquires/weightscan>, MIT): idea of

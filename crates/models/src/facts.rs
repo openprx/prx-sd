@@ -365,6 +365,12 @@ pub struct OnnxFacts {
     pub metadata_props: Vec<(String, String)>,
     pub raw_data_ranges: u64,
     pub max_depth: u32,
+    /// File offset and length of every `raw_data` payload, in file order (the
+    /// extents the view provider excludes); at most one million, then
+    /// `raw_data_ranges` still counts and the coverage is not validated.
+    pub raw_data: Vec<(u64, u64)>,
+    /// Checks that needed the model directory and did not get it (design 4.3).
+    pub context_checks_skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
