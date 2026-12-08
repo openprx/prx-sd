@@ -1,0 +1,22 @@
+[package]
+name = "prx-sd-engine"
+description = "Engine contract of PRX-SD: detector traits, scan objects, budgets, result types and the verdict merge"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+semver = { workspace = true }
+chrono = { workspace = true }
+prx-sd-safefs = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

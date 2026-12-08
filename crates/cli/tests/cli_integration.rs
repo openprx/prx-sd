@@ -1273,7 +1273,9 @@ fn scan_json_reports_detections_and_info_stays_clean() {
             "name": "PECompact_Packed",
             "source": "builtin",
             "namespace": "builtin/packer/common_packers",
-            "capped": false
+            "capped": false,
+            "engine": "yara-x",
+            "origin": "host"
         }])
     );
 
@@ -1646,7 +1648,9 @@ fn auto_quarantine_leaves_file_matched_only_by_capped_source() {
             "source": "yara-rules",
             "namespace": "yara-rules/t",
             "capped": true,
-            "uncapped_severity": "critical"
+            "uncapped_severity": "critical",
+            "engine": "yara-x",
+            "origin": "host"
         })
     );
 

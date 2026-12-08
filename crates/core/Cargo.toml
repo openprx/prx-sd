@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+prx-sd-engine = { workspace = true }
 prx-sd-signatures = { workspace = true }
 prx-sd-parsers = { workspace = true }
 prx-sd-heuristic = { workspace = true }
@@ -19,6 +20,8 @@ serde_json = { workspace = true }
 reqwest = { workspace = true }
 prx-sd-safefs = { workspace = true, features = ["serde"] }
 prx-sd-remediation = { workspace = true }
+sha2 = { workspace = true }
+semver = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -30,7 +33,6 @@ criterion = { version = "0.5", features = ["html_reports"] }
 prx-sd-signatures = { workspace = true, features = ["test-hooks"] }
 prx-sd-quarantine = { workspace = true }
 prx-sd-heuristic = { workspace = true }
-sha2 = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 rand = { workspace = true }

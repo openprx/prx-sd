@@ -11,7 +11,9 @@ use prx_sd_signatures::{HashSignatures, YaraEngine, YaraRoots};
 
 use crate::config::ScanConfig;
 use crate::datadir::DataDirTrust;
+use crate::engines::{HashEngine, HeuristicDetector, YaraXEngine};
 use crate::exclusions::{ExclusionState, Exclusions};
+use crate::orchestrator::Orchestrator;
 use crate::sigdb::{HashDbState, SignatureDbDetail, SignatureDbOpen};
 use crate::virustotal::VtClient;
 use crate::yara_levels::LevelPolicy;
@@ -19,7 +21,9 @@ use crate::yara_levels::LevelPolicy;
 /// Central scan engine that owns shared handles to every detection sub-system.
 ///
 /// Instances are cheap to clone (all inner state is `Arc`-wrapped) and safe to
-/// share across threads.
+/// share across threads. Every scan goes through the [`Orchestrator`] over the
+/// engines `hash`, `yara-x` and `heuristic` (P010 E1), built on the same
+/// handles as the public fields.
 #[derive(Clone)]
 pub struct ScanEngine {
     /// Hash signatures (SHA-256 / MD5 lookups): the signature database of
@@ -54,6 +58,8 @@ pub struct ScanEngine {
     hash_db: HashDbState,
     /// The entry of `signatures/` that failed the entry check, and why.
     hash_db_detail: Option<SignatureDbDetail>,
+    /// The engines of this build behind one orchestrator.
+    pub(crate) orchestrator: Arc<Orchestrator>,
 }
 
 /// The hash signatures of an engine with the trust decision `trust` (or,
@@ -113,6 +119,32 @@ fn load_yara(config: &ScanConfig, trust: Option<&DataDirTrust>) -> Result<(YaraE
         untrusted_data_dir: untrusted,
     })?;
     Ok((yara, fingerprint))
+}
+
+/// The orchestrator over the built-in engines, in plan order, sharing the
+/// given handles.
+fn build_orchestrator(
+    config: &ScanConfig,
+    signatures: &Arc<HashSignatures>,
+    yara: &Arc<YaraEngine>,
+    heuristic: &Arc<HeuristicEngine>,
+    level_policy: &Arc<LevelPolicy>,
+    yara_fingerprint: Option<String>,
+) -> Result<Orchestrator> {
+    let hash = HashEngine::new(Arc::clone(signatures))?;
+    let yara = YaraXEngine::new(
+        Arc::clone(yara),
+        Arc::clone(level_policy),
+        config.timeout_per_file_ms,
+        config.max_file_size,
+        yara_fingerprint,
+    )?;
+    let heuristic = HeuristicDetector::new(Arc::clone(heuristic), config.max_file_size)?;
+    Ok(Orchestrator::new(vec![
+        Arc::new(hash),
+        Arc::new(yara),
+        Arc::new(heuristic),
+    ]))
 }
 
 /// Whether `rest` is a plain relative path: only normal components, so it
@@ -215,11 +247,22 @@ impl ScanEngine {
         }
 
         let level_policy = Arc::new(LevelPolicy::new(&config.yara_levels));
+        let yara = Arc::new(yara);
+        let heuristic = Arc::new(heuristic);
+        let orchestrator = build_orchestrator(
+            &config,
+            &sig_arc,
+            &yara,
+            &heuristic,
+            &level_policy,
+            yara_fingerprint.clone(),
+        )
+        .context("failed to build the scan engines")?;
 
         Ok(Self {
             signatures: sig_arc,
-            yara: Arc::new(yara),
-            heuristic: Arc::new(heuristic),
+            yara,
+            heuristic,
             vt_client,
             config,
             level_policy,
@@ -229,6 +272,7 @@ impl ScanEngine {
             yara_built_at_ns,
             hash_db,
             hash_db_detail,
+            orchestrator: Arc::new(orchestrator),
         })
     }
 
@@ -306,13 +350,24 @@ impl ScanEngine {
             load_yara(&self.config, self.data_dir_trust.as_deref()).context("failed to reload YARA engine")?;
 
         let sig_arc = Arc::new(signatures);
+        let yara = Arc::new(yara);
+        let orchestrator = build_orchestrator(
+            &self.config,
+            &sig_arc,
+            &yara,
+            &self.heuristic,
+            &self.level_policy,
+            yara_fingerprint.clone(),
+        )
+        .context("failed to rebuild the scan engines")?;
         self.vt_client = VtClient::new(&self.config.vt_api_key, &sig_arc).map(Arc::new);
         self.signatures = sig_arc;
         self.hash_db = hash_db;
         self.hash_db_detail = hash_db_detail;
-        self.yara = Arc::new(yara);
+        self.yara = yara;
         self.yara_fingerprint = yara_fingerprint;
         self.yara_built_at_ns = yara_built_at_ns;
+        self.orchestrator = Arc::new(orchestrator);
 
         info!("signature reload complete");
         Ok(())

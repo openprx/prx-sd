@@ -404,7 +404,7 @@ rule CrossPipelineYaraTest {
             Some(DetectionType::YaraRule) => "yara",
             Some(DetectionType::Heuristic) => "heuristic",
             Some(DetectionType::Behavioral) => "behavioral",
-            None => "unknown",
+            Some(_) | None => "unknown",
         };
         rem_engine
             .handle_threat(&result.path, result.file_stamp, name, "malicious", det_type)

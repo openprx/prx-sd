@@ -155,7 +155,7 @@ pub fn rescan_limit(tier: RuleTier, limits: &ScanLimits, spent: Duration) -> Res
             (Some(own), Some(left)) => Some(own.min(left)),
             (own, left) => own.or(left),
         },
-        _ => remaining,
+        RuleTier::Disk => remaining,
     };
     match limit.map(|l| l.as_secs()) {
         None => RescanLimit::Unlimited,

@@ -313,6 +313,8 @@ const fn candidate_extensions(area: ExclusionArea) -> &'static [&'static str] {
         ExclusionArea::Rules | ExclusionArea::UpdateStaging => RULE_EXTENSIONS,
         ExclusionArea::AuditLog => AUDIT_EXTENSIONS,
         ExclusionArea::AppleRuleStore => apple::APPLE_EXTENSIONS,
+        // An area this build does not know excludes nothing: the file is scanned.
+        _ => &[],
     }
 }
 
@@ -497,7 +499,9 @@ impl Session<'_> {
                 metadata.len() <= MAX_AUDIT_LOG
                     && read_bounded(file, MAX_AUDIT_LOG).is_some_and(|data| audit_log_content_ok(&data))
             }
-            ExclusionArea::AppleRuleStore => false,
+            // `AppleRuleStore` is decided by its own rule, never here; an area
+            // this build does not know is scanned, never excluded.
+            _ => false,
         }
     }
 

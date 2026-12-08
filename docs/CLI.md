@@ -171,14 +171,15 @@ A tier that hits its limit loses its matches, and the file is reported as **inco
 
 - The detail line `YARA scan incomplete (<tier>): time limit of N s reached` (`builtin` or `disk`) is added, plus a detection named `Scan.Incomplete.YaraTimeLimit` (severity `medium`, `level_source: scan_limit`). A tier that fails instead reads `YARA scan incomplete (<tier>): the scan failed` and `Scan.Incomplete.YaraError`.
 - An incomplete file is never `Clean`. When nothing else flagged it, it is `Suspicious` with threat name `Scan.Incomplete.YaraTimeLimit` (or `Scan.Incomplete.YaraError`). A verdict from the tier that did complete stands: a built-in `Malicious` match stays `Malicious` when the disk tier times out.
-- A time limit alone never triggers an automatic action, since it makes a file at most `Suspicious`. A built-in `Malicious` match beside a disk-tier timeout is still acted on by `--auto-quarantine`, the daemon's auto-quarantine and `sd monitor --block`.
-- The text summary adds `Incomplete (time limit): N` (and `Incomplete (YARA error): N`) when not zero.
+- An incomplete scan is reported, never remediated. A file that is `Suspicious` only because its scan is incomplete (a time limit, the size limit, an engine that failed) triggers no action: not `--auto-quarantine`, the daemon or `sd monitor --block`, and not `sd scan --remediate`, even when `remediation_policy.json` acts on `on_suspicious`. A real detection beside it keeps its weight: a built-in `Malicious` match beside a disk-tier timeout is still acted on, and a `Suspicious` rule match follows `on_suspicious`.
+- Besides the YARA tiers, a file is also incomplete when it grows past `max_file_size` while it is read (`Scan.Incomplete.Size`) or when an engine fails on it (`Scan.Incomplete.EngineUnavailable`, for example when the hash database cannot be read).
+- The text summary adds one line per reason when not zero, counting each file once under its first reason in this order: `Incomplete (time limit): N`, `Incomplete (size limit): N`, `Incomplete (hash database): N`, `Incomplete (engine unavailable): N`, `Incomplete (YARA error): N`, `Incomplete (other limit): N`.
 
 The self-match check (see [Default exclusions](#default-exclusions)) runs only when every tier completed, and within what is left of the disk tier's limit: its second scan gets the whole seconds left since the disk tier started, and at most the built-in limit for a built-in rule. With less than one second left there is no second scan and the detection keeps its full severity. Each second scan and its time are counted (`self_match_rescans`, `self_match_rescan_ms`).
 
 #### JSON output
 
-`--json` prints an array with one object per file. Each object carries `path`, `threat_level` (`"Clean"`, `"Suspicious"`, `"Malicious"`), `detection_type`, `threat_name`, `details`, `scan_time_ms` and `detections`: every detection of every layer, informational ones included.
+`--json` prints an array with one object per file. Each object carries `path`, `threat_level` (`"Clean"`, `"Suspicious"`, `"Malicious"`), `detection_type`, `threat_name`, `details`, `scan_time_ms`, `detections`: every detection of every layer, informational ones included, and `engines`: one record per engine planned for the file (see below). Every engine runs on every file: a hash match names the result, and the YARA rules and the heuristics still run and add their detections after it.
 
 ```json
 {
@@ -190,7 +191,13 @@ The self-match check (see [Default exclusions](#default-exclusions)) runs only w
   "scan_time_ms": 4,
   "detections": [
     { "layer": "YaraRule", "severity": "info", "level_source": "rule_severity",
-      "name": "PECompact_Packed", "source": "builtin", "namespace": "builtin/packer/common_packers", "capped": false }
+      "name": "PECompact_Packed", "source": "builtin", "namespace": "builtin/packer/common_packers", "capped": false,
+      "engine": "yara-x", "origin": "host" }
+  ],
+  "engines": [
+    { "id": "hash", "version": "1.0.0", "content_version": null, "outcome": "findings",
+      "status": { "status": "complete" }, "elapsed_ms": 0, "bytes_read": 4096 },
+    ...
   ]
 }
 ```
@@ -207,12 +214,16 @@ The self-match check (see [Default exclusions](#default-exclusions)) runs only w
 | `capped` | `true` when a cap (low `confidence`, the cap of a third-party source, or a `max` in `yara_levels`) lowered the severity |
 | `uncapped_severity` | The severity before the cap; present only when `capped` is `true` |
 | `self_match` | `true` when the self-match cap lowered the detection (see [Default exclusions](#default-exclusions)); absent otherwise |
+| `engine` | The engine that produced it: `hash`, `yara-x` or `heuristic`; absent on a `virustotal` detection and in results written by older versions |
+| `origin` | Where the evidence was computed: `host` |
+
+Each `engines` record has `id` (`hash`, `yara-x`, `heuristic`), `version`, `content_version` (for `yara-x`, the fingerprint of the loaded rules), `outcome` (`findings`, or `skipped` when the engine did not run on the file), `status` (`{"status": "complete"}`, `{"status": "incomplete", "limit": {...}}` or `{"status": "failed", "error": {...}}`), `elapsed_ms` and `bytes_read`. An engine that failed on a file makes the result incomplete, never Clean: its `incomplete` entry reads `{"reason": "engine", "engine": "<id>", "limit": {"reason": "engine_unavailable", "engine": "<id>"}}`.
 
 A file that was not scanned carries `skipped`: `{"reason": "default_exclusion", "area": "rules" | "update_staging" | "audit_log" | "apple_rule_store"}`, `{"reason": "user_exclusion"}` or `{"reason": "too_large", "limit": N}`. Only a file named on the command line appears as such a result; files skipped during a directory walk are counted, not listed. A self-match (see [Default exclusions](#default-exclusions)) carries `"signature_source": true`. An incomplete file (see [Time limits](#time-limits)) carries `incomplete`, for example `[{"reason": "yara_time_limit", "tier": "disk", "limit_ms": 2000}]`; a failed tier is `{"reason": "yara_error", "tier": "builtin" | "disk"}`.
 
 With `--json`, files skipped during a directory walk are not in the array; when there are any, a note with their counts is printed on stderr.
 
-`--json-object` prints `{"results": [...], "summary": {...}}`. The summary has `scanned`, `clean`, `suspicious`, `malicious`, `errors` (`scanned` is their sum; skipped files are not part of it), `skipped_default_exclusion`, `skipped_user_exclusion`, `skipped_too_large`, `incomplete` (scanned files whose YARA scan stopped at a time limit or failed; each is also counted in `suspicious` or `malicious`), `self_match_rescans` and `self_match_rescan_ms` (second scans run by the self-match check and their time in milliseconds; a result that needed one carries the same fields), `exclusions`: `"active"` or `{"off": "disabled_for_run" | "data_dir_untrusted" | "data_dir_replaced" | "no_data_dir"}`, and `hash_db`: `"used"`, or `{"not_used": "data_dir_untrusted" | "database_untrusted"}` when the scan used only the built-in hashes (see [untrusted data directory](#untrusted-data-directory) and [signature database check](#signature-database-check)).
+`--json-object` prints `{"results": [...], "summary": {...}}`. The summary has `scanned`, `clean`, `suspicious`, `malicious`, `errors` (`scanned` is their sum; skipped files are not part of it), `skipped_default_exclusion`, `skipped_user_exclusion`, `skipped_too_large`, `incomplete` (scanned files whose scan is incomplete, see [Time limits](#time-limits); each is also counted in `suspicious` or `malicious`), `self_match_rescans` and `self_match_rescan_ms` (second scans run by the self-match check and their time in milliseconds; a result that needed one carries the same fields), `exclusions`: `"active"` or `{"off": "disabled_for_run" | "data_dir_untrusted" | "data_dir_replaced" | "no_data_dir"}`, and `hash_db`: `"used"`, or `{"not_used": "data_dir_untrusted" | "database_untrusted"}` when the scan used only the built-in hashes (see [untrusted data directory](#untrusted-data-directory) and [signature database check](#signature-database-check)).
 
 Results written before these fields existed still parse; `detections` and `incomplete` are then empty. A result of a scan with an [untrusted data directory](#untrusted-data-directory) also carries `"report_only": true`; the field is absent otherwise.
 

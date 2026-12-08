@@ -1,27 +1,22 @@
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::Read as _;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use prx_sd_engine::{EngineCtx, ScanObject};
 use prx_sd_safefs::FileStamp;
-use prx_sd_signatures::{ScanLimits, YaraScanStatus};
+use prx_sd_signatures::ScanLimits;
 use rayon::prelude::*;
 use tracing::{debug, error, warn};
 use walkdir::WalkDir;
 
 use crate::engine::ScanEngine;
-use crate::magic;
-use crate::result::{
-    Detection, DetectionType, Incomplete, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason, ThreatLevel,
-};
-use crate::selfmatch;
+use crate::orchestrator::ScanOptions;
+use crate::result::{Detection, DetectionType, LevelSource, ScanResult, Severity, SkipReason, ThreatLevel};
 use crate::virustotal::VtVerdict;
-use crate::yara_levels;
 
 /// One file scanned by [`ScanEngine::scan_directory_with`].
 #[derive(Debug)]
@@ -54,15 +49,6 @@ pub struct WalkPlan {
     pub skipped_too_large: usize,
 }
 
-/// What [`read_for_scan`] got from one file.
-enum FileRead {
-    /// Larger than `max_file_size`, at the open or while it was read: not
-    /// scanned.
-    Oversized { size: u64 },
-    /// The whole content.
-    Data(Vec<u8>),
-}
-
 /// Open `path` for scanning. A symbolic link given directly as a scan target
 /// is followed (scanning its target is legitimate; the directory walk does
 /// not follow links, and a destructive call at a link's name refuses with
@@ -81,16 +67,15 @@ fn open_for_scan(path: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 thread_local! {
-    /// Called by [`read_for_scan`] right after the open, on this thread.
+    /// Called by [`open_object`] right after the open, on this thread.
     static AFTER_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
 }
 
-/// Open `path` once and read it from that descriptor (P002 batch 1e design
-/// 14.2 item 2): the descriptor must be a regular file, the size limit is
-/// checked on its metadata, at most `max_file_size + 1` bytes are read, and
-/// the stamp is taken from the same descriptor before and after the read.
-/// The stamp is `None` when the file changed while it was read.
-fn read_for_scan(path: &Path, max_file_size: u64) -> Result<(FileRead, Option<FileStamp>)> {
+/// Open `path` once for scanning (P002 batch 1e design 14.2 item 2): the
+/// descriptor must be a regular file; its stamp is taken and its first
+/// 64 KiB read, nothing more. The engines read the rest from that
+/// descriptor ([`ScanObject`]), and the stamp is taken again after the scan.
+fn open_object(path: &Path) -> Result<ScanObject> {
     let file = open_for_scan(path).with_context(|| format!("cannot read {}", path.display()))?;
     #[cfg(test)]
     AFTER_OPEN.with(|hook| {
@@ -104,42 +89,25 @@ fn read_for_scan(path: &Path, max_file_size: u64) -> Result<(FileRead, Option<Fi
     if !metadata.is_file() {
         anyhow::bail!("not a regular file: {}", path.display());
     }
-    let before = FileStamp::of(&metadata);
-    let read = if metadata.len() > max_file_size {
-        FileRead::Oversized { size: metadata.len() }
-    } else {
-        let mut data = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-        (&file)
-            .take(max_file_size.saturating_add(1))
-            .read_to_end(&mut data)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        if data.len() as u64 > max_file_size {
-            FileRead::Oversized {
-                size: data.len() as u64,
-            }
-        } else {
-            FileRead::Data(data)
-        }
-    };
-    let after = file.metadata().ok().and_then(|m| FileStamp::of(&m));
-    let stamp = FileStamp::stable(before, after);
-    if stamp.is_none() && before.is_some() {
-        debug!(path = ?path, "file changed while it was scanned; no identity recorded for it");
-    }
-    Ok((read, stamp))
+    ScanObject::from_file(file, path.to_path_buf()).with_context(|| format!("cannot read {}", path.display()))
+}
+
+/// The stamp of `obj` if it did not change since it was opened.
+fn stable_stamp(obj: &ScanObject) -> Option<FileStamp> {
+    FileStamp::stable(obj.identity().stamp, obj.current_stamp())
 }
 
 impl ScanEngine {
     /// Scan a single file through the full detection pipeline.
     ///
     /// Pipeline order:
-    /// 1. Open the file once, check size limits and read it from that
-    ///    descriptor, recording its stamp ([`ScanResult::file_stamp`])
-    /// 2. Hash lookup (fast-path: known malware => early return)
-    /// 3. Magic-byte file-type detection
-    /// 4. Format-specific parsing via `prx_sd_parsers`
-    /// 5. Parallel YARA rule matching + heuristic scoring
-    /// 6. Aggregate results
+    /// 1. Open the file once and check the size limit on its descriptor,
+    ///    recording its stamp ([`ScanResult::file_stamp`])
+    /// 2. The orchestrator runs the engines on that descriptor: hash lookup,
+    ///    then YARA rule matching and heuristic scoring on the content read
+    ///    once (a hash hit no longer stops the other engines; P010 E0-D1)
+    /// 3. The outputs are merged into one result
+    /// 4. `VirusTotal`, when configured and the result is Clean
     pub async fn scan_file(&self, path: &Path) -> Result<ScanResult> {
         let start = Instant::now();
         let path = path.to_path_buf();
@@ -152,34 +120,27 @@ impl ScanEngine {
             return Ok(result);
         }
 
-        let (read, file_stamp) = read_for_scan(&path, self.config.max_file_size)?;
-        let data = match read {
-            FileRead::Oversized { size } => {
-                debug!(
-                    path = %path.display(),
-                    size,
-                    limit = self.config.max_file_size,
-                    "skipping oversized file"
-                );
-                let mut result = self.too_large(&path);
-                result.scan_time_ms = elapsed_ms(&start);
-                result.file_stamp = file_stamp;
-                return Ok(result);
-            }
-            FileRead::Data(data) => data,
-        };
+        let mut obj = open_object(&path)?;
+        if obj.identity().size > self.config.max_file_size {
+            debug!(
+                path = %path.display(),
+                size = obj.identity().size,
+                limit = self.config.max_file_size,
+                "skipping oversized file"
+            );
+            let mut result = self.too_large(&path);
+            result.scan_time_ms = elapsed_ms(&start);
+            result.file_stamp = stable_stamp(&obj);
+            return Ok(result);
+        }
 
-        let mut result = self.scan_data_inner(&data, &path, &start)?;
+        let mut result = self.scan_object(&mut obj);
 
         // If no local detection and VT is configured, try cloud lookup.
         if result.threat_level == ThreatLevel::Clean
             && let Some(vt) = &self.vt_client
+            && let Some(sha256_hex) = self.sha256_hex(&obj)
         {
-            let hash_bytes = prx_sd_signatures::hash::sha256_hash(&data);
-            let sha256_hex = hash_bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
-                let _ = write!(acc, "{b:02x}");
-                acc
-            });
             match vt.lookup_sha256(&sha256_hex).await {
                 Ok(VtVerdict::Malicious {
                     threat_name,
@@ -195,24 +156,15 @@ impl ScanEngine {
                     let mut vt_detection =
                         Detection::new(DetectionType::Hash, Severity::High, LevelSource::VirusTotal, &vt_name);
                     vt_detection.source = Some("virustotal".to_string());
-                    let mut vt_result = ScanResult::detected(
-                        &path,
-                        ThreatLevel::Malicious,
-                        DetectionType::Hash,
-                        vt_name,
-                        vec![format!(
-                            "VirusTotal: {detections}/{total} engines detected as {threat_name}"
-                        )],
-                        elapsed_ms(&start),
-                    );
                     // Keep the informational observations of the local scan.
-                    let mut details = std::mem::take(&mut result.details);
-                    details.append(&mut vt_result.details);
-                    vt_result.details = details;
-                    let mut found = std::mem::take(&mut result.detections);
-                    found.push(vt_detection);
-                    vt_result.detections = found;
-                    result = vt_result;
+                    result.threat_level = ThreatLevel::Malicious;
+                    result.detection_type = Some(DetectionType::Hash);
+                    result.threat_name = Some(vt_name);
+                    result.details.push(format!(
+                        "VirusTotal: {detections}/{total} engines detected as {threat_name}"
+                    ));
+                    result.detections.push(vt_detection);
+                    result.scan_time_ms = elapsed_ms(&start);
                 }
                 Ok(VtVerdict::RateLimited) => {
                     debug!(path = %path.display(), "VT rate-limited, skipping");
@@ -224,27 +176,27 @@ impl ScanEngine {
             }
         }
 
-        result.file_stamp = file_stamp;
-        result.report_only = self.report_only();
         Ok(result)
+    }
+
+    /// The SHA-256 of the content the engines read, in hex; `None` when it
+    /// could not be read.
+    fn sha256_hex(&self, obj: &ScanObject) -> Option<String> {
+        let mut ctx = EngineCtx::new(Duration::from_secs(3600), 0, None);
+        let data = obj.buffer(&mut ctx, self.config.max_file_size).ok()?;
+        let hash_bytes = prx_sd_signatures::hash::sha256_hash(&data);
+        Some(hash_bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
+            let _ = write!(acc, "{b:02x}");
+            acc
+        }))
     }
 
     /// Scan a raw byte buffer (used by the real-time file monitor).
     ///
     /// `source` is an arbitrary label recorded in the result path field.
     pub fn scan_bytes(&self, data: &[u8], source: &str) -> ScanResult {
-        let start = Instant::now();
-        let path = Path::new(source).to_path_buf();
-
-        match self.scan_data_inner(data, &path, &start) {
-            Ok(result) => result,
-            Err(err) => {
-                error!(source = source, error = %err, "scan_bytes failed");
-                let mut r = ScanResult::clean(&path, elapsed_ms(&start));
-                r.details.push(format!("scan error: {err}"));
-                r
-            }
-        }
+        let mut obj = ScanObject::from_buffer(Arc::from(data), PathBuf::from(source));
+        self.scan_object(&mut obj)
     }
 
     /// Recursively scan every file under `dir`, returning results for all files
@@ -473,232 +425,25 @@ impl ScanEngine {
     /// Synchronous version of `scan_file` used inside the rayon thread pool
     /// (avoids the need for a tokio runtime on every rayon worker). The walk
     /// has classified the file already.
-    fn scan_file_sync(&self, path: &Path) -> Result<ScanResult> {
+    pub(crate) fn scan_file_sync(&self, path: &Path) -> Result<ScanResult> {
         let start = Instant::now();
-
-        let (read, file_stamp) = read_for_scan(path, self.config.max_file_size)?;
-        let mut result = match read {
-            FileRead::Oversized { .. } => {
-                let mut result = self.too_large(path);
-                result.scan_time_ms = elapsed_ms(&start);
-                result
-            }
-            FileRead::Data(data) => self.scan_data_inner(&data, path, &start)?,
-        };
-        result.file_stamp = file_stamp;
-        Ok(result)
+        let mut obj = open_object(path)?;
+        if obj.identity().size > self.config.max_file_size {
+            let mut result = self.too_large(path);
+            result.scan_time_ms = elapsed_ms(&start);
+            result.file_stamp = stable_stamp(&obj);
+            return Ok(result);
+        }
+        Ok(self.scan_object(&mut obj))
     }
 
-    /// The classified YARA layer of `scan` with the self-match cap of
-    /// design 4.7 (amendment N10). The cap is decided per tier, then a disk
-    /// match with the (source, rule) of a built-in match is dropped only
-    /// when that built-in match was not capped, so a capped built-in rule
-    /// never hides a disk detection. The self-match check runs within
-    /// `budget` (design 4.7 step 3, 15.1). Returns the outcome, whether a
-    /// detection was lowered, and the masked re-scans run with their time.
-    fn yara_outcome(
-        &self,
-        scan: &prx_sd_signatures::yara::YaraScan,
-        data: &[u8],
-        budget: &selfmatch::CheckBudget,
-    ) -> (yara_levels::YaraOutcome, bool, RescanCost) {
-        use prx_sd_signatures::yara::RuleTier;
-        let scan_complete = scan.tiers.iter().all(|t| t.status == YaraScanStatus::Complete);
-        let mut capped: HashSet<(RuleTier, selfmatch::RuleKey)> = HashSet::new();
-        let mut rescans = RescanCost::default();
-        let mut definitions = selfmatch::DefinitionCache::default();
-        let mut classified = Vec::new();
-        for tier in &scan.tiers {
-            let detections: Vec<(&prx_sd_signatures::YaraMatch, Detection)> = tier
-                .matches
-                .iter()
-                .map(|m| (m, self.level_policy.detection(m)))
-                .collect();
-            let candidates: Vec<&prx_sd_signatures::YaraMatch> = detections
-                .iter()
-                .filter(|(_, d)| d.severity > Severity::Medium)
-                .map(|(m, _)| *m)
-                .collect();
-            if !candidates.is_empty() {
-                let check = selfmatch::self_matches(
-                    &self.yara,
-                    tier.tier,
-                    data,
-                    &candidates,
-                    scan_complete,
-                    budget,
-                    &mut definitions,
-                );
-                rescans.count += check.rescans;
-                rescans.time += check.rescan_time;
-                capped.extend(check.found.into_iter().map(|key| (tier.tier, key)));
-            }
-            classified.extend(detections.into_iter().map(|(m, d)| (tier.tier, m, d)));
-        }
-        let key = |m: &prx_sd_signatures::YaraMatch| (m.source.clone(), m.namespace.clone(), m.name.clone());
-        let builtin_reported: HashSet<(String, String)> = classified
-            .iter()
-            .filter(|(tier, m, _)| *tier == RuleTier::Builtin && !capped.contains(&(RuleTier::Builtin, key(m))))
-            .map(|(_, m, _)| (m.source.clone(), m.name.clone()))
-            .collect();
-        let mut lowered = false;
-        let mut detections = Vec::with_capacity(classified.len());
-        for (tier, m, mut d) in classified {
-            if tier != RuleTier::Builtin && builtin_reported.contains(&(m.source.clone(), m.name.clone())) {
-                continue;
-            }
-            if capped.contains(&(tier, key(m))) {
-                lowered |= yara_levels::cap_self_match(&mut d);
-            }
-            detections.push(d);
-        }
-        (yara_levels::YaraOutcome::from_detections(detections), lowered, rescans)
-    }
-
-    /// Core scanning logic shared by all entry points: the detection layers,
-    /// then the report-only mark of an engine whose data directory is not
-    /// trusted (P008 batch 2 design 5.5).
-    fn scan_data_inner(&self, data: &[u8], path: &Path, start: &Instant) -> Result<ScanResult> {
-        let mut result = self.scan_layers(data, path, start)?;
+    /// Every engine on `obj` through the orchestrator, then the
+    /// report-only mark of an engine whose data directory is not trusted
+    /// (P008 batch 2 design 5.5).
+    fn scan_object(&self, obj: &mut ScanObject) -> ScanResult {
+        let mut result = self.orchestrator.scan(obj, ScanOptions::default());
         result.report_only = self.report_only();
-        Ok(result)
-    }
-
-    /// The detection layers: hash, YARA, heuristics.
-    fn scan_layers(&self, data: &[u8], path: &Path, start: &Instant) -> Result<ScanResult> {
-        let mut sub_results: Vec<ScanResult> = Vec::with_capacity(3);
-
-        // -- 1. Hash lookup (fast path) -------------------------------------------
-        // MD5, SHA-1 and SHA-256 in one pass, looked up SHA-256 first.
-        let digests = prx_sd_signatures::file_digests(data);
-        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        if let Some(threat_name) = self.signatures.lookup_digests(&digests, size)? {
-            debug!(path = %path.display(), threat = %threat_name, "hash match");
-            let detection = Detection::new(
-                DetectionType::Hash,
-                Severity::High,
-                LevelSource::HashMatch,
-                &threat_name,
-            );
-            return Ok(ScanResult::detected(
-                path,
-                ThreatLevel::Malicious,
-                DetectionType::Hash,
-                &threat_name,
-                vec![format!("hash match: {threat_name}")],
-                elapsed_ms(start),
-            )
-            .with_detection(detection));
-        }
-
-        // -- 2. File-type detection and 3. format-specific parsing ----------------
-        let (file_type, parsed_file) = heuristic_input(data);
-        debug!(path = %path.display(), file_type = %file_type, "detected type");
-
-        // -- 4a. YARA matching ----------------------------------------------------
-        // Each match is classified by severity; the YARA sub-result's level is
-        // the highest verdict of its matches. When every match is info, no
-        // sub-result is pushed and the observations go into the final result.
-        //
-        // Each tier has its own scanner and time limit (design 7.2): a
-        // tier-2 timeout loses only tier 2's matches, and the tier that
-        // stopped is recorded in `incomplete`.
-        let mut observations: Option<(Vec<String>, Vec<Detection>)> = None;
-        let mut rescans = RescanCost::default();
-        let incomplete: Vec<Incomplete>;
-        {
-            let yara_start = Instant::now();
-            let limits = self.scan_limits(data.len());
-            let scan = self.yara.scan(data, &limits);
-            let budget = selfmatch::CheckBudget {
-                limits,
-                tier2_started: tier2_started(disk_elapsed(&scan), Instant::now()),
-            };
-            for tier in scan.tiers.iter().filter(|t| t.status != YaraScanStatus::Complete) {
-                warn!(path = %path.display(), tier = ?tier.tier, status = ?tier.status, "YARA rule set scan incomplete");
-            }
-            incomplete = scan
-                .tiers
-                .iter()
-                .filter_map(|t| Incomplete::of_tier(t.tier, &t.status))
-                .collect();
-            if scan.tiers.iter().any(|t| !t.matches.is_empty()) {
-                let (outcome, self_match, cost) = self.yara_outcome(&scan, data, &budget);
-                rescans = cost;
-                match outcome.threat_name {
-                    Some(threat) if outcome.level != ThreatLevel::Clean => {
-                        let mut details = outcome.details;
-                        if self_match {
-                            details.push(SELF_MATCH_DETAIL.to_string());
-                        }
-                        let mut sub = ScanResult::detected(
-                            path,
-                            outcome.level,
-                            DetectionType::YaraRule,
-                            threat,
-                            details,
-                            elapsed_ms(&yara_start),
-                        );
-                        sub.detections = outcome.detections;
-                        sub.signature_source = self_match;
-                        sub_results.push(sub);
-                    }
-                    _ => observations = Some((outcome.details, outcome.detections)),
-                }
-            }
-        }
-
-        // -- 4b. Heuristic scoring ------------------------------------------------
-        {
-            let heur_start = Instant::now();
-            let heur_result = self.heuristic.analyze(data, &parsed_file);
-
-            let level = ThreatLevel::from_score(heur_result.score);
-            if level != ThreatLevel::Clean {
-                let details: Vec<String> = heur_result.findings.iter().map(|f| format!("heuristic: {f}")).collect();
-                let name = format!("Heuristic.Score.{}", heur_result.score);
-                let severity = if level == ThreatLevel::Malicious {
-                    Severity::High
-                } else {
-                    Severity::Medium
-                };
-                let mut detection =
-                    Detection::new(DetectionType::Heuristic, severity, LevelSource::HeuristicScore, &name);
-                detection.score = Some(heur_result.score);
-                sub_results.push(
-                    ScanResult::detected(
-                        path,
-                        level,
-                        DetectionType::Heuristic,
-                        name,
-                        details,
-                        elapsed_ms(&heur_start),
-                    )
-                    .with_detection(detection),
-                );
-            }
-        }
-
-        // -- 5. Aggregate ---------------------------------------------------------
-        let mut result = if sub_results.is_empty() {
-            ScanResult::clean(path, elapsed_ms(start))
-        } else {
-            let mut agg = ScanResult::aggregate(path, &sub_results);
-            agg.scan_time_ms = elapsed_ms(start);
-            agg
-        };
-        // Info-only YARA observations come first, in layer order.
-        if let Some((mut details, mut detections)) = observations {
-            details.append(&mut result.details);
-            result.details = details;
-            detections.append(&mut result.detections);
-            result.detections = detections;
-        }
-        result.self_match_rescans = rescans.count;
-        result.self_match_rescan_ms = u64::try_from(rescans.time.as_millis()).unwrap_or(u64::MAX);
-        // An incomplete YARA scan is never Clean (design 7.3).
-        result.mark_incomplete(incomplete);
-        Ok(result)
+        result
     }
 
     /// The YARA time limits for a scan of `len` bytes (design 7.2): tier 1
@@ -706,30 +451,6 @@ impl ScanEngine {
     pub fn scan_limits(&self, len: usize) -> ScanLimits {
         ScanLimits::for_scan(u64::try_from(len).unwrap_or(u64::MAX), self.config.timeout_per_file_ms)
     }
-}
-
-/// The masked re-scans of one file's self-match check.
-#[derive(Debug, Default, Clone, Copy)]
-struct RescanCost {
-    count: u32,
-    time: std::time::Duration,
-}
-
-/// How long tier 2's scan in `scan` took; `None` without a tier 2.
-fn disk_elapsed(scan: &prx_sd_signatures::yara::YaraScan) -> Option<std::time::Duration> {
-    scan.tiers
-        .iter()
-        .find(|t| t.tier == prx_sd_signatures::yara::RuleTier::Disk)
-        .map(|t| t.elapsed)
-}
-
-/// When tier 2's scan started, given that it took `disk_elapsed` and the
-/// scan returned at `returned`; `returned` itself when there is no tier 2,
-/// so the self-match check still gets tier 2's whole limit.
-fn tier2_started(disk_elapsed: Option<std::time::Duration>, returned: Instant) -> Instant {
-    disk_elapsed
-        .and_then(|elapsed| returned.checked_sub(elapsed))
-        .unwrap_or(returned)
 }
 
 /// The detected file type of `data` and the parse result the heuristic layer scores.
@@ -744,21 +465,29 @@ fn tier2_started(disk_elapsed: Option<std::time::Duration>, returned: Instant) -
 /// Metal libraries), which is not executable.
 pub fn heuristic_input(data: &[u8]) -> (magic::FileType, prx_sd_parsers::ParsedFile) {
     let file_type = magic::detect_magic(data);
-    let parsed = match prx_sd_parsers::parse(data, file_type_to_parser(file_type)) {
+    (file_type, heuristic_parse(data, file_type_to_parser(file_type)))
+}
+
+/// The parse result the heuristic layer scores for `data` parsed as `parser`, with the
+/// partial Mach-O rule of [`heuristic_input`]; the engine `heuristic` calls it with the
+/// kind the orchestrator decided.
+pub(crate) fn heuristic_parse(data: &[u8], parser: prx_sd_parsers::FileType) -> prx_sd_parsers::ParsedFile {
+    match prx_sd_parsers::parse(data, parser) {
         Ok(parsed) => parsed,
-        Err(e) if file_type == magic::FileType::MachO && !prx_sd_parsers::macho::is_foreign_fat_container(data) => {
+        Err(e)
+            if parser == prx_sd_parsers::FileType::MachO && !prx_sd_parsers::macho::is_foreign_fat_container(data) =>
+        {
             warn!(error = %format!("{e:#}"), "Mach-O file could not be parsed; scoring it as a partial parse");
             prx_sd_parsers::ParsedFile::MachO(prx_sd_parsers::macho::MachOInfo::unreadable())
         }
         Err(e) => {
-            debug!(file_type = %file_type, error = %format!("{e:#}"), "parse failed; scoring the file as unparsed");
+            debug!(file_type = ?parser, error = %format!("{e:#}"), "parse failed; scoring the file as unparsed");
             prx_sd_parsers::ParsedFile::Unparsed {
                 file_type: prx_sd_parsers::FileType::Unknown,
                 size: data.len(),
             }
         }
-    };
-    (file_type, parsed)
+    }
 }
 
 /// Map our magic-based `FileType` to the parser crate's `FileType` enum.
@@ -777,7 +506,6 @@ const fn file_type_to_parser(ft: magic::FileType) -> prx_sd_parsers::FileType {
         magic::FileType::Unknown => prx_sd_parsers::FileType::Unknown,
     }
 }
-
 /// Milliseconds elapsed since `start`.
 #[allow(clippy::cast_possible_truncation)] // Scan durations will never exceed u64::MAX ms
 fn elapsed_ms(start: &Instant) -> u64 {
@@ -792,8 +520,8 @@ mod tests {
     use super::*;
     use crate::config::ScanConfig;
     use crate::engine::ScanEngine;
-    use crate::result::{LevelSource, Severity, ThreatLevel};
-    use std::path::PathBuf;
+    use crate::engines::{disk_elapsed, tier2_started};
+    use crate::result::{Incomplete, LevelSource, Severity, ThreatLevel};
 
     // ── Heuristic input for Mach-O parse failures (P010 F1) ──
 
@@ -1700,16 +1428,22 @@ mod tests {
     fn info_observation_is_kept_next_to_a_heuristic_or_hash_result() {
         let rules = levelled_rules();
         let (dir, engine) = engine_with_rules(&[("packer/levels.yar", &rules)]);
-        // Hash hit returns early: one hash detection.
+        // A hash hit no longer stops the other engines (P010 E0-D1): the
+        // hash detection names the result, the YARA observation follows.
         let data = b"hash-hit MARK_INFO payload";
         let db = engine.signatures.as_database().expect("database opened");
         db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(data), "Test.Hash".to_string())])
             .expect("import");
         let r = engine.scan_bytes(data, "hash");
         assert_eq!(r.threat_level, ThreatLevel::Malicious);
-        assert_eq!(r.detections.len(), 1);
+        assert_eq!(r.detection_type, Some(DetectionType::Hash));
+        assert_eq!(r.threat_name.as_deref(), Some("Test.Hash"));
+        assert_eq!(r.detections.len(), 2);
         assert_eq!(r.detections[0].level_source, LevelSource::HashMatch);
         assert_eq!(r.detections[0].severity, Severity::High);
+        assert_eq!(r.detections[1].name, "R_info");
+        assert_eq!(r.detections[1].severity, Severity::Info);
+        assert_eq!(r.details, ["hash match: Test.Hash", "yara rule: R_info (info)"]);
         drop(dir);
     }
 

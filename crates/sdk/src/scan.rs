@@ -109,6 +109,15 @@ pub enum DetectionKind {
     Heuristic,
     /// Behavioural analysis.
     Behavioral,
+    /// A WASM plugin engine (P010 E1).
+    Plugin,
+    /// A machine-learning engine (P010 E1).
+    Ml,
+    /// A reputation source (P010 E1).
+    Reputation,
+    /// The scan did not cover everything: an engine or the object hit a
+    /// limit (P010 E1).
+    Limit,
 }
 
 impl From<&DetectionType> for DetectionKind {
@@ -118,6 +127,10 @@ impl From<&DetectionType> for DetectionKind {
             DetectionType::YaraRule => Self::YaraRule,
             DetectionType::Heuristic => Self::Heuristic,
             DetectionType::Behavioral => Self::Behavioral,
+            DetectionType::Plugin => Self::Plugin,
+            DetectionType::Ml => Self::Ml,
+            DetectionType::Reputation => Self::Reputation,
+            DetectionType::Limit => Self::Limit,
         }
     }
 }
@@ -190,8 +203,9 @@ pub struct Finding {
 /// files that were read. Skipped files are not part of `scanned`; they are
 /// counted by reason (contract P008-A15, A23): product data under a default
 /// exclusion, files matching `exclude_paths`, files over `max_file_size`.
-/// `incomplete` counts the scanned files whose YARA scan stopped at a time
-/// limit or failed (contract P008-A17, A23); each of them is also counted in
+/// `incomplete` counts the scanned files whose scan did not cover
+/// everything: a time limit, the size limit, or an engine that failed
+/// (contract P008-A17, A23; P010 E1); each of them is also counted in
 /// `suspicious` or `malicious`, never in `clean`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]

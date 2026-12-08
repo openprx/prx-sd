@@ -4799,6 +4799,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "flate2",
  "libc",
+ "prx-sd-engine",
  "prx-sd-heuristic",
  "prx-sd-parsers",
  "prx-sd-quarantine",
@@ -4811,6 +4812,7 @@ dependencies = [
  "rand 0.8.8",
  "rayon",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4835,6 +4837,19 @@ dependencies = [
  "tls_codec",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "prx-sd-engine"
+version = "0.2.3"
+dependencies = [
+ "chrono",
+ "prx-sd-safefs",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5012,6 +5027,7 @@ dependencies = [
  "flate2",
  "heed",
  "md-5 0.10.6",
+ "prx-sd-engine",
  "prx-sd-safefs",
  "serde",
  "serde_json",

@@ -72,7 +72,7 @@ impl ProcessScanLimits {
     /// Record how each YARA tier of one region's scan ended.
     pub fn record_region<'a>(&mut self, tiers: impl IntoIterator<Item = (RuleTier, &'a YaraScanStatus)>) {
         for (tier, status) in tiers {
-            if let Some(entry) = Incomplete::of_tier(tier, status) {
+            if let Some(entry) = crate::result::incomplete_of_tier(tier, status) {
                 self.add(entry);
             }
         }
