@@ -84,7 +84,9 @@ SOFTWARE.
   `gguf_supply_chain_threats.yar`, shipped unmodified under CC BY 4.0 in
   `signatures-db/yara-third-party/gguf-radar/` with its own `LICENSE` and
   `NOTICE.md`.
-- Files: none yet (the GGUF engine and the rule file arrive with later batches).
+- Files: `crates/models/src/gguf/*.rs` (reimplemented ideas: caps, overlay and
+  padding checks, syscall stubs, dead quantisation blocks); the rule file
+  arrives with a later batch.
 
 ## canary
 
@@ -94,8 +96,9 @@ SOFTWARE.
 - Licence: MIT
 - Copyright: Copyright (c) 2026 Actual Intelligence LLC
 - Taken: checks reimplemented (credit). No code.
-- Files: `crates/models/src/repo/mod.rs` (remote-code notice) and
-  `crates/models/src/repo/weights.rs` (folder inventory).
+- Files: `crates/models/src/repo/mod.rs` (remote-code notice),
+  `crates/models/src/repo/weights.rs` (folder inventory) and
+  `crates/models/src/gguf/meta.rs` (metadata against tensor shapes).
 
 ## Credits without code
 

@@ -1,0 +1,264 @@
+# ggml tensor types (prx-ggml-types/1), design P011 5.2 and MF0 5.2.
+#
+# Type id -> name, elements per block, bytes per block, and the dead-bit layout
+# the standard profile uses for the dead-block, impossible-block and
+# negative-zero checks. Block sizes follow ggml (llama.cpp ggml-common.h); they
+# are facts of the format. `layout` names one of the layouts compiled into
+# src/gguf/types.rs ("none" = no block checks); a signed model-rules set may add
+# types here but only with a compiled layout id, so a new type needs no code.
+# The loader refuses the whole file on a duplicate id or name, a zero block
+# size, an unknown layout, or a layout whose block size differs.
+
+schema = "prx-ggml-types/1"
+
+[[type]]
+id = 0
+name = "F32"
+block_elements = 1
+block_bytes = 4
+layout = "none"
+
+[[type]]
+id = 1
+name = "F16"
+block_elements = 1
+block_bytes = 2
+layout = "none"
+
+[[type]]
+id = 2
+name = "Q4_0"
+block_elements = 32
+block_bytes = 18
+layout = "q4_0"
+
+[[type]]
+id = 3
+name = "Q4_1"
+block_elements = 32
+block_bytes = 20
+layout = "q4_1"
+
+[[type]]
+id = 6
+name = "Q5_0"
+block_elements = 32
+block_bytes = 22
+layout = "q5_0"
+
+[[type]]
+id = 7
+name = "Q5_1"
+block_elements = 32
+block_bytes = 24
+layout = "q5_1"
+
+[[type]]
+id = 8
+name = "Q8_0"
+block_elements = 32
+block_bytes = 34
+layout = "q8_0"
+
+[[type]]
+id = 9
+name = "Q8_1"
+block_elements = 32
+block_bytes = 36
+layout = "q8_1"
+
+[[type]]
+id = 10
+name = "Q2_K"
+block_elements = 256
+block_bytes = 84
+layout = "q2_k"
+
+[[type]]
+id = 11
+name = "Q3_K"
+block_elements = 256
+block_bytes = 110
+layout = "q3_k"
+
+[[type]]
+id = 12
+name = "Q4_K"
+block_elements = 256
+block_bytes = 144
+layout = "q4_k"
+
+[[type]]
+id = 13
+name = "Q5_K"
+block_elements = 256
+block_bytes = 176
+layout = "q5_k"
+
+[[type]]
+id = 14
+name = "Q6_K"
+block_elements = 256
+block_bytes = 210
+layout = "q6_k"
+
+[[type]]
+id = 15
+name = "Q8_K"
+block_elements = 256
+block_bytes = 292
+layout = "q8_k"
+
+[[type]]
+id = 16
+name = "IQ2_XXS"
+block_elements = 256
+block_bytes = 66
+layout = "iq2_xxs"
+
+[[type]]
+id = 17
+name = "IQ2_XS"
+block_elements = 256
+block_bytes = 74
+layout = "iq2_xs"
+
+[[type]]
+id = 18
+name = "IQ3_XXS"
+block_elements = 256
+block_bytes = 98
+layout = "iq3_xxs"
+
+[[type]]
+id = 19
+name = "IQ1_S"
+block_elements = 256
+block_bytes = 50
+layout = "iq1_s"
+
+[[type]]
+id = 20
+name = "IQ4_NL"
+block_elements = 32
+block_bytes = 18
+layout = "iq4_nl"
+
+[[type]]
+id = 21
+name = "IQ3_S"
+block_elements = 256
+block_bytes = 110
+layout = "iq3_s"
+
+[[type]]
+id = 22
+name = "IQ2_S"
+block_elements = 256
+block_bytes = 82
+layout = "iq2_s"
+
+[[type]]
+id = 23
+name = "IQ4_XS"
+block_elements = 256
+block_bytes = 136
+layout = "iq4_xs"
+
+[[type]]
+id = 24
+name = "I8"
+block_elements = 1
+block_bytes = 1
+layout = "none"
+
+[[type]]
+id = 25
+name = "I16"
+block_elements = 1
+block_bytes = 2
+layout = "none"
+
+[[type]]
+id = 26
+name = "I32"
+block_elements = 1
+block_bytes = 4
+layout = "none"
+
+[[type]]
+id = 27
+name = "I64"
+block_elements = 1
+block_bytes = 8
+layout = "none"
+
+[[type]]
+id = 28
+name = "F64"
+block_elements = 1
+block_bytes = 8
+layout = "none"
+
+[[type]]
+id = 29
+name = "IQ1_M"
+block_elements = 256
+block_bytes = 56
+layout = "none"
+
+[[type]]
+id = 30
+name = "BF16"
+block_elements = 1
+block_bytes = 2
+layout = "none"
+
+[[type]]
+id = 34
+name = "TQ1_0"
+block_elements = 256
+block_bytes = 54
+layout = "tq1_0"
+
+[[type]]
+id = 35
+name = "TQ2_0"
+block_elements = 256
+block_bytes = 66
+layout = "tq2_0"
+
+[[type]]
+id = 39
+name = "MXFP4"
+block_elements = 32
+block_bytes = 17
+layout = "none"
+
+[[type]]
+id = 40
+name = "NVFP4"
+block_elements = 64
+block_bytes = 36
+layout = "none"
+
+[[type]]
+id = 41
+name = "Q1_0"
+block_elements = 128
+block_bytes = 18
+layout = "q1_0"
+
+[[type]]
+id = 42
+name = "Q2_0"
+block_elements = 64
+block_bytes = 18
+layout = "q2_0"
+
+[[type]]
+id = 43
+name = "F8_E4M3"
+block_elements = 1
+block_bytes = 1
+layout = "none"
