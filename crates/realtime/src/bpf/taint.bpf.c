@@ -145,7 +145,12 @@ struct {
     __type(value, __u64); /* boot time of the teardown */
 } fs_retired SEC(".maps");
 
-/* Write generation per object (TR-7, revision 6.1 G1); resized by the loader. */
+/*
+ * Write generation per object (TR-7, revision 6.1 G1); resized by the loader
+ * to the trusted_inode capacity plus headroom. Only objects that hold a
+ * trusted entry, or that the indexer reserved before hashing, have an entry
+ * (audit round 2, R2-M1): writes to untrusted files never take a slot.
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 262144);
@@ -182,7 +187,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 16384);
-    __type(key, struct obj_key);
+    __type(key, struct gov_lost_key);
     __type(value, struct gov_lost_val);
 } gov_lost SEC(".maps");
 
@@ -446,7 +451,15 @@ static __always_inline void wgen_raise_floor(struct wgen_state *st, __u64 g)
     }
 }
 
-/* Moves the object's write generation (write-open, final writer release, truncate). */
+/*
+ * Moves the object's write generation (write-open, final writer release,
+ * truncate). An existing entry (a trusted object, or one the indexer
+ * reserved before hashing) always moves. A new entry is created only for an
+ * object that holds a trusted entry (audit round 2, R2-M1): an untrusted
+ * object needs none, because nothing trusts it and an indexer that starts
+ * hashing it reserves its entry first (TaintMaps::write_gen). So ordinary
+ * write load never fills the table; the floor stays the last resort.
+ */
 static __always_inline void wgen_bump(struct inode *inode)
 {
     struct obj_key k = {};
@@ -455,12 +468,14 @@ static __always_inline void wgen_bump(struct inode *inode)
     struct wgen_state *st = wgen_st();
     if (!st)
         return;
-    __u64 g = __sync_fetch_and_add(&st->counter, 1) + 1;
     __u64 *cur = bpf_map_lookup_elem(&wgen, &k);
     if (cur) {
-        *cur = g;
+        *cur = __sync_fetch_and_add(&st->counter, 1) + 1;
         return;
     }
+    if (!bpf_map_lookup_elem(&trusted_inode, &k))
+        return;
+    __u64 g = __sync_fetch_and_add(&st->counter, 1) + 1;
     if (bpf_map_update_elem(&wgen, &k, &g, BPF_NOEXIST) == 0)
         return;
     cur = bpf_map_lookup_elem(&wgen, &k);
@@ -655,8 +670,11 @@ static __always_inline bool orphan_kill(struct task_struct *cur)
     /*
      * Orphan records overflowed: a process without an entry whose parent is
      * governed may be an unrecorded orphan, so it is killed. A child forked
-     * before its parent became governed is killed too while this lasts; the
-     * service clears the overflow once the orphan map has room again.
+     * before its parent became governed is killed too. The overflow is
+     * sticky: nothing clears CNT_ORPHAN_OVERFLOW, because clearing it would
+     * release children that were never recorded (audit D9). Residual: an
+     * unrecorded orphan already reparented away from its governed parent is
+     * not caught here.
      */
     if (trust_get(l, false))
         return false;
@@ -1059,11 +1077,14 @@ static __always_inline int gov_written(struct task_struct *cur, struct proc_trus
     cnt_add(CNT_GOV_FAILSAFE, 1);
     if (refuse)
         return -EPERM;
+    struct gov_lost_key lk = {};
+    lk.obj = k;
+    lk.tree_id = tree;
     struct gov_lost_val v = {};
-    v.tree_id = tree;
     v.tgid = BPF_CORE_READ(cur, tgid);
     v.tid = BPF_CORE_READ(cur, pid);
-    if (bpf_map_update_elem(&gov_lost, &k, &v, BPF_ANY) != 0) {
+    /* The first record of a (object, tree) is kept; a later writer of the same tree adds nothing new. */
+    if (bpf_map_update_elem(&gov_lost, &lk, &v, BPF_NOEXIST) != 0 && !bpf_map_lookup_elem(&gov_lost, &lk)) {
         cnt_add(CNT_FAIL_CLOSED, 1);
         bpf_send_signal(SIGKILL);
         return 0;
@@ -1071,7 +1092,7 @@ static __always_inline int gov_written(struct task_struct *cur, struct proc_trus
     cnt_add(CNT_GOV_LOST, 1);
     /* Signal first, then the flag: the service resumes only after it sees the flag. */
     bpf_send_signal(SIGSTOP);
-    __sync_fetch_and_or(&p->flags, PT_SD_STOPPED);
+    __sync_fetch_and_or(&p->flags, PT_SD_STOPPED | PT_STOP_GOVLOST);
     return 0;
 }
 
@@ -1107,8 +1128,8 @@ static __always_inline void end_trust(struct inode *inode)
     struct obj_key k = {};
     if (!is_reg(inode) || !obj_key_of(inode, &k, NULL))
         return;
+    wgen_bump(inode); /* first: it creates the entry only while the trusted entry exists (R2-M1) */
     bpf_map_delete_elem(&trusted_inode, &k);
-    wgen_bump(inode);
 }
 
 SEC("fentry/security_file_open")
@@ -1508,6 +1529,30 @@ static __always_inline void ctl_tree(struct ctl_req *r)
     r->result = 0;
 }
 
+/*
+ * Clears stop reason `reason`; clears PT_SD_STOPPED as well when no other
+ * reason is left, in one compare-and-swap (G-R2-3). Returns 1 when the
+ * reason was set and the process is no longer stopped by anyone, 0 when
+ * there is nothing for this caller to resume, -EAGAIN under contention.
+ */
+static __always_inline int ctl_unstop(struct proc_trust *p, __u32 reason)
+{
+    if (!reason)
+        return -EINVAL;
+    for (int i = 0; i < 8; i++) {
+        __u32 old = p->flags;
+        if (!(old & reason))
+            return 0;
+        __u32 new = old & ~reason;
+        bool last = !(new & PT_STOP_REASONS);
+        if (last)
+            new &= ~PT_SD_STOPPED;
+        if (__sync_val_compare_and_swap(&p->flags, old, new) == old)
+            return last ? 1 : 0;
+    }
+    return -EAGAIN;
+}
+
 /* `t` is the process's leader thread. */
 static __always_inline void ctl_proc(struct task_struct *t, struct ctl_req *r)
 {
@@ -1529,15 +1574,18 @@ static __always_inline void ctl_proc(struct task_struct *t, struct ctl_req *r)
         r->result = r->op == CTL_PROC_OR ? -ENOMEM : -ENOENT;
         return;
     }
+    r->result = 0;
     if (r->op == CTL_PROC_OR) {
         add_governed(t, p, r->bits & ~PT_COUNTED);
+    } else if (r->op == CTL_PROC_AND) {
+        /* Governed flags are never cleared from userspace; stops only through CTL_PROC_UNSTOP. */
+        __sync_fetch_and_and(&p->flags,
+                             ~(r->bits & ~(PT_GOVERNED_MASK | PT_COUNTED | PT_SD_STOPPED | PT_STOP_REASONS)));
     } else {
-        /* Governed flags are never cleared from userspace. */
-        __sync_fetch_and_and(&p->flags, ~(r->bits & ~(PT_GOVERNED_MASK | PT_COUNTED)));
+        r->result = ctl_unstop(p, r->bits & PT_STOP_REASONS);
     }
     r->out_flags = p->flags;
     r->out_tree = p->tree_id;
-    r->result = 0;
 }
 
 static __always_inline bool ctl_tree_op(__u32 op)
@@ -1547,7 +1595,7 @@ static __always_inline bool ctl_tree_op(__u32 op)
 
 static __always_inline bool ctl_proc_op(__u32 op)
 {
-    return op == CTL_PROC_OR || op == CTL_PROC_AND;
+    return op == CTL_PROC_OR || op == CTL_PROC_AND || op == CTL_PROC_UNSTOP;
 }
 
 /* bpf_task_from_pid variant, run with BPF_PROG_RUN; loaded where the kfunc is available. */

@@ -37,6 +37,16 @@
  * decrements the count (audit S1). Never copied at fork.
  */
 #define PT_COUNTED         (1u << 31)
+/*
+ * Internal, not design flags: why PT_SD_STOPPED is set (audit round 2,
+ * G-R2-3). Each stopper sets its own reason bit with PT_SD_STOPPED and
+ * clears only its own reason (CTL_PROC_UNSTOP); PT_SD_STOPPED is cleared,
+ * and the process resumed, only when no reason is left. PT_STOP_GOVLOST is
+ * the lost-GOV_WRITTEN fail-safe (1.10, audit M10). Bits 24 to 29 are
+ * reserved for further reasons (B0-L2S absent mode takes one of them).
+ */
+#define PT_STOP_GOVLOST    (1u << 30)
+#define PT_STOP_REASONS    (0x7fu << 24)
 
 /* governed(p) (design 1.4, revision 3) */
 #define PT_GOVERNED_MASK (PT_UNTRUSTED | PT_HIJACKED | PT_INTERP | PT_NETPIPE | PT_PENDING_HASH | PT_INTERP_PENDING)
@@ -44,7 +54,7 @@
 /* Flags TR-1 does not copy into a child (design 1.5 TR-1). */
 #define PT_FORK_NOCOPY                                                                                   \
     (PT_NETIO | PT_NETREAD | PT_INTERP_PENDING | PT_OPERAND_BOUND | PT_EXEC_UNTRUSTED | PT_PKGFILE | PT_COUNTED | \
-     PT_SD_STOPPED)
+     PT_SD_STOPPED | PT_STOP_REASONS)
 
 /* ── Tree state flags (design 1.4) ────────────────────────────────────── */
 
@@ -212,9 +222,18 @@ struct taint_cfg {
     __u32 scope_level;  /* informational: cgroup level of scope_cgroup */
 };
 
-/* Value of gov_lost[obj_key]: a gov_written record the ring could not take (audit M10). */
-struct gov_lost_val {
+/*
+ * Key of gov_lost: one record per (object, writer tree), so a second tree
+ * writing the same object never overwrites the first tree's record (audit
+ * M10; round 2 should-fix).
+ */
+struct gov_lost_key {
+    struct obj_key obj;
     __u64 tree_id;
+};
+
+/* Value of gov_lost: the first writer of the tree that the ring could not record. */
+struct gov_lost_val {
     __u32 tgid;
     __u32 tid;
 };
@@ -228,6 +247,12 @@ struct gov_lost_val {
 #define CTL_PROC_AND  2 /* clear bits; governed bits and PT_COUNTED cannot be cleared */
 #define CTL_TREE_OR   3 /* OR bits into tree_state; a missing state stays missing (M15) */
 #define CTL_TREE_AND  4 /* clear bits in tree_state */
+/*
+ * Clear one stop reason (bits: a PT_STOP_* bit); PT_SD_STOPPED goes too when
+ * no reason is left. result 1: the reason was set and the process is no
+ * longer stopped by anyone, so the caller resumes it; 0: nothing to resume.
+ */
+#define CTL_PROC_UNSTOP 5
 
 struct ctl_req {
     __u32 op;             /* CTL_* */

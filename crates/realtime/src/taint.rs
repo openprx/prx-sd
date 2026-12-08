@@ -39,7 +39,8 @@ pub const PT_NETDATA: u32 = 1 << 7;
 pub const PT_INTERP_PENDING: u32 = 1 << 8;
 /// Pending flag set at `security_bprm_check`, applied and cleared at exec (TR-3).
 pub const PT_EXEC_UNTRUSTED: u32 = 1 << 9;
-/// Stopped by the kernel while the service was absent (1.11).
+/// Stopped by sd (1.10 lost-record fail-safe, 1.11 absent mode); the
+/// `PT_STOP_*` reason bits say who stopped it.
 pub const PT_SD_STOPPED: u32 = 1 << 10;
 /// This package-manager process opened an untrusted package file (TR-11); never inherited.
 pub const PT_PKGFILE: u32 = 1 << 11;
@@ -50,6 +51,14 @@ pub const PT_NETREAD: u32 = 1 << 13;
 /// Internal, not a design flag: the process is counted in `tree_members`
 /// (only the exiting thread that clears it counts down, audit S1).
 pub const PT_COUNTED: u32 = 1 << 31;
+/// Internal stop reason (audit round 2, G-R2-3): stopped by the lost
+/// `GOV_WRITTEN` fail-safe (1.10, audit M10). Each stopper sets its own
+/// reason with [`PT_SD_STOPPED`] and clears only its own reason
+/// ([`CTL_PROC_UNSTOP`]); the process resumes only when no reason is left.
+pub const PT_STOP_GOVLOST: u32 = 1 << 30;
+/// Every stop reason bit (bits 24 to 30); bits 24 to 29 are free for further
+/// reasons (B0-L2S absent mode takes one).
+pub const PT_STOP_REASONS: u32 = 0x7f << 24;
 
 /// The flags that make a process governed (design 1.4, revision 3).
 pub const PT_GOVERNED_MASK: u32 =
@@ -63,7 +72,8 @@ pub const PT_FORK_NOCOPY: u32 = PT_NETIO
     | PT_EXEC_UNTRUSTED
     | PT_PKGFILE
     | PT_COUNTED
-    | PT_SD_STOPPED;
+    | PT_SD_STOPPED
+    | PT_STOP_REASONS;
 
 /// `governed(p)` of design 1.4.
 pub const fn governed(flags: u32) -> bool {
@@ -457,12 +467,40 @@ impl WgenState {
     }
 }
 
-/// Value of `gov_lost[ObjKey]`: a `gov_written` record the ring could not
-/// take (design 1.10, audit M10).
+/// Key of `gov_lost` (`struct gov_lost_key`): one record per object and
+/// writer tree, so a second tree never overwrites the first tree's record
+/// (design 1.10, audit M10, round 2 should-fix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct GovLostVal {
+pub struct GovLostKey {
+    /// The object written.
+    pub obj: ObjKey,
     /// The writer's tree.
     pub tree_id: u64,
+}
+
+impl GovLostKey {
+    /// Size of `struct gov_lost_key`.
+    pub const KERNEL_SIZE: usize = 32;
+
+    /// Encodes the key.
+    pub fn to_kernel_bytes(&self) -> Vec<u8> {
+        let mut b = self.obj.to_kernel_bytes().to_vec();
+        b.extend_from_slice(&self.tree_id.to_ne_bytes());
+        b
+    }
+
+    /// Decodes a key.
+    pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
+        let obj = ObjKey::from_kernel_bytes(b.get(..24)?)?;
+        let mut r = Rd::new(b.get(24..32)?);
+        Some(Self { obj, tree_id: r.u64()? })
+    }
+}
+
+/// Value of `gov_lost`: the first writer of the tree whose record the ring
+/// could not take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GovLostVal {
     /// The writer's tgid.
     pub tgid: u32,
     /// The writing thread.
@@ -471,13 +509,12 @@ pub struct GovLostVal {
 
 impl GovLostVal {
     /// Size of `struct gov_lost_val`.
-    pub const KERNEL_SIZE: usize = 16;
+    pub const KERNEL_SIZE: usize = 8;
 
     /// Decodes a value.
     pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
         let mut r = Rd::new(b);
         Some(Self {
-            tree_id: r.u64()?,
             tgid: r.u32()?,
             tid: r.u32()?,
         })
@@ -494,6 +531,9 @@ pub const CTL_PROC_AND: u32 = 2;
 pub const CTL_TREE_OR: u32 = 3;
 /// `CTL_TREE_AND`: clear bits of a tree state.
 pub const CTL_TREE_AND: u32 = 4;
+/// `CTL_PROC_UNSTOP`: clear one stop reason, and [`PT_SD_STOPPED`] when no
+/// reason is left; result 1 means the caller resumes the process.
+pub const CTL_PROC_UNSTOP: u32 = 5;
 
 /// `struct ctl_req`: one flag change the kernel applies atomically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1300,30 +1340,25 @@ pub fn parse_kernel_release(r: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// Whether a filesystem type's content can change without a local write-open
-/// of the inode: overlayfs (until real-inode keying lands), FUSE and the
-/// network filesystems (design 1.2, revision 6.1, audit M9).
+/// Filesystem types eligible for trust (audit round 2: an allowlist, not a
+/// denylist): the local disk filesystems the design names (ext4, xfs,
+/// btrfs; design 1.2) and tmpfs, whose content changes only through local
+/// writes the programs see. Every other type is `FS_NOTRUST`: overlay and
+/// other stacking filesystems (ecryptfs, aufs, shiftfs), FUSE, network and
+/// cluster filesystems, and any type not listed here.
+pub const TRUST_ELIGIBLE_FS: [&str; 4] = ["ext4", "xfs", "btrfs", "tmpfs"];
+
+/// Whether nothing on a filesystem of this type may be trusted: every type
+/// outside [`TRUST_ELIGIBLE_FS`] (design 1.2, revision 6.1, audit M9 and
+/// round 2).
 pub fn fs_type_notrust(fstype: &str) -> bool {
-    fstype.starts_with("fuse.")
-        || matches!(
-            fstype,
-            "overlay"
-                | "fuse"
-                | "fuseblk"
-                | "virtiofs"
-                | "nfs"
-                | "nfs4"
-                | "cifs"
-                | "smb3"
-                | "smbfs"
-                | "9p"
-                | "ceph"
-                | "afs"
-                | "glusterfs"
-                | "lustre"
-                | "gfs2"
-                | "ocfs2"
-        )
+    !TRUST_ELIGIBLE_FS.contains(&fstype)
+}
+
+/// Whether an eligible filesystem type sits on a block device, so its
+/// device stack must be inspected for offline forgery (G3).
+pub fn fs_type_block_backed(fstype: &str) -> bool {
+    matches!(fstype, "ext4" | "xfs" | "btrfs")
 }
 
 /// Owner and mode of a file.
@@ -1335,60 +1370,6 @@ pub struct FileFacts {
     pub gid: u32,
     /// `st_mode` permission bits.
     pub mode: u32,
-}
-
-/// What the service knows about the block device behind a mount (sysfs and
-/// the device node), for the offline-forgery rule of design 1.2 (G3).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BlockFacts {
-    /// The mount source is a block device.
-    pub is_block: bool,
-    /// Loop device: `Some(None)` when the backing file cannot be inspected.
-    pub loop_backing: Option<Option<FileFacts>>,
-    /// sysfs `removable` of the device or of its parent disk.
-    pub removable: bool,
-    /// The device node, when it could be inspected.
-    pub node: Option<FileFacts>,
-    /// The node carries a POSIX ACL (for example udev `uaccess`).
-    pub node_acl: bool,
-    /// The gid of the `disk` group, when the system has one.
-    pub disk_gid: Option<u32>,
-}
-
-/// A file or node is writable by a non-root user: a non-root owner, write
-/// for other, or group write for a group other than root and `disk`.
-const fn writable_by_non_root(f: &FileFacts, disk_gid: Option<u32>) -> bool {
-    if f.uid != 0 || f.mode & 0o002 != 0 {
-        return true;
-    }
-    let group_ok = f.gid == 0
-        || match disk_gid {
-            Some(g) => f.gid == g,
-            None => false,
-        };
-    f.mode & 0o020 != 0 && !group_ok
-}
-
-/// Whether a block-backed filesystem's metadata can be forged offline: a
-/// loop device whose backing file is not root-owned or is writable by a
-/// non-root user, removable media, or a device node writable by a non-root
-/// user (design 1.2, revision 6.1, G3). An uninspectable loop backing file
-/// counts as forgeable.
-pub fn block_notrust(b: &BlockFacts) -> bool {
-    if !b.is_block {
-        return false;
-    }
-    if let Some(backing) = &b.loop_backing {
-        match backing {
-            None => return true,
-            Some(f) if f.uid != 0 || writable_by_non_root(f, None) => return true,
-            Some(_) => {}
-        }
-    }
-    if b.removable || b.node_acl {
-        return true;
-    }
-    b.node.is_some_and(|n| writable_by_non_root(&n, b.disk_gid))
 }
 
 /// One line of `/proc/self/mountinfo`, reduced to what the filesystem table needs.
@@ -1557,17 +1538,24 @@ mod tests {
         };
         assert_eq!(CtlReq::from_kernel_bytes(&r.to_kernel_bytes()), Some(r));
         let mut lost = Vec::new();
-        lost.extend_from_slice(&5u64.to_ne_bytes());
         lost.extend_from_slice(&6u32.to_ne_bytes());
         lost.extend_from_slice(&7u32.to_ne_bytes());
+        assert_eq!(lost.len(), GovLostVal::KERNEL_SIZE);
         assert_eq!(
             GovLostVal::from_kernel_bytes(&lost),
-            Some(GovLostVal {
-                tree_id: 5,
-                tgid: 6,
-                tid: 7
-            })
+            Some(GovLostVal { tgid: 6, tid: 7 })
         );
+        let key = GovLostKey {
+            obj: ObjKey {
+                fs: 3,
+                subvol: 5,
+                ino: 6,
+                r#gen: 4,
+            },
+            tree_id: 0xfeed,
+        };
+        assert_eq!(key.to_kernel_bytes().len(), GovLostKey::KERNEL_SIZE);
+        assert_eq!(GovLostKey::from_kernel_bytes(&key.to_kernel_bytes()), Some(key));
     }
 
     #[test]
@@ -1642,6 +1630,16 @@ mod tests {
         assert_eq!(fork_copy(PT_OPERAND_BOUND), 0);
         // Internal and stop markers are never inherited.
         assert_eq!(fork_copy(PT_UNTRUSTED | PT_COUNTED | PT_SD_STOPPED), PT_UNTRUSTED);
+        assert_eq!(
+            fork_copy(PT_UNTRUSTED | PT_SD_STOPPED | PT_STOP_GOVLOST),
+            PT_UNTRUSTED,
+            "a child is never born stopped"
+        );
+        assert_eq!(
+            PT_STOP_REASONS & (PT_GOVERNED_MASK | PT_COUNTED | PT_SD_STOPPED | PT_NETREAD),
+            0
+        );
+        assert_ne!(PT_STOP_REASONS & PT_STOP_GOVLOST, 0);
     }
 
     #[test]
@@ -1963,91 +1961,19 @@ mod tests {
             "ceph",
             "afs",
             "virtiofs",
+            "ecryptfs",
+            "aufs",
+            "shiftfs",
+            "vfat",
+            "squashfs",
+            "something-new",
         ] {
             assert!(fs_type_notrust(t), "{t}");
         }
-        for t in ["ext4", "xfs", "btrfs", "tmpfs", "f2fs"] {
+        for t in ["ext4", "xfs", "btrfs", "tmpfs"] {
             assert!(!fs_type_notrust(t), "{t}");
         }
-    }
-
-    const ROOT_DISK: FileFacts = FileFacts {
-        uid: 0,
-        gid: 6,
-        mode: 0o660,
-    };
-
-    #[test]
-    fn user_owned_loop_image_not_trusted_classification() {
-        let base = BlockFacts {
-            is_block: true,
-            node: Some(ROOT_DISK),
-            disk_gid: Some(6),
-            ..BlockFacts::default()
-        };
-        assert!(!block_notrust(&base), "a root:disk 0660 disk is trusted");
-        let root_image = BlockFacts {
-            loop_backing: Some(Some(FileFacts {
-                uid: 0,
-                gid: 0,
-                mode: 0o644,
-            })),
-            ..base.clone()
-        };
-        assert!(!block_notrust(&root_image));
-        let user_image = BlockFacts {
-            loop_backing: Some(Some(FileFacts {
-                uid: 1000,
-                gid: 1000,
-                mode: 0o600,
-            })),
-            ..base.clone()
-        };
-        assert!(block_notrust(&user_image), "a user-owned backing file");
-        let group_writable = BlockFacts {
-            loop_backing: Some(Some(FileFacts {
-                uid: 0,
-                gid: 100,
-                mode: 0o664,
-            })),
-            ..base.clone()
-        };
-        assert!(
-            block_notrust(&group_writable),
-            "a backing file writable by a user group"
-        );
-        let gone = BlockFacts {
-            loop_backing: Some(None),
-            ..base.clone()
-        };
-        assert!(block_notrust(&gone), "an uninspectable backing file");
-        let user_node = BlockFacts {
-            node: Some(FileFacts {
-                uid: 1000,
-                gid: 6,
-                mode: 0o660,
-            }),
-            ..base.clone()
-        };
-        assert!(block_notrust(&user_node), "a device node owned by a user");
-        let acl = BlockFacts {
-            node_acl: true,
-            ..base.clone()
-        };
-        assert!(block_notrust(&acl), "a node with a uaccess ACL");
-        assert!(!block_notrust(&BlockFacts::default()), "not a block filesystem");
-    }
-
-    #[test]
-    fn removable_media_not_trusted() {
-        let usb = BlockFacts {
-            is_block: true,
-            removable: true,
-            node: Some(ROOT_DISK),
-            disk_gid: Some(6),
-            ..BlockFacts::default()
-        };
-        assert!(block_notrust(&usb));
+        assert!(fs_type_block_backed("ext4") && !fs_type_block_backed("tmpfs"));
     }
 
     #[test]

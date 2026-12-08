@@ -23,6 +23,8 @@
 
 pub mod adblock_filter;
 #[cfg(unix)]
+pub mod blockstack;
+#[cfg(unix)]
 pub mod cgroup;
 pub mod dns_filter;
 pub mod dns_proxy;

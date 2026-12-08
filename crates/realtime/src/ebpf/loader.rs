@@ -291,9 +291,10 @@ mod taint_skel {
     include!(concat!(env!("OUT_DIR"), "/taint.skel.rs"));
 }
 
+use crate::blockstack::{self, NodeFacts};
 use crate::cgroup::{Member, TreePlacer};
 use crate::taint::{
-    self, BlockFacts, CNT_MAX, CalibRec, CtlReq, FileFacts, FsEntry, GovLostVal, MountRec, ObjKey, OpenIntentKey,
+    self, CNT_MAX, CalibRec, CtlReq, FileFacts, FsEntry, GovLostKey, GovLostVal, MountRec, ObjKey, OpenIntentKey,
     ProcTrust, ProcTrustFb, Refusal, TaintCfg, TaintEvent, Tier, TierDecision, TreeState, TrustClass, TrustRec,
     TrustedVal, WgenState,
 };
@@ -311,12 +312,21 @@ use taint_skel::{TaintSkel, TaintSkelBuilder};
 pub const PIN_ROOT: &str = "/sys/fs/bpf/prx-sd";
 /// Version of the pinned map layout; a change needs the migration of B0-L2S.
 /// 2: write generation, gov_lost, tree_cgroup, fs_retired, the 48-byte
-/// `taint_cfg` (fix round 2).
-pub const LAYOUT_VERSION: u32 = 2;
+/// `taint_cfg` (fix round 2). 3: `gov_lost` keyed by object and tree, the
+/// write-generation table sized from `trusted_inode` (fix round 3).
+pub const LAYOUT_VERSION: u32 = 3;
 /// Upper bound of the fallback hash (design 1.4).
 pub const FALLBACK_CAP_MAX: u32 = 4_194_304;
-/// Default capacity of the write-generation table (TR-7).
-pub const WGEN_CAP_DEFAULT: u32 = 262_144;
+/// Capacity of `trusted_inode` (`max_entries` in `taint.bpf.c`).
+pub const TRUSTED_CAP: u32 = 2_097_152;
+/// Room in the write-generation table beyond one entry per trusted object:
+/// reservations of objects being hashed, and entries of objects whose trust
+/// ended but whose inode is still cached (audit round 2, R2-M1).
+pub const WGEN_HEADROOM: u32 = 262_144;
+/// Default capacity of the write-generation table (TR-7): every trusted
+/// object plus headroom, so the floor is reached only when the trusted set
+/// itself is full. Entries are not preallocated.
+pub const WGEN_CAP_DEFAULT: u32 = TRUSTED_CAP + WGEN_HEADROOM;
 
 /// How to load the taint programs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,43 +461,58 @@ fn disk_gid() -> Option<u32> {
     })
 }
 
-/// The block device behind a mount, as sysfs and the device node show it.
-fn block_facts(m: &MountRec) -> BlockFacts {
+/// Reads loop backing files and device nodes for the block-stack walk.
+struct SysInspector;
+
+impl blockstack::Inspector for SysInspector {
+    fn backing_file(&self, path: &Path) -> Option<FileFacts> {
+        std::fs::metadata(path).ok().map(|md| file_facts(&md))
+    }
+
+    fn node(&self, devname: &str) -> Option<NodeFacts> {
+        let path = Path::new("/dev").join(devname);
+        let md = std::fs::metadata(&path).ok()?;
+        md.file_type().is_block_device().then(|| NodeFacts {
+            facts: file_facts(&md),
+            acl: has_posix_acl(&path),
+        })
+    }
+}
+
+/// Whether nothing on the mount may be trusted (`FS_NOTRUST`): a type
+/// outside the allowlist, or a block-backed filesystem whose device stack
+/// can be forged offline or cannot be inspected (design 1.2, G3; audit
+/// round 2, R2-M2 and G-R2-1).
+fn mount_notrust(m: &MountRec) -> bool {
+    if taint::fs_type_notrust(&m.fstype) {
+        return true;
+    }
+    if !taint::fs_type_block_backed(&m.fstype) {
+        return false; // tmpfs: no device to forge
+    }
     let node_md = m
         .source
         .starts_with('/')
         .then(|| std::fs::metadata(&m.source).ok())
         .flatten()
         .filter(|md| md.file_type().is_block_device());
+    let disk_gid = disk_gid();
+    // The mount source node itself, which may be a name other than /dev/<DEVNAME>.
+    if let Some(md) = &node_md {
+        if blockstack::writable_by_non_root(&file_facts(md), disk_gid) || has_posix_acl(Path::new(&m.source)) {
+            return true;
+        }
+    }
     // btrfs reports an anonymous device in mountinfo; its source names the real one.
-    let (major, minor) = node_md.as_ref().map_or((m.kdev >> 20, m.kdev & 0x000f_ffff), |md| {
-        taint::dev_major_minor(md.rdev())
-    });
-    let sys = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
-    if !sys.exists() {
-        return BlockFacts::default();
-    }
-    let flag = |p: PathBuf| std::fs::read_to_string(p).is_ok_and(|s| s.trim() == "1");
-    let removable = flag(sys.join("removable")) || (sys.join("partition").exists() && flag(sys.join("../removable")));
-    let loop_backing = sys.join("loop").is_dir().then(|| {
-        std::fs::read_to_string(sys.join("loop/backing_file"))
-            .ok()
-            .and_then(|p| std::fs::metadata(p.trim()).ok())
-            .map(|md| file_facts(&md))
-    });
-    BlockFacts {
-        is_block: true,
-        loop_backing,
-        removable,
-        node: node_md.as_ref().map(file_facts),
-        node_acl: node_md.is_some() && has_posix_acl(Path::new(&m.source)),
-        disk_gid: disk_gid(),
-    }
-}
-
-/// Whether nothing on the mount may be trusted (`FS_NOTRUST`).
-fn mount_notrust(m: &MountRec) -> bool {
-    taint::fs_type_notrust(&m.fstype) || taint::block_notrust(&block_facts(m))
+    let (major, minor) = match &node_md {
+        Some(md) => taint::dev_major_minor(md.rdev()),
+        None if m.kdev >> 20 == 0 => return true, // anonymous device and no source node: cannot inspect
+        None => (m.kdev >> 20, m.kdev & 0x000f_ffff),
+    };
+    blockstack::forgeable(
+        &blockstack::inspect(Path::new("/sys"), major, minor, &SysInspector),
+        disk_gid,
+    )
 }
 
 /// The superblocks of `fs_index` as the service last read them (design 1.2).
@@ -761,7 +786,7 @@ impl TaintMaps {
 
     fn ctl_checked(&self, req: CtlReq) -> Result<CtlOutcome> {
         let r = self.ctl(req)?;
-        if r.result != 0 {
+        if r.result < 0 {
             return Err(std::io::Error::from_raw_os_error(-r.result))
                 .with_context(|| format!("control op {} on {}/{:x}", req.op, req.tgid, req.tree_id));
         }
@@ -795,6 +820,24 @@ impl TaintMaps {
             bits,
             ..CtlReq::default()
         })
+    }
+
+    /// Clears stop reason `reason` (a `PT_STOP_*` bit) of process `pid` in
+    /// the kernel, and `PT_SD_STOPPED` with it when no other reason is left
+    /// (audit round 2, G-R2-3). True when this caller must resume the
+    /// process: the reason was set and nobody else keeps it stopped.
+    pub fn unstop(&self, pid: u32, start: Option<u64>, reason: u32) -> Result<bool> {
+        let r = self.ctl(CtlReq {
+            op: taint::CTL_PROC_UNSTOP,
+            tgid: pid,
+            start_boottime: start.unwrap_or(0),
+            bits: reason,
+            ..CtlReq::default()
+        })?;
+        if r.result < 0 {
+            return Err(std::io::Error::from_raw_os_error(-r.result)).with_context(|| format!("unstop {pid}"));
+        }
+        Ok(r.result == 1)
     }
 
     /// ORs `bits` into a tree's state in the kernel; a missing state stays
@@ -953,23 +996,31 @@ impl TaintMaps {
         Ok(v.and_then(|b| read_u64(&b)).unwrap_or(0))
     }
 
-    /// The write generation to record for `key` before hashing it. An
-    /// object below the floor (the table was full) first gets an entry at the
-    /// current counter; when the table is still full it cannot be trusted.
+    /// Reserves the object's write-generation entry and returns the
+    /// generation to record for it; called before hashing (TR-7, G1). The
+    /// kernel creates entries only for objects that hold a trusted entry
+    /// (audit round 2, R2-M1), so the indexer pins one first: inserted only
+    /// if absent, at 0 while the floor is 0, else at the current counter
+    /// (never below the floor). A writer that races the hash then finds the
+    /// entry and moves it. An existing entry is never overwritten (that
+    /// could hide a concurrent move). Errors, meaning "do not trust": the
+    /// table is full, or the existing entry is below the floor.
     pub fn write_gen(&self, key: &ObjKey) -> Result<u64> {
-        let g = self.write_gen_of(key)?;
         let st = self.wgen_state()?;
-        if g >= st.floor {
-            return Ok(g);
-        }
-        let fresh = st.counter.max(st.floor);
+        let fresh = if st.floor == 0 { 0 } else { st.counter.max(st.floor) };
         match self
             .inner
             .wgen
             .update(&key.to_kernel_bytes(), &fresh.to_ne_bytes(), MapFlags::NO_EXIST)
         {
             Ok(()) => Ok(fresh),
-            Err(e) if e.kind() == libbpf_rs::ErrorKind::AlreadyExists => self.write_gen_of(key),
+            Err(e) if e.kind() == libbpf_rs::ErrorKind::AlreadyExists => {
+                let g = self.write_gen_of(key)?;
+                if g < st.floor {
+                    anyhow::bail!("{key}: write generation below the floor; the object cannot be trusted");
+                }
+                Ok(g)
+            }
             Err(e) => Err(e).context("write generation table full: object cannot be trusted"),
         }
     }
@@ -1038,11 +1089,22 @@ impl TaintMaps {
         Ok(key)
     }
 
-    /// Reconciles the filesystem table with the kernel and the mounts: reads
-    /// `fs_index` back (the kernel deletes torn-down superblocks), numbers the
-    /// superblocks of `/proc/self/mountinfo` it lacks from `taint_cfg.fs_next`
-    /// (numbers are never reused, G4), marks `FS_NOTRUST` filesystems (audit
-    /// M9, G3), and persists `fs_next`. Returns the number of new entries.
+    /// Reconciles the filesystem table with the kernel and the mounts (design
+    /// 1.2, audit M8 and round 2):
+    ///
+    /// - reads `fs_index` back (the kernel deletes torn-down superblocks);
+    /// - deletes and retires entries whose device is gone from
+    ///   `/proc/self/mountinfo`, so a reused device number never inherits an
+    ///   old number or classification (a superblock without an entry is
+    ///   never trusted);
+    /// - numbers the superblocks it lacks from `taint_cfg.fs_next` (numbers
+    ///   are never reused, G4) and persists `fs_next` before inserting;
+    /// - classifies every mount again and sets `FS_NOTRUST` on entries that
+    ///   now need it (a device node whose mode or ACL changed, a new lower
+    ///   device). `FS_NOTRUST` is never cleared for a superblock: content
+    ///   forged while it was exposed stays suspect.
+    ///
+    /// Returns the number of new entries.
     pub fn refresh_fs_table(&self) -> Result<usize> {
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").context("read mountinfo")?;
         let mounts: Vec<MountRec> = mountinfo.lines().filter_map(taint::parse_mountinfo_line).collect();
@@ -1059,6 +1121,44 @@ impl TaintMaps {
                 if let Some(e) = FsEntry::from_kernel_bytes(&v) {
                     current.insert(kdev, e);
                 }
+            }
+        }
+        let mounted: HashSet<u32> = mounts.iter().map(|m| m.kdev).collect();
+        let vanished: Vec<(u32, u32)> = current
+            .iter()
+            .filter(|(kdev, _)| !mounted.contains(kdev))
+            .map(|(kdev, e)| (*kdev, e.fs))
+            .collect();
+        for (kdev, fs) in vanished {
+            // Retire first: the purge then removes the number's entries even if
+            // the delete below races a teardown that already removed it.
+            self.inner
+                .fs_retired
+                .update(&fs.to_ne_bytes(), &boottime_ns().to_ne_bytes(), MapFlags::ANY)
+                .context("fs_retired update")?;
+            delete_key(&self.inner.fs_index, &kdev.to_ne_bytes(), "fs_index")?;
+            current.remove(&kdev);
+        }
+        // Re-classify what is already numbered; only ever adds FS_NOTRUST.
+        let mut checked = HashSet::new();
+        for m in &mounts {
+            let Some(e) = current.get_mut(&m.kdev) else { continue };
+            if e.flags & taint::FS_NOTRUST != 0 || !checked.insert(m.kdev) || !mount_notrust(m) {
+                continue;
+            }
+            let updated = FsEntry {
+                flags: e.flags | taint::FS_NOTRUST,
+                ..*e
+            };
+            // EXIST: never recreate an entry the kernel deleted at teardown.
+            match self
+                .inner
+                .fs_index
+                .update(&m.kdev.to_ne_bytes(), &updated.to_kernel_bytes(), MapFlags::EXIST)
+            {
+                Ok(()) => *e = updated,
+                Err(err) if err.kind() == libbpf_rs::ErrorKind::NotFound => {}
+                Err(err) => return Err(err).context("fs_index update"),
             }
         }
         let _cfg_guard = self.inner.cfg_lock.lock();
@@ -1112,7 +1212,7 @@ impl TaintMaps {
 
     /// Takes every parked `gov_written` record out of `gov_lost` (design
     /// 1.10, audit M10).
-    pub fn drain_gov_lost(&self) -> Result<Vec<(ObjKey, GovLostVal)>> {
+    pub fn drain_gov_lost(&self) -> Result<Vec<(GovLostKey, GovLostVal)>> {
         let keys: Vec<Vec<u8>> = self.inner.gov_lost.keys().collect();
         let mut out = Vec::with_capacity(keys.len());
         for k in keys {
@@ -1122,7 +1222,7 @@ impl TaintMaps {
                 .lookup_and_delete(&k)
                 .context("gov_lost lookup_and_delete")?;
             if let (Some(obj), Some(val)) = (
-                ObjKey::from_kernel_bytes(&k),
+                GovLostKey::from_kernel_bytes(&k),
                 v.as_deref().and_then(GovLostVal::from_kernel_bytes),
             ) {
                 out.push((obj, val));
@@ -1134,6 +1234,17 @@ impl TaintMaps {
     /// Number of orphan records (children killed at their next hooked operation).
     pub fn orphan_count(&self) -> usize {
         self.inner.orphan.keys().count()
+    }
+
+    /// Inserts an `fs_index` entry as given (tests only: an entry for a
+    /// device that is not mounted stands in for one whose teardown the
+    /// kernel program did not see).
+    #[cfg(feature = "test-hooks")]
+    pub fn put_fs_entry(&self, kdev: u32, entry: &FsEntry) -> Result<()> {
+        self.inner
+            .fs_index
+            .update(&kdev.to_ne_bytes(), &entry.to_kernel_bytes(), MapFlags::ANY)
+            .context("fs_index update")
     }
 
     /// Marks a filesystem's flags in `fs_index` (tests only: `FS_NOTRUST` on
@@ -1904,26 +2015,33 @@ fn recover_gov_lost(
     observer: Option<&std::sync::mpsc::Sender<TaintEvent>>,
 ) -> Result<()> {
     let boot_now = boottime_ns();
-    for (obj, v) in maps.drain_gov_lost()? {
+    for (k, v) in maps.drain_gov_lost()? {
         if let Some(tx) = observer {
             let _ = tx.send(TaintEvent {
                 ts_ns: boot_now,
-                tree_id: v.tree_id,
+                tree_id: k.tree_id,
                 kind: taint::EventKind::GovWritten,
                 tgid: v.tgid,
                 tid: v.tid,
                 uid: 0,
                 flags: 0,
                 aux: GOV_RECOVERED,
-                obj,
+                obj: k.obj,
             });
         }
     }
-    for r in recs.iter().filter(|r| r.flags & taint::PT_SD_STOPPED != 0) {
+    // Only this fail-safe's own stops are released (G-R2-3). Residual (audit
+    // D8): any process of the writer's uid can send SIGCONT earlier; the record
+    // is parked in gov_lost either way, so that changes timing, not records.
+    for r in recs.iter().filter(|r| r.flags & taint::PT_STOP_GOVLOST != 0) {
         let Ok(pidfd) = pidfd_open(r.tgid) else { continue };
-        if let Err(e) = maps.clear_flags(r.tgid, Some(r.start_boottime), taint::PT_SD_STOPPED) {
-            tracing::debug!(tgid = r.tgid, "stopped writer not resumed: {e:#}");
-            continue;
+        match maps.unstop(r.tgid, Some(r.start_boottime), taint::PT_STOP_GOVLOST) {
+            Ok(true) => {}
+            Ok(false) => continue, // another stopper keeps it stopped
+            Err(e) => {
+                tracing::debug!(tgid = r.tgid, "stopped writer not resumed: {e:#}");
+                continue;
+            }
         }
         // SAFETY: pidfd_send_signal with a valid pidfd, a signal number, no siginfo and no flags.
         let rc = unsafe {

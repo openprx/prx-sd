@@ -1,0 +1,566 @@
+//! The block-device stack behind a mount, for the offline-forgery rule of
+//! `FS_NOTRUST` (design 1.2, revision 6.1 G3; audit round 2, R2-M2 and
+//! G-R2-1).
+//!
+//! A filesystem whose metadata can be forged offline must not hold trust: a
+//! loop device whose backing file a user can rewrite, removable or
+//! hot-pluggable media, and block devices whose node a user can write. The
+//! mounted device is rarely the device that carries the risk: a partition
+//! of a loop device (`loop0p1`), device-mapper, LVM, md or dm-crypt over a
+//! loop device or a USB disk all show a root-owned `root:disk 0660` node at
+//! the top. So the whole stack is inspected:
+//!
+//! - for a partition, its whole-disk device as well;
+//! - every device under `slaves/`, recursively, down to the leaves;
+//! - every rule (loop backing file, removable, node owner, mode and ACL) on
+//!   every device found.
+//!
+//! Anything that cannot be inspected (a missing sysfs entry, an unreadable
+//! `uevent`, a missing device node, a stack deeper than [`MAX_STACK`])
+//! counts as forgeable.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use crate::taint::FileFacts;
+
+/// Most devices inspected in one stack; a larger stack is not inspected
+/// further and counts as forgeable.
+pub const MAX_STACK: usize = 64;
+
+/// Path components of a hot-plug bus (G-R2-1): a device whose sysfs path
+/// runs through one of them counts as removable, whatever its `removable`
+/// attribute says (most USB disks, Thunderbolt enclosures and SD readers
+/// report `removable=0`).
+const HOTPLUG_PREFIXES: [&str; 6] = ["usb", "ieee1394", "firewire", "thunderbolt", "mmc", "memstick"];
+
+/// A device node as the inspector found it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeFacts {
+    /// Owner, group and mode.
+    pub facts: FileFacts,
+    /// The node carries an extended POSIX ACL (for example udev `uaccess`).
+    pub acl: bool,
+}
+
+/// What is read outside sysfs: the loop backing file and the device nodes.
+pub trait Inspector {
+    /// Owner, group and mode of a loop device's backing file (following
+    /// links); `None` when it cannot be inspected.
+    fn backing_file(&self, path: &Path) -> Option<FileFacts>;
+
+    /// The block device node `/dev/<devname>`; `None` when it is missing,
+    /// not a block device, or cannot be inspected.
+    fn node(&self, devname: &str) -> Option<NodeFacts>;
+}
+
+/// One device of the stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackDevice {
+    /// The sysfs directory name (`loop0`, `loop0p1`, `dm-0`, `sdb`).
+    pub name: String,
+    /// Loop device: `Some(None)` when the backing file cannot be inspected.
+    pub loop_backing: Option<Option<FileFacts>>,
+    /// Removable or hot-pluggable: the block `removable` attribute is 1, an
+    /// ancestor device reports `removable`, or the path runs through a
+    /// hot-plug bus.
+    pub removable: bool,
+    /// The device node; `None` when it could not be inspected.
+    pub node: Option<NodeFacts>,
+}
+
+/// The inspected stack.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockStack {
+    /// Every device found, the mounted one first.
+    pub devices: Vec<StackDevice>,
+    /// False when any part of the stack could not be inspected.
+    pub complete: bool,
+}
+
+/// A file or node is writable by a non-root user: a non-root owner, write
+/// for other, or group write for a group other than root and `disk`.
+///
+/// Members of `disk` are treated as root (audit D6): they can write the raw
+/// device under any mounted filesystem, which no B0 hook sees, so B0 cannot
+/// protect an interactive user who is in `disk`. The status output must say
+/// so (B0-L8).
+pub const fn writable_by_non_root(f: &FileFacts, disk_gid: Option<u32>) -> bool {
+    if f.uid != 0 || f.mode & 0o002 != 0 {
+        return true;
+    }
+    let group_ok = f.gid == 0
+        || match disk_gid {
+            Some(g) => f.gid == g,
+            None => false,
+        };
+    f.mode & 0o020 != 0 && !group_ok
+}
+
+/// Whether the stack's metadata can be forged offline (`FS_NOTRUST`): it
+/// was not fully inspected, or any device in it is a loop device whose
+/// backing file is not root-owned or is writable by a non-root user, is
+/// removable or hot-pluggable, or has a node that is missing, carries an
+/// ACL, or is writable by a non-root user.
+pub fn forgeable(stack: &BlockStack, disk_gid: Option<u32>) -> bool {
+    if !stack.complete || stack.devices.is_empty() {
+        return true;
+    }
+    stack.devices.iter().any(|d| {
+        let loop_risk = match &d.loop_backing {
+            None => false,
+            Some(None) => true,
+            Some(Some(f)) => f.uid != 0 || writable_by_non_root(f, None),
+        };
+        let node_risk = match &d.node {
+            None => true,
+            Some(n) => n.acl || writable_by_non_root(&n.facts, disk_gid),
+        };
+        loop_risk || d.removable || node_risk
+    })
+}
+
+fn read_trimmed(p: &Path) -> Option<String> {
+    std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned())
+}
+
+fn devname_of(dir: &Path) -> Option<String> {
+    let uevent = std::fs::read_to_string(dir.join("uevent")).ok()?;
+    uevent
+        .lines()
+        .find_map(|l| l.strip_prefix("DEVNAME="))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty() && !v.contains(".."))
+}
+
+fn hotplug_component(c: &str) -> bool {
+    HOTPLUG_PREFIXES.iter().any(|p| c.starts_with(p))
+        || c.strip_prefix("fw")
+            .is_some_and(|rest| rest.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+}
+
+/// Removable or hot-pluggable: a hot-plug bus in the path below
+/// `<sys>/devices`, or the device or any ancestor with a `removable`
+/// attribute of `1` (block) or `removable` (device core, for example an
+/// external-facing PCIe port behind Thunderbolt).
+fn removable(dev: &Path, devices_root: &Path) -> bool {
+    let rel = dev.strip_prefix(devices_root).unwrap_or(dev);
+    if rel
+        .components()
+        .any(|c| hotplug_component(&c.as_os_str().to_string_lossy()))
+    {
+        return true;
+    }
+    let mut cur = Some(dev);
+    while let Some(d) = cur {
+        if !d.starts_with(devices_root) || d == devices_root {
+            break;
+        }
+        if read_trimmed(&d.join("removable")).is_some_and(|v| v == "1" || v == "removable") {
+            return true;
+        }
+        cur = d.parent();
+    }
+    false
+}
+
+/// Inspects the stack of block device `major:minor` under the sysfs root
+/// `sys` (`/sys` in production).
+pub fn inspect(sys: &Path, major: u32, minor: u32, insp: &dyn Inspector) -> BlockStack {
+    let devices_root = std::fs::canonicalize(sys.join("devices")).unwrap_or_else(|_| sys.join("devices"));
+    let mut stack = BlockStack {
+        devices: Vec::new(),
+        complete: true,
+    };
+    let Ok(top) = std::fs::canonicalize(sys.join("dev/block").join(format!("{major}:{minor}"))) else {
+        stack.complete = false;
+        return stack;
+    };
+    let mut queue: Vec<PathBuf> = vec![top];
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    while let Some(dir) = queue.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if seen.len() > MAX_STACK {
+            stack.complete = false;
+            break;
+        }
+        if !dir.is_dir() {
+            stack.complete = false;
+            continue;
+        }
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // A partition: its whole disk (the parent directory) is part of the stack.
+        if dir.join("partition").exists() {
+            match dir.parent() {
+                Some(p) => queue.push(p.to_path_buf()),
+                None => stack.complete = false,
+            }
+        }
+        // Lower devices (device-mapper, LVM, md, dm-crypt, bcache).
+        match std::fs::read_dir(dir.join("slaves")) {
+            Ok(rd) => {
+                for e in rd {
+                    match e.ok().and_then(|e| std::fs::canonicalize(e.path()).ok()) {
+                        Some(p) => queue.push(p),
+                        None => stack.complete = false,
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => stack.complete = false,
+        }
+        let loop_backing = dir.join("loop").is_dir().then(|| {
+            read_trimmed(&dir.join("loop/backing_file"))
+                .filter(|p| !p.is_empty())
+                .and_then(|p| insp.backing_file(Path::new(&p)))
+        });
+        let node = devname_of(&dir).and_then(|n| insp.node(&n));
+        if node.is_none() {
+            stack.complete = false;
+        }
+        stack.devices.push(StackDevice {
+            removable: removable(&dir, &devices_root),
+            name,
+            loop_backing,
+            node,
+        });
+    }
+    stack
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::os::unix::fs::symlink;
+
+    const ROOT_DISK: FileFacts = FileFacts {
+        uid: 0,
+        gid: 6,
+        mode: 0o660,
+    };
+    const DISK_GID: Option<u32> = Some(6);
+
+    /// Backing files and nodes by name; every node defaults to `root:disk 0660`.
+    #[derive(Default)]
+    struct Fake {
+        files: HashMap<PathBuf, FileFacts>,
+        nodes: HashMap<String, NodeFacts>,
+        missing_nodes: HashSet<String>,
+    }
+
+    impl Inspector for Fake {
+        fn backing_file(&self, path: &Path) -> Option<FileFacts> {
+            self.files.get(path).copied()
+        }
+
+        fn node(&self, devname: &str) -> Option<NodeFacts> {
+            if self.missing_nodes.contains(devname) {
+                return None;
+            }
+            Some(self.nodes.get(devname).copied().unwrap_or(NodeFacts {
+                facts: ROOT_DISK,
+                acl: false,
+            }))
+        }
+    }
+
+    /// A fake sysfs tree.
+    struct Sys {
+        dir: tempfile::TempDir,
+    }
+
+    impl Sys {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("dev/block")).unwrap();
+            std::fs::create_dir_all(dir.path().join("devices")).unwrap();
+            Self { dir }
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// A device at `devices/<rel>` with node name `name`, registered as `major:minor`.
+        fn dev(&self, rel: &str, major: u32, minor: u32) -> PathBuf {
+            let d = self.root().join("devices").join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            let name = d.file_name().unwrap().to_string_lossy().into_owned();
+            std::fs::write(
+                d.join("uevent"),
+                format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={name}\n"),
+            )
+            .unwrap();
+            std::fs::write(d.join("dev"), format!("{major}:{minor}\n")).unwrap();
+            symlink(&d, self.root().join(format!("dev/block/{major}:{minor}"))).unwrap();
+            d
+        }
+
+        fn partition(&self, rel: &str, major: u32, minor: u32) -> PathBuf {
+            let d = self.dev(rel, major, minor);
+            std::fs::write(d.join("partition"), "1\n").unwrap();
+            d
+        }
+
+        fn loop_backing(&self, dev: &Path, file: &str) {
+            std::fs::create_dir_all(dev.join("loop")).unwrap();
+            std::fs::write(dev.join("loop/backing_file"), format!("{file}\n")).unwrap();
+        }
+
+        fn slave(&self, upper: &Path, lower: &Path) {
+            std::fs::create_dir_all(upper.join("slaves")).unwrap();
+            symlink(lower, upper.join("slaves").join(lower.file_name().unwrap())).unwrap();
+        }
+
+        fn attr(&self, dev: &Path, name: &str, value: &str) {
+            std::fs::write(dev.join(name), format!("{value}\n")).unwrap();
+        }
+
+        fn classify(&self, major: u32, minor: u32, fake: &Fake) -> bool {
+            forgeable(&inspect(self.root(), major, minor, fake), DISK_GID)
+        }
+    }
+
+    fn user_file() -> FileFacts {
+        FileFacts {
+            uid: 1000,
+            gid: 1000,
+            mode: 0o600,
+        }
+    }
+
+    fn root_file() -> FileFacts {
+        FileFacts {
+            uid: 0,
+            gid: 0,
+            mode: 0o600,
+        }
+    }
+
+    #[test]
+    fn fixed_disk_partition_is_trusted() {
+        let sys = Sys::new();
+        let disk = sys.dev("pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda", 8, 0);
+        sys.attr(&disk, "removable", "0");
+        sys.partition(
+            "pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda/sda1",
+            8,
+            1,
+        );
+        let fake = Fake::default();
+        let stack = inspect(sys.root(), 8, 1, &fake);
+        assert!(stack.complete);
+        assert_eq!(stack.devices.len(), 2, "the partition and its whole disk");
+        assert!(!forgeable(&stack, DISK_GID));
+    }
+
+    #[test]
+    fn loop_partition_of_user_image_not_trusted() {
+        let sys = Sys::new();
+        let lo = sys.dev("virtual/block/loop0", 7, 0);
+        sys.loop_backing(&lo, "/home/u/disk.img");
+        sys.partition("virtual/block/loop0/loop0p1", 259, 0);
+        let mut fake = Fake::default();
+        fake.files.insert("/home/u/disk.img".into(), user_file());
+        assert!(sys.classify(259, 0, &fake), "loop0p1 of a user-owned image");
+        fake.files.insert("/home/u/disk.img".into(), root_file());
+        assert!(!sys.classify(259, 0, &fake), "control: a root-owned image");
+    }
+
+    #[test]
+    fn dm_and_lvm_on_user_loop_not_trusted() {
+        let sys = Sys::new();
+        let lo = sys.dev("virtual/block/loop3", 7, 3);
+        sys.loop_backing(&lo, "/home/u/lvm.img");
+        let pv = sys.partition("virtual/block/loop3/loop3p1", 259, 3);
+        let crypt = sys.dev("virtual/block/dm-0", 253, 0);
+        sys.slave(&crypt, &pv);
+        let lv = sys.dev("virtual/block/dm-1", 253, 1);
+        sys.slave(&lv, &crypt);
+        let mut fake = Fake::default();
+        fake.files.insert("/home/u/lvm.img".into(), user_file());
+        let stack = inspect(sys.root(), 253, 1, &fake);
+        let names: HashSet<&str> = stack.devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["dm-1", "dm-0", "loop3p1", "loop3"].into_iter().collect());
+        assert!(
+            forgeable(&stack, DISK_GID),
+            "LVM over dm-crypt over a user loop partition"
+        );
+        fake.files.insert("/home/u/lvm.img".into(), root_file());
+        assert!(!sys.classify(253, 1, &fake), "control: a root-owned image");
+    }
+
+    #[test]
+    fn dm_crypt_and_lvm_on_removable_not_trusted() {
+        let sys = Sys::new();
+        // A USB disk reporting removable=0, as most do (G-R2-1).
+        let usb = sys.dev(
+            "pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb",
+            8,
+            16,
+        );
+        sys.attr(&usb, "removable", "0");
+        let part = sys.partition(
+            "pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb/sdb1",
+            8,
+            17,
+        );
+        let crypt = sys.dev("virtual/block/dm-2", 253, 2);
+        sys.slave(&crypt, &part);
+        let lv = sys.dev("virtual/block/dm-3", 253, 3);
+        sys.slave(&lv, &crypt);
+        assert!(
+            sys.classify(253, 3, &Fake::default()),
+            "LVM over dm-crypt over a USB disk"
+        );
+    }
+
+    #[test]
+    fn removable_media_not_trusted() {
+        let sys = Sys::new();
+        let sd = sys.dev("platform/fe320000.mmc/mmc_host/mmc1/mmc1:0001/block/mmcblk1", 179, 0);
+        sys.attr(&sd, "removable", "0");
+        assert!(sys.classify(179, 0, &Fake::default()), "SD card behind an mmc host");
+
+        let fixed = sys.dev("pci0000:00/0000:00:1d.0/0000:3c:00.0/nvme/nvme0/nvme0n1", 259, 9);
+        sys.attr(&fixed, "removable", "0");
+        assert!(!sys.classify(259, 9, &Fake::default()), "control: internal NVMe");
+
+        // Thunderbolt NVMe: no bus name in the path, but an external-facing port.
+        let tb = sys.dev("pci0000:00/0000:00:07.0/0000:05:00.0/nvme/nvme1/nvme1n1", 259, 10);
+        sys.attr(&tb, "removable", "0");
+        sys.attr(
+            &sys.root().join("devices/pci0000:00/0000:00:07.0"),
+            "removable",
+            "removable",
+        );
+        assert!(
+            sys.classify(259, 10, &Fake::default()),
+            "behind an external-facing port"
+        );
+
+        let floppy = sys.dev("platform/floppy.0/block/fd0", 2, 0);
+        sys.attr(&floppy, "removable", "1");
+        assert!(sys.classify(2, 0, &Fake::default()), "sysfs removable=1");
+
+        let fw = sys.dev(
+            "pci0000:00/0000:00:1e.0/fw1/fw1.0/host9/target9:0:0/9:0:0:0/block/sdz",
+            65,
+            144,
+        );
+        sys.attr(&fw, "removable", "0");
+        assert!(sys.classify(65, 144, &Fake::default()), "FireWire");
+    }
+
+    #[test]
+    fn user_owned_loop_image_not_trusted() {
+        let sys = Sys::new();
+        let lo = sys.dev("virtual/block/loop1", 7, 1);
+        sys.loop_backing(&lo, "/home/u/a.img");
+        let mut fake = Fake::default();
+        fake.files.insert("/home/u/a.img".into(), user_file());
+        assert!(sys.classify(7, 1, &fake), "user-owned backing file");
+        fake.files.insert(
+            "/home/u/a.img".into(),
+            FileFacts {
+                uid: 0,
+                gid: 100,
+                mode: 0o664,
+            },
+        );
+        assert!(sys.classify(7, 1, &fake), "backing file writable by a user group");
+        fake.files.clear();
+        assert!(
+            sys.classify(7, 1, &fake),
+            "backing file that cannot be inspected (deleted)"
+        );
+        fake.files.insert("/home/u/a.img".into(), root_file());
+        assert!(
+            !sys.classify(7, 1, &fake),
+            "control: root-owned, not writable by others"
+        );
+    }
+
+    #[test]
+    fn node_rules_apply_to_every_device_in_the_stack() {
+        let sys = Sys::new();
+        let disk = sys.dev(
+            "pci0000:00/0000:00:17.0/ata2/host1/target1:0:0/1:0:0:0/block/sdc",
+            8,
+            32,
+        );
+        let dm = sys.dev("virtual/block/dm-5", 253, 5);
+        sys.slave(&dm, &disk);
+        let mut fake = Fake::default();
+        assert!(!sys.classify(253, 5, &fake), "control");
+        fake.nodes.insert(
+            "sdc".into(),
+            NodeFacts {
+                facts: ROOT_DISK,
+                acl: true,
+            },
+        );
+        assert!(sys.classify(253, 5, &fake), "a uaccess ACL on the lower disk");
+        fake.nodes.insert(
+            "sdc".into(),
+            NodeFacts {
+                facts: FileFacts {
+                    uid: 1000,
+                    gid: 6,
+                    mode: 0o660,
+                },
+                acl: false,
+            },
+        );
+        assert!(sys.classify(253, 5, &fake), "a user-owned lower node");
+        fake.nodes.clear();
+        fake.missing_nodes.insert("sdc".into());
+        assert!(sys.classify(253, 5, &fake), "a lower node that cannot be inspected");
+    }
+
+    #[test]
+    fn uninspectable_stack_is_forgeable() {
+        let sys = Sys::new();
+        assert!(sys.classify(8, 99, &Fake::default()), "no sysfs entry");
+        let dm = sys.dev("virtual/block/dm-7", 253, 7);
+        std::fs::create_dir_all(dm.join("slaves")).unwrap();
+        symlink(sys.root().join("devices/virtual/block/gone"), dm.join("slaves/gone")).unwrap();
+        assert!(sys.classify(253, 7, &Fake::default()), "a dangling slave link");
+        let bare = sys.root().join("devices/virtual/block/odd");
+        std::fs::create_dir_all(&bare).unwrap();
+        symlink(&bare, sys.root().join("dev/block/253:8")).unwrap();
+        assert!(
+            sys.classify(253, 8, &Fake::default()),
+            "no uevent: the node cannot be found"
+        );
+        assert!(forgeable(&BlockStack::default(), DISK_GID), "an empty stack");
+    }
+
+    #[test]
+    fn disk_group_counts_as_root() {
+        let n = FileFacts {
+            uid: 0,
+            gid: 6,
+            mode: 0o660,
+        };
+        assert!(!writable_by_non_root(&n, Some(6)));
+        assert!(
+            writable_by_non_root(&n, None),
+            "without a disk group, group write is a user's"
+        );
+        assert!(writable_by_non_root(
+            &FileFacts {
+                uid: 0,
+                gid: 0,
+                mode: 0o662
+            },
+            Some(6)
+        ));
+    }
+}

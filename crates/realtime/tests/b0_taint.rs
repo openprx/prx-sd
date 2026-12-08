@@ -73,7 +73,8 @@ use prx_sd_realtime::ebpf::probe::{self, Kc1Hook};
 use prx_sd_realtime::ebpf::{GOV_RECOVERED, TaintMaps, TaintOptions, TaintRuntime, TaintService};
 use prx_sd_realtime::taint::{
     self, EventKind, FS_NOTRUST, ObjKey, PT_EXEC_UNTRUSTED, PT_HIJACKED, PT_INTERP_PENDING, PT_ROOTCRED, PT_SD_STOPPED,
-    PT_UNTRUSTED, ProcTrust, ProcTrustFb, Refusal, TRUST_ANY_UID, TaintEvent, Tier, TierDecision, TrustClass,
+    PT_STOP_GOVLOST, PT_UNTRUSTED, ProcTrust, ProcTrustFb, Refusal, TRUST_ANY_UID, TaintEvent, Tier, TierDecision,
+    TrustClass,
 };
 
 static SERIAL: parking_lot::Mutex<()> = parking_lot::const_mutex(());
@@ -613,32 +614,45 @@ impl H {
             .prefix("b0-l2-")
             .tempdir_in(base_dir())
             .unwrap();
+        // The trusted tools are copies in the test directory: only ext4, xfs,
+        // btrfs and tmpfs are eligible for trust, and a container's root
+        // filesystem (overlay) is not.
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let tool = |name: &str| {
+            let p = bin.join(name);
+            fs::copy(which(name), &p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
         let h = Self {
             rt,
             maps,
             opts,
+            sh: tool("sh"),
+            sleep: tool("sleep"),
+            truebin: tool("true"),
             dir,
             decision,
-            sh: which("sh"),
-            sleep: which("sleep"),
-            truebin: which("true"),
             children: Vec::new(),
             scope,
             _serial: serial,
         };
-        let optional = ["bash", "cat"].into_iter().filter_map(which_opt);
-        for p in [h.sh.clone(), h.sleep.clone(), h.truebin.clone()]
-            .into_iter()
-            .chain(optional)
-        {
-            let bits = if p == h.sh || p.ends_with("bash") {
+        for p in [h.sh.clone(), h.sleep.clone(), h.truebin.clone()] {
+            let bits = if p == h.sh {
                 taint::ID_SHELL | taint::ID_INTERP
             } else {
                 0
             };
             h.trust(&p, bits);
         }
-        h.trust(&std::env::current_exe().unwrap(), 0);
+        let exe = std::env::current_exe().unwrap();
+        h.trust(&exe, 0);
+        assert!(
+            h.kernel_trusted(&h.sleep) && h.kernel_trusted(&exe),
+            "the test directory (PRXSD_TEST_DIR) and the test binary (CARGO_TARGET_DIR) must be on a \
+             trust-eligible filesystem: ext4, xfs, btrfs or tmpfs, not overlay"
+        );
         h
     }
 
@@ -2302,28 +2316,105 @@ fn exec_while_writer_open_untrusted() {
 #[test]
 #[ignore = "root only: BPF; run in the rootful container"]
 fn write_gen_table_full_raises_floor_t2() {
-    // G1: when the write-generation table is full the floor rises, and every
-    // entry recorded below it reads untrusted (fails closed).
+    // G1, last resort: when a trusted object needs a write-generation entry and
+    // the table is full, the floor rises and every entry recorded below it reads
+    // untrusted (fails closed). Only trusted or reserved objects take entries
+    // (audit round 2, R2-M1), so this needs a full trusted set.
     let mut h = H::with(|o| o.wgen_capacity = Some(16));
     let x = h.copy_exe(&h.sleep.clone(), "wgen-floor");
     let key = h.trust(&x, 0);
-    let recorded = h.maps.trusted(&key).unwrap().unwrap().wgen;
+    let recorded = h.maps.trusted(&key).unwrap().expect("trusted").wgen;
     assert!(h.kernel_trusted(&x));
+    // Fill the table with reservations of trusted objects until it refuses.
+    let mut refused = false;
     for i in 0..64 {
-        drop(
-            fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(h.path(&format!("fill-{i}")))
-                .unwrap(),
-        );
+        let f = h.path(&format!("t-{i}"));
+        fs::write(&f, b"x").unwrap();
+        let file = fs::File::open(&f).unwrap();
+        if h.maps.trust_file(&file, TrustClass::Learned, 0, 0).is_err() {
+            refused = true;
+            break;
+        }
     }
+    assert!(
+        refused,
+        "a full table refuses new reservations: the object is not trusted"
+    );
+    assert_eq!(
+        h.maps.wgen_state().unwrap().floor,
+        0,
+        "reservations never raise the floor"
+    );
+    // A trusted entry without a reservation (as loaded from persistent trust):
+    // its first write needs an entry the full table cannot give.
+    let y = h.path("persisted");
+    fs::write(&y, b"y").unwrap();
+    let ykey = h.maps.object_key(&fs::File::open(&y).unwrap()).unwrap().unwrap();
+    let md = fs::metadata(&y).unwrap();
+    h.maps
+        .insert_trusted(
+            &ykey,
+            &taint::TrustedVal {
+                ctime_ns: md.ctime() * 1_000_000_000 + md.ctime_nsec(),
+                size: md.size(),
+                id_bits: 0,
+                uid: 0,
+                class: TrustClass::Learned,
+                wgen: 0,
+            },
+        )
+        .unwrap();
+    drop(fs::OpenOptions::new().write(true).open(&y).unwrap());
     let st = h.maps.wgen_state().unwrap();
     assert!(st.floor > recorded, "the floor rose above the entry ({st:?})");
     assert!(!h.kernel_trusted(&x), "an entry below the floor reads untrusted");
     let pid = h.spawn(Command::new(&x).arg("30"));
     h.wait_governed(pid);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn untrusted_write_load_leaves_trust_intact() {
+    // Audit round 2, R2-M1: a build, a clone or a package install writes many
+    // untrusted files; none of them takes a write-generation entry, so even a
+    // tiny table never fills, the floor stays at 0 and trust stays intact.
+    let mut h = H::with(|o| o.wgen_capacity = Some(32));
+    let x = h.copy_exe(&h.sleep.clone(), "wgen-load");
+    h.trust(&x, 0);
+    let before = h.maps.wgen_state().unwrap();
+    let dir = h.path("load");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..5000 {
+        let p = dir.join(format!("f{i}"));
+        fs::write(&p, b"build output").unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&p)
+            .unwrap()
+            .write_all(b"!")
+            .unwrap();
+        fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(1).unwrap();
+    }
+    let after = h.maps.wgen_state().unwrap();
+    assert_eq!(after.floor, 0, "the floor never rose");
+    assert_eq!(after.counter, before.counter, "no generation moved for untrusted files");
+    assert!(h.kernel_trusted(&x), "trust is intact");
+    let pid = h.spawn(Command::new(&x).arg("30"));
+    h.assert_not_governed(pid);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn write_racing_reservation_is_caught() {
+    // R2-M1: the indexer reserves the entry before hashing, so a write between
+    // the reservation and the insert moves it although the object was untrusted.
+    let h = H::new();
+    let p = h.copy_exe(&h.sleep.clone(), "wgen-race");
+    let key = h.maps.object_key(&fs::File::open(&p).unwrap()).unwrap().unwrap();
+    assert!(h.maps.trusted(&key).unwrap().is_none(), "untrusted so far");
+    let reserved = h.maps.write_gen(&key).unwrap();
+    drop(fs::OpenOptions::new().write(true).open(&p).unwrap()); // the racing writer
+    assert_ne!(h.maps.write_gen_of(&key).unwrap(), reserved, "the reserved entry moved");
 }
 
 fn mount_fs(src: &str, target: &Path, fstype: &str, data: Option<&str>) -> std::io::Result<()> {
@@ -2631,13 +2722,14 @@ fn lost_gov_written_record_refuses_t1_stops_t2() {
     assert_eq!(state(pid), Some('T'), "tier 2 stopped the writer");
     let e = h.entry(pid).expect("entry");
     assert_ne!(e.flags & PT_SD_STOPPED, 0);
+    assert_ne!(e.flags & PT_STOP_GOVLOST, 0, "stopped for this reason (G-R2-3)");
     assert!(h.maps.counter(taint::CNT_GOV_LOST).unwrap() > 0);
     // The service drains the ring and gov_lost, records the object, resumes the writer.
     let (_svc, rx) = h.events();
     let ev = wait_event(&rx, |ev| ev.kind == EventKind::GovWritten && ev.aux == GOV_RECOVERED);
     assert_eq!(ev.tgid, pid);
     assert_eq!(helper.expect("DONE"), "", "the writer was resumed and finished");
-    assert_eq!(h.entry(pid).unwrap().flags & PT_SD_STOPPED, 0);
+    assert_eq!(h.entry(pid).unwrap().flags & (PT_SD_STOPPED | PT_STOP_GOVLOST), 0);
 }
 
 #[test]
@@ -2667,4 +2759,225 @@ fn governed_write_open_of_trusted_object_refused_t1() {
         "the refused open kept the entry"
     );
     assert!(h.kernel_trusted(&target), "and the object stays trusted");
+}
+
+// ── Fix round 3: audit round 2 (R2-M1, R2-M2, G-R2-1, G-R2-3) ───────────────
+
+fn proc_state(pid: u32) -> Option<char> {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(')').and_then(|(_, r)| r.trim_start().chars().next()))
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn lost_write_drain_resumes_only_its_own_stops() {
+    // G-R2-3: a process another stopper (B0-L2S absent mode) also stopped stays
+    // stopped when the lost-write drain releases its own reason.
+    const OTHER: u32 = 1 << 29;
+    let mut h = H::new();
+    let shared = h.spawn(Command::new(h.sleep.clone()).arg("30"));
+    let own = h.spawn(Command::new(h.sleep.clone()).arg("30"));
+    for (pid, bits) in [
+        (shared, PT_SD_STOPPED | PT_STOP_GOVLOST | OTHER),
+        (own, PT_SD_STOPPED | PT_STOP_GOVLOST),
+    ] {
+        // SAFETY: stopping a child of this test.
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
+        h.maps.or_flags(pid, None, bits).unwrap();
+    }
+    let (_svc, _rx) = h.events();
+    let deadline = Instant::now() + WAIT;
+    while proc_state(own) == Some('T') && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_ne!(proc_state(own), Some('T'), "its own stop was released");
+    assert_eq!(h.entry(own).unwrap().flags & (PT_SD_STOPPED | PT_STOP_GOVLOST), 0);
+    std::thread::sleep(Duration::from_millis(2500)); // two more sweeps
+    let f = h.entry(shared).unwrap().flags;
+    assert_eq!(f & PT_STOP_GOVLOST, 0, "its own reason is gone");
+    assert_eq!(
+        f & (PT_SD_STOPPED | OTHER),
+        PT_SD_STOPPED | OTHER,
+        "the other stop is kept"
+    );
+    assert_eq!(proc_state(shared), Some('T'), "and the process stays stopped");
+    // The plain flag-clearing control never releases a stop.
+    h.maps.clear_flags(shared, None, PT_SD_STOPPED | OTHER).unwrap();
+    assert_eq!(h.entry(shared).unwrap().flags & PT_SD_STOPPED, PT_SD_STOPPED);
+    assert!(h.maps.unstop(shared, None, OTHER).unwrap(), "the last reason resumes");
+    // SAFETY: resuming a child of this test.
+    unsafe { libc::kill(shared as i32, libc::SIGCONT) };
+}
+
+/// A loop device over a partitioned 32 MiB image whose first partition holds
+/// ext4 (what a desktop "Disk Image Mounter" sets up with partition scanning).
+struct LoopPart {
+    part: PathBuf,
+    made_node: bool,
+    // Dropped after the node is removed: detaches the loop device.
+    _lo: LoopFs,
+}
+
+impl LoopPart {
+    fn new(image: &Path, uid: u32, losetup: &Path, mkfs: &Path, sfdisk: &Path) -> Self {
+        let f = fs::File::create(image).unwrap();
+        f.set_len(32 << 20).unwrap();
+        drop(f);
+        let mut p = Command::new(sfdisk)
+            .arg("-q")
+            .arg(image)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        p.stdin.take().unwrap().write_all(b"start=2048, type=83\n").unwrap();
+        assert!(p.wait().unwrap().success(), "sfdisk");
+        let out = Command::new(losetup)
+            .args(["-f", "--show", "-P"])
+            .arg(image)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "losetup -P: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dev = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let name = Path::new(&dev).file_name().unwrap().to_string_lossy().into_owned();
+        let lo = LoopFs {
+            dev,
+            losetup: losetup.to_path_buf(),
+        };
+        let sys = PathBuf::from(format!("/sys/block/{name}/{name}p1/dev"));
+        let deadline = Instant::now() + WAIT;
+        while !sys.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mm = fs::read_to_string(&sys).expect("partition scanned");
+        let (ma, mi) = mm.trim().split_once(':').unwrap();
+        let part = PathBuf::from(format!("/dev/{name}p1"));
+        // A container's /dev does not follow new partitions: make the node.
+        let made_node = !part.exists();
+        if made_node {
+            let c = CString::new(part.as_os_str().as_encoded_bytes()).unwrap();
+            let rdev = libc::makedev(ma.parse().unwrap(), mi.parse().unwrap());
+            // SAFETY: a valid path, a block-device mode and a device number read from sysfs.
+            assert_eq!(unsafe { libc::mknod(c.as_ptr(), libc::S_IFBLK | 0o600, rdev) }, 0);
+        }
+        let ok = Command::new(mkfs).args(["-q", "-F"]).arg(&part).status().unwrap();
+        assert!(ok.success(), "mkfs.ext4 on the partition");
+        let c = CString::new(image.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid path and plain ids.
+        assert_eq!(unsafe { libc::chown(c.as_ptr(), uid, uid) }, 0);
+        fs::set_permissions(image, fs::Permissions::from_mode(0o600)).unwrap();
+        Self {
+            part,
+            made_node,
+            _lo: lo,
+        }
+    }
+}
+
+impl Drop for LoopPart {
+    fn drop(&mut self) {
+        if self.made_node {
+            let _ = fs::remove_file(&self.part);
+        }
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF, loop devices and mount; run in the rootful lane"]
+fn loop_partition_of_user_image_not_trusted() {
+    // R2-M2: loop0p1 has no loop/ directory of its own; the whole loop device
+    // and its user-owned backing file are part of its stack.
+    let Some((losetup, mkfs)) = loop_tools() else { return };
+    let Some(sfdisk) = which_opt("sfdisk") else {
+        assert!(
+            !std::env::var("PRXSD_TEST_REQUIRE_LOOP").is_ok_and(|v| v == "1"),
+            "sfdisk is required on this lane"
+        );
+        eprintln!("skipped: sfdisk missing");
+        return;
+    };
+    let h = H::new();
+    for (uid, untrusted) in [(1000, true), (0, false)] {
+        let lp = LoopPart::new(&h.path(&format!("part-{uid}.img")), uid, &losetup, &mkfs, &sfdisk);
+        let mnt = h.path(&format!("loop-part-{uid}"));
+        mount_fs(lp.part.to_str().unwrap(), &mnt, "ext4", None).unwrap();
+        h.maps.refresh_fs_table().unwrap();
+        let entry = h.maps.fs_entry(kdev_of(&mnt)).unwrap().expect("keyed");
+        assert_eq!(
+            entry.flags & FS_NOTRUST != 0,
+            untrusted,
+            "partition of an image owned by uid {uid}: {entry:?}"
+        );
+        let f = mnt.join("x");
+        fs::copy(&h.sleep, &f).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        h.trust(&f, 0);
+        assert_eq!(h.kernel_trusted(&f), !untrusted);
+        umount(&mnt);
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF, loop devices and mount; run in the rootful lane"]
+fn backing_file_made_user_owned_after_mount_becomes_notrust() {
+    // Round 2 should-fix: classification is evaluated again at every refresh;
+    // FS_NOTRUST is added when the stack becomes forgeable and never removed.
+    let Some((losetup, mkfs)) = loop_tools() else { return };
+    let h = H::new();
+    let image = h.path("later.img");
+    let lo = LoopFs::new(&image, 0, &losetup, &mkfs);
+    let mnt = h.path("loop-later");
+    mount_fs(&lo.dev, &mnt, "ext4", None).unwrap();
+    h.maps.refresh_fs_table().unwrap();
+    let kdev = kdev_of(&mnt);
+    assert_eq!(h.maps.fs_entry(kdev).unwrap().unwrap().flags & FS_NOTRUST, 0, "control");
+    let c = CString::new(image.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid path and plain ids.
+    assert_eq!(unsafe { libc::chown(c.as_ptr(), 1000, 1000) }, 0);
+    h.maps.refresh_fs_table().unwrap();
+    assert_ne!(
+        h.maps.fs_entry(kdev).unwrap().unwrap().flags & FS_NOTRUST,
+        0,
+        "now FS_NOTRUST"
+    );
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::chown(c.as_ptr(), 0, 0) }, 0);
+    h.maps.refresh_fs_table().unwrap();
+    assert_ne!(
+        h.maps.fs_entry(kdev).unwrap().unwrap().flags & FS_NOTRUST,
+        0,
+        "and it stays"
+    );
+    umount(&mnt);
+}
+
+#[test]
+#[ignore = "root only: BPF and mount; run in the rootful container"]
+fn vanished_device_deleted_from_filesystem_table() {
+    // Round 2 should-fix: an entry whose device is gone from mountinfo is
+    // deleted and retired at the next refresh, even when the kernel program
+    // did not see the teardown (the first load window, D10).
+    let h = H::new();
+    let kdev = taint::kernel_dev(4095, 0xf_fff0); // no such mounted device
+    let fs_no = h.maps.cfg().unwrap().fs_next + 1000;
+    h.maps
+        .put_fs_entry(
+            kdev,
+            &taint::FsEntry {
+                fs: fs_no,
+                flags: 0,
+                magic: 0,
+            },
+        )
+        .unwrap();
+    assert!(h.maps.fs_entry(kdev).unwrap().is_some());
+    h.maps.refresh_fs_table().unwrap();
+    assert_eq!(h.maps.fs_entry(kdev).unwrap(), None, "deleted");
+    let (retired, _) = h.maps.purge_retired().unwrap();
+    assert!(retired.contains(&fs_no), "retired: {retired:?}");
 }
