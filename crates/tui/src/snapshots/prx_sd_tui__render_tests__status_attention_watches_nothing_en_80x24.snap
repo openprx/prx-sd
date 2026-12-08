@@ -22,6 +22,6 @@ expression: shown
 │ Threats per day: ▁▃▁█▂▁▅  0 2 0 5 1 0 3                                      │
 │                                                                              │
 │ Recent threats                                                               │
+│   2026-12-03 09:30  MALICIOUS  Trojan.GenericKD  /home/user…/invoice.pdf.exe │
 └────────────────────────────────────────────────────────────────────────────▼─┘
- 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   j/k Scroll   ? Help     
- q Quit
+ r Refresh   j/k Scroll   ? Help   q Quit

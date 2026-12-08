@@ -6,7 +6,7 @@ expression: "render_text(&app, 60, 16)"
   1 Status  2 Scan ▶3 Quar.  4 Prot.  5 Sigs.  6…  7…  8…   
 ┌ Quarantine ──────────────────────────────────────────────┐
 │  ┌ Restore with another owner? ───────────────────────┐  │
-│ 3│ Directory: /var/www/index.php                      │  │
+│ 3│ Directory: /var/www                                │  │
 │ F│ The restored file would belong to uid 33.          │  │
 │  │ Recorded owner: not recorded                       │  │
 │  │ Recorded mode: not recorded                        │  │

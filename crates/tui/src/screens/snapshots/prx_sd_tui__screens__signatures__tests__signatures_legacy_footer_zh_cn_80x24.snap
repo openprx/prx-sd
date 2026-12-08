@@ -1,6 +1,6 @@
 ---
 source: crates/tui/src/screens/signatures.rs
-expression: shown.clone()
+expression: shown.as_str()
 ---
  PRX-SD 9.9.9  /home/user/.prx-sd                       普通用户   服务：未运行 
   1 状态  2 扫描  3 隔离区  4 防护 ▶5 特征库  6 网络  7 设置  8 日志            
@@ -22,6 +22,6 @@ expression: shown.clone()
 │                                                                              │
 │                                                                              │
 │                                                                              │
+│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 切换页面   : 命令   [ ] 上一个/下一个                                      
- c u（已设置更新服务器；请使用命令行）   ? 帮助   q 退出
+ c u 检查、更新（已设置更新服务器；请使用命令行）   ? 帮助   q 退出

@@ -8,9 +8,8 @@ expression: "render_text(&failed, 80, 24)"
 │                                                                              │
 │ Error: Corrupt data                                                          │
 │        Configuration file: expected value at line 1 column 1                 │
-│                                                                              │
-│                                                                              │
-│                                                                              │
+│        Fix or move /home/user/.prx-sd/config.json; the TUI does not          │
+│        overwrite it.                                                         │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -23,6 +22,7 @@ expression: "render_text(&failed, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter s X (settings not loaded)     
- Esc Discard (no changes)   Esc Dismiss   ? Help   q Quit                       
- Error: Corrupt data: Configuration file: expected value at line 1 column 1
+ 1-8 Screens   Enter s X Edit, Save, Remove key (settings not loaded)           
+ Esc Dismiss   ? Help   q Quit                                                  
+ Error: Corrupt data: Configuration file: expected value at line 1 column 1:    
+        Fix or move /home/u…/config.json; the TUI does not overwrite it.

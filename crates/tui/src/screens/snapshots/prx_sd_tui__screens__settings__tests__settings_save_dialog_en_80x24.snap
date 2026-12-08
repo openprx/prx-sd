@@ -16,9 +16,9 @@ expression: "render_text(&key, 80, 24)"
 │   Arch│ VirusTotal API key: changed                                  │       │
 │   Excl│                                                              │       │
 │   Upda│ The changes are written to the configuration file; its other │s, em… │
-│ ▶ Viru│ entries stay.                                                │ chan… │
+│ ▶ Viru│ entries stay.                                                │       │
 │       │                                                              │       │
-│       │                    ▶[ Cancel ]   [ Save ]                    │       │
+│ never │                    ▶[ Cancel ]   [ Save ]                    │       │
 │       │                                                              │       │
 │       │ y confirm · n or Esc cancel · Tab moves                      │       │
 │       └──────────────────────────────────────────────────────────────┘       │

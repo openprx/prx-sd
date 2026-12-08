@@ -15,6 +15,7 @@ expression: "render_text(&filtered, 80, 24)"
 │                                                                              │
 │                                                                              │
 │                                                                              │
+│                                                                              │
 │ Details                                                                      │
 │   ID: 4e5f6a7b-0000-4000-8000-000000000002                                   │
 │   SHA-256: 1234567890123456789012345678901234567890123456789012345678901234  │
@@ -23,5 +24,4 @@ expression: "render_text(&filtered, 80, 24)"
 │   Quarantined: 2026-12-03 09:30                                              │
 │   Size: 2.0 KiB                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   r Restore   d Delete   D Delete all 
- / Filter   ? Help   q Quit
+ r Restore   d Delete   D Delete all   / Filter   ? Help   q Quit

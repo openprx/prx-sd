@@ -21,8 +21,8 @@ expression: shown
 │                                                                              │
 │                                                                              │
 │                                                                              │
+│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   Esc Dismiss   ? Help    
- q Quit                                                                         
+ r Refresh   Esc Dismiss   ? Help   q Quit                                      
  Warning: tui.json is a symbolic link, which is not followed; it was ignored:   
           /srv/prx-sd/tenants/customer-0042/data12/tui.json

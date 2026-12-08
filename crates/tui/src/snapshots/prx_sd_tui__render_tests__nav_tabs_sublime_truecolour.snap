@@ -11,7 +11,7 @@ expression: tabs
 03 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
 04 |│ Reading the quarantine…                                                      │|
-   0-1:border 1-2:surface 2-25:progress 25-79:surface 79-80:border
+   0-1:border 1-2:surface 2-25:text_muted 25-79:surface 79-80:border
 05 |│                                                                              │|
    0-1:border 1-79:surface 79-80:border
 06 |│                                                                              │|
@@ -28,8 +28,8 @@ expression: tabs
    0-1:border 1-79:surface 79-80:border
 12 |└──────────────────────────────────────────────────────────────────────────────┘|
    0-80:border
-13 | 1-8 Screens   : Commands   [ ] Prev/next   r d (no entry selected)             |
-   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-16:key_hint/raised 16-17:surface_raised 17-25:text_muted/raised 25-28:surface_raised 28-31:key_hint/raised 31-32:surface_raised 32-41:text_muted/raised 41-44:surface_raised 44-47:border/raised 47-48:surface_raised 48-67:border/raised 67-80:surface_raised
+13 | 1-8 Screens   : Commands   r d Restore, Delete (no entry selected)             |
+   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-16:key_hint/raised 16-17:surface_raised 17-25:text_muted/raised 25-28:surface_raised 28-31:border/raised 31-32:surface_raised 32-47:border/raised 47-48:surface_raised 48-67:border/raised 67-80:surface_raised
 14 | D Delete all (quarantine empty)   / Filter   ? Help   q Quit                   |
    0-1:surface_raised 1-2:border/raised 2-3:surface_raised 3-13:border/raised 13-14:surface_raised 14-32:border/raised 32-35:surface_raised 35-36:key_hint/raised 36-37:surface_raised 37-43:text_muted/raised 43-46:surface_raised 46-47:key_hint/raised 47-48:surface_raised 48-52:text_muted/raised 52-55:surface_raised 55-56:key_hint/raised 56-57:surface_raised 57-61:text_muted/raised 61-80:surface_raised
 15 |                                                                                |

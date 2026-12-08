@@ -15,7 +15,7 @@ expression: "render_text(&settings_app(locale), w, h)"
                │   Archive depth        3                               0 to 16                                        │
                │   Excluded paths       /proc:*.iso                     entries separated by :                         │
                │   Update server URL    (none)                          https:// address, empty for none               │
-               │   VirusTotal API key   set                                                                            │
+               │   VirusTotal API key   set                             never shown; X removes it                      │
                │                                                                                                       │
                │ bytes, 1 KiB to 4 GiB                                                                                 │
                │                                                                                                       │
@@ -38,6 +38,6 @@ expression: "render_text(&settings_app(locale), w, h)"
                │                                                                                                       │
                │                                                                                                       │
                │                                                                                                       │
+               │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter Edit   s Esc (no changes)   X Remove key (select the API key row)     
- ? Help   q Quit
+ Enter Edit   s Esc Save, Discard (no changes)   X Remove key (select the API key row)   ? Help   q Quit

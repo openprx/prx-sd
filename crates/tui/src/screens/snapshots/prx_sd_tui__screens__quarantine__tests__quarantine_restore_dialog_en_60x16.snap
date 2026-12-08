@@ -8,11 +8,11 @@ expression: "render_text(&app, 60, 16)"
 │  ┌ Restore this file? ────────────────────────────────┐  │
 │ 3│ This writes a file detected as malicious back to   │  │
 │ F│ disk.                                              │  │
+│  │ Restore to: /home/user/Downloads/invoice.exe      ▼│  │
 │  │ Another target (leave empty for the recorded       │  │
-│  │ path):                                             │  │
-│ ▶│ Restore to: /home/user/Downloads/invoice.exe      ▼│e │
+│ ▶│ path):                                             │e │
 │  │ > _                                                │h │
 │  │             ▶[ Cancel ]   [ Restore ]              │  │
-│  │ Up/Down j/k scroll the text (more is hidden)       │  │
+│  │ Up/Down scroll the text (more is hidden)           │  │
 │  └────────────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────┘

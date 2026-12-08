@@ -22,6 +22,6 @@ expression: "render_text(&legacy, 80, 24)"
 │                                                                              │
 │                                                                              │
 │                                                                              │
+│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   c u (update server set; use the CLI)
- ? Help   q Quit
+ c u Check, Update (update server set; use the CLI)   ? Help   q Quit
