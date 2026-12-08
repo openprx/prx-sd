@@ -60,3 +60,10 @@ path = "fuzz_targets/container.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "keras_tf"
+path = "fuzz_targets/keras_tf.rs"
+test = false
+doc = false
+bench = false

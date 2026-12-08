@@ -188,6 +188,7 @@ pub enum FormatFacts {
     Npy(NpyFacts),
     Onnx(OnnxFacts),
     Tf(TfFacts),
+    Keras(KerasFacts),
     Template(TemplateFacts),
     Repo(RepoFacts),
     None,
@@ -377,6 +378,51 @@ pub struct OnnxFacts {
 pub struct TfFacts {
     pub ops: Vec<(String, u64)>,
     pub assets: Vec<(String, Option<MagicKind>)>,
+}
+
+/// What a Keras model file declares (`.h5` attributes, a `.keras` config, or
+/// the metadata of `keras_metadata.pb`); names and flags only.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KerasFacts {
+    pub keras_version: Option<String>,
+    pub backend: Option<String>,
+    pub layers: Vec<KerasLayer>,
+    /// Distinct `module` values of the config.
+    pub modules: Vec<String>,
+    pub h5_links: Vec<H5Link>,
+}
+
+/// An object of the config that names a class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KerasLayer {
+    pub class_name: String,
+    pub module: Option<String>,
+    /// A Lambda layer or a serialized lambda.
+    pub lambda: bool,
+}
+
+/// What a link of an HDF5 file points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum H5LinkKind {
+    /// An external link: another file.
+    External,
+    /// A soft link: a path inside the file.
+    Soft,
+    /// A virtual dataset: data from other files.
+    Virtual,
+    /// A dataset whose raw data is in an external file (old external storage).
+    ExternalStorage,
+}
+
+/// A link of an HDF5 file that is not a hard link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H5Link {
+    pub kind: H5LinkKind,
+    /// Path of the link in the file.
+    pub path: String,
+    /// `file:object` for an external link, the path of a soft link, empty otherwise.
+    pub target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

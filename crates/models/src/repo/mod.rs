@@ -34,7 +34,7 @@ mod pycode;
 mod weights;
 mod yaml;
 
-pub(crate) use weights::magic_label;
+pub(crate) use weights::{head_magic, magic_label};
 
 #[cfg(test)]
 mod tests;
