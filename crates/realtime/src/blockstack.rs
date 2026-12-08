@@ -32,7 +32,13 @@ pub const MAX_STACK: usize = 64;
 /// runs through one of them counts as removable, whatever its `removable`
 /// attribute says (most USB disks, Thunderbolt enclosures and SD readers
 /// report `removable=0`).
-const HOTPLUG_PREFIXES: [&str; 6] = ["usb", "ieee1394", "firewire", "thunderbolt", "mmc", "memstick"];
+/// MMC is handled by card type (round 4): see [`mmc_removable`].
+const HOTPLUG_PREFIXES: [&str; 5] = ["usb", "ieee1394", "firewire", "thunderbolt", "memstick"];
+
+/// Device names of network-backed block devices (round 4): nbd, Ceph rbd and
+/// ATA over Ethernet (sysfs `etherd!e<shelf>.<slot>`). Their content can
+/// change without any local write-open, like a network filesystem.
+const NETWORK_DEV_PREFIXES: [&str; 3] = ["nbd", "rbd", "etherd"];
 
 /// A device node as the inspector found it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +73,8 @@ pub struct StackDevice {
     pub removable: bool,
     /// The device node; `None` when it could not be inspected.
     pub node: Option<NodeFacts>,
+    /// Network-backed: nbd, rbd, AoE, an iSCSI session or NVMe over fabrics.
+    pub network: bool,
 }
 
 /// The inspected stack.
@@ -100,8 +108,8 @@ pub const fn writable_by_non_root(f: &FileFacts, disk_gid: Option<u32>) -> bool 
 /// Whether the stack's metadata can be forged offline (`FS_NOTRUST`): it
 /// was not fully inspected, or any device in it is a loop device whose
 /// backing file is not root-owned or is writable by a non-root user, is
-/// removable or hot-pluggable, or has a node that is missing, carries an
-/// ACL, or is writable by a non-root user.
+/// removable or hot-pluggable, is network-backed, or has a node that is
+/// missing, carries an ACL, or is writable by a non-root user.
 pub fn forgeable(stack: &BlockStack, disk_gid: Option<u32>) -> bool {
     if !stack.complete || stack.devices.is_empty() {
         return true;
@@ -116,7 +124,7 @@ pub fn forgeable(stack: &BlockStack, disk_gid: Option<u32>) -> bool {
             None => true,
             Some(n) => n.acl || writable_by_non_root(&n.facts, disk_gid),
         };
-        loop_risk || d.removable || node_risk
+        loop_risk || d.removable || d.network || node_risk
     })
 }
 
@@ -139,15 +147,63 @@ fn hotplug_component(c: &str) -> bool {
             .is_some_and(|rest| rest.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
 }
 
+/// `mmc<host>:<rca>`, the sysfs directory of an MMC or SD card.
+fn mmc_card_component(c: &str) -> bool {
+    c.strip_prefix("mmc")
+        .and_then(|r| r.split_once(':'))
+        .is_some_and(|(host, rca)| {
+            !host.is_empty()
+                && host.chars().all(|ch| ch.is_ascii_digit())
+                && !rca.is_empty()
+                && rca.chars().all(|ch| ch.is_ascii_hexdigit())
+        })
+}
+
+/// A device on the MMC bus is removable unless its card reports type `MMC`
+/// (soldered eMMC). An SD or SDIO card, a card whose sysfs `type` cannot be
+/// read, or no card directory at all counts as removable (round 4).
+fn mmc_removable(rel: &Path, devices_root: &Path) -> bool {
+    let mut card = devices_root.to_path_buf();
+    for c in rel.components() {
+        card.push(c);
+        if mmc_card_component(&c.as_os_str().to_string_lossy()) {
+            return read_trimmed(&card.join("type")).is_none_or(|t| t != "MMC");
+        }
+    }
+    true
+}
+
+/// Network-backed: an nbd, rbd or AoE device, a device below an iSCSI
+/// session (`session<n>`), or NVMe over fabrics (round 4).
+fn network_backed(name: &str, rel: &Path) -> bool {
+    let digit_after = |c: &str, p: &str| {
+        c.strip_prefix(p)
+            .is_some_and(|r| r.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+    };
+    NETWORK_DEV_PREFIXES.iter().any(|p| name.starts_with(p))
+        || rel.components().any(|c| {
+            let c = c.as_os_str().to_string_lossy();
+            digit_after(&c, "session") || c == "nvme-fabrics"
+        })
+}
+
 /// Removable or hot-pluggable: a hot-plug bus in the path below
-/// `<sys>/devices`, or the device or any ancestor with a `removable`
-/// attribute of `1` (block) or `removable` (device core, for example an
-/// external-facing PCIe port behind Thunderbolt).
+/// `<sys>/devices`, an MMC device that is not soldered eMMC, or the device
+/// or any ancestor with a `removable` attribute of `1` (block) or
+/// `removable` (device core, for example an external-facing PCIe port
+/// behind Thunderbolt).
 fn removable(dev: &Path, devices_root: &Path) -> bool {
     let rel = dev.strip_prefix(devices_root).unwrap_or(dev);
     if rel
         .components()
         .any(|c| hotplug_component(&c.as_os_str().to_string_lossy()))
+    {
+        return true;
+    }
+    if rel
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with("mmc"))
+        && mmc_removable(rel, devices_root)
     {
         return true;
     }
@@ -223,8 +279,10 @@ pub fn inspect(sys: &Path, major: u32, minor: u32, insp: &dyn Inspector) -> Bloc
         if node.is_none() {
             stack.complete = false;
         }
+        let rel = dir.strip_prefix(&devices_root).unwrap_or(&dir);
         stack.devices.push(StackDevice {
             removable: removable(&dir, &devices_root),
+            network: network_backed(&name, rel),
             name,
             loop_backing,
             node,
@@ -426,7 +484,31 @@ mod tests {
         let sys = Sys::new();
         let sd = sys.dev("platform/fe320000.mmc/mmc_host/mmc1/mmc1:0001/block/mmcblk1", 179, 0);
         sys.attr(&sd, "removable", "0");
+        sys.attr(
+            &sys.root().join("devices/platform/fe320000.mmc/mmc_host/mmc1/mmc1:0001"),
+            "type",
+            "SD",
+        );
         assert!(sys.classify(179, 0, &Fake::default()), "SD card behind an mmc host");
+
+        let emmc = sys.dev("platform/fe330000.mmc/mmc_host/mmc0/mmc0:0001/block/mmcblk0", 179, 32);
+        sys.attr(&emmc, "removable", "0");
+        sys.attr(
+            &sys.root().join("devices/platform/fe330000.mmc/mmc_host/mmc0/mmc0:0001"),
+            "type",
+            "MMC",
+        );
+        assert!(!sys.classify(179, 32, &Fake::default()), "control: soldered eMMC");
+        sys.partition(
+            "platform/fe330000.mmc/mmc_host/mmc0/mmc0:0001/block/mmcblk0/mmcblk0p2",
+            179,
+            34,
+        );
+        assert!(!sys.classify(179, 34, &Fake::default()), "control: an eMMC partition");
+
+        let unknown = sys.dev("platform/fe340000.mmc/mmc_host/mmc2/mmc2:aaaa/block/mmcblk2", 179, 64);
+        sys.attr(&unknown, "removable", "0");
+        assert!(sys.classify(179, 64, &Fake::default()), "card type cannot be read");
 
         let fixed = sys.dev("pci0000:00/0000:00:1d.0/0000:3c:00.0/nvme/nvme0/nvme0n1", 259, 9);
         sys.attr(&fixed, "removable", "0");
@@ -456,6 +538,32 @@ mod tests {
         );
         sys.attr(&fw, "removable", "0");
         assert!(sys.classify(65, 144, &Fake::default()), "FireWire");
+    }
+
+    #[test]
+    fn network_block_devices_are_forgeable() {
+        let sys = Sys::new();
+        sys.dev("virtual/block/nbd0", 43, 0);
+        assert!(sys.classify(43, 0, &Fake::default()), "nbd");
+        sys.dev("virtual/block/rbd0", 252, 0);
+        assert!(sys.classify(252, 0, &Fake::default()), "Ceph rbd");
+        sys.dev("virtual/block/etherd!e0.1", 152, 16);
+        assert!(sys.classify(152, 16, &Fake::default()), "ATA over Ethernet");
+        let iscsi = sys.dev("platform/host7/session3/target7:0:0/7:0:0:1/block/sdq", 65, 0);
+        sys.attr(&iscsi, "removable", "0");
+        assert!(sys.classify(65, 0, &Fake::default()), "iSCSI session");
+        sys.dev("virtual/nvme-fabrics/ctl/nvme4/nvme4n1", 259, 40);
+        assert!(sys.classify(259, 40, &Fake::default()), "NVMe over fabrics");
+        // LVM on top of an nbd device.
+        let nbd1 = sys.dev("virtual/block/nbd1", 43, 32);
+        let lv = sys.dev("virtual/block/dm-9", 253, 9);
+        sys.slave(&lv, &nbd1);
+        assert!(sys.classify(253, 9, &Fake::default()), "LVM over nbd");
+        assert!(!network_backed(
+            "sda",
+            Path::new("pci0000:00/ata1/host0/target0:0:0/0:0:0:0/block/sda")
+        ));
+        assert!(!network_backed("sessionless", Path::new("virtual/block/sessionless")));
     }
 
     #[test]

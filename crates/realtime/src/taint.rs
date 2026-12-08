@@ -436,6 +436,29 @@ impl TrustedVal {
     }
 }
 
+/// What the indexer read before hashing an object (TR-7, G1; audit round 3,
+/// R3-M1): its kernel key, the write generation it reserved, and the ctime
+/// and size of the descriptor it hashes. The trusted entry is inserted with
+/// exactly these values, never with values read after the hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteSnapshot {
+    /// The object's kernel key.
+    pub key: ObjKey,
+    /// The reserved write generation.
+    pub wgen: u64,
+    /// `st_ctime` in nanoseconds.
+    pub ctime_ns: i64,
+    /// `st_size`.
+    pub size: u64,
+}
+
+impl WriteSnapshot {
+    /// Whether a later fstat still shows the snapshot's identity.
+    pub const fn identity_matches(&self, ctime_ns: i64, size: u64) -> bool {
+        self.ctime_ns == ctime_ns && self.size == size
+    }
+}
+
 /// `struct wgen_state`: the global write generation and the floor (TR-7, G1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WgenState {
@@ -1341,12 +1364,13 @@ pub fn parse_kernel_release(r: &str) -> Option<(u32, u32)> {
 }
 
 /// Filesystem types eligible for trust (audit round 2: an allowlist, not a
-/// denylist): the local disk filesystems the design names (ext4, xfs,
-/// btrfs; design 1.2) and tmpfs, whose content changes only through local
-/// writes the programs see. Every other type is `FS_NOTRUST`: overlay and
-/// other stacking filesystems (ecryptfs, aufs, shiftfs), FUSE, network and
-/// cluster filesystems, and any type not listed here.
-pub const TRUST_ELIGIBLE_FS: [&str; 4] = ["ext4", "xfs", "btrfs", "tmpfs"];
+/// denylist): the local disk filesystems (ext2, ext3, ext4, xfs, btrfs,
+/// f2fs; design 1.2 and the Lead decision of round 4) and tmpfs, whose
+/// content changes only through local writes the programs see. Every other
+/// type is `FS_NOTRUST`: overlay and other stacking filesystems (ecryptfs,
+/// aufs, shiftfs), FUSE, network and cluster filesystems, zfs (until its
+/// pool devices are walked), and any type not listed here.
+pub const TRUST_ELIGIBLE_FS: [&str; 7] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "tmpfs"];
 
 /// Whether nothing on a filesystem of this type may be trusted: every type
 /// outside [`TRUST_ELIGIBLE_FS`] (design 1.2, revision 6.1, audit M9 and
@@ -1358,7 +1382,7 @@ pub fn fs_type_notrust(fstype: &str) -> bool {
 /// Whether an eligible filesystem type sits on a block device, so its
 /// device stack must be inspected for offline forgery (G3).
 pub fn fs_type_block_backed(fstype: &str) -> bool {
-    matches!(fstype, "ext4" | "xfs" | "btrfs")
+    matches!(fstype, "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "f2fs")
 }
 
 /// Owner and mode of a file.
@@ -1966,14 +1990,24 @@ mod tests {
             "shiftfs",
             "vfat",
             "squashfs",
+            "zfs",
             "something-new",
         ] {
             assert!(fs_type_notrust(t), "{t}");
         }
-        for t in ["ext4", "xfs", "btrfs", "tmpfs"] {
+        for t in TRUST_ELIGIBLE_FS {
             assert!(!fs_type_notrust(t), "{t}");
+            // Every eligible type but tmpfs has a device stack to inspect.
+            assert_eq!(fs_type_block_backed(t), t != "tmpfs", "{t}");
         }
-        assert!(fs_type_block_backed("ext4") && !fs_type_block_backed("tmpfs"));
+        let snap = WriteSnapshot {
+            key: ObjKey::default(),
+            wgen: 3,
+            ctime_ns: 10,
+            size: 20,
+        };
+        assert!(snap.identity_matches(10, 20));
+        assert!(!snap.identity_matches(11, 20) && !snap.identity_matches(10, 21));
     }
 
     #[test]

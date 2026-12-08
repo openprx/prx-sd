@@ -681,10 +681,13 @@ impl H {
             .trusted
     }
 
+    /// Trusts a file the way the indexer does: snapshot (reservation, ctime,
+    /// size) before the hash, then the insert with the snapshot's values.
     fn trust(&self, path: &Path, bits: u32) -> ObjKey {
         let f = fs::File::open(path).unwrap();
+        let snap = self.maps.write_snapshot(&f).unwrap();
         self.maps
-            .trust_file(&f, TrustClass::PackageVerified, bits, TRUST_ANY_UID)
+            .trust_file(&f, &snap, TrustClass::PackageVerified, bits, TRUST_ANY_UID)
             .unwrap()
     }
 
@@ -2331,10 +2334,11 @@ fn write_gen_table_full_raises_floor_t2() {
         let f = h.path(&format!("t-{i}"));
         fs::write(&f, b"x").unwrap();
         let file = fs::File::open(&f).unwrap();
-        if h.maps.trust_file(&file, TrustClass::Learned, 0, 0).is_err() {
+        let Ok(snap) = h.maps.write_snapshot(&file) else {
             refused = true;
             break;
-        }
+        };
+        h.maps.trust_file(&file, &snap, TrustClass::Learned, 0, 0).unwrap();
     }
     assert!(
         refused,
@@ -2410,11 +2414,90 @@ fn write_racing_reservation_is_caught() {
     // the reservation and the insert moves it although the object was untrusted.
     let h = H::new();
     let p = h.copy_exe(&h.sleep.clone(), "wgen-race");
-    let key = h.maps.object_key(&fs::File::open(&p).unwrap()).unwrap().unwrap();
-    assert!(h.maps.trusted(&key).unwrap().is_none(), "untrusted so far");
-    let reserved = h.maps.write_gen(&key).unwrap();
+    let f = fs::File::open(&p).unwrap();
+    let snap = h.maps.write_snapshot(&f).unwrap();
+    assert!(h.maps.trusted(&snap.key).unwrap().is_none(), "untrusted so far");
     drop(fs::OpenOptions::new().write(true).open(&p).unwrap()); // the racing writer
-    assert_ne!(h.maps.write_gen_of(&key).unwrap(), reserved, "the reserved entry moved");
+    assert_ne!(
+        h.maps.write_gen_of(&snap.key).unwrap(),
+        snap.wgen,
+        "the reserved entry moved"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn write_after_hash_before_insert_never_trusted() {
+    // Audit round 3, R3-M1: the snapshot is taken before the hash; a write that
+    // lands after the hash and before the insert must not be recorded as trusted,
+    // whether it rewrites bytes in place (same size; the ctime may not move
+    // within one timestamp tick, the generation does) or changes the size.
+    let h = H::new();
+    for (name, rewrite) in [("same-size", false), ("grown", true)] {
+        let p = h.copy_exe(&h.sleep.clone(), &format!("r3-{name}"));
+        let f = fs::File::open(&p).unwrap();
+        let snap = h.maps.write_snapshot(&f).unwrap();
+        let mut hashed = Vec::new();
+        (&f).read_to_end(&mut hashed).unwrap(); // the hash reads the content
+        {
+            let mut w = fs::OpenOptions::new().write(true).open(&p).unwrap();
+            if rewrite {
+                w.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+                w.set_len(64).unwrap();
+            } else {
+                w.write_all(&hashed[..16]).unwrap(); // same bytes, same size
+            }
+        }
+        let err = h
+            .maps
+            .trust_file(&f, &snap, TrustClass::Learned, 0, TRUST_ANY_UID)
+            .expect_err("a write after the hash refuses the insert");
+        assert!(format!("{err:#}").contains("not trusted"), "{err:#}");
+        assert!(h.maps.trusted(&snap.key).unwrap().is_none(), "{name}: no entry left");
+        assert!(!h.kernel_trusted(&p), "{name}: untrusted");
+    }
+    // A writer still open at the insert refuses it too.
+    let p = h.copy_exe(&h.sleep.clone(), "r3-open-writer");
+    let f = fs::File::open(&p).unwrap();
+    let snap = h.maps.write_snapshot(&f).unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(&p).unwrap();
+    // The open moved the generation as well; either check refuses.
+    assert!(
+        h.maps
+            .trust_file(&f, &snap, TrustClass::Learned, 0, TRUST_ANY_UID)
+            .is_err()
+    );
+    assert!(h.maps.trusted(&snap.key).unwrap().is_none());
+    drop(writer);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn unused_reservation_released() {
+    // Round 3 should-fix: the indexer deletes the reservation of an object it
+    // hashed but did not trust; a trusted object's entry is never deleted.
+    let h = H::new();
+    let p = h.copy_exe(&h.sleep.clone(), "r3-unused");
+    let f = fs::File::open(&p).unwrap();
+    let snap = h.maps.write_snapshot(&f).unwrap();
+    drop(fs::OpenOptions::new().write(true).open(&p).unwrap());
+    assert_ne!(
+        h.maps.write_gen_of(&snap.key).unwrap(),
+        0,
+        "the reservation exists and moved"
+    );
+    assert!(h.maps.release_reservation(&snap).unwrap());
+    assert_eq!(h.maps.write_gen_of(&snap.key).unwrap(), 0, "deleted");
+    assert!(!h.maps.release_reservation(&snap).unwrap(), "nothing left to delete");
+    let t = h.copy_exe(&h.sleep.clone(), "r3-trusted");
+    h.trust(&t, 0);
+    let tf = fs::File::open(&t).unwrap();
+    let tsnap = h.maps.write_snapshot(&tf).unwrap();
+    assert!(
+        !h.maps.release_reservation(&tsnap).unwrap(),
+        "a trusted object keeps its entry"
+    );
+    assert!(h.kernel_trusted(&t));
 }
 
 fn mount_fs(src: &str, target: &Path, fstype: &str, data: Option<&str>) -> std::io::Result<()> {

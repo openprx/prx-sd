@@ -296,7 +296,7 @@ use crate::cgroup::{Member, TreePlacer};
 use crate::taint::{
     self, CNT_MAX, CalibRec, CtlReq, FileFacts, FsEntry, GovLostKey, GovLostVal, MountRec, ObjKey, OpenIntentKey,
     ProcTrust, ProcTrustFb, Refusal, TaintCfg, TaintEvent, Tier, TierDecision, TreeState, TrustClass, TrustRec,
-    TrustedVal, WgenState,
+    TrustedVal, WgenState, WriteSnapshot,
 };
 use libbpf_rs::{MapFlags, MapHandle};
 use parking_lot::Mutex;
@@ -459,6 +459,11 @@ fn disk_gid() -> Option<u32> {
         let _pw = f.next()?;
         f.next()?.parse().ok()
     })
+}
+
+/// `st_ctime` in nanoseconds, as `struct trusted_val.ctime_ns` holds it.
+fn ctime_ns_of(md: &std::fs::Metadata) -> i64 {
+    md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec())
 }
 
 /// Reads loop backing files and device nodes for the block-stack walk.
@@ -949,10 +954,10 @@ impl TaintMaps {
 
     /// Inserts a trusted identity as given: the L1/L2 interface
     /// (`trusted_inode` keyed by object key with identity bits, design 1.1,
-    /// 1.2). The caller follows the TR-7 insertion protocol: `value.wgen` is
-    /// [`Self::write_gen`] read before hashing, and after this insert the
-    /// generation is read again and the entry removed if it moved
-    /// ([`Self::trust_file`] does all of it).
+    /// 1.2). The caller follows the TR-7 insertion protocol: `value` carries
+    /// the generation, ctime and size read before hashing, and after this
+    /// insert they are checked again and the entry removed if anything moved
+    /// ([`Self::write_snapshot`] and [`Self::trust_file`] do all of it).
     pub fn insert_trusted(&self, key: &ObjKey, value: &TrustedVal) -> Result<()> {
         self.inner
             .trusted_inode
@@ -1036,7 +1041,9 @@ impl TaintMaps {
 
     /// The write generation of an open file for the B0-L1 insertion protocol
     /// (`WriteGenSource::generation`, revision 6.1 G1): [`Self::write_gen`]
-    /// of its kernel key; `None` when its filesystem has no key.
+    /// of its kernel key, which reserves the entry; `None` when its
+    /// filesystem has no key. An indexer that inserts into the kernel map
+    /// takes a [`Self::write_snapshot`] instead and passes it on.
     pub fn write_gen_for_file(&self, file: &std::fs::File) -> Result<Option<u64>> {
         match self.object_key(file)? {
             Some(key) => self.write_gen(&key).map(Some),
@@ -1059,34 +1066,96 @@ impl TaintMaps {
         Ok(rec.key.map(|k| (k.fs, k.subvol, rec.fs_flags, rec.uuid)))
     }
 
-    /// Trusts the open file's current identity (`ctime`, size, write
-    /// generation) with `class` and `id_bits` (the stub trust index of B0-L2
-    /// tests; B0-L1 fills the map from its index), following the TR-7
-    /// insertion protocol: read the generation, insert, read it again, and
-    /// remove the entry if a writer moved it in between.
-    pub fn trust_file(&self, file: &std::fs::File, class: TrustClass, id_bits: u32, uid: u32) -> Result<ObjKey> {
+    /// The pre-hash snapshot of an open file (TR-7, G1; audit round 3,
+    /// R3-M1): reserves its write-generation entry ([`Self::write_gen`]) and
+    /// reads its kernel key, ctime and size from the descriptor. The indexer
+    /// takes it before it hashes and passes it to [`Self::trust_file`].
+    /// When it then does not insert, it calls [`Self::release_reservation`].
+    pub fn write_snapshot(&self, file: &std::fs::File) -> Result<WriteSnapshot> {
         let key = self
             .object_key(file)?
             .ok_or_else(|| anyhow::anyhow!("filesystem not in fs_index"))?;
-        let before = self.write_gen(&key)?;
+        let wgen = self.write_gen(&key)?;
         let md = file.metadata().context("fstat")?;
-        let ctime_ns = md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec());
+        Ok(WriteSnapshot {
+            key,
+            wgen,
+            ctime_ns: ctime_ns_of(&md),
+            size: md.size(),
+        })
+    }
+
+    /// Inserts the trusted entry of a file hashed after `snap` was taken,
+    /// with the snapshot's generation, ctime and size, never values read
+    /// after the hash (TR-7, G1; audit round 3, R3-M1). After the insert the
+    /// entry is removed and the call fails when the generation moved, a
+    /// writer has the file open, a fresh fstat no longer matches the
+    /// snapshot, or the descriptor's key changed: the hashed content may not
+    /// be what is on disk.
+    pub fn trust_file(
+        &self,
+        file: &std::fs::File,
+        snap: &WriteSnapshot,
+        class: TrustClass,
+        id_bits: u32,
+        uid: u32,
+    ) -> Result<ObjKey> {
+        let key = snap.key;
         self.insert_trusted(
             &key,
             &TrustedVal {
-                ctime_ns,
-                size: md.size(),
+                ctime_ns: snap.ctime_ns,
+                size: snap.size,
                 id_bits,
                 uid,
                 class,
-                wgen: before,
+                wgen: snap.wgen,
             },
         )?;
-        if self.write_gen_of(&key)? != before {
-            self.remove_trusted(&key)?;
-            anyhow::bail!("{key} was written while it was being trusted");
+        let check = || -> Result<Option<&'static str>> {
+            if self.write_gen_of(&key)? != snap.wgen {
+                return Ok(Some("its write generation moved"));
+            }
+            if self.writers_open(file)? {
+                return Ok(Some("a writer has it open"));
+            }
+            let md = file.metadata().context("fstat")?;
+            if !snap.identity_matches(ctime_ns_of(&md), md.size()) {
+                return Ok(Some("its ctime or size changed"));
+            }
+            if self.object_key(file)? != Some(key) {
+                return Ok(Some("its key changed"));
+            }
+            Ok(None)
+        };
+        match check() {
+            Ok(None) => Ok(key),
+            Ok(Some(why)) => {
+                self.remove_trusted(&key)?;
+                anyhow::bail!("{key} not trusted: {why} since the snapshot")
+            }
+            Err(e) => {
+                self.remove_trusted(&key)?;
+                Err(e).context("trust check after insert")
+            }
         }
-        Ok(key)
+    }
+
+    /// Deletes the write-generation reservation of an object the indexer
+    /// hashed but did not trust (audit round 3), so unused reservations do
+    /// not consume the table's headroom. Nothing is deleted while the object
+    /// holds a trusted entry. The caller indexes one object at a time (no
+    /// second indexer may hold a reservation of the same object), as the
+    /// B0-L1 writer thread does. Returns whether an entry was deleted.
+    pub fn release_reservation(&self, snap: &WriteSnapshot) -> Result<bool> {
+        if self.trusted(&snap.key)?.is_some() {
+            return Ok(false);
+        }
+        match self.inner.wgen.delete(&snap.key.to_kernel_bytes()) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == libbpf_rs::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).context("wgen delete"),
+        }
     }
 
     /// Reconciles the filesystem table with the kernel and the mounts (design
