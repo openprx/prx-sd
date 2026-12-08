@@ -1,4 +1,6 @@
-//! Model identity: the `prx-fp/1` fingerprint, `prx-model-manifest/1`
+//! Model identity.
+//!
+//! The `prx-fp/1` fingerprint, `prx-model-manifest/1`
 //! reference manifests, their labelled signatures, the diff, and the PM-FP
 //! rules (plan P011 9.1, MF9; design MF0 4.5).
 //!

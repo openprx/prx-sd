@@ -1,4 +1,6 @@
-//! The protobuf wire reader shared by the ONNX and TensorFlow walkers: a
+//! The protobuf wire reader shared by the ONNX and TensorFlow walkers.
+//!
+//! A
 //! windowed positional reader with bounds-checked varints, length-delimited
 //! payloads and skips, and the memory ledger of what a walk keeps.
 //!

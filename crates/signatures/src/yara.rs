@@ -935,9 +935,11 @@ pub fn compiles_alone(src: &[u8]) -> bool {
 }
 
 impl YaraEngine {
-    /// Compile the built-in rules (set 1) and, unless the data directory is
-    /// not trusted, the rules under `roots.managed` and `roots.local`
-    /// (set 2), both with includes disabled (design 5.2-5.5).
+    /// Compile the built-in rules (set 1) and, if the data directory is trusted, the managed and
+    /// local rules (set 2).
+    ///
+    /// The rules under `roots.managed` and `roots.local` are compiled with includes disabled
+    /// (design 5.2-5.5).
     ///
     /// A missing root is not an error, and a file that fails is counted and
     /// skipped; the result is in [`YaraEngine::load_report`].

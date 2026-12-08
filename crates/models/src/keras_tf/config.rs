@@ -1,4 +1,6 @@
-//! Keras configuration analysis (PM-KTF-001 to 004): the `model_config` of an
+//! Keras configuration analysis (PM-KTF-001 to 004).
+//!
+//! The `model_config` of an
 //! `.h5` file, the `config.json` of a `.keras` archive, and the metadata JSON
 //! of `keras_metadata.pb` all have the same object shape, so one walk reads
 //! them.

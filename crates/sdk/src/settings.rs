@@ -535,7 +535,9 @@ fn save_blocking(data_dir: &Path, file: &Path, patch: SettingsPatch) -> Result<S
     Ok(settings_from(&doc, file, true))
 }
 
-/// The engine configuration for a scan: the effective settings over the data
+/// The engine configuration for a scan.
+///
+/// The effective settings over the data
 /// directory's own locations, and the YARA level overrides (`yara_levels`,
 /// invalid entries skipped with a warning). The `VirusTotal` key is
 /// deliberately left out: SDK scans do not use it, so it is not kept in the

@@ -1,4 +1,6 @@
-//! Screen 5, Signatures (plan 6.2 and 6.6): the engine version, the
+//! Screen 5, Signatures (plan 6.2 and 6.6).
+//!
+//! The engine version, the
 //! signature database (version, counts, last update), the local commit, the
 //! YARA rule files and what is wrong with them, and the update flow: check
 //! the public repository, show the remote commit against the local one,

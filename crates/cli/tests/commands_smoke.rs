@@ -1,6 +1,7 @@
-//! CLI smoke tests — verifies that every `sd` subcommand responds to
-//! `--help` with exit code 0.  These tests are intentionally minimal:
-//! they only exercise the argument-parsing layer, not any business logic.
+//! CLI smoke tests: every `sd` subcommand responds to `--help` with exit code 0.
+//!
+//! These tests are intentionally minimal: they only exercise the argument-parsing layer, not any
+//! business logic.
 //!
 //! Run with:
 //!   cargo test -p sd -- `commands_smoke`

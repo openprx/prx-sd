@@ -1,4 +1,6 @@
-//! A protobuf wire walker over `ModelProto` (design 5.2): it reads the fields
+//! A protobuf wire walker over `ModelProto` (design 5.2).
+//!
+//! It reads the fields
 //! the rules need, skips every other field and every bulk payload by its
 //! length, and never holds more than a window of the file.
 //!

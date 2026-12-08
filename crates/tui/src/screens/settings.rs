@@ -1,4 +1,6 @@
-//! Screen 7, Settings (plan 6.2 and 6.6): a form for the scan settings and
+//! Screen 7, Settings (plan 6.2 and 6.6).
+//!
+//! A form for the scan settings and
 //! `update_server_url`, with inline validation against the SDK's limits (the
 //! SDK's `InvalidInput` stays the backstop), the `VirusTotal` key shown only
 //! as "set" or "not set" and replaced through a masked input or cleared,

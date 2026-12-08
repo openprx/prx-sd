@@ -273,7 +273,9 @@ impl SignatureStatsRead {
 
 /// The statistics of the signature database of the data directory `trust`
 /// judged, read without creating or writing anything (P002 batch 1e design
-/// 6, contract A6): the same gate as [`open_signature_db`] (the trust
+/// 6, contract A6).
+///
+/// The same gate as [`open_signature_db`] (the trust
 /// decision, the re-check of the judged directory, then the entry check of
 /// design 16.4; a missing `signatures/` is not created), then
 /// [`prx_sd_signatures::read_stats_read_only`] instead of the read-write

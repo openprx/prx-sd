@@ -1,4 +1,6 @@
-//! Constant folding: the strings a template computes from its own constants,
+//! Constant folding.
+//!
+//! The strings a template computes from its own constants,
 //! as a command written backwards and turned around with `reverse`, or split
 //! into pieces joined with `~`, `+`, `join`, `replace` or `format`.
 //!

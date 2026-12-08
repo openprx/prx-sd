@@ -297,13 +297,13 @@ fn after_close_wait() {
     });
 }
 
-/// Open the read-write environment at `path`. While a read-only environment
-/// of [`read_stats_read_only`] is open, or closing, for the same directory
-/// in this process, wait for it to close and open again, as often as it
-/// takes within one overall deadline of [`READ_ONLY_CLOSE_WAIT`]: a status
-/// read that opens a new read-only environment in the window between the
-/// wait and the next open then delays the open instead of failing it (audit
-/// R2-F2).
+/// Open the read-write environment at `path`.
+///
+/// While a read-only environment of [`read_stats_read_only`] is open, or closing, for the same
+/// directory in this process, wait for it to close and open again, as often as it takes within one
+/// overall deadline of [`READ_ONLY_CLOSE_WAIT`]: a status read that opens a new read-only
+/// environment in the window between the wait and the next open then delays the open instead of
+/// failing it (audit R2-F2).
 ///
 /// The read-write environment itself stays in heed's registry, and open,
 /// for the life of the process (heed 0.20.5; nothing calls
@@ -400,9 +400,10 @@ impl SignatureDatabase {
         self.lookup_digests(&crate::hash::file_digests(data), size)
     }
 
-    /// Look up the three digests of a file of `size` bytes, SHA-256 first,
-    /// then SHA-1, then MD5, in one read transaction. In each table an entry
-    /// for any size is checked before an entry for exactly `size` bytes.
+    /// Look up the three digests of a file of `size` bytes in one read transaction.
+    ///
+    /// The order is SHA-256 first, then SHA-1, then MD5. In each table an entry for any size is
+    /// checked before an entry for exactly `size` bytes.
     ///
     /// Returns the signature name of the first match, or an error if the
     /// database cannot be read (preventing silent signature bypass).
@@ -584,7 +585,9 @@ impl SignatureDatabase {
         Ok(())
     }
 
-    /// Close the database now: take its environment out of heed's
+    /// Close the database now.
+    ///
+    /// Take its environment out of heed's
     /// process-wide registry and wait, at most [`READ_ONLY_CLOSE_WAIT`], for
     /// LMDB to close it. Dropping a `SignatureDatabase` closes nothing (heed
     /// 0.20.5 keeps a registered environment open for the life of the

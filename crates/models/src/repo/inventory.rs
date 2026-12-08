@@ -1,4 +1,6 @@
-//! Folder inventory (library path only, design 4.3): the entries of a real
+//! Folder inventory (library path only, design 4.3).
+//!
+//! The entries of a real
 //! directory, read through its descriptor, with the name and head judgements
 //! of [`super::weights`] applied to each.
 //!

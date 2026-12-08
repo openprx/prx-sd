@@ -560,9 +560,11 @@ struct EngineProbe {
     data_dir_trusted: bool,
 }
 
-/// The statistics of the signature database of the data directory `trust`
-/// judged, and the state a scan would see (contract A6, P002 batch 1e
-/// design 6). Nothing is created or written:
+/// The statistics of the signature database of the judged data directory, and the state a scan
+/// would see.
+///
+/// The directory is the one `trust` judged (contract A6, P002 batch 1e design 6). Nothing is
+/// created or written:
 ///
 /// - an untrusted data directory: nothing below it is touched;
 /// - an engine is cached (`cached`) and holds the open database: the
@@ -1120,9 +1122,9 @@ impl Sdk {
         crate::service_link::probe(&self.inner.service_link, self.inner.paths.data_dir.as_path()).await
     }
 
-    /// Engine version, signature database, rule files and the advisory YARA
-    /// counts, quarantine summary. Never creates the vault, never compiles
-    /// rules and never writes the YARA summary.
+    /// Engine version, signature database, rule files, advisory YARA counts and quarantine summary.
+    ///
+    /// Never creates the vault, never compiles rules and never writes the YARA summary.
     ///
     /// Opens nothing for writing and creates nothing (contract A6): the
     /// signature statistics come from the cached engine's database handle,

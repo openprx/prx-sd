@@ -247,9 +247,10 @@ pub const fn may_write_summary(data_dir_trusted: bool, data_dir_owner: u32, euid
     data_dir_trusted && data_dir_owner == euid
 }
 
-/// Write `summary` to `data_dir` when [`may_write_summary`] allows it,
-/// given `data_dir_trusted`, the caller's trust decision for the whole path
-/// (design 4.4). Returns whether it was written.
+/// Write `summary` to `data_dir` when [`may_write_summary`] allows it.
+///
+/// `data_dir_trusted` is the caller's trust decision for the whole path (design 4.4). Returns
+/// whether it was written.
 ///
 /// On Unix the directory is walked with descriptors (`fsat`), the summary is
 /// written to an exclusively created temporary file (mode `0600`) in it,

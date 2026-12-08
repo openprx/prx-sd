@@ -1,4 +1,6 @@
-//! `probe-egress` (design 3.3): TCP connection attempts that the VM's egress filter must drop, and at least one
+//! `probe-egress` (design 3.3).
+//!
+//! TCP connection attempts that the VM's egress filter must drop, and at least one
 //! that must succeed, so the filter is not simply blocking everything.
 //!
 //! A `--deny` target passes only when the attempt times out or the network is unreachable: a refusal means a

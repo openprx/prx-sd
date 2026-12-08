@@ -1,4 +1,6 @@
-//! A small Python token scanner and the code rules built on it: the
+//! A small Python token scanner and the code rules built on it.
+//!
+//! The
 //! primitives of repository code referenced by `auto_map` (PM-REPO-003) and
 //! the `TorchScript` code members of an archive (PM-REPO-009, PM-REPO-013).
 //!

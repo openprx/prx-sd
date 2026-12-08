@@ -221,10 +221,10 @@ impl DataDirTrust {
 pub const UNTRUSTED_READ_CAP: u64 = 4 * 1024 * 1024;
 
 impl DataDirTrust {
-    /// Open `name` in the judged directory for reading; `None` when it does
-    /// not exist. `name` is a file of the data directory or of one of its
-    /// subdirectories, with `/` between the components (for example
-    /// `adblock/blocked_log.jsonl`).
+    /// Open `name` in the judged directory for reading; `None` when it does not exist.
+    ///
+    /// `name` is a file of the data directory or of one of its subdirectories, with `/` between the
+    /// components (for example `adblock/blocked_log.jsonl`).
     ///
     /// A trusted directory is opened by path, as the scan commands read
     /// `config.json`. A directory that is not trusted can be changed by

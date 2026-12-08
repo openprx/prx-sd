@@ -14,9 +14,10 @@ use std::path::Path;
 #[cfg(unix)]
 const INSTALLED_TREES: [&str; 2] = ["yara", "ioc"];
 
-/// Strip the group and other write bits from every directory and regular
-/// file of the installed trees below `data_dir` (the judged, trusted data
-/// directory). Returns how many entries changed.
+/// Strip the group and other write bits from the installed trees below `data_dir`.
+///
+/// Every directory and regular file of the installed trees is changed; `data_dir` is the judged,
+/// trusted data directory. Returns how many entries changed.
 ///
 /// On Unix the trees are walked with directory descriptors: every entry is
 /// opened relative to its parent without following a link, its mode comes

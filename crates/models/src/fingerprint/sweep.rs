@@ -1,4 +1,6 @@
-//! One pass over the file: the plain SHA-256 of the whole file, the content
+//! One pass over the file.
+//!
+//! The plain SHA-256 of the whole file, the content
 //! tree of every tensor, and whether any byte outside the header and the
 //! tensors is non-zero (design MF0 4.5.1, 4.5.5).
 //!

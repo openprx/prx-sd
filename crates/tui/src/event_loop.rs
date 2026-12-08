@@ -117,9 +117,10 @@ pub enum SignalEvent {
     Continue,
 }
 
-/// Process signals of the TUI. `SIGTERM`, `SIGHUP` (SSH disconnect),
-/// `SIGINT` (sent by `kill`; the terminal sends none in raw mode) and
-/// `SIGQUIT` end it; `SIGTSTP` suspends it; `SIGCONT` redraws.
+/// Process signals of the TUI.
+///
+/// `SIGTERM`, `SIGHUP` (SSH disconnect), `SIGINT` (sent by `kill`; the terminal sends none in raw
+/// mode) and `SIGQUIT` end it; `SIGTSTP` suspends it; `SIGCONT` redraws.
 ///
 /// Once a signal is registered here its default action no longer happens.
 /// `SIGQUIT` therefore ends the TUI with exit code 131 after the terminal is
@@ -292,7 +293,9 @@ pub enum TerminalState {
 
 /// The per-tick decision whether the terminal is still the TUI's (batch 3b
 /// audit M3, R2-M1 and R3-F1). The kernel decides whether the process group
-/// is orphaned: in the background the TUI raises `SIGTTIN` on itself
+/// is orphaned.
+///
+/// In the background the TUI raises `SIGTTIN` on itself
 /// ([`Host::stop_for_terminal`]). A job-control shell that owns the group
 /// sees the job stop, and the raise returns only once the job is continued
 /// (`fg` or `bg`); in an orphaned group the kernel discards the stop and the
@@ -1088,7 +1091,9 @@ pub mod tests {
         }
     }
 
-    /// Batch 3b audit R3-F1 with real processes and real signals: the event
+    /// Batch 3b audit R3-F1 with real processes and real signals.
+    ///
+    /// The event
     /// loop runs in a helper process whose terminal is in the background,
     /// and raises `SIGTTIN` with the TUI's own function.
     /// - A job of a live group (its own group, whose leader's parent, this

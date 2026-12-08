@@ -135,7 +135,9 @@ impl From<&DetectionType> for DetectionKind {
     }
 }
 
-/// The identity of the file the engine read for a [`Finding`]: device,
+/// The identity of the file the engine read for a [`Finding`].
+///
+/// Device,
 /// inode, size and change time of the scanned descriptor, taken before and
 /// after the read (contract A15).
 ///
