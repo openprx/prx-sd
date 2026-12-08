@@ -19,6 +19,7 @@ prx-sd-safefs = { workspace = true }
 prx-sd-updater = { workspace = true }
 prx-sd-realtime = { workspace = true }
 prx-sd-sdk = { workspace = true }
+prx-sd-trust = { workspace = true }
 prx-sd-tui = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }

@@ -421,6 +421,38 @@ Entries written by earlier versions (AES-256-GCM, metadata format 1 or 2) still 
 
 ---
 
+## Trust Index
+
+### `sd trust <SUBCOMMAND>`
+
+The trust index records, for each program, a trust class and why it has it. Default protection governs programs whose class is `untrusted`; a program the index does not know is `untrusted`. The index lives in `<data-dir>/trust/`.
+
+```bash
+sd trust baseline [--json]
+sd trust explain <PATH> [--json]
+sd trust list [--class <CLASS>] [--limit <N>] [--json]
+sd trust revoke <PATH>
+```
+
+| Subcommand | Description |
+|------------|-------------|
+| `baseline` | Run the first-run baseline once: index the installed packages, verify the cached package archives, and learn the clean programs in application locations (see below). Refused when a baseline already finished, and before the protection service has calibrated its filesystem table (the service runs the baseline at install) |
+| `explain <PATH>` | Show the program's class, reason, origin, first-seen time, SHA-256, identity bits (`INTERP`, `SHELL`, ...) and the object sets its path is in |
+| `list` | List identities in the index: root sees every record; another user sees only its own grants. `--class` takes a class name (`package-verified` or `package_verified`), `--limit` defaults to 1 000 |
+| `revoke <PATH>` | Remove your grant and remembered prompt answers for the file's identity; root removes those of every user |
+
+Trust classes:
+
+| Class | Meaning |
+|-------|---------|
+| `package-verified` | Owned by an installed package from a signed repository (apt `InRelease`, rpm keyring, pacman `pgp` validation), matching the package database digest, root-owned and not writable by group or others. A package installed with `dpkg -i` of a local file, `pacman -U` of a local build, or by a governed package manager is not. apk packages are not package-verified in this version |
+| `learned` | Present and found clean by the scanner at the baseline, with a change time before the baseline started, in an application location (`/usr/local`, `/opt`, Flatpak and Snap paths, `~/.local/bin`, `~/bin`, `~/Applications`, `~/.pyenv`, `~/.nvm`, `~/.conda`, `~/miniconda3`, `~/anaconda3`, `~/.rbenv`, `~/.cargo/bin`, `~/go/bin`). Never under `~/Downloads`, temporary directories, mail or browser caches, and never a file carrying `user.xdg.origin.url` |
+| `signed-allowlist` | Listed in the signed allowlist of a verified `trust-data` set |
+| `user-allowed` | Allowed by a user, for that user's programs only (by root: for everyone) |
+| `untrusted` | Anything else, including a file whose content changed after it was verified (`modified`) and a file the baseline scan detected (`baseline_detected`) |
+
+A file written by a governed program never regains trust from its content, even when the bytes match the package again. Granting trust (`sd trust allow`) and reviewing prompts (`sd trust prompts`) come with the protection agent.
+
 ## Signature Database
 
 ### `sd update`

@@ -17,6 +17,7 @@ mod job;
 mod monitor;
 mod path;
 mod privilege;
+mod protection;
 mod quarantine;
 mod scan;
 mod service_link;
@@ -42,6 +43,7 @@ pub use job::{CancelToken, EVENT_CAPACITY, Job, JobId, JobKind};
 pub use monitor::{MonitorEvent, MonitorJob, MonitorRequest, MonitorSummary};
 pub use path::SdkPath;
 pub use privilege::{Capabilities, Privilege};
+pub use protection::{OriginView, TRUST_LIST_MAX, TrustClassView, TrustEntry, TrustExplanation, TrustFilter};
 /// Whether a scan used the signature database of the data directory
 /// (contract A33).
 pub use prx_sd_core::{HashDbOffReason, HashDbState};

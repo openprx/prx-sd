@@ -56,6 +56,44 @@ pub enum QuarantineAction {
     Migrate,
 }
 
+/// Subcommands of the trust index (default protection).
+#[derive(Subcommand)]
+pub enum TrustAction {
+    /// Run the first-run baseline: index installed packages and learn the
+    /// clean programs in application locations (runs once).
+    Baseline {
+        /// Print the baseline counts as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a program's trust class, reason, origin and object sets.
+    Explain {
+        /// The file to explain.
+        path: PathBuf,
+        /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List identities in the trust index (root sees all; others see their
+    /// own grants).
+    List {
+        /// Only this class (for example `learned`, `package-verified`).
+        #[arg(long, value_parser = commands::trust::parse_class)]
+        class: Option<prx_sd_sdk::TrustClassView>,
+        /// At most this many entries.
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove your grant and remembered answers for a program (root: all).
+    Revoke {
+        /// The file whose grants are removed.
+        path: PathBuf,
+    },
+}
+
 /// Subcommands for configuration management.
 #[derive(Subcommand)]
 pub enum ConfigAction {
@@ -273,6 +311,11 @@ enum Commands {
     Quarantine {
         #[command(subcommand)]
         action: QuarantineAction,
+    },
+    /// Inspect and manage the trust index of default protection.
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
     },
     /// Check for and apply signature database updates.
     Update {
@@ -584,6 +627,12 @@ async fn main() -> Result<()> {
             ebpf_policy,
         } => commands::realtime::run(paths, block, daemon, backend, ebpf_policy, &data_dir).await,
         Commands::Quarantine { action } => commands::quarantine::run(action, &data_dir),
+        Commands::Trust { action } => match action {
+            TrustAction::Baseline { json } => commands::trust::run_baseline(&data_dir, json).await,
+            TrustAction::Explain { path, json } => commands::trust::run_explain(&data_dir, &path, json).await,
+            TrustAction::List { class, limit, json } => commands::trust::run_list(&data_dir, class, limit, json).await,
+            TrustAction::Revoke { path } => commands::trust::run_revoke(&data_dir, &path).await,
+        },
         Commands::Update {
             check_only,
             force,

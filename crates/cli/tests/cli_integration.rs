@@ -2949,3 +2949,67 @@ fn out_of_range_timeout_uses_default() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("timeout_per_file_ms"));
 }
+
+// ---------------------------------------------------------------------------
+// sd trust (P000 B0-L1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trust_explain_without_index_reports_untrusted() {
+    let data = setup_data_dir();
+    let file = data.path().join("tool.sh");
+    fs::write(&file, "#!/bin/sh\necho hi\n").unwrap();
+    sd_cmd()
+        .args([
+            "--data-dir",
+            data.path().to_str().unwrap(),
+            "trust",
+            "explain",
+            "--json",
+        ])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"class\": \"untrusted\""))
+        .stdout(predicate::str::contains("\"index_missing\": true"));
+}
+
+#[test]
+fn trust_list_without_index_is_empty_json() {
+    let data = setup_data_dir();
+    sd_cmd()
+        .args(["--data-dir", data.path().to_str().unwrap(), "trust", "list", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("[]"));
+}
+
+#[test]
+fn trust_list_refuses_unknown_class() {
+    let data = setup_data_dir();
+    sd_cmd()
+        .args([
+            "--data-dir",
+            data.path().to_str().unwrap(),
+            "trust",
+            "list",
+            "--class",
+            "trusted",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown class"));
+}
+
+#[test]
+fn trust_revoke_without_index_removes_nothing() {
+    let data = setup_data_dir();
+    let file = data.path().join("tool.sh");
+    fs::write(&file, "x").unwrap();
+    sd_cmd()
+        .args(["--data-dir", data.path().to_str().unwrap(), "trust", "revoke"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("0 grant(s) removed"));
+}

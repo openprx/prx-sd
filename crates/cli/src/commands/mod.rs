@@ -23,6 +23,7 @@ pub mod scan_usb;
 pub mod schedule;
 pub mod self_update;
 pub mod status;
+pub mod trust;
 pub mod tui;
 pub mod update;
 pub mod update_staging;
