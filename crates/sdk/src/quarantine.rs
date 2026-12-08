@@ -263,7 +263,7 @@ fn probe(path: &Path, operation: Operation) -> Result<Option<fs::Metadata>, SdkE
 
 /// Open an existing vault without creating anything: `None` when the vault
 /// directory, its key or its metadata directory does not exist.
-pub(crate) fn open_existing(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
+pub fn open_existing(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
     let op = Operation::ReadQuarantine;
     let key = dir.join(".key");
     let meta = dir.join("meta");
@@ -506,7 +506,7 @@ pub fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOpti
 }
 
 /// A failed add: the error for the caller and the text its audit record
-/// carries.
+/// carries. Boxed in `add_report`'s result, as the error is large.
 struct AddFailure {
     error: SdkError,
     text: String,
@@ -519,7 +519,7 @@ fn failure_text(err: &anyhow::Error) -> String {
         .map_or_else(|| format!("quarantine failed: {err:#}"), ToString::to_string)
 }
 
-fn add_report(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -> Result<AddReport, AddFailure> {
+fn add_report(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -> Result<AddReport, Box<AddFailure>> {
     // Absolute against the current directory now, without resolving links,
     // so the stored original path never depends on a later process's current
     // directory. Every other check runs in the vault on descriptors (contract
@@ -540,20 +540,24 @@ fn add_report(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -
                 Some(path),
             ),
         };
-        AddFailure { error, text }
+        Box::new(AddFailure { error, text })
     })?;
-    let vault = Quarantine::new(dir.to_path_buf()).map_err(|e| AddFailure {
-        error: SdkError::engine(
-            "failed to open quarantine vault",
-            &e,
-            Operation::WriteQuarantine,
-            Some(dir),
-        ),
-        text: failure_text(&e),
+    let vault = Quarantine::new(dir.to_path_buf()).map_err(|e| {
+        Box::new(AddFailure {
+            error: SdkError::engine(
+                "failed to open quarantine vault",
+                &e,
+                Operation::WriteQuarantine,
+                Some(dir),
+            ),
+            text: failure_text(&e),
+        })
     })?;
-    vault.add(&absolute, threat_name, options).map_err(|e| AddFailure {
-        error: map_add_error(&e, &absolute, dir),
-        text: failure_text(&e),
+    vault.add(&absolute, threat_name, options).map_err(|e| {
+        Box::new(AddFailure {
+            error: map_add_error(&e, &absolute, dir),
+            text: failure_text(&e),
+        })
     })
 }
 
@@ -853,7 +857,7 @@ fn stats_of(vault: &Quarantine, dir: &Path, limits: ListLimits) -> Result<Quaran
 
 /// What a read-only look at the vault found, for the status calls
 /// (contract A10, P002 batch 1e design 6).
-pub(crate) struct VaultProbe {
+pub struct VaultProbe {
     /// The stats (`None` without a vault), or why they could not be read.
     pub(crate) stats: Result<Option<QuarantineStats>, SdkError>,
     /// The vault exists, but opening it failed
@@ -866,7 +870,7 @@ pub(crate) struct VaultProbe {
 
 /// Whether a vault counts as untrusted for the effective uid `euid`: only
 /// root is at risk from a vault another user can change (design 2.7).
-pub(crate) const fn vault_untrusted_for(euid: u32, trusted: bool) -> bool {
+pub const fn vault_untrusted_for(euid: u32, trusted: bool) -> bool {
     euid == 0 && !trusted
 }
 
@@ -883,7 +887,7 @@ const fn effective_uid() -> u32 {
 
 /// Look at the vault `dir` without creating anything: its stats, and
 /// whether it is unavailable or, for root, untrusted.
-pub(crate) fn probe_vault(dir: &Path, limits: ListLimits) -> VaultProbe {
+pub fn probe_vault(dir: &Path, limits: ListLimits) -> VaultProbe {
     let op = Operation::ReadQuarantine;
     let present = |path: &Path| probe(path, op).map(|m| m.is_some());
     let complete = match (present(dir), present(&dir.join(".key")), present(&dir.join("meta"))) {

@@ -558,6 +558,11 @@ impl Sdk {
     /// the lock and find the engine built once; a caller that gave up leaves
     /// a build that still completes, so no second build and no read-only
     /// open of the database can overlap it.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the cache guard is moved into the build task, which drops it after storing the engine; \
+                  the lint does not follow the closure capture"
+    )]
     pub(crate) async fn engine(&self) -> Result<ScanEngine, SdkError> {
         let mut cache = Arc::clone(&self.inner.cache).lock_owned().await;
         // Read the generation before the settings: a save that lands in

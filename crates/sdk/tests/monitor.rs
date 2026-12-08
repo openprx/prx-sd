@@ -36,6 +36,10 @@ fn fixture() -> (tempfile::TempDir, Sdk, PathBuf) {
     fs::create_dir_all(data_dir.join("yara")).unwrap();
     fs::create_dir_all(data_dir.join("signatures")).unwrap();
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture: seeds the database of a private temporary data directory"
+        )]
         let db = SignatureDatabase::open(&data_dir.join("signatures")).unwrap();
         db.import_hashes(&[(
             prx_sd_signatures::hash::sha256_hash(&eicar()),

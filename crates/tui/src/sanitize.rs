@@ -338,6 +338,20 @@ impl SafeText {
         &self.segments
     }
 
+    /// Whether the first run is plain text that starts with `c`; a visible
+    /// escape never counts. For layout decisions only: nothing is flattened.
+    pub(crate) fn starts_with_plain(&self, c: char) -> bool {
+        self.segments
+            .first()
+            .is_some_and(|s| !s.escape && s.text.starts_with(c))
+    }
+
+    /// Whether the last run is plain text that ends with `c`; a visible
+    /// escape never counts. For layout decisions only: nothing is flattened.
+    pub(crate) fn ends_with_plain(&self, c: char) -> bool {
+        self.segments.last().is_some_and(|s| !s.escape && s.text.ends_with(c))
+    }
+
     /// The text as drawn, escapes included.
     pub fn as_display_string(&self) -> String {
         self.segments.iter().map(|s| s.text.as_str()).collect()
@@ -748,6 +762,22 @@ pub mod tests {
             let (a, b) = (pair.first().unwrap(), pair.get(1).unwrap());
             assert!(a.0 <= a.1 && a.1 + 1 < b.0, "{a:X?} {b:X?}");
         }
+    }
+
+    /// The layout predicates look at plain text only: an escape at either
+    /// end never matches, even when its visible form would.
+    #[test]
+    fn plain_edge_predicates_ignore_escapes() {
+        let label = SafeText::new("\u{ff08}name\u{ff1a}");
+        assert!(label.starts_with_plain('\u{ff08}'));
+        assert!(label.ends_with_plain('\u{ff1a}'));
+        assert!(!label.starts_with_plain('n'));
+        assert!(!label.ends_with_plain('e'));
+        let escaped = SafeText::new("\u{1b}x\u{1b}");
+        assert!(!escaped.starts_with_plain('\\'));
+        assert!(!escaped.ends_with_plain('b'));
+        assert!(!SafeText::default().starts_with_plain('a'));
+        assert!(!SafeText::default().ends_with_plain('a'));
     }
 
     /// At most 16 combining marks per grapheme cluster are kept; the rest is

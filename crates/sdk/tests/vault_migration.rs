@@ -175,11 +175,11 @@ async fn migration_job_is_busy_while_running_and_cancels_between_entries() {
     let result = tokio::time::timeout(Duration::from_secs(5), job.wait()).await.unwrap();
     assert!(matches!(result, Err(SdkError::Cancelled)), "{result:?}");
     // One entry migrated, the other untouched; both restore.
-    let e3: Vec<_> = [NOTES_ID, EICAR_ID]
+    let e3 = [NOTES_ID, EICAR_ID]
         .iter()
         .filter(|text| vault.join(format!("{text}.e3")).exists())
-        .collect();
-    assert_eq!(e3.len(), 1);
+        .count();
+    assert_eq!(e3, 1);
     assert_eq!(sdk.quarantine_stats().await.unwrap().legacy_entries, 1);
 
     // The slot is free again; a new run finishes the other entry.

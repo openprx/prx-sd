@@ -766,13 +766,14 @@ impl Monitor {
                     }
                     scanner = Some(ready.scan);
                 }
-                next = raw.recv(), if intake => match next {
-                    Some(raw) => self.on_raw(raw).await,
-                    None => {
+                next = raw.recv(), if intake => {
+                    if let Some(raw) = next {
+                        self.on_raw(raw).await;
+                    } else {
                         self.warn("the file watcher stopped".to_string()).await;
                         stopping = true;
                     }
-                },
+                }
                 else => break,
             }
         }

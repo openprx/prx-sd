@@ -818,7 +818,12 @@ async fn alert_history_returns_newest_up_to_limit() {
     );
     let all = sdk.alert_history(q(100)).await.unwrap();
     assert_eq!(all.len(), 16);
-    assert!(all.windows(2).all(|w| w[0].timestamp >= w[1].timestamp));
+    assert!(
+        all.iter()
+            .zip(all.iter().skip(1))
+            .all(|(newer, older)| newer.timestamp >= older.timestamp),
+        "alert history is not ordered newest first"
+    );
 }
 
 /// Contract A7: a line over 64 KiB is skipped and the records around it

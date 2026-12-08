@@ -64,6 +64,10 @@ impl Setup {
         for dir in ["signatures", "yara", "quarantine"] {
             fs::create_dir_all(data.join(dir)).unwrap();
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture: creates an empty database in a private temporary data directory"
+        )]
         let _db = prx_sd_signatures::SignatureDatabase::open(&data.join("signatures")).unwrap();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../signatures-db/yara");
         for rel in ["test/eicar.yar", "pua/potentially_unwanted.yar"] {

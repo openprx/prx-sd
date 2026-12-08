@@ -1265,9 +1265,9 @@ mod tests {
         assert_eq!(serde_json::from_str::<AlertAction>(old).unwrap().other_links, None);
     }
 
-    fn refusal_of(result: Result<ServiceState, SdkError>) -> Option<Refusal> {
+    fn refusal_of(result: &Result<ServiceState, SdkError>) -> Option<Refusal> {
         match result {
-            Err(SdkError::Refused { reason, .. }) => Some(reason),
+            Err(SdkError::Refused { reason, .. }) => Some(*reason),
             _ => None,
         }
     }
@@ -1288,10 +1288,10 @@ mod tests {
         fs::write(&target, b"123").unwrap();
         let link = dir.join("link.pid");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_eq!(refusal_of(read_service_state(&link)), Some(Refusal::Symlink));
+        assert_eq!(refusal_of(&read_service_state(&link)), Some(Refusal::Symlink));
         fs::create_dir(dir.join("dir.pid")).unwrap();
         assert_eq!(
-            refusal_of(read_service_state(&dir.join("dir.pid"))),
+            refusal_of(&read_service_state(&dir.join("dir.pid"))),
             Some(Refusal::NotARegularFile)
         );
         let big = dir.join("big.pid");
@@ -1323,7 +1323,7 @@ mod tests {
             drop(file);
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(refusal_of(read_service_state(&fifo)), Some(Refusal::NotARegularFile));
+        assert_eq!(refusal_of(&read_service_state(&fifo)), Some(Refusal::NotARegularFile));
         assert!(
             rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
             "the read end of the FIFO was opened"
