@@ -79,7 +79,7 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Sylvode LLC <info@sylvode.org>
 Depends: libelf1t64 | libelf1, zlib1g
-Homepage: https://github.com/prx-sd/prx-sd
+Homepage: https://github.com/openprx/prx-sd
 Description: Open-source Rust antivirus engine
  PRX-SD is a fast, modular antivirus engine written in Rust. Features:
  hash-based signature matching (LMDB), YARA-X rule scanning, heuristic
