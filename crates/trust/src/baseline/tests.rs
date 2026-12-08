@@ -261,19 +261,27 @@ fn decoy_swap_during_scan_is_not_learned() {
 /// hash and the re-read after the insert leaves the file unlearned.
 #[test]
 fn baseline_insert_racing_a_write_is_not_learned() {
+    use std::sync::atomic::{AtomicU64, Ordering};
     #[derive(Debug)]
-    struct Moving(std::sync::atomic::AtomicU64);
+    struct Moving(AtomicU64, AtomicU64);
     impl crate::writegen::WriteGenSource for Moving {
         fn generation(&self, _f: &File, _o: crate::ObjKey) -> std::io::Result<Option<u64>> {
-            Ok(Some(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
+            Ok(Some(self.0.fetch_add(1, Ordering::SeqCst)))
+        }
+
+        fn release_unused(&self, _f: &File, _o: crate::ObjKey) {
+            self.1.fetch_add(1, Ordering::SeqCst);
         }
     }
     let fx = Fixture::new();
     fx.file("usr/local/bin/good", b"#!/bin/sh\necho good\n");
     let started = start_after_files();
     let mut o = opts(&fx, &[], started);
-    o.write_gen = std::sync::Arc::new(Moving(std::sync::atomic::AtomicU64::new(1)));
+    let source = std::sync::Arc::new(Moving(AtomicU64::new(1), AtomicU64::new(0)));
+    o.write_gen = source.clone();
     let rec = run_with(&fx, &o, no_origin);
     assert_eq!(rec.learned, 0);
     assert_eq!(class(&fx, "usr/local/bin/good").class, TrustClass::Untrusted);
+    // The taken-back insert gave its write-generation reservation back.
+    assert_eq!(source.1.load(Ordering::SeqCst), 1);
 }

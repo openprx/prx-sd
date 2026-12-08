@@ -25,6 +25,18 @@ pub trait WriteGenSource: Send + Sync + std::fmt::Debug {
     fn writers_open(&self, _file: &File, _obj: ObjKey) -> std::io::Result<bool> {
         Ok(false)
     }
+
+    /// Releases the reservation a successful [`WriteGenSource::generation`]
+    /// read may have made, for an object that does not end up trusted
+    /// (B0-L2 round 4: the kernel deletes it only while the object holds
+    /// no trusted entry). Called on every path that read a generation and
+    /// then leaves the object untrusted: the baseline skip, a `readmit`
+    /// refusal, the take-back of `insert_by_generation` and of the package
+    /// indexer's re-check, a file the indexer does not verify, and an
+    /// archive refused after its generation was read. Best effort: a
+    /// reservation left behind (also on a store error) only fills the
+    /// kernel's table, which fails closed by raising its floor.
+    fn release_unused(&self, file: &File, obj: ObjKey);
 }
 
 /// No kernel generations (tests, and processes without the service).
@@ -35,6 +47,10 @@ impl WriteGenSource for NoWriteGen {
     fn generation(&self, _file: &File, _obj: ObjKey) -> std::io::Result<Option<u64>> {
         Ok(None)
     }
+
+    /// A source without generations makes no reservations, so there is
+    /// nothing to release.
+    fn release_unused(&self, _file: &File, _obj: ObjKey) {}
 }
 
 /// The default source: [`NoWriteGen`].

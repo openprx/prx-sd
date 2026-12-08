@@ -803,10 +803,20 @@ pub fn index_packages(
             let writers =
                 crate::writegen::writers_open_or_unknown(&*opts.write_gen, &f.file, f.id.obj) || gen_read.is_none();
             let gen_before = gen_read.flatten();
-            let Ok(found) = inspect(&f.file) else { continue };
-            let Ok(after) = table.identity(&f.file) else { continue };
-            if after != f.id {
+            // A successful read may have reserved a kernel entry; every
+            // file that is not inserted trusted gives it back.
+            let release = |file: &File| {
+                if gen_read.is_some() {
+                    opts.write_gen.release_unused(file, f.id.obj);
+                }
+            };
+            let Ok(found) = inspect(&f.file) else {
+                release(&f.file);
+                continue;
+            };
+            if table.identity(&f.file).ok() != Some(f.id) {
                 // Changed while it was read: nothing is recorded for it.
+                release(&f.file);
                 continue;
             }
             counts.files += 1;
@@ -836,6 +846,8 @@ pub fn index_packages(
             }
             if verified {
                 inserted.push((f.file, f.id, p.clone(), gen_before));
+            } else {
+                release(&f.file);
             }
             provs.push((f.id, p));
             pkgs.push((
@@ -953,6 +965,7 @@ fn recheck_generations(
         if !crate::writegen::still_holds(source, &file, id.obj, gen_before) {
             lost += 1;
             crate::index::untrust_moved(store, id, p)?;
+            source.release_unused(&file, id.obj);
         }
     }
     Ok(lost)
@@ -1058,10 +1071,15 @@ pub fn verify_archive(
     let digests = crate::index::hash_file(file)?;
     let after = table.identity(file)?;
     if before != after {
-        return Ok(Err(ArchiveRefusal::IdentityChanged));
+        return Ok(Err(refuse_after_read(
+            write_gen,
+            file,
+            before,
+            ArchiveRefusal::IdentityChanged,
+        )));
     }
     let Some((name, version, arch)) = apt.by_sha.get(&digests.sha256) else {
-        return Ok(Err(ArchiveRefusal::NoMatch));
+        return Ok(Err(refuse_after_read(write_gen, file, before, ArchiveRefusal::NoMatch)));
     };
     let verified_by = apt
         .packages
@@ -1113,10 +1131,23 @@ pub(crate) fn archive_precheck(
     Ok(Ok((before, gen_before)))
 }
 
+/// Refuses an archive after [`archive_precheck`] read its generation: the
+/// reservation that read may have made is released first.
+pub(crate) fn refuse_after_read(
+    write_gen: &dyn WriteGenSource,
+    file: &File,
+    before: IdentityKey,
+    refusal: ArchiveRefusal,
+) -> ArchiveRefusal {
+    write_gen.release_unused(file, before.obj);
+    refusal
+}
+
 /// Inserts a verified archive by the write-generation protocol (TR-7, G1,
 /// B0-L1 audit R2-S6): the record goes in, the generation is read again,
 /// and when it moved (or a writer has the archive open, or the read fails)
-/// the record is removed and the archive refused.
+/// the record is removed, the reservation released and the archive
+/// refused.
 pub(crate) fn insert_archive(
     store: &TrustStore,
     write_gen: &dyn WriteGenSource,
@@ -1130,7 +1161,12 @@ pub(crate) fn insert_archive(
         return Ok(Ok(rec));
     }
     store.remove_pkgfile(id.obj)?;
-    Ok(Err(ArchiveRefusal::IdentityChanged))
+    Ok(Err(refuse_after_read(
+        write_gen,
+        file,
+        id,
+        ArchiveRefusal::IdentityChanged,
+    )))
 }
 
 #[cfg(all(test, unix))]

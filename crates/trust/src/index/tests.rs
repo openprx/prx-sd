@@ -311,6 +311,7 @@ fn signed_allowlist_follows_the_active_set() {
 struct ScriptedGen {
     gens: parking_lot::Mutex<Vec<u64>>,
     writers: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicU64,
 }
 
 impl ScriptedGen {
@@ -318,7 +319,12 @@ impl ScriptedGen {
         std::sync::Arc::new(Self {
             gens: parking_lot::Mutex::new(gens.to_vec()),
             writers: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    fn released(&self) -> u64 {
+        self.released.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -331,6 +337,10 @@ impl WriteGenSource for ScriptedGen {
 
     fn writers_open(&self, _file: &File, _obj: ObjKey) -> std::io::Result<bool> {
         Ok(self.writers.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn release_unused(&self, _file: &File, _obj: ObjKey) {
+        self.released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -383,6 +393,8 @@ impl WriteGenSource for FullTable {
     fn generation(&self, _file: &File, _obj: ObjKey) -> std::io::Result<Option<u64>> {
         Err(std::io::Error::other("generation table full"))
     }
+
+    fn release_unused(&self, _file: &File, _obj: ObjKey) {}
 }
 
 #[test]
@@ -679,4 +691,78 @@ fn readmission_retires_older_identities_of_the_object() {
     assert_eq!(r, Readmission::Readmitted(TrustClass::PackageVerified));
     let c = idx.classify(&old, 0).unwrap();
     assert_eq!((c.class, c.reason), (TrustClass::Untrusted, TrustReason::Modified));
+}
+
+/// B0-L2 round 4: a write-generation read may reserve a kernel entry, and
+/// every path that read a generation and leaves the object untrusted gives
+/// it back; an object that ends up trusted keeps it.
+#[test]
+fn unused_reservations_released() {
+    use std::sync::Arc;
+    let readmit = |fx: &Fixture, source: &Arc<ScriptedGen>| {
+        let idx = TrustIndex::new(&fx.store, ActiveAllowlist::default())
+            .with_package_owner(fx.uid())
+            .with_write_gen(Arc::clone(source) as Arc<dyn WriteGenSource>);
+        let file = fx.open("usr/bin/tool");
+        idx.readmit(&fx.table, &file, &fx.root.join("usr/bin/tool"), false)
+            .unwrap()
+    };
+    // readmit: no match, a moved generation, and a re-admission.
+    let fx = indexed_package();
+    rewrite(&fx, "usr/bin/tool", b"other");
+    let source = ScriptedGen::new(&[3]);
+    assert_eq!(readmit(&fx, &source), Readmission::Refused(ReadmitRefusal::NoMatch));
+    assert_eq!(source.released(), 1);
+    rewrite(&fx, "usr/bin/tool", TOOL);
+    let source = ScriptedGen::new(&[5, 6]);
+    assert_eq!(
+        readmit(&fx, &source),
+        Readmission::Refused(ReadmitRefusal::IdentityChanged)
+    );
+    assert_eq!(source.released(), 1);
+    let source = ScriptedGen::new(&[3]);
+    assert_eq!(
+        readmit(&fx, &source),
+        Readmission::Readmitted(TrustClass::PackageVerified)
+    );
+    assert_eq!(source.released(), 0);
+    // The package indexer: a verified file keeps it, a file taken back by
+    // the re-check and a file that is not verified release it.
+    let index_with = |fx: &Fixture, gens: &[u64]| {
+        let source = ScriptedGen::new(gens);
+        let apt = pkgdb::load_apt_index(&fx.root, &|_| false);
+        let pkgs = pkgdb::dpkg_packages(&fx.root, &apt);
+        let opts = IndexOptions {
+            root: fx.root.clone(),
+            owner_uid: fx.uid(),
+            write_gen: Arc::clone(&source) as Arc<dyn WriteGenSource>,
+        };
+        pkgdb::index_packages(&fx.store, &fx.table, &fx.sets, &pkgs, &opts, &IndexMode::Baseline).unwrap();
+        source.released()
+    };
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", b"archive bytes");
+    fx.dpkg("tool", "1.0", &[("usr/bin/tool", TOOL)], None);
+    assert_eq!(index_with(&fx, &[1]), 0);
+    assert_eq!(index_with(&fx, &[1, 2]), 1);
+    let mut fx = Fixture::new();
+    fx.dpkg("zoom", "5.0", &[("opt/zoom/zoom", TOOL)], None);
+    assert_eq!(index_with(&fx, &[1]), 1);
+    // An archive refused after its generation was read releases it; a
+    // verified one keeps it.
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", b"archive bytes");
+    fx.file("var/cache/apt/archives/other.deb", b"not in any index");
+    fx.file("var/cache/apt/archives/tool.deb", b"archive bytes");
+    let apt = pkgdb::load_apt_index(&fx.root, &|_| false);
+    let verify = |rel: &str, gens: &[u64]| {
+        let source = ScriptedGen::new(gens);
+        let file = fx.open(rel);
+        let path = Path::new("/").join(rel);
+        let result = pkgdb::verify_archive(&fx.store, &fx.table, &apt, &*source, &file, &path, false).unwrap();
+        (result.is_ok(), source.released())
+    };
+    assert_eq!(verify("var/cache/apt/archives/other.deb", &[7]), (false, 1));
+    assert_eq!(verify("var/cache/apt/archives/tool.deb", &[7, 8]), (false, 1));
+    assert_eq!(verify("var/cache/apt/archives/tool.deb", &[7]), (true, 0));
 }

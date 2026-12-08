@@ -1008,19 +1008,20 @@ pub fn verify_rpm_archive(
     let verified = guard
         .run(&checksig_invocation(guard.home(), keyring), Some(file))
         .is_some_and(|(ok, out, err)| checksig_passed(ok, &format!("{out}\n{err}")));
+    let refuse = |refusal| Ok(Err(crate::pkgdb::refuse_after_read(write_gen, file, before, refusal)));
     if !verified {
-        return Ok(Err(ArchiveRefusal::SignatureNotVerified));
+        return refuse(ArchiveRefusal::SignatureNotVerified);
     }
     let Some((true, nvra, _)) = guard.run(&archive_query_invocation(guard.home(), keyring), Some(file)) else {
-        return Ok(Err(ArchiveRefusal::SignatureNotVerified));
+        return refuse(ArchiveRefusal::SignatureNotVerified);
     };
     let after = table.identity(file)?;
     if before != after {
-        return Ok(Err(ArchiveRefusal::IdentityChanged));
+        return refuse(ArchiveRefusal::IdentityChanged);
     }
     let mut parts = nvra.trim().split('\t');
     let (Some(name), Some(version), Some(arch)) = (parts.next(), parts.next(), parts.next()) else {
-        return Ok(Err(ArchiveRefusal::NoMatch));
+        return refuse(ArchiveRefusal::NoMatch);
     };
     let rec = PkgFileRecord {
         manager: PkgManager::Rpm,

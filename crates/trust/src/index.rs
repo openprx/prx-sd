@@ -242,6 +242,7 @@ impl<'a> TrustIndex<'a> {
         let digests = hash_file(file)?;
         let after = table.identity(file)?;
         if before != after {
+            self.write_gen.release_unused(file, before.obj);
             return Ok(Readmission::Refused(ReadmitRefusal::IdentityChanged));
         }
         let now = crate::now_ms();
@@ -320,6 +321,7 @@ impl<'a> TrustIndex<'a> {
             p.bits = 0;
             self.store.put_provenance(after, &p)?;
         }
+        self.write_gen.release_unused(file, after.obj);
         Ok(Readmission::Refused(refusal))
     }
 
@@ -436,8 +438,8 @@ impl<'a> TrustIndex<'a> {
 /// of TR-7 (revision 6.1, G1): `gen_before` was read through `file` before
 /// the content was hashed and is stored with the record; after the insert
 /// the generation is read again, and when it moved, or a writer has the
-/// object open, the record is rewritten `untrusted` (`Modified`). Returns
-/// whether the trust stands.
+/// object open, the record is rewritten `untrusted` (`Modified`) and the
+/// write-generation reservation released. Returns whether the trust stands.
 pub fn insert_by_generation(
     store: &TrustStore,
     source: &dyn WriteGenSource,
@@ -452,6 +454,7 @@ pub fn insert_by_generation(
         return Ok(true);
     }
     untrust_moved(store, id, p)?;
+    source.release_unused(file, id.obj);
     Ok(false)
 }
 

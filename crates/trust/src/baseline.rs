@@ -294,6 +294,7 @@ fn learn_one(
     };
     let Ok(found) = pkgdb::inspect(&file) else {
         rec.skipped_incomplete += 1;
+        opts.write_gen.release_unused(&file, before.obj);
         return Ok(());
     };
     let outcome = scan(&file, path);
@@ -301,6 +302,7 @@ fn learn_one(
     let shown = system_path(opts, path);
     if after != Some(before) || outcome == ScanOutcome::Incomplete {
         rec.skipped_incomplete += 1;
+        opts.write_gen.release_unused(&file, before.obj);
         store.record_sighting(found.digests.sha256, &shown, Some(Verdict::Incomplete), crate::now_ms())?;
         return Ok(());
     }
@@ -319,6 +321,7 @@ fn learn_one(
     } else {
         rec.skipped_detected += 1;
         p.reason = TrustReason::BaselineDetected;
+        opts.write_gen.release_unused(&file, before.obj);
         store.put_provenance(before, &p)?;
         Verdict::Malicious
     };

@@ -266,6 +266,8 @@ fn archive_verification_uses_write_generation() {
             let mut left = self.0.lock();
             if left.is_empty() { Ok(Some(1)) } else { left.remove(0) }
         }
+
+        fn release_unused(&self, _f: &File, _o: crate::key::ObjKey) {}
     }
     let mut fx = Fixture::new();
     fx.apt_entry("tool", "1.0", ARCHIVE);
