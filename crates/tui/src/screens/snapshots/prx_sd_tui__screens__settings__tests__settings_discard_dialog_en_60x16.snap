@@ -1,0 +1,18 @@
+---
+source: crates/tui/src/screens/settings.rs
+expression: "render_text(&discard, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+  1 Status  2…  3…  4…  5 Sigs.  6 Net. ▶7 Config  8 Logs   
+┌ Settings ────────────────────────────────────────────────┐
+│  ┌ Discard the changes? ──────────────────────────────┐  │
+│ C│                                                    │  │
+│ U│ What was edited is lost; the saved settings stay   │  │
+│ ▶│ as they are.                                       │  │
+│  │                                                    │  │
+│  │             ▶[ Cancel ]   [ Discard ]              │  │
+│  │                                                    │  │
+│  │ y confirm · n or Esc cancel · Tab moves            │  │
+│  └────────────────────────────────────────────────────┘  │
+│   Excluded paths       /proc:*.iso                       │
+└──────────────────────────────────────────────────────────┘

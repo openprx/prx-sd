@@ -35,7 +35,9 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::ExitStatus;
 use crate::app::{App, Effect, Load, Message, ServiceView, Status, StatusKind};
 use crate::i18n::{Catalog, Locale, msg};
+use crate::inflight::{self, InFlightWrites};
 use crate::keys;
+use crate::requests::{Call, Request};
 use crate::sanitize::SafeText;
 use crate::screen::Screen;
 use crate::source::Source;
@@ -371,6 +373,9 @@ pub struct Sources {
     pub(crate) signals: Option<mpsc::Receiver<SignalEvent>>,
     /// Raised by the panic hook when any thread panics.
     pub(crate) panicked: Option<Arc<PanicSignal>>,
+    /// State-changing SDK calls in flight: the loop waits for them before it
+    /// ends, and so does the watchdog.
+    pub(crate) in_flight: Arc<InFlightWrites>,
 }
 
 /// A panic signalled by the hook, or never.
@@ -429,6 +434,11 @@ async fn next_signal(signals: &mut Option<mpsc::Receiver<SignalEvent>>) -> Signa
 
 /// Run until the user quits, a signal arrives, the input ends or a task
 /// panics.
+/// Run until the user quits, a signal arrives, the input ends or a task
+/// panics. On every way out, an error included, the jobs are asked to stop
+/// and a state-changing call that is still running gets the time to return
+/// before the tasks are dropped and the process can end (plan batch 4b:
+/// nothing cuts such a call).
 pub async fn run<B: Backend, S: Source>(
     terminal: &mut Terminal<B>,
     host: &mut impl Host,
@@ -441,6 +451,40 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut tasks = JoinSet::new();
+    let result = run_loop(terminal, host, app, catalog, source, &mut sources, &mut tasks).await;
+    app.cancel_jobs();
+    // The message receiver stays alive and is drained while waiting, so a
+    // forwarder never fails a send and lets go of its mark early (audit
+    // MF-R2-1).
+    let deadline = tokio::time::Instant::now() + inflight::BOUND;
+    while sources.in_flight.count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            _ = sources.messages.recv() => {}
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    if sources.in_flight.count() > 0 {
+        tracing::warn!(
+            running = sources.in_flight.count(),
+            "ending with a state change still running"
+        );
+    }
+    tasks.abort_all();
+    result
+}
+
+async fn run_loop<B: Backend, S: Source>(
+    terminal: &mut Terminal<B>,
+    host: &mut impl Host,
+    app: &mut App,
+    catalog: &Catalog,
+    source: Option<&S>,
+    sources: &mut Sources,
+    tasks: &mut JoinSet<()>,
+) -> io::Result<ExitStatus>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ticks: u32 = 0;
@@ -450,9 +494,9 @@ where
     let mut owner_pending = false;
     let owner_busy = Arc::new(AtomicBool::new(false));
     if let Some(source) = source {
-        spawn_service(&mut tasks, source, &sources.message_tx);
+        spawn_service(tasks, source, &sources.message_tx);
         service_pending = true;
-        spawn_status(&mut tasks, app, source, &sources.message_tx);
+        spawn_status(tasks, app, source, &sources.message_tx);
     }
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
@@ -460,6 +504,10 @@ where
     let panicked = sources.panicked.clone();
     #[cfg(unix)]
     let mut liveness = Liveness::default();
+
+    // What the first screen asked for when it was set up.
+    let first = app.take_requests();
+    carry_out_all(first, app, source, tasks, sources);
 
     let status = loop {
         log_status(app, catalog);
@@ -520,7 +568,7 @@ where
                 // review P1-1). The first answer needs no second read: the
                 // dashboard was fetched at the same moment.
                 if let Some(source) = source.filter(|_| reread_status(service_before.as_ref(), &app.header.service)) {
-                    spawn_status(&mut tasks, app, source, &sources.message_tx);
+                    spawn_status(tasks, app, source, &sources.message_tx);
                 }
                 // After a probe result only, so a failed lookup is tried
                 // again at the next poll, not in a loop.
@@ -528,7 +576,7 @@ where
                     && !owner_pending
                     && let Some(dir) = app.owner_lookup_due()
                 {
-                    spawn_owner_lookup(&mut tasks, dir, &owner_busy, &sources.message_tx);
+                    spawn_owner_lookup(tasks, dir, &owner_busy, &sources.message_tx);
                     owner_pending = true;
                 }
                 effect
@@ -542,12 +590,16 @@ where
                 if live {
                     let due = !service_pending && ticks.is_multiple_of(SERVICE_REFRESH_TICKS);
                     if let Some(source) = source.filter(|_| due) {
-                        spawn_service(&mut tasks, source, &sources.message_tx);
+                        spawn_service(tasks, source, &sources.message_tx);
                         service_pending = true;
                     }
                     let generation = app.logs.buffer.generation();
-                    if generation != log_generation && app.screen == Screen::Logs {
+                    let logs_changed = generation != log_generation && app.screen == Screen::Logs;
+                    if logs_changed {
                         log_generation = generation;
+                    }
+                    let clock = app.on_tick(std::time::Instant::now());
+                    if logs_changed || clock == Effect::Redraw {
                         Effect::Redraw
                     } else {
                         Effect::None
@@ -558,6 +610,12 @@ where
             }
             () = tokio::time::sleep_until(next_frame), if dirty => Effect::None,
         };
+        // What the screens asked for while handling the event.
+        let requests = app.take_requests();
+        if !requests.is_empty() {
+            dirty = true;
+        }
+        carry_out_all(requests, app, source, tasks, sources);
         match effect {
             Effect::None => {}
             Effect::Redraw => dirty = true,
@@ -568,9 +626,9 @@ where
             }
             Effect::Refresh => {
                 if let Some(source) = source {
-                    spawn_service(&mut tasks, source, &sources.message_tx);
+                    spawn_service(tasks, source, &sources.message_tx);
                     service_pending = true;
-                    spawn_status(&mut tasks, app, source, &sources.message_tx);
+                    spawn_status(tasks, app, source, &sources.message_tx);
                 }
                 dirty = true;
             }
@@ -593,8 +651,6 @@ where
         }
     };
     log_status(app, catalog);
-    // Cancel everything still running before the terminal is restored.
-    tasks.abort_all();
     Ok(status)
 }
 
@@ -604,6 +660,92 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     crate::terminal::clear_screen(terminal)
+}
+
+/// Carry out the requests of the screens; without a source (tests of the
+/// loop alone) they are dropped.
+fn carry_out_all<S: Source>(
+    requests: Vec<Request>,
+    app: &mut App,
+    source: Option<&S>,
+    tasks: &mut JoinSet<()>,
+    sources: &Sources,
+) {
+    if let Some(source) = source {
+        for request in requests {
+            carry_out(request, app, source, tasks, sources);
+        }
+    }
+}
+
+/// Carry out a request of a screen: a scan job is started and its items are
+/// forwarded to the loop; a call runs in a task of its own, and holds the
+/// "in flight" mark while it changes state.
+fn carry_out<S: Source>(request: Request, app: &mut App, source: &S, tasks: &mut JoinSet<()>, sources: &Sources) {
+    match request {
+        Request::StartScan(req) => match source.start_scan(req) {
+            Ok(mut run) => {
+                app.scan_started(run.cancel.clone());
+                let tx = sources.message_tx.clone();
+                tasks.spawn(async move {
+                    while let Some(item) = run.items.recv().await {
+                        if tx.send(Message::Scan(item)).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                app.handle_message(Message::Scan(crate::requests::ScanItem::Ended(Err(err))));
+            }
+        },
+        Request::StartUpdate(req) => {
+            // A real update (not its check) changes the signatures: it is
+            // in flight from its start until its stream ends.
+            let guard = (!req.check_only).then(|| sources.in_flight.begin());
+            match source.start_update(req) {
+                Ok(mut run) => {
+                    app.signatures_started(run.cancel.clone());
+                    let tx = sources.message_tx.clone();
+                    tasks.spawn(async move {
+                        let _guard = guard;
+                        // Reads the stream to its end even when nobody takes
+                        // the items any more: the mark is held until the job
+                        // really ended (audit MF-R2-1).
+                        let mut open = true;
+                        while let Some(item) = run.items.recv().await {
+                            if open && tx.send(Message::Update(item)).await.is_err() {
+                                open = false;
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    app.handle_message(Message::Update(crate::requests::UpdateItem::Ended(Err(err))));
+                }
+            }
+        }
+        Request::Call(call) => spawn_call(tasks, source, &sources.message_tx, &sources.in_flight, call),
+    }
+}
+
+fn spawn_call<S: Source>(
+    tasks: &mut JoinSet<()>,
+    source: &S,
+    tx: &mpsc::Sender<Message>,
+    in_flight: &Arc<InFlightWrites>,
+    call: Call,
+) {
+    // Registered before the task starts, so the loop cannot end between the
+    // key and the call.
+    let guard = call.changes_state().then(|| in_flight.begin());
+    let source = source.clone();
+    let tx = tx.clone();
+    tasks.spawn(async move {
+        let reply = source.call(call).await;
+        let _ = tx.send(Message::Reply(reply)).await;
+        drop(guard);
+    });
 }
 
 fn spawn_service<S: Source>(tasks: &mut JoinSet<()>, source: &S, tx: &mpsc::Sender<Message>) {
@@ -1100,6 +1242,9 @@ pub mod tests {
         pub dashboard: Arc<AtomicUsize>,
         pub capabilities: Arc<AtomicUsize>,
         pub panic_in_service: bool,
+        /// `start_update` returns a stream of events for this long, then ends
+        /// it (a real update does not stop because the TUI does).
+        pub update_stream: Option<Duration>,
         /// The service view to report; not detected when `None`.
         pub view: Option<ServiceView>,
         /// The service call never answers (the test sends the answers).
@@ -1128,6 +1273,65 @@ pub mod tests {
         fn dashboard(&self) -> impl Future<Output = Result<Dashboard, SdkError>> + Send {
             self.dashboard.fetch_add(1, Ordering::SeqCst);
             std::future::ready(Ok(*crate::screens::status::tests::dashboard("", "")))
+        }
+
+        fn start_scan(&self, _request: prx_sd_sdk::ScanRequest) -> Result<crate::requests::ScanRun, SdkError> {
+            Err(SdkError::NotSupported {
+                what: "scan",
+                hint: String::new(),
+            })
+        }
+
+        fn start_update(&self, _request: prx_sd_sdk::UpdateRequest) -> Result<crate::requests::UpdateRun, SdkError> {
+            let Some(length) = self.update_stream else {
+                return Err(SdkError::NotSupported {
+                    what: "signature update",
+                    hint: String::new(),
+                });
+            };
+            let (tx, items) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let end = tokio::time::Instant::now() + length;
+                while tokio::time::Instant::now() < end {
+                    let event = prx_sd_sdk::UpdateEvent::Extracting;
+                    if tx.send(crate::requests::UpdateItem::Event(event)).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                let outcome = prx_sd_sdk::UpdateOutcome::UpToDate { commit: String::new() };
+                let _ = tx.send(crate::requests::UpdateItem::Ended(Ok(outcome))).await;
+            });
+            Ok(crate::requests::UpdateRun {
+                cancel: prx_sd_sdk::CancelToken::default(),
+                items,
+            })
+        }
+
+        fn call(&self, call: Call) -> impl Future<Output = crate::requests::Reply> + Send {
+            // Every call fails with `Cancelled`.
+            let err = SdkError::Cancelled;
+            std::future::ready(match call {
+                Call::QuarantineFinding(finding) => crate::requests::Reply::QuarantineFinding {
+                    finding,
+                    result: Err(err),
+                },
+                Call::QuarantineLoad => crate::requests::Reply::QuarantineLoaded(Err(err)),
+                Call::QuarantineRestore { entry, target, options } => crate::requests::Reply::QuarantineRestored {
+                    entry,
+                    target,
+                    options,
+                    result: Err(err),
+                },
+                Call::QuarantineDelete(entry) => crate::requests::Reply::QuarantineDeleted {
+                    entry,
+                    result: Err(err),
+                },
+                Call::QuarantineDeleteAll => crate::requests::Reply::QuarantineDeletedAll(Err(err)),
+                Call::EngineInfo => crate::requests::Reply::EngineInfoLoaded(Err(err)),
+                Call::SettingsLoad => crate::requests::Reply::SettingsLoaded(Err(err)),
+                Call::SaveSettings(_) => crate::requests::Reply::SettingsSaved(Err(err)),
+            })
         }
 
         fn capabilities(&self) -> impl Future<Output = Capabilities> + Send {
@@ -1175,6 +1379,86 @@ pub mod tests {
         }
     }
 
+    /// Quitting does not cut a state-changing call that is still running
+    /// (plan batch 4b): the loop waits for it, up to the second deadline.
+    #[tokio::test]
+    async fn quit_waits_for_a_state_change_in_flight() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let (sources, ch) = make_sources(8);
+        let call = sources.in_flight.begin();
+        ch.input.try_send(key('q')).unwrap();
+        let mut host = NoHost(0);
+        let ended = run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources);
+        tokio::pin!(ended);
+        tokio::select! {
+            _ = &mut ended => panic!("the loop ended with a state change in flight"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+        drop(call);
+        let status = tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, ExitStatus::Quit);
+    }
+
+    /// A one-shot call of a screen runs in a task of its own and its reply
+    /// reaches the app as a message; a call that changes state is counted as
+    /// in flight until its reply is sent. A scan that cannot start ends its
+    /// job with the error.
+    #[tokio::test]
+    async fn requests_of_the_screens_run_in_tasks_and_replies_come_back() {
+        let source = FakeSource::default();
+        let (mut sources, _ch) = make_sources(8);
+        let mut tasks = JoinSet::new();
+        let mut app = fixture(Locale::En, sublime());
+        let finding = crate::screens::scan::tests::finding("/x", "T", "malicious");
+        carry_out(
+            Request::Call(Call::QuarantineFinding(Box::new(finding))),
+            &mut app,
+            &source,
+            &mut tasks,
+            &sources,
+        );
+        assert_eq!(sources.in_flight.count(), 1, "registered before the task runs");
+        let message = tokio::time::timeout(Duration::from_secs(5), sources.messages.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            message,
+            Message::Reply(crate::requests::Reply::QuarantineFinding { .. })
+        ));
+        while let Some(joined) = tasks.join_next().await {
+            joined.unwrap();
+        }
+        assert_eq!(sources.in_flight.count(), 0);
+
+        app.scan.target.set("/x");
+        app.scan_start();
+        for request in app.take_requests() {
+            carry_out(request, &mut app, &source, &mut tasks, &sources);
+        }
+        assert!(matches!(app.scan.phase, crate::screens::scan::Phase::Failed(_)));
+        assert_eq!(app.jobs, Vec::new());
+
+        // A signature update that cannot start ends its job with the error,
+        // and does not stay registered as a state change in flight.
+        app.screen = crate::screen::Screen::Signatures;
+        app.signatures_update_confirmed(false);
+        for request in app.take_requests() {
+            carry_out(request, &mut app, &source, &mut tasks, &sources);
+        }
+        assert!(matches!(
+            app.signatures.update,
+            crate::screens::signatures::Update::Failed(_)
+        ));
+        assert_eq!(app.jobs, Vec::new());
+        assert_eq!(sources.in_flight.count(), 0);
+    }
+
     pub struct Channels {
         pub input: mpsc::Sender<Input>,
         pub interrupt: mpsc::Sender<()>,
@@ -1193,6 +1477,7 @@ pub mod tests {
                 message_tx: message_tx.clone(),
                 signals: None,
                 panicked: None,
+                in_flight: Arc::default(),
             },
             Channels {
                 input: input_tx,
@@ -1678,5 +1963,85 @@ pub mod tests {
         .unwrap();
         assert_eq!(result.unwrap(), ExitStatus::Quit);
         assert!(matches!(app.status_screen.dashboard, Load::Loaded(_)));
+    }
+
+    /// Audit MF-3: a terminal read error ends the loop with an error, but
+    /// not before a state-changing call in flight has returned.
+    #[tokio::test]
+    async fn input_error_waits_for_a_state_change_in_flight() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let (sources, ch) = make_sources(8);
+        let call = sources.in_flight.begin();
+        ch.input
+            .try_send(Input::Closed(Some(io::Error::from_raw_os_error(5))))
+            .unwrap();
+        let mut host = NoHost(0);
+        let ended = run(&mut terminal, &mut host, &mut app, &catalog, NONE, sources);
+        tokio::pin!(ended);
+        tokio::select! {
+            _ = &mut ended => panic!("the loop ended on an input error with a state change in flight"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+        drop(call);
+        let result = tokio::time::timeout(Duration::from_secs(5), ended).await.unwrap();
+        assert!(result.is_err());
+    }
+
+    /// Audit MF-3: the same when a background task panics.
+    #[tokio::test]
+    async fn task_panic_waits_for_a_state_change_in_flight() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let source = FakeSource {
+            panic_in_service: true,
+            ..FakeSource::default()
+        };
+        let (sources, _ch) = make_sources(8);
+        let call = sources.in_flight.begin();
+        let mut host = NoHost(0);
+        let ended = run(&mut terminal, &mut host, &mut app, &catalog, Some(&source), sources);
+        tokio::pin!(ended);
+        tokio::select! {
+            _ = &mut ended => panic!("the loop ended on a task panic with a state change in flight"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+        drop(call);
+        let result = tokio::time::timeout(Duration::from_secs(5), ended).await.unwrap();
+        assert!(result.is_err());
+    }
+
+    /// Audit MF-R2-1: an update stream that goes on after the loop was told
+    /// to end keeps its in-flight mark until it really ends; `run` does not
+    /// return before, and the loop's receiver is still read meanwhile.
+    #[tokio::test]
+    async fn update_stream_that_outlives_the_loop_keeps_the_mark_until_it_ends() {
+        let catalog = Catalog::new();
+        let mut app = fixture(Locale::En, sublime());
+        app.screen = crate::screen::Screen::Signatures;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let source = FakeSource {
+            update_stream: Some(Duration::from_millis(600)),
+            ..FakeSource::default()
+        };
+        // A real update (not its check) is asked for before the loop starts.
+        app.signatures_update_confirmed(false);
+        let (sources, ch) = make_sources(2);
+        let in_flight = Arc::clone(&sources.in_flight);
+        ch.interrupt.try_send(()).unwrap();
+        let started = std::time::Instant::now();
+        let mut host = NoHost(0);
+        let status = run(&mut terminal, &mut host, &mut app, &catalog, Some(&source), sources)
+            .await
+            .unwrap();
+        assert_eq!(status, ExitStatus::Interrupted);
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "run returned after {:?}, before the update stream ended",
+            started.elapsed()
+        );
+        assert_eq!(in_flight.count(), 0);
     }
 }

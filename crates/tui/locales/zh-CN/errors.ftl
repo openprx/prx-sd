@@ -7,6 +7,7 @@ errors-error-code-already-exists = 已存在
 errors-error-code-permission-denied = 权限不足
 errors-error-code-refused = 操作被拒绝
 errors-error-code-not-supported = 不支持
+errors-error-code-needs-confirmation = 需要确认
 errors-error-code-busy = 已在运行
 errors-error-code-cancelled = 已取消
 errors-error-code-network = 网络错误
@@ -21,6 +22,7 @@ errors-error-code-unknown = 意外错误
 errors-details = 详情：{ $details }
 errors-path = 路径：{ $path }
 errors-invalid-field = { $field }：{ $reason }
+errors-invalid-targets = 扫描目标：{ $reason }
 errors-invalid-data-dir = 数据目录：{ $reason }
 errors-invalid-exclude-paths = 排除路径：{ $reason }
 errors-invalid-quarantine-id = 隔离 ID：{ $reason }
@@ -46,6 +48,16 @@ errors-refusal-archive-entry-escapes = 压缩包中的条目指向目标目录�
 errors-refusal-archive-entry-link = 压缩包中的条目是链接
 errors-refusal-archive-too-large = 压缩包过大
 errors-refusal-data-dir-not-trusted = 数据目录对当前用户不可信：其他用户可以修改它，因此不会使用或更改其中的任何内容。请以其所有者身份运行，或使用只有你能修改的数据目录
+errors-refusal-target-changed = 文件在操作过程中发生了变化，已保持原样
+errors-refusal-hard-linked = 该文件还有其他硬链接
+errors-refusal-vault-full = 隔离区所在的文件系统已满
+errors-refusal-too-large = 文件太大，隔离区无法接收
+errors-refusal-untrusted-vault = 隔离区属于其他用户，不使用记录的路径
+errors-refusal-ownership-not-applied = 文件系统没有应用所有者或权限
+errors-refusal-untrusted-data-dir-foreign-owner = 以 root 运行时不使用该数据目录：其路径属于 uid { $owner }（{ $path }）。请以该用户身份运行 sd tui 或 sd update。
+errors-refusal-untrusted-data-dir-writable-by-others = 以 root 运行时不使用该数据目录：其他用户可以写入其路径（{ $path }）。请以该目录所有者的身份运行 sd tui 或 sd update。
+errors-refusal-untrusted-data-dir-untrusted-mount = 以 root 运行时不使用该数据目录：其文件系统不能可靠地保存所有者（{ $path }）。请以该目录所有者的身份运行 sd tui 或 sd update。
+errors-refusal-untrusted-data-dir-hard-linked = 以 root 运行时不使用该数据目录：特征库文件有其他硬链接（{ $path }）。请以该目录所有者的身份运行 sd tui 或 sd update。
 errors-refusal-signature-db-untrusted = 未打开特征库：其中的条目可被其他用户修改、链接到别处或类型不对。请修复该条目，或以数据目录所有者的身份更新
 
 ## 需要更高权限的操作
@@ -58,6 +70,8 @@ errors-operation-write-quarantine = 当前用户无法写入隔离区
 errors-operation-restore-file = 当前用户无法写入恢复目标
 errors-operation-read-file = 当前用户无法读取该文件
 errors-operation-watch-path = 当前用户无法读取该路径
+errors-operation-replace-file = 替换该文件需要其所在目录的写权限
+errors-operation-remove-file = 当前用户无法写入该文件所在的目录，文件未被隔离
 
 ## 数据目录权限问题的处理办法
 
@@ -151,3 +165,10 @@ errors-action-taken-whitelisted = 已允许
 ## 后备
 
 errors-unknown-value = 未知值
+
+## 检测方式
+
+errors-detection-kind-hash = 已知哈希
+errors-detection-kind-yara-rule = YARA 规则
+errors-detection-kind-heuristic = 启发式
+errors-detection-kind-behavioral = 行为分析

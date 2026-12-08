@@ -15,12 +15,15 @@ mod dialog;
 mod event_loop;
 mod help;
 mod i18n;
+mod inflight;
+mod input;
 mod keys;
 mod log;
 mod owner;
 mod palette;
 mod prefs;
 mod registry;
+mod requests;
 mod sanitize;
 #[allow(clippy::unreadable_literal, reason = "generated table of code point ranges")]
 mod sanitize_tables;
@@ -58,6 +61,10 @@ use crate::i18n::{Catalog, Locale, Msg, msg};
 use crate::log::{LogBuffer, LogLayer};
 use crate::owner::HintContext;
 use crate::sanitize::SafeText;
+use crate::screens::quarantine::QuarantineScreen;
+use crate::screens::scan::ScanScreen;
+use crate::screens::settings::SettingsScreen;
+use crate::screens::signatures::SignaturesScreen;
 use crate::source::SdkSource;
 use crate::terminal::{Crossterm, TerminalGuard};
 
@@ -76,6 +83,8 @@ pub struct TuiOptions {
     pub data_dir: PathBuf,
     /// Screen to open first (`--screen`).
     pub screen: Option<Screen>,
+    /// Paths to put into the Scan screen's target (`sd tui PATHS`).
+    pub paths: Vec<PathBuf>,
     /// ASCII borders and markers only (`--ascii`).
     pub ascii: bool,
     /// No colour (`--no-color`); `NO_COLOR` has the same effect.
@@ -390,6 +399,7 @@ impl Start {
         let data_dir = SafeText::from_path(&opts.data_dir);
         let gate = owner::poll_gate(opts.read_only, facts.euid, facts.owner);
         let utc_offset = *chrono::Local::now().offset();
+        let (scan, scan_paths_dropped) = ScanScreen::new(&opts.paths);
         let mut app = App {
             screen: opts.screen.unwrap_or_default(),
             locale: self.setup.locale,
@@ -407,12 +417,27 @@ impl Start {
             jobs: Vec::new(),
             focus: None,
             status_screen: StatusScreen::new(gate, utc_offset),
+            scan,
+            quarantine: QuarantineScreen::new(utc_offset),
+            signatures: SignaturesScreen::new(utc_offset),
+            settings: SettingsScreen::new(),
             logs: LogsView::new(logs),
             hint: HintContext {
                 data_dir: opts.data_dir.clone(),
                 owner: facts.owner,
             },
+            outbox: Vec::new(),
+            pending_dialogs: std::collections::VecDeque::new(),
+            arm_delay: crate::app::ARM_DELAY,
         };
+        // The screen that opens first reads what it shows.
+        app.screen_shown();
+        if scan_paths_dropped > 0 {
+            app.push_status(
+                StatusKind::Warning,
+                vec![msg::scan_paths_dropped(screens::count(scan_paths_dropped))],
+            );
+        }
         for note in &self.setup.notes {
             app.push_status(StatusKind::Warning, vec![note.clone()]);
         }
@@ -587,6 +612,7 @@ async fn run_entered(
         message_tx,
         signals: Some(signal_rx),
         panicked: Some(guard.panic_signal()),
+        in_flight: guard.in_flight(),
     };
     let source = SdkSource::new(sdk.clone());
     let result = event_loop::run(
@@ -846,6 +872,7 @@ mod tests {
             message_tx,
             signals: None,
             panicked: None,
+            in_flight: Arc::default(),
         };
         let source = SdkSource::new(sdk.clone());
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();

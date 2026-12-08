@@ -5056,6 +5056,7 @@ dependencies = [
  "parking_lot",
  "prx-sd-safefs",
  "prx-sd-sdk",
+ "prx-sd-signatures",
  "ratatui",
  "serde",
  "serde_json",

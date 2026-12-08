@@ -1,0 +1,26 @@
+---
+source: crates/tui/src/screens/scan.rs
+expression: "render_text(&app, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd        Scan 42%   USER   Service: not running 
+  1 Status ▶2 Scan  3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    
+┌ Scan ────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Target: /srv/data                                                            │
+│ [x] Re┌ Quarantine this file? ───────────────────────────────────────┐       │
+│       │                                                              │       │
+│ [#####│ Path: /srv/data/a/invoice.exe                                │       │
+│ 2.0 fi│                                                              │       │
+│ Now: /│ Threat: Trojan.GenericKD.1                                   │       │
+│ Threat│                                                              │       │
+│   Verd│ The original file will be removed from its folder and kept,  │       │
+│ ▶ MALI│ encrypted, in the quarantine.                                │       │
+│   SUSP│                                                              │       │
+│       │                 ▶[ Cancel ]   [ Quarantine ]                 │       │
+│       │                                                              │       │
+│       │ y confirm · n or Esc cancel · Tab moves                      │       │
+│       └──────────────────────────────────────────────────────────────┘       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

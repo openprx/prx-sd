@@ -1,0 +1,43 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&app, 120, 40)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+               ┌ Quarantine ───────────────────────────────────────────────────────────────────────────────────────────┐
+ 1 Status      │                                                                                                       │
+ 2 Scan        │ 3 files quarantined, 5.5 MiB                                                                          │
+▶3 Quarantine  │ Filter: none; press / to filter by ID, threat or path                                                 │
+ 4 Protection  │                                                                                                       │
+ 5 Signatures  │   ID       Date             Threat                   Size Original path                               │
+ 6 Network     │   0a1b2c3d 2026-12-03 09:30 Trojan.GenericKD.1    1.5 MiB /home/user/Downloads/invoice.exe            │
+ 7 Settings    │ ▶ 4e5f6a7b 2026-12-03 09:30 Suspicious.Script     2.0 KiB /srv/data/scripts/run.sh                    │
+ 8 Logs        │   8c9d0e1f 2026-12-03 09:30 Miner.Linux.XMRig     4.0 MiB /tmp/.cache/miner                           │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │ Details                                                                                               │
+               │   ID: 4e5f6a7b-0000-4000-8000-000000000002                                                            │
+               │   SHA-256: 1234567890123456789012345678901234567890123456789012345678901234                           │
+               │   Path: /srv/data/scripts/run.sh                                                                      │
+               │   Threat: Suspicious.Script                                                                           │
+               │   Quarantined: 2026-12-03 09:30                                                                       │
+               │   Size: 2.0 KiB                                                                                       │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   r Restore   d Delete   D Delete all   / Filter   ? Help   q Quit

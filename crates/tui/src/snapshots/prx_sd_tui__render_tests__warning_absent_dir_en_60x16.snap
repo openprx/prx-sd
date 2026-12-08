@@ -13,8 +13,8 @@ expression: shown
 │     with --read-only.                                    │
 │   ! The full state is not read with --read-only (reading │
 │     it can still write the database).                    │
-│                                                          │
 └────────────────────────────────────────────────────────▼─┘
- 1-8 Screens   : Commands   j/k Scroll   ? Help   q Quit    
+ 1-8 Screens   : Commands   [ ] Prev/next   r Refresh       
+ Esc Dismiss   j/k Scroll   ? Help   q Quit                 
  Warning: The data directory is not set up; nothing is      
           created with --read-only.

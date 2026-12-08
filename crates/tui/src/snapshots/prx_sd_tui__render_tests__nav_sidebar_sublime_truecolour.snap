@@ -8,8 +8,8 @@ expression: sidebar
    0-15:surface_raised 15-17:border 17-27:accent 27-100:border
 02 | 1 Status      │                                                                                   │|
    0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-9:text/raised 9-15:surface_raised 15-16:border 16-99:surface 99-100:border
-03 | 2 Scan        │ Not available in this build yet; use sd quarantine list.                          │|
-   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-7:text/raised 7-15:surface_raised 15-16:border 16-17:surface 17-73:text_muted 73-99:surface 99-100:border
+03 | 2 Scan        │ Reading the quarantine…                                                           │|
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-7:text/raised 7-15:surface_raised 15-16:border 16-17:surface 17-40:progress 40-99:surface 99-100:border
 04 |▶3 Quarantine  │                                                                                   │|
    0-1:selection 1-2:accent/selection 2-15:selection 15-16:border 16-99:surface 99-100:border
 05 | 4 Protection  │                                                                                   │|
@@ -26,11 +26,11 @@ expression: sidebar
    0-15:surface_raised 15-16:border 16-99:surface 99-100:border
 11 |               │                                                                                   │|
    0-15:surface_raised 15-16:border 16-99:surface 99-100:border
-12 |               │                                                                                   │|
-   0-15:surface_raised 15-16:border 16-99:surface 99-100:border
-13 |               └───────────────────────────────────────────────────────────────────────────────────┘|
+12 |               └───────────────────────────────────────────────────────────────────────────────────┘|
    0-15:surface_raised 15-100:border
-14 | 1-8 Screens   : Commands   [ ] Prev/next   ? Help   q Quit                                         |
-   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-16:key_hint/raised 16-17:surface_raised 17-25:text_muted/raised 25-28:surface_raised 28-31:key_hint/raised 31-32:surface_raised 32-41:text_muted/raised 41-44:surface_raised 44-45:key_hint/raised 45-46:surface_raised 46-50:text_muted/raised 50-53:surface_raised 53-54:key_hint/raised 54-55:surface_raised 55-59:text_muted/raised 59-100:surface_raised
+13 | 1-8 Screens   : Commands   [ ] Prev/next   r d (no entry selected)                                 |
+   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-16:key_hint/raised 16-17:surface_raised 17-25:text_muted/raised 25-28:surface_raised 28-31:key_hint/raised 31-32:surface_raised 32-41:text_muted/raised 41-44:surface_raised 44-47:border/raised 47-48:surface_raised 48-67:border/raised 67-100:surface_raised
+14 | D Delete all (quarantine empty)   / Filter   ? Help   q Quit                                       |
+   0-1:surface_raised 1-2:border/raised 2-3:surface_raised 3-13:border/raised 13-14:surface_raised 14-32:border/raised 32-35:surface_raised 35-36:key_hint/raised 36-37:surface_raised 37-43:text_muted/raised 43-46:surface_raised 46-47:key_hint/raised 47-48:surface_raised 48-52:text_muted/raised 52-55:surface_raised 55-56:key_hint/raised 56-57:surface_raised 57-61:text_muted/raised 61-100:surface_raised
 15 |                                                                                                    |
    0-100:surface

@@ -21,8 +21,8 @@ expression: shown
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit         
+ 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   Esc Dismiss   ? Help    
+ q Quit                                                                         
  Warning: The data directory is not set up; nothing is created with             
           --read-only.

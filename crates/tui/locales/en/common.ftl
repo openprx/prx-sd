@@ -257,6 +257,10 @@ common-confirm-quit-title = Quit?
 # Dialog body, after the job's kind: a job is running and quitting stops it.
 common-confirm-job-running = is running. Quitting stops it.
 
+# Dialog body, after the job's kind: the signature update is in its install
+# step, which cannot be stopped.
+common-confirm-job-installing = is installing and cannot be stopped. It finishes first, then the TUI quits.
+
 # Dialog body, after the job's kind, with progress.
 # $percent (Number) 0 to 100
 common-confirm-job-running-progress = is running ({ $percent }%). Quitting stops it.
@@ -311,3 +315,42 @@ common-verdict-suspicious = SUSPICIOUS
 
 # Verdict word for a clean file. At most 12 cells.
 common-verdict-clean = CLEAN
+
+## Text input and dialogs
+
+# Footer status line: text typed or pasted into an input was cut at the limit.
+# $max (Number) characters an input keeps
+common-input-capped = The input keeps at most { $max } characters; the rest was dropped.
+
+# Dialog footer: the keys of a confirmation dialog.
+# $yes (Text) the confirm key, never translated (y)
+# $no (Text) the cancel key, never translated (n)
+# $esc (Text) the close key, never translated (Esc)
+common-dialog-keys = { $yes } confirm · { $no } or { $esc } cancel · Tab moves
+
+# Dialog footer: the keys of a dialog that asks for a typed word first.
+# $word (Text) the word to type, never translated (delete)
+# $esc (Text) the close key, never translated (Esc)
+common-dialog-keys-typed = Type { $word } to enable the button · { $esc } cancels · Tab moves
+
+# Dialog footer: the keys of a dialog with a text field.
+# $yes (Text) the confirm key, never translated (y)
+# $no (Text) the cancel key, never translated (n)
+# $esc (Text) the close key, never translated (Esc)
+# $tab (Text) the key that moves to the field, never translated (Tab)
+common-dialog-keys-field = { $yes } confirm · { $no } or { $esc } cancel · { $tab } moves to the field and the buttons
+
+# Dialog body, when the settings have unsaved changes: quitting loses them.
+common-confirm-unsaved = The settings have unsaved changes. Quitting discards them.
+
+# Dialog footer, shown only when the text does not fit the terminal: the keys
+# that scroll it.
+# $scrollkeys (Text) the scroll keys, never translated (Up/Down j/k)
+common-dialog-scroll = { $scrollkeys } scroll the text (more is hidden)
+
+# Dialog footer, while the text field has the keyboard: keys are text, and
+# these keys leave the field.
+# $enter (Text) the accept key, never translated (Enter)
+# $esc (Text) the close key, never translated (Esc)
+# $tab (Text) the key that moves on, never translated (Tab)
+common-dialog-keys-typing = Typing: { $enter } or { $esc } leaves the field for the buttons · { $tab } moves

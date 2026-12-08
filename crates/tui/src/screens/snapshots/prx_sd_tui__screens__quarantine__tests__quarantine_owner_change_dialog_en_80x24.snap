@@ -1,0 +1,26 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&owner, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan ▶3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    
+┌ Quarantine ──────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ 3 file┌ Restore with another owner? ─────────────────────────────────┐       │
+│ Filter│                                                              │       │
+│       │ Directory: /var/www                                          │       │
+│   ID  │                                                              │       │
+│ ▶ 0a1b│ The restored file would belong to uid 33.                    │ce.exe │
+│   4e5f│                                                              │n.sh   │
+│   8c9d│ Recorded owner: uid 1000                                     │       │
+│       │                                                              │       │
+│       │ Recorded mode: 0644                                          │       │
+│       │                                                              │       │
+│ Detail│ Reason: uid 33 could not read the original file.             │       │
+│   ID: │                                                              │       │
+│   SHA-│                  ▶[ Cancel ]   [ Restore ]                   │01234  │
+│   Path│                                                              │       │
+│   Thre│ y confirm · n or Esc cancel · Tab moves                      │       │
+│   Quar└──────────────────────────────────────────────────────────────┘       │
+│   Size: 1.5 MiB                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

@@ -1,0 +1,26 @@
+---
+source: crates/tui/src/screens/settings.rs
+expression: "render_text(&key, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs.  6 Network ▶7 Settings  8 Logs    
+┌ Settings ────────────────────────────────────────────────────────────────────┐
+│       ┌ Save these changes? ─────────────────────────────────────────┐       │
+│ Config│                                                              │       │
+│ Unsave│ Scan threads: 4 -> 8                                         │       │
+│   Maxi│                                                              │ 4 GiB │
+│   Scan│ Scan archives: on -> off                                     │       │
+│   Time│                                                              │       │
+│   Heur│ Excluded paths: /proc:*.iso -> /proc:/sys                    │       │
+│   Scan│                                                              │       │
+│   Arch│ VirusTotal API key: changed                                  │       │
+│   Excl│                                                              │       │
+│   Upda│ The changes are written to the configuration file; its other │s, em… │
+│ ▶ Viru│ entries stay.                                                │ chan… │
+│       │                                                              │       │
+│       │                    ▶[ Cancel ]   [ Save ]                    │       │
+│       │                                                              │       │
+│       │ y confirm · n or Esc cancel · Tab moves                      │       │
+│       └──────────────────────────────────────────────────────────────┘       │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&vault, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan ▶3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    
+┌ Quarantine ──────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ 3 file┌ Restore this file? ──────────────────────────────────────────┐       │
+│ Filter│ Threat: Trojan.GenericKD.1                                   │       │
+│       │ SHA-256:                                                     │       │
+│   ID  │ 123456789012345678901234567890123456789012345678901234567890 │       │
+│ ▶ 0a1b│ 1234                                                         │ce.exe │
+│   4e5f│ The quarantine belongs to another user, so the recorded path │n.sh   │
+│   8c9d│ is not used. Enter a target below.                           │       │
+│       │ This writes a file detected as malicious back to disk.       │       │
+│       │ Another target (leave empty for the recorded path):          │       │
+│ Detail│ > _                                                          │       │
+│   ID: │                  ▶[ Cancel ]   [ Restore ]                   │       │
+│   SHA-│ Typing: Enter or Esc leaves the field for the buttons · Tab  │01234  │
+│   Path│ moves                                                        │       │
+│   Thre└──────────────────────────────────────────────────────────────┘       │
+│   Quarantined: 2026-12-03 09:30                                              │
+│   Size: 1.5 MiB                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+                                                                                
+ Error: Could not restore Trojan.GenericKD.1: Refused: The quarantine belongs   
+        to another user; the recorded path is not used

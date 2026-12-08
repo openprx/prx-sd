@@ -82,6 +82,7 @@ disallowed-methods = [
     { path = "crossterm::style::Print", reason = "only the terminal guard and the SGR writer write to the terminal" },
     { path = "crossterm::style::PrintStyledContent", reason = "only the terminal guard and the SGR writer write to the terminal" },
     { path = "crossterm::terminal::SetTitle", reason = "an untrusted title would reach the terminal inside an OSC sequence" },
+    { path = "prx_sd_tui::sanitize::SafeText::as_plain_string", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
     { path = "prx_sd_tui::sanitize::SafeText::as_display_string", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
     { path = "prx_sd_tui::sanitize::Segment::text", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
 ]

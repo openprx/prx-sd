@@ -28,6 +28,47 @@ palette-logs-level-hint = 级别
 palette-logs-follow-title = 跟随最新记录
 palette-logs-follow-hint = 跟随
 
+palette-scan-start-title = 开始扫描
+palette-scan-start-hint = 扫描
+palette-scan-cancel-title = 取消正在运行的扫描
+palette-scan-cancel-hint = 取消
+palette-scan-quarantine-title = 隔离所选威胁
+palette-scan-quarantine-hint = 隔离
+palette-scan-target-title = 编辑扫描目标
+palette-scan-target-hint = 目标
+palette-scan-details-title = 显示所选检测结果的详情
+palette-scan-details-hint = 详情
+palette-scan-errors-title = 显示无法扫描的文件
+palette-scan-errors-hint = 错误
+palette-scan-recursive-title = 扫描子目录
+palette-scan-recursive-hint = 递归
+palette-scan-report-clean-title = 列出无威胁文件
+palette-scan-report-clean-hint = 无威胁文件
+
+palette-quarantine-restore-title = 恢复所选文件
+palette-quarantine-restore-hint = 恢复
+palette-quarantine-delete-title = 删除所选文件
+palette-quarantine-delete-hint = 删除
+palette-quarantine-delete-all-title = 删除隔离区中的所有内容
+palette-quarantine-delete-all-hint = 全部删除
+palette-quarantine-filter-title = 筛选隔离区
+palette-quarantine-filter-hint = 筛选
+
+palette-signatures-check-title = 检查新特征库
+palette-signatures-check-hint = 检查
+palette-signatures-update-title = 更新特征库
+palette-signatures-update-hint = 更新
+palette-signatures-cancel-title = 取消正在运行的更新
+palette-signatures-cancel-hint = 取消
+palette-settings-edit-title = 编辑所选设置
+palette-settings-edit-hint = 编辑
+palette-settings-save-title = 保存设置
+palette-settings-save-hint = 保存
+palette-settings-discard-title = 放弃更改
+palette-settings-discard-hint = 放弃
+palette-settings-clear-key-title = 移除已保存的 VirusTotal 密钥
+palette-settings-clear-key-hint = 移除密钥
+
 ## 运行中的任务
 
 palette-job-scan-title = 转到正在运行的扫描
@@ -44,6 +85,25 @@ palette-reason-no-scan = 没有正在运行的扫描
 palette-reason-no-signature-update = 没有正在运行的特征库更新
 palette-reason-no-adblock-sync = 没有正在运行的广告拦截同步
 palette-reason-no-session-monitor = 会话监控未运行
+
+palette-reason-scan-running = 正在扫描
+palette-reason-no-finding = 未选中检测结果
+palette-reason-already-quarantined = 已在隔离区
+
+palette-reason-busy = 正在处理
+palette-reason-no-entry = 未选择条目
+palette-reason-quarantine-empty = 隔离区为空
+
+palette-reason-update-running = 正在更新
+palette-reason-legacy-server = 已设置更新服务器；请使用命令行
+palette-reason-no-update-to-cancel = 没有可取消的更新
+palette-reason-update-installing = 安装步骤无法中止，即将完成
+palette-reason-settings-not-loaded = 设置尚未载入
+palette-reason-no-changes = 没有更改
+palette-reason-select-key-row = 请选择 API 密钥一行
+palette-reason-no-key = 没有已保存的密钥
+
+palette-reason-untrusted-data-dir = 数据目录不受信任
 
 ## 仅命令行提供的命令
 

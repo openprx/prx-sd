@@ -1,0 +1,18 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&app, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+  1 Status  2 Scan ▶3 Quar.  4 Prot.  5 Sigs.  6…  7…  8…   
+┌ Quarantine ──────────────────────────────────────────────┐
+│  ┌ Replace the existing file? ────────────────────────┐  │
+│ 3│                                                    │  │
+│ F│ A file already exists at /var/www/index.php        │  │
+│  │                                                    │  │
+│  │ Restoring replaces it with the quarantined file.   │  │
+│ ▶│                                                    │e │
+│  │             ▶[ Cancel ]   [ Replace ]              │h │
+│  │                                                    │  │
+│  │ y confirm · n or Esc cancel · Tab moves            │  │
+│  └────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────┘

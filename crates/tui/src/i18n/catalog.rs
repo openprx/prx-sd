@@ -232,7 +232,7 @@ impl Catalog {
                 Part::MissingKey(key) => out.append(&SafeText::new(key)),
             }
         }
-        out.as_display_string()
+        out.as_plain_string()
     }
 }
 
