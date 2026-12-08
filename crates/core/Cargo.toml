@@ -20,7 +20,6 @@ serde_json = { workspace = true }
 reqwest = { workspace = true }
 prx-sd-safefs = { workspace = true, features = ["serde"] }
 prx-sd-remediation = { workspace = true }
-sha2 = { workspace = true }
 semver = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

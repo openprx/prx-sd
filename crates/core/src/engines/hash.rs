@@ -1,5 +1,6 @@
-//! Engine `hash`: SHA-256 of the object, looked up in the signature
-//! database (P010 E0 section 1, today's hash layer).
+//! Engine `hash`: MD5, SHA-1 and SHA-256 of the object, looked up in the
+//! hash signatures (P010 E0 section 1, today's hash layer; P007 batch 3
+//! hash model).
 
 use std::sync::Arc;
 
@@ -7,8 +8,7 @@ use prx_sd_engine::{
     Authority, CostClass, DetectOutcome, Detector, EngineCore, EngineCtx, EngineDescriptor, EngineError, EngineId,
     EngineIdError, EngineKind, EngineState, InputMode, Limits, Placement, RunStatus, ScanObject,
 };
-use prx_sd_signatures::SignatureDatabase;
-use sha2::{Digest as _, Sha256};
+use prx_sd_signatures::{DigestStream, HashSignatures};
 use tracing::debug;
 
 use crate::result::{Detection, DetectionType, LevelSource, Severity};
@@ -20,12 +20,12 @@ const CHUNK: usize = 1024 * 1024;
 /// so it also covers objects too large for the buffer engines.
 pub struct HashEngine {
     descriptor: EngineDescriptor,
-    signatures: Arc<SignatureDatabase>,
+    signatures: Arc<HashSignatures>,
 }
 
 impl HashEngine {
     /// The engine over `signatures`.
-    pub fn new(signatures: Arc<SignatureDatabase>) -> Result<Self, EngineIdError> {
+    pub fn new(signatures: Arc<HashSignatures>) -> Result<Self, EngineIdError> {
         let descriptor = EngineDescriptor::new(
             EngineId::new("hash")?,
             EngineKind::Detector,
@@ -57,18 +57,19 @@ impl EngineCore for HashEngine {
 
 impl Detector for HashEngine {
     fn detect(&self, obj: &ScanObject, ctx: &mut EngineCtx<'_>) -> DetectOutcome {
-        let mut hasher = Sha256::new();
+        let mut digests = DigestStream::new();
         let mut chunk = vec![0u8; CHUNK];
         let mut reader = obj.reader(ctx);
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => hasher.update(chunk.get(..n).unwrap_or_default()),
+                Ok(n) => digests.update(chunk.get(..n).unwrap_or_default()),
                 Err(limit) => return DetectOutcome::stopped(limit),
             }
         }
-        let digest = hasher.finalize();
-        match self.signatures.sha256_lookup_raw(&digest) {
+        // The size of a sized MD5 or SHA-1 entry is the number of bytes read.
+        let size = digests.len();
+        match self.signatures.lookup_digests(&digests.finish(), size) {
             Ok(Some(name)) => {
                 debug!(path = %obj.identity().display_path.display(), threat = %name, "hash match");
                 let detection = Detection::new(DetectionType::Hash, Severity::High, LevelSource::HashMatch, &name);

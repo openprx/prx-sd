@@ -91,21 +91,79 @@ const DIGEST_CHUNK: usize = 64 * 1024;
 /// buffer.
 #[must_use]
 pub fn file_digests(data: &[u8]) -> FileDigests {
-    use sha1::Digest as _;
-    use sha2::Digest as _;
-
-    let mut md5 = Md5::new();
-    let mut sha1 = Sha1::new();
-    let mut sha256 = Sha256::new();
+    let mut stream = DigestStream::new();
     for chunk in data.chunks(DIGEST_CHUNK) {
-        md5.update(chunk);
-        sha1.update(chunk);
-        sha256.update(chunk);
+        stream.update(chunk);
     }
-    FileDigests {
-        md5: md5.finalize().into(),
-        sha1: sha1.finalize().into(),
-        sha256: sha256.finalize().into(),
+    stream.finish()
+}
+
+/// The three digests of [`file_digests`] computed over data that arrives in
+/// pieces (a file read in chunks), with the number of bytes fed, which is
+/// the size [`crate::SignatureDatabase::lookup_digests`] checks.
+#[derive(Debug, Clone)]
+pub struct DigestStream {
+    md5: Md5,
+    sha1: Sha1,
+    sha256: Sha256,
+    len: u64,
+}
+
+impl Default for DigestStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DigestStream {
+    /// An empty stream.
+    #[must_use]
+    pub fn new() -> Self {
+        use sha1::Digest as _;
+        use sha2::Digest as _;
+
+        Self {
+            md5: Md5::new(),
+            sha1: Sha1::new(),
+            sha256: Sha256::new(),
+            len: 0,
+        }
+    }
+
+    /// Feed the next piece of the data to all three hashers.
+    pub fn update(&mut self, chunk: &[u8]) {
+        use sha1::Digest as _;
+        use sha2::Digest as _;
+
+        self.md5.update(chunk);
+        self.sha1.update(chunk);
+        self.sha256.update(chunk);
+        self.len = self.len.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+    }
+
+    /// The number of bytes fed so far.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether nothing was fed yet.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The three digests of everything fed.
+    #[must_use]
+    pub fn finish(self) -> FileDigests {
+        use sha1::Digest as _;
+        use sha2::Digest as _;
+
+        FileDigests {
+            md5: self.md5.finalize().into(),
+            sha1: self.sha1.finalize().into(),
+            sha256: self.sha256.finalize().into(),
+        }
     }
 }
 
@@ -289,6 +347,24 @@ mod tests {
             assert_eq!(d.sha1.to_vec(), sha1_hash(data));
             assert_eq!(d.sha256.to_vec(), sha256_hash(data));
         }
+    }
+
+    #[test]
+    fn digest_stream_matches_file_digests_in_any_split() {
+        let long: Vec<u8> = (0..(2 * DIGEST_CHUNK + 7))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        for split in [0, 1, 7, DIGEST_CHUNK, long.len()] {
+            let (head, tail) = long.split_at(split);
+            let mut stream = DigestStream::new();
+            assert!(stream.is_empty());
+            stream.update(head);
+            stream.update(&[]);
+            stream.update(tail);
+            assert_eq!(stream.len(), u64::try_from(long.len()).unwrap());
+            assert_eq!(stream.finish(), file_digests(&long), "split at {split}");
+        }
+        assert_eq!(DigestStream::default().finish(), file_digests(b""));
     }
 
     #[test]
