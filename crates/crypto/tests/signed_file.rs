@@ -10,11 +10,12 @@ fn c() -> &'static Crypto {
     crypto().unwrap()
 }
 
-const ALL_LABELS: [Label; 4] = [
+const ALL_LABELS: [Label; 5] = [
     Label::SignaturesManifest,
     Label::ReleasesChecksums,
     Label::PluginsManifest,
     Label::ModelManifest,
+    Label::TrustData,
 ];
 
 const CONTENT: &[u8] = b"{\"format\":\"prx-sd-manifest/1\",\"note\":\"prx-sd-test-marker\"}";
@@ -107,7 +108,7 @@ fn signed_file_label_comes_from_the_caller() {
 fn signed_file_key_must_be_pinned_for_the_label_role() {
     let signer = key();
     let file = sig_file(&signer, Label::ModelManifest, "model-manifest", CONTENT);
-    for role in [Role::Releases, Role::Plugins] {
+    for role in [Role::Releases, Role::Plugins, Role::Trust] {
         assert_eq!(
             pinned(&signer, role).verify_signed_file(c(), Label::ModelManifest, CONTENT, file.as_bytes()),
             Err(CryptoError::RoleMismatch),
@@ -216,5 +217,48 @@ fn plugin_operator_keys_are_pinned_for_plugins_only() {
             .with_plugin_operators(c(), &[operator.public_key(), operator.public_key()])
             .unwrap_err(),
         CryptoError::PinConflict
+    );
+}
+
+#[test]
+fn trust_data_label_bound_to_trust_role() {
+    assert_eq!(Label::TrustData.as_str(), "trust-data");
+    assert_eq!(Label::TrustData.role(), Role::Trust);
+    let signer = key();
+    let file = sig_file(&signer, Label::TrustData, "trust-data", CONTENT);
+    let id = pinned(&signer, Role::Trust)
+        .verify_signed_file(c(), Label::TrustData, CONTENT, file.as_bytes())
+        .unwrap();
+    assert_eq!(id, c().key_id(&signer.public_key()).unwrap());
+}
+
+#[test]
+fn trust_data_signature_refused_with_signatures_key() {
+    // A Signatures key never verifies trust data, whatever it signed under.
+    let signer = key();
+    for sign_as in [Label::TrustData, Label::SignaturesManifest] {
+        let file = sig_file(&signer, sign_as, "trust-data", CONTENT);
+        assert_eq!(
+            pinned(&signer, Role::Signatures).verify_signed_file(c(), Label::TrustData, CONTENT, file.as_bytes()),
+            Err(CryptoError::RoleMismatch),
+            "signed as {sign_as:?}"
+        );
+    }
+}
+
+#[test]
+fn signatures_manifest_signature_refused_as_trust_data() {
+    // A signature made under another label does not verify as trust data,
+    // even by a key pinned for the Trust role.
+    let signer = key();
+    let relabelled = sig_file(&signer, Label::SignaturesManifest, "trust-data", CONTENT);
+    assert_eq!(
+        pinned(&signer, Role::Trust).verify_signed_file(c(), Label::TrustData, CONTENT, relabelled.as_bytes()),
+        Err(CryptoError::BadSignature)
+    );
+    let named = sig_file(&signer, Label::SignaturesManifest, "signatures-manifest", CONTENT);
+    assert_eq!(
+        pinned(&signer, Role::Trust).verify_signed_file(c(), Label::TrustData, CONTENT, named.as_bytes()),
+        Err(CryptoError::LabelMismatch)
     );
 }

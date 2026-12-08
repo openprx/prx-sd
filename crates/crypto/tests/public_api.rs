@@ -15,11 +15,12 @@ fn c() -> &'static Crypto {
     crypto().unwrap()
 }
 
-const ALL_LABELS: [Label; 4] = [
+const ALL_LABELS: [Label; 5] = [
     Label::SignaturesManifest,
     Label::ReleasesChecksums,
     Label::PluginsManifest,
     Label::ModelManifest,
+    Label::TrustData,
 ];
 
 /// The `.sig` verification of design 2.3 after parsing, through the product
@@ -154,7 +155,7 @@ fn model_manifest_label_bound_to_signatures_role() {
     }
 }
 
-const ALL_ROLES: [Role; 3] = [Role::Signatures, Role::Releases, Role::Plugins];
+const ALL_ROLES: [Role; 4] = [Role::Signatures, Role::Releases, Role::Plugins, Role::Trust];
 
 #[test]
 fn releases_key_never_verifies_model_manifest() {

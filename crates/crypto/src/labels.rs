@@ -18,6 +18,9 @@ pub enum Label {
     /// `"model-manifest"`: Sylvode reference model manifests (P011), role
     /// `Signatures` (Amendment MF0-D7).
     ModelManifest,
+    /// `"trust-data"`: `trust-data` set manifests (P007 5.8.2, Amendment
+    /// P007-0), role `Trust`.
+    TrustData,
 }
 
 impl Label {
@@ -28,6 +31,7 @@ impl Label {
             Self::ReleasesChecksums => "releases-checksums",
             Self::PluginsManifest => "plugins-manifest",
             Self::ModelManifest => "model-manifest",
+            Self::TrustData => "trust-data",
         }
     }
 
@@ -37,6 +41,7 @@ impl Label {
             Self::SignaturesManifest | Self::ModelManifest => Role::Signatures,
             Self::ReleasesChecksums => Role::Releases,
             Self::PluginsManifest => Role::Plugins,
+            Self::TrustData => Role::Trust,
         }
     }
 }
@@ -73,6 +78,9 @@ pub enum Role {
     Releases,
     /// Signs plugin manifests.
     Plugins,
+    /// Signs `trust-data` set manifests (P007-0 decision E1): data that can
+    /// relax protection has its own key.
+    Trust,
 }
 
 /// Labels of `ExpandWithLabel` (design 2.3, 4.2).

@@ -21,11 +21,12 @@ fn c() -> &'static Crypto {
 const RFC1_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 const RFC1_PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
-const ALL_LABELS: [Label; 4] = [
+const ALL_LABELS: [Label; 5] = [
     Label::SignaturesManifest,
     Label::ReleasesChecksums,
     Label::PluginsManifest,
     Label::ModelManifest,
+    Label::TrustData,
 ];
 const ALL_HASH_LABELS: [HashLabel; 3] = [HashLabel::AuditRecord, HashLabel::Index, HashLabel::ModelFingerprint];
 
@@ -70,6 +71,7 @@ fn label_strings_and_roles_are_fixed() {
         ("releases-checksums", Role::Releases),
         ("plugins-manifest", Role::Plugins),
         ("model-manifest", Role::Signatures),
+        ("trust-data", Role::Trust),
     ];
     for (label, (text, role)) in ALL_LABELS.iter().zip(expected) {
         assert_eq!(label.as_str(), text);
