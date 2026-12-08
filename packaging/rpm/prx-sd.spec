@@ -6,6 +6,8 @@ Release:        1%{?dist}
 Summary:        Open-source Rust antivirus engine with YARA-X and real-time protection
 License:        MIT OR Apache-2.0
 URL:            https://github.com/openprx/prx-sd
+Vendor:         Sylvode LLC
+Packager:       Sylvode LLC <info@sylvode.org>
 Source0:        https://github.com/openprx/prx-sd/releases/download/v%{version}/sd-linux-%{_target_cpu}
 
 # Pre-built binary — no build requirements

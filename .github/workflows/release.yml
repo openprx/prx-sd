@@ -173,7 +173,7 @@ jobs:
           Priority: optional
           Architecture: ${ARCH}
           Installed-Size: ${INSTALLED_SIZE}
-          Maintainer: Sylvode <info@sylvode.org>
+          Maintainer: Sylvode LLC <info@sylvode.org>
           Depends: libelf1t64 | libelf1, zlib1g
           Homepage: https://github.com/openprx/prx-sd
           Description: Open-source Rust antivirus engine
@@ -242,6 +242,8 @@ jobs:
           Summary:        Open-source Rust antivirus engine
           License:        MIT OR Apache-2.0
           URL:            https://github.com/openprx/prx-sd
+          Vendor:         Sylvode LLC
+          Packager:       Sylvode LLC <info@sylvode.org>
           Source0:        sd-linux-${RPM_ARCH}
           AutoReqProv:    no
           # The ebpf build links libelf and zlib dynamically (P010 L3a).

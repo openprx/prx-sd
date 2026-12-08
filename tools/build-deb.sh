@@ -77,7 +77,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Maintainer: Sylvode <info@sylvode.org>
+Maintainer: Sylvode LLC <info@sylvode.org>
 Depends: libelf1t64 | libelf1, zlib1g
 Homepage: https://github.com/prx-sd/prx-sd
 Description: Open-source Rust antivirus engine

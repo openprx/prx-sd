@@ -2,8 +2,8 @@
 PackageIdentifier: OpenPRX.PRX-SD
 PackageVersion: "0.1.0"
 PackageLocale: en-US
-Publisher: OpenPRX
-PublisherUrl: https://github.com/openprx
+Publisher: Sylvode LLC
+PublisherUrl: https://sylvode.org
 PackageName: PRX-SD
 PackageUrl: https://github.com/openprx/prx-sd
 License: MIT OR Apache-2.0
