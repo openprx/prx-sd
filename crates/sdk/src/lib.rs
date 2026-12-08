@@ -14,6 +14,7 @@
 mod adblock;
 mod error;
 mod job;
+mod monitor;
 mod path;
 mod privilege;
 mod quarantine;
@@ -38,6 +39,7 @@ pub use error::{
     OwnerChangeReason, Refusal, RefusalDetail, SdkError, SignatureDbCause, SymlinkReason,
 };
 pub use job::{CancelToken, EVENT_CAPACITY, Job, JobId, JobKind};
+pub use monitor::{MonitorEvent, MonitorJob, MonitorRequest, MonitorSummary};
 pub use path::SdkPath;
 pub use privilege::{Capabilities, Privilege};
 /// Whether a scan used the signature database of the data directory

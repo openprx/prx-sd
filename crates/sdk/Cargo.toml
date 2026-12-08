@@ -25,6 +25,7 @@ prx-sd-safefs = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }
+notify = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

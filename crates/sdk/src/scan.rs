@@ -234,7 +234,7 @@ pub struct ScanSummary {
     pub hash_db: HashDbState,
 }
 
-const fn verdict_of(level: ThreatLevel) -> Verdict {
+pub const fn verdict_of(level: ThreatLevel) -> Verdict {
     match level {
         ThreatLevel::Clean => Verdict::Clean,
         ThreatLevel::Suspicious => Verdict::Suspicious,
@@ -243,7 +243,7 @@ const fn verdict_of(level: ThreatLevel) -> Verdict {
 }
 
 impl Finding {
-    fn from_result(r: ScanResult) -> Self {
+    pub(crate) fn from_result(r: ScanResult) -> Self {
         Self {
             verdict: verdict_of(r.threat_level),
             detection: r.detection_type.as_ref().map(DetectionKind::from),
@@ -481,7 +481,7 @@ async fn progress_loop(counters: Arc<Counters>, events: mpsc::Sender<ScanEvent>,
 }
 
 /// Serde adapter for `Vec<PathBuf>` in the [`SdkPath`] wire form.
-mod sdk_paths {
+pub mod sdk_paths {
     use std::path::PathBuf;
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
