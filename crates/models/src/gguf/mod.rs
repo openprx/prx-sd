@@ -191,6 +191,15 @@ impl GgufFacts {
     }
 }
 
+/// The names of the ggml types `tensors` use, as `types` names them, sorted
+/// by id.
+fn type_names(tensors: &[TensorEntry], types: &TypeTable) -> Vec<(u32, String)> {
+    let ids: std::collections::BTreeSet<u32> = tensors.iter().map(|t| t.ggml_type).collect();
+    ids.into_iter()
+        .filter_map(|id| types.get(id).map(|t| (id, t.name.clone())))
+        .collect()
+}
+
 static COMPILED_TYPES: OnceLock<Result<TypeTable, TypeTableError>> = OnceLock::new();
 
 /// The compiled type table, parsed once.
@@ -567,6 +576,7 @@ impl Run<'_> {
             data_offset,
             kv: header.kv,
             duplicate_keys,
+            type_names: type_names(&tensors, self.types),
             tensors,
             duplicate_tensor_names,
         });

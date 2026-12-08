@@ -9,11 +9,15 @@
 //!
 //! The header must be the one the facts describe. The walk compares the
 //! version and counts; each key-value entry's offset, key (as the facts
-//! decoded it), value type and scalar value; each string's length and kept
-//! prefix; each array's element type and length; and each tensor table
-//! entry's raw name (valid UTF-8, equal to the facts' name), dimensions, type
-//! and offset. Any disagreement means the source changed between the analysis
-//! and the fingerprint and ends the fingerprint as `Unsupported`.
+//! decoded it), value type and scalar value; each string's length, kept
+//! prefix and plain SHA-256 over all its bytes (so a change in the tail of a
+//! long string is seen too); each array's element type and length; and each
+//! tensor table entry's raw name (valid UTF-8, equal to the facts' name),
+//! dimensions, type and offset. Any disagreement means the source changed
+//! between the analysis and the fingerprint and ends the fingerprint as
+//! `Unsupported`.
+
+use prx_sd_crypto::Hasher;
 
 use super::header::{
     ARRAY_MAX, KEY_MAX, N_DIMS_MAX, NEST_MAX, PREFIX_MAX, STRING_MAX, T_ARRAY, T_BOOL, T_F32, T_F64, T_STRING,
@@ -88,6 +92,11 @@ impl Walk<'_, '_, '_> {
 
     /// Copies `n` elements of `size` bytes, each turned big-endian.
     fn copy(&mut self, n: u64, size: u64) -> Result<(), FingerprintError> {
+        self.copy_hashed(n, size, None)
+    }
+
+    /// [`Self::copy`], also feeding the bytes as read to `sha` (plain SHA-256).
+    fn copy_hashed(&mut self, n: u64, size: u64, mut sha: Option<&mut Hasher>) -> Result<(), FingerprintError> {
         let mut left = n.checked_mul(size).ok_or_else(differs)?;
         let step = COPY_CHUNK as u64;
         while left > 0 {
@@ -98,6 +107,9 @@ impl Walk<'_, '_, '_> {
                 .get_mut(..usize::try_from(take).map_err(|_| differs())?)
                 .ok_or_else(differs)?;
             self.cur.read_into(part)?;
+            if let Some(h) = sha.as_deref_mut() {
+                h.update(part);
+            }
             if !self.big_endian && size > 1 {
                 for element in part.chunks_exact_mut(usize::try_from(size).map_err(|_| differs())?) {
                     element.reverse();
@@ -131,12 +143,12 @@ impl Walk<'_, '_, '_> {
             return self.scalar(t, size, expected);
         }
         match (t, expected) {
-            (T_STRING, KvValue::Str { len, prefix, .. }) => {
+            (T_STRING, KvValue::Str { len, prefix, sha256 }) => {
                 let n = self.length(STRING_MAX)?;
                 if n != *len {
                     return Err(differs());
                 }
-                self.string(n, prefix)
+                self.string(n, prefix, sha256)
             }
             (T_ARRAY, KvValue::Array { elem_type, len, .. }) => self.array(*elem_type, *len),
             _ => Err(differs()),
@@ -161,8 +173,10 @@ impl Walk<'_, '_, '_> {
         }
     }
 
-    /// `V(string)` of `n` bytes whose first bytes are the facts' prefix.
-    fn string(&mut self, n: u64, prefix: &str) -> Result<(), FingerprintError> {
+    /// `V(string)` of `n` bytes whose first bytes are the facts' prefix and
+    /// whose plain SHA-256 over all `n` bytes, the tail beyond the prefix
+    /// included, is the facts' digest.
+    fn string(&mut self, n: u64, prefix: &str, sha256: &[u8; 32]) -> Result<(), FingerprintError> {
         let mut head = Vec::with_capacity(4);
         push_v_len(&mut head, n)?;
         (self.emit)(&head)?;
@@ -175,8 +189,14 @@ impl Walk<'_, '_, '_> {
         if String::from_utf8_lossy(part) != prefix {
             return Err(differs());
         }
+        let mut sha = Hasher::new();
+        sha.update(part);
         (self.emit)(part)?;
-        self.copy(n - keep, 1)
+        self.copy_hashed(n - keep, 1, Some(&mut sha))?;
+        if sha.finish().map_err(FingerprintError::Crypto)? != *sha256 {
+            return Err(differs());
+        }
+        Ok(())
     }
 
     fn array(&mut self, expected_elem: u32, expected_len: u64) -> Result<(), FingerprintError> {

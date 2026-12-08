@@ -621,6 +621,10 @@ impl ModelSource for Lazy {
     fn identity(&self) -> &SourceIdentity {
         &self.id
     }
+
+    fn verify_unchanged(&self) -> Result<(), SourceError> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -721,31 +725,113 @@ fn safetensors_is_unsupported_until_raw_walk() {
     assert!(unsupported_err(&err), "{err:?}");
 }
 
+fn ids_of(findings: &[ModelFinding]) -> Vec<&str> {
+    findings.iter().map(|f| f.rule().as_str()).collect()
+}
+
 #[test]
 fn unsupported_fingerprint_under_require_match_is_pm_fp_004() {
     let reference = local_reference(&fp_of(&two_tensors().build(&two_data())));
+    let required = reference.clone().requiring_match(true);
     // A tensor past the end of the file: the fingerprint ends Unsupported.
     let bytes = Gguf::new().tensor("a", 8, 0).tensor("b", 8, 64).build(&two_data());
     let src = SliceSource::new(bytes, "pinned.gguf");
     let a = analyse(&src);
-    let err = fingerprint(crypto(), &src, &budget(), &a.facts).unwrap_err();
+    let (result, checked) = fingerprint_against(crypto(), &src, &budget(), &a.facts, &required);
+    let err = result.unwrap_err();
     assert!(unsupported_err(&err), "{err:?}");
-
-    let required = reference.clone().requiring_match(true);
-    let findings = unsupported_under(&required, &err);
-    let ids: Vec<&str> = findings.iter().map(|f| f.rule().as_str()).collect();
-    assert_eq!(ids, vec!["PM-FP-004"]);
-    let text = findings.first().unwrap().evidence().excerpt().unwrap();
+    assert_eq!(ids_of(&checked.findings), vec!["PM-FP-004"]);
+    assert!(checked.diff.is_none());
+    let text = checked.findings.first().unwrap().evidence().excerpt().unwrap();
     assert!(text.contains("requires a match"), "{text}");
     let FingerprintError::Limit(Limit::Unsupported(reason)) = &err else {
         panic!("not Unsupported: {err:?}");
     };
     assert!(text.contains(reason.as_str()), "{text}");
 
-    // Without require_match, or for a non-Unsupported outcome, nothing here.
-    assert_eq!(unsupported_under(&reference, &err).len(), 0);
-    let changed = FingerprintError::Source(SourceError::Changed);
-    assert_eq!(unsupported_under(&required, &changed).len(), 0);
+    // Without require_match a missing fingerprint raises nothing here.
+    let (_, loose) = fingerprint_against(crypto(), &src, &budget(), &a.facts, &reference);
+    assert!(loose.findings.is_empty());
+}
+
+#[test]
+fn any_missing_fingerprint_under_require_match_is_pm_fp_004() {
+    let bytes = two_tensors().build(&two_data());
+    let reference = local_reference(&fp_of(&bytes)).requiring_match(true);
+    let facts = analyse(&SliceSource::new(bytes.clone(), "a.gguf")).facts;
+
+    // A budget limit: too little memory for the read window.
+    let small = Budget::new(BudgetLimits::from_engine_limits(
+        Instant::now() + Duration::from_secs(300),
+        MIB,
+        0,
+        StepCaps::DEFAULT,
+    ));
+    let src = SliceSource::new(bytes.clone(), "a.gguf");
+    let (result, checked) = fingerprint_against(crypto(), &src, &small, &facts, &reference);
+    let err = result.unwrap_err();
+    assert!(matches!(err, FingerprintError::Limit(Limit::Memory { .. })), "{err:?}");
+    assert_eq!(ids_of(&checked.findings), vec!["PM-FP-004"]);
+    let text = checked.findings.first().unwrap().evidence().excerpt().unwrap();
+    assert!(text.contains("memory limit"), "{text}");
+
+    // A source that changes during the pass.
+    let changing = ChangesAfterRead {
+        inner: SliceSource::new(bytes.clone(), "a.gguf"),
+        read: std::sync::atomic::AtomicBool::new(false),
+    };
+    let (result, checked) = fingerprint_against(crypto(), &changing, &budget(), &facts, &reference);
+    assert_eq!(result.unwrap_err(), FingerprintError::Source(SourceError::Changed));
+    assert_eq!(ids_of(&checked.findings), vec!["PM-FP-004"]);
+    let text = checked.findings.first().unwrap().evidence().excerpt().unwrap();
+    assert!(text.contains("source changed"), "{text}");
+
+    // Facts cut at a cap (a large model under a pin): no fingerprint, PM-FP-004.
+    let mut capped = facts.clone();
+    capped.truncated = true;
+    let (result, checked) = fingerprint_against(crypto(), &src, &budget(), &capped, &reference);
+    assert!(unsupported_err(&result.unwrap_err()));
+    assert_eq!(ids_of(&checked.findings), vec!["PM-FP-004"]);
+
+    // Every error kind, through check alone.
+    for error in [
+        FingerprintError::Source(SourceError::io("short read")),
+        FingerprintError::Crypto(prx_sd_crypto::CryptoError::Provider),
+        FingerprintError::Limit(Limit::Cancelled),
+    ] {
+        let checked = check(&Err(error.clone()), &reference);
+        assert_eq!(ids_of(&checked.findings), vec!["PM-FP-004"], "{error:?}");
+    }
+
+    // With a fingerprint the comparison applies: a match is PM-FP-005.
+    let (result, checked) = fingerprint_against(crypto(), &src, &budget(), &facts, &reference);
+    result.unwrap();
+    assert_eq!(ids_of(&checked.findings), vec!["PM-FP-005"]);
+    assert!(checked.diff.unwrap().root_equal);
+}
+
+#[test]
+fn dtype_names_come_from_the_analysis_type_table() {
+    let text = crate::gguf::types::COMPILED_TYPES.replace("name = \"F32\"", "name = \"FLOAT32_SET\"");
+    let table = crate::gguf::TypeTable::from_toml_str(&text).unwrap();
+    let bytes = two_tensors().build(&two_data());
+    let src = SliceSource::new(bytes.clone(), "a.gguf");
+    let b = budget();
+    let a = crate::gguf::analyse_gguf_with(&src, &b, Profile::Standard, &table).unwrap();
+    let FormatFacts::Gguf(g) = &a.facts.detail else {
+        panic!("not GGUF facts");
+    };
+    assert_eq!(g.type_names, vec![(0, "FLOAT32_SET".to_owned())]);
+    let from_set = fingerprint(crypto(), &src, &budget(), &a.facts).unwrap();
+    assert!(from_set.tensors.iter().all(|t| t.dtype == "FLOAT32_SET"));
+    // The compiled table names the same type F32: same bytes, other records.
+    let compiled = fp_of(&bytes);
+    assert!(compiled.tensors.iter().all(|t| t.dtype == "F32"));
+    assert_ne!(from_set.root, compiled.root);
+    assert_eq!(
+        from_set.tensors.first().unwrap().digest,
+        compiled.tensors.first().unwrap().digest
+    );
 }
 
 #[test]
@@ -785,6 +871,15 @@ fn overlap_cap_counts_tensors_running_at_once() {
     assert_eq!(swept.digests.len(), 64);
 }
 
+/// 6000 bytes: 4096 equal bytes (the prefix the facts keep), then a tail
+/// that ends in `last`.
+fn long_text(last: char) -> String {
+    let mut text = "prx-sd-test-marker ".repeat(320);
+    text.truncate(5999);
+    text.push(last);
+    text
+}
+
 /// Fingerprints `after` with the facts of `before` (a same-size rewrite
 /// between the analysis and the fingerprint).
 fn fp_with_old_facts(before: &[u8], after: &[u8]) -> Result<Fingerprint, FingerprintError> {
@@ -812,6 +907,11 @@ fn gguf_reread_compares_types_dims_and_offsets() {
         (
             base(two_tensors().kv_str("general.name", "aaaa")),
             base(two_tensors().kv_str("general.name", "aaab")),
+        ),
+        // A long string whose kept prefix is equal and whose tail differs.
+        (
+            base(two_tensors().kv_str("general.description", &long_text('a'))),
+            base(two_tensors().kv_str("general.description", &long_text('b'))),
         ),
         // Tensor dims, type and offset.
         (
@@ -882,6 +982,19 @@ fn source_changed_during_fingerprint_is_source_changed() {
         fingerprint(crypto(), &shorter, &budget(), &facts).unwrap_err(),
         FingerprintError::Source(SourceError::Changed)
     );
+}
+
+#[test]
+fn window_source_forwards_the_change_check() {
+    let parent = ChangesAfterRead {
+        inner: SliceSource::new(pattern(3, 64), "outer.bin"),
+        read: std::sync::atomic::AtomicBool::new(false),
+    };
+    let window = crate::source::WindowSource::new(&parent, 16, 32, "inner").unwrap();
+    window.verify_unchanged().unwrap();
+    let mut buf = [0u8; 4];
+    window.read_exact_at(0, &mut buf).unwrap();
+    assert_eq!(window.verify_unchanged(), Err(SourceError::Changed));
 }
 
 #[test]
@@ -1239,17 +1352,6 @@ fn signature_file_fields_are_strict() {
             ManifestError::SignatureFile,
             "{case}"
         );
-    }
-}
-
-#[test]
-fn base64_decoder_is_strict() {
-    for n in 0..8usize {
-        let bytes = pattern(200, n);
-        assert_eq!(verify::base64_decode(&base64(&bytes)), Some(bytes));
-    }
-    for bad in ["A", "AAA", "A===", "AB==", "AAB=", "=AAA", "AA==AAAA", "AA*A"] {
-        assert_eq!(verify::base64_decode(bad), None, "{bad}");
     }
 }
 

@@ -14,15 +14,15 @@
 //! The rule's first finding summarises the comparison; one finding per changed
 //! tensor follows, at most [`TENSOR_FINDINGS_MAX`].
 //!
-//! A fingerprint that ends `Unsupported` under a `require_match` reference is
-//! PM-FP-004 too ([`unsupported_under`], fail closed).
+//! Callers go through [`check`] (or `fingerprint_against`, which also computes
+//! the fingerprint): without a fingerprint, for any reason, a `require_match`
+//! reference raises PM-FP-004 with the reason (fail closed).
 
 use std::collections::BTreeMap;
 
 use super::manifest::{Manifest, ManifestTensor};
 use super::verify::Reference;
 use super::{Fingerprint, FingerprintError};
-use crate::budget::Limit;
 use crate::finding::{Evidence, ModelFinding, RuleId, RuleKey};
 
 /// Tensor findings kept per comparison.
@@ -151,9 +151,10 @@ pub fn applies(local: &Manifest, reference: &Manifest, revision: Option<&str>) -
         && local.file_sha256 != reference.file_sha256
 }
 
-/// The result of comparing a fingerprint with a reference.
+/// The result of comparing a fingerprint with a reference (inside the crate;
+/// callers use [`check`]).
 #[derive(Debug)]
-pub struct Comparison {
+pub(super) struct Comparison {
     pub diff: FingerprintDiff,
     /// Set on a match when bytes outside the tensors differ (4.5.5).
     pub outside_tensors_differ: bool,
@@ -193,7 +194,7 @@ fn mismatch_rule(diff: &FingerprintDiff, reference: &Reference) -> &'static str 
 }
 
 /// Compares `fp` with an applicable reference and raises the PM-FP rule.
-pub fn compare(fp: &Fingerprint, reference: &Reference) -> Comparison {
+pub(super) fn compare(fp: &Fingerprint, reference: &Reference) -> Comparison {
     let local = Manifest::of(fp, None);
     let diff = diff(&local, reference.manifest());
     let mut findings = Vec::new();
@@ -245,21 +246,57 @@ pub fn compare(fp: &Fingerprint, reference: &Reference) -> Comparison {
     }
 }
 
-/// The fail-closed rule for a fingerprint that could not be computed (F1
-/// ruling): under a reference with `require_match`, a fingerprint that ends
-/// `Unsupported` raises PM-FP-004 with the reason, so input that defeats the
-/// fingerprint cannot turn a required match into a coverage gap. Any other
-/// outcome (no `require_match`, a budget limit, an i/o error) raises nothing
-/// here; the caller reports the incomplete analysis.
-pub fn unsupported_under(reference: &Reference, error: &FingerprintError) -> Vec<ModelFinding> {
-    let FingerprintError::Limit(Limit::Unsupported(reason)) = error else {
-        return Vec::new();
-    };
+/// What checking a file against a reference gave.
+#[derive(Debug)]
+pub struct Checked {
+    /// The diff, when a fingerprint was computed.
+    pub diff: Option<FingerprintDiff>,
+    /// Set on a match when bytes outside the tensors differ (4.5.5).
+    pub outside_tensors_differ: bool,
+    /// The PM-FP findings: the comparison's rule when there is a fingerprint;
+    /// PM-FP-004 with the reason when there is none under a `require_match`
+    /// reference; otherwise none (the caller reports the incomplete analysis
+    /// from the error).
+    pub findings: Vec<ModelFinding>,
+}
+
+/// Checks a fingerprint result against an applicable reference: the one way
+/// callers get PM-FP findings, so the fail-closed rule cannot be left out.
+///
+/// With a fingerprint, the comparison of the module documentation. Without
+/// one, under a reference with `require_match`, every reason (input the
+/// fingerprint cannot cover, a budget limit, a changed source, an i/o or
+/// provider error) raises PM-FP-004 with that reason (fail closed, F1 and R2-5
+/// rulings): input that defeats the fingerprint cannot turn a required match
+/// into a coverage gap. This includes facts cut at a cap: a large legitimate
+/// model whose analysis hits a cap has no fingerprint, so under a pin it
+/// raises PM-FP-004 (High) until the caps allow its full analysis.
+pub fn check(result: &Result<Fingerprint, FingerprintError>, reference: &Reference) -> Checked {
+    match result {
+        Ok(fp) => {
+            let c = compare(fp, reference);
+            Checked {
+                diff: Some(c.diff),
+                outside_tensors_differ: c.outside_tensors_differ,
+                findings: c.findings,
+            }
+        }
+        Err(error) => Checked {
+            diff: None,
+            outside_tensors_differ: false,
+            findings: no_fingerprint_under(reference, error),
+        },
+    }
+}
+
+/// PM-FP-004 for a missing fingerprint under `require_match`; nothing
+/// otherwise.
+fn no_fingerprint_under(reference: &Reference, error: &FingerprintError) -> Vec<ModelFinding> {
     if !reference.require_match() {
         return Vec::new();
     }
     let text = format!(
-        "no fingerprint under reference {} which requires a match: {reason}",
+        "no fingerprint under reference {} which requires a match: {error}",
         reference.name()
     );
     finding(

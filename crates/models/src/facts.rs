@@ -208,6 +208,10 @@ pub struct GgufFacts {
     /// File order, at most 500,000.
     pub tensors: Vec<TensorEntry>,
     pub duplicate_tensor_names: Vec<String>,
+    /// The name of each ggml type the tensors use, from the type table that
+    /// did the analysis (the compiled table or a signed set's), sorted by
+    /// id; types that table does not know are absent.
+    pub type_names: Vec<(u32, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

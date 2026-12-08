@@ -43,7 +43,7 @@ mod tests;
 pub use encode::{DTYPE_MAX, NAME_MAX, NDIM_MAX};
 pub use manifest::{DigestRef, Hex32, MANIFEST_MAX, MANIFEST_SCHEMA, Manifest, ManifestTensor, SourceRef};
 pub use prx_sd_crypto::ContentDigest;
-pub use rules::{Comparison, DeltaKind, FingerprintDiff, TensorDelta, applies, compare, diff, unsupported_under};
+pub use rules::{Checked, DeltaKind, FingerprintDiff, TensorDelta, applies, check, diff};
 pub use verify::{
     DataDirTrust, ManifestError, Reference, ReferenceOrigin, SIG_FILE_MAX, SIG_FORMAT, VerifiedManifest,
     verify_reference,
@@ -55,6 +55,8 @@ use crate::budget::{Budget, Limit};
 use crate::facts::{FormatFacts, GgufFacts, ModelFacts, ModelFormat, RegionKind};
 use crate::source::{ModelSource, SourceError};
 use encode::{PhysicalExtent, Stream, metadata_head, physical_stream, region_kind};
+#[cfg(test)]
+use rules::{Comparison, compare};
 use sweep::{Extent, sweep};
 
 /// Why no fingerprint was computed.
@@ -86,7 +88,8 @@ impl From<SourceError> for FingerprintError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorPrint {
     pub name: String,
-    /// Canonical dtype name: the ggml type table name.
+    /// Canonical dtype name: the name in the ggml type table that did the
+    /// analysis.
     pub dtype: String,
     pub shape: Vec<u64>,
     /// `ContentDigest.length` of the tensor bytes.
@@ -197,6 +200,24 @@ pub fn fingerprint(
     })
 }
 
+/// Computes the fingerprint of the object `facts` describe and checks it
+/// against an applicable reference: the combined entry point for callers
+/// (`sd model`, the scan integration), so the fail-closed rule of [`check`]
+/// always applies. Returns the fingerprint result (to show or pin) with the
+/// check. Under a `require_match` reference, no fingerprint for any reason,
+/// facts cut at a cap on a large model included, is PM-FP-004.
+pub fn fingerprint_against(
+    crypto: &Crypto,
+    src: &dyn ModelSource,
+    budget: &Budget,
+    facts: &ModelFacts,
+    reference: &Reference,
+) -> (Result<Fingerprint, FingerprintError>, Checked) {
+    let result = fingerprint(crypto, src, budget, facts);
+    let checked = check(&result, reference);
+    (result, checked)
+}
+
 /// The source still has the size of the facts and its own change check
 /// passes; otherwise `SourceChanged`.
 fn same_source(src: &dyn ModelSource, size: u64) -> Result<(), FingerprintError> {
@@ -267,14 +288,17 @@ fn physical_digest(crypto: &Crypto, facts: &ModelFacts, plan: &Plan) -> Result<C
 }
 
 fn plan_gguf(crypto: &Crypto, src: &dyn ModelSource, budget: &Budget, g: &GgufFacts) -> Result<Plan, FingerprintError> {
-    let types = crate::gguf::compiled_types().map_err(|_| unsupported("ggml type table does not load"))?;
     let mut tensors = Vec::with_capacity(g.tensors.len());
     for t in &g.tensors {
         let len = t.byte_len.ok_or_else(|| unsupported("unknown tensor type"))?;
-        let dtype = types
-            .get(t.ggml_type)
+        // The name from the table that did the analysis and sized the tensor.
+        let dtype = g
+            .type_names
+            .binary_search_by_key(&t.ggml_type, |(id, _)| *id)
+            .ok()
+            .and_then(|i| g.type_names.get(i))
             .ok_or_else(|| unsupported("unknown tensor type"))?
-            .name
+            .1
             .clone();
         tensors.push(Planned {
             name: t.name.clone(),
