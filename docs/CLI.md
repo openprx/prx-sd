@@ -439,7 +439,7 @@ Import hash signatures from a blocklist file.
 sd import /path/to/blocklist.txt
 ```
 
-File format: one entry per line as `hex_hash malware_name`. Lines starting with `#` are comments.
+File format: one entry per line as `hex_hash malware_name` (the separator may also be a tab or a comma; a bare `hex_hash` is named `malware`). Lines starting with `#` are comments. Each hash goes into the table of its length: 32 hex digits are MD5, 40 are SHA-1, 64 are SHA-256. Any other line (not hex, or another length) is rejected; the command prints how many lines it skipped. `sd update` imports the `hashes/` tree of the signature download with the same rules. A scan computes all three digests of each file and checks SHA-256 first, then SHA-1, then MD5.
 
 ```
 # Example blocklist
@@ -458,7 +458,7 @@ sd import-clamav main.cvd daily.cvd
 sd import-clamav custom.hdb custom.hsb
 ```
 
-Supported formats: `.cvd`, `.cld`, `.hdb`, `.hsb`.
+Supported formats: `.cvd`, `.cld`, `.hdb`, `.hsb`. `.hdb` entries are MD5; `.hsb` entries are SHA-1 or SHA-256, by hash length. An MD5 or SHA-1 entry with a numeric size field matches only a file of exactly that size; `*` matches any size. SHA-256 entries match by hash alone. Entries of a hash length the file type does not allow are skipped and counted as parse errors.
 
 As with `sd import`, an [untrusted data directory](#untrusted-data-directory) is refused (exit code 2).
 
@@ -494,7 +494,7 @@ Shows: version, hash signature count, the YARA rule counts, the YARA severity ca
 
 **Untrusted data directory.** `sd info` opens no signature database, reads no quarantine vault and counts no rule file on disk in it: `Signature database:`, `Rule files on disk:` and `Quarantine:` say `not read (data directory not trusted)`. The signature commit (`signatures/commit_sha`) is read without following a link, only from a regular file and only up to 256 bytes, in every data directory. When the [signature database check](#signature-database-check) fails in a trusted data directory, the line is `Signature database: not opened (signatures/<entry> <problem>)`.
 
-**`--json`** prints one object with `version`, `data_dir`, `signature_db` (`version`, `sha256_count`, `md5_count`, `last_update`, or `null`; `null` also when the database is not opened), `hash_db` (as in the [scan summary](#json-output)), `signatures_commit`, `yara_rule_files` (rule files on disk under `yara/`; `0` for an untrusted data directory), `yara` (the counts: `compiled_rules`, `compiled_files`, `embedded_files`, `failed_count`, `failed_files` with `path` and `error`, `superseded_files`, `legacy_files_ignored`, `legacy_files_modified`, `index_files_skipped`, `symlinks_skipped`, `untrusted_dirs_skipped`, `untrusted_data_dir`, `counted_at`, `stale`; `null` when not yet counted), `yara_severity_holds` (the shipped level holds on downloaded copies of built-in files, with `file`, `severity` and `reason`), `quarantine` (`count`, `total_size`, or `null`; `null` for an untrusted data directory) and `platform` (`os`, `arch`). Strings from rule files are shown with control characters replaced.
+**`--json`** prints one object with `version`, `data_dir`, `signature_db` (`version`, `sha256_count`, `sha1_count`, `md5_count`, `last_update`, or `null`; `null` also when the database is not opened), `hash_db` (as in the [scan summary](#json-output)), `signatures_commit`, `yara_rule_files` (rule files on disk under `yara/`; `0` for an untrusted data directory), `yara` (the counts: `compiled_rules`, `compiled_files`, `embedded_files`, `failed_count`, `failed_files` with `path` and `error`, `superseded_files`, `legacy_files_ignored`, `legacy_files_modified`, `index_files_skipped`, `symlinks_skipped`, `untrusted_dirs_skipped`, `untrusted_data_dir`, `counted_at`, `stale`; `null` when not yet counted), `yara_severity_holds` (the shipped level holds on downloaded copies of built-in files, with `file`, `severity` and `reason`), `quarantine` (`count`, `total_size`, or `null`; `null` for an untrusted data directory) and `platform` (`os`, `arch`). Strings from rule files are shown with control characters replaced.
 
 ---
 

@@ -1,7 +1,7 @@
 //! Integration test: import hashes into the signature database, then scan
 //! files through the full engine pipeline to verify detection.
 //!
-//! Covers both SHA-256 and MD5 import paths.
+//! Covers the SHA-256, SHA-1 and MD5 import paths.
 // Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
 #![allow(clippy::disallowed_methods)]
 #![allow(
@@ -136,11 +136,8 @@ async fn scan_after_md5_import_detects() {
     let tmp = tempfile::tempdir().unwrap();
     let (db, config) = setup(&tmp);
 
-    // MD5 imports go into a separate DB table but the engine checks both.
-    // However, the default scan pipeline in scan_data_inner only does
-    // SHA-256 hash_lookup. MD5 lookup is used via md5_lookup on the DB
-    // directly. We verify that the DB import and lookup work correctly,
-    // and that SHA-256 import is the primary detection path in scan_file.
+    // MD5 imports go into a separate DB table; the scan pipeline looks up
+    // SHA-256 first, so with both imported the SHA-256 entry is reported.
 
     let sample = b"__test_md5_import_sample__";
     let md5_hash = prx_sd_signatures::hash::md5_hash(sample);
@@ -166,4 +163,73 @@ async fn scan_after_md5_import_detects() {
     let result = engine.scan_file(&path).await.expect("scan");
     assert_eq!(result.threat_level, ThreatLevel::Malicious);
     assert_eq!(result.detection_type, Some(DetectionType::Hash));
+}
+
+/// Import a hash list through the shared routing, then scan `content`.
+async fn import_list_and_scan(list: &str, content: &[u8]) -> prx_sd_core::ScanResult {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, config) = setup(&tmp);
+    let parsed = prx_sd_signatures::parse_hash_list(list);
+    assert_eq!(parsed.rejected, 0);
+    db.import_entries(&parsed.entries).unwrap();
+    drop(db);
+
+    let engine = ScanEngine::new(config).expect("create engine");
+    let path = tmp.path().join("sample.bin");
+    fs::write(&path, content).unwrap();
+    engine.scan_file(&path).await.expect("scan")
+}
+
+#[tokio::test]
+async fn scan_detects_by_md5() {
+    let sample = b"__synthetic_sample_md5_only__";
+    let list = format!("{} Test.Md5.Only\n", prx_sd_signatures::hash::md5_hex(sample));
+    let result = import_list_and_scan(&list, sample).await;
+    assert_eq!(result.threat_level, ThreatLevel::Malicious);
+    assert_eq!(result.detection_type, Some(DetectionType::Hash));
+    assert_eq!(result.threat_name.as_deref(), Some("Test.Md5.Only"));
+}
+
+#[tokio::test]
+async fn scan_detects_by_sha1() {
+    let sample = b"__synthetic_sample_sha1_only__";
+    let list = format!("{} Test.Sha1.Only\n", prx_sd_signatures::hash::sha1_hex(sample));
+    let result = import_list_and_scan(&list, sample).await;
+    assert_eq!(result.threat_level, ThreatLevel::Malicious);
+    assert_eq!(result.detection_type, Some(DetectionType::Hash));
+    assert_eq!(result.threat_name.as_deref(), Some("Test.Sha1.Only"));
+}
+
+#[tokio::test]
+async fn scan_reports_sha256_before_sha1_and_md5() {
+    let sample = b"__synthetic_sample_all_three__";
+    let list = format!(
+        "{} Test.All.Md5\n{} Test.All.Sha1\n{} Test.All.Sha256\n",
+        prx_sd_signatures::hash::md5_hex(sample),
+        prx_sd_signatures::hash::sha1_hex(sample),
+        prx_sd_signatures::hash::sha256_hex(sample),
+    );
+    let result = import_list_and_scan(&list, sample).await;
+    assert_eq!(result.threat_name.as_deref(), Some("Test.All.Sha256"));
+
+    let list = format!(
+        "{} Test.Two.Md5\n{} Test.Two.Sha1\n",
+        prx_sd_signatures::hash::md5_hex(sample),
+        prx_sd_signatures::hash::sha1_hex(sample),
+    );
+    let result = import_list_and_scan(&list, sample).await;
+    assert_eq!(result.threat_name.as_deref(), Some("Test.Two.Sha1"));
+}
+
+#[tokio::test]
+async fn scan_of_other_content_misses_md5_and_sha1_entries() {
+    let sample = b"__synthetic_sample_listed__";
+    let list = format!(
+        "{} Test.Listed.Md5\n{} Test.Listed.Sha1\n",
+        prx_sd_signatures::hash::md5_hex(sample),
+        prx_sd_signatures::hash::sha1_hex(sample),
+    );
+    let result = import_list_and_scan(&list, b"__synthetic_sample_other__").await;
+    assert_eq!(result.threat_level, ThreatLevel::Clean);
+    assert_eq!(result.detection_type, None);
 }

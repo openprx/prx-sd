@@ -6,15 +6,22 @@
 //! - `.hdb` — MD5 hash signatures
 //! - `.hsb` — SHA-256/SHA-1 hash signatures
 //!
+//! Each entry goes into the table of its hash kind. For MD5 and SHA-1 a
+//! numeric size field is stored with the digest, so the entry matches only a
+//! file of that size. SHA-256 entries are stored by digest alone, as before:
+//! the size adds nothing to a SHA-256 match, and the pre-execution hash check
+//! of real-time protection looks up the plain SHA-256.
+//!
 //! NDB/LDB pattern signatures are counted but not imported (requires a
 //! pattern-matching engine; see YARA-X integration task 1.1.2).
 
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-use crate::database::SignatureDatabase;
+use crate::database::{HashImportCounts, SignatureDatabase};
 use crate::formats::cvd::parse_cvd;
-use crate::formats::hdb::{self, HashKind};
+use crate::formats::hdb::{self, HashSignatureSet};
+use crate::hash::{HashEntry, HashKind};
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 
@@ -29,8 +36,8 @@ pub struct ClamavImportStats {
     pub sha256_imported: usize,
     /// MD5 hash entries imported.
     pub md5_imported: usize,
-    /// SHA-1 entries skipped (not stored in our DB).
-    pub sha1_skipped: usize,
+    /// SHA-1 hash entries imported.
+    pub sha1_imported: usize,
     /// NDB pattern signatures found (not imported).
     pub ndb_count: usize,
     /// LDB logical signatures found (not imported).
@@ -67,7 +74,7 @@ pub fn import_cvd_bytes(data: &[u8], db: &SignatureDatabase) -> Result<ClamavImp
         header_sig_count: cvd.header.num_signatures,
         sha256_imported: 0,
         md5_imported: 0,
-        sha1_skipped: 0,
+        sha1_imported: 0,
         ndb_count: 0,
         ldb_count: 0,
         parse_errors: 0,
@@ -81,9 +88,8 @@ pub fn import_cvd_bytes(data: &[u8], db: &SignatureDatabase) -> Result<ClamavImp
         .entries()
         .context("failed to read tar entries from CVD payload")?;
 
-    // Batch buffers to reduce LMDB write transactions.
-    let mut sha256_batch: Vec<(Vec<u8>, String)> = Vec::new();
-    let mut md5_batch: Vec<(Vec<u8>, String)> = Vec::new();
+    // Batch buffer to reduce LMDB write transactions.
+    let mut batch: Vec<HashEntry> = Vec::new();
 
     for entry_result in entries {
         let mut entry = match entry_result {
@@ -130,41 +136,18 @@ pub fn import_cvd_bytes(data: &[u8], db: &SignatureDatabase) -> Result<ClamavImp
                     }
                 };
 
-                stats.parse_errors += sig_set.skipped;
-
-                for sig in &sig_set.entries {
-                    let Some(hash_bytes) = hdb::decode_hex(&sig.hash_hex) else {
-                        stats.parse_errors += 1;
-                        continue;
-                    };
-
-                    match sig_set.kind {
-                        HashKind::Sha256 => {
-                            sha256_batch.push((hash_bytes, sig.name.clone()));
-                            if sha256_batch.len() >= BATCH_SIZE {
-                                let n = db.import_hashes(&sha256_batch)?;
-                                stats.sha256_imported += n;
-                                sha256_batch.clear();
-                            }
-                        }
-                        HashKind::Md5 => {
-                            md5_batch.push((hash_bytes, sig.name.clone()));
-                            if md5_batch.len() >= BATCH_SIZE {
-                                let n = db.import_md5_hashes(&md5_batch)?;
-                                stats.md5_imported += n;
-                                md5_batch.clear();
-                            }
-                        }
-                        HashKind::Sha1 => {
-                            stats.sha1_skipped += 1;
-                        }
+                let count = sig_set.entries.len();
+                for entry in to_entries(sig_set, &mut stats) {
+                    batch.push(entry);
+                    if batch.len() >= BATCH_SIZE {
+                        stats.add(db.import_entries(&batch)?);
+                        batch.clear();
                     }
                 }
 
                 tracing::info!(
                     file = %path.display(),
-                    kind = ?sig_set.kind,
-                    count = sig_set.entries.len(),
+                    count,
                     "processed hash file"
                 );
             }
@@ -200,18 +183,14 @@ pub fn import_cvd_bytes(data: &[u8], db: &SignatureDatabase) -> Result<ClamavImp
         }
     }
 
-    // Flush remaining batches.
-    if !sha256_batch.is_empty() {
-        let n = db.import_hashes(&sha256_batch)?;
-        stats.sha256_imported += n;
-    }
-    if !md5_batch.is_empty() {
-        let n = db.import_md5_hashes(&md5_batch)?;
-        stats.md5_imported += n;
+    // Flush the remaining batch.
+    if !batch.is_empty() {
+        stats.add(db.import_entries(&batch)?);
     }
 
     tracing::info!(
         sha256 = stats.sha256_imported,
+        sha1 = stats.sha1_imported,
         md5 = stats.md5_imported,
         ndb = stats.ndb_count,
         ldb = stats.ldb_count,
@@ -235,7 +214,7 @@ pub fn import_hash_file(path: impl AsRef<Path>, db: &SignatureDatabase) -> Resul
 
     let sig_set = match ext.as_str() {
         "hdb" => hdb::parse_hdb(&content)?,
-        // .hsb and anything else: auto-detect by hash length
+        // .hsb and anything else: SHA-1 or SHA-256 entries, by hash length
         _ => hdb::parse_hsb(&content)?,
     };
 
@@ -244,36 +223,54 @@ pub fn import_hash_file(path: impl AsRef<Path>, db: &SignatureDatabase) -> Resul
         header_sig_count: 0,
         sha256_imported: 0,
         md5_imported: 0,
-        sha1_skipped: 0,
+        sha1_imported: 0,
         ndb_count: 0,
         ldb_count: 0,
-        parse_errors: sig_set.skipped,
+        parse_errors: 0,
     };
 
-    let mut sha256_batch: Vec<(Vec<u8>, String)> = Vec::new();
-    let mut md5_batch: Vec<(Vec<u8>, String)> = Vec::new();
-
-    for sig in &sig_set.entries {
-        let Some(hash_bytes) = hdb::decode_hex(&sig.hash_hex) else {
-            stats.parse_errors += 1;
-            continue;
-        };
-
-        match sig_set.kind {
-            HashKind::Sha256 => sha256_batch.push((hash_bytes, sig.name.clone())),
-            HashKind::Md5 => md5_batch.push((hash_bytes, sig.name.clone())),
-            HashKind::Sha1 => stats.sha1_skipped += 1,
-        }
-    }
-
-    if !sha256_batch.is_empty() {
-        stats.sha256_imported = db.import_hashes(&sha256_batch)?;
-    }
-    if !md5_batch.is_empty() {
-        stats.md5_imported = db.import_md5_hashes(&md5_batch)?;
+    let entries = to_entries(sig_set, &mut stats);
+    if !entries.is_empty() {
+        stats.add(db.import_entries(&entries)?);
     }
 
     Ok(stats)
+}
+
+impl ClamavImportStats {
+    /// Add the counts of one database import.
+    const fn add(&mut self, counts: HashImportCounts) {
+        self.sha256_imported += counts.sha256;
+        self.sha1_imported += counts.sha1;
+        self.md5_imported += counts.md5;
+        self.parse_errors += counts.rejected;
+    }
+}
+
+/// Turn parsed `.hdb`/`.hsb` entries into database entries, each keeping its
+/// hash kind, and its size field unless it is SHA-256 (see the module
+/// documentation). The parser's skipped lines and undecodable hashes count as
+/// parse errors.
+fn to_entries(sig_set: HashSignatureSet, stats: &mut ClamavImportStats) -> Vec<HashEntry> {
+    stats.parse_errors += sig_set.skipped;
+    let mut entries = Vec::with_capacity(sig_set.entries.len());
+    for sig in sig_set.entries {
+        let Some(digest) = hdb::decode_hex(&sig.hash_hex) else {
+            stats.parse_errors += 1;
+            continue;
+        };
+        entries.push(HashEntry {
+            kind: sig.kind,
+            digest,
+            size: if sig.kind == HashKind::Sha256 {
+                None
+            } else {
+                sig.file_size
+            },
+            name: sig.name,
+        });
+    }
+    entries
 }
 
 #[cfg(test)]
@@ -350,6 +347,43 @@ aabbccddaabbccddaabbccddaabbccdd:1024:Win.Test.Malware-1
         // Verify entries are in the database.
         let db_stats = db.get_stats().unwrap();
         assert_eq!(db_stats.md5_count, 2);
+    }
+
+    #[test]
+    fn hash_file_imports_hsb_sha1_and_keeps_hdb_size() {
+        let (dir, db) = make_test_db();
+        let sample = b"synthetic clamav sample";
+        let size = sample.len();
+
+        let hsb = dir.path().join("custom.hsb");
+        let sha1 = crate::hash::sha1_hex(sample);
+        let sha256 = crate::hash::sha256_hex(sample);
+        std::fs::write(&hsb, format!("{sha1}:{size}:Test.Sha1\n{sha256}:{size}:Test.Sha256\n")).unwrap();
+        let stats = import_hash_file(&hsb, &db).unwrap();
+        assert_eq!(
+            (stats.sha1_imported, stats.sha256_imported, stats.md5_imported),
+            (1, 1, 0)
+        );
+
+        let hdb = dir.path().join("custom.hdb");
+        let md5 = crate::hash::md5_hex(sample);
+        std::fs::write(&hdb, format!("{md5}:{size}:Test.Md5\n")).unwrap();
+        let stats = import_hash_file(&hdb, &db).unwrap();
+        assert_eq!(stats.md5_imported, 1);
+        assert_eq!(stats.parse_errors, 0);
+
+        // The sized MD5 and SHA-1 entries are not any-size entries; the
+        // SHA-256 entry is stored by digest alone.
+        assert!(db.md5_lookup_raw(&crate::hash::md5_hash(sample)).unwrap().is_none());
+        assert!(db.sha1_lookup_raw(&crate::hash::sha1_hash(sample)).unwrap().is_none());
+        assert_eq!(
+            db.sha256_lookup_raw(&crate::hash::sha256_hash(sample))
+                .unwrap()
+                .as_deref(),
+            Some("Test.Sha256")
+        );
+        let stats = db.get_stats().unwrap();
+        assert_eq!((stats.sha1_count, stats.hash_count, stats.md5_count), (1, 1, 1));
     }
 
     #[test]

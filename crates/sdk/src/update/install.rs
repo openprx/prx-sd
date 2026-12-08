@@ -852,41 +852,25 @@ fn swap(data: &Dir, live: &str, new: &OsStr, old: &OsStr) -> Result<(), SdkError
     Ok(())
 }
 
-/// Parse one hash list and import it; mirrors `import_hash_directory` of
-/// `sd update` (`<hex> <name>`, `<hex>,<name>`, `<hex>\t<name>` or a bare
-/// hash; `#` comments).
+/// Parse one hash list and import it with the routing of `sd import` and
+/// `sd update` (`prx_sd_signatures::parse_hash_list`: `<hex> <name>`,
+/// `<hex>,<name>`, `<hex>\t<name>` or a bare hash; `#` comments; 32 hex
+/// digits MD5, 40 SHA-1, 64 SHA-256, any other line rejected and counted).
 fn import_hash_text(text: &str, db: &SignatureDatabase) -> Result<u64, SdkError> {
-    let mut entries: Vec<(Vec<u8>, String)> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (hex_hash, name) = line
-            .split_once([' ', '\t', ','])
-            .map_or((line, "malware"), |(h, n)| (h.trim(), n.trim()));
-        let name = if name.is_empty() { "malware" } else { name };
-        if let Some(bytes) = decode_hex(hex_hash) {
-            entries.push((bytes, name.to_string()));
-        }
+    let parsed = prx_sd_signatures::parse_hash_list(text);
+    if parsed.rejected > 0 {
+        tracing::warn!(
+            rejected = parsed.rejected,
+            "hash lines rejected: not 32, 40 or 64 hex digits"
+        );
     }
-    if entries.is_empty() {
+    if parsed.entries.is_empty() {
         return Ok(0);
     }
-    let imported = db
-        .import_hashes(&entries)
+    let counts = db
+        .import_entries(&parsed.entries)
         .map_err(|e| SdkError::engine("failed to import signature hashes", &e, Operation::WriteDataDir, None))?;
-    Ok(u64::try_from(imported).unwrap_or(u64::MAX))
-}
-
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if s.is_empty() || !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| s.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
-        .collect()
+    Ok(u64::try_from(counts.total()).unwrap_or(u64::MAX))
 }
 
 /// Import every `.txt` and `.csv` file below the staged `hashes` tree.
@@ -1615,10 +1599,20 @@ mod tests {
     }
 
     #[test]
-    fn hash_lines_parse_like_sd_update() {
-        assert_eq!(decode_hex("00ff"), Some(vec![0, 255]));
-        assert_eq!(decode_hex("0"), None);
-        assert_eq!(decode_hex("zz"), None);
-        assert_eq!(decode_hex(""), None);
+    fn hash_lines_route_like_sd_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SignatureDatabase::open(dir.path()).unwrap();
+        let data = b"synthetic set import sample";
+        let text = format!(
+            "# set\n{} Set.Md5\n{}\tSet.Sha1\n{},Set.Sha256\n{} Set.Odd\nzz Set.NotHex\n",
+            prx_sd_signatures::hash::md5_hex(data),
+            prx_sd_signatures::hash::sha1_hex(data),
+            prx_sd_signatures::hash::sha256_hex(data),
+            "a".repeat(48),
+        );
+        assert_eq!(import_hash_text(&text, &db).unwrap(), 3);
+        let stats = db.get_stats().unwrap();
+        assert_eq!((stats.hash_count, stats.sha1_count, stats.md5_count), (1, 1, 1));
+        assert_eq!(db.hash_lookup(data).unwrap().as_deref(), Some("Set.Sha256"));
     }
 }

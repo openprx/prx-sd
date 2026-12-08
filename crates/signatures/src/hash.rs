@@ -1,14 +1,159 @@
 //! Hash computation utilities for signature matching.
 //!
-//! Provides SHA-256 and MD5 hash functions for both in-memory data
-//! and file-based hashing with chunked async I/O.
+//! Provides SHA-256, SHA-1 and MD5 hash functions for both in-memory data
+//! and file-based hashing with chunked async I/O, the one-pass computation of
+//! all three digests the scanner looks up ([`file_digests`]), and the routing
+//! of hash-list lines to their table by hex length ([`parse_hash_list`]).
 
 use std::path::Path;
 
 use anyhow::Result;
 use md5::Md5;
+use sha1::Sha1;
 use sha2::Sha256;
 use tracing::instrument;
+
+/// The digest algorithm of a hash signature, decided by its length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HashKind {
+    /// MD5: 16 bytes, 32 hex digits.
+    Md5,
+    /// SHA-1: 20 bytes, 40 hex digits.
+    Sha1,
+    /// SHA-256: 32 bytes, 64 hex digits.
+    Sha256,
+}
+
+impl HashKind {
+    /// The kind of a hex-encoded hash of `len` digits: 32 is MD5, 40 is
+    /// SHA-1, 64 is SHA-256; any other length has no kind.
+    #[must_use]
+    pub const fn from_hex_len(len: usize) -> Option<Self> {
+        match len {
+            32 => Some(Self::Md5),
+            40 => Some(Self::Sha1),
+            64 => Some(Self::Sha256),
+            _ => None,
+        }
+    }
+
+    /// Length of the raw digest in bytes.
+    #[must_use]
+    pub const fn digest_len(self) -> usize {
+        match self {
+            Self::Md5 => 16,
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+        }
+    }
+}
+
+/// The three digests of one buffer, computed in a single pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDigests {
+    /// MD5 digest.
+    pub md5: [u8; 16],
+    /// SHA-1 digest.
+    pub sha1: [u8; 20],
+    /// SHA-256 digest.
+    pub sha256: [u8; 32],
+}
+
+/// One hash signature, routed to the table of its kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashEntry {
+    /// The table the digest belongs to.
+    pub kind: HashKind,
+    /// The raw digest; its length is `kind.digest_len()`.
+    pub digest: Vec<u8>,
+    /// Exact file size the signature requires (`ClamAV` size field), or
+    /// `None` for any size.
+    pub size: Option<u64>,
+    /// Malware family/signature name.
+    pub name: String,
+}
+
+/// Result of [`parse_hash_list`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HashListParse {
+    /// Accepted entries, each routed by its hex length.
+    pub entries: Vec<HashEntry>,
+    /// Lines that are neither blank nor comments and were rejected: the hash
+    /// is not hex, or its length is not 32, 40 or 64 digits.
+    pub rejected: usize,
+}
+
+/// Size of the slices [`file_digests`] feeds to the three hashers in turn,
+/// so each slice is hashed three times while it is still in cache.
+const DIGEST_CHUNK: usize = 64 * 1024;
+
+/// Compute the MD5, SHA-1 and SHA-256 digests of `data` in one pass over the
+/// buffer.
+#[must_use]
+pub fn file_digests(data: &[u8]) -> FileDigests {
+    use sha1::Digest as _;
+    use sha2::Digest as _;
+
+    let mut md5 = Md5::new();
+    let mut sha1 = Sha1::new();
+    let mut sha256 = Sha256::new();
+    for chunk in data.chunks(DIGEST_CHUNK) {
+        md5.update(chunk);
+        sha1.update(chunk);
+        sha256.update(chunk);
+    }
+    FileDigests {
+        md5: md5.finalize().into(),
+        sha1: sha1.finalize().into(),
+        sha256: sha256.finalize().into(),
+    }
+}
+
+/// Decode a hex-encoded hash and route it by its length (see
+/// [`HashKind::from_hex_len`]). Returns `None` for a string that is not
+/// entirely ASCII hex digits or has any other length.
+#[must_use]
+pub fn route_hex(hex: &str) -> Option<(HashKind, Vec<u8>)> {
+    let kind = HashKind::from_hex_len(hex.len())?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digest = crate::formats::hdb::decode_hex(hex)?;
+    Some((kind, digest))
+}
+
+/// Parse a hash list, the format of `sd import` and of the `hashes/` tree of
+/// the signature repository: one entry per line as
+/// `<hex> <name>`, `<hex>\t<name>`, `<hex>,<name>` or a bare `<hex>` (named
+/// `malware`); blank lines and lines starting with `#` are skipped.
+///
+/// Each hash is routed by its hex length: 32 digits go to MD5, 40 to SHA-1,
+/// 64 to SHA-256. Any other line is rejected and counted.
+#[must_use]
+pub fn parse_hash_list(text: &str) -> HashListParse {
+    let mut parsed = HashListParse::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (hex, name) = line
+            .split_once([' ', '\t', ','])
+            .map_or((line, "malware"), |(h, n)| (h.trim(), n.trim()));
+        let name = if name.is_empty() { "malware" } else { name };
+        let Some((kind, digest)) = route_hex(hex) else {
+            parsed.rejected += 1;
+            continue;
+        };
+        parsed.entries.push(HashEntry {
+            kind,
+            digest,
+            size: None,
+            name: name.to_string(),
+        });
+    }
+    parsed
+}
 
 /// Compute a SHA-256 hash of the given data, returning raw bytes.
 pub fn sha256_hash(data: &[u8]) -> Vec<u8> {
@@ -26,6 +171,14 @@ pub fn md5_hash(data: &[u8]) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
+/// Compute a SHA-1 hash of the given data, returning raw bytes.
+pub fn sha1_hash(data: &[u8]) -> Vec<u8> {
+    use sha1::Digest;
+    let mut hasher = Sha1::new();
+    hasher.update(data);
+    hasher.finalize().to_vec()
+}
+
 /// Compute a SHA-256 hash and return it as a lowercase hex string.
 pub fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&sha256_hash(data))
@@ -34,6 +187,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// Compute an MD5 hash and return it as a lowercase hex string.
 pub fn md5_hex(data: &[u8]) -> String {
     hex_encode(&md5_hash(data))
+}
+
+/// Compute a SHA-1 hash and return it as a lowercase hex string.
+pub fn sha1_hex(data: &[u8]) -> String {
+    hex_encode(&sha1_hash(data))
 }
 
 /// Asynchronously compute the SHA-256 hash of a file, reading in 8KB chunks.
@@ -110,6 +268,56 @@ mod tests {
     fn test_raw_bytes_length() {
         assert_eq!(sha256_hash(b"test").len(), 32);
         assert_eq!(md5_hash(b"test").len(), 16);
+        assert_eq!(sha1_hash(b"test").len(), 20);
+    }
+
+    #[test]
+    fn test_sha1_abc() {
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn file_digests_match_the_single_digests_across_chunks() {
+        // Empty, shorter than a chunk, exactly a chunk, and spanning chunks.
+        let long: Vec<u8> = (0..(2 * DIGEST_CHUNK + 7))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let one_chunk = long.get(..DIGEST_CHUNK).unwrap();
+        for data in [b"".as_slice(), b"abc", one_chunk, long.as_slice()] {
+            let d = file_digests(data);
+            assert_eq!(d.md5.to_vec(), md5_hash(data));
+            assert_eq!(d.sha1.to_vec(), sha1_hash(data));
+            assert_eq!(d.sha256.to_vec(), sha256_hash(data));
+        }
+    }
+
+    #[test]
+    fn hash_kind_follows_hex_length() {
+        assert_eq!(HashKind::from_hex_len(32), Some(HashKind::Md5));
+        assert_eq!(HashKind::from_hex_len(40), Some(HashKind::Sha1));
+        assert_eq!(HashKind::from_hex_len(64), Some(HashKind::Sha256));
+        for len in [0, 31, 33, 39, 41, 48, 63, 65, 128] {
+            assert_eq!(HashKind::from_hex_len(len), None, "length {len}");
+        }
+        for kind in [HashKind::Md5, HashKind::Sha1, HashKind::Sha256] {
+            assert_eq!(HashKind::from_hex_len(kind.digest_len() * 2), Some(kind));
+        }
+    }
+
+    #[test]
+    fn parse_hash_list_accepts_the_repository_line_forms() {
+        let sha = "A".repeat(64);
+        let text = format!("# comment\n\n{sha} Upper.Case\n{sha}\n{sha},\n");
+        let parsed = parse_hash_list(&text);
+        assert_eq!(parsed.rejected, 0);
+        let names: Vec<&str> = parsed.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Upper.Case", "malware", "malware"]);
+        assert!(
+            parsed
+                .entries
+                .iter()
+                .all(|e| e.digest == vec![0xAA; 32] && e.size.is_none())
+        );
     }
 
     #[tokio::test]

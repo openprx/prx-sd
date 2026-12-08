@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use prx_sd_signatures::SignatureDatabase;
+use prx_sd_signatures::{FileDigests, SignatureDatabase};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lmdb_pre_p004_5a");
 
@@ -57,5 +57,57 @@ fn opens_environment_written_before_batch_5a() -> Result<()> {
     // Still writable after the read path.
     db.import_hashes(&[(sha(0xCC), "Fixture.Sha.C".to_string())])?;
     assert_eq!(db.sha256_lookup_raw(&sha(0xCC))?, Some("Fixture.Sha.C".to_string()));
+    Ok(())
+}
+
+/// P007 batch 3: a database written before the SHA-1 table existed opens
+/// with its SHA-256 and MD5 entries, counts and version unchanged, gains an
+/// empty SHA-1 table, and its entries are found by the three-digest lookup.
+#[test]
+fn existing_sha256_database_opens_unchanged() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    copy_dir(Path::new(FIXTURE), &path)?;
+
+    let db = SignatureDatabase::open(&path)?;
+    let before = db.get_stats()?;
+    assert_eq!(
+        (before.hash_count, before.md5_count, before.sha1_count, before.version),
+        (2, 1, 0, 42)
+    );
+    assert_eq!(db.sha256_lookup_raw(&sha(0xAA))?, Some("Fixture.Sha.A".to_string()));
+    assert_eq!(db.sha256_lookup_raw(&sha(0xBB))?, Some("Fixture.Sha.B".to_string()));
+    assert_eq!(db.md5_lookup_raw(&md5(0x11))?, Some("Fixture.Md5.One".to_string()));
+
+    // The old plain-digest entries are what the scanner's lookup finds.
+    let digests = |sha256: u8, md5: u8| FileDigests {
+        md5: [md5; 16],
+        sha1: [0x00; 20],
+        sha256: [sha256; 32],
+    };
+    assert_eq!(
+        db.lookup_digests(&digests(0xAA, 0x00), 1)?,
+        Some("Fixture.Sha.A".to_string())
+    );
+    assert_eq!(
+        db.lookup_digests(&digests(0xCC, 0x11), 1)?,
+        Some("Fixture.Md5.One".to_string())
+    );
+    assert_eq!(db.lookup_digests(&digests(0xCC, 0x22), 1)?, None);
+    drop(db);
+
+    // Opening again (the SHA-1 table now exists) changes nothing either.
+    let db = SignatureDatabase::open(&path)?;
+    let after = db.get_stats()?;
+    assert_eq!(
+        (
+            after.hash_count,
+            after.md5_count,
+            after.sha1_count,
+            after.version,
+            after.last_update
+        ),
+        (2, 1, 0, 42, before.last_update)
+    );
     Ok(())
 }

@@ -1,43 +1,40 @@
-//! Parser for `ClamAV` `.hdb` (MD5 hash) and `.hsb` (SHA-256/SHA-1 hash) signature files.
+//! Parser for `ClamAV` `.hdb` (MD5 hash) and `.hsb` (SHA-1/SHA-256 hash) signature files.
 //!
 //! HDB format (one per line):
 //! ```text
 //! MD5Hash:FileSize:MalwareName
 //! ```
 //!
-//! HSB format (one per line):
+//! HSB format (one per line, SHA-1 and SHA-256 lines may be mixed):
 //! ```text
-//! SHA256Hash:FileSize:MalwareName
+//! SHA1orSHA256Hash:FileSize:MalwareName
 //! ```
 //!
-//! `FileSize` may be `*` (match any size) or a decimal byte count.
+//! `FileSize` may be `*` (match any size) or a decimal byte count. Each entry
+//! is routed by its hex length (32 MD5, 40 SHA-1, 64 SHA-256); a length the
+//! file type does not allow is skipped and counted.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
+
+pub use crate::hash::HashKind;
 
 /// A parsed hash-based signature entry.
 #[derive(Debug, Clone)]
 pub struct HashSignature {
-    /// The hex-encoded hash string (MD5 = 32 chars, SHA-256 = 64 chars).
+    /// The hex-encoded hash string, lowercase (MD5 = 32 chars, SHA-1 = 40,
+    /// SHA-256 = 64).
     pub hash_hex: String,
+    /// The hash kind, from the length of `hash_hex`.
+    pub kind: HashKind,
     /// File size constraint (`None` means any size).
     pub file_size: Option<u64>,
     /// Malware family/variant name.
     pub name: String,
 }
 
-/// The kind of hash in a parsed signature set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HashKind {
-    Md5,
-    Sha256,
-    Sha1,
-}
-
 /// Result of parsing an HDB or HSB file.
 #[derive(Debug)]
 pub struct HashSignatureSet {
-    /// The detected hash kind based on entry lengths.
-    pub kind: HashKind,
     /// The parsed entries.
     pub entries: Vec<HashSignature>,
     /// Number of lines that were skipped due to parse errors.
@@ -46,22 +43,19 @@ pub struct HashSignatureSet {
 
 /// Parse the content of an `.hdb` file (MD5 hash signatures).
 pub fn parse_hdb(content: &str) -> Result<HashSignatureSet> {
-    parse_hash_file(content, Some(HashKind::Md5))
+    Ok(parse_hash_file(content, &[HashKind::Md5]))
 }
 
-/// Parse the content of an `.hsb` file (SHA-256 or SHA-1 hash signatures).
+/// Parse the content of an `.hsb` file (SHA-1 or SHA-256 hash signatures).
 pub fn parse_hsb(content: &str) -> Result<HashSignatureSet> {
-    parse_hash_file(content, None)
+    Ok(parse_hash_file(content, &[HashKind::Sha1, HashKind::Sha256]))
 }
 
-/// Generic parser for hash-based signature files.
-///
-/// If `expected_kind` is `None`, the hash kind is inferred from the first
-/// valid entry's hash length (32 = MD5, 40 = SHA-1, 64 = SHA-256).
-fn parse_hash_file(content: &str, expected_kind: Option<HashKind>) -> Result<HashSignatureSet> {
+/// Generic parser for hash-based signature files: every entry is routed by
+/// its own hex length, and a kind not in `allowed` is skipped.
+fn parse_hash_file(content: &str, allowed: &[HashKind]) -> HashSignatureSet {
     let mut entries = Vec::new();
     let mut skipped = 0usize;
-    let mut kind = expected_kind;
 
     for line in content.lines() {
         let line = line.trim();
@@ -69,43 +63,21 @@ fn parse_hash_file(content: &str, expected_kind: Option<HashKind>) -> Result<Has
             continue;
         }
 
-        let parts: Vec<&str> = line.splitn(3, ':').collect();
-        if parts.len() < 3 {
-            skipped += 1;
-            continue;
-        }
-
-        let Some(hash_hex) = parts.first().map(|s| s.trim()) else {
-            skipped += 1;
-            continue;
-        };
-        let Some(size_str) = parts.get(1).map(|s| s.trim()) else {
-            skipped += 1;
-            continue;
-        };
-        let Some(name) = parts.get(2).map(|s| s.trim()) else {
+        let mut parts = line.splitn(3, ':').map(str::trim);
+        let (Some(hash_hex), Some(size_str), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
             skipped += 1;
             continue;
         };
 
-        // Validate hex characters.
+        // Validate hex characters and route by length.
         if !hash_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             skipped += 1;
             continue;
         }
-
-        // Infer kind from first valid entry if not specified.
-        if kind.is_none() {
-            kind = match hash_hex.len() {
-                32 => Some(HashKind::Md5),
-                40 => Some(HashKind::Sha1),
-                64 => Some(HashKind::Sha256),
-                _ => {
-                    skipped += 1;
-                    continue;
-                }
-            };
-        }
+        let Some(kind) = HashKind::from_hex_len(hash_hex.len()).filter(|k| allowed.contains(k)) else {
+            skipped += 1;
+            continue;
+        };
 
         let file_size = if size_str == "*" {
             None
@@ -118,25 +90,13 @@ fn parse_hash_file(content: &str, expected_kind: Option<HashKind>) -> Result<Has
 
         entries.push(HashSignature {
             hash_hex: hash_hex.to_ascii_lowercase(),
+            kind,
             file_size,
             name: name.to_string(),
         });
     }
 
-    let resolved_kind = if let Some(k) = kind {
-        k
-    } else {
-        if entries.is_empty() {
-            bail!("no valid hash entries found");
-        }
-        HashKind::Md5 // fallback
-    };
-
-    Ok(HashSignatureSet {
-        kind: resolved_kind,
-        entries,
-        skipped,
-    })
+    HashSignatureSet { entries, skipped }
 }
 
 /// Decode a hex string into raw bytes.
@@ -166,7 +126,7 @@ abc123def456abc123def456abc123de:1024:Win.Trojan.Test-1
 aabbccddaabbccddaabbccddaabbccdd:*:Win.Malware.Generic
 ";
         let result = parse_hdb(content).unwrap();
-        assert_eq!(result.kind, HashKind::Md5);
+        assert!(result.entries.iter().all(|e| e.kind == HashKind::Md5));
         assert_eq!(result.entries.len(), 2);
         assert_eq!(result.entries[0].name, "Win.Trojan.Test-1");
         assert_eq!(result.entries[0].file_size, Some(1024));
@@ -179,8 +139,8 @@ aabbccddaabbccddaabbccddaabbccdd:*:Win.Malware.Generic
         let hash = "a".repeat(64);
         let content = format!("{hash}:2048:Win.Ransom.Test-1\n");
         let result = parse_hsb(&content).unwrap();
-        assert_eq!(result.kind, HashKind::Sha256);
         assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].kind, HashKind::Sha256);
         assert_eq!(result.entries[0].name, "Win.Ransom.Test-1");
         assert_eq!(result.entries[0].file_size, Some(2048));
     }
@@ -196,6 +156,30 @@ too:few
         let result = parse_hdb(content).unwrap();
         assert_eq!(result.entries.len(), 1);
         assert!(result.skipped >= 2);
+    }
+
+    #[test]
+    fn hsb_routes_each_entry_by_length() {
+        let sha1 = "b".repeat(40);
+        let sha256 = "c".repeat(64);
+        let md5 = "d".repeat(32);
+        let content = format!("{sha1}:68:Sha1.Sig\n{sha256}:*:Sha256.Sig\n{md5}:68:Md5.In.Hsb\n");
+        let result = parse_hsb(&content).unwrap();
+        let kinds: Vec<HashKind> = result.entries.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [HashKind::Sha1, HashKind::Sha256]);
+        assert_eq!(result.entries[0].file_size, Some(68));
+        // An MD5 line in an `.hsb` file is not an HSB entry.
+        assert_eq!(result.skipped, 1);
+    }
+
+    #[test]
+    fn hdb_skips_entries_that_are_not_md5() {
+        let sha1 = "b".repeat(40);
+        let content = format!("{sha1}:68:Sha1.In.Hdb\nabc123def456abc123def456abc123de:68:Ok.Sig\n");
+        let result = parse_hdb(&content).unwrap();
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].name, "Ok.Sig");
+        assert_eq!(result.skipped, 1);
     }
 
     #[test]
