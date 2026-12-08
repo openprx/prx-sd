@@ -726,7 +726,9 @@ mod tests {
     /// Design 6 (batch 1b spot check P2-1): a caller that gives up while
     /// the engine is built leaves the build running with the cache lock;
     /// the next caller finds that engine, and exactly one build happened.
-    #[tokio::test]
+    // The test thread blocks on the gate while the spawned caller runs: a
+    // current-thread runtime would never poll that caller.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn engine_build_survives_cancelled_caller() {
         let (_tmp, sdk) = sdk();
         let hooks = &sdk.inner.test_hooks;

@@ -323,7 +323,8 @@ async fn fanotify_skips_own_pid_events() {
     // are answered and dropped, never emitted. The shell does both itself
     // (builtins with redirections), after it is published.
     let worker_file = dir.path().join("worker.txt");
-    std::fs::write(&worker_file, b"inert").unwrap();
+    // A whole line: `read` returns non-zero at end of file without a newline.
+    std::fs::write(&worker_file, b"inert\n").unwrap();
     let worker_file = worker_file.canonicalize().unwrap();
     let mut worker = std::process::Command::new("/bin/sh")
         .args(["-c", "read _ && read line < \"$0\" && echo inert >> \"$0\""])
