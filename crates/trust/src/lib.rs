@@ -16,6 +16,7 @@ pub mod baseline;
 pub mod bounded;
 pub mod decide;
 pub mod explain;
+pub mod fsutil;
 pub mod index;
 pub mod key;
 pub mod objsets;
@@ -23,17 +24,19 @@ pub mod pattern;
 pub mod pkgdb;
 pub mod provenance;
 pub mod records;
+pub mod rpm;
 pub mod store;
 mod sys;
 #[cfg(all(test, unix))]
 mod testutil;
 pub mod trustdata;
 pub mod tuning;
+pub mod writegen;
 
 pub use bounded::{BoundedPath, BoundedStr, BoundedVec, Sha256};
 pub use decide::{Access, Decision, ObjectView, RefuseRule, TreeView, decide};
 pub use index::{Classification, TrustIndex};
-pub use key::{FsEntry, FsTable, IdentityKey, KeyError, ObjKey};
+pub use key::{BindError, FsEntry, FsTable, IdentityKey, KeyError, ObjKey};
 pub use objsets::{ObjectSets, SetId, SetMask};
 pub use provenance::{Answer, Origin, PkgManager, PromptTrigger, Provenance, Signer, TrustClass, TrustReason};
 pub use store::{StoreError, StoreLimits, TrustStore};

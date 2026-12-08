@@ -22,7 +22,13 @@ fn learn(data_dir: &Path, path: &Path) -> prx_sd_trust::IdentityKey {
     {
         use std::os::unix::fs::MetadataExt;
         let dev = fs::metadata(path).unwrap().dev();
-        table.bind(dev, prx_sd_trust::FsEntry::from_calibration(1, 0, 0));
+        table
+            .bind_persistent(
+                &store,
+                dev,
+                prx_sd_trust::FsEntry::from_calibration(1, 0, 0, Some([1; 16])),
+            )
+            .unwrap();
     }
     let id = table.identity(&fs::File::open(path).unwrap()).unwrap();
     let mut p = Provenance::untrusted(Origin::Baseline { baseline_id: 1 }, 1_765_000_000_000, path);
@@ -31,7 +37,7 @@ fn learn(data_dir: &Path, path: &Path) -> prx_sd_trust::IdentityKey {
     p.sha256 = Some(Sha256::digest(&fs::read(path).unwrap()));
     p.bits = prx_sd_trust::provenance::bits::INTERP;
     store.put_provenance(id, &p).unwrap();
-    store.put_fs_table(&table.entries()).unwrap();
+    store.put_fs_table(&table).unwrap();
     id
 }
 

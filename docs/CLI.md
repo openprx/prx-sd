@@ -445,13 +445,13 @@ Trust classes:
 
 | Class | Meaning |
 |-------|---------|
-| `package-verified` | Owned by an installed package from a signed repository (apt `InRelease`, rpm keyring, pacman `pgp` validation), matching the package database digest, root-owned and not writable by group or others. A package installed with `dpkg -i` of a local file, `pacman -U` of a local build, or by a governed package manager is not. apk packages are not package-verified in this version |
+| `package-verified` | Owned by an installed package from a signed repository, matching the package database digest, root-owned and not writable by group or others. apt: a `Packages` index covered by an `InRelease` (or a `Release` with its `Release.gpg`); sources marked `[trusted=yes]` or `Trusted: yes`, and an apt configuration that accepts insecure or unauthenticated repositories, never count. rpm: a signature rpm itself verified against sd's private keyring (`<data-dir>/rpm-keyring`, built from the keys of enabled repositories with `gpgcheck=1`); when rpm does not report verified header signatures for installed packages, the baseline says so and installed rpm packages are not package-verified. pacman: `pgp` validation. A package installed with `dpkg -i` of a local file, `pacman -U` of a local build, or by a governed package manager is not, and neither is a package whose repository metadata a governed program wrote. apk packages are not package-verified in this version |
 | `learned` | Present and found clean by the scanner at the baseline, with a change time before the baseline started, in an application location (`/usr/local`, `/opt`, Flatpak and Snap paths, `~/.local/bin`, `~/bin`, `~/Applications`, `~/.pyenv`, `~/.nvm`, `~/.conda`, `~/miniconda3`, `~/anaconda3`, `~/.rbenv`, `~/.cargo/bin`, `~/go/bin`). Never under `~/Downloads`, temporary directories, mail or browser caches, and never a file carrying `user.xdg.origin.url` |
 | `signed-allowlist` | Listed in the signed allowlist of a verified `trust-data` set |
 | `user-allowed` | Allowed by a user, for that user's programs only (by root: for everyone) |
 | `untrusted` | Anything else, including a file whose content changed after it was verified (`modified`) and a file the baseline scan detected (`baseline_detected`) |
 
-A file written by a governed program never regains trust from its content, even when the bytes match the package again. Granting trust (`sd trust allow`) and reviewing prompts (`sd trust prompts`) come with the protection agent.
+A file written by a governed program never regains trust from its content, even when the bytes match the package again. Nothing on an overlay, FUSE, network, removable or user-backed loop filesystem is trusted, and trust is kept across reboots by the filesystem UUID; a filesystem without a UUID holds no trust. The trust store is refused when its directory or database files belong to another user or are writable by others. Granting trust (`sd trust allow`) and reviewing prompts (`sd trust prompts`) come with the protection agent.
 
 ## Signature Database
 

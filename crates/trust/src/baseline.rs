@@ -93,11 +93,16 @@ pub struct BaselineOptions {
     pub package_owner_uid: u32,
     /// Index the installed packages and verify the package caches.
     pub packages: bool,
+    /// sd's private rpm keyring directory (under the data directory, in
+    /// `security-tools`); `None` gives rpm packages no signed origin.
+    pub rpm_keyring: Option<PathBuf>,
+    /// Write generations for the insertion protocol (TR-7, G1).
+    pub write_gen: std::sync::Arc<dyn crate::writegen::WriteGenSource>,
 }
 
 impl BaselineOptions {
     /// The options for the running system.
-    pub fn system(homes: Vec<PathBuf>, started_ms: i64, id: u32) -> Self {
+    pub fn system(homes: Vec<PathBuf>, started_ms: i64, id: u32, rpm_keyring: Option<PathBuf>) -> Self {
         Self {
             root: PathBuf::from("/"),
             homes,
@@ -106,6 +111,8 @@ impl BaselineOptions {
             max_file: 256 << 20,
             package_owner_uid: 0,
             packages: true,
+            rpm_keyring,
+            write_gen: crate::writegen::none(),
         }
     }
 }
@@ -173,6 +180,11 @@ fn code_extension(path: &Path) -> bool {
             .is_some_and(|n| n.contains(".so."))
 }
 
+/// The scanner: it scans the content of the open descriptor it is given
+/// (from offset 0), never the file by its path, so the identity recorded is
+/// that of the bytes scanned (audit M8). The path is for display only.
+pub type Scanner<'a> = &'a dyn Fn(&File, &Path) -> ScanOutcome;
+
 /// Runs the baseline: packages first, then the application locations.
 /// `scan` is the B1 scanner; `progress` sees the record as it grows.
 pub fn run(
@@ -180,7 +192,7 @@ pub fn run(
     table: &FsTable,
     sets: &ObjectSets,
     opts: &BaselineOptions,
-    scan: &dyn Fn(&Path) -> ScanOutcome,
+    scan: &dyn Fn(&File, &Path) -> ScanOutcome,
     origin_probe: OriginProbe,
     progress: &mut dyn FnMut(&BaselineRecord),
 ) -> Result<BaselineRecord, IndexError> {
@@ -235,17 +247,15 @@ fn learn_one(
     opts: &BaselineOptions,
     path: &Path,
     start_ns: i64,
-    scan: &dyn Fn(&Path) -> ScanOutcome,
+    scan: &dyn Fn(&File, &Path) -> ScanOutcome,
     origin_probe: OriginProbe,
     rec: &mut BaselineRecord,
 ) -> Result<(), IndexError> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    // No link is followed and type, mode and size come from the descriptor
+    // that is hashed, scanned and keyed (audit M8).
+    let Ok((file, meta)) = crate::fsutil::open_regular(path) else {
         return Ok(());
     };
-    if !meta.is_file() {
-        return Ok(());
-    }
-    let Ok(file) = File::open(path) else { return Ok(()) };
     let mut head = [0u8; 4];
     let head_len = std::io::Read::read(&mut &file, &mut head).unwrap_or(0);
     let head = head.get(..head_len).unwrap_or_default();
@@ -267,11 +277,17 @@ fn learn_one(
         rec.skipped_not_eligible += 1;
         return Ok(());
     }
+    if opts.write_gen.writers_open(&file, before.obj)? {
+        rec.skipped_incomplete += 1;
+        return Ok(());
+    }
+    // The write generation before the content is read (TR-7, G1).
+    let gen_before = opts.write_gen.generation(&file, before.obj)?;
     let Ok(found) = pkgdb::inspect(&file) else {
         rec.skipped_incomplete += 1;
         return Ok(());
     };
-    let outcome = scan(path);
+    let outcome = scan(&file, path);
     let after = table.identity(&file).ok();
     let shown = system_path(opts, path);
     if after != Some(before) || outcome == ScanOutcome::Incomplete {
@@ -282,17 +298,21 @@ fn learn_one(
     let mut p = Provenance::untrusted(Origin::Baseline { baseline_id: opts.id }, opts.started_ms, &shown);
     p.sha256 = Some(found.digests.sha256);
     let verdict = if outcome == ScanOutcome::Clean {
-        rec.learned += 1;
         p.trust = TrustClass::Learned;
         p.reason = TrustReason::Learned;
         p.bits = sets.identity_bits(&shown, &found.needed);
+        if crate::index::insert_by_generation(store, &*opts.write_gen, &file, before, p, gen_before)? {
+            rec.learned += 1;
+        } else {
+            rec.skipped_incomplete += 1;
+        }
         Verdict::Clean
     } else {
         rec.skipped_detected += 1;
         p.reason = TrustReason::BaselineDetected;
+        store.put_provenance(before, &p)?;
         Verdict::Malicious
     };
-    store.put_provenance(before, &p)?;
     store.record_sighting(found.digests.sha256, &shown, Some(verdict), crate::now_ms())?;
     Ok(())
 }
@@ -304,23 +324,63 @@ fn index_system_packages(
     opts: &BaselineOptions,
     rec: &mut BaselineRecord,
 ) -> Result<(), IndexError> {
+    // A file that cannot be keyed counts as governed-written, and a store
+    // error stops the baseline (audit M5).
+    let store_error = std::cell::RefCell::new(None);
     let gov = |path: &Path| -> bool {
-        File::open(path)
-            .ok()
-            .and_then(|f| table.obj_key(&f).ok())
-            .and_then(|obj| store.gov_written(obj).ok().flatten())
-            .is_some()
+        let Ok((file, _)) = crate::fsutil::open_regular(path) else {
+            return true;
+        };
+        let Ok(obj) = table.obj_key(&file) else {
+            return true;
+        };
+        match store.gov_written(obj) {
+            Ok(found) => found.is_some(),
+            Err(err) => {
+                store_error.borrow_mut().get_or_insert(err);
+                true
+            }
+        }
     };
-    let apt = pkgdb::load_apt_index(&opts.root.join("var/lib/apt/lists"), &gov);
+    let apt = pkgdb::load_apt_index(&opts.root, &gov);
+    // rpm (design 1.1, revision 6.1): only on the running system, with the
+    // binaries root-owned and never governed-written, against sd's private
+    // keyring; installed packages by rpm's header check (KC-19).
+    let mut rpm_keyring = None;
+    let mut rpm = Vec::new();
+    if opts.root == Path::new("/")
+        && crate::rpm::system_dbpath().is_some()
+        && Path::new(crate::rpm::RPM_BINARY).exists()
+    {
+        let built = opts.rpm_keyring.as_deref().and_then(|dir| {
+            crate::rpm::check_tools(store, table, false).ok()?;
+            crate::rpm::build_private_keyring(dir, &gov).ok()
+        });
+        match built {
+            Some((keyring, system)) => {
+                let view = crate::rpm::KeyringView {
+                    private: keyring.fingerprints.clone(),
+                    system,
+                };
+                let (pkgs, holds) = crate::rpm::installed_system(&view, &gov);
+                rec.rpm_no_signed_origin = !holds;
+                rpm = pkgs;
+                rpm_keyring = Some(keyring);
+            }
+            None => rec.rpm_no_signed_origin = true,
+        }
+    }
+    if let Some(err) = store_error.into_inner() {
+        return Err(err.into());
+    }
     let mut packages = pkgdb::dpkg_packages(&opts.root, &apt);
     packages.extend(pkgdb::pacman_packages(&opts.root));
     packages.extend(pkgdb::apk_packages(&opts.root));
-    if opts.root == Path::new("/") {
-        packages.extend(pkgdb::rpm_packages_system());
-    }
+    packages.extend(rpm);
     let index_opts = IndexOptions {
         root: opts.root.clone(),
         owner_uid: opts.package_owner_uid,
+        write_gen: std::sync::Arc::clone(&opts.write_gen),
     };
     let counts = pkgdb::index_packages(store, table, sets, &packages, &index_opts, &IndexMode::Baseline)?;
     rec.package_files = counts.files;
@@ -332,9 +392,10 @@ fn index_system_packages(
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
             let is_deb = path.extension().is_some_and(|e| e == "deb");
-            let Ok(file) = File::open(&path) else { continue };
+            let Ok((file, _)) = crate::fsutil::open_regular(&path) else {
+                continue;
+            };
             if is_deb
-                && file.metadata().is_ok_and(|m| m.is_file())
                 && matches!(
                     pkgdb::verify_archive(store, table, &apt, &file, &system_path(opts, &path), false)?,
                     Ok(_)
@@ -344,8 +405,44 @@ fn index_system_packages(
             }
         }
     }
+    // Cached rpm archives, once the rpm binaries are trusted objects.
+    if let Some(keyring) = rpm_keyring
+        && crate::rpm::check_tools(store, table, true).is_ok()
+    {
+        for cache in RPM_CACHES {
+            let walker = walkdir::WalkDir::new(opts.root.join(cache))
+                .follow_links(false)
+                .max_depth(4)
+                .into_iter()
+                .filter_map(Result::ok);
+            for entry in walker {
+                let path = entry.path();
+                if !entry.file_type().is_file() || path.extension().is_none_or(|e| e != "rpm") {
+                    continue;
+                }
+                let Ok((file, _)) = crate::fsutil::open_regular(path) else {
+                    continue;
+                };
+                let shown = system_path(opts, path);
+                if matches!(
+                    crate::rpm::verify_rpm_archive(store, table, &keyring.dir, &file, &shown, false)?,
+                    Ok(_)
+                ) {
+                    rec.package_archives_verified += 1;
+                }
+            }
+        }
+    }
     Ok(())
 }
+
+/// The dnf, yum and zypper package caches.
+const RPM_CACHES: [&str; 4] = [
+    "var/cache/dnf",
+    "var/cache/libdnf5",
+    "var/cache/yum",
+    "var/cache/zypp/packages",
+];
 
 #[cfg(all(test, unix))]
 mod tests;

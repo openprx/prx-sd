@@ -10,8 +10,8 @@ const MARKER: &[u8] = b"ORIGIN-URL-MARKER";
 
 /// The scanner stand-in: files containing `DETECT-ME` are detected, files
 /// containing `CANNOT-SCAN` are incomplete.
-fn scan(path: &Path) -> ScanOutcome {
-    let body = std::fs::read(path).unwrap_or_default();
+fn scan(file: &File, _path: &Path) -> ScanOutcome {
+    let body = read_descriptor(file);
     let has = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
     if has(b"DETECT-ME") {
         ScanOutcome::Detected
@@ -20,6 +20,16 @@ fn scan(path: &Path) -> ScanOutcome {
     } else {
         ScanOutcome::Clean
     }
+}
+
+/// The whole content of `file` from offset 0, as the engine reads it.
+fn read_descriptor(file: &File) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = file.try_clone().unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    let mut body = Vec::new();
+    f.read_to_end(&mut body).unwrap();
+    body
 }
 
 /// Stands in for the xattr where the test filesystem has no user xattrs.
@@ -42,6 +52,8 @@ fn opts(fx: &Fixture, homes: &[&str], started_ms: i64) -> BaselineOptions {
         max_file: 1 << 20,
         package_owner_uid: fx.uid(),
         packages: true,
+        rpm_keyring: None,
+        write_gen: crate::writegen::none(),
     }
 }
 
@@ -203,4 +215,64 @@ fn baseline_indexes_packages_and_cached_archives() {
     assert_eq!(class(&fx, "usr/bin/tool").class, TrustClass::PackageVerified);
     // A learned walk never downgrades a package-verified identity.
     assert_eq!(rec.learned, 0);
+}
+
+/// Audit M8: the scanner sees the descriptor the baseline keys. Malware
+/// that renames its directory away during the scan and puts a clean decoy
+/// at the same path is still detected, and neither the detected file nor
+/// the decoy is learned.
+#[test]
+fn decoy_swap_during_scan_is_not_learned() {
+    let fx = Fixture::new();
+    fx.file("usr/local/bin/tool", b"#!/bin/sh\nDETECT-ME\n");
+    let started = start_after_files();
+    let o = opts(&fx, &[], started);
+    let bin = fx.root.join("usr/local/bin");
+    let moved = fx.root.join("usr/local/moved");
+    let swapped = std::cell::Cell::new(false);
+    let swapping_scan = |file: &File, path: &Path| -> ScanOutcome {
+        if !swapped.replace(true) {
+            std::fs::rename(&bin, &moved).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("tool"), b"#!/bin/sh\necho clean decoy\n").unwrap();
+        }
+        scan(file, path)
+    };
+    let rec = run(
+        &fx.store,
+        &fx.table,
+        &fx.sets,
+        &o,
+        &swapping_scan,
+        no_origin,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(rec.learned, 0);
+    assert_eq!(rec.skipped_detected, 1);
+    let original = fx.table.identity(&File::open(moved.join("tool")).unwrap()).unwrap();
+    let idx = TrustIndex::new(&fx.store, ActiveAllowlist::default());
+    assert_eq!(idx.classify(&original, 0).unwrap().class, TrustClass::Untrusted);
+    assert_eq!(class(&fx, "usr/local/bin/tool").class, TrustClass::Untrusted);
+}
+
+/// Revision 6.1, G1: a generation that moves between the read before the
+/// hash and the re-read after the insert leaves the file unlearned.
+#[test]
+fn baseline_insert_racing_a_write_is_not_learned() {
+    #[derive(Debug)]
+    struct Moving(std::sync::atomic::AtomicU64);
+    impl crate::writegen::WriteGenSource for Moving {
+        fn generation(&self, _f: &File, _o: crate::ObjKey) -> std::io::Result<Option<u64>> {
+            Ok(Some(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
+        }
+    }
+    let fx = Fixture::new();
+    fx.file("usr/local/bin/good", b"#!/bin/sh\necho good\n");
+    let started = start_after_files();
+    let mut o = opts(&fx, &[], started);
+    o.write_gen = std::sync::Arc::new(Moving(std::sync::atomic::AtomicU64::new(1)));
+    let rec = run_with(&fx, &o, no_origin);
+    assert_eq!(rec.learned, 0);
+    assert_eq!(class(&fx, "usr/local/bin/good").class, TrustClass::Untrusted);
 }

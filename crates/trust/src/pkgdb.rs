@@ -9,9 +9,11 @@
 //! - apt: the installed (name, version, architecture) appears in a
 //!   `Packages` index whose SHA-256 is listed in an `InRelease` file in
 //!   apt's lists directory (apt moves an index there only after `gpgv`
-//!   accepted it); neither file was written by a governed process;
-//! - rpm: the header signature's key id is a `gpg-pubkey` of the rpm
-//!   keyring, and the rpm database was not written by a governed process;
+//!   accepted it), or in a `Release` with its `Release.gpg`; no file used
+//!   was written by a governed process, the source is not `trusted=yes`
+//!   and apt does not accept insecure repositories;
+//! - rpm: rpm itself verified the signature against sd's private keyring
+//!   ([`crate::rpm`]); the stored signature tags are never read as a claim;
 //! - pacman: `%VALIDATION%` of the local database records `pgp`;
 //! - apk: the installed database records no signature, so apk packages do
 //!   not reach `package-verified` (open point of B0-L1).
@@ -23,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use crate::bounded::{BoundedStr, Sha256};
 use crate::index::{Digests, IndexError};
-use crate::key::{FsTable, ObjKey};
+use crate::key::{FsTable, IdentityKey};
 use crate::objsets::ObjectSets;
 use crate::provenance::{Origin, PkgManager, Provenance, Signer, TrustClass, TrustReason};
 use crate::records::{DbWriter, FileDigest, PkgFileRecord, PkgRecord, PkgScriptRecord, ScriptKind};
@@ -132,27 +134,162 @@ fn release_sha256(body: &str) -> HashMap<String, (Sha256, u64)> {
     out
 }
 
+/// Largest unpacked `Packages` index read (audit S4).
+pub const INDEX_UNPACKED_MAX: u64 = 256 << 20;
+
 fn read_index_file(path: &Path, expected: (Sha256, u64)) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    let (file, meta) = crate::fsutil::open_regular(path).ok()?;
+    if meta.len() != expected.1 || meta.len() > INDEX_UNPACKED_MAX {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    (&file).take(INDEX_UNPACKED_MAX).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 != expected.1 || Sha256::digest(&bytes) != expected.0 {
         return None;
     }
     if path.extension().is_some_and(|e| e == "gz") {
-        let mut out = String::new();
+        let mut out = Vec::new();
         flate2::read::GzDecoder::new(bytes.as_slice())
-            .read_to_string(&mut out)
+            .take(INDEX_UNPACKED_MAX.saturating_add(1))
+            .read_to_end(&mut out)
             .ok()?;
-        return Some(out);
+        if out.len() as u64 > INDEX_UNPACKED_MAX {
+            return None;
+        }
+        return String::from_utf8(out).ok();
     }
     String::from_utf8(bytes).ok()
 }
 
-/// Loads the signed apt indices from `lists` (normally
-/// `/var/lib/apt/lists`). `gov_written` names files a governed process
-/// wrote; they are ignored.
-pub fn load_apt_index(lists: &Path, gov_written: &dyn Fn(&Path) -> bool) -> AptIndex {
+/// Whether an apt configuration or source option value is true: the first
+/// quoted string, or else the first word (`"true";`, `yes`, `1`, `on`).
+fn true_word(value: &str) -> bool {
+    let value = value.trim_start();
+    let word = match value.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or_default(),
+        None => value
+            .split(|c: char| c.is_whitespace() || c == ';' || c == '}')
+            .next()
+            .unwrap_or_default(),
+    };
+    matches!(
+        word.trim().to_ascii_lowercase().as_str(),
+        "true" | "yes" | "1" | "on" | "enable"
+    )
+}
+
+/// Whether apt is configured to accept unsigned repositories
+/// (`Acquire::AllowInsecureRepositories` and relatives): then no list
+/// establishes a signed origin (audit S4).
+fn apt_allows_insecure(etc_apt: &Path) -> bool {
+    const KEYS: [&str; 3] = [
+        "allowinsecurerepositories",
+        "allowdowngradetoinsecurerepositories",
+        "allowunauthenticated",
+    ];
+    let mut files = vec![etc_apt.join("apt.conf")];
+    if let Ok(entries) = std::fs::read_dir(etc_apt.join("apt.conf.d")) {
+        files.extend(entries.filter_map(Result::ok).map(|e| e.path()));
+    }
+    files
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .any(|text| {
+            text.lines().any(|line| {
+                let lower = line.trim().to_ascii_lowercase();
+                KEYS.iter().any(|k| {
+                    lower
+                        .find(k)
+                        .and_then(|at| lower.get(at + k.len()..))
+                        .is_some_and(true_word)
+                })
+            })
+        })
+}
+
+/// apt's file-name form of a URI (`URItoFileName`): scheme and credentials
+/// dropped, `/` replaced by `_`.
+fn uri_to_file_name(uri: &str) -> String {
+    let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+    rest.trim_end_matches('/').replace('/', "_")
+}
+
+/// The URIs of deb822 source paragraphs with `Trusted: yes`.
+fn trusted_deb822(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in paragraphs(text) {
+        let trusted = para
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("trusted") && true_word(v));
+        let uris = para.iter().find(|(k, _)| k.eq_ignore_ascii_case("uris"));
+        if let (true, Some((_, uris))) = (trusted, uris) {
+            out.extend(uris.split_whitespace().map(uri_to_file_name));
+        }
+    }
+    out
+}
+
+/// The URIs of one-line `deb [trusted=yes] <uri> ...` sources.
+fn trusted_one_line(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let Some(rest) = line.strip_prefix("deb ").or_else(|| line.strip_prefix("deb-src ")) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let (options, rest) = match rest.strip_prefix('[') {
+            Some(r) => r.split_once(']').unwrap_or((r, "")),
+            None => ("", rest),
+        };
+        let trusted = options.split_whitespace().any(|o| {
+            o.split_once('=')
+                .is_some_and(|(k, v)| k.eq_ignore_ascii_case("trusted") && true_word(v))
+        });
+        if trusted && let Some(uri) = rest.split_whitespace().next() {
+            out.push(uri_to_file_name(uri));
+        }
+    }
+    out
+}
+
+/// List-file prefixes of sources marked `[trusted=yes]` (one-line form) or
+/// `Trusted: yes` (deb822 form); their lists never establish a signed
+/// origin (audit S4). The prefix covers every suite of the URI.
+fn trusted_yes_prefixes(etc_apt: &Path) -> Vec<String> {
+    let mut files = vec![etc_apt.join("sources.list")];
+    if let Ok(entries) = std::fs::read_dir(etc_apt.join("sources.list.d")) {
+        files.extend(entries.filter_map(Result::ok).map(|e| e.path()));
+    }
+    let mut out = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        if file.extension().is_some_and(|e| e == "sources") {
+            out.extend(trusted_deb822(&text));
+        } else {
+            out.extend(trusted_one_line(&text));
+        }
+    }
+    out
+}
+
+/// Loads the signed apt indices under `root` (`var/lib/apt/lists`, with
+/// the configuration in `etc/apt`). `gov_written` names files a governed
+/// process wrote; the caller answers `true` when it cannot tell (audit M5).
+/// Nothing is loaded when apt accepts insecure repositories, and the lists
+/// of `trusted=yes` sources are skipped (audit S4).
+pub fn load_apt_index(root: &Path, gov_written: &dyn Fn(&Path) -> bool) -> AptIndex {
     let mut index = AptIndex::default();
-    let Ok(entries) = std::fs::read_dir(lists) else {
+    let lists = root.join("var/lib/apt/lists");
+    let etc_apt = root.join("etc/apt");
+    if apt_allows_insecure(&etc_apt) {
+        return index;
+    }
+    let unsigned = trusted_yes_prefixes(&etc_apt);
+    let Ok(entries) = std::fs::read_dir(&lists) else {
         return index;
     };
     let mut names: Vec<String> = entries
@@ -160,51 +297,82 @@ pub fn load_apt_index(lists: &Path, gov_written: &dyn Fn(&Path) -> bool) -> AptI
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     names.sort();
-    for name in names.iter().filter(|n| n.ends_with("_InRelease")) {
-        let release_path = lists.join(name);
+    let read_capped = |path: &Path| -> Option<String> {
+        let (f, _) = crate::fsutil::open_regular(path).ok()?;
+        let mut text = String::new();
+        (&f).take(INDEX_UNPACKED_MAX).read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let releases = names
+        .iter()
+        .filter(|n| n.ends_with("_InRelease") || n.ends_with("_Release"));
+    for release_name in releases {
+        if unsigned.iter().any(|p| release_name.starts_with(p.as_str())) {
+            continue;
+        }
+        let release_path = lists.join(release_name);
         if gov_written(&release_path) {
             continue;
         }
-        let Some(body) = std::fs::read_to_string(&release_path)
-            .ok()
-            .and_then(|t| clearsigned_body(&t))
-        else {
+        let inline = release_name.ends_with("_InRelease");
+        let body = if inline {
+            read_capped(&release_path).and_then(|t| clearsigned_body(&t))
+        } else {
+            // A `Release` counts only with its detached `Release.gpg`, which
+            // apt verified before moving both into `lists/`; neither may be
+            // governed-written (revision 6.1, 1.1 and 3.5).
+            let gpg = lists.join(format!("{release_name}.gpg"));
+            let signed = crate::fsutil::open_regular(&gpg).is_ok_and(|(_, m)| m.len() > 0) && !gov_written(&gpg);
+            if signed { read_capped(&release_path) } else { None }
+        };
+        let Some(body) = body else {
             continue;
         };
-        let prefix = name.trim_end_matches("InRelease");
+        let prefix = release_name
+            .strip_suffix("InRelease")
+            .or_else(|| release_name.strip_suffix("Release"))
+            .unwrap_or(release_name);
         for (path, expected) in release_sha256(&body) {
             let is_packages = path.ends_with("/Packages") || path.ends_with("/Packages.gz");
-            if !is_packages {
+            if !is_packages || path.contains("..") {
                 continue;
             }
             let list_path = lists.join(format!("{prefix}{}", path.replace('/', "_")));
-            if !list_path.is_file() || gov_written(&list_path) {
+            if gov_written(&list_path) {
                 continue;
             }
             let Some(text) = read_index_file(&list_path, expected) else {
                 continue;
             };
-            for para in paragraphs(&text) {
-                let (Some(name), Some(version), Some(arch)) =
-                    (para.get("Package"), para.get("Version"), para.get("Architecture"))
-                else {
-                    continue;
-                };
-                let sha = para.get("SHA256").and_then(|s| Sha256::from_hex(s));
-                let key = (name.clone(), version.clone(), arch.clone());
-                if let Some(sha) = sha {
-                    index.by_sha.insert(sha, key.clone());
-                }
-                index.packages.insert(key, (sha, name.clone()));
-            }
+            index.add_packages(&text, release_name);
         }
     }
     index
 }
 
+impl AptIndex {
+    /// Adds the paragraphs of one verified `Packages` index, covered by the
+    /// release file `release_name`.
+    fn add_packages(&mut self, text: &str, release_name: &str) {
+        for para in paragraphs(text) {
+            let (Some(name), Some(version), Some(arch)) =
+                (para.get("Package"), para.get("Version"), para.get("Architecture"))
+            else {
+                continue;
+            };
+            let sha = para.get("SHA256").and_then(|s| Sha256::from_hex(s));
+            let key = (name.clone(), version.clone(), arch.clone());
+            if let Some(sha) = sha {
+                self.by_sha.insert(sha, key.clone());
+            }
+            self.packages.insert(key, (sha, release_name.to_owned()));
+        }
+    }
+}
+
 // ---- dpkg -----------------------------------------------------------------
 
-fn md5_hex(s: &str) -> Option<[u8; 16]> {
+pub(crate) fn md5_from_hex(s: &str) -> Option<[u8; 16]> {
     let bytes = s.as_bytes();
     if bytes.len() != 32 {
         return None;
@@ -247,7 +415,7 @@ pub fn dpkg_packages(root: &Path, apt: &AptIndex) -> Vec<InstalledPackage> {
         if let Ok(text) = std::fs::read_to_string(&md5sums) {
             for line in text.lines() {
                 if let Some((hash, path)) = line.split_once("  ") {
-                    files.push((PathBuf::from("/").join(path), md5_hex(hash).map(FileDigest::Md5)));
+                    files.push((PathBuf::from("/").join(path), md5_from_hex(hash).map(FileDigest::Md5)));
                 }
             }
         }
@@ -276,77 +444,6 @@ pub fn dpkg_packages(root: &Path, apt: &AptIndex) -> Vec<InstalledPackage> {
 }
 
 // ---- rpm ------------------------------------------------------------------
-
-/// The query format [`rpm_packages_from_query`] parses: one line per file.
-pub const RPM_QUERY_FORMAT: &str = "[%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{ARCH}\\t%{SIGPGP:pgpsig}\\t%{RSAHEADER:pgpsig}\\t%{FILEDIGESTALGO}\\t%{FILENAMES}\\t%{FILEDIGESTS}\\n]";
-
-/// The last 8 hex digits of the key id in an rpm `pgpsig` rendering
-/// (`RSA/SHA256, <date>, Key ID 199e2f91fd431d51`).
-fn rpm_key_id(sig: &str) -> Option<String> {
-    let id = sig.rsplit("Key ID ").next().filter(|_| sig.contains("Key ID "))?;
-    let id = id.trim().to_ascii_lowercase();
-    (id.len() >= 8 && id.chars().all(|c| c.is_ascii_hexdigit()))
-        .then(|| id.get(id.len() - 8..).unwrap_or_default().to_owned())
-}
-
-/// Packages from the output of `rpm -qa --qf RPM_QUERY_FORMAT`, with the
-/// short key ids of the rpm keyring (`gpg-pubkey` versions).
-pub fn rpm_packages_from_query(output: &str, keyring: &HashSet<String>) -> Vec<InstalledPackage> {
-    let mut by_pkg: HashMap<(String, String, String), InstalledPackage> = HashMap::new();
-    for line in output.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [name, version, arch, sigpgp, rsaheader, algo, path, digest] = fields.as_slice() else {
-            continue;
-        };
-        if *name == "gpg-pubkey" {
-            continue;
-        }
-        let signed = [sigpgp, rsaheader]
-            .iter()
-            .filter_map(|s| rpm_key_id(s))
-            .any(|id| keyring.contains(&id));
-        let digest = match *algo {
-            "8" => Sha256::from_hex(digest).map(FileDigest::Sha256),
-            "1" => md5_hex(digest).map(FileDigest::Md5),
-            _ => None,
-        };
-        let key = ((*name).to_owned(), (*version).to_owned(), (*arch).to_owned());
-        let entry = by_pkg.entry(key).or_insert_with(|| InstalledPackage {
-            manager: PkgManager::Rpm,
-            name: (*name).to_owned(),
-            version: (*version).to_owned(),
-            arch: (*arch).to_owned(),
-            signed_origin: signed,
-            record_file: None,
-            files: Vec::new(),
-            scripts: Vec::new(),
-        });
-        if digest.is_some() || !path.is_empty() {
-            entry.files.push((PathBuf::from(path), digest));
-        }
-    }
-    let mut out: Vec<_> = by_pkg.into_values().collect();
-    out.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
-    out
-}
-
-/// Runs the system `rpm` for the installed packages and the keyring; empty
-/// when rpm is absent.
-pub fn rpm_packages_system() -> Vec<InstalledPackage> {
-    let run = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("rpm").args(args).output().ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    let keyring: HashSet<String> = run(&["-q", "gpg-pubkey", "--qf", "%{VERSION}\\n"])
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_ascii_lowercase())
-        .filter(|l| !l.is_empty())
-        .collect();
-    run(&["-qa", "--qf", RPM_QUERY_FORMAT]).map_or_else(Vec::new, |q| rpm_packages_from_query(&q, &keyring))
-}
 
 // ---- pacman ---------------------------------------------------------------
 
@@ -436,7 +533,7 @@ pub fn pacman_packages(root: &Path) -> Vec<InstalledPackage> {
             version,
             arch: first("ARCH").unwrap_or_default(),
             signed_origin: signed,
-            record_file: None,
+            record_file: Some(dir.join("desc")),
             files,
             scripts,
         });
@@ -558,6 +655,8 @@ pub struct IndexOptions {
     pub root: PathBuf,
     /// Owner a package file must have (root, 0).
     pub owner_uid: u32,
+    /// Write generations for the insertion protocol (TR-7, G1).
+    pub write_gen: std::sync::Arc<dyn crate::writegen::WriteGenSource>,
 }
 
 /// Counts of one indexing run.
@@ -573,15 +672,56 @@ fn under_root(root: &Path, path: &Path) -> PathBuf {
         .map_or_else(|_| root.join(path), |rel| root.join(rel))
 }
 
-fn obj_of(table: &FsTable, path: &Path) -> Option<ObjKey> {
-    File::open(path).ok().and_then(|f| table.obj_key(&f).ok())
+/// One owned file opened for indexing: descriptor, its metadata and
+/// identity (S20 discipline, audit S2).
+struct OpenedFile {
+    path: PathBuf,
+    digest: Option<FileDigest>,
+    file: File,
+    meta: std::fs::Metadata,
+    id: IdentityKey,
+}
+
+fn open_owned(table: &FsTable, root: &Path, path: &Path, digest: Option<FileDigest>) -> Option<OpenedFile> {
+    if crate::fsutil::has_parent_component(path) {
+        return None;
+    }
+    let (file, meta) = crate::fsutil::open_regular(&under_root(root, path)).ok()?;
+    let id = table.identity(&file).ok()?;
+    Some(OpenedFile {
+        path: path.to_path_buf(),
+        digest,
+        file,
+        meta,
+        id,
+    })
+}
+
+/// The record file's change time, or `None` when it cannot be opened or
+/// keyed, or a governed process wrote it: then the package has no signed
+/// origin (audit M5). Store errors propagate.
+fn record_state(store: &TrustStore, table: &FsTable, record: &Path) -> Result<Option<i64>, IndexError> {
+    let Ok((file, _)) = crate::fsutil::open_regular(record) else {
+        return Ok(None);
+    };
+    let Ok(id) = table.identity(&file) else {
+        return Ok(None);
+    };
+    if store.gov_written(id.obj)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(id.ctime_ns))
 }
 
 /// Indexes `packages`: each owned regular file gets a `pkg` record and a
 /// provenance record, `package-verified` only when the package has a signed
 /// origin, its record file and the file were never written by a governed
 /// process, the file is owned by `owner_uid` and not writable by group or
-/// other, and its content matches the database digest.
+/// other, and its content matches the database digest. Files are opened
+/// without following links; owner, mode and identity come from the
+/// descriptor, and the identity must be equal before and after hashing.
+/// Afterwards the `pkg` rows of packages of these managers that are no
+/// longer installed are pruned.
 pub fn index_packages(
     store: &TrustStore,
     table: &FsTable,
@@ -598,44 +738,40 @@ pub fn index_packages(
     };
     for pkg in packages {
         counts.packages += 1;
-        let key = (pkg.name.clone(), pkg.version.clone(), pkg.arch.clone());
-        let changed = !known.contains(&key);
-        let (writer, mut origin_ok) = match mode {
-            IndexMode::Baseline => (DbWriter::Trusted, pkg.signed_origin),
-            IndexMode::Change {
-                writer,
-                writer_tgid,
-                links,
-            } => {
-                let governed = matches!(writer, DbWriter::Governed { .. });
-                let linked = pkg.manager != PkgManager::Dpkg || !changed || links.linked(store, *writer_tgid, pkg)?;
-                (*writer, pkg.signed_origin && !(changed && governed) && linked)
-            }
+        // The record file: unreadable, unkeyable or governed-written means
+        // no signed origin (audit M5).
+        let (record_ok, record_ctime) = match &pkg.record_file {
+            None => (true, None),
+            Some(record) => match record_state(store, table, record)? {
+                Some(ctime) => (true, Some(ctime)),
+                None => (false, None),
+            },
         };
-        if let Some(record) = &pkg.record_file
-            && let Some(obj) = obj_of(table, record)
-            && store.gov_written(obj)?.is_some()
-        {
-            origin_ok = false;
-        }
+        let opened: Vec<OpenedFile> = pkg
+            .files
+            .iter()
+            .filter_map(|(path, digest)| open_owned(table, &opts.root, path, *digest))
+            .collect();
+        let (writer, origin_ok) = package_origin(store, pkg, &known, mode, &opened, record_ok, record_ctime)?;
         let mut provs = Vec::new();
         let mut pkgs = Vec::new();
-        for (path, digest) in &pkg.files {
-            let real = under_root(&opts.root, path);
-            let Ok(meta) = std::fs::symlink_metadata(&real) else {
-                continue;
-            };
-            if !meta.is_file() {
+        let mut inserted = Vec::new();
+        for f in opened {
+            // The write generation before the content is read (TR-7, G1);
+            // a file open for writing is not verified now.
+            let writers = opts.write_gen.writers_open(&f.file, f.id.obj)?;
+            let gen_before = opts.write_gen.generation(&f.file, f.id.obj)?;
+            let Ok(found) = inspect(&f.file) else { continue };
+            let Ok(after) = table.identity(&f.file) else { continue };
+            if after != f.id {
+                // Changed while it was read: nothing is recorded for it.
                 continue;
             }
-            let Ok(file) = File::open(&real) else { continue };
-            let Ok(id) = table.identity(&file) else { continue };
-            let Ok(found) = inspect(&file) else { continue };
             counts.files += 1;
-            let owner_ok = owner_ok(&meta, opts.owner_uid);
-            let gov = store.gov_written(id.obj)?.is_some();
-            let digest_ok = digest.is_some_and(|d| found.digests.matches(d));
-            let verified = origin_ok && owner_ok && !gov && digest_ok;
+            let owner_ok = owner_ok(&f.meta, opts.owner_uid);
+            let gov = store.gov_written(f.id.obj)?.is_some();
+            let digest_ok = f.digest.is_some_and(|d| found.digests.matches(d));
+            let verified = origin_ok && owner_ok && !gov && digest_ok && !writers;
             let mut p = Provenance::untrusted(
                 Origin::PackageManager {
                     manager: pkg.manager,
@@ -643,7 +779,7 @@ pub fn index_packages(
                     version: BoundedStr::truncated(&pkg.version),
                 },
                 now,
-                path,
+                &f.path,
             );
             p.sha256 = Some(found.digests.sha256);
             p.signer = Signer::PackageDigest { verified };
@@ -651,43 +787,133 @@ pub fn index_packages(
                 counts.verified += 1;
                 p.trust = TrustClass::PackageVerified;
                 p.reason = TrustReason::PackageVerified;
-                p.bits = sets.identity_bits(path, &found.needed);
-            } else if digest.is_some() && !digest_ok {
+                p.bits = sets.identity_bits(&f.path, &found.needed);
+                p.write_gen = gen_before;
+            } else if f.digest.is_some() && !digest_ok {
                 p.reason = TrustReason::Modified;
             }
-            provs.push((id, p));
+            if verified {
+                inserted.push((f.file, f.id, p.clone(), gen_before));
+            }
+            provs.push((f.id, p));
             pkgs.push((
-                id.obj,
+                f.id.obj,
                 PkgRecord {
                     manager: pkg.manager,
                     package: BoundedStr::truncated(&pkg.name),
                     version: BoundedStr::truncated(&pkg.version),
                     arch: BoundedStr::truncated(&pkg.arch),
-                    digest: *digest,
+                    digest: f.digest,
                     signed_origin: origin_ok,
                     last_writer: writer,
+                    record_ctime_ns: record_ctime,
                 },
             ));
         }
-        let mut scripts = Vec::new();
-        for (path, kind) in &pkg.scripts {
-            if let Ok(bytes) = std::fs::read(path) {
-                scripts.push((
-                    Sha256::digest(&bytes),
-                    PkgScriptRecord {
-                        package: BoundedStr::truncated(&pkg.name),
-                        signed_origin: origin_ok,
-                        kind: *kind,
-                        removed_since_ms: None,
-                    },
-                ));
-            }
-        }
+        let scripts = package_scripts(pkg, origin_ok);
         store.put_provenance_batch(provs)?;
+        counts.verified = counts
+            .verified
+            .saturating_sub(recheck_generations(store, &*opts.write_gen, inserted)?);
         store.put_pkg_batch(pkgs)?;
         store.put_pkg_scripts(scripts)?;
     }
+    let managers: HashSet<PkgManager> = packages.iter().map(|p| p.manager).collect();
+    let installed: HashSet<(PkgManager, String, String, String)> = packages
+        .iter()
+        .map(|p| (p.manager, p.name.clone(), p.version.clone(), p.arch.clone()))
+        .collect();
+    store.prune_pkg(managers, installed)?;
     Ok(counts)
+}
+
+/// The writer and the signed origin of `pkg` for this run. In a change, a
+/// package changed when its key is new or any stored row differs from what
+/// the database now records (audit M6): a reinstall of the same version
+/// rewrites the record file, a changed file list or digest shows in the
+/// rows. A changed package written by a governed manager has no signed
+/// origin (X-12), and a changed dpkg package needs a verified archive
+/// opened by that dpkg (R3-5, F-4).
+fn package_origin(
+    store: &TrustStore,
+    pkg: &InstalledPackage,
+    known: &HashSet<(String, String, String)>,
+    mode: &IndexMode<'_>,
+    opened: &[OpenedFile],
+    record_ok: bool,
+    record_ctime: Option<i64>,
+) -> Result<(DbWriter, bool), IndexError> {
+    let IndexMode::Change {
+        writer,
+        writer_tgid,
+        links,
+    } = mode
+    else {
+        return Ok((DbWriter::Trusted, pkg.signed_origin && record_ok));
+    };
+    let key = (pkg.name.clone(), pkg.version.clone(), pkg.arch.clone());
+    let mut changed = !known.contains(&key) || opened.len() < pkg.files.len();
+    for f in opened {
+        if changed {
+            break;
+        }
+        changed = !store.pkg(f.id.obj)?.is_some_and(|row| {
+            row.manager == pkg.manager
+                && row.package.as_str() == pkg.name
+                && row.version.as_str() == pkg.version
+                && row.arch.as_str() == pkg.arch
+                && row.digest == f.digest
+                && row.record_ctime_ns == record_ctime
+                && row.signed_origin
+        });
+    }
+    let governed = matches!(writer, DbWriter::Governed { .. });
+    let linked = pkg.manager != PkgManager::Dpkg || !changed || links.linked(store, *writer_tgid, pkg)?;
+    Ok((
+        *writer,
+        pkg.signed_origin && record_ok && !(changed && governed) && linked,
+    ))
+}
+
+/// The script hashes of `pkg`, read without following links.
+fn package_scripts(pkg: &InstalledPackage, origin_ok: bool) -> Vec<(Sha256, PkgScriptRecord)> {
+    let mut scripts = Vec::new();
+    for (path, kind) in &pkg.scripts {
+        let Ok((file, _)) = crate::fsutil::open_regular(path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if (&file).take(INSPECT_MAX).read_to_end(&mut bytes).is_ok() {
+            scripts.push((
+                Sha256::digest(&bytes),
+                PkgScriptRecord {
+                    package: BoundedStr::truncated(&pkg.name),
+                    signed_origin: origin_ok,
+                    kind: *kind,
+                    removed_since_ms: None,
+                },
+            ));
+        }
+    }
+    scripts
+}
+
+/// Re-reads each generation after the insert; a moved one (or a writer that
+/// has the object open) takes the trust away again (TR-7, G1). Returns how
+/// many inserted entries lost their trust.
+fn recheck_generations(
+    store: &TrustStore,
+    source: &dyn crate::writegen::WriteGenSource,
+    inserted: Vec<(File, IdentityKey, Provenance, Option<u64>)>,
+) -> Result<u64, IndexError> {
+    let mut lost = 0;
+    for (file, id, p, gen_before) in inserted {
+        if source.generation(&file, id.obj)? != gen_before || source.writers_open(&file, id.obj)? {
+            lost += 1;
+            crate::index::untrust_moved(store, id, p)?;
+        }
+    }
+    Ok(lost)
 }
 
 #[cfg(unix)]
@@ -707,13 +933,14 @@ const fn owner_ok(_meta: &std::fs::Metadata, _owner_uid: u32) -> bool {
 /// (F-4): a database change by that dpkg must match one of them.
 #[derive(Debug, Clone, Default)]
 pub struct ArchiveLinks {
-    by_tgid: HashMap<u32, Vec<ObjKey>>,
+    by_tgid: HashMap<u32, Vec<IdentityKey>>,
 }
 
 impl ArchiveLinks {
-    /// Records that process `tgid` read-opened the `pkgfile` object `obj`.
-    pub fn record_open(&mut self, tgid: u32, obj: ObjKey) {
-        self.by_tgid.entry(tgid).or_default().push(obj);
+    /// Records that process `tgid` read-opened the `pkgfile` object with
+    /// identity `id`.
+    pub fn record_open(&mut self, tgid: u32, id: IdentityKey) {
+        self.by_tgid.entry(tgid).or_default().push(id);
     }
 
     /// Forgets a process that exited.
@@ -723,8 +950,9 @@ impl ArchiveLinks {
 
     /// Whether `tgid` opened a verified archive of exactly this package.
     pub fn linked(&self, store: &TrustStore, tgid: u32, pkg: &InstalledPackage) -> Result<bool, IndexError> {
-        for obj in self.by_tgid.get(&tgid).map_or(&[][..], Vec::as_slice) {
-            if let Some(rec) = store.pkgfile(*obj)?
+        for id in self.by_tgid.get(&tgid).map_or(&[][..], Vec::as_slice) {
+            // Only while the archive still has the verified identity (S5).
+            if let Some(rec) = store.pkgfile_for(*id)?
                 && rec.manager == pkg.manager
                 && rec.package.as_str() == pkg.name
                 && rec.version.as_str() == pkg.version
@@ -748,6 +976,9 @@ pub enum ArchiveRefusal {
     ManagerPath,
     /// The hash is in no signed index.
     NoMatch,
+    /// rpm: `rpmkeys --checksig` against the private keyring did not pass
+    /// (design 1.1, revision 6.1).
+    SignatureNotVerified,
 }
 
 /// Paths where a file never becomes a `pkgfile` entry.
@@ -806,6 +1037,8 @@ pub fn verify_archive(
         arch: BoundedStr::truncated(arch),
         sha256: digests.sha256,
         verified_by: BoundedStr::truncated(&verified_by),
+        ctime_ns: after.ctime_ns,
+        size: after.size,
     };
     store.put_pkgfile(after.obj, &rec)?;
     Ok(Ok(rec))

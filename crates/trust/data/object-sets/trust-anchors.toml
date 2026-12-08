@@ -1,6 +1,6 @@
 # Compiled floor of the trust-anchors set (B0 design 1.6, A6 semantics).
 format = "prx-sd-object-set/2"
-version = 2026120802
+version = 2026120803
 id = "trust-anchors"
 os = ["linux"]
 access = "write"
@@ -9,4 +9,16 @@ paths = ["/var/lib/dpkg/**", "/var/lib/rpm/**", "/usr/lib/sysimage/rpm/**", "/va
          "/usr/share/keyrings/**", "/etc/yum.repos.d/**", "/etc/zypp/repos.d/**", "/etc/pki/rpm-gpg/**",
          "/etc/pacman.conf", "/etc/pacman.d/**", "/etc/apk/repositories",
          "/boot/**", "/efi/**", "/etc/default/grub", "/etc/default/grub.d/**", "/etc/grub.d/**",
-         "/boot/loader/entries/**", "/etc/kernel/cmdline", "/etc/kernel/install.d/**"]
+         "/boot/loader/entries/**", "/etc/kernel/cmdline", "/etc/kernel/install.d/**",
+         # repository metadata that package trust relies on (revision 6.1, B0-L1 audit M7)
+         "/var/lib/apt/lists/**", "/var/lib/pacman/sync/**",
+         "/var/cache/dnf/*/repodata/**", "/var/cache/dnf/*.solv", "/var/cache/dnf/*.solvx",
+         "/var/cache/libdnf5/*/repodata/**", "/var/cache/yum/**/repodata/**",
+         "/var/cache/zypp/raw/**", "/var/cache/zypp/solv/**",
+         "/var/cache/apk/APKINDEX.*", "/etc/apk/cache/APKINDEX.*"]
+# The repository-metadata part of the set: refused for governed writers in
+# tier 1, recorded as gov_written in tier 2 (design 3.5).
+repository-metadata = ["/var/lib/apt/lists/**", "/var/lib/pacman/sync/**", "/var/cache/dnf/*/repodata/**",
+                       "/var/cache/dnf/*.solv", "/var/cache/dnf/*.solvx", "/var/cache/libdnf5/*/repodata/**",
+                       "/var/cache/yum/**/repodata/**", "/var/cache/zypp/raw/**", "/var/cache/zypp/solv/**",
+                       "/var/cache/apk/APKINDEX.*", "/etc/apk/cache/APKINDEX.*"]

@@ -138,6 +138,8 @@ impl SetMask {
     pub const HOLDING: u32 = 1 << 11;
     /// The system manager's control FIFO `/run/initctl` (Lead decision 3).
     pub const INITCTL: u32 = 1 << 12;
+    /// Repository metadata, part of `trust-anchors` (revision 6.1, 1.6).
+    pub const REPOSITORY_METADATA: u32 = 1 << 13;
 
     pub const EMPTY: Self = Self(0);
 
@@ -165,6 +167,9 @@ impl SetMask {
             .collect();
         if self.has(Self::HOLDING) {
             out.push("credential-stores (holding directory)");
+        }
+        if self.has(Self::REPOSITORY_METADATA) {
+            out.push("trust-anchors (repository metadata)");
         }
         out
     }
@@ -253,6 +258,9 @@ pub struct SetFile {
     pub socket: Vec<SocketEntry>,
     #[serde(default)]
     pub patterns: Vec<CommandPattern>,
+    /// The repository-metadata part of `trust-anchors` (revision 6.1, 1.6).
+    #[serde(default, rename = "repository-metadata")]
+    pub repository_metadata: Vec<String>,
 }
 
 /// Why a set file is refused.
@@ -274,7 +282,32 @@ pub enum SetFileError {
     },
     #[error("{file}: unknown interpreter class `{class}`")]
     Class { file: String, class: String },
+    /// A socket class outside [`SOCKET_CLASSES`] (audit S6).
+    #[error("{file}: unknown socket class `{class}`")]
+    SocketClass { file: String, class: String },
+    /// Socket entries are includes only; `!` is not defined for them (S6).
+    #[error("{file}: socket path `{pattern}`: exclusions are not allowed in socket entries")]
+    SocketExclusion { file: String, pattern: String },
+    /// `repository-metadata` belongs to `trust-anchors` only.
+    #[error("{file}: `repository-metadata` is only valid in trust-anchors")]
+    RepositoryMetadata { file: String },
 }
+
+/// The socket classes of `socket-objects` (design 1.6, R3-2). A class is
+/// one of these or the file is refused (audit S6).
+pub const SOCKET_CLASSES: [&str; 7] = [
+    "bus-system",
+    "bus-session",
+    "credential-agent",
+    "privileged-control",
+    "root-daemon",
+    "root-allowed",
+    "command-server",
+];
+
+/// The one socket class that relaxes (governed root may connect): taken from
+/// the compiled floor only, never from shipped or local data (audit S6).
+pub const RELAXING_SOCKET_CLASS: &str = "root-allowed";
 
 impl SetFile {
     /// Parses and validates a set file; every pattern must compile.
@@ -293,10 +326,28 @@ impl SetFile {
         let probe = Homes {
             homes: vec!["/root".to_owned()],
         };
+        if !parsed.repository_metadata.is_empty() && id != SetId::TrustAnchors {
+            return Err(SetFileError::RepositoryMetadata { file: file.to_owned() });
+        }
+        for entry in &parsed.socket {
+            if !SOCKET_CLASSES.contains(&entry.class.as_str()) {
+                return Err(SetFileError::SocketClass {
+                    file: file.to_owned(),
+                    class: entry.class.clone(),
+                });
+            }
+            if let Some(p) = entry.paths.iter().find(|p| p.starts_with('!')) {
+                return Err(SetFileError::SocketExclusion {
+                    file: file.to_owned(),
+                    pattern: p.clone(),
+                });
+            }
+        }
         let all_patterns = parsed
             .paths
             .iter()
             .chain(&parsed.holding_dirs)
+            .chain(&parsed.repository_metadata)
             .chain(parsed.socket.iter().flat_map(|s| &s.paths));
         for p in all_patterns {
             let source = p.strip_prefix('!').unwrap_or(p);
@@ -321,7 +372,19 @@ impl SetFile {
 }
 
 /// The compiled floor: every set file compiled into the binary.
-pub const COMPILED_FILES: [(&str, &str); 13] = [
+pub const COMPILED_FILES: [(&str, &str); 16] = [
+    (
+        "object-sets/security-tools.toml",
+        include_str!("../data/object-sets/security-tools.toml"),
+    ),
+    (
+        "object-sets/backups.toml",
+        include_str!("../data/object-sets/backups.toml"),
+    ),
+    (
+        "object-sets/credential-agents.toml",
+        include_str!("../data/object-sets/credential-agents.toml"),
+    ),
     (
         "object-sets/credential-stores.toml",
         include_str!("../data/object-sets/credential-stores.toml"),
@@ -446,6 +509,7 @@ pub enum Source {
 pub struct ObjectSets {
     paths: BTreeMap<SetId, Vec<Tier>>,
     holding: Vec<Tier>,
+    repository_metadata: Vec<Tier>,
     names: BTreeMap<SetId, Vec<String>>,
     interpreters: Vec<InterpreterEntry>,
     implicit: Vec<ImplicitEntry>,
@@ -490,13 +554,27 @@ impl ObjectSets {
         if id == SetId::CredentialStores && !file.holding_dirs.is_empty() {
             self.holding.push(tier(&file.holding_dirs));
         }
+        if id == SetId::TrustAnchors && !file.repository_metadata.is_empty() {
+            // Repository metadata is also a trust anchor (union).
+            self.repository_metadata.push(tier(&file.repository_metadata));
+            self.paths
+                .entry(SetId::TrustAnchors)
+                .or_default()
+                .push(tier(&file.repository_metadata));
+        }
         if !file.names.is_empty() {
             self.names.entry(id).or_default().extend(file.names.iter().cloned());
         }
         if source != Source::Local {
             self.interpreters.extend(file.interpreter.iter().cloned());
             self.implicit.extend(file.implicit.iter().cloned());
-            self.sockets.extend(file.socket.iter().cloned());
+            // Shipped data never relaxes a socket (audit S6).
+            self.sockets.extend(
+                file.socket
+                    .iter()
+                    .filter(|s| source == Source::Compiled || s.class != RELAXING_SOCKET_CLASS)
+                    .cloned(),
+            );
             self.command_patterns.extend(file.patterns.iter().cloned());
         } else {
             self.command_patterns.extend(file.patterns.iter().cloned());
@@ -524,7 +602,42 @@ impl ObjectSets {
         if path == Path::new("/run/initctl") {
             mask = mask.with(SetMask::INITCTL);
         }
+        if self.is_repository_metadata(path) {
+            mask = mask.with(SetMask::REPOSITORY_METADATA);
+        }
         mask
+    }
+
+    /// Whether `path` is repository metadata (revision 6.1, 1.6 and 3.5): a
+    /// governed write there is refused in tier 1 and recorded in tier 2,
+    /// and such a file last written by a governed process never verifies a
+    /// package.
+    pub fn is_repository_metadata(&self, path: &Path) -> bool {
+        self.repository_metadata.iter().any(|t| t.matches(path))
+    }
+
+    /// The class of the socket at `path`, by precedence: `root-allowed`
+    /// (compiled only) over every other class, then the first class listed
+    /// (design 1.6, F-5). `None` for an untagged socket.
+    pub fn socket_class(&self, path: &Path, homes: &Homes) -> Option<&str> {
+        let matches = |s: &SocketEntry| {
+            s.paths
+                .iter()
+                .flat_map(|p| pattern::compile(p, homes).unwrap_or_default())
+                .any(|p| p.matches(path))
+        };
+        let mut found = self.sockets.iter().filter(|s| matches(s));
+        let first = found.next()?;
+        if first.class == RELAXING_SOCKET_CLASS {
+            return Some(first.class.as_str());
+        }
+        Some(
+            found
+                .find(|s| s.class == RELAXING_SOCKET_CLASS)
+                .unwrap_or(first)
+                .class
+                .as_str(),
+        )
     }
 
     /// Names listed by a name set (net fetchers, command servers,
@@ -751,6 +864,73 @@ mod tests {
         assert!(!sets.command_patterns().is_empty());
         assert!(!sets.implicit_operands().is_empty());
         assert!(sets.sockets().iter().any(|s| s.class == "credential-agent"));
+    }
+
+    /// Audit S9 and revision 6.1 (1.6): the compiled floor names sd's own
+    /// files, the version stores, the credential agents and the repository
+    /// metadata.
+    #[test]
+    fn compiled_floor_covers_security_tools_backups_agents_and_metadata() {
+        let sets = ObjectSets::compiled(&homes());
+        for path in [
+            "/var/lib/prx-sd/trust/data.mdb",
+            "/usr/bin/sd",
+            "/etc/audit/auditd.conf",
+        ] {
+            assert!(sets.sets_of(Path::new(path)).has(SetMask::SECURITY_TOOLS), "{path}");
+        }
+        assert!(
+            sets.sets_of(Path::new("/home/.prx-sd-versions/c/1/x"))
+                .has(SetMask::BACKUPS)
+        );
+        assert!(
+            sets.sets_of(Path::new("/run/user/1000/gnupg/S.gpg-agent"))
+                .has(SetMask::CREDENTIAL_AGENTS)
+        );
+        let lists = sets.sets_of(Path::new(
+            "/var/lib/apt/lists/deb.debian.org_debian_dists_bookworm_InRelease",
+        ));
+        assert!(lists.has(SetMask::TRUST_ANCHORS) && lists.has(SetMask::REPOSITORY_METADATA));
+        assert!(sets.is_repository_metadata(Path::new("/var/cache/dnf/fedora-1a2b/repodata/repomd.xml")));
+        assert!(!sets.is_repository_metadata(Path::new("/var/lib/dpkg/status")));
+    }
+
+    /// Audit S6: socket classes come from a fixed list, socket entries take
+    /// no exclusions, and shipped data cannot add a `root-allowed` socket.
+    #[test]
+    fn shipped_data_cannot_relax_sockets() {
+        let bad_class = "format = \"prx-sd-object-set/2\"\nversion = 1\nid = \"socket-objects\"\n\
+                         [[socket]]\nclass = \"anything\"\npaths = [\"/run/x.sock\"]\n";
+        assert!(matches!(
+            SetFile::parse("s.toml", bad_class),
+            Err(SetFileError::SocketClass { .. })
+        ));
+        let exclusion = "format = \"prx-sd-object-set/2\"\nversion = 1\nid = \"socket-objects\"\n\
+                         [[socket]]\nclass = \"root-daemon\"\npaths = [\"!/run/x.sock\"]\n";
+        assert!(matches!(
+            SetFile::parse("s.toml", exclusion),
+            Err(SetFileError::SocketExclusion { .. })
+        ));
+        let relax = "format = \"prx-sd-object-set/2\"\nversion = 2\nid = \"socket-objects\"\n\
+                     [[socket]]\nclass = \"root-allowed\"\npaths = [\"/run/docker.sock\"]\n";
+        let (id, file) = SetFile::parse("s.toml", relax).unwrap();
+        let mut sets = ObjectSets::compiled(&homes());
+        sets.add(id, &file, Source::Shipped, &homes());
+        assert_eq!(
+            sets.socket_class(Path::new("/run/docker.sock"), &homes()),
+            Some("privileged-control")
+        );
+        // The compiled root-allowed entry wins over the root-daemon glob.
+        assert_eq!(
+            sets.socket_class(Path::new("/run/systemd/resolve/io.systemd.Resolve"), &homes()),
+            Some("root-allowed")
+        );
+        let misplaced = "format = \"prx-sd-object-set/2\"\nversion = 1\nid = \"persistence\"\n\
+                         repository-metadata = [\"/var/lib/apt/lists/**\"]\n";
+        assert!(matches!(
+            SetFile::parse("p.toml", misplaced),
+            Err(SetFileError::RepositoryMetadata { .. })
+        ));
     }
 
     #[test]

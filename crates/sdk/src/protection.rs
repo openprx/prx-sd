@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use prx_sd_trust::explain::{self, Explanation};
-use prx_sd_trust::index::ActiveAllowlist;
+use prx_sd_trust::index::{ActiveAllowlist, TrustIndex};
 use prx_sd_trust::pattern::Homes;
 use prx_sd_trust::{ObjectSets, Origin, Provenance, StoreError, TrustClass, TrustReason, TrustStore};
 use serde::{Deserialize, Serialize};
@@ -230,6 +230,20 @@ fn caller_uid() -> u32 {
     }
 }
 
+/// The home directory of `uid` from the passwd database (NSS).
+#[cfg(unix)]
+fn home_of(uid: u32) -> Option<PathBuf> {
+    nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+        .ok()
+        .flatten()
+        .map(|u| u.dir)
+}
+
+#[cfg(not(unix))]
+const fn home_of(_uid: u32) -> Option<PathBuf> {
+    None
+}
+
 fn open_store(data_dir: &Path) -> Result<Option<(TrustStore, PathBuf)>, SdkError> {
     let dir = explain::store_dir(data_dir);
     if !dir.is_dir() {
@@ -296,12 +310,20 @@ impl Sdk {
                 Err(prx_sd_trust::index::IndexError::Io(e)) => {
                     Err(SdkError::io("open", e, Operation::ReadFile, Some(&path)))
                 }
-                Err(prx_sd_trust::index::IndexError::Store(e)) => Err(store_error(&e, &dir)),
-                // The filesystem is not in the calibrated table: no key, so
-                // nothing is indexed for the file.
-                Err(prx_sd_trust::index::IndexError::Key(prx_sd_trust::KeyError::UnknownFilesystem)) => {
+                // The saved filesystem table is from another boot: nothing
+                // can be keyed until the service calibrates again.
+                Err(prx_sd_trust::index::IndexError::Store(prx_sd_trust::StoreError::FsTableOtherBoot)) => {
                     Ok(not_indexed(&sets, &path))
                 }
+                Err(prx_sd_trust::index::IndexError::Store(e)) => Err(store_error(&e, &dir)),
+                // The filesystem is not in the calibrated table, holds no
+                // trust (`FS_NOTRUST`) or has no stable identity: no key, so
+                // nothing is indexed for the file.
+                Err(prx_sd_trust::index::IndexError::Key(
+                    prx_sd_trust::KeyError::UnknownFilesystem
+                    | prx_sd_trust::KeyError::NoTrust
+                    | prx_sd_trust::KeyError::NoStableIdentity,
+                )) => Ok(not_indexed(&sets, &path)),
                 Err(e) => Err(SdkError::NotSupported {
                     what: "trust identity",
                     hint: e.to_string(),
@@ -322,6 +344,10 @@ impl Sdk {
             };
             let uid = caller_uid();
             let wanted = |class: TrustClassView| filter.class.is_none_or(|c| c == class);
+            // Every entry shows what the index decides (classify), never the
+            // raw stored class (audit S13).
+            let index = TrustIndex::new(&store, ActiveAllowlist::default());
+            let own_home = home_of(uid);
             let mut out = Vec::new();
             let grants = store.grants(TRUST_LIST_MAX).map_err(|e| store_error(&e, &dir))?;
             for (id, grant_uid, grant) in grants {
@@ -332,8 +358,15 @@ impl Sdk {
                     continue;
                 }
                 let p = store.provenance(&id).map_err(|e| store_error(&e, &dir))?;
+                // The recorded path may come from another user's sighting: a
+                // user sees it only inside their own home (audit S13).
+                let first_path = p
+                    .as_ref()
+                    .map(|p| p.first_path.as_str().to_owned())
+                    .filter(|shown| uid == 0 || own_home.as_ref().is_some_and(|h| Path::new(shown).starts_with(h)))
+                    .unwrap_or_default();
                 out.push(TrustEntry {
-                    first_path: p.as_ref().map(|p| p.first_path.as_str().to_owned()).unwrap_or_default(),
+                    first_path,
                     class: TrustClassView::UserAllowed,
                     reason: reason_code(TrustReason::UserAllowed).to_owned(),
                     sha256: p.as_ref().and_then(|p| p.sha256).map(|s| s.to_hex()),
@@ -347,18 +380,19 @@ impl Sdk {
             let records = store
                 .provenance_records(TRUST_LIST_MAX)
                 .map_err(|e| store_error(&e, &dir))?;
-            for (_, p) in records {
+            for (id, p) in records {
                 if out.len() >= limit {
                     break;
                 }
-                let class = TrustClassView::from(p.trust);
+                let classified = index.classify(&id, 0).map_err(|e| store_error(&e, &dir))?;
+                let class = TrustClassView::from(classified.class);
                 if !wanted(class) {
                     continue;
                 }
                 out.push(TrustEntry {
                     first_path: p.first_path.as_str().to_owned(),
                     class,
-                    reason: reason_code(p.reason).to_owned(),
+                    reason: reason_code(classified.reason).to_owned(),
                     sha256: p.sha256.map(|s| s.to_hex()),
                     first_seen: time_of(p.first_seen_ms),
                     granted_by: None,

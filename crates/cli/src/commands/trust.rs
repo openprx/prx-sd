@@ -15,7 +15,7 @@ use prx_sd_trust::explain::store_dir;
 use prx_sd_trust::index::{ActiveAllowlist, TrustIndex};
 use prx_sd_trust::objsets::read_local_dir;
 use prx_sd_trust::pattern::Homes;
-use prx_sd_trust::{FsTable, ObjectSets, TrustClass, TrustStore};
+use prx_sd_trust::{ObjectSets, TrustClass, TrustStore};
 
 /// The root-owned local additions to the object sets (design 1.6, S4).
 const LOCAL_SETS_DIR: &str = "/etc/prx-sd/object-sets.d";
@@ -72,7 +72,7 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
     super::apply_scan_timeout(&mut config, doc.as_ref());
     let engine = Arc::new(ScanEngine::new(config).context("failed to initialise scan engine")?);
     let dir = store_dir(data_dir);
-    let handle = tokio::runtime::Handle::current();
+    let trust_dir = data_dir.to_path_buf();
     let record = tokio::task::spawn_blocking(move || -> Result<prx_sd_trust::records::BaselineRecord> {
         let store = TrustStore::open(&dir).with_context(|| format!("cannot open the trust store {}", dir.display()))?;
         if let Some(done) = store.baseline()?.and_then(|b| b.finished_ms.map(|at| (b, at))) {
@@ -84,7 +84,7 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
         }
         // Filesystem numbers come only from the service's kernel calibration
         // (B0-L2), which saves the table in the store.
-        let table = FsTable::with_entries(&store.fs_table()?);
+        let table = store.fs_table()?;
         if table.is_empty() {
             bail!(
                 "the protection service has not calibrated the filesystem table yet; \
@@ -93,11 +93,17 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
         }
         let sets = effective_sets();
         let id = store.baseline()?.map_or(1, |b| b.id.saturating_add(1));
-        let opts = BaselineOptions::system(homes, prx_sd_trust::now_ms(), id);
-        let scan = |path: &Path| -> ScanOutcome {
-            handle
-                .block_on(engine.scan_file(path))
-                .map_or(ScanOutcome::Incomplete, |r| outcome_of(&r))
+        // sd's private rpm keyring, in the data directory (security-tools);
+        // only root reads the system rpm database (design 1.1).
+        let rpm_keyring = root.then(|| trust_dir.join("rpm-keyring"));
+        let opts = BaselineOptions::system(homes, prx_sd_trust::now_ms(), id, rpm_keyring);
+        // The engine scans the bytes of the descriptor the baseline keyed,
+        // never the file by its path again (audit M8).
+        let max_file = opts.max_file;
+        let scan = |file: &std::fs::File, path: &Path| -> ScanOutcome {
+            read_descriptor(file, max_file).map_or(ScanOutcome::Incomplete, |bytes| {
+                outcome_of(&engine.scan_bytes(&bytes, &path.to_string_lossy()))
+            })
         };
         let mut last = 0;
         let mut progress = |rec: &prx_sd_trust::records::BaselineRecord| {
@@ -128,12 +134,30 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
     println!("  package files:              {}", record.package_files);
     println!("  package-verified:           {}", record.package_verified);
     println!("  verified cached archives:   {}", record.package_archives_verified);
+    if record.rpm_no_signed_origin {
+        println!(
+            "  {}",
+            "rpm did not report verified header signatures here; installed rpm packages are not package-verified"
+                .yellow()
+        );
+    }
     println!("  programs inspected:         {}", record.inspected);
     println!("  learned:                    {}", record.learned);
     println!("  skipped, detected:          {}", record.skipped_detected);
     println!("  skipped, scan incomplete:   {}", record.skipped_incomplete);
     println!("  skipped, not eligible:      {}", record.skipped_not_eligible);
     Ok(())
+}
+
+/// The content of `file` from offset 0, at most `max` bytes; `None` when it
+/// cannot be read whole.
+fn read_descriptor(file: &std::fs::File, max: u64) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = file.try_clone().ok()?;
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::new();
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -242,7 +266,7 @@ pub async fn run_revoke(data_dir: &Path, path: &Path) -> Result<()> {
             return Ok(0);
         }
         let store = TrustStore::open(&dir).context("cannot open the trust store")?;
-        let table = FsTable::with_entries(&store.fs_table()?);
+        let table = store.fs_table()?;
         let file = std::fs::File::open(&path).context("cannot open the file")?;
         let id = table.identity(&file).context("cannot derive the file's identity")?;
         Ok(TrustIndex::new(&store, ActiveAllowlist::default()).revoke(id, uid)?)

@@ -18,7 +18,11 @@ pub fn open_env(dir: &Path, map_size: usize, max_dbs: u32) -> heed::Result<Env> 
     let mut options = EnvOpenOptions::new();
     options.map_size(map_size).max_dbs(max_dbs);
     // SAFETY: LMDB maps `data.mdb` into memory and requires that no other
-    // opener of the same files uses an incompatible configuration. The trust
+    // process writes the files outside LMDB and that no other opener uses
+    // an incompatible configuration. The caller (`TrustStore::open`) first
+    // checks that the directory is the effective user's own and mode 0700
+    // and that `data.mdb` and `lock.mdb` are its own regular files not
+    // writable by others, so no other unprivileged user can write them. The trust
     // directory is opened only by this function, always with these options
     // (map size and database count) and without `NO_LOCK`, `NO_SYNC` or
     // `NO_META_SYNC`, so every opener shares LMDB's lock table; heed refuses
@@ -30,24 +34,33 @@ pub fn open_env(dir: &Path, map_size: usize, max_dbs: u32) -> heed::Result<Env> 
 pub fn resize(env: &Env, new_size: usize) -> heed::Result<()> {
     // SAFETY: `mdb_env_set_mapsize` may only be called while no transaction
     // of this process is active on the environment. It is called only by the
-    // store's single writer thread, after its failed write transaction was
-    // aborted, while the store holds the writer lock that every read
-    // transaction of the store also takes for its lifetime.
+    // store's single writer thread, outside any write transaction (after a
+    // failed one was aborted, or before one could begin), while it holds the
+    // gate exclusively that every read transaction of the store holds shared
+    // for its lifetime.
     unsafe { env.resize(new_size) }
 }
 
 /// The inode generation of `file` (`FS_IOC_GETVERSION`).
 #[cfg(target_os = "linux")]
 pub fn generation(file: &File) -> std::io::Result<u32> {
-    use rustix::ioctl::{Getter, ioctl, opcode};
-    // `FS_IOC_GETVERSION` is `_IOR('v', 1, long)`; the kernel writes an
-    // `int` (`put_user(inode->i_generation, (int __user *)arg)`).
+    use rustix::ioctl::{Updater, ioctl, opcode};
+    // `FS_IOC_GETVERSION` is `_IOR('v', 1, long)`: its encoded size is that
+    // of a `long` (8 bytes here). ext4, xfs, btrfs and f2fs write one `int`
+    // at the start of the argument; FUSE copies back up to the encoded size
+    // from the filesystem server.
     const FS_IOC_GETVERSION: rustix::ioctl::Opcode = opcode::read::<std::ffi::c_long>(b'v', 1);
-    // SAFETY: the opcode is `FS_IOC_GETVERSION`, whose kernel handlers
-    // (ext4, xfs, btrfs, f2fs, ...) write exactly one 4-byte `int` to the
-    // argument, which is what the `u32` output buffer provides; a filesystem
+    let mut buf = [0u8; std::mem::size_of::<std::ffi::c_long>()];
+    // SAFETY: the argument is a zero-initialised buffer of the full encoded
+    // size of the opcode (`_IOC_SIZE`), so a handler that writes an `int`
+    // and one (such as FUSE) that writes up to the encoded size both stay in
+    // bounds, and every byte read afterwards is initialised. A filesystem
     // without the ioctl returns an error and writes nothing.
-    unsafe { ioctl(file, Getter::<FS_IOC_GETVERSION, u32>::new()) }.map_err(std::io::Error::from)
+    unsafe { ioctl(file, Updater::<FS_IOC_GETVERSION, _>::new(&mut buf)) }.map_err(std::io::Error::from)?;
+    // The `int` the kernel writes is the first four bytes; a server that
+    // wrote a whole `long` is truncated to them.
+    let (head, _) = buf.split_first_chunk::<4>().ok_or(std::io::ErrorKind::InvalidData)?;
+    Ok(u32::from_ne_bytes(*head))
 }
 
 /// No generation outside Linux: macOS keys use 0 on both sides (design 1.2).

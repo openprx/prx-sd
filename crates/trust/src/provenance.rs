@@ -272,6 +272,9 @@ pub struct Provenance {
     /// When the identity was last seen gone (`nlink == 0` or replaced);
     /// `None` while it lives (eviction order, 1.3).
     pub gone_since_ms: Option<i64>,
+    /// The kernel write generation read before the content was hashed for
+    /// a trusted record (revision 6.1, G1); `None` without a kernel program.
+    pub write_gen: Option<u64>,
 }
 
 impl Provenance {
@@ -289,6 +292,7 @@ impl Provenance {
             bits: 0,
             executed: false,
             gone_since_ms: None,
+            write_gen: None,
         }
     }
 

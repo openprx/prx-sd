@@ -6,7 +6,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use crate::index::{ActiveAllowlist, Classification, IndexError, TrustIndex};
-use crate::key::{FsTable, IdentityKey};
+use crate::key::IdentityKey;
 use crate::objsets::ObjectSets;
 use crate::provenance::{Provenance, TrustClass, TrustReason, bits};
 use crate::records::AllowGrant;
@@ -63,7 +63,7 @@ pub fn explain(
     uid: u32,
 ) -> Result<Explanation, IndexError> {
     let file = File::open(path)?;
-    let table = FsTable::with_entries(&store.fs_table()?);
+    let table = store.fs_table()?;
     let identity = table.identity(&file)?;
     let index = TrustIndex::new(store, allowlist);
     let Classification {
@@ -102,7 +102,7 @@ mod tests {
         let fx = Fixture::new();
         let path = fx.file("etc/cron.d/job", b"* * * * * root true\n");
         let id = fx.table.identity(&fx.open("etc/cron.d/job")).unwrap();
-        fx.store.put_fs_table(&fx.table.entries()).unwrap();
+        fx.store.put_fs_table(&fx.table).unwrap();
         let idx = TrustIndex::new(&fx.store, ActiveAllowlist::default());
         idx.grant(id, id, 1000, "alice", false).unwrap();
         idx.grant(id, id, 1001, "bob", false).unwrap();

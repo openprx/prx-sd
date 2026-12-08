@@ -1,0 +1,15 @@
+# Compiled floor of the backups set (B0 design 1.6, 3.4, A2: write-open,
+# unlink, rename, rmdir refused for governed processes).
+format = "prx-sd-object-set/2"
+version = 2026120801
+id = "backups"
+os = ["linux"]
+access = "write"
+paths = [
+  # sd's version stores (3.6.1)
+  "**/.prx-sd-versions/**", "/var/lib/prx-sd/versions/**",
+  # snapshot and backup tool repositories and state
+  "/.snapshots/**", "/timeshift/**", "/run/timeshift/**", "/var/lib/snapper/**", "/etc/snapper/**",
+  "~/.local/share/deja-dup/**", "~/.cache/deja-dup/**", "/var/lib/borg/**", "~/.config/borg/**",
+  "~/.cache/borg/**", "/var/lib/restic/**", "~/.cache/restic/**", "/var/backups/**",
+]

@@ -57,6 +57,10 @@ pub struct PkgRecord {
     /// The package has a signed-repository origin (design 1.1).
     pub signed_origin: bool,
     pub last_writer: DbWriter,
+    /// Change time of the package's database record file (dpkg
+    /// `info/<pkg>.md5sums`, pacman `desc`) when it was indexed; a later
+    /// change of the record is a change of the package (X-12, audit M6).
+    pub record_ctime_ns: Option<i64>,
 }
 
 /// `pkgfile`: a package file whose signature or signed index entry was
@@ -71,6 +75,10 @@ pub struct PkgFileRecord {
     /// What verified it: for apt, the signed `InRelease` index the archive's
     /// hash was found in.
     pub verified_by: BoundedStr<253>,
+    /// The identity that was verified (audit S5): the record applies only
+    /// while the object still has this change time and size.
+    pub ctime_ns: i64,
+    pub size: u64,
 }
 
 /// Kind of a package script (R2-8).
@@ -150,6 +158,10 @@ pub struct BaselineRecord {
     pub package_files: u64,
     pub package_verified: u64,
     pub package_archives_verified: u64,
+    /// rpm is installed but rpm reported no per-header signature result
+    /// (KC-19 did not hold) or could not be used: installed rpm packages got
+    /// no signed origin (fail-safe; reported to the Lead as friction).
+    pub rpm_no_signed_origin: bool,
 }
 
 #[cfg(test)]

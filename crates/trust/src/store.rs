@@ -44,6 +44,41 @@ pub const TABLES: [(&str, u32); 9] = [
     ("prev", 1),
     ("allow", 1),
 ];
+const META_FS_NEXT: &[u8] = b"fs_stable_next";
+const META_FS_STABLE_PREFIX: &str = "fs_stable/";
+
+fn stable_fs_key(uuid: [u8; 16], subvol: u64) -> String {
+    use std::fmt::Write as _;
+    let mut key = String::from(META_FS_STABLE_PREFIX);
+    for b in uuid {
+        let _ = write!(key, "{b:02x}");
+    }
+    let _ = write!(key, "/{subvol}");
+    key
+}
+
+/// The saved filesystem table with the boot it belongs to (audit S14).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct FsTableRecord {
+    boot_id: Option<String>,
+    entries: Vec<(u64, crate::key::FsEntry)>,
+    retired: Vec<u32>,
+}
+
+/// The current boot id (`/proc/sys/kernel/random/boot_id` on Linux; `None`
+/// elsewhere).
+fn boot_id() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_owned())
+    } else {
+        None
+    }
+}
+
+/// The tree id reported for a `gov_written` value that does not decode.
+pub const GOV_WRITTEN_UNKNOWN_TREE: u64 = u64::MAX;
 /// Room for tables added by later layouts.
 const MAX_DBS: u32 = 64;
 const WRITE_QUEUE: usize = 64;
@@ -100,6 +135,17 @@ pub enum StoreError {
     Closed,
     #[error("the trust store map cannot grow further")]
     MapLimit,
+    /// The store directory or its LMDB files belong to another user or are
+    /// writable by others; nothing is read (audit M2).
+    #[error("the trust store is not private to this user: {detail}")]
+    Ownership { detail: String },
+    /// The saved filesystem table belongs to another boot (audit S14).
+    #[error("the saved filesystem table is from another boot; the service must calibrate again")]
+    FsTableOtherBoot,
+    /// The schema value is malformed, or missing from a store that holds
+    /// records; nothing is read (audit M4).
+    #[error("the trust store schema is missing or malformed")]
+    BadSchema,
     /// The store was written by a newer layout of an existing table; it is
     /// not read (every identity stays `untrusted`, fail-safe).
     #[error("the trust store has schema {found}, newer than {STORE_SCHEMA}")]
@@ -177,18 +223,39 @@ impl TrustStore {
             prev: create("prev")?,
             allow: create("allow")?,
         };
-        match dbs
-            .meta
-            .get(&wtxn, META_SCHEMA)?
-            .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        {
-            None => dbs.meta.put(&mut wtxn, META_SCHEMA, &STORE_SCHEMA.to_be_bytes())?,
-            Some(found) if u32::from_be_bytes(found) > STORE_SCHEMA => {
-                return Err(StoreError::NewerSchema {
-                    found: u32::from_be_bytes(found),
-                });
+        // A fresh environment gets the schema; a malformed value, or a store
+        // that holds records but no schema, is refused (audit M4).
+        let schema = dbs.meta.get(&wtxn, META_SCHEMA)?.map(<[u8]>::to_vec);
+        match schema {
+            None => {
+                let tables = [
+                    dbs.prov,
+                    dbs.by_sha,
+                    dbs.pkg,
+                    dbs.pkgfile,
+                    dbs.pkg_script,
+                    dbs.gov_written,
+                    dbs.prev,
+                    dbs.allow,
+                ];
+                for table in tables {
+                    if table.len(&wtxn)? != 0 {
+                        return Err(StoreError::BadSchema);
+                    }
+                }
+                dbs.meta.put(&mut wtxn, META_SCHEMA, &STORE_SCHEMA.to_be_bytes())?;
             }
-            Some(_) => {}
+            Some(bytes) => {
+                let found = <[u8; 4]>::try_from(bytes.as_slice())
+                    .map(u32::from_be_bytes)
+                    .map_err(|_| StoreError::BadSchema)?;
+                if found == 0 {
+                    return Err(StoreError::BadSchema);
+                }
+                if found > STORE_SCHEMA {
+                    return Err(StoreError::NewerSchema { found });
+                }
+            }
         }
         for (name, version) in TABLES {
             let key = format!("{META_LAYOUT_PREFIX}{name}");
@@ -225,6 +292,18 @@ impl TrustStore {
 
     /// Runs `f` in a read transaction. Readers never wait for the writer.
     pub fn read<R>(&self, f: impl FnOnce(&RoTxn<'_>, &Dbs) -> Result<R, StoreError>) -> Result<R, StoreError> {
+        {
+            let _gate = self.gate.read();
+            match self.env.read_txn() {
+                Ok(rtxn) => return f(&rtxn, &self.dbs),
+                Err(err) if !is_map_resized(&err) => return Err(err.into()),
+                Err(_) => {}
+            }
+        }
+        // Another process grew the map (audit S11): adopt its size on the
+        // writer thread, where no transaction of this process is active, and
+        // retry once.
+        self.write(|_, _| Ok(()))?;
         let _gate = self.gate.read();
         let rtxn = self.env.read_txn()?;
         f(&rtxn, &self.dbs)
@@ -346,8 +425,19 @@ impl TrustStore {
 
     // ---- gov_written -----------------------------------------------------
 
+    /// The governed write recorded for `obj`. Decided by the presence of the
+    /// key (audit M3): a value that does not decode (another schema, a later
+    /// layout, corruption) still counts as governed-written, by an unknown
+    /// tree ([`GOV_WRITTEN_UNKNOWN_TREE`]) at time 0.
     pub fn gov_written(&self, obj: ObjKey) -> Result<Option<GovWritten>, StoreError> {
-        self.read(|r, d| Ok(d.gov_written.get(r, &obj.to_bytes())?.and_then(records::decode)))
+        self.read(|r, d| {
+            Ok(d.gov_written.get(r, &obj.to_bytes())?.map(|v| {
+                records::decode(v).unwrap_or(GovWritten {
+                    tree_id: GOV_WRITTEN_UNKNOWN_TREE,
+                    at_ms: 0,
+                })
+            }))
+        })
     }
 
     /// Records a governed write of `obj` (TR-7). Never evicts.
@@ -431,6 +521,51 @@ impl TrustStore {
         })
     }
 
+    /// The `pkgfile` record of `id`, only while the object still has the
+    /// verified identity (audit S5).
+    pub fn pkgfile_for(&self, id: IdentityKey) -> Result<Option<PkgFileRecord>, StoreError> {
+        Ok(self
+            .pkgfile(id.obj)?
+            .filter(|r| r.ctime_ns == id.ctime_ns && r.size == id.size))
+    }
+
+    /// Removes `pkg` rows of `managers` whose (manager, package, version,
+    /// architecture) is not in `installed`, so that only installed packages
+    /// count as known (audit M6). Returns how many rows were removed.
+    pub fn prune_pkg(
+        &self,
+        managers: std::collections::HashSet<crate::provenance::PkgManager>,
+        installed: std::collections::HashSet<(crate::provenance::PkgManager, String, String, String)>,
+    ) -> Result<u64, StoreError> {
+        self.write(move |w, d| {
+            let mut stale = Vec::new();
+            for entry in d.pkg.iter(w)? {
+                let (key, value) = entry?;
+                let Some(rec) = records::decode::<PkgRecord>(value) else {
+                    // Unreadable rows never count as known; drop them.
+                    stale.push(key.to_vec());
+                    continue;
+                };
+                let id = (
+                    rec.manager,
+                    rec.package.as_str().to_owned(),
+                    rec.version.as_str().to_owned(),
+                    rec.arch.as_str().to_owned(),
+                );
+                if managers.contains(&rec.manager) && !installed.contains(&id) {
+                    stale.push(key.to_vec());
+                }
+            }
+            let mut removed = 0;
+            for key in stale {
+                if d.pkg.delete(w, &key)? {
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        })
+    }
+
     /// Removes a package file record (any write to the object, R2-7).
     pub fn remove_pkgfile(&self, obj: ObjKey) -> Result<(), StoreError> {
         self.write(move |w, d| {
@@ -448,8 +583,13 @@ impl TrustStore {
     pub fn put_pkg_scripts(&self, items: Vec<(Sha256, PkgScriptRecord)>) -> Result<(), StoreError> {
         self.write(move |w, d| {
             for (sha, rec) in &items {
-                let current: Option<PkgScriptRecord> = d.pkg_script.get(w, &sha.0)?.and_then(records::decode);
-                if current.as_ref().is_some_and(|c| !c.signed_origin) && rec.signed_origin {
+                // An existing record that does not decode counts as
+                // `untrusted` (audit M3): never replaced by a signed one.
+                let current_untrusted = d
+                    .pkg_script
+                    .get(w, &sha.0)?
+                    .is_some_and(|v| records::decode::<PkgScriptRecord>(v).is_none_or(|c| !c.signed_origin));
+                if current_untrusted && rec.signed_origin {
                     continue;
                 }
                 d.pkg_script
@@ -613,24 +753,62 @@ impl TrustStore {
     }
 
     /// The filesystem table the service saved from the kernel calibration
-    /// (B0-L2; see [`crate::FsTable::with_entries`]); empty when the service
-    /// has not calibrated yet.
-    pub fn fs_table(&self) -> Result<Vec<(u64, crate::key::FsEntry)>, StoreError> {
-        self.read(|r, d| {
-            Ok(d.meta
-                .get(r, META_FS_TABLE)?
-                .and_then(records::decode)
-                .unwrap_or_default())
-        })
+    /// in this boot (B0-L2); empty when the service has not calibrated yet.
+    /// A table saved in another boot is refused (audit S14): device and
+    /// runtime filesystem numbers do not survive a reboot.
+    pub fn fs_table(&self) -> Result<crate::key::FsTable, StoreError> {
+        let record: Option<FsTableRecord> =
+            self.read(|r, d| Ok(d.meta.get(r, META_FS_TABLE)?.and_then(records::decode)))?;
+        let Some(record) = record else {
+            return Ok(crate::key::FsTable::new());
+        };
+        if record.boot_id != boot_id() {
+            return Err(StoreError::FsTableOtherBoot);
+        }
+        Ok(crate::key::FsTable::with_entries(&record.entries, &record.retired))
     }
 
-    /// Saves the calibrated filesystem table (the service, after each
-    /// calibration).
-    pub fn put_fs_table(&self, entries: &[(u64, crate::key::FsEntry)]) -> Result<(), StoreError> {
-        let value = records::encode(&entries).ok_or(StoreError::Encode)?;
+    /// Saves the calibrated filesystem table with the current boot id (the
+    /// service, after each calibration and each retirement).
+    pub fn put_fs_table(&self, table: &crate::key::FsTable) -> Result<(), StoreError> {
+        let record = FsTableRecord {
+            boot_id: boot_id(),
+            entries: table.entries(),
+            retired: table.retired(),
+        };
+        let value = records::encode(&record).ok_or(StoreError::Encode)?;
         self.write(move |w, d| {
             d.meta.put(w, META_FS_TABLE, &value)?;
             Ok(())
+        })
+    }
+
+    /// The persistent number of filesystem `uuid` (and btrfs `subvol`),
+    /// assigned on first sight from a counter that never goes back, so a
+    /// number never names two filesystems (revision 6.1, G4).
+    pub fn stable_fs_id(&self, uuid: [u8; 16], subvol: u64) -> Result<u32, StoreError> {
+        let key = stable_fs_key(uuid, subvol);
+        if let Some(found) = self.read(|r, d| Ok(d.meta.get(r, key.as_bytes())?.map(<[u8]>::to_vec)))? {
+            return <[u8; 4]>::try_from(found.as_slice())
+                .map(u32::from_be_bytes)
+                .map_err(|_| StoreError::BadSchema);
+        }
+        self.write(move |w, d| {
+            if let Some(found) = d.meta.get(w, key.as_bytes())? {
+                return <[u8; 4]>::try_from(found)
+                    .map(u32::from_be_bytes)
+                    .map_err(|_| StoreError::BadSchema);
+            }
+            let next = match d.meta.get(w, META_FS_NEXT)? {
+                Some(b) => <[u8; 4]>::try_from(b)
+                    .map(u32::from_be_bytes)
+                    .map_err(|_| StoreError::BadSchema)?,
+                None => 1,
+            };
+            let after = next.checked_add(1).ok_or(StoreError::MapLimit)?;
+            d.meta.put(w, key.as_bytes(), &next.to_be_bytes())?;
+            d.meta.put(w, META_FS_NEXT, &after.to_be_bytes())?;
+            Ok(next)
         })
     }
 
@@ -709,14 +887,30 @@ fn run_write<R>(
     gate: &RwLock<()>,
     f: &mut dyn FnMut(&mut RwTxn<'_>, &Dbs) -> Result<R, StoreError>,
 ) -> Result<R, StoreError> {
+    let mut adopted = false;
     loop {
-        let mut wtxn = env.write_txn()?;
+        let mut wtxn = match env.write_txn() {
+            Ok(wtxn) => wtxn,
+            Err(err) if is_map_resized(&err) && !adopted => {
+                // Another process grew the map: adopt the new size (0 keeps
+                // the size LMDB found in the file) and retry once.
+                adopted = true;
+                let _exclusive = gate.write();
+                crate::sys::resize(env, 0)?;
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
         let outcome = f(&mut wtxn, dbs).and_then(|r| wtxn.commit().map(|()| r).map_err(StoreError::from));
         match outcome {
             Err(err) if is_map_full(&err) => grow(env, gate)?,
             other => return other,
         }
     }
+}
+
+fn is_map_resized(err: &heed::Error) -> bool {
+    matches!(err, heed::Error::Mdb(MdbError::MapResized))
 }
 
 fn grow(env: &Env, gate: &RwLock<()>) -> Result<(), StoreError> {
@@ -792,31 +986,62 @@ fn evict_prev(w: &mut RwTxn<'_>, d: &Dbs, cap: u64) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+/// Creates the store directory (0700) or checks the existing one: it must be
+/// a directory owned by the effective user, and `data.mdb` and `lock.mdb`,
+/// when present, regular files owned by the effective user and not writable
+/// by group or other. A directory of another user is refused and never
+/// changed (audit M2); the LMDB files are mapped only after this check, and
+/// nobody else can replace them in a directory only its owner can write.
+fn create_private_dir(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !dir.exists() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let refuse = |detail: &str| StoreError::Ownership {
+            detail: format!("{}: {detail}", dir.display()),
+        };
+        if std::fs::symlink_metadata(dir).is_err() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
+        let euid = rustix::process::geteuid().as_raw();
         let meta = std::fs::symlink_metadata(dir)?;
         if !meta.is_dir() {
-            return Err(std::io::Error::other("the trust store path is not a directory"));
+            return Err(refuse("not a directory"));
+        }
+        if meta.uid() != euid {
+            return Err(refuse("owned by another user"));
         }
         if meta.permissions().mode() & 0o077 != 0 {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        for name in ["data.mdb", "lock.mdb"] {
+            let file = match std::fs::symlink_metadata(dir.join(name)) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !file.is_file() {
+                return Err(refuse(&format!("{name} is not a regular file")));
+            }
+            if file.uid() != euid {
+                return Err(refuse(&format!("{name} is owned by another user")));
+            }
+            if file.mode() & 0o022 != 0 {
+                return Err(refuse(&format!("{name} is writable by group or other")));
+            }
         }
         Ok(())
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(dir)
+        std::fs::create_dir_all(dir)?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bounded::BoundedStr;
     use crate::provenance::{Answer, Origin, PromptTrigger, TrustClass};
 
     fn id(ino: u64) -> IdentityKey {
@@ -1033,11 +1258,191 @@ mod tests {
         {
             use std::os::unix::fs::MetadataExt;
             let dev = std::fs::metadata(&file).unwrap().dev();
-            first.bind(dev, crate::key::FsEntry::from_calibration(5, 0, 0));
+            first
+                .bind_persistent(
+                    &store,
+                    dev,
+                    crate::key::FsEntry::from_calibration(5, 0, 0, Some([5; 16])),
+                )
+                .unwrap();
         }
         let key = first.obj_key(&std::fs::File::open(&file).unwrap()).unwrap();
-        store.put_fs_table(&first.entries()).unwrap();
-        let second = crate::key::FsTable::with_entries(&store.fs_table().unwrap());
+        store.put_fs_table(&first).unwrap();
+        let second = store.fs_table().unwrap();
         assert_eq!(second.obj_key(&std::fs::File::open(&file).unwrap()).unwrap(), key);
+    }
+
+    /// Audit M2: a store whose LMDB files are writable by group or other, or
+    /// are not regular files, is refused before anything is mapped; a
+    /// directory that is a symbolic link is refused too.
+    #[cfg(unix)]
+    #[test]
+    fn store_refuses_files_others_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust");
+        drop(TrustStore::open(&path).unwrap());
+        let data = path.join("data.mdb");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(matches!(TrustStore::open(&path), Err(StoreError::Ownership { .. })));
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(TrustStore::open(&path).unwrap());
+        // A lock file replaced by a link.
+        let lock = path.join("lock.mdb");
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &lock).unwrap();
+        assert!(matches!(TrustStore::open(&path), Err(StoreError::Ownership { .. })));
+        // A store directory that is a link.
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        assert!(matches!(TrustStore::open(&linked), Err(StoreError::Ownership { .. })));
+    }
+
+    /// Audit M4: a malformed schema value, or a missing one in a store that
+    /// holds records, refuses the open; nothing is read as fresh.
+    #[test]
+    fn malformed_or_missing_schema_refuses_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust");
+        {
+            let store = TrustStore::open(&path).unwrap();
+            let mut p = Provenance::untrusted(Origin::Unknown, 1, Path::new("/x"));
+            p.trust = TrustClass::Learned;
+            store.put_provenance(id(1), &p).unwrap();
+        }
+        let set_schema = |value: Option<&[u8]>| {
+            let env = crate::sys::open_env(&path, INITIAL_MAP_SIZE, MAX_DBS).unwrap();
+            let mut w = env.write_txn().unwrap();
+            let meta: Db = env.create_database(&mut w, Some("meta")).unwrap();
+            match value {
+                Some(v) => meta.put(&mut w, META_SCHEMA, v).unwrap(),
+                None => {
+                    meta.delete(&mut w, META_SCHEMA).unwrap();
+                }
+            }
+            w.commit().unwrap();
+            env.prepare_for_closing().wait();
+        };
+        set_schema(Some(b"\x01\x02\x03"));
+        assert!(matches!(TrustStore::open(&path), Err(StoreError::BadSchema)));
+        set_schema(Some(&0u32.to_be_bytes()));
+        assert!(matches!(TrustStore::open(&path), Err(StoreError::BadSchema)));
+        set_schema(None);
+        assert!(matches!(TrustStore::open(&path), Err(StoreError::BadSchema)));
+        set_schema(Some(&STORE_SCHEMA.to_be_bytes()));
+        assert!(TrustStore::open(&path).is_ok());
+    }
+
+    /// Audit M3: a `gov_written` value that does not decode still counts:
+    /// the key decides, not the value.
+    #[test]
+    fn undecodable_gov_written_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore::open(&dir.path().join("trust")).unwrap();
+        let obj = id(4).obj;
+        store
+            .write(move |w, d| {
+                d.gov_written.put(w, &obj.to_bytes(), &[0xee, 1, 2])?;
+                Ok(())
+            })
+            .unwrap();
+        let g = store.gov_written(obj).unwrap().unwrap();
+        assert_eq!(g.tree_id, GOV_WRITTEN_UNKNOWN_TREE);
+        // An undecodable package-script record is never upgraded to signed.
+        let sha = Sha256::digest(b"script");
+        store
+            .write(move |w, d| {
+                d.pkg_script.put(w, &sha.0, &[0xee])?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .put_pkg_scripts(vec![(
+                sha,
+                PkgScriptRecord {
+                    package: BoundedStr::truncated("p"),
+                    signed_origin: true,
+                    kind: crate::records::ScriptKind::Maintainer,
+                    removed_since_ms: None,
+                },
+            )])
+            .unwrap();
+        assert!(store.pkg_script(sha).unwrap().is_none_or(|r| !r.signed_origin));
+    }
+
+    /// Audit S14: a filesystem table saved in another boot is refused.
+    #[test]
+    fn fs_table_from_another_boot_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore::open(&dir.path().join("trust")).unwrap();
+        let table = crate::key::FsTable::new();
+        table
+            .bind(
+                7,
+                crate::key::FsEntry {
+                    stable: Some(1),
+                    ..crate::key::FsEntry::from_calibration(1, 0, 0, Some([1; 16]))
+                },
+            )
+            .unwrap();
+        store.put_fs_table(&table).unwrap();
+        assert_eq!(store.fs_table().unwrap().entries(), table.entries());
+        let stale = FsTableRecord {
+            boot_id: Some("another-boot".to_owned()),
+            entries: table.entries(),
+            retired: Vec::new(),
+        };
+        let bytes = records::encode(&stale).unwrap();
+        store
+            .write(move |w, d| {
+                d.meta.put(w, META_FS_TABLE, &bytes)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(store.fs_table(), Err(StoreError::FsTableOtherBoot)));
+    }
+
+    /// Revision 6.1, G4: persistent filesystem numbers are assigned once per
+    /// (UUID, subvolume) and never reused.
+    #[test]
+    fn stable_filesystem_numbers_are_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore::open(&dir.path().join("trust")).unwrap();
+        let a = store.stable_fs_id([1; 16], 0).unwrap();
+        let b = store.stable_fs_id([2; 16], 0).unwrap();
+        let a_sub = store.stable_fs_id([1; 16], 256).unwrap();
+        assert_eq!(store.stable_fs_id([1; 16], 0).unwrap(), a);
+        let all = [a, b, a_sub];
+        assert!(all.iter().all(|n| all.iter().filter(|m| *m == n).count() == 1));
+    }
+
+    /// Audit M6: rows of packages that are no longer installed are pruned.
+    #[test]
+    fn pkg_rows_of_removed_packages_are_pruned() {
+        use crate::provenance::PkgManager;
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore::open(&dir.path().join("trust")).unwrap();
+        let row = |name: &str| PkgRecord {
+            manager: PkgManager::Dpkg,
+            package: BoundedStr::truncated(name),
+            version: BoundedStr::truncated("1"),
+            arch: BoundedStr::truncated("amd64"),
+            digest: None,
+            signed_origin: true,
+            last_writer: crate::records::DbWriter::Trusted,
+            record_ctime_ns: None,
+        };
+        store
+            .put_pkg_batch(vec![(id(1).obj, row("kept")), (id(2).obj, row("gone"))])
+            .unwrap();
+        let installed = [(PkgManager::Dpkg, "kept".to_owned(), "1".to_owned(), "amd64".to_owned())]
+            .into_iter()
+            .collect();
+        let managers = [PkgManager::Dpkg].into_iter().collect();
+        assert_eq!(store.prune_pkg(managers, installed).unwrap(), 1);
+        assert!(store.pkg(id(1).obj).unwrap().is_some());
+        assert!(store.pkg(id(2).obj).unwrap().is_none());
     }
 }

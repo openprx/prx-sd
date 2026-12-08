@@ -1,0 +1,23 @@
+# Compiled floor of the security-tools set (B0 design 1.6, 3.5, A6 semantics:
+# write-open, create, unlink, rename, link refused for governed processes).
+format = "prx-sd-object-set/2"
+version = 2026120801
+id = "security-tools"
+os = ["linux"]
+access = "write"
+paths = [
+  # sd: binaries, units, data directory (trust store, private rpm keyring,
+  # quarantine), configuration, version stores, the agent's autostart entry
+  # and user unit (S12)
+  "/usr/bin/sd", "/usr/local/bin/sd", "/opt/prx-sd/**",
+  "/{etc,usr/lib,lib}/systemd/system/prx-sd*", "/{etc,usr/lib}/systemd/user/prx-sd*",
+  "/etc/xdg/autostart/prx-sd*", "/etc/prx-sd/**", "/var/lib/prx-sd/**", "/root/.prx-sd/**",
+  "**/.prx-sd-versions/**",
+  # other security tools: binaries and configuration
+  "/etc/audit/**", "/{usr/sbin,sbin}/{auditd,auditctl,augenrules}",
+  "/etc/apparmor/**", "/etc/apparmor.d/**", "/{usr/sbin,sbin}/apparmor_parser",
+  "/etc/selinux/**", "/{usr/sbin,sbin}/{setenforce,semodule,load_policy}",
+  "/etc/falco/**", "/usr/bin/falco",
+  "/etc/clamav/**", "/{usr/sbin,usr/bin}/{clamd,freshclam}",
+  "/etc/osquery/**", "/{usr/bin,opt/osquery/bin}/osqueryd",
+]

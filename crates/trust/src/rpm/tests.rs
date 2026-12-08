@@ -1,0 +1,322 @@
+#![allow(clippy::indexing_slicing)]
+
+use super::*;
+
+/// A v4 public-key packet body: version, creation time, algorithm (RSA) and
+/// two MPIs. The bytes need not be a valid key: fingerprints are computed
+/// from the packet without signature arithmetic.
+fn key_body(seed: u8) -> Vec<u8> {
+    let mut body = vec![4, 0x5f, 0x00, 0x00, seed, 1];
+    body.extend_from_slice(&[0x00, 0x10, 0xc0 | seed, seed]); // MPI n, 16 bits
+    body.extend_from_slice(&[0x00, 0x11, 0x01, 0x00, 0x01]); // MPI e = 65537
+    body
+}
+
+/// An old-format public-key packet (tag 6) around `body`.
+fn key_packet(body: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x99, 0, u8::try_from(body.len()).unwrap()];
+    out.extend_from_slice(body);
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(T[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn armored(packets: &[u8]) -> String {
+    format!(
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: test\n\n{}\n=AAAA\n-----END PGP PUBLIC KEY BLOCK-----\n",
+        base64_encode(packets)
+    )
+}
+
+fn expected_v4(body: &[u8]) -> Fingerprint {
+    let mut h = <sha1::Sha1 as sha1::Digest>::new();
+    sha1::Digest::update(&mut h, [0x99, 0, u8::try_from(body.len()).unwrap()]);
+    sha1::Digest::update(&mut h, body);
+    Fingerprint {
+        version: 4,
+        bytes: sha1::Digest::finalize(h).to_vec(),
+    }
+}
+
+#[test]
+fn fingerprints_from_armored_and_binary_keys() {
+    let body = key_body(7);
+    let packet = key_packet(&body);
+    let fp = expected_v4(&body);
+    assert_eq!(key_fingerprints(&packet), vec![fp.clone()]);
+    assert_eq!(key_fingerprints(armored(&packet).as_bytes()), vec![fp.clone()]);
+    // A new-format subkey packet (tag 14) is listed as well.
+    let sub = key_body(9);
+    let mut both = packet.clone();
+    both.push(0xc0 | 14);
+    both.push(u8::try_from(sub.len()).unwrap());
+    both.extend_from_slice(&sub);
+    assert_eq!(key_fingerprints(&both).len(), 2);
+    // Key ID: low 64 bits; rpm 4.16 reports the low 32.
+    let hex = fp.to_hex();
+    assert_eq!(fp.key_id_hex(), hex[24..]);
+    assert!(fp.matches_id(&hex[32..]));
+    assert!(fp.matches_id(&hex[24..].to_ascii_uppercase()));
+    assert!(!fp.matches_id(&hex[..8]));
+    assert!(key_fingerprints(b"not a key").is_empty());
+    assert_eq!(base64_decode(&base64_encode(b"round trip!")).unwrap(), b"round trip!");
+}
+
+#[test]
+fn repo_key_files_from_enabled_gpgcheck_repositories() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("etc/yum.repos.d")).unwrap();
+    std::fs::write(root.join("etc/os-release"), "ID=fedora\nVERSION_ID=40\n").unwrap();
+    std::fs::write(
+        root.join("etc/yum.repos.d/fedora.repo"),
+        "[fedora]\nname=Fedora\nenabled=1\ngpgcheck=1\n\
+         gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch\n\
+         \x20      file:///etc/pki/rpm-gpg/RPM-GPG-KEY-extra\n\
+         [nocheck]\nenabled=1\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/NOCHECK\n\
+         [disabled]\nenabled=0\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/DISABLED\n\
+         [remote]\ngpgcheck=1\ngpgkey=https://example.org/key https://example.org/other\n\
+         [unknownvar]\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/KEY-$nosuchvar\n",
+    )
+    .unwrap();
+    let keys = repo_key_files(root);
+    let arch = std::env::consts::ARCH;
+    assert_eq!(
+        keys,
+        vec![
+            root.join("etc/pki/rpm-gpg/RPM-GPG-KEY-extra"),
+            root.join(format!("etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-40-{arch}")),
+        ]
+    );
+}
+
+/// Design 1.1 (revision 6.1): keyring records and key files a governed
+/// process wrote never reach the private keyring.
+#[test]
+fn rpm_key_from_governed_transaction_not_in_private_keyring() {
+    let trusted = key_packet(&key_body(1));
+    let governed_file = key_packet(&key_body(2));
+    let governed_record = armored(&key_packet(&key_body(3)));
+    let sources = vec![
+        KeySource {
+            origin: "/etc/pki/rpm-gpg/RPM-GPG-KEY-os".to_owned(),
+            material: trusted.clone(),
+            governed: false,
+        },
+        KeySource {
+            origin: "/etc/pki/rpm-gpg/RPM-GPG-KEY-planted".to_owned(),
+            material: governed_file.clone(),
+            governed: true,
+        },
+        KeySource {
+            origin: "gpg-pubkey".to_owned(),
+            material: governed_record.clone().into_bytes(),
+            governed: true,
+        },
+        KeySource {
+            origin: "/etc/pki/rpm-gpg/empty".to_owned(),
+            material: b"no key here".to_vec(),
+            governed: false,
+        },
+    ];
+    let selected = select_keys(&sources);
+    assert_eq!(selected.len(), 1);
+    let fps: Vec<Fingerprint> = selected.iter().flat_map(|(_, f)| f.clone()).collect();
+    assert_eq!(fps, key_fingerprints(&trusted));
+    assert!(!fps.contains(&key_fingerprints(&governed_file)[0]));
+    assert!(!fps.contains(&key_fingerprints(governed_record.as_bytes())[0]));
+    // Records of the query output are split per record.
+    let out = format!("{governed_record}\n{RECORD_END}\n{}\n{RECORD_END}\n", armored(&trusted));
+    assert_eq!(pubkey_records(&out).len(), 2);
+}
+
+/// Design 1.1: rpmkeys by absolute path, environment cleared to
+/// `HOME=/root`, `LC_ALL=C`, `PATH=/usr/bin:/bin`, signature checking
+/// required, the archive passed as standard input.
+#[test]
+fn rpmkeys_run_with_clean_env_and_absolute_path() {
+    let keyring = Path::new("/var/lib/prx-sd/rpm-keyring");
+    let inv = checksig_invocation(keyring);
+    assert_eq!(inv.program, Path::new("/usr/bin/rpmkeys"));
+    assert!(inv.program.is_absolute());
+    assert_eq!(
+        inv.env,
+        vec![("HOME", "/root"), ("LC_ALL", "C"), ("PATH", "/usr/bin:/bin")]
+    );
+    let args: Vec<String> = inv.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let pos = |a: &str| args.iter().position(|x| x == a).unwrap();
+    assert_eq!(args[pos("--dbpath") + 1], keyring.to_string_lossy());
+    assert_eq!(args[pos("--define") + 1], "_pkgverify_level signature");
+    assert!(args.contains(&"--checksig".to_owned()));
+    assert_eq!(args.last().map(String::as_str), Some(ARCHIVE_ARG));
+    let cmd = inv.command();
+    assert_eq!(cmd.get_program(), "/usr/bin/rpmkeys");
+    let envs: Vec<(String, Option<String>)> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|v| v.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(envs.len(), 3);
+    assert!(envs.contains(&("HOME".to_owned(), Some("/root".to_owned()))));
+    // Every other rpm run uses the same discipline.
+    for other in [
+        archive_query_invocation(keyring),
+        pubkey_query(Path::new("/var/lib/rpm")),
+        installed_query(Path::new("/var/lib/rpm")),
+        initdb_invocation(keyring),
+        import_invocation(keyring, Path::new("/k.asc")),
+    ] {
+        assert!(other.program.is_absolute());
+        assert_eq!(other.env, RPM_ENV.to_vec());
+        assert!(other.args.iter().any(|a| a == "--dbpath"));
+    }
+}
+
+/// Design 1.1: an archive passes only on exit 0 with every signature `OK`
+/// against the private keyring; a missing signature, `NOKEY`,
+/// `NOTTRUSTED` or `BAD` fails, and the system database is never named.
+#[test]
+fn rpm_archive_verified_against_private_keyring_only() {
+    let ok = "/proc/self/fd/0:\n    Header V4 RSA/SHA256 Signature, key ID fd431d51: OK\n    Header SHA256 digest: OK\n    \
+              Payload SHA256 digest: OK\n    V4 RSA/SHA256 Signature, key ID fd431d51: OK\n";
+    assert!(checksig_passed(true, ok));
+    assert!(!checksig_passed(false, ok));
+    let nokey = ok.replace("fd431d51: OK", "fd431d51: NOKEY");
+    assert!(!checksig_passed(true, &nokey));
+    assert!(!checksig_passed(
+        true,
+        &ok.replace("fd431d51: OK", "fd431d51: NOTTRUSTED")
+    ));
+    assert!(!checksig_passed(true, &ok.replace("fd431d51: OK", "fd431d51: BAD")));
+    let unsigned = "/proc/self/fd/0:\n    Header SHA256 digest: OK\n    Payload SHA256 digest: OK\n";
+    assert!(!checksig_passed(true, unsigned));
+    assert!(!checksig_passed(true, "/proc/self/fd/0: digests SIGNATURES NOT OK\n"));
+    let inv = checksig_invocation(Path::new("/var/lib/prx-sd/rpm-keyring"));
+    for system in RPM_DB_PATHS {
+        assert!(!inv.args.iter().any(|a| a.to_string_lossy().contains(system)));
+    }
+}
+
+fn keyring_with(fp: &Fingerprint, others: &[Fingerprint]) -> KeyringView {
+    let mut system = vec![fp.clone()];
+    system.extend_from_slice(others);
+    KeyringView {
+        private: [fp.clone()].into_iter().collect(),
+        system,
+    }
+}
+
+/// Design 1.1 (revision 6.1): the stored signature tags are not a verified
+/// result. A package installed with `--nosignature` has no header check
+/// result of its own unless rpm verified the header; an unsigned header,
+/// one with a key the keyring lacks, or a failed one gives no signed origin.
+#[test]
+fn rpm_nosignature_install_gives_no_signed_origin() {
+    let fp = expected_v4(&key_body(5));
+    let id = &fp.to_hex()[32..];
+    let keyring = keyring_with(&fp, &[]);
+    let sha = Sha256::digest(b"bash binary").to_hex();
+    let out = format!(
+        "11\tbash\t5.2-1.fc40\tx86_64\t8\t/usr/bin/bash\t{sha}\n\
+         12\tlocal\t1.0-1\tx86_64\t8\t/usr/bin/local\t{sha}\n\
+         13\tforeign\t1.0-1\tx86_64\t8\t/usr/bin/foreign\t{sha}\n\
+         14\tbroken\t1.0-1\tx86_64\t8\t/usr/bin/broken\t{sha}\n"
+    );
+    let debug = format!(
+        "D: loading keyring from rpmdb\n\
+         D:  read h#      11 Header V4 RSA/SHA256 Signature, key ID {id}: OK\n\
+         D:  read h#      12 Header SHA256 digest: OK\n\
+         D:  read h#      13 Header V4 RSA/SHA256 Signature, key ID 01020304: NOKEY\n\
+         error: rpmdbNextIterator: skipping h#      14 Header V4 RSA/SHA256 Signature, key ID {id}: BAD\n"
+    );
+    let (pkgs, holds) = installed_packages(&out, &debug, &keyring);
+    assert!(holds);
+    let signed = |n: &str| pkgs.iter().find(|p| p.name == n).unwrap().signed_origin;
+    assert!(signed("bash"));
+    assert!(!signed("local"));
+    assert!(!signed("foreign"));
+    assert!(!signed("broken"));
+    // Without any per-header result (KC-19 not holding), nothing is signed.
+    let (pkgs, holds) = installed_packages(&out, "D: nothing reported\n", &keyring);
+    assert!(!holds);
+    assert!(pkgs.iter().all(|p| !p.signed_origin));
+}
+
+/// The key-ID uniqueness rule of KC-19: a header verified by a key ID that
+/// two system keys share, or by a system key outside the private keyring,
+/// is not signed.
+#[test]
+fn rpm_header_key_id_must_be_unique_and_private() {
+    let fp = expected_v4(&key_body(5));
+    let id = fp.to_hex()[32..].to_owned();
+    assert!(keyring_with(&fp, &[]).signed_by(&id));
+    let mut twin = fp.clone();
+    twin.bytes[0] ^= 0xff; // same low 32 bits, other key
+    assert!(!keyring_with(&fp, &[twin.clone()]).signed_by(&id));
+    let outside = KeyringView {
+        private: BTreeSet::new(),
+        system: vec![fp],
+    };
+    assert!(!outside.signed_by(&id));
+}
+
+/// KC-19 on the RHEL 9 compatible and Fedora matrix images (B0-L1 10.2):
+/// with signature checking required, rpm's database reads report a header
+/// check per installed package, and a distribution package is signed by a
+/// key of the private keyring built from the image's repository keys.
+/// Where KC-19 does not hold, no installed package has a signed origin
+/// (fail-safe). Elsewhere (no rpm, other distributions) it has nothing to
+/// check. Read-only: it queries the system database and builds the private
+/// keyring in a temporary directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn rpm_baseline_header_signature_verified_or_no_origin() {
+    let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let rpm_family = ["fedora", "rhel", "rocky", "almalinux", "centos"].iter().any(|id| {
+        os_release
+            .lines()
+            .any(|l| l == format!("ID={id}") || l == format!("ID=\"{id}\""))
+    });
+    if !rpm_family || !Path::new(RPM_BINARY).exists() || system_dbpath().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (keyring, system) = build_private_keyring(&dir.path().join("rpm-keyring"), &|_| false).unwrap();
+    let view = KeyringView {
+        private: keyring.fingerprints.clone(),
+        system,
+    };
+    let (pkgs, holds) = installed_system(&view, &|_| false);
+    assert!(!pkgs.is_empty());
+    if holds {
+        // The distribution's own packages verify against its repository key.
+        for name in ["rpm", "bash", "glibc"] {
+            let pkg = pkgs.iter().find(|p| p.name == name);
+            assert!(pkg.is_some_and(|p| p.signed_origin), "{name} not signed under KC-19");
+        }
+    } else {
+        assert!(pkgs.iter().all(|p| !p.signed_origin));
+    }
+    // A governed database gives no package a signed origin.
+    let (pkgs, _) = installed_system(&view, &|_| true);
+    assert!(pkgs.iter().all(|p| !p.signed_origin));
+}

@@ -214,10 +214,49 @@ impl Homes {
         Self { homes }
     }
 
-    /// Homes of this host (`/etc/passwd`); only `/root` when it is unreadable.
+    /// Homes of this host: `/etc/passwd` plus every account the passwd
+    /// database enumerates through NSS (LDAP, sssd, systemd-homed; design
+    /// 1.6 "passwd database", audit S8), read with `getent passwd`; only
+    /// `/root` when neither can be read.
     pub fn system() -> Self {
-        std::fs::read_to_string("/etc/passwd").map_or_else(|_| Self::from_passwd(""), |text| Self::from_passwd(&text))
+        let mut text = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        if let Some(nss) = getent_passwd() {
+            text.push('\n');
+            text.push_str(&nss);
+        }
+        Self::from_passwd(&text)
     }
+}
+
+/// Where `getent` is looked for: absolute paths only, never `PATH`.
+pub const GETENT_PATHS: [&str; 2] = ["/usr/bin/getent", "/bin/getent"];
+
+/// `getent passwd` with a cleared environment, from a root-owned binary not
+/// writable by group or other; `None` when unavailable or failing.
+fn getent_passwd() -> Option<String> {
+    let bin = GETENT_PATHS.iter().find(|p| root_owned_binary(Path::new(p)))?;
+    let out = std::process::Command::new(bin)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .arg("passwd")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(unix)]
+fn root_owned_binary(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    crate::fsutil::open_regular(path).is_ok_and(|(_, m)| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+#[cfg(not(unix))]
+const fn root_owned_binary(_path: &Path) -> bool {
+    false
 }
 
 /// Compiles one source pattern (without a leading `!`) into the patterns it

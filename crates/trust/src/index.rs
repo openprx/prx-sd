@@ -13,6 +13,7 @@ use crate::key::{FsTable, IdentityKey, KeyError};
 use crate::provenance::{Answer, Provenance, Signer, TrustClass, TrustReason};
 use crate::records::{AllowGrant, FileDigest};
 use crate::store::{StoreError, TrustStore};
+use crate::writegen::WriteGenSource;
 
 /// A classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,12 @@ pub enum ReadmitRefusal {
     GovWritten,
     /// `gov_written` is full: no re-admission for any object.
     GovWrittenFull,
+    /// The content matches the package digest, but the file is not owned by
+    /// root or is writable by group or other (design 1.1, audit M10).
+    OwnerOrMode,
+    /// The object has no stored key: its filesystem is `FS_NOTRUST`, has no
+    /// stable UUID or is not calibrated (revision 6.1, G3 and G4).
+    NoKey,
     /// The content matches no trusted digest.
     NoMatch,
 }
@@ -81,11 +88,34 @@ pub struct ActiveAllowlist {
 pub struct TrustIndex<'a> {
     store: &'a TrustStore,
     allowlist: ActiveAllowlist,
+    package_owner_uid: u32,
+    write_gen: std::sync::Arc<dyn WriteGenSource>,
 }
 
 impl<'a> TrustIndex<'a> {
     pub fn new(store: &'a TrustStore, allowlist: ActiveAllowlist) -> Self {
-        Self { store, allowlist }
+        Self {
+            store,
+            allowlist,
+            package_owner_uid: 0,
+            write_gen: crate::writegen::none(),
+        }
+    }
+
+    /// Reads write generations from `source` (the kernel's, through the
+    /// service) for the insertion protocol of TR-7 (G1).
+    #[must_use]
+    pub fn with_write_gen(mut self, source: std::sync::Arc<dyn WriteGenSource>) -> Self {
+        self.write_gen = source;
+        self
+    }
+
+    /// The owner a package file must have to be re-admitted (root; tests
+    /// use the fixture's owner).
+    #[must_use]
+    pub const fn with_package_owner(mut self, uid: u32) -> Self {
+        self.package_owner_uid = uid;
+        self
     }
 
     pub const fn store(&self) -> &TrustStore {
@@ -97,18 +127,55 @@ impl<'a> TrustIndex<'a> {
     /// while its set is the active one (6.10.3); a `user-allowed` grant
     /// counts for the granting uid, or for every uid when root granted it.
     pub fn classify(&self, id: &IdentityKey, uid: u32) -> Result<Classification, StoreError> {
+        self.classify_at(id, uid, None)
+    }
+
+    /// [`TrustIndex::classify`] with the object's current write generation
+    /// (G1): a trusted record whose generation differs reads `untrusted`.
+    pub fn classify_at(
+        &self,
+        id: &IdentityKey,
+        uid: u32,
+        current_gen: Option<u64>,
+    ) -> Result<Classification, StoreError> {
         let provenance = self.store.provenance(id)?;
         let mut class = TrustClass::Untrusted;
         let mut reason = TrustReason::Untrusted;
         if let Some(p) = &provenance {
             reason = p.reason;
             class = p.trust;
-            if let Signer::SignedAllowlist { list_digest, .. } = p.signer
-                && p.trust == TrustClass::SignedAllowlist
-                && Some(list_digest) != self.allowlist.digest
-            {
+            // A stored class counts only where it can be valid (audit S1):
+            // `signed-allowlist` only with its signer naming the active set,
+            // `user-allowed` only from the `allow` table, `platform` and
+            // `notarized` only on macOS.
+            let honoured = match p.trust {
+                TrustClass::SignedAllowlist => matches!(
+                    p.signer,
+                    Signer::SignedAllowlist { list_digest, .. } if Some(list_digest) == self.allowlist.digest
+                ),
+                TrustClass::UserAllowed => false,
+                TrustClass::Platform | TrustClass::Notarized => cfg!(target_os = "macos"),
+                TrustClass::PackageVerified
+                | TrustClass::PackageScript
+                | TrustClass::Learned
+                | TrustClass::Untrusted => true,
+            };
+            if !honoured {
                 class = TrustClass::Untrusted;
                 reason = TrustReason::Revoked;
+            }
+            if class.is_trusted() && !crate::writegen::entry_holds(p.write_gen, current_gen) {
+                class = TrustClass::Untrusted;
+                reason = TrustReason::Modified;
+            }
+            // Written by a governed process after it was first seen (or by
+            // an unknown tree): never trusted again (M9, audit S1).
+            if class.is_trusted()
+                && let Some(g) = self.store.gov_written(id.obj)?
+                && (g.tree_id == crate::store::GOV_WRITTEN_UNKNOWN_TREE || g.at_ms >= p.first_seen_ms)
+            {
+                class = TrustClass::Untrusted;
+                reason = TrustReason::Modified;
             }
         }
         if !class.is_trusted() && (self.store.allow(id, uid)?.is_some() || self.store.allow(id, 0)?.is_some()) {
@@ -134,42 +201,74 @@ impl<'a> TrustIndex<'a> {
         path: &Path,
         writers_open: bool,
     ) -> Result<Readmission, IndexError> {
-        if writers_open {
+        let before = match table.identity(file) {
+            Ok(id) => id,
+            Err(KeyError::NoTrust | KeyError::NoStableIdentity | KeyError::UnknownFilesystem) => {
+                return Ok(Readmission::Refused(ReadmitRefusal::NoKey));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if writers_open || self.write_gen.writers_open(file, before.obj)? {
             return Ok(Readmission::Refused(ReadmitRefusal::WriterOpen));
         }
-        let before = table.identity(file)?;
         if self.store.gov_written(before.obj)?.is_some() {
             return Ok(Readmission::Refused(ReadmitRefusal::GovWritten));
         }
         if self.store.gov_written_full()? {
             return Ok(Readmission::Refused(ReadmitRefusal::GovWrittenFull));
         }
+        let gen_before = self.write_gen.generation(file, before.obj)?;
         let digests = hash_file(file)?;
         let after = table.identity(file)?;
         if before != after {
             return Ok(Readmission::Refused(ReadmitRefusal::IdentityChanged));
         }
         let now = crate::now_ms();
+        // Every earlier identity of the object is dead: none stays trusted
+        // (audit S1).
+        let previous = self.store.provenance_of_object(before.obj)?;
+        let mut old_trusted = None;
+        for (old_id, old) in &previous {
+            if *old_id != after && old.trust.is_trusted() {
+                old_trusted.get_or_insert_with(|| old.clone());
+                self.store.update_provenance(*old_id, |p| {
+                    p.map(|mut p| {
+                        p.trust = TrustClass::Untrusted;
+                        p.reason = TrustReason::Modified;
+                        p.bits = 0;
+                        p
+                    })
+                })?;
+            }
+        }
+        let mut refusal = ReadmitRefusal::NoMatch;
         if let Some(pkg) = self.store.pkg(before.obj)?
             && pkg.signed_origin
             && pkg.last_writer == crate::records::DbWriter::Trusted
             && pkg.digest.is_some_and(|d| digests.matches(d))
         {
-            let mut p = Provenance::untrusted(
-                crate::provenance::Origin::PackageManager {
-                    manager: pkg.manager,
-                    package: pkg.package.clone(),
-                    version: pkg.version.clone(),
-                },
-                now,
-                path,
-            );
-            p.signer = Signer::PackageDigest { verified: true };
-            p.sha256 = Some(digests.sha256);
-            p.trust = TrustClass::PackageVerified;
-            p.reason = TrustReason::PackageVerified;
-            self.store.put_provenance(after, &p)?;
-            return Ok(Readmission::Readmitted(TrustClass::PackageVerified));
+            // The owner and mode rule of design 1.1, from the descriptor
+            // (audit M10).
+            if owner_and_mode_ok(&file.metadata()?, self.package_owner_uid) {
+                let mut p = Provenance::untrusted(
+                    crate::provenance::Origin::PackageManager {
+                        manager: pkg.manager,
+                        package: pkg.package.clone(),
+                        version: pkg.version.clone(),
+                    },
+                    now,
+                    path,
+                );
+                p.signer = Signer::PackageDigest { verified: true };
+                p.sha256 = Some(digests.sha256);
+                p.trust = TrustClass::PackageVerified;
+                p.reason = TrustReason::PackageVerified;
+                if !insert_by_generation(self.store, &*self.write_gen, file, after, p, gen_before)? {
+                    return Ok(Readmission::Refused(ReadmitRefusal::IdentityChanged));
+                }
+                return Ok(Readmission::Readmitted(TrustClass::PackageVerified));
+            }
+            refusal = ReadmitRefusal::OwnerOrMode;
         }
         if let Some(digest) = self.allowlist.digest
             && self.allowlist.hashes.contains(&digests.sha256)
@@ -182,15 +281,13 @@ impl<'a> TrustIndex<'a> {
             p.sha256 = Some(digests.sha256);
             p.trust = TrustClass::SignedAllowlist;
             p.reason = TrustReason::SignedAllowlist;
-            self.store.put_provenance(after, &p)?;
+            if !insert_by_generation(self.store, &*self.write_gen, file, after, p, gen_before)? {
+                return Ok(Readmission::Refused(ReadmitRefusal::IdentityChanged));
+            }
             return Ok(Readmission::Readmitted(TrustClass::SignedAllowlist));
         }
         // Record why the changed identity has no trust.
-        let previous = self.store.provenance_of_object(before.obj)?;
-        if let Some((_, old)) = previous
-            .into_iter()
-            .find(|(id, p)| *id != after && p.trust.is_trusted())
-        {
+        if let Some(old) = old_trusted {
             let mut p = old;
             p.trust = TrustClass::Untrusted;
             p.reason = TrustReason::Modified;
@@ -202,7 +299,7 @@ impl<'a> TrustIndex<'a> {
             p.bits = 0;
             self.store.put_provenance(after, &p)?;
         }
-        Ok(Readmission::Refused(ReadmitRefusal::NoMatch))
+        Ok(Readmission::Refused(refusal))
     }
 
     /// Records a `user-allowed` grant for `uid` (S2): the identity shown to
@@ -312,6 +409,53 @@ impl<'a> TrustIndex<'a> {
             list_digest: digest,
         })
     }
+}
+
+/// Inserts the trusted record `p` of `id` by the write-generation protocol
+/// of TR-7 (revision 6.1, G1): `gen_before` was read through `file` before
+/// the content was hashed and is stored with the record; after the insert
+/// the generation is read again, and when it moved, or a writer has the
+/// object open, the record is rewritten `untrusted` (`Modified`). Returns
+/// whether the trust stands.
+pub fn insert_by_generation(
+    store: &TrustStore,
+    source: &dyn WriteGenSource,
+    file: &File,
+    id: IdentityKey,
+    mut p: Provenance,
+    gen_before: Option<u64>,
+) -> Result<bool, IndexError> {
+    p.write_gen = gen_before;
+    store.put_provenance(id, &p)?;
+    let gen_after = source.generation(file, id.obj)?;
+    if gen_after == gen_before && !source.writers_open(file, id.obj)? {
+        return Ok(true);
+    }
+    untrust_moved(store, id, p)?;
+    Ok(false)
+}
+
+/// Rewrites a record whose generation moved after its insert as untrusted.
+pub(crate) fn untrust_moved(store: &TrustStore, id: IdentityKey, mut p: Provenance) -> Result<(), StoreError> {
+    p.trust = TrustClass::Untrusted;
+    p.reason = TrustReason::Modified;
+    p.bits = 0;
+    p.write_gen = None;
+    if let Signer::PackageDigest { .. } = p.signer {
+        p.signer = Signer::PackageDigest { verified: false };
+    }
+    store.put_provenance(id, &p)
+}
+
+#[cfg(unix)]
+fn owner_and_mode_ok(meta: &std::fs::Metadata, owner_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == owner_uid && meta.mode() & 0o022 == 0
+}
+
+#[cfg(not(unix))]
+const fn owner_and_mode_ok(_meta: &std::fs::Metadata, _owner_uid: u32) -> bool {
+    false
 }
 
 /// The digests of one file, computed in one pass.

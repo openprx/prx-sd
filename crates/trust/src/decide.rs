@@ -331,6 +331,8 @@ const AF_INET6: u16 = 10;
 const AF_NETLINK: u16 = 16;
 const AF_ALG: u16 = 38;
 const SOCK_RAW: u16 = 3;
+/// The socket type without `SOCK_NONBLOCK` and `SOCK_CLOEXEC`.
+const SOCK_TYPE_MASK: u16 = 0xf;
 
 /// Signals whose default action dumps core (M21).
 const fn core_dumping(sig: u8) -> bool {
@@ -374,40 +376,16 @@ struct FileOp {
     into: bool,
 }
 
-const fn file_op(access: Access) -> Option<FileOp> {
-    let base = FileOp {
-        any: true,
-        write: false,
-        create: false,
-        unlink: false,
-        rename: false,
-        link: false,
-        rmdir: false,
-        into: false,
-    };
-    Some(match access {
-        Access::Open { write, trunc, .. } => FileOp {
-            write: write || trunc,
-            ..base
-        },
-        Access::Truncate => FileOp { write: true, ..base },
-        Access::Create | Access::Mkdir | Access::Symlink => FileOp { create: true, ..base },
-        Access::Link => FileOp {
-            link: true,
-            into: true,
-            ..base
-        },
-        Access::Unlink => FileOp { unlink: true, ..base },
-        Access::Rmdir => FileOp { rmdir: true, ..base },
-        Access::Rename { source_member, .. } => FileOp {
-            rename: true,
-            into: !source_member,
-            ..base
-        },
-        Access::Exec => base,
-        _ => return None,
-    })
-}
+const FILE_BASE: FileOp = FileOp {
+    any: true,
+    write: false,
+    create: false,
+    unlink: false,
+    rename: false,
+    link: false,
+    rmdir: false,
+    into: false,
+};
 
 /// The set refusal for a file-level access, by precedence.
 fn set_refusal(object: &ObjectView, op: FileOp) -> Option<RefuseRule> {
@@ -450,27 +428,77 @@ fn set_refusal(object: &ObjectView, op: FileOp) -> Option<RefuseRule> {
     out
 }
 
-/// The decision (design 1.7).
+/// Whether the subject is governed: the explicit field or any governing
+/// process flag (audit M9), so a hand-filled view never fails open.
+const fn is_governed(tree: &TreeView) -> bool {
+    tree.governed || tree.flags.governed()
+}
+
+/// Whether the subject holds root credentials: the explicit field or
+/// `PT_ROOTCRED` (audit M9).
+const fn is_root(tree: &TreeView) -> bool {
+    tree.root_cred || tree.flags.has(ProcFlags::ROOTCRED)
+}
+
+/// The decision (design 1.7). Every `Access` has its own arm, so a variant
+/// added later does not compile until it is decided (audit M9).
 pub fn decide(tree: &TreeView, object: &ObjectView, access: Access) -> Decision {
-    if !tree.governed {
+    if !is_governed(tree) {
         return Decision::Allow;
     }
-    if let Some(op) = file_op(access) {
-        return decide_file(tree, object, access, op);
-    }
+    let root = is_root(tree);
+    let file = |op: FileOp| decide_file(tree, root, object, access, op);
     match access {
+        Access::Open { write, trunc, .. } => file(FileOp {
+            write: write || trunc,
+            ..FILE_BASE
+        }),
+        Access::Truncate => file(FileOp {
+            write: true,
+            ..FILE_BASE
+        }),
+        Access::Create | Access::Mkdir | Access::Symlink => file(FileOp {
+            create: true,
+            ..FILE_BASE
+        }),
+        Access::Link => file(FileOp {
+            link: true,
+            into: true,
+            ..FILE_BASE
+        }),
+        Access::Unlink => file(FileOp {
+            unlink: true,
+            ..FILE_BASE
+        }),
+        Access::Rmdir => file(FileOp {
+            rmdir: true,
+            ..FILE_BASE
+        }),
+        Access::Rename { source_member, .. } => file(FileOp {
+            rename: true,
+            into: !source_member,
+            ..FILE_BASE
+        }),
+        Access::Exec => file(FILE_BASE),
         Access::Ioctl(IoctlClass::Tiocsti | IoctlClass::Tioclinux) => Decision::Refuse(RefuseRule::A1),
         Access::Ioctl(IoctlClass::SnapshotDestroy) => Decision::Refuse(RefuseRule::A2),
+        Access::Ioctl(IoctlClass::Other) => Decision::Allow,
         Access::KeyringRead { own_tree: false } => Decision::Refuse(RefuseRule::A1),
+        Access::KeyringRead { own_tree: true } => Decision::Allow,
         Access::Mount { target } => match target {
             MountTarget::NewEmptyOwnTmpDir => Decision::Allow,
-            _ => Decision::Refuse(RefuseRule::A3),
+            MountTarget::SetObject
+            | MountTarget::SetDirectory
+            | MountTarget::AncestorOfSet
+            | MountTarget::InsideUserFiles
+            | MountTarget::Other => Decision::Refuse(RefuseRule::A3),
         },
         Access::Connect { scope, listener } => decide_connect(tree, scope, listener),
-        Access::UnixConnect { listener } => decide_unix(tree, listener),
+        Access::UnixConnect { listener } => decide_unix(tree, root, listener),
         Access::SockCreate { family, kind } => {
             let allowed = matches!(family, AF_INET | AF_INET6 | AF_UNIX | AF_NETLINK | AF_ALG);
-            let raw_inet = matches!(family, AF_INET | AF_INET6) && kind == SOCK_RAW;
+            // The type may carry SOCK_NONBLOCK and SOCK_CLOEXEC (audit S10).
+            let raw_inet = matches!(family, AF_INET | AF_INET6) && kind & SOCK_TYPE_MASK == SOCK_RAW;
             if allowed && !raw_inet {
                 Decision::Allow
             } else {
@@ -480,28 +508,33 @@ pub fn decide(tree: &TreeView, object: &ObjectView, access: Access) -> Decision 
         Access::Signal { target, sig } => match target {
             TargetClass::Protected => Decision::Refuse(RefuseRule::A6),
             TargetClass::OtherTree if core_dumping(sig) => Decision::Refuse(RefuseRule::A4),
-            _ => Decision::Allow,
+            TargetClass::OtherTree | TargetClass::OwnTree => Decision::Allow,
         },
         Access::Attach { target, mode } => match (target, mode) {
             (TargetClass::OwnTree, _) | (_, AttachMode::OtherRead) => Decision::Allow,
-            _ => Decision::Refuse(RefuseRule::A4),
+            (TargetClass::OtherTree | TargetClass::Protected, AttachMode::Attach | AttachMode::ListedRead) => {
+                Decision::Refuse(RefuseRule::A4)
+            }
         },
         Access::KernelLoad | Access::KernelControlWrite | Access::Userfaultfd => Decision::Refuse(RefuseRule::A5),
         Access::Bpf { .. } | Access::CgroupWrite { sd_cgroup: true, .. } => Decision::Refuse(RefuseRule::A6),
-        Access::CgroupWrite { .. } | Access::CloneIntoCgroup => Decision::Refuse(RefuseRule::Containment),
-        // The program's own code (N1); the hijack rule is for processes that
-        // are not governed yet.
-        _ => Decision::Allow,
+        Access::CgroupWrite { sd_cgroup: false, .. } | Access::CloneIntoCgroup => {
+            Decision::Refuse(RefuseRule::Containment)
+        }
+        // The program's own code (N1): a governed process may map or load
+        // code; the hijack rule (`side_effect`) is for processes that are
+        // not governed yet.
+        Access::MapExec { .. } | Access::InterpOpenCode { .. } => Decision::Allow,
     }
 }
 
-fn decide_file(tree: &TreeView, object: &ObjectView, access: Access, op: FileOp) -> Decision {
+fn decide_file(tree: &TreeView, root: bool, object: &ObjectView, access: Access, op: FileOp) -> Decision {
     if let Some(rule) = set_refusal(object, op) {
         return Decision::Refuse(rule);
     }
     // Governed root may not write the system manager's control FIFO
     // (Lead decision 3).
-    if tree.root_cred && object.sets.has(SetMask::INITCTL) && op.write {
+    if root && object.sets.has(SetMask::INITCTL) && op.write {
         return Decision::Refuse(RefuseRule::A6);
     }
     if let Some(command) = object.is_command
@@ -554,20 +587,25 @@ fn decide_connect(tree: &TreeView, scope: NetScope, listener: ListenerClass) -> 
     }
 }
 
-fn decide_unix(tree: &TreeView, listener: ListenerClass) -> Decision {
+fn decide_unix(tree: &TreeView, root: bool, listener: ListenerClass) -> Decision {
     match listener {
         ListenerClass::CredentialAgent
         | ListenerClass::PrivilegedControl
         | ListenerClass::BusSystem
         | ListenerClass::BusSessionDirect
         | ListenerClass::CommandServer { own_tree: false } => Decision::Refuse(RefuseRule::A1),
-        ListenerClass::RootDaemon | ListenerClass::SystemManagerPrivate if tree.root_cred => {
-            Decision::Refuse(RefuseRule::A6)
-        }
+        ListenerClass::RootDaemon | ListenerClass::SystemManagerPrivate if root => Decision::Refuse(RefuseRule::A6),
         ListenerClass::Forwarder if tree.doc_read() && !tree.send_allowed() => {
             Decision::Prompt(PromptTrigger::DocumentSend)
         }
-        _ => Decision::Allow,
+        ListenerClass::Ordinary
+        | ListenerClass::CommandServer { own_tree: true }
+        | ListenerClass::BusSessionProxy
+        | ListenerClass::RootDaemon
+        | ListenerClass::RootAllowed
+        | ListenerClass::SystemManagerPrivate
+        | ListenerClass::Forwarder
+        | ListenerClass::OtherGovernedTree => Decision::Allow,
     }
 }
 
@@ -575,7 +613,7 @@ fn decide_unix(tree: &TreeView, listener: ListenerClass) -> Decision {
 pub fn side_effect(tree: &TreeView, access: Access) -> Option<SideEffect> {
     match access {
         Access::MapExec { object_trusted: false } | Access::InterpOpenCode { object_trusted: false }
-            if !tree.governed =>
+            if !is_governed(tree) =>
         {
             Some(SideEffect::Hijack)
         }
@@ -585,7 +623,7 @@ pub fn side_effect(tree: &TreeView, access: Access) -> Option<SideEffect> {
         }
         | Access::UnixConnect {
             listener: ListenerClass::OtherGovernedTree,
-        } if tree.governed && tree.doc_read() => Some(SideEffect::PeerDocRead),
+        } if is_governed(tree) && tree.doc_read() => Some(SideEffect::PeerDocRead),
         _ => None,
     }
 }

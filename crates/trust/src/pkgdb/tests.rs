@@ -1,3 +1,5 @@
+#![allow(clippy::indexing_slicing)]
+
 use super::*;
 use crate::index::{ActiveAllowlist, TrustIndex};
 use crate::records::GovWritten;
@@ -7,13 +9,14 @@ const BIN: &[u8] = b"\x7fELF fake binary body";
 const ARCHIVE: &[u8] = b"!<arch>\ndebian-binary synthetic archive";
 
 fn apt(fx: &Fixture) -> AptIndex {
-    load_apt_index(&fx.root.join("var/lib/apt/lists"), &|_| false)
+    load_apt_index(&fx.root, &|_| false)
 }
 
 fn opts(fx: &Fixture) -> IndexOptions {
     IndexOptions {
         root: fx.root.clone(),
         owner_uid: fx.uid(),
+        write_gen: crate::writegen::none(),
     }
 }
 
@@ -45,7 +48,7 @@ fn apt_index_reads_signed_packages_only() {
     // Lists written by a governed process are ignored.
     let mut fx = Fixture::new();
     fx.apt_entry("tool", "1.0", ARCHIVE);
-    let index = load_apt_index(&fx.root.join("var/lib/apt/lists"), &|p| p.ends_with("_InRelease"));
+    let index = load_apt_index(&fx.root, &|p| p.ends_with("_InRelease"));
     assert!(index.packages.is_empty());
 }
 
@@ -274,7 +277,7 @@ fn apt_package_verified_requires_verified_archive() {
     verify_archive(&fx.store, &fx.table, &apt(&fx), &file, path, false)
         .unwrap()
         .unwrap();
-    let archive = fx.table.obj_key(&file).unwrap();
+    let archive = fx.table.identity(&file).unwrap();
     links.record_open(501, archive);
     assert_eq!(change(&links).verified, 0);
     assert_eq!(class(&fx, "usr/bin/tool"), TrustClass::Untrusted);
@@ -283,26 +286,6 @@ fn apt_package_verified_requires_verified_archive() {
     assert_eq!(change(&links).verified, 1);
     assert_eq!(class(&fx, "usr/bin/tool"), TrustClass::PackageVerified);
     links.forget(500);
-}
-
-#[test]
-fn rpm_query_output_parsed_with_keyring() {
-    let sha = Sha256::digest(b"bash binary").to_hex();
-    let out = format!(
-        "bash\t5.2-1.fc40\tx86_64\t(none)\tRSA/SHA256, Mon 01 Jan 2024, Key ID 0727707ea15b79cc\t8\t/usr/bin/bash\t{sha}\n\
-         local\t1.0-1\tx86_64\t(none)\t(none)\t8\t/usr/bin/local\t{sha}\n\
-         gpg-pubkey\ta15b79cc-1\t(none)\t(none)\t(none)\t(none)\t(none)\t(none)\n"
-    );
-    let keyring: std::collections::HashSet<String> = ["a15b79cc".to_owned()].into_iter().collect();
-    let pkgs = rpm_packages_from_query(&out, &keyring);
-    assert_eq!(pkgs.len(), 2);
-    let bash = pkgs.iter().find(|p| p.name == "bash").unwrap();
-    assert!(bash.signed_origin);
-    assert_eq!(
-        bash.files.first().unwrap().1,
-        Some(FileDigest::Sha256(Sha256::digest(b"bash binary")))
-    );
-    assert!(!pkgs.iter().find(|p| p.name == "local").unwrap().signed_origin);
 }
 
 #[test]
@@ -318,4 +301,188 @@ fn apk_packages_never_signed() {
     assert!(pkgs.iter().all(|p| !p.signed_origin));
     baseline_index(&fx, &pkgs);
     assert_eq!(class(&fx, "bin/busybox"), TrustClass::Untrusted);
+}
+
+/// Audit M6: a governed manager that reinstalls the same version loses the
+/// package trust, although the version is known and no `gov_written` entry
+/// exists for the files.
+#[test]
+fn governed_reinstall_of_same_version_is_untrusted() {
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    fx.dpkg("tool", "1.0", &[("usr/bin/tool", BIN)], None);
+    let pkgs = dpkg_packages(&fx.root, &apt(&fx));
+    assert_eq!(baseline_index(&fx, &pkgs).verified, 1);
+    assert_eq!(class(&fx, "usr/bin/tool"), TrustClass::PackageVerified);
+    // The governed dpkg rewrites the record and the file with the same bytes.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let sums = fx.root.join("var/lib/dpkg/info/tool.md5sums");
+    let text = std::fs::read(&sums).unwrap();
+    std::fs::write(&sums, text).unwrap();
+    std::fs::write(fx.root.join("usr/bin/tool"), BIN).unwrap();
+    let links = ArchiveLinks::default();
+    let change = IndexMode::Change {
+        writer: DbWriter::Governed { tree_id: 9 },
+        writer_tgid: 1,
+        links: &links,
+    };
+    let pkgs = dpkg_packages(&fx.root, &apt(&fx));
+    assert_eq!(
+        index_packages(&fx.store, &fx.table, &fx.sets, &pkgs, &opts(&fx), &change)
+            .unwrap()
+            .verified,
+        0
+    );
+    let obj = fx.table.obj_key(&fx.open("usr/bin/tool")).unwrap();
+    assert!(fx.store.gov_written(obj).unwrap().is_none());
+    assert_eq!(class(&fx, "usr/bin/tool"), TrustClass::Untrusted);
+    assert!(!fx.store.pkg(obj).unwrap().unwrap().signed_origin);
+}
+
+/// Audit M5: a record file that cannot be opened or keyed counts as
+/// governed-written: no signed origin.
+#[test]
+fn unreadable_record_file_gives_no_signed_origin() {
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    fx.dpkg("tool", "1.0", &[("usr/bin/tool", BIN)], None);
+    let mut pkgs = dpkg_packages(&fx.root, &apt(&fx));
+    pkgs[0].record_file = Some(fx.root.join("var/lib/dpkg/info/missing.md5sums"));
+    assert_eq!(baseline_index(&fx, &pkgs).verified, 0);
+    assert_eq!(class(&fx, "usr/bin/tool"), TrustClass::Untrusted);
+}
+
+/// Audit S2: package file lists never reach outside the root through `..`.
+#[test]
+fn package_paths_with_parent_components_are_skipped() {
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    fx.dpkg("tool", "1.0", &[("usr/bin/tool", BIN)], None);
+    let mut pkgs = dpkg_packages(&fx.root, &apt(&fx));
+    pkgs[0].files = vec![(PathBuf::from("/usr/../usr/bin/tool"), None)];
+    assert_eq!(baseline_index(&fx, &pkgs).files, 0);
+}
+
+/// Audit S2: a FIFO in a package's file list is neither opened blocking
+/// nor indexed.
+#[cfg(target_os = "linux")]
+#[test]
+fn fifo_in_package_list_does_not_block() {
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    fx.dpkg("tool", "1.0", &[("usr/bin/tool", BIN)], None);
+    std::fs::remove_file(fx.root.join("usr/bin/tool")).unwrap();
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fx.root.join("usr/bin/tool"), rustix::fs::Mode::RUSR).unwrap();
+    let pkgs = dpkg_packages(&fx.root, &apt(&fx));
+    assert_eq!(baseline_index(&fx, &pkgs).files, 0);
+}
+
+/// Audit S5: a `pkgfile` record holds only while the archive keeps the
+/// verified identity.
+#[test]
+fn pkgfile_record_requires_the_verified_identity() {
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    fx.file("var/cache/apt/archives/tool.deb", ARCHIVE);
+    let file = fx.open("var/cache/apt/archives/tool.deb");
+    let path = Path::new("/var/cache/apt/archives/tool.deb");
+    verify_archive(&fx.store, &fx.table, &apt(&fx), &file, path, false)
+        .unwrap()
+        .unwrap();
+    let verified = fx.table.identity(&file).unwrap();
+    assert!(fx.store.pkgfile_for(verified).unwrap().is_some());
+    // Rewritten without the indexer seeing the write: same object, new
+    // identity, no record.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(fx.root.join("var/cache/apt/archives/tool.deb"), b"tampered archive!").unwrap();
+    let changed = fx.table.identity(&fx.open("var/cache/apt/archives/tool.deb")).unwrap();
+    assert_eq!(changed.obj, verified.obj);
+    assert!(fx.store.pkgfile_for(changed).unwrap().is_none());
+}
+
+/// Revision 6.1 (3.5, B0-L1 audit M7): a list file last written by a
+/// governed process never verifies a package.
+#[test]
+fn governed_write_to_apt_lists_never_verifies_package() {
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    fx.dpkg("tool", "1.0", &[("usr/bin/tool", BIN)], None);
+    let index = load_apt_index(&fx.root, &|p| p.to_string_lossy().ends_with("_Packages"));
+    assert!(index.packages.is_empty());
+    let pkgs = dpkg_packages(&fx.root, &index);
+    assert!(!pkgs[0].signed_origin);
+    assert_eq!(baseline_index(&fx, &pkgs).verified, 0);
+    assert_eq!(class(&fx, "usr/bin/tool"), TrustClass::Untrusted);
+    // The covering InRelease is recorded as what verified the package.
+    let index = apt(&fx);
+    let key = ("tool".to_owned(), "1.0".to_owned(), "amd64".to_owned());
+    assert_eq!(
+        index.packages.get(&key).map(|(_, r)| r.as_str()),
+        Some("deb.example.org_debian_dists_stable_InRelease")
+    );
+}
+
+/// Revision 6.1 (1.1, audit S4): `[trusted=yes]` and `Trusted: yes`
+/// sources give no signed origin.
+#[test]
+fn trusted_yes_source_gives_no_signed_origin() {
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    assert!(!apt(&fx).packages.is_empty());
+    fx.file(
+        "etc/apt/sources.list",
+        b"deb [arch=amd64 trusted=yes] http://deb.example.org/debian stable main\n",
+    );
+    assert!(apt(&fx).packages.is_empty());
+    std::fs::remove_file(fx.root.join("etc/apt/sources.list")).unwrap();
+    fx.file(
+        "etc/apt/sources.list.d/example.sources",
+        b"Types: deb\nURIs: http://deb.example.org/debian\nSuites: stable\nComponents: main\nTrusted: yes\n",
+    );
+    assert!(apt(&fx).packages.is_empty());
+}
+
+/// Revision 6.1 (1.1, audit S4): apt configured to accept unsigned
+/// repositories gives no signed origin.
+#[test]
+fn allow_insecure_repositories_gives_no_signed_origin() {
+    for setting in [
+        "Acquire::AllowInsecureRepositories \"true\";\n",
+        "Acquire { AllowDowngradeToInsecureRepositories \"1\"; };\n",
+        "APT::Get::AllowUnauthenticated \"yes\";\n",
+    ] {
+        let mut fx = Fixture::new();
+        fx.apt_entry("tool", "1.0", ARCHIVE);
+        assert!(!apt(&fx).packages.is_empty());
+        fx.file("etc/apt/apt.conf.d/99local", setting.as_bytes());
+        assert!(apt(&fx).packages.is_empty(), "{setting}");
+    }
+    // An explicit "false" does not disable signed origin.
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    fx.file(
+        "etc/apt/apt.conf.d/99local",
+        b"Acquire::AllowInsecureRepositories \"false\";\n",
+    );
+    assert!(!apt(&fx).packages.is_empty());
+}
+
+/// Revision 6.1 (1.1, audit S4): a `Release` counts only with its
+/// `Release.gpg`.
+#[test]
+fn release_without_gpg_gives_no_signed_origin() {
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", ARCHIVE);
+    let lists = fx.root.join("var/lib/apt/lists");
+    let inrelease = lists.join("deb.example.org_debian_dists_stable_InRelease");
+    let text = std::fs::read_to_string(&inrelease).unwrap();
+    std::fs::remove_file(&inrelease).unwrap();
+    let body = clearsigned_body(&text).unwrap();
+    std::fs::write(lists.join("deb.example.org_debian_dists_stable_Release"), &body).unwrap();
+    assert!(apt(&fx).packages.is_empty());
+    std::fs::write(lists.join("deb.example.org_debian_dists_stable_Release.gpg"), b"sig").unwrap();
+    assert!(!apt(&fx).packages.is_empty());
+    // A governed-written Release.gpg does not count either.
+    let index = load_apt_index(&fx.root, &|p| p.to_string_lossy().ends_with(".gpg"));
+    assert!(index.packages.is_empty());
 }

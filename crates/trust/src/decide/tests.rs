@@ -727,3 +727,61 @@ fn governed_flags_follow_design() {
         assert!(!ProcFlags::at_exec(class).governed());
     }
 }
+
+/// Audit M9: a view whose `governed` and `root_cred` fields were left false
+/// but whose flags carry a governing bit or `PT_ROOTCRED` is decided as
+/// governed (root).
+#[test]
+fn loose_booleans_do_not_fail_open() {
+    let mut hand = TreeView {
+        governed: false,
+        flags: ProcFlags(ProcFlags::UNTRUSTED),
+        tree: Some(TreeFlags(0)),
+        root_cred: false,
+        doc_send_allowed: false,
+    };
+    assert_eq!(decide(&hand, &CRED, R), refuse(RefuseRule::A1));
+    assert_eq!(decide(&hand, &NONE, Access::KernelLoad), refuse(RefuseRule::A5));
+    assert_eq!(
+        side_effect(&hand, Access::MapExec { object_trusted: false }),
+        None,
+        "an already governed process is not hijacked again"
+    );
+    assert_eq!(decide(&hand, &INITCTL, W), ALLOW);
+    hand.flags = ProcFlags(ProcFlags::UNTRUSTED | ProcFlags::ROOTCRED);
+    assert_eq!(decide(&hand, &INITCTL, W), refuse(RefuseRule::A6));
+    assert_eq!(
+        decide(
+            &hand,
+            &NONE,
+            Access::UnixConnect {
+                listener: ListenerClass::RootDaemon
+            }
+        ),
+        refuse(RefuseRule::A6)
+    );
+}
+
+/// Audit S10: `SOCK_NONBLOCK` and `SOCK_CLOEXEC` do not hide a raw socket.
+#[test]
+fn raw_socket_flags_are_masked() {
+    let tree = TreeView::from_flags(ProcFlags(ProcFlags::UNTRUSTED), Some(TreeFlags(0)));
+    for kind in [3u16, 3 | 0o4000, 3 | 0x800] {
+        assert_eq!(
+            decide(&tree, &NONE, Access::SockCreate { family: 2, kind }),
+            refuse(RefuseRule::Egress),
+            "kind {kind:#x}"
+        );
+    }
+    assert_eq!(
+        decide(
+            &tree,
+            &NONE,
+            Access::SockCreate {
+                family: 2,
+                kind: 1 | 0x800
+            }
+        ),
+        ALLOW
+    );
+}

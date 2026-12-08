@@ -43,19 +43,25 @@ pub fn uid_of(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().uid()
 }
 
+/// The UUID the fixture's filesystem is calibrated with.
+pub const FIXTURE_UUID: [u8; 16] = [0x5d; 16];
+
 /// A filesystem table holding the device of `dir`, as the service's
-/// calibration would bind it (filesystem number 1).
-pub fn table_for(dir: &Path) -> FsTable {
+/// calibration would bind it (runtime number 1, [`FIXTURE_UUID`]).
+pub fn table_for(dir: &Path, store: &TrustStore) -> FsTable {
     use std::os::unix::fs::MetadataExt;
     let probe = dir.join(".probe");
     std::fs::write(&probe, b"probe").unwrap();
     let has_gen = crate::sys::generation(&std::fs::File::open(&probe).unwrap()).is_ok();
     let flags = if has_gen { crate::key::KERNEL_FS_HAS_GEN } else { 0 };
     let table = FsTable::new();
-    table.bind(
-        std::fs::metadata(dir).unwrap().dev(),
-        crate::key::FsEntry::from_calibration(1, 0, flags),
-    );
+    table
+        .bind_persistent(
+            store,
+            std::fs::metadata(dir).unwrap().dev(),
+            crate::key::FsEntry::from_calibration(1, 0, flags, Some(FIXTURE_UUID)),
+        )
+        .unwrap();
     table
 }
 
@@ -65,7 +71,7 @@ impl Fixture {
         let root = dir.path().join("root");
         std::fs::create_dir_all(&root).unwrap();
         let store = TrustStore::open(&dir.path().join("trust")).unwrap();
-        let table = table_for(&root);
+        let table = table_for(&root, &store);
         let sets = ObjectSets::compiled(&Homes {
             homes: vec!["/root".to_owned()],
         });

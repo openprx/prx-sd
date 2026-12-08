@@ -144,7 +144,9 @@ impl IdentityKey {
 /// One entry of the filesystem table (design 1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsEntry {
-    /// The table index carried in [`ObjKey::fs`].
+    /// The kernel's runtime table index (`struct fs_entry.fs`), carried in
+    /// the kernel's `struct obj_key`. Never reused within a boot, never
+    /// stored in LMDB keys (revision 6.1, G4).
     pub fs: u32,
     /// btrfs subvolume of this userspace device number; 0 elsewhere.
     pub subvol: u64,
@@ -152,24 +154,44 @@ pub struct FsEntry {
     pub has_gen: bool,
     /// The filesystem holds a version store (B0-L5).
     pub versioned_fs: bool,
+    /// `FS_NOTRUST`: content can change without a local write-open (overlay,
+    /// FUSE, network), or metadata can be forged offline (user-backed loop,
+    /// removable, user-writable block device). Nothing on it is trusted
+    /// (revision 6.1, G3).
+    pub notrust: bool,
+    /// The filesystem UUID (`s_uuid`) the calibration reported; `None`
+    /// when the filesystem has no stable UUID, which then holds no
+    /// persistent trust (G4).
+    pub uuid: Option<[u8; 16]>,
+    /// The store's persistent number of `(uuid, subvol)`, carried in
+    /// [`ObjKey::fs`] of every stored key; assigned by
+    /// [`crate::TrustStore::stable_fs_id`], never reused.
+    pub stable: Option<u32>,
 }
 
 /// `FS_HAS_GEN` of `struct fs_entry` (B0-L2 `taint.h`).
 pub const KERNEL_FS_HAS_GEN: u32 = 1 << 0;
 /// `FS_VERSIONED` of `struct fs_entry` (B0-L2 `taint.h`).
 pub const KERNEL_FS_VERSIONED: u32 = 1 << 1;
+/// `FS_NOTRUST` of `struct fs_entry` (B0-L2 `taint.h`, revision 6.1 G3).
+pub const KERNEL_FS_NOTRUST: u32 = 1 << 2;
 
 impl FsEntry {
-    /// The entry of one calibrated userspace device: the filesystem number
-    /// and flags from the kernel's `struct fs_entry` (`fs`, `FS_*`), and the
-    /// btrfs subvolume the calibration reported for that device (0
-    /// elsewhere).
-    pub const fn from_calibration(fs: u32, subvol: u64, kernel_flags: u32) -> Self {
+    /// The entry of one calibrated userspace device: the runtime number and
+    /// flags from the kernel's `struct fs_entry` (`fs`, `FS_*`), the btrfs
+    /// subvolume the calibration reported for that device (0 elsewhere) and
+    /// the filesystem UUID (`None` without a stable one). The persistent
+    /// number is resolved when the entry is bound
+    /// ([`FsTable::bind_persistent`]).
+    pub const fn from_calibration(fs: u32, subvol: u64, kernel_flags: u32, uuid: Option<[u8; 16]>) -> Self {
         Self {
             fs,
             subvol,
             has_gen: kernel_flags & KERNEL_FS_HAS_GEN != 0,
             versioned_fs: kernel_flags & KERNEL_FS_VERSIONED != 0,
+            notrust: kernel_flags & KERNEL_FS_NOTRUST != 0,
+            uuid,
+            stable: None,
         }
     }
 }
@@ -180,6 +202,12 @@ impl FsEntry {
 pub enum KeyError {
     #[error("the file's device is not in the filesystem table")]
     UnknownFilesystem,
+    /// The filesystem is `FS_NOTRUST` (G3).
+    #[error("the file's filesystem holds no trust")]
+    NoTrust,
+    /// The filesystem has no stable UUID, so nothing on it is stored (G4).
+    #[error("the file's filesystem has no stable identity")]
+    NoStableIdentity,
     #[error("the inode generation could not be read: {0}")]
     Generation(std::io::Error),
     #[error("the file could not be inspected: {0}")]
@@ -188,74 +216,185 @@ pub enum KeyError {
     Unsupported,
 }
 
+/// Why a calibrated entry was not bound.
+#[derive(Debug, thiserror::Error)]
+pub enum BindError {
+    /// The runtime number was retired in this boot; numbers are never
+    /// reused (G4).
+    #[error("filesystem number {0} was retired and is never reused")]
+    Retired(u32),
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
+}
+
+#[derive(Debug, Default)]
+struct TableState {
+    by_dev: HashMap<u64, FsEntry>,
+    retired: std::collections::BTreeSet<u32>,
+}
+
 /// The userspace view of the filesystem table: userspace device number
 /// (`st_dev`, which differs per btrfs subvolume) to the kernel's
-/// `(fs, subvol)` (design 1.2).
+/// `(fs, subvol)` and to the store's persistent number (design 1.2).
 ///
-/// The filesystem numbers are an input, never generated here (Lead ruling
-/// on the B0-L1/B0-L2 interface): the kernel-side calibration of B0-L2 owns
-/// them, and the service binds each userspace device it calibrated with
-/// [`FsTable::bind`] (an entry built with [`FsEntry::from_calibration`]) and
-/// saves the table with [`crate::TrustStore::put_fs_table`], from which a
-/// process without the service rebuilds it ([`FsTable::with_entries`]). A
-/// file on a device the table does not hold has no key, so it is never
-/// indexed and stays `untrusted` (fail-safe).
+/// The runtime filesystem numbers are an input, never generated here (Lead
+/// ruling on the B0-L1/B0-L2 interface): the kernel-side calibration of
+/// B0-L2 owns them, and the service binds each userspace device it
+/// calibrated with [`FsTable::bind_persistent`] and saves the table with
+/// [`crate::TrustStore::put_fs_table`], from which a process without the
+/// service rebuilds it ([`crate::TrustStore::fs_table`]). Stored keys carry
+/// the persistent number of the filesystem UUID (and btrfs subvolume), so
+/// trust survives a reboot that renumbers filesystems; the kernel key is
+/// derived with [`FsTable::kernel_key`] (revision 6.1, G4). A file on a
+/// device the table does not hold, on an `FS_NOTRUST` filesystem or on one
+/// without a stable UUID has no key, so it is never indexed and stays
+/// `untrusted` (fail-safe).
 #[derive(Debug, Default)]
 pub struct FsTable {
-    by_dev: Mutex<HashMap<u64, FsEntry>>,
+    state: Mutex<TableState>,
 }
 
 impl FsTable {
-    /// An empty table filled by [`FsTable::bind`].
+    /// An empty table filled by [`FsTable::bind_persistent`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// A table holding `entries` (as [`FsTable::entries`] returned them).
-    pub fn with_entries(entries: &[(u64, FsEntry)]) -> Self {
+    /// A table holding `entries` and `retired` numbers (as
+    /// [`FsTable::entries`] and [`FsTable::retired`] returned them).
+    pub fn with_entries(entries: &[(u64, FsEntry)], retired: &[u32]) -> Self {
         let table = Self::new();
-        for (dev, entry) in entries {
-            table.bind(*dev, *entry);
+        {
+            let mut state = table.state.lock();
+            state.retired.extend(retired.iter().copied());
+            for (dev, entry) in entries {
+                if !state.retired.contains(&entry.fs) {
+                    state.by_dev.insert(*dev, *entry);
+                }
+            }
         }
         table
     }
 
     /// Every entry, by userspace device number.
     pub fn entries(&self) -> Vec<(u64, FsEntry)> {
-        let mut out: Vec<(u64, FsEntry)> = self.by_dev.lock().iter().map(|(d, e)| (*d, *e)).collect();
+        let mut out: Vec<(u64, FsEntry)> = self.state.lock().by_dev.iter().map(|(d, e)| (*d, *e)).collect();
         out.sort_by_key(|(d, e)| (e.fs, e.subvol, *d));
         out
     }
 
-    /// Whether the table holds no entry (not calibrated).
-    pub fn is_empty(&self) -> bool {
-        self.by_dev.lock().is_empty()
+    /// The runtime numbers retired in this boot.
+    pub fn retired(&self) -> Vec<u32> {
+        self.state.lock().retired.iter().copied().collect()
     }
 
-    /// Records the calibrated entry of userspace device `st_dev`.
-    pub fn bind(&self, st_dev: u64, entry: FsEntry) {
-        self.by_dev.lock().insert(st_dev, entry);
+    /// Whether the table holds no entry (not calibrated).
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().by_dev.is_empty()
+    }
+
+    /// Records the entry of userspace device `st_dev` as given, persistent
+    /// number included. Refused for a retired runtime number.
+    pub fn bind(&self, st_dev: u64, entry: FsEntry) -> Result<(), BindError> {
+        let mut state = self.state.lock();
+        if state.retired.contains(&entry.fs) {
+            return Err(BindError::Retired(entry.fs));
+        }
+        state.by_dev.insert(st_dev, entry);
+        Ok(())
+    }
+
+    /// Records the calibrated entry of userspace device `st_dev`, resolving
+    /// the persistent number of its `(uuid, subvol)` in `store` (assigned on
+    /// first sight). An entry without a UUID is bound without one.
+    pub fn bind_persistent(
+        &self,
+        store: &crate::store::TrustStore,
+        st_dev: u64,
+        mut entry: FsEntry,
+    ) -> Result<FsEntry, BindError> {
+        if self.state.lock().retired.contains(&entry.fs) {
+            return Err(BindError::Retired(entry.fs));
+        }
+        entry.stable = match entry.uuid {
+            Some(uuid) => Some(store.stable_fs_id(uuid, entry.subvol)?),
+            None => None,
+        };
+        self.bind(st_dev, entry)?;
+        Ok(entry)
+    }
+
+    /// Retires runtime number `fs` (its superblock was torn down,
+    /// `generic_shutdown_super`): its bindings are dropped and the number
+    /// is never bound again in this boot. Returns the dropped entries, whose
+    /// kernel `trusted_inode` entries the service purges (G4).
+    pub fn retire(&self, fs: u32) -> Vec<FsEntry> {
+        let mut state = self.state.lock();
+        state.retired.insert(fs);
+        let mut dropped = Vec::new();
+        state.by_dev.retain(|_, e| {
+            if e.fs == fs {
+                dropped.push(*e);
+                false
+            } else {
+                true
+            }
+        });
+        dropped
     }
 
     /// The entry of `st_dev`, if known.
     pub fn entry(&self, st_dev: u64) -> Option<FsEntry> {
-        self.by_dev.lock().get(&st_dev).copied()
+        self.state.lock().by_dev.get(&st_dev).copied()
     }
 
-    /// The object key of an open file: `fstat` for the device and inode, and
-    /// `FS_IOC_GETVERSION` where the filesystem has generations. Nothing is
-    /// opened (design 1.2).
+    /// The kernel key of a stored key: the persistent number replaced by the
+    /// runtime number it is bound to in this boot; `None` when that
+    /// filesystem is not mounted (or not calibrated).
+    pub fn kernel_key(&self, stored: ObjKey) -> Option<ObjKey> {
+        let state = self.state.lock();
+        state
+            .by_dev
+            .values()
+            .find(|e| e.stable == Some(stored.fs) && e.subvol == stored.subvol && !e.notrust)
+            .map(|e| ObjKey { fs: e.fs, ..stored })
+    }
+
+    /// The stored key of a kernel key: the runtime number replaced by the
+    /// persistent number; `None` for an unknown, retired, `FS_NOTRUST` or
+    /// UUID-less filesystem.
+    pub fn stored_key(&self, kernel: ObjKey) -> Option<ObjKey> {
+        let state = self.state.lock();
+        if state.retired.contains(&kernel.fs) {
+            return None;
+        }
+        state
+            .by_dev
+            .values()
+            .find(|e| e.fs == kernel.fs && e.subvol == kernel.subvol && !e.notrust)
+            .and_then(|e| e.stable)
+            .map(|stable| ObjKey { fs: stable, ..kernel })
+    }
+
+    /// The stored object key of an open file: `fstat` for the device and
+    /// inode, and `FS_IOC_GETVERSION` where the filesystem has generations.
+    /// Nothing is opened (design 1.2). Refused on an `FS_NOTRUST`
+    /// filesystem and on one without a persistent number.
     pub fn obj_key(&self, file: &File) -> Result<ObjKey, KeyError> {
         let meta = file.metadata()?;
         let (dev, ino) = dev_ino(&meta)?;
         let entry = self.entry(dev).ok_or(KeyError::UnknownFilesystem)?;
+        if entry.notrust {
+            return Err(KeyError::NoTrust);
+        }
+        let stable = entry.stable.ok_or(KeyError::NoStableIdentity)?;
         let generation = if entry.has_gen {
             crate::sys::generation(file).map_err(KeyError::Generation)?
         } else {
             0
         };
         Ok(ObjKey {
-            fs: entry.fs,
+            fs: stable,
             subvol: entry.subvol,
             ino,
             generation,
@@ -369,15 +508,20 @@ mod tests {
         };
         let table = FsTable::new();
         assert!(matches!(table.obj_key(&file), Err(KeyError::UnknownFilesystem)));
-        table.bind(
-            meta.dev(),
-            FsEntry {
-                fs: 7,
-                subvol: 256,
-                has_gen: generation.is_some(),
-                versioned_fs: false,
-            },
-        );
+        table
+            .bind(
+                meta.dev(),
+                FsEntry {
+                    stable: Some(7),
+                    ..FsEntry::from_calibration(
+                        7,
+                        256,
+                        if generation.is_some() { KERNEL_FS_HAS_GEN } else { 0 },
+                        Some([7; 16]),
+                    )
+                },
+            )
+            .unwrap();
         let user = table.obj_key(&file).unwrap();
         assert_eq!(user, kernel);
         assert_eq!(ObjKey::from_bytes(&user.to_bytes()), Some(kernel));
@@ -428,13 +572,81 @@ mod tests {
         let table = FsTable::new();
         assert!(table.is_empty());
         assert!(matches!(table.obj_key(&file), Err(KeyError::UnknownFilesystem)));
-        // The calibrated number is used as given.
-        let entry = FsEntry::from_calibration(41, 0, KERNEL_FS_VERSIONED);
-        assert!(!entry.has_gen && entry.versioned_fs);
-        table.bind(file.metadata().unwrap().dev(), entry);
-        assert_eq!(table.obj_key(&file).unwrap().fs, 41);
-        let again = FsTable::with_entries(&table.entries());
-        assert_eq!(again.obj_key(&file).unwrap(), table.obj_key(&file).unwrap());
-        assert!(FsEntry::from_calibration(1, 256, KERNEL_FS_HAS_GEN).has_gen);
+        // The calibrated number is used as given in the kernel key.
+        let entry = FsEntry::from_calibration(41, 0, KERNEL_FS_VERSIONED, Some([1; 16]));
+        assert!(!entry.has_gen && entry.versioned_fs && !entry.notrust);
+        // Without a persistent number nothing is keyed.
+        table.bind(file.metadata().unwrap().dev(), entry).unwrap();
+        assert!(matches!(table.obj_key(&file), Err(KeyError::NoStableIdentity)));
+        table
+            .bind(
+                file.metadata().unwrap().dev(),
+                FsEntry {
+                    stable: Some(3),
+                    ..entry
+                },
+            )
+            .unwrap();
+        let stored = table.obj_key(&file).unwrap();
+        assert_eq!(stored.fs, 3);
+        assert_eq!(table.kernel_key(stored).unwrap().fs, 41);
+        assert_eq!(table.stored_key(table.kernel_key(stored).unwrap()), Some(stored));
+        let again = FsTable::with_entries(&table.entries(), &table.retired());
+        assert_eq!(again.obj_key(&file).unwrap(), stored);
+        assert!(FsEntry::from_calibration(1, 256, KERNEL_FS_HAS_GEN, None).has_gen);
+    }
+
+    /// G3: an `FS_NOTRUST` filesystem yields no key, so nothing on it is
+    /// indexed or trusted.
+    #[cfg(unix)]
+    #[test]
+    fn notrust_filesystem_has_no_key() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        std::fs::write(&path, b"a").unwrap();
+        let file = File::open(&path).unwrap();
+        let table = FsTable::new();
+        let entry = FsEntry {
+            stable: Some(1),
+            ..FsEntry::from_calibration(2, 0, KERNEL_FS_NOTRUST, Some([2; 16]))
+        };
+        assert!(entry.notrust);
+        table.bind(file.metadata().unwrap().dev(), entry).unwrap();
+        assert!(matches!(table.obj_key(&file), Err(KeyError::NoTrust)));
+        assert!(matches!(table.identity(&file), Err(KeyError::NoTrust)));
+        let kernel = ObjKey {
+            fs: 2,
+            subvol: 0,
+            ino: 1,
+            generation: 0,
+        };
+        assert_eq!(table.stored_key(kernel), None);
+    }
+
+    /// G4: a retired runtime number is never bound again, and its entries
+    /// are returned for the purge.
+    #[test]
+    fn retired_numbers_are_never_reused() {
+        let table = FsTable::new();
+        let entry = FsEntry {
+            stable: Some(1),
+            ..FsEntry::from_calibration(4, 0, 0, Some([4; 16]))
+        };
+        table.bind(10, entry).unwrap();
+        let dropped = table.retire(4);
+        assert_eq!(dropped, vec![entry]);
+        assert!(table.entry(10).is_none());
+        assert!(matches!(table.bind(11, entry), Err(BindError::Retired(4))));
+        let kernel = ObjKey {
+            fs: 4,
+            subvol: 0,
+            ino: 1,
+            generation: 0,
+        };
+        assert_eq!(table.stored_key(kernel), None);
+        let reloaded = FsTable::with_entries(&[(10, entry)], &table.retired());
+        assert!(reloaded.entry(10).is_none());
+        assert!(matches!(reloaded.bind(12, entry), Err(BindError::Retired(4))));
     }
 }
