@@ -213,14 +213,16 @@ pub fn compiled_types() -> Result<&'static TypeTable, &'static TypeTableError> {
 /// the facts and findings found so far; an i/o error or a changed source is
 /// returned as the error (design 6.4: `Failed { Io }`, `SourceChanged`).
 pub fn analyse_gguf(src: &dyn ModelSource, b: &Budget, p: Profile) -> Result<Analysis<ModelFacts>, SourceError> {
-    match compiled_types() {
-        Ok(types) => analyse_gguf_with(src, b, p, types),
-        Err(_) => Ok(Analysis {
-            facts: not_analysed(src.len(), p),
-            findings: Vec::new(),
-            incomplete: Some(Limit::unsupported("ggml type table does not load")),
-        }),
-    }
+    compiled_types().map_or_else(
+        |_| {
+            Ok(Analysis {
+                facts: not_analysed(src.len(), p),
+                findings: Vec::new(),
+                incomplete: Some(Limit::unsupported("ggml type table does not load")),
+            })
+        },
+        |types| analyse_gguf_with(src, b, p, types),
+    )
 }
 
 /// [`analyse_gguf`] with an explicit type table (a signed set's table).
@@ -271,7 +273,7 @@ const fn effective(p: Profile) -> Profile {
     }
 }
 
-fn not_analysed(size: u64, p: Profile) -> ModelFacts {
+const fn not_analysed(size: u64, p: Profile) -> ModelFacts {
     ModelFacts::new(
         ModelFormat::NotAnalysed,
         size,
@@ -283,7 +285,7 @@ fn not_analysed(size: u64, p: Profile) -> ModelFacts {
 }
 
 /// `x` rounded up to a multiple of `a` (`a` > 0).
-fn align_up(x: u64, a: u64) -> Option<u64> {
+const fn align_up(x: u64, a: u64) -> Option<u64> {
     x.div_ceil(a).checked_mul(a)
 }
 

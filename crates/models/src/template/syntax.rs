@@ -327,7 +327,7 @@ pub(super) struct Tokens {
 
 fn message(e: &minijinja::Error) -> String {
     let text = e.detail().map_or_else(|| e.kind().to_string(), str::to_owned);
-    let line = e.line().map(|l| format!(" (line {l})")).unwrap_or_default();
+    let line = e.line().map_or_default(|l| format!(" (line {l})"));
     let mut out = format!("{text}{line}");
     if out.len() > MESSAGE_MAX {
         let mut cut = MESSAGE_MAX;
@@ -506,7 +506,7 @@ const fn bin(op: ast::BinOpKind) -> Result<Cmp, Op> {
 
 impl Conv {
     /// Counts a node; `false` when it is to be cut.
-    fn enter(&mut self) -> bool {
+    const fn enter(&mut self) -> bool {
         self.nodes = self.nodes.saturating_add(1);
         if self.nodes > self.caps.nodes || self.depth >= self.caps.depth {
             self.cut = true;

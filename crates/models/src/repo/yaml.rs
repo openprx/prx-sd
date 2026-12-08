@@ -1,4 +1,4 @@
-//! A bounded reader for the subset of YAML that Hydra and NeMo configs use
+//! A bounded reader for the subset of YAML that Hydra and `NeMo` configs use
 //! (design MF0 6.8, plan 6.8): it finds the callables a configuration would
 //! instantiate, and nothing else.
 //!
@@ -107,14 +107,18 @@ impl Scanner<'_> {
         if self.pending {
             self.pending = false;
             if split_key(rest).is_none() && !rest.is_empty() {
-                return self.target(rest);
+                self.target(rest);
+                return Ok(());
             }
         }
         if rest.is_empty() {
             return Ok(());
         }
         match split_key(rest) {
-            Some((key, value)) if key == "_target_" => self.target(value),
+            Some((key, value)) if key == "_target_" => {
+                self.target(value);
+                Ok(())
+            }
             Some((_, value)) => self.value(value, eff),
             None => self.value(rest, eff),
         }
@@ -141,28 +145,28 @@ impl Scanner<'_> {
     }
 
     /// The value of a `_target_` key.
-    fn target(&mut self, v: &str) -> Result<(), Limit> {
+    fn target(&mut self, v: &str) {
         let (props, body) = properties(v);
         self.python_tag(props.tag);
         let body = body.trim();
         if body.is_empty() {
             self.pending = true;
-            return Ok(());
+            return;
         }
         if let Some(alias) = body.strip_prefix('*') {
             let name = alias.trim_end_matches([',', '}', ']', ' ']);
             let found = self.anchors.get(name).cloned();
-            self.push(match found {
-                Some(value) => Target {
-                    value,
-                    kind: TargetKind::Plain,
-                },
-                None => Target {
+            self.push(found.map_or_else(
+                || Target {
                     value: format!("*{name}"),
                     kind: TargetKind::Unresolved,
                 },
-            });
-            return Ok(());
+                |value| Target {
+                    value,
+                    kind: TargetKind::Plain,
+                },
+            ));
+            return;
         }
         let value = if body.starts_with(['"', '\'']) {
             scalar(body)
@@ -176,7 +180,6 @@ impl Scanner<'_> {
             value,
             kind: TargetKind::Plain,
         });
-        Ok(())
     }
 
     fn python_tag(&mut self, tag: Option<&str>) {
@@ -225,7 +228,7 @@ impl Scanner<'_> {
             }
             if open == '{' {
                 match split_key(item) {
-                    Some((key, value)) if key == "_target_" => self.target(value)?,
+                    Some((key, value)) if key == "_target_" => self.target(value),
                     Some((_, value)) => self.flow_value(value, depth)?,
                     None => self.flow_value(item, depth)?,
                 }

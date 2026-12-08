@@ -144,7 +144,7 @@ fn heads(out: &mut Vec<Mismatch<'_>>, kv: &[KvEntry], arch: &str) {
         && embd % heads != 0
     {
         out.push(Mismatch {
-            key: heads_key.clone(),
+            key: heads_key,
             tensor: None,
             text: format!("embedding_length {embd} is not divisible by head_count {heads}"),
         });
@@ -265,7 +265,7 @@ pub(super) fn summary(kv: &[KvEntry], tensors: &[TensorEntry], n_tensors: u64, t
             break;
         }
         if let Some(ty) = types.get(t.ggml_type)
-            && !quant_types.iter().any(|n| *n == ty.name)
+            && !quant_types.contains(&ty.name)
         {
             quant_types.push(ty.name.clone());
         }

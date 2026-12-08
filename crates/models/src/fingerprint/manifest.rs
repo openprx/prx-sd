@@ -44,8 +44,8 @@ impl Hex32 {
             return None;
         }
         let mut out = [0u8; 32];
-        for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-            let [hi, lo] = <[u8; 2]>::try_from(pair).ok()?;
+        for (dst, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            let [hi, lo] = *pair;
             *dst = (nibble(hi)? << 4) | nibble(lo)?;
         }
         Some(Self(out))

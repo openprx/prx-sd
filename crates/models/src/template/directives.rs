@@ -348,7 +348,7 @@ impl DirectiveSet {
     /// covered matches and benign URLs removed.
     pub fn scan(&self, text: &[u8]) -> Vec<Hit> {
         let mut hits = Vec::new();
-        for i in self.set.matches(text).iter() {
+        for i in &self.set.matches(text) {
             let Some(d) = self.directives.get(i) else {
                 continue;
             };

@@ -291,7 +291,7 @@ impl Walk<'_, '_, '_> {
         }
         let ggml_type = self.cur.u32()?;
         let rel = self.cur.u64()?;
-        if ggml_type != expected.ggml_type || data_offset.checked_add(rel).unwrap_or(u64::MAX) != expected.offset {
+        if ggml_type != expected.ggml_type || data_offset.saturating_add(rel) != expected.offset {
             return Err(differs());
         }
         Ok(())

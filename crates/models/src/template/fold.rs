@@ -85,8 +85,7 @@ fn count_bindings<'t>(stmts: &'t [Stmt], counts: &mut BTreeMap<&'t str, (u32, Op
         };
         match s {
             Stmt::Set { target, expr } => bind(target, Some(expr)),
-            Stmt::SetBlock { target, .. } => bind(target, None),
-            Stmt::For { target, .. } => bind(target, None),
+            Stmt::SetBlock { target, .. } | Stmt::For { target, .. } => bind(target, None),
             Stmt::With { assignments, .. } => {
                 for (t, _) in assignments {
                     bind(t, None);
@@ -120,13 +119,13 @@ fn int_arg(args: &[Arg], i: usize) -> Option<&Expr> {
     args.iter().filter(|a| a.name.is_none()).nth(i).map(|a| &a.value)
 }
 
-/// Python slice indexes for a sequence of `len` with `step` (non-zero).
-fn slice_indexes(len: usize, start: Option<i64>, stop: Option<i64>, step: i64) -> Vec<usize> {
+/// Python slice indexes for a sequence of `len` with `stride` (non-zero).
+fn slice_indexes(len: usize, start: Option<i64>, stop: Option<i64>, stride: i64) -> Vec<usize> {
     let n = i64::try_from(len).unwrap_or(i64::MAX);
     let clamp = |v: i64, lo: i64, hi: i64| v.max(lo).min(hi);
     let norm = |v: i64| if v < 0 { v.saturating_add(n) } else { v };
     let mut out = Vec::new();
-    if step > 0 {
+    if stride > 0 {
         let (s, e) = (
             start.map_or(0, |v| clamp(norm(v), 0, n)),
             stop.map_or(n, |v| clamp(norm(v), 0, n)),
@@ -134,17 +133,17 @@ fn slice_indexes(len: usize, start: Option<i64>, stop: Option<i64>, step: i64) -
         let mut i = s;
         while i < e {
             out.extend(usize::try_from(i).ok());
-            i = i.saturating_add(step);
+            i = i.saturating_add(stride);
         }
     } else {
         let (s, e) = (
-            start.map_or(n.saturating_sub(1), |v| clamp(norm(v), -1, n.saturating_sub(1))),
+            start.map_or_else(|| n.saturating_sub(1), |v| clamp(norm(v), -1, n.saturating_sub(1))),
             stop.map_or(-1, |v| clamp(norm(v), -1, n.saturating_sub(1))),
         );
         let mut i = s;
         while i > e {
             out.extend(usize::try_from(i).ok());
-            i = i.saturating_add(step);
+            i = i.saturating_add(stride);
         }
     }
     out
@@ -187,9 +186,8 @@ fn percent(fmt: &str, values: &[String]) -> String {
             continue;
         }
         match chars.next() {
-            Some('%') => out.push('%'),
+            Some('%') | None => out.push('%'),
             Some(_) => out.push_str(next.next().map_or("", String::as_str)),
-            None => out.push('%'),
         }
     }
     out
@@ -294,6 +292,8 @@ impl<'t> Folder<'t> {
         out
     }
 
+    // `None`: not foldable; `Some(None)`: the bound is absent.
+    #[allow(clippy::option_option)]
     fn fold_int(&mut self, e: Option<&'t Expr>) -> Option<Option<i64>> {
         match e {
             None => Some(None),
@@ -349,21 +349,21 @@ impl<'t> Folder<'t> {
                 let obj = self.fold(obj)?;
                 let start = self.fold_int(start.as_deref())?;
                 let stop = self.fold_int(stop.as_deref())?;
-                let step = self.fold_int(step.as_deref())?.unwrap_or(1);
-                if step == 0 {
+                let stride = self.fold_int(step.as_deref())?.unwrap_or(1);
+                if stride == 0 {
                     return None;
                 }
                 match obj {
                     Val::Str(s) => {
                         let chars: Vec<char> = s.chars().collect();
-                        let picked: String = slice_indexes(chars.len(), start, stop, step)
+                        let picked: String = slice_indexes(chars.len(), start, stop, stride)
                             .into_iter()
                             .filter_map(|i| chars.get(i))
                             .collect();
                         self.produce(picked)
                     }
                     Val::List(items) => Some(Val::List(
-                        slice_indexes(items.len(), start, stop, step)
+                        slice_indexes(items.len(), start, stop, stride)
                             .into_iter()
                             .filter_map(|i| items.get(i).cloned())
                             .collect(),

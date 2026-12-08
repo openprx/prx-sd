@@ -447,7 +447,7 @@ impl<'t> Walker<'_, 't> {
             return;
         }
         let shown: Vec<String> = triggers.iter().take(LISTED).map(|t| format!("{t:?}")).collect();
-        let text = prose.first().map_or_else(
+        let note = prose.first().map_or_else(
             || format!("a test on message content for {}", shown.join(", ")),
             |p| {
                 format!(
@@ -459,7 +459,7 @@ impl<'t> Walker<'_, 't> {
         self.out.branches.push(Branch {
             kind: BranchKind::Content,
             offset,
-            text,
+            text: note,
         });
     }
 

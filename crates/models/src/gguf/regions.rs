@@ -85,7 +85,7 @@ fn starts_with_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.get(..needle.len()).is_some_and(|h| h.eq_ignore_ascii_case(needle))
 }
 
-fn is_path_byte(b: u8) -> bool {
+const fn is_path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'-')
 }
 
@@ -316,7 +316,9 @@ pub(super) fn inspect(src: &dyn ModelSource, budget: &Budget, plan: ReadPlan) ->
     let sha256 = if plan.hash_whole || whole {
         let mut hasher = Sha256::new();
         hasher.update(head);
-        if !whole {
+        if whole {
+            hasher.update(tail);
+        } else {
             hash_range(
                 src,
                 budget,
@@ -324,8 +326,6 @@ pub(super) fn inspect(src: &dyn ModelSource, budget: &Budget, plan: ReadPlan) ->
                 plan.offset.saturating_add(plan.head),
                 plan.offset.saturating_add(plan.len),
             )?;
-        } else {
-            hasher.update(tail);
         }
         Some(hasher.finalize().into())
     } else {
@@ -454,9 +454,7 @@ mod tests {
     #[test]
     fn entropy_of_uniform_and_constant_bytes() {
         let mut counts = [0u64; 256];
-        for c in &mut counts {
-            *c = 4;
-        }
+        counts.fill(4);
         assert_eq!(entropy_milli(&counts), 8000);
         let mut one = [0u64; 256];
         if let Some(c) = one.get_mut(7) {

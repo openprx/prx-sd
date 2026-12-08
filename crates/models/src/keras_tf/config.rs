@@ -102,7 +102,7 @@ const fn string_length_bytes(type_byte: u8) -> Option<usize> {
     }
 }
 
-fn is_name_byte(b: u8) -> bool {
+const fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
 }
 
@@ -248,17 +248,14 @@ fn judge_code(code: Option<&str>) -> Lambda {
     let Some(code) = code else {
         return Lambda::Plain("no code found");
     };
-    match base64_decode(code, CODE_CAP) {
-        None => Lambda::Plain("code is not base64 or is over the cap"),
-        Some(bytes) => {
-            let names = dangerous_names(&bytes);
-            if names.is_empty() {
-                Lambda::Plain("code names nothing dangerous")
-            } else {
-                Lambda::Dangerous(names)
-            }
+    base64_decode(code, CODE_CAP).map_or(Lambda::Plain("code is not base64 or is over the cap"), |bytes| {
+        let names = dangerous_names(&bytes);
+        if names.is_empty() {
+            Lambda::Plain("code names nothing dangerous")
+        } else {
+            Lambda::Dangerous(names)
         }
-    }
+    })
 }
 
 fn object(map: &serde_json::Map<String, Value>, sink: &mut Sink, facts: &mut KerasFacts) {

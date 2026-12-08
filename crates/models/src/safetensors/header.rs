@@ -125,15 +125,16 @@ pub fn parse(json: &[u8], strict: bool) -> Result<Entries, HeaderError> {
     };
     let end = stream.byte_offset();
     let rest = json.get(end..).unwrap_or_default();
-    match rest
-        .iter()
+    rest.iter()
         .position(|&c| if strict { c != b' ' } else { !c.is_ascii_whitespace() })
-    {
-        Some(i) => Err(HeaderError::Padding {
-            at: u64::try_from(end.saturating_add(i)).unwrap_or(u64::MAX),
-        }),
-        None => Ok(entries),
-    }
+        .map_or_else(
+            || Ok(entries),
+            |i| {
+                Err(HeaderError::Padding {
+                    at: u64::try_from(end.saturating_add(i)).unwrap_or(u64::MAX),
+                })
+            },
+        )
 }
 
 /// Keys that occur more than once in `entries`, each once, in first-seen order.

@@ -22,7 +22,7 @@ fn budget() -> Arc<Budget> {
 }
 
 fn analyse(text: &str) -> Analysis<TemplateFacts> {
-    analyse_template(text.as_bytes(), TemplateSource::ChatTemplateJinja, &budget())
+    analyse_template(text.as_bytes(), &TemplateSource::ChatTemplateJinja, &budget())
 }
 
 fn ids(a: &Analysis<TemplateFacts>) -> Vec<&str> {
@@ -172,7 +172,7 @@ fn agentic_directive_detected() {
     assert_eq!(f.evidence().key(), None);
     let a = analyse_template(
         t.as_bytes(),
-        TemplateSource::GgufKv {
+        &TemplateSource::GgufKv {
             key: "tokenizer.chat_template".to_owned(),
         },
         &budget(),

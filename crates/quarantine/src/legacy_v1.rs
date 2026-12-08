@@ -40,6 +40,7 @@ pub fn decrypt(key: &[u8; KEY_LEN], nonce: &[u8; 12], mut data: Vec<u8>, sha256:
 /// Encrypt `data` exactly as the vault wrote crypto-v1 entries before C2.
 /// Test helper only: it builds legacy entries for the migration tests.
 #[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)] // clippy does not treat the `cfg(all(test, unix))` gate as a test context
 pub fn encrypt_for_test(key: &[u8; KEY_LEN], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
     use aes_gcm::aead::Aead;
     let cipher = Aes256Gcm::new_from_slice(key).unwrap();

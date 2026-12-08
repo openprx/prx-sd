@@ -751,7 +751,7 @@ fn unsupported_fingerprint_under_require_match_is_pm_fp_004() {
 
     // Without require_match a missing fingerprint raises nothing here.
     let (_, loose) = fingerprint_against(crypto(), &src, &budget(), &a.facts, &reference);
-    assert!(loose.findings.is_empty());
+    assert_eq!(loose.findings, []);
 }
 
 #[test]
@@ -777,7 +777,7 @@ fn any_missing_fingerprint_under_require_match_is_pm_fp_004() {
 
     // A source that changes during the pass.
     let changing = ChangesAfterRead {
-        inner: SliceSource::new(bytes.clone(), "a.gguf"),
+        inner: SliceSource::new(bytes, "a.gguf"),
         read: std::sync::atomic::AtomicBool::new(false),
     };
     let (result, checked) = fingerprint_against(crypto(), &changing, &budget(), &facts, &reference);
@@ -1305,7 +1305,7 @@ fn manifest_verified_and_parsed_from_same_buffer() {
         ManifestError::BadSignature
     );
     // One changed byte inside the document.
-    let mut edited = s.manifest.clone();
+    let mut edited = s.manifest;
     let at = edited.iter().position(|&b| b == b'.').unwrap();
     if let Some(b) = edited.get_mut(at) {
         *b = b'-';

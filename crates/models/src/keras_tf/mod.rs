@@ -8,12 +8,12 @@
 //!   through the config analysis;
 //! - a JSON object (the `config.json` of a `.keras` archive): the config
 //!   analysis ([`config`]);
-//! - a protobuf (`saved_model.pb`, a `.meta` MetaGraph, a GraphDef,
+//! - a protobuf (`saved_model.pb`, a `.meta` `MetaGraph`, a `GraphDef`,
 //!   `keras_metadata.pb`): the op walk ([`tf`]) over the shared wire reader.
 //!
 //! Nothing is run, unmarshalled or loaded. Lambda code is decoded and its
 //! names compared; ops are counted. [`analyse_tf_asset`] judges one
-//! `assets/` file of a SavedModel by its first bytes.
+//! `assets/` file of a `SavedModel` by its first bytes.
 
 mod config;
 mod h5;
@@ -62,7 +62,7 @@ pub fn analyse_keras_tf(src: &dyn ModelSource, b: &Budget, p: Profile) -> Result
 
 /// [`analyse_keras_tf`] with the file's name, which decides between the
 /// protobuf messages that look alike (`saved_model.pb`, `*.meta`,
-/// `keras_metadata.pb`, any other `.pb` as a GraphDef) and names an `.h5`.
+/// `keras_metadata.pb`, any other `.pb` as a `GraphDef`) and names an `.h5`.
 pub fn analyse_keras_tf_named(
     src: &dyn ModelSource,
     name: &str,
@@ -84,7 +84,7 @@ pub fn analyse_keras_tf_named(
             (format_of(route), None)
         }
         Err(Stop::Malformed(why)) => {
-            run.incomplete.get_or_insert(Limit::unsupported(why));
+            run.incomplete.get_or_insert_with(|| Limit::unsupported(why));
             (format_of(route), None)
         }
         Err(Stop::Source(e)) => return Err(e),
@@ -122,6 +122,8 @@ const fn format_of(route: Route) -> ModelFormat {
 }
 
 /// Decides what the file is from its first bytes and its name.
+// `base` is already ASCII-lower-cased; `Path::extension` would treat a bare `.h5` as having no extension.
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
 fn route(src: &dyn ModelSource, name: &str) -> Result<Route, SourceError> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
     let mut head = [0u8; 8];
@@ -215,14 +217,14 @@ impl Run<'_> {
             if name == "model_config" || name == "training_config" {
                 // A config that does not parse is incomplete; the links are still judged.
                 if let Err(Stop::Malformed(why)) = self.config_text(value, &mut facts) {
-                    self.incomplete.get_or_insert(Limit::unsupported(why));
+                    self.incomplete.get_or_insert_with(|| Limit::unsupported(why));
                 }
             }
         }
         self.links(&found.links);
         facts.h5_links = found.links;
         if let Some(what) = found.unsupported.iter().next() {
-            self.incomplete.get_or_insert(Limit::unsupported(what));
+            self.incomplete.get_or_insert_with(|| Limit::unsupported(what));
         }
         Ok(FormatFacts::Keras(facts))
     }
@@ -292,7 +294,7 @@ fn suspicious_soft(target: &str) -> bool {
     t.is_empty() || t.contains('\0') || t.contains("://") || t.split('/').any(|c| c == "..") || target.contains('\\')
 }
 
-/// Judges one file of a SavedModel's `assets/` directory: an executable or an
+/// Judges one file of a `SavedModel`'s `assets/` directory: an executable or an
 /// archive in it is PM-KTF-008.
 pub fn analyse_tf_asset(src: &dyn ModelSource, name: &str, b: &Budget) -> Result<Analysis<ModelFacts>, SourceError> {
     let len = src.len();
@@ -324,7 +326,7 @@ pub fn analyse_tf_asset(src: &dyn ModelSource, name: &str, b: &Budget) -> Result
     );
     facts.detail = FormatFacts::Tf(TfFacts {
         ops: Vec::new(),
-        assets: vec![(shown(name), magic.and_then(magic_kind))],
+        assets: vec![(shown(name), magic.map(magic_kind))],
     });
     Ok(Analysis {
         facts,
@@ -333,8 +335,8 @@ pub fn analyse_tf_asset(src: &dyn ModelSource, name: &str, b: &Budget) -> Result
     })
 }
 
-const fn magic_kind(m: HeadMagic) -> Option<MagicKind> {
-    Some(match m {
+const fn magic_kind(m: HeadMagic) -> MagicKind {
+    match m {
         HeadMagic::Elf => MagicKind::Elf,
         HeadMagic::MachO | HeadMagic::MachOFat => MagicKind::MachO,
         HeadMagic::Pe => MagicKind::Pe,
@@ -344,5 +346,5 @@ const fn magic_kind(m: HeadMagic) -> Option<MagicKind> {
         HeadMagic::Shebang => MagicKind::Shebang,
         HeadMagic::Pickle => MagicKind::Pickle,
         _ => MagicKind::Script,
-    })
+    }
 }

@@ -143,7 +143,7 @@ impl<'a> Walker<'a> {
                 (Kind::MetaGraph, 2) => {
                     self.message(Kind::Graph, s, e, next)?;
                 }
-                (Kind::Graph, 1) => self.node(s, e, next)?,
+                (Kind::Graph, 1) | (Kind::Function, 3) => self.node(s, e, next)?,
                 (Kind::Graph, 2) => {
                     self.message(Kind::Library, s, e, next)?;
                 }
@@ -155,8 +155,7 @@ impl<'a> Walker<'a> {
                         f.name = Some(n);
                     }
                 }
-                (Kind::Function, 3) => self.node(s, e, next)?,
-                (Kind::OpDef, 1) | (Kind::Node, 1) => name = Some(self.r.text(s, e)?),
+                (Kind::OpDef | Kind::Node, 1) => name = Some(self.r.text(s, e)?),
                 (Kind::Node, 2) => op = Some(self.r.text(s, e)?),
                 (Kind::Metadata, 1) => {
                     self.message(Kind::Object, s, e, next)?;

@@ -86,7 +86,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Fails with [`ReadErr::Truncated`] unless `n` bytes follow the cursor.
-    fn need(&self, n: u64) -> Result<(), ReadErr> {
+    const fn need(&self, n: u64) -> Result<(), ReadErr> {
         match self.pos.checked_add(n) {
             Some(end) if end <= self.len => Ok(()),
             _ => Err(ReadErr::Truncated { at: self.pos }),

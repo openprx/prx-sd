@@ -207,7 +207,7 @@ fn onnx_raw_data_skipped_not_loaded() {
     let raw = vec![0x11u8; 8 * 1024 * 1024];
     let m = simple(&[node("MatMul", "")], &[tensor_raw("w", &raw), tensor_raw("v", &raw)]);
     let b = budget();
-    let src = SliceSource::new(m.clone(), "big.onnx").with_budget(Arc::clone(&b));
+    let src = SliceSource::new(m, "big.onnx").with_budget(Arc::clone(&b));
     let a = analyse_onnx(&src, &b, &DirContext::default()).unwrap();
     assert_eq!(onnx(&a).raw_data_ranges, 2);
     assert!(a.incomplete.is_none());
@@ -524,7 +524,11 @@ fn malformed_protobuf_is_incomplete_never_clean() {
     let m = cat(&[vf(7, 5), vf(8, 1), simple(&[node("Add", "")], &[])]);
     assert!(analyse(&m).incomplete.is_none());
     // Truncated input.
-    assert!(analyse(&good[..good.len() - 1]).incomplete.is_some());
+    assert!(
+        analyse(good.get(..good.len().saturating_sub(1)).unwrap())
+            .incomplete
+            .is_some()
+    );
     // Empty input is an empty message.
     assert!(analyse(&[]).incomplete.is_none());
 }
@@ -538,7 +542,7 @@ fn onnx_raw_data_with_pe_makes_view_partial() {
     let a = analyse(&simple(&[], &[tensor_raw("w", &payload)]));
     let m = simple(&[], &[tensor_raw("w", &payload)]);
     let b = budget();
-    let src = SliceSource::new(m.clone(), "m.onnx");
+    let src = SliceSource::new(m, "m.onnx");
     let r = check_excluded_regions(&src, &b, &onnx(&a).raw_data, None).unwrap();
     assert!(
         matches!(r, ExcludedCheck::NotInert(NotInert::HeadMagic { .. })),

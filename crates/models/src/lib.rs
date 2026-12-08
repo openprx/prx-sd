@@ -20,7 +20,7 @@
 //!   and the folder inventory;
 //! - [`safetensors`] and [`onnx`]: the safetensors header and shard index, and the
 //!   ONNX wire walker with its directory checks;
-//! - [`keras_tf`]: Keras `.h5` and `.keras` configs and TensorFlow SavedModel ops;
+//! - [`keras_tf`]: Keras `.h5` and `.keras` configs and TensorFlow `SavedModel` ops;
 //! - [`detect`]: identification, polyglot ranking, and the excluded-region
 //!   check the view providers run (design 6.2.1).
 //!

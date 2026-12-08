@@ -55,7 +55,7 @@ pub struct H5Found {
     pub unsupported: BTreeSet<&'static str>,
 }
 
-fn malformed<T>(why: &'static str) -> Result<T, Stop> {
+const fn malformed<T>(why: &'static str) -> Result<T, Stop> {
     Err(Stop::Malformed(why))
 }
 
@@ -144,7 +144,7 @@ pub fn walk(r: &mut Reader<'_>) -> Result<H5Found, Stop> {
 }
 
 /// The superblock is at 0, 512, 1024, 2048, ... (the user block is a power of two).
-fn find_superblock(r: &mut Reader<'_>, size: u64) -> Result<u64, Stop> {
+fn find_superblock(r: &Reader<'_>, size: u64) -> Result<u64, Stop> {
     let mut at = 0u64;
     while at.checked_add(8).is_some_and(|e| e <= size) {
         r.b.check()?;
@@ -362,7 +362,7 @@ impl Walk<'_, '_> {
     }
 
     /// The messages of one chunk; returns the continuation chunks it names.
-    fn messages(&mut self, body: &[u8], v2: bool, hflags: u8, out: &mut Vec<Msg>) -> Result<Vec<Chunk>, Stop> {
+    fn messages(&self, body: &[u8], v2: bool, hflags: u8, out: &mut Vec<Msg>) -> Result<Vec<Chunk>, Stop> {
         let mut c = Cur::new(body);
         let mut chunks = Vec::new();
         let min = if v2 { 4 } else { 8 };
@@ -408,7 +408,7 @@ impl Walk<'_, '_> {
         let mut c = Cur::new(data);
         let version = c.u8()?;
         c.skip(1)?;
-        let (name_n, dt_n, ds_n) = (usize::from(c.u16()?), usize::from(c.u16()?), usize::from(c.u16()?));
+        let (name_n, dt_n, shape_n) = (usize::from(c.u16()?), usize::from(c.u16()?), usize::from(c.u16()?));
         if version == 3 {
             c.skip(1)?;
         }
@@ -420,8 +420,8 @@ impl Walk<'_, '_> {
         }
         let dt = c.take(dt_n)?;
         c.skip(padded(dt_n).saturating_sub(dt_n))?;
-        let ds = c.take(ds_n)?;
-        c.skip(padded(ds_n).saturating_sub(ds_n))?;
+        let ds = c.take(shape_n)?;
+        c.skip(padded(shape_n).saturating_sub(shape_n))?;
         let count = self.elements(ds)?;
         let mut t = Cur::new(dt);
         let class = t.u8()? & 0x0F;

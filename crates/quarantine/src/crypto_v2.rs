@@ -251,7 +251,7 @@ pub fn parse_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     }
     let nibble = |d: u8| char::from(d).to_digit(16).and_then(|v| u8::try_from(v).ok());
     let mut out = [0u8; N];
-    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
         let mut value = 0u8;
         for &digit in pair {
             value = (value << 4) | nibble(digit)?;
@@ -344,17 +344,14 @@ pub fn bound_meta(id: &Uuid, meta: &QuarantineMeta) -> Result<Vec<u8>> {
     out.extend_from_slice(&meta.file_size.to_be_bytes());
     out.push(encoding);
     put_vector(&mut out, &path)?;
-    match &meta.source {
-        Some(source) => {
-            out.push(1);
-            out.extend_from_slice(&source.uid.to_be_bytes());
-            out.extend_from_slice(&source.gid.to_be_bytes());
-            out.extend_from_slice(&source.mode.to_be_bytes());
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&[0u8; 12]);
-        }
+    if let Some(source) = &meta.source {
+        out.push(1);
+        out.extend_from_slice(&source.uid.to_be_bytes());
+        out.extend_from_slice(&source.gid.to_be_bytes());
+        out.extend_from_slice(&source.mode.to_be_bytes());
+    } else {
+        out.push(0);
+        out.extend_from_slice(&[0u8; 12]);
     }
     out.extend_from_slice(&meta.quarantine_time.timestamp().to_be_bytes());
     out.extend_from_slice(&meta.quarantine_time.timestamp_subsec_nanos().to_be_bytes());

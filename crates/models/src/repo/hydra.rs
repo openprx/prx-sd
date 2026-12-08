@@ -1,7 +1,7 @@
-//! Classification of the callables a Hydra or NeMo configuration instantiates
+//! Classification of the callables a Hydra or `NeMo` configuration instantiates
 //! (PM-REPO-004, PM-REPO-005): the denylist of callables that run processes,
-//! import by name, load pickles or reach the network (NeMo CVE-2025-23249,
-//! Uni2TS CVE-2026-22584, FlexTok), and the allowlist of libraries whose
+//! import by name, load pickles or reach the network (`NeMo` CVE-2025-23249,
+//! `Uni2TS` CVE-2026-22584, `FlexTok`), and the allowlist of libraries whose
 //! classes a training configuration names every day.
 
 /// What a `_target_` refers to.

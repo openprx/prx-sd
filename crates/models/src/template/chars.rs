@@ -37,7 +37,7 @@ pub const fn is_hidden(c: char) -> bool {
 }
 
 /// C0 and C1 controls and DEL, except tab, line feed and carriage return.
-pub fn is_control(c: char) -> bool {
+pub const fn is_control(c: char) -> bool {
     c.is_control() && !matches!(c, '\t' | '\n' | '\r')
 }
 
@@ -52,7 +52,7 @@ pub struct Concealed {
 }
 
 impl Concealed {
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.bidi.is_empty() && self.hidden.is_empty() && self.control.is_empty()
     }
 

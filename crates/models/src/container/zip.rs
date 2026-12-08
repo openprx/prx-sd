@@ -291,8 +291,8 @@ fn read_local(src: &dyn ModelSource, b: &Budget, offset: u64) -> Result<Option<L
         flags: le16(&h, 6),
         method: le16(&h, 8),
         crc: le32(&h, 14),
-        compressed: z.compressed.unwrap_or(u64::from(comp32)),
-        uncompressed: z.uncompressed.unwrap_or(u64::from(full32)),
+        compressed: z.compressed.unwrap_or_else(|| u64::from(comp32)),
+        uncompressed: z.uncompressed.unwrap_or_else(|| u64::from(full32)),
         header_end: var_at.saturating_add(var_len),
     }))
 }
