@@ -250,6 +250,10 @@ fn elf_rootkit_miner_detection() {
 /// - osascript (AppleScript execution)
 ///
 /// Plus suspicious imports: dlopen (dynamic loading) and system (shell exec).
+///
+/// Without packer structure, import and string evidence is never Malicious
+/// (P010 D-4, decision D-4b): the strongest shape (attack command, 40) is the
+/// score, and the rows are not added.
 #[test]
 fn macho_dylib_injection_persistence() {
     let parsed = make_macho(
@@ -278,19 +282,19 @@ fn macho_dylib_injection_persistence() {
     let has_dyld = result
         .findings
         .iter()
-        .any(|f| matches!(f, Finding::SuspiciousApi(s) if s.contains("DYLD_INSERT")));
+        .any(|f| matches!(f, Finding::MachOString { text, .. } if text.contains("DYLD_INSERT")));
     let has_launch = result
         .findings
         .iter()
-        .any(|f| matches!(f, Finding::SuspiciousApi(s) if s.contains("LaunchAgents")));
+        .any(|f| matches!(f, Finding::MachOString { text, .. } if text.contains("LaunchAgents")));
     let has_keychain = result
         .findings
         .iter()
-        .any(|f| matches!(f, Finding::SuspiciousApi(s) if s.contains("find-generic-pass")));
+        .any(|f| matches!(f, Finding::MachOString { text, .. } if text.contains("find-generic-pass")));
     let has_gatekeeper = result
         .findings
         .iter()
-        .any(|f| matches!(f, Finding::SuspiciousApi(s) if s.contains("spctl")));
+        .any(|f| matches!(f, Finding::MachOString { text, .. } if text.contains("spctl")));
 
     assert!(has_dyld, "must detect DYLD_INSERT_LIBRARIES dylib injection");
     assert!(has_launch, "must detect LaunchAgents persistence");
@@ -301,19 +305,20 @@ fn macho_dylib_injection_persistence() {
     let has_dlopen = result
         .findings
         .iter()
-        .any(|f| matches!(f, Finding::SuspiciousApi(s) if s.contains("dlopen")));
+        .any(|f| matches!(f, Finding::MachOImport { symbol, .. } if symbol.contains("dlopen")));
     let has_system = result
         .findings
         .iter()
-        .any(|f| matches!(f, Finding::SuspiciousApi(s) if s.contains("system")));
+        .any(|f| matches!(f, Finding::MachOImport { symbol, .. } if symbol.contains("system")));
 
     assert!(has_dlopen, "must detect dlopen import (dynamic loading)");
     assert!(has_system, "must detect system import (shell execution)");
 
+    assert_eq!(result.score, 40, "findings: {:?}", result.findings);
     assert_eq!(
         result.threat_level,
-        prx_sd_heuristic::ThreatLevel::Malicious,
-        "macOS dylib injection + persistence payload must reach Malicious threat level"
+        prx_sd_heuristic::ThreatLevel::Suspicious,
+        "macOS dylib injection + persistence payload without packer structure is Suspicious"
     );
 }
 

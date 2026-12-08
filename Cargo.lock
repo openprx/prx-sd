@@ -4858,6 +4858,7 @@ dependencies = [
  "anyhow",
  "prx-sd-parsers",
  "serde",
+ "serde_json",
  "tracing",
  "tract-onnx",
 ]
