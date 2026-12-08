@@ -202,10 +202,7 @@ mod tests {
         );
         assert_eq!(wrapped.hash_lookup(data).unwrap().as_deref(), Some("Only.Sha1"));
         let other = crate::hash::file_digests(b"other synthetic sample");
-        assert_eq!(
-            wrapped.lookup_digests(&other, 22).unwrap().as_deref(),
-            Some("Only.Md5")
-        );
+        assert_eq!(wrapped.lookup_digests(&other, 22).unwrap().as_deref(), Some("Only.Md5"));
         assert_eq!(wrapped.stats().unwrap().sha1_count, 1);
 
         let built_in = HashSignatures::built_in();
