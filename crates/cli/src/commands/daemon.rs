@@ -490,10 +490,10 @@ impl MigrationLog {
                 "background quarantine vault migration not run: the vault's file system offers no lock; run `sd quarantine migrate`"
             ),
             Self::NotOwner(text) => {
-                tracing::info!(vault = ?vault_dir, "background quarantine vault migration skipped: {text}")
+                tracing::info!(vault = ?vault_dir, "background quarantine vault migration skipped: {text}");
             }
             Self::Failed(text) => {
-                tracing::error!(vault = ?vault_dir, "background quarantine vault migration failed: {text}")
+                tracing::error!(vault = ?vault_dir, "background quarantine vault migration failed: {text}");
             }
         }
     }

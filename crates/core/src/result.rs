@@ -50,8 +50,8 @@ mod tests {
             "H",
         );
         let r: crate::result::ScanResult = crate::ScanResult::clean("/x", 0).with_detection(d);
-        let _: Option<crate::result::SkipReason> = r.skipped.clone();
-        let _: Vec<crate::Incomplete> = r.incomplete.clone();
+        let _: &Option<crate::result::SkipReason> = &r.skipped;
+        let _: &Vec<crate::Incomplete> = &r.incomplete;
         let _: crate::result::ActionBasis<'_> = r.action_basis();
         let _: crate::result::ExclusionArea = crate::ExclusionArea::Rules;
         let _: crate::RuleTier = prx_sd_signatures::yara::RuleTier::Builtin;

@@ -1603,6 +1603,10 @@ mod tests {
     #[test]
     fn hash_lines_route_like_sd_import() {
         let dir = tempfile::tempdir().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture: a scratch database in a private temporary directory"
+        )]
         let db = SignatureDatabase::open(dir.path()).unwrap();
         let data = b"synthetic set import sample";
         let text = format!(

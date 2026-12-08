@@ -315,6 +315,18 @@ impl Sdk {
     }
 }
 
+/// Run blocking work off the runtime thread.
+async fn blocking<T, F>(f: F) -> Result<T, SdkError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, SdkError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| SdkError::Engine {
+        context: "blocking task".to_string(),
+        message: e.to_string(),
+    })?
+}
+
 /// Counters and gates for the unit tests of the engine cache and the
 /// settings lock.
 #[cfg(test)]
@@ -325,7 +337,7 @@ mod test_hooks {
     use parking_lot::{Condvar, Mutex};
 
     #[derive(Default)]
-    pub(crate) struct TestHooks {
+    pub struct TestHooks {
         /// Engine builds started.
         pub(crate) builds: AtomicU64,
         /// Read-only database reads (`read_signature_stats`) started.
@@ -339,7 +351,7 @@ mod test_hooks {
 
     /// A point that blocking work passes only while the gate is open.
     #[derive(Default)]
-    pub(crate) struct Gate {
+    pub struct Gate {
         state: Mutex<GateState>,
         changed: Condvar,
     }
@@ -377,22 +389,12 @@ mod test_hooks {
             let mut state = self.state.lock();
             while state.waiting == 0 {
                 if self.changed.wait_until(&mut state, deadline).timed_out() {
-                    return state.waiting > 0;
+                    break;
                 }
             }
-            true
+            let waiting = state.waiting > 0;
+            drop(state);
+            waiting
         }
     }
-}
-
-/// Run blocking work off the runtime thread.
-async fn blocking<T, F>(f: F) -> Result<T, SdkError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, SdkError> + Send + 'static,
-{
-    tokio::task::spawn_blocking(f).await.map_err(|e| SdkError::Engine {
-        context: "blocking task".to_string(),
-        message: e.to_string(),
-    })?
 }

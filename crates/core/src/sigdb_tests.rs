@@ -623,7 +623,7 @@ mod on_disk {
         );
         match opened {
             SignatureDbOpen::Opened(db) => assert_eq!(db.get_stats().unwrap().hash_count, 1),
-            other => panic!("{other:?}"),
+            other @ SignatureDbOpen::NotUsed { .. } => panic!("{other:?}"),
         }
     }
 }

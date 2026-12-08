@@ -120,7 +120,7 @@ fn put_be32(b: &mut [u8], at: usize, v: u32) {
 /// `first_offset` on. With 45 entries or more it is a Mach-O only by an entry
 /// offset that points at the thin slice (`magic::detect_magic`), so with
 /// `first_offset` at 0x10000 or past it the first 64 KiB alone do not show it.
-pub(super) fn fat_macho(entries: usize, first_offset: usize) -> Vec<u8> {
+pub fn fat_macho(entries: usize, first_offset: usize) -> Vec<u8> {
     assert!(first_offset >= 8 + 20 * entries, "slices overlap the table");
     let mut thin = vec![0u8; 256];
     thin[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
