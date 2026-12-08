@@ -1,0 +1,28 @@
+{
+  "original_path": "/var/tmp/prx-sd-v1-fixture/eicar.com",
+  "threat_name": "EICAR.Test.File",
+  "quarantine_time": "2026-12-07T18:01:52.564334Z",
+  "sha256": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+  "file_size": 68,
+  "nonce": [
+    169,
+    132,
+    60,
+    109,
+    123,
+    155,
+    23,
+    184,
+    239,
+    224,
+    154,
+    6
+  ],
+  "format_version": 2,
+  "source": {
+    "uid": 501,
+    "gid": 0,
+    "mode": 420,
+    "mtime": "2026-12-07T18:01:52.171032234Z"
+  }
+}

@@ -51,6 +51,9 @@ pub enum QuarantineAction {
     },
     /// Show quarantine statistics.
     Stats,
+    /// Reseal entries written by earlier versions in the current vault
+    /// format (entries are never lost; an interrupted run is resumed).
+    Migrate,
 }
 
 /// Subcommands for configuration management.

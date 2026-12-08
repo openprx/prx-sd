@@ -1308,6 +1308,71 @@ pub fn sync_dir(dir: &Dir) -> io::Result<()> {
     rustix::fs::fsync(fd).map_err(io::Error::from)
 }
 
+/// Durable sync of a directory (P010 C0 design 4.5): on Apple targets
+/// `fcntl(F_FULLFSYNC)` on a descriptor opened relative to `dir`, falling
+/// back to `fsync` when the file system refuses it (`ENOTSUP`, `EINVAL`);
+/// elsewhere `fsync`.
+///
+/// Unlike callers of [`sync_dir`], which may only warn, a caller that later
+/// deletes data treats an error as a failure.
+pub fn sync_dir_durable(dir: &Dir) -> io::Result<()> {
+    hook(Hook::BeforeDurableSync)?;
+    let fd = rustix::fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    #[cfg(target_vendor = "apple")]
+    match rustix::fs::fcntl_fullfsync(&fd) {
+        Ok(()) => return Ok(()),
+        Err(Errno::NOTSUP | Errno::INVAL) => {}
+        Err(e) => return Err(e.into()),
+    }
+    rustix::fs::fsync(fd).map_err(io::Error::from)
+}
+
+/// Take an exclusive advisory lock (`flock(LOCK_EX)`) on the directory
+/// `dir`, through a descriptor opened relative to it; blocks until the lock
+/// is granted. The lock is held until the returned file is dropped.
+///
+/// File systems without `flock` support report `ENOLCK`, `ENOTSUP`,
+/// `EOPNOTSUPP` or `EBADF` (Linux NFS emulation refuses an exclusive lock on
+/// a read-only descriptor); [`lock_unavailable`] classifies those.
+pub fn lock_dir_exclusive(dir: &Dir) -> io::Result<File> {
+    let fd = rustix::fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::fs::flock(&fd, rustix::fs::FlockOperation::LockExclusive)?;
+    Ok(File::from(fd))
+}
+
+/// [`lock_dir_exclusive`] without waiting: an error of kind
+/// [`io::ErrorKind::WouldBlock`] when another descriptor holds the lock.
+pub fn try_lock_dir_exclusive(dir: &Dir) -> io::Result<File> {
+    let fd = rustix::fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::fs::flock(&fd, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    Ok(File::from(fd))
+}
+
+/// Whether an error of [`lock_dir_exclusive`] means that the file system
+/// offers no usable lock (as opposed to any other failure).
+pub fn lock_unavailable(err: &io::Error) -> bool {
+    err.raw_os_error().is_some_and(|raw| {
+        [Errno::NOLCK, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::BADF]
+            .iter()
+            .any(|e| e.raw_os_error() == raw)
+    })
+}
+
 /// Number of links of an open file.
 pub fn link_count(file: &File) -> io::Result<u64> {
     file.metadata().map(|m| m.nlink())

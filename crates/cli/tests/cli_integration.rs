@@ -187,6 +187,68 @@ fn quarantine_list_exits_success() {
         .success();
 }
 
+/// `sd quarantine stats` reports the entries of a vault written before the
+/// vault format 3 (the fixture of `prx-sd-quarantine`: a text file and the
+/// EICAR test file), `sd quarantine migrate` reseals them, and they still
+/// restore.
+#[cfg(unix)]
+#[test]
+fn quarantine_migrate_reseals_a_vault_of_an_earlier_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = setup_data_dir();
+    let dd = data_dir.path().to_str().unwrap();
+    let vault = data_dir.path().join("quarantine");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quarantine/tests/fixtures/vault-v1");
+    fs::create_dir_all(vault.join("meta")).unwrap();
+    fs::set_permissions(&vault, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(vault.join("meta"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(fixture.join("key.bin"), vault.join(".key")).unwrap();
+    let notes = "ba72f6a4-cf2d-4a24-883f-774944d16c38";
+    for id in [notes, "c8a03a22-9971-4cba-883e-f2bed91cfedc"] {
+        for name in [format!("{id}.enc"), format!("meta/{id}.json")] {
+            fs::copy(fixture.join(&name), vault.join(&name)).unwrap();
+            fs::set_permissions(vault.join(&name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    fs::set_permissions(vault.join(".key"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    sd_cmd()
+        .args(["--data-dir", dd, "quarantine", "stats"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Legacy:       2"));
+    sd_cmd()
+        .args(["--data-dir", dd, "quarantine", "migrate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Migrated 2 quarantine entr(ies)"));
+    sd_cmd()
+        .args(["--data-dir", dd, "quarantine", "stats"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Legacy:").not());
+    assert!(!vault.join(format!("{notes}.enc")).exists());
+
+    let out = data_dir.path().join("notes-restored.txt");
+    sd_cmd()
+        .args([
+            "--data-dir",
+            dd,
+            "quarantine",
+            "restore",
+            &notes[..8],
+            "--to",
+            out.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(&out).unwrap(),
+        b"PRX-SD vault v1 fixture: an inert text file.\nLine two.\n"
+    );
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // End-to-end business flow tests
 // ──────────────────────────────────────────────────────────────────────

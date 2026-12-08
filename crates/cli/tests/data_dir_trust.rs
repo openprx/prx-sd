@@ -149,6 +149,7 @@ fn writing_commands_refuse_an_untrusted_data_dir_and_write_nothing() {
         (vec!["quarantine", "restore", short], "sd quarantine restore "),
         (vec!["quarantine", "delete", short], "sd quarantine delete "),
         (vec!["quarantine", "delete-all", "--yes"], "sd quarantine delete-all "),
+        (vec!["quarantine", "migrate"], "sd quarantine migrate "),
     ];
     for (args, command) in cases {
         let output = sd_in(dd, home.path()).args(&args).output().unwrap();

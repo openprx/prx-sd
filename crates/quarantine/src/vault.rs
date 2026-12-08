@@ -14,20 +14,18 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use aes_gcm::aead::{AeadInPlace, KeyInit, OsRng};
-use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use prx_sd_crypto::{CryptoError, Hasher};
 use prx_sd_safefs::FileStamp;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::crypto_v2::{self, VaultKeys, hex_array};
 #[cfg(not(unix))]
-use crate::path_fallback::{Area, Source, Store};
+use crate::path_fallback::{Area, Source, Store, VaultLock, lock_unavailable};
 #[cfg(unix)]
-use crate::store::{Area, Source, Store};
+use crate::store::{Area, Source, Store, VaultLock, lock_unavailable};
 #[cfg(unix)]
 use crate::target;
 use crate::target::{RestoreOptions, RestoreReport, RestoreTo};
@@ -35,8 +33,13 @@ use crate::target::{RestoreOptions, RestoreReport, RestoreTo};
 /// Unique identifier for a quarantined file.
 pub type QuarantineId = Uuid;
 
-/// The metadata format this version writes (design 4.1).
-pub const META_FORMAT_VERSION: u32 = 2;
+/// The metadata format this version writes: 3, the crypto-v2 entries of
+/// P010 C0 design 4.1 (formats 1 and 2 are the crypto-v1 entries, still
+/// read and migrated).
+pub const META_FORMAT_VERSION: u32 = 3;
+
+/// The suite of a crypto-v2 entry (`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`).
+pub const VAULT_SUITE: u16 = prx_sd_crypto::SUITE_ID;
 
 /// Largest metadata file read (design 2.7).
 pub const MAX_META_LEN: u64 = 1 << 20;
@@ -44,8 +47,8 @@ pub const MAX_META_LEN: u64 = 1 << 20;
 /// Largest encrypted file read (design 2.7).
 pub const MAX_ENCRYPTED_LEN: u64 = 4 << 30;
 
-/// Length of the AES-GCM authentication tag appended to every ciphertext.
-const TAG_LEN: u64 = 16;
+/// Length of the AES-GCM authentication tag of a crypto-v1 ciphertext.
+const TAG_LEN: u64 = crate::legacy_v1::TAG_LEN;
 
 /// Largest source file an add accepts: the largest whose ciphertext a
 /// restore reads back ([`MAX_ENCRYPTED_LEN`] minus the tag).
@@ -71,6 +74,41 @@ pub struct SourceAttributes {
     pub mtime: Option<DateTime<Utc>>,
 }
 
+/// The crypto section of a format-3 record (P010 C0 design 4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CryptoSection {
+    /// The suite; only [`VAULT_SUITE`] (1) is read.
+    pub suite: u16,
+    /// Plaintext bytes per segment; only 1 MiB is read.
+    pub segment_size: u64,
+    /// The fresh random salt of the seal that wrote the ciphertext.
+    #[serde(with = "hex_array")]
+    pub entry_salt: [u8; 32],
+}
+
+impl CryptoSection {
+    /// The section of a new seal with `entry_salt`.
+    pub const fn new(entry_salt: [u8; 32]) -> Self {
+        Self {
+            suite: VAULT_SUITE,
+            segment_size: crypto_v2::SEGMENT_SIZE,
+            entry_salt,
+        }
+    }
+}
+
+/// The crypto-v1 parameters a format-3 record carries while its migration
+/// is incomplete (P010 C0 design 4.4, 4.5 invariant I2): the legacy `.enc`
+/// still exists and this nonce decrypts it. Not bound to the ciphertext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigratedFrom {
+    /// Format of the record the entry came from: 1 or 2.
+    pub format_version: u32,
+    /// AES-GCM nonce of the legacy ciphertext.
+    #[serde(with = "hex_array")]
+    pub nonce: [u8; 12],
+}
+
 /// Metadata stored alongside each quarantined file.
 ///
 /// Untrusted data when the vault is not root's: its owner can write it.
@@ -86,17 +124,102 @@ pub struct QuarantineMeta {
     pub sha256: String,
     /// Size of the original file in bytes.
     pub file_size: u64,
-    /// AES-GCM nonce used for encryption.
-    pub nonce: [u8; 12],
+    /// AES-256-GCM nonce of a crypto-v1 entry: required in formats 1 and
+    /// 2, absent in format 3 (P010 C0 design 4.4, F-C10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<[u8; 12]>,
     /// Format of this record: 1 for entries written before batch 1e-2 (the
-    /// field is absent there), [`META_FORMAT_VERSION`] for new ones. A
-    /// restore refuses a format newer than this version knows.
+    /// field is absent there), 2 for crypto-v1 entries with owner and mode,
+    /// [`META_FORMAT_VERSION`] for new ones. A restore refuses a format
+    /// newer than this version knows.
     #[serde(default = "format_v1")]
     pub format_version: u32,
     /// Owner, group, mode and modification time of the original; `None` for
     /// format 1 and on platforms without them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceAttributes>,
+    /// Crypto section of a format-3 record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypto: Option<CryptoSection>,
+    /// Legacy parameters of a format-3 record whose migration is
+    /// incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrated_from: Option<MigratedFrom>,
+}
+
+/// How the ciphertext of a record is opened, from its format (P010 C0
+/// design 4.4, 4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordCrypto {
+    /// Formats 1 and 2: AES-256-GCM `<id>.enc` with this nonce.
+    V1 { nonce: [u8; 12] },
+    /// Format 3: segmented `<id>.e3` with this salt, and while the
+    /// migration is incomplete the legacy parameters of `<id>.enc`.
+    V3 {
+        entry_salt: [u8; 32],
+        legacy: Option<MigratedFrom>,
+    },
+}
+
+/// The ciphertext rules of `meta`, or the format to report as
+/// [`crate::RestoreDenied::UnsupportedFormat`]: a format newer than this
+/// version, a format-1 or format-2 record without `nonce` or with a
+/// `crypto` or `migrated_from` section (no version writes one; audit C2
+/// FU-1), a format-3 record
+/// with a top-level `nonce`, without `crypto`, with another suite or segment
+/// size, or with a `migrated_from` of another format (design 4.4).
+pub(crate) fn record_crypto(meta: &QuarantineMeta) -> Result<RecordCrypto, u32> {
+    let version = meta.format_version;
+    match (version, meta.nonce, meta.crypto) {
+        (1 | 2, Some(nonce), None) if meta.migrated_from.is_none() => Ok(RecordCrypto::V1 { nonce }),
+        (3, None, Some(crypto))
+            if crypto.suite == VAULT_SUITE
+                && crypto.segment_size == crypto_v2::SEGMENT_SIZE
+                && meta.migrated_from.is_none_or(|m| matches!(m.format_version, 1 | 2)) =>
+        {
+            Ok(RecordCrypto::V3 {
+                entry_salt: crypto.entry_salt,
+                legacy: meta.migrated_from,
+            })
+        }
+        _ => Err(version),
+    }
+}
+
+/// Retries of root's non-blocking lock on a vault it does not own (Lead
+/// decision, Amendment C2-MF1).
+#[cfg(unix)]
+pub(crate) const ROOT_LOCK_RETRIES: u32 = 5;
+
+/// Delay between two of those attempts.
+#[cfg(unix)]
+pub(crate) const ROOT_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Name of the crypto-v1 ciphertext of entry `id`.
+pub(crate) fn enc_name(id: QuarantineId) -> String {
+    format!("{id}.enc")
+}
+
+/// Name of the crypto-v2 ciphertext of entry `id`.
+pub(crate) fn e3_name(id: QuarantineId) -> String {
+    format!("{id}.e3")
+}
+
+/// Name of the record of entry `id` in `meta/`.
+pub(crate) fn meta_name(id: QuarantineId) -> String {
+    format!("{id}.json")
+}
+
+/// Whether `err` is a refused decryption ([`CryptoError::Decrypt`]) or a
+/// missing file: the cases in which a restore of an incomplete migration
+/// falls back to the legacy ciphertext (design 4.5, state R3).
+pub(crate) fn decrypt_failed_or_missing(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<CryptoError>() == Some(&CryptoError::Decrypt)
+            || cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io| io.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 /// Summary statistics for the quarantine vault.
@@ -106,11 +229,20 @@ pub struct QuarantineStats {
     pub count: usize,
     /// Total size of all original files (before encryption).
     pub total_size: u64,
-    /// Encrypted files without metadata (regular `<uuid>.enc` files left by
-    /// a crash between the two writes of an add, as removed by
-    /// [`Quarantine::delete_orphaned_files`]; design 15.4).
+    /// Encrypted files without metadata (regular `<uuid>.e3` and
+    /// `<uuid>.enc` files left by a crash between the two writes of an add,
+    /// as removed by [`Quarantine::delete_orphaned_files`]; design 15.4).
     #[serde(default)]
     pub orphaned_files: u64,
+    /// Crypto-v1 entries, and migrations that still hold the legacy file
+    /// (P010 C0 design 4.5 states R1 to R4); `sd quarantine migrate`
+    /// reseals them.
+    #[serde(default)]
+    pub legacy_entries: u64,
+    /// Entries whose ciphertext is missing or does not have the recorded
+    /// length (states R6 with an invalid `.e3`, and R8).
+    #[serde(default)]
+    pub damaged_entries: u64,
 }
 
 /// Bounds of a listing of a vault (P008 batch 2b-F2, audit FU-6).
@@ -141,7 +273,9 @@ impl ListLimits {
     /// at most 10 000 names and 1 000 records; [`Quarantine::stats_limited`]
     /// reads the metadata directory twice (for the records, then for the
     /// orphan count) and the vault directory once, so at most 30 000 names,
-    /// 1 000 records and 10 000 type checks of vault entries. A record the
+    /// 1 000 records and 10 000 type checks of vault entries, plus at most
+    /// two `statat` lookups per record read (the entry's `.enc` and `.e3`
+    /// for the legacy and damaged counts), so 2 000 more. A record the
     /// product writes is well under 64 KiB (a path, a threat name, a hash
     /// and a few numbers).
     pub const UNTRUSTED: Self = Self {
@@ -222,10 +356,10 @@ fn at_stage(stage: AddStage) -> impl FnOnce(anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Whether `name` in the vault directory is an encrypted entry file:
-/// a canonical (lowercase, hyphenated) UUID followed by `.enc`.
-fn enc_entry_id(name: &str) -> Option<QuarantineId> {
-    let stem = name.strip_suffix(".enc")?;
+/// Whether `name` in the vault directory is an encrypted entry file: a
+/// canonical (lowercase, hyphenated) UUID followed by `.e3` or `.enc`.
+fn entry_file_id(name: &str) -> Option<QuarantineId> {
+    let stem = name.strip_suffix(".e3").or_else(|| name.strip_suffix(".enc"))?;
     let id = stem.parse::<QuarantineId>().ok()?;
     (id.hyphenated().to_string() == stem).then_some(id)
 }
@@ -519,15 +653,23 @@ pub(crate) fn read_opened(mut reader: impl Read, size: u64, shown: &Path, buffer
 
 #[cfg(test)]
 thread_local! {
+    /// The entry whose inspection by the statistics fails in tests on this
+    /// thread (an error other than "not found" from a `statat`).
+    pub(crate) static INSPECT_FAILS_FOR: std::cell::Cell<Option<QuarantineId>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Effective uid used instead of the real one by the root-add rule
     /// (design 15.3) in tests on this thread, so the rule is driven through
     /// `add` without root.
     pub(crate) static RULE_EUID_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The effective uid the root-add rule decides for.
+/// The effective uid the root-add rule and the migration owner check decide
+/// for.
 #[cfg(unix)]
-fn rule_euid() -> u32 {
+pub(crate) fn rule_euid() -> u32 {
     #[cfg(test)]
     if let Some(euid) = RULE_EUID_OVERRIDE.with(std::cell::Cell::get) {
         return euid;
@@ -592,10 +734,15 @@ fn floor_for(total: u64) -> u64 {
 
 /// Encrypted quarantine vault for malicious files.
 ///
-/// Files are encrypted with AES-256-GCM using a vault-level key,
-/// each with a unique random nonce. Metadata is stored as JSON sidecar files.
+/// New entries (metadata format 3, P010 C0 design 4) are sealed with the
+/// AES-128-GCM of the product suite in 1 MiB segments, under a key derived
+/// per entry and seal from the vault key, with the entry's identity, hash,
+/// path, owner and mode bound into every segment. Entries of formats 1 and
+/// 2 (AES-256-GCM under the vault key) are still restored and are resealed
+/// by [`Quarantine::migrate`]. Metadata is stored as JSON sidecar files.
 pub struct Quarantine {
-    store: Store,
+    pub(crate) store: Store,
+    pub(crate) keys: VaultKeys,
 }
 
 impl Quarantine {
@@ -615,9 +762,12 @@ impl Quarantine {
     /// the key it created.
     #[allow(clippy::needless_pass_by_value)] // public signature kept for existing callers
     pub fn new(vault_dir: PathBuf) -> Result<Self> {
-        Ok(Self {
-            store: Store::open(&vault_dir)?,
-        })
+        Self::with_store(Store::open(&vault_dir)?)
+    }
+
+    fn with_store(store: Store) -> Result<Self> {
+        let keys = VaultKeys::derive(store.key())?;
+        Ok(Self { store, keys })
     }
 
     /// Open an existing vault for reading only (P008 batch 2b-F): the
@@ -627,7 +777,7 @@ impl Quarantine {
     /// the vault directory does not exist; an error when it exists without
     /// `meta/` or without a key.
     pub fn open_existing(vault_dir: &Path) -> Result<Option<Self>> {
-        Ok(Store::open_existing(vault_dir)?.map(|store| Self { store }))
+        Store::open_existing(vault_dir)?.map(Self::with_store).transpose()
     }
 
     /// Path of the vault directory (physical on Unix, as walked by
@@ -712,27 +862,16 @@ impl Quarantine {
         self.check_root_add(&source)?;
         // From the size of the opened descriptor, before anything is read or
         // allocated; checked again below with the exact lengths.
-        self.check_free_space(source.size().saturating_add(TAG_LEN))
+        self.check_free_space(sealed_or_max(source.size()))
             .map_err(at_stage(AddStage::WriteVault))?;
         let mut buffer = reserve_add_buffer(source.size(), source.path())?;
         source.read_into(&mut buffer).map_err(at_stage(AddStage::ReadSource))?;
         let id = Uuid::new_v4();
 
-        let mut hasher = Sha256::new();
+        let mut hasher = Hasher::new();
         hasher.update(&buffer);
-        let sha256 = format!("{:x}", hasher.finalize());
+        let sha256 = crypto_v2::to_hex(&hasher.finish().context("failed to hash the file")?);
         let file_size = buffer.len() as u64;
-
-        let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from(nonce_bytes);
-        let cipher = Aes256Gcm::new_from_slice(self.store.key()).context("failed to create AES-256-GCM cipher")?;
-        // The tag is appended inside the reserved capacity: one buffer of
-        // size + 16 bytes per add (design 15.2 item 1).
-        cipher
-            .encrypt_in_place(&nonce, b"", &mut buffer)
-            .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?;
-        let ciphertext = buffer;
 
         let meta = QuarantineMeta {
             original_path,
@@ -740,20 +879,32 @@ impl Quarantine {
             quarantine_time: Utc::now(),
             sha256,
             file_size,
-            nonce: nonce_bytes,
+            nonce: None,
             format_version: META_FORMAT_VERSION,
             source: source.attributes(),
+            crypto: Some(CryptoSection::new(crypto_v2::fresh_salt()?)),
+            migrated_from: None,
         };
-        let meta_json = serde_json::to_vec_pretty(&meta).context("failed to serialize quarantine metadata")?;
+        let (meta_json, sealed) = self.seal_record(id, &meta)?;
 
-        self.check_free_space(ciphertext.len() as u64 + meta_json.len() as u64)
+        self.check_free_space(sealed_or_max(file_size).saturating_add(meta_json.len() as u64))
             .map_err(at_stage(AddStage::WriteVault))?;
 
+        // The vault lock covers both creates and the removal of the source,
+        // so `clear` or a delete never sees the new `.e3` without its record
+        // (P010 C0 design 4.5, Amendment C2-MF1).
+        let _lock = self.lock_foreground().map_err(at_stage(AddStage::WriteVault))?;
+        // The plaintext buffer is sealed segment by segment straight into the
+        // file: one buffer of the file size plus one segment per add.
         let enc = self
             .store
-            .create(Area::Vault, &format!("{id}.enc"), &ciphertext)
+            .create_with(Area::Vault, &e3_name(id), |file| {
+                let mut out = file;
+                crypto_v2::seal_into(&mut out, &sealed.entry, &sealed.bound, &buffer)
+            })
             .map_err(at_stage(AddStage::WriteVault))?;
-        let meta_file = match self.store.create(Area::Meta, &format!("{id}.json"), &meta_json) {
+        drop(buffer);
+        let meta_file = match self.store.create(Area::Meta, &meta_name(id), &meta_json) {
             Ok(f) => f,
             Err(e) => {
                 self.store.discard(&enc);
@@ -783,6 +934,22 @@ impl Quarantine {
             );
         }
         Ok(AddReport { id, other_links })
+    }
+
+    /// Serialise the format-3 record `meta` of entry `id`, parse it back and
+    /// derive from the parsed value the bound metadata and the entry keys
+    /// its ciphertext is sealed with (P010 C0 design 4.4, F-C9).
+    pub(crate) fn seal_record(&self, id: QuarantineId, meta: &QuarantineMeta) -> Result<(Vec<u8>, SealParams)> {
+        let json = serde_json::to_vec_pretty(meta).context("failed to serialize quarantine metadata")?;
+        let parsed: QuarantineMeta =
+            serde_json::from_slice(&json).context("failed to parse the serialized quarantine metadata")?;
+        let salt = parsed
+            .crypto
+            .map(|c| c.entry_salt)
+            .context("format-3 record without crypto section")?;
+        let bound = crypto_v2::bound_meta(&id, &parsed)?;
+        let entry = self.keys.entry(&id, &salt)?;
+        Ok((json, SealParams { bound, entry }))
     }
 
     /// The root-add rule of design 15.3, on the owner of the opened source.
@@ -881,13 +1048,9 @@ impl Quarantine {
     ) -> Result<RestoreReport> {
         #[cfg(unix)]
         {
+            let _lock = self.lock_foreground()?;
             let meta = self.load_meta(id, MAX_META_LEN)?;
-            if meta.format_version > META_FORMAT_VERSION {
-                return Err(anyhow::Error::new(crate::RestoreDenied::UnsupportedFormat {
-                    path: self.store.meta_path().join(format!("{id}.json")),
-                    version: meta.format_version,
-                }));
-            }
+            let rules = self.checked_record_crypto(id, &meta)?;
             let (target_path, original) = match to {
                 RestoreTo::Original => (meta.original_path.as_path(), true),
                 RestoreTo::Path(path) => (path, false),
@@ -903,14 +1066,9 @@ impl Quarantine {
             };
             let resolved = target::resolve(target_path, &request)?;
 
-            let cap = meta.file_size.saturating_add(TAG_LEN).min(MAX_ENCRYPTED_LEN);
-            // One buffer, decrypted in place (design 15.2 item 1).
-            let mut plaintext = self.store.read(Area::Vault, &format!("{id}.enc"), cap)?;
-            let nonce = Nonce::from(meta.nonce);
-            let cipher = Aes256Gcm::new_from_slice(self.store.key()).context("failed to create AES-256-GCM cipher")?;
-            cipher
-                .decrypt_in_place(&nonce, b"", &mut plaintext)
-                .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
+            // The whole plaintext, verified against the record's SHA-256,
+            // before anything is written to the target.
+            let plaintext = self.decrypt_entry(id, &meta, rules)?;
 
             tracing::debug!(id = %id, to = ?resolved.path(), "restoring from quarantine");
             let report = target::write(resolved, &plaintext)?;
@@ -928,13 +1086,174 @@ impl Quarantine {
         }
     }
 
+    /// The checked ciphertext rules of `meta` (entry `id`); a record this
+    /// version does not read is [`crate::RestoreDenied::UnsupportedFormat`].
+    #[cfg(unix)] // restore is Unix only (design 2.8)
+    pub(crate) fn checked_record_crypto(&self, id: QuarantineId, meta: &QuarantineMeta) -> Result<RecordCrypto> {
+        record_crypto(meta).map_err(|version| {
+            anyhow::Error::new(crate::RestoreDenied::UnsupportedFormat {
+                path: self.store.meta_path().join(meta_name(id)),
+                version,
+            })
+        })
+    }
+
+    /// The plaintext of entry `id`, fully decrypted and checked against the
+    /// record's SHA-256 (P010 C0 design 4.3, 4.5). A format-3 entry whose
+    /// migration is incomplete (states R3, R4) is opened from `<id>.e3`
+    /// and, when that is missing or does not decrypt, from the legacy
+    /// `<id>.enc` with `migrated_from.nonce`.
+    #[cfg(unix)] // restore is Unix only (design 2.8)
+    pub(crate) fn decrypt_entry(
+        &self,
+        id: QuarantineId,
+        meta: &QuarantineMeta,
+        rules: RecordCrypto,
+    ) -> Result<Vec<u8>> {
+        match rules {
+            RecordCrypto::V1 { nonce } => self.decrypt_legacy(id, meta, &nonce),
+            RecordCrypto::V3 { entry_salt, legacy } => match (self.decrypt_v3(id, meta, &entry_salt), legacy) {
+                (Ok(plaintext), _) => Ok(plaintext),
+                (Err(e), Some(from)) if decrypt_failed_or_missing(&e) => {
+                    tracing::warn!(
+                        id = %id,
+                        error = %format!("{e:#}"),
+                        "migration incomplete: restoring from the legacy ciphertext"
+                    );
+                    self.decrypt_legacy(id, meta, &from.nonce)
+                }
+                (Err(e), _) => Err(e),
+            },
+        }
+    }
+
+    /// The crypto-v1 ciphertext `<id>.enc`, decrypted with `nonce` and
+    /// checked against the record's SHA-256.
+    #[cfg(unix)] // restore is Unix only (design 2.8)
+    pub(crate) fn decrypt_legacy(&self, id: QuarantineId, meta: &QuarantineMeta, nonce: &[u8; 12]) -> Result<Vec<u8>> {
+        let cap = meta.file_size.saturating_add(TAG_LEN).min(MAX_ENCRYPTED_LEN);
+        // One buffer, decrypted in place (design 15.2 item 1).
+        let data = self.store.read(Area::Vault, &enc_name(id), cap)?;
+        crate::legacy_v1::decrypt(self.store.key(), nonce, data, &meta.sha256)
+    }
+
+    /// The crypto-v2 ciphertext `<id>.e3` under the reader rules of design
+    /// 4.3, with the bound metadata built from `meta` as parsed.
+    #[cfg(unix)] // restore is Unix only (design 2.8)
+    pub(crate) fn decrypt_v3(&self, id: QuarantineId, meta: &QuarantineMeta, entry_salt: &[u8; 32]) -> Result<Vec<u8>> {
+        let Some(opened) = self.store.open_regular(Area::Vault, &e3_name(id))? else {
+            return Err(
+                anyhow::Error::new(io::Error::from(io::ErrorKind::NotFound)).context(format!(
+                    "vault file not found: {}",
+                    self.store.path().join(e3_name(id)).display()
+                )),
+            );
+        };
+        self.open_v3_from(id, meta, entry_salt, &opened.file, opened.len)
+    }
+
+    /// Open a crypto-v2 ciphertext read from `file` of `len` bytes.
+    pub(crate) fn open_v3_from(
+        &self,
+        id: QuarantineId,
+        meta: &QuarantineMeta,
+        entry_salt: &[u8; 32],
+        file: impl Read,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        if meta.file_size > MAX_SOURCE_LEN {
+            anyhow::bail!(
+                "vault entry is larger than allowed ({} bytes, at most {MAX_SOURCE_LEN})",
+                meta.file_size
+            );
+        }
+        let sha256 = crypto_v2::parse_hex::<32>(&meta.sha256).context("vault record has no valid SHA-256")?;
+        let bound = crypto_v2::bound_meta(&id, meta)?;
+        let entry = self.keys.entry(&id, entry_salt)?;
+        crypto_v2::open_from(file, len, &entry, &bound, meta.file_size, &sha256)
+    }
+
+    /// The vault lock for a foreground operation (P010 C0 design 4.5,
+    /// F-C8): `None`, with a warning, when the file system has no lock.
+    pub(crate) fn lock_foreground(&self) -> Result<Option<VaultLock>> {
+        match self.lock() {
+            Ok(lock) => Ok(Some(lock)),
+            Err(e) if lock_unavailable(&e) => {
+                tracing::warn!(
+                    vault = ?self.store.path(),
+                    error = %e,
+                    "vault lock unavailable on this file system; proceeding without it"
+                );
+                Ok(None)
+            }
+            Err(e) => {
+                Err(anyhow::Error::new(e).context(format!("failed to lock vault: {}", self.store.path().display())))
+            }
+        }
+    }
+
+    /// The vault lock; under `cfg(test)` a thread-local seam reports it
+    /// unavailable. Root acting on a vault it does not trust (one it does
+    /// not own) takes it without waiting, retried [`ROOT_LOCK_RETRIES`]
+    /// times [`ROOT_LOCK_RETRY_DELAY`] apart, so the vault's owner cannot
+    /// stall a root thread; when the retries run out the error is of kind
+    /// [`io::ErrorKind::WouldBlock`] (P010 C0 design 4.5, Amendment C2-MF1).
+    pub(crate) fn lock(&self) -> io::Result<VaultLock> {
+        #[cfg(test)]
+        if LOCK_UNAVAILABLE.with(std::cell::Cell::get) {
+            return Err(unavailable_for_test());
+        }
+        #[cfg(unix)]
+        if self.root_on_foreign_vault() {
+            return self.lock_bounded();
+        }
+        self.store.lock()
+    }
+
+    /// Whether this process acts as root on a vault root does not trust.
+    #[cfg(unix)]
+    fn root_on_foreign_vault(&self) -> bool {
+        let facts = self.store.owner_facts();
+        rule_euid() == 0 && !crate::store::vault_trusted(0, &facts.vault, &facts.meta, facts.key_uid)
+    }
+
+    /// The non-blocking lock with its bounded retry.
+    #[cfg(unix)]
+    fn lock_bounded(&self) -> io::Result<VaultLock> {
+        let mut retries = 0u32;
+        loop {
+            match self.store.try_lock() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && retries < ROOT_LOCK_RETRIES => {
+                    retries += 1;
+                    std::thread::sleep(ROOT_LOCK_RETRY_DELAY);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "the vault is busy: another process holds its lock (tried {} times)",
+                            ROOT_LOCK_RETRIES + 1
+                        ),
+                    ));
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Permanently delete a quarantined file and its metadata.
     ///
-    /// Both names are unlinked relative to the held vault directories; a name
-    /// that does not exist is not an error.
+    /// `<id>.e3`, `<id>.enc`, `meta/<id>.json` and `meta/<id>.json.migrate`
+    /// are unlinked relative to the held vault directories under the vault
+    /// lock (P010 C0 design 4.5, F-C8), so a delete cannot race a migration
+    /// that would bring the entry back; a name that does not exist is not an
+    /// error.
     pub fn delete(&self, id: QuarantineId) -> Result<()> {
-        self.store.remove(Area::Vault, &format!("{id}.enc"))?;
-        self.store.remove(Area::Meta, &format!("{id}.json"))?;
+        let _lock = self.lock_foreground()?;
+        self.store.remove(Area::Vault, &e3_name(id))?;
+        self.store.remove(Area::Vault, &enc_name(id))?;
+        self.store.remove(Area::Meta, &meta_name(id))?;
+        self.store.remove(Area::Meta, &format!("{}.migrate", meta_name(id)))?;
         tracing::info!(id = %id, "quarantine entry deleted");
         Ok(())
     }
@@ -1001,6 +1320,21 @@ impl Quarantine {
         let mut listing = self.list_limited(limits)?;
         let (orphans, more) = self.orphans_within(limits)?;
         listing.truncated |= more;
+        let mut legacy_entries = 0u64;
+        let mut damaged_entries = 0u64;
+        for (id, meta) in &listing.entries {
+            // An entry whose files cannot be inspected counts as damaged; it
+            // never fails the statistics of the whole vault (audit C2 SF-2).
+            let health = self.entry_health(*id, meta).unwrap_or_else(|e| {
+                tracing::warn!(id = %id, error = %format!("{e:#}"), "quarantine entry cannot be inspected");
+                EntryHealth::Damaged
+            });
+            match health {
+                EntryHealth::Legacy => legacy_entries += 1,
+                EntryHealth::Damaged => damaged_entries += 1,
+                EntryHealth::Current | EntryHealth::Unsupported => {}
+            }
+        }
         let stats = QuarantineStats {
             count: listing.entries.len(),
             total_size: listing
@@ -1008,25 +1342,62 @@ impl Quarantine {
                 .iter()
                 .fold(0u64, |sum, (_, m)| sum.saturating_add(m.file_size)),
             orphaned_files: orphans.len() as u64,
+            legacy_entries,
+            damaged_entries,
         };
         Ok((stats, listing))
     }
 
+    /// The state of entry `id` for the statistics (P010 C0 design 4.5,
+    /// recovery table), from its record and at most two `statat` calls;
+    /// nothing is decrypted, so an `.e3` of the recorded length counts as
+    /// current.
+    fn entry_health(&self, id: QuarantineId, meta: &QuarantineMeta) -> Result<EntryHealth> {
+        #[cfg(test)]
+        if INSPECT_FAILS_FOR.with(std::cell::Cell::get) == Some(id) {
+            anyhow::bail!("inspection of entry {id} failed (test seam)");
+        }
+        let Ok(rules) = record_crypto(meta) else {
+            return Ok(EntryHealth::Unsupported);
+        };
+        let enc = self.store.regular_len(Area::Vault, &enc_name(id))?.is_some();
+        Ok(match rules {
+            RecordCrypto::V1 { .. } | RecordCrypto::V3 { legacy: Some(_), .. } if enc => EntryHealth::Legacy,
+            RecordCrypto::V1 { .. } => EntryHealth::Damaged,
+            RecordCrypto::V3 { .. } => {
+                let e3 = self.store.regular_len(Area::Vault, &e3_name(id))?;
+                if e3.is_some() && e3 == crypto_v2::sealed_len(meta.file_size) {
+                    EntryHealth::Current
+                } else {
+                    EntryHealth::Damaged
+                }
+            }
+        })
+    }
+
     /// Encrypted entry files without metadata (design 15.4): regular files
     /// in the vault directory, read and inspected through its descriptor,
-    /// whose name is a canonical UUID followed by `.enc` and that have no
-    /// `meta/<uuid>.json`. Left by a crash between the two writes of an add;
+    /// whose name is a canonical UUID followed by `.e3` or `.enc` and that
+    /// have no `meta/<uuid>.json` (P010 C0 design 4.5 state R9). An id with
+    /// both files is listed once. Left by a crash between the two writes of an add;
     /// nothing removes them automatically. Exactly what
     /// [`Self::delete_orphaned_files`] removes (a link or a directory with
     /// such a name is neither counted nor removed; audit 1e-3 F-4).
     pub fn orphaned_files(&self) -> Result<Vec<QuarantineId>> {
-        Ok(self.orphans_within(ListLimits::NONE)?.0)
+        let mut ids: Vec<QuarantineId> = self
+            .orphans_within(ListLimits::NONE)?
+            .0
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        ids.dedup();
+        Ok(ids)
     }
 
     /// [`Self::orphaned_files`] among the first `limits.max_names` names of
     /// each directory, and whether either holds more. Nothing is counted
     /// when the metadata directory holds more.
-    fn orphans_within(&self, limits: ListLimits) -> Result<(Vec<QuarantineId>, bool)> {
+    fn orphans_within(&self, limits: ListLimits) -> Result<(Vec<(QuarantineId, String)>, bool)> {
         let (meta, meta_more) = self.store.names(Area::Meta, limits.max_names)?;
         if meta_more {
             return Ok((Vec::new(), true));
@@ -1034,9 +1405,12 @@ impl Quarantine {
         let with_meta: std::collections::HashSet<String> = meta.into_iter().collect();
         let (vault, vault_more) = self.store.names(Area::Vault, limits.max_names)?;
         let mut orphans = Vec::new();
-        for id in vault.iter().filter_map(|name| enc_entry_id(name)) {
-            if !with_meta.contains(&format!("{id}.json")) && self.store.is_regular(Area::Vault, &format!("{id}.enc"))? {
-                orphans.push(id);
+        for name in vault {
+            let Some(id) = entry_file_id(&name) else {
+                continue;
+            };
+            if !with_meta.contains(&meta_name(id)) && self.store.is_regular(Area::Vault, &name)? {
+                orphans.push((id, name));
             }
         }
         orphans.sort_unstable();
@@ -1044,14 +1418,18 @@ impl Quarantine {
     }
 
     /// Remove the encrypted entry files without metadata (design 15.4), each
-    /// relative to the held vault directory and only while its name is a
-    /// regular file (a link or another type is left). Returns how many were
-    /// removed.
+    /// relative to the held vault directory, under the vault lock, and only
+    /// while its name is a regular file and the entry still has no record
+    /// (a link or another type is left). Returns how many were removed.
     pub fn delete_orphaned_files(&self) -> Result<u64> {
         let mut removed = 0u64;
-        for id in self.orphaned_files()? {
-            if self.store.remove_regular(Area::Vault, &format!("{id}.enc"))? {
-                tracing::info!(id = %id, "orphaned quarantine file removed");
+        for (id, name) in self.orphans_within(ListLimits::NONE)?.0 {
+            let _lock = self.lock_foreground()?;
+            if self.store.regular_len(Area::Meta, &meta_name(id))?.is_some() {
+                continue;
+            }
+            if self.store.remove_regular(Area::Vault, &name)? {
+                tracing::info!(id = %id, file = name, "orphaned quarantine file removed");
                 removed += 1;
             }
         }
@@ -1059,8 +1437,8 @@ impl Quarantine {
     }
 
     /// Load metadata for a specific quarantine ID, at most `cap` bytes.
-    fn load_meta(&self, id: QuarantineId, cap: u64) -> Result<QuarantineMeta> {
-        let name = format!("{id}.json");
+    pub(crate) fn load_meta(&self, id: QuarantineId, cap: u64) -> Result<QuarantineMeta> {
+        let name = meta_name(id);
         let data = self.store.read(Area::Meta, &name, cap)?;
         serde_json::from_slice(&data).with_context(|| {
             format!(
@@ -1068,6 +1446,50 @@ impl Quarantine {
                 self.store.meta_path().join(&name).display()
             )
         })
+    }
+}
+
+/// The bound metadata and entry keys of one seal
+/// ([`Quarantine::seal_record`]).
+pub(crate) struct SealParams {
+    pub(crate) bound: Vec<u8>,
+    pub(crate) entry: crypto_v2::EntryKeys,
+}
+
+/// The state of an entry for [`QuarantineStats`].
+enum EntryHealth {
+    /// A crypto-v2 entry whose ciphertext has the recorded length.
+    Current,
+    /// A crypto-v1 entry, or a migration that still holds the legacy file.
+    Legacy,
+    /// The ciphertext the record needs is missing or of another length.
+    Damaged,
+    /// A record this version does not read.
+    Unsupported,
+}
+
+/// Length of the sealed file of `file_size` bytes, saturated.
+fn sealed_or_max(file_size: u64) -> u64 {
+    crypto_v2::sealed_len(file_size).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the vault lock unavailable for operations on this thread, as
+    /// on a file system without `flock` (design 4.5).
+    pub(crate) static LOCK_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The error a file system without locks gives.
+#[cfg(test)]
+fn unavailable_for_test() -> io::Error {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(rustix::io::Errno::NOLCK.raw_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        io::Error::from(io::ErrorKind::Unsupported)
     }
 }
 

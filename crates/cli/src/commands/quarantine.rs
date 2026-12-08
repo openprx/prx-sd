@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use colored::Colorize;
 use prx_sd_quarantine::{
-    ListLimits, OwnerChangeReason, RestoreDenied, RestoreOptions, RestoreStage, RestoreTo, VaultListing,
+    EntryOutcome, KeptReason, ListLimits, OwnerChangeReason, RestoreDenied, RestoreOptions, RestoreStage, RestoreTo,
+    VaultListing,
 };
 use prx_sd_safefs::error::SymlinkReason;
 
 use crate::QuarantineAction;
 use crate::output;
 
-/// Open the real AES-256-GCM quarantine vault.
+/// Open the real encrypted quarantine vault.
 fn open_quarantine(data_dir: &Path) -> Result<prx_sd_quarantine::Quarantine> {
     let vault_dir = data_dir.join("quarantine");
     prx_sd_quarantine::Quarantine::new(vault_dir).context("failed to open quarantine vault")
@@ -114,6 +115,7 @@ pub fn run(action: QuarantineAction, data_dir: &Path) -> Result<()> {
         QuarantineAction::Delete { id } => cmd_delete(writable("quarantine delete"), &id),
         QuarantineAction::DeleteAll { yes } => cmd_delete_all(writable("quarantine delete-all"), yes),
         QuarantineAction::Stats => cmd_stats(&trust),
+        QuarantineAction::Migrate => cmd_migrate(writable("quarantine migrate")),
     }
 }
 
@@ -678,6 +680,18 @@ fn cmd_stats(trust: &prx_sd_core::DataDirTrust) -> Result<()> {
             stats.orphaned_files
         );
     }
+    if stats.legacy_entries > 0 {
+        println!(
+            "  Legacy:       {} entr(ies) in the vault format of an earlier version (run `sd quarantine migrate`)",
+            stats.legacy_entries
+        );
+    }
+    if stats.damaged_entries > 0 {
+        println!(
+            "  Damaged:      {} entr(ies) whose encrypted file is missing or incomplete",
+            stats.damaged_entries
+        );
+    }
 
     let entries = listing.entries;
     if let Some((_, newest)) = entries.first() {
@@ -690,12 +704,74 @@ fn cmd_stats(trust: &prx_sd_core::DataDirTrust) -> Result<()> {
     Ok(())
 }
 
+/// Why `sd quarantine migrate` left an entry as it is, for its output.
+const fn kept_text(reason: KeptReason) -> &'static str {
+    match reason {
+        KeptReason::Durability => {
+            "the file system refused a durable directory sync; the entry stays in the earlier format and still restores"
+        }
+        KeptReason::Corrupt => "its encrypted file does not decrypt to the recorded content; nothing was removed",
+        KeptReason::Damaged => "its encrypted file is missing or invalid; nothing was removed",
+        KeptReason::Changed => "a file changed while it was migrated; run the command again",
+        KeptReason::Unsupported => "its metadata is not in a format this version reads",
+        _ => "an I/O error stopped it; run the command again",
+    }
+}
+
+fn cmd_migrate(data_dir: &Path) -> Result<()> {
+    let q = open_quarantine(data_dir)?;
+    let report = q.migrate()?;
+    let mut stray = 0usize;
+    for (id, outcome) in &report.entries {
+        match outcome {
+            EntryOutcome::Kept(reason) => println!("  {} {id}: {}", "kept".yellow(), kept_text(*reason)),
+            EntryOutcome::StrayLegacyRemoved => stray += 1,
+            _ => {}
+        }
+    }
+    println!(
+        "{} Migrated {} quarantine entr(ies) to the current vault format",
+        "OK".green().bold(),
+        report.migrated()
+    );
+    if stray > 0 {
+        println!(
+            "{} Removed {stray} leftover encrypted file(s) of earlier entries",
+            "OK".green().bold()
+        );
+    }
+    let kept = report.kept();
+    if kept > 0 {
+        println!(
+            "{} {kept} entr(ies) left as they are (see above); every one still restores with this version",
+            "note:".yellow()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use prx_sd_quarantine::{DirConfirmation, OwnerChangeConfirmation};
 
     use super::*;
+
+    #[test]
+    fn every_kept_reason_has_its_own_text() {
+        let reasons = [
+            KeptReason::Durability,
+            KeptReason::Corrupt,
+            KeptReason::Damaged,
+            KeptReason::Changed,
+            KeptReason::Unsupported,
+            KeptReason::Io,
+        ];
+        let mut texts: Vec<&str> = reasons.iter().map(|r| kept_text(*r)).collect();
+        texts.sort_unstable();
+        texts.dedup();
+        assert_eq!(texts.len(), reasons.len());
+    }
 
     const ROOT_DIR: DirConfirmation = DirConfirmation { dev: 7, ino: 42 };
     const OWNER: OwnerChangeConfirmation = OwnerChangeConfirmation {
