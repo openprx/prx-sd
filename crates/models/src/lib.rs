@@ -22,12 +22,18 @@
 //! MF2 adds [`pickle`]: the symbolic pickle VM (ported from `ModelAudit`),
 //! its allow and deny lists, and the `.npy` header reader.
 //!
+//! MF3 adds [`container`]: the `PyTorch`-compatible zip walker, the legacy
+//! `PyTorch` layouts, 7z-wrapped archives, `TorchScript`, `.npz`, Keras 3,
+//! llamafile and OCI model layouts, with the PM-CTR rules and the children
+//! `model-unpack` hands to other engines.
+//!
 //! The engine adapters (MF11) map these types onto the P010 engine contract;
 //! the library itself does not depend on the engine crate.
 #![forbid(unsafe_code)]
 
 pub mod budget;
 pub mod catalogue;
+pub mod container;
 pub mod detect;
 pub mod facts;
 pub mod finding;
