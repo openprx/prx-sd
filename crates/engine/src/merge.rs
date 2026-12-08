@@ -187,7 +187,7 @@ pub fn merge(inputs: &MergeInputs<'_>, policy: &MergePolicy) -> ScanResult {
             inputs.scan_time_ms,
         ),
     };
-    result.signature_source = findings.iter().any(|d| d.self_match);
+    result.signature_source = signature_source(&findings);
     result.self_match_rescans = notes.iter().map(|n| n.self_match_rescans).sum();
     result.self_match_rescan_ms = notes.iter().map(|n| n.self_match_rescan_ms).sum();
     result.detections = findings;
@@ -197,6 +197,20 @@ pub fn merge(inputs: &MergeInputs<'_>, policy: &MergePolicy) -> ScanResult {
     // Step 7: never Clean when incomplete.
     result.mark_incomplete(incomplete);
     result
+}
+
+/// Whether the result is a signature source (P008 batch 2 design 4.7): a
+/// detection was lowered by the self-match cap and no hash match decides the
+/// result.
+///
+/// Since E0-D1 the YARA layer still runs after a hash hit, so a known-bad
+/// copy of a rule file carries both the hash detection and the capped YARA
+/// one; the hash match decides it, as it did when the YARA layer was skipped.
+fn signature_source(findings: &[Detection]) -> bool {
+    let hash_decides = findings
+        .iter()
+        .any(|d| d.level_source == LevelSource::HashMatch && d.severity >= Severity::High);
+    !hash_decides && findings.iter().any(|d| d.self_match)
 }
 
 /// Canonical engine order: the three engines of today's pipeline first, in

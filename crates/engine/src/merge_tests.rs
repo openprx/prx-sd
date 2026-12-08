@@ -527,6 +527,41 @@ fn notes_give_details_and_counters_in_engine_order() {
     assert_eq!((r.self_match_rescans, r.self_match_rescan_ms), (1, 5));
 }
 
+/// A YARA detection lowered by the self-match cap (P008 batch 2 design 4.7).
+fn self_matched_yara() -> Detection {
+    let mut d = yara(Severity::Medium, "Own_Rule");
+    d.capped = true;
+    d.uncapped_severity = Some(Severity::Critical);
+    d.self_match = true;
+    d
+}
+
+#[test]
+fn self_match_alone_is_a_signature_source() {
+    let r = Case::new(today(), vec![self_matched_yara()]).merge();
+    assert_eq!(r.threat_level, ThreatLevel::Suspicious);
+    assert!(r.signature_source);
+    assert!(!r.permits_automatic_action());
+}
+
+/// A known-bad copy of a rule file: the hash match decides the result, as it
+/// did before E0-D1 let the YARA layer run after a hash hit.
+#[test]
+fn hash_match_beside_self_match_is_not_a_signature_source() {
+    let r = Case::new(today(), vec![hash(Severity::High), self_matched_yara()]).merge();
+    assert_eq!(r.threat_level, ThreatLevel::Malicious);
+    assert_eq!(r.detection_type, Some(DetectionType::Hash));
+    assert!(!r.signature_source);
+    assert!(r.detections.iter().any(|d| d.self_match));
+    assert!(r.permits_automatic_action());
+    // Only a hash match decides it that way: beside a high heuristic
+    // detection the self-match is still reported, and the heuristic one is
+    // acted on (audit MF-2).
+    let r = Case::new(today(), vec![heuristic(Severity::High), self_matched_yara()]).merge();
+    assert!(r.signature_source);
+    assert!(r.permits_automatic_action());
+}
+
 /// Every permutation of three items, by index.
 const PERMUTATIONS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 

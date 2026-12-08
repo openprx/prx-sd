@@ -231,6 +231,9 @@ fn assert_equivalent(name: &str, old: &ScanResult, new: &ScanResult) {
         // theirs after it.
         assert_eq!(new_detections.first(), old.detections.first(), "{name}: hash detection");
         assert_eq!(new.details.first(), old.details.first(), "{name}: hash detail");
+        // A self-match the YARA layer now finds after the hash hit does not
+        // make the result a signature source (P008 batch 2 design 4.7).
+        assert_eq!(new.signature_source, old.signature_source, "{name}: signature source");
         return;
     }
     assert_eq!(new_detections, old.detections, "{name}: detections");
