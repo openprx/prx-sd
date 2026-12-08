@@ -61,6 +61,46 @@ int BPF_PROG(probe_fentry, struct file *file)
     return 0;
 }
 
+/* ── Tier 1 self-tests (audit S5): each refuses the target thread's operation ── */
+
+#define MAY_WRITE 0x2
+
+SEC("lsm/task_alloc")
+int BPF_PROG(probe_lsm_task_alloc, struct task_struct *task, unsigned long clone_flags, int ret)
+{
+    if (ret)
+        return ret;
+    return refuse();
+}
+
+SEC("fmod_ret/security_task_alloc")
+int BPF_PROG(probe_fmod_task_alloc, struct task_struct *task, unsigned long clone_flags, int ret)
+{
+    if (ret)
+        return ret;
+    return refuse();
+}
+
+SEC("lsm/file_permission")
+int BPF_PROG(probe_lsm_file_permission, struct file *file, int mask, int ret)
+{
+    if (ret)
+        return ret;
+    if (!(mask & MAY_WRITE))
+        return 0;
+    return refuse();
+}
+
+SEC("fmod_ret/security_file_permission")
+int BPF_PROG(probe_fmod_file_permission, struct file *file, int mask, int ret)
+{
+    if (ret)
+        return ret;
+    if (!(mask & MAY_WRITE))
+        return 0;
+    return refuse();
+}
+
 /* Task storage written from a tracing program; userspace reads it by pidfd. */
 SEC("fentry/security_file_open")
 int BPF_PROG(probe_task_storage, struct file *file)

@@ -31,12 +31,20 @@
 #define PT_PKGFILE         (1u << 11)
 #define PT_OPERAND_BOUND   (1u << 12)
 #define PT_NETREAD         (1u << 13)
+/*
+ * Internal, not a design flag: the process is counted in tree_members.
+ * Set and cleared with atomic operations so only one exiting thread
+ * decrements the count (audit S1). Never copied at fork.
+ */
+#define PT_COUNTED         (1u << 31)
 
 /* governed(p) (design 1.4, revision 3) */
 #define PT_GOVERNED_MASK (PT_UNTRUSTED | PT_HIJACKED | PT_INTERP | PT_NETPIPE | PT_PENDING_HASH | PT_INTERP_PENDING)
 
 /* Flags TR-1 does not copy into a child (design 1.5 TR-1). */
-#define PT_FORK_NOCOPY (PT_NETIO | PT_NETREAD | PT_INTERP_PENDING | PT_OPERAND_BOUND | PT_EXEC_UNTRUSTED | PT_PKGFILE)
+#define PT_FORK_NOCOPY                                                                                   \
+    (PT_NETIO | PT_NETREAD | PT_INTERP_PENDING | PT_OPERAND_BOUND | PT_EXEC_UNTRUSTED | PT_PKGFILE | PT_COUNTED | \
+     PT_SD_STOPPED)
 
 /* ── Tree state flags (design 1.4) ────────────────────────────────────── */
 
@@ -75,6 +83,12 @@
 
 #define FS_HAS_GEN     (1u << 0)
 #define FS_VERSIONED   (1u << 1)
+/*
+ * Content can change without a local write-open of the inode (overlayfs keyed
+ * by the overlay inode, FUSE, network filesystems): nothing on it is trusted
+ * (audit M9).
+ */
+#define FS_NOTRUST     (1u << 2)
 
 /* ── Open intent bits (design 1.5, deviation 2) ───────────────────────── */
 
@@ -91,6 +105,10 @@
 /* taint_cfg.flags */
 #define CFG_TRACE_BPRM (1u << 0) /* emit one EV_BPRM_LEVEL per binfmt level (KC-9 test) */
 
+/* taint_cfg.storage_mode: which proc_trust map the pinned state lives in */
+#define STORAGE_TASK 1
+#define STORAGE_FB   2
+
 /* ── Counter indices in the `counters` array ──────────────────────────── */
 
 #define CNT_FB_USED          0 /* entries in the fallback proc_trust hash */
@@ -98,6 +116,9 @@
 #define CNT_CRIT_DROPS       2 /* failed reservations on the critical ring */
 #define CNT_FAIL_CLOSED      3 /* entries that could not be created (M15) */
 #define CNT_FORK_REFUSED     4 /* T1 forks refused for a missing entry */
+#define CNT_ORPHAN_OVERFLOW  5 /* orphan records that did not fit (audit S2) */
+#define CNT_GOV_LOST         6 /* gov_written records parked in gov_lost (ring full) */
+#define CNT_GOV_FAILSAFE     7 /* writes refused (T1) or writers stopped (T2) for a lost record */
 #define CNT_MAX              8
 
 /* ── Critical ring event kinds ────────────────────────────────────────── */
@@ -132,6 +153,13 @@ struct trusted_val {
     __u32 uid;      /* TC_USER_ALLOWED: the granting uid, or TRUST_ANY_UID */
     __u32 class;    /* TC_* */
     __u32 pad;
+    __u64 wgen;     /* write generation the indexer read before hashing (TR-7, revision 6.1 G1) */
+};
+
+/* Single entry of `wgen_state` (TR-7, revision 6.1 G1). */
+struct wgen_state {
+    __u64 counter; /* global monotonic write generation */
+    __u64 floor;   /* trusted entries recorded below it read untrusted (table full) */
 };
 
 /* Design 1.4, verbatim. */
@@ -172,11 +200,45 @@ struct open_intent_key {
 };
 
 struct taint_cfg {
-    __u32 tier;       /* TIER_* */
-    __u32 flags;      /* CFG_* */
-    __u32 sd_tgid;    /* the service's tgid */
-    __u32 calib_tgid; /* the task whose descriptors key_calib reports */
-    __u64 boot_id;    /* hash of /proc/sys/kernel/random/boot_id */
+    __u32 tier;         /* TIER_* */
+    __u32 flags;        /* CFG_* */
+    __u32 sd_tgid;      /* the service's tgid */
+    __u32 calib_tgid;   /* the task whose descriptors key_calib reports */
+    __u64 boot_id;      /* hash of /proc/sys/kernel/random/boot_id */
+    __u64 scope_cgroup; /* 0: every task (production); else only tasks in this cgroup or below (tests, audit M1) */
+    __u32 gen;          /* generation of the programs that act; others return at once (audit S4) */
+    __u32 storage_mode; /* STORAGE_*: fixed by the first start, kept by every restart */
+    __u32 fs_next;      /* next fs_index number; numbers are never reused (audit M8, G4) */
+    __u32 scope_level;  /* informational: cgroup level of scope_cgroup */
+};
+
+/* Value of gov_lost[obj_key]: a gov_written record the ring could not take (audit M10). */
+struct gov_lost_val {
+    __u64 tree_id;
+    __u32 tgid;
+    __u32 tid;
+};
+
+/*
+ * A service request applied in the kernel (audit M2): flag changes on a
+ * process entry or a tree state are atomic operations there, never a
+ * userspace read-modify-write or element replacement.
+ */
+#define CTL_PROC_OR   1 /* OR bits into the process entry (created if needed); may start a tree */
+#define CTL_PROC_AND  2 /* clear bits; governed bits and PT_COUNTED cannot be cleared */
+#define CTL_TREE_OR   3 /* OR bits into tree_state; a missing state stays missing (M15) */
+#define CTL_TREE_AND  4 /* clear bits in tree_state */
+
+struct ctl_req {
+    __u32 op;             /* CTL_* */
+    __u32 tgid;           /* CTL_PROC_*: the process (its leader's id) */
+    __u64 start_boottime; /* CTL_PROC_*: 0, or the leader's start time in ns (pid reuse check) */
+    __u64 tree_id;        /* CTL_TREE_*: the tree */
+    __u32 bits;
+    __s32 result;         /* out: 0, -ESRCH, -ESTALE, -ENOENT, -ENOMEM, -EINVAL */
+    __u32 out_flags;      /* out: flags after the change */
+    __u32 done;           /* out: 1 when a program handled the request */
+    __u64 out_tree;       /* out: CTL_PROC_*: tree id after the change */
 };
 
 struct taint_event {
@@ -212,7 +274,10 @@ struct calib_rec {
     __u64 size;
     struct obj_key key;
     __u32 has_key;  /* 0 when s_dev is not in fs_index */
-    __u32 pad;
+    __u32 trusted;  /* 1 when the kernel trust lookup (file_trusted) answers trusted */
+    __u32 writers;  /* i_writecount, clamped at 0 (B0-L1 WriteGenSource::writers_open) */
+    __u32 fs_flags; /* FS_* of the superblock's fs_index entry, 0 without one */
+    __u8 uuid[16];  /* sb->s_uuid (B0-L1 stable filesystem identity, G4) */
 };
 
 #endif /* __PRXSD_TAINT_H */

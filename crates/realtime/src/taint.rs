@@ -47,14 +47,23 @@ pub const PT_PKGFILE: u32 = 1 << 11;
 pub const PT_OPERAND_BOUND: u32 = 1 << 12;
 /// Has itself read from a network-data pipe or Unix socket; not inherited (TR-5).
 pub const PT_NETREAD: u32 = 1 << 13;
+/// Internal, not a design flag: the process is counted in `tree_members`
+/// (only the exiting thread that clears it counts down, audit S1).
+pub const PT_COUNTED: u32 = 1 << 31;
 
 /// The flags that make a process governed (design 1.4, revision 3).
 pub const PT_GOVERNED_MASK: u32 =
     PT_UNTRUSTED | PT_HIJACKED | PT_INTERP | PT_NETPIPE | PT_PENDING_HASH | PT_INTERP_PENDING;
 
 /// The flags TR-1 does not copy from a parent into its child.
-pub const PT_FORK_NOCOPY: u32 =
-    PT_NETIO | PT_NETREAD | PT_INTERP_PENDING | PT_OPERAND_BOUND | PT_EXEC_UNTRUSTED | PT_PKGFILE;
+pub const PT_FORK_NOCOPY: u32 = PT_NETIO
+    | PT_NETREAD
+    | PT_INTERP_PENDING
+    | PT_OPERAND_BOUND
+    | PT_EXEC_UNTRUSTED
+    | PT_PKGFILE
+    | PT_COUNTED
+    | PT_SD_STOPPED;
 
 /// `governed(p)` of design 1.4.
 pub const fn governed(flags: u32) -> bool {
@@ -118,6 +127,15 @@ pub const TRUST_ANY_UID: u32 = u32::MAX;
 pub const FS_HAS_GEN: u32 = 1 << 0;
 /// The filesystem holds a version store.
 pub const FS_VERSIONED: u32 = 1 << 1;
+/// Nothing on this filesystem is trusted: its content can change without a
+/// local write-open, or its metadata can be forged offline (design 1.2,
+/// revision 6.1, audit M9 and G3).
+pub const FS_NOTRUST: u32 = 1 << 2;
+
+/// `taint_cfg.storage_mode`: the pinned state is in task storage.
+pub const STORAGE_TASK: u32 = 1;
+/// `taint_cfg.storage_mode`: the pinned state is in the fallback hash.
+pub const STORAGE_FB: u32 = 2;
 
 /// Open intent: opened for reading (`FMODE_READ`).
 pub const INTENT_READ: u32 = 1 << 0;
@@ -139,6 +157,12 @@ pub const CNT_CRIT_DROPS: u32 = 2;
 pub const CNT_FAIL_CLOSED: u32 = 3;
 /// Counter index: tier 1 forks refused for a missing entry.
 pub const CNT_FORK_REFUSED: u32 = 4;
+/// Counter index: orphan records that did not fit (audit S2).
+pub const CNT_ORPHAN_OVERFLOW: u32 = 5;
+/// Counter index: `gov_written` records parked in `gov_lost` (ring full).
+pub const CNT_GOV_LOST: u32 = 6;
+/// Counter index: writes refused (tier 1) or writers stopped (tier 2) for a lost record.
+pub const CNT_GOV_FAILSAFE: u32 = 7;
 /// Number of counters in the `counters` array.
 pub const CNT_MAX: u32 = 8;
 
@@ -341,11 +365,13 @@ pub struct TrustedVal {
     pub uid: u32,
     /// The class.
     pub class: TrustClass,
+    /// The write generation read before hashing (TR-7, revision 6.1 G1).
+    pub wgen: u64,
 }
 
 impl TrustedVal {
     /// Size of `struct trusted_val`.
-    pub const KERNEL_SIZE: usize = 32;
+    pub const KERNEL_SIZE: usize = 40;
 
     /// Encodes the value.
     pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
@@ -356,6 +382,7 @@ impl TrustedVal {
         w.u32(self.uid);
         w.u32(self.class as u32);
         w.u32(0);
+        w.u64(self.wgen);
         w.done()
     }
 
@@ -367,20 +394,28 @@ impl TrustedVal {
         let id_bits = r.u32()?;
         let uid = r.u32()?;
         let class = TrustClass::from_u32(r.u32()?);
+        let _pad = r.u32()?;
+        let wgen = r.u64()?;
         Some(Self {
             ctime_ns,
             size,
             id_bits,
             uid,
             class,
+            wgen,
         })
     }
 
     /// The kernel's check (`file_trusted` in `taint.bpf.c`), for the same
-    /// inputs: same `ctime` and size, a trusted class, and for a user grant
-    /// the process's uid.
-    pub fn trusts(&self, ctime_ns: i64, size: u64, uid: u32) -> bool {
+    /// inputs: same `ctime`, size and write generation, at or above the
+    /// floor, a trusted class, and for a user grant the process's uid. (The
+    /// kernel also refuses while a writer has the file open and on
+    /// `FS_NOTRUST` filesystems.)
+    pub fn trusts(&self, ctime_ns: i64, size: u64, uid: u32, wgen: WgenState, current_wgen: u64) -> bool {
         if self.ctime_ns != ctime_ns || self.size != size {
+            return false;
+        }
+        if self.wgen < wgen.floor || self.wgen != current_wgen {
             return false;
         }
         match self.class {
@@ -388,6 +423,134 @@ impl TrustedVal {
             TrustClass::UserAllowed => self.uid == TRUST_ANY_UID || self.uid == uid,
             _ => true,
         }
+    }
+}
+
+/// `struct wgen_state`: the global write generation and the floor (TR-7, G1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WgenState {
+    /// The global monotonic counter.
+    pub counter: u64,
+    /// Trusted entries recorded below it read untrusted.
+    pub floor: u64,
+}
+
+impl WgenState {
+    /// Size of `struct wgen_state`.
+    pub const KERNEL_SIZE: usize = 16;
+
+    /// Decodes a value.
+    pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Rd::new(b);
+        Some(Self {
+            counter: r.u64()?,
+            floor: r.u64()?,
+        })
+    }
+
+    /// Encodes the value.
+    pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
+        let mut w = Wr::<{ Self::KERNEL_SIZE }>::new();
+        w.u64(self.counter);
+        w.u64(self.floor);
+        w.done()
+    }
+}
+
+/// Value of `gov_lost[ObjKey]`: a `gov_written` record the ring could not
+/// take (design 1.10, audit M10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GovLostVal {
+    /// The writer's tree.
+    pub tree_id: u64,
+    /// The writer's tgid.
+    pub tgid: u32,
+    /// The writing thread.
+    pub tid: u32,
+}
+
+impl GovLostVal {
+    /// Size of `struct gov_lost_val`.
+    pub const KERNEL_SIZE: usize = 16;
+
+    /// Decodes a value.
+    pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Rd::new(b);
+        Some(Self {
+            tree_id: r.u64()?,
+            tgid: r.u32()?,
+            tid: r.u32()?,
+        })
+    }
+}
+
+// ── Service control (audit M2) ──────────────────────────────────────────────
+
+/// `CTL_PROC_OR`: OR bits into a process entry (created if needed); may start a tree.
+pub const CTL_PROC_OR: u32 = 1;
+/// `CTL_PROC_AND`: clear bits of a process entry; governed bits are never cleared.
+pub const CTL_PROC_AND: u32 = 2;
+/// `CTL_TREE_OR`: OR bits into a tree state; a missing state stays missing.
+pub const CTL_TREE_OR: u32 = 3;
+/// `CTL_TREE_AND`: clear bits of a tree state.
+pub const CTL_TREE_AND: u32 = 4;
+
+/// `struct ctl_req`: one flag change the kernel applies atomically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CtlReq {
+    /// `CTL_*`.
+    pub op: u32,
+    /// Process operations: the process (its leader's id, kernel pid namespace).
+    pub tgid: u32,
+    /// Process operations: 0, or the leader's exact start time (pid reuse check).
+    pub start_boottime: u64,
+    /// Tree operations: the tree.
+    pub tree_id: u64,
+    /// The bits.
+    pub bits: u32,
+    /// Out: 0, or a negative errno.
+    pub result: i32,
+    /// Out: the flags after the change.
+    pub out_flags: u32,
+    /// Out: whether a program handled the request.
+    pub done: bool,
+    /// Out, process operations: the tree id after the change.
+    pub out_tree: u64,
+}
+
+impl CtlReq {
+    /// Size of `struct ctl_req`.
+    pub const KERNEL_SIZE: usize = 48;
+
+    /// Encodes the request.
+    pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
+        let mut w = Wr::<{ Self::KERNEL_SIZE }>::new();
+        w.u32(self.op);
+        w.u32(self.tgid);
+        w.u64(self.start_boottime);
+        w.u64(self.tree_id);
+        w.u32(self.bits);
+        w.put(&self.result.to_ne_bytes());
+        w.u32(self.out_flags);
+        w.u32(u32::from(self.done));
+        w.u64(self.out_tree);
+        w.done()
+    }
+
+    /// Decodes a request after the kernel answered.
+    pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Rd::new(b);
+        Some(Self {
+            op: r.u32()?,
+            tgid: r.u32()?,
+            start_boottime: r.u64()?,
+            tree_id: r.u64()?,
+            bits: r.u32()?,
+            result: i32::from_ne_bytes(r.u32()?.to_ne_bytes()),
+            out_flags: r.u32()?,
+            done: r.u32()? != 0,
+            out_tree: r.u64()?,
+        })
     }
 }
 
@@ -613,11 +776,22 @@ pub struct TaintCfg {
     pub calib_tgid: u32,
     /// Hash of the boot id, part of every tree id.
     pub boot_id: u64,
+    /// 0: every task (production); else only tasks in this cgroup or below
+    /// (the test scope, audit M1).
+    pub scope_cgroup: u64,
+    /// Generation of the programs that act (restart replacement, audit S4).
+    pub r#gen: u32,
+    /// `STORAGE_*`: fixed by the first start, kept by every restart.
+    pub storage_mode: u32,
+    /// The next `fs_index` number; numbers are never reused (G4).
+    pub fs_next: u32,
+    /// Informational: the cgroup level of `scope_cgroup`.
+    pub scope_level: u32,
 }
 
 impl TaintCfg {
     /// Size of `struct taint_cfg`.
-    pub const KERNEL_SIZE: usize = 24;
+    pub const KERNEL_SIZE: usize = 48;
 
     /// Encodes the value.
     pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
@@ -627,6 +801,11 @@ impl TaintCfg {
         w.u32(self.sd_tgid);
         w.u32(self.calib_tgid);
         w.u64(self.boot_id);
+        w.u64(self.scope_cgroup);
+        w.u32(self.r#gen);
+        w.u32(self.storage_mode);
+        w.u32(self.fs_next);
+        w.u32(self.scope_level);
         w.done()
     }
 
@@ -639,6 +818,11 @@ impl TaintCfg {
             sd_tgid: r.u32()?,
             calib_tgid: r.u32()?,
             boot_id: r.u64()?,
+            scope_cgroup: r.u64()?,
+            r#gen: r.u32()?,
+            storage_mode: r.u32()?,
+            fs_next: r.u32()?,
+            scope_level: r.u32()?,
         })
     }
 }
@@ -823,11 +1007,19 @@ pub struct CalibRec {
     pub size: u64,
     /// The key, when the superblock is in `fs_index`.
     pub key: Option<ObjKey>,
+    /// The kernel trust lookup's answer for the file (`file_trusted`).
+    pub trusted: bool,
+    /// `i_writecount` (0 when negative): writers that have the file open now.
+    pub writers: u32,
+    /// `FS_*` of the superblock's `fs_index` entry (0 without one).
+    pub fs_flags: u32,
+    /// The superblock's `s_uuid`; `None` when it is all zero (no stable identity).
+    pub uuid: Option<[u8; 16]>,
 }
 
 impl CalibRec {
     /// Size of `struct calib_rec`.
-    pub const KERNEL_SIZE: usize = 64;
+    pub const KERNEL_SIZE: usize = 88;
 
     /// Decodes one record.
     pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
@@ -839,8 +1031,13 @@ impl CalibRec {
         let ctime_ns = r.i64()?;
         let size = r.u64()?;
         let key = ObjKey::from_kernel_bytes(b.get(32..56)?)?;
-        let mut tail = Rd::new(b.get(56..64)?);
+        let mut tail = Rd::new(b.get(56..72)?);
         let has_key = tail.u32()? != 0;
+        let trusted = tail.u32()? != 0;
+        let writers = tail.u32()?;
+        let fs_flags = tail.u32()?;
+        let raw_uuid: [u8; 16] = b.get(72..88)?.try_into().ok()?;
+        let uuid = (raw_uuid != [0u8; 16]).then_some(raw_uuid);
         Some(Self {
             fd,
             dev,
@@ -849,6 +1046,10 @@ impl CalibRec {
             ctime_ns,
             size,
             key: has_key.then_some(key),
+            trusted,
+            writers,
+            fs_flags,
+            uuid,
         })
     }
 
@@ -959,9 +1160,11 @@ pub struct ProbeReport {
     pub btf: bool,
     /// `/sys/kernel/security/lsm` names `bpf`.
     pub lsm_active: bool,
-    /// A test `lsm/file_open` program loads and attaches.
+    /// Test LSM programs on `file_open`, `file_permission` and `task_alloc`
+    /// attach and each refuses the calling thread's operation (audit S5).
     pub lsm_prog: bool,
-    /// A test `fmod_ret/security_file_open` program loads and attaches (KC-1).
+    /// The same self-test with `fmod_ret` programs on the `security_*`
+    /// functions (KC-1).
     pub fmod_ret: bool,
     /// BTF has `security_path_unlink` and `bpf_lsm_path_unlink`.
     pub security_path: bool,
@@ -969,6 +1172,9 @@ pub struct ProbeReport {
     pub trampolines: bool,
     /// Task storage used from a tracing program and looked up by pidfd.
     pub task_storage: bool,
+    /// The kernel has the 6.2 task-storage semantics (`bpf_task_storage_get_recur`):
+    /// a busy lookup never fails spuriously (audit M7).
+    pub task_storage_recur: bool,
     /// bpffs mounted at `/sys/fs/bpf`.
     pub bpffs: bool,
     /// A pinned link stays attached after its descriptor is closed.
@@ -999,14 +1205,16 @@ pub struct TierDecision {
     pub refusal: Option<Refusal>,
     /// Off only: why.
     pub off_reason: Option<OffReason>,
-    /// Task storage is authoritative; false selects the preallocated tgid hash.
+    /// Task storage is authoritative; false selects the fallback hash (also
+    /// on kernels before the 6.2 task-storage semantics, audit M7).
     pub task_storage: bool,
     /// Pinned state works; false raises ATTENTION NEEDED `taint_not_persistent`.
     pub persistent: bool,
     /// Tier 1 path rows (`CONFIG_SECURITY_PATH`); false selects D-A2a and D-V1.
     pub path_rows: bool,
-    /// The kernel computes btrfs subvolume ids; false keys btrfs from the
-    /// userspace calibration only (status line).
+    /// btrfs BTF is present at load, so the kernel computes btrfs subvolume
+    /// ids; false keys every btrfs object with subvolume 0 (status line; a
+    /// restart after btrfs appears re-attaches with the key, audit S5).
     pub btrfs_key: bool,
     /// cgroup v2 freezer for rule M; false selects `SIGSTOP` top-down.
     pub cgroup_freeze: bool,
@@ -1040,10 +1248,10 @@ pub const fn decide_tier(r: &ProbeReport, disable_fmod_ret: bool) -> TierDecisio
         tier,
         refusal,
         off_reason,
-        task_storage: r.task_storage,
+        task_storage: r.task_storage && r.task_storage_recur,
         persistent: r.bpffs && r.link_pinning,
         path_rows: r.security_path && matches!(tier, Tier::Tier1),
-        btrfs_key: !r.btrfs_mounted || r.btrfs_btf,
+        btrfs_key: r.btrfs_btf,
         cgroup_freeze: r.cgroup_v2 && r.cgroup_freeze,
     }
 }
@@ -1084,6 +1292,105 @@ pub fn fs_has_gen(fstype: &str) -> bool {
     matches!(fstype, "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "f2fs")
 }
 
+/// `(major, minor)` of a kernel release string such as `6.1.0-18-amd64`.
+pub fn parse_kernel_release(r: &str) -> Option<(u32, u32)> {
+    let mut it = r.trim().split(|c: char| !c.is_ascii_digit());
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Whether a filesystem type's content can change without a local write-open
+/// of the inode: overlayfs (until real-inode keying lands), FUSE and the
+/// network filesystems (design 1.2, revision 6.1, audit M9).
+pub fn fs_type_notrust(fstype: &str) -> bool {
+    fstype.starts_with("fuse.")
+        || matches!(
+            fstype,
+            "overlay"
+                | "fuse"
+                | "fuseblk"
+                | "virtiofs"
+                | "nfs"
+                | "nfs4"
+                | "cifs"
+                | "smb3"
+                | "smbfs"
+                | "9p"
+                | "ceph"
+                | "afs"
+                | "glusterfs"
+                | "lustre"
+                | "gfs2"
+                | "ocfs2"
+        )
+}
+
+/// Owner and mode of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFacts {
+    /// Owner uid.
+    pub uid: u32,
+    /// Owner gid.
+    pub gid: u32,
+    /// `st_mode` permission bits.
+    pub mode: u32,
+}
+
+/// What the service knows about the block device behind a mount (sysfs and
+/// the device node), for the offline-forgery rule of design 1.2 (G3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockFacts {
+    /// The mount source is a block device.
+    pub is_block: bool,
+    /// Loop device: `Some(None)` when the backing file cannot be inspected.
+    pub loop_backing: Option<Option<FileFacts>>,
+    /// sysfs `removable` of the device or of its parent disk.
+    pub removable: bool,
+    /// The device node, when it could be inspected.
+    pub node: Option<FileFacts>,
+    /// The node carries a POSIX ACL (for example udev `uaccess`).
+    pub node_acl: bool,
+    /// The gid of the `disk` group, when the system has one.
+    pub disk_gid: Option<u32>,
+}
+
+/// A file or node is writable by a non-root user: a non-root owner, write
+/// for other, or group write for a group other than root and `disk`.
+const fn writable_by_non_root(f: &FileFacts, disk_gid: Option<u32>) -> bool {
+    if f.uid != 0 || f.mode & 0o002 != 0 {
+        return true;
+    }
+    let group_ok = f.gid == 0
+        || match disk_gid {
+            Some(g) => f.gid == g,
+            None => false,
+        };
+    f.mode & 0o020 != 0 && !group_ok
+}
+
+/// Whether a block-backed filesystem's metadata can be forged offline: a
+/// loop device whose backing file is not root-owned or is writable by a
+/// non-root user, removable media, or a device node writable by a non-root
+/// user (design 1.2, revision 6.1, G3). An uninspectable loop backing file
+/// counts as forgeable.
+pub fn block_notrust(b: &BlockFacts) -> bool {
+    if !b.is_block {
+        return false;
+    }
+    if let Some(backing) = &b.loop_backing {
+        match backing {
+            None => return true,
+            Some(f) if f.uid != 0 || writable_by_non_root(f, None) => return true,
+            Some(_) => {}
+        }
+    }
+    if b.removable || b.node_acl {
+        return true;
+    }
+    b.node.is_some_and(|n| writable_by_non_root(&n, b.disk_gid))
+}
+
 /// One line of `/proc/self/mountinfo`, reduced to what the filesystem table needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountRec {
@@ -1093,6 +1400,8 @@ pub struct MountRec {
     pub fstype: String,
     /// Mount point as printed (octal escapes kept).
     pub mount_point: String,
+    /// Mount source as printed (a device path for block filesystems).
+    pub source: String,
 }
 
 /// Parses one `/proc/self/mountinfo` line.
@@ -1110,13 +1419,57 @@ pub fn parse_mountinfo_line(line: &str) -> Option<MountRec> {
         }
     }
     let fstype = fields.next()?.to_owned();
+    let source = fields.next().unwrap_or_default().to_owned();
     let (maj, min) = devs.split_once(':')?;
     let kdev = kernel_dev(maj.parse().ok()?, min.parse().ok()?);
     Some(MountRec {
         kdev,
         fstype,
         mount_point,
+        source,
     })
+}
+
+/// `(major, minor)` of a userspace `dev_t` (`st_dev`, `st_rdev`; glibc encoding).
+pub const fn dev_major_minor(dev: u64) -> (u32, u32) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    #[allow(clippy::cast_possible_truncation)] // both fit in 32 bits by construction
+    (major as u32, minor as u32)
+}
+
+/// Numbers the superblocks of `mounts` that `known` (the kernel-encoded
+/// devices already in `fs_index`) lacks, starting after `next`, and returns
+/// the new entries and the new `next`. Numbers only grow, so a number is
+/// never given to a second superblock, even across restarts when `next` is
+/// persisted (design 1.2, audit M8, G4). `notrust` classifies a mount.
+pub fn assign_fs_numbers(
+    known: &std::collections::HashSet<u32>,
+    mounts: &[MountRec],
+    mut next: u32,
+    notrust: impl Fn(&MountRec) -> bool,
+) -> (Vec<(u32, FsEntry)>, u32) {
+    let mut seen = known.clone();
+    let mut added = Vec::new();
+    for m in mounts {
+        if !seen.insert(m.kdev) {
+            continue;
+        }
+        next = next.saturating_add(1);
+        let mut flags = if fs_has_gen(&m.fstype) { FS_HAS_GEN } else { 0 };
+        if notrust(m) {
+            flags |= FS_NOTRUST;
+        }
+        added.push((
+            m.kdev,
+            FsEntry {
+                fs: next,
+                flags,
+                magic: fs_magic(&m.fstype),
+            },
+        ));
+    }
+    (added, next)
 }
 
 /// Hash of the boot id (64-bit FNV-1a), part of every tree id.
@@ -1158,8 +1511,12 @@ mod tests {
             id_bits: 3,
             uid: 4,
             class: TrustClass::Learned,
+            wgen: 5,
         };
-        assert_eq!(tv.to_kernel_bytes().len(), 32);
+        assert_eq!(tv.to_kernel_bytes().len(), 40);
+        assert_eq!(TrustedVal::from_kernel_bytes(&tv.to_kernel_bytes()), Some(tv));
+        assert_eq!(WgenState::default().to_kernel_bytes().len(), 16);
+        assert_eq!(CtlReq::default().to_kernel_bytes().len(), 48);
         assert_eq!(ProcTrust::default().to_kernel_bytes().len(), 88);
         assert_eq!(ProcTrustFb::default().to_kernel_bytes().len(), 96);
         assert_eq!(TreeState::default().to_kernel_bytes().len(), 24);
@@ -1169,7 +1526,48 @@ mod tests {
             obj: ObjKey::default(),
         };
         assert_eq!(ik.to_kernel_bytes().len(), 32);
-        assert_eq!(TaintCfg::default().to_kernel_bytes().len(), 24);
+        assert_eq!(TaintCfg::default().to_kernel_bytes().len(), 48);
+        let cfg = TaintCfg {
+            tier: Tier::Tier1,
+            flags: CFG_TRACE_BPRM,
+            sd_tgid: 1,
+            calib_tgid: 2,
+            boot_id: 3,
+            scope_cgroup: 4,
+            r#gen: 5,
+            storage_mode: STORAGE_FB,
+            fs_next: 6,
+            scope_level: 7,
+        };
+        assert_eq!(TaintCfg::from_kernel_bytes(&cfg.to_kernel_bytes()), Some(cfg));
+    }
+
+    #[test]
+    fn ctl_request_round_trips() {
+        let r = CtlReq {
+            op: CTL_PROC_OR,
+            tgid: 42,
+            start_boottime: 9,
+            tree_id: 0,
+            bits: PT_HIJACKED,
+            result: -116,
+            out_flags: PT_HIJACKED | PT_COUNTED,
+            done: true,
+            out_tree: 77,
+        };
+        assert_eq!(CtlReq::from_kernel_bytes(&r.to_kernel_bytes()), Some(r));
+        let mut lost = Vec::new();
+        lost.extend_from_slice(&5u64.to_ne_bytes());
+        lost.extend_from_slice(&6u32.to_ne_bytes());
+        lost.extend_from_slice(&7u32.to_ne_bytes());
+        assert_eq!(
+            GovLostVal::from_kernel_bytes(&lost),
+            Some(GovLostVal {
+                tree_id: 5,
+                tgid: 6,
+                tid: 7
+            })
+        );
     }
 
     #[test]
@@ -1227,6 +1625,7 @@ mod tests {
             PT_PKGFILE,
             PT_OPERAND_BOUND,
             PT_NETREAD,
+            PT_COUNTED,
         ] {
             assert!(!governed(bit), "{bit:#x}");
         }
@@ -1241,6 +1640,8 @@ mod tests {
         // TR-4 (d): an unbound operand at fork governs the child.
         assert_eq!(fork_copy(PT_INTERP_PENDING), PT_INTERP);
         assert_eq!(fork_copy(PT_OPERAND_BOUND), 0);
+        // Internal and stop markers are never inherited.
+        assert_eq!(fork_copy(PT_UNTRUSTED | PT_COUNTED | PT_SD_STOPPED), PT_UNTRUSTED);
     }
 
     #[test]
@@ -1268,28 +1669,41 @@ mod tests {
 
     #[test]
     fn trusted_val_checks_identity_and_grant_uid() {
+        let w = WgenState { counter: 9, floor: 0 };
         let tv = TrustedVal {
             ctime_ns: 10,
             size: 20,
             id_bits: ID_INTERP,
             uid: 0,
             class: TrustClass::PackageVerified,
+            wgen: 4,
         };
-        assert!(tv.trusts(10, 20, 1000));
-        assert!(!tv.trusts(11, 20, 1000), "ctime change ends the identity");
-        assert!(!tv.trusts(10, 21, 1000), "size change ends the identity");
+        assert!(tv.trusts(10, 20, 1000, w, 4));
+        assert!(!tv.trusts(11, 20, 1000, w, 4), "ctime change ends the identity");
+        assert!(!tv.trusts(10, 21, 1000, w, 4), "size change ends the identity");
+        assert!(
+            !tv.trusts(10, 20, 1000, w, 5),
+            "a moved write generation ends the identity (G1)"
+        );
+        assert!(
+            !tv.trusts(10, 20, 1000, WgenState { counter: 9, floor: 5 }, 4),
+            "entries below the floor read untrusted"
+        );
         let grant = TrustedVal {
             class: TrustClass::UserAllowed,
             uid: 1000,
             ..tv
         };
-        assert!(grant.trusts(10, 20, 1000));
-        assert!(!grant.trusts(10, 20, 1001), "a user grant applies to its uid only");
+        assert!(grant.trusts(10, 20, 1000, w, 4));
+        assert!(
+            !grant.trusts(10, 20, 1001, w, 4),
+            "a user grant applies to its uid only"
+        );
         let root_grant = TrustedVal {
             uid: TRUST_ANY_UID,
             ..grant
         };
-        assert!(root_grant.trusts(10, 20, 1001));
+        assert!(root_grant.trusts(10, 20, 1001, w, 4));
         assert_eq!(TrustClass::from_u32(99), TrustClass::Untrusted);
         assert_eq!(TrustedVal::from_kernel_bytes(&grant.to_kernel_bytes()), Some(grant));
     }
@@ -1361,10 +1775,25 @@ mod tests {
             .to_kernel_bytes(),
         );
         c.extend_from_slice(&1u32.to_ne_bytes());
-        c.extend_from_slice(&0u32.to_ne_bytes());
+        c.extend_from_slice(&1u32.to_ne_bytes());
+        c.extend_from_slice(&2u32.to_ne_bytes());
+        c.extend_from_slice(&FS_NOTRUST.to_ne_bytes());
+        c.extend_from_slice(&[7u8; 16]);
         let cal = CalibRec::parse_all(&c);
         assert_eq!(cal.len(), 1);
-        assert_eq!(cal.first().and_then(|r| r.key).map(|k| k.ino), Some(9));
+        let r = cal.first().unwrap();
+        assert_eq!(r.key.map(|k| k.ino), Some(9));
+        assert!(r.trusted);
+        assert_eq!((r.writers, r.fs_flags, r.uuid), (2, FS_NOTRUST, Some([7u8; 16])));
+        let mut z = c.clone();
+        if let Some(u) = z.get_mut(72..88) {
+            u.fill(0);
+        }
+        assert_eq!(
+            CalibRec::parse_all(&z).first().and_then(|r| r.uuid),
+            None,
+            "a zero UUID is no identity"
+        );
     }
 
     #[test]
@@ -1374,6 +1803,7 @@ mod tests {
             trampolines: true,
             fanotify_perm: true,
             task_storage: true,
+            task_storage_recur: true,
             bpffs: true,
             link_pinning: true,
             ..Default::default()
@@ -1427,11 +1857,24 @@ mod tests {
             ..base
         };
         assert!(!decide_tier(&no_ts, false).task_storage);
+        // Before the 6.2 semantics a busy lookup can fail: the fallback hash (audit M7).
+        let pre62 = ProbeReport {
+            task_storage_recur: false,
+            ..base
+        };
+        assert!(!decide_tier(&pre62, false).task_storage);
         let btrfs = ProbeReport {
             btrfs_mounted: true,
             ..base
         };
         assert!(!decide_tier(&btrfs, false).btrfs_key);
+        // Honest status: no btrfs BTF, no kernel subvolume key, mounted or not (audit S5).
+        assert!(!decide_tier(&base, false).btrfs_key);
+        let btf = ProbeReport {
+            btrfs_btf: true,
+            ..base
+        };
+        assert!(decide_tier(&btf, false).btrfs_key);
     }
 
     #[test]
@@ -1456,7 +1899,8 @@ mod tests {
             Some(MountRec {
                 kdev: kernel_dev(98, 0),
                 fstype: "ext3".into(),
-                mount_point: "/mnt2".into()
+                mount_point: "/mnt2".into(),
+                source: "/dev/root".into()
             })
         );
         let b = "50 1 0:45 / /home rw,relatime shared:2 - btrfs /dev/vda3 rw,subvol=/home";
@@ -1465,6 +1909,145 @@ mod tests {
         assert_eq!(kernel_dev(8, 1), (8 << 20) | 1);
         assert!(fs_has_gen("btrfs") && !fs_has_gen("tmpfs"));
         assert_eq!(fs_magic("btrfs"), BTRFS_SUPER_MAGIC);
+    }
+
+    #[test]
+    fn fs_numbers_never_reused_assignment() {
+        let mount = |kdev, fstype: &str| MountRec {
+            kdev,
+            fstype: fstype.into(),
+            mount_point: "/m".into(),
+            source: "none".into(),
+        };
+        let known = std::collections::HashSet::new();
+        let (a, next) = assign_fs_numbers(
+            &known,
+            &[mount(10, "ext4"), mount(11, "overlay"), mount(10, "ext4")],
+            0,
+            |m| fs_type_notrust(&m.fstype),
+        );
+        assert_eq!(next, 2);
+        assert_eq!(a.len(), 2, "one number per superblock");
+        assert_eq!(a.first().map(|(_, e)| (e.fs, e.flags)), Some((1, FS_HAS_GEN)));
+        assert_eq!(a.get(1).map(|(_, e)| (e.fs, e.flags)), Some((2, FS_NOTRUST)));
+        // Device 10 was torn down (gone from fs_index) and a new superblock got the
+        // same device: it gets a new number, never the old one.
+        let known: std::collections::HashSet<u32> = [11].into_iter().collect();
+        let (b, next) = assign_fs_numbers(&known, &[mount(10, "ext4")], next, |_| false);
+        assert_eq!(b.first().map(|(_, e)| e.fs), Some(3));
+        assert_eq!(next, 3);
+        assert_eq!(dev_major_minor(0x0803), (8, 3));
+        assert_eq!(dev_major_minor((259u64 << 8) | 1), (259, 1));
+    }
+
+    #[test]
+    fn kernel_release_parses() {
+        assert_eq!(parse_kernel_release("6.1.0-18-amd64\n"), Some((6, 1)));
+        assert_eq!(parse_kernel_release("5.14.0-427.el9.x86_64"), Some((5, 14)));
+        assert_eq!(parse_kernel_release("6.12"), Some((6, 12)));
+        assert_eq!(parse_kernel_release("garbage"), None);
+    }
+
+    #[test]
+    fn fuse_and_network_fs_never_trusted_classification() {
+        for t in [
+            "overlay",
+            "fuse",
+            "fuseblk",
+            "fuse.sshfs",
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smb3",
+            "9p",
+            "ceph",
+            "afs",
+            "virtiofs",
+        ] {
+            assert!(fs_type_notrust(t), "{t}");
+        }
+        for t in ["ext4", "xfs", "btrfs", "tmpfs", "f2fs"] {
+            assert!(!fs_type_notrust(t), "{t}");
+        }
+    }
+
+    const ROOT_DISK: FileFacts = FileFacts {
+        uid: 0,
+        gid: 6,
+        mode: 0o660,
+    };
+
+    #[test]
+    fn user_owned_loop_image_not_trusted_classification() {
+        let base = BlockFacts {
+            is_block: true,
+            node: Some(ROOT_DISK),
+            disk_gid: Some(6),
+            ..BlockFacts::default()
+        };
+        assert!(!block_notrust(&base), "a root:disk 0660 disk is trusted");
+        let root_image = BlockFacts {
+            loop_backing: Some(Some(FileFacts {
+                uid: 0,
+                gid: 0,
+                mode: 0o644,
+            })),
+            ..base.clone()
+        };
+        assert!(!block_notrust(&root_image));
+        let user_image = BlockFacts {
+            loop_backing: Some(Some(FileFacts {
+                uid: 1000,
+                gid: 1000,
+                mode: 0o600,
+            })),
+            ..base.clone()
+        };
+        assert!(block_notrust(&user_image), "a user-owned backing file");
+        let group_writable = BlockFacts {
+            loop_backing: Some(Some(FileFacts {
+                uid: 0,
+                gid: 100,
+                mode: 0o664,
+            })),
+            ..base.clone()
+        };
+        assert!(
+            block_notrust(&group_writable),
+            "a backing file writable by a user group"
+        );
+        let gone = BlockFacts {
+            loop_backing: Some(None),
+            ..base.clone()
+        };
+        assert!(block_notrust(&gone), "an uninspectable backing file");
+        let user_node = BlockFacts {
+            node: Some(FileFacts {
+                uid: 1000,
+                gid: 6,
+                mode: 0o660,
+            }),
+            ..base.clone()
+        };
+        assert!(block_notrust(&user_node), "a device node owned by a user");
+        let acl = BlockFacts {
+            node_acl: true,
+            ..base.clone()
+        };
+        assert!(block_notrust(&acl), "a node with a uaccess ACL");
+        assert!(!block_notrust(&BlockFacts::default()), "not a block filesystem");
+    }
+
+    #[test]
+    fn removable_media_not_trusted() {
+        let usb = BlockFacts {
+            is_block: true,
+            removable: true,
+            node: Some(ROOT_DISK),
+            disk_gid: Some(6),
+            ..BlockFacts::default()
+        };
+        assert!(block_notrust(&usb));
     }
 
     #[test]

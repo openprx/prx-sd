@@ -257,6 +257,10 @@ pub const PENDING_PLACEMENT_DELAY: Duration = Duration::from_secs(1);
 /// How soon a failed placement is retried.
 pub const PLACEMENT_RETRY: Duration = Duration::from_millis(250);
 
+/// A tree no sweep has found a live member of this many times in a row has
+/// ended (its `TreeEnd` event was lost, audit S9).
+pub const MISSING_SWEEPS_TO_END: u8 = 2;
+
 /// What the service must do for a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeAction {
@@ -285,6 +289,8 @@ struct TreeEntry {
     cgroup: Option<std::path::PathBuf>,
     /// Placement due at this instant (pending trees, retries).
     due: Option<Instant>,
+    /// Consecutive sweeps that found no live member.
+    missing_sweeps: u8,
 }
 
 /// The service's view of the B0 trees, driven by the critical ring and by
@@ -327,6 +333,7 @@ impl TreeTable {
                     root_tgid: ev.tgid,
                     cgroup: None,
                     due,
+                    missing_sweeps: 0,
                 });
                 due.is_none().then_some(TreeAction::Place {
                     tree_id: ev.tree_id,
@@ -340,6 +347,7 @@ impl TreeTable {
                     root_tgid: ev.tgid,
                     cgroup: None,
                     due: None,
+                    missing_sweeps: 0,
                 });
                 entry.due = None;
                 Some(TreeAction::Place {
@@ -396,18 +404,32 @@ impl TreeTable {
 
     /// Reconciles with a task-iterator sweep: trees whose `TreeNew` event was
     /// lost (critical ring full) are adopted and placed (pending-only ones
-    /// after the delay); placed trees with members outside their cgroup are
-    /// placed again (members forked before placement). `cgroup_ids` maps a
-    /// tree to the cgroup id it was placed in.
-    pub fn sweep(&mut self, recs: &[TrustRec], cgroup_ids: &HashMap<u64, u64>, now: Instant) -> Vec<TreeAction> {
+    /// when the delay, counted from the process's start time, has passed,
+    /// audit S11); placed trees with members outside their cgroup are placed
+    /// again (members forked before placement); trees without a live member
+    /// in [`MISSING_SWEEPS_TO_END`] sweeps in a row end (audit S9).
+    /// `cgroup_ids` maps a tree to the cgroup id it was placed in;
+    /// `boot_now_ns` is `CLOCK_BOOTTIME` now.
+    pub fn sweep(
+        &mut self,
+        recs: &[TrustRec],
+        cgroup_ids: &HashMap<u64, u64>,
+        now: Instant,
+        boot_now_ns: u64,
+    ) -> Vec<TreeAction> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for r in recs {
             if r.tree_id == 0 || !taint::governed(r.flags) {
                 continue;
             }
+            seen.insert(r.tree_id);
             match self.trees.get_mut(&r.tree_id) {
                 None => {
-                    let due = taint::pending_only(r.flags).then(|| now + PENDING_PLACEMENT_DELAY);
+                    let age = Duration::from_nanos(boot_now_ns.saturating_sub(r.start_boottime));
+                    let due = taint::pending_only(r.flags)
+                        .then(|| now + PENDING_PLACEMENT_DELAY.saturating_sub(age))
+                        .filter(|d| *d > now);
                     self.trees.insert(
                         r.tree_id,
                         TreeEntry {
@@ -415,6 +437,7 @@ impl TreeTable {
                             root_tgid: r.tgid,
                             cgroup: None,
                             due,
+                            missing_sweeps: 0,
                         },
                     );
                     if due.is_none() {
@@ -440,6 +463,26 @@ impl TreeTable {
                     }
                 }
                 Some(_) => {}
+            }
+        }
+        let mut ended = Vec::new();
+        for (&tree_id, t) in &mut self.trees {
+            if seen.contains(&tree_id) {
+                t.missing_sweeps = 0;
+                continue;
+            }
+            t.missing_sweeps = t.missing_sweeps.saturating_add(1);
+            if t.missing_sweeps >= MISSING_SWEEPS_TO_END {
+                ended.push(tree_id);
+            }
+        }
+        for tree_id in ended {
+            if let Some(t) = self.trees.remove(&tree_id) {
+                out.retain(|a| !matches!(a, TreeAction::Place { tree_id: id, .. } if *id == tree_id));
+                out.push(TreeAction::Remove {
+                    tree_id,
+                    cgroup: t.cgroup,
+                });
             }
         }
         out
@@ -876,7 +919,7 @@ mod tests {
             rec(21, 6, taint::PT_INTERP_PENDING, 1),
             rec(22, 0, taint::PT_NETDATA, 1),
         ];
-        let a = t.sweep(&recs, &HashMap::new(), now);
+        let a = t.sweep(&recs, &HashMap::new(), now, 0);
         assert_eq!(
             a,
             vec![TreeAction::Place {
@@ -895,12 +938,77 @@ mod tests {
         let ids: HashMap<u64, u64> = [(5u64, 77u64)].into_iter().collect();
         let stray = [rec(20, 5, taint::PT_UNTRUSTED, 77), rec(23, 5, taint::PT_UNTRUSTED, 1)];
         assert_eq!(
-            t.sweep(&stray, &ids, now),
+            t.sweep(&stray, &ids, now, 0),
             vec![TreeAction::Place {
                 tree_id: 5,
                 uid: 1000,
                 root_tgid: 20
             }]
         );
+    }
+
+    fn rec(tgid: u32, tree_id: u64, flags: u32, start_boottime: u64) -> TrustRec {
+        TrustRec {
+            tgid,
+            flags,
+            tree_id,
+            start_boottime,
+            cgroup_id: 1,
+            uid: 1000,
+            root_ident_slot: 0,
+        }
+    }
+
+    #[test]
+    fn sweep_pending_delay_counts_from_start_time() {
+        let mut t = TreeTable::new();
+        let now = Instant::now();
+        let sec = 1_000_000_000u64;
+        // Started 5 s ago: the delay is over, placed at once.
+        let old = [rec(30, 8, taint::PT_INTERP_PENDING, sec)];
+        assert_eq!(
+            t.sweep(&old, &HashMap::new(), now, 6 * sec),
+            vec![TreeAction::Place {
+                tree_id: 8,
+                uid: 1000,
+                root_tgid: 30
+            }]
+        );
+        // Started 400 ms ago: due 600 ms from now.
+        let young = [rec(31, 9, taint::PT_INTERP_PENDING, 10 * sec)];
+        assert!(t.sweep(&young, &HashMap::new(), now, 10 * sec + 400_000_000).is_empty());
+        assert!(t.due(now + Duration::from_millis(500)).is_empty());
+        assert_eq!(t.due(now + Duration::from_millis(600)).len(), 1);
+    }
+
+    #[test]
+    fn sweep_ends_tree_without_live_member() {
+        let mut t = TreeTable::new();
+        let now = Instant::now();
+        t.on_event(
+            &tree_event(EventKind::TreeNew, 4, 13, taint::PT_UNTRUSTED),
+            now,
+            Duration::ZERO,
+        );
+        t.placed(4, std::path::PathBuf::from("/cg/t4"));
+        let live = [rec(13, 4, taint::PT_UNTRUSTED, 0)];
+        assert!(t.sweep(&live, &HashMap::new(), now, 0).is_empty());
+        assert!(
+            t.sweep(&[], &HashMap::new(), now, 0).is_empty(),
+            "one miss is not enough"
+        );
+        assert!(
+            t.sweep(&live, &HashMap::new(), now, 0).is_empty(),
+            "a member seen again resets the count"
+        );
+        assert!(t.sweep(&[], &HashMap::new(), now, 0).is_empty());
+        assert_eq!(
+            t.sweep(&[], &HashMap::new(), now, 0),
+            vec![TreeAction::Remove {
+                tree_id: 4,
+                cgroup: Some(std::path::PathBuf::from("/cg/t4"))
+            }]
+        );
+        assert!(t.is_empty());
     }
 }

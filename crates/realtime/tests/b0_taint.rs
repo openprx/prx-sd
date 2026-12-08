@@ -1,15 +1,26 @@
 //! B0-L2 core in-kernel taint: the named tests of design
-//! `P000-B0-default-protection-design.md` (revision 6), section 10.2, row
-//! B0-L2 (with the revision 2, 4, 5 and 6 additions), and the kernel claims
-//! KC-1 to KC-4, KC-9, KC-14 and KC-18.
+//! `P000-B0-default-protection-design.md` (revision 6.1), section 10.2, row
+//! B0-L2 (with the revision 2, 4, 5, 6 and 6.1 additions), and the kernel
+//! claims KC-1 to KC-4, KC-9, KC-14 and KC-18.
 //!
-//! Root only (BPF, fanotify, cgroupfs, binfmt_misc), so every test is
-//! ignored and runs in the rootful `--rm` container on qa-vm, on ext4 and on
-//! a btrfs-subvolume layout:
+//! Root only (BPF, fanotify, cgroupfs, binfmt_misc, mount), so every test is
+//! ignored and runs in the rootful lane on qa-vm (a disposable VM when KVM is
+//! available, else a rootful `--rm` container), on ext4 and on a
+//! btrfs-subvolume layout:
 //!
 //! ```text
 //! cargo test -p prx-sd-realtime --features ebpf --test b0_taint -- --ignored --test-threads=1
 //! ```
+//!
+//! **Test scope (design 1.10, audit M1).** Every test runs inside its own
+//! cgroup, `/sys/fs/cgroup/prxsd-b0-<pid>-<n>/runner`, into which the test
+//! process moves itself, and loads the programs with that cgroup as
+//! `scope_cgroup`: they act on nothing outside it, the service never moves a
+//! process outside it, and tree cgroups are created inside it. A test build
+//! refuses to attach without a scope. The lane needs the host pid namespace
+//! (`--pid=host` for a container), because kernel tgids are global; the
+//! suite asserts it. Leftover `prxsdt*` binfmt_misc entries and `prxsd-b0-*`
+//! cgroups of earlier runs are removed at the start.
 //!
 //! Environment:
 //! - `PRXSD_TEST_DIR`: where test files go (default: the temp dir); must not
@@ -20,11 +31,15 @@
 //!   a failure instead of a skip.
 //! - `PRXSD_TEST_DISABLE_FMOD_RET=1`: the test switch that runs tier 2 on a
 //!   kernel where KC-1 holds (design 10.2).
+//! - `PRXSD_TEST_REQUIRE_LOOP=1`: `losetup` and `mkfs.ext4` must be present
+//!   (loop-device tests); otherwise those tests skip.
+//! - `PRXSD_TEST_REQUIRE_OVERLAY=1`: an overlayfs mount must succeed.
 //!
 //! Inert only: copies of `/bin/true`, `sleep` and `sh`, shell scripts that
-//! sleep, and a copy of this test binary as a helper. Nothing is downloaded
-//! or run that is not built here. The test process stays ungoverned (it ran
-//! before the programs were loaded); every governed process is a child.
+//! sleep, small tmpfs, overlay and loop-backed ext4 mounts made by the test,
+//! and a copy of this test binary as a helper. Nothing is downloaded or run
+//! that is not built here. The test process stays ungoverned (it ran before
+//! the programs were loaded); every governed process is a child.
 
 #![cfg(all(target_os = "linux", feature = "ebpf"))]
 #![allow(
@@ -46,19 +61,19 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use prx_sd_realtime::cgroup::{CgroupLayout, PlacementMode, TreePlacer};
+use prx_sd_realtime::cgroup::{CgroupLayout, DEFAULT_CGROUP_ROOT, Member, PlacementMode, TreePlacer};
 use prx_sd_realtime::ebpf::probe::{self, Kc1Hook};
-use prx_sd_realtime::ebpf::{TaintMaps, TaintOptions, TaintRuntime, TaintService};
+use prx_sd_realtime::ebpf::{GOV_RECOVERED, TaintMaps, TaintOptions, TaintRuntime, TaintService};
 use prx_sd_realtime::taint::{
-    self, EventKind, ObjKey, PT_EXEC_UNTRUSTED, PT_HIJACKED, PT_INTERP_PENDING, PT_ROOTCRED, PT_UNTRUSTED, ProcTrust,
-    ProcTrustFb, Refusal, TRUST_ANY_UID, TaintEvent, Tier, TierDecision, TrustClass,
+    self, EventKind, FS_NOTRUST, ObjKey, PT_EXEC_UNTRUSTED, PT_HIJACKED, PT_INTERP_PENDING, PT_ROOTCRED, PT_SD_STOPPED,
+    PT_UNTRUSTED, ProcTrust, ProcTrustFb, Refusal, TRUST_ANY_UID, TaintEvent, Tier, TierDecision, TrustClass,
 };
 
 static SERIAL: parking_lot::Mutex<()> = parking_lot::const_mutex(());
@@ -69,6 +84,9 @@ const EPERM: i32 = 1;
 const EACCES: i32 = 13;
 const ECANCELED: i32 = 125;
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+const CLONE_VM: u64 = 0x100;
+const CLONE_SIGHAND: u64 = 0x800;
+const CLONE_THREAD: u64 = 0x1_0000;
 
 // ── Helper process (a copy of this test binary) ─────────────────────────────
 
@@ -93,6 +111,10 @@ fn helper_entry() {
         "drop_exec" => helper_drop_exec(&args),
         "cgwrite_as" => helper_cgwrite_as(&args),
         "clone_into_cgroup" => helper_clone_into_cgroup(&args),
+        "clone_thread_into_cgroup" => helper_clone_thread_into_cgroup(&args),
+        "cgwrite_fd" => helper_cgwrite_fd(&args),
+        "write_many" => helper_write_many(&args),
+        "orphan_fork" => helper_orphan_fork(&args),
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -273,6 +295,102 @@ fn helper_clone_into_cgroup(args: &[String]) {
     say(&format!("CLONE3 {err}"));
 }
 
+/// `clone_thread_into_cgroup <cgroup dir>`: `clone3(CLONE_THREAD | CLONE_INTO_CGROUP)`
+/// into another cgroup; reports the errno. clone3 accepts the combination and
+/// `security_task_alloc` runs before the cgroup checks, so tier 1 must refuse
+/// it there (audit S3). Without B0 the kernel refuses a thread in another
+/// domain cgroup (`EOPNOTSUPP`), so no thread is ever created here.
+fn helper_clone_thread_into_cgroup(args: &[String]) {
+    let dir = fs::File::open(&args[0]).unwrap();
+    let stack: &'static mut [u8] = Box::leak(vec![0u8; 1 << 16].into_boxed_slice());
+    let mut ca = CloneArgs {
+        flags: CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | CLONE_INTO_CGROUP,
+        stack: stack.as_mut_ptr() as u64,
+        stack_size: stack.len() as u64,
+        cgroup: dir.as_raw_fd() as u64,
+        ..CloneArgs::default()
+    };
+    // SAFETY: clone3 with a valid argument struct and a private stack. The call is refused
+    // (EPERM by B0 tier 1, EOPNOTSUPP by the cgroup core), so no thread starts.
+    let rc = unsafe { libc::syscall(libc::SYS_clone3, &raw mut ca, std::mem::size_of::<CloneArgs>()) };
+    if rc == 0 {
+        // SAFETY: only reached in a thread the kernel should never have created; end it at once.
+        unsafe { libc::syscall(libc::SYS_exit, 0) };
+    }
+    let err = if rc < 0 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    } else {
+        0
+    };
+    say(&format!("CLONE3 {err}"));
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// `cgwrite_fd <cgroup.procs>`: opens the file for writing at once (before it
+/// is governed), then on GO writes its pid through that descriptor (audit S3).
+fn helper_cgwrite_fd(args: &[String]) {
+    let mut f = fs::OpenOptions::new().write(true).open(&args[0]).unwrap();
+    say(&format!("READY {}", std::process::id()));
+    wait_go();
+    let r = f.write_all(format!("{}\n", std::process::id()).as_bytes());
+    say(&format!("CGWRITE {}", errno_of(&r)));
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// `write_many <dir> <n>`: on GO, creates and write-opens `n` distinct files;
+/// the first refused open is reported, then the helper idles.
+fn helper_write_many(args: &[String]) {
+    let dir = PathBuf::from(&args[0]);
+    let n: usize = args[1].parse().unwrap();
+    say(&format!("READY {}", std::process::id()));
+    wait_go();
+    for i in 0..n {
+        if let Err(e) = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("w{i}")))
+        {
+            say(&format!("REFUSED {i} {}", e.raw_os_error().unwrap_or(0)));
+            break;
+        }
+    }
+    say("DONE");
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// `orphan_fork`: on GO, forks a child that writes one line to stdout and
+/// exits; reports the child's pid and its wait status.
+fn helper_orphan_fork(_args: &[String]) {
+    say(&format!("READY {}", std::process::id()));
+    wait_go();
+    // SAFETY: the child calls only write and _exit, which are async-signal-safe.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let msg = b"ORPHAN_ALIVE\n";
+        // SAFETY: writes a static buffer to stdout, then ends the child.
+        unsafe {
+            libc::write(1, msg.as_ptr().cast(), msg.len());
+            libc::_exit(0);
+        }
+    }
+    assert!(pid > 0, "fork: {}", std::io::Error::last_os_error());
+    say(&format!("CHILD {pid}"));
+    let mut status = 0;
+    // SAFETY: waiting for the child just created.
+    unsafe { libc::waitpid(pid, &raw mut status, 0) };
+    say(&format!("CHILDSTATUS {status}"));
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 // ── Harness ─────────────────────────────────────────────────────────────────
 
 fn which_opt(name: &str) -> Option<PathBuf> {
@@ -289,6 +407,125 @@ fn which(name: &str) -> PathBuf {
 
 fn base_dir() -> PathBuf {
     std::env::var_os("PRXSD_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// The kernel's tgids are global: the suite must run in the host pid namespace.
+fn assert_host_pidns() {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let nspid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:"))
+        .map_or(1, |v| v.split_whitespace().count());
+    assert_eq!(
+        nspid, 1,
+        "run in the host pid namespace (--pid=host): kernel tgids must equal the test's pids"
+    );
+}
+
+/// Suite start: removes `prxsdt*` binfmt_misc entries and `prxsd-b0-*`
+/// cgroups that an earlier, interrupted run left behind (design 1.10).
+fn suite_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Ok(rd) = fs::read_dir("/proc/sys/fs/binfmt_misc") {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with("prxsdt") {
+                    let _ = fs::write(e.path(), "-1");
+                }
+            }
+        }
+        let own = format!("prxsd-b0-{}-", std::process::id());
+        if let Ok(rd) = fs::read_dir(DEFAULT_CGROUP_ROOT) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("prxsd-b0-") && !name.starts_with(&own) {
+                    let _ = fs::write(e.path().join("cgroup.kill"), "1");
+                    std::thread::sleep(Duration::from_millis(100));
+                    remove_cgroup_tree(&e.path());
+                }
+            }
+        }
+    });
+}
+
+/// Removes a cgroup directory and everything below it, deepest first.
+fn remove_cgroup_tree(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_cgroup_tree(&e.path());
+            }
+        }
+    }
+    for _ in 0..50 {
+        if fs::remove_dir(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The test scope (design 1.10, audit M1): a cgroup of its own with the
+/// test process moved into its `runner` child, so every process the test
+/// starts is inside it. Dropping it moves the test process back, kills what
+/// is left inside and removes the cgroups.
+struct Scope {
+    dir: PathBuf,
+    rel: String,
+    home: String,
+}
+
+impl Scope {
+    fn new() -> Self {
+        assert_host_pidns();
+        suite_start();
+        prepare_cgroup_root();
+        let name = format!(
+            "prxsd-b0-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let root = Path::new(DEFAULT_CGROUP_ROOT);
+        // Best effort: the scope can hand controllers down only when the root does.
+        if let Ok(avail) = fs::read_to_string(root.join("cgroup.controllers")) {
+            for c in avail
+                .split_whitespace()
+                .filter(|c| ["pids", "memory", "cpu"].contains(c))
+            {
+                let _ = fs::write(root.join("cgroup.subtree_control"), format!("+{c}"));
+            }
+        }
+        let dir = root.join(&name);
+        fs::create_dir_all(dir.join("runner")).unwrap();
+        let home = proc_cgroup(std::process::id());
+        fs::write(dir.join("runner/cgroup.procs"), std::process::id().to_string()).unwrap();
+        Self {
+            dir,
+            rel: format!("/{name}"),
+            home,
+        }
+    }
+
+    fn runner(&self) -> PathBuf {
+        self.dir.join("runner")
+    }
+
+    /// A placer confined to the scope, with the slice inside it.
+    fn placer(&self, mode: PlacementMode) -> TreePlacer {
+        TreePlacer::new(CgroupLayout::system().with_slice_base(&self.rel), mode)
+            .unwrap()
+            .with_scope(&self.rel)
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let home = Path::new(DEFAULT_CGROUP_ROOT).join(self.home.trim_start_matches('/'));
+        let _ = fs::write(home.join("cgroup.procs"), std::process::id().to_string());
+        let _ = fs::write(self.dir.join("cgroup.kill"), "1");
+        std::thread::sleep(Duration::from_millis(100));
+        remove_cgroup_tree(&self.dir);
+    }
 }
 
 fn decision() -> TierDecision {
@@ -340,12 +577,14 @@ impl Drop for Helper {
 struct H {
     rt: TaintRuntime,
     maps: TaintMaps,
+    opts: TaintOptions,
     dir: tempfile::TempDir,
     decision: TierDecision,
     sh: PathBuf,
     sleep: PathBuf,
     truebin: PathBuf,
     children: Vec<Child>,
+    scope: Scope,
     _serial: parking_lot::MutexGuard<'static, ()>,
 }
 
@@ -356,14 +595,17 @@ impl H {
 
     fn with(f: impl FnOnce(&mut TaintOptions)) -> Self {
         let serial = SERIAL.lock();
+        let scope = Scope::new();
         let decision = decision();
         assert_ne!(decision.tier, Tier::Off, "B0 is off on this kernel: {decision:?}");
         let mut opts = TaintOptions::from_decision(&decision);
         opts.pin_dir = PathBuf::from(format!(
-            "/sys/fs/bpf/prx-sd-test-{}-{}/v1",
+            "/sys/fs/bpf/prx-sd-test-{}-{}/v{}",
             std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            prx_sd_realtime::ebpf::loader::LAYOUT_VERSION
         ));
+        opts.scope_cgroup = Some(scope.dir.clone());
         f(&mut opts);
         let rt = TaintRuntime::start(&opts).expect("taint programs load (root and BTF needed)");
         let maps = rt.maps().clone();
@@ -374,12 +616,14 @@ impl H {
         let h = Self {
             rt,
             maps,
+            opts,
             dir,
             decision,
             sh: which("sh"),
             sleep: which("sleep"),
             truebin: which("true"),
             children: Vec::new(),
+            scope,
             _serial: serial,
         };
         let optional = ["bash", "cat"].into_iter().filter_map(which_opt);
@@ -400,6 +644,27 @@ impl H {
 
     fn tier1(&self) -> bool {
         self.decision.tier == Tier::Tier1
+    }
+
+    /// Restarts the programs on the same pinned state, as a service restart
+    /// does: generation n+1 replaces generation n (audit S4).
+    fn restart(&mut self) {
+        let rt = TaintRuntime::start(&self.opts).expect("restart");
+        self.maps = rt.maps().clone();
+        let old = std::mem::replace(&mut self.rt, rt);
+        drop(old);
+    }
+
+    /// The kernel's trust answer for `path` (calibration of a read-only descriptor).
+    fn kernel_trusted(&self, path: &Path) -> bool {
+        let f = fs::File::open(path).unwrap();
+        self.maps
+            .calibrate()
+            .unwrap()
+            .iter()
+            .find(|r| r.fd == f.as_raw_fd() as u32)
+            .expect("calibration saw the descriptor")
+            .trusted
     }
 
     fn trust(&self, path: &Path, bits: u32) -> ObjKey {
@@ -509,18 +774,29 @@ impl H {
         self.copy_exe(&self.exe(), "helper-copy")
     }
 
-    /// A service thread with a placer over a plain directory (events only).
+    /// A service thread with a placer over a plain directory (events only;
+    /// it writes pids into regular files and moves no process).
     fn events(&self) -> (TaintService, mpsc::Receiver<TaintEvent>) {
         let layout = CgroupLayout::new(self.path("cgfake"), "/proc");
         fs::create_dir_all(layout.root()).unwrap();
         let (tx, rx) = mpsc::channel();
         let svc = TaintService::start(
             self.maps.clone(),
-            TreePlacer::new(layout, PlacementMode::Slice),
+            TreePlacer::new_unchecked(layout, PlacementMode::Slice),
             Some(tx),
         )
         .unwrap();
         (svc, rx)
+    }
+
+    /// A service thread with the real placer, confined to the scope.
+    fn service(&self) -> TaintService {
+        let mode = if self.tier1() {
+            PlacementMode::Leaf
+        } else {
+            PlacementMode::Slice
+        };
+        TaintService::start(self.maps.clone(), self.scope.placer(mode), None).unwrap()
     }
 }
 
@@ -654,6 +930,21 @@ fn trusted_inode_write_clears_trust() {
     );
     let pid = h.spawn(Command::new(&p).arg("30"));
     h.wait_governed(pid);
+
+    // O_RDONLY | O_TRUNC truncates without FMODE_WRITE: it is a write too (audit S6).
+    let q = h.copy_exe(&h.sleep.clone(), "trusted-then-truncated");
+    let qkey = h.trust(&q, 0);
+    drop(
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_TRUNC)
+            .open(&q)
+            .unwrap(),
+    );
+    assert!(
+        h.maps.trusted(&qkey).unwrap().is_none(),
+        "O_RDONLY|O_TRUNC ended the trust"
+    );
 }
 
 #[test]
@@ -1059,7 +1350,7 @@ fn hijack_flag_visible_to_existing_threads() {
     let pid: u32 = helper.expect("READY ").parse().unwrap();
     h.assert_not_governed(pid);
     // TR-6 plumbing: a hijack flag set on the leader after the thread exists.
-    let set = h.maps.or_flags_pid(pid, PT_HIJACKED).unwrap();
+    let set = h.maps.or_flags(pid, None, PT_HIJACKED).unwrap();
     assert_ne!(set.tree_id, 0);
     helper.go();
     assert_eq!(helper.expect("OPENED "), "0");
@@ -1076,10 +1367,50 @@ fn hijack_flag_visible_to_existing_threads() {
     unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
 }
 
+/// A harness in fallback-hash mode (audit M4: the KC-18 tests run in both modes).
+fn fallback_h() -> H {
+    H::with(|o| {
+        o.task_storage = false;
+        o.fallback_capacity = Some(4096);
+    })
+}
+
+fn harness(fallback: bool) -> H {
+    if fallback { fallback_h() } else { H::new() }
+}
+
+/// In fallback mode, every entry a test created is gone once its processes
+/// were reaped: `CNT_FB_USED` is back at `baseline`.
+fn assert_fb_baseline(h: &H, baseline: i64) {
+    if h.maps.task_storage() {
+        return;
+    }
+    let deadline = Instant::now() + WAIT;
+    while h.maps.counter(taint::CNT_FB_USED).unwrap() != baseline && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        h.maps.counter(taint::CNT_FB_USED).unwrap(),
+        baseline,
+        "no fallback entry leaked"
+    );
+}
+
 #[test]
 #[ignore = "root only: BPF; run in the rootful container"]
 fn exec_from_non_leader_thread_keeps_taint() {
-    let h = H::new();
+    exec_from_non_leader_thread_keeps_taint_in(false);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn exec_from_non_leader_thread_keeps_taint_fallback() {
+    exec_from_non_leader_thread_keeps_taint_in(true);
+}
+
+fn exec_from_non_leader_thread_keeps_taint_in(fallback: bool) {
+    let h = harness(fallback);
+    let baseline = h.maps.counter(taint::CNT_FB_USED).unwrap();
     let ucopy = h.untrusted_exe();
     let sleep = h.sleep.clone();
     let mut helper = h.helper(&ucopy, "exec_worker", &[sleep.to_str().unwrap(), "30"]);
@@ -1090,12 +1421,25 @@ fn exec_from_non_leader_thread_keeps_taint() {
     let after = h.entry(pid).expect("entry after a non-leader exec");
     assert_ne!(after.flags & PT_UNTRUSTED, 0);
     assert_eq!(after.tree_id, before.tree_id);
+    drop(helper);
+    assert_fb_baseline(&h, baseline);
 }
 
 #[test]
 #[ignore = "root only: BPF; run in the rootful container"]
 fn nonleader_exec_of_untrusted_script_governed() {
-    let h = H::new();
+    nonleader_exec_of_untrusted_script_governed_in(false);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn nonleader_exec_of_untrusted_script_governed_fallback() {
+    nonleader_exec_of_untrusted_script_governed_in(true);
+}
+
+fn nonleader_exec_of_untrusted_script_governed_in(fallback: bool) {
+    let h = harness(fallback);
+    let baseline = h.maps.counter(taint::CNT_FB_USED).unwrap();
     let s = h.script(
         "nl.sh",
         &format!("#!{}\nexec {} 30\n", h.sh.display(), h.sleep.display()),
@@ -1108,14 +1452,27 @@ fn nonleader_exec_of_untrusted_script_governed() {
     assert_ne!(
         e.flags & PT_UNTRUSTED,
         0,
-        "TR-3 on the exec'ing thread's entry, merged at release_task"
+        "TR-3 on the exec'ing thread's entry (task storage, merged at release_task) or the leader key (fallback)"
     );
+    drop(helper);
+    assert_fb_baseline(&h, baseline);
 }
 
 #[test]
 #[ignore = "root only: BPF and binfmt_misc; run in the rootful container"]
 fn nonleader_exec_of_binfmt_misc_target_governed() {
-    let h = H::new();
+    nonleader_exec_of_binfmt_misc_target_governed_in(false);
+}
+
+#[test]
+#[ignore = "root only: BPF and binfmt_misc; run in the rootful container"]
+fn nonleader_exec_of_binfmt_misc_target_governed_fallback() {
+    nonleader_exec_of_binfmt_misc_target_governed_in(true);
+}
+
+fn nonleader_exec_of_binfmt_misc_target_governed_in(fallback: bool) {
+    let h = harness(fallback);
+    let baseline = h.maps.counter(taint::CNT_FB_USED).unwrap();
     let _fmt = BinfmtFormat::register(&h.sh);
     let t = h.script("nl.prxsdt", &format!("exec {} 30\n", h.sleep.display()));
     let mut helper = h.helper(&h.exe(), "exec_worker", &[t.to_str().unwrap()]);
@@ -1124,6 +1481,8 @@ fn nonleader_exec_of_binfmt_misc_target_governed() {
     helper.go();
     let e = h.wait_governed(pid);
     assert_ne!(e.flags & PT_UNTRUSTED, 0);
+    drop(helper);
+    assert_fb_baseline(&h, baseline);
 }
 
 /// A fanotify group holding `FAN_OPEN_EXEC_PERM` or `FAN_OPEN_PERM` on one file.
@@ -1195,7 +1554,7 @@ fn flag_set_by_other_thread_during_exec_survives() {
     helper.go();
     let (ev_pid, ev_fd) = group.next();
     assert_eq!(ev_pid, pid);
-    let set = h.maps.or_flags_pid(pid, PT_HIJACKED).unwrap();
+    let set = h.maps.or_flags(pid, None, PT_HIJACKED).unwrap();
     group.allow(&ev_fd);
     wait_exe(pid, &h.sleep);
     let e = h.entry(pid).expect("entry after the exec");
@@ -1248,6 +1607,13 @@ fn tree_state_missing_treated_as_doc_read() {
     );
     assert_eq!(h.maps.tree_flags(e.tree_id).unwrap() & taint::TS_DOC_READ, 0);
     h.maps.delete_tree_state(e.tree_id).unwrap();
+    assert_eq!(h.maps.tree_flags(e.tree_id).unwrap(), taint::TS_DOC_READ);
+    // A missing state stays missing (audit M5): recording the cgroup and a flag
+    // change never recreate it with flags 0.
+    h.maps.set_tree_cgroup(e.tree_id, 42).unwrap();
+    assert!(h.maps.tree_state(e.tree_id).unwrap().is_none());
+    assert!(h.maps.or_tree_flags(e.tree_id, taint::TS_NET_CONNECTED).is_err());
+    assert!(h.maps.tree_state(e.tree_id).unwrap().is_none());
     assert_eq!(h.maps.tree_flags(e.tree_id).unwrap(), taint::TS_DOC_READ);
 }
 
@@ -1535,7 +1901,7 @@ fn kc1_fmod_ret_refuses_without_bpf_lsm() {
 /// container's processes, which blocks enabling controllers; move them to a
 /// leaf first, as container init scripts do.
 fn prepare_cgroup_root() {
-    let root = Path::new(prx_sd_realtime::cgroup::DEFAULT_CGROUP_ROOT);
+    let root = Path::new(DEFAULT_CGROUP_ROOT);
     let procs = fs::read_to_string(root.join("cgroup.procs")).unwrap_or_default();
     let in_container = Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists();
     if procs.trim().is_empty() || !in_container {
@@ -1549,16 +1915,6 @@ fn prepare_cgroup_root() {
             .open(init.join("cgroup.procs"))
             .and_then(|mut f| f.write_all(pid.as_bytes()));
     }
-}
-
-fn real_placer(h: &H) -> TreePlacer {
-    prepare_cgroup_root();
-    let mode = if h.tier1() {
-        PlacementMode::Leaf
-    } else {
-        PlacementMode::Slice
-    };
-    TreePlacer::new(CgroupLayout::system(), mode)
 }
 
 fn wait_cgroup(pid: u32, pred: impl Fn(&str) -> bool) -> String {
@@ -1580,17 +1936,28 @@ fn is_tree_cgroup(cg: &str, tree_id: u64) -> bool {
 #[ignore = "root only: BPF and cgroupfs; run in the rootful container"]
 fn untrusted_exec_lands_in_untrusted_cgroup() {
     let mut h = H::new();
-    let svc = TaintService::start(h.maps.clone(), real_placer(&h), None).unwrap();
+    let svc = h.service();
     let u = h.copy_exe(&h.sleep.clone(), "cg-untrusted");
     let pid = h.spawn(Command::new(&u).arg("30"));
     let e = h.wait_governed(pid);
     let cg = wait_cgroup(pid, |c| is_tree_cgroup(c, e.tree_id));
     assert!(is_tree_cgroup(&cg, e.tree_id), "placed in its tree cgroup: {cg}");
-    let ts = h.maps.tree_state(e.tree_id).unwrap().expect("tree state");
-    let id = fs::metadata(Path::new("/sys/fs/cgroup").join(cg.trim_start_matches('/')))
+    assert!(
+        cg.starts_with(&h.scope.rel),
+        "the tree cgroup is inside the test scope: {cg}"
+    );
+    let id = fs::metadata(Path::new(DEFAULT_CGROUP_ROOT).join(cg.trim_start_matches('/')))
         .unwrap()
         .ino();
-    assert_eq!(ts.cgroup_id, id, "tree_state.cgroup_id records the cgroup");
+    let deadline = Instant::now() + WAIT;
+    while h.maps.tree_cgroup(e.tree_id).unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        h.maps.tree_cgroup(e.tree_id).unwrap(),
+        Some(id),
+        "tree_cgroup records the cgroup"
+    );
     drop(svc);
 }
 
@@ -1598,25 +1965,25 @@ fn untrusted_exec_lands_in_untrusted_cgroup() {
 #[ignore = "root only: cgroupfs; run in the rootful container"]
 fn cgroup_placement_inside_leaf_and_fallback() {
     let _g = SERIAL.lock();
-    prepare_cgroup_root();
-    let layout = CgroupLayout::system();
-    let placer = TreePlacer::new(layout.clone(), PlacementMode::Leaf);
-    let leaf = layout.root().join(format!("prxsd-test-leaf-{}", std::process::id()));
+    let scope = Scope::new();
+    let layout = CgroupLayout::system().with_slice_base(&scope.rel);
+    let placer = scope.placer(PlacementMode::Leaf);
+    let leaf = scope.dir.join("leaf");
     fs::create_dir_all(&leaf).unwrap();
     let mut a = Command::new(which("sleep")).arg("30").spawn().unwrap();
     fs::write(leaf.join("cgroup.procs"), a.id().to_string()).unwrap();
-    let p = placer.place(0xa1, 0, a.id(), &[]).unwrap();
+    let p = placer.place(0xa1, 0, a.id(), &[Member::pid(a.id())]).unwrap();
     assert!(!p.fell_back);
     assert_eq!(p.path, leaf.join(format!("sd-tree-{:016x}", 0xa1)));
     assert!(proc_cgroup(a.id()).ends_with(&format!("sd-tree-{:016x}", 0xa1)));
 
     // A leaf that refuses children (cgroup.max.descendants = 0): the tree goes to the slice.
-    let leaf2 = layout.root().join(format!("prxsd-test-full-{}", std::process::id()));
+    let leaf2 = scope.dir.join("full");
     fs::create_dir_all(&leaf2).unwrap();
     fs::write(leaf2.join("cgroup.max.descendants"), "0").unwrap();
     let mut b = Command::new(which("sleep")).arg("30").spawn().unwrap();
     fs::write(leaf2.join("cgroup.procs"), b.id().to_string()).unwrap();
-    let q = placer.place(0xa2, 0, b.id(), &[]).unwrap();
+    let q = placer.place(0xa2, 0, b.id(), &[Member::pid(b.id())]).unwrap();
     assert!(q.fell_back);
     assert_eq!(q.path, layout.slice_tree_dir(0, 0xa2));
     assert!(proc_cgroup(b.id()).ends_with(&format!("t{:016x}", 0xa2)));
@@ -1628,16 +1995,14 @@ fn cgroup_placement_inside_leaf_and_fallback() {
     std::thread::sleep(Duration::from_millis(100));
     let _ = placer.remove(&p.path);
     let _ = placer.remove(&q.path);
-    let _ = fs::remove_dir(&leaf);
-    let _ = fs::remove_dir(&leaf2);
 }
 
 #[test]
 #[ignore = "root only: cgroupfs; run in the rootful container"]
 fn tree_cgroup_inherits_user_pids_max() {
     let _g = SERIAL.lock();
-    prepare_cgroup_root();
-    let layout = CgroupLayout::system();
+    let scope = Scope::new();
+    let layout = CgroupLayout::system().with_slice_base(&scope.rel);
     let uid = 4242;
     let us = layout.user_slice(uid);
     fs::create_dir_all(&us).unwrap();
@@ -1646,23 +2011,25 @@ fn tree_cgroup_inherits_user_pids_max() {
         let _ = fs::write(level.join("cgroup.subtree_control"), "+pids");
     }
     fs::write(us.join("pids.max"), "777").unwrap();
-    let placer = TreePlacer::new(layout.clone(), PlacementMode::Slice);
+    let placer = scope.placer(PlacementMode::Slice);
     let mut c = Command::new(which("sleep")).arg("30").spawn().unwrap();
-    let p = placer.place(0xb1, uid, c.id(), &[]).unwrap();
+    let p = placer.place(0xb1, uid, c.id(), &[Member::pid(c.id())]).unwrap();
     let got = fs::read_to_string(layout.user_dir(uid).join("pids.max")).unwrap();
     assert_eq!(got.trim(), "777", "u<uid> copies the user slice's pids.max");
     let _ = c.kill();
     let _ = c.wait();
     std::thread::sleep(Duration::from_millis(100));
     let _ = placer.remove(&p.path);
+    let _ = fs::remove_dir(&us);
 }
 
 #[test]
 #[ignore = "root only: BPF and cgroupfs; run in the rootful container"]
 fn governed_cannot_leave_tree_cgroup() {
     let h = H::new();
-    let svc = TaintService::start(h.maps.clone(), real_placer(&h), None).unwrap();
-    let root_procs = "/sys/fs/cgroup/cgroup.procs";
+    let svc = h.service();
+    let runner_procs = h.scope.runner().join("cgroup.procs");
+    let root_procs = runner_procs.to_str().unwrap();
     // Tier 2: an unprivileged governed tree cannot write outside the root-owned slice.
     // Tier 1: even governed root is refused every cgroup control-file write-open.
     let uid = if h.tier1() { "0" } else { "65534" };
@@ -1693,12 +2060,14 @@ fn clone_into_cgroup_refused_for_governed_t1() {
         eprintln!("skipped: tier 1 only (this kernel runs {:?})", h.decision.tier);
         return;
     }
+    let runner = h.scope.runner();
+    let target = runner.to_str().unwrap();
     let ucopy = h.untrusted_exe();
-    let helper = h.helper(&ucopy, "clone_into_cgroup", &["/sys/fs/cgroup"]);
+    let helper = h.helper(&ucopy, "clone_into_cgroup", &[target]);
     let r: i32 = helper.expect("CLONE3 ").parse().unwrap();
     assert_eq!(r, EPERM, "task_alloc refuses CLONE_INTO_CGROUP for a governed process");
     // The same call from a trusted, ungoverned helper is not refused by B0.
-    let trusted = h.helper(&h.exe(), "clone_into_cgroup", &["/sys/fs/cgroup"]);
+    let trusted = h.helper(&h.exe(), "clone_into_cgroup", &[target]);
     let r: i32 = trusted.expect("CLONE3 ").parse().unwrap();
     assert_ne!(r, EPERM);
 }
@@ -1710,12 +2079,12 @@ fn pending_never_binding_tree_placed_after_one_second() {
     // after it becomes pending if the operand never binds. B0-L2E sets the
     // flag from the interpreter grammar; here the service sets it.
     let mut h = H::new();
-    let svc = TaintService::start(h.maps.clone(), real_placer(&h), None).unwrap();
+    let svc = h.service();
     let sleep = h.sleep.clone();
     let pid = h.spawn(Command::new(&sleep).arg("30"));
     h.assert_not_governed(pid);
     let before = proc_cgroup(pid);
-    let set = h.maps.or_flags_pid(pid, PT_INTERP_PENDING).unwrap();
+    let set = h.maps.or_flags(pid, None, PT_INTERP_PENDING).unwrap();
     let start = Instant::now();
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(proc_cgroup(pid), before, "not placed while the delay runs");
@@ -1726,4 +2095,576 @@ fn pending_never_binding_tree_placed_after_one_second() {
         "within the delay plus one sweep"
     );
     drop(svc);
+}
+
+// ── Fix round 2: audit M1 to M10, S1 to S11 and revision 6.1 (G1 to G4) ─────
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn test_build_refuses_attach_without_scope_filter() {
+    let _g = SERIAL.lock();
+    let mut opts = TaintOptions::from_decision(&decision());
+    opts.pin_dir = PathBuf::from(format!("/sys/fs/bpf/prx-sd-test-noscope-{}/v2", std::process::id()));
+    opts.scope_cgroup = None;
+    let err = TaintRuntime::start(&opts)
+        .err()
+        .expect("a test build refuses to attach");
+    assert!(format!("{err:#}").contains("test scope"), "{err:#}");
+    assert!(!opts.pin_dir.exists(), "nothing was pinned");
+}
+
+#[test]
+#[ignore = "root only: BPF and cgroupfs; run in the rootful container"]
+fn scope_filter_ignores_processes_outside_test_cgroup() {
+    let mut h = H::new();
+    let svc = h.service();
+    let outside = Path::new(DEFAULT_CGROUP_ROOT).join(format!("prxsd-b0-{}-outside", std::process::id()));
+    fs::create_dir_all(&outside).unwrap();
+    let procs = CString::new(outside.join("cgroup.procs").as_os_str().as_encoded_bytes()).unwrap();
+    let u = h.copy_exe(&h.sleep.clone(), "outside-untrusted");
+    let mut cmd = Command::new(&u);
+    cmd.arg("30");
+    // SAFETY: between fork and exec the child only opens, writes and closes with a prepared path.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+            let fd = libc::open(procs.as_ptr(), libc::O_WRONLY);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let rc = libc::write(fd, b"0".as_ptr().cast(), 1);
+            libc::close(fd);
+            if rc != 1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut out = cmd.stdin(Stdio::null()).spawn().unwrap();
+    let opid = out.id();
+    // The same untrusted file run inside the scope is governed (control).
+    let inside = h.spawn(Command::new(&u).arg("30"));
+    h.wait_governed(inside);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(h.entry(opid), None, "no entry for a process outside the scope");
+    assert!(
+        !h.maps.members().unwrap().iter().any(|r| r.tgid == opid),
+        "the iterator never reports it"
+    );
+    assert!(
+        proc_cgroup(opid).ends_with(&format!("prxsd-b0-{}-outside", std::process::id())),
+        "the service never moved it"
+    );
+    let _ = out.kill();
+    let _ = out.wait();
+    drop(svc);
+    remove_cgroup_tree(&outside);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn fallback_or_flags_keeps_kernel_taint() {
+    // Audit M2 and M3: the service's flag change is an atomic OR in the kernel,
+    // and the fallback key keeps the kernel's exact start time.
+    let mut h = fallback_h();
+    let u = h.copy_exe(&h.sleep.clone(), "fb-or");
+    let pid = h.spawn(Command::new(&u).arg("30"));
+    let before = h.wait_governed(pid);
+    let raw = h.maps.lookup_fb(pid).unwrap().expect("fallback entry");
+    let out = h.maps.or_flags(pid, Some(raw.start_boottime), PT_HIJACKED).unwrap();
+    assert_eq!(out.tree_id, before.tree_id);
+    let after = h.maps.lookup_fb(pid).unwrap().expect("fallback entry");
+    assert_ne!(after.trust.flags & PT_UNTRUSTED, 0, "the kernel's taint is kept");
+    assert_ne!(after.trust.flags & PT_HIJACKED, 0);
+    assert_eq!(
+        after.start_boottime, raw.start_boottime,
+        "exact start time, no tick conversion"
+    );
+    // A wrong start time is refused (pid reuse).
+    assert!(h.maps.or_flags(pid, Some(raw.start_boottime + 1), PT_HIJACKED).is_err());
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn orphan_killed_before_it_runs_hooked_code() {
+    // M15, audit M6 and S2: with the fallback hash physically full, a governed
+    // process's child gets no entry, is recorded as an orphan and is killed at
+    // its first hooked operation (here its first write).
+    const CAP: u32 = 64;
+    let h = H::with(|o| {
+        o.task_storage = false;
+        o.fallback_capacity = Some(CAP);
+    });
+    let ucopy = h.untrusted_exe();
+    let mut helper = h.helper(&ucopy, "orphan_fork", &[]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    h.wait_governed(pid);
+    let filler = ProcTrustFb {
+        trust: ProcTrust::default(),
+        start_boottime: 1,
+    };
+    for i in 0..CAP {
+        if h.maps.update_fb(0x3fff_0000 + i, &filler).is_err() {
+            break;
+        }
+    }
+    let closed_before = h.maps.counter(taint::CNT_FAIL_CLOSED).unwrap();
+    helper.go();
+    let _child: u32 = helper.expect("CHILD ").parse().unwrap();
+    let status: i32 = helper.expect("CHILDSTATUS ").parse().unwrap();
+    assert!(
+        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
+        "the orphan was killed (status {status:#x})"
+    );
+    assert!(h.maps.counter(taint::CNT_FAIL_CLOSED).unwrap() > closed_before);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if let Ok(l) = helper.lines.recv_timeout(left) {
+            assert!(!l.contains("ORPHAN_ALIVE"), "the orphan ran hooked code");
+        }
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF and cgroupfs; run in the rootful container (tier 1)"]
+fn clone_thread_into_cgroup_refused_for_governed_t1() {
+    let h = H::new();
+    if !h.tier1() {
+        eprintln!("skipped: tier 1 only (this kernel runs {:?})", h.decision.tier);
+        return;
+    }
+    let other = h.scope.dir.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let ucopy = h.untrusted_exe();
+    let helper = h.helper(&ucopy, "clone_thread_into_cgroup", &[other.to_str().unwrap()]);
+    let r: i32 = helper.expect("CLONE3 ").parse().unwrap();
+    assert_eq!(
+        r, EPERM,
+        "CLONE_THREAD does not bypass the CLONE_INTO_CGROUP refusal (audit S3)"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF and cgroupfs; run in the rootful container (tier 1)"]
+fn inherited_cgroup_fd_write_refused_t1() {
+    // Audit S3: a cgroupfs descriptor opened before the process was governed
+    // cannot be used to leave the tree.
+    let h = H::new();
+    if !h.tier1() {
+        eprintln!("skipped: tier 1 only (this kernel runs {:?})", h.decision.tier);
+        return;
+    }
+    let procs = h.scope.runner().join("cgroup.procs");
+    let mut helper = h.helper(&h.exe(), "cgwrite_fd", &[procs.to_str().unwrap()]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    h.assert_not_governed(pid);
+    h.maps.or_flags(pid, None, PT_HIJACKED).unwrap();
+    helper.go();
+    assert_eq!(helper.expect("CGWRITE "), EPERM.to_string());
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn stale_write_gen_entry_untrusted_at_exec() {
+    // G1: a writer that opened before the hash and closes after the insert
+    // moves the write generation at its final release; the entry no longer counts.
+    let mut h = H::new();
+    let p = h.copy_exe(&h.sleep.clone(), "wgen-stale");
+    let writer = fs::OpenOptions::new().write(true).open(&p).unwrap();
+    let key = h.trust(&p, 0);
+    let recorded = h.maps.trusted(&key).unwrap().expect("entry inserted").wgen;
+    drop(writer); // no byte written: ctime and size stay, only the generation moves
+    assert_ne!(
+        h.maps.write_gen_of(&key).unwrap(),
+        recorded,
+        "final release moved the generation"
+    );
+    assert!(h.maps.trusted(&key).unwrap().is_some(), "the entry is still there");
+    assert!(!h.kernel_trusted(&p), "but the kernel lookup answers untrusted");
+    let pid = h.spawn(Command::new(&p).arg("30"));
+    h.wait_governed(pid);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn exec_while_writer_open_untrusted() {
+    let h = H::new();
+    let p = h.copy_exe(&h.sleep.clone(), "wgen-writer-open");
+    h.trust(&p, 0);
+    assert!(h.kernel_trusted(&p), "control: trusted with no writer");
+    let writer = fs::OpenOptions::new().write(true).open(&p).unwrap();
+    h.trust(&p, 0); // re-inserted while the writer holds it open
+    let f = fs::File::open(&p).unwrap();
+    assert!(h.maps.writers_open(&f).unwrap(), "the kernel sees the writer");
+    assert!(!h.kernel_trusted(&p), "i_writecount > 0: untrusted at lookup");
+    drop(writer);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn write_gen_table_full_raises_floor_t2() {
+    // G1: when the write-generation table is full the floor rises, and every
+    // entry recorded below it reads untrusted (fails closed).
+    let mut h = H::with(|o| o.wgen_capacity = Some(16));
+    let x = h.copy_exe(&h.sleep.clone(), "wgen-floor");
+    let key = h.trust(&x, 0);
+    let recorded = h.maps.trusted(&key).unwrap().unwrap().wgen;
+    assert!(h.kernel_trusted(&x));
+    for i in 0..64 {
+        drop(
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(h.path(&format!("fill-{i}")))
+                .unwrap(),
+        );
+    }
+    let st = h.maps.wgen_state().unwrap();
+    assert!(st.floor > recorded, "the floor rose above the entry ({st:?})");
+    assert!(!h.kernel_trusted(&x), "an entry below the floor reads untrusted");
+    let pid = h.spawn(Command::new(&x).arg("30"));
+    h.wait_governed(pid);
+}
+
+fn mount_fs(src: &str, target: &Path, fstype: &str, data: Option<&str>) -> std::io::Result<()> {
+    fs::create_dir_all(target)?;
+    let s = CString::new(src).unwrap();
+    let t = CString::new(target.as_os_str().as_encoded_bytes()).unwrap();
+    let f = CString::new(fstype).unwrap();
+    let d = data.map(|d| CString::new(d).unwrap());
+    // SAFETY: valid NUL-terminated strings that outlive the call.
+    let rc = unsafe {
+        libc::mount(
+            s.as_ptr(),
+            t.as_ptr(),
+            f.as_ptr(),
+            0,
+            d.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast()),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn umount(target: &Path) {
+    let t = CString::new(target.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid path.
+    let rc = unsafe { libc::umount2(t.as_ptr(), 0) };
+    assert_eq!(
+        rc,
+        0,
+        "umount {}: {}",
+        target.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+/// The kernel encoding of a path's `st_dev`.
+fn kdev_of(path: &Path) -> u32 {
+    let (major, minor) = taint::dev_major_minor(fs::metadata(path).unwrap().dev());
+    taint::kernel_dev(major, minor)
+}
+
+#[test]
+#[ignore = "root only: BPF and mount; run in the rootful container"]
+fn fs_number_never_reused_across_restart() {
+    // Audit M8, G4: a torn-down superblock's number is retired at once, its
+    // entries are purged, and a restarted service never hands the number out again.
+    let mut h = H::new();
+    let mnt = h.path("tmpfs-a");
+    mount_fs("tmpfs", &mnt, "tmpfs", Some("size=16m")).unwrap();
+    h.maps.refresh_fs_table().unwrap();
+    let kdev = kdev_of(&mnt);
+    let first = h.maps.fs_entry(kdev).unwrap().expect("tmpfs in fs_index").fs;
+    let f = mnt.join("x");
+    fs::copy(&h.sleep, &f).unwrap();
+    let old_key = h.trust(&f, 0);
+    assert_eq!(old_key.fs, first);
+    umount(&mnt);
+    assert_eq!(h.maps.fs_entry(kdev).unwrap(), None, "deleted at superblock teardown");
+
+    h.restart();
+    assert_eq!(h.rt.generation(), 2, "the restart replaced generation 1");
+    assert!(!h.rt.pin_dir().join("links/g1").exists(), "the old links are gone");
+
+    mount_fs("tmpfs", &mnt, "tmpfs", Some("size=16m")).unwrap();
+    h.maps.refresh_fs_table().unwrap();
+    let again = h
+        .maps
+        .fs_entry(kdev_of(&mnt))
+        .unwrap()
+        .expect("new superblock keyed")
+        .fs;
+    assert!(again > first, "a new number ({again}), never the retired {first}");
+    let (retired, _) = h.maps.purge_retired().unwrap();
+    assert!(retired.contains(&first));
+    assert!(
+        h.maps.trusted(&old_key).unwrap().is_none(),
+        "entries under the retired number purged"
+    );
+    umount(&mnt);
+}
+
+/// `losetup` and `mkfs.ext4`, or a skip (a failure with `PRXSD_TEST_REQUIRE_LOOP=1`).
+fn loop_tools() -> Option<(PathBuf, PathBuf)> {
+    let tools = which_opt("losetup").zip(which_opt("mkfs.ext4"));
+    if tools.is_none() {
+        assert!(
+            !std::env::var("PRXSD_TEST_REQUIRE_LOOP").is_ok_and(|v| v == "1"),
+            "losetup and mkfs.ext4 are required on this lane"
+        );
+        eprintln!("skipped: losetup or mkfs.ext4 missing");
+    }
+    tools
+}
+
+/// A loop device over a fresh 16 MiB ext4 image owned by `uid`.
+struct LoopFs {
+    dev: String,
+    losetup: PathBuf,
+}
+
+impl LoopFs {
+    fn new(image: &Path, uid: u32, losetup: &Path, mkfs: &Path) -> Self {
+        let f = fs::File::create(image).unwrap();
+        f.set_len(16 << 20).unwrap();
+        drop(f);
+        let ok = Command::new(mkfs).args(["-q", "-F"]).arg(image).status().unwrap();
+        assert!(ok.success(), "mkfs.ext4");
+        let c = CString::new(image.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid path and plain ids.
+        assert_eq!(unsafe { libc::chown(c.as_ptr(), uid, uid) }, 0);
+        fs::set_permissions(image, fs::Permissions::from_mode(0o600)).unwrap();
+        let out = Command::new(losetup)
+            .args(["-f", "--show"])
+            .arg(image)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "losetup: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Self {
+            dev: String::from_utf8(out.stdout).unwrap().trim().to_owned(),
+            losetup: losetup.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for LoopFs {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.losetup).arg("-d").arg(&self.dev).status();
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF, loop devices and mount; run in the rootful lane"]
+fn remount_same_loop_device_old_key_never_matches() {
+    let Some((losetup, mkfs)) = loop_tools() else { return };
+    let mut h = H::new();
+    let lo = LoopFs::new(&h.path("root.img"), 0, &losetup, &mkfs);
+    let mnt = h.path("loop-a");
+    mount_fs(&lo.dev, &mnt, "ext4", None).unwrap();
+    h.maps.refresh_fs_table().unwrap();
+    let f = mnt.join("x");
+    fs::copy(&h.sleep, &f).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    let old_key = h.trust(&f, 0);
+    assert!(h.kernel_trusted(&f), "control: a root-owned image is trusted");
+    umount(&mnt);
+
+    mount_fs(&lo.dev, &mnt, "ext4", None).unwrap();
+    h.maps.refresh_fs_table().unwrap();
+    let new_key = h
+        .maps
+        .object_key(&fs::File::open(&f).unwrap())
+        .unwrap()
+        .expect("keyed again");
+    assert_eq!(new_key.ino, old_key.ino, "same device, same inode");
+    assert_ne!(new_key.fs, old_key.fs, "a new filesystem number for the new superblock");
+    assert!(!h.kernel_trusted(&f), "the old key never matches the remounted file");
+    let pid = h.spawn(Command::new(&f).arg("30"));
+    h.wait_governed(pid);
+    let c = h.children.pop();
+    if let Some(mut c) = c {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    umount(&mnt);
+}
+
+#[test]
+#[ignore = "root only: BPF, loop devices and mount; run in the rootful lane"]
+fn user_owned_loop_image_not_trusted() {
+    // G3: metadata of a user-owned image can be forged offline.
+    let Some((losetup, mkfs)) = loop_tools() else { return };
+    let mut h = H::new();
+    let lo = LoopFs::new(&h.path("user.img"), 1000, &losetup, &mkfs);
+    let mnt = h.path("loop-user");
+    mount_fs(&lo.dev, &mnt, "ext4", None).unwrap();
+    h.maps.refresh_fs_table().unwrap();
+    let entry = h.maps.fs_entry(kdev_of(&mnt)).unwrap().expect("keyed");
+    assert_ne!(entry.flags & FS_NOTRUST, 0, "user-owned loop image is FS_NOTRUST");
+    let f = mnt.join("x");
+    fs::copy(&h.sleep, &f).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    h.trust(&f, 0);
+    assert!(!h.kernel_trusted(&f));
+    let pid = h.spawn(Command::new(&f).arg("30"));
+    h.wait_governed(pid);
+    if let Some(mut c) = h.children.pop() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    umount(&mnt);
+}
+
+#[test]
+#[ignore = "root only: BPF and mount; run in the rootful lane"]
+fn overlay_layer_write_out_of_band_untrusted() {
+    // Audit M9: a write to the lower layer changes the overlay file without a
+    // write-open of the overlay inode, so overlayfs holds no trust.
+    let mut h = H::new();
+    let (lower, upper, work, merged) = (h.path("ov-lower"), h.path("ov-upper"), h.path("ov-work"), h.path("ov"));
+    for d in [&lower, &upper, &work] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::copy(&h.sleep, lower.join("x")).unwrap();
+    fs::set_permissions(lower.join("x"), fs::Permissions::from_mode(0o755)).unwrap();
+    let opts = format!(
+        "lowerdir={},upperdir={},workdir={}",
+        lower.display(),
+        upper.display(),
+        work.display()
+    );
+    if let Err(e) = mount_fs("overlay", &merged, "overlay", Some(&opts)) {
+        assert!(
+            !std::env::var("PRXSD_TEST_REQUIRE_OVERLAY").is_ok_and(|v| v == "1"),
+            "overlay mount: {e}"
+        );
+        eprintln!("skipped: overlay mount failed: {e}");
+        return;
+    }
+    h.maps.refresh_fs_table().unwrap();
+    let entry = h.maps.fs_entry(kdev_of(&merged)).unwrap().expect("keyed");
+    assert_ne!(entry.flags & FS_NOTRUST, 0, "overlayfs is FS_NOTRUST");
+    let f = merged.join("x");
+    h.trust(&f, 0);
+    assert!(!h.kernel_trusted(&f));
+    // Out of band: the lower layer changes under the overlay inode.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(lower.join("x"))
+        .unwrap()
+        .write_all(b"\0")
+        .unwrap();
+    let pid = h.spawn(Command::new(&f).arg("30"));
+    h.wait_governed(pid);
+    if let Some(mut c) = h.children.pop() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    umount(&merged);
+}
+
+#[test]
+#[ignore = "root only: BPF and mount; run in the rootful container"]
+fn fuse_and_network_fs_never_trusted() {
+    // Audit M9: the kernel path of FS_NOTRUST, with a tmpfs marked as FUSE and
+    // network filesystems are marked (their classification is unit-tested).
+    let mut h = H::new();
+    let mnt = h.path("netfs");
+    mount_fs("tmpfs", &mnt, "tmpfs", Some("size=16m")).unwrap();
+    h.maps.refresh_fs_table().unwrap();
+    let f = mnt.join("x");
+    fs::copy(&h.sleep, &f).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    h.trust(&f, 0);
+    assert!(h.kernel_trusted(&f), "control: trusted on a plain tmpfs");
+    h.maps.set_fs_flags(&fs::File::open(&f).unwrap(), FS_NOTRUST).unwrap();
+    assert!(!h.kernel_trusted(&f), "FS_NOTRUST: the trusted entry never counts");
+    let pid = h.spawn(Command::new(&f).arg("30"));
+    h.wait_governed(pid);
+    if let Some(mut c) = h.children.pop() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    umount(&mnt);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn lost_gov_written_record_refuses_t1_stops_t2() {
+    // 1.10, audit M10: with nobody reading the critical ring it fills; the next
+    // governed write-open is refused in tier 1, and in tier 2 its writer is
+    // stopped until the service has recorded the object and resumes it.
+    const N: usize = 6000;
+    let h = H::new();
+    let dir = h.path("many");
+    fs::create_dir_all(&dir).unwrap();
+    let ucopy = h.untrusted_exe();
+    let mut helper = h.helper(&ucopy, "write_many", &[dir.to_str().unwrap(), &N.to_string()]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    h.wait_governed(pid);
+    helper.go();
+    if h.tier1() {
+        let r = helper.expect("REFUSED ");
+        let errno: i32 = r.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert_eq!(errno, EPERM, "tier 1 refuses the write whose record was lost");
+        assert!(h.maps.counter(taint::CNT_GOV_FAILSAFE).unwrap() > 0);
+        return;
+    }
+    let state = |pid: u32| {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit_once(')').map(|(_, r)| r.trim_start().chars().next()))
+            .flatten()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state(pid) != Some('T') && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(state(pid), Some('T'), "tier 2 stopped the writer");
+    let e = h.entry(pid).expect("entry");
+    assert_ne!(e.flags & PT_SD_STOPPED, 0);
+    assert!(h.maps.counter(taint::CNT_GOV_LOST).unwrap() > 0);
+    // The service drains the ring and gov_lost, records the object, resumes the writer.
+    let (_svc, rx) = h.events();
+    let ev = wait_event(&rx, |ev| ev.kind == EventKind::GovWritten && ev.aux == GOV_RECOVERED);
+    assert_eq!(ev.tgid, pid);
+    assert_eq!(helper.expect("DONE"), "", "the writer was resumed and finished");
+    assert_eq!(h.entry(pid).unwrap().flags & PT_SD_STOPPED, 0);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container (tier 1)"]
+fn governed_write_open_of_trusted_object_refused_t1() {
+    // Revision 6.1 G2, tier 1 part: a governed writer never rewrites a current
+    // trusted object, and the refused open costs it no trust.
+    let h = H::new();
+    if !h.tier1() {
+        eprintln!("skipped: tier 1 only (this kernel runs {:?})", h.decision.tier);
+        return;
+    }
+    let target = h.copy_exe(&h.sleep.clone(), "g2-target");
+    let key = h.trust(&target, 0);
+    let ucopy = h.untrusted_exe();
+    let mut helper = h.helper(&ucopy, "threads", &[target.to_str().unwrap()]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    h.wait_governed(pid);
+    helper.go();
+    assert_eq!(
+        helper.expect("OPENED "),
+        EPERM.to_string(),
+        "governed write-open refused"
+    );
+    assert!(
+        h.maps.trusted(&key).unwrap().is_some(),
+        "the refused open kept the entry"
+    );
+    assert!(h.kernel_trusted(&target), "and the object stays trusted");
 }

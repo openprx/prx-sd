@@ -43,8 +43,12 @@ const FAN_CLOEXEC: u32 = 0x0000_0001;
 const FAN_REPORT_PIDFD: u32 = 0x0000_0080;
 
 /// Every program of the probe object, by name.
-const PROGRAMS: [&str; 12] = [
+const PROGRAMS: [&str; 16] = [
     "probe_lsm_file_open",
+    "probe_lsm_task_alloc",
+    "probe_fmod_task_alloc",
+    "probe_lsm_file_permission",
+    "probe_fmod_file_permission",
     "probe_fentry",
     "probe_task_storage",
     "probe_read_kernel",
@@ -62,6 +66,10 @@ fn select(open: &mut OpenProbeSkel<'_>, only: &str) {
     let p = &mut open.progs;
     let all = [
         ("probe_lsm_file_open", &mut p.probe_lsm_file_open),
+        ("probe_lsm_task_alloc", &mut p.probe_lsm_task_alloc),
+        ("probe_fmod_task_alloc", &mut p.probe_fmod_task_alloc),
+        ("probe_lsm_file_permission", &mut p.probe_lsm_file_permission),
+        ("probe_fmod_file_permission", &mut p.probe_fmod_file_permission),
         ("probe_fentry", &mut p.probe_fentry),
         ("probe_task_storage", &mut p.probe_task_storage),
         ("probe_read_kernel", &mut p.probe_read_kernel),
@@ -103,6 +111,10 @@ fn with_loaded<R>(only: &str, f: impl FnOnce(&mut ProbeSkel<'_>) -> Result<R>) -
 fn program<'a, 'obj>(skel: &'a ProbeSkel<'obj>, only: &str) -> &'a libbpf_rs::ProgramMut<'obj> {
     match only {
         "probe_lsm_file_open" => &skel.progs.probe_lsm_file_open,
+        "probe_lsm_task_alloc" => &skel.progs.probe_lsm_task_alloc,
+        "probe_fmod_task_alloc" => &skel.progs.probe_fmod_task_alloc,
+        "probe_lsm_file_permission" => &skel.progs.probe_lsm_file_permission,
+        "probe_fmod_file_permission" => &skel.progs.probe_fmod_file_permission,
         "probe_fentry" => &skel.progs.probe_fentry,
         "probe_task_storage" => &skel.progs.probe_task_storage,
         "probe_read_kernel" => &skel.progs.probe_read_kernel,
@@ -154,6 +166,104 @@ pub fn pidfd_open(pid: u32) -> std::io::Result<OwnedFd> {
     let fd = i32::try_from(fd).map_err(|_| std::io::Error::from_raw_os_error(libc::EBADF))?;
     // SAFETY: the kernel just returned this descriptor and nothing else owns it.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The operation a tier 1 self-test refuses (audit S5).
+#[derive(Debug, Clone, Copy)]
+enum SelfTestOp {
+    /// Opening `/proc/self/status`.
+    Open,
+    /// `fork`: a child created anyway exits at once.
+    Fork,
+    /// Writing one byte to a memfd opened before the program targets this thread.
+    Write,
+}
+
+/// Runs `op` on this thread and returns the errno it failed with (0 on success).
+fn run_self_test_op(op: SelfTestOp, memfd: Option<&OwnedFd>) -> i32 {
+    match op {
+        SelfTestOp::Open => match std::fs::File::open("/proc/self/status") {
+            Ok(_) => 0,
+            Err(e) => e.raw_os_error().unwrap_or(libc::EIO),
+        },
+        SelfTestOp::Fork => {
+            // SAFETY: the child calls only _exit, which is async-signal-safe.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                // SAFETY: _exit ends the child at once without running any handler.
+                unsafe { libc::_exit(0) };
+            }
+            if pid < 0 {
+                return std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+            }
+            let mut status = 0;
+            // SAFETY: waits for the child this function just created.
+            unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            0
+        }
+        SelfTestOp::Write => {
+            let Some(fd) = memfd else {
+                return libc::EBADF;
+            };
+            let b = [0u8; 1];
+            // SAFETY: fd is a valid descriptor and b is a readable one-byte buffer.
+            let n = unsafe { libc::write(fd.as_raw_fd(), b.as_ptr().cast(), 1) };
+            if n < 0 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn memfd() -> Option<OwnedFd> {
+    // SAFETY: the name is a valid NUL-terminated string; memfd_create returns a descriptor or -1.
+    let fd = unsafe { libc::memfd_create(c"prx-sd-probe".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: the kernel just returned this descriptor and nothing else owns it.
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Loads and attaches `only`, targets this thread, and checks that `op`
+/// fails with `EPERM`: a program that attaches but does not refuse does not
+/// count (audit S5).
+fn refusal_ok(only: &str, op: SelfTestOp) -> bool {
+    let fd = if matches!(op, SelfTestOp::Write) { memfd() } else { None };
+    let r = with_program(only, |skel| {
+        set_target(skel, current_tid());
+        let errno = run_self_test_op(op, fd.as_ref());
+        set_target(skel, 0);
+        Ok(errno)
+    });
+    match r {
+        Ok(errno) if errno == libc::EPERM => true,
+        Ok(errno) => {
+            tracing::warn!("tier 1 self-test {only} did not refuse (errno {errno})");
+            false
+        }
+        Err(e) => {
+            tracing::debug!("probe {only} failed: {e:#}");
+            false
+        }
+    }
+}
+
+/// Every tier 1 refusal hook refuses with programs of one kind.
+fn tier1_refusals_ok(open: &str, fork: &str, write: &str) -> bool {
+    refusal_ok(open, SelfTestOp::Open) && refusal_ok(fork, SelfTestOp::Fork) && refusal_ok(write, SelfTestOp::Write)
+}
+
+/// Task storage has the 6.2 semantics (no spurious busy failures, audit M7):
+/// the 6.2 helper is in BTF, or the release is 6.2 or newer.
+fn task_storage_recur_ok() -> bool {
+    kernel_has_func("bpf_task_storage_get_recur")
+        || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .and_then(|r| crate::taint::parse_kernel_release(&r))
+            .is_some_and(|v| v >= (6, 2))
 }
 
 fn load_attach_ok(only: &str) -> bool {
@@ -261,6 +371,7 @@ pub fn run_probes() -> ProbeReport {
         .any(|m| m.fstype == "btrfs");
     let security_path = libbpf_rs::Btf::from_vmlinux()
         .is_ok_and(|b| vmlinux_has_func(&b, "security_path_unlink") && vmlinux_has_func(&b, "bpf_lsm_path_unlink"));
+    // btrfs keys need btrfs BTF at load (module BTF or built in); a mount alone says nothing.
     let btrfs_btf = Path::new("/sys/kernel/btf/btrfs").exists()
         || libbpf_rs::Btf::from_vmlinux().is_ok_and(|b| {
             b.type_by_name::<libbpf_rs::btf::types::Struct<'_>>("btrfs_inode")
@@ -273,8 +384,13 @@ pub fn run_probes() -> ProbeReport {
 
     let (lsm_prog, fmod_ret, trampolines, task_storage, link_pinning) = if btf {
         (
-            lsm_active && load_attach_ok("probe_lsm_file_open"),
-            load_attach_ok("kc1_file_open"),
+            lsm_active
+                && tier1_refusals_ok(
+                    "probe_lsm_file_open",
+                    "probe_lsm_task_alloc",
+                    "probe_lsm_file_permission",
+                ),
+            tier1_refusals_ok("kc1_file_open", "probe_fmod_task_alloc", "probe_fmod_file_permission"),
             load_attach_ok("probe_fentry"),
             task_storage_ok(),
             link_pinning_ok(),
@@ -282,6 +398,7 @@ pub fn run_probes() -> ProbeReport {
     } else {
         (false, false, false, false, false)
     };
+    let task_storage_recur = btf && task_storage_recur_ok();
 
     ProbeReport {
         btf,
@@ -291,6 +408,7 @@ pub fn run_probes() -> ProbeReport {
         security_path,
         trampolines,
         task_storage,
+        task_storage_recur,
         bpffs: statfs_magic(Path::new("/sys/fs/bpf")) == Some(BPF_FS_MAGIC),
         link_pinning,
         btrfs_mounted,

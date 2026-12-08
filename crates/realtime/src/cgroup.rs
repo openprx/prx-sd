@@ -18,8 +18,15 @@
 //! the root, so a tree placed after it forked (hijack-born trees, pending
 //! interpreter trees) is moved whole.
 //!
-//! The placer works on any directory tree, which is how its unit tests run
-//! without cgroupfs.
+//! A placer made with [`TreePlacer::new`] works only on cgroup v2 and never
+//! creates a control file itself (audit S8). [`TreePlacer::new_unchecked`],
+//! compiled only into tests, works on a plain directory tree, which is how
+//! its unit tests run without cgroupfs.
+//!
+//! With a scope set ([`TreePlacer::with_scope`], the test-scope filter of
+//! design 1.10, audit M1) the placer moves only processes whose cgroup is
+//! the scope or below it, and a member whose start time does not match is
+//! never moved (pid reuse).
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -36,6 +43,9 @@ const COPIED_LIMITS: [&str; 2] = ["pids.max", "memory.max"];
 const CONTROLLERS: [&str; 2] = ["pids", "memory"];
 /// `ESRCH`: the process is gone.
 const ESRCH: i32 = 3;
+/// cgroup v2 superblock magic.
+#[cfg(target_os = "linux")]
+const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
 /// Where trees are placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,16 +61,33 @@ pub enum PlacementMode {
 pub struct CgroupLayout {
     root: PathBuf,
     proc_root: PathBuf,
+    slice_base: PathBuf,
 }
 
 impl CgroupLayout {
     /// The layout under `root`, reading process cgroups from `proc_root`
     /// (normally `/sys/fs/cgroup` and `/proc`).
     pub fn new(root: impl Into<PathBuf>, proc_root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
         Self {
-            root: root.into(),
+            slice_base: root.clone(),
+            root,
             proc_root: proc_root.into(),
         }
+    }
+
+    /// The same layout with `prx-sd.slice` created under the cgroup `rel`
+    /// (as `/proc/<pid>/cgroup` prints it) instead of the root: a test puts
+    /// the slice inside its own test cgroup.
+    #[must_use]
+    pub fn with_slice_base(mut self, rel: &str) -> Self {
+        let rel = rel.trim_start_matches('/');
+        self.slice_base = if rel.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(rel)
+        };
+        self
     }
 
     /// The system layout.
@@ -73,9 +100,14 @@ impl CgroupLayout {
         &self.root
     }
 
+    /// The directory `prx-sd.slice` is created in (the root, or a test cgroup).
+    pub fn slice_base(&self) -> &Path {
+        &self.slice_base
+    }
+
     /// `prx-sd.slice`.
     pub fn slice_dir(&self) -> PathBuf {
-        self.root.join(SLICE_NAME)
+        self.slice_base.join(SLICE_NAME)
     }
 
     /// `prx-sd.slice/trees`.
@@ -114,6 +146,59 @@ impl CgroupLayout {
         let content = fs::read_to_string(self.proc_root.join(tgid.to_string()).join("cgroup"))?;
         parse_proc_cgroup(&content).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no cgroup v2 line"))
     }
+
+    /// The start time of a process in clock ticks (`/proc/<pid>/stat` field 22).
+    pub fn start_ticks(&self, tgid: u32) -> Option<u64> {
+        let stat = fs::read_to_string(self.proc_root.join(tgid.to_string()).join("stat")).ok()?;
+        parse_stat_start_ticks(&stat)
+    }
+}
+
+/// Field 22 (start time in clock ticks) of a `/proc/<pid>/stat` line.
+pub fn parse_stat_start_ticks(stat: &str) -> Option<u64> {
+    let after = stat.rsplit_once(')')?.1;
+    // Field 3 (state) is the first after the command; field 22 is 19 further.
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Whether the kernel's `start_boottime` (ns) is the start time `/proc`
+/// prints in ticks: the kernel derives the ticks by exact division, so equal
+/// quotients identify the same process.
+pub const fn start_matches(start_boottime_ns: u64, ticks: u64, ticks_per_sec: u64) -> bool {
+    if ticks_per_sec == 0 {
+        return false;
+    }
+    let ns_per_tick = 1_000_000_000 / ticks_per_sec;
+    ns_per_tick != 0 && start_boottime_ns / ns_per_tick == ticks
+}
+
+/// Whether cgroup `cg` is `scope` or below it (both as `/proc/<pid>/cgroup` prints them).
+pub fn cgroup_under(cg: &str, scope: &str) -> bool {
+    let scope = scope.trim_end_matches('/');
+    if scope.is_empty() {
+        return true;
+    }
+    cg == scope || cg.strip_prefix(scope).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// One tree member to move: its tgid and, when known, the kernel's exact
+/// start time, checked against `/proc` so a reused pid is never moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    /// The process.
+    pub tgid: u32,
+    /// `start_boottime` in nanoseconds, from the task iterator.
+    pub start_boottime: Option<u64>,
+}
+
+impl Member {
+    /// A member without a start time (moved without the reuse check).
+    pub const fn pid(tgid: u32) -> Self {
+        Self {
+            tgid,
+            start_boottime: None,
+        }
+    }
 }
 
 /// The unified-hierarchy path of a `/proc/<pid>/cgroup` file.
@@ -142,12 +227,89 @@ pub struct Placement {
 pub struct TreePlacer {
     layout: CgroupLayout,
     mode: PlacementMode,
+    /// Only processes in this cgroup or below are moved (test scope).
+    scope: Option<String>,
+    /// Clock ticks per second of `/proc/<pid>/stat`.
+    ticks_per_sec: u64,
+    /// Plain directories stand in for cgroupfs (unit tests only).
+    fake: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn check_cgroup2(root: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c = std::ffi::CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cgroup root contains NUL"))?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c` is a valid NUL-terminated path and `st` points to writable memory of the right size.
+    let rc = unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statfs returned 0, so it filled the struct.
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::useless_conversion)] // f_type is i64 on 64-bit glibc, u32 or i32 elsewhere
+    let magic = i64::from(st.f_type);
+    if magic == CGROUP2_SUPER_MAGIC {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{} is not a cgroup v2 mount", root.display()),
+        ))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_cgroup2(_root: &Path) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "cgroup v2 needs Linux"))
+}
+
+#[cfg(target_os = "linux")]
+fn clock_ticks() -> u64 {
+    // SAFETY: sysconf takes an integer name and has no memory side effects.
+    let t = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(t).unwrap_or(100)
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn clock_ticks() -> u64 {
+    100
 }
 
 impl TreePlacer {
-    /// A placer for `mode` over `layout`.
-    pub const fn new(layout: CgroupLayout, mode: PlacementMode) -> Self {
-        Self { layout, mode }
+    /// A placer for `mode` over `layout`, whose root must be a cgroup v2
+    /// mount. It never creates `cgroup.procs` or a limit file itself.
+    pub fn new(layout: CgroupLayout, mode: PlacementMode) -> io::Result<Self> {
+        check_cgroup2(layout.root())?;
+        Ok(Self {
+            layout,
+            mode,
+            scope: None,
+            ticks_per_sec: clock_ticks(),
+            fake: false,
+        })
+    }
+
+    /// A placer over plain directories, which creates the control files a
+    /// cgroupfs directory would have. Compiled only into tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn new_unchecked(layout: CgroupLayout, mode: PlacementMode) -> Self {
+        Self {
+            layout,
+            mode,
+            scope: None,
+            ticks_per_sec: 100,
+            fake: true,
+        }
+    }
+
+    /// Moves only processes whose cgroup is `rel` or below it (the test
+    /// scope, as `/proc/<pid>/cgroup` prints it).
+    #[must_use]
+    pub fn with_scope(mut self, rel: &str) -> Self {
+        self.scope = Some(rel.to_owned());
+        self
     }
 
     /// The layout.
@@ -161,9 +323,20 @@ impl TreePlacer {
     }
 
     /// Places tree `tree_id` of `uid`, whose root is `root_tgid`, moving
-    /// `members` (the root first; members that exited are skipped).
-    pub fn place(&self, tree_id: u64, uid: u32, root_tgid: u32, members: &[u32]) -> io::Result<Placement> {
-        let ordered = order_members(root_tgid, members);
+    /// `members` (the root first; members that exited, whose start time does
+    /// not match, or that are outside the scope are skipped).
+    pub fn place(&self, tree_id: u64, uid: u32, root_tgid: u32, members: &[Member]) -> io::Result<Placement> {
+        let ordered: Vec<u32> = order_members(root_tgid, members)
+            .into_iter()
+            .filter(|m| self.may_move(m))
+            .map(|m| m.tgid)
+            .collect();
+        if self.scope.is_some() && !ordered.contains(&root_tgid) && ordered.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "no tree member inside the placement scope",
+            ));
+        }
         if self.mode == PlacementMode::Leaf {
             match self.place_leaf(tree_id, root_tgid, &ordered) {
                 Ok(p) => return Ok(p),
@@ -178,8 +351,40 @@ impl TreePlacer {
         self.place_slice(tree_id, uid, &ordered)
     }
 
+    /// The scope and start-time checks of one member.
+    fn may_move(&self, m: &Member) -> bool {
+        if let Some(scope) = &self.scope {
+            match self.layout.current_cgroup(m.tgid) {
+                Ok(cg) if cgroup_under(&cg, scope) => {}
+                _ => {
+                    tracing::debug!(tgid = m.tgid, "process outside the placement scope is not moved");
+                    return false;
+                }
+            }
+        }
+        if let Some(start) = m.start_boottime {
+            let Some(ticks) = self.layout.start_ticks(m.tgid) else {
+                return false; // exited
+            };
+            if !start_matches(start, ticks, self.ticks_per_sec) {
+                tracing::debug!(tgid = m.tgid, "pid reused; not moved");
+                return false;
+            }
+        }
+        true
+    }
+
     fn place_leaf(&self, tree_id: u64, root_tgid: u32, members: &[u32]) -> io::Result<Placement> {
-        let leaf = self.layout.current_cgroup(root_tgid)?;
+        let leaf_pid = members.first().copied().unwrap_or(root_tgid);
+        let leaf = self.layout.current_cgroup(leaf_pid)?;
+        if let Some(scope) = &self.scope {
+            if !cgroup_under(&leaf, scope) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "leaf outside the scope",
+                ));
+            }
+        }
         // Already placed (a later sweep): keep the existing directory.
         let dir = if leaf_is_tree_dir(&leaf, tree_id) {
             self.layout.root().join(leaf.trim_start_matches('/'))
@@ -187,7 +392,7 @@ impl TreePlacer {
             self.layout.leaf_tree_dir(&leaf, tree_id)
         };
         mkdir_existing_ok(&dir)?;
-        match move_members(&dir, members) {
+        match move_members(&dir, members, self.fake) {
             Ok(moved) => Ok(Placement {
                 cgroup_id: cgroup_id(&dir)?,
                 path: dir,
@@ -205,7 +410,7 @@ impl TreePlacer {
         self.ensure_user_level(uid)?;
         let dir = self.layout.slice_tree_dir(uid, tree_id);
         mkdir_existing_ok(&dir)?;
-        let moved = move_members(&dir, members)?;
+        let moved = move_members(&dir, members, self.fake)?;
         Ok(Placement {
             cgroup_id: cgroup_id(&dir)?,
             path: dir,
@@ -225,13 +430,13 @@ impl TreePlacer {
         mkdir_existing_ok(&trees)?;
         let fresh = !user.exists();
         mkdir_existing_ok(&user)?;
-        for level in [self.layout.root(), slice.as_path(), trees.as_path()] {
+        for level in [self.layout.slice_base(), slice.as_path(), trees.as_path()] {
             if let Err(e) = enable_controllers(level) {
                 tracing::warn!(level = %level.display(), error = %e, "cannot enable cgroup controllers");
             }
         }
         if fresh || !limits_copied(&self.layout.user_slice(uid), &user) {
-            if let Err(e) = copy_limits(&self.layout.user_slice(uid), &user) {
+            if let Err(e) = copy_limits(&self.layout.user_slice(uid), &user, self.fake) {
                 tracing::warn!(uid, error = %e, "cannot copy the user slice limits");
             }
         }
@@ -249,12 +454,20 @@ impl TreePlacer {
     }
 }
 
-fn order_members(root: u32, members: &[u32]) -> Vec<u32> {
+/// The root first (with its start time when a member carries it), then every
+/// other member once.
+fn order_members(root: u32, members: &[Member]) -> Vec<Member> {
     let mut out = Vec::with_capacity(members.len().saturating_add(1));
-    out.push(root);
-    for &m in members {
-        if m != root && !out.contains(&m) {
-            out.push(m);
+    out.push(
+        members
+            .iter()
+            .find(|m| m.tgid == root)
+            .copied()
+            .unwrap_or(Member::pid(root)),
+    );
+    for m in members {
+        if !out.iter().any(|o| o.tgid == m.tgid) {
+            out.push(*m);
         }
     }
     out
@@ -280,23 +493,12 @@ fn cgroup_id(dir: &Path) -> io::Result<u64> {
 
 /// Writes each pid to `dir/cgroup.procs` (one write per pid, as cgroupfs
 /// requires). A member that exited (`ESRCH`) is skipped; the root must move
-/// unless it has exited too.
-fn move_members(dir: &Path, members: &[u32]) -> io::Result<usize> {
+/// unless it has exited too. Only a `fake` placer creates the file.
+fn move_members(dir: &Path, members: &[u32], fake: bool) -> io::Result<usize> {
     let procs = dir.join("cgroup.procs");
     let mut moved = 0usize;
     for &pid in members {
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .create(false)
-            .open(&procs)
-            .or_else(|e| {
-                // A plain directory (tests) has no cgroup.procs until the first write.
-                if e.kind() == io::ErrorKind::NotFound && !is_cgroupfs(dir) {
-                    fs::OpenOptions::new().append(true).create(true).open(&procs)
-                } else {
-                    Err(e)
-                }
-            })?;
+        let mut f = fs::OpenOptions::new().append(true).create(fake).open(&procs)?;
         match f.write_all(format!("{pid}\n").as_bytes()) {
             Ok(()) => moved = moved.saturating_add(1),
             Err(e) if e.raw_os_error() == Some(ESRCH) => {}
@@ -339,7 +541,7 @@ fn limits_copied(from: &Path, to: &Path) -> bool {
     })
 }
 
-fn copy_limits(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_limits(from: &Path, to: &Path, fake: bool) -> io::Result<()> {
     for l in COPIED_LIMITS {
         let value = match fs::read_to_string(from.join(l)) {
             Ok(v) => v,
@@ -347,7 +549,7 @@ fn copy_limits(from: &Path, to: &Path) -> io::Result<()> {
             Err(e) => return Err(e),
         };
         let target = to.join(l);
-        let mut f = if is_cgroupfs(to) {
+        let mut f = if !fake || is_cgroupfs(to) {
             fs::OpenOptions::new().write(true).open(&target)?
         } else {
             fs::OpenOptions::new()
@@ -412,8 +614,10 @@ mod tests {
     #[test]
     fn untrusted_exec_lands_in_untrusted_cgroup_slice_mode() {
         let (_t, layout) = fixture();
-        let placer = TreePlacer::new(layout.clone(), PlacementMode::Slice);
-        let p = placer.place(7, 1000, 42, &[43, 42, 44]).unwrap();
+        let placer = TreePlacer::new_unchecked(layout.clone(), PlacementMode::Slice);
+        let p = placer
+            .place(7, 1000, 42, &[Member::pid(43), Member::pid(42), Member::pid(44)])
+            .unwrap();
         assert_eq!(p.path, layout.slice_tree_dir(1000, 7));
         assert!(!p.fell_back);
         assert_eq!(
@@ -429,7 +633,7 @@ mod tests {
         let (_t, layout) = fixture();
         fs::create_dir_all(layout.root().join("user.slice/user-1000.slice/session-1.scope")).unwrap();
         set_proc_cgroup(&layout, 42, "/user.slice/user-1000.slice/session-1.scope");
-        let placer = TreePlacer::new(layout.clone(), PlacementMode::Leaf);
+        let placer = TreePlacer::new_unchecked(layout.clone(), PlacementMode::Leaf);
         let p = placer.place(9, 1000, 42, &[]).unwrap();
         assert_eq!(
             p.path,
@@ -462,7 +666,7 @@ mod tests {
         fs::create_dir_all(&us).unwrap();
         fs::write(us.join("pids.max"), "1234\n").unwrap();
         fs::write(us.join("memory.max"), "max\n").unwrap();
-        let placer = TreePlacer::new(layout.clone(), PlacementMode::Slice);
+        let placer = TreePlacer::new_unchecked(layout.clone(), PlacementMode::Slice);
         placer.place(1, 1000, 5, &[]).unwrap();
         let u = layout.user_dir(1000);
         assert_eq!(fs::read_to_string(u.join("pids.max")).unwrap().trim(), "1234");
@@ -475,9 +679,60 @@ mod tests {
     }
 
     #[test]
+    fn production_placer_refuses_plain_directory() {
+        let (_t, layout) = fixture();
+        assert!(TreePlacer::new(layout, PlacementMode::Slice).is_err());
+    }
+
+    #[test]
+    fn scope_filter_moves_only_processes_inside() {
+        let (_t, layout) = fixture();
+        set_proc_cgroup(&layout, 42, "/test/runner");
+        set_proc_cgroup(&layout, 43, "/user.slice/user-1000.slice");
+        set_proc_cgroup(&layout, 44, "/testing");
+        let layout = layout.with_slice_base("/test");
+        fs::create_dir_all(layout.root().join("test")).unwrap();
+        let placer = TreePlacer::new_unchecked(layout.clone(), PlacementMode::Slice).with_scope("/test");
+        let p = placer
+            .place(3, 0, 42, &[Member::pid(42), Member::pid(43), Member::pid(44)])
+            .unwrap();
+        assert!(p.path.starts_with(layout.root().join("test/prx-sd.slice")));
+        assert_eq!(procs(&p.path), vec!["42"], "only the process inside the scope moves");
+        // Nothing inside the scope: refused.
+        assert!(placer.place(4, 0, 43, &[Member::pid(43)]).is_err());
+        assert!(cgroup_under("/a/b", "/a") && cgroup_under("/a", "/a") && !cgroup_under("/ab", "/a"));
+    }
+
+    #[test]
+    fn member_with_reused_pid_not_moved() {
+        let (_t, layout) = fixture();
+        let d = layout.proc_root.join("50");
+        fs::create_dir_all(&d).unwrap();
+        // Field 22 = 500 ticks = 5 s at 100 Hz.
+        let stat = format!("50 (sh) S {}500 0 0", "1 ".repeat(18));
+        fs::write(d.join("stat"), stat).unwrap();
+        assert_eq!(layout.start_ticks(50), Some(500));
+        let placer = TreePlacer::new_unchecked(layout.clone(), PlacementMode::Slice);
+        let same = Member {
+            tgid: 50,
+            start_boottime: Some(5_000_000_000),
+        };
+        let reused = Member {
+            tgid: 50,
+            start_boottime: Some(6_000_000_000),
+        };
+        let p = placer.place(5, 0, 50, &[reused]).unwrap();
+        assert_eq!(p.moved, 0, "a reused pid is never moved");
+        let p = placer.place(6, 0, 50, &[same]).unwrap();
+        assert_eq!(procs(&p.path), vec!["50"]);
+        assert!(start_matches(5_000_000_000, 500, 100));
+        assert!(!start_matches(5_000_000_000, 500, 0));
+    }
+
+    #[test]
     fn remove_tolerates_missing_dir() {
         let (_t, layout) = fixture();
-        let placer = TreePlacer::new(layout.clone(), PlacementMode::Slice);
+        let placer = TreePlacer::new_unchecked(layout.clone(), PlacementMode::Slice);
         assert!(placer.remove(&layout.slice_tree_dir(0, 1)).is_ok());
     }
 }
