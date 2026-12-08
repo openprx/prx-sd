@@ -237,6 +237,8 @@ fn engine_port_preserves_verdicts() {
     hash_marked.extend_from_slice(EICAR);
     engine
         .signatures
+        .as_database()
+        .expect("database opened")
         .import_hashes(&[
             (
                 prx_sd_signatures::hash::sha256_hash(&hash_plain),

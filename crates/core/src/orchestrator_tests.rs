@@ -120,6 +120,8 @@ fn hash_short_circuit_policy() {
     let bad = b"short-circuit known bad".to_vec();
     engine
         .signatures
+        .as_database()
+        .expect("database opened")
         .import_hashes(&[(prx_sd_signatures::hash::sha256_hash(&bad), "Test.Known.Bad".to_string())])
         .expect("import");
     let hash: Arc<dyn Detector> = Arc::new(HashEngine::new(Arc::clone(&engine.signatures)).expect("hash"));
@@ -279,6 +281,8 @@ fn oversized_known_bad_object_is_malicious() {
     let data = b"this known-bad content is longer than ten bytes";
     engine
         .signatures
+        .as_database()
+        .expect("database opened")
         .import_hashes(&[(prx_sd_signatures::hash::sha256_hash(data), "Test.Big.Bad".to_string())])
         .expect("import");
     let r = engine.orchestrator.scan(&mut object(data), ScanOptions::default());
@@ -362,4 +366,57 @@ async fn merge_row_17_excluded_path_is_clean_and_skipped() {
     assert_eq!(r.skipped, Some(SkipReason::UserExclusion));
     assert_eq!(r.engines, Vec::new());
     assert_eq!(r.incomplete, Vec::new());
+}
+
+/// Merge train: the engine `hash` looks up MD5 and SHA-1 entries (P007
+/// batch 3) besides SHA-256, and a sized entry only at its size.
+#[test]
+fn hash_engine_finds_sha1_and_sized_md5_entries() {
+    let (_dir, engine) = engine_with(|c| c);
+    let sha1_data = b"synthetic object known by its sha-1".to_vec();
+    let md5_data = b"synthetic object known by its md5 and size".to_vec();
+    let md5_size = u64::try_from(md5_data.len()).expect("size");
+    let db = engine.signatures.as_database().expect("database opened");
+    db.import_entries(&[
+        prx_sd_signatures::HashEntry {
+            kind: prx_sd_signatures::HashKind::Sha1,
+            digest: prx_sd_signatures::hash::sha1_hash(&sha1_data),
+            size: None,
+            name: "Test.Sha1.Bad".to_string(),
+        },
+        prx_sd_signatures::HashEntry {
+            kind: prx_sd_signatures::HashKind::Md5,
+            digest: prx_sd_signatures::hash::md5_hash(&md5_data),
+            size: Some(md5_size),
+            name: "Test.Md5.Sized".to_string(),
+        },
+    ])
+    .expect("import");
+    let r = engine
+        .orchestrator
+        .scan(&mut object(&sha1_data), ScanOptions::default());
+    assert_eq!(r.threat_level, ThreatLevel::Malicious, "{r:#?}");
+    assert_eq!(r.threat_name.as_deref(), Some("Test.Sha1.Bad"));
+    let r = engine.orchestrator.scan(&mut object(&md5_data), ScanOptions::default());
+    assert_eq!(r.threat_name.as_deref(), Some("Test.Md5.Sized"), "{r:#?}");
+    // The same MD5 digest under another size is not this entry.
+    let mut longer = md5_data.clone();
+    longer.push(b'!');
+    let r = engine.orchestrator.scan(&mut object(&longer), ScanOptions::default());
+    assert_ne!(r.threat_name.as_deref(), Some("Test.Md5.Sized"), "{r:#?}");
+}
+
+/// Merge train: the engine `heuristic` scores a Mach-O it cannot parse as a
+/// partial Mach-O (`scanner::heuristic_input`), never Clean.
+#[test]
+fn heuristic_engine_scores_an_unparsable_macho_as_partial() {
+    let (_dir, engine) = engine_with(|c| c);
+    let mut data = vec![0u8; 256];
+    data[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    data[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+    data[12..16].copy_from_slice(&2u32.to_le_bytes());
+    data[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    let r = engine.orchestrator.scan(&mut object(&data), ScanOptions::default());
+    assert_ne!(r.threat_level, ThreatLevel::Clean, "{r:#?}");
+    assert_eq!(run_of(&r, "heuristic").status, RunStatus::Complete);
 }
