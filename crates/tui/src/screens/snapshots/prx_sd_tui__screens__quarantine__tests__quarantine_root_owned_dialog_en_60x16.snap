@@ -7,7 +7,7 @@ expression: "render_text(&app, 60, 16)"
 ┌ Quarantine ──────────────────────────────────────────────┐
 │                                                          │
 │ 3┌ Restore into a directory owned by root? ───────────┐  │
-│ F│ The directory /var/www/index.php is owned by root. │  │
+│ F│ The directory /var/www is owned by root.           │  │
 │  │ The file would be created there with this          │  │
 │  │ directory's owner.                                 │  │
 │ ▶│           ▶[ Cancel ]   [ Restore here ]           │e │

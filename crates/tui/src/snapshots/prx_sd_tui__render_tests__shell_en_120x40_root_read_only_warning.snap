@@ -40,5 +40,5 @@ expression: "text(&draw(&busy, 120, 40))"
                │                                                                                                       │
                │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   r d D (read-only mode)   / Filter   Esc Dismiss   ? Help   q Quit           
+ r d D Restore, Delete, Delete all (read-only mode)   / Filter   Esc Dismiss   ? Help   q Quit                          
  Warning: Unknown theme "nope"; using sublime (available: sublime, light, plain).

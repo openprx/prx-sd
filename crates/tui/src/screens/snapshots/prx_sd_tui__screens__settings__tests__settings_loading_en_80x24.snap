@@ -23,5 +23,5 @@ expression: "render_text(&loading, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter s X (settings not loaded)     
+ 1-8 Screens   Enter s X Edit, Save, Remove key (settings not loaded)           
  Esc Discard (no changes)   ? Help   q Quit

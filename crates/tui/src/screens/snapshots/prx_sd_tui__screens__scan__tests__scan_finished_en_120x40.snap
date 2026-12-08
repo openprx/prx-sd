@@ -38,6 +38,6 @@ expression: "render_text(&finished_app(locale, false), w, h)"
                │                                                                                                       │
                │                                                                                                       │
                │                                                                                                       │
+               │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter Scan   Q Quarantine   t Target   i Details   e Errors   r Recursive   
- c Clean files   ? Help   q Quit
+ Enter Scan   Q Quarantine   t Target   i Details   e Errors   r Recursive   c Clean files   ? Help   q Quit

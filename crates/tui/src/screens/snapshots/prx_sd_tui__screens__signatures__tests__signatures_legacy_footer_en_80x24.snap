@@ -1,6 +1,6 @@
 ---
 source: crates/tui/src/screens/signatures.rs
-expression: shown.clone()
+expression: shown.as_str()
 ---
  PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
   1 Status  2 Scan  3 Quar.  4 Prot. ▶5 Signatures  6 Network  7 Config  8 Logs 
@@ -22,6 +22,6 @@ expression: shown.clone()
 │                                                                              │
 │                                                                              │
 │                                                                              │
+│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   c u (update server set; use the CLI)
- ? Help   q Quit
+ c u Check, Update (update server set; use the CLI)   ? Help   q Quit

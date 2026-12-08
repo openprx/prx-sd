@@ -22,7 +22,7 @@ expression: "render_text(&running, 80, 24)"
 │                                                                              │
 │                                                                              │
 │                                                                              │
+│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   c Check   u Update   Esc Dismiss    
- ? Help   q Quit                                                                
+ c Check   u Update   Esc Dismiss   ? Help   q Quit                             
  Note: Signatures updated to commit fedcba987654

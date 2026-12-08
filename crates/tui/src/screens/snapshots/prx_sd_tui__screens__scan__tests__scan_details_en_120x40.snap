@@ -32,12 +32,12 @@ expression: "render_text(&app, 120, 40)"
                │                                                                                                       │
                │                                                                                                       │
                │                                                                                                       │
+               │                                                                                                       │
                │ Details                                                                                               │
+               │   Verdict: MALICIOUS                                                                                  │
                │   Path: /srv/data/a/invoice.exe                                                                       │
                │   Threat: Trojan.GenericKD.1                                                                          │
                │   Detected by: YARA rule                                                                              │
                │   Note: matched string at offset 4                                                                    │
-               │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter Scan   Q Quarantine   t Target   i Details   e Errors   r Recursive   
- c Clean files   ? Help   q Quit
+ Enter Scan   Q Quarantine   t Target   i Details   e Errors   r Recursive   c Clean files   ? Help   q Quit

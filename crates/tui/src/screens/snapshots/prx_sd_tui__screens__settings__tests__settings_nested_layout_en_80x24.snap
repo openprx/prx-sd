@@ -17,11 +17,11 @@ expression: "render_text(&nested, 80, 24)"
 │   Archive depth        3                               0 to 16               │
 │   Excluded paths       (empty)                         entries separated by… │
 │   Update server URL    https://updates.example.org/    https:// address, em… │
-│   VirusTotal API key   not set                                               │
+│   VirusTotal API key   not set                         never shown; X remov… │
 │                                                                              │
 │ bytes, 1 KiB to 4 GiB                                                        │
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter Edit   s Esc (no changes)     
+ 1-8 Screens   : Commands   Enter Edit   s Esc Save, Discard (no changes)       
  X Remove key (select the API key row)   ? Help   q Quit

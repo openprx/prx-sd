@@ -16,7 +16,7 @@ expression: "render_text(&discard, 80, 24)"
 │   Arch│                                                              │       │
 │   Excl│                  ▶[ Cancel ]   [ Discard ]                   │ed by… │
 │   Upda│                                                              │s, em… │
-│   Viru│ y confirm · n or Esc cancel · Tab moves                      │       │
+│   Viru│ y confirm · n or Esc cancel · Tab moves                      │remov… │
 │       └──────────────────────────────────────────────────────────────┘       │
 │ bytes, 1 KiB to 4 GiB                                                        │
 │                                                                              │

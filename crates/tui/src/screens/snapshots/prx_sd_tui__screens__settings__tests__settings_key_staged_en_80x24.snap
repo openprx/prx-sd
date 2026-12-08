@@ -16,12 +16,12 @@ expression: "render_text(&key, 80, 24)"
 │   Archive depth        3                               0 to 16               │
 │   Excluded paths       /proc:*.iso                     entries separated by… │
 │   Update server URL    (none)                          https:// address, em… │
-│ ▶ VirusTotal API key   new key entered (saved with the other changes)  chan… │
+│ ▶ VirusTotal API key   new key entered                 changed               │
 │                                                                              │
+│ never shown; X removes it                                                    │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Enter Edit   s Save   Esc Discard   
- X Remove key   ? Help   q Quit
+ Enter Edit   s Save   Esc Discard   X Remove key   ? Help   q Quit

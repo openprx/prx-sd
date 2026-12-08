@@ -22,7 +22,7 @@ expression: "render_text(&failed, 80, 24)"
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   r d (no entry selected)             
- D Delete all (quarantine empty)   / Filter   Esc Dismiss   ? Help   q Quit     
+ 1-8 Screens   r d D Restore, Delete, Delete all (quarantine not readable)      
+ / Filter   Esc Dismiss   ? Help   q Quit                                       
  Error: Permission denied: The quarantine belongs to another user: run sd tui   
         as its owner (uid 1000)
