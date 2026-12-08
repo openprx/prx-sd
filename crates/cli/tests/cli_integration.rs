@@ -2292,8 +2292,13 @@ fn scan_untrusted_data_dir_notes_and_json() {
         serde_json::json!({"not_used": "database_untrusted"}),
         "{doc}"
     );
+    // `report_only` is written only when true (`skip_serializing_if`), so a
+    // result of a trusted directory carries no such key.
     for r in doc["results"].as_array().unwrap() {
-        assert_eq!(r["report_only"], false, "a trusted directory keeps its actions: {r}");
+        assert!(
+            r.get("report_only").is_none(),
+            "a trusted directory keeps its actions: {r}"
+        );
     }
     let output = sd_plain(dd).args(["scan", t]).output().unwrap();
     assert!(

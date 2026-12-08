@@ -22,6 +22,10 @@ disallowed-methods = [
     { path = "std::sync::Mutex::new", reason = "Use parking_lot::Mutex (sync) or tokio::sync::Mutex (async)" },
     { path = "std::sync::RwLock::new", reason = "Use parking_lot::RwLock (sync) or tokio::sync::RwLock (async)" },
     # P008 design 16.3, as in the workspace clippy.toml: the signature database only through the gate.
+    # The terminal UI depends only on prx-sd-sdk (its type boundary), so neither path can be named from
+    # crates/tui/src/gate_probe.rs and no probe compiles; the entries guard a future direct dependency.
+    # gate-probe: exempt prx_sd_signatures::database::SignatureDatabase::open (the TUI does not link prx-sd-signatures, so no probe compiles)
+    # gate-probe: exempt heed::EnvOpenOptions::open (the TUI does not link heed, so no probe compiles)
     { path = "prx_sd_signatures::database::SignatureDatabase::open", reason = "open the signature database only through prx_sd_core::open_signature_db", allow-invalid = true },
     { path = "heed::EnvOpenOptions::open", reason = "LMDB environments are opened only behind prx_sd_core::open_signature_db", allow-invalid = true },
     # P002 batch 1e-4 audit F-1: the read-only statistics only through prx_sd_core::read_signature_stats.
