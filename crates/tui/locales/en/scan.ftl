@@ -144,6 +144,9 @@ scan-details-heading = Details
 # Details pane, no finding selected.
 scan-details-none = Select a finding.
 
+# Details pane: label before the verdict word. Ends with a colon.
+scan-details-verdict-label = Verdict:
+
 # Details pane: label before the full path. Ends with a colon.
 scan-details-path-label = Path:
 

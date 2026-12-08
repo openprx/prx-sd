@@ -49,6 +49,23 @@ settings-limits-excludes = entries separated by { $separator }
 # Settings screen, hint of the update server row: what it accepts.
 settings-limits-url = https:// address, empty for none
 
+# Settings screen, hint of the key row: the key is never shown.
+# $key (Text) the key that removes the stored key, never translated (X)
+settings-limits-key = never shown; { $key } removes it
+
+# Settings screen, under the unsaved-changes line: how many rows have a
+# problem that blocks saving.
+# $count (Number) the number of rows
+settings-problems-count = { $count ->
+    [one] 1 row needs fixing
+   *[other] { $count } rows need fixing
+}
+
+# Settings screen, after the error that the configuration file is corrupt:
+# what to do.
+# $path (Text) the configuration file
+settings-corrupt-next = Fix or move { $path }; the TUI does not overwrite it.
+
 # Settings screen, hint of a row that was edited.
 settings-changed = changed
 
@@ -73,7 +90,7 @@ settings-key-not-set = not set
 
 # Settings screen, value of the key row: a new key was typed and is saved
 # with the other changes. The key itself is never shown.
-settings-key-will-change = new key entered (saved with the other changes)
+settings-key-will-change = new key entered
 
 # Settings screen, value of the key row: the stored key will be removed when
 # the changes are saved.

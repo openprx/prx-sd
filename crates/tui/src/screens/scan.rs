@@ -1047,6 +1047,7 @@ fn details_lines(app: &App, p: &Painter<'_>, w: usize, rows: usize) -> Vec<Paint
         .detection
         .map_or_else(msg::scan_details_kind_unknown, |k: DetectionKind| k.msg());
     let mut pieces: Vec<(Msg, SafeText)> = vec![
+        (msg::scan_details_verdict_label(), p.text(&finding.verdict.msg()).0),
         (
             msg::scan_details_path_label(),
             SafeText::from_path(finding.path.as_path()),
@@ -1917,5 +1918,14 @@ pub mod tests {
             .flat_map(str::split_whitespace)
             .any(|token| token == keys::ERRORS);
         assert!(listed, "{shown}");
+    }
+
+    /// UI review P2-3: the details pane names the verdict.
+    #[test]
+    fn details_pane_names_the_verdict() {
+        let mut app = finished_app(Locale::En, false);
+        app.scan.details = true;
+        let shown = render_text(&app, 120, 40);
+        assert!(shown.contains("Verdict:") && shown.contains("MALICIOUS"), "{shown}");
     }
 }

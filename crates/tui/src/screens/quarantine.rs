@@ -450,6 +450,9 @@ fn needs_entry(app: &App) -> Option<Msg> {
     if app.quarantine.busy {
         return Some(msg::palette_reason_busy());
     }
+    if matches!(app.quarantine.load, Load::Failed(_)) {
+        return Some(msg::palette_reason_quarantine_unreadable());
+    }
     if app.quarantine.selected_entry().is_none() {
         return Some(msg::palette_reason_no_entry());
     }
@@ -474,6 +477,7 @@ pub fn delete_all_unavailable(app: &App) -> Option<Msg> {
     }
     match &app.quarantine.load {
         Load::Loaded(data) if data.stats.count > 0 || !data.entries.is_empty() => None,
+        Load::Failed(_) => Some(msg::palette_reason_quarantine_unreadable()),
         _ => Some(msg::palette_reason_quarantine_empty()),
     }
 }
@@ -697,7 +701,7 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize, h: usize) -> Vec<Painted> {
     let mut out: Vec<Painted> = Vec::new();
     match &s.load {
         Load::NotLoaded | Load::Loading => {
-            out.push(p.fit(vec![p.run(&msg::quarantine_loading(), Token::Progress)], w));
+            out.push(p.fit(vec![p.run(&msg::quarantine_loading(), Token::TextMuted)], w));
         }
         Load::Failed(parts) => out.extend(crate::screens::error_block(p, parts, w)),
         Load::Loaded(data) => {
@@ -2054,7 +2058,7 @@ pub mod tests {
     fn dialogs_at_60x16_keep_their_warnings() {
         use crate::i18n::msg as m;
         let catalog = Catalog::new();
-        let dir = || SdkPath::from(PathBuf::from("/var/www/index.php"));
+        let dir = || SdkPath::from(PathBuf::from("/var/www"));
         for (name, locale) in [("en", Locale::En), ("zh_cn", Locale::ZhCn)] {
             let mut cases: Vec<(&str, App, Vec<crate::i18n::Msg>)> = Vec::new();
             let mut restore = loaded_app(locale);
@@ -2075,7 +2079,9 @@ pub mod tests {
                 &mut overwrite,
                 RestoreTarget::Original,
                 RestoreOptions::new(),
-                Err(SdkError::AlreadyExists { path: dir() }),
+                Err(SdkError::AlreadyExists {
+                    path: SdkPath::from(PathBuf::from("/var/www/index.php")),
+                }),
             );
             cases.push(("overwrite", overwrite, vec![m::quarantine_overwrite_warning()]));
             let mut root = loaded_app(locale);
@@ -2154,5 +2160,71 @@ pub mod tests {
         // Scrolling never confirms or cancels.
         assert!(matches!(app.modal, crate::app::Modal::Dialog(_)));
         assert!(app.take_requests().is_empty());
+    }
+
+    /// UI review R2-P2-1: the label of the target field stands directly
+    /// above the field, at every size.
+    #[test]
+    fn restore_label_stands_directly_above_the_field() {
+        let catalog = Catalog::new();
+        for (w, h) in [(60, 16), (80, 24)] {
+            let mut app = loaded_app(Locale::En);
+            app.handle_key(ch('r'), &catalog);
+            let shown = render_text(&app, w, h);
+            let rows: Vec<&str> = shown.lines().collect();
+            let at = rows.iter().position(|r| r.contains("> _")).expect("the field");
+            assert!(
+                rows.get(at - 1).is_some_and(|r| r.contains("path):")),
+                "{w}x{h}\n{shown}"
+            );
+        }
+    }
+
+    /// UI review R2-P2-2: with the field focused only the arrows are named
+    /// as scroll keys (`j` and `k` are text there); on a button all four.
+    #[test]
+    fn scroll_hint_names_only_the_arrows_while_the_field_has_the_keyboard() {
+        let catalog = Catalog::new();
+        let mut app = loaded_app(Locale::En);
+        app.handle_key(ch('r'), &catalog);
+        let typing = render_text(&app, 60, 16);
+        assert!(typing.contains("Up/Down scroll the text"), "{typing}");
+        assert!(!typing.contains("j/k"), "{typing}");
+        app.handle_key(press(KeyCode::Tab), &catalog);
+        let buttons = render_text(&app, 60, 16);
+        assert!(buttons.contains("Up/Down j/k scroll the text"), "{buttons}");
+    }
+
+    /// UI review P2-5: the footer says why `r` and `d` cannot run when the
+    /// quarantine could not be read.
+    #[test]
+    fn unreadable_quarantine_gives_its_own_reason_in_the_footer() {
+        let mut failed = quarantine_app(Locale::En);
+        failed.handle_message(Message::Reply(Reply::QuarantineLoaded(Err(
+            SdkError::PermissionDenied {
+                operation: prx_sd_sdk::Operation::ReadQuarantine,
+                path: None,
+                hint: String::new(),
+            },
+        ))));
+        let shown = render_text(&failed, 100, 30);
+        assert!(shown.contains("quarantine not readable"), "{shown}");
+        assert!(!shown.contains("no entry selected"), "{shown}");
+    }
+
+    /// UI review R2-P2-6: the Chinese overwrite line reads naturally.
+    #[test]
+    fn zh_overwrite_dialog_reads_naturally() {
+        let mut app = loaded_app(Locale::ZhCn);
+        restore_reply(
+            &mut app,
+            RestoreTarget::Original,
+            RestoreOptions::new(),
+            Err(SdkError::AlreadyExists {
+                path: SdkPath::from(PathBuf::from("/var/www/index.php")),
+            }),
+        );
+        let shown = render_text(&app, 80, 24);
+        assert!(shown.contains("/var/www/index.php 处已有文件"), "{shown}");
     }
 }

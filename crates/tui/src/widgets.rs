@@ -413,10 +413,11 @@ enum Tier {
 }
 
 /// One item of the footer: a hint, or several dimmed hints that share a
-/// reason.
+/// reason (their names are listed together, `s Esc Save, Discard (reason)`).
+#[derive(Clone)]
 struct Item {
     names: Vec<&'static str>,
-    label: Option<Msg>,
+    labels: Vec<Msg>,
     reason: Option<Msg>,
     priority: u8,
     tier: Tier,
@@ -435,7 +436,7 @@ impl Item {
         };
         Self {
             names: vec![hint.key],
-            label: Some(hint.label),
+            labels: vec![hint.label],
             reason: hint.unavailable,
             priority: hint.priority,
             tier,
@@ -449,9 +450,14 @@ impl Item {
             SafeText::new(&self.names.join(" ")),
             if dim { Token::TextDim } else { Token::KeyHint },
         )];
-        if let Some(label) = &self.label {
-            runs.push(Run::Pad(1, raised));
-            runs.push(p.run(label, if dim { Token::TextDim } else { Token::TextMuted }));
+        let token = if dim { Token::TextDim } else { Token::TextMuted };
+        for (i, label) in self.labels.iter().enumerate() {
+            if i == 0 {
+                runs.push(Run::Pad(1, raised));
+            } else {
+                runs.push(p.run(&msg::common_list_separator(), token));
+            }
+            runs.push(p.run(label, token));
         }
         if let Some(reason) = &self.reason {
             // No space before a full-width parenthesis.
@@ -504,7 +510,7 @@ fn merge_dimmed(items: &mut Vec<Item>) {
                 .find(|m| m.tier == Tier::Dimmed && m.reason == item.reason)
         {
             first.names.extend(item.names);
-            first.label = None;
+            first.labels.extend(item.labels);
             continue;
         }
         merged.push(item);
@@ -528,6 +534,15 @@ fn worst(items: &[Item], tier: Tier) -> Option<usize> {
 fn shrink(items: &mut Vec<Item>) -> bool {
     if let Some(index) = worst(items, Tier::Chrome) {
         items.remove(index);
+        return true;
+    }
+    // A merged hint gives up its action names before its reason.
+    if let Some(item) = items
+        .iter_mut()
+        .rev()
+        .find(|i| i.tier == Tier::Dimmed && i.labels.len() > 1)
+    {
+        item.labels.clear();
         return true;
     }
     if let Some(item) = items
@@ -572,11 +587,28 @@ fn footer_lines(app: &App, p: &Painter<'_>, width: usize, scrolls: bool) -> Vec<
             },
         );
     }
+    // A dimmed hint whose key an available action has now is left out: the
+    // same key must not appear with two meanings (UI review R2-P2-3).
+    let available: Vec<&'static str> = hints
+        .iter()
+        .filter(|h| h.unavailable.is_none())
+        .map(|h| h.key)
+        .collect();
+    hints.retain(|h| h.unavailable.is_none() || !available.contains(&h.key));
     let mut items: Vec<Item> = hints.into_iter().map(Item::new).collect();
     let mut rows = pack(&items, p, width);
     if rows.len() > 1 {
         merge_dimmed(&mut items);
         rows = pack(&items, p, width);
+    }
+    // A second row for the global hints alone is not worth a row: leave
+    // them out when everything else then fits on one (R2-P2-4).
+    if rows.len() > 1 {
+        let without: Vec<Item> = items.iter().filter(|i| i.tier != Tier::Chrome).cloned().collect();
+        if pack(&without, p, width).len() <= 1 {
+            items = without;
+            rows = pack(&items, p, width);
+        }
     }
     while rows.len() > MAX_HINT_ROWS && shrink(&mut items) {
         rows = pack(&items, p, width);
