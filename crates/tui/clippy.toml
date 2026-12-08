@@ -26,6 +26,7 @@ disallowed-methods = [
     # crates/tui/src/gate_probe.rs and no probe compiles; the entries guard a future direct dependency.
     # gate-probe: exempt prx_sd_signatures::database::SignatureDatabase::open (the TUI does not link prx-sd-signatures, so no probe compiles)
     # gate-probe: exempt heed::EnvOpenOptions::open (the TUI does not link heed, so no probe compiles)
+    # gate-probe: exempt prx_sd_signatures::database::read_stats_read_only (the TUI does not link prx-sd-signatures, so no probe compiles)
     { path = "prx_sd_signatures::database::SignatureDatabase::open", reason = "open the signature database only through prx_sd_core::open_signature_db", allow-invalid = true },
     { path = "heed::EnvOpenOptions::open", reason = "LMDB environments are opened only behind prx_sd_core::open_signature_db", allow-invalid = true },
     # P002 batch 1e-4 audit F-1: the read-only statistics only through prx_sd_core::read_signature_stats.
