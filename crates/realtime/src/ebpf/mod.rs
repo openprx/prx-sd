@@ -16,6 +16,7 @@ pub mod loader;
 pub mod metrics;
 pub mod pipeline;
 pub mod policy;
+pub mod probe;
 pub mod state;
 
 pub use actions::{
@@ -24,8 +25,8 @@ pub use actions::{
 };
 pub use correlate::{AlertRule, AlertSeverity, CorrelationAlert, Correlator};
 pub use events::{RuntimeEvent, RuntimeEventKind};
-pub use loader::EbpfRuntime;
+pub use loader::{EbpfRuntime, TaintMaps, TaintOptions, TaintRuntime, TaintService};
 pub use metrics::EbpfMetrics;
 pub use pipeline::{EbpfPipeline, PipelineOutput, PolicyConfig};
 pub use policy::{PolicyAction, PolicyEngine, PolicyMatch, PolicyRule, PolicySeverity};
-pub use state::ProcessCache;
+pub use state::{ProcessCache, TreeAction, TreeTable};

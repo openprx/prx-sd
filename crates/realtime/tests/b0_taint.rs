@@ -1,0 +1,1729 @@
+//! B0-L2 core in-kernel taint: the named tests of design
+//! `P000-B0-default-protection-design.md` (revision 6), section 10.2, row
+//! B0-L2 (with the revision 2, 4, 5 and 6 additions), and the kernel claims
+//! KC-1 to KC-4, KC-9, KC-14 and KC-18.
+//!
+//! Root only (BPF, fanotify, cgroupfs, binfmt_misc), so every test is
+//! ignored and runs in the rootful `--rm` container on qa-vm, on ext4 and on
+//! a btrfs-subvolume layout:
+//!
+//! ```text
+//! cargo test -p prx-sd-realtime --features ebpf --test b0_taint -- --ignored --test-threads=1
+//! ```
+//!
+//! Environment:
+//! - `PRXSD_TEST_DIR`: where test files go (default: the temp dir); must not
+//!   be `nosuid` (the setuid test). Run once with it on ext4 and once on a
+//!   btrfs subvolume.
+//! - `PRXSD_TEST_BTRFS_DIR`: a directory on btrfs where the test may create
+//!   subvolumes (KC-14 tests); `PRXSD_TEST_REQUIRE_BTRFS=1` makes its absence
+//!   a failure instead of a skip.
+//! - `PRXSD_TEST_DISABLE_FMOD_RET=1`: the test switch that runs tier 2 on a
+//!   kernel where KC-1 holds (design 10.2).
+//!
+//! Inert only: copies of `/bin/true`, `sleep` and `sh`, shell scripts that
+//! sleep, and a copy of this test binary as a helper. Nothing is downloaded
+//! or run that is not built here. The test process stays ungoverned (it ran
+//! before the programs were loaded); every governed process is a child.
+
+#![cfg(all(target_os = "linux", feature = "ebpf"))]
+#![allow(
+    unsafe_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::too_many_lines,
+    clippy::missing_const_for_fn,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
+use std::ffi::CString;
+use std::fs;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use prx_sd_realtime::cgroup::{CgroupLayout, PlacementMode, TreePlacer};
+use prx_sd_realtime::ebpf::probe::{self, Kc1Hook};
+use prx_sd_realtime::ebpf::{TaintMaps, TaintOptions, TaintRuntime, TaintService};
+use prx_sd_realtime::taint::{
+    self, EventKind, ObjKey, PT_EXEC_UNTRUSTED, PT_HIJACKED, PT_INTERP_PENDING, PT_ROOTCRED, PT_UNTRUSTED, ProcTrust,
+    ProcTrustFb, Refusal, TRUST_ANY_UID, TaintEvent, Tier, TierDecision, TrustClass,
+};
+
+static SERIAL: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+static SEQ: AtomicU32 = AtomicU32::new(0);
+
+const WAIT: Duration = Duration::from_secs(5);
+const EPERM: i32 = 1;
+const EACCES: i32 = 13;
+const ECANCELED: i32 = 125;
+const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
+// ── Helper process (a copy of this test binary) ─────────────────────────────
+
+/// Entry point of the helper modes. Does nothing unless `PRXSD_TAINT_HELPER`
+/// is set, which only the tests below do when they run this binary again.
+#[test]
+#[ignore = "helper entry point; started by the tests themselves"]
+fn helper_entry() {
+    let Ok(mode) = std::env::var("PRXSD_TAINT_HELPER") else {
+        return;
+    };
+    let args: Vec<String> = std::env::var("PRXSD_TAINT_ARGS")
+        .unwrap_or_default()
+        .split('\u{1f}')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    match mode.as_str() {
+        "threads" => helper_threads(&args),
+        "exec_worker" => helper_exec_worker(&args),
+        "fexecve" => helper_fexecve(&args),
+        "drop_exec" => helper_drop_exec(&args),
+        "cgwrite_as" => helper_cgwrite_as(&args),
+        "clone_into_cgroup" => helper_clone_into_cgroup(&args),
+        other => panic!("unknown helper mode {other}"),
+    }
+}
+
+fn say(line: &str) {
+    println!("{line}");
+    std::io::stdout().flush().unwrap();
+}
+
+fn wait_go() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+}
+
+fn tid() -> u32 {
+    probe::current_tid()
+}
+
+fn errno_of<T>(r: &std::io::Result<T>) -> i32 {
+    r.as_ref().err().and_then(std::io::Error::raw_os_error).unwrap_or(0)
+}
+
+fn cstrings(v: &[String]) -> Vec<CString> {
+    v.iter().map(|s| CString::new(s.as_bytes()).unwrap()).collect()
+}
+
+fn execv(argv: &[String]) -> i32 {
+    let c = cstrings(argv);
+    let mut ptrs: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    // SAFETY: NUL-terminated strings and a NULL-terminated array that outlive the call.
+    unsafe { libc::execv(ptrs[0], ptrs.as_ptr()) };
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// `threads <file> [cgroup.procs]`: a second thread, created before GO, then
+/// on GO write-opens `<file>`, forks `sleep`, and optionally writes its pid
+/// into a cgroup.procs file.
+fn helper_threads(args: &[String]) {
+    let file = args[0].clone();
+    let cg = args.get(1).cloned();
+    let sleep = std::env::var("PRXSD_SLEEP").unwrap();
+    let (tx, rx) = mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        rx.recv().unwrap();
+        say(&format!("TID {}", tid()));
+        let w = fs::OpenOptions::new().append(true).create(true).open(&file);
+        say(&format!("OPENED {}", errno_of(&w)));
+        let child = Command::new(&sleep).arg("30").spawn();
+        say(&format!("CHILD {}", child.as_ref().map_or(0, Child::id)));
+        if let Some(cg) = cg {
+            let r = fs::OpenOptions::new()
+                .write(true)
+                .open(&cg)
+                .and_then(|mut f| f.write_all(format!("{}\n", std::process::id()).as_bytes()));
+            say(&format!("CGWRITE {}", errno_of(&r)));
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    say(&format!("READY {}", std::process::id()));
+    wait_go();
+    tx.send(()).unwrap();
+    t.join().unwrap();
+}
+
+/// `exec_worker <path> <args...>`: on GO, a non-leader thread execs `<path>`.
+fn helper_exec_worker(args: &[String]) {
+    let argv = args.to_vec();
+    say(&format!("READY {}", std::process::id()));
+    wait_go();
+    let t = std::thread::spawn(move || {
+        let e = execv(&argv);
+        say(&format!("EXECFAIL {e}"));
+    });
+    t.join().unwrap();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// `fexecve <script> <args...>`: execs the script by descriptor.
+fn helper_fexecve(args: &[String]) {
+    let path = CString::new(args[0].as_bytes()).unwrap();
+    // SAFETY: a valid path; the descriptor is inherited by the exec on purpose (no O_CLOEXEC),
+    // so the script interpreter can open /dev/fd/N.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+    assert!(fd >= 0, "open {}", args[0]);
+    let c = cstrings(args);
+    let mut argv: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+    // SAFETY: valid descriptor and NULL-terminated arrays that outlive the call.
+    unsafe { libc::fexecve(fd, argv.as_ptr(), envp.as_ptr()) };
+    say(&format!("EXECFAIL {}", std::io::Error::last_os_error()));
+}
+
+fn drop_to(uid: u32) {
+    if uid == 0 {
+        return;
+    }
+    // SAFETY: plain credential system calls with integer arguments.
+    unsafe {
+        assert_eq!(libc::setgroups(0, std::ptr::null()), 0);
+        assert_eq!(libc::setgid(uid), 0);
+        assert_eq!(libc::setuid(uid), 0);
+    }
+}
+
+/// `drop_exec <uid> <path> <args...>`: drops to `<uid>` and execs.
+fn helper_drop_exec(args: &[String]) {
+    drop_to(args[0].parse().unwrap());
+    let e = execv(&args[1..]);
+    say(&format!("EXECFAIL {e}"));
+}
+
+/// `cgwrite_as <uid> <cgroup.procs>...`: drops to `<uid>`, then on GO
+/// writes its pid into each file and reports the errno of each.
+fn helper_cgwrite_as(args: &[String]) {
+    drop_to(args[0].parse().unwrap());
+    say(&format!("READY {}", std::process::id()));
+    wait_go();
+    for target in &args[1..] {
+        let r = fs::OpenOptions::new()
+            .write(true)
+            .open(target)
+            .and_then(|mut f| f.write_all(format!("{}\n", std::process::id()).as_bytes()));
+        say(&format!("CGWRITE {} {}", errno_of(&r), target));
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
+/// `clone_into_cgroup <cgroup dir>`: `clone3(CLONE_INTO_CGROUP)`; reports the errno.
+fn helper_clone_into_cgroup(args: &[String]) {
+    let dir = fs::File::open(&args[0]).unwrap();
+    let mut ca = CloneArgs {
+        flags: CLONE_INTO_CGROUP,
+        exit_signal: libc::SIGCHLD as u64,
+        cgroup: dir.as_raw_fd() as u64,
+        ..CloneArgs::default()
+    };
+    // SAFETY: clone3 with a valid argument struct and no stack: the child continues like fork
+    // and calls only _exit, which is async-signal-safe.
+    let rc = unsafe { libc::syscall(libc::SYS_clone3, &raw mut ca, std::mem::size_of::<CloneArgs>()) };
+    if rc == 0 {
+        // SAFETY: in the child; _exit never returns.
+        unsafe { libc::_exit(0) };
+    }
+    let err = if rc < 0 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    } else {
+        0
+    };
+    if rc > 0 {
+        let mut status = 0;
+        // SAFETY: waiting for the child just created.
+        unsafe { libc::waitpid(rc as libc::pid_t, &raw mut status, 0) };
+    }
+    say(&format!("CLONE3 {err}"));
+}
+
+// ── Harness ─────────────────────────────────────────────────────────────────
+
+fn which_opt(name: &str) -> Option<PathBuf> {
+    ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|p| p.exists())
+        .map(|p| fs::canonicalize(p).unwrap())
+}
+
+fn which(name: &str) -> PathBuf {
+    which_opt(name).unwrap_or_else(|| panic!("{name} not found"))
+}
+
+fn base_dir() -> PathBuf {
+    std::env::var_os("PRXSD_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+fn decision() -> TierDecision {
+    let report = probe::run_probes();
+    let disable = std::env::var("PRXSD_TEST_DISABLE_FMOD_RET").is_ok_and(|v| v == "1");
+    taint::decide_tier(&report, disable)
+}
+
+struct Helper {
+    child: Child,
+    stdin: ChildStdin,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Helper {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The first output line starting with `prefix`, without the prefix.
+    fn expect(&self, prefix: &str) -> String {
+        let deadline = Instant::now() + WAIT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.lines.recv_timeout(left) {
+                Ok(l) => {
+                    if let Some(rest) = l.strip_prefix(prefix) {
+                        return rest.trim().to_owned();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        panic!("helper {} never printed {prefix}", self.child.id());
+    }
+
+    fn go(&mut self) {
+        self.stdin.write_all(b"GO\n").unwrap();
+        self.stdin.flush().unwrap();
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct H {
+    rt: TaintRuntime,
+    maps: TaintMaps,
+    dir: tempfile::TempDir,
+    decision: TierDecision,
+    sh: PathBuf,
+    sleep: PathBuf,
+    truebin: PathBuf,
+    children: Vec<Child>,
+    _serial: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl H {
+    fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(f: impl FnOnce(&mut TaintOptions)) -> Self {
+        let serial = SERIAL.lock();
+        let decision = decision();
+        assert_ne!(decision.tier, Tier::Off, "B0 is off on this kernel: {decision:?}");
+        let mut opts = TaintOptions::from_decision(&decision);
+        opts.pin_dir = PathBuf::from(format!(
+            "/sys/fs/bpf/prx-sd-test-{}-{}/v1",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        f(&mut opts);
+        let rt = TaintRuntime::start(&opts).expect("taint programs load (root and BTF needed)");
+        let maps = rt.maps().clone();
+        let dir = tempfile::Builder::new()
+            .prefix("b0-l2-")
+            .tempdir_in(base_dir())
+            .unwrap();
+        let h = Self {
+            rt,
+            maps,
+            dir,
+            decision,
+            sh: which("sh"),
+            sleep: which("sleep"),
+            truebin: which("true"),
+            children: Vec::new(),
+            _serial: serial,
+        };
+        let optional = ["bash", "cat"].into_iter().filter_map(which_opt);
+        for p in [h.sh.clone(), h.sleep.clone(), h.truebin.clone()]
+            .into_iter()
+            .chain(optional)
+        {
+            let bits = if p == h.sh || p.ends_with("bash") {
+                taint::ID_SHELL | taint::ID_INTERP
+            } else {
+                0
+            };
+            h.trust(&p, bits);
+        }
+        h.trust(&std::env::current_exe().unwrap(), 0);
+        h
+    }
+
+    fn tier1(&self) -> bool {
+        self.decision.tier == Tier::Tier1
+    }
+
+    fn trust(&self, path: &Path, bits: u32) -> ObjKey {
+        let f = fs::File::open(path).unwrap();
+        self.maps
+            .trust_file(&f, TrustClass::PackageVerified, bits, TRUST_ANY_UID)
+            .unwrap()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// An untrusted executable copy of `src`.
+    fn copy_exe(&self, src: &Path, name: &str) -> PathBuf {
+        let p = self.path(name);
+        fs::copy(src, &p).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// An untrusted executable script.
+    fn script(&self, name: &str, body: &str) -> PathBuf {
+        let p = self.path(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn spawn(&mut self, cmd: &mut Command) -> u32 {
+        let c = cmd.stdin(Stdio::null()).spawn().unwrap();
+        let pid = c.id();
+        self.children.push(c);
+        pid
+    }
+
+    fn entry(&self, pid: u32) -> Option<ProcTrust> {
+        self.maps.lookup_pid(pid).unwrap_or(None)
+    }
+
+    fn wait_entry(&self, pid: u32, pred: impl Fn(&ProcTrust) -> bool) -> Option<ProcTrust> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(e) = self.entry(pid) {
+                if pred(&e) {
+                    return Some(e);
+                }
+            }
+            if Instant::now() > deadline {
+                return self.entry(pid);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_governed(&self, pid: u32) -> ProcTrust {
+        self.wait_entry(pid, ProcTrust::governed)
+            .unwrap_or_else(|| panic!("process {pid} never became governed"))
+    }
+
+    fn assert_not_governed(&self, pid: u32) {
+        std::thread::sleep(Duration::from_millis(200));
+        let e = self.entry(pid);
+        assert!(!e.is_some_and(|e| e.governed()), "process {pid} is governed: {e:?}");
+    }
+
+    /// Runs this test binary (`exe`: the trusted original or an untrusted copy) in a helper mode.
+    fn helper(&self, exe: &Path, mode: &str, args: &[&str]) -> Helper {
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "helper_entry",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PRXSD_TAINT_HELPER", mode)
+            .env("PRXSD_TAINT_ARGS", args.join("\u{1f}"))
+            .env("PRXSD_SLEEP", &self.sleep)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Helper {
+            child,
+            stdin,
+            lines: rx,
+        }
+    }
+
+    fn exe(&self) -> PathBuf {
+        std::env::current_exe().unwrap()
+    }
+
+    /// An untrusted copy of this test binary.
+    fn untrusted_exe(&self) -> PathBuf {
+        self.copy_exe(&self.exe(), "helper-copy")
+    }
+
+    /// A service thread with a placer over a plain directory (events only).
+    fn events(&self) -> (TaintService, mpsc::Receiver<TaintEvent>) {
+        let layout = CgroupLayout::new(self.path("cgfake"), "/proc");
+        fs::create_dir_all(layout.root()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let svc = TaintService::start(
+            self.maps.clone(),
+            TreePlacer::new(layout, PlacementMode::Slice),
+            Some(tx),
+        )
+        .unwrap();
+        (svc, rx)
+    }
+}
+
+impl Drop for H {
+    fn drop(&mut self) {
+        for c in &mut self.children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = self.rt.unpin_all();
+        if let Some(parent) = self.rt.pin_dir().parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+fn wait_event(rx: &mpsc::Receiver<TaintEvent>, pred: impl Fn(&TaintEvent) -> bool) -> TaintEvent {
+    let deadline = Instant::now() + WAIT;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if let Ok(ev) = rx.recv_timeout(left) {
+            if pred(&ev) {
+                return ev;
+            }
+        }
+    }
+    panic!("event never arrived");
+}
+
+fn exe_of(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+fn wait_exe(pid: u32, want: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if exe_of(pid).is_some_and(|e| e == want) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("process {pid} never ran {}", want.display());
+}
+
+/// Live children of `pid` (not zombies).
+fn children_of(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(child) = e.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{child}/stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        if f.len() > 2 && f[1].parse::<u32>().ok() == Some(pid) && f[0] != "Z" {
+            out.push(child);
+        }
+    }
+    out
+}
+
+fn wait_children(pid: u32, n: usize) -> Vec<u32> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let c = children_of(pid);
+        if c.len() >= n || Instant::now() > deadline {
+            return c;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn proc_cgroup(pid: u32) -> String {
+    prx_sd_realtime::cgroup::parse_proc_cgroup(&fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap()).unwrap()
+}
+
+// ── Exec, fork, exit (TR-1, TR-2, TR-3, TR-7, TR-8, TR-10) ──────────────────
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn untrusted_child_of_trusted_shell_is_tainted() {
+    let mut h = H::new();
+    let u = h.copy_exe(&h.sleep.clone(), "u");
+    let sh = h.sh.clone();
+    let pid = h.spawn(Command::new(&sh).arg("-c").arg(format!("{} 30; true", u.display())));
+    let kids = wait_children(pid, 1);
+    let child = *kids.first().expect("sh started its child");
+    let e = h.wait_governed(child);
+    assert_ne!(e.flags & PT_UNTRUSTED, 0);
+    assert_ne!(e.tree_id, 0);
+    h.assert_not_governed(pid);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn taint_survives_exec_of_trusted_binary() {
+    let mut h = H::new();
+    let ush = h.copy_exe(&h.sh.clone(), "ush");
+    let sleep = h.sleep.clone();
+    let pid = h.spawn(
+        Command::new(&ush)
+            .arg("-c")
+            .arg(format!("sleep 0.3; exec {} 30", sleep.display())),
+    );
+    let before = h.wait_governed(pid);
+    wait_exe(pid, &sleep);
+    let after = h.entry(pid).expect("entry kept across exec");
+    assert_ne!(
+        after.flags & PT_UNTRUSTED,
+        0,
+        "TR-2: exec of a trusted binary keeps the taint"
+    );
+    assert_eq!(after.tree_id, before.tree_id);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn trusted_inode_write_clears_trust() {
+    let mut h = H::new();
+    let p = h.copy_exe(&h.sleep.clone(), "trusted-then-written");
+    let key = h.trust(&p, 0);
+    assert!(h.maps.trusted(&key).unwrap().is_some());
+    // A write-open by anyone (here the ungoverned test) ends the trust at once (TR-7).
+    drop(fs::OpenOptions::new().write(true).open(&p).unwrap());
+    assert!(
+        h.maps.trusted(&key).unwrap().is_none(),
+        "write-open deleted the trusted_inode entry"
+    );
+    let pid = h.spawn(Command::new(&p).arg("30"));
+    h.wait_governed(pid);
+}
+
+#[test]
+#[ignore = "root only: BPF and ptrace; run in the rootful container"]
+fn taint_set_before_first_user_instruction() {
+    // KC-4: at the post-exec ptrace stop (after sched_process_exec, before the
+    // new image's first instruction) the taint is already set.
+    let h = H::new();
+    let u = h.copy_exe(&h.truebin.clone(), "kc4");
+    let mut cmd = Command::new(&u);
+    // SAFETY: PTRACE_TRACEME only, between fork and exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let pid = child.id();
+    let mut status = 0;
+    // SAFETY: waiting for our own child.
+    let rc = unsafe { libc::waitpid(pid as libc::pid_t, &raw mut status, 0) };
+    assert_eq!(rc, pid as libc::pid_t);
+    assert!(
+        libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTRAP,
+        "exec stop"
+    );
+    let e = h.entry(pid).expect("entry present at the exec stop");
+    assert_ne!(e.flags & PT_UNTRUSTED, 0);
+    assert_eq!(
+        e.flags & PT_EXEC_UNTRUSTED,
+        0,
+        "the pending flag was applied and cleared"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+#[ignore = "root only: BPF and ptrace; run in the rootful container"]
+fn kc2_child_tainted_before_first_instruction() {
+    // KC-2: a fork child stopped by PTRACE_O_TRACEFORK has not run user code; its
+    // entry is already there (sched_process_fork ran before it was scheduled).
+    let h = H::new();
+    let ush = h.copy_exe(&h.sh.clone(), "kc2sh");
+    let mut cmd = Command::new(&ush);
+    cmd.arg("-c").arg(format!("{} 30 & wait", h.sleep.display()));
+    // SAFETY: PTRACE_TRACEME only, between fork and exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let pid = child.id() as libc::pid_t;
+    let mut status = 0;
+    // SAFETY: ptrace and waitpid on our own traced child and its traced children.
+    unsafe {
+        assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
+        let opts = libc::PTRACE_O_TRACEFORK | libc::PTRACE_O_TRACEVFORK | libc::PTRACE_O_TRACECLONE;
+        assert_eq!(libc::ptrace(libc::PTRACE_SETOPTIONS, pid, 0, opts), 0);
+        assert_eq!(libc::ptrace(libc::PTRACE_CONT, pid, 0, 0), 0);
+        loop {
+            assert_eq!(libc::waitpid(pid, &raw mut status, libc::__WALL), pid);
+            let event = (status >> 16) & 0xff;
+            if event == libc::PTRACE_EVENT_FORK
+                || event == libc::PTRACE_EVENT_VFORK
+                || event == libc::PTRACE_EVENT_CLONE
+            {
+                break;
+            }
+            assert!(libc::WIFSTOPPED(status), "sh exited before forking");
+            assert_eq!(libc::ptrace(libc::PTRACE_CONT, pid, 0, 0), 0);
+        }
+        let mut grandchild: libc::c_ulong = 0;
+        assert_eq!(libc::ptrace(libc::PTRACE_GETEVENTMSG, pid, 0, &raw mut grandchild), 0);
+        let gc = grandchild as u32;
+        let parent = h.entry(pid as u32).expect("governed parent");
+        let e = h.entry(gc).expect("child entry present before the child ran");
+        assert_ne!(e.flags & PT_UNTRUSTED, 0);
+        assert_eq!(e.tree_id, parent.tree_id);
+        libc::kill(gc as libc::pid_t, libc::SIGKILL);
+        libc::waitpid(gc as libc::pid_t, &raw mut status, libc::__WALL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn shebang_script_untrusted_is_tainted() {
+    let mut h = H::new();
+    let s = h.script(
+        "s.sh",
+        &format!("#!{}\nexec {} 30\n", h.sh.display(), h.sleep.display()),
+    );
+    let pid = h.spawn(&mut Command::new(&s));
+    let e = h.wait_governed(pid);
+    assert_ne!(e.flags & PT_UNTRUSTED, 0, "TR-3: the #! script itself is checked");
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn fexecve_untrusted_script_is_tainted() {
+    let h = H::new();
+    let s = h.script(
+        "fx.sh",
+        &format!("#!{}\nexec {} 30\n", h.sh.display(), h.sleep.display()),
+    );
+    let helper = h.helper(&h.exe(), "fexecve", &[s.to_str().unwrap()]);
+    let e = h.wait_governed(helper.pid());
+    assert_ne!(e.flags & PT_UNTRUSTED, 0);
+}
+
+/// Registers a binfmt_misc format for `.prxsdt` files run by `interp`; removed on drop.
+struct BinfmtFormat(PathBuf);
+
+impl BinfmtFormat {
+    fn register(interp: &Path) -> Self {
+        let root = Path::new("/proc/sys/fs/binfmt_misc");
+        if !root.join("register").exists() {
+            let src = CString::new("binfmt_misc").unwrap();
+            let dst = CString::new(root.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: valid strings; mounting binfmt_misc in the test container.
+            let rc = unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), src.as_ptr(), 0, std::ptr::null()) };
+            assert_eq!(rc, 0, "mount binfmt_misc: {}", std::io::Error::last_os_error());
+        }
+        let name = format!("prxsdt{}", std::process::id());
+        let rule = format!(":{name}:E::prxsdt::{}:", interp.display());
+        fs::write(root.join("register"), rule).unwrap();
+        Self(root.join(name))
+    }
+}
+
+impl Drop for BinfmtFormat {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "-1");
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF and binfmt_misc; run in the rootful container"]
+fn binfmt_misc_untrusted_target_is_tainted() {
+    let mut h = H::new();
+    let _fmt = BinfmtFormat::register(&h.sh);
+    let target = h.script("t.prxsdt", &format!("exec {} 30\n", h.sleep.display()));
+    let pid = h.spawn(&mut Command::new(&target));
+    let e = h.wait_governed(pid);
+    assert_ne!(e.flags & PT_UNTRUSTED, 0, "TR-3: the binfmt_misc target is checked");
+}
+
+#[test]
+#[ignore = "root only: BPF and binfmt_misc; run in the rootful container"]
+fn kc9_bprm_check_sees_each_binfmt_level() {
+    let mut h = H::with(|o| o.trace_bprm = true);
+    let (_svc, rx) = h.events();
+    let sh_key = h.maps.object_key(&fs::File::open(&h.sh).unwrap()).unwrap().unwrap();
+
+    // #! script: the script first, then its interpreter.
+    let s = h.script("kc9.sh", &format!("#!{}\ntrue\n", h.sh.display()));
+    let s_key = h.maps.object_key(&fs::File::open(&s).unwrap()).unwrap().unwrap();
+    let pid = h.spawn(&mut Command::new(&s));
+    let first = wait_event(&rx, |e| e.kind == EventKind::BprmLevel && e.tgid == pid);
+    assert_eq!(first.obj, s_key, "level 1 is the script");
+    assert_eq!(first.aux, 1, "the script is untrusted");
+    let second = wait_event(&rx, |e| e.kind == EventKind::BprmLevel && e.tgid == pid);
+    assert_eq!(second.obj, sh_key, "level 2 is the interpreter");
+    assert_eq!(second.aux, 0);
+
+    // binfmt_misc: the target first, then the registered interpreter.
+    let _fmt = BinfmtFormat::register(&h.sh);
+    let t = h.script("kc9.prxsdt", "true\n");
+    let t_key = h.maps.object_key(&fs::File::open(&t).unwrap()).unwrap().unwrap();
+    let pid = h.spawn(&mut Command::new(&t));
+    let first = wait_event(&rx, |e| e.kind == EventKind::BprmLevel && e.tgid == pid);
+    assert_eq!(first.obj, t_key, "level 1 is the binfmt_misc target");
+    let second = wait_event(&rx, |e| e.kind == EventKind::BprmLevel && e.tgid == pid);
+    assert_eq!(second.obj, sh_key, "level 2 is the interpreter");
+}
+
+#[test]
+#[ignore = "root only: BPF and setuid; run in the rootful container"]
+fn tainted_root_via_sudo_still_governed() {
+    // TR-8 without depending on sudo being installed: a governed process drops
+    // to an unprivileged uid and execs a trusted setuid-root binary.
+    let h = H::new();
+    let suid = h.copy_exe(&h.sleep.clone(), "suid-sleep");
+    fs::set_permissions(&suid, fs::Permissions::from_mode(0o4755)).unwrap();
+    h.trust(&suid, 0); // after chmod: the identity includes ctime
+    let ucopy = h.untrusted_exe();
+    let helper = h.helper(&ucopy, "drop_exec", &["65534", suid.to_str().unwrap(), "30"]);
+    let pid = helper.pid();
+    wait_exe(pid, &suid);
+    let e = h.wait_entry(pid, |e| e.flags & PT_ROOTCRED != 0).expect("entry");
+    assert_ne!(e.flags & PT_UNTRUSTED, 0, "setuid exec does not clear the taint");
+    assert_ne!(e.flags & PT_ROOTCRED, 0, "privileged credentials after the setuid exec");
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn planted_path_binary_is_untrusted() {
+    let mut h = H::new();
+    let bin = h.path("planted");
+    fs::create_dir_all(&bin).unwrap();
+    let ls = bin.join("ls");
+    fs::copy(&h.sleep, &ls).unwrap();
+    fs::set_permissions(&ls, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let sh = h.sh.clone();
+    let pid = h.spawn(Command::new(&sh).env("PATH", path).arg("-c").arg("ls 30; true"));
+    let child = *wait_children(pid, 1).first().expect("child");
+    h.wait_governed(child);
+    h.assert_not_governed(pid);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn proc_trust_entry_removed_on_exit() {
+    let mut h = H::new();
+    let (_svc, rx) = h.events();
+    let u = h.copy_exe(&h.sleep.clone(), "exiting");
+    let pid = h.spawn(Command::new(&u).arg("0.5"));
+    let e = h.wait_governed(pid);
+    assert!(h.maps.members().unwrap().iter().any(|r| r.tgid == pid));
+    let end = wait_event(&rx, |ev| ev.kind == EventKind::TreeEnd && ev.tree_id == e.tree_id);
+    assert_eq!(end.tgid, pid);
+    let c = h.children.pop().unwrap();
+    let mut c = c;
+    c.wait().unwrap();
+    assert!(
+        !h.maps.members().unwrap().iter().any(|r| r.tgid == pid),
+        "TR-10: entry gone with the task"
+    );
+    assert_eq!(
+        h.maps.tree_members(e.tree_id).unwrap(),
+        None,
+        "member count removed at tree end"
+    );
+    assert!(h.maps.lookup_pid(pid).is_err(), "a reaped process cannot be looked up");
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn proc_trust_entry_removed_on_exit_fallback() {
+    let mut h = H::with(|o| {
+        o.task_storage = false;
+        o.fallback_capacity = Some(4096);
+    });
+    let u = h.copy_exe(&h.sleep.clone(), "exiting-fb");
+    let pid = h.spawn(Command::new(&u).arg("0.5"));
+    h.wait_governed(pid);
+    let mut c = h.children.pop().unwrap();
+    c.wait().unwrap();
+    assert!(
+        h.maps.lookup_fb(pid).unwrap().is_none(),
+        "TR-10: the fallback entry is deleted at exit"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn stale_entry_rejected_after_pid_reuse() {
+    let mut h = H::with(|o| {
+        o.task_storage = false;
+        o.fallback_capacity = Some(4096);
+    });
+    let sh = h.sh.clone();
+    let mut c = Command::new(&sh)
+        .arg("-c")
+        .arg(format!("read x; exec {} 30", h.sleep.display()))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = c.id();
+    // An entry left by an earlier process with the same id: wrong start time.
+    let stale = ProcTrustFb {
+        trust: ProcTrust {
+            tree_id: 99,
+            flags: PT_UNTRUSTED,
+            ..ProcTrust::default()
+        },
+        start_boottime: 12_345,
+    };
+    h.maps.update_fb(pid, &stale).unwrap();
+    assert_eq!(
+        h.maps.lookup_pid(pid).unwrap(),
+        None,
+        "userspace rejects the stale entry"
+    );
+    c.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    wait_exe(pid, &h.sleep);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        h.maps.lookup_pid(pid).unwrap(),
+        None,
+        "the kernel did not adopt the stale entry at exec"
+    );
+    let raw = h.maps.lookup_fb(pid).unwrap();
+    assert!(raw.is_none_or(|fb| fb.trust.flags & PT_UNTRUSTED == 0 || fb.start_boottime == 12_345));
+    h.children.push(c);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn proc_trust_full_fails_closed() {
+    // M15 with the fallback hash at a small size: no child of a governed
+    // process runs without an entry (tier 1 refuses the fork, tier 2 kills
+    // the child at its exec).
+    const CAP: u32 = 32;
+    let mut h = H::with(|o| {
+        o.task_storage = false;
+        o.fallback_capacity = Some(CAP);
+    });
+    let ush = h.copy_exe(&h.sh.clone(), "fullsh");
+    let script = format!(
+        "i=0; while [ $i -lt 100 ]; do {} 30 & i=$((i+1)); done; wait",
+        h.sleep.display()
+    );
+    let pid = h.spawn(Command::new(&ush).arg("-c").arg(script).stderr(Stdio::null()));
+    h.wait_governed(pid);
+    std::thread::sleep(Duration::from_secs(2));
+    let kids = children_of(pid);
+    assert!(
+        kids.len() < 100,
+        "some children were refused or killed ({} alive)",
+        kids.len()
+    );
+    assert!(
+        kids.len() <= CAP as usize,
+        "no more live children than capacity ({})",
+        kids.len()
+    );
+    for k in &kids {
+        let e = h.maps.lookup_pid(*k).unwrap();
+        assert!(e.is_some_and(|e| e.governed()), "live child {k} has no entry");
+    }
+    let c = h.maps.counters().unwrap();
+    let closed = c[taint::CNT_FAIL_CLOSED as usize] + c[taint::CNT_FORK_REFUSED as usize];
+    assert!(closed > 0, "the fail-closed path ran: {c:?}");
+    for k in kids {
+        // SAFETY: killing our grandchildren.
+        unsafe { libc::kill(k as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+// ── Threads and exec from a non-leader thread (KC-18) ───────────────────────
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn thread_of_governed_process_is_governed() {
+    let h = H::new();
+    let (_svc, rx) = h.events();
+    let file = h.path("thread-write");
+    let ucopy = h.untrusted_exe();
+    let mut helper = h.helper(&ucopy, "threads", &[file.to_str().unwrap()]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    let e = h.wait_governed(pid);
+    helper.go();
+    let tid: u32 = helper.expect("TID ").parse().unwrap();
+    assert_ne!(tid, pid, "the write comes from a second thread");
+    assert_eq!(helper.expect("OPENED "), "0");
+    let key = h.maps.object_key(&fs::File::open(&file).unwrap()).unwrap().unwrap();
+    let intent = h
+        .maps
+        .open_intent_raw(pid, &key)
+        .unwrap()
+        .expect("open intent recorded for the thread's open");
+    assert_ne!(intent & taint::INTENT_WRITE, 0);
+    let ev = wait_event(&rx, |ev| ev.kind == EventKind::GovWritten && ev.obj == key);
+    assert_eq!(ev.tree_id, e.tree_id);
+    assert_eq!(ev.tid, tid);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn fork_from_worker_thread_child_governed() {
+    let h = H::new();
+    let file = h.path("fork-worker");
+    let ucopy = h.untrusted_exe();
+    let mut helper = h.helper(&ucopy, "threads", &[file.to_str().unwrap()]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    let parent = h.wait_governed(pid);
+    helper.go();
+    let child: u32 = helper.expect("CHILD ").parse().unwrap();
+    assert_ne!(child, 0);
+    let e = h.wait_governed(child);
+    assert_eq!(e.tree_id, parent.tree_id, "TR-1 copies from the parent thread's leader");
+    // SAFETY: killing the helper's child.
+    unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn hijack_flag_visible_to_existing_threads() {
+    let h = H::new();
+    let file = h.path("hijack-write");
+    let mut helper = h.helper(&h.exe(), "threads", &[file.to_str().unwrap()]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    h.assert_not_governed(pid);
+    // TR-6 plumbing: a hijack flag set on the leader after the thread exists.
+    let set = h.maps.or_flags_pid(pid, PT_HIJACKED).unwrap();
+    assert_ne!(set.tree_id, 0);
+    helper.go();
+    assert_eq!(helper.expect("OPENED "), "0");
+    let child: u32 = helper.expect("CHILD ").parse().unwrap();
+    let e = h.wait_governed(child);
+    assert_ne!(e.flags & PT_HIJACKED, 0, "the existing thread's fork carries the flag");
+    assert_eq!(e.tree_id, set.tree_id);
+    let key = h.maps.object_key(&fs::File::open(&file).unwrap()).unwrap().unwrap();
+    assert!(
+        h.maps.open_intent_raw(pid, &key).unwrap().is_some(),
+        "the existing thread's open is governed"
+    );
+    // SAFETY: killing the helper's child.
+    unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn exec_from_non_leader_thread_keeps_taint() {
+    let h = H::new();
+    let ucopy = h.untrusted_exe();
+    let sleep = h.sleep.clone();
+    let mut helper = h.helper(&ucopy, "exec_worker", &[sleep.to_str().unwrap(), "30"]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    let before = h.wait_governed(pid);
+    helper.go();
+    wait_exe(pid, &sleep);
+    let after = h.entry(pid).expect("entry after a non-leader exec");
+    assert_ne!(after.flags & PT_UNTRUSTED, 0);
+    assert_eq!(after.tree_id, before.tree_id);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn nonleader_exec_of_untrusted_script_governed() {
+    let h = H::new();
+    let s = h.script(
+        "nl.sh",
+        &format!("#!{}\nexec {} 30\n", h.sh.display(), h.sleep.display()),
+    );
+    let mut helper = h.helper(&h.exe(), "exec_worker", &[s.to_str().unwrap()]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    h.assert_not_governed(pid);
+    helper.go();
+    let e = h.wait_governed(pid);
+    assert_ne!(
+        e.flags & PT_UNTRUSTED,
+        0,
+        "TR-3 on the exec'ing thread's entry, merged at release_task"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF and binfmt_misc; run in the rootful container"]
+fn nonleader_exec_of_binfmt_misc_target_governed() {
+    let h = H::new();
+    let _fmt = BinfmtFormat::register(&h.sh);
+    let t = h.script("nl.prxsdt", &format!("exec {} 30\n", h.sleep.display()));
+    let mut helper = h.helper(&h.exe(), "exec_worker", &[t.to_str().unwrap()]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    h.assert_not_governed(pid);
+    helper.go();
+    let e = h.wait_governed(pid);
+    assert_ne!(e.flags & PT_UNTRUSTED, 0);
+}
+
+/// A fanotify group holding `FAN_OPEN_EXEC_PERM` or `FAN_OPEN_PERM` on one file.
+struct PermGroup(OwnedFd);
+
+impl PermGroup {
+    fn new(path: &Path, mask: u64) -> Self {
+        // SAFETY: integer arguments; returns a descriptor or -1.
+        let fd = unsafe { libc::fanotify_init(libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC, libc::O_RDONLY as u32) };
+        assert!(fd >= 0, "fanotify_init: {}", std::io::Error::last_os_error());
+        // SAFETY: fd was just returned by the kernel.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid descriptor and path.
+        let rc = unsafe { libc::fanotify_mark(fd.as_raw_fd(), libc::FAN_MARK_ADD, mask, libc::AT_FDCWD, c.as_ptr()) };
+        assert_eq!(rc, 0, "fanotify_mark: {}", std::io::Error::last_os_error());
+        Self(fd)
+    }
+
+    /// Reads one event; returns (pid, event descriptor).
+    fn next(&self) -> (u32, OwnedFd) {
+        let mut buf = [0u8; 4096];
+        let mut f = fs::File::from(self.0.try_clone().unwrap());
+        let n = f.read(&mut buf).unwrap();
+        assert!(n >= std::mem::size_of::<libc::fanotify_event_metadata>());
+        // SAFETY: the kernel wrote at least one metadata record at the start of the buffer.
+        let m: libc::fanotify_event_metadata = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+        assert!(m.fd >= 0);
+        // SAFETY: the event descriptor belongs to this process now.
+        (m.pid as u32, unsafe { OwnedFd::from_raw_fd(m.fd) })
+    }
+
+    fn allow(&self, event_fd: &OwnedFd) {
+        let resp = libc::fanotify_response {
+            fd: event_fd.as_raw_fd(),
+            response: libc::FAN_ALLOW,
+        };
+        // SAFETY: plain struct of two integers.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::addr_of!(resp).cast::<u8>(),
+                std::mem::size_of::<libc::fanotify_response>(),
+            )
+        };
+        fs::File::from(self.0.try_clone().unwrap()).write_all(bytes).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF and fanotify; run in the rootful container"]
+fn flag_set_by_other_thread_during_exec_survives() {
+    // A trusted helper's worker thread execs a trusted script whose interpreter
+    // open is held by fanotify, i.e. after security_bprm_creds_for_exec and
+    // before de_thread. During the hold the service sets a flag through the
+    // leader entry (a pidfd resolves to the old leader, R5-2); release_task
+    // must merge it into the new leader.
+    let h = H::new();
+    let sh2 = h.copy_exe(&h.sh.clone(), "held-sh");
+    h.trust(&sh2, taint::ID_SHELL | taint::ID_INTERP);
+    let s = h.script(
+        "held.sh",
+        &format!("#!{}\nexec {} 30\n", sh2.display(), h.sleep.display()),
+    );
+    h.trust(&s, 0);
+    let group = PermGroup::new(&sh2, libc::FAN_OPEN_EXEC_PERM);
+    let mut helper = h.helper(&h.exe(), "exec_worker", &[s.to_str().unwrap()]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    h.assert_not_governed(pid);
+    helper.go();
+    let (ev_pid, ev_fd) = group.next();
+    assert_eq!(ev_pid, pid);
+    let set = h.maps.or_flags_pid(pid, PT_HIJACKED).unwrap();
+    group.allow(&ev_fd);
+    wait_exe(pid, &h.sleep);
+    let e = h.entry(pid).expect("entry after the exec");
+    assert_ne!(
+        e.flags & PT_HIJACKED,
+        0,
+        "flag set during the exec window survived de_thread"
+    );
+    assert_eq!(e.tree_id, set.tree_id);
+}
+
+// ── Open intents and tree state (M15, KC-3) ─────────────────────────────────
+
+#[test]
+#[ignore = "root only: BPF and fanotify; run in the rootful container"]
+fn kc3_open_intent_present_at_perm_event() {
+    let h = H::new();
+    let target = h.path("kc3-target");
+    fs::write(&target, "x").unwrap();
+    let group = PermGroup::new(&target, libc::FAN_OPEN_PERM);
+    let ush = h.copy_exe(&h.sh.clone(), "kc3sh");
+    let mut c = Command::new(&ush)
+        .arg("-c")
+        .arg(format!("echo y >> {}", target.display()))
+        .spawn()
+        .unwrap();
+    let (pid, ev_fd) = group.next();
+    let key = h
+        .maps
+        .object_key(&fs::File::from(ev_fd.try_clone().unwrap()))
+        .unwrap()
+        .unwrap();
+    let intent = h.maps.open_intent_raw(pid, &key).unwrap();
+    group.allow(&ev_fd);
+    c.wait().unwrap();
+    let intent = intent.expect("intent recorded before the permission event was read");
+    assert_ne!(intent & taint::INTENT_WRITE, 0);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn tree_state_missing_treated_as_doc_read() {
+    let mut h = H::new();
+    let u = h.copy_exe(&h.sleep.clone(), "ts");
+    let pid = h.spawn(Command::new(&u).arg("30"));
+    let e = h.wait_governed(pid);
+    assert!(
+        h.maps.tree_state(e.tree_id).unwrap().is_some(),
+        "the kernel created the tree state"
+    );
+    assert_eq!(h.maps.tree_flags(e.tree_id).unwrap() & taint::TS_DOC_READ, 0);
+    h.maps.delete_tree_state(e.tree_id).unwrap();
+    assert_eq!(h.maps.tree_flags(e.tree_id).unwrap(), taint::TS_DOC_READ);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn missing_open_intent_treated_as_read_write() {
+    let mut h = H::new();
+    let target = h.path("intent-read");
+    fs::write(&target, "x").unwrap();
+    let ush = h.copy_exe(&h.sh.clone(), "intentsh");
+    let pid = h.spawn(
+        Command::new(&ush)
+            .arg("-c")
+            .arg(format!("exec 3< {}; sleep 30", target.display())),
+    );
+    h.wait_governed(pid);
+    let key = h.maps.object_key(&fs::File::open(&target).unwrap()).unwrap().unwrap();
+    let deadline = Instant::now() + WAIT;
+    while h.maps.open_intent_raw(pid, &key).unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        h.maps.open_intent(pid, &key).unwrap(),
+        taint::INTENT_READ,
+        "a read-only open records read"
+    );
+    h.maps.delete_open_intent(pid, &key).unwrap();
+    assert_eq!(
+        h.maps.open_intent(pid, &key).unwrap(),
+        taint::INTENT_READ | taint::INTENT_WRITE
+    );
+}
+
+// ── Object key (design 1.2, KC-14) ──────────────────────────────────────────
+
+fn btrfs_dir() -> Option<PathBuf> {
+    let d = std::env::var_os("PRXSD_TEST_BTRFS_DIR").map(PathBuf::from);
+    if d.is_none() {
+        assert!(
+            !std::env::var("PRXSD_TEST_REQUIRE_BTRFS").is_ok_and(|v| v == "1"),
+            "PRXSD_TEST_BTRFS_DIR is required on this lane"
+        );
+        eprintln!("skipped: PRXSD_TEST_BTRFS_DIR not set");
+    }
+    d
+}
+
+/// `BTRFS_IOC_SUBVOL_CREATE` of `name` in `parent` (no `btrfs` tool needed).
+fn btrfs_subvol(parent: &Path, name: &str) -> PathBuf {
+    let path = parent.join(name);
+    if path.exists() {
+        return path;
+    }
+    let dir = fs::File::open(parent).unwrap();
+    let mut args = [0u8; 4096];
+    args[8..8 + name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: BTRFS_IOC_SUBVOL_CREATE reads a 4096-byte struct btrfs_ioctl_vol_args.
+    let rc = unsafe { libc::ioctl(dir.as_raw_fd(), 0x5000_940E as _, args.as_mut_ptr()) };
+    assert_eq!(rc, 0, "subvolume create: {}", std::io::Error::last_os_error());
+    path
+}
+
+/// The subvolume id of an open file (`BTRFS_IOC_INO_LOOKUP` with tree id 0).
+fn btrfs_tree_id(f: &fs::File) -> u64 {
+    let mut args = [0u8; 4096];
+    args[8..16].copy_from_slice(&256u64.to_ne_bytes()); // BTRFS_FIRST_FREE_OBJECTID
+    // SAFETY: BTRFS_IOC_INO_LOOKUP reads and writes a 4096-byte struct btrfs_ioctl_ino_lookup_args.
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), 0xD000_9412 as _, args.as_mut_ptr()) };
+    assert_eq!(rc, 0, "ino lookup: {}", std::io::Error::last_os_error());
+    u64::from_ne_bytes(args[..8].try_into().unwrap())
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container (btrfs lane)"]
+fn kc14_btrfs_subvol_id_readable() {
+    let Some(base) = btrfs_dir() else { return };
+    let h = H::new();
+    assert!(h.decision.btrfs_key, "btrfs BTF present for the subvolume key");
+    let sv = btrfs_subvol(&base, &format!("kc14-{}", std::process::id()));
+    let p = sv.join("f");
+    fs::write(&p, "x").unwrap();
+    let f = fs::File::open(&p).unwrap();
+    let want = btrfs_tree_id(&f);
+    let cal = h.maps.calibrate().unwrap();
+    let rec = cal
+        .iter()
+        .find(|r| r.fd == f.as_raw_fd() as u32)
+        .expect("calibration saw the descriptor");
+    let key = rec.key.expect("btrfs superblock in fs_index");
+    assert_eq!(key.subvol, want, "kernel subvolume id equals BTRFS_IOC_INO_LOOKUP");
+    assert_ne!(key.subvol, 0);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container (btrfs lane)"]
+fn identity_unique_across_btrfs_subvolumes() {
+    let Some(base) = btrfs_dir() else { return };
+    let mut h = H::new();
+    let a = btrfs_subvol(&base, &format!("uniq-a-{}", std::process::id()));
+    let b = btrfs_subvol(&base, &format!("uniq-b-{}", std::process::id()));
+    let (pa, pb) = (a.join("x"), b.join("x"));
+    for p in [&pa, &pb] {
+        fs::copy(&h.sleep, p).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ka = h.trust(&pa, 0);
+    let kb = h.maps.object_key(&fs::File::open(&pb).unwrap()).unwrap().unwrap();
+    assert_ne!(ka, kb, "same inode number in two subvolumes, different keys");
+    if fs::metadata(&pa).unwrap().ino() == fs::metadata(&pb).unwrap().ino() {
+        assert_ne!(ka.subvol, kb.subvol);
+    }
+    let trusted = h.spawn(Command::new(&pa).arg("30"));
+    let untrusted = h.spawn(Command::new(&pb).arg("30"));
+    h.wait_governed(untrusted);
+    h.assert_not_governed(trusted);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn object_key_round_trip_kernel_userspace() {
+    let h = H::new();
+    let mut dirs = vec![h.dir.path().to_path_buf()];
+    if Path::new("/dev/shm").is_dir() {
+        dirs.push(tempfile::tempdir_in("/dev/shm").unwrap().keep());
+    }
+    dirs.push(tempfile::tempdir_in("/var/tmp").unwrap().keep());
+    if let Some(b) = btrfs_dir() {
+        dirs.push(btrfs_subvol(&b, &format!("rt-{}", std::process::id())));
+    }
+    let files: Vec<fs::File> = dirs
+        .iter()
+        .map(|d| {
+            let p = d.join("rt");
+            fs::write(&p, "x").unwrap();
+            fs::File::open(&p).unwrap()
+        })
+        .collect();
+    let cal = h.maps.calibrate().unwrap();
+    for f in &files {
+        let user = h.maps.object_key(f).unwrap().expect("userspace key");
+        let kernel = cal
+            .iter()
+            .find(|r| r.fd == f.as_raw_fd() as u32)
+            .and_then(|r| r.key)
+            .expect("kernel key");
+        assert_eq!(user, kernel, "one derivation in kernel and userspace");
+        let md = f.metadata().unwrap();
+        let rec = cal.iter().find(|r| r.fd == f.as_raw_fd() as u32).unwrap();
+        assert_eq!(
+            rec.ctime_ns,
+            md.ctime() * 1_000_000_000 + md.ctime_nsec(),
+            "kernel ctime equals statx"
+        );
+        assert_eq!(rec.size, md.size());
+    }
+}
+
+// ── Tiers and KC-1 ──────────────────────────────────────────────────────────
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container (with and without lsm=bpf)"]
+fn tier_reported_with_and_without_lsm_bpf() {
+    let report = probe::run_probes();
+    let disable = std::env::var("PRXSD_TEST_DISABLE_FMOD_RET").is_ok_and(|v| v == "1");
+    let d = taint::decide_tier(&report, disable);
+    let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+    let bpf_lsm = lsm.trim().split(',').any(|l| l == "bpf");
+    eprintln!("lsm={} report={report:?} decision={d:?}", lsm.trim());
+    if bpf_lsm {
+        assert_eq!((d.tier, d.refusal), (Tier::Tier1, Some(Refusal::Lsm)));
+    } else if report.fmod_ret && !disable {
+        assert_eq!((d.tier, d.refusal), (Tier::Tier1, Some(Refusal::FmodRet)));
+    } else {
+        assert_eq!(d.tier, Tier::Tier2);
+    }
+    assert!(report.btf && report.trampolines && report.fanotify_perm);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container (without lsm=bpf)"]
+fn kc1_fmod_ret_refuses_without_bpf_lsm() {
+    let _g = SERIAL.lock();
+    let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+    eprintln!("active LSMs: {}", lsm.trim());
+    let dir = tempfile::tempdir_in(base_dir()).unwrap();
+    let file = dir.path().join("kc1");
+    fs::write(&file, "x").unwrap();
+    let mut sleeper = Command::new(which("sleep")).arg("30").spawn().unwrap();
+    let spid = sleeper.id() as libc::pid_t;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut failures = Vec::new();
+
+    for hook in Kc1Hook::ALL {
+        let outcome = match hook {
+            Kc1Hook::FileOpen => probe::kc1_check(hook, ECANCELED, || errno_of(&fs::File::open(&file))),
+            Kc1Hook::PathUnlink => probe::kc1_check(hook, ECANCELED, || errno_of(&fs::remove_file(&file))),
+            Kc1Hook::PtraceAccessCheck => probe::kc1_check(hook, ECANCELED, || {
+                // SAFETY: PTRACE_ATTACH to our own child; detached at once if it succeeds.
+                let rc = unsafe { libc::ptrace(libc::PTRACE_ATTACH, spid, 0, 0) };
+                let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if rc == 0 {
+                    // SAFETY: as above.
+                    unsafe { libc::ptrace(libc::PTRACE_DETACH, spid, 0, 0) };
+                    0
+                } else {
+                    e
+                }
+            }),
+            Kc1Hook::TaskKill => probe::kc1_check(hook, ECANCELED, || {
+                // SAFETY: signal 0 only checks permission.
+                let rc = unsafe { libc::kill(spid, 0) };
+                if rc == 0 {
+                    0
+                } else {
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                }
+            }),
+            Kc1Hook::KernelReadFile => probe::kc1_check(hook, ECANCELED, || {
+                let f = fs::File::open(&file).unwrap();
+                let empty = CString::new("").unwrap();
+                // SAFETY: finit_module on a descriptor of an inert text file; refused before parsing.
+                let rc = unsafe { libc::syscall(libc::SYS_finit_module, f.as_raw_fd(), empty.as_ptr(), 0) };
+                if rc == 0 {
+                    0
+                } else {
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                }
+            }),
+            Kc1Hook::Bpf => probe::kc1_check(hook, ECANCELED, || {
+                // SAFETY: bpf(BPF_MAP_CREATE) through libbpf with no name and no options; the
+                // descriptor is closed at once when the call succeeds.
+                let fd = unsafe {
+                    libbpf_rs::libbpf_sys::bpf_map_create(
+                        libbpf_rs::libbpf_sys::BPF_MAP_TYPE_ARRAY,
+                        std::ptr::null(),
+                        4,
+                        4,
+                        1,
+                        std::ptr::null(),
+                    )
+                };
+                if fd >= 0 {
+                    // SAFETY: the descriptor was just returned and is owned here.
+                    drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                    0
+                } else {
+                    -fd
+                }
+            }),
+            Kc1Hook::LockedDown => probe::kc1_check(hook, ECANCELED, || {
+                i32::from(probe::load_read_kernel_program().is_err())
+            }),
+            Kc1Hook::SocketConnect => {
+                probe::kc1_check(hook, ECANCELED, || errno_of(&std::net::TcpStream::connect(addr)))
+            }
+        };
+        match outcome {
+            Ok(o) => {
+                let refused = match hook {
+                    Kc1Hook::LockedDown => o.refused == 1,
+                    _ => o.refused == ECANCELED,
+                };
+                eprintln!("KC-1 {hook:?}: result {} hits {}", o.refused, o.hits);
+                if !refused || o.hits == 0 {
+                    failures.push(format!("{hook:?}: not refused (result {}, hits {})", o.refused, o.hits));
+                }
+            }
+            Err(e) => failures.push(format!("{hook:?}: program did not load or attach: {e:#}")),
+        }
+        if !file.exists() {
+            fs::write(&file, "x").unwrap();
+        }
+    }
+    // After the checks nothing is refused any more.
+    assert!(probe::load_read_kernel_program().is_ok());
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    assert!(failures.is_empty(), "KC-1 fails on this kernel: {failures:#?}");
+}
+
+// ── Per-tree cgroups (design 1.10, Lead audit decision 1) ───────────────────
+
+/// In a container with a private cgroup namespace the root cgroup holds the
+/// container's processes, which blocks enabling controllers; move them to a
+/// leaf first, as container init scripts do.
+fn prepare_cgroup_root() {
+    let root = Path::new(prx_sd_realtime::cgroup::DEFAULT_CGROUP_ROOT);
+    let procs = fs::read_to_string(root.join("cgroup.procs")).unwrap_or_default();
+    let in_container = Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists();
+    if procs.trim().is_empty() || !in_container {
+        return;
+    }
+    let init = root.join("prxsd-test-init");
+    let _ = fs::create_dir(&init);
+    for pid in procs.split_whitespace() {
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(init.join("cgroup.procs"))
+            .and_then(|mut f| f.write_all(pid.as_bytes()));
+    }
+}
+
+fn real_placer(h: &H) -> TreePlacer {
+    prepare_cgroup_root();
+    let mode = if h.tier1() {
+        PlacementMode::Leaf
+    } else {
+        PlacementMode::Slice
+    };
+    TreePlacer::new(CgroupLayout::system(), mode)
+}
+
+fn wait_cgroup(pid: u32, pred: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let cg = proc_cgroup(pid);
+        if pred(&cg) || Instant::now() > deadline {
+            return cg;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn is_tree_cgroup(cg: &str, tree_id: u64) -> bool {
+    cg.ends_with(&format!("/t{tree_id:016x}")) || cg.ends_with(&format!("/sd-tree-{tree_id:016x}"))
+}
+
+#[test]
+#[ignore = "root only: BPF and cgroupfs; run in the rootful container"]
+fn untrusted_exec_lands_in_untrusted_cgroup() {
+    let mut h = H::new();
+    let svc = TaintService::start(h.maps.clone(), real_placer(&h), None).unwrap();
+    let u = h.copy_exe(&h.sleep.clone(), "cg-untrusted");
+    let pid = h.spawn(Command::new(&u).arg("30"));
+    let e = h.wait_governed(pid);
+    let cg = wait_cgroup(pid, |c| is_tree_cgroup(c, e.tree_id));
+    assert!(is_tree_cgroup(&cg, e.tree_id), "placed in its tree cgroup: {cg}");
+    let ts = h.maps.tree_state(e.tree_id).unwrap().expect("tree state");
+    let id = fs::metadata(Path::new("/sys/fs/cgroup").join(cg.trim_start_matches('/')))
+        .unwrap()
+        .ino();
+    assert_eq!(ts.cgroup_id, id, "tree_state.cgroup_id records the cgroup");
+    drop(svc);
+}
+
+#[test]
+#[ignore = "root only: cgroupfs; run in the rootful container"]
+fn cgroup_placement_inside_leaf_and_fallback() {
+    let _g = SERIAL.lock();
+    prepare_cgroup_root();
+    let layout = CgroupLayout::system();
+    let placer = TreePlacer::new(layout.clone(), PlacementMode::Leaf);
+    let leaf = layout.root().join(format!("prxsd-test-leaf-{}", std::process::id()));
+    fs::create_dir_all(&leaf).unwrap();
+    let mut a = Command::new(which("sleep")).arg("30").spawn().unwrap();
+    fs::write(leaf.join("cgroup.procs"), a.id().to_string()).unwrap();
+    let p = placer.place(0xa1, 0, a.id(), &[]).unwrap();
+    assert!(!p.fell_back);
+    assert_eq!(p.path, leaf.join(format!("sd-tree-{:016x}", 0xa1)));
+    assert!(proc_cgroup(a.id()).ends_with(&format!("sd-tree-{:016x}", 0xa1)));
+
+    // A leaf that refuses children (cgroup.max.descendants = 0): the tree goes to the slice.
+    let leaf2 = layout.root().join(format!("prxsd-test-full-{}", std::process::id()));
+    fs::create_dir_all(&leaf2).unwrap();
+    fs::write(leaf2.join("cgroup.max.descendants"), "0").unwrap();
+    let mut b = Command::new(which("sleep")).arg("30").spawn().unwrap();
+    fs::write(leaf2.join("cgroup.procs"), b.id().to_string()).unwrap();
+    let q = placer.place(0xa2, 0, b.id(), &[]).unwrap();
+    assert!(q.fell_back);
+    assert_eq!(q.path, layout.slice_tree_dir(0, 0xa2));
+    assert!(proc_cgroup(b.id()).ends_with(&format!("t{:016x}", 0xa2)));
+
+    for c in [&mut a, &mut b] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = placer.remove(&p.path);
+    let _ = placer.remove(&q.path);
+    let _ = fs::remove_dir(&leaf);
+    let _ = fs::remove_dir(&leaf2);
+}
+
+#[test]
+#[ignore = "root only: cgroupfs; run in the rootful container"]
+fn tree_cgroup_inherits_user_pids_max() {
+    let _g = SERIAL.lock();
+    prepare_cgroup_root();
+    let layout = CgroupLayout::system();
+    let uid = 4242;
+    let us = layout.user_slice(uid);
+    fs::create_dir_all(&us).unwrap();
+    let parent = us.parent().unwrap().to_path_buf();
+    for level in [layout.root(), parent.as_path()] {
+        let _ = fs::write(level.join("cgroup.subtree_control"), "+pids");
+    }
+    fs::write(us.join("pids.max"), "777").unwrap();
+    let placer = TreePlacer::new(layout.clone(), PlacementMode::Slice);
+    let mut c = Command::new(which("sleep")).arg("30").spawn().unwrap();
+    let p = placer.place(0xb1, uid, c.id(), &[]).unwrap();
+    let got = fs::read_to_string(layout.user_dir(uid).join("pids.max")).unwrap();
+    assert_eq!(got.trim(), "777", "u<uid> copies the user slice's pids.max");
+    let _ = c.kill();
+    let _ = c.wait();
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = placer.remove(&p.path);
+}
+
+#[test]
+#[ignore = "root only: BPF and cgroupfs; run in the rootful container"]
+fn governed_cannot_leave_tree_cgroup() {
+    let h = H::new();
+    let svc = TaintService::start(h.maps.clone(), real_placer(&h), None).unwrap();
+    let root_procs = "/sys/fs/cgroup/cgroup.procs";
+    // Tier 2: an unprivileged governed tree cannot write outside the root-owned slice.
+    // Tier 1: even governed root is refused every cgroup control-file write-open.
+    let uid = if h.tier1() { "0" } else { "65534" };
+    let ucopy = h.untrusted_exe();
+    let mut helper = h.helper(&ucopy, "cgwrite_as", &[uid, root_procs]);
+    let pid: u32 = helper.expect("READY ").parse().unwrap();
+    let e = h.wait_governed(pid);
+    let placed = wait_cgroup(pid, |c| is_tree_cgroup(c, e.tree_id));
+    assert!(is_tree_cgroup(&placed, e.tree_id), "placed first: {placed}");
+    // The tree's own cgroup.procs is refused as well in tier 1 (R2-3).
+    helper.go();
+    let r = helper.expect("CGWRITE ");
+    let errno: i32 = r.split_whitespace().next().unwrap().parse().unwrap();
+    if h.tier1() {
+        assert_eq!(errno, EPERM, "tier 1 refuses the write-open");
+    } else {
+        assert!(errno == EACCES || errno == EPERM, "tier 2: no permission ({errno})");
+    }
+    assert_eq!(proc_cgroup(pid), placed, "still in the tree cgroup");
+    drop(svc);
+}
+
+#[test]
+#[ignore = "root only: BPF and cgroupfs; run in the rootful container (tier 1)"]
+fn clone_into_cgroup_refused_for_governed_t1() {
+    let h = H::new();
+    if !h.tier1() {
+        eprintln!("skipped: tier 1 only (this kernel runs {:?})", h.decision.tier);
+        return;
+    }
+    let ucopy = h.untrusted_exe();
+    let helper = h.helper(&ucopy, "clone_into_cgroup", &["/sys/fs/cgroup"]);
+    let r: i32 = helper.expect("CLONE3 ").parse().unwrap();
+    assert_eq!(r, EPERM, "task_alloc refuses CLONE_INTO_CGROUP for a governed process");
+    // The same call from a trusted, ungoverned helper is not refused by B0.
+    let trusted = h.helper(&h.exe(), "clone_into_cgroup", &["/sys/fs/cgroup"]);
+    let r: i32 = trusted.expect("CLONE3 ").parse().unwrap();
+    assert_ne!(r, EPERM);
+}
+
+#[test]
+#[ignore = "root only: BPF and cgroupfs; run in the rootful container"]
+fn pending_never_binding_tree_placed_after_one_second() {
+    // S3-1: a process governed only through PT_INTERP_PENDING is placed 1 s
+    // after it becomes pending if the operand never binds. B0-L2E sets the
+    // flag from the interpreter grammar; here the service sets it.
+    let mut h = H::new();
+    let svc = TaintService::start(h.maps.clone(), real_placer(&h), None).unwrap();
+    let sleep = h.sleep.clone();
+    let pid = h.spawn(Command::new(&sleep).arg("30"));
+    h.assert_not_governed(pid);
+    let before = proc_cgroup(pid);
+    let set = h.maps.or_flags_pid(pid, PT_INTERP_PENDING).unwrap();
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(proc_cgroup(pid), before, "not placed while the delay runs");
+    let cg = wait_cgroup(pid, |c| is_tree_cgroup(c, set.tree_id));
+    assert!(is_tree_cgroup(&cg, set.tree_id), "placed after the delay: {cg}");
+    assert!(
+        start.elapsed() < Duration::from_millis(2600),
+        "within the delay plus one sweep"
+    );
+    drop(svc);
+}

@@ -22,6 +22,8 @@
 //! current platform.
 
 pub mod adblock_filter;
+#[cfg(unix)]
+pub mod cgroup;
 pub mod dns_filter;
 pub mod dns_proxy;
 pub mod event;
@@ -34,6 +36,7 @@ pub mod notify_fallback;
 pub mod protected_dirs;
 pub mod ransomware;
 pub mod registry_monitor;
+pub mod taint;
 pub mod url_scanner;
 
 #[cfg(target_os = "linux")]

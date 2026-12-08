@@ -8,6 +8,7 @@
 //! across mount namespaces and uses `parking_lot::RwLock` per project rules.
 
 use super::events::{EventDetail, RuntimeEvent};
+use crate::taint::{self, EventKind, TaintEvent, TrustRec};
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -244,6 +245,204 @@ impl ProcessCache {
 impl Default for ProcessCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ── B0 trees: placement bookkeeping (design 1.4, 1.10) ──────────────────────
+
+/// How long a tree governed only through `PT_INTERP_PENDING` waits for its
+/// cgroup after exec (design 1.4, S3-1).
+pub const PENDING_PLACEMENT_DELAY: Duration = Duration::from_secs(1);
+
+/// How soon a failed placement is retried.
+pub const PLACEMENT_RETRY: Duration = Duration::from_millis(250);
+
+/// What the service must do for a tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeAction {
+    /// Move every member of the tree into its cgroup.
+    Place {
+        /// The tree.
+        tree_id: u64,
+        /// Uid of the tree root at creation.
+        uid: u32,
+        /// The root process.
+        root_tgid: u32,
+    },
+    /// The tree ended: remove its cgroup (if placed) and its `tree_state`.
+    Remove {
+        /// The tree.
+        tree_id: u64,
+        /// Its cgroup, when it was placed.
+        cgroup: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct TreeEntry {
+    uid: u32,
+    root_tgid: u32,
+    cgroup: Option<std::path::PathBuf>,
+    /// Placement due at this instant (pending trees, retries).
+    due: Option<Instant>,
+}
+
+/// The service's view of the B0 trees, driven by the critical ring and by
+/// the periodic task-iterator sweep. Pure: callers pass the clock, so the
+/// pending-placement rule is unit-tested.
+#[derive(Debug, Default)]
+pub struct TreeTable {
+    trees: HashMap<u64, TreeEntry>,
+}
+
+impl TreeTable {
+    /// An empty table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of live trees.
+    pub fn len(&self) -> usize {
+        self.trees.len()
+    }
+
+    /// Whether no tree is live.
+    pub fn is_empty(&self) -> bool {
+        self.trees.is_empty()
+    }
+
+    /// The cgroup a tree was placed in.
+    pub fn cgroup(&self, tree_id: u64) -> Option<&std::path::Path> {
+        self.trees.get(&tree_id).and_then(|t| t.cgroup.as_deref())
+    }
+
+    /// Handles one critical-ring event received at `now`, `age` after the
+    /// kernel emitted it.
+    pub fn on_event(&mut self, ev: &TaintEvent, now: Instant, age: Duration) -> Option<TreeAction> {
+        match ev.kind {
+            EventKind::TreeNew => {
+                let due = taint::pending_only(ev.flags).then(|| now + PENDING_PLACEMENT_DELAY.saturating_sub(age));
+                self.trees.entry(ev.tree_id).or_insert(TreeEntry {
+                    uid: ev.uid,
+                    root_tgid: ev.tgid,
+                    cgroup: None,
+                    due,
+                });
+                due.is_none().then_some(TreeAction::Place {
+                    tree_id: ev.tree_id,
+                    uid: ev.uid,
+                    root_tgid: ev.tgid,
+                })
+            }
+            EventKind::PlaceNow => {
+                let entry = self.trees.entry(ev.tree_id).or_insert(TreeEntry {
+                    uid: ev.uid,
+                    root_tgid: ev.tgid,
+                    cgroup: None,
+                    due: None,
+                });
+                entry.due = None;
+                Some(TreeAction::Place {
+                    tree_id: ev.tree_id,
+                    uid: entry.uid,
+                    root_tgid: entry.root_tgid,
+                })
+            }
+            EventKind::TreeReleased | EventKind::TreeEnd => {
+                self.trees.remove(&ev.tree_id).map(|t| TreeAction::Remove {
+                    tree_id: ev.tree_id,
+                    cgroup: t.cgroup,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Placements that are due at `now` (pending trees after 1 s, retries).
+    pub fn due(&mut self, now: Instant) -> Vec<TreeAction> {
+        let mut out = Vec::new();
+        for (&tree_id, t) in &mut self.trees {
+            if t.due.is_some_and(|d| d <= now) {
+                t.due = None;
+                out.push(TreeAction::Place {
+                    tree_id,
+                    uid: t.uid,
+                    root_tgid: t.root_tgid,
+                });
+            }
+        }
+        out
+    }
+
+    /// The earliest due placement.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.trees.values().filter_map(|t| t.due).min()
+    }
+
+    /// Records a successful placement.
+    pub fn placed(&mut self, tree_id: u64, cgroup: std::path::PathBuf) {
+        if let Some(t) = self.trees.get_mut(&tree_id) {
+            t.cgroup = Some(cgroup);
+            t.due = None;
+        }
+    }
+
+    /// Records a failed placement; it is retried after [`PLACEMENT_RETRY`].
+    pub fn placement_failed(&mut self, tree_id: u64, now: Instant) {
+        if let Some(t) = self.trees.get_mut(&tree_id) {
+            t.due = Some(now + PLACEMENT_RETRY);
+        }
+    }
+
+    /// Reconciles with a task-iterator sweep: trees whose `TreeNew` event was
+    /// lost (critical ring full) are adopted and placed (pending-only ones
+    /// after the delay); placed trees with members outside their cgroup are
+    /// placed again (members forked before placement). `cgroup_ids` maps a
+    /// tree to the cgroup id it was placed in.
+    pub fn sweep(&mut self, recs: &[TrustRec], cgroup_ids: &HashMap<u64, u64>, now: Instant) -> Vec<TreeAction> {
+        let mut out = Vec::new();
+        for r in recs {
+            if r.tree_id == 0 || !taint::governed(r.flags) {
+                continue;
+            }
+            match self.trees.get_mut(&r.tree_id) {
+                None => {
+                    let due = taint::pending_only(r.flags).then(|| now + PENDING_PLACEMENT_DELAY);
+                    self.trees.insert(
+                        r.tree_id,
+                        TreeEntry {
+                            uid: r.uid,
+                            root_tgid: r.tgid,
+                            cgroup: None,
+                            due,
+                        },
+                    );
+                    if due.is_none() {
+                        out.push(TreeAction::Place {
+                            tree_id: r.tree_id,
+                            uid: r.uid,
+                            root_tgid: r.tgid,
+                        });
+                    }
+                }
+                Some(t) if t.cgroup.is_some() && t.due.is_none() => {
+                    let expected = cgroup_ids.get(&r.tree_id).copied();
+                    if expected.is_some_and(|id| id != r.cgroup_id)
+                        && !out
+                            .iter()
+                            .any(|a| matches!(a, TreeAction::Place { tree_id, .. } if *tree_id == r.tree_id))
+                    {
+                        out.push(TreeAction::Place {
+                            tree_id: r.tree_id,
+                            uid: t.uid,
+                            root_tgid: t.root_tgid,
+                        });
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        out
     }
 }
 
@@ -531,5 +730,177 @@ mod tests {
         let key = ProcessKey { pid: 100, mnt_ns: 1 };
         let s = cache.get(&key).unwrap();
         assert_eq!(s.comm, "curl");
+    }
+
+    // ── TreeTable (B0-L2, design 1.4 and 1.10) ──────────────────────────────
+
+    fn tree_event(kind: EventKind, tree_id: u64, tgid: u32, flags: u32) -> TaintEvent {
+        TaintEvent {
+            ts_ns: 0,
+            tree_id,
+            kind,
+            tgid,
+            tid: tgid,
+            uid: 1000,
+            flags,
+            aux: 0,
+            obj: taint::ObjKey::default(),
+        }
+    }
+
+    #[test]
+    fn tree_new_is_placed_at_once() {
+        let mut t = TreeTable::new();
+        let now = Instant::now();
+        let a = t.on_event(
+            &tree_event(EventKind::TreeNew, 7, 42, taint::PT_UNTRUSTED),
+            now,
+            Duration::ZERO,
+        );
+        assert_eq!(
+            a,
+            Some(TreeAction::Place {
+                tree_id: 7,
+                uid: 1000,
+                root_tgid: 42
+            })
+        );
+        t.placed(7, std::path::PathBuf::from("/cg/t7"));
+        assert_eq!(t.cgroup(7), Some(std::path::Path::new("/cg/t7")));
+        let end = t.on_event(&tree_event(EventKind::TreeEnd, 7, 42, 0), now, Duration::ZERO);
+        assert_eq!(
+            end,
+            Some(TreeAction::Remove {
+                tree_id: 7,
+                cgroup: Some(std::path::PathBuf::from("/cg/t7"))
+            })
+        );
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn pending_never_binding_tree_placed_after_one_second() {
+        let mut t = TreeTable::new();
+        let now = Instant::now();
+        let ev = tree_event(EventKind::TreeNew, 9, 50, taint::PT_INTERP_PENDING);
+        assert_eq!(
+            t.on_event(&ev, now, Duration::from_millis(100)),
+            None,
+            "a pending-only tree waits"
+        );
+        assert!(t.due(now + Duration::from_millis(800)).is_empty());
+        let due = t.due(now + Duration::from_millis(900));
+        assert_eq!(
+            due,
+            vec![TreeAction::Place {
+                tree_id: 9,
+                uid: 1000,
+                root_tgid: 50
+            }]
+        );
+        assert!(t.due(now + Duration::from_secs(5)).is_empty(), "placed once");
+    }
+
+    #[test]
+    fn pending_tree_placed_at_once_on_another_flag_or_released() {
+        let mut t = TreeTable::new();
+        let now = Instant::now();
+        t.on_event(
+            &tree_event(EventKind::TreeNew, 1, 10, taint::PT_INTERP_PENDING),
+            now,
+            Duration::ZERO,
+        );
+        let a = t.on_event(
+            &tree_event(EventKind::PlaceNow, 1, 10, taint::PT_INTERP_PENDING | taint::PT_INTERP),
+            now,
+            Duration::ZERO,
+        );
+        assert_eq!(
+            a,
+            Some(TreeAction::Place {
+                tree_id: 1,
+                uid: 1000,
+                root_tgid: 10
+            })
+        );
+        assert!(t.due(now + Duration::from_secs(2)).is_empty());
+
+        t.on_event(
+            &tree_event(EventKind::TreeNew, 2, 11, taint::PT_INTERP_PENDING),
+            now,
+            Duration::ZERO,
+        );
+        let r = t.on_event(&tree_event(EventKind::TreeReleased, 2, 11, 0), now, Duration::ZERO);
+        assert_eq!(
+            r,
+            Some(TreeAction::Remove {
+                tree_id: 2,
+                cgroup: None
+            })
+        );
+        assert!(
+            t.due(now + Duration::from_secs(2)).is_empty(),
+            "a released tree is never placed"
+        );
+    }
+
+    #[test]
+    fn failed_placement_is_retried() {
+        let mut t = TreeTable::new();
+        let now = Instant::now();
+        t.on_event(
+            &tree_event(EventKind::TreeNew, 3, 12, taint::PT_UNTRUSTED),
+            now,
+            Duration::ZERO,
+        );
+        t.placement_failed(3, now);
+        assert_eq!(t.next_due(), Some(now + PLACEMENT_RETRY));
+        assert_eq!(t.due(now + PLACEMENT_RETRY).len(), 1);
+    }
+
+    #[test]
+    fn sweep_adopts_lost_trees_and_moves_strays() {
+        let mut t = TreeTable::new();
+        let now = Instant::now();
+        let rec = |tgid, tree_id, flags, cgroup_id| TrustRec {
+            tgid,
+            flags,
+            tree_id,
+            start_boottime: 0,
+            cgroup_id,
+            uid: 1000,
+            root_ident_slot: 0,
+        };
+        let recs = [
+            rec(20, 5, taint::PT_UNTRUSTED, 1),
+            rec(21, 6, taint::PT_INTERP_PENDING, 1),
+            rec(22, 0, taint::PT_NETDATA, 1),
+        ];
+        let a = t.sweep(&recs, &HashMap::new(), now);
+        assert_eq!(
+            a,
+            vec![TreeAction::Place {
+                tree_id: 5,
+                uid: 1000,
+                root_tgid: 20
+            }]
+        );
+        assert_eq!(
+            t.len(),
+            2,
+            "the pending tree is adopted with a delay; a non-governed entry is ignored"
+        );
+
+        t.placed(5, std::path::PathBuf::from("/cg/t5"));
+        let ids: HashMap<u64, u64> = [(5u64, 77u64)].into_iter().collect();
+        let stray = [rec(20, 5, taint::PT_UNTRUSTED, 77), rec(23, 5, taint::PT_UNTRUSTED, 1)];
+        assert_eq!(
+            t.sweep(&stray, &ids, now),
+            vec![TreeAction::Place {
+                tree_id: 5,
+                uid: 1000,
+                root_tgid: 20
+            }]
+        );
     }
 }
