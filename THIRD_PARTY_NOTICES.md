@@ -33,7 +33,10 @@ headers and carry a `NOTICE` and `LICENSE` beside them.
   `crates/models/src/pickle/vm/VENDORED.md` lists the upstream file of each,
   the commit and the local changes), `crates/models/catalogue/pickle-deny.toml`
   and `crates/models/catalogue/pickle-allow.toml` (the deny and allow lists,
-  ported from `policy.rs` and the Python detectors).
+  ported from `policy.rs` and the Python detectors). The operation lists of
+  `detectors/jit_script.py` (dangerous `torch.ops` entries, dynamic compilation)
+  are ported as data in `crates/models/src/repo/pycode.rs`, and the extension
+  and content checks as ideas in `crates/models/src/repo/weights.rs`.
 
 ```text
 MIT License
@@ -91,7 +94,8 @@ SOFTWARE.
 - Licence: MIT
 - Copyright: Copyright (c) 2026 Actual Intelligence LLC
 - Taken: checks reimplemented (credit). No code.
-- Files: none.
+- Files: `crates/models/src/repo/mod.rs` (remote-code notice) and
+  `crates/models/src/repo/weights.rs` (folder inventory).
 
 ## Credits without code
 
