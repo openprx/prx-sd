@@ -3,7 +3,8 @@
 //! Verifies that custom YARA rules loaded from disk are evaluated during
 //! `scan_file` and `scan_bytes`, correctly flagging matching content as
 //! Malicious while leaving non-matching content Clean.
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

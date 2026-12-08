@@ -54,7 +54,7 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
 /// Create a `ScanConfig` for the daemon, rooted in the data directory
 /// `trust` judged, with the YARA level overrides of `config.json`, which is
 /// read only when the data directory is trusted (P008 batch 2 design 5.5).
-fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
+pub(super) fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
     let mut config = super::data_dir_config(trust);
     let doc = super::read_config_json(trust);
     super::apply_yara_levels(&mut config, doc.as_ref());
@@ -64,11 +64,39 @@ fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
     config
 }
 
-/// The start-up line of a daemon whose data directory is not trusted
-/// (design 5.5, audit N5): what is off and what stays on.
-const UNTRUSTED_DAEMON_LINE: &str = "data directory not trusted for this user: the daemon runs without automatic \
-     actions (no auto-quarantine or remediation from scan results; scan results are report-only); eBPF policy \
-     actions are unchanged because they are driven by root's --ebpf-policy file, not by the data directory";
+/// Line D1 of design 16.7: the start-up line of a daemon whose data
+/// directory is not trusted (design 5.5 and 16.5).
+const UNTRUSTED_DAEMON_LINE: &str = "data directory not trusted for this user: the daemon uses only the built-in \
+     rules and hashes, reads no config.json and takes no automatic action";
+
+/// The `WARN` line of the daemon about the hash database of an engine it
+/// built (`at_start`) or reloaded (design 16.5): D1 at start for an
+/// untrusted data directory, D2 at every build or reload whose entry check
+/// failed; `None` otherwise.
+fn daemon_hash_db_line(
+    state: prx_sd_core::HashDbState,
+    detail: Option<prx_sd_core::SignatureDbDetail>,
+    at_start: bool,
+) -> Option<String> {
+    use prx_sd_core::{HashDbOffReason, HashDbState};
+    match state {
+        HashDbState::NotUsed {
+            reason: HashDbOffReason::DataDirUntrusted,
+        } => at_start.then(|| UNTRUSTED_DAEMON_LINE.to_string()),
+        HashDbState::NotUsed { .. } => Some(format!(
+            "signature database not opened: {}; using the built-in hashes",
+            detail.map_or_else(|| "signatures/".to_string(), prx_sd_core::describe_detail)
+        )),
+        _ => None,
+    }
+}
+
+/// Log [`daemon_hash_db_line`] of `engine` as a warning.
+fn warn_hash_db(engine: &ScanEngine, at_start: bool) {
+    if let Some(line) = daemon_hash_db_line(engine.hash_db_state(), engine.hash_db_detail(), at_start) {
+        tracing::warn!("{line}");
+    }
+}
 
 /// Auto-quarantine step of the daemon and of the fanotify monitor.
 ///
@@ -444,9 +472,7 @@ pub async fn run(
     let config = build_config(&trust);
     let mut engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
-    if engine.report_only() {
-        tracing::warn!("{UNTRUSTED_DAEMON_LINE}");
-    }
+    warn_hash_db(&engine, true);
 
     println!("{} Scan engine initialized", ">>>".green().bold());
 
@@ -716,6 +742,7 @@ pub async fn run(
                     if let Err(e) = engine.reload_signatures() {
                         tracing::error!(error = %e, "failed to reload signatures");
                     } else {
+                        warn_hash_db(&engine, false);
                         super::write_yara_summary(&engine);
                     }
                 } else {
@@ -813,12 +840,16 @@ async fn start_ebpf_sidecar(policy_path: Option<&Path>, trust: &Arc<DataDirTrust
     Ok(EbpfHandle { pipeline })
 }
 
-/// Create a shared [`ActionExecutor`] for use in eBPF pipeline policy mode.
+/// Create a shared [`ActionExecutor`] for `sd monitor` in eBPF pipeline
+/// policy mode. Its engine is the monitor's scan engine, so the notes T1 to
+/// T3 about its hash database are printed here, once (design 16.5, audit
+/// F-3); the daemon builds its executor itself and logs D1 and D2 instead.
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub fn create_sd_executor(
     trust: &Arc<DataDirTrust>,
 ) -> Result<std::sync::Arc<dyn prx_sd_realtime::ebpf::ActionExecutor>> {
     let executor = SdActionExecutor::new(trust)?;
+    super::print_hash_db_notes(&executor.scan_engine);
     Ok(std::sync::Arc::new(executor))
 }
 
@@ -906,6 +937,36 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use prx_sd_core::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
+
+    #[test]
+    fn daemon_lines_d1_at_start_and_d2_at_every_failed_check() {
+        // Design 16.5 and 16.7.
+        use prx_sd_core::{HashDbOffReason, HashDbState, SignatureDbProblem};
+        let untrusted = HashDbState::NotUsed {
+            reason: HashDbOffReason::DataDirUntrusted,
+        };
+        assert_eq!(
+            daemon_hash_db_line(untrusted, None, true).as_deref(),
+            Some(
+                "data directory not trusted for this user: the daemon uses only the built-in rules and hashes, reads \
+                 no config.json and takes no automatic action"
+            )
+        );
+        assert_eq!(daemon_hash_db_line(untrusted, None, false), None, "D1 once, at start");
+        let db = HashDbState::NotUsed {
+            reason: HashDbOffReason::DatabaseUntrusted,
+        };
+        let detail = Some(("data.mdb", SignatureDbProblem::ForeignOwner { owner: 501 }));
+        for at_start in [true, false] {
+            assert_eq!(
+                daemon_hash_db_line(db, detail, at_start).as_deref(),
+                Some(
+                    "signature database not opened: signatures/data.mdb belongs to uid 501; using the built-in hashes"
+                )
+            );
+        }
+        assert_eq!(daemon_hash_db_line(HashDbState::Used, None, true), None);
+    }
 
     /// The PID file lies in the directory the trust decision judged, not
     /// below the given path, and there is none for an untrusted data

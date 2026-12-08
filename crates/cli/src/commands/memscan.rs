@@ -26,6 +26,7 @@ pub fn run(pid: Option<u32>, json: bool, data_dir: &Path) -> Result<()> {
     let config = build_config(&super::decide_data_dir(data_dir));
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
+    super::print_hash_db_notes(&engine);
 
     let start = Instant::now();
 
@@ -62,7 +63,8 @@ pub fn run(pid: Option<u32>, json: bool, data_dir: &Path) -> Result<()> {
         println!("{out}");
     } else {
         print_results(&results);
-        print_summary(&results, skipped_own_process, elapsed);
+        let hash_db = crate::output::hash_db_line(engine.hash_db_state(), engine.hash_db_detail());
+        print_summary(&results, skipped_own_process, elapsed, hash_db.as_deref());
     }
 
     // Exit with non-zero status if any threats were found.
@@ -107,8 +109,9 @@ fn print_results(results: &[MemScanResult]) {
     }
 }
 
-/// Print a summary of the memory scan.
-fn print_summary(results: &[MemScanResult], skipped_own_process: usize, elapsed_ms: u64) {
+/// Print a summary of the memory scan; `hash_db` is line S1 or S2 of design
+/// 16.7 when the signature database was not used.
+fn print_summary(results: &[MemScanResult], skipped_own_process: usize, elapsed_ms: u64, hash_db: Option<&str>) {
     let total = results.len();
     let clean = results.iter().filter(|r| r.threat_level == ThreatLevel::Clean).count();
     let malicious = results
@@ -140,6 +143,9 @@ fn print_summary(results: &[MemScanResult], skipped_own_process: usize, elapsed_
     }
     if skipped_own_process > 0 {
         println!("  Skipped (own process): {skipped_own_process}");
+    }
+    if let Some(line) = hash_db {
+        println!("  {line}");
     }
     println!("  Time elapsed:      {elapsed_ms} ms");
 }

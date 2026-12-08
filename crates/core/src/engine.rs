@@ -7,11 +7,12 @@ use tracing::info;
 use prx_sd_heuristic::HeuristicEngine;
 use prx_sd_signatures::embedded::{EMBEDDED_RULE_FILES, EmbeddedRuleFile};
 use prx_sd_signatures::summary::{self, PRODUCT_VERSION, YaraSummary};
-use prx_sd_signatures::{SignatureDatabase, YaraEngine, YaraRoots};
+use prx_sd_signatures::{HashSignatures, YaraEngine, YaraRoots};
 
 use crate::config::ScanConfig;
 use crate::datadir::DataDirTrust;
 use crate::exclusions::{ExclusionState, Exclusions};
+use crate::sigdb::{HashDbState, SignatureDbDetail, SignatureDbOpen};
 use crate::virustotal::VtClient;
 use crate::yara_levels::LevelPolicy;
 
@@ -21,8 +22,10 @@ use crate::yara_levels::LevelPolicy;
 /// share across threads.
 #[derive(Clone)]
 pub struct ScanEngine {
-    /// Hash-based signature database (SHA-256 / MD5 lookups).
-    pub signatures: Arc<SignatureDatabase>,
+    /// Hash signatures (SHA-256 / MD5 lookups): the signature database of
+    /// the data directory when [`open_signature_db`](crate::open_signature_db)
+    /// opened it, otherwise the built-in SHA-256 list (design 16.4).
+    pub signatures: Arc<HashSignatures>,
     /// Compiled YARA rule-set.
     pub yara: Arc<YaraEngine>,
     /// Heuristic / scoring engine.
@@ -46,6 +49,38 @@ pub struct ScanEngine {
     /// since the Unix epoch: a rule file changed later is skipped only when
     /// it compiles on its own (design 4.3 R1 (b)).
     pub(crate) yara_built_at_ns: i64,
+    /// Whether [`Self::signatures`] is the data directory's database
+    /// (design 16.5).
+    hash_db: HashDbState,
+    /// The entry of `signatures/` that failed the entry check, and why.
+    hash_db_detail: Option<SignatureDbDetail>,
+}
+
+/// The hash signatures of an engine with the trust decision `trust` (or,
+/// without a data directory, of `config.signatures_dir`), through the gate
+/// of design 16.4: the database when it may be opened, otherwise the
+/// built-in list, with the state and the failed entry.
+fn load_hashes(
+    config: &ScanConfig,
+    trust: Option<&DataDirTrust>,
+) -> Result<(HashSignatures, HashDbState, Option<SignatureDbDetail>)> {
+    let opened = match trust {
+        Some(trust) => crate::sigdb::open_signature_db(trust)?,
+        None => crate::sigdb::open_signature_db_without_data_dir(&config.signatures_dir)?,
+    };
+    let state = opened.state();
+    Ok(match opened {
+        SignatureDbOpen::Opened(db) => (HashSignatures::from_database(db), state, None),
+        SignatureDbOpen::NotUsed { reason, detail, .. } => {
+            // The front ends say it (notes T1 to T3, daemon lines D1 and D2).
+            tracing::debug!(
+                ?reason,
+                ?detail,
+                "signature database not opened; using the built-in hashes"
+            );
+            (HashSignatures::built_in(), state, detail)
+        }
+    })
 }
 
 /// Now, in nanoseconds since the Unix epoch (0 before the epoch).
@@ -162,8 +197,8 @@ impl ScanEngine {
             "initialising scan engine"
         );
 
-        let signatures =
-            SignatureDatabase::open(&config.signatures_dir).context("failed to open signature database")?;
+        let (signatures, hash_db, hash_db_detail) =
+            load_hashes(&config, data_dir_trust.as_deref()).context("failed to open signature database")?;
 
         let yara_built_at_ns = now_ns();
         let (yara, yara_fingerprint) =
@@ -173,7 +208,7 @@ impl ScanEngine {
         let heuristic = HeuristicEngine::new();
 
         let sig_arc = Arc::new(signatures);
-        let vt_client = VtClient::new(&config.vt_api_key, Arc::clone(&sig_arc)).map(Arc::new);
+        let vt_client = VtClient::new(&config.vt_api_key, &sig_arc).map(Arc::new);
 
         if vt_client.is_some() {
             info!("VirusTotal cloud lookup enabled");
@@ -192,7 +227,31 @@ impl ScanEngine {
             yara_fingerprint,
             exclusions,
             yara_built_at_ns,
+            hash_db,
+            hash_db_detail,
         })
+    }
+
+    /// Whether this engine looks up the signature database of its data
+    /// directory, or only the built-in hashes and why (design 16.5).
+    pub const fn hash_db_state(&self) -> HashDbState {
+        self.hash_db
+    }
+
+    /// The signature database this engine looks hashes up in, when it opened
+    /// the data directory's database ([`Self::hash_db_state`] is `Used`);
+    /// `None` for the built-in list. A status read takes its statistics from
+    /// this handle instead of opening the database again (P002 batch 1e
+    /// design 6, contract A6).
+    pub fn signature_db(&self) -> Option<&prx_sd_signatures::SignatureDatabase> {
+        self.signatures.as_database()
+    }
+
+    /// With [`HashDbOffReason::DatabaseUntrusted`](crate::HashDbOffReason),
+    /// the entry of `signatures/` that failed the entry check and its
+    /// problem; `None` otherwise.
+    pub const fn hash_db_detail(&self) -> Option<SignatureDbDetail> {
+        self.hash_db_detail
     }
 
     /// Whether the default exclusions apply now (design 4.9): the identity
@@ -230,23 +289,27 @@ impl ScanEngine {
     /// Hot-reload signatures and YARA rules from disk without restarting.
     ///
     /// The trust decision of the build stands, and the locations are the
-    /// ones it fixed: a reload reads the same directory again.
+    /// ones it fixed: a reload reads the same directory again, through the
+    /// same gate (design 16.4): an untrusted directory's database is never
+    /// opened, and the entry check runs again.
     ///
     /// This acquires new `Arc` instances so in-flight scans continue using the
     /// previous data until they finish.
     pub fn reload_signatures(&mut self) -> Result<()> {
         info!("reloading signatures and YARA rules");
 
-        let signatures =
-            SignatureDatabase::open(&self.config.signatures_dir).context("failed to reload signature database")?;
+        let (signatures, hash_db, hash_db_detail) =
+            load_hashes(&self.config, self.data_dir_trust.as_deref()).context("failed to reload signature database")?;
 
         let yara_built_at_ns = now_ns();
         let (yara, yara_fingerprint) =
             load_yara(&self.config, self.data_dir_trust.as_deref()).context("failed to reload YARA engine")?;
 
         let sig_arc = Arc::new(signatures);
-        self.vt_client = VtClient::new(&self.config.vt_api_key, Arc::clone(&sig_arc)).map(Arc::new);
+        self.vt_client = VtClient::new(&self.config.vt_api_key, &sig_arc).map(Arc::new);
         self.signatures = sig_arc;
+        self.hash_db = hash_db;
+        self.hash_db_detail = hash_db_detail;
         self.yara = Arc::new(yara);
         self.yara_fingerprint = yara_fingerprint;
         self.yara_built_at_ns = yara_built_at_ns;
@@ -262,9 +325,12 @@ impl ScanEngine {
 }
 
 #[cfg(test)]
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#[allow(clippy::disallowed_methods)]
 #[allow(clippy::indexing_slicing, clippy::expect_used)]
 mod tests {
     use super::*;
+    use prx_sd_signatures::SignatureDatabase;
 
     /// Helper to create a valid config backed by temp directories.
     fn temp_config() -> (tempfile::TempDir, ScanConfig) {
@@ -353,11 +419,18 @@ mod tests {
         assert!(result.permits_automatic_action());
         assert_eq!(engine.yara.rule_count(), EMBEDDED_RULE_FILES.len() + 1);
 
-        // Writable by others: still reported Malicious from the same hash
-        // database, but report-only, and only the built-in rules compiled.
+        // Writable by others: still reported Malicious, from the built-in
+        // rules and hashes (its own hash database is never opened, design
+        // 16.3), but report-only, and only the built-in rules compiled.
         let untrusted = data_dir_with_mode(0o777);
         let engine = ScanEngine::new(ScanConfig::default().with_product_data_dir(untrusted.path())).expect("engine");
         assert!(engine.report_only());
+        assert_eq!(
+            engine.hash_db_state(),
+            HashDbState::NotUsed {
+                reason: crate::sigdb::HashDbOffReason::DataDirUntrusted
+            }
+        );
         assert_eq!(engine.yara.rule_count(), EMBEDDED_RULE_FILES.len());
         assert!(engine.yara.load_report().untrusted_data_dir);
         let result = engine.scan_bytes(EICAR, "eicar");
@@ -467,9 +540,13 @@ mod tests {
         point(&link, trusted.path());
         let engine = ScanEngine::new(ScanConfig::default().with_data_dir_trust(trust)).expect("engine");
         assert!(engine.report_only());
+        // The judged (untrusted) directory's database, which lists the
+        // planted hash, is not opened at all (design 16.3), and the trusted
+        // one the link now names is not read either.
         let result = engine.scan_bytes(PLANTED, "planted");
-        assert_eq!(result.threat_level, crate::result::ThreatLevel::Malicious, "{result:?}");
+        assert_eq!(result.threat_level, crate::result::ThreatLevel::Clean, "{result:?}");
         assert!(result.report_only && !result.permits_automatic_action());
+        assert!(engine.signatures.as_database().is_none());
     }
 
     #[test]

@@ -258,13 +258,24 @@ fn open_existing(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
     if probe(dir, op)?.is_none() || probe(&key, op)?.is_none() || probe(&meta, op)?.is_none() {
         return Ok(None);
     }
-    // `Quarantine::new` opens the key without following a link and without
-    // blocking (a FIFO planted at `.key` cannot hang this call) and keeps the
-    // I/O error in its chain, so a permission problem maps to
-    // `PermissionDenied`.
-    Quarantine::new(dir.to_path_buf())
-        .map(Some)
-        .map_err(|e| SdkError::engine("failed to open quarantine vault", &e, op, Some(dir)))
+    open_vault_no_create(dir)
+}
+
+/// `Quarantine::open_existing` (P002 batch 1e design 15.6, 1e-2b-1 audit
+/// open question 11): the vault, `meta/` and the key are opened as
+/// `Quarantine::new` opens them (the key without following a link and
+/// without blocking), but nothing is created even when an entry vanished
+/// since the probes. The I/O error stays in the chain, so a permission
+/// problem maps to `PermissionDenied`.
+fn open_vault_no_create(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
+    Quarantine::open_existing(dir).map_err(|e| {
+        SdkError::engine(
+            "failed to open quarantine vault",
+            &e,
+            Operation::ReadQuarantine,
+            Some(dir),
+        )
+    })
 }
 
 /// The bounds of a listing of the vault of `data_dir` (contract A32): one
@@ -718,19 +729,100 @@ pub fn stats_if_exists(dir: &Path, limits: ListLimits) -> Result<Option<Quaranti
     match open_existing(dir)? {
         None if probe(dir, Operation::ReadQuarantine)?.is_none() => Ok(None),
         None => Ok(Some(QuarantineStats::default())),
-        Some(vault) => {
-            let read = |e: anyhow::Error| {
-                SdkError::engine("failed to list quarantine", &e, Operation::ReadQuarantine, Some(dir))
+        Some(vault) => stats_of(&vault, dir, limits).map(Some),
+    }
+}
+
+/// Stats of an opened vault, read within `limits`.
+fn stats_of(vault: &Quarantine, dir: &Path, limits: ListLimits) -> Result<QuarantineStats, SdkError> {
+    let read =
+        |e: anyhow::Error| SdkError::engine("failed to list quarantine", &e, Operation::ReadQuarantine, Some(dir));
+    let (stats, listing) = vault.stats_limited(limits).map_err(read)?;
+    Ok(QuarantineStats {
+        count: u64::try_from(stats.count).unwrap_or(u64::MAX),
+        total_size: stats.total_size,
+        orphaned_files: stats.orphaned_files,
+        truncated: listing.truncated,
+        skipped: listing.skipped,
+    })
+}
+
+/// What a read-only look at the vault found, for the status calls
+/// (contract A10, P002 batch 1e design 6).
+pub(crate) struct VaultProbe {
+    /// The stats (`None` without a vault), or why they could not be read.
+    pub(crate) stats: Result<Option<QuarantineStats>, SdkError>,
+    /// The vault exists, but opening it failed
+    /// ([`crate::HealthWarning::QuarantineUnavailable`]).
+    pub(crate) unavailable: bool,
+    /// The vault was opened by root and is not trusted
+    /// ([`crate::HealthWarning::QuarantineVaultUntrusted`]).
+    pub(crate) untrusted: bool,
+}
+
+/// Whether a vault counts as untrusted for the effective uid `euid`: only
+/// root is at risk from a vault another user can change (design 2.7).
+pub(crate) const fn vault_untrusted_for(euid: u32, trusted: bool) -> bool {
+    euid == 0 && !trusted
+}
+
+/// The effective uid; never root on platforms without one.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    prx_sd_safefs::fsat::effective_uid()
+}
+
+#[cfg(not(unix))]
+const fn effective_uid() -> u32 {
+    u32::MAX
+}
+
+/// Look at the vault `dir` without creating anything: its stats, and
+/// whether it is unavailable or, for root, untrusted.
+pub(crate) fn probe_vault(dir: &Path, limits: ListLimits) -> VaultProbe {
+    let op = Operation::ReadQuarantine;
+    let present = |path: &Path| probe(path, op).map(|m| m.is_some());
+    let complete = match (present(dir), present(&dir.join(".key")), present(&dir.join("meta"))) {
+        (Ok(false), _, _) => {
+            return VaultProbe {
+                stats: Ok(None),
+                unavailable: false,
+                untrusted: false,
             };
-            let (stats, listing) = vault.stats_limited(limits).map_err(read)?;
-            Ok(Some(QuarantineStats {
-                count: u64::try_from(stats.count).unwrap_or(u64::MAX),
-                total_size: stats.total_size,
-                orphaned_files: stats.orphaned_files,
-                truncated: listing.truncated,
-                skipped: listing.skipped,
-            }))
         }
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            return VaultProbe {
+                stats: Err(e),
+                unavailable: false,
+                untrusted: false,
+            };
+        }
+        (Ok(true), Ok(key), Ok(meta)) => key && meta,
+    };
+    if !complete {
+        // A vault directory without its key or `meta/` holds nothing yet.
+        return VaultProbe {
+            stats: Ok(Some(QuarantineStats::default())),
+            unavailable: false,
+            untrusted: false,
+        };
+    }
+    match open_vault_no_create(dir) {
+        Ok(Some(vault)) => VaultProbe {
+            untrusted: vault_untrusted_for(effective_uid(), vault.is_trusted()),
+            stats: stats_of(&vault, dir, limits).map(Some),
+            unavailable: false,
+        },
+        Ok(None) => VaultProbe {
+            stats: Ok(None),
+            unavailable: false,
+            untrusted: false,
+        },
+        Err(e) => VaultProbe {
+            stats: Err(e),
+            unavailable: true,
+            untrusted: false,
+        },
     }
 }
 

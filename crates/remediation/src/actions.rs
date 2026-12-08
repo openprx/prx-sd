@@ -32,12 +32,14 @@ impl RemediationEngine {
     /// * `quarantine` - Shared reference to the quarantine vault.
     /// * `audit_dir` - Directory for writing audit log files.
     #[allow(clippy::needless_pass_by_value)]
+    ///
+    /// Creates nothing (P002 batch 1e design 15.6): the audit log creates
+    /// `audit_dir` through descriptors when it writes its first record
+    /// (`AuditLogger::log`), and [`Self::add_to_blocklist`] creates it the
+    /// same way before it appends.
     pub fn new(policy: RemediationPolicy, quarantine: Arc<Quarantine>, audit_dir: PathBuf) -> Result<Self> {
-        // The blocklist is still written by path into this directory
-        // (pre-existing; follow-up for unit 1e-4). The audit log itself
-        // creates and opens it through descriptors (`AuditLogger::log`).
-        std::fs::create_dir_all(&audit_dir)
-            .with_context(|| format!("failed to create audit log dir: {}", audit_dir.display()))?;
+        let audit_dir = ops::make_absolute(&audit_dir)
+            .with_context(|| format!("invalid audit log dir: {}", audit_dir.display()))?;
         let audit = AuditLogger::new(audit_dir.clone())?;
         let blocklist_path = audit_dir.join("blocklist.txt");
         Ok(Self {
@@ -319,31 +321,26 @@ impl RemediationEngine {
     }
 
     /// Add the file's SHA-256 hash to the local blocklist.
-    #[allow(clippy::option_if_let_else)]
+    ///
+    /// The audit directory is opened, or created when missing, through the
+    /// descriptor walk of the audit log (`audit::ensure_audit_dir`), and
+    /// the line is appended with `ops::append_line_no_follow` (P002 batch 1e
+    /// design 12.1 and 15.6): never through a symbolic link, never into a
+    /// FIFO or another non-regular file, never into a file with other hard
+    /// links, and as root never into a file another user owns.
     pub fn add_to_blocklist(&self, path: &Path) -> RemediationResult {
-        use std::io::Write;
+        let failure = |message: String| RemediationResult::failure(RemediationAction::AddedToBlocklist, message);
         let Some(hash) = compute_sha256(path) else {
-            return RemediationResult::failure(
-                RemediationAction::AddedToBlocklist,
-                format!("failed to compute hash of {}", path.display()),
-            );
+            return failure(format!("failed to compute hash of {}", path.display()));
         };
-        let entry = format!("{}  {}\n", hash, path.display());
-        let mut file = match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.blocklist_path)
+        if let Some(dir) = self.blocklist_path.parent()
+            && let Err(e) = crate::audit::ensure_audit_dir(dir)
         {
-            Ok(f) => f,
-            Err(e) => {
-                return RemediationResult::failure(
-                    RemediationAction::AddedToBlocklist,
-                    format!("failed to open blocklist: {e}"),
-                );
-            }
-        };
-        match file.write_all(entry.as_bytes()) {
-            Ok(()) => {
+            return failure(format!("failed to open audit log dir: {e:#}"));
+        }
+        let entry = format!("{}  {}", hash, path.display());
+        match ops::append_line_no_follow(&self.blocklist_path, &entry, 0o600) {
+            Ok(ops::AppendOutcome::Appended) => {
                 tracing::info!(
                     hash = hash.as_str(),
                     path = %path.display(),
@@ -351,10 +348,16 @@ impl RemediationEngine {
                 );
                 RemediationResult::success(RemediationAction::AddedToBlocklist)
             }
-            Err(e) => RemediationResult::failure(
-                RemediationAction::AddedToBlocklist,
-                format!("failed to write blocklist: {e}"),
-            ),
+            Ok(ops::AppendOutcome::SkippedHardLinked { links }) => failure(format!(
+                "blocklist not written: {} has {links} names",
+                self.blocklist_path.display()
+            )),
+            Ok(ops::AppendOutcome::SkippedForeignOwner { uid }) => failure(format!(
+                "blocklist not written: {} is owned by uid {uid}, not by root",
+                self.blocklist_path.display()
+            )),
+            Ok(_) => failure(format!("blocklist not written: {}", self.blocklist_path.display())),
+            Err(e) => failure(format!("failed to write blocklist: {e}")),
         }
     }
 
@@ -777,6 +780,73 @@ mod tests {
         // SHA-256 hash should be a 64-char hex string
         let hash_part = blocklist_content.split_whitespace().next().expect("hash");
         assert_eq!(hash_part.len(), 64);
+    }
+
+    /// P002 batch 1e design 15.6: `new` creates nothing; the blocklist line
+    /// never goes through a symbolic link at `blocklist.txt` (the link's
+    /// target outside keeps its content), nor into a hard-linked file.
+    #[cfg(unix)]
+    #[test]
+    fn remediation_blocklist_append_does_not_follow_symlink() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let base = dir.path().canonicalize().expect("canonicalize");
+        let engine = create_engine(&base);
+        assert!(!base.join("audit").exists(), "new created the audit directory");
+        let sample = base.join("sample.bin");
+        std::fs::write(&sample, b"inert sample bytes").expect("write sample");
+
+        std::fs::create_dir(base.join("audit")).expect("mkdir");
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, b"keep\n").expect("write");
+        std::os::unix::fs::symlink(&outside, base.join("audit").join("blocklist.txt")).expect("symlink");
+        let result = engine.add_to_blocklist(&sample);
+        assert!(!result.success, "appended through a link");
+        assert_eq!(std::fs::read(&outside).expect("read"), b"keep\n");
+
+        std::fs::remove_file(base.join("audit").join("blocklist.txt")).expect("remove link");
+        std::fs::hard_link(&outside, base.join("audit").join("blocklist.txt")).expect("hard link");
+        let result = engine.add_to_blocklist(&sample);
+        assert!(!result.success, "appended to a hard-linked file");
+        assert_eq!(std::fs::read(&outside).expect("read"), b"keep\n");
+
+        std::fs::remove_file(base.join("audit").join("blocklist.txt")).expect("remove link");
+        let result = engine.add_to_blocklist(&sample);
+        assert!(result.success, "{:?}", result.error);
+        let text = std::fs::read_to_string(base.join("audit").join("blocklist.txt")).expect("read");
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.ends_with("sample.bin\n"), "{text}");
+    }
+
+    /// P002 batch 1e design 15.6: an `audit/` that is a symbolic link (here
+    /// to a directory outside) is neither followed nor created through, by
+    /// the blocklist or by the audit log.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remediation_audit_dir_symlink_is_not_followed() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let base = dir.path().canonicalize().expect("canonicalize");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("mkdir");
+        std::os::unix::fs::symlink(&elsewhere, base.join("audit")).expect("symlink");
+        let quarantine = Arc::new(Quarantine::new(base.join("vault")).expect("create quarantine"));
+        let policy = RemediationPolicy {
+            on_malicious: vec![ActionType::AddToBlocklist],
+            audit_logging: true,
+            ..RemediationPolicy::default()
+        };
+        let engine = RemediationEngine::new(policy, quarantine, base.join("audit")).expect("create engine");
+        let sample = base.join("sample.bin");
+        std::fs::write(&sample, b"inert sample bytes").expect("write sample");
+        let result = engine.add_to_blocklist(&sample);
+        assert!(!result.success, "the blocklist followed the link");
+        let _ = engine
+            .handle_threat(&sample, None, "Test.Threat", "malicious", "Hash")
+            .await;
+        assert_eq!(
+            std::fs::read_dir(&elsewhere).expect("read_dir").count(),
+            0,
+            "something was written through the link"
+        );
     }
 
     #[test]

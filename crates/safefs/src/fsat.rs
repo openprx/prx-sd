@@ -1339,6 +1339,11 @@ const fn nlink_of(st: &Stat) -> u64 {
     st.st_nlink as u64
 }
 
+#[allow(clippy::cast_lossless, clippy::unnecessary_cast)] // `st_mode` is u16 on macOS, u32 on Linux
+const fn mode_of(st: &Stat) -> u32 {
+    st.st_mode as u32
+}
+
 /// What `statat(dir, name, AT_SYMLINK_NOFOLLOW)` reports about an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryFacts {
@@ -1348,6 +1353,12 @@ pub struct EntryFacts {
     pub stamp: FileStamp,
     /// Number of names of the entry.
     pub nlink: u64,
+    /// Owner of the entry itself.
+    pub uid: u32,
+    /// Group of the entry itself.
+    pub gid: u32,
+    /// `st_mode` of the entry itself (file type bits included).
+    pub mode: u32,
 }
 
 /// `statat(dir, name, AT_SYMLINK_NOFOLLOW)`: `None` when the name does not
@@ -1358,6 +1369,9 @@ pub fn entry_facts(dir: &Dir, name: &OsStr) -> io::Result<Option<EntryFacts>> {
             kind: kind_of(&stat),
             stamp: stamp_of_stat(&stat),
             nlink: nlink_of(&stat),
+            uid: stat.st_uid,
+            gid: stat.st_gid,
+            mode: mode_of(&stat),
         })),
         Err(Errno::NOENT) => Ok(None),
         Err(e) => Err(e.into()),

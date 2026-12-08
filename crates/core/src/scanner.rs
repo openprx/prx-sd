@@ -782,6 +782,8 @@ fn elapsed_ms(start: &Instant) -> u64 {
 }
 
 #[cfg(test)]
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#[allow(clippy::disallowed_methods)]
 #[allow(clippy::indexing_slicing, clippy::expect_used, clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
@@ -1697,7 +1699,7 @@ mod tests {
         let (dir, engine) = engine_with_rules(&[("packer/levels.yar", &rules)]);
         // Hash hit returns early: one hash detection.
         let data = b"hash-hit MARK_INFO payload";
-        let db = engine.signatures.clone();
+        let db = engine.signatures.as_database().expect("database opened");
         db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(data), "Test.Hash".to_string())])
             .expect("import");
         let r = engine.scan_bytes(data, "hash");

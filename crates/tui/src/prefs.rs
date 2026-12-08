@@ -7,15 +7,18 @@
 //! line, and never written by this module.
 //!
 //! The TUI may run as root on a data directory owned by a user, so the file
-//! is untrusted: the last path component is never followed if it is a
-//! symbolic link, and nothing but a regular file is opened in a way that can
-//! block or have a side effect (a FIFO, a device such as a hardware
-//! watchdog, a terminal).
+//! is untrusted: it is read with `prx_sd_safefs::ops::read_regular_file`
+//! (P002 batch 1e design 12.1): the last path component is never followed if
+//! it is a symbolic link, nothing but a regular file is opened in a way that
+//! can block or have a side effect (a FIFO, a device such as a hardware
+//! watchdog, a terminal), and type and size are checked again on the opened
+//! descriptor before anything is read.
 
-use std::fs::{File, Metadata};
-use std::io::Read;
+#![deny(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 
+use prx_sd_safefs::error::{Denied, OpError};
 use serde_json::Value;
 
 use crate::theme::DepthPref;
@@ -79,84 +82,21 @@ pub fn load(data_dir: &Path) -> (Prefs, Option<PrefsError>) {
 }
 
 /// Read a regular file of at most [`MAX_LEN`] bytes without following a
-/// symbolic link in the last component; `None` if it does not exist.
-///
-/// Local stand-in for `prx_sd_safefs::ops::read_regular_file` (plan batch
-/// 1e-4), which replaces it once that helper exists.
+/// symbolic link in the last component; `None` if it (or the data
+/// directory) does not exist.
 fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, PrefsProblem> {
-    // Look before opening, so that a symbolic link, a FIFO or a device is
-    // rejected without an `open(2)`.
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => check_type(&meta)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(unreadable(&e)),
+    match prx_sd_safefs::ops::read_regular_file(path, MAX_LEN) {
+        Ok(read) => Ok(read.map(|file| file.bytes)),
+        Err(OpError::NotFound { .. }) => Ok(None),
+        Err(OpError::Denied(Denied::Symlink { .. })) => Err(PrefsProblem::Symlink),
+        Err(OpError::Denied(Denied::NotARegularFile { .. })) => Err(PrefsProblem::NotRegular),
+        Err(OpError::Denied(Denied::TooLarge { .. })) => Err(PrefsProblem::TooLarge),
+        Err(e) => {
+            // The system's message goes to the log only.
+            tracing::warn!(error = %e, "tui.json could not be read");
+            Err(PrefsProblem::Unreadable)
+        }
     }
-    // The name may have been replaced since: the open does not follow a
-    // link, does not block and does not take a controlling terminal, and the
-    // type is checked again on the opened descriptor before any read.
-    let file = match open_no_follow(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(open_problem(&e)),
-    };
-    read_opened(file).map(Some)
-}
-
-/// Reject anything but a regular file.
-fn check_type(meta: &Metadata) -> Result<(), PrefsProblem> {
-    let kind = meta.file_type();
-    if kind.is_symlink() {
-        Err(PrefsProblem::Symlink)
-    } else if !kind.is_file() {
-        Err(PrefsProblem::NotRegular)
-    } else if meta.len() > MAX_LEN {
-        Err(PrefsProblem::TooLarge)
-    } else {
-        Ok(())
-    }
-}
-
-/// Open for reading: `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` on Unix.
-fn open_no_follow(path: &Path) -> std::io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use nix::fcntl::OFlag;
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits());
-    }
-    options.open(path)
-}
-
-/// The problem for a failed open; `ELOOP` means the last component is a
-/// symbolic link.
-fn open_problem(e: &std::io::Error) -> PrefsProblem {
-    #[cfg(unix)]
-    if e.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
-        return PrefsProblem::Symlink;
-    }
-    unreadable(e)
-}
-
-/// An I/O error, logged with the system's message.
-fn unreadable(e: &std::io::Error) -> PrefsProblem {
-    tracing::warn!(error = %e, "tui.json could not be read");
-    PrefsProblem::Unreadable
-}
-
-/// Check the opened file's type and size with `fstat`, then read it.
-fn read_opened(file: File) -> Result<Vec<u8>, PrefsProblem> {
-    let meta = file.metadata().map_err(|e| unreadable(&e))?;
-    check_type(&meta)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_LEN + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| unreadable(&e))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_LEN {
-        return Err(PrefsProblem::TooLarge);
-    }
-    Ok(bytes)
 }
 
 fn parse(bytes: &[u8]) -> Result<Prefs, PrefsProblem> {
@@ -326,7 +266,7 @@ mod tests {
         // Release the writer.
         let reader = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .custom_flags(nix::libc::O_NONBLOCK)
             .open(&path)
             .unwrap();
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
@@ -363,47 +303,74 @@ mod tests {
         assert_eq!(err.unwrap().problem, PrefsProblem::Symlink);
     }
 
+    /// Swap `tui.json` for what `into` makes in the window between the
+    /// `lstat` pre-check and the open (the `ReadBeforeOpen` hook of
+    /// `prx_sd_safefs`), then load; within the deadline.
+    #[cfg(unix)]
+    fn load_with_swap(into: fn(&Path)) -> (Prefs, Option<PrefsError>) {
+        use prx_sd_safefs::hook::{Hook, set_hook};
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().canonicalize().unwrap();
+        let path = data_dir.join(FILE_NAME);
+        std::fs::write(&path, b"{}").unwrap();
+        within_timeout(move || {
+            let p = path.clone();
+            let _guard = set_hook(move |point| {
+                if point == Hook::ReadBeforeOpen {
+                    std::fs::remove_file(&p)?;
+                    into(&p);
+                }
+                Ok(())
+            });
+            let loaded = load(&data_dir);
+            drop(dir);
+            loaded
+        })
+    }
+
     /// The open itself never follows a symbolic link (the name may be
     /// swapped for a link after the `lstat`).
     #[cfg(unix)]
     #[test]
     fn tui_json_open_refuses_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target.json");
-        std::fs::write(&target, b"{}").unwrap();
-        let link = dir.path().join(FILE_NAME);
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let err = open_no_follow(&link).unwrap_err();
-        assert_eq!(open_problem(&err), PrefsProblem::Symlink);
+        let (prefs, err) = load_with_swap(|p| {
+            let target = p.with_file_name("target.json");
+            std::fs::write(&target, br#"{"theme": "LEAKED"}"#).unwrap();
+            std::os::unix::fs::symlink(&target, p).unwrap();
+        });
+        assert_eq!(prefs, Prefs::default());
+        assert_eq!(err.unwrap().problem, PrefsProblem::Symlink);
     }
 
     /// The open does not block on a FIFO (the name may be swapped for one
     /// after the `lstat`), and the descriptor check rejects it before any
-    /// read.
+    /// read; a directory swapped in is rejected the same way.
     #[cfg(unix)]
     #[test]
     fn tui_json_opened_fifo_is_rejected_without_blocking() {
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join(FILE_NAME);
-        mkfifo(&fifo);
-        let result = within_timeout(move || open_no_follow(&fifo).map(read_opened));
-        assert_eq!(result.unwrap(), Err(PrefsProblem::NotRegular));
-        // A directory opened for reading is rejected the same way.
-        let file = File::open(dir.path()).unwrap();
-        assert_eq!(read_opened(file), Err(PrefsProblem::NotRegular));
+        let (prefs, err) = load_with_swap(mkfifo);
+        assert_eq!(prefs, Prefs::default());
+        assert_eq!(err.unwrap().problem, PrefsProblem::NotRegular);
+        let (_, err) = load_with_swap(|p| std::fs::create_dir(p).unwrap());
+        assert_eq!(err.unwrap().problem, PrefsProblem::NotRegular);
     }
 
-    /// The size is checked on the metadata, before anything is read.
+    /// The size is checked on the metadata, before anything is read: a
+    /// sparse file of 1 GiB is refused at once, and `MAX_LEN` bytes pass the
+    /// cap.
     #[test]
     fn tui_json_size_cap_checked_before_reading() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        let file = File::create(&path).unwrap();
+        let data_dir = dir.path().canonicalize().unwrap();
+        let path = data_dir.join(FILE_NAME);
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(1 << 30).unwrap();
+        assert_eq!(load(&data_dir).1.unwrap().problem, PrefsProblem::TooLarge);
         file.set_len(MAX_LEN + 1).unwrap();
-        let meta = std::fs::metadata(&path).unwrap();
-        assert_eq!(check_type(&meta), Err(PrefsProblem::TooLarge));
+        assert_eq!(load(&data_dir).1.unwrap().problem, PrefsProblem::TooLarge);
         file.set_len(MAX_LEN).unwrap();
-        let meta = std::fs::metadata(&path).unwrap();
-        assert_eq!(check_type(&meta), Ok(()));
+        // Within the cap: read, and then refused as JSON (all NUL bytes),
+        // not for its size.
+        assert!(matches!(load(&data_dir).1.unwrap().problem, PrefsProblem::Json { .. }));
     }
 }

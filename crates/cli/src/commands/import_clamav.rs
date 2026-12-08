@@ -8,9 +8,9 @@ use colored::Colorize;
 pub fn run(paths: &[std::path::PathBuf], data_dir: &Path) -> Result<()> {
     // One trust decision (audit R2-2), as in `sd import`.
     let trust = super::decide_data_dir(data_dir);
-    let work = super::require_writable_data_dir(&trust, "import-clamav");
-    let sig_dir = work.join("signatures");
-    let db = prx_sd_signatures::SignatureDatabase::open(&sig_dir).context("failed to open signature database")?;
+    super::require_writable_data_dir(&trust, "import-clamav");
+    // Through the gate (design 16.4), as in `sd import`.
+    let db = super::require_signature_db(&trust, "import-clamav")?;
 
     if paths.is_empty() {
         bail!("no ClamAV signature files specified");

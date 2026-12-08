@@ -370,3 +370,89 @@ async fn save_settings_validates_limits() {
     .await
     .unwrap();
 }
+
+/// Contract A8 (design 6): as root, `save_settings` keeps the owner of an
+/// existing `config.json` (uid/gid 1000 here) and gives a new one the data
+/// directory's owner; the mode stays 0600 and no temporary file is left.
+/// Root only (QA root run: `cargo test -p prx-sd-sdk -- --ignored root_`).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "needs root"]
+async fn root_save_settings_keeps_config_owner() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    assert!(nix::unistd::geteuid().is_root(), "run as root");
+    let (_tmp, sdk) = common::sdk();
+    let dd = common::data_dir(&sdk);
+    let file = sdk.data_paths().config_file.as_path().to_path_buf();
+    let patch = || SettingsPatch {
+        scan_archives: Some(false),
+        ..SettingsPatch::default()
+    };
+
+    // Existing file owned by 1000:1000 in a root-owned data directory.
+    fs::write(&file, "{}").unwrap();
+    std::os::unix::fs::chown(&file, Some(1000), Some(1000)).unwrap();
+    sdk.save_settings(patch()).await.unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    assert_eq!((meta.uid(), meta.gid()), (1000, 1000), "owner not kept");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    // New file: the data directory's owner (root here).
+    fs::remove_file(&file).unwrap();
+    sdk.save_settings(patch()).await.unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    let dir = fs::metadata(&dd).unwrap();
+    assert_eq!((meta.uid(), meta.gid()), (dir.uid(), dir.gid()));
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    let names: Vec<String> = fs::read_dir(&dd)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["config.json".to_string()]);
+}
+
+/// Audit F-6: as root in a data directory owned by uid 1000 (`sudo sd tui`
+/// on a user's directory), a new `config.json` gets the directory's owner
+/// and an existing one keeps its owner, never root; mode 0600, no temporary
+/// file left. Root only.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "needs root"]
+async fn root_save_settings_in_user_owned_dir_keeps_user_owner() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    assert!(nix::unistd::geteuid().is_root(), "run as root");
+    let (_tmp, sdk) = common::sdk();
+    let dd = common::data_dir(&sdk);
+    std::os::unix::fs::chown(&dd, Some(1000), Some(1000)).unwrap();
+    let file = sdk.data_paths().config_file.as_path().to_path_buf();
+    let patch = |v: bool| SettingsPatch {
+        scan_archives: Some(v),
+        ..SettingsPatch::default()
+    };
+
+    // New file: the directory's owner.
+    sdk.save_settings(patch(false)).await.unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    assert_eq!(
+        (meta.uid(), meta.gid()),
+        (1000, 1000),
+        "new config.json not given to the directory's owner"
+    );
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    // Existing file of the user: kept.
+    sdk.save_settings(patch(true)).await.unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    assert_eq!((meta.uid(), meta.gid()), (1000, 1000), "owner not kept");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(read_json(&file).get("scan_archives"), Some(&json!(true)));
+
+    let names: Vec<String> = fs::read_dir(&dd)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["config.json".to_string()]);
+}

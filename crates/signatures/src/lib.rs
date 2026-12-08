@@ -14,14 +14,16 @@ pub mod database;
 pub mod embedded;
 pub mod formats;
 pub mod hash;
+pub mod hash_signatures;
 pub mod rule_digest;
 pub mod rule_walk;
 pub mod summary;
 pub mod yara;
 
 pub use clamav::{ClamavImportStats, import_cvd, import_cvd_bytes, import_hash_file};
-pub use database::{DbStats, SignatureDatabase};
-pub use embedded::{EMBEDDED_RULE_FILES, EmbeddedRuleFile};
+pub use database::{DbStats, SignatureDatabase, read_stats_read_only};
+pub use embedded::{EMBEDDED_HASHES, EMBEDDED_RULE_FILES, EmbeddedRuleFile, embedded_sha256_entries};
+pub use hash_signatures::HashSignatures;
 pub use rule_walk::FileIdentity;
 pub use summary::{SummaryStatus, YaraSummary};
 pub use yara::{

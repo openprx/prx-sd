@@ -49,10 +49,25 @@ fn read_local_commit(data_dir: &Path) -> Option<String> {
 
 /// Write the commit SHA after a successful update.
 fn write_local_commit(data_dir: &Path, sha: &str) -> Result<()> {
-    let sig_dir = data_dir.join("signatures");
-    std::fs::create_dir_all(&sig_dir)?;
+    let sig_dir = ensure_signatures_dir(data_dir)?;
     std::fs::write(sig_dir.join("commit_sha"), sha)?;
     Ok(())
+}
+
+/// `signatures/` below `data_dir`, created with mode `0700` when it is
+/// missing (Unix; a umask can only take bits away, so it never becomes
+/// writable by group or others and then refused by the gate, audit F-5).
+/// An existing directory is left as it is.
+fn ensure_signatures_dir(data_dir: &Path) -> Result<std::path::PathBuf> {
+    let sig_dir = data_dir.join("signatures");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&sig_dir)
+        .with_context(|| format!("failed to create {}", sig_dir.display()))?;
+    Ok(sig_dir)
 }
 
 /// Load config to get a potentially user-overridden server URL.
@@ -120,10 +135,20 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
     };
     // Every run, even when already current, repairs the modes of what an
     // earlier version installed (P008 2b-F): the loader skips rule files
-    // writable by group or others.
+    // writable by group or others. It runs before the gate, so that it also
+    // runs when the gate refuses (audit 2b-F3 F-5); it only removes write
+    // bits from `yara/` and `ioc/`.
     if !check_only {
         super::install_modes::repair(work);
     }
+    // The signature database through the gate (design 16.4), before
+    // anything is downloaded or installed: a database that fails the entry
+    // check is refused with exit status 2. A check alone opens nothing.
+    let db = if check_only {
+        None
+    } else {
+        Some(super::require_signature_db(&trust, "update")?)
+    };
 
     // If a custom server URL is provided (CLI flag or config), use the legacy
     // update-server protocol. Otherwise, use GitHub-based updates.
@@ -131,7 +156,7 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
     let result = if let Some(url) = custom_url {
         run_legacy_server(check_only, force, &url, work).await
     } else {
-        run_github_update(check_only, force, work).await
+        run_github_update(check_only, force, work, db.as_ref()).await
     };
     // And again after the install, also a partial one: the archive's modes
     // (GitHub's are 0664) must not reach the loader (audit MF-1).
@@ -145,7 +170,14 @@ pub async fn run(check_only: bool, force: bool, server_url: Option<String>, data
 }
 
 /// Update signatures from the GitHub `prx-sd-signatures` repository.
-async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Result<()> {
+/// `db` is the signature database opened through the gate (`None` for a
+/// check only).
+async fn run_github_update(
+    check_only: bool,
+    force: bool,
+    data_dir: &Path,
+    db: Option<&prx_sd_signatures::SignatureDatabase>,
+) -> Result<()> {
     let local_sha = read_local_commit(data_dir);
 
     println!("{} Checking for signature updates...", ">>>".cyan().bold());
@@ -276,7 +308,8 @@ async fn run_github_update(check_only: bool, force: bool, data_dir: &Path) -> Re
     // 6. Import hash blocklists into LMDB.
     let hashes_src = extracted_root.join("hashes");
     if hashes_src.exists() {
-        import_hash_directory(&hashes_src, data_dir)?;
+        let db = db.context("signature database not opened")?;
+        import_hash_directory(&hashes_src, db);
     }
 
     // 7. Record commit SHA.
@@ -323,13 +356,9 @@ fn count_files(dir: &Path) -> usize {
         .count()
 }
 
-/// Import all hash files from the downloaded hashes directory into LMDB.
-fn import_hash_directory(hashes_dir: &Path, data_dir: &Path) -> Result<()> {
-    let sig_dir = data_dir.join("signatures");
-    std::fs::create_dir_all(&sig_dir)?;
-
-    let db = prx_sd_signatures::SignatureDatabase::open(&sig_dir).context("failed to open signature database")?;
-
+/// Import all hash files from the downloaded hashes directory into `db`,
+/// the signature database the gate opened (design 16.4).
+fn import_hash_directory(hashes_dir: &Path, db: &prx_sd_signatures::SignatureDatabase) {
     let mut total_imported: usize = 0;
 
     for entry in walkdir::WalkDir::new(hashes_dir)
@@ -377,8 +406,6 @@ fn import_hash_directory(hashes_dir: &Path, data_dir: &Path) -> Result<()> {
     if total_imported > 0 {
         println!("  {} {total_imported} hash entries imported", "OK".green());
     }
-
-    Ok(())
 }
 
 /// Decode a hex string to bytes.
@@ -512,8 +539,7 @@ async fn run_legacy_server(check_only: bool, force: bool, base_url: &str, data_d
         println!("  {} SHA-256 verified", "OK".green());
     }
 
-    let sig_dir = data_dir.join("signatures");
-    std::fs::create_dir_all(&sig_dir)?;
+    let sig_dir = ensure_signatures_dir(data_dir)?;
     std::fs::write(sig_dir.join("update.bin"), &bytes)?;
     write_local_version(data_dir, manifest.version)?;
 
@@ -532,8 +558,7 @@ fn read_local_version(data_dir: &Path) -> u64 {
 
 /// Write legacy version number.
 fn write_local_version(data_dir: &Path, version: u64) -> Result<()> {
-    let sig_dir = data_dir.join("signatures");
-    std::fs::create_dir_all(&sig_dir)?;
+    let sig_dir = ensure_signatures_dir(data_dir)?;
     std::fs::write(sig_dir.join("version"), version.to_string())?;
     Ok(())
 }
@@ -566,6 +591,22 @@ static TEST_GITHUB_ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::ne
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// Audit F-5: `signatures/` is created with mode 0700, not with the
+    /// umask's mode, and an existing one is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn signatures_dir_is_created_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sig = ensure_signatures_dir(dir.path()).unwrap();
+        assert_eq!(std::fs::metadata(&sig).unwrap().permissions().mode() & 0o777, 0o700);
+        write_local_commit(dir.path(), "abc").unwrap();
+        assert_eq!(std::fs::read_to_string(sig.join("commit_sha")).unwrap(), "abc");
+        std::fs::set_permissions(&sig, std::fs::Permissions::from_mode(0o750)).unwrap();
+        ensure_signatures_dir(dir.path()).unwrap();
+        assert_eq!(std::fs::metadata(&sig).unwrap().permissions().mode() & 0o777, 0o750);
+    }
 
     /// A tarball laid out like GitHub's, every entry with GitHub's modes
     /// (files 0664, directories 0775).

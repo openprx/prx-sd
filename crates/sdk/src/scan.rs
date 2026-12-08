@@ -18,16 +18,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use prx_sd_core::{DetectionType, FileStamp, ScanEngine, ScanResult, ScannedFile, SkipReason, ThreatLevel, WalkPlan};
+use prx_sd_core::{
+    DetectionType, FileStamp, HashDbState, ScanEngine, ScanResult, ScannedFile, SkipReason, ThreatLevel, WalkPlan,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::Sdk;
 use crate::error::{Operation, SdkError};
 use crate::job::{CancelToken, Job, JobKind};
 use crate::path::SdkPath;
 use crate::settings::{load_scan_config, validate_excludes};
 use crate::status::Verdict;
-use crate::{Sdk, blocking};
 
 /// Minimum interval between two `Progress` events.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -211,6 +213,11 @@ pub struct ScanSummary {
     pub skipped_too_large: u64,
     #[serde(default)]
     pub incomplete: u64,
+    /// Whether the signature database of the data directory was used, or
+    /// only the built-in hashes (contract A33); `"used"` when absent, and
+    /// for a job cancelled before its engine was built.
+    #[serde(default)]
+    pub hash_db: HashDbState,
 }
 
 const fn verdict_of(level: ThreatLevel) -> Verdict {
@@ -287,7 +294,7 @@ impl Counters {
         }
     }
 
-    fn summary(&self, targets: &[PathBuf], elapsed: Duration, cancelled: bool) -> ScanSummary {
+    fn summary(&self, targets: &[PathBuf], elapsed: Duration, cancelled: bool, hash_db: HashDbState) -> ScanSummary {
         let s = self.snapshot();
         ScanSummary {
             targets: targets.iter().map(|t| SdkPath::from(t.as_path())).collect(),
@@ -303,6 +310,7 @@ impl Counters {
             skipped_user_exclusion: self.skipped_user_exclusion.load(Ordering::Relaxed),
             skipped_too_large: self.skipped_too_large.load(Ordering::Relaxed),
             incomplete: self.incomplete.load(Ordering::Relaxed),
+            hash_db,
         }
     }
 
@@ -524,40 +532,60 @@ impl Sdk {
         self.inner.engine_generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The cached engine, built (in a blocking task, under the cache lock, so
-    /// concurrent callers build it once) when missing or stale.
+    /// The cached engine, built when missing or stale (P002 batch 1e design
+    /// 6).
+    ///
+    /// The cache lock is taken with `lock_owned()` and, for a build, moved
+    /// into the blocking task that builds the engine: that task is not
+    /// cancelled when the caller drops this future, keeps the lock until the
+    /// build ends and stores the engine itself. Concurrent callers wait on
+    /// the lock and find the engine built once; a caller that gave up leaves
+    /// a build that still completes, so no second build and no read-only
+    /// open of the database can overlap it.
     pub(crate) async fn engine(&self) -> Result<ScanEngine, SdkError> {
-        let mut slot = self.inner.engine.lock().await;
+        let mut cache = Arc::clone(&self.inner.cache).lock_owned().await;
         // Read the generation before the settings: a save that lands in
         // between leaves this engine marked stale, never the reverse.
         let generation = self.inner.engine_generation.load(Ordering::SeqCst);
-        if let Some((built, engine)) = slot.as_ref()
-            && *built == generation
-        {
+        if let Some(engine) = cache.current(generation) {
             return Ok(engine.clone());
         }
-        let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
-        let file = self.inner.paths.config_file.as_path().to_path_buf();
-        let engine = blocking(move || {
-            let config = load_scan_config(&data_dir, &file)?;
-            let engine = ScanEngine::new(config).map_err(|e| {
-                SdkError::engine(
-                    "failed to load the scan engine",
-                    &e,
-                    Operation::ReadDataDir,
-                    Some(&data_dir),
-                )
-            })?;
-            // The advisory YARA summary of this build (P008 batch 2 design
-            // 6.2); written only into a trusted data directory this user owns.
-            if let Err(e) = engine.write_yara_summary() {
-                tracing::warn!(error = %e, "failed to write the YARA summary");
-            }
+        let sdk = self.clone();
+        let build = tokio::task::spawn_blocking(move || {
+            let engine = sdk.build_engine()?;
+            cache.engine = Some((generation, engine.clone()));
+            drop(cache);
             Ok(engine)
-        })
-        .await?;
-        *slot = Some((generation, engine.clone()));
-        drop(slot);
+        });
+        build.await.map_err(|e| SdkError::Engine {
+            context: "engine build task".to_string(),
+            message: e.to_string(),
+        })?
+    }
+
+    /// Build a scan engine from the settings (blocking; the caller holds the
+    /// cache lock).
+    fn build_engine(&self) -> Result<ScanEngine, SdkError> {
+        #[cfg(test)]
+        {
+            self.inner.test_hooks.builds.fetch_add(1, Ordering::SeqCst);
+            self.inner.test_hooks.build_gate.pass();
+        }
+        let data_dir = self.inner.paths.data_dir.as_path();
+        let config = load_scan_config(data_dir, self.inner.paths.config_file.as_path())?;
+        let engine = ScanEngine::new(config).map_err(|e| {
+            SdkError::engine(
+                "failed to load the scan engine",
+                &e,
+                Operation::ReadDataDir,
+                Some(data_dir),
+            )
+        })?;
+        // The advisory YARA summary of this build (P008 batch 2 design 6.2);
+        // written only into a trusted data directory this user owns.
+        if let Err(e) = engine.write_yara_summary() {
+            tracing::warn!(error = %e, "failed to write the YARA summary");
+        }
         Ok(engine)
     }
 
@@ -601,10 +629,11 @@ impl Sdk {
                 let mut engine = tokio::select! {
                     engine = sdk.engine() => engine?,
                     () = ctx.cancel.cancelled() => {
-                        return Ok(counters.summary(&targets, started.elapsed(), true));
+                        return Ok(counters.summary(&targets, started.elapsed(), true, HashDbState::Used));
                     }
                 };
                 engine.config.exclude_paths.extend(extra_excludes);
+                let hash_db = engine.hash_db_state();
 
                 let stop = CancelToken::default();
                 let ticker = tokio::spawn(progress_loop(Arc::clone(&counters), ctx.events.clone(), stop.clone()));
@@ -626,7 +655,7 @@ impl Sdk {
                     context: "scan task".to_string(),
                     message: e.to_string(),
                 })?;
-                Ok(counters.summary(&targets, started.elapsed(), ctx.cancel.is_cancelled()))
+                Ok(counters.summary(&targets, started.elapsed(), ctx.cancel.is_cancelled(), hash_db))
             },
             ScanEvent::Finished,
         )
@@ -678,6 +707,105 @@ mod tests {
         assert!(sdk.save_settings(bad).await.is_err());
         let still = sdk.engine().await.unwrap();
         assert!(Arc::ptr_eq(&rebuilt.yara, &still.yara));
+    }
+
+    /// Design 6 (batch 1b spot check P2-1): a caller that gives up while
+    /// the engine is built leaves the build running with the cache lock;
+    /// the next caller finds that engine, and exactly one build happened.
+    #[tokio::test]
+    async fn engine_build_survives_cancelled_caller() {
+        let (_tmp, sdk) = sdk();
+        let hooks = &sdk.inner.test_hooks;
+        hooks.build_gate.close();
+        let caller = tokio::spawn({
+            let sdk = sdk.clone();
+            async move { sdk.warm_up().await }
+        });
+        assert!(
+            hooks.build_gate.wait_for_waiter(Duration::from_secs(30)),
+            "the build did not start"
+        );
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        // The build still owns the cache lock: no read-only open and no
+        // second build can start meanwhile.
+        assert!(
+            sdk.inner.cache.try_lock().is_err(),
+            "the cancelled caller released the lock"
+        );
+        hooks.build_gate.open();
+        sdk.warm_up().await.unwrap();
+        assert_eq!(hooks.builds.load(Ordering::SeqCst), 1, "built twice");
+        sdk.warm_up().await.unwrap();
+        assert_eq!(hooks.builds.load(Ordering::SeqCst), 1);
+    }
+
+    /// Design 6 (batch 1b spot check P2-2): with an engine cached, the
+    /// status reads take the statistics from its database handle and never
+    /// open the database read-only (heed would refuse the second open with
+    /// other flags); after an invalidation the read-only gate is used.
+    #[tokio::test]
+    async fn engine_info_uses_cached_database_handle() {
+        let (_tmp, sdk) = sdk();
+        let reads = || sdk.inner.test_hooks.read_only_reads.load(Ordering::SeqCst);
+        let engine = sdk.engine().await.unwrap();
+        if engine.hash_db_state() != HashDbState::Used {
+            // The temporary directory is not trusted on this host; nothing
+            // to read either way.
+            return;
+        }
+        drop(engine);
+        let info = sdk.engine_info().await.unwrap();
+        assert_eq!(info.hash_db, HashDbState::Used);
+        assert!(info.signature_db.is_some(), "no statistics from the cached engine");
+        sdk.dashboard().await.unwrap();
+        assert_eq!(reads(), 0, "a read-only open happened with an engine cached");
+        // Stale: the cached engine is dropped, the read-only gate reads.
+        sdk.invalidate_engine();
+        let info = sdk.engine_info().await.unwrap();
+        assert!(info.signature_db.is_some());
+        assert_eq!(reads(), 1);
+        // A rebuild after the read-only read opens read-write without
+        // waiting on a read-only environment.
+        let rebuilt = tokio::time::timeout(Duration::from_secs(30), sdk.engine())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rebuilt.signature_db().is_some());
+    }
+
+    /// Audit MF-1: with a database on disk and nothing of it open in this
+    /// process (as at a TUI start), a status read opens it read-only and
+    /// closes it again, so the engine build right after opens it read-write
+    /// at once (heed would otherwise refuse the second open, and the build
+    /// would wait for a handle that never closes and fail). The status read
+    /// after the build uses the engine's handle.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // test fixture: builds the database directly
+    async fn status_read_then_engine_build_in_one_process() {
+        let (_tmp, sdk) = sdk();
+        let sig = sdk.inner.paths.signatures.as_path().to_path_buf();
+        let db = prx_sd_signatures::SignatureDatabase::open(&sig).unwrap();
+        db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(b"inert"), "Test.Inert".into())])
+            .unwrap();
+        assert!(db.close(), "the fixture's database did not close");
+        let reads = || sdk.inner.test_hooks.read_only_reads.load(Ordering::SeqCst);
+
+        let dash = sdk.dashboard().await.unwrap();
+        if dash.engine.hash_db != HashDbState::Used {
+            // The temporary directory is not trusted on this host.
+            return;
+        }
+        assert_eq!(dash.engine.signature_db.map(|d| d.sha256_count), Some(1));
+        assert_eq!(reads(), 1);
+        let engine = tokio::time::timeout(Duration::from_secs(3), sdk.engine())
+            .await
+            .expect("the engine build waited for the read-only handle")
+            .unwrap();
+        assert_eq!(engine.signature_db().unwrap().get_stats().unwrap().hash_count, 1);
+        let info = sdk.engine_info().await.unwrap();
+        assert_eq!(info.signature_db.map(|d| d.sha256_count), Some(1));
+        assert_eq!(reads(), 1, "the status read after the build opened the database again");
     }
 
     #[tokio::test]

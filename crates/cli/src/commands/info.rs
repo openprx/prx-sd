@@ -5,9 +5,8 @@ use anyhow::Result;
 use colored::Colorize;
 
 use prx_sd_core::yara_levels::{OTHER_SOURCES, SHIPPED_FILE_OVERRIDES, SOURCE_CAPS, SourceCap, severity_caps};
-use prx_sd_core::{DataDirTrust, ScanEngine};
+use prx_sd_core::{DataDirTrust, HashDbOffReason, HashDbState, ScanEngine, SignatureDbDetail, SignatureDbOpen};
 use prx_sd_sdk::{YaraRulesInfo, yara_rules_info};
-use prx_sd_signatures::SignatureDatabase;
 use prx_sd_signatures::summary::display_text;
 
 use super::UNTRUSTED_RULES_LINE;
@@ -187,24 +186,65 @@ fn severity_holds() -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Statistics of the signature database, or `None` when `signatures/`
-/// does not exist; an error is returned as text. `work` is the directory
-/// the trust decision judged (`None`: it could not be resolved).
-fn signature_stats(work: Option<&Path>) -> Option<Result<prx_sd_signatures::DbStats, String>> {
-    let sig_dir = work?.join("signatures");
-    if !sig_dir.exists() {
-        return None;
-    }
-    Some(
-        SignatureDatabase::open(&sig_dir)
-            .and_then(|db| db.get_stats())
-            .map_err(|e| format!("{e:#}")),
-    )
+/// What `sd info` shows about the signature database.
+#[derive(Debug)]
+enum SignatureInfo {
+    /// Opened through the gate; its statistics.
+    Stats(prx_sd_signatures::DbStats),
+    /// A trusted data directory without `signatures/`.
+    NotFound,
+    /// It could not be opened or read; the error as text.
+    Unreadable(String),
+    /// The data directory is not trusted: nothing in it is opened.
+    NotRead,
+    /// The entry check of a trusted data directory failed.
+    NotOpened(SignatureDbDetail),
 }
 
-/// `.yar` and `.yara` files under `yara/` (files on disk, compiled or not).
-fn yara_rule_files(work: Option<&Path>) -> u64 {
-    let Some(work) = work else {
+impl SignatureInfo {
+    /// The `hash_db` value of `sd info --json` (design 16.5): what a scan
+    /// of this data directory would use.
+    const fn hash_db(&self) -> HashDbState {
+        match self {
+            Self::NotRead => HashDbState::NotUsed {
+                reason: HashDbOffReason::DataDirUntrusted,
+            },
+            Self::NotOpened(_) => HashDbState::NotUsed {
+                reason: HashDbOffReason::DatabaseUntrusted,
+            },
+            Self::Stats(_) | Self::NotFound | Self::Unreadable(_) => HashDbState::Used,
+        }
+    }
+}
+
+/// The signature database of the data directory `trust` judged, through
+/// the gate of design 16.4: never opened when the directory is not trusted
+/// or the entry check fails; a missing `signatures/` is reported, not
+/// created.
+fn signature_info(trust: &DataDirTrust) -> SignatureInfo {
+    let Some(work) = trust.trusted_dir() else {
+        return SignatureInfo::NotRead;
+    };
+    if std::fs::symlink_metadata(work.join("signatures")).is_err() {
+        return SignatureInfo::NotFound;
+    }
+    match prx_sd_core::open_signature_db(trust) {
+        Ok(SignatureDbOpen::Opened(db)) => db
+            .get_stats()
+            .map_or_else(|e| SignatureInfo::Unreadable(format!("{e:#}")), SignatureInfo::Stats),
+        Ok(SignatureDbOpen::NotUsed {
+            detail: Some(detail), ..
+        }) => SignatureInfo::NotOpened(detail),
+        Ok(SignatureDbOpen::NotUsed { detail: None, .. }) => SignatureInfo::NotRead,
+        Err(e) => SignatureInfo::Unreadable(format!("{e:#}")),
+    }
+}
+
+/// `.yar` and `.yara` files under `yara/` of a trusted data directory
+/// (files on disk, compiled or not); 0 for an untrusted one, whose rule
+/// files are not counted (design 16.5).
+fn yara_rule_files(trust: &DataDirTrust) -> u64 {
+    let Some(work) = trust.trusted_dir() else {
         return 0;
     };
     let count = walkdir::WalkDir::new(work.join("yara"))
@@ -215,10 +255,11 @@ fn yara_rule_files(work: Option<&Path>) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// Files and bytes in the quarantine vault, or `None` when it does not
-/// exist.
-fn quarantine_stats(work: Option<&Path>) -> Option<(u64, u64)> {
-    let vault_dir = work?.join("quarantine").join("vault");
+/// Files and bytes in the quarantine vault of a trusted data directory, or
+/// `None` when it does not exist or the directory is not trusted (its vault
+/// is not read, design 16.5).
+fn quarantine_stats(trust: &DataDirTrust) -> Option<(u64, u64)> {
+    let vault_dir = trust.trusted_dir()?.join("quarantine").join("vault");
     if !vault_dir.exists() {
         return None;
     }
@@ -237,31 +278,44 @@ fn quarantine_stats(work: Option<&Path>) -> Option<(u64, u64)> {
     Some((file_count, total_size))
 }
 
-/// The installed signature commit (`signatures/commit_sha`), sanitised.
-fn signatures_commit(work: Option<&Path>) -> Option<String> {
-    std::fs::read_to_string(work?.join("signatures").join("commit_sha"))
+/// Most bytes of `signatures/commit_sha` that are read (design 16.5).
+const COMMIT_CAP: u64 = 256;
+
+/// The installed signature commit (`signatures/commit_sha`), sanitised:
+/// read without following a link, only from a regular file and at most
+/// [`COMMIT_CAP`] bytes ([`DataDirTrust::read_small_file`]), whatever the
+/// trust decision; `None` for anything else (design 16.5).
+fn signatures_commit(trust: &DataDirTrust) -> Option<String> {
+    trust
+        .read_small_file("signatures/commit_sha", COMMIT_CAP)
         .ok()
+        .flatten()
         .map(|s| display_text(s.trim()))
         .filter(|s| !s.is_empty())
 }
 
-/// The `sd info --json` object (design 6.4): `data_dir` as given, the rest
-/// read from `work`, the directory the trust decision judged.
-fn info_json(data_dir: &Path, work: Option<&Path>, yara: Option<&YaraRulesInfo>) -> serde_json::Value {
-    let signature_db = match signature_stats(work) {
-        Some(Ok(stats)) => serde_json::json!({
+/// What `sd info` shows for what it does not read in an untrusted data
+/// directory (the text of `sd status`).
+const NOT_READ: &str = "not read (data directory not trusted)";
+
+/// The `sd info --json` object (design 6.4 and 16.5): `data_dir` as given,
+/// the rest read from the directory the trust decision `trust` judged.
+fn info_json(data_dir: &Path, trust: &DataDirTrust, yara: Option<&YaraRulesInfo>) -> serde_json::Value {
+    let signatures = signature_info(trust);
+    let signature_db = match &signatures {
+        SignatureInfo::Stats(stats) => serde_json::json!({
             "version": stats.version,
             "sha256_count": stats.hash_count,
             "md5_count": stats.md5_count,
             "last_update": stats.last_update.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0)),
         }),
-        Some(Err(e)) => {
+        SignatureInfo::Unreadable(e) => {
             tracing::warn!("signature database unreadable: {e}");
             serde_json::Value::Null
         }
-        None => serde_json::Value::Null,
+        SignatureInfo::NotFound | SignatureInfo::NotRead | SignatureInfo::NotOpened(_) => serde_json::Value::Null,
     };
-    let quarantine = quarantine_stats(work).map_or(
+    let quarantine = quarantine_stats(trust).map_or(
         serde_json::Value::Null,
         |(count, total_size)| serde_json::json!({ "count": count, "total_size": total_size }),
     );
@@ -269,8 +323,9 @@ fn info_json(data_dir: &Path, work: Option<&Path>, yara: Option<&YaraRulesInfo>)
         "version": env!("CARGO_PKG_VERSION"),
         "data_dir": data_dir.display().to_string(),
         "signature_db": signature_db,
-        "signatures_commit": signatures_commit(work),
-        "yara_rule_files": yara_rule_files(work),
+        "hash_db": signatures.hash_db(),
+        "signatures_commit": signatures_commit(trust),
+        "yara_rule_files": yara_rule_files(trust),
         "yara": yara,
         "yara_severity_holds": severity_holds(),
         "quarantine": quarantine,
@@ -309,13 +364,12 @@ pub fn run(data_dir: &Path, json: bool, refresh_counts: bool) -> Result<()> {
     if refresh_counts {
         refresh(&trust);
     }
-    let work = trust.work_dir();
     let yara = yara_rules_info(&trust).map(|info| sanitized(&info));
 
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&info_json(data_dir, work, yara.as_ref()))?
+            serde_json::to_string_pretty(&info_json(data_dir, &trust, yara.as_ref()))?
         );
         return Ok(());
     }
@@ -329,9 +383,9 @@ pub fn run(data_dir: &Path, json: bool, refresh_counts: bool) -> Result<()> {
     // Data directory.
     println!("  {:<22} {}", "Data directory:".bold(), data_dir.display());
 
-    // Signature database info.
-    match signature_stats(work) {
-        Some(Ok(stats)) => {
+    // Signature database info, through the gate (design 16.5).
+    match signature_info(&trust) {
+        SignatureInfo::Stats(stats) => {
             println!("  {:<22} {}", "Signature DB version:".bold(), stats.version);
             println!("  {:<22} {}", "SHA-256 hash count:".bold(), stats.hash_count);
             println!("  {:<22} {}", "MD5 hash count:".bold(), stats.md5_count);
@@ -343,10 +397,19 @@ pub fn run(data_dir: &Path, json: bool, refresh_counts: bool) -> Result<()> {
                 println!("  {:<22} {}", "Last DB update:".bold(), "never".dimmed());
             }
         }
-        Some(Err(e)) => {
+        SignatureInfo::Unreadable(e) => {
             println!("  {:<22} {} ({})", "Signature DB:".bold(), "unreadable".red(), e);
         }
-        None => println!("  {:<22} {}", "Signature DB:".bold(), "not found".yellow()),
+        SignatureInfo::NotFound => println!("  {:<22} {}", "Signature DB:".bold(), "not found".yellow()),
+        SignatureInfo::NotRead => {
+            println!("  {:<22} {}", "Signature database:".bold(), NOT_READ.yellow());
+            println!("  {:<22} {}", "Rule files on disk:".bold(), NOT_READ.yellow());
+        }
+        SignatureInfo::NotOpened(detail) => println!(
+            "  {:<22} {}",
+            "Signature database:".bold(),
+            format!("not opened ({})", prx_sd_core::describe_detail(detail)).yellow()
+        ),
     }
 
     // YARA rules: the advisory counts of the last engine build.
@@ -362,8 +425,9 @@ pub fn run(data_dir: &Path, json: bool, refresh_counts: bool) -> Result<()> {
         println!("  {:<LABEL_WIDTH$} {line}", label.bold());
     }
 
-    // Quarantine stats.
-    match quarantine_stats(work) {
+    // Quarantine stats; an untrusted data directory's vault is not read.
+    match quarantine_stats(&trust) {
+        _ if !trust.is_trusted() => println!("  {:<22} {}", "Quarantine:".bold(), NOT_READ.yellow()),
         Some((file_count, total_size)) => println!(
             "  {:<22} {} file(s), {}",
             "Quarantine:".bold(),

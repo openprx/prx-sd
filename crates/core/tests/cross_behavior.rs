@@ -6,7 +6,8 @@
 //! - Scenario 9:  Ransomware full-chain (detect + analyze + quarantine)
 //! - Scenario 10: APT multi-stage (credential theft + lateral + persistence)
 //! - Scenario 11: Dropper + anti-analysis + YARA auto-generation
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

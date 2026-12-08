@@ -148,6 +148,11 @@ errors-refusal-archive-too-large = The archive is too large
 # from it or use its filter lists was not started.
 errors-refusal-data-dir-not-trusted = The data directory is not trusted for this user: another user can change it, so nothing in it is used or changed. Run as its owner, or use a data directory only you can change
 
+# Refusal (contract A33): the signature database was not opened, because an
+# entry of it (named in the details) is a link, has the wrong type, belongs
+# to another user, can be changed by others, or the data directory changed.
+errors-refusal-signature-db-untrusted = The signature database was not opened: an entry of it can be changed by another user, is linked elsewhere, or has the wrong type. Fix the entry, or update as the data directory's owner
+
 ## Operations that need more privilege
 
 # Permission denied: changing the hosts file.
@@ -323,6 +328,13 @@ errors-health-warning-yara-counts-missing = The YARA rules have not been counted
 # Health warning: the data directory can be changed by another user, so
 # only the built-in rules load and automatic actions are off.
 errors-health-warning-data-dir-untrusted = The data directory is not trusted: only built-in rules load and automatic actions are off
+
+# Health warning (message M2 of P008 design 16.7): the signature database of
+# a trusted data directory was not opened, because a file in it can be
+# changed by another user or is linked elsewhere; scans use the built-in
+# hashes.
+# $command (Text) the update command, never translated (sd update)
+errors-health-warning-signature-db-untrusted = The signature database was not opened: a file in it can be changed by another user or is linked elsewhere. Run { $command } as the data directory's owner.
 
 ## Why the service could not be verified (after "Service: not verified")
 

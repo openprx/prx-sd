@@ -46,6 +46,7 @@ errors-refusal-archive-entry-escapes = 压缩包中的条目指向目标目录�
 errors-refusal-archive-entry-link = 压缩包中的条目是链接
 errors-refusal-archive-too-large = 压缩包过大
 errors-refusal-data-dir-not-trusted = 数据目录对当前用户不可信：其他用户可以修改它，因此不会使用或更改其中的任何内容。请以其所有者身份运行，或使用只有你能修改的数据目录
+errors-refusal-signature-db-untrusted = 未打开特征库：其中的条目可被其他用户修改、链接到别处或类型不对。请修复该条目，或以数据目录所有者的身份更新
 
 ## 需要更高权限的操作
 
@@ -109,6 +110,7 @@ errors-health-warning-yara-rule-files-failed = 有 { $count } 个 YARA 规则文
 errors-health-warning-yara-counts-stale = YARA 规则统计已过时
 errors-health-warning-yara-counts-missing = 尚未统计 YARA 规则
 errors-health-warning-data-dir-untrusted = 数据目录不受信任：仅加载内置规则，自动操作已关闭
+errors-health-warning-signature-db-untrusted = 未打开特征库：其中的文件可被其他用户修改，或链接到别处。请以数据目录所有者的身份运行 { $command }。
 
 ## 无法验证服务的原因
 
