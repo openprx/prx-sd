@@ -1566,7 +1566,7 @@ dependencies = [
  "detection-bench-selfcheck",
  "detection-bench-tool",
  "flate2",
- "lzma-rust2",
+ "lzma-rust2 0.25.0",
  "rustix 1.1.6",
  "serde",
  "serde_json",
