@@ -138,12 +138,12 @@ impl<'a> Reader<'a> {
     }
 
     /// Text of a payload: at most [`TEXT_KEEP`] bytes, lossy.
-    pub fn text(&mut self, start: u64, stop: u64) -> Result<String, Stop> {
+    pub fn text(&self, start: u64, stop: u64) -> Result<String, Stop> {
         self.text_up_to(start, stop, TEXT_KEEP)
     }
 
     /// Text of a payload, at most `cap` bytes, lossy.
-    pub fn text_up_to(&mut self, start: u64, stop: u64, cap: u64) -> Result<String, Stop> {
+    pub fn text_up_to(&self, start: u64, stop: u64, cap: u64) -> Result<String, Stop> {
         let want = stop.saturating_sub(start).min(cap);
         let bytes = self.bytes(start, want)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())

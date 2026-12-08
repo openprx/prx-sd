@@ -412,7 +412,7 @@ impl Policy {
             .take_while(|(at, _)| *at <= MAX_DOTTED_BYTES)
             .any(|(at, _)| {
                 let tail = name.get(at.saturating_add(1)..).unwrap_or_default();
-                !INERT_TAILS.contains(&tail) && name.get(..at).is_some_and(&listed)
+                !INERT_TAILS.contains(&tail) && name.get(..at).is_some_and(listed)
             })
     }
 

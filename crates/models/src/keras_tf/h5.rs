@@ -160,7 +160,7 @@ fn find_superblock(r: &Reader<'_>, size: u64) -> Result<u64, Stop> {
     malformed("no HDF5 superblock")
 }
 
-fn superblock(r: &mut Reader<'_>, at: u64, size: u64) -> Result<Sb, Stop> {
+fn superblock(r: &Reader<'_>, at: u64, size: u64) -> Result<Sb, Stop> {
     let avail = size.saturating_sub(at).min(128);
     let bytes = r.bytes(at, avail)?;
     let mut c = Cur::new(&bytes);
@@ -230,7 +230,7 @@ fn join(path: &str, name: &str) -> String {
 
 impl Walk<'_, '_> {
     /// `len` bytes at the relative address `addr`, inside the file.
-    fn read(&mut self, addr: u64, len: u64) -> Result<Vec<u8>, Stop> {
+    fn read(&self, addr: u64, len: u64) -> Result<Vec<u8>, Stop> {
         let abs = self
             .sb
             .base
@@ -244,7 +244,7 @@ impl Walk<'_, '_> {
     }
 
     /// `len` bytes at `addr`, fewer at the end of the file.
-    fn read_up_to(&mut self, addr: u64, len: u64) -> Result<Vec<u8>, Stop> {
+    fn read_up_to(&self, addr: u64, len: u64) -> Result<Vec<u8>, Stop> {
         let abs = self
             .sb
             .base
@@ -314,7 +314,7 @@ impl Walk<'_, '_> {
     // ---- object headers ----
 
     /// All messages of the header at `addr`, continuations followed.
-    fn header(&mut self, addr: u64) -> Result<Vec<Msg>, Stop> {
+    fn header(&self, addr: u64) -> Result<Vec<Msg>, Stop> {
         let prefix = self.read_up_to(addr, 64)?;
         let v2 = prefix.starts_with(b"OHDR");
         let mut c = Cur::new(&prefix);
@@ -486,7 +486,7 @@ impl Walk<'_, '_> {
     }
 
     /// One object of a global heap collection.
-    fn global_heap_object(&mut self, addr: u64, index: u64, want: u64) -> Result<Vec<u8>, Stop> {
+    fn global_heap_object(&self, addr: u64, index: u64, want: u64) -> Result<Vec<u8>, Stop> {
         let head = self.read(addr, 8 + u64::try_from(self.sb.l).unwrap_or(8))?;
         let mut c = Cur::new(&head);
         if c.take(4)? != b"GCOL" {
@@ -680,7 +680,7 @@ impl Walk<'_, '_> {
     }
 
     /// A NUL-terminated string in a local heap's data segment.
-    fn heap_name(&mut self, heap_data: u64, off: u64) -> Result<String, Stop> {
+    fn heap_name(&self, heap_data: u64, off: u64) -> Result<String, Stop> {
         let at = heap_data
             .checked_add(off)
             .ok_or(Stop::Malformed("heap offset overflows"))?;

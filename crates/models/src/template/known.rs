@@ -154,6 +154,8 @@ impl KnownTemplates {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     #[test]
@@ -165,7 +167,10 @@ mod tests {
     #[test]
     fn tolerant_variants_match() {
         let text = "{% for m in messages %}{{ m.content }}\n{% endfor %}\n";
-        let hash: String = sha256(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let hash = sha256(text.as_bytes()).iter().fold(String::new(), |mut acc, b| {
+            let _ = write!(acc, "{b:02x}");
+            acc
+        });
         let data = format!(
             "schema = \"prx-known-templates/1\"\n[[template]]\nsha256 = \"{hash}\"\nname = \"t\"\nsource = \"s\"\nline_endings = \"tolerant\"\n"
         );
