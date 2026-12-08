@@ -62,13 +62,10 @@ impl Detector for HeuristicDetector {
             Ok(data) => data,
             Err(limit) => return DetectOutcome::stopped(limit),
         };
-        let parsed = prx_sd_parsers::parse(&data, parser_type(obj.file_kind()));
-        // A minimal `ParsedFile::Unparsed` when parsing failed.
-        let unparsed = prx_sd_parsers::ParsedFile::Unparsed {
-            file_type: prx_sd_parsers::FileType::Unknown,
-            size: data.len(),
-        };
-        let heur = self.heuristic.analyze(&data, parsed.as_ref().unwrap_or(&unparsed));
+        // Unparsed when parsing failed, except a Mach-O, which is scored as a
+        // partial parse (`crate::scanner::heuristic_input`).
+        let parsed = crate::scanner::heuristic_parse(&data, parser_type(obj.file_kind()));
+        let heur = self.heuristic.analyze(&data, &parsed);
         let level = ThreatLevel::from_score(heur.score);
         if level == ThreatLevel::Clean {
             return DetectOutcome::nothing();

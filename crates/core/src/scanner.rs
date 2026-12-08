@@ -14,6 +14,7 @@ use tracing::{debug, error, warn};
 use walkdir::WalkDir;
 
 use crate::engine::ScanEngine;
+use crate::magic;
 use crate::orchestrator::ScanOptions;
 use crate::result::{Detection, DetectionType, LevelSource, ScanResult, Severity, SkipReason, ThreatLevel};
 use crate::virustotal::VtVerdict;

@@ -2,7 +2,9 @@
 //! reference of the golden equivalence test (`engine_port_preserves_verdicts`).
 //! Test-only: copied from `scanner.rs` at `next` 7a0a5b5 (`scan_layers` and
 //! `yara_outcome`, with `self` made a parameter); never changed with the
-//! engines.
+//! engines. Two later changes of the pre-E1 pipeline on `next` are carried
+//! in: the MD5, SHA-1 and SHA-256 lookup of P007 batch 3 and the partial
+//! Mach-O parse of `scanner::heuristic_input`.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -12,7 +14,6 @@ use anyhow::Result;
 use prx_sd_signatures::YaraScanStatus;
 
 use crate::engine::ScanEngine;
-use crate::magic;
 use crate::result::{
     Detection, DetectionType, Incomplete, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, ThreatLevel,
     incomplete_of_tier,
@@ -98,7 +99,10 @@ fn scan_layers(engine: &ScanEngine, data: &[u8], path: &Path, start: &Instant) -
     let mut sub_results: Vec<ScanResult> = Vec::with_capacity(3);
 
     // -- 1. Hash lookup (fast path) -------------------------------------------
-    if let Some(threat_name) = engine.signatures.hash_lookup(data)? {
+    // MD5, SHA-1 and SHA-256 in one pass, looked up SHA-256 first.
+    let digests = prx_sd_signatures::file_digests(data);
+    let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    if let Some(threat_name) = engine.signatures.lookup_digests(&digests, size)? {
         let detection = Detection::new(
             DetectionType::Hash,
             Severity::High,
@@ -116,12 +120,8 @@ fn scan_layers(engine: &ScanEngine, data: &[u8], path: &Path, start: &Instant) -
         .with_detection(detection));
     }
 
-    // -- 2. File-type detection -----------------------------------------------
-    let file_type = magic::detect_magic(data);
-
-    // -- 3. Format-specific parsing -------------------------------------------
-    let parsed = prx_sd_parsers::parse(data, file_type_to_parser(file_type));
-    let parsed_ref = parsed.as_ref().ok();
+    // -- 2. File-type detection and 3. format-specific parsing ----------------
+    let (_, parsed_file) = crate::scanner::heuristic_input(data);
 
     // -- 4a. YARA matching ----------------------------------------------------
     let mut observations: Option<(Vec<String>, Vec<Detection>)> = None;
@@ -169,12 +169,7 @@ fn scan_layers(engine: &ScanEngine, data: &[u8], path: &Path, start: &Instant) -
     // -- 4b. Heuristic scoring ------------------------------------------------
     {
         let heur_start = Instant::now();
-        let default_parsed = prx_sd_parsers::ParsedFile::Unparsed {
-            file_type: prx_sd_parsers::FileType::Unknown,
-            size: data.len(),
-        };
-        let parsed_file = parsed_ref.unwrap_or(&default_parsed);
-        let heur_result = engine.heuristic.analyze(data, parsed_file);
+        let heur_result = engine.heuristic.analyze(data, &parsed_file);
 
         let level = ThreatLevel::from_score(heur_result.score);
         if level != ThreatLevel::Clean {
@@ -219,22 +214,6 @@ fn scan_layers(engine: &ScanEngine, data: &[u8], path: &Path, start: &Instant) -
     result.self_match_rescan_ms = u64::try_from(rescans.time.as_millis()).unwrap_or(u64::MAX);
     result.mark_incomplete(incomplete);
     Ok(result)
-}
-
-const fn file_type_to_parser(ft: magic::FileType) -> prx_sd_parsers::FileType {
-    match ft {
-        magic::FileType::PE => prx_sd_parsers::FileType::PE,
-        magic::FileType::ELF => prx_sd_parsers::FileType::ELF,
-        magic::FileType::MachO => prx_sd_parsers::FileType::MachO,
-        magic::FileType::PDF => prx_sd_parsers::FileType::PDF,
-        magic::FileType::Zip => prx_sd_parsers::FileType::Zip,
-        magic::FileType::Gzip => prx_sd_parsers::FileType::Gzip,
-        magic::FileType::Tar => prx_sd_parsers::FileType::Tar,
-        magic::FileType::Office => prx_sd_parsers::FileType::OfficeLegacy,
-        magic::FileType::Script => prx_sd_parsers::FileType::Script,
-        magic::FileType::SevenZip => prx_sd_parsers::FileType::SevenZip,
-        magic::FileType::Unknown => prx_sd_parsers::FileType::Unknown,
-    }
 }
 
 fn elapsed_ms(start: &Instant) -> u64 {
