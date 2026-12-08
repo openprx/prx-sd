@@ -306,11 +306,14 @@ fn signed_allowlist_follows_the_active_set() {
 }
 
 /// A write-generation source that returns a scripted sequence (the last
-/// value repeats) and a fixed writer state.
+/// value repeats) and a fixed writer state, and counts reserving reads,
+/// lookups and releases.
 #[derive(Debug, Default)]
 struct ScriptedGen {
     gens: parking_lot::Mutex<Vec<u64>>,
     writers: std::sync::atomic::AtomicBool,
+    reserved: std::sync::atomic::AtomicU64,
+    looked_up: std::sync::atomic::AtomicU64,
     released: std::sync::atomic::AtomicU64,
 }
 
@@ -318,8 +321,7 @@ impl ScriptedGen {
     fn new(gens: &[u64]) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             gens: parking_lot::Mutex::new(gens.to_vec()),
-            writers: std::sync::atomic::AtomicBool::new(false),
-            released: std::sync::atomic::AtomicU64::new(0),
+            ..Self::default()
         })
     }
 
@@ -330,9 +332,15 @@ impl ScriptedGen {
 
 impl WriteGenSource for ScriptedGen {
     fn generation(&self, _file: &File, _obj: ObjKey) -> std::io::Result<Option<u64>> {
+        self.reserved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut gens = self.gens.lock();
         let value = if gens.len() > 1 { gens.remove(0) } else { gens[0] };
         Ok(Some(value))
+    }
+
+    fn lookup_generation(&self, _file: &File, _obj: ObjKey) -> std::io::Result<Option<u64>> {
+        self.looked_up.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(self.gens.lock()[0]))
     }
 
     fn writers_open(&self, _file: &File, _obj: ObjKey) -> std::io::Result<bool> {
@@ -381,6 +389,28 @@ fn insert_racing_write_open_never_trusts_changed_content() {
     assert_eq!(class_of(&fx, &idx, "usr/bin/tool", 0).class, TrustClass::Untrusted);
 }
 
+/// B0-L1 audit R4-S4: a lookup through the descriptor reads the generation
+/// without a reservation, so it leaves nothing behind and never releases.
+#[test]
+fn lookup_reads_generation_without_reservation() {
+    let fx = indexed_package();
+    let file = fx.open("usr/bin/tool");
+    let id = fx.table.identity(&file).unwrap();
+    let source = ScriptedGen::new(&[0]);
+    let idx = TrustIndex::new(&fx.store, ActiveAllowlist::default())
+        .with_package_owner(fx.uid())
+        .with_write_gen(source.clone());
+    idx.classify_open(&id, 0, &file).unwrap();
+    rewrite(&fx, "usr/bin/tool", b"other");
+    let file = fx.open("usr/bin/tool");
+    let id = fx.table.identity(&file).unwrap();
+    let c = idx.classify_open(&id, 0, &file).unwrap();
+    assert_eq!(c.class, TrustClass::Untrusted);
+    let load = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((load(&source.reserved), load(&source.looked_up)), (0, 2));
+    assert_eq!(source.released(), 0);
+}
+
 /// B0-L2 interface: the kernel answers an error when its generation table
 /// is full and the object has no entry. That error means "do not trust":
 /// re-admission is refused, a lookup through the descriptor reads
@@ -391,6 +421,10 @@ struct FullTable;
 
 impl WriteGenSource for FullTable {
     fn generation(&self, _file: &File, _obj: ObjKey) -> std::io::Result<Option<u64>> {
+        Err(std::io::Error::other("generation table full"))
+    }
+
+    fn lookup_generation(&self, _file: &File, _obj: ObjKey) -> std::io::Result<Option<u64>> {
         Err(std::io::Error::other("generation table full"))
     }
 

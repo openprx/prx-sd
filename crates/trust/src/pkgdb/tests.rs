@@ -267,6 +267,10 @@ fn archive_verification_uses_write_generation() {
             if left.is_empty() { Ok(Some(1)) } else { left.remove(0) }
         }
 
+        fn lookup_generation(&self, _f: &File, _o: crate::key::ObjKey) -> std::io::Result<Option<u64>> {
+            Ok(Some(1))
+        }
+
         fn release_unused(&self, _f: &File, _o: crate::key::ObjKey) {}
     }
     let mut fx = Fixture::new();
@@ -582,4 +586,55 @@ fn trusted_yes_local_uri_gives_no_signed_origin() {
         fx.file("etc/apt/sources.list", line.as_bytes());
         assert!(apt(&fx).packages.is_empty(), "{uri}");
     }
+}
+
+/// B0-L1 audit R4-S4: one package batch is de-duplicated by object key. An
+/// object named by two entries (hard links) is released once when neither
+/// is verified, and not at all when one of them kept a trusted insert, so
+/// an unverified entry never gives back the reservation of a trusted one.
+#[test]
+fn package_batch_releases_each_object_once() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[derive(Debug, Default)]
+    struct Counting(AtomicU64);
+    impl WriteGenSource for Counting {
+        fn generation(&self, _f: &File, _o: crate::key::ObjKey) -> std::io::Result<Option<u64>> {
+            Ok(Some(1))
+        }
+
+        fn lookup_generation(&self, _f: &File, _o: crate::key::ObjKey) -> std::io::Result<Option<u64>> {
+            Ok(Some(1))
+        }
+
+        fn release_unused(&self, _f: &File, _o: crate::key::ObjKey) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let released = |good: &[u8], linked: &[u8]| {
+        let mut fx = Fixture::new();
+        fx.apt_entry("tool", "1.0", ARCHIVE);
+        fx.dpkg("tool", "1.0", &[("usr/bin/tool", BIN)], None);
+        let link = fx.root.join("usr/bin/tool2");
+        std::fs::hard_link(fx.root.join("usr/bin/tool"), &link).unwrap();
+        let sums = format!(
+            "{}  usr/bin/tool\n{}  usr/bin/tool2\n",
+            crate::testutil::md5_hex(good),
+            crate::testutil::md5_hex(linked)
+        );
+        std::fs::write(fx.root.join("var/lib/dpkg/info/tool.md5sums"), sums).unwrap();
+        let pkgs = dpkg_packages(&fx.root, &apt(&fx));
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].files.len(), 2);
+        let source = std::sync::Arc::new(Counting::default());
+        let opts = IndexOptions {
+            write_gen: source.clone(),
+            ..opts(&fx)
+        };
+        index_packages(&fx.store, &fx.table, &fx.sets, &pkgs, &opts, &IndexMode::Baseline).unwrap();
+        source.0.load(Ordering::SeqCst)
+    };
+    // Neither entry verified: one release for the one object.
+    assert_eq!(released(b"wrong", b"also wrong"), 1);
+    // The first entry kept its trusted insert: the second does not release.
+    assert_eq!(released(BIN, b"wrong"), 0);
 }

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use crate::bounded::{BoundedStr, Sha256};
 use crate::index::{Digests, IndexError};
-use crate::key::{FsTable, IdentityKey};
+use crate::key::{FsTable, IdentityKey, ObjKey};
 use crate::objsets::ObjectSets;
 use crate::provenance::{Origin, PkgManager, Provenance, Signer, TrustClass, TrustReason};
 use crate::records::{DbWriter, FileDigest, PkgFileRecord, PkgRecord, PkgScriptRecord, ScriptKind};
@@ -800,6 +800,7 @@ pub fn index_packages(
         let mut provs = Vec::new();
         let mut pkgs = Vec::new();
         let mut inserted = Vec::new();
+        let mut releases = Releases::default();
         for f in opened {
             // The write generation before the content is read (TR-7, G1);
             // a file open for writing is not verified now.
@@ -809,20 +810,17 @@ pub fn index_packages(
             let writers =
                 crate::writegen::writers_open_or_unknown(&*opts.write_gen, &f.file, f.id.obj) || gen_read.is_none();
             let gen_before = gen_read.flatten();
-            // A successful read may have reserved a kernel entry; every
-            // file that is not inserted trusted gives it back.
-            let release = |file: &File| {
-                if gen_read.is_some() {
-                    opts.write_gen.release_unused(file, f.id.obj);
-                }
-            };
+            // A successful read may have reserved a kernel entry; a file
+            // that is not inserted trusted gives it back once the package's
+            // inserts are re-checked ([`Releases`]).
+            let reserved = gen_read.is_some();
             let Ok(found) = inspect(&f.file) else {
-                release(&f.file);
+                releases.unused(reserved, f.id.obj, f.file);
                 continue;
             };
             if table.identity(&f.file).ok() != Some(f.id) {
                 // Changed while it was read: nothing is recorded for it.
-                release(&f.file);
+                releases.unused(reserved, f.id.obj, f.file);
                 continue;
             }
             counts.files += 1;
@@ -853,7 +851,7 @@ pub fn index_packages(
             if verified {
                 inserted.push((f.file, f.id, p.clone(), gen_before));
             } else {
-                release(&f.file);
+                releases.unused(reserved, f.id.obj, f.file);
             }
             provs.push((f.id, p));
             pkgs.push((
@@ -872,9 +870,11 @@ pub fn index_packages(
         }
         let scripts = package_scripts(pkg, origin_ok);
         store.put_provenance_batch(provs)?;
-        counts.verified = counts
-            .verified
-            .saturating_sub(recheck_generations(store, &*opts.write_gen, inserted)?);
+        counts.verified =
+            counts
+                .verified
+                .saturating_sub(recheck_generations(store, &*opts.write_gen, inserted, &mut releases)?);
+        releases.finish(&*opts.write_gen);
         store.put_pkg_batch(pkgs)?;
         store.put_pkg_scripts(scripts)?;
     }
@@ -958,20 +958,64 @@ fn package_scripts(pkg: &InstalledPackage, origin_ok: bool) -> Vec<(Sha256, PkgS
     scripts
 }
 
+/// The write-generation reservations of one package batch of
+/// [`index_packages`], given back after the batch's inserts are re-checked
+/// (audit R4-S4). The batch is de-duplicated by object key: an object that
+/// several entries name (hard links) is released once, and only when no
+/// entry of it kept a trusted insert, so an unverified entry never releases
+/// the reservation of a trusted insert of the same object. A reservation
+/// kept that way for an object a later entry left untrusted only fills the
+/// kernel's table, which fails closed. Only the indexing thread that made
+/// the reservations releases them.
+#[derive(Debug, Default)]
+struct Releases {
+    unused: HashMap<ObjKey, File>,
+    kept: HashSet<ObjKey>,
+}
+
+impl Releases {
+    /// An entry of `obj` that did not end trusted; `reserved` is whether
+    /// its generation read succeeded (a failed read reserved nothing).
+    fn unused(&mut self, reserved: bool, obj: ObjKey, file: File) {
+        if reserved {
+            self.unused.entry(obj).or_insert(file);
+        }
+    }
+
+    /// An entry of `obj` whose trusted insert stands.
+    fn kept(&mut self, obj: ObjKey) {
+        self.kept.insert(obj);
+    }
+
+    /// Releases every unused reservation of an object no entry kept.
+    fn finish(self, source: &dyn crate::writegen::WriteGenSource) {
+        let Self { unused, kept } = self;
+        for (obj, file) in unused {
+            if !kept.contains(&obj) {
+                source.release_unused(&file, obj);
+            }
+        }
+    }
+}
+
 /// Re-reads each generation after the insert; a moved one (or a writer that
 /// has the object open) takes the trust away again (TR-7, G1). Returns how
-/// many inserted entries lost their trust.
+/// many inserted entries lost their trust; their reservations go to
+/// `releases`.
 fn recheck_generations(
     store: &TrustStore,
     source: &dyn crate::writegen::WriteGenSource,
     inserted: Vec<(File, IdentityKey, Provenance, Option<u64>)>,
+    releases: &mut Releases,
 ) -> Result<u64, IndexError> {
     let mut lost = 0;
     for (file, id, p, gen_before) in inserted {
-        if !crate::writegen::still_holds(source, &file, id.obj, gen_before) {
+        if crate::writegen::still_holds(source, &file, id.obj, gen_before) {
+            releases.kept(id.obj);
+        } else {
             lost += 1;
             crate::index::untrust_moved(store, id, p)?;
-            source.release_unused(&file, id.obj);
+            releases.unused(true, id.obj, file);
         }
     }
     Ok(lost)

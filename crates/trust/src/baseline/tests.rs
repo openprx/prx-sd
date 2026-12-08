@@ -269,6 +269,10 @@ fn baseline_insert_racing_a_write_is_not_learned() {
             Ok(Some(self.0.fetch_add(1, Ordering::SeqCst)))
         }
 
+        fn lookup_generation(&self, _f: &File, _o: crate::ObjKey) -> std::io::Result<Option<u64>> {
+            Ok(Some(self.0.load(Ordering::SeqCst)))
+        }
+
         fn release_unused(&self, _f: &File, _o: crate::ObjKey) {
             self.1.fetch_add(1, Ordering::SeqCst);
         }

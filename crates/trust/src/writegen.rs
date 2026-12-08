@@ -26,6 +26,11 @@ pub trait WriteGenSource: Send + Sync + std::fmt::Debug {
         Ok(false)
     }
 
+    /// The current write generation of the object open as `file`, read
+    /// for a lookup: unlike [`WriteGenSource::generation`] it makes no
+    /// reservation (audit R4-S4). `None` as for `generation`.
+    fn lookup_generation(&self, file: &File, obj: ObjKey) -> std::io::Result<Option<u64>>;
+
     /// Releases the reservation a successful [`WriteGenSource::generation`]
     /// read may have made, for an object that does not end up trusted
     /// (B0-L2 round 4: the kernel deletes it only while the object holds
@@ -36,6 +41,12 @@ pub trait WriteGenSource: Send + Sync + std::fmt::Debug {
     /// archive refused after its generation was read. Best effort: a
     /// reservation left behind (also on a store error) only fills the
     /// kernel's table, which fails closed by raising its floor.
+    ///
+    /// Only the thread that made the reservation may release it, and never
+    /// for an object with a trusted insert pending in the same batch
+    /// (audit R4-S4): B0-L2's release is safe only under its single-indexer
+    /// rule, and a release from elsewhere could delete the reservation of an
+    /// insert in progress. A lookup never reserves, so it never releases.
     fn release_unused(&self, file: &File, obj: ObjKey);
 }
 
@@ -45,6 +56,10 @@ pub struct NoWriteGen;
 
 impl WriteGenSource for NoWriteGen {
     fn generation(&self, _file: &File, _obj: ObjKey) -> std::io::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    fn lookup_generation(&self, _file: &File, _obj: ObjKey) -> std::io::Result<Option<u64>> {
         Ok(None)
     }
 
@@ -82,6 +97,12 @@ pub const fn entry_holds(entry: Option<u64>, current: Option<u64>) -> bool {
 /// `Some(None)` is a source that keeps no generations.
 pub fn trust_generation(source: &dyn WriteGenSource, file: &File, obj: ObjKey) -> Option<Option<u64>> {
     source.generation(file, obj).ok()
+}
+
+/// [`trust_generation`] for a lookup, through the non-reserving read
+/// ([`WriteGenSource::lookup_generation`]).
+pub fn lookup_generation(source: &dyn WriteGenSource, file: &File, obj: ObjKey) -> Option<Option<u64>> {
+    source.lookup_generation(file, obj).ok()
 }
 
 /// Whether the object is open for writing, for a trust decision: an error

@@ -193,12 +193,13 @@ impl<'a> TrustIndex<'a> {
     }
 
     /// [`TrustIndex::classify_at`] with the current write generation read
-    /// from `file` through the index's [`WriteGenSource`]. A failed read
+    /// from `file` through the index's [`WriteGenSource`], without a
+    /// reservation (a lookup, audit R4-S4). A failed read
     /// (B0-L2 answers an error when its generation table is full and the
     /// object has no entry) is never trusted: the result is `untrusted`
     /// (`Modified`), grants included.
     pub fn classify_open(&self, id: &IdentityKey, uid: u32, file: &File) -> Result<Classification, StoreError> {
-        match crate::writegen::trust_generation(&*self.write_gen, file, id.obj) {
+        match crate::writegen::lookup_generation(&*self.write_gen, file, id.obj) {
             Some(current) => self.classify_at(id, uid, current),
             None => Ok(Classification {
                 class: TrustClass::Untrusted,
