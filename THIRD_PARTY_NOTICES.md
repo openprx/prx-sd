@@ -29,9 +29,11 @@ headers and carry a `NOTICE` and `LICENSE` beside them.
 - Taken: code ported (the Rust pickle scanner in
   `packages/modelaudit-picklescan/rust/src/`, its Python bindings dropped) and
   lists ported from the Python detectors.
-- Files: none yet. The pickle virtual machine (`crates/models/src/pickle/vm/*.rs`)
-  is added by a later batch, with `crates/models/src/pickle/vm/VENDORED.md`
-  listing the files, the commit and the local changes.
+- Files: `crates/models/src/pickle/vm/*.rs` (the pickle virtual machine;
+  `crates/models/src/pickle/vm/VENDORED.md` lists the upstream file of each,
+  the commit and the local changes), `crates/models/catalogue/pickle-deny.toml`
+  and `crates/models/catalogue/pickle-allow.toml` (the deny and allow lists,
+  ported from `policy.rs` and the Python detectors).
 
 ```text
 MIT License
@@ -65,7 +67,8 @@ SOFTWARE.
 - Copyright: Copyright (c) 2022 Matthieu Maitre
 - Taken: list (names of dangerous globals). No code. picklescan's own
   `NOTICE.txt` concerns CPython code it bundles; PRX-SD takes none of it.
-- Files: none yet (the global name lists arrive with the pickle engine).
+- Files: `crates/models/catalogue/pickle-deny.toml` (names of dangerous
+  globals, merged with the ModelAudit lists).
 
 ## gguf-radar
 

@@ -1,0 +1,1677 @@
+# Adapted from promptfoo/modelaudit packages/modelaudit-picklescan/rust/src/policy.rs at 8d394c4 (MIT). See THIRD_PARTY_NOTICES.md.
+# Further names from the mmaitre314/picklescan list _unsafe_globals (src/picklescan/scanner.py, MIT,
+# commit `5e7ab22`): numpy.f2py, numpy.testing._private.utils, test, apply, execWrapper, subimport.
+#
+# Denylist of the model-pickle engine (design P011 MF0 5.2). The denylist only raises severity: a
+# reference that is not denylisted is still judged against the allowlist (pickle-allow.toml).
+# Module names, class names and attribute names are facts of the Python standard library and of
+# the named packages. A signed model-rules set may replace this file as a whole (O-8).
+#
+# Matching (pickle/vm/policy.rs): a module entry covers the module and every submodule (parent-module
+# inheritance, CVE-2025-10157); a global entry covers the name and every dotted attribute below it;
+# dotted names are retried at every split into module and name; the wrapper suffixes __call__,
+# __get__ and __self__ are stripped first.
+
+schema = "prx-pickle-deny/1"
+
+# Dunder components: any of these anywhere in a resolved module path, global name or attribute chain
+# is PM-PKL-003. ModelAudit lists the first five; the rest reach the same interpreter internals.
+[dunder]
+names = ["__builtins__", "__dict__", "__getattribute__", "__globals__", "__subclasses__", "__base__", "__bases__", "__class__", "__closure__", "__code__", "__func__", "__loader__", "__mro__", "__spec__"]
+reason = "interpreter internals that lead from any object to builtins, modules and code"
+
+# Modules of known pickle scanners: importing one from a pickle can only serve to disable or
+# probe a scanner (PM-PKL-005). Module names are facts.
+[[scanner]]
+module = "fickling"
+reason = "pickle scanner"
+
+[[scanner]]
+module = "modelaudit"
+reason = "model file scanner"
+
+[[scanner]]
+module = "modelscan"
+reason = "model file scanner"
+
+[[scanner]]
+module = "picklescan"
+reason = "pickle scanner"
+
+[[scanner]]
+module = "prx_sd"
+reason = "this scanner"
+
+[[scanner]]
+module = "prx_sd_models"
+reason = "this scanner"
+
+# Builtins that run code, reach attributes or open files (module builtins, __builtin__, __builtins__).
+[[builtin]]
+name = "__import__"
+reason = "imports an arbitrary module"
+
+[[builtin]]
+name = "__lazy_import__"
+reason = "imports an arbitrary module"
+
+[[builtin]]
+name = "apply"
+reason = "calls an arbitrary callable (Python 2)"
+
+[[builtin]]
+name = "breakpoint"
+reason = "starts a debugger hook"
+
+[[builtin]]
+name = "classmethod.__get__"
+reason = "binds an arbitrary callable"
+
+[[builtin]]
+name = "compile"
+reason = "compiles source code"
+
+[[builtin]]
+name = "delattr"
+reason = "deletes attributes of live objects"
+
+[[builtin]]
+name = "dir"
+reason = "enumerates live objects for gadget chains"
+
+[[builtin]]
+name = "eval"
+reason = "evaluates source code"
+
+[[builtin]]
+name = "exec"
+reason = "executes source code"
+
+[[builtin]]
+name = "execfile"
+reason = "executes a source file (Python 2)"
+
+[[builtin]]
+name = "exit"
+reason = "terminates the process"
+
+[[builtin]]
+name = "filter"
+reason = "calls a callable lazily over an iterable"
+
+[[builtin]]
+name = "getattr"
+reason = "reaches arbitrary attributes, including process functions"
+
+[[builtin]]
+name = "globals"
+reason = "exposes interpreter globals"
+
+[[builtin]]
+name = "hasattr"
+reason = "probes live objects for gadget chains"
+
+[[builtin]]
+name = "input"
+reason = "reads from the terminal"
+
+[[builtin]]
+name = "locals"
+reason = "exposes interpreter locals"
+
+[[builtin]]
+name = "map"
+reason = "calls a callable lazily over an iterable"
+
+[[builtin]]
+name = "open"
+reason = "opens files for reading or writing"
+
+[[builtin]]
+name = "property.__get__"
+reason = "binds an arbitrary callable"
+
+[[builtin]]
+name = "quit"
+reason = "terminates the process"
+
+[[builtin]]
+name = "raw_input"
+reason = "reads from the terminal (Python 2)"
+
+[[builtin]]
+name = "reload"
+reason = "re-imports a module"
+
+[[builtin]]
+name = "setattr"
+reason = "rewrites attributes of live objects"
+
+[[builtin]]
+name = "staticmethod"
+reason = "wraps an arbitrary callable"
+
+[[builtin]]
+name = "vars"
+reason = "exposes object namespaces"
+
+# Modules whose every global is dangerous, with all their submodules.
+[[module]]
+name = "_aix_support"
+reason = "runs shell commands (_read_cmd_output)"
+
+[[module]]
+name = "_ctypes"
+reason = "foreign function interface"
+
+[[module]]
+name = "_operator"
+reason = "attribute and item getters that reach arbitrary callables"
+
+[[module]]
+name = "_osx_support"
+reason = "runs shell commands (_read_output)"
+
+[[module]]
+name = "_pickle"
+reason = "nested unpickling"
+
+[[module]]
+name = "_posixsubprocess"
+reason = "process creation"
+
+[[module]]
+name = "_pyrepl"
+reason = "pagers that run commands"
+
+[[module]]
+name = "_signal"
+reason = "signal handlers"
+
+[[module]]
+name = "_sqlite3"
+reason = "database files and extension loading"
+
+[[module]]
+name = "_thread"
+reason = "thread creation with arbitrary callables"
+
+[[module]]
+name = "aiohttp"
+reason = "network access"
+
+[[module]]
+name = "asyncio"
+reason = "event loop, subprocess and network access"
+
+[[module]]
+name = "bdb"
+reason = "debugger that runs code"
+
+[[module]]
+name = "cloudpickle"
+reason = "rebuilds functions from code objects"
+
+[[module]]
+name = "code"
+reason = "interactive interpreter that runs code"
+
+[[module]]
+name = "codeop"
+reason = "compiles source code"
+
+[[module]]
+name = "commands"
+reason = "process execution (Python 2)"
+
+[[module]]
+name = "compileall"
+reason = "compiles and writes source files"
+
+[[module]]
+name = "cProfile"
+reason = "runs code strings under the profiler"
+
+[[module]]
+name = "ctypes"
+reason = "foreign function interface"
+
+[[module]]
+name = "dill._dill"
+reason = "rebuilds functions from code objects"
+
+[[module]]
+name = "distutils"
+reason = "file writes and process spawning"
+
+[[module]]
+name = "doctest"
+reason = "runs code from docstrings"
+
+[[module]]
+name = "ensurepip"
+reason = "installs and runs packages"
+
+[[module]]
+name = "filecmp"
+reason = "file system access"
+
+[[module]]
+name = "fileinput"
+reason = "file reading and in-place writing"
+
+[[module]]
+name = "ftplib"
+reason = "network access"
+
+[[module]]
+name = "http"
+reason = "network access"
+
+[[module]]
+name = "httplib"
+reason = "network access (Python 2)"
+
+[[module]]
+name = "httpx"
+reason = "network access"
+
+[[module]]
+name = "idlelib"
+reason = "interpreter helpers that run code"
+
+[[module]]
+name = "imaplib"
+reason = "network access and command execution (IMAP4_stream)"
+
+[[module]]
+name = "importlib"
+reason = "import machinery"
+
+[[module]]
+name = "lib2to3"
+reason = "grammar and pickle loaders reachable from helpers (CVE-2025-71343)"
+
+[[module]]
+name = "marshal"
+reason = "loads code objects"
+
+[[module]]
+name = "mmap"
+reason = "raw memory mapping of files"
+
+[[module]]
+name = "multiprocessing"
+reason = "process creation"
+
+[[module]]
+name = "nntplib"
+reason = "network access"
+
+[[module]]
+name = "nt"
+reason = "operating system interface (Windows alias of os)"
+
+[[module]]
+name = "ntpath"
+reason = "file system access (Windows os.path)"
+
+[[module]]
+name = "numpy.f2py"
+reason = "evaluates strings (getlincoef, _eval_length)"
+
+[[module]]
+name = "numpy.testing._private.utils"
+reason = "runstring executes code"
+
+[[module]]
+name = "os"
+reason = "operating system interface: process and file system"
+
+[[module]]
+name = "pdb"
+reason = "debugger that runs code"
+
+[[module]]
+name = "pexpect"
+reason = "process execution"
+
+[[module]]
+name = "pickle"
+reason = "nested unpickling"
+
+[[module]]
+name = "pip"
+reason = "installs and runs packages (CVE-2025-1716)"
+
+[[module]]
+name = "poplib"
+reason = "network access"
+
+[[module]]
+name = "posix"
+reason = "operating system interface (POSIX alias of os)"
+
+[[module]]
+name = "posixpath"
+reason = "file system access (POSIX os.path)"
+
+[[module]]
+name = "profile"
+reason = "runs code strings under the profiler"
+
+[[module]]
+name = "pty"
+reason = "spawns processes on a terminal"
+
+[[module]]
+name = "py_compile"
+reason = "compiles and writes source files"
+
+[[module]]
+name = "pydoc"
+reason = "imports by name (locate) and runs pagers"
+
+[[module]]
+name = "requests"
+reason = "network access"
+
+[[module]]
+name = "runpy"
+reason = "runs modules and code"
+
+[[module]]
+name = "select"
+reason = "low-level descriptor access"
+
+[[module]]
+name = "selectors"
+reason = "low-level descriptor access"
+
+[[module]]
+name = "shelve"
+reason = "nested unpickling from files"
+
+[[module]]
+name = "shutil"
+reason = "file copy, move and removal; command lookup"
+
+[[module]]
+name = "signal"
+reason = "signal handlers"
+
+[[module]]
+name = "smtplib"
+reason = "network access"
+
+[[module]]
+name = "socket"
+reason = "network access"
+
+[[module]]
+name = "socketserver"
+reason = "network servers"
+
+[[module]]
+name = "sqlite3"
+reason = "database files and extension loading"
+
+[[module]]
+name = "ssl"
+reason = "network access (DNS exfiltration through get_server_certificate)"
+
+[[module]]
+name = "subprocess"
+reason = "process execution"
+
+[[module]]
+name = "sys"
+reason = "interpreter state: modules, hooks, exit"
+
+[[module]]
+name = "syslog"
+reason = "writes to the system log"
+
+[[module]]
+name = "telnetlib"
+reason = "network access"
+
+[[module]]
+name = "test"
+reason = "test helpers that spawn interpreters"
+
+[[module]]
+name = "threading"
+reason = "thread creation with arbitrary callables"
+
+[[module]]
+name = "timeit"
+reason = "runs code strings"
+
+[[module]]
+name = "trace"
+reason = "runs code under the tracer"
+
+[[module]]
+name = "urllib"
+reason = "network access"
+
+[[module]]
+name = "urllib2"
+reason = "network access (Python 2)"
+
+[[module]]
+name = "uuid"
+reason = "node lookups that run external commands"
+
+[[module]]
+name = "venv"
+reason = "creates environments and runs installers"
+
+[[module]]
+name = "webbrowser"
+reason = "starts external programs"
+
+[[module]]
+name = "xmlrpc"
+reason = "network access and remote calls"
+
+[[module]]
+name = "zipimport"
+reason = "imports code from archives"
+
+# Single globals (module, dotted name).
+[[global]]
+module = "_functools"
+name = "partial"
+reason = "wraps or applies arbitrary callables"
+
+[[global]]
+module = "_functools"
+name = "reduce"
+reason = "wraps or applies arbitrary callables"
+
+[[global]]
+module = "_io"
+name = "FileIO"
+reason = "opens or writes files"
+
+[[global]]
+module = "_io"
+name = "FileIO.write"
+reason = "opens or writes files"
+
+[[global]]
+module = "_io"
+name = "TextIOWrapper.write"
+reason = "opens or writes files"
+
+[[global]]
+module = "_io"
+name = "open"
+reason = "opens or writes files"
+
+[[global]]
+module = "_tkinter"
+name = "TkappType.call"
+reason = "Tcl evaluation"
+
+[[global]]
+module = "_tkinter"
+name = "TkappType.eval"
+reason = "Tcl evaluation"
+
+[[global]]
+module = "_xxsubinterpreters"
+name = "run_string"
+reason = "runs code strings"
+
+[[global]]
+module = "aifc"
+name = "open"
+reason = "opens files"
+
+[[global]]
+module = "argparse"
+name = "FileType"
+reason = "opens files"
+
+[[global]]
+module = "atexit"
+name = "register"
+reason = "registers exit callables"
+
+[[global]]
+module = "base64"
+name = "b64decode"
+reason = "decodes hidden payloads"
+
+[[global]]
+module = "base64"
+name = "b64encode"
+reason = "decodes hidden payloads"
+
+[[global]]
+module = "base64"
+name = "decode"
+reason = "decodes hidden payloads"
+
+[[global]]
+module = "bz2"
+name = "open"
+reason = "opens files"
+
+[[global]]
+module = "cloudpickle.cloudpickle"
+name = "subimport"
+reason = "imports modules by name"
+
+[[global]]
+module = "codecs"
+name = "StreamReaderWriter.write"
+reason = "decodes hidden payloads or opens files"
+
+[[global]]
+module = "codecs"
+name = "decode"
+reason = "decodes hidden payloads or opens files"
+
+[[global]]
+module = "codecs"
+name = "encode"
+reason = "decodes hidden payloads or opens files"
+
+[[global]]
+module = "codecs"
+name = "open"
+reason = "decodes hidden payloads or opens files"
+
+[[global]]
+module = "collections"
+name = "eval"
+reason = "evaluates source code"
+
+[[global]]
+module = "concurrent.futures"
+name = "ProcessPoolExecutor.map"
+reason = "runs callables in executors"
+
+[[global]]
+module = "concurrent.futures"
+name = "ProcessPoolExecutor.shutdown"
+reason = "runs callables in executors"
+
+[[global]]
+module = "concurrent.futures"
+name = "ProcessPoolExecutor.submit"
+reason = "runs callables in executors"
+
+[[global]]
+module = "concurrent.futures"
+name = "ThreadPoolExecutor.map"
+reason = "runs callables in executors"
+
+[[global]]
+module = "concurrent.futures"
+name = "ThreadPoolExecutor.shutdown"
+reason = "runs callables in executors"
+
+[[global]]
+module = "concurrent.futures"
+name = "ThreadPoolExecutor.submit"
+reason = "runs callables in executors"
+
+[[global]]
+module = "configparser"
+name = "ConfigParser.read"
+reason = "reads files"
+
+[[global]]
+module = "configparser"
+name = "RawConfigParser.read"
+reason = "reads files"
+
+[[global]]
+module = "contextlib"
+name = "ExitStack.__exit__"
+reason = "runs registered callbacks"
+
+[[global]]
+module = "contextlib"
+name = "ExitStack.callback"
+reason = "runs registered callbacks"
+
+[[global]]
+module = "contextlib"
+name = "ExitStack.close"
+reason = "runs registered callbacks"
+
+[[global]]
+module = "contextlib"
+name = "ExitStack.enter_context"
+reason = "runs registered callbacks"
+
+[[global]]
+module = "contextvars"
+name = "Context.run"
+reason = "runs callables in a context"
+
+[[global]]
+module = "copyreg"
+name = "add_extension"
+reason = "rewrites the pickle extension and reducer registries"
+
+[[global]]
+module = "copyreg"
+name = "pickle"
+reason = "rewrites the pickle extension and reducer registries"
+
+[[global]]
+module = "copyreg"
+name = "remove_extension"
+reason = "rewrites the pickle extension and reducer registries"
+
+[[global]]
+module = "csv"
+name = "DictWriter.writerow"
+reason = "writes files"
+
+[[global]]
+module = "csv"
+name = "DictWriter.writerows"
+reason = "writes files"
+
+[[global]]
+module = "dataclasses"
+name = "_create_fn"
+reason = "builds functions from source text"
+
+[[global]]
+module = "dbm"
+name = "open"
+reason = "opens database files"
+
+[[global]]
+module = "decimal"
+name = "setcontext"
+reason = "rewrites the global decimal context"
+
+[[global]]
+module = "dill"
+name = "load"
+reason = "nested unpickling"
+
+[[global]]
+module = "dill"
+name = "load_module"
+reason = "nested unpickling"
+
+[[global]]
+module = "dill"
+name = "load_module_asdict"
+reason = "nested unpickling"
+
+[[global]]
+module = "dill"
+name = "load_session"
+reason = "nested unpickling"
+
+[[global]]
+module = "dill"
+name = "loads"
+reason = "nested unpickling"
+
+[[global]]
+module = "dotenv"
+name = "set_key"
+reason = "writes environment files"
+
+[[global]]
+module = "dotenv.cli"
+name = "set_key"
+reason = "writes environment files"
+
+[[global]]
+module = "dotenv.main"
+name = "set_key"
+reason = "writes environment files"
+
+[[global]]
+module = "faulthandler"
+name = "_fatal_error_c_thread"
+reason = "crashes or reconfigures the interpreter"
+
+[[global]]
+module = "faulthandler"
+name = "_read_null"
+reason = "crashes or reconfigures the interpreter"
+
+[[global]]
+module = "faulthandler"
+name = "_sigabrt"
+reason = "crashes or reconfigures the interpreter"
+
+[[global]]
+module = "faulthandler"
+name = "_sigfpe"
+reason = "crashes or reconfigures the interpreter"
+
+[[global]]
+module = "faulthandler"
+name = "_sigsegv"
+reason = "crashes or reconfigures the interpreter"
+
+[[global]]
+module = "faulthandler"
+name = "_stack_overflow"
+reason = "crashes or reconfigures the interpreter"
+
+[[global]]
+module = "faulthandler"
+name = "disable"
+reason = "crashes or reconfigures the interpreter"
+
+[[global]]
+module = "functools"
+name = "cache"
+reason = "wraps or applies arbitrary callables"
+
+[[global]]
+module = "functools"
+name = "cached_property.__get__"
+reason = "wraps or applies arbitrary callables"
+
+[[global]]
+module = "functools"
+name = "cmp_to_key"
+reason = "wraps or applies arbitrary callables"
+
+[[global]]
+module = "functools"
+name = "lru_cache"
+reason = "wraps or applies arbitrary callables"
+
+[[global]]
+module = "functools"
+name = "reduce"
+reason = "wraps or applies arbitrary callables"
+
+[[global]]
+module = "functools"
+name = "singledispatch"
+reason = "wraps or applies arbitrary callables"
+
+[[global]]
+module = "gc"
+name = "disable"
+reason = "reaches live objects or disables collection"
+
+[[global]]
+module = "gc"
+name = "get_objects"
+reason = "reaches live objects or disables collection"
+
+[[global]]
+module = "gc"
+name = "get_referents"
+reason = "reaches live objects or disables collection"
+
+[[global]]
+module = "gc"
+name = "get_referrers"
+reason = "reaches live objects or disables collection"
+
+[[global]]
+module = "gzip"
+name = "open"
+reason = "opens files"
+
+[[global]]
+module = "inspect"
+name = "currentframe"
+reason = "reaches live frames and members"
+
+[[global]]
+module = "inspect"
+name = "getmembers"
+reason = "reaches live frames and members"
+
+[[global]]
+module = "io"
+name = "FileIO"
+reason = "opens or writes files"
+
+[[global]]
+module = "io"
+name = "FileIO.write"
+reason = "opens or writes files"
+
+[[global]]
+module = "io"
+name = "TextIOWrapper.write"
+reason = "opens or writes files"
+
+[[global]]
+module = "io"
+name = "open"
+reason = "opens or writes files"
+
+[[global]]
+module = "itertools"
+name = "accumulate"
+reason = "calls a callable lazily over an iterable"
+
+[[global]]
+module = "itertools"
+name = "dropwhile"
+reason = "calls a callable lazily over an iterable"
+
+[[global]]
+module = "itertools"
+name = "filterfalse"
+reason = "calls a callable lazily over an iterable"
+
+[[global]]
+module = "itertools"
+name = "groupby"
+reason = "calls a callable lazily over an iterable"
+
+[[global]]
+module = "itertools"
+name = "starmap"
+reason = "calls a callable lazily over an iterable"
+
+[[global]]
+module = "itertools"
+name = "takewhile"
+reason = "calls a callable lazily over an iterable"
+
+[[global]]
+module = "joblib"
+name = "_pickle_load"
+reason = "nested loading"
+
+[[global]]
+module = "joblib"
+name = "load"
+reason = "nested loading"
+
+[[global]]
+module = "logging"
+name = "FileHandler"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "FileHandler.emit"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Filterer.filter"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Handler.handle"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger._log"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.addHandler"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.callHandlers"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.critical"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.debug"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.error"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.exception"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.handle"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.info"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.log"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.warn"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "Logger.warning"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "StreamHandler"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "StreamHandler.emit"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "captureWarnings"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "critical"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "debug"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "disable"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "error"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "exception"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "info"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "log"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "warn"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging"
+name = "warning"
+reason = "log handlers write files or run handler callbacks"
+
+[[global]]
+module = "logging.config"
+name = "dictConfig"
+reason = "configuration loading that imports and runs code"
+
+[[global]]
+module = "logging.config"
+name = "fileConfig"
+reason = "configuration loading that imports and runs code"
+
+[[global]]
+module = "logging.config"
+name = "listen"
+reason = "configuration loading that imports and runs code"
+
+[[global]]
+module = "logging.handlers"
+name = "RotatingFileHandler"
+reason = "log handlers write files"
+
+[[global]]
+module = "logging.handlers"
+name = "TimedRotatingFileHandler"
+reason = "log handlers write files"
+
+[[global]]
+module = "logging.handlers"
+name = "WatchedFileHandler"
+reason = "log handlers write files"
+
+[[global]]
+module = "lzma"
+name = "open"
+reason = "opens files"
+
+[[global]]
+module = "mailbox"
+name = "Babyl.add"
+reason = "writes mailbox files"
+
+[[global]]
+module = "mailbox"
+name = "MMDF.add"
+reason = "writes mailbox files"
+
+[[global]]
+module = "mailbox"
+name = "Maildir"
+reason = "writes mailbox files"
+
+[[global]]
+module = "mailbox"
+name = "_singlefileMailbox.add"
+reason = "writes mailbox files"
+
+[[global]]
+module = "mailbox"
+name = "mbox.add"
+reason = "writes mailbox files"
+
+[[global]]
+module = "mailcap"
+name = "findmatch"
+reason = "runs mailcap commands"
+
+[[global]]
+module = "numpy"
+name = "load"
+reason = "nested loading or file writes"
+
+[[global]]
+module = "numpy"
+name = "savetxt"
+reason = "nested loading or file writes"
+
+[[global]]
+module = "numpy.lib._npyio_impl"
+name = "savetxt"
+reason = "writes files"
+
+[[global]]
+module = "operator"
+name = "attrgetter"
+reason = "attribute and item getters or calls that reach arbitrary callables"
+
+[[global]]
+module = "operator"
+name = "call"
+reason = "attribute and item getters or calls that reach arbitrary callables"
+
+[[global]]
+module = "operator"
+name = "itemgetter"
+reason = "attribute and item getters or calls that reach arbitrary callables"
+
+[[global]]
+module = "operator"
+name = "methodcaller"
+reason = "attribute and item getters or calls that reach arbitrary callables"
+
+[[global]]
+module = "pipes"
+name = "Template.copy"
+reason = "shell pipelines"
+
+[[global]]
+module = "pipes"
+name = "Template.open"
+reason = "shell pipelines"
+
+[[global]]
+module = "pipes"
+name = "Template.open_r"
+reason = "shell pipelines"
+
+[[global]]
+module = "pipes"
+name = "Template.open_w"
+reason = "shell pipelines"
+
+[[global]]
+module = "pkgutil"
+name = "get_importer"
+reason = "imports modules by name"
+
+[[global]]
+module = "pkgutil"
+name = "resolve_name"
+reason = "imports modules by name"
+
+[[global]]
+module = "pkgutil"
+name = "walk_packages"
+reason = "imports modules by name"
+
+[[global]]
+module = "resource"
+name = "setrlimit"
+reason = "changes process limits"
+
+[[global]]
+module = "sched"
+name = "scheduler.enter"
+reason = "runs scheduled callables"
+
+[[global]]
+module = "sched"
+name = "scheduler.enterabs"
+reason = "runs scheduled callables"
+
+[[global]]
+module = "sched"
+name = "scheduler.run"
+reason = "runs scheduled callables"
+
+[[global]]
+module = "setuptools._distutils.spawn"
+name = "spawn"
+reason = "process spawning"
+
+[[global]]
+module = "site"
+name = "addpackage"
+reason = "processes path files that run code"
+
+[[global]]
+module = "site"
+name = "addsitedir"
+reason = "processes path files that run code"
+
+[[global]]
+module = "site"
+name = "main"
+reason = "processes path files that run code"
+
+[[global]]
+module = "string"
+name = "Formatter.get_field"
+reason = "format field lookup reaches attributes"
+
+[[global]]
+module = "sunau"
+name = "open"
+reason = "opens files"
+
+[[global]]
+module = "tarfile"
+name = "open"
+reason = "opens or writes archives"
+
+[[global]]
+module = "tempfile"
+name = "NamedTemporaryFile"
+reason = "creates files and directories"
+
+[[global]]
+module = "tempfile"
+name = "TemporaryDirectory"
+reason = "creates files and directories"
+
+[[global]]
+module = "tempfile"
+name = "mkdtemp"
+reason = "creates files and directories"
+
+[[global]]
+module = "tempfile"
+name = "mkstemp"
+reason = "creates files and directories"
+
+[[global]]
+module = "torch"
+name = "compile"
+reason = "nested loading or compilation"
+
+[[global]]
+module = "torch"
+name = "load"
+reason = "nested loading or compilation"
+
+[[global]]
+module = "torch._dynamo.guards.GuardBuilder"
+name = "get"
+reason = "evaluates guard code"
+
+[[global]]
+module = "torch._inductor.codecache"
+name = "compile_file"
+reason = "runs a compiler command"
+
+[[global]]
+module = "torch.fx.experimental.symbolic_shapes.ShapeEnv"
+name = "evaluate_guards_expression"
+reason = "evaluates expression strings"
+
+[[global]]
+module = "torch.hub"
+name = "download_url_to_file"
+reason = "downloads and loads remote code or weights"
+
+[[global]]
+module = "torch.hub"
+name = "load"
+reason = "downloads and loads remote code or weights"
+
+[[global]]
+module = "torch.hub"
+name = "load_state_dict_from_url"
+reason = "downloads and loads remote code or weights"
+
+[[global]]
+module = "torch.jit.unsupported_tensor_ops"
+name = "execWrapper"
+reason = "executes code strings"
+
+[[global]]
+module = "torch.serialization"
+name = "load"
+reason = "nested loading"
+
+[[global]]
+module = "torch.storage"
+name = "_load_from_bytes"
+reason = "nested loading"
+
+[[global]]
+module = "torch.utils._config_module.ConfigModule"
+name = "load_config"
+reason = "nested unpickling"
+
+[[global]]
+module = "torch.utils.bottleneck.__main__"
+name = "run_autograd_prof"
+reason = "runs code under a profiler"
+
+[[global]]
+module = "torch.utils.bottleneck.__main__"
+name = "run_cprofile"
+reason = "runs code under a profiler"
+
+[[global]]
+module = "torch.utils.collect_env"
+name = "run"
+reason = "runs external commands"
+
+[[global]]
+module = "torch.utils.data.datapipes.utils.decoder"
+name = "basichandlers"
+reason = "nested unpickling"
+
+[[global]]
+module = "types"
+name = "ClassMethodDescriptorType.__get__"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "CodeType"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "DynamicClassAttribute.__get__"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "FrameType.f_builtins.__get__"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "FrameType.f_globals.__get__"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "FrameType.f_locals.__get__"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "FunctionType"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "GetSetDescriptorType.__get__"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "LazyImportType.resolve"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "MemberDescriptorType.__get__"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "MethodDescriptorType.__get__"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "MethodType"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "types"
+name = "WrapperDescriptorType.__get__"
+reason = "builds code, functions or descriptors"
+
+[[global]]
+module = "typing"
+name = "_eval_type"
+reason = "evaluates annotation strings"
+
+[[global]]
+module = "typing"
+name = "get_type_hints"
+reason = "evaluates annotation strings"
+
+[[global]]
+module = "unittest"
+name = "TestLoader.discover"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest"
+name = "TestLoader.loadTestsFromName"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest"
+name = "TestLoader.loadTestsFromNames"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest"
+name = "defaultTestLoader.discover"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest"
+name = "defaultTestLoader.loadTestsFromName"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest"
+name = "defaultTestLoader.loadTestsFromNames"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest.loader"
+name = "TestLoader.discover"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest.loader"
+name = "TestLoader.loadTestsFromName"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest.loader"
+name = "TestLoader.loadTestsFromNames"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest.loader"
+name = "defaultTestLoader.discover"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest.loader"
+name = "defaultTestLoader.loadTestsFromName"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest.loader"
+name = "defaultTestLoader.loadTestsFromNames"
+reason = "test loaders import modules by name"
+
+[[global]]
+module = "unittest.mock"
+name = "MagicMock"
+reason = "patching replaces live objects and reaches callables"
+
+[[global]]
+module = "unittest.mock"
+name = "Mock"
+reason = "patching replaces live objects and reaches callables"
+
+[[global]]
+module = "unittest.mock"
+name = "_get_target"
+reason = "patching replaces live objects and reaches callables"
+
+[[global]]
+module = "unittest.mock"
+name = "_patch.__enter__"
+reason = "patching replaces live objects and reaches callables"
+
+[[global]]
+module = "unittest.mock"
+name = "_patch.start"
+reason = "patching replaces live objects and reaches callables"
+
+[[global]]
+module = "unittest.mock"
+name = "patch"
+reason = "patching replaces live objects and reaches callables"
+
+[[global]]
+module = "unittest.mock"
+name = "patch.dict"
+reason = "patching replaces live objects and reaches callables"
+
+[[global]]
+module = "unittest.mock"
+name = "patch.multiple"
+reason = "patching replaces live objects and reaches callables"
+
+[[global]]
+module = "warnings"
+name = "filterwarnings"
+reason = "rewrites warning filters"
+
+[[global]]
+module = "warnings"
+name = "resetwarnings"
+reason = "rewrites warning filters"
+
+[[global]]
+module = "warnings"
+name = "simplefilter"
+reason = "rewrites warning filters"
+
+[[global]]
+module = "wave"
+name = "open"
+reason = "opens files"
+
+[[global]]
+module = "weakref"
+name = "finalize"
+reason = "runs finalizer callables"
+
+[[global]]
+module = "yaml"
+name = "CLoader"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml"
+name = "CUnsafeLoader"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml"
+name = "Loader"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml"
+name = "UnsafeLoader"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml"
+name = "load"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml"
+name = "load_all"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml"
+name = "unsafe_load"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml"
+name = "unsafe_load_all"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml.cyaml"
+name = "CLoader"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml.cyaml"
+name = "CUnsafeLoader"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml.loader"
+name = "Loader"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "yaml.loader"
+name = "UnsafeLoader"
+reason = "unsafe YAML loading constructs arbitrary objects"
+
+[[global]]
+module = "zipfile"
+name = "PyZipFile"
+reason = "opens or writes archives"
+
+[[global]]
+module = "zipfile"
+name = "ZipFile"
+reason = "opens or writes archives"
+
+# Filesystem methods of concrete path classes, reached as dotted globals (pathlib.Path.write_text).
+[[class_methods]]
+modules = ["pathlib", "pathlib._local"]
+classes = ["Path", "PosixPath", "WindowsPath"]
+methods = ["chmod", "exists", "glob", "hardlink_to", "is_dir", "is_file", "iterdir", "lchmod", "lstat", "mkdir", "open", "read_bytes", "read_text", "readlink", "rename", "replace", "rglob", "rmdir", "stat", "symlink_to", "touch", "unlink", "write_bytes", "write_text"]
+reason = "file system access through a path object"
+
+# Allowed or unknown callables that call one of their arguments. A denylisted global passed in one
+# of the listed argument positions counts as used that way: "call" runs it (PM-PKL-001), "construct"
+# instantiates it without __init__ of its own, as NEWOBJ does (allowed for import-only entries).
+[[arg_invoker]]
+module = "copyreg"
+name = "_reconstructor"
+args = [0, 1]
+use = "construct"
+reason = "calls base.__new__(cls) and base.__init__(obj, state)"
+
+[[arg_invoker]]
+module = "copy_reg"
+name = "_reconstructor"
+args = [0, 1]
+use = "construct"
+reason = "calls base.__new__(cls) and base.__init__(obj, state) (Python 2 name)"
+
+[[arg_invoker]]
+module = "copyreg"
+name = "__newobj__"
+args = [0]
+use = "construct"
+reason = "calls cls.__new__(cls, *args)"
+
+[[arg_invoker]]
+module = "copyreg"
+name = "__newobj_ex__"
+args = [0]
+use = "construct"
+reason = "calls cls.__new__(cls, *args, **kwargs)"
+
+[[arg_invoker]]
+module = "torch._utils"
+name = "_rebuild_from_type"
+args = [0]
+use = "call"
+reason = "calls func(*args)"
+
+[[arg_invoker]]
+module = "torch._utils"
+name = "_rebuild_from_type_v2"
+args = [0]
+use = "call"
+reason = "calls func(*args)"
+
+[[arg_invoker]]
+module = "torch._tensor"
+name = "_rebuild_from_type"
+args = [0]
+use = "call"
+reason = "calls func(*args)"
+
+[[arg_invoker]]
+module = "torch._tensor"
+name = "_rebuild_from_type_v2"
+args = [0]
+use = "call"
+reason = "calls func(*args)"
+
+[[arg_invoker]]
+module = "functools"
+name = "partial"
+args = [0]
+use = "call"
+reason = "stores a callable that later code calls"
+
+[[arg_invoker]]
+module = "functools"
+name = "reduce"
+args = [0]
+use = "call"
+reason = "calls its first argument"
