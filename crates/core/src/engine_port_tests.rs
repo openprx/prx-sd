@@ -110,6 +110,39 @@ fn suspicious_pe(apis: &[&str], entropy: bool) -> Vec<u8> {
     pe
 }
 
+fn put_be32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+/// A fat Mach-O with `entries` architectures (the P010 F1 shape of the
+/// scanner tests): one thin 64-bit arm64 `MH_EXECUTE` with no load commands,
+/// then 64-byte junk slices, each slice at a 4 KiB boundary from
+/// `first_offset` on. With 45 entries or more it is a Mach-O only by an entry
+/// offset that points at the thin slice (`magic::detect_magic`), so with
+/// `first_offset` at 0x10000 or past it the first 64 KiB alone do not show it.
+pub(super) fn fat_macho(entries: usize, first_offset: usize) -> Vec<u8> {
+    assert!(first_offset >= 8 + 20 * entries, "slices overlap the table");
+    let mut thin = vec![0u8; 256];
+    thin[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    thin[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+    thin[12..16].copy_from_slice(&2u32.to_le_bytes());
+    let junk = [0x55u8; 64];
+    let mut b = vec![0u8; first_offset];
+    put_be32(&mut b, 0, 0xCAFE_BABE);
+    put_be32(&mut b, 4, u32::try_from(entries).expect("entry count"));
+    for i in 0..entries {
+        let slice: &[u8] = if i == 0 { &thin } else { &junk };
+        let entry = 8 + 20 * i;
+        let offset = b.len();
+        put_be32(&mut b, entry, 0x0100_000C);
+        put_be32(&mut b, entry + 8, u32::try_from(offset).expect("slice offset"));
+        put_be32(&mut b, entry + 12, u32::try_from(slice.len()).expect("slice size"));
+        b.extend_from_slice(slice);
+        b.resize(b.len().next_multiple_of(0x1000), 0);
+    }
+    b
+}
+
 /// Every inert in-memory fixture, by name.
 fn fixtures() -> Vec<(String, Vec<u8>)> {
     let injector = suspicious_pe(
@@ -122,6 +155,11 @@ fn fixtures() -> Vec<(String, Vec<u8>)> {
     with_info.extend_from_slice(b" MARK_INFO ");
     let mut eicar_high = EICAR.to_vec();
     eicar_high.extend_from_slice(b"\nMARK_HIGH MARK_INFO\n");
+    // The audit's MF-1 shape: 45 entries, of which one junk slice is empty
+    // and one lies past the end of the file.
+    let mut fat_45_junk = fat_macho(45, 0x1000);
+    put_be32(&mut fat_45_junk, 8 + 20 + 12, 0);
+    put_be32(&mut fat_45_junk, 8 + 40 + 8, 0x00FF_0000);
     let mut list: Vec<(String, Vec<u8>)> = vec![
         ("empty".into(), Vec::new()),
         ("plain".into(), b"This is a normal readme file with typical text content.".to_vec()),
@@ -146,6 +184,10 @@ fn fixtures() -> Vec<(String, Vec<u8>)> {
         ),
         ("zip_header".into(), b"PK\x03\x04\x14\x00\x00\x00\x08\x00".to_vec()),
         ("elf_header".into(), b"\x7fELF\x02\x01\x01\x00".to_vec()),
+        ("fat_macho_21".into(), fat_macho(21, 0x1000)),
+        ("fat_macho_45_junk".into(), fat_45_junk),
+        // Spot check MT-1: recognised as Mach-O only from the whole file.
+        ("fat_macho_45_past_prefix".into(), fat_macho(45, 0x1_0000)),
         ("rule_text".into(), levelled_rules().into_bytes()),
     ];
     for marker in [

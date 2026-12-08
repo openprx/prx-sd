@@ -420,3 +420,26 @@ fn heuristic_engine_scores_an_unparsable_macho_as_partial() {
     assert_ne!(r.threat_level, ThreatLevel::Clean, "{r:#?}");
     assert_eq!(run_of(&r, "heuristic").status, RunStatus::Complete);
 }
+
+/// Spot check MT-1: a fat Mach-O with 45 entries whose slices all start at
+/// 0x10000 or later is a Mach-O only by its slice offsets, which lie past the
+/// prefix the orchestrator classifies. The engine `heuristic` decides the
+/// type from the whole buffer, as the pre-E1 scanner did, so the file is
+/// scored as a Mach-O (the junk slices make it partial) and is not Clean.
+#[test]
+fn heuristic_engine_recognises_a_fat_macho_past_the_prefix() {
+    let (_dir, engine) = engine_with(|c| c);
+    let data = crate::engine_port_tests::fat_macho(45, 0x1_0000);
+    let mut obj = object(&data);
+    assert_eq!(obj.prefix().len(), prx_sd_engine::PREFIX_LEN);
+    assert_eq!(
+        crate::magic::detect_magic(obj.prefix()),
+        crate::magic::FileType::Unknown
+    );
+    assert_eq!(crate::magic::detect_magic(&data), crate::magic::FileType::MachO);
+    let r = engine.orchestrator.scan(&mut obj, ScanOptions::default());
+    assert_ne!(r.threat_level, ThreatLevel::Clean, "{r:#?}");
+    let run = run_of(&r, "heuristic");
+    assert_eq!(run.status, RunStatus::Complete);
+    assert_eq!(run.outcome, OutcomeKind::Findings, "{r:#?}");
+}

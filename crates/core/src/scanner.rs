@@ -466,29 +466,21 @@ impl ScanEngine {
 /// Metal libraries), which is not executable.
 pub fn heuristic_input(data: &[u8]) -> (magic::FileType, prx_sd_parsers::ParsedFile) {
     let file_type = magic::detect_magic(data);
-    (file_type, heuristic_parse(data, file_type_to_parser(file_type)))
-}
-
-/// The parse result the heuristic layer scores for `data` parsed as `parser`, with the
-/// partial Mach-O rule of [`heuristic_input`]; the engine `heuristic` calls it with the
-/// kind the orchestrator decided.
-pub(crate) fn heuristic_parse(data: &[u8], parser: prx_sd_parsers::FileType) -> prx_sd_parsers::ParsedFile {
-    match prx_sd_parsers::parse(data, parser) {
+    let parsed = match prx_sd_parsers::parse(data, file_type_to_parser(file_type)) {
         Ok(parsed) => parsed,
-        Err(e)
-            if parser == prx_sd_parsers::FileType::MachO && !prx_sd_parsers::macho::is_foreign_fat_container(data) =>
-        {
+        Err(e) if file_type == magic::FileType::MachO && !prx_sd_parsers::macho::is_foreign_fat_container(data) => {
             warn!(error = %format!("{e:#}"), "Mach-O file could not be parsed; scoring it as a partial parse");
             prx_sd_parsers::ParsedFile::MachO(prx_sd_parsers::macho::MachOInfo::unreadable())
         }
         Err(e) => {
-            debug!(file_type = ?parser, error = %format!("{e:#}"), "parse failed; scoring the file as unparsed");
+            debug!(file_type = %file_type, error = %format!("{e:#}"), "parse failed; scoring the file as unparsed");
             prx_sd_parsers::ParsedFile::Unparsed {
                 file_type: prx_sd_parsers::FileType::Unknown,
                 size: data.len(),
             }
         }
-    }
+    };
+    (file_type, parsed)
 }
 
 /// Map our magic-based `FileType` to the parser crate's `FileType` enum.
@@ -507,6 +499,7 @@ const fn file_type_to_parser(ft: magic::FileType) -> prx_sd_parsers::FileType {
         magic::FileType::Unknown => prx_sd_parsers::FileType::Unknown,
     }
 }
+
 /// Milliseconds elapsed since `start`.
 #[allow(clippy::cast_possible_truncation)] // Scan durations will never exceed u64::MAX ms
 fn elapsed_ms(start: &Instant) -> u64 {

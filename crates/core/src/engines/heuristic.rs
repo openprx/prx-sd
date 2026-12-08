@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use prx_sd_engine::{
     Artefact, Authority, CostClass, DetectOutcome, Detector, EngineCore, EngineCtx, EngineDescriptor, EngineId,
-    EngineIdError, EngineKind, EngineState, FileKind, InputMode, Limits, RunStatus, ScanObject,
+    EngineIdError, EngineKind, EngineState, InputMode, Limits, RunStatus, ScanObject,
 };
 use prx_sd_heuristic::HeuristicEngine;
 
@@ -62,9 +62,13 @@ impl Detector for HeuristicDetector {
             Ok(data) => data,
             Err(limit) => return DetectOutcome::stopped(limit),
         };
-        // Unparsed when parsing failed, except a Mach-O, which is scored as a
-        // partial parse (`crate::scanner::heuristic_input`).
-        let parsed = crate::scanner::heuristic_parse(&data, parser_type(obj.file_kind()));
+        // The type comes from the whole buffer, not from the object's kind:
+        // that kind is decided from the first `PREFIX_LEN` bytes, and a fat
+        // Mach-O with `JAVA_MIN_MAJOR` or more entries is recognised only from
+        // slice offsets that may lie past them (`magic::detect_magic`). A
+        // parse failure is unparsed data, except a Mach-O, which is scored as
+        // a partial parse (`crate::scanner::heuristic_input`).
+        let (_, parsed) = crate::scanner::heuristic_input(&data);
         let heur = self.heuristic.analyze(&data, &parsed);
         let level = ThreatLevel::from_score(heur.score);
         if level == ThreatLevel::Clean {
@@ -80,22 +84,5 @@ impl Detector for HeuristicDetector {
         let mut detection = Detection::new(DetectionType::Heuristic, severity, LevelSource::HeuristicScore, &name);
         detection.score = Some(heur.score);
         DetectOutcome::new(vec![detection], details, RunStatus::Complete)
-    }
-}
-
-/// The parser crate's file type for an object kind.
-const fn parser_type(kind: FileKind) -> prx_sd_parsers::FileType {
-    match kind {
-        FileKind::Pe => prx_sd_parsers::FileType::PE,
-        FileKind::Elf => prx_sd_parsers::FileType::ELF,
-        FileKind::MachO => prx_sd_parsers::FileType::MachO,
-        FileKind::Pdf => prx_sd_parsers::FileType::PDF,
-        FileKind::Zip => prx_sd_parsers::FileType::Zip,
-        FileKind::Gzip => prx_sd_parsers::FileType::Gzip,
-        FileKind::Tar => prx_sd_parsers::FileType::Tar,
-        FileKind::OfficeLegacy => prx_sd_parsers::FileType::OfficeLegacy,
-        FileKind::Script => prx_sd_parsers::FileType::Script,
-        FileKind::SevenZip => prx_sd_parsers::FileType::SevenZip,
-        _ => prx_sd_parsers::FileType::Unknown,
     }
 }
