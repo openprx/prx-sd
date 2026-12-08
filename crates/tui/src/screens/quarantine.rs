@@ -1,4 +1,6 @@
-//! Screen 3, Quarantine (plan 6.2 and 6.6): the table of quarantined files
+//! Screen 3, Quarantine (plan 6.2 and 6.6).
+//!
+//! The table of quarantined files
 //! (short ID, date, threat, size, original path) with a filter, a details
 //! pane (full ID, SHA-256, full path), restore (`r`), delete (`d`) and
 //! delete all (`D`), each behind a confirmation.

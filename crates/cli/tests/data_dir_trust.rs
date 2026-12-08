@@ -1,8 +1,8 @@
-//! The data directory commands that are not scans (`import`,
-//! `import-clamav`, `quarantine`, `config`, `policy`) make one trust
-//! decision and use only the directory it judged (P008 batch 2b-F, audit
-//! R2-2): the commands that write refuse an untrusted data directory before
-//! anything is read or written, and the read-only ones say that it is not
+//! The data directory commands that are not scans make one trust decision.
+//!
+//! The commands (`import`, `import-clamav`, `quarantine`, `config`, `policy`) use only the
+//! directory it judged (P008 batch 2b-F, audit R2-2): the commands that write refuse an untrusted
+//! data directory before anything is read or written, and the read-only ones say that it is not
 //! trusted and change nothing in it.
 //!
 //! Inert data only, in temporary directories.

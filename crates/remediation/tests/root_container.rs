@@ -1,4 +1,6 @@
-//! Root-only checks of the P010 L0-D1 hot-fix: persistence cleanup is
+//! Root-only checks of the P010 L0-D1 hot-fix.
+//!
+//! Persistence cleanup is
 //! report-only, network isolation writes nothing under `/tmp`, and restore
 //! ignores a rules file planted there.
 //!

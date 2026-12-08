@@ -1,4 +1,6 @@
-//! Crypto v2 of the vault: the entries of metadata format 3 (P010 C0 design
+//! Crypto v2 of the vault.
+//!
+//! The entries of metadata format 3 (P010 C0 design
 //! 4.2 to 4.4), on the product suite of `prx-sd-crypto` (AES-128-GCM,
 //! HKDF-SHA256, `ExpandWithLabel`).
 //!

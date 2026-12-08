@@ -1,4 +1,6 @@
-//! Terminal lifecycle (plan 6.8): a guard that enters raw mode, the
+//! Terminal lifecycle (plan 6.8).
+//!
+//! A guard that enters raw mode, the
 //! alternate screen, hides the cursor and enables bracketed paste, and
 //! restores all of it on drop, on error return and on panic.
 //!
@@ -324,11 +326,11 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-    /// Unless the main path has finished restoring within `timeout`, restore
-    /// the terminal and run `on_expire` (on a thread of its own, independent
-    /// of the async runtime). The decision rests on the "done" flag, not on
-    /// whether the terminal is still in TUI mode, so a main-path restore that
-    /// blocks does not stop the watchdog; `on_expire` runs after at most
+    /// Restore the terminal and run `on_expire` unless the main path has finished within `timeout`.
+    ///
+    /// `on_expire` runs on a thread of its own, independent of the async runtime. The decision
+    /// rests on the "done" flag, not on whether the terminal is still in TUI mode, so a main-path
+    /// restore that blocks does not stop the watchdog; `on_expire` runs after at most
     /// [`RESTORE_BOUND`] more, whether or not the restore completed.
     ///
     /// A state-changing SDK call in flight is never cut: after the restore

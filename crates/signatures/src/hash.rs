@@ -181,7 +181,9 @@ pub fn route_hex(hex: &str) -> Option<(HashKind, Vec<u8>)> {
 }
 
 /// Parse a hash list, the format of `sd import` and of the `hashes/` tree of
-/// the signature repository: one entry per line as
+/// the signature repository.
+///
+/// One entry per line as
 /// `<hex> <name>`, `<hex>\t<name>`, `<hex>,<name>` or a bare `<hex>` (named
 /// `malware`); blank lines and lines starting with `#` are skipped.
 ///

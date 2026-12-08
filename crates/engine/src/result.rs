@@ -673,14 +673,13 @@ impl ScanResult {
         }
     }
 
-    /// Record what the scan did not cover (design 7.3). Each entry adds its
-    /// detail line. When there is an entry, a `Detection` with level source
-    /// [`LevelSource::ScanLimit`] (medium) is added, and a Clean verdict
-    /// becomes Suspicious with the name of [`incomplete_name`]. A Suspicious
-    /// or Malicious verdict from the layers that completed stands: an
-    /// incomplete scan never raises a verdict above Suspicious, so on its own
-    /// it never permits an automatic action
-    /// ([`Self::permits_automatic_action`]).
+    /// Record what the scan did not cover (design 7.3).
+    ///
+    /// Each entry adds its detail line. When there is an entry, a `Detection` with level source
+    /// [`LevelSource::ScanLimit`] (medium) is added, and a Clean verdict becomes Suspicious with
+    /// the name of [`incomplete_name`]. A Suspicious or Malicious verdict from the layers that
+    /// completed stands: an incomplete scan never raises a verdict above Suspicious, so on its own
+    /// it never permits an automatic action ([`Self::permits_automatic_action`]).
     ///
     /// The marker keeps P008's layer `YaraRule` when a P008 entry names it;
     /// for the other entries (P010 E0 merge step 7) its layer is `Limit` and
@@ -746,7 +745,9 @@ impl ScanResult {
     }
 
     /// What this result may be acted on and audited as (design 4.7, audit
-    /// MF-2): its own verdict, detection type and threat name, unless a
+    /// MF-2).
+    ///
+    /// Its own verdict, detection type and threat name, unless a
     /// detection is a self-match ([`Detection::self_match`]) or the verdict
     /// comes only from the incomplete-scan marker; then those of the
     /// strongest detection that is neither, so an independent detection

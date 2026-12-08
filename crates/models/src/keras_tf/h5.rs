@@ -1,4 +1,6 @@
-//! A bounded HDF5 walker for Keras `.h5` files (design 5.2, MF8): the root
+//! A bounded HDF5 walker for Keras `.h5` files (design 5.2, MF8).
+//!
+//! The root
 //! attributes `model_config`, `training_config`, `keras_version` and
 //! `backend`, and the link structure (external links, soft links, virtual
 //! datasets, external raw-data storage). No dataset is read.

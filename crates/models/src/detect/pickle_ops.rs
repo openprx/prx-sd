@@ -1,6 +1,7 @@
-//! Shape of every pickle opcode, protocols 0 to 5 (facts of the `CPython`
-//! pickle protocol, `Lib/pickletools.py`), for recognising a pickle from a few
-//! bytes without interpreting it.
+//! Shape of every pickle opcode, protocols 0 to 5.
+//!
+//! The facts are those of the `CPython` pickle protocol (`Lib/pickletools.py`), for recognising a
+//! pickle from a few bytes without interpreting it.
 //!
 //! Identification and the excluded-region head check (design 6.2.1 item 1)
 //! need only to know whether a byte sequence decodes as valid opcodes with

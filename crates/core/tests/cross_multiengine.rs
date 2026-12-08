@@ -238,9 +238,10 @@ fn elf_rootkit_miner_detection() {
 // Scenario 23: macOS dylib injection + persistence (direct heuristic)
 // ---------------------------------------------------------------------------
 
-/// Verifies heuristic detection of a macOS binary that combines dylib
-/// injection, LaunchAgent persistence, Keychain theft, and Gatekeeper bypass
-/// (MITRE ATT&CK T1546.006 + T1543.004).
+/// Verifies heuristic detection of a macOS binary that combines four macOS attack techniques.
+///
+/// The binary combines dylib injection, LaunchAgent persistence, Keychain theft, and Gatekeeper
+/// bypass (MITRE ATT&CK T1546.006 + T1543.004).
 ///
 /// The Mach-O binary contains:
 /// - DYLD_INSERT_LIBRARIES (dylib injection)

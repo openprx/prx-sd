@@ -1,4 +1,6 @@
-//! TensorFlow protobuf walks (design 5.2, MF8): `SavedModel`, `MetaGraphDef`,
+//! TensorFlow protobuf walks (design 5.2, MF8).
+//!
+//! `SavedModel`, `MetaGraphDef`,
 //! `GraphDef` and the Keras `SavedMetadata` of `keras_metadata.pb`, over the
 //! shared wire reader ([`crate::proto`]). Field numbers are those of the
 //! vendored protos in `proto/tf/` (TensorFlow v2.18.0, Keras v2.15.0).

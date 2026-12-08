@@ -1,4 +1,6 @@
-//! `sd monitor --backend fanotify` end to end (P010 batch L1): one post
+//! `sd monitor --backend fanotify` end to end (P010 batch L1).
+//!
+//! One post
 //! scan per write and none while idle (no self-loop), and a close-write of
 //! a malicious file quarantined under the automatic-action gate with
 //! `--block`.

@@ -5,7 +5,9 @@ use std::path::Path;
 
 use anyhow::Result;
 
-/// Run the TUI and exit with its status: 0 on quit, 130 on `Ctrl-C`,
+/// Run the TUI and exit with its status.
+///
+/// 0 on quit, 130 on `Ctrl-C`,
 /// `128 + signal` on a signal, 2 when it refuses to start (no terminal,
 /// `TERM=dumb`, an unusable terminal), 1 on failure. The error message is
 /// already translated and is printed after the terminal has been restored.

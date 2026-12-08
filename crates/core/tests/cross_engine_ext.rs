@@ -86,9 +86,9 @@ impl TestDirs {
 // Scenario 35: Pure YARA match without heuristic interference
 // ---------------------------------------------------------------------------
 
-/// Verifies that scanning the EICAR test signature with its hash imported
-/// produces a Malicious result via Hash detection, and that no spurious
-/// heuristic findings contaminate the result.
+/// Verifies that scanning the EICAR test signature with its hash imported is Malicious via Hash.
+///
+/// No spurious heuristic findings may contaminate the result.
 ///
 /// The EICAR string is short ASCII text with no PE/ELF/MachO structure,
 /// so the heuristic engine should produce zero findings. Detection must
@@ -141,7 +141,9 @@ fn yara_only_no_heuristic_interference() {
 // Scenario 36: Aggregate detection-type priority (Hash > YARA > Heuristic)
 // ---------------------------------------------------------------------------
 
-/// Regression test for BUG-M01: ensures ScanResult::aggregate() respects
+/// Regression test for BUG-M01.
+///
+/// Ensures ScanResult::aggregate() respects
 /// the Hash > YaraRule > Heuristic > Behavioral priority ordering when
 /// multiple engines report the same threat level.
 ///
@@ -279,7 +281,9 @@ fn threshold_unified_59_60_boundary() {
 // Scenario 38: 0xCAFEBABE disambiguation — Java .class vs FAT Mach-O
 // ---------------------------------------------------------------------------
 
-/// Regression test for BUG-M05: the 0xCAFEBABE magic is shared between
+/// Regression test for BUG-M05.
+///
+/// The 0xCAFEBABE magic is shared between
 /// Java .class files and FAT (universal) Mach-O binaries. The disambiguator
 /// uses bytes 4-7 as `nfat_arch`: values 1-44 are treated as FAT Mach-O,
 /// while 45 and above (Java major_version) are FAT Mach-O only when the

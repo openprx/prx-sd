@@ -1,4 +1,6 @@
-//! The canonical writer of design 11.1: UTF-8, sorted keys, arrays sorted by their stated key, two-space
+//! The canonical writer of design 11.1.
+//!
+//! UTF-8, sorted keys, arrays sorted by their stated key, two-space
 //! indentation, a final newline, integers only. The same inputs give byte-identical output.
 //!
 //! Keys are sorted by this writer itself, not by `serde_json::Map`, because another crate of the workspace

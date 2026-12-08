@@ -1,4 +1,6 @@
-//! Screen 2, Scan (plan 6.2): the target input (pre-filled from `sd tui
+//! Screen 2, Scan (plan 6.2).
+//!
+//! The target input (pre-filled from `sd tui
 //! PATHS`, a paste is accepted), the recursive and list-clean toggles,
 //! while it runs a gauge, rates, elapsed time and ETA, the current file and
 //! the counters, a findings table that fills as the scan goes, a details

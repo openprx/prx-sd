@@ -80,9 +80,10 @@ fn make_pe_bytes_with_strings(strings: &[&str]) -> Vec<u8> {
 // Scenario 12: PE process-injection combo → Malicious (score capped at 100)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Verifies that a PE combining process-injection APIs, a writable+executable
-/// section with entropy > 7.0, and a zeroed timestamp accumulates enough
-/// heuristic findings to be classified Malicious with a capped score of 100.
+/// Verifies that a PE combining injection APIs, a W+X section and a zeroed timestamp is Malicious.
+///
+/// The process-injection APIs, the writable+executable section with entropy > 7.0 and the zeroed
+/// timestamp accumulate enough heuristic findings for a capped score of 100.
 ///
 /// MITRE ATT&CK: T1055 (Process Injection), T1027 (Obfuscated Files).
 #[test]
@@ -218,9 +219,10 @@ fn assert_packer_detected(section_names: &[&str], expected_packer: &str, also_up
     }
 }
 
-/// Tests all 11 packer families recognised by the engine's section-name
-/// heuristic.  Each sub-case exercises one distinct packer family using the
-/// canonical section names documented in the PE packer catalogue.
+/// Tests all 11 packer families recognised by the engine's section-name heuristic.
+///
+/// Each sub-case exercises one distinct packer family using the canonical section names documented
+/// in the PE packer catalogue.
 ///
 /// Coverage: UPX, ASPack, Themida, VMProtect, PECompact, MPRESS, Enigma,
 /// NSPack, PEtite, Yoda, MEW.
@@ -264,10 +266,10 @@ fn pe_packer_detection_all_families() {
 // Scenario 14: Anti-debug API detection
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Confirms that a PE importing only `IsDebuggerPresent` and
-/// `CheckRemoteDebuggerPresent` is correctly classified as at least Suspicious
-/// and that both the per-API `SuspiciousApi` findings and the aggregate
-/// `AntiDebug` finding are emitted.
+/// Confirms that a PE importing only debugger-detection APIs is at least Suspicious.
+///
+/// The PE imports only `IsDebuggerPresent` and `CheckRemoteDebuggerPresent`; both the per-API
+/// `SuspiciousApi` findings and the aggregate `AntiDebug` finding must be emitted.
 ///
 /// MITRE ATT&CK: T1622 (Debugger Evasion).
 #[test]
@@ -419,7 +421,12 @@ fn scoring_boundary_29_30_59_60() {
 // Scenario 16: SuspiciousApi bonus — +15 when ≥ 3 distinct APIs found
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Validates the API co-occurrence bonus: when 3 or more `SuspiciousApi`
+/// Validates the API co-occurrence bonus.
+///
+/// When 3 or more `SuspiciousApi` findings are present, `aggregate_score` adds a flat +15 bonus on
+/// top of the per-finding weights.
+///
+/// When 3 or more `SuspiciousApi`
 /// findings are present, `aggregate_score` adds a flat +15 bonus on top of
 /// the per-finding weights.
 ///

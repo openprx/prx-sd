@@ -1,6 +1,7 @@
-//! Decrypt-only path of crypto-v1 entries (metadata formats 1 and 2:
-//! AES-256-GCM under `.key`, the record's random nonce, empty AAD, one
-//! buffer of the whole file), kept for one release (P010 C0 design 4.5).
+//! Decrypt-only path of crypto-v1 entries, kept for one release (P010 C0 design 4.5).
+//!
+//! Metadata formats 1 and 2: AES-256-GCM under `.key`, the record's random nonce, empty AAD, one
+//! buffer of the whole file.
 //!
 //! Removal: release N+1 deletes this module and the `aes-gcm` dependency;
 //! a crypto-v1 entry is then reported as `UnsupportedFormat` with the

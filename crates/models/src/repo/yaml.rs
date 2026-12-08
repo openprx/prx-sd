@@ -1,5 +1,7 @@
 //! A bounded reader for the subset of YAML that Hydra and `NeMo` configs use
-//! (design MF0 6.8, plan 6.8): it finds the callables a configuration would
+//! (design MF0 6.8, plan 6.8).
+//!
+//! It finds the callables a configuration would
 //! instantiate, and nothing else.
 //!
 //! This is not a YAML engine. It reads line by line and never builds a tree:

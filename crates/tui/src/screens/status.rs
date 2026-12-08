@@ -1,4 +1,6 @@
-//! Screen 1, Status (plan 6.2): the overall verdict derived from the health
+//! Screen 1, Status (plan 6.2).
+//!
+//! The overall verdict derived from the health
 //! warnings, each warning with the keys that fix it, the service state, the
 //! signature database, the quarantine, threat records per day and the
 //! recent threats. Every name and path from the SDK is drawn as
@@ -120,10 +122,10 @@ const fn is_service_warning(warning: &HealthWarning) -> bool {
     )
 }
 
-/// The overall verdict of the current state (batch 4g TUI part, "Verdict
-/// rule"; contract A29b C8). The health and the service view are two probes
-/// at different moments; the service is judged again here, so a
-/// disagreement can only lose PROTECTED or MONITORING, never produce them:
+/// The overall verdict of the current state (batch 4g TUI part, "Verdict rule"; contract A29b C8).
+///
+/// The health and the service view are two probes at different moments; the service is judged again
+/// here, so a disagreement can only lose PROTECTED or MONITORING, never produce them:
 ///
 /// 1. dashboard not loaded, or the service check pending: NOT CHECKED;
 /// 2. any risk warning: AT RISK;

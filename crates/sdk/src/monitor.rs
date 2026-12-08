@@ -111,7 +111,9 @@ pub enum MonitorEvent {
     /// Sent first. Files that change before the engine is ready are queued
     /// and scanned once it is.
     Watching { paths: Vec<SdkPath>, backend: String },
-    /// A file was scanned. Clean results: at most 20 per second, the rest
+    /// A file was scanned. Clean results.
+    ///
+    /// At most 20 per second, the rest
     /// counted in [`MonitorSummary::clean_unreported`]. Suspicious and
     /// malicious results are never dropped and are followed by `Threat`.
     ///
@@ -124,9 +126,10 @@ pub enum MonitorEvent {
     ///
     /// Untrusted text: sanitise before display.
     Quarantined { path: SdkPath, id: QuarantineId },
-    /// Ransomware-like behaviour. `score` is set for a suspicious verdict,
-    /// `None` for a definitive one. The `notify` watcher reports no process,
-    /// so `pid` and `process` describe the detector's placeholder.
+    /// Ransomware-like behaviour.
+    ///
+    /// `score` is set for a suspicious verdict, `None` for a definitive one. The `notify` watcher
+    /// reports no process, so `pid` and `process` describe the detector's placeholder.
     ///
     /// Untrusted text: sanitise before display.
     Ransomware {

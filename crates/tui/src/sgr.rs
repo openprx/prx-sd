@@ -1,8 +1,9 @@
-//! A writer between the ratatui backend and the terminal that sends the
-//! named ANSI colours as SGR `30`-`37`/`90`-`97` (and `40`-`47`/`100`-`107`)
-//! instead of the 256-colour form `38;5;n` that crossterm writes for them.
-//! Some 8 and 16-colour consoles ignore `38;5;n` (batch 3a UI review
-//! R2-P2-5). Indices 16 to 255 and true colour pass through unchanged.
+//! A writer between the ratatui backend and the terminal that sends named ANSI colours as SGR
+//! codes.
+//!
+//! The named colours go as SGR `30`-`37`/`90`-`97` (and `40`-`47`/`100`-`107`) instead of the
+//! 256-colour form `38;5;n` that crossterm writes for them. Some 8 and 16-colour consoles ignore
+//! `38;5;n` (batch 3a UI review R2-P2-5). Indices 16 to 255 and true colour pass through unchanged.
 //!
 //! The backend writes a frame and then flushes; this writer buffers until
 //! the flush, so every control sequence is complete when it is rewritten.

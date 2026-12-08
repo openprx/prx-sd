@@ -316,7 +316,9 @@ fn untrusted(cause: DataDirCause, owner: u32, path: &Path) -> SdkError {
 }
 
 /// Visit the entries the root rule judges, in its order, with their
-/// physical paths: the walked chain from `/` (facts from `fstat` of each
+/// physical paths.
+///
+/// The walked chain from `/` (facts from `fstat` of each
 /// descriptor the walk opened); when the data directory exists,
 /// `signatures/`, `yara/` and `ioc/` opened without following a link through
 /// the walk's descriptor; then `data.mdb` and `lock.mdb` in `signatures/`.
@@ -646,12 +648,12 @@ fn lock_open_error(e: OpenFileError, lock_path: &Path) -> SdkError {
     }
 }
 
-/// Before LMDB opens `signatures/` by path (`path`, the physical path of the
-/// data directory staging holds, joined with `signatures`), for every user:
-/// the directory the path resolves to now (a fresh descriptor walk) must be
-/// `held`, the one held through the data directory's descriptor (same
-/// device and inode), else `Refused { TargetChanged }`; and `data.mdb` and
-/// `lock.mdb` in it must be missing or regular files (`Refused { Symlink }`,
+/// Check `signatures/` before LMDB opens it by path, for every user.
+///
+/// `path` is the physical path of the data directory staging holds, joined with `signatures`. The
+/// directory the path resolves to now (a fresh descriptor walk) must be `held`, the one held
+/// through the data directory's descriptor (same device and inode), else `Refused { TargetChanged
+/// }`; and `data.mdb` and `lock.mdb` in it must be missing or regular files (`Refused { Symlink }`,
 /// `Refused { NotARegularFile }`).
 ///
 /// When `euid` is 0, the root rule is applied once more on fresh facts
@@ -961,9 +963,9 @@ impl Staging {
         }
     }
 
-    /// Open the data directory, remove leftover staging directories, and
-    /// create this update's; returns the staging set and the (empty) file
-    /// the archive is downloaded into.
+    /// Open the data directory, remove leftover staging directories, and create this update's.
+    ///
+    /// Returns the staging set and the (empty) file the archive is downloaded into.
     ///
     /// Refuses as root unless the data directory passes the root rule
     /// ([`rule_facts`], [`dir_cause`], [`db_file_cause`]) on the descriptors

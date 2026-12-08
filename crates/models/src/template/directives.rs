@@ -1,6 +1,8 @@
-//! Text patterns of `catalogue/directives.toml` and the benign URL domains of
-//! `catalogue/benign-domains.toml` (design 5.2), and the shell readings of a
-//! text (cmd carets, POSIX empty quotes and backslashes).
+//! Text patterns and benign URL domains of the template catalogue.
+//!
+//! The patterns are those of `catalogue/directives.toml` and the domains those of
+//! `catalogue/benign-domains.toml` (design 5.2), plus the shell readings of a text (cmd carets,
+//! POSIX empty quotes and backslashes).
 //!
 //! Patterns run on bytes with the `regex` crate, whose matching time is linear
 //! in the input; each is compiled once with a 1 MiB program size limit, and a
