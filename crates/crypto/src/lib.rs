@@ -8,7 +8,9 @@
 //! The constructions mirror RFC 9420 with the label prefix [`LABEL_PREFIX`]
 //! (`"PRX-SD 1.0 "` instead of `"MLS 1.0 "`):
 //!
-//! - labelled signatures ([`Crypto::verify_labeled`], `SignWithLabel`),
+//! - labelled signatures ([`Crypto::verify_labeled`], `SignWithLabel`), and
+//!   [`PinnedKeys::verify_pinned`], which accepts a key only for the label
+//!   its pinned role is bound to,
 //! - key IDs ([`Crypto::key_id`], `RefHash` over the canonical public key),
 //! - the labelled hash ([`Crypto::hash_labeled`], [`Crypto::hash_labeled_digest`]):
 //!   `RefHash` over a 44-byte content record that carries the content length and
@@ -28,6 +30,7 @@ mod error;
 mod hasher;
 mod keys;
 mod labels;
+mod pinned;
 mod provider;
 mod tree;
 mod wire;
@@ -38,6 +41,7 @@ pub use hasher::Hasher;
 pub use keys::SigningKey;
 pub use keys::{AeadKey, HpkePrivateKey, HpkeSealed, KeyId, Prk, PublicKey, SecretBytes, Signature};
 pub use labels::{HashLabel, HpkeInfo, KdfLabel, Label, Role};
+pub use pinned::{Pin, PinnedKeys};
 pub use provider::{Crypto, crypto};
 pub use tree::{CHUNK_SIZE, ContentDigest, TreeHasher};
 

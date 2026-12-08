@@ -30,4 +30,13 @@ pub enum CryptoError {
     /// Any other provider failure (opaque).
     #[error("crypto provider error")]
     Provider,
+    /// The key id named by a signature is not among the pinned keys.
+    #[error("signing key is not pinned")]
+    KeyNotPinned,
+    /// The key is pinned for another role than the one bound to the label.
+    #[error("signing key is pinned for another role")]
+    RoleMismatch,
+    /// A pin table lists one key more than once.
+    #[error("a key is pinned more than once")]
+    PinConflict,
 }

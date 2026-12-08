@@ -213,6 +213,8 @@ pub struct GgufFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvEntry {
     pub key: String,
+    /// The GGUF value type as read (integers of every width share [`KvValue::Int`]).
+    pub value_type: u32,
     pub value: KvValue,
     pub offset: u64,
 }

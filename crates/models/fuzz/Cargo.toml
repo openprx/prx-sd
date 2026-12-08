@@ -11,7 +11,8 @@ cargo-fuzz = true
 # fuzz infrastructure of P010 R3.
 [dependencies]
 libfuzzer-sys = "0.4.13"
-prx-sd-models = { path = ".." }
+# The parsers only: the `crypto` feature (fingerprints) has no fuzz target yet.
+prx-sd-models = { path = "..", default-features = false }
 
 # Outside the main workspace.
 [workspace]

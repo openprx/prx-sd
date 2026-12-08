@@ -132,6 +132,12 @@ pub trait ModelSource: Send + Sync {
 
     fn identity(&self) -> &SourceIdentity;
 
+    /// Checks that the object has not changed since the source was opened;
+    /// a change is [`SourceError::Changed`]. Sources over memory never change.
+    fn verify_unchanged(&self) -> Result<(), SourceError> {
+        Ok(())
+    }
+
     /// Reads exactly `buf.len()` bytes or fails (`Io("short read")` before end of file).
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
         let mut done = 0usize;
@@ -274,6 +280,10 @@ impl ModelSource for WindowSource<'_> {
 
     fn identity(&self) -> &SourceIdentity {
         &self.identity
+    }
+
+    fn verify_unchanged(&self) -> Result<(), SourceError> {
+        self.parent.verify_unchanged()
     }
 }
 

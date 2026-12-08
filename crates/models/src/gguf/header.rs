@@ -31,7 +31,7 @@ pub(super) const ARRAY_MAX: u64 = 10_000_000;
 /// A tensor with more dimensions than this is PM-GGUF-002.
 pub(super) const N_DIMS_MAX: u32 = 8;
 /// Arrays nested deeper than this are PM-GGUF-002.
-const NEST_MAX: usize = 4;
+pub(super) const NEST_MAX: usize = 4;
 /// Bytes of a string value kept in the facts.
 pub(super) const PREFIX_MAX: u64 = 4096;
 /// Chunk in which long strings are hashed.
@@ -300,10 +300,15 @@ fn read_kv(cur: &mut Cursor<'_>, v1: bool, budget: &Budget, acct: &mut Account<'
     let key = short_string(cur, key_len, acct)?;
     let vtype = cur.u32()?;
     let value = read_value(cur, vtype, v1, budget, acct)?;
-    Ok(KvEntry { key, value, offset })
+    Ok(KvEntry {
+        key,
+        value_type: vtype,
+        value,
+        offset,
+    })
 }
 
-fn signed(t: u32, raw: u64) -> i128 {
+pub(super) fn signed(t: u32, raw: u64) -> i128 {
     match t {
         T_I8 => i128::from(i8::from_ne_bytes([u8::try_from(raw).unwrap_or(0)])),
         T_I16 => i128::from(i16::from_ne_bytes(u16::try_from(raw).unwrap_or(0).to_ne_bytes())),

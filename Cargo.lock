@@ -4876,6 +4876,7 @@ dependencies = [
  "flate2",
  "minijinja",
  "parking_lot",
+ "prx-sd-crypto",
  "prx-sd-safefs",
  "regex",
  "serde",
