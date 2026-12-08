@@ -33,7 +33,7 @@ mod store;
 mod target;
 pub mod vault;
 
-pub use migrate::{EntryOutcome, KeptReason, MigrateOptions, MigrateReport};
+pub use migrate::{EntryOutcome, KeptReason, MigrateDenied, MigrateOptions, MigrateProgress, MigrateReport};
 pub use prx_sd_safefs::FileStamp;
 pub use restore::{batch_delete, batch_restore, cleanup_expired};
 pub use target::{

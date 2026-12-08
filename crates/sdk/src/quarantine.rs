@@ -106,6 +106,15 @@ pub struct QuarantineStats {
     /// than the bound, or unparsable (contract A32).
     #[serde(default)]
     pub skipped: u64,
+    /// Entries in the vault format of an earlier version (metadata format
+    /// 1 or 2) or with an unfinished migration; they restore, and
+    /// [`Sdk::start_quarantine_migration`] reseals them (P010 C2-F).
+    #[serde(default)]
+    pub legacy_entries: u64,
+    /// Entries whose encrypted file is missing or does not have the length
+    /// the record needs; never removed by a migration (P010 C2-F).
+    #[serde(default)]
+    pub damaged_entries: u64,
 }
 
 /// Options of [`Sdk::quarantine_restore`] (contract A2).
@@ -251,7 +260,7 @@ fn probe(path: &Path, operation: Operation) -> Result<Option<fs::Metadata>, SdkE
 
 /// Open an existing vault without creating anything: `None` when the vault
 /// directory, its key or its metadata directory does not exist.
-fn open_existing(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
+pub(crate) fn open_existing(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
     let op = Operation::ReadQuarantine;
     let key = dir.join(".key");
     let meta = dir.join("meta");
@@ -547,11 +556,11 @@ fn restore_blocking(
 }
 
 impl Sdk {
-    fn quarantine_dir(&self) -> PathBuf {
+    pub(crate) fn quarantine_dir(&self) -> PathBuf {
         self.inner.paths.quarantine.as_path().to_path_buf()
     }
 
-    fn data_dir(&self) -> PathBuf {
+    pub(crate) fn data_dir(&self) -> PathBuf {
         self.inner.paths.data_dir.as_path().to_path_buf()
     }
 
@@ -744,6 +753,8 @@ fn stats_of(vault: &Quarantine, dir: &Path, limits: ListLimits) -> Result<Quaran
         orphaned_files: stats.orphaned_files,
         truncated: listing.truncated,
         skipped: listing.skipped,
+        legacy_entries: stats.legacy_entries,
+        damaged_entries: stats.damaged_entries,
     })
 }
 

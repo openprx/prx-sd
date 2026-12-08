@@ -18,9 +18,12 @@
 //! Every step ends at a test hook ([`Hook::Migrate`]); an error injected
 //! there stops the run without any cleanup, as a crash would.
 
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use prx_sd_safefs::hook::{Hook, MigrateStep, hook};
@@ -42,7 +45,9 @@ pub struct MigrateOptions {
     /// The root service's background run: it does not run at all when the
     /// vault lock is unavailable (a foreground run proceeds with a warning).
     pub background: bool,
-    /// Pause between two entries, with the lock released.
+    /// Pause after an entry the run worked on (any outcome but
+    /// [`EntryOutcome::Current`]), with the lock released; an entry that
+    /// is already current costs no pause.
     pub pause: Duration,
 }
 
@@ -104,6 +109,10 @@ pub enum KeptReason {
     Unsupported,
     /// Another I/O error; the next run converges the entry.
     Io,
+    /// A background run found the vault lock held by another process for
+    /// the whole bounded retry; the entry was not looked at and the next
+    /// run takes it up (P010 C0 design 4.5, Amendment C2-MF1).
+    Locked,
 }
 
 /// The result of a migration run.
@@ -115,6 +124,72 @@ pub struct MigrateReport {
     /// A background run did not start, or stopped, because the vault lock
     /// is unavailable on this file system.
     pub lock_unavailable: bool,
+    /// The run was cancelled between two entries; the entries not listed
+    /// were not looked at and are left as they were.
+    pub cancelled: bool,
+}
+
+/// Progress of a migration run, reported after each entry
+/// ([`Quarantine::migrate_observed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MigrateProgress {
+    /// Entries looked at so far, this one included.
+    pub done: usize,
+    /// Records the run found when it started.
+    pub total: usize,
+    /// The entry just looked at.
+    pub id: QuarantineId,
+    /// What the run did with it.
+    pub outcome: EntryOutcome,
+}
+
+/// A migration refused before any entry was looked at.
+///
+/// Returned inside the [`anyhow::Error`] of [`Quarantine::migrate_with`];
+/// callers recover it with `err.downcast_ref::<MigrateDenied>()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MigrateDenied {
+    /// The process with effective uid `euid` is not the vault's owner:
+    /// root migrates only a vault it trusts as a whole, any other process
+    /// only a vault whose single owner it is (P002 1e rules, P010 C0 design
+    /// 4.5 with Amendment C2-MF1). `owner` is the vault directory's owner;
+    /// `path` the vault directory.
+    NotOwner { path: PathBuf, owner: u32, euid: u32 },
+}
+
+impl fmt::Display for MigrateDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotOwner { path, owner, euid } => write!(
+                f,
+                "not migrated: only the vault's owner (uid {owner}, with the vault, its metadata directory and key owned by it and writable by nobody else) migrates it, this process runs as uid {euid}: {}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MigrateDenied {}
+
+/// Granularity of the pause between two entries, so that a cancellation
+/// is seen within it.
+const PAUSE_SLICE: Duration = Duration::from_millis(50);
+
+/// Sleep for `pause` unless `cancel` is set first; true when cancelled.
+fn pause_unless_cancelled(pause: Duration, cancel: &AtomicBool) -> bool {
+    let end = Instant::now() + pause;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(PAUSE_SLICE));
+    }
 }
 
 impl MigrateReport {
@@ -177,15 +252,61 @@ impl Quarantine {
 
     /// [`Self::migrate`] with `options`.
     pub fn migrate_with(&self, options: MigrateOptions) -> Result<MigrateReport> {
+        self.migrate_observed(options, &AtomicBool::new(false), &mut |_| {})
+    }
+
+    /// [`Self::migrate_with`], calling `progress` after each entry and
+    /// stopping between two entries once `cancel` is set (an entry in
+    /// progress is always finished or left in a recoverable state first;
+    /// a pause between entries ends early). A cancelled run returns its
+    /// report with `cancelled` set. A refusal by the owner rule is a
+    /// [`MigrateDenied`] in the error.
+    pub fn migrate_observed(
+        &self,
+        options: MigrateOptions,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(&MigrateProgress),
+    ) -> Result<MigrateReport> {
         self.check_migrate_owner()?;
         let mut report = MigrateReport::default();
         let mut warned = false;
-        for (n, id) in self.record_ids()?.into_iter().enumerate() {
-            if n > 0 && !options.pause.is_zero() {
-                std::thread::sleep(options.pause);
+        let ids = self.record_ids()?;
+        let total = ids.len();
+        let mut worked = false;
+        for (n, id) in ids.into_iter().enumerate() {
+            let cancelled = if worked && !options.pause.is_zero() {
+                pause_unless_cancelled(options.pause, cancel)
+            } else {
+                cancel.load(Ordering::SeqCst)
+            };
+            if cancelled {
+                tracing::info!(vault = ?self.store.path(), done = n, total, "vault migration cancelled");
+                report.cancelled = true;
+                return Ok(report);
             }
-            let lock = match self.lock() {
+            // A background run never waits for the lock: the bounded
+            // non-blocking retry (Amendment C2-MF1, Lead decision for the
+            // root service); a foreground run waits.
+            let attempt = if options.background {
+                self.lock_without_waiting()
+            } else {
+                self.lock()
+            };
+            let lock = match attempt {
                 Ok(lock) => Some(lock),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    tracing::info!(id = %id, error = %e, "vault migration: entry skipped, the vault lock is held");
+                    let outcome = EntryOutcome::Kept(KeptReason::Locked);
+                    worked = true;
+                    report.entries.push((id, outcome));
+                    progress(&MigrateProgress {
+                        done: n + 1,
+                        total,
+                        id,
+                        outcome,
+                    });
+                    continue;
+                }
                 Err(e) if lock_unavailable(&e) && options.background => {
                     tracing::warn!(vault = ?self.store.path(), error = %e, "vault lock unavailable; background migration not run");
                     report.lock_unavailable = true;
@@ -210,7 +331,14 @@ impl Quarantine {
                 Err(Stop::Crash(e)) => return Err(e),
             };
             drop(lock);
+            worked = outcome != EntryOutcome::Current;
             report.entries.push((id, outcome));
+            progress(&MigrateProgress {
+                done: n + 1,
+                total,
+                id,
+                outcome,
+            });
         }
         tracing::info!(
             vault = ?self.store.path(),
@@ -231,11 +359,11 @@ impl Quarantine {
             let euid = crate::vault::rule_euid();
             let facts = self.store.owner_facts();
             if !crate::store::migrate_permitted(euid, facts) {
-                let owner = facts.vault.uid;
-                anyhow::bail!(
-                    "not migrated: only the vault's owner (uid {owner}, with the vault, its metadata directory and key owned by it and writable by nobody else) migrates it, this process runs as uid {euid}: {}",
-                    self.store.path().display()
-                );
+                return Err(anyhow::Error::new(MigrateDenied::NotOwner {
+                    path: self.store.path().to_path_buf(),
+                    owner: facts.vault.uid,
+                    euid,
+                }));
             }
         }
         Ok(())

@@ -1210,6 +1210,26 @@ impl Quarantine {
         self.store.lock()
     }
 
+    /// The vault lock without waiting: the bounded non-blocking retry of
+    /// [`Self::lock`] whoever the caller is ([`io::ErrorKind::WouldBlock`]
+    /// when it runs out). Used by the root service's background migration.
+    /// On platforms without the non-blocking lock it waits like
+    /// [`Self::lock`].
+    pub(crate) fn lock_without_waiting(&self) -> io::Result<VaultLock> {
+        #[cfg(test)]
+        if LOCK_UNAVAILABLE.with(std::cell::Cell::get) {
+            return Err(unavailable_for_test());
+        }
+        self.lock_bounded()
+    }
+
+    /// The non-blocking lock is not available here: wait like
+    /// [`Self::lock`].
+    #[cfg(not(unix))]
+    fn lock_bounded(&self) -> io::Result<VaultLock> {
+        self.store.lock()
+    }
+
     /// Whether this process acts as root on a vault root does not trust.
     #[cfg(unix)]
     fn root_on_foreign_vault(&self) -> bool {

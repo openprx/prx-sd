@@ -714,6 +714,7 @@ const fn kept_text(reason: KeptReason) -> &'static str {
         KeptReason::Damaged => "its encrypted file is missing or invalid; nothing was removed",
         KeptReason::Changed => "a file changed while it was migrated; run the command again",
         KeptReason::Unsupported => "its metadata is not in a format this version reads",
+        KeptReason::Locked => "another process held the vault lock; run the command again",
         _ => "an I/O error stopped it; run the command again",
     }
 }
@@ -766,6 +767,7 @@ mod tests {
             KeptReason::Changed,
             KeptReason::Unsupported,
             KeptReason::Io,
+            KeptReason::Locked,
         ];
         let mut texts: Vec<&str> = reasons.iter().map(|r| kept_text(*r)).collect();
         texts.sort_unstable();

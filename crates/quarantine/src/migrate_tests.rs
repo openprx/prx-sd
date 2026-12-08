@@ -10,6 +10,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use prx_sd_crypto::CryptoError;
@@ -921,6 +922,10 @@ fn root_does_not_migrate_user_vault() {
     let _euid = EuidOverride::set(if owner == 0 { 4242 } else { 0 });
     let err = v.migrate().unwrap_err();
     assert!(format!("{err:#}").contains("only the vault's owner"), "{err:#}");
+    assert!(
+        matches!(err.downcast_ref::<MigrateDenied>(), Some(MigrateDenied::NotOwner { owner: o, .. }) if *o == owner),
+        "{err:#}"
+    );
     assert_eq!(record(&v, id).format_version, 2);
     assert!(!e3_path(&v, id).exists());
 }
@@ -1274,4 +1279,144 @@ fn stats_counts_uninspectable_entry_as_damaged() {
     let stats = stats.unwrap();
     assert_eq!(stats.count, 2);
     assert_eq!((stats.legacy_entries, stats.damaged_entries), (1, 1), "{stats:?}");
+}
+
+#[test]
+fn migrate_reports_progress_per_entry() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let legacy = write_v1_entry(&v, b"inert legacy", 2);
+    let current = quarantine_bytes(&v, &base, b"inert current");
+    let mut seen = Vec::new();
+    let report = v
+        .migrate_observed(MigrateOptions::new(), &AtomicBool::new(false), &mut |p| {
+            seen.push((p.done, p.total, p.id, p.outcome));
+        })
+        .unwrap();
+    assert!(!report.cancelled);
+    let expected: Vec<_> = report
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(n, (id, outcome))| (n + 1, 2, *id, *outcome))
+        .collect();
+    assert_eq!(seen, expected);
+    assert!(
+        seen.iter()
+            .any(|(_, _, id, o)| *id == legacy && *o == EntryOutcome::Migrated)
+    );
+    assert!(
+        seen.iter()
+            .any(|(_, _, id, o)| *id == current && *o == EntryOutcome::Current)
+    );
+}
+
+#[test]
+fn cancelled_migration_stops_between_entries() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let ids: Vec<_> = (0..3u8).map(|n| write_v1_entry(&v, &content(64, n), 2)).collect();
+    let cancel = AtomicBool::new(false);
+    let report = v
+        .migrate_observed(MigrateOptions::new(), &cancel, &mut |p| {
+            if p.done == 1 {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.migrated(), 1, "{report:?}");
+    let migrated: Vec<_> = ids.iter().filter(|id| record(&v, **id).format_version == 3).collect();
+    assert_eq!(migrated.len(), 1);
+    // Every entry still restores, and a later run finishes the others.
+    for (n, id) in ids.iter().enumerate() {
+        assert_eq!(restored(&v, *id, &base), content(64, u8::try_from(n).unwrap()));
+    }
+}
+
+#[test]
+fn cancel_before_start_looks_at_nothing() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let id = write_v1_entry(&v, b"inert", 2);
+    let report = v
+        .migrate_observed(MigrateOptions::background(), &AtomicBool::new(true), &mut |_| {})
+        .unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.entries, Vec::new());
+    assert_eq!(record(&v, id).format_version, 2);
+}
+
+#[test]
+fn cancel_during_pause_ends_the_run_early() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    write_v1_entry(&v, b"inert one", 2);
+    write_v1_entry(&v, b"inert two", 2);
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let report = v
+        .migrate_observed(MigrateOptions::background(), &cancel, &mut |_| {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.entries.len(), 1);
+    assert!(
+        start.elapsed() < Duration::from_millis(900),
+        "the 1 s pause ended early: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn background_pause_follows_only_entries_that_needed_work() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    for n in 0..3u8 {
+        quarantine_bytes(&v, &base, &content(32, n));
+    }
+    let start = Instant::now();
+    let report = v.migrate_with(MigrateOptions::background()).unwrap();
+    assert_eq!(report.entries.len(), 3);
+    assert!(report.entries.iter().all(|(_, o)| *o == EntryOutcome::Current));
+    assert!(
+        start.elapsed() < Duration::from_millis(900),
+        "current entries cost no pause: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn background_migration_does_not_wait_for_a_held_lock() {
+    let (_tmp, base) = base();
+    let v = open_vault(&base);
+    let id = write_v1_entry(&v, b"inert", 2);
+    // Another process (here: another descriptor on another thread) holds
+    // the lock for longer than the bounded retry.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let vault_dir = v.vault_dir().to_path_buf();
+    let holder = std::thread::spawn(move || {
+        let other = Quarantine::new(vault_dir).unwrap();
+        let lock = other.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(30));
+        drop(lock);
+    });
+    locked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let start = Instant::now();
+    let report = v.migrate_with(MigrateOptions::background()).unwrap();
+    let waited = start.elapsed();
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(report.entries, vec![(id, EntryOutcome::Kept(KeptReason::Locked))]);
+    let bound = ROOT_LOCK_RETRY_DELAY * ROOT_LOCK_RETRIES;
+    assert!(waited >= bound && waited < bound + Duration::from_secs(5), "{waited:?}");
+    assert_eq!(record(&v, id).format_version, 2, "the entry was not touched");
+    assert!(enc_path(&v, id).exists() && !e3_path(&v, id).exists());
+    // Once the lock is free, the next background run migrates it.
+    let report = v.migrate_with(MigrateOptions::background()).unwrap();
+    assert_eq!(report.entries, vec![(id, EntryOutcome::Migrated)]);
+    assert_r7(&v, id);
 }
