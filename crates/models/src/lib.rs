@@ -29,7 +29,8 @@
 //! llamafile and OCI model layouts, with the PM-CTR rules and the children
 //! `model-unpack` hands to other engines.
 //!
-//! Format batches add one module each: [`gguf`] (MF5).
+//! Format batches add one module each: [`gguf`] (MF5); [`template`] and
+//! [`tokenizer`] (MF6).
 //!
 //! The engine adapters (MF11) map these types onto the P010 engine contract;
 //! the library itself does not depend on the engine crate.
@@ -45,6 +46,8 @@ pub mod gguf;
 pub mod pickle;
 pub mod repo;
 pub mod source;
+pub mod template;
+pub mod tokenizer;
 
 #[cfg(test)]
 mod testutil;

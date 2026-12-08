@@ -4874,8 +4874,10 @@ name = "prx-sd-models"
 version = "0.2.3"
 dependencies = [
  "flate2",
+ "minijinja",
  "parking_lot",
  "prx-sd-safefs",
+ "regex",
  "serde",
  "serde_json",
  "sevenz-rust2",

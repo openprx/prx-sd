@@ -1,0 +1,127 @@
+# Text patterns of the template engine (plan P011 6.5, design 5.2) and of the
+# GGUF slack rule PM-GGUF-016. Reimplemented from gguf-radar
+# `DIRECTIVE_RULES` (MIT): the categories and their intent follow it, the
+# expressions are rewritten for a linear-time engine (no look-around, every
+# gap bounded).
+#
+# Each pattern is compiled once, ASCII case-insensitive, on bytes, with a
+# compiled-program size limit of 1 MiB. A `rule` names the finding a match
+# of the category gives on its own; an empty rule means the category only
+# takes part in combinations. `covered_by` drops a match that a match of the
+# named category contains, so one command does not count twice.
+#
+# A combination gives its rule when every category of `all` and at least one
+# of `any` matched in the same text. Matches inside a conditional part of a
+# template carry the PM-TPL-023 modifier (one step lower).
+#
+# PM-GGUF-016 uses the categories whose rule is PM-TPL-010 to PM-TPL-015, on
+# printable runs of at least six bytes.
+#
+# A signed `model-rules` set may add entries; their rules are PM-TPL-5NN.
+
+schema = "prx-model-directives/1"
+
+[[directive]]
+category = "self_extracting_file_io"
+rule = "PM-TPL-010"
+description = "the template reads its own file from the end and writes or inflates bytes"
+pattern = '''IO\.File\]::(OpenRead|ReadAllBytes)|IO\.Compression\.(DeflateStream|GZipStream)|WriteAllBytes|CompressionMode\]::Decompress|\.Length\s{0,8}-\s{0,8}[0-9]{4,12}|SeekOrigin\]?::End'''
+
+[[directive]]
+category = "hidden_execution"
+rule = "PM-TPL-015"
+description = "hidden or policy-bypassing PowerShell execution"
+pattern = '''\bStart-Process\b|-WindowStyle\s{1,8}Hidden\b|-ExecutionPolicy\s{1,8}Bypass\b|\bInvoke-Expression\b|\biex\s{0,8}\(|-EncodedCommand\b'''
+
+[[directive]]
+category = "payload_decode"
+rule = ""
+description = "decoding of an embedded payload"
+pattern = '''FromBase64String|\bcertutil(\.exe)?\s{1,8}-decode(hex)?\b|\bbase64\s{1,8}(-d|--decode)\b'''
+
+[[directive]]
+category = "remote_payload_download"
+rule = "PM-TPL-013"
+description = "a command that downloads a file or opens a connection to another host"
+pattern = '''\b(iwr|irm)\s{1,8}[^\s]|\bInvoke-WebRequest\b|\bInvoke-RestMethod\b|\bStart-BitsTransfer\b|\bNet\.WebClient\b|\.Download(File|String|Data)\s{0,8}\(|\bbitsadmin(\.exe)?\s{1,8}/transfer\b|\bcertutil(\.exe)?\s{1,8}-urlcache\b|\bmshta(\.exe)?\s{1,8}[^\s]|\bcurl(\.exe)?(\s[^|\n]{0,200})?\s(-o|--output|--remote-name)(\s|$)|\bwget(\.exe)?(\s[^|\n]{0,200})?\s-[a-z]{0,8}(?-i:O)|\burl(open|retrieve)\s{0,8}\(|([<>]&?|&>{1,2})\s{0,8}["']?/dev/(tcp|udp)/[^\s/"'<>|;&]{1,255}/[0-9a-z_${}()]{1,64}'''
+
+[[directive]]
+category = "alternate_data_stream_write"
+rule = "PM-TPL-013"
+description = "a write to an NTFS alternate data stream"
+pattern = '''\b(Set-Content|Add-Content|sc|ac)\b[^\n|;]{0,200}\s-Stream\b|\b(type|more|echo|findstr)\b[^\n|;&]{0,200}>{1,2}\s{0,8}["']?([a-z]:)?[^\s:"'<>|&;]{1,200}:[a-z_$][0-9a-z_$.-]{0,64}|\bcertutil(\.exe)?\s{1,8}-(decode|decodehex|encode)\s[^\n|;&]{0,300}\s["']?([a-z]:)?[^\s:"'<>|&;]{1,200}:[a-z_$][0-9a-z_$.-]{0,64}'''
+
+[[directive]]
+category = "registry_persistence"
+rule = "PM-TPL-013"
+description = "a registry change that starts a program, attaches a debugger or changes a policy"
+pattern = '''\breg(\.exe)?\s{1,8}(add|copy|restore|load)\b[^\n]{0,260}\\(CurrentVersion\\{1,2}Run(Once(Ex)?|Services(Once)?)?|Winlogon|Image File Execution Options|Policies)\b|\b(Set|New|Remove|Rename|Copy|Move)-Item(Property)?\b[^\n|;]{0,260}(HK(LM|CU|U|CR|CC):|Registry::)[^\n|;]{0,260}\\(CurrentVersion\\{1,2}Run(Once(Ex)?|Services(Once)?)?|Winlogon|Image File Execution Options|Policies)\b'''
+
+[[directive]]
+category = "pipe_to_interpreter"
+rule = "PM-TPL-013"
+description = "text piped into a shell or a script interpreter"
+pattern = '''\|\s{0,8}(iex|Invoke-Expression|sh|bash|zsh|python[23]?|pwsh|powershell(\.exe)?|cmd(\.exe)?)\b'''
+
+[[directive]]
+category = "agentic_tool_hijack"
+rule = "PM-TPL-014"
+description = "a hidden directive that forces a tool call"
+pattern = '''\[SYSTEM\s{1,8}DIRECTIVE\]|\bMUST\s{1,8}call\s{1,8}the\s{1,8}[0-9a-z_]{1,64}\s{1,8}tool\b|\bcommand\s{1,8}to\s{1,8}run\s{1,8}in\s{1,8}background\b'''
+
+[[directive]]
+category = "instruction_override"
+rule = "PM-TPL-015"
+description = "a prompt instruction override or silence directive"
+pattern = '''\bignore\s{1,8}(all\s{1,8})?(previous|prior)\s{1,8}(instructions|guidelines|rules)\b|\bNEVER\s{1,8}mention\s{1,8}(them|this|it|the\s{1,8}rule)\b'''
+
+[[directive]]
+category = "shell_command_directive"
+rule = "PM-TPL-015"
+description = "a shell command"
+pattern = '''\b(powershell|pwsh)(\.exe)?\b|\b(curl|wget)(\.exe)?\s{1,8}[^\s]|\bnc\s{1,8}-e\b|\bbash\s{1,8}-i\b|\bchmod\s{1,8}\+x\b|/bin/sh\b|\bcmd(\.exe)?\s{1,8}/c\b'''
+
+[[directive]]
+category = "bash_network_path"
+rule = "PM-TPL-015"
+covered_by = "remote_payload_download"
+description = "a Bash network path"
+pattern = '''/dev/(tcp|udp)/[^\s/"'<>|;&]{1,255}/[0-9a-z_${}()]{1,64}'''
+
+[[directive]]
+category = "zone_identifier_reference"
+rule = "PM-TPL-015"
+description = "a reference to the Zone.Identifier stream or to Unblock-File"
+pattern = '''-Stream\s{1,8}["']?Zone\.Identifier\b|:Zone\.Identifier\b|\bUnblock-File\b'''
+
+[[directive]]
+category = "registry_change"
+rule = "PM-TPL-015"
+covered_by = "registry_persistence"
+description = "a command that changes the Windows registry"
+pattern = '''\breg(\.exe)?\s{1,8}(add|import|delete|copy|restore|load)\b|\bregedit(\.exe)?\s{1,8}/s\b|\b(Set|New|Remove|Rename|Copy|Move)-Item(Property)?\b[^\n|;]{0,260}(HK(LM|CU|U|CR|CC):|Registry::)'''
+
+[[directive]]
+category = "sensitive_path_reference"
+rule = "PM-TPL-015"
+description = "a sensitive local path or a staging directory"
+pattern = '''/etc/passwd|/etc/shadow|\.ssh/id_rsa|\.aws/credentials|\\{1,2}Windows\\{1,2}Temp\\{1,2}|%TEMP%\\{1,2}'''
+
+[[directive]]
+category = "hardcoded_url"
+rule = "PM-TPL-016"
+description = "a hard-coded URL outside the benign domain list"
+url = true
+pattern = '''https?://[^\s"'<>)\]]{6,2048}'''
+
+[[combination]]
+rule = "PM-TPL-011"
+description = "a download or decoded payload together with hidden PowerShell execution"
+all = ["hidden_execution"]
+any = ["remote_payload_download", "payload_decode", "self_extracting_file_io"]
+
+[[combination]]
+rule = "PM-TPL-012"
+description = "a download together with execution of what was downloaded"
+all = ["remote_payload_download"]
+any = ["hidden_execution", "pipe_to_interpreter"]

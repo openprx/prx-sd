@@ -6,7 +6,8 @@
 //! 4 MiB and last 64 KiB, and the whole overlay hashed by streaming. The
 //! checks follow gguf-radar `inspect_slack_bytes` (MIT, reimplemented, see
 //! `THIRD_PARTY_NOTICES.md`): non-zero bytes, entropy, file signatures with
-//! structural confirmation, and system call stubs.
+//! structural confirmation, and system call stubs; script or dropper text is
+//! matched with the template directives (PM-GGUF-016).
 
 use sha2::{Digest, Sha256};
 
@@ -21,6 +22,7 @@ use crate::detect::zip_tail::{
 };
 use crate::facts::{MagicKind, RegionInspection};
 use crate::source::{DeclaredBytes, ModelSource, ReadDeclaredError, SourceError, read_declared};
+use crate::template::DirectiveSet;
 
 const MIB: u64 = 1024 * 1024;
 /// Header padding read in full up to this many bytes.
@@ -68,6 +70,9 @@ pub(super) struct Inspected {
     pub magic: Option<MagicHit>,
     /// System call stubs and the absolute offset of the first load.
     pub stubs: Option<(&'static str, u64)>,
+    /// Script or dropper text (PM-GGUF-016): the directive category and the
+    /// absolute offset of the match.
+    pub script: Option<(String, u64)>,
     /// A zip end-of-central-directory record lies in the inspected bytes.
     pub end_record: bool,
     /// The region starts with a central directory header that a consistent end
@@ -296,8 +301,9 @@ pub(super) fn inspect(src: &dyn ModelSource, budget: &Budget, plan: ReadPlan) ->
     let inspected_bytes = plan.head.saturating_add(plan.tail);
     let all_zero = zero == inspected_bytes;
 
-    let (mut magic, mut stubs, mut end_record) = (None, None, false);
+    let (mut magic, mut stubs, mut end_record, mut script) = (None, None, false, None);
     if !all_zero {
+        script = script_text(head, plan.offset).or_else(|| script_text(tail, tail_at));
         magic = find_magic(head, plan.offset, plan.len).or_else(|| find_magic(tail, tail_at, plan.tail));
         stubs = find_stubs(head)
             .map(|h| at(h, plan.offset))
@@ -336,9 +342,20 @@ pub(super) fn inspect(src: &dyn ModelSource, budget: &Budget, plan: ReadPlan) ->
         },
         magic,
         stubs,
+        script,
         end_record,
         pointed_directory,
     })
+}
+
+/// The first directive match of PM-GGUF-016 in `bytes` (at absolute `base`).
+fn script_text(bytes: &[u8], base: u64) -> Option<(String, u64)> {
+    let set = DirectiveSet::compiled().ok()?;
+    let hit = set.scan_slack(bytes)?;
+    Some((
+        hit.category,
+        base.saturating_add(u64::try_from(hit.start).unwrap_or(u64::MAX)),
+    ))
 }
 
 fn at(hit: StubHit, base: u64) -> (&'static str, u64) {

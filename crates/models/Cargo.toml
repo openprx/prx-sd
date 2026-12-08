@@ -12,8 +12,17 @@ repository.workspace = true
 # each later batch adds the crates its parser needs (flate2, tar, minijinja, ...).
 [dependencies]
 flate2 = { workspace = true }
+# Exact pin: the template AST comes from the unstable machinery, which has no
+# semver guarantee (design 2.2). Only `template::syntax` names this crate.
+minijinja = { version = "=3.1.0", default-features = false, features = [
+    "unstable_machinery",
+    "macros",
+    "multi_template",
+    "loop_controls",
+] }
 parking_lot = { workspace = true }
 prx-sd-safefs = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sevenz-rust2 = { workspace = true }
