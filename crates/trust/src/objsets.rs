@@ -975,7 +975,7 @@ mod tests {
             format = "prx-sd-object-set/2"
             version = 1
             id = "credential-stores"
-            paths = ["!~/.ssh/id_*", "!**", "/srv/secrets/**"]
+            paths = ["!~/.ssh/id_*", "!/**", "/srv/secrets/**"]
         "#;
         let (id, file) = SetFile::parse("/etc/prx-sd/object-sets.d/local.toml", local).unwrap();
         sets.add(id, &file, Source::Local, &homes());
@@ -987,6 +987,17 @@ mod tests {
             sets.sets_of(Path::new("/srv/secrets/db.key"))
                 .has(SetMask::CREDENTIAL_STORES)
         );
+        assert!(!sets.sets_of(Path::new("/srv/other")).has(SetMask::CREDENTIAL_STORES));
+        // `!` entries are parsed like any other pattern before they are
+        // ignored: a bare `**` is not absolute and refuses the file (strict).
+        let bare = local.replace("\"!/**\"", "\"!**\"");
+        assert!(matches!(
+            SetFile::parse("/etc/prx-sd/object-sets.d/local.toml", &bare),
+            Err(SetFileError::Pattern {
+                error: PatternError::NotAbsolute,
+                ..
+            })
+        ));
         // A local file cannot add to own-files.
         assert!(!SetId::OwnFiles.is_tightening());
     }

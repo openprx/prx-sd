@@ -46,11 +46,16 @@ fn apt_index_reads_signed_packages_only() {
     text.push_str("Package: injected\nVersion: 9\nArchitecture: amd64\nSHA256: 00\n\n");
     std::fs::write(lists.join(name), text).unwrap();
     assert!(apt(&fx).packages.is_empty());
-    // Lists written by a governed process are ignored.
+    // Lists written by a governed process are ignored. The predicate gets
+    // the full path; `Path::ends_with` compares whole components, so the
+    // file name is matched as text.
+    let governed =
+        |suffix: &'static str| move |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(suffix));
     let mut fx = Fixture::new();
     fx.apt_entry("tool", "1.0", ARCHIVE);
-    let index = load_apt_index(&fx.root, &|p| p.ends_with("_InRelease"));
-    assert!(index.packages.is_empty());
+    assert!(!load_apt_index(&fx.root, &governed("_nothing")).packages.is_empty());
+    assert!(load_apt_index(&fx.root, &governed("_InRelease")).packages.is_empty());
+    assert!(load_apt_index(&fx.root, &governed("_Packages")).packages.is_empty());
 }
 
 #[test]
