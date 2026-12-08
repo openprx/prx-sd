@@ -329,9 +329,31 @@ fn openssl_module_outside_module_dir_refuses_guard() {
         "[e]\nmodule = sub/x.so\n".to_owned(),
         format!(".include {root}/var/tmp/x.cnf\n"),
         ".include x.cnf\n".to_owned(),
+        // R4-S1: OpenSSL does not continue a line ending in `\\\`, so the
+        // module key on the next line is read; a provider or engine named by
+        // a path; `engine_id` and the dynamic engine's `ID`.
+        format!("[e]\nfoo = abc\\\\\\\nmodule = {root}/var/tmp/x.so\n"),
+        format!("[provider_sect]\nx.{root}/var/tmp/x.so = s\n"),
+        "[provider_sect]\nx.../../../var/tmp/x.so = s\n".to_owned(),
+        format!("[e]\nengine_id = {root}/var/tmp/x.so\n"),
+        format!("[e]\nID = {root}/var/tmp/x.so\n"),
     ] {
         assert!(refused_by(extra.clone()), "{extra}");
     }
+    // R4-S1: an included directory's `*.cnf` and `*.conf` files are read in
+    // any case, as OpenSSL reads them.
+    std::fs::create_dir_all(fx.root.join("etc/pki/tls/openssl.d")).unwrap();
+    let include_dir = format!(".include {root}/etc/pki/tls/openssl.d\n");
+    fx.file("etc/pki/tls/openssl.d/a.Conf", b"# nothing\n");
+    write(&include_dir);
+    let snap: Vec<PathBuf> = make().unwrap().snapshot().paths().map(Path::to_path_buf).collect();
+    assert!(snap.iter().any(|p| p.ends_with("openssl.d/a.Conf")), "{snap:?}");
+    fx.file(
+        "etc/pki/tls/openssl.d/z.CNF",
+        format!("[e]\nmodule = {root}/var/tmp/x.so\n").as_bytes(),
+    );
+    assert!(refused_by(include_dir));
+    std::fs::remove_dir_all(fx.root.join("etc/pki/tls/openssl.d")).unwrap();
     // A module the configuration names inside the module directory, and
     // every shared object there, is a closure root (here not ELF: refused).
     fx.file("usr/lib64/ossl-modules/pkcs11.so", b"not an ELF object");
@@ -380,6 +402,21 @@ fn openssl_directives_parsed_strictly() {
         openssl_directives("so_\\\npath = /tmp/x.so\n").unwrap(),
         vec![Module("/tmp/x.so".to_owned())]
     );
+    // R4-S1: as in OpenSSL, a line continues only when its last byte is a
+    // backslash and the byte before it is not, so neither `\\\` nor `\\`
+    // at the end hides the next line.
+    for ending in ["\\\\\\", "\\\\"] {
+        assert_eq!(
+            openssl_directives(&format!("foo = abc{ending}\nmodule = /tmp/x.so\n")).unwrap(),
+            vec![Module("/tmp/x.so".to_owned())],
+            "{ending}"
+        );
+    }
+    // R4-S1: `engine_id` and the dynamic engine's `ID` name code to load.
+    assert_eq!(
+        openssl_directives("[e]\nengine_id = afalg\n[d]\nID = pkcs11\n").unwrap(),
+        vec![Module("afalg".to_owned()), Module("pkcs11".to_owned())]
+    );
     for bad in [
         "module = \"/tmp/x.so\"\n",
         "module = /a\\#/../x.so\n",
@@ -387,6 +424,9 @@ fn openssl_directives_parsed_strictly() {
         "module = /usr/lib64/ossl-modules/../x.so\n",
         "module = a b\n",
         ".include /etc/pki/tls/../../tmp\n",
+        // R4-S1: a key naming a path is a provider or engine loaded by path.
+        "[provider_sect]\nx./tmp/x.so = s\n",
+        "[provider_sect]\nx.../../../tmp/x.so = s\n",
     ] {
         assert!(openssl_directives(bad).is_none(), "{bad}");
     }
@@ -470,4 +510,48 @@ fn loader_files_outside_trust_anchors_refuse() {
     fx.file("opt/preload", b"\n");
     std::os::unix::fs::symlink(fx.root.join("opt/preload"), fx.root.join("etc/ld.so.preload")).unwrap();
     assert!(make(&p).is_err());
+}
+
+/// Audit R4-S2: a configuration root that is a link would make its target
+/// rpm's configuration; it refuses the guard. Inner links are compared with
+/// the roots as named.
+#[test]
+fn rpm_config_root_link_refuses_guard() {
+    let fx = Fixture::new();
+    fx.file("usr/lib/rpm/macros", b"%_dbpath /var/lib/rpm\n");
+    fx.file("etc/rpmrc", b"optflags: x86_64 -O2\n");
+    fx.file("var/tmp/r/macros.evil", b"%__evil %(id)\n");
+    std::fs::create_dir_all(fx.root.join("etc")).unwrap();
+    let make = || RpmGuard::with_policy(&fx.store, &fx.table, policy(&fx), &home(&fx), None);
+    std::fs::create_dir_all(fx.root.join("etc/rpm")).unwrap();
+    assert!(make().is_ok());
+    std::fs::remove_dir(fx.root.join("etc/rpm")).unwrap();
+    std::os::unix::fs::symlink(fx.root.join("var/tmp/r"), fx.root.join("etc/rpm")).unwrap();
+    assert!(matches!(make(), Err(RpmUnavailable::Refused { .. })));
+    // A link to another root, as named, stays allowed.
+    std::fs::remove_file(fx.root.join("etc/rpm")).unwrap();
+    std::fs::create_dir_all(fx.root.join("etc/rpm")).unwrap();
+    std::os::unix::fs::symlink(fx.root.join("usr/lib/rpm/macros"), fx.root.join("etc/rpm/macros.inner")).unwrap();
+    assert!(make().is_ok());
+}
+
+/// Audit R4-S3: the scope is compared as named. A scope entry whose parent
+/// directory is a link refuses the guard, so moving or linking a parent
+/// cannot widen it.
+#[test]
+fn scope_entry_under_linked_parent_refuses_guard() {
+    let fx = Fixture::new();
+    config(&fx);
+    let make = |p: &RpmPolicy| RpmGuard::with_policy(&fx.store, &fx.table, p.clone(), &home(&fx), None);
+    fx.file("opt/pki/tls/openssl.cnf", b"# nothing\n");
+    let mut p = policy(&fx);
+    p.anchor_scope = vec![fx.root.join("opt/pki/tls")];
+    assert!(make(&p).is_ok());
+    std::fs::create_dir_all(fx.root.join("etc")).unwrap();
+    std::os::unix::fs::symlink(fx.root.join("opt/pki"), fx.root.join("etc/pki")).unwrap();
+    p.anchor_scope = vec![fx.root.join("etc/pki/tls")];
+    assert!(matches!(make(&p), Err(RpmUnavailable::Refused { .. })));
+    // `within` resolves nothing: the target of the link is not in scope.
+    assert!(!within(&fx.root.join("opt/pki/tls/openssl.cnf"), &p.anchor_scope));
+    assert!(within(&fx.root.join("etc/pki/tls/openssl.cnf"), &p.anchor_scope));
 }

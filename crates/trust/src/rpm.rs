@@ -497,12 +497,14 @@ impl Invocation {
     }
 
     /// The command: cleared environment plus [`Invocation::env`], no `PATH`
-    /// lookup.
+    /// lookup, working directory `/` (nothing is resolved against sd's own
+    /// working directory; audit R4, D3).
     pub fn command(&self) -> std::process::Command {
         let mut cmd = std::process::Command::new(&self.program);
         cmd.env_clear()
             .envs(self.env.iter().map(|(k, v)| (*k, v.as_os_str())))
-            .args(&self.args);
+            .args(&self.args)
+            .current_dir("/");
         cmd
     }
 }

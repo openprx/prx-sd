@@ -71,7 +71,10 @@ pub fn table_for(dir: &Path, store: &TrustStore) -> FsTable {
 impl Fixture {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
+        // The root in its resolved form (macOS: `/var` is a link to
+        // `/private/var`), as the rpm guard requires of the parents of its
+        // scope entries (audit R4-S3).
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("root");
         std::fs::create_dir_all(&root).unwrap();
         let store = TrustStore::open(&dir.path().join("trust")).unwrap();
         let table = table_for(&root, &store);

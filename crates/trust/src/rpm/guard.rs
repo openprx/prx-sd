@@ -55,8 +55,13 @@ pub const LOADER_PRELOAD: &str = "/etc/ld.so.preload";
 pub const NSSWITCH_CONF: &str = "/etc/nsswitch.conf";
 /// The OpenSSL configuration files libcrypto loads when it initialises:
 /// the default of the RHEL and Fedora builds, and of the Debian family
-/// (B0-L1 audit R3-M1).
-pub const OPENSSL_CONF_FILES: [&str; 2] = ["/etc/pki/tls/openssl.cnf", "/etc/ssl/openssl.cnf"];
+/// (`/etc/ssl`, and its `OPENSSLDIR` link `/usr/lib/ssl/openssl.cnf`;
+/// B0-L1 audit R3-M1, R4).
+pub const OPENSSL_CONF_FILES: [&str; 3] = [
+    "/etc/pki/tls/openssl.cnf",
+    "/etc/ssl/openssl.cnf",
+    "/usr/lib/ssl/openssl.cnf",
+];
 /// Where the loader, name service switch and OpenSSL configuration may
 /// lie, every location in `trust-anchors`.
 ///
@@ -66,7 +71,9 @@ pub const OPENSSL_CONF_FILES: [&str; 2] = ["/etc/pki/tls/openssl.cnf", "/etc/ssl
 /// of `/etc/nsswitch.conf` where authselect manages it as a link, and
 /// `/usr/share/crypto-policies` the targets of the crypto-policies
 /// back-end links.
-pub const ANCHOR_SCOPE: [&str; 11] = [
+/// Every entry's parent directory must be its own resolved form
+/// ([`check_scope`], audit R4-S3), so a link at a parent cannot widen it.
+pub const ANCHOR_SCOPE: [&str; 12] = [
     "/etc/ld.so.conf",
     "/etc/ld.so.conf.d",
     "/etc/ld.so.cache",
@@ -76,6 +83,7 @@ pub const ANCHOR_SCOPE: [&str; 11] = [
     "/etc/pki/tls",
     "/etc/ssl/openssl.cnf",
     "/etc/ssl/openssl.cnf.d",
+    "/usr/lib/ssl/openssl.cnf",
     "/etc/crypto-policies",
     "/usr/share/crypto-policies",
 ];
@@ -83,9 +91,11 @@ pub const ANCHOR_SCOPE: [&str; 11] = [
 /// cancellation and backtraces).
 pub const GLIBC_DLOPEN: [&str; 1] = ["libgcc_s.so.1"];
 /// OpenSSL configuration keys that name code to load: the provider
-/// `module`, the engine `dynamic_path`, and the dynamic engine's `SO_PATH`
-/// control command (compared without case).
-const OPENSSL_MODULE_KEYS: [&str; 3] = ["module", "dynamic_path", "so_path"];
+/// `module`, the engine `dynamic_path` and `engine_id`, and the dynamic
+/// engine's `SO_PATH` and `ID` control commands (compared without case;
+/// an engine id resolves through `ENGINE_by_id` like a module name, audit
+/// R4-S1).
+const OPENSSL_MODULE_KEYS: [&str; 5] = ["module", "dynamic_path", "so_path", "engine_id", "id"];
 /// The OpenSSL key that adds a directory the dynamic engine loads from.
 const OPENSSL_DIR_KEY: &str = "dir_add";
 /// Largest shared object parsed for its dependencies.
@@ -302,15 +312,19 @@ impl Checker<'_> {
     }
 
     /// Every entry under one configuration path. A link must stay inside
-    /// the configuration paths (`roots`); a dangling link is not read by
-    /// rpm either and is skipped.
+    /// the configuration paths as named (`roots`, never resolved, audit
+    /// R4-S2); a dangling link is not read by rpm either and is skipped.
     fn config_tree(&mut self, root: &Path, roots: &[PathBuf], count: &mut usize) -> Result<(), RpmUnavailable> {
         match std::fs::symlink_metadata(root) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => return Err(refused(root, "cannot be inspected")),
         }
-        for entry in walkdir::WalkDir::new(root).follow_links(false).max_depth(16) {
+        let walk = walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .follow_root_links(false)
+            .max_depth(16);
+        for entry in walk {
             let entry = entry.map_err(|_| refused(root, "cannot be listed"))?;
             *count += 1;
             if *count > CONFIG_MAX {
@@ -531,7 +545,8 @@ impl Checker<'_> {
     }
 
     /// One OpenSSL configuration path (a file, or a directory whose `*.cnf`
-    /// and `*.conf` files are read), its includes and the modules it names.
+    /// and `*.conf` files, in any case, are read), its includes and the
+    /// modules it names.
     fn openssl_file(&mut self, path: &Path, depth: u32, roots: &mut Vec<PathBuf>) -> Result<(), RpmUnavailable> {
         if depth > CONF_DEPTH {
             return Err(refused(path, "includes nest too deep"));
@@ -545,7 +560,13 @@ impl Checker<'_> {
             let mut names: Vec<PathBuf> = entries
                 .filter_map(Result::ok)
                 .map(|e| e.file_name())
-                .filter(|n| Path::new(n).extension().is_some_and(|e| e == "cnf" || e == "conf"))
+                .filter(|n| {
+                    // OpenSSL compares the extension without case (R4-S1).
+                    Path::new(n).extension().is_some_and(|e| {
+                        let e = e.as_encoded_bytes();
+                        e.eq_ignore_ascii_case(b"cnf") || e.eq_ignore_ascii_case(b"conf")
+                    })
+                })
                 .map(|n| path.join(n))
                 .collect();
             names.sort();
@@ -636,10 +657,14 @@ impl Checker<'_> {
     ///   ([`super::RPM_ENV`]). A run with another charset must add
     ///   `gconv-modules` and its directory here first.
     ///
-    /// What a module loaded this way loads in turn from configuration of
-    /// its own (such as a PKCS #11 provider through p11-kit) is not
-    /// followed; such a module is not configured on the matrix images, and
-    /// the B0-L2 `ChildGovernance` answer is the gate for it (R3-M2).
+    /// What a module loaded this way loads in turn is not followed: neither
+    /// through module parameters inside `openssl.cnf`, which are read but
+    /// not interpreted (pkcs11-provider's `pkcs11-module-path`, the pkcs11
+    /// engine's `MODULE_PATH`), nor through configuration of the module's
+    /// own (p11-kit's `/etc/pkcs11/modules`). A planted target is ELF and so
+    /// `gov_written`, which the B0-L2 `ChildGovernance` answer sees once it
+    /// is mapped; production construction fails closed without that answer
+    /// (R3-M2), which closes this gap (B0-L1 audit R4, D5).
     fn closure(
         &mut self,
         roots: Vec<PathBuf>,
@@ -679,17 +704,28 @@ impl Checker<'_> {
     }
 }
 
-/// Whether `path` lies at or below one of `scope`, compared with each scope
-/// entry as given and with its parent directories resolved (never its last
-/// component, so a link planted at a scope entry does not widen the scope).
+/// Whether `path` lies at or below one of `scope`, compared as given:
+/// nothing in the scope is resolved, so neither a link planted at a scope
+/// entry nor one at its parent widens it ([`check_scope`]).
 fn within(path: &Path, scope: &[PathBuf]) -> bool {
-    scope.iter().any(|s| {
-        path.starts_with(s)
-            || s.parent()
-                .and_then(|parent| std::fs::canonicalize(parent).ok())
-                .zip(s.file_name())
-                .is_some_and(|(parent, name)| path.starts_with(parent.join(name)))
-    })
+    scope.iter().any(|s| path.starts_with(s))
+}
+
+/// Refuses a scope whose entries do not name real locations: the parent
+/// directory of every entry must resolve to itself (audit R4-S3). A parent
+/// that does not exist holds nothing.
+fn check_scope(scope: &[PathBuf]) -> Result<(), RpmUnavailable> {
+    for entry in scope {
+        let Some(parent) = entry.parent() else {
+            continue;
+        };
+        match std::fs::canonicalize(parent) {
+            Ok(real) if real == parent => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(refused(entry, "a parent of this configuration location is a link")),
+        }
+    }
+    Ok(())
 }
 
 /// The files matching an `include` pattern: a path whose last component
@@ -816,15 +852,15 @@ enum OpensslDirective {
     ModuleDir(String),
 }
 
-/// The logical lines of an OpenSSL configuration text: a line that ends
-/// in an odd number of backslashes continues on the next.
+/// The logical lines of an OpenSSL configuration text: as in OpenSSL's
+/// `conf_def.c`, a line continues on the next exactly when its last byte
+/// is a backslash and the byte before it is not (audit R4-S1).
 fn joined_lines(text: &str) -> Vec<String> {
     let mut logical = Vec::new();
     let mut joined = String::new();
     for raw in text.lines() {
-        let trailing = raw.len() - raw.trim_end_matches('\\').len();
         if let Some(head) = raw.strip_suffix('\\')
-            && trailing % 2 == 1
+            && !head.ends_with('\\')
         {
             joined.push_str(head);
             continue;
@@ -851,8 +887,9 @@ fn plain_path(value: &str) -> Option<String> {
 }
 
 /// The directives of an OpenSSL configuration text that load files.
-/// Lines ending in a backslash are joined first, as OpenSSL joins them, so
-/// a key cannot be split across lines. A key is matched without case, after
+/// Lines are joined first exactly as OpenSSL joins them ([`joined_lines`]),
+/// so a key cannot be split across lines or hidden in a continuation. Any
+/// key whose name holds `/` refuses the text. A key is matched without case, after
 /// any `section::` prefix and, as the engine code does, after a leading
 /// `<n>.`. `None` when such a directive's value is not a plain path (a
 /// quote, an escape, a `$` expansion, whitespace or a `..` component), which
@@ -878,6 +915,12 @@ fn openssl_directives(text: &str) -> Option<Vec<OpensslDirective>> {
             continue;
         };
         let key = key.trim().replace('\\', "").to_ascii_lowercase();
+        // A provider or engine named by a path loads that path (OpenSSL
+        // merges the name after the first dot with the module directory
+        // and uses a name holding `/` as it stands, audit R4-S1).
+        if key.contains('/') {
+            return None;
+        }
         let key = key.rsplit("::").next().unwrap_or_default();
         let forms = [
             Some(key),
@@ -938,17 +981,20 @@ fn take_snapshot(
         caches,
         out: BTreeMap::new(),
     };
+    check_scope(&policy.anchor_scope)?;
     for bin in &policy.binaries {
         c.check(bin)?;
     }
-    let roots: Vec<PathBuf> = policy
-        .config_roots
-        .iter()
-        .filter_map(|r| std::fs::canonicalize(r).ok())
-        .collect();
+    // A configuration root that is a link would make its target the tree
+    // (audit R4-S2); inner links are compared with the roots as named.
+    for root in &policy.config_roots {
+        if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(refused(root, "an rpm configuration root that is a link"));
+        }
+    }
     let mut count = 0;
     for root in &policy.config_roots {
-        c.config_tree(root, &roots, &mut count)?;
+        c.config_tree(root, &policy.config_roots, &mut count)?;
     }
     let dirs = c.search_dirs()?;
     let cache = match &policy.loader_cache {
