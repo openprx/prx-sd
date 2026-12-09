@@ -550,6 +550,15 @@ fn widest(texts: &[SafeText]) -> usize {
     texts.iter().map(SafeText::width).max().unwrap_or(0)
 }
 
+/// `m` in bold, wrapped (never cut): the state line must stay whole at
+/// every width.
+fn bold_lines(p: &Painter<'_>, m: &Msg, token: Token, w: usize) -> Vec<Painted> {
+    message_lines(p, m, token, 0, w)
+        .into_iter()
+        .map(Painted::bold)
+        .collect()
+}
+
 /// The first line and the notes under it.
 fn state_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     let view = &app.network;
@@ -567,17 +576,14 @@ fn state_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
                 (true, true) => (msg::network_state_recorded_enabled(), Token::Text),
                 (false, true) => (msg::network_state_recorded_disabled(), Token::Text),
             };
-            out.push(p.fit(vec![p.run(&m, token)], w).bold());
+            out.extend(bold_lines(p, &m, token, w));
         }
         Load::Failed(parts) => {
-            out.push(p.fit(vec![p.run(&msg::network_load_failed(), Token::Error)], w).bold());
+            out.extend(bold_lines(p, &msg::network_load_failed(), Token::Error, w));
             out.extend(crate::screens::error_block(p, parts, w));
         }
         Load::Loading | Load::NotLoaded => {
-            out.push(
-                p.fit(vec![p.run(&msg::network_state_unknown(), Token::TextMuted)], w)
-                    .bold(),
-            );
+            out.extend(bold_lines(p, &msg::network_state_unknown(), Token::TextMuted, w));
         }
     }
     if let Some(change) = view.busy {
@@ -2034,6 +2040,43 @@ pub mod tests {
         root.header.privilege = Privilege::Root;
         key(&mut root, ch('x'));
         assert_dialog_keeps(&root, &[msg::network_confirm_disable_consequence_unread()]);
+    }
+
+    /// Every state line wraps instead of being cut, so the whole state
+    /// stays readable at the smallest sizes, in both languages.
+    #[test]
+    fn state_lines_wrap_and_stay_whole() {
+        let mut cases: Vec<(App, Msg)> = Vec::new();
+        for (enabled, untrusted, m) in [
+            (true, false, msg::network_state_enabled()),
+            (false, false, msg::network_state_disabled()),
+            (true, true, msg::network_state_recorded_enabled()),
+            (false, true, msg::network_state_recorded_disabled()),
+        ] {
+            cases.push((app(true, status(enabled, untrusted)), m));
+        }
+        let mut cleared = app(true, status(true, true));
+        cleared.header.privilege = Privilege::Root;
+        cleared.network.hosts_cleared = true;
+        cases.push((cleared, msg::network_state_hosts_cleared()));
+        let mut loading = app(true, status(false, false));
+        loading.network.status = Load::Loading;
+        cases.push((loading, msg::network_state_unknown()));
+        let mut failed = app(true, status(false, false));
+        failed.network.status = Load::Failed(Vec::new());
+        cases.push((failed, msg::network_load_failed()));
+        for (mut app, m) in cases {
+            for locale in [Locale::En, Locale::ZhCn] {
+                app.locale = locale;
+                for (w, h) in [(60, 16), (80, 24)] {
+                    assert!(
+                        body_shows(&app, w, h, &m),
+                        "{locale:?} {w}x{h}: {m:?}\n{}",
+                        render_text(&app, w, h)
+                    );
+                }
+            }
+        }
     }
 
     /// UI review P1-1: the turn-off dialog opens with what stops being
