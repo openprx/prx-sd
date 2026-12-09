@@ -247,7 +247,10 @@ async fn auto_quarantine_quarantines_the_threat_and_the_file_is_gone() {
 /// `Stopped` counts match the events. An EICAR file written last shows that
 /// a threat is never dropped while clean events are throttled, and, because
 /// paths are scanned in arrival order, that every clean file was scanned by
-/// the time its threat arrives.
+/// the time its threat arrives. A burst like this can make the watcher drop
+/// events (`FSEvents` on macOS); the monitor then rescans, queues the files
+/// it missed in the order they changed before any later change, and counts
+/// the notice in `rescans`, so the same holds and nothing is lost.
 #[tokio::test]
 async fn clean_writes_are_throttled_and_the_summary_counts_match() {
     const FILES: u64 = 5_000;
@@ -322,6 +325,7 @@ async fn clean_writes_are_throttled_and_the_summary_counts_match() {
     assert!(summary.clean >= FILES, "not every clean file was scanned: {summary:?}");
     assert!(summary.malicious >= 1, "{summary:?}");
     assert_eq!(summary.errors, 0, "{summary:?}");
+    // Every loss the watcher reported was recovered by its rescan.
     assert_eq!(summary.events_lost, 0, "{summary:?}");
 }
 
