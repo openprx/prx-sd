@@ -3,9 +3,10 @@
 //!
 //! Root only and Linux only: run in the root container with
 //! `cargo test -p sd --test root_watchdog -- --ignored`. `TMPDIR` must be a
-//! private tmpfs: the marks cover its whole mount, and while the reader hangs
-//! every open on it waits. The `sd` binary built for this test carries the
-//! fanotify reader fault hook (the `test-hooks` dev-dependency feature).
+//! private tmpfs that allows exec: the marks cover its whole superblock, and
+//! while the reader hangs every program start on it waits. The `sd` binary
+//! built for this test carries the fanotify reader fault hook (the
+//! `test-hooks` dev-dependency feature).
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -38,20 +39,17 @@ fn wait_until(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
     ready()
 }
 
-fn spawn_cat(path: &Path) -> Reaped {
-    Reaped(Command::new("cat").arg(path).stdout(Stdio::null()).spawn().unwrap())
+/// A child that runs `program`: a program start, since L2-M the only
+/// permission event (no `FAN_OPEN_PERM`).
+fn spawn_exec(program: &Path) -> Reaped {
+    Reaped(Command::new(program).stdout(Stdio::null()).spawn().unwrap())
 }
 
-/// A child that appends one line to `path`: its close-write is what the
-/// monitor scans (P010 L1: opens are not scanned).
-fn spawn_append(path: &Path) -> Reaped {
-    Reaped(
-        Command::new("/bin/sh")
-            .args(["-c", "echo inert >> \"$0\""])
-            .arg(path)
-            .spawn()
-            .unwrap(),
-    )
+/// A copy of `/bin/true` at `path`, made executable.
+fn exec_copy(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::copy("/bin/true", path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn stderr_of(path: &Path) -> String {
@@ -73,10 +71,10 @@ fn root_sd_monitor_hung_reader_exits_70() {
     let watched = root.join("watched");
     std::fs::create_dir(&data).unwrap();
     std::fs::create_dir(&watched).unwrap();
-    let file_a = watched.join("a.txt");
-    let file_b = watched.join("b.txt");
-    std::fs::write(&file_a, b"inert file a").unwrap();
-    std::fs::write(&file_b, b"inert file b").unwrap();
+    let program_a = watched.join("a-true");
+    let program_b = watched.join("b-true");
+    exec_copy(&program_a);
+    exec_copy(&program_b);
     // The log lives outside the marked mount, so writing it never waits on
     // the hung reader.
     let log_dir = tempfile::Builder::new().tempdir_in("/var/tmp").unwrap();
@@ -113,19 +111,19 @@ fn root_sd_monitor_hung_reader_exits_70() {
         stderr_of(&log)
     );
 
-    // A: an external write, answered by the healthy reader. The loop's scan
-    // of A (its close-write) then raises an own-process event and the reader
-    // hangs on it.
-    let mut write_a = spawn_append(&file_a);
+    // A: a program start by a child. The hook makes the reader hang on its
+    // permission event (the first one since the hook was armed), so A waits.
+    let mut exec_a = spawn_exec(&program_a);
+    let a_started = Instant::now();
+    std::thread::sleep(Duration::from_millis(500));
     assert!(
-        wait_until(Duration::from_secs(1), || write_a.0.try_wait().unwrap().is_some()),
-        "the write of A did not complete within 1 s"
+        exec_a.0.try_wait().unwrap().is_none(),
+        "A ran although the reader hangs:\n{}",
+        stderr_of(&log)
     );
-    let a_done = Instant::now();
 
     // B: blocks behind the hung reader until the process exits.
-    std::thread::sleep(Duration::from_millis(500));
-    let mut cat_b = spawn_cat(&file_b);
+    let mut exec_b = spawn_exec(&program_b);
 
     let mut status = None;
     assert!(
@@ -140,19 +138,22 @@ fn root_sd_monitor_hung_reader_exits_70() {
     let status = status.unwrap();
     let text = stderr_of(&log);
     assert_eq!(status.code(), Some(70), "{status:?}:\n{text}");
-    assert!(exited.duration_since(a_done) < Duration::from_secs(35));
+    assert!(exited.duration_since(a_started) < Duration::from_secs(35));
     assert!(text.contains("has not answered"), "not a wedge:\n{text}");
     assert!(!Path::new(SOCKET).exists(), "the status socket survived the exit");
 
-    assert!(
-        wait_until(Duration::from_secs(2), || cat_b.0.try_wait().unwrap().is_some()),
-        "cat of B still blocked 2 s after the exit"
-    );
+    for (name, exec) in [("A", &mut exec_a), ("B", &mut exec_b)] {
+        assert!(
+            wait_until(Duration::from_secs(2), || exec.0.try_wait().unwrap().is_some()),
+            "the start of {name} still blocked 2 s after the exit"
+        );
+    }
     let started = Instant::now();
-    drop(std::fs::File::open(&file_a).unwrap());
+    let status = Command::new(&program_a).status().unwrap();
+    assert!(status.success());
     assert!(
         started.elapsed() < Duration::from_millis(100),
-        "a fresh open took {:?}",
+        "a fresh program start took {:?}",
         started.elapsed()
     );
 }

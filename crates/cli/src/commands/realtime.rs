@@ -296,7 +296,12 @@ impl std::fmt::Display for SourceFailure {
     }
 }
 
-/// A second source the guard watches (the eBPF sidecar of `sd daemon`).
+/// The name of the fanotify control thread as a watched source.
+#[cfg(any(test, target_os = "linux"))]
+const FANOTIFY_CONTROL: &str = "fanotify-control";
+
+/// A second source the guard watches (the eBPF sidecar of `sd daemon`, the
+/// control thread of the fanotify monitor).
 struct Sidecar {
     name: &'static str,
     liveness: SourceLiveness,
@@ -319,6 +324,7 @@ pub(super) struct ServiceGuard {
     /// Back end named in the failure log.
     backend: &'static str,
     sidecar: Option<Sidecar>,
+    extra_sidecar: Option<Sidecar>,
     /// What the exit path removes, prepared at start (Unix).
     #[cfg(unix)]
     plan: std::sync::Arc<super::watchdog::ExitPlan>,
@@ -361,6 +367,7 @@ impl ServiceGuard {
             pid_file,
             backend: backend.as_str(),
             sidecar: None,
+            extra_sidecar: None,
             #[cfg(unix)]
             plan: std::sync::Arc::new(super::watchdog::ExitPlan {
                 backend: backend.as_str(),
@@ -386,6 +393,23 @@ impl ServiceGuard {
         pid_file: Option<PathBuf>,
         sidecar: Option<(&'static str, SourceLiveness, bool)>,
     ) -> Result<Self> {
+        Self::start_with_extra_sidecar(trust, watching, backend, enforcement, b0, source, pid_file, sidecar, None).await
+    }
+
+    /// Like [`start`](Self::start), with an optional second sidecar (e.g.
+    /// `fanotify-control` alongside default protection).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn start_with_extra_sidecar(
+        trust: &DataDirTrust,
+        watching: u32,
+        backend: BeaconBackend,
+        enforcement: EnforcementCell,
+        b0: B0Cell,
+        source: SourceLiveness,
+        pid_file: Option<PathBuf>,
+        sidecar: Option<(&'static str, SourceLiveness, bool)>,
+        extra_sidecar: Option<(&'static str, SourceLiveness, bool)>,
+    ) -> Result<Self> {
         let (heartbeat, beacon) = start_beacon(trust, watching, backend, enforcement, b0, source.clone()).await;
         let mut guard = Self::new(
             heartbeat,
@@ -402,16 +426,27 @@ impl ServiceGuard {
                 fatal: *fatal,
             });
         }
+        if let Some((name, liveness, fatal)) = &extra_sidecar {
+            guard.extra_sidecar = Some(Sidecar {
+                name,
+                liveness: liveness.clone(),
+                fatal: *fatal,
+            });
+        }
         #[cfg(unix)]
-        guard.arm_watchdog(sidecar)?;
+        guard.arm_watchdog(sidecar, extra_sidecar)?;
         #[cfg(not(unix))]
-        let _ = sidecar;
+        let _ = (sidecar, extra_sidecar);
         Ok(guard)
     }
 
     /// Prepare the exit plan and spawn the watchdog thread.
     #[cfg(unix)]
-    fn arm_watchdog(&mut self, sidecar: Option<(&'static str, SourceLiveness, bool)>) -> Result<()> {
+    fn arm_watchdog(
+        &mut self,
+        sidecar: Option<(&'static str, SourceLiveness, bool)>,
+        extra_sidecar: Option<(&'static str, SourceLiveness, bool)>,
+    ) -> Result<()> {
         use super::watchdog::{ExitPlan, WatchView, WatchdogLimits, spawn_watchdog, terminate_on_failure};
         use prx_sd_realtime::failsafe::ExitUnlink;
         let Some(source) = self.source.clone() else {
@@ -436,7 +471,7 @@ impl ServiceGuard {
             socket,
             pid_file,
         });
-        let view = WatchView::new(self.heartbeat.clone(), source, sidecar);
+        let view = WatchView::new(self.heartbeat.clone(), source, sidecar).with_extra_sidecar(extra_sidecar);
         match spawn_watchdog(
             view,
             std::sync::Arc::clone(&plan),
@@ -455,6 +490,13 @@ impl ServiceGuard {
         }
     }
 
+    /// Whether this service holds the status socket: the service instance,
+    /// as `sd status` and the SDK see it.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) const fn owns_status_socket(&self) -> bool {
+        self.beacon.is_some()
+    }
+
     /// Also watch a second source in the loop; its failure ends the service
     /// only when `fatal`, else it is logged once and no longer watched.
     #[cfg(test)]
@@ -471,11 +513,17 @@ impl ServiceGuard {
             self.heartbeat.stamp();
             let source = self.source.clone();
             let sidecar = self.sidecar.as_ref().map(|s| s.liveness.clone());
+            let extra = self.extra_sidecar.as_ref().map(|s| s.liveness.clone());
             tokio::select! {
                 biased;
                 () = dead_or_pending(source.as_ref()) => return Step::Failed(SourceFailure::Dead),
                 () = dead_or_pending(sidecar.as_ref()) => {
                     if let Some(reason) = self.sidecar_failed(SourceFailure::Dead) {
+                        return Step::Failed(reason);
+                    }
+                }
+                () = dead_or_pending(extra.as_ref()) => {
+                    if let Some(reason) = self.extra_sidecar_failed(SourceFailure::Dead) {
                         return Step::Failed(reason);
                     }
                 }
@@ -487,22 +535,39 @@ impl ServiceGuard {
         }
     }
 
-    /// Wedge check of the tick: the main source first, then the sidecar.
+    /// Wedge check of the tick: the main source first, then any sidecars.
     fn check_wedged(&mut self) -> Option<SourceFailure> {
         if let Some(age_ms) = self.source.as_ref().and_then(|s| wedged_age(s, self.limits.wedged)) {
             return Some(SourceFailure::Wedged { age_ms });
         }
-        let age_ms = self
+        if let Some(age_ms) = self
             .sidecar
             .as_ref()
+            .and_then(|s| wedged_age(&s.liveness, self.limits.wedged))
+            && let Some(reason) = self.sidecar_failed(SourceFailure::Wedged { age_ms })
+        {
+            return Some(reason);
+        }
+        let age_ms = self
+            .extra_sidecar
+            .as_ref()
             .and_then(|s| wedged_age(&s.liveness, self.limits.wedged))?;
-        self.sidecar_failed(SourceFailure::Wedged { age_ms })
+        self.extra_sidecar_failed(SourceFailure::Wedged { age_ms })
     }
 
     /// A fatal sidecar failure is returned; a non-fatal one is logged and the
     /// sidecar is no longer watched.
     fn sidecar_failed(&mut self, reason: SourceFailure) -> Option<SourceFailure> {
         let sidecar = self.sidecar.take()?;
+        self.handle_sidecar_failure(sidecar, reason)
+    }
+
+    fn extra_sidecar_failed(&mut self, reason: SourceFailure) -> Option<SourceFailure> {
+        let sidecar = self.extra_sidecar.take()?;
+        self.handle_sidecar_failure(sidecar, reason)
+    }
+
+    fn handle_sidecar_failure(&mut self, sidecar: Sidecar, reason: SourceFailure) -> Option<SourceFailure> {
         if sidecar.fatal {
             self.backend = sidecar.name;
             return Some(reason);
@@ -1330,12 +1395,8 @@ async fn try_fanotify_monitor(
     if let Some(binary) = trusted_self_binary() {
         monitor.set_self_binary(binary)?;
     }
-    // Coverage (P010 L0 2.2): network file systems only when configured; the
-    // root service publishes its record for `sd status --verbose`.
+    // Coverage (P010 L0 2.2): network file systems only when configured.
     monitor.set_network_fs(super::config_realtime_network_fs(doc.as_ref()))?;
-    if super::effective_uid() == 0 {
-        monitor.set_coverage_file(Some(PathBuf::from(prx_sd_realtime::coverage::COVERAGE_FILE)))?;
-    }
 
     monitor.start(paths).await.context("failed to start fanotify monitor")?;
 
@@ -1373,7 +1434,12 @@ async fn try_fanotify_monitor(
     let own = fanotify_detect_only_reason(block_mode);
     let enforcement = EnforcementCell::detect_only(own);
     b0.bind(&enforcement, Some(own));
-    let mut guard = ServiceGuard::start(
+    // The control thread that keeps the marks is watched like the reader
+    // (L2-M security check M3): a dead or hung one ends the service.
+    let control = monitor
+        .control_liveness()
+        .context("fanotify monitor started without a control thread liveness")?;
+    let mut guard = ServiceGuard::start_with_extra_sidecar(
         trust,
         watched_count(paths),
         BeaconBackend::Fanotify,
@@ -1381,9 +1447,16 @@ async fn try_fanotify_monitor(
         b0.cell(),
         source,
         None,
+        Some((FANOTIFY_CONTROL, control, true)),
         b0.sidecar(),
     )
     .await?;
+    // Only the service instance, the one that holds the status socket,
+    // publishes its coverage for `sd status --verbose` (F6): a second root
+    // monitor neither overwrites nor removes that record.
+    if guard.owns_status_socket() {
+        monitor.set_coverage_file(Some(PathBuf::from(prx_sd_realtime::coverage::COVERAGE_FILE)));
+    }
     b0.monitor_ready();
     #[cfg(unix)]
     super::sdnotify::ready();
@@ -2112,6 +2185,35 @@ mod tests {
         let step = first_non_tick(&mut guard, &mut rx, Duration::from_secs(1)).await;
         assert!(matches!(step, Step::Failed(SourceFailure::Dead)), "{step:?}");
         assert_eq!(guard.backend, "ebpf");
+    }
+
+    /// L2-M security check M3: the fanotify control thread is a fatal second
+    /// source. A stamp that goes stale (a hung control thread) ends the
+    /// service, under its name; so does its death. A guard without a status
+    /// socket is not the service instance and publishes no coverage record.
+    #[tokio::test]
+    async fn service_guard_ends_on_a_stale_fanotify_control_thread() {
+        let (_stamp, source) = source_liveness(false);
+        let (_tx, mut rx) = mpsc::channel::<u8>(1);
+        let limits = GuardLimits {
+            tick: Duration::from_millis(20),
+            wedged: Duration::from_millis(100),
+        };
+        let mut guard = guard_for(&source, limits);
+        assert!(!guard.owns_status_socket());
+        let (_control_stamp, control) = source_liveness(true);
+        guard.watch_sidecar(FANOTIFY_CONTROL, control, true);
+        let step = first_non_tick(&mut guard, &mut rx, Duration::from_secs(2)).await;
+        assert!(matches!(step, Step::Failed(SourceFailure::Wedged { .. })), "{step:?}");
+        assert_eq!(guard.backend, FANOTIFY_CONTROL);
+
+        let mut guard = guard_for(&source, LONG);
+        let (control_stamp, control) = source_liveness(true);
+        guard.watch_sidecar(FANOTIFY_CONTROL, control, true);
+        drop(control_stamp);
+        let step = first_non_tick(&mut guard, &mut rx, Duration::from_secs(1)).await;
+        assert!(matches!(step, Step::Failed(SourceFailure::Dead)), "{step:?}");
+        assert_eq!(guard.backend, FANOTIFY_CONTROL);
     }
 
     /// A link to a fresh `run` directory owned by and served by this uid.

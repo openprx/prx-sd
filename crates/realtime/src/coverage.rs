@@ -8,15 +8,18 @@
 //!
 //! - [`parse_mountinfo`]: the mount table, with its octal escapes, optional
 //!   fields and separator;
-//! - [`fs_policy`]: the skip list, FUSE (program starts only) and network
-//!   file systems (only with `realtime.network_fs = true`);
-//! - [`plan`]: which file systems are in scope, deduplicated by superblock;
+//! - [`fs_policy`] and [`plan`]: the skip list, FUSE (excluded by rule, as is
+//!   everything mounted below a FUSE mount), network file systems (only with
+//!   `realtime.network_fs = true`), and which file systems are in scope,
+//!   deduplicated by superblock;
 //! - [`MarkState::refresh`]: the diff against what is already marked, which
-//!   marks new file systems, retries failed ones and forgets removed ones;
-//! - [`RootScope`]: the path filter, because a filesystem mark reports the
-//!   whole superblock;
-//! - [`CoverageRecord`]: the lists marked, skipped (with the rule) and failed,
-//!   written to [`COVERAGE_FILE`] for `sd status --verbose`.
+//!   marks every in-scope file system again (a device number or mount id can
+//!   be reused), retries failed ones and forgets removed ones;
+//! - [`ScopeMap`]: the event filter, because a filesystem mark reports the
+//!   whole superblock. It is keyed by mount id, so a file under a root that is
+//!   reached through a bind mount elsewhere is still in scope;
+//! - [`CoverageRecord`]: the lists marked, skipped, excluded (each with its
+//!   rule) and failed, written to [`COVERAGE_FILE`] for `sd status --verbose`.
 //!
 //! The module compiles on every platform so that `sd status` can read the
 //! record and the logic is tested everywhere; only the Linux monitor marks.
@@ -34,6 +37,13 @@ pub const COVERAGE_VERSION: u32 = 1;
 
 /// Most bytes of a coverage record a reader accepts.
 pub const MAX_COVERAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How often the control thread writes its heartbeat into the record.
+pub const HEARTBEAT_INTERVAL_SECS: i64 = 10;
+
+/// A record whose heartbeat is older than this is out of date: the control
+/// thread that keeps it has stopped or hangs.
+pub const HEARTBEAT_STALE_SECS: i64 = 30;
 
 /// File system types that hold no regular executables, or are not file
 /// systems (L0 2.2 skip list). `nsfs` is not in the design's list: the
@@ -78,6 +88,10 @@ pub struct MountEntry {
     /// which several mounts share: bind mounts, btrfs subvolumes).
     pub major: u32,
     pub minor: u32,
+    /// Field 4, unescaped: the directory of the file system that is mounted
+    /// (`/` for a whole file system, a subdirectory for a bind mount or a
+    /// btrfs subvolume).
+    pub root: Vec<u8>,
     /// Field 5, unescaped: the mount point in this process's root.
     pub mount_point: Vec<u8>,
     /// The file system type after the separator, with a FUSE subtype
@@ -143,7 +157,7 @@ pub fn parse_mountinfo_line(line: &[u8]) -> Option<MountEntry> {
     let colon = dev.iter().position(|&b| b == b':')?;
     let major = parse_u32(dev.get(..colon)?)?;
     let minor = parse_u32(dev.get(colon + 1..)?)?;
-    let _root = fields.next()?;
+    let root = unescape(fields.next()?);
     let mount_point = unescape(fields.next()?);
     let _options = fields.next()?;
     // Optional fields (`shared:N`, `master:N`, ...) up to the separator.
@@ -154,7 +168,7 @@ pub fn parse_mountinfo_line(line: &[u8]) -> Option<MountEntry> {
     }
     let fs_type = lossy(fields.next()?);
     let source = fields.next().map_or_default(lossy);
-    if mount_point.first() != Some(&b'/') || fs_type.is_empty() {
+    if mount_point.first() != Some(&b'/') || root.first() != Some(&b'/') || fs_type.is_empty() {
         return None;
     }
     Some(MountEntry {
@@ -162,19 +176,29 @@ pub fn parse_mountinfo_line(line: &[u8]) -> Option<MountEntry> {
         parent_id,
         major,
         minor,
+        root,
         mount_point,
         fs_type,
         source,
     })
 }
 
-/// The mount table, in its order (later mounts on one point stack on top).
-/// Lines that do not parse are left out.
-pub fn parse_mountinfo(text: &[u8]) -> Vec<MountEntry> {
-    text.split(|&b| b == b'\n')
+/// The mount table, in its order (later mounts on one point stack on top),
+/// and the number of lines left out because they do not parse.
+pub fn parse_mountinfo(text: &[u8]) -> (Vec<MountEntry>, usize) {
+    let mut unparsed = 0usize;
+    let entries = text
+        .split(|&b| b == b'\n')
         .filter(|line| !line.is_empty())
-        .filter_map(parse_mountinfo_line)
-        .collect()
+        .filter_map(|line| {
+            let entry = parse_mountinfo_line(line);
+            if entry.is_none() {
+                unparsed += 1;
+            }
+            entry
+        })
+        .collect();
+    (entries, unparsed)
 }
 
 /// The `mnt_id:` of a `/proc/self/fdinfo/<fd>` text: the mount an open
@@ -197,11 +221,35 @@ pub fn at_or_below(path: &[u8], root: &[u8]) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.first() == Some(&b'/'))
 }
 
-/// The configured roots, canonical, as the path filter of events.
+/// What is left of `path` below `root`: empty for `root` itself, else a
+/// part that starts with `/`. `None` when `path` is not at or below `root`.
+fn below<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
+    if !at_or_below(path, root) {
+        return None;
+    }
+    if root == b"/" {
+        return Some(if path == b"/" { b"" } else { path });
+    }
+    path.get(root.len()..)
+}
+
+/// `base` (absolute) followed by `rest` (empty, or starting with `/`).
+fn join(base: &[u8], rest: &[u8]) -> Vec<u8> {
+    if rest.is_empty() {
+        return base.to_vec();
+    }
+    if base == b"/" {
+        return rest.to_vec();
+    }
+    [base, rest].concat()
+}
+
+/// The configured roots, canonical.
 ///
-/// A filesystem mark reports every event of the superblock, so an event
-/// whose path is outside every root is dropped (or, for a permission event,
-/// allowed at once) without a scan.
+/// Also the path filter of events on kernels that cannot name an event's
+/// mount ([`ScopeMap::wants`]): a filesystem mark reports every event of the
+/// superblock, so an event whose path is outside every root is dropped (or,
+/// for a permission event, allowed at once) without a scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RootScope {
     roots: Vec<Vec<u8>>,
@@ -235,9 +283,105 @@ impl RootScope {
     }
 }
 
+/// Where the files of one mount stand against the roots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountScope {
+    /// Every file of the mount is under a root, by some path.
+    Inside,
+    /// No file of the mount is under a root, by any path.
+    Outside,
+    /// Only the files at or below these paths (as this mount names them) are
+    /// under a root.
+    Within(Vec<Vec<u8>>),
+}
+
+/// The event filter, by mount id (Q1 of the L2-M security check).
+///
+/// The control thread builds it from the mount table and publishes it; the
+/// reader asks the kernel for the mount of the event's file (`statx` with
+/// `STATX_MNT_ID` on the event descriptor) and looks it up. The scope of a
+/// mount is decided in file system terms: the roots are expressed as
+/// directories of each superblock (through mountinfo field 4), so a file
+/// under `/home` reached through a bind mount at `/app` is in scope. A mount
+/// the table does not know (another mount namespace, a detached tree, a
+/// mount newer than the table) is scanned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeMap {
+    mounts: BTreeMap<u32, MountScope>,
+}
+
+impl ScopeMap {
+    /// The map of `entries` for `scope`.
+    pub fn build(entries: &[MountEntry], scope: &RootScope) -> Self {
+        // For each superblock, its directories that are under a root.
+        let mut inside: BTreeMap<(u32, u32), Vec<Vec<u8>>> = BTreeMap::new();
+        for root in scope.roots() {
+            if let Some((_, holder)) = holding_mount(entries, root)
+                && let Some(rest) = below(root, &holder.mount_point)
+            {
+                inside
+                    .entry((holder.major, holder.minor))
+                    .or_default()
+                    .push(join(&holder.root, rest));
+            }
+            for entry in entries.iter().filter(|e| at_or_below(&e.mount_point, root)) {
+                inside
+                    .entry((entry.major, entry.minor))
+                    .or_default()
+                    .push(entry.root.clone());
+            }
+        }
+        let mut mounts = BTreeMap::new();
+        for entry in entries {
+            let dirs = inside.get(&(entry.major, entry.minor)).map_or(&[][..], Vec::as_slice);
+            let scope = if dirs.iter().any(|dir| at_or_below(&entry.root, dir)) {
+                MountScope::Inside
+            } else {
+                let within: Vec<Vec<u8>> = dirs
+                    .iter()
+                    .filter_map(|dir| below(dir, &entry.root))
+                    .map(|rest| join(&entry.mount_point, rest))
+                    .collect();
+                if within.is_empty() {
+                    MountScope::Outside
+                } else {
+                    MountScope::Within(within)
+                }
+            };
+            mounts.insert(entry.mount_id, scope);
+        }
+        Self { mounts }
+    }
+
+    /// The scope of the mount `mount_id`, when the table knows it.
+    pub fn get(&self, mount_id: u32) -> Option<&MountScope> {
+        self.mounts.get(&mount_id)
+    }
+
+    /// Whether an event is scanned. `mount_id`: the mount of the event's
+    /// file, `None` when the kernel cannot say (before Linux 5.8); `path`:
+    /// its path, `None` when it cannot be read.
+    ///
+    /// An unknown mount, an unreadable path and an unknown mount id are all
+    /// scanned; an event is dropped only when its mount is known to hold
+    /// nothing under a root, or its path is known to be outside the part of
+    /// its mount that is. Without a mount id the roots filter the path.
+    pub fn wants(&self, mount_id: Option<u32>, path: Option<&[u8]>, fallback: &RootScope) -> bool {
+        let Some(id) = mount_id else {
+            return path.is_none_or(|p| fallback.contains(p));
+        };
+        match self.get(id) {
+            None | Some(MountScope::Inside) => true,
+            Some(MountScope::Outside) => false,
+            Some(MountScope::Within(dirs)) => path.is_none_or(|p| dirs.iter().any(|dir| at_or_below(p, dir))),
+        }
+    }
+}
+
 // ── policy ─────────────────────────────────────────────────────────────────
 
-/// Why an in-scope file system is not marked.
+/// Why an in-scope file system is not marked: a type that holds no programs,
+/// or one the configuration leaves out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipRule {
@@ -247,46 +391,87 @@ pub enum SkipRule {
     NetworkFs,
 }
 
-/// Which events a mark carries.
+/// Why an in-scope file system that can hold programs is excluded by rule.
+/// Neither a failure nor a coverage gap: the monitor does not try to mark
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MarkEvents {
-    /// The monitor's whole mask.
-    Full,
-    /// Program starts only (FUSE: no close-write, no plain open).
-    ExecOnly,
+pub enum ExcludeRule {
+    /// A FUSE file system (`fuse`, `fuseblk`, `fuse.*`): its daemon could
+    /// stall the reader that answers every permission event.
+    Fuse,
+    /// Mounted below a FUSE mount: marking it, and naming its events, would
+    /// resolve paths through FUSE.
+    UnderFuse,
+}
+
+impl ExcludeRule {
+    /// The reason shown in the record and by `sd status --verbose`.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Fuse => "FUSE needs its own permission group (follow-up)",
+            Self::UnderFuse => {
+                "mounted below a FUSE mount, so its paths resolve through FUSE; FUSE needs its own permission \
+                 group (follow-up)"
+            }
+        }
+    }
 }
 
 /// What the monitor does with a file system of one type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsPolicy {
-    Mark(MarkEvents),
+    Mark,
     Skip(SkipRule),
+    Exclude(ExcludeRule),
 }
 
-/// `fuse`, `fuseblk`, or either with a subtype (`fuse.sshfs`).
+/// `fuse`, `fuseblk`, or either with any subtype (`fuse.sshfs`,
+/// `fuse.glusterfs`): the subtype is chosen by whoever mounts it.
 fn is_fuse(fs_type: &str) -> bool {
     matches!(fs_type, "fuse" | "fuseblk") || fs_type.starts_with("fuse.") || fs_type.starts_with("fuseblk.")
 }
 
-/// The policy for `fs_type` (L0 2.2): the skip list; network file systems
-/// (also as a FUSE subtype, `fuse.glusterfs`) only with `network_fs`; FUSE
-/// with program starts only; everything else with the whole mask.
+/// The policy for `fs_type` (L0 2.2, L2-M security check M2 and F3): the skip
+/// list; FUSE of any subtype excluded by rule; network file systems only
+/// with `network_fs`; everything else marked.
 pub fn fs_policy(fs_type: &str, network_fs: bool) -> FsPolicy {
     if SKIP_LIST.contains(&fs_type) {
         return FsPolicy::Skip(SkipRule::SkipList);
     }
-    let fuse = is_fuse(fs_type);
-    let subtype = fs_type.split_once('.').map_or("", |(_, sub)| sub);
-    let network = NETWORK_FS.contains(&fs_type) || (fuse && NETWORK_FS.contains(&subtype));
-    if network && !network_fs {
+    if is_fuse(fs_type) {
+        return FsPolicy::Exclude(ExcludeRule::Fuse);
+    }
+    if NETWORK_FS.contains(&fs_type) && !network_fs {
         return FsPolicy::Skip(SkipRule::NetworkFs);
     }
-    if fuse {
-        FsPolicy::Mark(MarkEvents::ExecOnly)
-    } else {
-        FsPolicy::Mark(MarkEvents::Full)
+    FsPolicy::Mark
+}
+
+/// Whether the mount point of `entries[index]` is looked up through a FUSE
+/// file system: its parent mount is FUSE and it is mounted below that
+/// mount's top (not stacked on it), or the parent's own mount point is.
+fn under_fuse(entries: &[MountEntry], index: usize) -> bool {
+    let mut current = entries.get(index);
+    // At most one step per mount: a malformed table cannot loop.
+    for _ in 0..entries.len() {
+        let Some(child) = current else {
+            return false;
+        };
+        // The root mount names itself (or a mount outside this namespace)
+        // as its parent.
+        if child.parent_id == child.mount_id {
+            return false;
+        }
+        let Some(parent) = entries.iter().find(|e| e.mount_id == child.parent_id) else {
+            return false;
+        };
+        if is_fuse(&parent.fs_type) && child.mount_point != parent.mount_point {
+            return true;
+        }
+        current = Some(parent);
     }
+    false
 }
 
 // ── plan ───────────────────────────────────────────────────────────────────
@@ -321,20 +506,15 @@ impl MarkKey {
     }
 }
 
-/// An in-scope file system to mark.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wanted {
-    pub events: MarkEvents,
-    /// Its in-scope mounts in table order; the first that can be marked
-    /// through is used.
-    pub mounts: Vec<MountEntry>,
-}
-
 /// The file systems in scope of a mount table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
-    pub wanted: BTreeMap<MarkKey, Wanted>,
+    /// For each file system to mark, its in-scope mounts in table order; the
+    /// first that can be marked through is used.
+    pub wanted: BTreeMap<MarkKey, Vec<MountEntry>>,
     pub skipped: BTreeMap<MarkKey, (MountEntry, SkipRule)>,
+    /// Excluded by rule, and not marked through another mount.
+    pub excluded: BTreeMap<MarkKey, (MountEntry, ExcludeRule)>,
     /// For each root of the scope, in order, the key of the file system that
     /// holds it (`None` when no mount does).
     pub root_keys: Vec<Option<MarkKey>>,
@@ -354,8 +534,9 @@ fn holding_mount<'a>(entries: &'a [MountEntry], root: &[u8]) -> Option<(usize, &
 /// The file systems to mark for `scope` (L0 2.2).
 ///
 /// For each root: the file system that holds it and every file system
-/// mounted at or below it, minus the skip list and (without `network_fs`)
-/// network file systems. Deduplicated by [`MarkKey`]: bind mounts of one superblock add nothing in
+/// mounted at or below it, minus the skip list, FUSE and whatever is mounted
+/// below a FUSE mount, and (without `network_fs`) network file systems.
+/// Deduplicated by [`MarkKey`]: bind mounts of one superblock add nothing in
 /// [`MarkMode::Filesystem`].
 pub fn plan(entries: &[MountEntry], scope: &RootScope, network_fs: bool, mode: MarkMode) -> Plan {
     let mut selected = std::collections::BTreeSet::new();
@@ -378,24 +559,26 @@ pub fn plan(entries: &[MountEntry], scope: &RootScope, network_fs: bool, mode: M
         root_keys,
         ..Plan::default()
     };
-    for (_, entry) in entries.iter().enumerate().filter(|(i, _)| selected.contains(i)) {
+    for (i, entry) in entries.iter().enumerate().filter(|(i, _)| selected.contains(i)) {
         let key = MarkKey::of(entry, mode);
-        match fs_policy(&entry.fs_type, network_fs) {
+        let policy = match fs_policy(&entry.fs_type, network_fs) {
+            FsPolicy::Mark | FsPolicy::Skip(SkipRule::NetworkFs) if under_fuse(entries, i) => {
+                FsPolicy::Exclude(ExcludeRule::UnderFuse)
+            }
+            policy => policy,
+        };
+        match policy {
             FsPolicy::Skip(rule) => {
                 out.skipped.entry(key).or_insert_with(|| (entry.clone(), rule));
             }
-            FsPolicy::Mark(events) => {
-                out.wanted
-                    .entry(key)
-                    .or_insert_with(|| Wanted {
-                        events,
-                        mounts: Vec::new(),
-                    })
-                    .mounts
-                    .push(entry.clone());
+            FsPolicy::Exclude(rule) => {
+                out.excluded.entry(key).or_insert_with(|| (entry.clone(), rule));
             }
+            FsPolicy::Mark => out.wanted.entry(key).or_default().push(entry.clone()),
         }
     }
+    // A superblock marked through another of its mounts is covered there.
+    out.excluded.retain(|key, _| !out.wanted.contains_key(key));
     out
 }
 
@@ -403,22 +586,21 @@ pub fn plan(entries: &[MountEntry], scope: &RootScope, network_fs: bool, mode: M
 
 /// Places one mark through a mount point.
 pub trait Marker {
-    /// Mark the file system (or the mount) of `mount` with `events`; the
-    /// error text on refusal.
-    fn mark(&mut self, mount: &MountEntry, events: MarkEvents) -> Result<(), String>;
+    /// Mark the file system (or the mount) of `mount`; the error text on
+    /// refusal. Marking what is already marked must succeed and change
+    /// nothing.
+    fn mark(&mut self, mount: &MountEntry) -> Result<(), String>;
 }
 
 /// A marked file system in the record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkedFs {
-    /// The mount point the mark went through (or, after that mount went
-    /// away, another in-scope mount of the same superblock).
+    /// The mount point the mark went through at the last refresh.
     pub mount_point: String,
     pub fs_type: String,
     pub source: String,
     /// `major:minor` of the superblock.
     pub device: String,
-    pub events: MarkEvents,
     /// The other in-scope mount points of the same superblock, covered by
     /// the same mark.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -434,6 +616,18 @@ pub struct SkippedFs {
     pub rule: SkipRule,
 }
 
+/// A file system excluded by rule in the record: not watched, and neither a
+/// failure nor a gap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedFs {
+    pub mount_point: String,
+    pub fs_type: String,
+    pub device: String,
+    pub rule: ExcludeRule,
+    /// [`ExcludeRule::reason`].
+    pub reason: String,
+}
+
 /// An in-scope file system whose mark was refused: a coverage gap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedFs {
@@ -446,6 +640,8 @@ pub struct FailedFs {
 /// What one [`MarkState::refresh`] changed, for the log (mount points).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changes {
+    /// Newly marked, or now marked through another file system under a
+    /// reused key.
     pub marked: Vec<String>,
     pub forgotten: Vec<String>,
     /// Newly failed, or failed with another error than before.
@@ -458,6 +654,7 @@ pub struct MarkState {
     marked: BTreeMap<MarkKey, MarkedFs>,
     failed: BTreeMap<MarkKey, FailedFs>,
     skipped: Vec<SkippedFs>,
+    excluded: Vec<ExcludedFs>,
 }
 
 fn other_mount_points(mounts: &[MountEntry], used: &str) -> Vec<String> {
@@ -470,14 +667,19 @@ fn other_mount_points(mounts: &[MountEntry], used: &str) -> Vec<String> {
 
 impl MarkState {
     /// Bring the marks in line with `plan`: forget file systems no longer in
-    /// scope (unmounted, or moved out of every root), mark new ones and
-    /// retry failed ones through each of their mounts in turn. A file system
-    /// already marked is not marked again; only the mount points shown for
-    /// it are updated.
+    /// scope (unmounted, or moved out of every root), and mark every wanted
+    /// one through each of its mounts in turn until one succeeds.
+    ///
+    /// A file system already marked is marked again (L2-M security check
+    /// M1): anonymous device numbers and mount ids are reused, so the same
+    /// key can name a new file system between two refreshes, and only a new
+    /// mark makes the record true. The call is idempotent for a superblock
+    /// that is still marked. A key whose new mark is refused moves to the
+    /// failed list.
     ///
     /// Forgetting removes nothing from the kernel: a superblock that is
     /// unmounted takes its marks with it, and one that is still mounted
-    /// outside the roots keeps reporting events, which the path filter
+    /// outside the roots keeps reporting events, which the [`ScopeMap`]
     /// drops.
     pub fn refresh(&mut self, plan: &Plan, marker: &mut impl Marker) -> Changes {
         let mut changes = Changes::default();
@@ -494,20 +696,12 @@ impl MarkState {
         }
         self.failed.retain(|k, _| plan.wanted.contains_key(k));
 
-        for (key, wanted) in &plan.wanted {
-            if let Some(fs) = self.marked.get_mut(key) {
-                if !wanted.mounts.iter().any(|m| m.mount_point_lossy() == fs.mount_point)
-                    && let Some(first) = wanted.mounts.first()
-                {
-                    fs.mount_point = first.mount_point_lossy();
-                }
-                fs.also_at = other_mount_points(&wanted.mounts, &fs.mount_point);
-                continue;
-            }
+        for (key, mounts) in &plan.wanted {
+            let previous = self.marked.remove(key);
             let mut error = String::from("no mount point to mark through");
             let mut done = None;
-            for mount in &wanted.mounts {
-                match marker.mark(mount, wanted.events) {
+            for mount in mounts {
+                match marker.mark(mount) {
                     Ok(()) => {
                         done = Some(mount);
                         break;
@@ -517,21 +711,22 @@ impl MarkState {
             }
             if let Some(mount) = done {
                 self.failed.remove(key);
-                let mount_point = mount.mount_point_lossy();
-                changes.marked.push(mount_point.clone());
-                self.marked.insert(
-                    *key,
-                    MarkedFs {
-                        also_at: other_mount_points(&wanted.mounts, &mount_point),
-                        mount_point,
-                        fs_type: mount.fs_type.clone(),
-                        source: mount.source.clone(),
-                        device: mount.device(),
-                        events: wanted.events,
-                    },
-                );
-            } else if let Some(first) = wanted.mounts.first() {
-                let fresh = self.failed.get(key).is_none_or(|f| f.error != error);
+                let fs = MarkedFs {
+                    also_at: other_mount_points(mounts, &mount.mount_point_lossy()),
+                    mount_point: mount.mount_point_lossy(),
+                    fs_type: mount.fs_type.clone(),
+                    source: mount.source.clone(),
+                    device: mount.device(),
+                };
+                let same_fs = previous.as_ref().is_some_and(|p| {
+                    p.mount_point == fs.mount_point && p.fs_type == fs.fs_type && p.source == fs.source
+                });
+                if !same_fs {
+                    changes.marked.push(fs.mount_point.clone());
+                }
+                self.marked.insert(*key, fs);
+            } else if let Some(first) = mounts.first() {
+                let fresh = previous.is_some() || self.failed.get(key).is_none_or(|f| f.error != error);
                 if fresh {
                     changes.failed.push((first.mount_point_lossy(), error.clone()));
                 }
@@ -556,6 +751,17 @@ impl MarkState {
                 rule: *rule,
             })
             .collect();
+        self.excluded = plan
+            .excluded
+            .values()
+            .map(|(entry, rule)| ExcludedFs {
+                mount_point: entry.mount_point_lossy(),
+                fs_type: entry.fs_type.clone(),
+                device: entry.device(),
+                rule: *rule,
+                reason: rule.reason().to_owned(),
+            })
+            .collect();
         changes
     }
 
@@ -574,24 +780,29 @@ impl MarkState {
         self.marked.is_empty()
     }
 
-    /// The coverage record of this state, sorted by mount point.
+    /// The coverage record of this state, sorted by mount point. Its
+    /// heartbeat is the header's time.
     pub fn record(&self, header: RecordHeader) -> CoverageRecord {
         let mut marked: Vec<MarkedFs> = self.marked.values().cloned().collect();
         marked.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
         let mut skipped = self.skipped.clone();
         skipped.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+        let mut excluded = self.excluded.clone();
+        excluded.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
         let mut failed: Vec<FailedFs> = self.failed.values().cloned().collect();
         failed.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
         CoverageRecord {
             version: COVERAGE_VERSION,
             pid: header.pid,
             updated_at: header.updated_at,
+            heartbeat_at: header.updated_at,
             mark_mode: header.mark_mode,
             fallback: header.fallback,
             roots: header.roots,
             network_fs: header.network_fs,
             marked,
             skipped,
+            excluded,
             failed,
         }
     }
@@ -616,7 +827,13 @@ pub struct CoverageRecord {
     pub version: u32,
     /// The service that wrote it.
     pub pid: u32,
+    /// When its content last changed.
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// When the control thread last wrote it: every
+    /// [`HEARTBEAT_INTERVAL_SECS`] while it runs. A record without one is
+    /// out of date.
+    #[serde(default)]
+    pub heartbeat_at: chrono::DateTime<chrono::Utc>,
     pub mark_mode: MarkMode,
     /// Why marks are per mount, when they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -626,6 +843,8 @@ pub struct CoverageRecord {
     pub network_fs: bool,
     pub marked: Vec<MarkedFs>,
     pub skipped: Vec<SkippedFs>,
+    #[serde(default)]
+    pub excluded: Vec<ExcludedFs>,
     pub failed: Vec<FailedFs>,
 }
 
@@ -642,12 +861,24 @@ impl CoverageRecord {
         serde_json::from_slice(bytes)
     }
 
-    /// Whether `other` has the same content, the time it was written aside.
+    /// Whether `other` has the same content, the times it was written aside.
     pub fn same_content(&self, other: &Self) -> bool {
         Self {
             updated_at: other.updated_at,
+            heartbeat_at: other.heartbeat_at,
             ..self.clone()
         } == *other
+    }
+
+    /// Seconds since the heartbeat at `now` (0 for a heartbeat in the
+    /// future).
+    pub fn heartbeat_age_secs(&self, now: chrono::DateTime<chrono::Utc>) -> i64 {
+        (now - self.heartbeat_at).num_seconds().max(0)
+    }
+
+    /// Whether the heartbeat is older than [`HEARTBEAT_STALE_SECS`] at `now`.
+    pub fn is_stale(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.heartbeat_age_secs(now) > HEARTBEAT_STALE_SECS
     }
 }
 
@@ -660,15 +891,27 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
 
-    fn entry(id: u32, dev: (u32, u32), mount_point: &str, fs_type: &str) -> MountEntry {
+    fn entry_in(id: u32, parent: u32, dev: (u32, u32), mount_point: &str, fs_type: &str) -> MountEntry {
         MountEntry {
             mount_id: id,
-            parent_id: 1,
+            parent_id: parent,
             major: dev.0,
             minor: dev.1,
+            root: b"/".to_vec(),
             mount_point: mount_point.as_bytes().to_vec(),
             fs_type: fs_type.to_owned(),
             source: "src".to_owned(),
+        }
+    }
+
+    fn entry(id: u32, dev: (u32, u32), mount_point: &str, fs_type: &str) -> MountEntry {
+        entry_in(id, 1, dev, mount_point, fs_type)
+    }
+
+    fn bind(id: u32, dev: (u32, u32), root: &str, mount_point: &str, fs_type: &str) -> MountEntry {
+        MountEntry {
+            root: root.as_bytes().to_vec(),
+            ..entry(id, dev, mount_point, fs_type)
         }
     }
 
@@ -683,6 +926,7 @@ mod tests {
         let line = b"36 35 98:0 /mnt1 /mnt/parent rw,noatime master:1 shared:7 - ext3 /dev/root rw,errors=continue";
         let e = parse_mountinfo_line(line).unwrap();
         assert_eq!((e.mount_id, e.parent_id, e.major, e.minor), (36, 35, 98, 0));
+        assert_eq!(e.root, b"/mnt1");
         assert_eq!(e.mount_point, b"/mnt/parent");
         assert_eq!(e.fs_type, "ext3");
         assert_eq!(e.source, "/dev/root");
@@ -692,14 +936,16 @@ mod tests {
     #[test]
     fn mountinfo_line_without_optional_fields() {
         let e = parse_mountinfo_line(b"22 1 0:21 / /proc rw,nosuid - proc proc rw").unwrap();
+        assert_eq!(e.root, b"/");
         assert_eq!(e.mount_point, b"/proc");
         assert_eq!(e.fs_type, "proc");
     }
 
     #[test]
     fn mountinfo_escapes_are_undone() {
-        let line = b"40 1 0:50 / /mnt/with\\040space\\011tab\\134back rw - fuse.my\\040fs src\\040x rw";
+        let line = b"40 1 0:50 /r\\040x /mnt/with\\040space\\011tab\\134back rw - fuse.my\\040fs src\\040x rw";
         let e = parse_mountinfo_line(line).unwrap();
+        assert_eq!(e.root, b"/r x");
         assert_eq!(e.mount_point, b"/mnt/with space\ttab\\back");
         assert_eq!(e.fs_type, "fuse.my fs");
         assert_eq!(e.source, "src x");
@@ -720,18 +966,23 @@ mod tests {
         // No separator: not a mountinfo line.
         line = b"41 1 0:51 / /mnt rw tmpfs tmpfs rw".to_vec();
         assert!(parse_mountinfo_line(&line).is_none());
+        // A root that is not absolute: not a mountinfo line.
+        assert!(parse_mountinfo_line(b"41 1 0:51 x /mnt rw - tmpfs t rw").is_none());
     }
 
+    /// L2-M security check Q3: lines that do not parse are counted.
     #[test]
-    fn mountinfo_table_skips_malformed_lines() {
+    fn mountinfo_table_skips_and_counts_malformed_lines() {
         let text = b"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
                      garbage\n\
                      2 1 0:5 / /dev rw - devtmpfs udev rw\n\
                      3 1 x:5 / /bad rw - tmpfs t rw\n\
                      4 1 0:6 / relative rw - tmpfs t rw\n";
-        let table = parse_mountinfo(text);
+        let (table, unparsed) = parse_mountinfo(text);
         let points: Vec<&[u8]> = table.iter().map(|e| e.mount_point.as_slice()).collect();
         assert_eq!(points, [b"/".as_slice(), b"/dev".as_slice()]);
+        assert_eq!(unparsed, 3);
+        assert_eq!(parse_mountinfo(b"").1, 0);
     }
 
     #[test]
@@ -758,6 +1009,96 @@ mod tests {
         assert!(scope(&["/"]).contains(b"weird"));
     }
 
+    #[test]
+    fn below_and_join_translate_paths() {
+        assert_eq!(below(b"/home/u", b"/home"), Some(&b"/u"[..]));
+        assert_eq!(below(b"/home", b"/home"), Some(&b""[..]));
+        assert_eq!(below(b"/home/u", b"/"), Some(&b"/home/u"[..]));
+        assert_eq!(below(b"/", b"/"), Some(&b""[..]));
+        assert_eq!(below(b"/homework", b"/home"), None);
+        assert_eq!(join(b"/", b""), b"/");
+        assert_eq!(join(b"/", b"/x"), b"/x");
+        assert_eq!(join(b"/app", b""), b"/app");
+        assert_eq!(join(b"/app", b"/x"), b"/app/x");
+    }
+
+    /// L2-M security check Q1: scope by mount id, in file system terms.
+    fn bind_table() -> Vec<MountEntry> {
+        vec![
+            entry(1, (8, 1), "/", "ext4"),
+            entry(2, (8, 2), "/home", "ext4"),
+            // A bind of /home/u/proj at /app (outside the roots).
+            bind(3, (8, 2), "/u/proj", "/app", "ext4"),
+            // A bind of another part of /home's file system: outside.
+            bind(4, (8, 2), "/other", "/srv/other", "ext4"),
+            entry(5, (0, 30), "/tmp", "tmpfs"),
+            // A bind of / (the whole root file system) at /mnt/root.
+            bind(6, (8, 1), "/", "/mnt/root", "ext4"),
+        ]
+    }
+
+    #[test]
+    fn scope_map_follows_bind_mounts_by_file_system_directory() {
+        let table = bind_table();
+        let map = ScopeMap::build(&table, &scope(&["/home/u", "/var/tmp"]));
+        // /home holds /home/u: only that part of it.
+        assert_eq!(map.get(2), Some(&MountScope::Within(vec![b"/home/u".to_vec()])));
+        // /app is /home/u/proj: wholly in scope.
+        assert_eq!(map.get(3), Some(&MountScope::Inside));
+        // /srv/other is another part of the same file system.
+        assert_eq!(map.get(4), Some(&MountScope::Outside));
+        assert_eq!(map.get(5), Some(&MountScope::Outside));
+        // / holds /var/tmp; its bind at /mnt/root names it /mnt/root/var/tmp.
+        assert_eq!(map.get(1), Some(&MountScope::Within(vec![b"/var/tmp".to_vec()])));
+        assert_eq!(
+            map.get(6),
+            Some(&MountScope::Within(vec![b"/mnt/root/var/tmp".to_vec()]))
+        );
+        assert_eq!(map.get(99), None);
+    }
+
+    #[test]
+    fn scope_map_wants_unknown_mounts_and_unreadable_paths() {
+        let table = bind_table();
+        let roots = scope(&["/home/u"]);
+        let map = ScopeMap::build(&table, &roots);
+        // Known mounts.
+        assert!(map.wants(Some(3), Some(b"/app/x"), &roots));
+        assert!(map.wants(Some(2), Some(b"/home/u/x"), &roots));
+        assert!(!map.wants(Some(2), Some(b"/home/v/x"), &roots));
+        assert!(!map.wants(Some(4), Some(b"/srv/other/x"), &roots));
+        assert!(!map.wants(Some(5), Some(b"/tmp/x"), &roots));
+        // A path that cannot be read (M4): scanned unless the mount holds
+        // nothing in scope.
+        assert!(map.wants(Some(2), None, &roots));
+        assert!(map.wants(Some(3), None, &roots));
+        assert!(!map.wants(Some(5), None, &roots));
+        // A mount the table does not know: scanned, whatever the path says.
+        assert!(map.wants(Some(99), Some(b"/elsewhere"), &roots));
+        assert!(map.wants(Some(99), None, &roots));
+        // No mount id (old kernel): the roots filter the path; no path:
+        // scanned.
+        assert!(map.wants(None, Some(b"/home/u/x"), &roots));
+        assert!(!map.wants(None, Some(b"/app/x"), &roots));
+        assert!(map.wants(None, None, &roots));
+        // An empty map (before the first table): everything is scanned.
+        assert!(ScopeMap::default().wants(Some(5), Some(b"/tmp/x"), &roots));
+    }
+
+    #[test]
+    fn scope_map_under_slash_is_inside_everywhere() {
+        let table = bind_table();
+        let map = ScopeMap::build(&table, &scope(&["/"]));
+        for e in &table {
+            assert_eq!(
+                map.get(e.mount_id),
+                Some(&MountScope::Inside),
+                "{}",
+                e.mount_point_lossy()
+            );
+        }
+    }
+
     // ── policy ──
 
     #[test]
@@ -766,27 +1107,31 @@ mod tests {
             assert_eq!(fs_policy(t, true), FsPolicy::Skip(SkipRule::SkipList), "{t}");
         }
         for t in ["ext4", "xfs", "btrfs", "tmpfs", "overlay", "squashfs", "vfat"] {
-            assert_eq!(fs_policy(t, false), FsPolicy::Mark(MarkEvents::Full), "{t}");
+            assert_eq!(fs_policy(t, false), FsPolicy::Mark, "{t}");
         }
-        for t in ["fuse", "fuseblk", "fuse.sshfs", "fuse.gvfsd-fuse"] {
-            assert_eq!(fs_policy(t, false), FsPolicy::Mark(MarkEvents::ExecOnly), "{t}");
-        }
+        // F3: every FUSE subtype is FUSE, also one named like a network
+        // file system, and also with network_fs.
         for t in [
-            "nfs",
-            "nfs4",
-            "cifs",
-            "smb3",
-            "ceph",
-            "glusterfs",
-            "9p",
-            "afs",
+            "fuse",
+            "fuseblk",
+            "fuse.sshfs",
+            "fuse.gvfsd-fuse",
             "fuse.glusterfs",
+            "fuseblk.ntfs",
         ] {
+            assert_eq!(fs_policy(t, false), FsPolicy::Exclude(ExcludeRule::Fuse), "{t}");
+            assert_eq!(fs_policy(t, true), FsPolicy::Exclude(ExcludeRule::Fuse), "{t}");
+        }
+        for t in ["nfs", "nfs4", "cifs", "smb3", "ceph", "glusterfs", "9p", "afs"] {
             assert_eq!(fs_policy(t, false), FsPolicy::Skip(SkipRule::NetworkFs), "{t}");
         }
-        // Network opt-in: marked, FUSE still with program starts only.
-        assert_eq!(fs_policy("nfs4", true), FsPolicy::Mark(MarkEvents::Full));
-        assert_eq!(fs_policy("fuse.glusterfs", true), FsPolicy::Mark(MarkEvents::ExecOnly));
+        // Network opt-in: marked.
+        assert_eq!(fs_policy("nfs4", true), FsPolicy::Mark);
+        assert_eq!(
+            ExcludeRule::Fuse.reason(),
+            "FUSE needs its own permission group (follow-up)"
+        );
+        assert!(ExcludeRule::UnderFuse.reason().contains("below a FUSE mount"));
     }
 
     // ── plan ──
@@ -805,18 +1150,17 @@ mod tests {
     }
 
     #[test]
-    fn plan_under_slash_dedupes_superblocks_and_applies_the_skip_list() {
+    fn plan_under_slash_dedupes_superblocks_and_applies_the_rules() {
         let p = plan(&host_table(), &scope(&["/"]), false, MarkMode::Filesystem);
         let sb = |major, minor| MarkKey::Superblock { major, minor };
         let keys: Vec<MarkKey> = p.wanted.keys().copied().collect();
-        assert_eq!(keys, [sb(0, 30), sb(0, 41), sb(8, 1), sb(8, 2)]);
+        assert_eq!(keys, [sb(0, 30), sb(8, 1), sb(8, 2)]);
         // /home, /srv/homebind and /home/u/sub share one superblock.
-        let home = &p.wanted[&sb(8, 2)];
-        let points: Vec<String> = home.mounts.iter().map(MountEntry::mount_point_lossy).collect();
+        let points: Vec<String> = p.wanted[&sb(8, 2)].iter().map(MountEntry::mount_point_lossy).collect();
         assert_eq!(points, ["/home", "/srv/homebind", "/home/u/sub"]);
-        assert_eq!(p.wanted[&sb(0, 41)].events, MarkEvents::ExecOnly);
         assert_eq!(p.skipped[&sb(0, 5)].1, SkipRule::SkipList);
         assert_eq!(p.skipped[&sb(0, 40)].1, SkipRule::NetworkFs);
+        assert_eq!(p.excluded[&sb(0, 41)].1, ExcludeRule::Fuse);
         assert_eq!(p.root_keys, [Some(sb(8, 1))]);
     }
 
@@ -825,15 +1169,13 @@ mod tests {
         let p = plan(&host_table(), &scope(&["/home/u"]), false, MarkMode::Filesystem);
         let sb = |major, minor| MarkKey::Superblock { major, minor };
         let keys: Vec<MarkKey> = p.wanted.keys().copied().collect();
-        // /home holds /home/u; sshfs and sub are below it; / and /tmp are not.
-        assert_eq!(keys, [sb(0, 41), sb(8, 2)]);
-        let points: Vec<String> = p.wanted[&sb(8, 2)]
-            .mounts
-            .iter()
-            .map(MountEntry::mount_point_lossy)
-            .collect();
+        // /home holds /home/u; sub is below it; / and /tmp are not.
+        assert_eq!(keys, [sb(8, 2)]);
+        let points: Vec<String> = p.wanted[&sb(8, 2)].iter().map(MountEntry::mount_point_lossy).collect();
         assert_eq!(points, ["/home", "/home/u/sub"], "the bind at /srv is out of scope");
         assert!(p.skipped.is_empty());
+        let excluded: Vec<MarkKey> = p.excluded.keys().copied().collect();
+        assert_eq!(excluded, [sb(0, 41)]);
         assert_eq!(p.root_keys, [Some(sb(8, 2))]);
     }
 
@@ -853,6 +1195,49 @@ mod tests {
         assert_eq!(p.root_keys, [Some(MarkKey::Superblock { major: 0, minor: 40 })]);
     }
 
+    /// M3: whatever is mounted below a FUSE mount is excluded by the same
+    /// rule, network file systems too; a mount stacked on the FUSE mount
+    /// point, and what is below that, is not.
+    #[test]
+    fn plan_excludes_mounts_below_fuse() {
+        let table = vec![
+            entry_in(1, 0, (8, 1), "/", "ext4"),
+            entry_in(2, 1, (0, 50), "/home/u/fuse", "fuse.sshfs"),
+            entry_in(3, 2, (0, 51), "/home/u/fuse/tmp", "tmpfs"),
+            entry_in(4, 3, (0, 52), "/home/u/fuse/tmp/deeper", "tmpfs"),
+            entry_in(5, 2, (0, 53), "/home/u/fuse/nfs", "nfs4"),
+            // Stacked on the FUSE mount point: looked up without FUSE.
+            entry_in(6, 2, (0, 54), "/home/u/fuse", "tmpfs"),
+            entry_in(7, 6, (0, 55), "/home/u/fuse/top", "tmpfs"),
+            // A bind of the tmpfs below FUSE, also mounted outside it.
+            entry_in(8, 1, (0, 51), "/home/u/tmpbind", "tmpfs"),
+        ];
+        let p = plan(&table, &scope(&["/home"]), false, MarkMode::Filesystem);
+        let sb = |major, minor| MarkKey::Superblock { major, minor };
+        assert_eq!(p.excluded[&sb(0, 50)].1, ExcludeRule::Fuse);
+        assert_eq!(p.excluded[&sb(0, 52)].1, ExcludeRule::UnderFuse);
+        assert_eq!(p.excluded[&sb(0, 53)].1, ExcludeRule::UnderFuse);
+        assert!(!p.skipped.contains_key(&sb(0, 53)));
+        let keys: Vec<MarkKey> = p.wanted.keys().copied().collect();
+        assert_eq!(keys, [sb(0, 51), sb(0, 54), sb(0, 55), sb(8, 1)]);
+        // 0:51 is marked through its bind outside FUSE, not excluded.
+        assert!(!p.excluded.contains_key(&sb(0, 51)));
+        let points: Vec<String> = p.wanted[&sb(0, 51)].iter().map(MountEntry::mount_point_lossy).collect();
+        assert_eq!(points, ["/home/u/tmpbind"]);
+    }
+
+    #[test]
+    fn under_fuse_survives_a_parent_loop() {
+        let table = vec![
+            entry_in(1, 2, (8, 1), "/a", "ext4"),
+            entry_in(2, 1, (8, 2), "/a/b", "ext4"),
+            entry_in(3, 3, (8, 3), "/c", "ext4"),
+        ];
+        assert!(!under_fuse(&table, 0));
+        assert!(!under_fuse(&table, 2));
+        assert!(!under_fuse(&table, 9));
+    }
+
     #[test]
     fn plan_holding_mount_is_the_top_of_a_stack() {
         let table = vec![
@@ -870,25 +1255,30 @@ mod tests {
         assert!(p.wanted.contains_key(&MarkKey::Mount(3)));
         assert!(p.wanted.contains_key(&MarkKey::Mount(5)));
         assert!(p.wanted.contains_key(&MarkKey::Mount(8)));
-        assert_eq!(p.wanted.len(), 6);
+        assert_eq!(p.wanted.len(), 5);
         assert_eq!(p.root_keys, [Some(MarkKey::Mount(1))]);
     }
 
     // ── diff ──
 
-    /// Records every mark; refuses the mount points in `refuse`.
+    /// Records every mark; refuses the mount points in `refuse` with
+    /// `error`.
     #[derive(Default)]
     struct FakeMarker {
-        calls: Vec<(String, MarkEvents)>,
+        calls: Vec<String>,
         refuse: Vec<String>,
+        error: Option<String>,
     }
 
     impl Marker for FakeMarker {
-        fn mark(&mut self, mount: &MountEntry, events: MarkEvents) -> Result<(), String> {
+        fn mark(&mut self, mount: &MountEntry) -> Result<(), String> {
             let point = mount.mount_point_lossy();
-            self.calls.push((point.clone(), events));
+            self.calls.push(point.clone());
             if self.refuse.contains(&point) {
-                Err("Permission denied (os error 13)".to_owned())
+                Err(self
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Permission denied (os error 13)".to_owned()))
             } else {
                 Ok(())
             }
@@ -907,24 +1297,24 @@ mod tests {
     }
 
     #[test]
-    fn refresh_marks_each_superblock_once_and_diffs_add_and_remove() {
+    fn refresh_marks_each_superblock_once_per_refresh_and_diffs_add_and_remove() {
         let mut table = host_table();
         let s = scope(&["/"]);
         let mut state = MarkState::default();
         let mut marker = FakeMarker::default();
         let changes = state.refresh(&plan(&table, &s, false, MarkMode::Filesystem), &mut marker);
-        assert_eq!(changes.marked, ["/tmp", "/home/u/sshfs", "/", "/home"]);
-        assert_eq!(marker.calls.len(), 4, "one mark per superblock: {:?}", marker.calls);
+        assert_eq!(changes.marked, ["/tmp", "/", "/home"]);
+        assert_eq!(marker.calls.len(), 3, "one mark per superblock: {:?}", marker.calls);
         assert!(
-            marker
-                .calls
-                .contains(&("/home/u/sshfs".to_owned(), MarkEvents::ExecOnly))
+            !marker.calls.contains(&"/home/u/sshfs".to_owned()),
+            "FUSE is never marked"
         );
 
-        // Unchanged table: nothing is marked again.
+        // Unchanged table: every file system is marked again (M1), and
+        // nothing is reported.
         let changes = state.refresh(&plan(&table, &s, false, MarkMode::Filesystem), &mut marker);
         assert_eq!(changes, Changes::default());
-        assert_eq!(marker.calls.len(), 4);
+        assert_eq!(marker.calls.len(), 6);
 
         // A new tmpfs appears and /tmp goes away.
         table.retain(|e| e.mount_point != b"/tmp");
@@ -935,15 +1325,83 @@ mod tests {
         assert!(state.is_marked(&MarkKey::Superblock { major: 0, minor: 60 }));
         assert!(!state.is_marked(&MarkKey::Superblock { major: 0, minor: 30 }));
 
-        // The mount the /home mark went through goes away; the superblock
-        // stays marked, shown at a remaining mount point.
+        // The mount the /home mark went through goes away; the superblock is
+        // marked through a remaining mount point.
         table.retain(|e| e.mount_point != b"/home");
         let changes = state.refresh(&plan(&table, &s, false, MarkMode::Filesystem), &mut marker);
-        assert_eq!(changes, Changes::default());
+        assert_eq!(changes.marked, ["/srv/homebind"]);
+        assert!(marker.calls.contains(&"/srv/homebind".to_owned()));
         let record = state.record(header());
         let home = record.marked.iter().find(|m| m.device == "8:2").unwrap();
         assert_eq!(home.mount_point, "/srv/homebind");
         assert_eq!(home.also_at, ["/home/u/sub"]);
+    }
+
+    /// M1: file system A unmounts and B mounts with the same device number
+    /// between two refreshes. B must be marked, not taken as A.
+    #[test]
+    fn refresh_marks_a_new_file_system_under_a_reused_key() {
+        let s = scope(&["/"]);
+        let mut a = entry(9, (0, 60), "/a", "tmpfs");
+        a.source = "a".to_owned();
+        let mut b = entry(10, (0, 60), "/b", "tmpfs");
+        b.source = "b".to_owned();
+        let first = vec![entry(1, (8, 1), "/", "ext4"), a];
+        let second = vec![entry(1, (8, 1), "/", "ext4"), b];
+        let key = MarkKey::Superblock { major: 0, minor: 60 };
+
+        let mut state = MarkState::default();
+        let mut marker = FakeMarker::default();
+        state.refresh(&plan(&first, &s, false, MarkMode::Filesystem), &mut marker);
+        assert!(state.is_marked(&key));
+        marker.calls.clear();
+
+        let changes = state.refresh(&plan(&second, &s, false, MarkMode::Filesystem), &mut marker);
+        assert!(
+            marker.calls.contains(&"/b".to_owned()),
+            "B was not marked: {:?}",
+            marker.calls
+        );
+        assert_eq!(changes.marked, ["/b"]);
+        let record = state.record(header());
+        let fs = record.marked.iter().find(|m| m.device == "0:60").unwrap();
+        assert_eq!((fs.mount_point.as_str(), fs.source.as_str()), ("/b", "b"));
+
+        // The same swap, and B refuses its mark: the key moves to failed,
+        // and the record no longer claims it.
+        let mut state = MarkState::default();
+        let mut marker = FakeMarker::default();
+        state.refresh(&plan(&first, &s, false, MarkMode::Filesystem), &mut marker);
+        marker.refuse = vec!["/b".to_owned()];
+        let changes = state.refresh(&plan(&second, &s, false, MarkMode::Filesystem), &mut marker);
+        assert!(!state.is_marked(&key));
+        assert_eq!(state.failure(&key), Some("/b: Permission denied (os error 13)"));
+        assert_eq!(
+            changes.failed,
+            [("/b".to_owned(), "/b: Permission denied (os error 13)".to_owned())]
+        );
+        let record = state.record(header());
+        assert!(record.marked.iter().all(|m| m.device != "0:60"));
+        assert_eq!(record.failed.len(), 1);
+    }
+
+    /// M1, per-mount fallback: a reused mount id is marked again too.
+    #[test]
+    fn refresh_marks_again_under_a_reused_mount_id() {
+        let s = scope(&["/"]);
+        let first = vec![entry(1, (8, 1), "/", "ext4"), entry(9, (0, 60), "/a", "tmpfs")];
+        let second = vec![entry(1, (8, 1), "/", "ext4"), entry(9, (0, 61), "/a", "xfs")];
+        let mut state = MarkState::default();
+        let mut marker = FakeMarker::default();
+        state.refresh(&plan(&first, &s, false, MarkMode::Mount), &mut marker);
+        marker.calls.clear();
+        let changes = state.refresh(&plan(&second, &s, false, MarkMode::Mount), &mut marker);
+        assert!(marker.calls.contains(&"/a".to_owned()));
+        assert_eq!(
+            changes.marked,
+            ["/a"],
+            "another file system type under the same mount id"
+        );
     }
 
     #[test]
@@ -952,7 +1410,7 @@ mod tests {
             entry(1, (8, 1), "/", "ext4"),
             entry(2, (0, 30), "/a", "tmpfs"),
             entry(3, (0, 30), "/b", "tmpfs"),
-            entry(4, (0, 31), "/c", "fuse.x"),
+            entry(4, (0, 31), "/c", "xfs"),
         ];
         let s = scope(&["/"]);
         let p = plan(&table, &s, false, MarkMode::Filesystem);
@@ -969,20 +1427,42 @@ mod tests {
         );
         assert_eq!(changes.failed.len(), 1);
         assert_eq!(changes.failed[0].0, "/c");
-        let fuse = MarkKey::Superblock { major: 0, minor: 31 };
-        assert_eq!(state.failure(&fuse), Some("/c: Permission denied (os error 13)"));
+        let xfs = MarkKey::Superblock { major: 0, minor: 31 };
+        assert_eq!(state.failure(&xfs), Some("/c: Permission denied (os error 13)"));
 
         // Same failure again: retried, not reported again.
         let changes = state.refresh(&p, &mut marker);
         assert_eq!(changes, Changes::default());
-        assert_eq!(marker.calls.iter().filter(|(m, _)| m == "/c").count(), 2);
+        assert_eq!(marker.calls.iter().filter(|m| *m == "/c").count(), 2);
 
         // It succeeds later: moved from failed to marked.
         marker.refuse.clear();
         let changes = state.refresh(&p, &mut marker);
         assert_eq!(changes.marked, ["/c"]);
-        assert!(state.failure(&fuse).is_none());
-        assert!(state.is_marked(&fuse));
+        assert!(state.failure(&xfs).is_none());
+        assert!(state.is_marked(&xfs));
+    }
+
+    /// F11: the mount check of the kernel marker refuses a covered mount
+    /// point; the refusal is a failure with that reason.
+    #[test]
+    fn refresh_records_a_covered_mount_point_as_failed() {
+        let table = vec![entry(1, (8, 1), "/", "ext4"), entry(2, (0, 30), "/data", "tmpfs")];
+        let mut state = MarkState::default();
+        let mut marker = FakeMarker {
+            refuse: vec!["/data".to_owned()],
+            error: Some("the mount point is covered by a later mount".to_owned()),
+            ..FakeMarker::default()
+        };
+        let changes = state.refresh(&plan(&table, &scope(&["/"]), false, MarkMode::Filesystem), &mut marker);
+        assert_eq!(
+            changes.failed,
+            [(
+                "/data".to_owned(),
+                "/data: the mount point is covered by a later mount".to_owned()
+            )]
+        );
+        assert_eq!(state.record(header()).failed.len(), 1);
     }
 
     // ── record ──
@@ -1010,6 +1490,7 @@ mod tests {
         assert_eq!(value["version"], 1);
         assert_eq!(value["pid"], 4242);
         assert_eq!(value["mark_mode"], "filesystem");
+        assert_eq!(value["heartbeat_at"], value["updated_at"]);
         assert!(value.get("fallback").is_none());
         assert_eq!(value["network_fs"], false);
         assert_eq!(value["roots"], serde_json::json!(["/"]));
@@ -1019,15 +1500,19 @@ mod tests {
             .iter()
             .map(|m| m["mount_point"].as_str().unwrap())
             .collect();
-        assert_eq!(marked_points, ["/", "/b", "/f"]);
+        assert_eq!(marked_points, ["/", "/b"]);
         assert_eq!(value["marked"][1]["also_at"], serde_json::json!(["/a"]));
         assert_eq!(value["marked"][1]["device"], "0:30");
-        assert_eq!(value["marked"][2]["events"], "exec_only");
-        assert_eq!(value["marked"][0]["events"], "full");
         assert!(value["marked"][0].get("also_at").is_none());
         assert_eq!(value["skipped"][0]["mount_point"], "/mnt/nfs");
         assert_eq!(value["skipped"][0]["rule"], "network_fs");
         assert_eq!(value["skipped"][1]["rule"], "skip_list");
+        assert_eq!(value["excluded"][0]["mount_point"], "/f");
+        assert_eq!(value["excluded"][0]["rule"], "fuse");
+        assert_eq!(
+            value["excluded"][0]["reason"],
+            "FUSE needs its own permission group (follow-up)"
+        );
         assert_eq!(value["failed"][0]["mount_point"], "/z");
         assert_eq!(value["failed"][0]["error"], "/z: Permission denied (os error 13)");
         assert!(json.ends_with(b"}\n"));
@@ -1036,6 +1521,7 @@ mod tests {
         assert_eq!(back, record);
         let later = CoverageRecord {
             updated_at: chrono::DateTime::from_timestamp(1_765_000_100, 0).unwrap(),
+            heartbeat_at: chrono::DateTime::from_timestamp(1_765_000_200, 0).unwrap(),
             ..record.clone()
         };
         assert!(later.same_content(&record));
@@ -1048,5 +1534,23 @@ mod tests {
         let value = serde_json::to_value(&fallback).unwrap();
         assert_eq!(value["mark_mode"], "mount");
         assert_eq!(value["fallback"], FALLBACK_NO_FILESYSTEM_MARKS);
+    }
+
+    /// M3: a record is out of date when its heartbeat is old; one without a
+    /// heartbeat (or `excluded`) still parses and is out of date.
+    #[test]
+    fn coverage_record_heartbeat_age() {
+        let record = MarkState::default().record(header());
+        let at = |secs| chrono::DateTime::from_timestamp(1_765_000_000 + secs, 0).unwrap();
+        assert_eq!(record.heartbeat_age_secs(at(5)), 5);
+        assert_eq!(record.heartbeat_age_secs(at(-5)), 0);
+        assert!(!record.is_stale(at(HEARTBEAT_STALE_SECS)));
+        assert!(record.is_stale(at(HEARTBEAT_STALE_SECS + 1)));
+
+        let old = br#"{"version": 1, "pid": 1, "updated_at": "2026-12-09T10:00:00Z", "mark_mode": "filesystem",
+                       "roots": ["/"], "network_fs": false, "marked": [], "skipped": [], "failed": []}"#;
+        let record = CoverageRecord::from_json(old).unwrap();
+        assert!(record.excluded.is_empty(), "an old record has no exclusions");
+        assert!(record.is_stale(chrono::Utc::now()));
     }
 }

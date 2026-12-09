@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use crate::coverage::{CoverageRecord, MarkMode, RootScope};
+use crate::coverage::{CoverageRecord, MarkMode, RootScope, ScopeMap};
 use crate::event::FileEvent;
 use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 use crate::monitor::FileSystemMonitor;
@@ -37,9 +37,10 @@ const FAN_OPEN_PERM: u64 = 0x0001_0000;
 const FAN_CLOSE_WRITE: u64 = 0x0000_0008;
 const FAN_ACCESS_PERM: u64 = 0x0002_0000;
 const FAN_OPEN_EXEC_PERM: u64 = 0x0004_0000;
-/// The events every mark carries (FUSE: program starts only). Unchanged by
-/// batch L2-M; dropping `FAN_OPEN_PERM` belongs to L2 (L0 2.2).
-const MARK_MASK: u64 = FAN_OPEN_PERM | FAN_CLOSE_WRITE | FAN_OPEN_EXEC_PERM;
+/// The events every mark carries: program starts (answered) and closes after
+/// a write (L0 2.2: no `FAN_OPEN_PERM` anywhere; L2-M security check M2). An
+/// open no longer waits for the reader.
+const MARK_MASK: u64 = FAN_CLOSE_WRITE | FAN_OPEN_EXEC_PERM;
 /// The kernel's event queue overflowed; such an event carries `FAN_NOFD`.
 const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
 
@@ -53,6 +54,9 @@ const FANOTIFY_METADATA_VERSION: u8 = 3;
 /// P010 L0 2.2, amendment L1-A1 11.3: no event descriptor leaks into a child
 /// process.
 const EVENT_F_FLAGS: libc::c_uint = (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC).cast_unsigned();
+/// Longest `start` waits for the control thread's first mark set.
+const CONTROL_START_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Most events one `read` can return: the read buffer holds this many
 /// metadata records, and every event is at least one record long.
 const BATCH_EVENTS: usize = 4096;
@@ -118,6 +122,33 @@ fn fanotify_mark_raw(
 fn fd_to_path(fd: i32) -> Option<PathBuf> {
     let link = format!("/proc/self/fd/{fd}");
     std::fs::read_link(&link).ok()
+}
+
+/// The id of the mount the open file `fd` is on (`statx` with
+/// `STATX_MNT_ID`, Linux 5.8); `None` when the kernel cannot say. An
+/// fstat-class call on the event fd, within the reader's rule S1;
+/// `AT_STATX_DONT_SYNC` keeps a network file system from asking its server.
+fn event_mount_id(fd: i32) -> Option<u32> {
+    // SAFETY: statx is plain integer data, for which all zeroes is a valid
+    // value.
+    let mut buf: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: fd is the event fd, open for the whole call; the path is an
+    // empty NUL-terminated string borrowed for the call (AT_EMPTY_PATH: the
+    // fd itself is asked); buf is a valid, writable statx that outlives the
+    // call.
+    let ret = unsafe {
+        libc::statx(
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_MNT_ID,
+            &raw mut buf,
+        )
+    };
+    if ret != 0 || buf.stx_mask & libc::STATX_MNT_ID == 0 {
+        return None;
+    }
+    u32::try_from(buf.stx_mnt_id).ok()
 }
 
 /// At most one log line per interval for a repeated condition, with a count
@@ -211,8 +242,8 @@ fn write_response(fanotify_fd: i32, event_fd: i32, allow: bool) {
 /// What the reader passes on for an event of another process.
 ///
 /// P010 L0 amendment L1-A1, 11.2: an exec and a close-write, the two events the
-/// monitor scans. A `FAN_OPEN_PERM` is answered and nothing is sent: a
-/// read-heavy workload must not fill the channel and push out close-writes.
+/// monitor scans. `FAN_OPEN_PERM` is not in the mask (L2-M); one that still
+/// arrives is answered and nothing is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Emit {
     Execute,
@@ -250,18 +281,58 @@ fn send_post_event(tx: &mpsc::Sender<FileEvent>, event: FileEvent, post_dropped:
 /// The rule K gate of the reader and the answer side of its held events.
 type RuleKLink = (Arc<RuleKGate>, Arc<dyn ExecEvents>);
 
+static UNRESOLVED_PATHS: LogLimiter = LogLimiter::new();
+
 /// Process a single fanotify event of another process (the second pass).
 /// Returns true when the event descriptor was taken (an exec held for rule
 /// K): the caller must not close it.
 ///
 /// A filesystem mark reports every event of its superblock (P010 L0 2.2), so
-/// an event whose path is outside every configured root (`scope`) is answered
-/// ALLOW at once when it is a permission event, and neither hashed nor
-/// passed on.
+/// the event's mount and path are looked up in `scope_map` (L2-M security
+/// check Q1; `scope` without a mount id): an event known to be outside every
+/// root is answered ALLOW at once when it is a permission event, and neither
+/// hashed nor passed on. An unknown mount is in scope.
+///
+/// An event whose path cannot be read (longer than `PATH_MAX`, for one) is in
+/// scope too (M4): a program start is still hashed and answered by the
+/// checker, never allowed unchecked; nothing is passed on, since there is no
+/// path to scan, and a warning says so.
 fn process_fanotify_event(
     fanotify_fd: i32,
     meta: &FanotifyEventMetadata,
-    scope: &RootScope,
+    filter: (&ScopeMap, &RootScope),
+    hash_checker: Option<&HashChecker>,
+    rule_k: Option<(&RuleKLink, &mut usize)>,
+    tx: &mpsc::Sender<FileEvent>,
+    post_dropped: &AtomicU64,
+) -> bool {
+    if emit_kind(meta.mask) == Emit::Nothing {
+        // FAN_OPEN_PERM (no longer in the mask): allowed, not passed on.
+        if is_permission(meta.mask) {
+            write_response(fanotify_fd, meta.fd, true);
+        }
+        return false;
+    }
+    let resolved = Resolved {
+        path: fd_to_path(meta.fd),
+        mount_id: event_mount_id(meta.fd),
+    };
+    process_resolved(fanotify_fd, meta, resolved, filter, hash_checker, rule_k, tx, post_dropped)
+}
+
+/// What the reader found out about an event's file: its path and its mount,
+/// each `None` when it cannot be read.
+struct Resolved {
+    path: Option<PathBuf>,
+    mount_id: Option<u32>,
+}
+
+/// [`process_fanotify_event`] once the path and the mount are known.
+fn process_resolved(
+    fanotify_fd: i32,
+    meta: &FanotifyEventMetadata,
+    resolved: Resolved,
+    filter: (&ScopeMap, &RootScope),
     hash_checker: Option<&HashChecker>,
     rule_k: Option<(&RuleKLink, &mut usize)>,
     tx: &mpsc::Sender<FileEvent>,
@@ -270,25 +341,13 @@ fn process_fanotify_event(
     let pid = meta.pid.cast_unsigned();
     let emit = emit_kind(meta.mask);
     let is_perm = is_permission(meta.mask);
-    if emit == Emit::Nothing {
-        // FAN_OPEN_PERM (kept in the mask until L2): allowed, not passed on.
+    let Resolved { path, mount_id } = resolved;
+    let (scope_map, scope) = filter;
+    if !scope_map.wants(mount_id, path.as_deref().map(|p| p.as_os_str().as_bytes()), scope) {
         if is_perm {
             write_response(fanotify_fd, meta.fd, true);
         }
         return false;
-    }
-    let Some(path) = fd_to_path(meta.fd) else {
-        // No path resolved — still need to respond to perm events.
-        if is_perm {
-            write_response(fanotify_fd, meta.fd, true);
-        }
-        return false;
-    };
-    if !scope.contains(path.as_os_str().as_bytes()) {
-        if is_perm {
-            write_response(fanotify_fd, meta.fd, true);
-        }
-        return;
     }
 
     if emit == Emit::Execute
@@ -302,7 +361,11 @@ fn process_fanotify_event(
         let file = unsafe { std::fs::File::from_raw_fd(meta.fd) };
         gate.submit(events, file, pid, *in_batch);
         *in_batch += 1;
-        send_post_event(tx, FileEvent::Execute { path, pid }, post_dropped);
+        if let Some(path) = path {
+            send_post_event(tx, FileEvent::Execute { path, pid }, post_dropped);
+        } else {
+            warn_unresolved("program start", pid, mount_id, true);
+        }
         return true;
     }
 
@@ -314,6 +377,10 @@ fn process_fanotify_event(
 
         // Answer first: a stalled journal must not delay the response.
         write_response(fanotify_fd, meta.fd, allow);
+        let Some(path) = path else {
+            warn_unresolved("program start", pid, mount_id, allow);
+            return false;
+        };
         if !allow {
             tracing::warn!("BLOCKED execution of malicious file: {} (pid={})", path.display(), pid);
         }
@@ -323,6 +390,10 @@ fn process_fanotify_event(
         if is_perm {
             write_response(fanotify_fd, meta.fd, true);
         }
+        let Some(path) = path else {
+            warn_unresolved("close after a write", pid, mount_id, true);
+            return false;
+        };
         // The writer's thread-group id: the ransomware detector counts per
         // process (P010 L1).
         send_post_event(tx, FileEvent::CloseWrite { path, pid }, post_dropped);
@@ -409,6 +480,21 @@ pub fn raise_fd_limit() -> std::io::Result<u64> {
     Ok(wanted)
 }
 
+/// An in-scope event whose path could not be read, after it was answered.
+fn warn_unresolved(kind: &'static str, pid: u32, mount_id: Option<u32>, allowed: bool) {
+    if let Some(suppressed) = UNRESOLVED_PATHS.allow() {
+        tracing::warn!(
+            kind,
+            pid,
+            mount_id = ?mount_id,
+            allowed,
+            suppressed,
+            "fanotify: the path of an event could not be read; a program start was still checked by hash, but \
+             the file is not passed on for a scan"
+        );
+    }
+}
+
 // ── FanotifyMonitor ─────────────────────────────────────────────────────────
 
 /// Callback that receives a SHA-256 hash and returns `true` when the file is
@@ -433,9 +519,11 @@ pub enum ReaderFault {
     ReadError,
     /// Panic inside the reader thread.
     Panic,
-    /// At the next permission event raised by this process, sleep forever:
-    /// do not answer it and keep the stamp (a wedge, not a death). The `sd`
-    /// binary of a test build arms it with `PRX_SD_TEST_READER_FAULT=hang`.
+    /// At the next permission event, of any process, sleep forever: do not
+    /// answer it and keep the stamp (a wedge, not a death). Since L2-M the
+    /// only permission event is a program start, so a test raises one with an
+    /// exec on a marked file system. The `sd` binary of a test build arms it
+    /// with `PRX_SD_TEST_READER_FAULT=hang`.
     Hang,
 }
 
@@ -468,8 +556,12 @@ struct ReaderContext {
     self_binary: Option<Arc<SelfBinary>>,
     /// Exec and close-write events the channel could not take (L0 2.5).
     post_dropped: Arc<AtomicU64>,
-    /// The configured roots: events outside them are not passed on.
+    /// The configured roots: the event filter when the kernel cannot name an
+    /// event's mount.
     scope: Arc<RootScope>,
+    /// The event filter by mount id, replaced by the control thread on every
+    /// mount table; the reader takes one snapshot per batch.
+    scope_map: Arc<Mutex<Arc<ScopeMap>>>,
     #[cfg(feature = "test-hooks")]
     fault: Arc<AtomicU8>,
 }
@@ -509,14 +601,15 @@ fn hang_if_injected(fault: &AtomicU8) {
 
 /// Linux-specific file system monitor using the fanotify API.
 ///
-/// Requires `CAP_SYS_ADMIN` capability or root privileges. Supports blocking
-/// (permission-based) events, allowing the monitor to deny file access before
-/// it completes.
+/// Requires `CAP_SYS_ADMIN` capability or root privileges. Program starts are
+/// permission events, so the monitor can deny one before it runs; writes are
+/// reported when the file is closed.
 ///
 /// Coverage (P010 L0 2.2, batch L2-M): every file system mounted at or below
 /// each path given to `start` is marked, one filesystem mark per superblock,
-/// minus a skip list; a control thread marks file systems mounted later and
-/// forgets unmounted ones. Events outside the given paths are not passed on.
+/// minus a skip list and FUSE; a control thread marks file systems mounted
+/// later, marks the others again and forgets unmounted ones. Events outside
+/// the given paths are not passed on.
 pub struct FanotifyMonitor {
     fanotify_fd: Option<i32>,
     tx: mpsc::Sender<FileEvent>,
@@ -538,16 +631,24 @@ pub struct FanotifyMonitor {
     post_dropped: Arc<AtomicU64>,
     /// Mark network file systems too (`realtime.network_fs`).
     network_fs: bool,
-    /// Where the control thread writes the coverage record.
-    coverage_file: Option<PathBuf>,
+    /// Where the control thread writes the coverage record; shared with it,
+    /// so it can be set after `start`.
+    coverage_file: Arc<Mutex<Option<PathBuf>>>,
     /// The current coverage record, kept by the control thread.
     coverage: Arc<Mutex<Option<CoverageRecord>>>,
+    /// The reader's event filter, kept by the control thread.
+    scope_map: Arc<Mutex<Arc<ScopeMap>>>,
     /// The control thread, after `start`.
     control: Option<marks::ControlHandle>,
+    /// Liveness of the control thread, after `start`.
+    control_liveness: Option<SourceLiveness>,
     /// Tells the control thread to end.
     control_stop: Arc<AtomicBool>,
     #[cfg(feature = "test-hooks")]
     fault: Arc<AtomicU8>,
+    /// Makes the control thread hang (tests).
+    #[cfg(feature = "test-hooks")]
+    control_hang: Arc<AtomicBool>,
 }
 
 impl FanotifyMonitor {
@@ -572,12 +673,16 @@ impl FanotifyMonitor {
             self_binary: None,
             post_dropped: Arc::new(AtomicU64::new(0)),
             network_fs: false,
-            coverage_file: None,
+            coverage_file: Arc::new(Mutex::new(None)),
             coverage: Arc::new(Mutex::new(None)),
+            scope_map: Arc::new(Mutex::new(Arc::new(ScopeMap::default()))),
             control: None,
+            control_liveness: None,
             control_stop: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
+            #[cfg(feature = "test-hooks")]
+            control_hang: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -602,24 +707,31 @@ impl FanotifyMonitor {
         Ok(())
     }
 
-    /// Write the coverage record to `path` (the root service:
-    /// [`crate::coverage::COVERAGE_FILE`]), before `start`. The file is
-    /// replaced by rename (mode 0644) after every change of the marks and
-    /// removed on `stop`; its directory is created (mode 0755) when absent
-    /// and must belong to this process's user, closed to group and others.
-    /// `None`: the record is kept in memory only ([`Self::coverage`]).
-    pub fn set_coverage_file(&mut self, path: Option<PathBuf>) -> Result<()> {
-        if self.running.load(Ordering::Acquire) {
-            anyhow::bail!("the coverage record path is set before the fanotify monitor starts");
-        }
-        self.coverage_file = path;
-        Ok(())
+    /// Write the coverage record to `path`, before or after `start`. Only
+    /// the service instance gives one: the root monitor that holds the
+    /// status socket, with [`crate::coverage::COVERAGE_FILE`] (L2-M security
+    /// check F6). The control thread writes the file within a poll interval,
+    /// replaces it by rename (mode 0644) after every change of the marks and
+    /// every [`crate::coverage::HEARTBEAT_INTERVAL_SECS`], and `stop` removes
+    /// it when this process wrote it. Its directory is created (mode 0755)
+    /// when absent and must belong to this process's user, closed to group
+    /// and others. `None` (the default): the record is kept in memory only
+    /// ([`Self::coverage`]).
+    pub fn set_coverage_file(&self, path: Option<PathBuf>) {
+        *self.coverage_file.lock() = path;
     }
 
-    /// The current coverage record: the file systems marked, skipped (with
-    /// the rule) and failed. `None` before `start`.
+    /// The current coverage record: the file systems marked, skipped and
+    /// excluded (with the rule) and failed. `None` before `start`.
     pub fn coverage(&self) -> Option<CoverageRecord> {
         self.coverage.lock().clone()
+    }
+
+    /// Liveness of the control thread, after `start`: stamped on every loop,
+    /// dead when the thread ends. The service guard watches it next to the
+    /// reader's ([`FileSystemMonitor::liveness`]).
+    pub fn control_liveness(&self) -> Option<SourceLiveness> {
+        self.control_liveness.clone()
     }
 
     /// Return a mutable reference to the event receiver for draining events.
@@ -674,6 +786,14 @@ impl FanotifyMonitor {
         self.fault.store(fault.code(), Ordering::Release);
     }
 
+    /// Make the control thread hang, before its first mark set when called
+    /// before `start`, else at its next loop: it stops stamping, marking and
+    /// writing until the monitor stops. Tests only (feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub fn inject_control_hang(&self) {
+        self.control_hang.store(true, Ordering::Release);
+    }
+
     /// Start the event processing loop in a background thread that owns the
     /// source stamp: any exit of the loop (read error, panic, stop) marks the
     /// source dead.
@@ -717,8 +837,9 @@ impl FanotifyMonitor {
         if join_reader && let Some(handle) = self.event_loop_handle.take() {
             let _ = handle.join();
         }
-        if let Some(path) = &self.coverage_file {
-            marks::remove_record(path);
+        let coverage_file = self.coverage_file.lock().clone();
+        if let Some(path) = coverage_file {
+            marks::remove_record(&path);
         }
     }
 }
@@ -881,9 +1002,7 @@ fn run_pre_pass(fanotify_fd: i32, batch: &mut [Pending], context: &ReaderContext
             PrePass::Allow => {
                 if is_permission(meta.mask) {
                     #[cfg(feature = "test-hooks")]
-                    if origin == Origin::Service {
-                        hang_if_injected(&context.fault);
-                    }
+                    hang_if_injected(&context.fault);
                     write_response(fanotify_fd, meta.fd, true);
                 }
             }
@@ -964,6 +1083,10 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
 
         run_pre_pass(fanotify_fd, &mut batch, context);
 
+        // One snapshot of the filter for the batch: the control thread
+        // replaces it, never changes it in place.
+        let scope_map = Arc::clone(&*context.scope_map.lock());
+
         // Second pass: everything else, one stamp per event.
         for pending in &batch {
             stamp.stamp();
@@ -981,10 +1104,14 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
             if pending.done || meta.fd < 0 {
                 continue;
             }
+            #[cfg(feature = "test-hooks")]
+            if is_permission(meta.mask) {
+                hang_if_injected(&context.fault);
+            }
             let taken = process_fanotify_event(
                 fanotify_fd,
                 &meta,
-                &context.scope,
+                (scope_map.as_ref(), context.scope.as_ref()),
                 context.hash_checker.as_ref(),
                 context.rule_k.as_ref().map(|link| (link, &mut held_in_batch)),
                 tx,
@@ -1032,6 +1159,7 @@ impl FileSystemMonitor for FanotifyMonitor {
         self.running.store(true, Ordering::Release);
         self.control_stop = Arc::new(AtomicBool::new(false));
         *self.coverage.lock() = None;
+        *self.scope_map.lock() = Arc::new(ScopeMap::default());
 
         #[cfg(feature = "test-hooks")]
         if std::env::var_os("PRX_SD_TEST_READER_FAULT").is_some_and(|v| v == "hang") {
@@ -1056,6 +1184,7 @@ impl FileSystemMonitor for FanotifyMonitor {
             self_binary: self.self_binary.clone(),
             post_dropped: Arc::clone(&self.post_dropped),
             scope: Arc::clone(&scope),
+            scope_map: Arc::clone(&self.scope_map),
             #[cfg(feature = "test-hooks")]
             fault: Arc::clone(&self.fault),
         };
@@ -1076,22 +1205,35 @@ impl FileSystemMonitor for FanotifyMonitor {
             group_fd: fd,
             scope: Arc::clone(&scope),
             network_fs: self.network_fs,
-            full_mask: MARK_MASK,
+            mask: MARK_MASK,
             mode,
-            coverage_file: self.coverage_file.clone(),
+            coverage_file: Arc::clone(&self.coverage_file),
             stop: Arc::clone(&self.control_stop),
             coverage: Arc::clone(&self.coverage),
+            scope_map: Arc::clone(&self.scope_map),
+            #[cfg(feature = "test-hooks")]
+            hang: Arc::clone(&self.control_hang),
         };
         match marks::spawn_control(config, initial_tx) {
-            Ok(control) => self.control = Some(control),
+            Ok((control, liveness)) => {
+                self.control = Some(control);
+                self.control_liveness = Some(liveness);
+            }
             Err(e) => {
                 self.halt(true);
                 return Err(e).context("failed to spawn fanotify control thread");
             }
         }
-        let initial = initial_rx
-            .await
-            .unwrap_or_else(|_| Err("the fanotify control thread ended before marking".to_owned()));
+        // Bounded (L2-M security check M3): a control thread that hangs on
+        // its first mark set fails the start, so the service manager
+        // restarts the service instead of waiting for ever.
+        let initial = match tokio::time::timeout(CONTROL_START_BOUND, initial_rx).await {
+            Ok(answer) => answer.unwrap_or_else(|_| Err("the fanotify control thread ended before marking".to_owned())),
+            Err(_) => Err(format!(
+                "the fanotify control thread did not finish marking within {} s",
+                CONTROL_START_BOUND.as_secs()
+            )),
+        };
         if let Err(reason) = initial {
             self.halt(true);
             anyhow::bail!("fanotify: {reason}");
@@ -1195,7 +1337,9 @@ mod tests {
     use super::*;
 
     const OPEN_PERM: u64 = FAN_OPEN_PERM;
-    const EXEC_PERM: u64 = FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM;
+    /// A program start as the kernel reports it with the L2-M mask (no
+    /// `FAN_OPEN_PERM`).
+    const EXEC_PERM: u64 = FAN_OPEN_EXEC_PERM;
 
     /// P010 L0 2.3 pre-pass, rules 1 to 3 in their order.
     #[test]
@@ -1257,6 +1401,7 @@ mod tests {
             self_binary: None,
             post_dropped: Arc::new(AtomicU64::new(0)),
             scope: Arc::new(RootScope::new([b"/".to_vec()])),
+            scope_map: Arc::new(Mutex::new(Arc::new(ScopeMap::default()))),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         };
@@ -1277,7 +1422,8 @@ mod tests {
     }
 
     /// L1-A1 11.2: an open permission event is answered and nothing is
-    /// passed on; an exec and a close-write are.
+    /// passed on; an exec and a close-write are. L2-M no longer asks for
+    /// open permission events; one that still arrives is answered.
     #[test]
     fn fanotify_open_perm_is_answered_and_not_emitted() {
         use std::os::fd::IntoRawFd as _;
@@ -1302,9 +1448,10 @@ mod tests {
             pid: 4321,
         };
         let everything = RootScope::new([b"/".to_vec()]);
-        process_fanotify_event(-1, &meta(OPEN_PERM), &everything, None, None, &tx, &dropped);
+        let filter = (&ScopeMap::default(), &everything);
+        process_fanotify_event(-1, &meta(OPEN_PERM), filter, None, None, &tx, &dropped);
         assert!(rx.try_recv().is_err(), "an open was passed on");
-        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), &everything, None, None, &tx, &dropped);
+        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), filter, None, None, &tx, &dropped);
         assert!(matches!(rx.try_recv(), Ok(FileEvent::CloseWrite { pid: 4321, .. })));
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
         close_event_fd(fd);
@@ -1312,7 +1459,9 @@ mod tests {
 
     /// L2-M (L0 2.2): a filesystem mark reports the whole superblock, so an
     /// exec or close-write outside every configured root is not passed on,
-    /// and an exec there is answered without a hash.
+    /// and an exec there is answered without a hash. The filter is the scope
+    /// map of this process's real mount table: the temporary directory's
+    /// mount holds the root, so only its part below the root is in scope.
     #[test]
     fn events_outside_the_roots_are_dropped_without_a_scan() {
         use std::os::fd::IntoRawFd as _;
@@ -1324,6 +1473,8 @@ mod tests {
         std::fs::create_dir(&inside).unwrap();
         std::fs::create_dir(&outside).unwrap();
         let scope = RootScope::new([inside.clone().into_os_string().into_vec()]);
+        let table = crate::coverage::parse_mountinfo(&std::fs::read("/proc/self/mountinfo").unwrap()).0;
+        let map = ScopeMap::build(&table, &scope);
         let hashed = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&hashed);
         let checker: HashChecker = Arc::new(move |_: &[u8]| {
@@ -1346,7 +1497,7 @@ mod tests {
             std::fs::write(&file, b"inert").unwrap();
             for mask in [EXEC_PERM, FAN_CLOSE_WRITE] {
                 let fd = std::fs::File::open(&file).unwrap().into_raw_fd();
-                process_fanotify_event(-1, &meta(mask, fd), &scope, Some(&checker), &tx, &dropped);
+                process_fanotify_event(-1, &meta(mask, fd), (&map, &scope), Some(&checker), None, &tx, &dropped);
                 close_event_fd(fd);
                 let got = rx.try_recv();
                 if expect_event {
@@ -1363,6 +1514,72 @@ mod tests {
             "only the exec inside the root is hashed"
         );
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// L2-M security check M4: an exec whose path cannot be read is in
+    /// scope: it is hashed (and would be denied on a match), and nothing is
+    /// passed on, since there is no path to scan. Also with a mount known to
+    /// hold only part of a root, and without a mount id.
+    #[test]
+    fn exec_with_an_unreadable_path_is_still_hashed() {
+        use std::os::fd::IntoRawFd as _;
+        let table = vec![crate::coverage::MountEntry {
+            mount_id: 7,
+            parent_id: 1,
+            major: 8,
+            minor: 1,
+            root: b"/".to_vec(),
+            mount_point: b"/".to_vec(),
+            fs_type: "ext4".to_owned(),
+            source: "/dev/sda1".to_owned(),
+        }];
+        let scope = RootScope::new([b"/home".to_vec()]);
+        let map = ScopeMap::build(&table, &scope);
+        let hashed = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&hashed);
+        let checker: HashChecker = Arc::new(move |_: &[u8]| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let dropped = AtomicU64::new(0);
+        let scratch = tempfile::tempfile().unwrap();
+        for mount_id in [Some(7), Some(99), None] {
+            let fd = scratch.try_clone().unwrap().into_raw_fd();
+            let meta = FanotifyEventMetadata {
+                event_len: u32::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+                vers: FANOTIFY_METADATA_VERSION,
+                reserved: 0,
+                metadata_len: u16::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+                mask: EXEC_PERM,
+                fd,
+                pid: 4321,
+            };
+            let resolved = Resolved { path: None, mount_id };
+            process_resolved(-1, &meta, resolved, (&map, &scope), Some(&checker), None, &tx, &dropped);
+            close_event_fd(fd);
+            assert!(rx.try_recv().is_err(), "an event without a path was passed on");
+        }
+        assert_eq!(
+            hashed.load(Ordering::Relaxed),
+            3,
+            "an exec without a path was not hashed"
+        );
+    }
+
+    /// Q1: the reader's `statx` names the same mount as fdinfo, on a kernel
+    /// that has `STATX_MNT_ID` (Linux 5.8).
+    #[test]
+    fn event_mount_id_matches_fdinfo() {
+        use std::os::fd::AsRawFd as _;
+        let file = tempfile::tempfile().unwrap();
+        let fd = file.as_raw_fd();
+        let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+        let expected = crate::coverage::parse_fdinfo_mnt_id(&fdinfo);
+        if let Some(id) = event_mount_id(fd) {
+            assert_eq!(Some(id), expected);
+        }
+        assert_eq!(event_mount_id(-1), None);
     }
 
     /// L1-A1 11.2 rule 3: a close-write the channel cannot take is counted.
@@ -1439,6 +1656,7 @@ mod tests {
             self_binary: Some(Arc::new(binary)),
             post_dropped: Arc::new(AtomicU64::new(0)),
             scope: Arc::new(RootScope::new([b"/".to_vec()])),
+            scope_map: Arc::new(Mutex::new(Arc::new(ScopeMap::default()))),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         };

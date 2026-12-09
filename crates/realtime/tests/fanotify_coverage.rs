@@ -5,8 +5,10 @@
 //! ignored and runs in the rootful lane:
 //! `cargo test -p prx-sd-realtime --test fanotify_coverage -- --ignored`.
 //! Inert: the only file systems are tmpfs, bind and mqueue (or proc) mounts
-//! the tests make below their own temporary directories and detach again;
-//! the only files are plain text written by a child shell. The test process
+//! the tests make below their own temporary directories and detach again,
+//! plus one FUSE mount with no daemon behind it, which nothing opens (its
+//! connection is aborted before it is detached); the only files are plain
+//! text written by a child shell. The test process
 //! is the service here (pre-pass rule 1 answers its own events and passes
 //! none on), so every write under test comes from a child. The tests take a
 //! process-wide lock: each group marks the superblock of the temporary
@@ -22,7 +24,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use prx_sd_realtime::FileSystemMonitor;
-use prx_sd_realtime::coverage::{CoverageRecord, MarkMode, SkipRule};
+use prx_sd_realtime::coverage::{CoverageRecord, ExcludeRule, MarkMode, SkipRule};
 use prx_sd_realtime::event::FileEvent;
 use prx_sd_realtime::linux::FanotifyMonitor;
 
@@ -118,6 +120,7 @@ fn listed_anywhere(record: &CoverageRecord, point: &Path) -> bool {
         .iter()
         .any(|m| m.mount_point == point || m.also_at.contains(&point))
         || record.skipped.iter().any(|s| s.mount_point == point)
+        || record.excluded.iter().any(|e| e.mount_point == point)
         || record.failed.iter().any(|f| f.mount_point == point)
 }
 
@@ -322,6 +325,140 @@ async fn root_write_outside_the_roots_on_a_marked_superblock_is_not_reported() {
     drop(mount);
 }
 
+/// L2-M security check Q1: scope is decided by the event's mount, in file
+/// system terms. A write under the root made through a bind mount outside
+/// the roots is reported; one through a bind of a directory outside the root
+/// is not.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+async fn root_write_through_a_bind_mount_outside_the_roots_is_reported() {
+    let _serial = SERIAL.lock().await;
+    let (_dir, top) = base();
+    let fs = top.join("fs");
+    let mount = Mounted::tmpfs(&fs);
+    let watched = fs.join("watched");
+    let outside = fs.join("outside");
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let via_watched = top.join("via-watched");
+    let via_outside = top.join("via-outside");
+    let bind_watched = Mounted::bind(&watched, &via_watched);
+    let bind_outside = Mounted::bind(&outside, &via_outside);
+    let mut monitor = started(std::slice::from_ref(&watched)).await;
+
+    child_write(&via_outside.join("not-reported.txt"));
+    let through_bind = via_watched.join("reported.txt");
+    child_write(&through_bind);
+    let seen = close_writes(&mut monitor, WITHIN, Some(&through_bind)).await;
+    assert!(
+        seen.iter().any(|p| *p == through_bind),
+        "the write under the root through a bind mount was not reported: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|p| p.starts_with(&via_outside)),
+        "a write outside the root through a bind mount was reported: {seen:?}"
+    );
+    monitor.stop().await.unwrap();
+    drop(bind_outside);
+    drop(bind_watched);
+    drop(mount);
+}
+
+/// L2-M security check M2(a): a FUSE mount is excluded by rule, neither
+/// marked nor a failure. The mount has no daemon: nothing may open it, and
+/// its connection is aborted (the `/dev/fuse` descriptor closed) before it is
+/// detached. Skipped where `/dev/fuse` cannot be opened.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+async fn root_fuse_mount_is_excluded_by_rule() {
+    use std::os::fd::AsRawFd as _;
+    let _serial = SERIAL.lock().await;
+    let Ok(device) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/fuse") else {
+        return;
+    };
+    let (_dir, root) = base();
+    let point = root.join("fuse");
+    std::fs::create_dir(&point).unwrap();
+    let target = c_path(&point);
+    let data = CString::new(format!("fd={},rootmode=40000,user_id=0,group_id=0", device.as_raw_fd())).unwrap();
+    // SAFETY: every pointer is a NUL-terminated string that outlives the
+    // call.
+    let rc = unsafe {
+        libc::mount(
+            c"prx-l2m-fuse".as_ptr(),
+            target.as_ptr(),
+            c"fuse".as_ptr(),
+            0,
+            data.as_ptr().cast(),
+        )
+    };
+    assert_eq!(rc, 0, "mount fuse: {}", std::io::Error::last_os_error());
+    let mount = Mounted { point: point.clone() };
+
+    let mut monitor = started(std::slice::from_ref(&root)).await;
+    let record = monitor.coverage().unwrap();
+    let excluded = record
+        .excluded
+        .iter()
+        .find(|e| e.mount_point == shown(&point))
+        .unwrap_or_else(|| panic!("the FUSE mount is not excluded: {record:#?}"));
+    assert_eq!(excluded.rule, ExcludeRule::Fuse);
+    assert_eq!(excluded.reason, "FUSE needs its own permission group (follow-up)");
+    assert!(marked_at(&record, &point).is_none());
+    assert!(!record.failed.iter().any(|f| f.mount_point == shown(&point)));
+    monitor.stop().await.unwrap();
+    drop(device);
+    drop(mount);
+}
+
+// ── The control thread ─────────────────────────────────────────────────────
+
+/// L2-M security check M3: a control thread that hangs before its first mark
+/// set fails the start within its bound, with a clear error.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify; run in the rootful lane"]
+async fn root_hanging_control_thread_fails_the_start() {
+    let _serial = SERIAL.lock().await;
+    let (_dir, root) = base();
+    let mut monitor = FanotifyMonitor::new(4096);
+    monitor.inject_control_hang();
+    let began = Instant::now();
+    let err = monitor
+        .start(std::slice::from_ref(&root))
+        .await
+        .expect_err("a hanging control thread did not fail the start");
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "the start took {:?}",
+        began.elapsed()
+    );
+    let text = format!("{err:#}");
+    assert!(text.contains("did not finish marking within 10 s"), "{text}");
+}
+
+/// M3: a control thread that hangs later stops stamping its liveness, which
+/// the service guard watches; the reader's stays fresh.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify; run in the rootful lane"]
+async fn root_hanging_control_thread_goes_stale() {
+    let _serial = SERIAL.lock().await;
+    let (_dir, root) = base();
+    let mut monitor = started(std::slice::from_ref(&root)).await;
+    let control = monitor.control_liveness().expect("control liveness after start");
+    let reader = monitor.liveness().expect("reader liveness after start");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(control.age_ms().unwrap() < 1000, "an idle control thread is stamped");
+    monitor.inject_control_hang();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        control.age_ms().unwrap() >= 1000,
+        "a hanging control thread kept its stamp fresh"
+    );
+    assert!(!control.is_dead());
+    assert!(reader.age_ms().unwrap() < 1000);
+    monitor.stop().await.unwrap();
+}
+
 // ── The record file ────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
@@ -333,7 +470,7 @@ async fn root_coverage_record_is_written_0644_and_removed_on_stop() {
     let (_run, run) = base();
     let file = run.join("prx-sd").join("coverage.json");
     let mut monitor = FanotifyMonitor::new(4096);
-    monitor.set_coverage_file(Some(file.clone())).unwrap();
+    monitor.set_coverage_file(Some(file.clone()));
     monitor
         .start(std::slice::from_ref(&root))
         .await

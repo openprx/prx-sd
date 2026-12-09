@@ -58,6 +58,9 @@ pub(super) struct WatchView {
     /// A sidecar whose failure ends the service (the daemon's eBPF sidecar
     /// without `--ebpf-fail-open`). A non-fatal sidecar is not watched here.
     pub(super) sidecar: Option<(&'static str, SourceLiveness)>,
+    /// Optional second fatal sidecar (e.g. default protection alongside
+    /// `fanotify-control`).
+    pub(super) extra_sidecar: Option<(&'static str, SourceLiveness)>,
 }
 
 impl WatchView {
@@ -72,7 +75,14 @@ impl WatchView {
             heartbeat,
             source,
             sidecar: sidecar.and_then(|(name, liveness, fatal)| fatal.then_some((name, liveness))),
+            extra_sidecar: None,
         }
+    }
+
+    /// Attach an optional second fatal sidecar to the view.
+    pub(super) fn with_extra_sidecar(mut self, sidecar: Option<(&'static str, SourceLiveness, bool)>) -> Self {
+        self.extra_sidecar = sidecar.and_then(|(name, liveness, fatal)| fatal.then_some((name, liveness)));
+        self
     }
 }
 
@@ -131,6 +141,14 @@ pub(super) fn watchdog_verdict(view: &WatchView, limits: &WatchdogLimits, now: I
         return Some(Verdict { backend: None, reason });
     }
     if let Some((name, sidecar)) = &view.sidecar
+        && let Some(reason) = source_verdict(sidecar, stalled_ms, now)
+    {
+        return Some(Verdict {
+            backend: Some(name),
+            reason,
+        });
+    }
+    if let Some((name, sidecar)) = &view.extra_sidecar
         && let Some(reason) = source_verdict(sidecar, stalled_ms, now)
     {
         return Some(Verdict {

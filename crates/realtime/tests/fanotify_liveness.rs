@@ -21,7 +21,7 @@ use prx_sd_realtime::linux::{FanotifyMonitor, HashChecker, ReaderFault};
 use prx_sd_realtime::liveness::SourceLiveness;
 
 /// Held for a whole test: every group marks the same mount, so one test's
-/// deny-all or slow group would stall the opens of the others.
+/// deny-all or slow group would stall the program starts of the others.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
@@ -81,13 +81,15 @@ async fn root_fanotify_reader_panic_marks_source_dead() {
     drop(monitor);
 }
 
+/// Since L2-M the only permission event is a program start (no
+/// `FAN_OPEN_PERM`), so the exec of a copy of `/bin/true` on the marked mount
+/// is what a dead reader would hold.
 #[tokio::test]
 #[ignore = "root only: fanotify; run in the root container"]
-async fn root_fanotify_drop_after_reader_death_releases_opens() {
+async fn root_fanotify_drop_after_reader_death_releases_execs() {
     let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("probe.txt");
-    std::fs::write(&file, b"inert").unwrap();
+    let program = exec_copy(dir.path());
     let (monitor, liveness) = started(dir.path()).await;
     monitor.inject_reader_fault(ReaderFault::ReadError);
     tokio::time::timeout(DEAD_WITHIN, liveness.dead())
@@ -98,13 +100,13 @@ async fn root_fanotify_drop_after_reader_death_releases_opens() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let opened = std::fs::File::open(&file).is_ok();
-        let _ = tx.send(opened);
+        let ran = std::process::Command::new(&program).status().is_ok_and(|s| s.success());
+        let _ = tx.send(ran);
     });
-    let opened = rx
+    let ran = rx
         .recv_timeout(DEAD_WITHIN)
-        .expect("an open on the marked mount still hangs after the drop");
-    assert!(opened);
+        .expect("a program start on the marked mount still hangs after the drop");
+    assert!(ran);
 }
 
 // ── Round 2: no self-wait, prompt answers, per-event stamps ──────────────────
@@ -145,15 +147,11 @@ impl AgeSampler {
     }
 }
 
-/// `cat path` in a child process (not this process, so not "own"); its
+/// Run `program` in a child process (not this process, so not "own"); its
 /// wall time.
-fn timed_cat(path: &Path) -> Duration {
+fn timed_exec(program: &Path) -> Duration {
     let started = Instant::now();
-    let status = std::process::Command::new("cat")
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .status()
-        .unwrap();
+    let status = std::process::Command::new(program).status().unwrap();
     assert!(status.success());
     started.elapsed()
 }
@@ -177,13 +175,15 @@ async fn started_with(dir: &Path, checker: HashChecker) -> (FanotifyMonitor, Sou
     (monitor, liveness)
 }
 
+/// A program start on the marked mount is answered at once, alone and ten
+/// at a time. (Before L2-M this test timed opens; opens no longer raise a
+/// permission event.)
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "root only: fanotify; run in the root container"]
-async fn root_fanotify_open_answered_within_100ms() {
+async fn root_fanotify_exec_answered_within_100ms() {
     let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("plain.txt");
-    std::fs::write(&file, b"inert").unwrap();
+    let program = exec_copy(dir.path());
     let (mut monitor, liveness) = started(dir.path()).await;
     let sampler = AgeSampler::start(&liveness);
 
@@ -191,30 +191,30 @@ async fn root_fanotify_open_answered_within_100ms() {
     // two runs, the next ones a few: a one-time cost of the first spawn, not
     // of the answers. It is held to the dead-reader bound; the 100 ms bound
     // is for the answers that follow.
-    let first = timed_cat(&file);
-    assert!(first < DEAD_WITHIN, "the first open took {first:?}");
+    let first = timed_exec(&program);
+    assert!(first < DEAD_WITHIN, "the first exec took {first:?}");
     let mut slow = Vec::new();
     for i in 0..20 {
-        let took = timed_cat(&file);
-        assert!(took < DEAD_WITHIN, "sequential open {i} took {took:?}");
+        let took = timed_exec(&program);
+        assert!(took < DEAD_WITHIN, "sequential exec {i} took {took:?}");
         if took >= Duration::from_millis(100) {
             slow.push((i, took));
         }
     }
     assert!(
         slow.len() <= 2,
-        "more than 2 sequential opens exceeded 100 ms: {slow:?}"
+        "more than 2 sequential execs exceeded 100 ms: {slow:?}"
     );
-    let file = Arc::new(file);
+    let program = Arc::new(program);
     let handles: Vec<_> = (0..10)
         .map(|_| {
-            let file = Arc::clone(&file);
-            std::thread::spawn(move || timed_cat(&file))
+            let program = Arc::clone(&program);
+            std::thread::spawn(move || timed_exec(&program))
         })
         .collect();
     for (i, h) in handles.into_iter().enumerate() {
         let took = h.join().unwrap();
-        assert!(took < Duration::from_millis(100), "concurrent open {i} took {took:?}");
+        assert!(took < Duration::from_millis(100), "concurrent exec {i} took {took:?}");
     }
     let max_age = sampler.finish();
     assert!(max_age < 1000, "max source age {max_age} ms");
@@ -312,9 +312,9 @@ async fn fanotify_skips_own_pid_events() {
     std::fs::write(&child, b"inert").unwrap();
     let (mut monitor, _liveness) = started(dir.path()).await;
 
-    // Our own open and write: answered at once, not emitted. (Opens are
-    // never emitted since L0 amendment L1-A1 11.2; the write's close-write
-    // would be, were it not ours.)
+    // Our own open and write: answered at once, not emitted. (Opens raise no
+    // permission event since L2-M and were never emitted; the write's
+    // close-write would be, were it not ours.)
     let started = Instant::now();
     drop(std::fs::File::open(&own).unwrap());
     std::fs::write(&own, b"inert, rewritten by the service").unwrap();
@@ -333,8 +333,8 @@ async fn fanotify_skips_own_pid_events() {
         );
     }
 
-    // A published worker (P010 L0 section 4): its open and its close-write
-    // are answered and dropped, never emitted. The shell does both itself
+    // A published worker (P010 L0 section 4): its close-write is dropped,
+    // never emitted. The shell does both itself
     // (builtins with redirections), after it is published.
     let worker_file = dir.path().join("worker.txt");
     // A whole line: `read` returns non-zero at end of file without a newline.
