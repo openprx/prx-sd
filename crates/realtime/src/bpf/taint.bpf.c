@@ -41,6 +41,10 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define EPERM 1
 #define ENOENT 2
 #define ESRCH 3
+/* include/uapi/asm-generic/errno-base.h; vmlinux.h carries no errno macros. */
+#ifndef EAGAIN
+#define EAGAIN 11
+#endif
 #define ENOMEM 12
 #define EINVAL 22
 #define ESTALE 116

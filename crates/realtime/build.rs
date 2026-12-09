@@ -1,17 +1,21 @@
-#![allow(clippy::expect_used)] // Build scripts must panic on failure
-
-fn main() {
-    #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    {
-        linux_ebpf_build();
-    }
-}
+// A failed BPF build stops the crate build through the error returned from
+// `main`, which cargo prints with the build script's output.
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+type BuildResult = Result<(), Box<dyn std::error::Error>>;
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-fn linux_ebpf_build() {
+fn main() -> BuildResult {
+    linux_ebpf_build()
+}
+
+#[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+fn main() {}
+
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+fn linux_ebpf_build() -> BuildResult {
     use std::path::PathBuf;
 
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|e| format!("OUT_DIR not set: {e}"))?);
 
     // (source, skeleton file). `taint` and `probe` use BPF atomics with fetch
     // (`__sync_fetch_and_or`, compare-and-swap), which need the v3 ISA
@@ -25,17 +29,18 @@ fn linux_ebpf_build() {
     for (source, skel, args) in skeletons {
         let src = PathBuf::from(source);
         if !src.exists() {
-            panic!("BPF source not found: {}", src.display());
+            return Err(format!("BPF source not found: {}", src.display()).into());
         }
         libbpf_cargo::SkeletonBuilder::new()
             .source(&src)
             .clang_args(args.iter().copied())
             .build_and_generate(out_dir.join(skel))
-            .expect("failed to build and generate BPF skeleton");
+            .map_err(|e| format!("failed to build and generate BPF skeleton for {source}: {e:#}"))?;
         println!("cargo:rerun-if-changed={source}");
     }
 
     println!("cargo:rerun-if-changed=src/bpf/prxsd.h");
     println!("cargo:rerun-if-changed=src/bpf/taint.h");
     println!("cargo:rerun-if-changed=src/bpf/vmlinux.h");
+    Ok(())
 }
