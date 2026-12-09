@@ -883,7 +883,7 @@ pub mod tests {
     use crate::app::{Button, Message, Status};
     use crate::i18n::{Catalog, Locale};
     use crate::registry::{ACTIONS, Command, action_for_command, action_for_key, footer_hints};
-    use crate::render_tests::{assert_dialog_keeps, dialog_text, render_text};
+    use crate::render_tests::{assert_dialog_keeps, dialog_text, render_text, squash};
     use crate::screen::Screen;
 
     /// An ad-block status from JSON (the SDK type is non-exhaustive); the
@@ -1007,6 +1007,24 @@ pub mod tests {
 
     fn reply(app: &mut App, reply: Reply) -> Effect {
         app.handle_message(Message::Reply(reply))
+    }
+
+    /// The text inside the content frame, rows joined and whitespace
+    /// removed, so a message wrapped over rows reads as it was written.
+    fn body_text(app: &App, w: u16, h: u16) -> String {
+        let mut inner = String::new();
+        for row in render_text(app, w, h).lines() {
+            let pieces: Vec<&str> = row.split('\u{2502}').collect();
+            if let [_, content, _] = pieces.as_slice() {
+                inner.push_str(content);
+            }
+        }
+        squash(&inner)
+    }
+
+    /// `m` is shown whole in the content frame at `w` x `h`.
+    fn body_shows(app: &App, w: u16, h: u16, m: &Msg) -> bool {
+        body_text(app, w, h).contains(&squash(&Catalog::new().plain(app.locale, m)))
     }
 
     fn is_dialog(app: &App, enable: bool) -> bool {
@@ -1219,13 +1237,9 @@ pub mod tests {
     fn root_turn_off_on_an_untrusted_directory_tells_what_changed() {
         let mut app = app(true, status(true, true));
         app.header.privilege = Privilege::Root;
-        let shown = render_text(&app, 120, 40);
-        assert!(shown.contains("Only turning blocking off is possible"), "{shown}");
-        assert!(!shown.contains("Nothing is downloaded, checked or changed"), "{shown}");
-        assert!(
-            shown.contains("on, as recorded in the untrusted data folder"),
-            "{shown}"
-        );
+        assert!(body_shows(&app, 120, 40, &msg::network_untrusted_notice_root()));
+        assert!(!body_shows(&app, 120, 40, &msg::network_untrusted_notice()));
+        assert!(body_shows(&app, 120, 40, &msg::network_state_recorded_enabled()));
         key(&mut app, ch('x'));
         assert!(is_dialog(&app, false));
         key(&mut app, ch('y'));
@@ -1244,12 +1258,17 @@ pub mod tests {
             },
         );
         assert!(app.network.hosts_cleared);
-        let shown = render_text(&app, 120, 40);
-        assert!(shown.contains("lines were removed from the hosts file"), "{shown}");
-        assert!(
-            shown.contains("on, as recorded in the untrusted data folder"),
-            "{shown}"
-        );
+        // The note is in the body; the status line holds the done message
+        // until it is dismissed or replaced.
+        let note = msg::network_note_hosts_cleared();
+        for (w, h) in [(120, 40), (80, 24)] {
+            assert!(body_shows(&app, w, h, &note), "{}", render_text(&app, w, h));
+            assert!(
+                body_shows(&app, w, h, &msg::network_state_recorded_enabled()),
+                "{}",
+                render_text(&app, w, h)
+            );
+        }
         // Once the recorded setting is off, the note goes.
         reply(
             &mut app,
@@ -1259,11 +1278,12 @@ pub mod tests {
             },
         );
         assert!(!app.network.hosts_cleared);
-        assert!(!render_text(&app, 120, 40).contains("lines were removed from the hosts file"));
+        assert!(!body_shows(&app, 120, 40, &note), "{}", render_text(&app, 120, 40));
+        assert!(body_shows(&app, 120, 40, &msg::network_state_recorded_disabled()));
         // A normal user's notice still says nothing is changed, and a
         // trusted turn-off has the plain message.
         let user = self::app(true, status(true, true));
-        assert!(render_text(&user, 120, 40).contains("Nothing is downloaded, checked or changed"));
+        assert!(body_shows(&user, 120, 40, &msg::network_untrusted_notice()));
         let mut trusted = self::app(true, status(true, false));
         key(&mut trusted, ch('x'));
         key(&mut trusted, ch('y'));
@@ -1354,7 +1374,7 @@ pub mod tests {
             &mut app,
             Reply::AdblockLoaded {
                 status: Err(SdkError::Corrupt {
-                    what: "adblock cache",
+                    what: "hosts file",
                     detail: "bad".into(),
                 }),
                 log: Err(SdkError::Cancelled),
@@ -1497,12 +1517,28 @@ pub mod tests {
         assert!(matches!(app.modal, Modal::None));
         let shown = warning(&app).unwrap();
         assert!(shown.parts.contains(&msg::palette_reason_network_hosts_root()));
-        let body = render_text(&app, 120, 40);
-        assert!(body.contains(cli_commands::SUDO_ADBLOCK_ENABLE), "{body}");
-        assert!(body.contains(cli_commands::SUDO_ADBLOCK_DISABLE), "{body}");
-        // Audit F-5: the hints say the commands act on root's configuration.
-        assert!(body.contains("system-wide (root) configuration and lists"), "{body}");
-        assert!(body.contains("not the lists shown here"), "{body}");
+        // Audit F-5: both hints, with the command and the point that it acts
+        // system-wide, stay whole at every size and in both languages.
+        let hints = [
+            msg::network_note_hosts_root(&SafeText::new(cli_commands::SUDO_ADBLOCK_ENABLE)),
+            msg::network_note_hosts_root_disable(&SafeText::new(cli_commands::SUDO_ADBLOCK_DISABLE)),
+        ];
+        for locale in [Locale::En, Locale::ZhCn] {
+            app.locale = locale;
+            for (w, h) in [(120, 40), (80, 24), (60, 16)] {
+                for hint in &hints {
+                    assert!(
+                        body_shows(&app, w, h, hint),
+                        "{locale:?} {w}x{h}: {hint:?}\n{}",
+                        render_text(&app, w, h)
+                    );
+                }
+            }
+        }
+        app.locale = Locale::En;
+        let body = body_text(&app, 80, 24);
+        assert!(body.contains(&squash(cli_commands::SUDO_ADBLOCK_ENABLE)), "{body}");
+        assert!(body.contains("system-widesettingsandlists"), "{body}");
         let hints = footer_hints(&app);
         let enable = hints.iter().find(|h| h.key == keys::ENABLE).unwrap();
         assert_eq!(enable.unavailable, Some(msg::palette_reason_network_hosts_root()));
@@ -2053,7 +2089,7 @@ pub mod tests {
         let mut failed = base(true, made(false, false));
         failed.handle_message(Message::Reply(Reply::AdblockLoaded {
             status: Err(SdkError::Corrupt {
-                what: "adblock cache",
+                what: "hosts file",
                 detail: cy.into(),
             }),
             log: Err(SdkError::Network {

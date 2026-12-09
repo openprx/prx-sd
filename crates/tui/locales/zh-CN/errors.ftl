@@ -33,6 +33,8 @@ errors-subject-file = 文件：{ $detail }
 errors-subject-quarantine-entry = 隔离条目：{ $detail }
 errors-subject-quarantine = 隔离区：{ $detail }
 errors-subject-signature-database = 特征库：{ $detail }
+errors-subject-hosts-file = hosts 文件：{ $detail }
+errors-subject-blocklist-domains = 要拦截的域名：{ $detail }
 errors-ambiguous = { $prefix } 匹配 { $matches ->
    *[other] { $matches } 个条目
 }

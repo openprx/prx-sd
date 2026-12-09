@@ -53,12 +53,12 @@ network-note-root = Running as root: turning ad blocking on and syncing are not 
 # Network, note: a normal user cannot change the hosts file. The command
 # acts on root's own configuration and lists, not on those shown here.
 # $command (Text) the command to run, never translated (sudo sd adblock enable)
-network-note-hosts-root = Changing the hosts file needs root. { $command } turns blocking on with the system-wide (root) configuration and lists, not the lists shown here.
+network-note-hosts-root = Needs root: { $command } uses the system-wide settings and lists, not these.
 
 # Network, note: a normal user cannot turn ad blocking off without root.
 # The command acts on root's own configuration, not on the one shown here.
 # $command (Text) the command to run, never translated (sudo sd adblock disable)
-network-note-hosts-root-disable = { $command } turns blocking off for the system-wide (root) configuration.
+network-note-hosts-root-disable = { $command } turns it off system-wide.
 
 # Network, line: the hosts file that turning ad blocking on or off edits.
 # $path (Text) the hosts file path

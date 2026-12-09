@@ -113,6 +113,14 @@ errors-subject-quarantine = Quarantine: { $detail }
 # $detail (Text) the ID, path or message, untranslated
 errors-subject-signature-database = Signature database: { $detail }
 
+# Error details: about the hosts file that ad blocking edits.
+# $detail (Text) the ID, path or message, untranslated
+errors-subject-hosts-file = Hosts file: { $detail }
+
+# Error details: about the domains to block, taken from the filter lists.
+# $detail (Text) the ID, path or message, untranslated
+errors-subject-blocklist-domains = Domains to block: { $detail }
+
 # Error details: an ID prefix matches several entries.
 # $prefix (Text) the prefix as typed
 # $matches (Number) how many entries it matches

@@ -340,6 +340,8 @@ fn subject(what: &'static str, detail: &str) -> Msg {
         "quarantine entry" => msg::errors_subject_quarantine_entry(&detail),
         "quarantine" => msg::errors_subject_quarantine(&detail),
         "signature database" => msg::errors_subject_signature_database(&detail),
+        "hosts file" => msg::errors_subject_hosts_file(&detail),
+        "blocklist domains" => msg::errors_subject_blocklist_domains(&detail),
         other => msg::errors_subject(&SafeText::new(other), &detail),
     }
 }
