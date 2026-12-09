@@ -1,3 +1,6 @@
+// Clippy does not treat the `cfg(all(test, unix))` gate as a test context.
+#![allow(clippy::unwrap_used)]
+
 use std::fs;
 
 use prx_sd_trust::{FsTable, Sha256};

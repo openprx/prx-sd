@@ -216,11 +216,14 @@ struct ElfDeps {
     runpath: bool,
 }
 
+/// The parsed loader cache: library name to the paths it resolves to.
+type LoaderMap = HashMap<String, Vec<PathBuf>>;
+
 /// Parsed results that depend only on content, by identity.
 #[derive(Debug, Default)]
 struct Caches {
     deps: HashMap<IdentityKey, ElfDeps>,
-    loader_cache: Option<(IdentityKey, Arc<HashMap<String, Vec<PathBuf>>>)>,
+    loader_cache: Option<(IdentityKey, Arc<LoaderMap>)>,
 }
 
 fn refused(path: &Path, why: &'static str) -> RpmUnavailable {
@@ -365,7 +368,7 @@ impl Checker<'_> {
             return Ok(());
         };
         let text = String::from_utf8_lossy(&self.read_checked(&real, LOADER_FILE_MAX)?).into_owned();
-        let base = real.parent().map_or_default(Path::to_path_buf);
+        let base = real.parent().map_or_else(PathBuf::new, Path::to_path_buf);
         for raw in text.lines() {
             let line = raw.split('#').next().unwrap_or_default().trim();
             if line.is_empty() || line.starts_with("hwcap") {
@@ -1025,7 +1028,8 @@ fn home_identity(dir: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(dir).ok()?;
     let euid = rustix::process::geteuid().as_raw();
-    (meta.is_dir() && meta.uid() == euid && meta.mode() & 0o077 == 0).then(|| (meta.dev(), meta.ino()))
+    // No group or other permission bits: the low six mode bits (0o077) are zero.
+    (meta.is_dir() && meta.uid() == euid && meta.mode().trailing_zeros() >= 6).then(|| (meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]

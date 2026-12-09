@@ -272,7 +272,7 @@ pub fn compile(source: &str, homes: &Homes) -> Result<Vec<Pattern>, PatternError
         } else if let Some(rest) = alt.strip_prefix("$XDG_RUNTIME_DIR/") {
             vec![format!("/run/user/*/{rest}")]
         } else if alt.starts_with('/') {
-            vec![alt.clone()]
+            vec![alt]
         } else if alt.starts_with("**/") {
             vec![format!("/{alt}")]
         } else {

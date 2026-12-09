@@ -2,6 +2,9 @@
 //! databases and signed apt indices built from synthetic files. Nothing here
 //! executes anything or touches the network.
 
+// Clippy does not treat the `cfg(all(test, unix))` gate as a test context.
+#![allow(clippy::unwrap_used)]
+
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

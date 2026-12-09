@@ -962,7 +962,7 @@ fn evict_prov(w: &mut RwTxn<'_>, d: &Dbs, cap: u64, now_ms: i64) -> Result<(), S
             candidates.push((rank, age, key.to_vec()));
         }
     }
-    candidates.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    candidates.sort_unstable_by_key(|a| (a.0, a.1));
     for (_, _, key) in candidates {
         if need == 0 {
             break;
@@ -1481,10 +1481,9 @@ mod tests {
         store
             .put_pkg_batch(&[(id(1).obj, row("kept")), (id(2).obj, row("gone"))])
             .unwrap();
-        let installed = [(PkgManager::Dpkg, "kept".to_owned(), "1".to_owned(), "amd64".to_owned())]
-            .into_iter()
-            .collect();
-        let managers = [PkgManager::Dpkg].into_iter().collect();
+        let installed =
+            std::iter::once((PkgManager::Dpkg, "kept".to_owned(), "1".to_owned(), "amd64".to_owned())).collect();
+        let managers = std::iter::once(PkgManager::Dpkg).collect();
         assert_eq!(store.prune_pkg(managers, installed).unwrap(), 1);
         assert!(store.pkg(id(1).obj).unwrap().is_some());
         assert!(store.pkg(id(2).obj).unwrap().is_none());

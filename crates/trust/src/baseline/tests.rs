@@ -1,3 +1,6 @@
+// Clippy does not treat the `cfg(all(test, unix))` gate as a test context.
+#![allow(clippy::unwrap_used)]
+
 use std::time::Duration;
 
 use super::*;
@@ -39,7 +42,7 @@ fn marker_probe(file: &File) -> bool {
     body.windows(MARKER.len()).any(|w| w == MARKER)
 }
 
-fn no_origin(_file: &File) -> bool {
+const fn no_origin(_file: &File) -> bool {
     false
 }
 

@@ -415,18 +415,16 @@ fn index_system_packages(
                 continue;
             };
             if is_deb
-                && matches!(
-                    pkgdb::verify_archive(
-                        store,
-                        table,
-                        &apt,
-                        &*opts.write_gen,
-                        &file,
-                        &system_path(opts, &path),
-                        false
-                    )?,
-                    Ok(_)
-                )
+                && pkgdb::verify_archive(
+                    store,
+                    table,
+                    &apt,
+                    &*opts.write_gen,
+                    &file,
+                    &system_path(opts, &path),
+                    false,
+                )?
+                .is_ok()
             {
                 rec.package_archives_verified += 1;
             }
@@ -453,10 +451,8 @@ fn index_system_packages(
                     continue;
                 };
                 let shown = system_path(opts, path);
-                if matches!(
-                    crate::rpm::verify_rpm_archive(&guard, &*opts.write_gen, &keyring.dir, &file, &shown, false)?,
-                    Ok(_)
-                ) {
+                if crate::rpm::verify_rpm_archive(&guard, &*opts.write_gen, &keyring.dir, &file, &shown, false)?.is_ok()
+                {
                     rec.package_archives_verified += 1;
                 }
             }

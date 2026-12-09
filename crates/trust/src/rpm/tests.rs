@@ -1,4 +1,6 @@
 #![allow(clippy::indexing_slicing)]
+// Clippy does not treat the `cfg(all(test, unix))` gate as a test context.
+#![allow(clippy::unwrap_used)]
 
 use super::*;
 
@@ -63,7 +65,7 @@ fn fingerprints_from_armored_and_binary_keys() {
     // A new-format subkey packet (tag 14) is listed as well.
     let sub = key_body(9);
     let mut both = packet;
-    both.push(0xc0 | 14);
+    both.push(0xc0 | 0x0e);
     both.push(u8::try_from(sub.len()).unwrap());
     both.extend_from_slice(&sub);
     assert_eq!(key_fingerprints(&both).len(), 2);
@@ -339,7 +341,7 @@ fn keyring_with(fp: &Fingerprint, others: &[Fingerprint]) -> KeyringView {
     let mut system = vec![fp.clone()];
     system.extend_from_slice(others);
     KeyringView {
-        private: [fp.clone()].into_iter().collect(),
+        private: std::iter::once(fp.clone()).collect(),
         system,
     }
 }
@@ -536,11 +538,11 @@ fn rpm_baseline_header_signature_verified_or_no_origin() {
     };
     let (keyring, system) = build_private_keyring(&guard, &dirs.keyring, &|_| false).unwrap();
     let view = KeyringView {
-        private: keyring.fingerprints.clone(),
+        private: keyring.fingerprints,
         system,
     };
     let (pkgs, holds) = installed_system(&guard, &view, &|_| false);
-    assert!(!pkgs.is_empty());
+    assert_ne!(pkgs, Vec::<InstalledPackage>::new());
     if holds {
         // The distribution's own packages verify against its repository key.
         for name in ["rpm", "bash", "glibc"] {

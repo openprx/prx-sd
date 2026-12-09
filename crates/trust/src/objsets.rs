@@ -575,10 +575,8 @@ impl ObjectSets {
                     .filter(|s| source == Source::Compiled || s.class != RELAXING_SOCKET_CLASS)
                     .cloned(),
             );
-            self.command_patterns.extend(file.patterns.iter().cloned());
-        } else {
-            self.command_patterns.extend(file.patterns.iter().cloned());
         }
+        self.command_patterns.extend(file.patterns.iter().cloned());
         if source == Source::Shipped {
             let v = self.versions.entry(id).or_default();
             *v = (*v).max(file.version);
@@ -863,8 +861,8 @@ mod tests {
         );
         assert!(sets.sets_of(Path::new("/run/initctl")).has(SetMask::INITCTL));
         assert_eq!(sets.sets_of(Path::new("/usr/bin/ls")), SetMask::EMPTY);
-        assert!(!sets.command_patterns().is_empty());
-        assert!(!sets.implicit_operands().is_empty());
+        assert_ne!(sets.command_patterns(), []);
+        assert_ne!(sets.implicit_operands(), []);
         assert!(sets.sockets().iter().any(|s| s.class == "credential-agent"));
     }
 

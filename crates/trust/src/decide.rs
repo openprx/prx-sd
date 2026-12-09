@@ -392,7 +392,7 @@ const FILE_BASE: FileOp = FileOp {
 };
 
 /// The set refusal for a file-level access, by precedence.
-fn set_refusal(object: &ObjectView, op: FileOp) -> Option<RefuseRule> {
+const fn set_refusal(object: &ObjectView, op: FileOp) -> Option<RefuseRule> {
     let s = object.sets;
     let mut out = None;
     // A1: any access to a member; rename, link or unlink of a member;
@@ -484,11 +484,18 @@ pub fn decide(tree: &TreeView, object: &ObjectView, access: Access) -> Decision 
             ..FILE_BASE
         }),
         Access::Exec => file(FILE_BASE),
-        Access::Ioctl(IoctlClass::Tiocsti | IoctlClass::Tioclinux) => Decision::Refuse(RefuseRule::A1),
+        Access::Ioctl(IoctlClass::Tiocsti | IoctlClass::Tioclinux) | Access::KeyringRead { own_tree: false } => {
+            Decision::Refuse(RefuseRule::A1)
+        }
         Access::Ioctl(IoctlClass::SnapshotDestroy) => Decision::Refuse(RefuseRule::A2),
-        Access::Ioctl(IoctlClass::Other) => Decision::Allow,
-        Access::KeyringRead { own_tree: false } => Decision::Refuse(RefuseRule::A1),
-        Access::KeyringRead { own_tree: true } => Decision::Allow,
+        // Other ioctls and the tree's own keyring are allowed. So is the
+        // program's own code (N1): a governed process may map or load code;
+        // the hijack rule (`side_effect`) is for processes that are not
+        // governed yet.
+        Access::Ioctl(IoctlClass::Other)
+        | Access::KeyringRead { own_tree: true }
+        | Access::MapExec { .. }
+        | Access::InterpOpenCode { .. } => Decision::Allow,
         Access::Mount { target } => match target {
             MountTarget::NewEmptyOwnTmpDir => Decision::Allow,
             MountTarget::SetObject
@@ -525,10 +532,6 @@ pub fn decide(tree: &TreeView, object: &ObjectView, access: Access) -> Decision 
         Access::CgroupWrite { sd_cgroup: false, .. } | Access::CloneIntoCgroup => {
             Decision::Refuse(RefuseRule::Containment)
         }
-        // The program's own code (N1): a governed process may map or load
-        // code; the hijack rule (`side_effect`) is for processes that are
-        // not governed yet.
-        Access::MapExec { .. } | Access::InterpOpenCode { .. } => Decision::Allow,
     }
 }
 
@@ -585,8 +588,9 @@ const fn over_existing(access: Access) -> bool {
 fn decide_connect(tree: &TreeView, scope: NetScope, listener: ListenerClass) -> Decision {
     let unanswered = tree.doc_read() && !tree.send_allowed();
     match (scope, listener) {
-        (NetScope::NonLoopback, _) if unanswered => Decision::Prompt(PromptTrigger::DocumentSend),
-        (NetScope::Loopback, ListenerClass::Forwarder) if unanswered => Decision::Prompt(PromptTrigger::DocumentSend),
+        (NetScope::NonLoopback, _) | (NetScope::Loopback, ListenerClass::Forwarder) if unanswered => {
+            Decision::Prompt(PromptTrigger::DocumentSend)
+        }
         _ => Decision::Allow,
     }
 }

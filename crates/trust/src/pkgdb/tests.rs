@@ -1,4 +1,6 @@
 #![allow(clippy::indexing_slicing)]
+// Clippy does not treat the `cfg(all(test, unix))` gate as a test context.
+#![allow(clippy::unwrap_used)]
 
 use super::*;
 use crate::index::{ActiveAllowlist, TrustIndex};
@@ -435,7 +437,7 @@ fn fifo_in_package_list_does_not_block() {
     fx.apt_entry("tool", "1.0", ARCHIVE);
     fx.dpkg("tool", "1.0", &[("usr/bin/tool", BIN)], None);
     std::fs::remove_file(fx.root.join("usr/bin/tool")).unwrap();
-    rustix::fs::mkfifoat(rustix::fs::CWD, &fx.root.join("usr/bin/tool"), rustix::fs::Mode::RUSR).unwrap();
+    rustix::fs::mkfifoat(rustix::fs::CWD, fx.root.join("usr/bin/tool"), rustix::fs::Mode::RUSR).unwrap();
     let pkgs = dpkg_packages(&fx.root, &apt(&fx));
     assert_eq!(baseline_index(&fx, &pkgs).files, 0);
 }

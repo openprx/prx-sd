@@ -60,7 +60,7 @@ pub fn device_name(sys: &Path, major: u64, minor: u64) -> String {
     let real = std::fs::canonicalize(&node).unwrap_or(node);
     let (disk, part) = first_of(&real, &["partition"]).map_or_else(
         || (real.clone(), "0".to_owned()),
-        |part| (real.parent().map_or_default(Path::to_path_buf), part),
+        |part| (real.parent().map_or_else(PathBuf::new, Path::to_path_buf), part),
     );
     first_of(&disk, &["wwid", "device/wwid", "device/serial", "serial"])
         .map_or_else(|| format!("dev:{major}:{minor}"), |hw| format!("hw:{hw}:{part}"))

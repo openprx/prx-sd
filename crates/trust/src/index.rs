@@ -265,8 +265,7 @@ impl<'a> TrustIndex<'a> {
                 })?;
             }
         }
-        let mut refusal = ReadmitRefusal::NoMatch;
-        if let Some(pkg) = self.store.pkg(before.obj)?
+        let refusal = if let Some(pkg) = self.store.pkg(before.obj)?
             && pkg.signed_origin
             && pkg.last_writer == crate::records::DbWriter::Trusted
             && pkg.digest.is_some_and(|d| digests.matches(d))
@@ -277,8 +276,8 @@ impl<'a> TrustIndex<'a> {
                 let mut p = Provenance::untrusted(
                     crate::provenance::Origin::PackageManager {
                         manager: pkg.manager,
-                        package: pkg.package.clone(),
-                        version: pkg.version.clone(),
+                        package: pkg.package,
+                        version: pkg.version,
                     },
                     now,
                     path,
@@ -292,8 +291,10 @@ impl<'a> TrustIndex<'a> {
                 }
                 return Ok(Readmission::Readmitted(TrustClass::PackageVerified));
             }
-            refusal = ReadmitRefusal::OwnerOrMode;
-        }
+            ReadmitRefusal::OwnerOrMode
+        } else {
+            ReadmitRefusal::NoMatch
+        };
         if let Some(digest) = self.allowlist.digest
             && self.allowlist.hashes.contains(&digests.sha256)
         {

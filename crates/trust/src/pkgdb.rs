@@ -661,7 +661,10 @@ pub fn inspect(file: &File) -> std::io::Result<Inspection> {
     let digests = crate::index::digests_of(&buf);
     let elf = buf.starts_with(b"\x7fELF");
     let needed = if elf {
-        goblin::elf::Elf::parse(&buf).map_or_default(|e| e.libraries.iter().map(|s| (*s).to_owned()).collect())
+        goblin::elf::Elf::parse(&buf).map_or_else(
+            |_| Vec::new(),
+            |e| e.libraries.iter().map(|s| (*s).to_owned()).collect(),
+        )
     } else {
         Vec::new()
     };
@@ -787,10 +790,7 @@ pub fn index_packages(
         // no signed origin (audit M5).
         let (record_ok, record_ctime) = match &pkg.record_file {
             None => (true, None),
-            Some(record) => match record_state(store, table, record)? {
-                Some(ctime) => (true, Some(ctime)),
-                None => (false, None),
-            },
+            Some(record) => record_state(store, table, record)?.map_or((false, None), |ctime| (true, Some(ctime))),
         };
         let opened: Vec<OpenedFile> = pkg
             .files
@@ -1137,7 +1137,7 @@ pub fn verify_archive(
     let verified_by = apt
         .packages
         .get(&(name.clone(), version.clone(), arch.clone()))
-        .map_or_default(|(_, r)| r.clone());
+        .map_or_else(String::new, |(_, r)| r.clone());
     let rec = PkgFileRecord {
         manager: PkgManager::Dpkg,
         package: BoundedStr::truncated(name),

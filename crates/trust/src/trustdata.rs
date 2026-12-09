@@ -153,7 +153,7 @@ pub fn validate_trust_tree(files: &BTreeMap<String, Vec<u8>>) -> Result<TrustTre
         let (dir, name) = path
             .split_once('/')
             .ok_or_else(|| TrustDataError::UnknownFile(path.clone()))?;
-        if name.contains('/') || !std::path::Path::new(name).extension().is_some_and(|e| e == "toml") {
+        if name.contains('/') || std::path::Path::new(name).extension().is_none_or(|e| e != "toml") {
             return Err(TrustDataError::UnknownFile(path.clone()));
         }
         match dir {
@@ -313,17 +313,17 @@ fn path_is_safe(path: &str) -> bool {
 
 /// `YYYY-MM-DDTHH:MM:SSZ` to seconds since the epoch.
 pub fn parse_time(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() != 20 || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') || b.get(10) != Some(&b'T') {
+    let bytes = s.as_bytes();
+    if bytes.len() != 20 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') || bytes.get(10) != Some(&b'T') {
         return None;
     }
-    if b.get(13) != Some(&b':') || b.get(16) != Some(&b':') || b.get(19) != Some(&b'Z') {
+    if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') || bytes.get(19) != Some(&b'Z') {
         return None;
     }
     let num = |from: usize, to: usize| -> Option<i64> { s.get(from..to)?.parse::<i64>().ok() };
     let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
-    let (h, mi, se) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 59 {
+    let (hour, mi, se) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || hour > 23 || mi > 59 || se > 59 {
         return None;
     }
     // Days from civil (Howard Hinnant's algorithm).
@@ -334,7 +334,7 @@ pub fn parse_time(s: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    Some(days * DAY_S + h * 3600 + mi * 60 + se)
+    Some(days * DAY_S + hour * 3600 + mi * 60 + se)
 }
 
 /// Whether the data in force came from a verified set.

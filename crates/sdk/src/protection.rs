@@ -127,10 +127,11 @@ const fn reason_code(reason: TrustReason) -> &'static str {
         TrustReason::SignedAllowlist => "signed_allowlist",
         TrustReason::Learned => "learned",
         TrustReason::UserAllowed => "user_allowed",
-        TrustReason::Untrusted => "untrusted",
         TrustReason::Modified => "modified",
         TrustReason::BaselineDetected => "baseline_detected",
         TrustReason::Revoked => "revoked",
+        // `Untrusted`, and any reason a later layout adds until it is
+        // mapped here (fail-safe).
         _ => "untrusted",
     }
 }
@@ -311,19 +312,19 @@ impl Sdk {
                     Err(SdkError::io("open", e, Operation::ReadFile, Some(&path)))
                 }
                 // The saved filesystem table is from another boot: nothing
-                // can be keyed until the service calibrates again.
-                Err(prx_sd_trust::index::IndexError::Store(prx_sd_trust::StoreError::FsTableOtherBoot)) => {
-                    Ok(not_indexed(&sets, &path))
-                }
+                // can be keyed until the service calibrates again. The
+                // filesystem is not in the calibrated table, holds no trust
+                // (`FS_NOTRUST`) or has no stable identity: no key, so nothing
+                // is indexed for the file.
+                Err(
+                    prx_sd_trust::index::IndexError::Store(prx_sd_trust::StoreError::FsTableOtherBoot)
+                    | prx_sd_trust::index::IndexError::Key(
+                        prx_sd_trust::KeyError::UnknownFilesystem
+                        | prx_sd_trust::KeyError::NoTrust
+                        | prx_sd_trust::KeyError::NoStableIdentity,
+                    ),
+                ) => Ok(not_indexed(&sets, &path)),
                 Err(prx_sd_trust::index::IndexError::Store(e)) => Err(store_error(&e, &dir)),
-                // The filesystem is not in the calibrated table, holds no
-                // trust (`FS_NOTRUST`) or has no stable identity: no key, so
-                // nothing is indexed for the file.
-                Err(prx_sd_trust::index::IndexError::Key(
-                    prx_sd_trust::KeyError::UnknownFilesystem
-                    | prx_sd_trust::KeyError::NoTrust
-                    | prx_sd_trust::KeyError::NoStableIdentity,
-                )) => Ok(not_indexed(&sets, &path)),
                 Err(e) => Err(SdkError::NotSupported {
                     what: "trust identity",
                     hint: e.to_string(),

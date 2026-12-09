@@ -1,4 +1,6 @@
 #![allow(clippy::indexing_slicing)]
+// Clippy does not treat the `cfg(all(test, unix))` gate as a test context.
+#![allow(clippy::unwrap_used)]
 
 use std::collections::HashSet;
 
@@ -11,7 +13,7 @@ use crate::testutil::Fixture;
 
 const TOOL: &[u8] = b"#!/bin/sh\necho packaged tool\n";
 
-fn some_identity(ino: u64) -> IdentityKey {
+const fn some_identity(ino: u64) -> IdentityKey {
     IdentityKey {
         obj: ObjKey {
             fs: 1,
