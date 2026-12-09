@@ -34,7 +34,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
-zip = { workspace = true, default-features = false, features = ["aes-crypto"] }
+zip = { workspace = true, features = ["aes-crypto"] }
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 goblin = { workspace = true }
-zip = { workspace = true }
+zip = { workspace = true, features = ["aes-crypto", "bzip2", "deflate64", "deflate", "lzma", "ppmd", "time", "zstd", "xz"] }
 flate2 = { workspace = true }
 tar = { workspace = true }
 md-5 = { workspace = true }
