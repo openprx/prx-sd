@@ -334,6 +334,13 @@ pub const WGEN_CAP_DEFAULT: u32 = TRUSTED_CAP + WGEN_HEADROOM;
 
 /// How to load the taint programs.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "test-hooks",
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "independent load options; the fourth is the test-only hook switch"
+    )
+)]
 pub struct TaintOptions {
     /// `<root>/v<layout>`; maps go under `maps/`, links under `links/g<generation>/`.
     pub pin_dir: PathBuf,
