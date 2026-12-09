@@ -1977,7 +1977,21 @@ fn vault_key_on_mount(mount: &Path, fs_name: &str, expect_create: bool) {
         v.store.key(),
         "{fs_name}: the second open reads the same key"
     );
-    again.restore(id, &file).unwrap();
+    // Design 4.3 rule 2: as root, a restore into a root-owned directory that
+    // is not sticky and world-writable (the mount point) needs the token of
+    // that directory. A non-root caller ignores it.
+    let mount_meta = fs::metadata(mount).unwrap();
+    let confirm = crate::DirConfirmation {
+        dev: mount_meta.dev(),
+        ino: mount_meta.ino(),
+    };
+    again
+        .restore_with_options(
+            id,
+            RestoreTo::Path(&file),
+            RestoreOptions::new().confirm_root_owned_directory(confirm),
+        )
+        .unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"inert payload on an image");
 
     // The directories exist, so the eight opens race on the key alone (a
