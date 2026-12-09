@@ -33,7 +33,8 @@ pub enum Finding {
     /// A named PE section has suspiciously high entropy, suggesting packing or
     /// encryption.
     PackedSection { name: String, entropy: f64 },
-    /// A suspicious Windows API was found in the import table.
+    /// A suspicious API or string was found in a PE or ELF file (Mach-O files report
+    /// [`Finding::MachOImport`] and [`Finding::MachOString`] instead).
     SuspiciousApi(String),
     /// The PE timestamp is zero (often zeroed by malware authors).
     ZeroTimestamp,
@@ -89,6 +90,90 @@ pub enum Finding {
     /// never Malicious on its own. The P010 E1 port maps this finding to the
     /// `Incomplete` verdict.
     StructureTruncated(String),
+    /// A listed Mach-O import (the symbol as imported, e.g. `_OBJC_CLASS_$_NSTask`).
+    /// Reported evidence with weight 0; behaviour is scored by [`Finding::MachOBehaviour`].
+    MachOImport { symbol: String, category: MachOCategory },
+    /// A listed byte string found in a Mach-O file. Reported evidence with weight 0.
+    MachOString { text: String, category: MachOCategory },
+    /// The strongest behaviour shape a Mach-O file matched (P010 D-4); weighs `points`.
+    MachOBehaviour { shape: MachOShape, points: u32 },
+}
+
+/// The behaviour category of a listed Mach-O import or string (P010 D-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MachOCategory {
+    /// Loading code at run time (`dlopen`).
+    CodeLoading,
+    /// Running other programs (`NSTask`, `system`, `popen`, `osascript`).
+    ProcessExecution,
+    /// Injecting libraries into other processes (`DYLD_INSERT_LIBRARIES`).
+    Injection,
+    /// Writing or managing launchd jobs (`LaunchAgents`, `LaunchDaemons`).
+    Persistence,
+    /// Anti-debugging (`ptrace`).
+    AntiDebug,
+    /// `IOKit` hardware lookups (fingerprinting, VM detection).
+    Fingerprinting,
+    /// Keychain access (`SecKeychainCopyDefault`).
+    CredentialAccess,
+    /// Removing the quarantine attribute (`com.apple.quarantine`, `xattr -d`).
+    QuarantineRemoval,
+    /// Screen or camera capture.
+    Surveillance,
+    /// A command line used by attackers (`security find-generic-pass`,
+    /// `spctl --master-disable`).
+    AttackCommand,
+    /// A listed indicator without a category row. No rule reads it.
+    Unclassified,
+}
+
+impl std::fmt::Display for MachOCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CodeLoading => "code loading",
+            Self::ProcessExecution => "process execution",
+            Self::Injection => "dylib injection",
+            Self::Persistence => "persistence",
+            Self::AntiDebug => "anti-debugging",
+            Self::Fingerprinting => "hardware fingerprinting",
+            Self::CredentialAccess => "credential access",
+            Self::QuarantineRemoval => "quarantine removal",
+            Self::Surveillance => "surveillance",
+            Self::AttackCommand => "attack command",
+            Self::Unclassified => "unclassified",
+        })
+    }
+}
+
+/// A Mach-O behaviour shape: a combination of categories scored once (P010 D-4, rows R1
+/// to R6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MachOShape {
+    /// R1: an attack command line.
+    AttackCommand,
+    /// R2: persistence with process execution, surveillance or credential access.
+    PersistenceWithAction,
+    /// R3: dylib injection with persistence.
+    InjectionWithPersistence,
+    /// R4: quarantine removal with process execution.
+    QuarantineRemovalWithExecution,
+    /// R5: anti-debugging or injection in an obfuscated file.
+    EvasionWithObfuscation,
+    /// R6: a capability next to packer structure.
+    CapabilityUnderPackerStructure,
+}
+
+impl std::fmt::Display for MachOShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::AttackCommand => "attack command",
+            Self::PersistenceWithAction => "persistence with execution, surveillance or credential access",
+            Self::InjectionWithPersistence => "dylib injection with persistence",
+            Self::QuarantineRemovalWithExecution => "quarantine removal with process execution",
+            Self::EvasionWithObfuscation => "anti-debugging or injection with obfuscation",
+            Self::CapabilityUnderPackerStructure => "capability under packer structure",
+        })
+    }
 }
 
 impl std::fmt::Display for Finding {
@@ -136,6 +221,9 @@ impl std::fmt::Display for Finding {
             Self::StructureTruncated(format) => {
                 write!(f, "{format} structure truncated or malformed")
             }
+            Self::MachOImport { symbol, category } => write!(f, "Mach-O import ({category}): {symbol}"),
+            Self::MachOString { text, category } => write!(f, "Mach-O string ({category}): {text}"),
+            Self::MachOBehaviour { shape, .. } => write!(f, "Mach-O behaviour: {shape}"),
         }
     }
 }
@@ -199,6 +287,117 @@ const MACHO_PACKED_MIN_SIZE: u64 = 512;
 /// reports as 0.0) are left out of the bytes a packed-grade section is measured against,
 /// so padding cannot dilute a packed slice.
 const MACHO_PADDING_ENTROPY: f64 = 1.0;
+
+/// The category of each entry of [`prx_sd_parsers::macho::SUSPICIOUS_IMPORTS`] (P010 D-4).
+const MACHO_IMPORT_CATEGORIES: &[(&str, MachOCategory)] = &[
+    ("dlopen", MachOCategory::CodeLoading),
+    ("NSTask", MachOCategory::ProcessExecution),
+    ("system", MachOCategory::ProcessExecution),
+    ("popen", MachOCategory::ProcessExecution),
+    ("ptrace", MachOCategory::AntiDebug),
+    ("IOServiceGetMatchingService", MachOCategory::Fingerprinting),
+    ("SecKeychainCopyDefault", MachOCategory::CredentialAccess),
+];
+
+/// Byte strings searched for in the whole of a Mach-O file, with their category.
+const MACHO_STRING_CATEGORIES: &[(&[u8], MachOCategory)] = &[
+    (b"osascript", MachOCategory::ProcessExecution),
+    (b"DYLD_INSERT_LIBRARIES", MachOCategory::Injection),
+    (b"LaunchAgents", MachOCategory::Persistence),
+    (b"LaunchDaemons", MachOCategory::Persistence),
+    (b"security find-generic-pass", MachOCategory::AttackCommand),
+    (b"spctl --master-disable", MachOCategory::AttackCommand),
+    (b"com.apple.quarantine", MachOCategory::QuarantineRemoval),
+    (b"xattr -d", MachOCategory::QuarantineRemoval),
+    (b"screencapture", MachOCategory::Surveillance),
+    (b"AVCaptureSession", MachOCategory::Surveillance),
+    (b"CGWindowListCreateImage", MachOCategory::Surveillance),
+];
+
+// Behaviour points per shape (P010 D-4 interim values, before the H2 detection numbers).
+// R6 must stay at most 34, or a packed section plus R6 alone reaches Malicious.
+const MACHO_ATTACK_COMMAND_POINTS: u32 = 40;
+const MACHO_PERSISTENCE_WITH_ACTION_POINTS: u32 = 40;
+const MACHO_INJECTION_WITH_PERSISTENCE_POINTS: u32 = 40;
+const MACHO_QUARANTINE_REMOVAL_WITH_EXECUTION_POINTS: u32 = 40;
+const MACHO_EVASION_WITH_OBFUSCATION_POINTS: u32 = 30;
+const MACHO_CAPABILITY_UNDER_PACKER_STRUCTURE_POINTS: u32 = 20;
+
+/// The highest score of a Mach-O file without packer structure (no `PackedSection`,
+/// `WritableCodeSection` or `NoImports`): import and string evidence alone is never
+/// Malicious (P010 D-4, W-5).
+const MACHO_UNCORROBORATED_MAX: u32 = 59;
+
+/// The category of a [`prx_sd_parsers::macho::SUSPICIOUS_IMPORTS`] entry.
+fn macho_import_category(entry: &str) -> MachOCategory {
+    MACHO_IMPORT_CATEGORIES
+        .iter()
+        .find(|(name, _)| *name == entry)
+        .map_or(MachOCategory::Unclassified, |(_, category)| *category)
+}
+
+/// A packer-structure finding of a Mach-O file.
+const fn is_macho_structure(finding: &Finding) -> bool {
+    matches!(
+        finding,
+        Finding::PackedSection { .. } | Finding::WritableCodeSection | Finding::NoImports
+    )
+}
+
+/// The strongest behaviour shape matched by a Mach-O file with the indicator
+/// `categories`, and its points (P010 D-4, rows R1 to R6). Rows are never added; a tie
+/// goes to the lowest row.
+fn macho_behaviour(
+    categories: &[MachOCategory],
+    structure: bool,
+    obfuscated: bool,
+    executable: bool,
+) -> Option<(MachOShape, u32)> {
+    use MachOCategory as C;
+
+    let has = |category: MachOCategory| categories.contains(&category);
+    let capability = categories
+        .iter()
+        .any(|category| !matches!(category, C::CodeLoading | C::Unclassified));
+    let rows = [
+        (
+            MachOShape::AttackCommand,
+            MACHO_ATTACK_COMMAND_POINTS,
+            has(C::AttackCommand),
+        ),
+        (
+            MachOShape::PersistenceWithAction,
+            MACHO_PERSISTENCE_WITH_ACTION_POINTS,
+            has(C::Persistence) && (has(C::ProcessExecution) || has(C::Surveillance) || has(C::CredentialAccess)),
+        ),
+        (
+            MachOShape::InjectionWithPersistence,
+            MACHO_INJECTION_WITH_PERSISTENCE_POINTS,
+            has(C::Injection) && has(C::Persistence),
+        ),
+        (
+            MachOShape::QuarantineRemovalWithExecution,
+            MACHO_QUARANTINE_REMOVAL_WITH_EXECUTION_POINTS,
+            has(C::QuarantineRemoval) && has(C::ProcessExecution),
+        ),
+        (
+            MachOShape::EvasionWithObfuscation,
+            MACHO_EVASION_WITH_OBFUSCATION_POINTS,
+            obfuscated && (has(C::AntiDebug) || has(C::Injection)),
+        ),
+        (
+            MachOShape::CapabilityUnderPackerStructure,
+            MACHO_CAPABILITY_UNDER_PACKER_STRUCTURE_POINTS,
+            structure && (capability || (has(C::CodeLoading) && executable)),
+        ),
+    ];
+    rows.into_iter()
+        .filter(|&(_, points, matched)| matched && points > 0)
+        .fold(None, |best, (shape, points, _)| match best {
+            Some((_, best_points)) if best_points >= points => best,
+            _ => Some((shape, points)),
+        })
+}
 
 /// One measured part of a Mach-O slice: a section, or an extent (MS-8).
 #[derive(Debug, Clone, Copy)]
@@ -451,6 +650,11 @@ impl HeuristicEngine {
                 );
             }
         }
+
+        // W-5: a Mach-O file without packer structure is never Malicious.
+        if parsed.as_macho().is_some() && !findings.iter().any(is_macho_structure) {
+            score = score.min(MACHO_UNCORROBORATED_MAX);
+        }
         let threat_level = ThreatLevel::from_score(score);
 
         debug!(
@@ -687,39 +891,56 @@ impl HeuristicEngine {
 
         Self::analyze_macho_structure(macho, findings);
 
-        // Suspicious macOS-specific strings
-        let suspicious_patterns: &[&[u8]] = &[
-            b"osascript",                  // AppleScript execution
-            b"DYLD_INSERT_LIBRARIES",      // dylib injection
-            b"LaunchAgents",               // persistence
-            b"LaunchDaemons",              // persistence
-            b"security find-generic-pass", // keychain theft
-            b"spctl --master-disable",     // Gatekeeper bypass
-            b"com.apple.quarantine",       // quarantine flag manipulation
-            b"xattr -d",                   // remove extended attributes
-            b"screencapture",              // screen spying
-            b"AVCaptureSession",           // camera access
-            b"CGWindowListCreateImage",    // screen capture API
-        ];
-
-        for pattern in suspicious_patterns {
-            if data.windows(pattern.len()).any(|w| w == *pattern) {
-                let name = String::from_utf8_lossy(pattern).to_string();
-                findings.push(Finding::SuspiciousApi(name));
+        // Indicators (P010 D-4): listed strings and imports are reported with their
+        // category and weigh nothing; behaviour is scored once, by shape, below.
+        let mut categories: Vec<MachOCategory> = Vec::new();
+        for &(pattern, category) in MACHO_STRING_CATEGORIES {
+            if data.windows(pattern.len()).any(|w| w == pattern) {
+                findings.push(Finding::MachOString {
+                    text: String::from_utf8_lossy(pattern).into_owned(),
+                    category,
+                });
+                categories.push(category);
             }
         }
 
-        // Suspicious imports: exact symbol names (leading underscore and `$`/`@` suffix
-        // removed, see `prx_sd_parsers::macho::suspicious_import`), one finding per listed
-        // API however many spellings or architectures import it.
+        // Imports: exact symbol names (leading underscore and `$`/`@` suffix removed, see
+        // `prx_sd_parsers::macho::suspicious_import`), one finding per listed API however
+        // many spellings or architectures import it; the first spelling is kept.
         let mut matched: Vec<&str> = Vec::new();
         for imp in &macho.imports {
             if let Some(entry) = prx_sd_parsers::macho::suspicious_import(imp)
                 && !matched.contains(&entry)
             {
                 matched.push(entry);
-                findings.push(Finding::SuspiciousApi(imp.clone()));
+                let category = macho_import_category(entry);
+                findings.push(Finding::MachOImport {
+                    symbol: imp.clone(),
+                    category,
+                });
+                categories.push(category);
             }
+        }
+
+        // `HighEntropy` was pushed by `analyze` before the format checks.
+        let structure = findings.iter().any(is_macho_structure);
+        let obfuscated = findings
+            .iter()
+            .any(|f| matches!(f, Finding::HighEntropy(_) | Finding::PackedSection { .. }));
+        let executable = if macho.slices.is_empty() {
+            macho.file_type == "execute"
+        } else {
+            macho.slices.iter().any(|slice| slice.file_type == "execute")
+        };
+
+        // W-4: high file entropy corroborates packer structure, not imports or strings.
+        if !structure {
+            findings.retain(|f| !matches!(f, Finding::HighEntropy(_)));
+        }
+
+        if let Some((shape, points)) = macho_behaviour(&categories, structure, obfuscated, executable) {
+            debug!(%shape, points, "Mach-O behaviour shape");
+            findings.push(Finding::MachOBehaviour { shape, points });
         }
     }
 
@@ -1348,8 +1569,12 @@ mod tests {
                 .analyze(&[0u8; 64], parsed)
                 .findings
                 .into_iter()
-                .filter(|f| matches!(f, Finding::SuspiciousApi(_)))
+                .filter(|f| matches!(f, Finding::MachOImport { .. }))
                 .collect::<Vec<_>>()
+        };
+        let import = |symbol: &str, category: MachOCategory| Finding::MachOImport {
+            symbol: symbol.to_string(),
+            category,
         };
 
         assert_eq!(
@@ -1361,19 +1586,19 @@ mod tests {
         );
         assert_eq!(
             api_findings(&with_imports(&["_system"])),
-            [Finding::SuspiciousApi("_system".to_string())]
+            [import("_system", MachOCategory::ProcessExecution)]
         );
         // Two spellings of one API give one finding.
         assert_eq!(
             api_findings(&with_imports(&["_popen", "_popen$UNIX2003"])),
-            [Finding::SuspiciousApi("_popen".to_string())]
+            [import("_popen", MachOCategory::ProcessExecution)]
         );
         assert_eq!(
             api_findings(&with_imports(&[
                 "_IOServiceGetMatchingService",
                 "_IOServiceGetMatchingServices"
             ])),
-            [Finding::SuspiciousApi("_IOServiceGetMatchingService".to_string())]
+            [import("_IOServiceGetMatchingService", MachOCategory::Fingerprinting)]
         );
     }
 
@@ -1412,7 +1637,10 @@ mod tests {
 
         let result = analyze_bytes(&b);
         assert!(
-            result.findings.contains(&Finding::SuspiciousApi("_ptrace".to_string())),
+            result.findings.contains(&Finding::MachOImport {
+                symbol: "_ptrace".to_string(),
+                category: MachOCategory::AntiDebug,
+            }),
             "{:?}",
             result.findings
         );
@@ -1465,8 +1693,12 @@ mod tests {
 
     /// A thin Mach-O value with one slice holding `sections`.
     fn thin_info(file_type: &str, sections: Vec<SectionInfo>, facts: Facts, imports: &[&str]) -> ParsedFile {
+        ParsedFile::MachO(thin_value(file_type, sections, facts, imports))
+    }
+
+    fn thin_value(file_type: &str, sections: Vec<SectionInfo>, facts: Facts, imports: &[&str]) -> MachOInfo {
         let slices = vec![slice_of(file_type, 0, sections.len(), facts)];
-        ParsedFile::MachO(MachOInfo {
+        MachOInfo {
             is_64bit: true,
             cpu_type: "arm64".to_string(),
             file_type: file_type.to_string(),
@@ -1476,7 +1708,7 @@ mod tests {
             entropy_skipped: vec![],
             slices,
             unmapped: vec![],
-        })
+        }
     }
 
     /// Low-entropy file bytes (no `HighEntropy` finding) carrying `strings`.
@@ -1573,10 +1805,11 @@ mod tests {
         assert!(result.score < 30, "score {} {:?}", result.score, result.findings);
     }
 
-    /// H6 (accepted residual, MS-7): `NSTask` and `IOServiceGetMatchingService` alone
-    /// score exactly 40.
+    /// H6 (D-4d, the MS-7 residuals `bputil` and `ktrace` retired): `NSTask` and
+    /// `IOServiceGetMatchingService` match no shape and score nothing; both imports are
+    /// reported with their category.
     #[test]
-    fn macho_two_listed_imports_score_exactly_forty() {
+    fn macho_capability_imports_without_a_shape_score_nothing() {
         let parsed = thin_info(
             "execute",
             vec![sec("__TEXT,__text", 64 * 1024, 6.0)],
@@ -1584,8 +1817,21 @@ mod tests {
             &["_OBJC_CLASS_$_NSTask", "_IOServiceGetMatchingService"],
         );
         let result = analyze_parsed(&plain_bytes(&[]), &parsed);
-        assert_eq!(result.score, 40, "{:?}", result.findings);
-        assert_eq!(result.threat_level, ThreatLevel::Suspicious);
+        assert_eq!(
+            result.findings,
+            [
+                Finding::MachOImport {
+                    symbol: "_OBJC_CLASS_$_NSTask".to_string(),
+                    category: MachOCategory::ProcessExecution,
+                },
+                Finding::MachOImport {
+                    symbol: "_IOServiceGetMatchingService".to_string(),
+                    category: MachOCategory::Fingerprinting,
+                },
+            ]
+        );
+        assert_eq!(result.score, 0, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Clean);
     }
 
     // Byte-level fixtures.
@@ -1803,7 +2049,8 @@ mod tests {
     }
 
     /// H8: an encrypted payload in an otherwise normal image (`LC_MAIN`, libSystem, r-x
-    /// `__TEXT`), the payload over 60 % of the section bytes, importing `dlopen`.
+    /// `__TEXT`), the payload over 60 % of the section bytes, importing `dlopen` (R6 20,
+    /// executable).
     #[test]
     fn macho_dominant_encrypted_payload_in_a_normal_image_is_malicious() {
         let mut img = Img::new(CPU_X86_64, MH_EXECUTE)
@@ -1823,20 +2070,25 @@ mod tests {
         assert_eq!(result.threat_level, ThreatLevel::Malicious, "{:?}", result.findings);
     }
 
-    /// H9: a dropper (`NSTask` plus the quarantine string) is Suspicious, and with
-    /// `xattr -d` Malicious.
+    /// H9: a dropper (`NSTask` plus the quarantine string) is Suspicious 40 (R4). With
+    /// `xattr -d` it is still 40 (D-4b: no packer structure, so never Malicious); with a
+    /// W+X segment as well it is 60, Malicious.
     #[test]
     fn macho_dropper_strings_and_imports_still_score() {
-        let parsed = thin_info(
-            "execute",
-            vec![sec("__TEXT,__text", 64 * 1024, 6.0)],
-            LINKED,
-            &["_OBJC_CLASS_$_NSTask"],
-        );
+        let sections = vec![sec("__TEXT,__text", 64 * 1024, 6.0)];
+        let parsed = thin_info("execute", sections.clone(), LINKED, &["_OBJC_CLASS_$_NSTask"]);
         let result = analyze_parsed(&plain_bytes(&["com.apple.quarantine"]), &parsed);
         assert!(result.score >= 30, "score {} {:?}", result.score, result.findings);
+        assert_eq!(result.score, 40, "{:?}", result.findings);
         let result = analyze_parsed(&plain_bytes(&["com.apple.quarantine", "xattr -d"]), &parsed);
-        assert!(result.score >= 60, "score {} {:?}", result.score, result.findings);
+        assert_eq!(result.score, 40, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Suspicious);
+
+        let wx = Facts { wx: true, ..LINKED };
+        let parsed = thin_info("execute", sections, wx, &["_OBJC_CLASS_$_NSTask"]);
+        let result = analyze_parsed(&plain_bytes(&["com.apple.quarantine", "xattr -d"]), &parsed);
+        assert_eq!(result.score, 60, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Malicious);
     }
 
     /// H10: a large low-entropy `x86_64` slice does not dilute a packed `arm64` slice; the
@@ -2017,7 +2269,7 @@ mod tests {
     }
 
     /// Scores of `ms8_image` without and with `_dlopen`: 55 and 75 (`HighEntropy` 30,
-    /// one `PackedSection` 25, `dlopen` 20), with exactly one `PackedSection`.
+    /// one `PackedSection` 25, R6 20, executable), with exactly one `PackedSection`.
     fn assert_ms8_scores(place: impl Fn(Img, Vec<u8>) -> Img) -> HeuristicResult {
         let plain = analyze_bytes(&ms8_image(false, &place));
         assert_eq!(packed_count(&plain), 1, "{:?}", plain.findings);
@@ -2305,5 +2557,560 @@ mod tests {
         });
         let result = analyze_parsed(&plain_bytes(&[]), &parsed);
         assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+    }
+
+    // ── P010 D-4: interim Mach-O weights (amendment section 17) ──
+
+    /// The behaviour finding of `result`, if any.
+    fn behaviour_of(result: &HeuristicResult) -> Option<(MachOShape, u32)> {
+        result.findings.iter().find_map(|f| match f {
+            Finding::MachOBehaviour { shape, points } => Some((*shape, *points)),
+            _ => None,
+        })
+    }
+
+    /// An ordinary linked thin image of `file_type`: 64 KiB of code at 6 bits.
+    fn plain_image(file_type: &str, imports: &[&str]) -> ParsedFile {
+        thin_info(file_type, vec![sec("__TEXT,__text", 64 * 1024, 6.0)], LINKED, imports)
+    }
+
+    /// A linked thin image of `file_type` whose 16 KiB `__DATA,__data` at 7.9 dominates
+    /// its 4 KiB of code (one `PackedSection`, 25).
+    fn packed_image(file_type: &str, imports: &[&str]) -> ParsedFile {
+        let sections = vec![sec("__TEXT,__text", 4096, 6.0), sec("__DATA,__data", 16 * 1024, 7.9)];
+        thin_info(file_type, sections, LINKED, imports)
+    }
+
+    /// File bytes with entropy above 7.2 (64 KiB of random data) carrying `strings`.
+    fn noisy_bytes(strings: &[&str]) -> Vec<u8> {
+        let mut b = noise(64 * 1024, 37, 0xFF);
+        for s in strings {
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        }
+        b
+    }
+
+    /// A plain executable with `imports` whose low-entropy bytes carry `strings`.
+    fn plain_score(imports: &[&str], strings: &[&str]) -> HeuristicResult {
+        analyze_parsed(&plain_bytes(strings), &plain_image("execute", imports))
+    }
+
+    /// The score and behaviour shape of `plain_score(imports, strings)`.
+    fn assert_plain(imports: &[&str], strings: &[&str], score: u32, shape: Option<MachOShape>) {
+        let result = plain_score(imports, strings);
+        assert_eq!(result.score, score, "{imports:?} {strings:?}: {:?}", result.findings);
+        assert_eq!(
+            behaviour_of(&result).map(|(found, _)| found),
+            shape,
+            "{imports:?} {strings:?}"
+        );
+    }
+
+    fn count_of(result: &HeuristicResult, wanted: fn(&Finding) -> bool) -> usize {
+        result.findings.iter().filter(|f| wanted(f)).count()
+    }
+
+    /// D1: every listed import and string has its category of 17.3.1, and a Mach-O file
+    /// never yields `SuspiciousApi`.
+    #[test]
+    fn macho_indicator_tables_are_complete() {
+        use MachOCategory as C;
+        let imports = [
+            ("ptrace", C::AntiDebug),
+            ("dlopen", C::CodeLoading),
+            ("NSTask", C::ProcessExecution),
+            ("system", C::ProcessExecution),
+            ("popen", C::ProcessExecution),
+            ("SecKeychainCopyDefault", C::CredentialAccess),
+            ("IOServiceGetMatchingService", C::Fingerprinting),
+        ];
+        assert_eq!(prx_sd_parsers::macho::SUSPICIOUS_IMPORTS.len(), imports.len());
+        for entry in prx_sd_parsers::macho::SUSPICIOUS_IMPORTS {
+            assert!(
+                MACHO_IMPORT_CATEGORIES.iter().any(|(name, _)| name == entry),
+                "{entry} has no category row"
+            );
+        }
+        for (entry, category) in imports {
+            assert_eq!(macho_import_category(entry), category, "{entry}");
+        }
+        for (alias, entry) in prx_sd_parsers::macho::SUSPICIOUS_IMPORT_ALIASES {
+            assert_ne!(macho_import_category(entry), C::Unclassified, "{alias}");
+        }
+        assert_eq!(macho_import_category("unlisted"), C::Unclassified);
+
+        let strings: [(&[u8], C); 11] = [
+            (b"osascript", C::ProcessExecution),
+            (b"DYLD_INSERT_LIBRARIES", C::Injection),
+            (b"LaunchAgents", C::Persistence),
+            (b"LaunchDaemons", C::Persistence),
+            (b"security find-generic-pass", C::AttackCommand),
+            (b"spctl --master-disable", C::AttackCommand),
+            (b"com.apple.quarantine", C::QuarantineRemoval),
+            (b"xattr -d", C::QuarantineRemoval),
+            (b"screencapture", C::Surveillance),
+            (b"AVCaptureSession", C::Surveillance),
+            (b"CGWindowListCreateImage", C::Surveillance),
+        ];
+        assert_eq!(MACHO_STRING_CATEGORIES, &strings[..]);
+
+        let all_strings: Vec<&str> = MACHO_STRING_CATEGORIES
+            .iter()
+            .map(|(bytes, _)| std::str::from_utf8(bytes).expect("ASCII pattern"))
+            .collect();
+        let all_imports = [
+            "_ptrace",
+            "_dlopen",
+            "_OBJC_CLASS_$_NSTask",
+            "_system$UNIX2003",
+            "_popen",
+            "_SecKeychainCopyDefault",
+            "_IOServiceGetMatchingServices",
+        ];
+        for result in [
+            plain_score(&all_imports, &all_strings),
+            analyze_parsed(&noisy_bytes(&all_strings), &packed_image("dylib", &all_imports)),
+        ] {
+            assert_eq!(
+                count_of(&result, |f| matches!(f, Finding::SuspiciousApi(_) | Finding::AntiDebug)),
+                0,
+                "{:?}",
+                result.findings
+            );
+            assert_eq!(count_of(&result, |f| matches!(f, Finding::MachOString { .. })), 11);
+            assert_eq!(count_of(&result, |f| matches!(f, Finding::MachOImport { .. })), 7);
+            assert_eq!(count_of(&result, |f| matches!(f, Finding::MachOBehaviour { .. })), 1);
+        }
+    }
+
+    /// D2: each category alone (one indicator, no structure) scores 0, its indicator is
+    /// the only finding and no `MachOBehaviour` is emitted. An attack command alone is
+    /// row R1 (D4), so it is not a capability here.
+    #[test]
+    fn macho_each_category_alone_scores_nothing() {
+        for (name, category) in MACHO_IMPORT_CATEGORIES {
+            let symbol = format!("_{name}");
+            let result = plain_score(&[symbol.as_str()], &[]);
+            assert_eq!(result.score, 0, "{symbol}: {:?}", result.findings);
+            assert_eq!(result.threat_level, ThreatLevel::Clean);
+            assert_eq!(
+                result.findings,
+                [Finding::MachOImport {
+                    symbol,
+                    category: *category,
+                }]
+            );
+        }
+        for (bytes, category) in MACHO_STRING_CATEGORIES {
+            if *category == MachOCategory::AttackCommand {
+                continue;
+            }
+            let text = std::str::from_utf8(bytes).expect("ASCII pattern");
+            let result = plain_score(&[], &[text]);
+            assert_eq!(result.score, 0, "{text}: {:?}", result.findings);
+            assert_eq!(result.threat_level, ThreatLevel::Clean);
+            assert_eq!(
+                result.findings,
+                [Finding::MachOString {
+                    text: text.to_string(),
+                    category: *category,
+                }]
+            );
+        }
+    }
+
+    /// D3: legitimate host profiles score exactly 0. `hdiutil` has four listed imports,
+    /// so a leak of the 3-API bonus would make it 15.
+    #[test]
+    fn macho_host_profiles_score_nothing() {
+        let profiles: [(&str, &str, &[&str], &[&str]); 6] = [
+            ("ssh", "execute", &["_dlopen", "_popen", "_system"], &[]),
+            (
+                "hdiutil",
+                "execute",
+                &["_IOServiceGetMatchingService", "_dlopen", "_popen", "_system"],
+                &[],
+            ),
+            (
+                "mDNSResponder",
+                "execute",
+                &["_IOServiceGetMatchingServices", "_SecKeychainCopyDefault", "_dlopen"],
+                &[],
+            ),
+            (
+                "kextcache",
+                "execute",
+                &["_IOServiceGetMatchingService", "_OBJC_CLASS_$_NSTask", "_dlopen"],
+                &[],
+            ),
+            (
+                "asan runtime",
+                "dylib",
+                &["_dlopen", "_popen"],
+                &["DYLD_INSERT_LIBRARIES"],
+            ),
+            (
+                "screen sharing",
+                "dylib",
+                &["_IOServiceGetMatchingService", "_dlopen", "_popen"],
+                &["screencapture", "AVCaptureSession", "CGWindowListCreateImage"],
+            ),
+        ];
+        for (name, file_type, imports, strings) in profiles {
+            let result = analyze_parsed(&plain_bytes(strings), &plain_image(file_type, imports));
+            assert_eq!(result.score, 0, "{name}: {:?}", result.findings);
+            assert_eq!(result.threat_level, ThreatLevel::Clean, "{name}");
+            assert_eq!(behaviour_of(&result), None, "{name}");
+            assert_eq!(
+                count_of(&result, |f| matches!(f, Finding::SuspiciousApi(_))),
+                0,
+                "{name}"
+            );
+            assert_eq!(result.findings.len(), imports.len() + strings.len(), "{name}");
+        }
+    }
+
+    /// D4: R1, an attack command alone is 40, and still 40 with `osascript`.
+    #[test]
+    fn macho_attack_command_alone_is_suspicious() {
+        for command in ["security find-generic-pass", "spctl --master-disable"] {
+            for strings in [vec![command], vec![command, "osascript"]] {
+                let result = plain_score(&[], &strings);
+                assert_eq!(result.score, 40, "{strings:?}: {:?}", result.findings);
+                assert_eq!(result.threat_level, ThreatLevel::Suspicious);
+                assert_eq!(behaviour_of(&result), Some((MachOShape::AttackCommand, 40)));
+            }
+        }
+    }
+
+    /// D5: R2, persistence with execution, surveillance or credential access.
+    #[test]
+    fn macho_persistence_with_action_is_suspicious() {
+        let r2 = Some(MachOShape::PersistenceWithAction);
+        assert_plain(&["_OBJC_CLASS_$_NSTask"], &["LaunchAgents"], 40, r2);
+        assert_plain(&["_system"], &["LaunchDaemons"], 40, r2);
+        assert_plain(&[], &["LaunchAgents", "screencapture"], 40, r2);
+        assert_plain(&["_SecKeychainCopyDefault"], &["LaunchAgents"], 40, r2);
+        assert_plain(&[], &["LaunchAgents"], 0, None);
+        assert_plain(&["_ptrace"], &["LaunchAgents"], 0, None);
+    }
+
+    /// D6: R3, injection with persistence. `DYLD_INSERT_LIBRARIES` with `dlopen` is 0
+    /// (D-4a), and `dlopen` is neither execution nor injection.
+    #[test]
+    fn macho_injection_with_persistence_is_suspicious() {
+        let r3 = Some(MachOShape::InjectionWithPersistence);
+        assert_plain(&[], &["DYLD_INSERT_LIBRARIES", "LaunchAgents"], 40, r3);
+        assert_plain(&["_dlopen"], &["DYLD_INSERT_LIBRARIES", "LaunchAgents"], 40, r3);
+        assert_plain(&["_dlopen"], &["DYLD_INSERT_LIBRARIES"], 0, None);
+        assert_plain(&["_dlopen"], &["LaunchAgents"], 0, None);
+        assert_plain(&["_dlopen"], &["com.apple.quarantine"], 0, None);
+    }
+
+    /// D7: R4, quarantine removal with execution.
+    #[test]
+    fn macho_quarantine_removal_with_execution_is_suspicious() {
+        let r4 = Some(MachOShape::QuarantineRemovalWithExecution);
+        assert_plain(&["_OBJC_CLASS_$_NSTask"], &["com.apple.quarantine"], 40, r4);
+        assert_plain(&["_popen"], &["xattr -d"], 40, r4);
+        assert_plain(&[], &["com.apple.quarantine"], 0, None);
+    }
+
+    /// D8: R5, anti-debugging or injection with obfuscation. High file entropy counts as
+    /// obfuscation but leaves no `HighEntropy` finding without structure; a packed
+    /// section counts as obfuscation, and R5 beats R6.
+    #[test]
+    fn macho_evasion_with_obfuscation() {
+        let below_packed_grade = || {
+            vec![
+                sec("__TEXT,__text", 64 * 1024, 7.1),
+                sec("__TEXT,__const", 16 * 1024, 7.45),
+            ]
+        };
+        let r5 = Some((MachOShape::EvasionWithObfuscation, 30));
+
+        let fairplay = thin_info(
+            "execute",
+            below_packed_grade(),
+            LINKED,
+            &["_ptrace", "_IOServiceGetMatchingService", "_dlopen"],
+        );
+        let result = analyze_parsed(&noisy_bytes(&[]), &fairplay);
+        assert_eq!(result.score, 30, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Suspicious);
+        assert!(!has_high_entropy(&result), "{:?}", result.findings);
+        assert!(!has_packed(&result), "{:?}", result.findings);
+        assert_eq!(behaviour_of(&result), r5);
+
+        let injector = thin_info("execute", below_packed_grade(), LINKED, &["_dlopen"]);
+        let result = analyze_parsed(&noisy_bytes(&["DYLD_INSERT_LIBRARIES"]), &injector);
+        assert_eq!(result.score, 30, "{:?}", result.findings);
+        assert_eq!(behaviour_of(&result), r5);
+
+        assert_plain(&["_ptrace"], &[], 0, None);
+
+        let result = analyze_parsed(&plain_bytes(&[]), &packed_image("execute", &["_ptrace"]));
+        assert!(!has_high_entropy(&result), "{:?}", result.findings);
+        assert_eq!(result.score, 55, "{:?}", result.findings);
+        assert_eq!(behaviour_of(&result), r5);
+    }
+
+    /// D9: R6 and W-3. `dlopen` counts under packer structure only in an executable.
+    #[test]
+    fn macho_capability_under_packer_structure() {
+        /// File type, import, high entropy, expected score, expected behaviour.
+        type Case = (&'static str, &'static str, bool, u32, Option<(MachOShape, u32)>);
+        let r6 = Some((MachOShape::CapabilityUnderPackerStructure, 20));
+        let cases: [Case; 5] = [
+            ("dylib", "_OBJC_CLASS_$_NSTask", false, 45, r6),
+            ("dylib", "_dlopen", false, 25, None),
+            // The Widevine CDM profile.
+            ("dylib", "_dlopen", true, 55, None),
+            ("execute", "_dlopen", true, 75, r6),
+            // The `mds` profile.
+            ("execute", "_IOServiceGetMatchingService", false, 45, r6),
+        ];
+        for (file_type, import, high_entropy, score, behaviour) in cases {
+            let data = if high_entropy {
+                noisy_bytes(&[])
+            } else {
+                plain_bytes(&[])
+            };
+            let result = analyze_parsed(&data, &packed_image(file_type, &[import]));
+            assert_eq!(result.score, score, "{file_type} {import}: {:?}", result.findings);
+            assert_eq!(behaviour_of(&result), behaviour, "{file_type} {import}");
+            assert_eq!(has_high_entropy(&result), high_entropy, "{:?}", result.findings);
+        }
+
+        // S1d at byte level: the H8 image with `DYLD_INSERT_LIBRARIES` and `dlopen`.
+        let data = ms8_image(true, |img, payload| {
+            let mut img = img.seg("__DATA", 3, vec![("__data", payload)]);
+            img.overlay = b"DYLD_INSERT_LIBRARIES\0".to_vec();
+            img
+        });
+        let result = analyze_bytes(&data);
+        assert_eq!(packed_name(&result), Some("__DATA,__data"), "{:?}", result.findings);
+        assert!(has_high_entropy(&result), "{:?}", result.findings);
+        assert_eq!(result.score, 85, "{:?}", result.findings);
+        assert_eq!(behaviour_of(&result), Some((MachOShape::EvasionWithObfuscation, 30)));
+    }
+
+    /// D10: rows do not add. The scenario 23 indicators match R1, R2 and R3 and score
+    /// exactly 40, named by the lowest row.
+    #[test]
+    fn macho_behaviour_rows_do_not_add() {
+        let result = plain_score(
+            &["_dlopen", "_system", "_ptrace"],
+            &[
+                "DYLD_INSERT_LIBRARIES",
+                "LaunchAgents",
+                "security find-generic-pass",
+                "spctl --master-disable",
+                "osascript",
+            ],
+        );
+        assert_eq!(result.score, 40, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Suspicious);
+        assert_eq!(count_of(&result, |f| matches!(f, Finding::MachOBehaviour { .. })), 1);
+        assert_eq!(behaviour_of(&result), Some((MachOShape::AttackCommand, 40)));
+    }
+
+    /// D11: the cap of 59 applies without packer structure only.
+    #[test]
+    fn macho_uncorroborated_score_is_capped() {
+        let sections = || vec![sec("__TEXT,__text", 64 * 1024, 6.0)];
+        let data = plain_bytes(&["LaunchAgents"]);
+
+        let mut info = thin_value("execute", sections(), LINKED, &["_OBJC_CLASS_$_NSTask"]);
+        info.truncated = true;
+        let result = analyze_parsed(&data, &ParsedFile::MachO(info));
+        assert_eq!(result.score, 59, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Suspicious);
+        assert_eq!(behaviour_of(&result), Some((MachOShape::PersistenceWithAction, 40)));
+
+        let wx = Facts { wx: true, ..LINKED };
+        let mut info = thin_value("execute", sections(), wx, &["_OBJC_CLASS_$_NSTask"]);
+        info.truncated = true;
+        let result = analyze_parsed(&data, &ParsedFile::MachO(info));
+        assert_eq!(result.score, 90, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Malicious);
+
+        let dropper = thin_info("execute", sections(), wx, &["_OBJC_CLASS_$_NSTask"]);
+        let result = analyze_parsed(&plain_bytes(&["com.apple.quarantine", "xattr -d"]), &dropper);
+        assert_eq!(result.score, 60, "{:?}", result.findings);
+        assert_eq!(result.threat_level, ThreatLevel::Malicious);
+    }
+
+    /// D12: W-4. Without packer structure high file entropy leaves no `HighEntropy`;
+    /// with a dominant packed section it stays.
+    #[test]
+    fn macho_high_entropy_needs_packer_structure() {
+        let result = analyze_parsed(&noisy_bytes(&["LaunchAgents"]), &plain_image("execute", &[]));
+        assert_eq!(
+            result.findings,
+            [Finding::MachOString {
+                text: "LaunchAgents".to_string(),
+                category: MachOCategory::Persistence,
+            }]
+        );
+        assert_eq!(result.score, 0);
+
+        let result = analyze_parsed(&noisy_bytes(&[]), &packed_image("dylib", &[]));
+        assert!(has_high_entropy(&result), "{:?}", result.findings);
+        assert_eq!(result.score, 55, "{:?}", result.findings);
+    }
+
+    /// D13: `executable` is any slice of type `execute`, or the file type when there are
+    /// no slices.
+    #[test]
+    fn macho_executable_reads_every_slice() {
+        let two_slices = |second: &str| {
+            let sections = vec![
+                sec("__TEXT,__text", 4096, 6.0),
+                sec("__DATA,__data", 16 * 1024, 7.9),
+                sec("__TEXT,__text", 64 * 1024, 6.0),
+            ];
+            ParsedFile::MachO(MachOInfo {
+                is_64bit: true,
+                cpu_type: "arm64".to_string(),
+                file_type: "dylib".to_string(),
+                sections,
+                imports: vec!["_dlopen".to_string()],
+                truncated: false,
+                entropy_skipped: vec![],
+                slices: vec![slice_of("dylib", 0, 2, LINKED), slice_of(second, 2, 1, LINKED)],
+                unmapped: vec![],
+            })
+        };
+        let sliceless = |file_type: &str| {
+            ParsedFile::MachO(MachOInfo {
+                is_64bit: true,
+                cpu_type: "arm64".to_string(),
+                file_type: file_type.to_string(),
+                sections: vec![sec("__TEXT,__text", 4096, 6.0), sec("__DATA,__data", 16 * 1024, 7.9)],
+                imports: vec!["_dlopen".to_string()],
+                truncated: false,
+                entropy_skipped: vec![],
+                slices: vec![],
+                unmapped: vec![],
+            })
+        };
+        let r6 = Some((MachOShape::CapabilityUnderPackerStructure, 20));
+        for (parsed, score, behaviour) in [
+            (two_slices("execute"), 45, r6),
+            (two_slices("dylib"), 25, None),
+            (sliceless("execute"), 45, r6),
+            (sliceless("dylib"), 25, None),
+        ] {
+            let result = analyze_parsed(&plain_bytes(&[]), &parsed);
+            assert_eq!(packed_count(&result), 1, "{:?}", result.findings);
+            assert_eq!(result.score, score, "{:?}", result.findings);
+            assert_eq!(behaviour_of(&result), behaviour);
+        }
+    }
+
+    /// D14: the display texts of the new findings, every shape and every category.
+    #[test]
+    fn macho_finding_display_texts() {
+        let import = Finding::MachOImport {
+            symbol: "_OBJC_CLASS_$_NSTask".to_string(),
+            category: MachOCategory::ProcessExecution,
+        };
+        assert_eq!(
+            import.to_string(),
+            "Mach-O import (process execution): _OBJC_CLASS_$_NSTask"
+        );
+        let string = Finding::MachOString {
+            text: "LaunchDaemons".to_string(),
+            category: MachOCategory::Persistence,
+        };
+        assert_eq!(string.to_string(), "Mach-O string (persistence): LaunchDaemons");
+        let behaviour = Finding::MachOBehaviour {
+            shape: MachOShape::PersistenceWithAction,
+            points: 40,
+        };
+        assert_eq!(
+            behaviour.to_string(),
+            "Mach-O behaviour: persistence with execution, surveillance or credential access"
+        );
+
+        let shapes = [
+            (MachOShape::AttackCommand, "attack command"),
+            (
+                MachOShape::PersistenceWithAction,
+                "persistence with execution, surveillance or credential access",
+            ),
+            (MachOShape::InjectionWithPersistence, "dylib injection with persistence"),
+            (
+                MachOShape::QuarantineRemovalWithExecution,
+                "quarantine removal with process execution",
+            ),
+            (
+                MachOShape::EvasionWithObfuscation,
+                "anti-debugging or injection with obfuscation",
+            ),
+            (
+                MachOShape::CapabilityUnderPackerStructure,
+                "capability under packer structure",
+            ),
+        ];
+        for (shape, text) in shapes {
+            assert_eq!(shape.to_string(), text);
+        }
+
+        let categories = [
+            (MachOCategory::CodeLoading, "code loading"),
+            (MachOCategory::ProcessExecution, "process execution"),
+            (MachOCategory::Injection, "dylib injection"),
+            (MachOCategory::Persistence, "persistence"),
+            (MachOCategory::AntiDebug, "anti-debugging"),
+            (MachOCategory::Fingerprinting, "hardware fingerprinting"),
+            (MachOCategory::CredentialAccess, "credential access"),
+            (MachOCategory::QuarantineRemoval, "quarantine removal"),
+            (MachOCategory::Surveillance, "surveillance"),
+            (MachOCategory::AttackCommand, "attack command"),
+            (MachOCategory::Unclassified, "unclassified"),
+        ];
+        for (category, text) in categories {
+            assert_eq!(category.to_string(), text);
+        }
+    }
+
+    /// D15: the new variants survive a serde round trip, and a result serialised
+    /// without them still deserialises.
+    #[test]
+    fn macho_findings_serde_round_trip() {
+        let result = HeuristicResult {
+            score: 40,
+            threat_level: ThreatLevel::Suspicious,
+            findings: vec![
+                Finding::MachOImport {
+                    symbol: "_OBJC_CLASS_$_NSTask".to_string(),
+                    category: MachOCategory::ProcessExecution,
+                },
+                Finding::MachOString {
+                    text: "com.apple.quarantine".to_string(),
+                    category: MachOCategory::QuarantineRemoval,
+                },
+                Finding::MachOBehaviour {
+                    shape: MachOShape::QuarantineRemovalWithExecution,
+                    points: 40,
+                },
+            ],
+        };
+        let json = serde_json::to_string(&result).expect("serialise");
+        let back: HeuristicResult = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(back.score, result.score);
+        assert_eq!(back.threat_level, result.threat_level);
+        assert_eq!(back.findings, result.findings);
+
+        let old = r#"{"score":85,"threat_level":"Malicious","findings":[{"HighEntropy":7.5},
+            {"SuspiciousApi":"_ptrace"},{"PackedSection":{"name":"__DATA,__data","entropy":7.9}},
+            "NoImports",{"StructureTruncated":"Mach-O"}]}"#;
+        let old: HeuristicResult = serde_json::from_str(old).expect("result without the new variants");
+        assert_eq!(old.score, 85);
+        assert_eq!(old.findings.len(), 5);
+        assert_eq!(old.findings[1], Finding::SuspiciousApi("_ptrace".to_string()));
     }
 }

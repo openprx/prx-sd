@@ -228,9 +228,9 @@ fn high_import_count_detection() {
 // Scenario 29: SelfModifying weight is exactly 15
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Verifies that `Finding::SelfModifying` contributes exactly 15 points
-/// to the aggregate score. Uses `aggregate_score` directly with a single
-/// finding to isolate the weight.
+/// Verifies that `Finding::SelfModifying` contributes exactly 15 points to the aggregate score.
+///
+/// Uses `aggregate_score` directly with a single finding to isolate the weight.
 ///
 /// Coverage gap 8: SelfModifying weight verification.
 #[test]

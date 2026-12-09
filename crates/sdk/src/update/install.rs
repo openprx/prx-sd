@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
+use prx_sd_core::{DataDirTrust, SignatureDbOpen};
 use prx_sd_safefs::error::SymlinkReason;
 use prx_sd_safefs::fsat::{self, Dir, EntryKind, OpenError, OpenFileError, WalkError};
 use prx_sd_signatures::SignatureDatabase;
@@ -265,6 +266,47 @@ fn fact_cause(euid: u32, fact: Fact) -> Option<(DataDirCause, u32)> {
 }
 
 /// The refusal for an entry that fails the root rule.
+/// The refusal of a signature database the gate of P008 design 16.4 did not
+/// open, for a non-root caller and the data directory `data` (contract
+/// A33): [`Refusal::DataDirNotTrusted`] with the data directory when it is
+/// not trusted (`detail` `None`); otherwise
+/// [`Refusal::SignatureDbUntrusted`] with the entry that failed as the path
+/// (the data directory itself for a changed data directory) and its owner
+/// as the gate read it.
+fn gate_refusal(detail: Option<prx_sd_core::SignatureDbDetail>, owner: Option<u32>, data: &Path) -> SdkError {
+    use crate::error::SignatureDbCause as C;
+    use prx_sd_core::SignatureDbProblem as P;
+    let Some((entry, problem)) = detail else {
+        return SdkError::Refused {
+            reason: Refusal::DataDirNotTrusted,
+            path: Some(SdkPath::from(data)),
+            detail: None,
+        };
+    };
+    let signatures = data.join("signatures");
+    let path = match (problem, entry) {
+        (P::DataDirChanged, _) => data.to_path_buf(),
+        (_, "") => signatures,
+        (_, entry) => signatures.join(entry),
+    };
+    let (cause, owner) = match problem {
+        P::Symlink | P::ReparsePoint => (C::Symlink, owner),
+        P::NotADirectory => (C::NotADirectory, owner),
+        P::ForeignOwner { owner } => (C::ForeignOwner, Some(owner)),
+        P::WritableByOthers => (C::WritableByOthers, owner),
+        P::UntrustedMount => (C::UntrustedMount, owner),
+        P::HardLinked => (C::HardLinked, owner),
+        P::DataDirChanged => (C::DataDirChanged, owner),
+        // `NotARegularFile`, and any problem added later.
+        _ => (C::NotARegularFile, owner),
+    };
+    SdkError::Refused {
+        reason: Refusal::SignatureDbUntrusted { cause, owner },
+        path: Some(SdkPath::from(path.as_path())),
+        detail: None,
+    }
+}
+
 fn untrusted(cause: DataDirCause, owner: u32, path: &Path) -> SdkError {
     SdkError::Refused {
         reason: Refusal::UntrustedDataDir { cause, owner },
@@ -274,7 +316,9 @@ fn untrusted(cause: DataDirCause, owner: u32, path: &Path) -> SdkError {
 }
 
 /// Visit the entries the root rule judges, in its order, with their
-/// physical paths: the walked chain from `/` (facts from `fstat` of each
+/// physical paths.
+///
+/// The walked chain from `/` (facts from `fstat` of each
 /// descriptor the walk opened); when the data directory exists,
 /// `signatures/`, `yara/` and `ioc/` opened without following a link through
 /// the walk's descriptor; then `data.mdb` and `lock.mdb` in `signatures/`.
@@ -604,12 +648,12 @@ fn lock_open_error(e: OpenFileError, lock_path: &Path) -> SdkError {
     }
 }
 
-/// Before LMDB opens `signatures/` by path (`path`, the physical path of the
-/// data directory staging holds, joined with `signatures`), for every user:
-/// the directory the path resolves to now (a fresh descriptor walk) must be
-/// `held`, the one held through the data directory's descriptor (same
-/// device and inode), else `Refused { TargetChanged }`; and `data.mdb` and
-/// `lock.mdb` in it must be missing or regular files (`Refused { Symlink }`,
+/// Check `signatures/` before LMDB opens it by path, for every user.
+///
+/// `path` is the physical path of the data directory staging holds, joined with `signatures`. The
+/// directory the path resolves to now (a fresh descriptor walk) must be `held`, the one held
+/// through the data directory's descriptor (same device and inode), else `Refused { TargetChanged
+/// }`; and `data.mdb` and `lock.mdb` in it must be missing or regular files (`Refused { Symlink }`,
 /// `Refused { NotARegularFile }`).
 ///
 /// When `euid` is 0, the root rule is applied once more on fresh facts
@@ -810,41 +854,25 @@ fn swap(data: &Dir, live: &str, new: &OsStr, old: &OsStr) -> Result<(), SdkError
     Ok(())
 }
 
-/// Parse one hash list and import it; mirrors `import_hash_directory` of
-/// `sd update` (`<hex> <name>`, `<hex>,<name>`, `<hex>\t<name>` or a bare
-/// hash; `#` comments).
+/// Parse one hash list and import it with the routing of `sd import` and
+/// `sd update` (`prx_sd_signatures::parse_hash_list`: `<hex> <name>`,
+/// `<hex>,<name>`, `<hex>\t<name>` or a bare hash; `#` comments; 32 hex
+/// digits MD5, 40 SHA-1, 64 SHA-256, any other line rejected and counted).
 fn import_hash_text(text: &str, db: &SignatureDatabase) -> Result<u64, SdkError> {
-    let mut entries: Vec<(Vec<u8>, String)> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (hex_hash, name) = line
-            .split_once([' ', '\t', ','])
-            .map_or((line, "malware"), |(h, n)| (h.trim(), n.trim()));
-        let name = if name.is_empty() { "malware" } else { name };
-        if let Some(bytes) = decode_hex(hex_hash) {
-            entries.push((bytes, name.to_string()));
-        }
+    let parsed = prx_sd_signatures::parse_hash_list(text);
+    if parsed.rejected > 0 {
+        tracing::warn!(
+            rejected = parsed.rejected,
+            "hash lines rejected: not 32, 40 or 64 hex digits"
+        );
     }
-    if entries.is_empty() {
+    if parsed.entries.is_empty() {
         return Ok(0);
     }
-    let imported = db
-        .import_hashes(&entries)
+    let counts = db
+        .import_entries(&parsed.entries)
         .map_err(|e| SdkError::engine("failed to import signature hashes", &e, Operation::WriteDataDir, None))?;
-    Ok(u64::try_from(imported).unwrap_or(u64::MAX))
-}
-
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if s.is_empty() || !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| s.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
-        .collect()
+    Ok(u64::try_from(counts.total()).unwrap_or(u64::MAX))
 }
 
 /// Import every `.txt` and `.csv` file below the staged `hashes` tree.
@@ -908,9 +936,36 @@ impl Staging {
         self.physical.join("signatures")
     }
 
-    /// Open the data directory, remove leftover staging directories, and
-    /// create this update's; returns the staging set and the (empty) file
-    /// the archive is downloaded into.
+    /// Open the signature database at `path` (A28's checks passed): as root
+    /// directly, otherwise through the gate of P008 design 16.4 (contract
+    /// A33) on the trust decision of the held data directory, which refuses
+    /// a database that fails its entry check.
+    fn open_database(&self, path: &Path) -> Result<SignatureDatabase, SdkError> {
+        let open_error = |e: &anyhow::Error| {
+            SdkError::engine(
+                "failed to open the signature database",
+                e,
+                Operation::WriteDataDir,
+                Some(path),
+            )
+        };
+        if self.guard_euid == 0 {
+            // Root: A28's checks (`verify_database_dir`) are the gate here,
+            // as P008 design 16.4 allows.
+            #[allow(clippy::disallowed_methods)]
+            let db = SignatureDatabase::open(path).map_err(|e| open_error(&e));
+            return db;
+        }
+        let trust = DataDirTrust::assess(&self.physical);
+        match prx_sd_core::open_signature_db(&trust).map_err(|e| open_error(&e))? {
+            SignatureDbOpen::Opened(db) => Ok(db),
+            SignatureDbOpen::NotUsed { detail, owner, .. } => Err(gate_refusal(detail, owner, &self.physical)),
+        }
+    }
+
+    /// Open the data directory, remove leftover staging directories, and create this update's.
+    ///
+    /// Returns the staging set and the (empty) file the archive is downloaded into.
     ///
     /// Refuses as root unless the data directory passes the root rule
     /// ([`rule_facts`], [`dir_cause`], [`db_file_cause`]) on the descriptors
@@ -1051,14 +1106,7 @@ impl Staging {
         let hashes_imported = if extracted.has_hashes {
             let path = self.database_path();
             verify_database_dir(&signatures, &path, self.guard_euid)?;
-            let db = SignatureDatabase::open(&path).map_err(|e| {
-                SdkError::engine(
-                    "failed to open the signature database",
-                    &e,
-                    Operation::WriteDataDir,
-                    Some(&path),
-                )
-            })?;
+            let db = self.open_database(&path)?;
             import_hash_tree(&self.hashes, &db, 0)?
         } else {
             0
@@ -1082,6 +1130,63 @@ impl Staging {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Contract A33: the refusals of the gate for a non-root install name
+    /// the entry and the owner the gate read, never the caller's uid, and
+    /// do not use root's A28 refusal.
+    #[test]
+    fn gate_refusal_names_the_entry_and_its_problem() {
+        use crate::error::SignatureDbCause as C;
+        use prx_sd_core::SignatureDbProblem as P;
+        let data = Path::new("/home/u/.prx-sd");
+        let reason_path = |e: SdkError| match e {
+            SdkError::Refused { reason, path, .. } => (reason, path.map(|p| p.as_path().to_path_buf())),
+            other => panic!("unexpected {other:?}"),
+        };
+        let untrusted = |cause, owner| Refusal::SignatureDbUntrusted { cause, owner };
+        assert_eq!(
+            reason_path(gate_refusal(None, None, data)),
+            (Refusal::DataDirNotTrusted, Some(data.to_path_buf()))
+        );
+        assert_eq!(
+            reason_path(gate_refusal(Some(("", P::Symlink)), Some(501), data)),
+            (untrusted(C::Symlink, Some(501)), Some(data.join("signatures")))
+        );
+        // A plain file where `signatures/` belongs.
+        assert_eq!(
+            reason_path(gate_refusal(Some(("", P::NotADirectory)), Some(501), data)),
+            (untrusted(C::NotADirectory, Some(501)), Some(data.join("signatures")))
+        );
+        assert_eq!(
+            reason_path(gate_refusal(Some(("lock.mdb", P::NotARegularFile)), Some(501), data)),
+            (
+                untrusted(C::NotARegularFile, Some(501)),
+                Some(data.join("signatures/lock.mdb"))
+            )
+        );
+        assert_eq!(
+            reason_path(gate_refusal(
+                Some(("data.mdb", P::ForeignOwner { owner: 7 })),
+                Some(7),
+                data
+            )),
+            (
+                untrusted(C::ForeignOwner, Some(7)),
+                Some(data.join("signatures/data.mdb"))
+            )
+        );
+        // A root-owned `signatures/` writable by others is reported as root's.
+        assert_eq!(
+            reason_path(gate_refusal(Some(("", P::WritableByOthers)), Some(0), data)),
+            (untrusted(C::WritableByOthers, Some(0)), Some(data.join("signatures")))
+        );
+        assert_eq!(
+            reason_path(gate_refusal(Some(("", P::DataDirChanged)), None, data)),
+            (untrusted(C::DataDirChanged, None), Some(data.to_path_buf()))
+        );
+        let text = gate_refusal(Some(("", P::WritableByOthers)), Some(0), data).to_string();
+        assert!(!text.contains("running as root"), "{text}");
+    }
 
     /// The second root check, on the descriptor `Staging::create` holds:
     /// refused before the lock file, leftovers or staging are touched.
@@ -1496,10 +1601,24 @@ mod tests {
     }
 
     #[test]
-    fn hash_lines_parse_like_sd_update() {
-        assert_eq!(decode_hex("00ff"), Some(vec![0, 255]));
-        assert_eq!(decode_hex("0"), None);
-        assert_eq!(decode_hex("zz"), None);
-        assert_eq!(decode_hex(""), None);
+    fn hash_lines_route_like_sd_import() {
+        let dir = tempfile::tempdir().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture: a scratch database in a private temporary directory"
+        )]
+        let db = SignatureDatabase::open(dir.path()).unwrap();
+        let data = b"synthetic set import sample";
+        let text = format!(
+            "# set\n{} Set.Md5\n{}\tSet.Sha1\n{},Set.Sha256\n{} Set.Odd\nzz Set.NotHex\n",
+            prx_sd_signatures::hash::md5_hex(data),
+            prx_sd_signatures::hash::sha1_hex(data),
+            prx_sd_signatures::hash::sha256_hex(data),
+            "a".repeat(48),
+        );
+        assert_eq!(import_hash_text(&text, &db).unwrap(), 3);
+        let stats = db.get_stats().unwrap();
+        assert_eq!((stats.hash_count, stats.sha1_count, stats.md5_count), (1, 1, 1));
+        assert_eq!(db.hash_lookup(data).unwrap().as_deref(), Some("Set.Sha256"));
     }
 }

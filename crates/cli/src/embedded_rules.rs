@@ -6,16 +6,30 @@
 //! blocklist, imported into an empty signature database on first run.
 
 use anyhow::{Context, Result};
+use prx_sd_core::{DataDirTrust, SignatureDbOpen};
 
-/// Embedded SHA-256 hash blocklist (compiled into binary).
-/// Format: `hex_hash` `malware_name` per line.
-pub const EMBEDDED_HASHES: &str = include_str!("../../../signatures-db/hashes/sha256_blocklist.txt");
-
-/// Import embedded hashes into the signature database at `signatures_dir`.
-/// Skips if the database already has entries (avoids re-importing on every run).
-pub fn import_embedded_hashes(signatures_dir: &std::path::Path) -> Result<usize> {
-    let db = prx_sd_signatures::SignatureDatabase::open(signatures_dir)
-        .context("failed to open signature database for embedded hash import")?;
+/// Import the embedded hashes ([`prx_sd_signatures::embedded_sha256_entries`])
+/// into the signature database of the data directory `trust` judged,
+/// opened through the gate of design 16.4. Skips if the database already
+/// has entries (avoids re-importing on every run). An error when the gate
+/// does not open it.
+pub fn import_embedded_hashes(trust: &DataDirTrust) -> Result<usize> {
+    let db = match prx_sd_core::open_signature_db(trust)
+        .context("failed to open signature database for embedded hash import")?
+    {
+        SignatureDbOpen::Opened(db) => db,
+        SignatureDbOpen::NotUsed {
+            detail: Some(detail), ..
+        } => {
+            anyhow::bail!(
+                "signature database not opened: {}",
+                prx_sd_core::describe_detail(detail)
+            )
+        }
+        SignatureDbOpen::NotUsed { detail: None, .. } => {
+            anyhow::bail!("signature database not opened: data directory not trusted")
+        }
+    };
 
     // Skip if database already has hashes (user already ran import or update).
     let stats = db.get_stats().context("failed to read database stats")?;
@@ -23,41 +37,13 @@ pub fn import_embedded_hashes(signatures_dir: &std::path::Path) -> Result<usize>
         return Ok(0);
     }
 
-    let mut entries: Vec<(Vec<u8>, String)> = Vec::new();
-    for line in EMBEDDED_HASHES.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((hex_str, name_str)) = line.split_once(' ') else {
-            continue;
-        };
-        let hex = hex_str.trim();
-        let name = name_str.trim().to_string();
-        if let Ok(bytes) = decode_hex(hex) {
-            entries.push((bytes, name));
-        }
-    }
-
+    let entries = prx_sd_signatures::embedded_sha256_entries();
     if entries.is_empty() {
         return Ok(0);
     }
 
     let count = db.import_hashes(&entries).context("failed to import embedded hashes")?;
     Ok(count)
-}
-
-fn decode_hex(s: &str) -> Result<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        anyhow::bail!("odd length");
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| {
-            let pair = s.get(i..i + 2).ok_or_else(|| anyhow::anyhow!("index out of bounds"))?;
-            u8::from_str_radix(pair, 16).map_err(|e| anyhow::anyhow!("{e}"))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -68,15 +54,42 @@ mod tests {
     #[test]
     fn embedded_hashes_import_once() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let imported = import_embedded_hashes(tmp.path()).expect("import");
+        let trust = DataDirTrust::assess(tmp.path());
+        if !trust.is_trusted() {
+            return;
+        }
+        let imported = import_embedded_hashes(&trust).expect("import");
+        // Design 16.8 f3-7: every line of the moved list, as before the move.
         assert!(imported > 0);
-        assert_eq!(import_embedded_hashes(tmp.path()).expect("import again"), 0);
+        assert_eq!(imported, prx_sd_signatures::embedded_sha256_entries().len());
+        assert_eq!(import_embedded_hashes(&trust).expect("import again"), 0);
     }
 
+    /// Design 16.4: the first-run import goes through the gate, so an
+    /// untrusted data directory or a failed entry check opens nothing.
+    #[cfg(unix)]
     #[test]
-    fn decode_hex_rejects_odd_and_non_hex() {
-        assert_eq!(decode_hex("4d5a").expect("hex"), vec![0x4d, 0x5a]);
-        assert!(decode_hex("4d5").is_err());
-        assert!(decode_hex("zz").is_err());
+    fn embedded_hashes_import_goes_through_the_gate() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = import_embedded_hashes(&DataDirTrust::assess(tmp.path())).unwrap_err();
+        assert!(format!("{err:#}").contains("data directory not trusted"), "{err:#}");
+        assert!(!tmp.path().join("signatures").exists());
+
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let trust = DataDirTrust::assess(tmp.path());
+        if !trust.is_trusted() {
+            return;
+        }
+        let sig = tmp.path().join("signatures");
+        std::fs::create_dir(&sig).unwrap();
+        std::fs::set_permissions(&sig, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = import_embedded_hashes(&trust).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("signatures/ is writable by group or others"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read_dir(&sig).unwrap().count(), 0);
     }
 }

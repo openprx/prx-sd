@@ -44,8 +44,8 @@ expression: dump
    0-1:border 1-79:surface 79-80:border
 20 |└──────────────────────────────────────────────────────────────────────────────┘|
    0-80:border
-21 | 1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit         |
-   0-1:surface_raised 1-4:key_hint/raised 4-5:surface_raised 5-12:text_muted/raised 12-15:surface_raised 15-16:key_hint/raised 16-17:surface_raised 17-25:text_muted/raised 25-28:surface_raised 28-31:key_hint/raised 31-32:surface_raised 32-41:text_muted/raised 41-44:surface_raised 44-45:key_hint/raised 45-46:surface_raised 46-53:text_muted/raised 53-56:surface_raised 56-57:key_hint/raised 57-58:surface_raised 58-62:text_muted/raised 62-65:surface_raised 65-66:key_hint/raised 66-67:surface_raised 67-71:text_muted/raised 71-80:surface_raised
+21 | r Refresh   Esc Dismiss   ? Help   q Quit                                      |
+   0-1:surface_raised 1-2:key_hint/raised 2-3:surface_raised 3-10:text_muted/raised 10-13:surface_raised 13-16:key_hint/raised 16-17:surface_raised 17-24:text_muted/raised 24-27:surface_raised 27-28:key_hint/raised 28-29:surface_raised 29-33:text_muted/raised 33-36:surface_raised 36-37:key_hint/raised 37-38:surface_raised 38-42:text_muted/raised 42-80:surface_raised
 22 | Error: Permission denied: The data directory belongs to another user: run      |
    0-1:surface 1-7:error 7-8:surface 8-74:text 74-80:surface
 23 |        sd tui as its owner (uid 1000)                                          |

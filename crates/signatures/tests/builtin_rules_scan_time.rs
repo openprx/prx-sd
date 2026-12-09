@@ -284,7 +284,9 @@ fn worst_dense_cost(rules: &yara_x::Rules, literals: &[Vec<u8>], size: usize) ->
     worst
 }
 
-/// Release-build cost report, one regex at a time: for each regex in the
+/// Release-build cost report, one regex at a time.
+///
+/// For each regex in the
 /// built-in files, every dense buffer of its literals at 1 MiB, scanned
 /// with a rule that holds only that regex. Prints seconds per MiB for the
 /// worst buffer and fails above `PER_REGEX_BUDGET`. Then the ten most

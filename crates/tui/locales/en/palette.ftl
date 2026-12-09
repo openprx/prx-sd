@@ -72,6 +72,120 @@ palette-logs-follow-title = Follow new records
 # Footer key hint, Logs screen: follow new records. One word.
 palette-logs-follow-hint = Follow
 
+# Palette and Help, Scan screen: start the scan of the target.
+palette-scan-start-title = Start the scan
+
+# Footer key hint, Scan screen: start the scan. One word.
+palette-scan-start-hint = Scan
+
+# Palette and Help, Scan screen: stop the running scan.
+palette-scan-cancel-title = Cancel the running scan
+
+# Footer key hint, Scan screen: stop the scan. One word.
+palette-scan-cancel-hint = Cancel
+
+# Palette and Help, Scan screen: quarantine the selected finding.
+palette-scan-quarantine-title = Quarantine the selected finding
+
+# Footer key hint, Scan screen: quarantine the selected finding. One word.
+palette-scan-quarantine-hint = Quarantine
+
+# Palette and Help, Scan screen: type the path to scan.
+palette-scan-target-title = Edit the scan target
+
+# Footer key hint, Scan screen: type the path to scan. One word.
+palette-scan-target-hint = Target
+
+# Palette and Help, Scan screen: show or hide the details of the selected finding.
+palette-scan-details-title = Show the details of the selected finding
+
+# Footer key hint, Scan screen: details of the finding. One word.
+palette-scan-details-hint = Details
+
+# Palette and Help, Scan screen: switch between the findings and the files that could not be scanned.
+palette-scan-errors-title = Show the files that could not be scanned
+
+# Footer key hint, Scan screen: the error list. One word.
+palette-scan-errors-hint = Errors
+
+# Palette and Help, Scan screen: scan subdirectories or not.
+palette-scan-recursive-title = Scan subdirectories
+
+# Footer key hint, Scan screen: toggle recursion. One word.
+palette-scan-recursive-hint = Recursive
+
+# Palette and Help, Scan screen: list clean files or not.
+palette-scan-report-clean-title = List clean files
+
+# Footer key hint, Scan screen: toggle the list of clean files. At most 12 cells.
+palette-scan-report-clean-hint = Clean files
+
+# Palette and Help, Quarantine screen: restore the selected file.
+palette-quarantine-restore-title = Restore the selected file
+
+# Footer key hint, Quarantine screen: restore. One word.
+palette-quarantine-restore-hint = Restore
+
+# Palette and Help, Quarantine screen: delete the selected file for good.
+palette-quarantine-delete-title = Delete the selected file
+
+# Footer key hint, Quarantine screen: delete. One word.
+palette-quarantine-delete-hint = Delete
+
+# Palette and Help, Quarantine screen: delete every quarantined file.
+palette-quarantine-delete-all-title = Delete everything in the quarantine
+
+# Footer key hint, Quarantine screen: delete all. At most 12 cells.
+palette-quarantine-delete-all-hint = Delete all
+
+# Palette and Help, Quarantine screen: filter the table.
+palette-quarantine-filter-title = Filter the quarantine
+
+# Footer key hint, Quarantine screen: filter. One word.
+palette-quarantine-filter-hint = Filter
+
+# Palette and Help, Signatures screen: compare with the public repository.
+palette-signatures-check-title = Check for new signatures
+
+# Footer key hint, Signatures screen: check. One word.
+palette-signatures-check-hint = Check
+
+# Palette and Help, Signatures screen: download and install the signatures.
+palette-signatures-update-title = Update the signatures
+
+# Footer key hint, Signatures screen: update. One word.
+palette-signatures-update-hint = Update
+
+# Palette and Help, Signatures screen: stop the running check or download.
+palette-signatures-cancel-title = Cancel the running update
+
+# Footer key hint, Signatures screen: cancel. One word.
+palette-signatures-cancel-hint = Cancel
+
+# Palette and Help, Settings screen: edit the selected row.
+palette-settings-edit-title = Edit the selected setting
+
+# Footer key hint, Settings screen: edit the row. One word.
+palette-settings-edit-hint = Edit
+
+# Palette and Help, Settings screen: save the changes.
+palette-settings-save-title = Save the settings
+
+# Footer key hint, Settings screen: save. One word.
+palette-settings-save-hint = Save
+
+# Palette and Help, Settings screen: throw away the edits.
+palette-settings-discard-title = Discard the changes
+
+# Footer key hint, Settings screen: discard. One word.
+palette-settings-discard-hint = Discard
+
+# Palette and Help, Settings screen: remove the stored VirusTotal key.
+palette-settings-clear-key-title = Remove the stored VirusTotal key
+
+# Footer key hint, Settings screen: remove the key. At most 12 cells.
+palette-settings-clear-key-hint = Remove key
+
 ## Running jobs
 
 # Palette and Help: go to the running scan.
@@ -108,6 +222,56 @@ palette-reason-no-adblock-sync = no ad-block sync running
 
 # Reason: the session monitor is not running.
 palette-reason-no-session-monitor = session monitor not running
+
+# Reason: a scan is already running (or starting).
+palette-reason-scan-running = scan running
+
+# Reason: no finding is selected.
+palette-reason-no-finding = no finding selected
+
+# Reason: the finding is in the quarantine already.
+palette-reason-already-quarantined = already quarantined
+
+# Reason: a change to the quarantine is under way.
+palette-reason-busy = working
+
+# Reason: no entry is selected.
+palette-reason-no-entry = no entry selected
+
+# Reason: nothing is quarantined.
+palette-reason-quarantine-empty = quarantine empty
+
+# Reason: a signature update or its check is running.
+palette-reason-update-running = update running
+
+# Reason: the configuration names an update server, which only the CLI uses.
+palette-reason-legacy-server = update server set; use the CLI
+
+# Reason: the quarantine could not be read, so there is no entry to act on.
+palette-reason-quarantine-unreadable = quarantine not readable
+
+# Reason: no update can be cancelled now.
+palette-reason-no-update-to-cancel = nothing to cancel
+
+# Reason: an update is running but is in its install step, which cannot be
+# stopped.
+palette-reason-update-installing = the install step cannot be stopped; it finishes shortly
+
+# Reason: the settings are not loaded.
+palette-reason-settings-not-loaded = settings not loaded
+
+# Reason: nothing was edited.
+palette-reason-no-changes = no changes
+
+# Reason: the key row is not selected.
+palette-reason-select-key-row = select the API key row
+
+# Reason: no key is stored.
+palette-reason-no-key = no key stored
+
+# Reason: the data directory is not trusted by this process (another user's
+# directory), so the action is not taken.
+palette-reason-untrusted-data-dir = data directory not trusted
 
 ## Commands that only the CLI offers
 

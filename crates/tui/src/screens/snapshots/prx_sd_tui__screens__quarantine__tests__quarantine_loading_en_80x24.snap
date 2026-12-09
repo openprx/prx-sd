@@ -1,0 +1,27 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&loading, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan ▶3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    
+┌ Quarantine ──────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Reading the quarantine…                                                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   r d Restore, Delete (no entry selected)             
+ D Delete all (quarantine empty)   / Filter   ? Help   q Quit

@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/screens/settings.rs
+expression: "render_text(&failed, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs.  6 Network ▶7 Settings  8 Logs    
+┌ Settings ────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Error: Corrupt data                                                          │
+│        Configuration file: expected value at line 1 column 1                 │
+│        Fix or move /home/user/.prx-sd/config.json; the TUI does not          │
+│        overwrite it.                                                         │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   Enter s X Edit, Save, Remove key (settings not loaded)           
+ Esc Dismiss   ? Help   q Quit                                                  
+ Error: Corrupt data: Configuration file: expected value at line 1 column 1:    
+        Fix or move /home/u…/config.json; the TUI does not overwrite it.

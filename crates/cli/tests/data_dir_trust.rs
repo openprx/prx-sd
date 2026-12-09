@@ -1,12 +1,13 @@
-//! The data directory commands that are not scans (`import`,
-//! `import-clamav`, `quarantine`, `config`, `policy`) make one trust
-//! decision and use only the directory it judged (P008 batch 2b-F, audit
-//! R2-2): the commands that write refuse an untrusted data directory before
-//! anything is read or written, and the read-only ones say that it is not
+//! The data directory commands that are not scans make one trust decision.
+//!
+//! The commands (`import`, `import-clamav`, `quarantine`, `config`, `policy`) use only the
+//! directory it judged (P008 batch 2b-F, audit R2-2): the commands that write refuse an untrusted
+//! data directory before anything is read or written, and the read-only ones say that it is not
 //! trusted and change nothing in it.
 //!
 //! Inert data only, in temporary directories.
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
@@ -148,6 +149,7 @@ fn writing_commands_refuse_an_untrusted_data_dir_and_write_nothing() {
         (vec!["quarantine", "restore", short], "sd quarantine restore "),
         (vec!["quarantine", "delete", short], "sd quarantine delete "),
         (vec!["quarantine", "delete-all", "--yes"], "sd quarantine delete-all "),
+        (vec!["quarantine", "migrate"], "sd quarantine migrate "),
     ];
     for (args, command) in cases {
         let output = sd_in(dd, home.path()).args(&args).output().unwrap();

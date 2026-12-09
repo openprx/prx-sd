@@ -1,0 +1,18 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&app, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+  1 Status  2 Scan ▶3 Quar.  4 Prot.  5 Sigs.  6…  7…  8…   
+┌ Quarantine ──────────────────────────────────────────────┐
+│                                                          │
+│ 3┌ Restore into a directory owned by root? ───────────┐  │
+│ F│ The directory /var/www is owned by root.           │  │
+│  │ The file would be created there with this          │  │
+│  │ directory's owner.                                 │  │
+│ ▶│           ▶[ Cancel ]   [ Restore here ]           │e │
+│  │ y confirm · n or Esc cancel · Tab moves            │h │
+│  └────────────────────────────────────────────────────┘  │
+│                                                          │
+│                                                          │
+└──────────────────────────────────────────────────────────┘

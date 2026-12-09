@@ -2,7 +2,8 @@
 //! (`signatures-db/yara`), laid out the way `write_embedded_rules` and
 //! `sd update` lay them out (`test/`, `malware/`, `packer/`, `pua/`, all
 //! reported as source `builtin`).
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::fs;

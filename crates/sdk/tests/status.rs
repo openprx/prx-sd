@@ -6,7 +6,7 @@ use std::io::Write;
 use chrono::{Duration, NaiveTime, Utc};
 use prx_sd_remediation::audit::AuditLogger;
 use prx_sd_remediation::{RemediationAction, RemediationResult, ThreatAuditRecord};
-use prx_sd_sdk::{ActionTaken, AlertQuery, HealthWarning, ServiceState, Verdict};
+use prx_sd_sdk::{ActionTaken, AlertQuery, HashDbOffReason, HashDbState, HealthWarning, ServiceState, Verdict};
 
 mod common;
 
@@ -361,7 +361,14 @@ async fn engine_info_reports_rules_commit_and_database() {
     let info = sdk.engine_info().await.unwrap();
     assert_eq!(info.yara_rule_files, 2);
     assert_eq!(info.signatures_commit.as_deref(), Some("abc123"));
-    let db = info.signature_db.unwrap();
+    // An empty `signatures/` has no database, and the read-only status
+    // read does not create one (contract A6).
+    assert!(info.signature_db.is_none());
+    assert!(!sig.join("data.mdb").exists(), "engine_info created data.mdb");
+    // The engine build opens (and creates) it; the status read then uses
+    // the engine's handle.
+    sdk.warm_up().await.unwrap();
+    let db = sdk.engine_info().await.unwrap().signature_db.unwrap();
     assert_eq!((db.sha256_count, db.md5_count), (0, 0));
 
     let dash = sdk.dashboard().await.unwrap();
@@ -534,6 +541,100 @@ async fn health_warns_on_untrusted_data_dir() {
     assert!(!dd.join(SUMMARY_FILE).exists());
 }
 
+/// f3-10 (P008 design 16.8, contract A33): `engine_info` and `dashboard` on
+/// an untrusted data directory open no LMDB file (a `lock.mdb` hard-linked
+/// to a canary keeps the canary unchanged and no `data.mdb` appears),
+/// count no rule file, read the commit through the guarded read, and
+/// report `hash_db` as not used without an error.
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_untrusted_data_dir_opens_no_lmdb() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let (tmp, sdk) = common::sdk();
+    let dd = common::data_dir(&sdk);
+    let sig = dd.join("signatures");
+    fs::create_dir_all(&sig).unwrap();
+    fs::create_dir_all(dd.join("yara")).unwrap();
+    fs::write(dd.join("yara").join("planted.yar"), "rule P { condition: false }").unwrap();
+    fs::write(sig.join("commit_sha"), "abc123\n").unwrap();
+    let canary = tmp.path().join("canary");
+    fs::write(&canary, b"CANARY-PRXSD-F3\n").unwrap();
+    fs::hard_link(&canary, sig.join("lock.mdb")).unwrap();
+    let facts = || {
+        let meta = fs::metadata(&canary).unwrap();
+        (
+            fs::read(&canary).unwrap(),
+            meta.len(),
+            meta.modified().unwrap(),
+            meta.ino(),
+        )
+    };
+    let before = facts();
+    fs::set_permissions(&dd, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let info = sdk.engine_info().await.unwrap();
+    assert!(info.signature_db.is_none());
+    assert_eq!(info.yara_rule_files, 0, "rule files of an untrusted directory counted");
+    assert_eq!(info.signatures_commit.as_deref(), Some("abc123"));
+    assert_eq!(
+        info.hash_db,
+        HashDbState::NotUsed {
+            reason: HashDbOffReason::DataDirUntrusted
+        }
+    );
+    let dash = sdk.dashboard().await.unwrap();
+    assert!(
+        dash.health.contains(&HealthWarning::DataDirUntrusted),
+        "{:?}",
+        dash.health
+    );
+    assert!(
+        !dash.health.contains(&HealthWarning::SignatureDbUnreadable),
+        "{:?}",
+        dash.health
+    );
+    assert!(
+        !dash.health.contains(&HealthWarning::SignatureDbUntrusted),
+        "{:?}",
+        dash.health
+    );
+    assert_eq!(facts(), before, "the canary changed");
+    assert!(!sig.join("data.mdb").exists(), "data.mdb created");
+
+    // The commit is read without following a link, and only up to 256 bytes.
+    fs::remove_file(sig.join("commit_sha")).unwrap();
+    std::os::unix::fs::symlink(&canary, sig.join("commit_sha")).unwrap();
+    assert!(sdk.engine_info().await.unwrap().signatures_commit.is_none());
+    fs::remove_file(sig.join("commit_sha")).unwrap();
+    fs::write(sig.join("commit_sha"), "a".repeat(257)).unwrap();
+    assert!(sdk.engine_info().await.unwrap().signatures_commit.is_none());
+}
+
+/// Contract A33: a trusted data directory whose `signatures/` is writable by
+/// others is not opened; `engine_info` does not fail, and the dashboard
+/// raises `SignatureDbUntrusted` instead of `SignatureDbUnreadable`.
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_refuses_a_database_that_fails_the_entry_check() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, sdk) = common::sdk();
+    let sig = sdk.data_paths().signatures.as_path().to_path_buf();
+    fs::create_dir_all(&sig).unwrap();
+    assert_eq!(sdk.engine_info().await.unwrap().hash_db, HashDbState::Used);
+    fs::set_permissions(&sig, fs::Permissions::from_mode(0o777)).unwrap();
+    let info = sdk.engine_info().await.unwrap();
+    assert!(info.signature_db.is_none());
+    assert_eq!(
+        info.hash_db,
+        HashDbState::NotUsed {
+            reason: HashDbOffReason::DatabaseUntrusted
+        }
+    );
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(health.contains(&HealthWarning::SignatureDbUntrusted), "{health:?}");
+    assert!(!health.contains(&HealthWarning::SignatureDbUnreadable), "{health:?}");
+}
+
 #[tokio::test]
 async fn engine_info_never_writes_summary() {
     let (_tmp, sdk) = common::sdk();
@@ -549,4 +650,231 @@ async fn engine_info_never_writes_summary() {
     sdk.engine_info().await.unwrap();
     sdk.dashboard().await.unwrap();
     assert_eq!(fs::read(dd.join(SUMMARY_FILE)).unwrap(), before);
+}
+
+// ── Read-only status paths (P002 batch 1e-4) ────────────────────────────────
+
+/// Every entry below `root` with its size, modification time and mode
+/// (links not followed), sorted.
+#[cfg(unix)]
+#[allow(clippy::unwrap_used)]
+fn tree(root: &std::path::Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            out.push(format!(
+                "{} {} {} {} {:o}",
+                path.strip_prefix(root).unwrap().display(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.mode()
+            ));
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Contract A6: with an empty `signatures/` (and without one), neither
+/// `engine_info` nor the dashboard creates anything in the data directory:
+/// no `data.mdb`, no `lock.mdb`.
+#[cfg(unix)]
+#[tokio::test]
+async fn engine_info_creates_nothing_in_empty_signatures_dir() {
+    let (_tmp, sdk) = common::sdk();
+    let dd = common::data_dir(&sdk);
+    let before = tree(&dd);
+    sdk.engine_info().await.unwrap();
+    sdk.dashboard().await.unwrap();
+    assert_eq!(tree(&dd), before, "created something without signatures/");
+    let sig = sdk.data_paths().signatures.as_path().to_path_buf();
+    fs::create_dir(&sig).unwrap();
+    let before = tree(&dd);
+    let info = sdk.engine_info().await.unwrap();
+    assert!(info.signature_db.is_none());
+    assert_eq!(info.hash_db, HashDbState::Used);
+    sdk.dashboard().await.unwrap();
+    assert_eq!(tree(&dd), before, "created something in an empty signatures/");
+    // `data.mdb` without `lock.mdb`: LMDB is not reached (it would create
+    // the lock file).
+    fs::write(sig.join("data.mdb"), b"").unwrap();
+    let before = tree(&dd);
+    assert!(sdk.engine_info().await.unwrap().signature_db.is_none());
+    assert_eq!(tree(&dd), before, "lock.mdb created");
+}
+
+/// Contract A6: an existing database is read without writing it: the bytes
+/// and modification time of `data.mdb` stay, and no file appears.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // test fixture: builds the database directly
+async fn engine_info_leaves_database_files_unchanged() {
+    use prx_sd_signatures::SignatureDatabase;
+    let (_tmp, sdk) = common::sdk();
+    let sig = sdk.data_paths().signatures.as_path().to_path_buf();
+    {
+        let db = SignatureDatabase::open(&sig).unwrap();
+        db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(b"inert"), "Test.Inert".into())])
+            .unwrap();
+    }
+    let dd = common::data_dir(&sdk);
+    let data = fs::read(sig.join("data.mdb")).unwrap();
+    let before = tree(&dd);
+    let info = sdk.engine_info().await.unwrap();
+    let db = info.signature_db.unwrap();
+    assert_eq!(db.sha256_count, 1);
+    assert!(db.last_update.is_some());
+    let dash = sdk.dashboard().await.unwrap();
+    assert_eq!(dash.engine.signature_db.map(|d| d.sha256_count), Some(1));
+    assert_eq!(fs::read(sig.join("data.mdb")).unwrap(), data, "data.mdb rewritten");
+    // `lock.mdb` may have its reader table touched by LMDB; its size and
+    // every other entry stay.
+    let strip_lock_times = |t: Vec<String>| -> Vec<String> {
+        t.into_iter()
+            .map(|line| {
+                if line.starts_with("signatures/lock.mdb ") {
+                    line.split(' ').take(2).collect::<Vec<_>>().join(" ")
+                } else {
+                    line
+                }
+            })
+            .collect()
+    };
+    assert_eq!(strip_lock_times(tree(&dd)), strip_lock_times(before));
+}
+
+/// Contract A6: without `commit_sha`, a database that records an update
+/// time does not raise `SignaturesNeverUpdated`.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // test fixture: builds the database directly
+async fn health_no_never_updated_warning_with_db_last_update() {
+    let (_tmp, sdk) = common::sdk();
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(health.contains(&HealthWarning::SignaturesNeverUpdated), "{health:?}");
+    let sig = sdk.data_paths().signatures.as_path().to_path_buf();
+    {
+        // An import records the update time (no `commit_sha` written).
+        let db = prx_sd_signatures::SignatureDatabase::open(&sig).unwrap();
+        db.import_hashes(&[(prx_sd_signatures::hash::sha256_hash(b"inert"), "Test.Inert".into())])
+            .unwrap();
+    }
+    let dash = sdk.dashboard().await.unwrap();
+    assert!(dash.engine.signatures_commit.is_none());
+    assert!(dash.engine.signature_db.unwrap().last_update.is_some());
+    assert!(
+        !dash.health.contains(&HealthWarning::SignaturesNeverUpdated),
+        "{:?}",
+        dash.health
+    );
+}
+
+/// Contract A10: a vault directory with its key and `meta/` that cannot be
+/// opened (a key of the wrong size) raises `QuarantineUnavailable`, not
+/// `QuarantineUnreadable`, and nothing in the vault changes.
+#[cfg(unix)]
+#[tokio::test]
+async fn health_warns_quarantine_unavailable() {
+    let (_tmp, sdk) = common::sdk();
+    let vault = sdk.data_paths().quarantine.as_path().to_path_buf();
+    fs::create_dir_all(vault.join("meta")).unwrap();
+    fs::write(vault.join(".key"), b"short").unwrap();
+    let before = tree(&vault);
+    let health = sdk.dashboard().await.unwrap().health;
+    assert!(health.contains(&HealthWarning::QuarantineUnavailable), "{health:?}");
+    assert!(!health.contains(&HealthWarning::QuarantineUnreadable), "{health:?}");
+    assert!(sdk.engine_info().await.is_err());
+    assert_eq!(tree(&vault), before);
+}
+
+/// Contract A7: the newest records first, at most `limit`, across days.
+#[tokio::test]
+async fn alert_history_returns_newest_up_to_limit() {
+    let (_tmp, sdk) = common::sdk();
+    let mut records = Vec::new();
+    for days_ago in 0..4 {
+        for hour in [3, 9, 1, 20] {
+            records.push(record(days_ago, hour, "malicious", &format!("D{days_ago}H{hour}")));
+        }
+    }
+    log(&sdk, &records);
+    let q = |limit| AlertQuery {
+        limit,
+        ..AlertQuery::default()
+    };
+    let names =
+        |alerts: Vec<prx_sd_sdk::AlertRecord>| -> Vec<String> { alerts.into_iter().map(|a| a.threat_name).collect() };
+    assert_eq!(names(sdk.alert_history(q(1)).await.unwrap()), ["D0H20"]);
+    assert_eq!(
+        names(sdk.alert_history(q(6)).await.unwrap()),
+        ["D0H20", "D0H9", "D0H3", "D0H1", "D1H20", "D1H9"]
+    );
+    let all = sdk.alert_history(q(100)).await.unwrap();
+    assert_eq!(all.len(), 16);
+    assert!(
+        all.iter()
+            .zip(all.iter().skip(1))
+            .all(|(newer, older)| newer.timestamp >= older.timestamp),
+        "alert history is not ordered newest first"
+    );
+}
+
+/// Contract A7: a line over 64 KiB is skipped and the records around it
+/// are read.
+#[tokio::test]
+async fn alert_history_skips_overlong_lines() {
+    let (_tmp, sdk) = common::sdk();
+    log(&sdk, &[record(0, 1, "malicious", "Before")]);
+    let today_file = sdk
+        .data_paths()
+        .audit
+        .as_path()
+        .join(format!("audit-{}.jsonl", Utc::now().date_naive()));
+    let mut f = fs::OpenOptions::new().append(true).open(&today_file).unwrap();
+    writeln!(f, "{}", "x".repeat(64 * 1024 + 1)).unwrap();
+    drop(f);
+    log(&sdk, &[record(0, 2, "malicious", "After")]);
+    let names: Vec<String> = sdk
+        .alert_history(AlertQuery::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.threat_name)
+        .collect();
+    assert_eq!(names, ["After", "Before"]);
+}
+
+/// Design 15.6: an `audit/` this user cannot read (as a root service leaves
+/// it, root-owned `0700`; here mode `0000`) is `PermissionDenied` with the
+/// hint naming the root service. Not as root, who reads it anyway.
+#[cfg(unix)]
+#[tokio::test]
+async fn alert_history_root_owned_audit_dir_maps_to_permission_denied() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let (_tmp, sdk) = common::sdk();
+    log(&sdk, &[record(0, 1, "malicious", "Hidden")]);
+    let audit = sdk.data_paths().audit.as_path().to_path_buf();
+    fs::set_permissions(&audit, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = sdk.alert_history(AlertQuery::default()).await;
+    fs::set_permissions(&audit, fs::Permissions::from_mode(0o700)).unwrap();
+    match result {
+        Err(prx_sd_sdk::SdkError::PermissionDenied { operation, hint, .. }) => {
+            assert_eq!(operation, prx_sd_sdk::Operation::ReadDataDir);
+            assert_eq!(
+                hint,
+                "the audit log was written by a root service; run with sudo to read it"
+            );
+        }
+        other => panic!("expected PermissionDenied, got {other:?}"),
+    }
 }

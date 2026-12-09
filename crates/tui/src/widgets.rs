@@ -115,8 +115,19 @@ pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
         render_too_small(&p, frame, area);
         return;
     }
-    let status_rows = status_lines(app, &p, usize::from(area.width));
-    let footer_height = 1 + u16::try_from(status_rows.len().max(1)).unwrap_or(1);
+    let width = usize::from(area.width);
+    let status_rows = status_lines(app, &p, width);
+    let status_height = u16::try_from(status_rows.len().max(1)).unwrap_or(1);
+    let footer_height_of = |hints: &[Painted]| u16::try_from(hints.len()).unwrap_or(1).saturating_add(status_height);
+    // While the Status body overflows, the footer says how to scroll it.
+    let mut hint_rows = footer_lines(app, &p, width, false);
+    if app.screen == Screen::Status {
+        let content = content_rect(area, footer_height_of(&hint_rows), &p);
+        if screens::status::overflows(app, &p, content_body(content)) {
+            hint_rows = footer_lines(app, &p, width, true);
+        }
+    }
+    let footer_height = footer_height_of(&hint_rows);
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
@@ -134,9 +145,7 @@ pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
         render_tabs(app, &p, frame, tabs);
         content
     };
-    // While the Status body overflows, the footer says how to scroll it.
-    let scrolls = app.screen == Screen::Status && screens::status::overflows(app, &p, content_body(content));
-    render_footer(app, &p, frame, footer, status_rows, scrolls);
+    render_footer(&p, frame, footer, hint_rows, status_rows);
     render_content(app, &p, frame, content);
     let modal = modal_area(content);
     match &app.modal {
@@ -144,6 +153,24 @@ pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
         Modal::Palette(state) => palette::render(app, state, &p, frame, modal),
         Modal::Help { offset } => help::render(app, *offset, &p, frame, modal),
         Modal::Confirm(confirm) => dialog::render(app, confirm, &p, frame, modal),
+        Modal::Dialog(d) => dialog::render_dialog(app, d, &p, frame, modal),
+    }
+}
+
+/// The content frame for a footer of `footer_height` rows.
+fn content_rect(area: Rect, footer_height: u16, p: &Painter<'_>) -> Rect {
+    let [_, body, _] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(footer_height),
+    ])
+    .areas(area);
+    if area.width >= WIDE {
+        let [_, content] = Layout::horizontal([Constraint::Length(sidebar_width(p)), Constraint::Fill(1)]).areas(body);
+        content
+    } else {
+        let [_, content] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(body);
+        content
     }
 }
 
@@ -367,34 +394,178 @@ fn status_lines(app: &App, p: &Painter<'_>, width: usize) -> Vec<Painted> {
         .collect()
 }
 
-/// Footer: the registry's key hints on the raised surface, dropped from the
-/// least important (`? Help` and `q Quit` never), then the status line on
-/// the base surface (where the bold error label keeps its 3:1 contrast).
-fn render_footer(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect, status: Vec<Painted>, scrolls: bool) {
-    let raised = Token::SurfaceRaised;
-    let hints_row = Rect {
-        height: area.height.min(1),
-        ..area
-    };
-    p.render(frame, Block::new().style(p.theme().style(raised)), hints_row);
-    let width = width_of(area);
-    let hint_runs = |hint: &crate::registry::FooterHint| -> Vec<Run> {
-        let dim = hint.unavailable.is_some();
-        let mut runs = vec![
-            Run::Text(
-                SafeText::new(hint.key),
-                if dim { Token::TextDim } else { Token::KeyHint },
-            ),
-            Run::Pad(1, raised),
-            p.run(&hint.label, if dim { Token::TextDim } else { Token::TextMuted }),
-        ];
-        if let Some(reason) = &hint.unavailable {
-            runs.push(Run::Pad(1, raised));
-            runs.push(p.run(&msg::common_hint_reason(&p.text(reason).0), Token::TextDim));
+/// Most rows the key hints may take (the hint rows grow from one to this
+/// many before any available action is dropped).
+const MAX_HINT_ROWS: usize = 2;
+
+/// How a footer item ranks when the footer is too narrow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// `? Help` and `q Quit`: never dropped.
+    Pinned,
+    /// An action that can run now: dropped last.
+    Available,
+    /// An action that cannot run now, dimmed with its reason.
+    Dimmed,
+    /// `1-8 Screens`, `[ ] Prev/next`, `: Commands`: dropped first, since
+    /// Help lists them.
+    Chrome,
+}
+
+/// One item of the footer: a hint, or several dimmed hints that share a
+/// reason (their names are listed together, `s Esc Save, Discard (reason)`).
+#[derive(Clone)]
+struct Item {
+    names: Vec<&'static str>,
+    labels: Vec<Msg>,
+    reason: Option<Msg>,
+    priority: u8,
+    tier: Tier,
+}
+
+impl Item {
+    fn new(hint: crate::registry::FooterHint) -> Self {
+        let tier = if hint.priority == NEVER_DROPPED {
+            Tier::Pinned
+        } else if hint.chrome {
+            Tier::Chrome
+        } else if hint.unavailable.is_some() {
+            Tier::Dimmed
+        } else {
+            Tier::Available
+        };
+        Self {
+            names: vec![hint.key],
+            labels: vec![hint.label],
+            reason: hint.unavailable,
+            priority: hint.priority,
+            tier,
+        }
+    }
+
+    fn runs(&self, p: &Painter<'_>) -> Vec<Run> {
+        let raised = Token::SurfaceRaised;
+        let dim = self.tier == Tier::Dimmed;
+        let mut runs = vec![Run::Text(
+            SafeText::new(&self.names.join(" ")),
+            if dim { Token::TextDim } else { Token::KeyHint },
+        )];
+        let token = if dim { Token::TextDim } else { Token::TextMuted };
+        for (i, label) in self.labels.iter().enumerate() {
+            if i == 0 {
+                runs.push(Run::Pad(1, raised));
+            } else {
+                runs.push(p.run(&msg::common_list_separator(), token));
+            }
+            runs.push(p.run(label, token));
+        }
+        if let Some(reason) = &self.reason {
+            // No space before a full-width parenthesis.
+            let shown = msg::common_hint_reason(&p.text(reason).0);
+            let full_width = p.text(&shown).0.starts_with_plain('\u{ff08}');
+            runs.push(Run::Pad(usize::from(!full_width), raised));
+            runs.push(p.run(&shown, Token::TextDim));
         }
         runs
+    }
+}
+
+/// Fill rows with the items in order, three cells between items.
+fn pack(items: &[Item], p: &Painter<'_>, width: usize) -> Vec<Vec<Run>> {
+    let raised = Token::SurfaceRaised;
+    let mut rows: Vec<Vec<Run>> = Vec::new();
+    let mut used = 0;
+    for item in items {
+        let runs = item.runs(p);
+        let w: usize = runs.iter().map(Run::width).sum();
+        let fresh = rows.is_empty() || used + 3 + w > width;
+        if fresh {
+            rows.push(vec![Run::Pad(1, raised)]);
+            used = 1;
+        } else if let Some(row) = rows.last_mut() {
+            row.push(Run::Pad(3, raised));
+            used += 3;
+        }
+        if let Some(row) = rows.last_mut() {
+            row.extend(runs);
+        }
+        used += w;
+    }
+    rows
+}
+
+/// Dimmed items that share a reason become one item (`c u (update server
+/// set; use the CLI)`).
+fn merge_dimmed(items: &mut Vec<Item>) {
+    let mut merged: Vec<Item> = Vec::new();
+    for item in items.drain(..) {
+        if item.tier == Tier::Dimmed
+            && let Some(first) = merged
+                .iter_mut()
+                .find(|m| m.tier == Tier::Dimmed && m.reason == item.reason)
+        {
+            first.names.extend(item.names);
+            first.labels.extend(item.labels);
+            continue;
+        }
+        merged.push(item);
+    }
+    *items = merged;
+}
+
+/// The index of the last item of `tier` with the highest priority number.
+fn worst(items: &[Item], tier: Tier) -> Option<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.tier == tier)
+        .max_by_key(|(index, i)| (i.priority, *index))
+        .map(|(index, _)| index)
+}
+
+/// Give up one thing: the chrome hints first, then the reasons of dimmed
+/// hints, then the dimmed hints, and only then an available action.
+/// `false` when nothing but pinned hints is left.
+fn shrink(items: &mut Vec<Item>) -> bool {
+    if let Some(index) = worst(items, Tier::Chrome) {
+        items.remove(index);
+        return true;
+    }
+    // A merged hint gives up its action names before its reason.
+    if let Some(item) = items
+        .iter_mut()
+        .rev()
+        .find(|i| i.tier == Tier::Dimmed && i.labels.len() > 1)
+    {
+        item.labels.clear();
+        return true;
+    }
+    if let Some(item) = items
+        .iter_mut()
+        .rev()
+        .find(|i| i.tier == Tier::Dimmed && i.reason.is_some())
+    {
+        item.reason = None;
+        return true;
+    }
+    if let Some(index) = worst(items, Tier::Dimmed).or_else(|| worst(items, Tier::Available)) {
+        items.remove(index);
+        return true;
+    }
+    false
+}
+
+/// The hint rows of the footer: every available action first. At narrow
+/// widths the hints take a second row; past that the global hints go, then
+/// the reasons of dimmed hints, then dimmed hints, and an available action
+/// last. While a confirmation is open its keys are in the dialog, so the
+/// footer has no screen hints.
+fn footer_lines(app: &App, p: &Painter<'_>, width: usize, scrolls: bool) -> Vec<Painted> {
+    let mut hints = if matches!(app.modal, Modal::Confirm(_) | Modal::Dialog(_)) {
+        Vec::new()
+    } else {
+        footer_hints(app)
     };
-    let mut hints = footer_hints(app);
     if scrolls {
         let at = hints
             .iter()
@@ -407,39 +578,55 @@ fn render_footer(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect, 
                 label: msg::common_hint_scroll(),
                 priority: SCROLL_HINT_PRIORITY,
                 unavailable: None,
+                chrome: false,
             },
         );
     }
-    loop {
-        let total: usize = hints
-            .iter()
-            .map(|h| hint_runs(h).iter().map(Run::width).sum::<usize>() + 3)
-            .sum::<usize>()
-            + 1;
-        if total <= width + 3 {
-            break;
-        }
-        // Drop the least important hint that may be dropped (the last of
-        // the highest priority number).
-        let Some(worst) = hints
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| h.priority != NEVER_DROPPED)
-            .max_by_key(|(i, h)| (h.priority, *i))
-            .map(|(i, _)| i)
-        else {
-            break;
-        };
-        hints.remove(worst);
+    // A dimmed hint whose key an available action has now is left out: the
+    // same key must not appear with two meanings (UI review R2-P2-3).
+    let available: Vec<&'static str> = hints
+        .iter()
+        .filter(|h| h.unavailable.is_none())
+        .map(|h| h.key)
+        .collect();
+    hints.retain(|h| h.unavailable.is_none() || !available.contains(&h.key));
+    let mut items: Vec<Item> = hints.into_iter().map(Item::new).collect();
+    let mut rows = pack(&items, p, width);
+    if rows.len() > 1 {
+        merge_dimmed(&mut items);
+        rows = pack(&items, p, width);
     }
-    let mut runs = vec![Run::Pad(1, raised)];
-    for (i, hint) in hints.iter().enumerate() {
-        if i > 0 {
-            runs.push(Run::Pad(3, raised));
+    // A second row for the global hints alone is not worth a row: leave
+    // them out when everything else then fits on one (R2-P2-4).
+    if rows.len() > 1 {
+        let without: Vec<Item> = items.iter().filter(|i| i.tier != Tier::Chrome).cloned().collect();
+        if pack(&without, p, width).len() <= 1 {
+            items = without;
+            rows = pack(&items, p, width);
         }
-        runs.extend(hint_runs(hint));
     }
-    let mut lines = vec![p.fit(runs, width)];
+    while rows.len() > MAX_HINT_ROWS && shrink(&mut items) {
+        rows = pack(&items, p, width);
+    }
+    if rows.is_empty() {
+        rows.push(Vec::new());
+    }
+    rows.into_iter().map(|runs| p.fit(runs, width)).collect()
+}
+
+/// Footer: the hint rows on the raised surface, then the status line on
+/// the base surface (where the bold error label keeps its 3:1 contrast).
+fn render_footer(p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect, hints: Vec<Painted>, status: Vec<Painted>) {
+    let hints_area = Rect {
+        height: area.height.min(u16::try_from(hints.len()).unwrap_or(u16::MAX)),
+        ..area
+    };
+    p.render(
+        frame,
+        Block::new().style(p.theme().style(Token::SurfaceRaised)),
+        hints_area,
+    );
+    let mut lines = hints;
     lines.extend(status);
     p.render(frame, lines, area);
 }
@@ -636,6 +823,10 @@ fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
             scroll_marks(p, frame, area, above, below);
         }
         Screen::Logs => screens::logs::render(app, p, frame, body),
+        Screen::Scan => screens::scan::render(app, p, frame, body),
+        Screen::Quarantine => screens::quarantine::render(app, p, frame, body),
+        Screen::Signatures => screens::signatures::render(app, p, frame, body),
+        Screen::Settings => screens::settings::render(app, p, frame, body),
         screen => {
             // The placeholder names the screen's CLI equivalent (batch 3a UI
             // review P3-3) and wraps.

@@ -1,24 +1,25 @@
 //! Engine information, service status, alert history and the dashboard.
 
-use std::fs;
-use std::io;
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use prx_sd_core::DataDirTrust;
+use prx_sd_core::{DataDirTrust, HashDbOffReason, HashDbState, ScanEngine, SignatureStatsRead};
 use prx_sd_quarantine::ListLimits;
-use prx_sd_remediation::audit::AuditLogger;
+use prx_sd_remediation::audit::AuditReader;
 use prx_sd_remediation::{PersistenceType, RemediationAction, RemediationResult, ThreatAuditRecord};
+use prx_sd_signatures::DbStats;
+use prx_sd_signatures::YaraLoadReport;
 use prx_sd_signatures::embedded::EMBEDDED_RULE_FILES;
 use prx_sd_signatures::summary::{self, PRODUCT_VERSION, SummaryStatus};
-use prx_sd_signatures::{SignatureDatabase, YaraLoadReport};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Operation, Refusal, SdkError};
+use crate::error::{Operation, SdkError};
 use crate::path::SdkPath;
 use crate::privilege::{Privilege, can_write};
-use crate::quarantine::{QuarantineStats, stats_if_exists};
-use crate::{DataPaths, Sdk, blocking};
+use crate::quarantine::{QuarantineStats, probe_vault};
+use crate::{CacheState, Sdk, blocking};
 
 /// Signatures older than this many days raise [`HealthWarning::SignaturesStale`].
 const STALE_AFTER_DAYS: u64 = 7;
@@ -75,12 +76,21 @@ pub struct SignatureDbInfo {
 pub struct EngineInfo {
     pub version: String,
     pub data_dir: SdkPath,
-    /// `None` when `signatures/` does not exist.
+    /// `None` when `signatures/` does not exist, or when the database is not
+    /// opened ([`EngineInfo::hash_db`]).
     pub signature_db: Option<SignatureDbInfo>,
-    /// Commit of the installed signature set (`signatures/commit_sha`).
+    /// Whether a scan would use the signature database of the data
+    /// directory, or only the built-in hashes (contract A33): not opened
+    /// when the data directory is not trusted for this user, or when the
+    /// entry check of `signatures/` fails.
+    #[serde(default)]
+    pub hash_db: HashDbState,
+    /// Commit of the installed signature set (`signatures/commit_sha`),
+    /// read without following a link and at most 256 bytes long.
     /// Untrusted text: sanitise before display.
     pub signatures_commit: Option<String>,
-    /// `.yar` and `.yara` files under `yara/`.
+    /// `.yar` and `.yara` files under `yara/`; 0 when the data directory is
+    /// not trusted (its rule files are not counted).
     pub yara_rule_files: u64,
     /// What the last engine build loaded, from the advisory summary
     /// `yara-summary.json` (P008 batch 2 design 6.3); `None` when it has not
@@ -203,7 +213,9 @@ pub fn yara_rules_info(trust: &DataDirTrust) -> Option<YaraRulesInfo> {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum HealthWarning {
-    /// No signature update has been installed (`signatures/commit_sha` absent).
+    /// No signature update has been installed: `signatures/commit_sha` is
+    /// absent and the signature database records no update time either
+    /// (contract A6).
     SignaturesNeverUpdated,
     /// The installed signature set is older than seven days.
     SignaturesStale {
@@ -214,12 +226,24 @@ pub enum HealthWarning {
     /// built-in rule set, which every build compiles, is counted.
     NoYaraRules,
     SignatureDbUnreadable,
+    /// The signature database was not opened: `signatures/`, `data.mdb` or
+    /// `lock.mdb` of a trusted data directory can be changed by another
+    /// user or is linked elsewhere (contract A33, P008 design 16.4). Scans
+    /// use the built-in hashes.
+    SignatureDbUntrusted,
     ServiceNotDetected,
     StalePidFile {
         pid: u32,
     },
     DataDirNotWritable,
     QuarantineUnreadable,
+    /// The vault exists but could not be opened, for example a key of the
+    /// wrong size or a data-directory path through an untrusted link
+    /// (contract A10).
+    QuarantineUnavailable,
+    /// The process runs as root and the vault is not trusted: detected files
+    /// would go to a vault its owner can wipe or forge (contract A10).
+    QuarantineVaultUntrusted,
     /// No root service has proved itself through the status socket, and the
     /// PID file reports a running process (`pid: Some`), or the socket is
     /// untrusted or cannot be checked on this platform (`pid` from the PID
@@ -526,54 +550,106 @@ struct EngineProbe {
     info: EngineInfo,
     signature_error: Option<SdkError>,
     quarantine_error: Option<SdkError>,
+    /// The vault exists but could not be opened.
+    vault_unavailable: bool,
+    /// Root, and the vault is not trusted.
+    vault_untrusted: bool,
     /// Modification time of `signatures/commit_sha`.
     commit_written: Option<DateTime<Utc>>,
     /// The data directory is trusted for this user (design 4.4).
     data_dir_trusted: bool,
 }
 
-fn signature_db_info(dir: &Path) -> Result<Option<SignatureDbInfo>, SdkError> {
-    match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(SdkError::io(
-                "failed to inspect signatures",
-                e,
-                Operation::ReadDataDir,
-                Some(dir),
-            ));
-        }
-        Ok(_) => {}
-    }
-    let corrupt = |e: &anyhow::Error| match SdkError::engine("signature database", e, Operation::ReadDataDir, Some(dir))
-    {
-        denied @ SdkError::PermissionDenied { .. } => denied,
-        _ => SdkError::Corrupt {
-            what: "signature database",
-            detail: format!("{e:#}"),
-        },
+/// The statistics of the signature database of the judged data directory, and the state a scan
+/// would see.
+///
+/// The directory is the one `trust` judged (contract A6, P002 batch 1e design 6). Nothing is
+/// created or written:
+///
+/// - an untrusted data directory: nothing below it is touched;
+/// - an engine is cached (`cached`) and holds the open database: the
+///   statistics are read through its handle, without a second open;
+/// - otherwise the read-only gate, `prx_sd_core::read_signature_stats` (the
+///   trust decision, the re-check of the judged directory and the entry
+///   check of P008 design 16.4, then an `MDB_RDONLY` open that creates no
+///   file and that `read_stats_read_only` closes, through heed's
+///   `prepare_for_closing`, before the caller releases the cache lock).
+///   `None` without `signatures/`, `data.mdb` or `lock.mdb`.
+fn signature_db_info(
+    sdk: &Sdk,
+    trust: &DataDirTrust,
+    cached: Option<&ScanEngine>,
+) -> (Result<Option<SignatureDbInfo>, SdkError>, HashDbState) {
+    let Some(work) = trust.trusted_dir() else {
+        return (
+            Ok(None),
+            HashDbState::NotUsed {
+                reason: HashDbOffReason::DataDirUntrusted,
+            },
+        );
     };
-    let db = SignatureDatabase::open(dir).map_err(|e| corrupt(&e))?;
-    let stats = db.get_stats().map_err(|e| corrupt(&e))?;
-    Ok(Some(SignatureDbInfo {
+    let dir = work.join("signatures");
+    let corrupt =
+        |e: &anyhow::Error| match SdkError::engine("signature database", e, Operation::ReadDataDir, Some(&dir)) {
+            denied @ SdkError::PermissionDenied { .. } => denied,
+            _ => SdkError::Corrupt {
+                what: "signature database",
+                detail: format!("{e:#}"),
+            },
+        };
+    if let Some(db) = cached.and_then(ScanEngine::signature_db) {
+        let info = db
+            .get_stats()
+            .map(|stats| Some(info_of(&stats)))
+            .map_err(|e| corrupt(&e));
+        return (info, HashDbState::Used);
+    }
+    #[cfg(test)]
+    sdk.inner
+        .test_hooks
+        .read_only_reads
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let _ = sdk;
+    match prx_sd_core::read_signature_stats(trust) {
+        Ok(SignatureStatsRead::Read(stats)) => (Ok(stats.as_ref().map(info_of)), HashDbState::Used),
+        Ok(read @ SignatureStatsRead::NotUsed { .. }) => (Ok(None), read.state()),
+        Err(e) => (Err(corrupt(&e)), HashDbState::Used),
+    }
+}
+
+fn info_of(stats: &DbStats) -> SignatureDbInfo {
+    SignatureDbInfo {
         version: stats.version,
         sha256_count: stats.hash_count,
         md5_count: stats.md5_count,
         last_update: stats.last_update.and_then(|ts| DateTime::from_timestamp(ts, 0)),
-    }))
+    }
 }
 
-fn read_commit(dir: &Path) -> (Option<String>, Option<DateTime<Utc>>) {
-    let file = dir.join("commit_sha");
-    let commit = fs::read_to_string(&file)
+/// Most bytes of `signatures/commit_sha` that are read (contract A33).
+const COMMIT_CAP: u64 = 256;
+
+/// The installed signature commit and when it was written, from
+/// `signatures/commit_sha` of the directory `trust` judged: opened without
+/// following a link, only a regular file, at most [`COMMIT_CAP`] bytes, as
+/// for a directory that is not trusted whatever the decision (P008 design
+/// 16.5). `None` for anything else.
+fn read_commit(trust: &DataDirTrust) -> (Option<String>, Option<DateTime<Utc>>) {
+    use std::io::Read as _;
+    let Ok(Some(file)) = trust.open_file_nofollow("signatures/commit_sha") else {
+        return (None, None);
+    };
+    let written = file.metadata().ok().and_then(|m| m.modified().ok());
+    let mut bytes = Vec::new();
+    if file.take(COMMIT_CAP + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > COMMIT_CAP {
+        return (None, None);
+    }
+    let commit = String::from_utf8(bytes)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let written = commit
-        .as_ref()
-        .and_then(|_| fs::metadata(&file).ok())
-        .and_then(|m| m.modified().ok())
-        .map(DateTime::<Utc>::from);
+    let written = commit.as_ref().and(written).map(DateTime::<Utc>::from);
     (commit, written)
 }
 
@@ -591,27 +667,48 @@ fn count_yara_files(dir: &Path) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-fn probe_engine(paths: &DataPaths, privilege: Privilege) -> EngineProbe {
-    let (signature_db, signature_error) = match signature_db_info(paths.signatures.as_path()) {
+/// Contract A33: trust is decided before any access, and only the judged
+/// directory is read, never `paths.signatures`.
+///
+/// `cache` is the engine-cache lock (P002 batch 1e design 6), held while the
+/// signature database is read (through the cached engine's handle, or the
+/// read-only open, which so never overlaps an engine build) and released
+/// before the rest of the probe.
+fn probe_engine(
+    sdk: &Sdk,
+    mut cache: tokio::sync::OwnedMutexGuard<CacheState>,
+    generation: u64,
+    privilege: Privilege,
+) -> EngineProbe {
+    let paths = &sdk.inner.paths;
+    let trust = DataDirTrust::assess(paths.data_dir.as_path());
+    let (signature_db, hash_db) = signature_db_info(sdk, &trust, cache.current(generation));
+    drop(cache);
+    let (signature_db, signature_error) = match signature_db {
         Ok(info) => (info, None),
         Err(e) => (None, Some(e)),
     };
-    let trust = DataDirTrust::assess(paths.data_dir.as_path());
     // Contract A32: the vault of an untrusted data directory is read within bounds.
     let limits = ListLimits::for_data_dir(trust.is_trusted());
-    let (quarantine, quarantine_error) = match stats_if_exists(paths.quarantine.as_path(), limits) {
+    let vault = probe_vault(paths.quarantine.as_path(), limits);
+    let (quarantine, quarantine_error) = match vault.stats {
         Ok(stats) => (stats, None),
         Err(e) => (None, Some(e)),
     };
-    let (signatures_commit, commit_written) = read_commit(paths.signatures.as_path());
+    let (signatures_commit, commit_written) = read_commit(&trust);
     let yara = yara_rules_info(&trust);
+    // An untrusted data directory's rule files are not counted.
+    let yara_rule_files = trust
+        .trusted_dir()
+        .map_or(0, |work| count_yara_files(&work.join("yara")));
     EngineProbe {
         info: EngineInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             data_dir: paths.data_dir.clone(),
             signature_db,
+            hash_db,
             signatures_commit,
-            yara_rule_files: count_yara_files(paths.yara.as_path()),
+            yara_rule_files,
             yara,
             quarantine,
             platform: Platform {
@@ -622,6 +719,8 @@ fn probe_engine(paths: &DataPaths, privilege: Privilege) -> EngineProbe {
         },
         signature_error,
         quarantine_error,
+        vault_unavailable: vault.unavailable,
+        vault_untrusted: vault.untrusted,
         commit_written,
         data_dir_trusted: trust.is_trusted(),
     }
@@ -653,111 +752,20 @@ fn process_alive(pid: u32) -> bool {
 /// is not a PID file this crate understands.
 const PID_FILE_MAX: u64 = 64;
 
-/// Read a small regular file in the data directory, which a user other than
-/// the caller may control (the TUI polls the PID file every 5 s, possibly as
-/// root). The last component is never followed if it is a symbolic link,
-/// nothing but a regular file is opened in a way that can block or have a
-/// side effect (FIFO, device, terminal), and type and size are checked on
-/// the opened descriptor before any read. `Ok(None)` when the file does not
-/// exist. Returns the bytes and the descriptor's metadata.
-///
-/// Local stand-in for `prx_sd_safefs::ops::read_regular_file` (plan batch
-/// 1e-4), which replaces it and the TUI's `prefs::read_bounded`.
-fn read_small_regular_file(
-    path: &Path,
-    max: u64,
-    what: &'static str,
-) -> Result<Option<(Vec<u8>, fs::Metadata)>, SdkError> {
-    // Look before opening, so that a FIFO or device already in place is
-    // never opened at all.
-    match fs::symlink_metadata(path) {
-        Ok(meta) => check_small_regular(path, &meta, max, what)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(read_error(path, e)),
-    }
-    // The name may have been replaced since: the open and the descriptor
-    // checks hold on their own.
-    read_opened_small_regular(path, max, what)
-}
-
-fn read_error(path: &Path, e: io::Error) -> SdkError {
-    SdkError::io("failed to read file", e, Operation::ReadDataDir, Some(path))
-}
-
-/// Reject anything but a regular file of at most `max` bytes.
-fn check_small_regular(path: &Path, meta: &fs::Metadata, max: u64, what: &'static str) -> Result<(), SdkError> {
-    let refused = |reason| SdkError::Refused {
-        reason,
-        path: Some(SdkPath::from(path)),
-        detail: None,
-    };
-    let kind = meta.file_type();
-    if kind.is_symlink() {
-        Err(refused(Refusal::Symlink))
-    } else if !kind.is_file() {
-        Err(refused(Refusal::NotARegularFile))
-    } else if meta.len() > max {
-        Err(too_large(max, what))
-    } else {
-        Ok(())
-    }
-}
-
-fn too_large(max: u64, what: &'static str) -> SdkError {
-    SdkError::Corrupt {
-        what,
-        detail: format!("larger than {max} bytes"),
-    }
-}
-
-/// Open with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` (Unix), check type and
-/// size with `fstat`, then read at most `max + 1` bytes.
-fn read_opened_small_regular(
-    path: &Path,
-    max: u64,
-    what: &'static str,
-) -> Result<Option<(Vec<u8>, fs::Metadata)>, SdkError> {
-    use std::io::Read as _;
-
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use nix::fcntl::OFlag;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits());
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) => {
-            return Err(SdkError::Refused {
-                reason: Refusal::Symlink,
-                path: Some(SdkPath::from(path)),
-                detail: None,
-            });
-        }
-        Err(e) => return Err(read_error(path, e)),
-    };
-    let meta = file.metadata().map_err(|e| read_error(path, e))?;
-    check_small_regular(path, &meta, max, what)?;
-    let mut bytes = Vec::new();
-    file.take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| read_error(path, e))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
-        return Err(too_large(max, what));
-    }
-    Ok(Some((bytes, meta)))
-}
-
 /// The service state the PID file claims; never verified.
 fn read_service_state(pid_file: &Path) -> Result<ServiceState, SdkError> {
-    let Some((bytes, meta)) = read_small_regular_file(pid_file, PID_FILE_MAX, "PID file")? else {
+    // A user other than the caller may control the data directory (the TUI
+    // polls the PID file every 5 s, possibly as root): a link at the name is
+    // never followed, a FIFO or device is never opened, and type and size
+    // are checked again on the descriptor before anything is read (design
+    // 12.1).
+    let read = prx_sd_safefs::ops::read_regular_file(pid_file, PID_FILE_MAX)
+        .map_err(|e| SdkError::from_op("failed to read file", e, Operation::ReadDataDir, "PID file"))?;
+    let Some(read) = read else {
         return Ok(ServiceState::NotDetected);
     };
-    let text = String::from_utf8_lossy(&bytes);
+    let meta = read.metadata;
+    let text = String::from_utf8_lossy(&read.bytes);
     // PID 0 and values beyond i32 would address process groups or nothing.
     let pid = match text.trim().parse::<u32>() {
         Ok(pid) if pid > 0 && i32::try_from(pid).is_ok() => pid,
@@ -849,51 +857,98 @@ fn record_from(r: ThreatAuditRecord) -> AlertRecord {
     }
 }
 
-/// Earliest day that has an `audit-YYYY-MM-DD.jsonl` file.
-fn earliest_audit_day(dir: &Path) -> Result<Option<NaiveDate>, SdkError> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| SdkError::io("failed to read audit log", e, Operation::ReadDataDir, Some(dir)))?;
-    Ok(entries
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let name = e.file_name();
-            let name = name.to_str()?;
-            let day = name.strip_prefix("audit-")?.strip_suffix(".jsonl")?;
-            NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
-        })
-        .min())
+/// The hint of a permission error on `audit/` (P002 batch 1e design 15.6):
+/// a root service on this data directory created it root-owned `0700`.
+const AUDIT_DENIED_HINT: &str = "the audit log was written by a root service; run with sudo to read it";
+
+fn audit_error(dir: &Path, e: &anyhow::Error) -> SdkError {
+    match SdkError::engine("failed to read audit log", e, Operation::ReadDataDir, Some(dir)) {
+        SdkError::PermissionDenied { operation, path, .. } => SdkError::PermissionDenied {
+            operation,
+            path,
+            hint: AUDIT_DENIED_HINT.to_string(),
+        },
+        other => other,
+    }
 }
 
-/// Threat records between two days (inclusive), newest first, unbounded.
-fn read_alerts(dir: &Path, since: NaiveDate, until: NaiveDate) -> Result<Vec<AlertRecord>, SdkError> {
-    match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(SdkError::io(
-                "failed to inspect audit log",
-                e,
-                Operation::ReadDataDir,
-                Some(dir),
-            ));
+/// The newest records of one day, at most `room` of them (contract A7):
+/// kept in timestamp order, so a record older than all of a full collector
+/// is dropped at once and memory stays O(`room`).
+struct DayCollector {
+    room: usize,
+    records: VecDeque<AlertRecord>,
+}
+
+impl DayCollector {
+    const fn new(room: usize) -> Self {
+        Self {
+            room,
+            records: VecDeque::new(),
         }
-        Ok(_) => {}
     }
-    // Start at the first day that has a file, so an old `since` does not
-    // walk through days that cannot have records.
-    let Some(first) = earliest_audit_day(dir)? else {
-        return Ok(Vec::new());
+
+    fn push(&mut self, record: AlertRecord) {
+        if self.room == 0 {
+            return;
+        }
+        let at = self.records.partition_point(|r| r.timestamp <= record.timestamp);
+        if self.records.len() < self.room {
+            self.records.insert(at, record);
+        } else if at > 0 {
+            // Full: the oldest goes, the new record takes its place in order.
+            self.records.pop_front();
+            self.records.insert(at - 1, record);
+        }
+    }
+
+    /// The records kept, newest first.
+    fn newest_first(self) -> impl Iterator<Item = AlertRecord> {
+        self.records.into_iter().rev()
+    }
+}
+
+/// Threat records between two days (inclusive), newest first, at most
+/// `limit` (contract A7, design 6): the day files are taken from the
+/// directory listing and read newest day first through
+/// [`AuditReader`] (no link followed, no FIFO opened, lines over 64 KiB
+/// skipped), each day through a [`DayCollector`] holding at most the room
+/// left; reading stops at `limit`. Days from `read_all_from` on are read to
+/// their end even when the limit is reached, and `seen` gets every record
+/// of the days read (the dashboard counts the last days with it).
+fn read_alerts(
+    dir: &Path,
+    since: NaiveDate,
+    until: NaiveDate,
+    limit: usize,
+    read_all_from: Option<NaiveDate>,
+    seen: &mut dyn FnMut(&AlertRecord),
+) -> Result<Vec<AlertRecord>, SdkError> {
+    let reader = match AuditReader::open(dir) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => return Ok(Vec::new()),
+        Err(e) => return Err(audit_error(dir, &e)),
     };
-    let since = since.max(first);
-    if since > until {
-        return Ok(Vec::new());
+    let days = reader.days().map_err(|e| audit_error(dir, &e))?;
+    let mut alerts = Vec::new();
+    for day in days.into_iter().rev().filter(|d| (since..=until).contains(d)) {
+        let room = limit.saturating_sub(alerts.len());
+        if room == 0 && read_all_from.is_none_or(|from| day < from) {
+            break;
+        }
+        let mut collector = DayCollector::new(room);
+        reader
+            .for_each_line(day, |line| match serde_json::from_str::<ThreatAuditRecord>(line) {
+                Ok(record) => {
+                    let record = record_from(record);
+                    seen(&record);
+                    collector.push(record);
+                }
+                Err(e) => tracing::warn!(day = %day, error = %e, "failed to parse audit record"),
+            })
+            .map_err(|e| audit_error(dir, &e))?;
+        alerts.extend(collector.newest_first());
     }
-    let logger = AuditLogger::new(dir.to_path_buf())
-        .map_err(|e| SdkError::engine("failed to open audit log", &e, Operation::ReadDataDir, Some(dir)))?;
-    let records = logger
-        .query(since, until)
-        .map_err(|e| SdkError::engine("failed to read audit log", &e, Operation::ReadDataDir, Some(dir)))?;
-    let mut alerts: Vec<AlertRecord> = records.into_iter().map(record_from).collect();
-    alerts.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
     Ok(alerts)
 }
 
@@ -914,16 +969,21 @@ fn alert_window(q: &AlertQuery, today: NaiveDate) -> Result<(NaiveDate, NaiveDat
     Ok((since, until, limit))
 }
 
-fn count_by_day(alerts: &[AlertRecord], today: NaiveDate) -> Vec<DayCount> {
+/// The days of the chart, oldest first, with no records counted yet.
+fn chart_days(today: NaiveDate) -> Vec<DayCount> {
     (0..DAYS_IN_CHART)
         .rev()
         .filter_map(|back| today.checked_sub_signed(Duration::days(back)))
-        .map(|date| DayCount {
-            date,
-            count: u64::try_from(alerts.iter().filter(|a| a.timestamp.date_naive() == date).count())
-                .unwrap_or(u64::MAX),
-        })
+        .map(|date| DayCount { date, count: 0 })
         .collect()
+}
+
+/// Count `record` on its day of the chart, if it has one.
+fn count_on_day(chart: &mut [DayCount], record: &AlertRecord) {
+    let date = record.timestamp.date_naive();
+    if let Some(day) = chart.iter_mut().find(|d| d.date == date) {
+        day.count = day.count.saturating_add(1);
+    }
 }
 
 fn health_of(
@@ -936,8 +996,25 @@ fn health_of(
     if probe.signature_error.is_some() {
         health.push(HealthWarning::SignatureDbUnreadable);
     }
+    // Contract A33: a database refused by the entry check of a trusted data
+    // directory (an untrusted one is told by `DataDirUntrusted`).
+    if probe.info.hash_db
+        == (HashDbState::NotUsed {
+            reason: HashDbOffReason::DatabaseUntrusted,
+        })
+    {
+        health.push(HealthWarning::SignatureDbUntrusted);
+    }
+    let db_updated = probe
+        .info
+        .signature_db
+        .as_ref()
+        .is_some_and(|db| db.last_update.is_some());
     if probe.info.signatures_commit.is_none() {
-        health.push(HealthWarning::SignaturesNeverUpdated);
+        // Contract A6: an update recorded in the database counts too.
+        if !db_updated {
+            health.push(HealthWarning::SignaturesNeverUpdated);
+        }
     } else if let Some(written) = probe.commit_written {
         let days = u64::try_from((now - written).num_days()).unwrap_or(0);
         if days > STALE_AFTER_DAYS {
@@ -949,8 +1026,13 @@ fn health_of(
     if !data_dir_writable {
         health.push(HealthWarning::DataDirNotWritable);
     }
-    if probe.quarantine_error.is_some() {
+    if probe.vault_unavailable {
+        health.push(HealthWarning::QuarantineUnavailable);
+    } else if probe.quarantine_error.is_some() {
         health.push(HealthWarning::QuarantineUnreadable);
+    }
+    if probe.vault_untrusted {
+        health.push(HealthWarning::QuarantineVaultUntrusted);
     }
     health
 }
@@ -1040,14 +1122,19 @@ impl Sdk {
         crate::service_link::probe(&self.inner.service_link, self.inner.paths.data_dir.as_path()).await
     }
 
-    /// Engine version, signature database, rule files and the advisory YARA
-    /// counts, quarantine summary. Never creates the vault, never compiles
-    /// rules and never writes the YARA summary.
+    /// Engine version, signature database, rule files, advisory YARA counts and quarantine summary.
+    ///
+    /// Never creates the vault, never compiles rules and never writes the YARA summary.
+    ///
+    /// Opens nothing for writing and creates nothing (contract A6): the
+    /// signature statistics come from the cached engine's database handle,
+    /// or from a read-only open under the engine-cache lock.
     pub async fn engine_info(&self) -> Result<EngineInfo, SdkError> {
-        let paths = self.inner.paths.clone();
         let privilege = self.privilege();
+        let (cache, generation) = self.lock_cache().await;
+        let sdk = self.clone();
         blocking(move || {
-            let probe = probe_engine(&paths, privilege);
+            let probe = probe_engine(&sdk, cache, generation, privilege);
             match (probe.signature_error, probe.quarantine_error) {
                 (Some(e), _) | (None, Some(e)) => Err(e),
                 (None, None) => Ok(probe.info),
@@ -1082,16 +1169,22 @@ impl Sdk {
         })
     }
 
-    /// Threat records from the audit log, newest first.
+    /// Threat records from the audit log, newest first, at most
+    /// `q.limit` (contract A7): memory stays bounded by the limit whatever
+    /// the size of the log. An `audit/` this user cannot read (a root
+    /// service created it) is [`SdkError::PermissionDenied`] with a hint.
     pub async fn alert_history(&self, q: AlertQuery) -> Result<Vec<AlertRecord>, SdkError> {
         let dir = self.inner.paths.audit.as_path().to_path_buf();
         let (since, until, limit) = alert_window(&q, Utc::now().date_naive())?;
-        blocking(move || {
-            let mut alerts = read_alerts(&dir, since, until)?;
-            alerts.truncate(limit);
-            Ok(alerts)
-        })
-        .await
+        blocking(move || read_alerts(&dir, since, until, limit, None, &mut |_| {})).await
+    }
+
+    /// The engine-cache lock, owned, and the current generation (read after
+    /// the lock is taken).
+    async fn lock_cache(&self) -> (tokio::sync::OwnedMutexGuard<CacheState>, u64) {
+        let cache = Arc::clone(&self.inner.cache).lock_owned().await;
+        let generation = self.inner.engine_generation.load(std::sync::atomic::Ordering::SeqCst);
+        (cache, generation)
     }
 
     /// Everything the status screen shows. Problems that `engine_info` would
@@ -1102,10 +1195,12 @@ impl Sdk {
         let paths = self.inner.paths.clone();
         let privilege = self.privilege();
         let system_service = self.system_service().await;
+        let (cache, generation) = self.lock_cache().await;
+        let sdk = self.clone();
         blocking(move || {
             let now = Utc::now();
             let today = now.date_naive();
-            let probe = probe_engine(&paths, privilege);
+            let probe = probe_engine(&sdk, cache, generation, privilege);
             let state = read_service_state(paths.pid_file.as_path()).unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "service status unavailable");
                 ServiceState::NotDetected
@@ -1118,9 +1213,16 @@ impl Sdk {
             let since = today
                 .checked_sub_signed(Duration::days(ALERT_WINDOW_DAYS))
                 .unwrap_or(NaiveDate::MIN);
-            let alerts = read_alerts(paths.audit.as_path(), since, today)?;
-            let threat_records_by_day = count_by_day(&alerts, today);
-            let recent_threats = alerts.into_iter().take(RECENT_THREATS).collect();
+            let mut threat_records_by_day = chart_days(today);
+            let chart_from = threat_records_by_day.first().map(|d| d.date);
+            let recent_threats = read_alerts(
+                paths.audit.as_path(),
+                since,
+                today,
+                RECENT_THREATS,
+                chart_from,
+                &mut |record| count_on_day(&mut threat_records_by_day, record),
+            )?;
             let health = health_of(&probe, &service, can_write(paths.data_dir.as_path()), now);
             Ok(Dashboard {
                 engine: probe.info,
@@ -1137,7 +1239,10 @@ impl Sdk {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::error::Refusal;
 
     #[test]
     fn alert_action_maps_other_links() {
@@ -1160,81 +1265,55 @@ mod tests {
         assert_eq!(serde_json::from_str::<AlertAction>(old).unwrap().other_links, None);
     }
 
-    /// Run `f` on a thread; fail if it does not return within 5 s.
-    #[cfg(unix)]
-    fn within_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(f());
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("did not return in time (blocked)")
+    fn refusal_of(result: &Result<ServiceState, SdkError>) -> Option<Refusal> {
+        match result {
+            Err(SdkError::Refused { reason, .. }) => Some(*reason),
+            _ => None,
+        }
     }
 
-    /// The open never follows a symbolic link (the name may be swapped for a
-    /// link after the `lstat`).
+    /// The PID file read (`ops::read_regular_file`, design 12.1) refuses a
+    /// symbolic link at the name and a directory, and a file over
+    /// `PID_FILE_MAX` is corrupt; a missing file is no service.
     #[cfg(unix)]
     #[test]
-    fn small_regular_open_refuses_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
+    fn pid_file_refuses_symlink_directory_and_oversize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        assert_eq!(
+            read_service_state(&dir.join("missing.pid")).unwrap(),
+            ServiceState::NotDetected
+        );
+        let target = dir.join("target");
         fs::write(&target, b"123").unwrap();
-        let link = dir.path().join("link");
+        let link = dir.join("link.pid");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let err = read_opened_small_regular(&link, PID_FILE_MAX, "PID file").unwrap_err();
-        assert!(
-            matches!(
-                err,
-                SdkError::Refused {
-                    reason: Refusal::Symlink,
-                    ..
-                }
-            ),
-            "{err:?}"
+        assert_eq!(refusal_of(&read_service_state(&link)), Some(Refusal::Symlink));
+        fs::create_dir(dir.join("dir.pid")).unwrap();
+        assert_eq!(
+            refusal_of(&read_service_state(&dir.join("dir.pid"))),
+            Some(Refusal::NotARegularFile)
         );
-    }
-
-    /// The open does not block on a FIFO, and the descriptor check rejects
-    /// it, and a directory, before any read.
-    #[cfg(unix)]
-    #[test]
-    fn small_regular_open_rejects_fifo_without_blocking() {
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("fifo");
-        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
-        let result = within_timeout(move || read_opened_small_regular(&fifo, PID_FILE_MAX, "PID file"));
-        assert!(
-            matches!(
-                result,
-                Err(SdkError::Refused {
-                    reason: Refusal::NotARegularFile,
-                    ..
-                })
-            ),
-            "{result:?}"
-        );
-        let result = read_opened_small_regular(dir.path(), PID_FILE_MAX, "PID file");
-        assert!(
-            matches!(
-                result,
-                Err(SdkError::Refused {
-                    reason: Refusal::NotARegularFile,
-                    ..
-                })
-            ),
-            "{result:?}"
-        );
+        let big = dir.join("big.pid");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(PID_FILE_MAX + 1).unwrap();
+        assert!(matches!(
+            read_service_state(&big),
+            Err(SdkError::Corrupt { what: "PID file", .. })
+        ));
+        file.set_len(PID_FILE_MAX).unwrap();
+        assert_eq!(read_service_state(&big).unwrap(), ServiceState::NotDetected);
     }
 
     /// A FIFO already in place is never opened, not even non-blocking: a
     /// writer thread blocked opening it stays blocked across the read.
     #[cfg(unix)]
     #[test]
-    fn small_regular_fifo_is_not_opened() {
+    fn pid_file_fifo_is_not_opened() {
         use std::os::unix::fs::OpenOptionsExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("prx-sd.pid");
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().canonicalize().unwrap().join("prx-sd.pid");
         nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let writer_path = fifo.clone();
@@ -1244,46 +1323,19 @@ mod tests {
             drop(file);
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let result = read_small_regular_file(&fifo, PID_FILE_MAX, "PID file");
-        assert!(
-            matches!(
-                result,
-                Err(SdkError::Refused {
-                    reason: Refusal::NotARegularFile,
-                    ..
-                })
-            ),
-            "{result:?}"
-        );
+        assert_eq!(refusal_of(&read_service_state(&fifo)), Some(Refusal::NotARegularFile));
         assert!(
             rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
             "the read end of the FIFO was opened"
         );
         let reader = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .custom_flags(nix::libc::O_NONBLOCK)
             .open(&fifo)
             .unwrap();
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         drop(reader);
         writer.join().unwrap();
-    }
-
-    /// The size is checked on the metadata, before anything is read.
-    #[test]
-    fn small_regular_size_checked_before_reading() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pid");
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(PID_FILE_MAX + 1).unwrap();
-        let meta = fs::metadata(&path).unwrap();
-        assert!(matches!(
-            check_small_regular(&path, &meta, PID_FILE_MAX, "PID file"),
-            Err(SdkError::Corrupt { .. })
-        ));
-        file.set_len(PID_FILE_MAX).unwrap();
-        let meta = fs::metadata(&path).unwrap();
-        assert!(check_small_regular(&path, &meta, PID_FILE_MAX, "PID file").is_ok());
     }
 
     #[test]
@@ -1509,6 +1561,7 @@ mod tests {
                 version: String::new(),
                 data_dir: SdkPath::from(Path::new("/etc/prx-sd")),
                 signature_db: None,
+                hash_db: HashDbState::Used,
                 signatures_commit: Some("abc".to_string()),
                 yara_rule_files: 0,
                 quarantine: None,
@@ -1525,6 +1578,8 @@ mod tests {
             },
             signature_error: None,
             quarantine_error: None,
+            vault_unavailable: false,
+            vault_untrusted: false,
             commit_written: Some(Utc::now()),
             data_dir_trusted: true,
         };
@@ -1587,5 +1642,164 @@ mod tests {
         for value in ["unspecified", "not_reported", "other", "", "BLOCK_OFF"] {
             assert_eq!(DetectOnlyReason::from_wire(value), None, "{value}");
         }
+    }
+
+    // ── P002 batch 1e-4 ─────────────────────────────────────────────────────
+
+    /// A probe of a healthy engine: a commit, rules compiled, nothing wrong.
+    fn healthy_probe() -> EngineProbe {
+        EngineProbe {
+            info: EngineInfo {
+                version: String::new(),
+                data_dir: SdkPath::from(Path::new("/var/lib/prx-sd")),
+                signature_db: None,
+                hash_db: HashDbState::Used,
+                signatures_commit: Some("abc".to_string()),
+                yara_rule_files: 0,
+                quarantine: None,
+                platform: Platform {
+                    os: String::new(),
+                    arch: String::new(),
+                },
+                privilege: Privilege::Root,
+                yara: Some(YaraRulesInfo::from_report(
+                    &summary::builtin_only_report(EMBEDDED_RULE_FILES),
+                    Utc::now(),
+                    false,
+                )),
+            },
+            signature_error: None,
+            quarantine_error: None,
+            vault_unavailable: false,
+            vault_untrusted: false,
+            commit_written: Some(Utc::now()),
+            data_dir_trusted: true,
+        }
+    }
+
+    fn health(probe: &EngineProbe) -> Vec<HealthWarning> {
+        let service = ServiceStatus {
+            pid_file: SdkPath::from(Path::new("/var/lib/prx-sd/prx-sd.pid")),
+            state: ServiceState::NotDetected,
+            system_service: SystemService::Absent,
+        };
+        health_of(probe, &service, true, Utc::now())
+    }
+
+    /// Contract A10: root with a vault that is not trusted gets
+    /// `QuarantineVaultUntrusted`; another user, or a trusted vault, does
+    /// not.
+    #[test]
+    fn health_warns_untrusted_vault_as_root() {
+        use crate::quarantine::vault_untrusted_for;
+        assert!(vault_untrusted_for(0, false));
+        assert!(!vault_untrusted_for(0, true));
+        assert!(!vault_untrusted_for(1000, false));
+        assert!(!vault_untrusted_for(1000, true));
+        let mut probe = healthy_probe();
+        assert!(!health(&probe).contains(&HealthWarning::QuarantineVaultUntrusted));
+        probe.vault_untrusted = vault_untrusted_for(0, false);
+        assert!(health(&probe).contains(&HealthWarning::QuarantineVaultUntrusted));
+        assert_eq!(
+            serde_json::to_value(HealthWarning::QuarantineVaultUntrusted).unwrap(),
+            serde_json::json!({"type": "quarantine_vault_untrusted"})
+        );
+    }
+
+    /// Contract A10: a vault that cannot be opened is `QuarantineUnavailable`
+    /// (and not also `QuarantineUnreadable`); a listing error alone is
+    /// `QuarantineUnreadable`. On disk: a key of the wrong size.
+    #[cfg(unix)]
+    #[test]
+    fn vault_probe_reports_unavailable_and_unreadable() {
+        let mut probe = healthy_probe();
+        probe.vault_unavailable = true;
+        probe.quarantine_error = Some(SdkError::invalid("x", "y"));
+        let warnings = health(&probe);
+        assert!(warnings.contains(&HealthWarning::QuarantineUnavailable));
+        assert!(!warnings.contains(&HealthWarning::QuarantineUnreadable));
+        probe.vault_unavailable = false;
+        let warnings = health(&probe);
+        assert!(warnings.contains(&HealthWarning::QuarantineUnreadable));
+        assert!(!warnings.contains(&HealthWarning::QuarantineUnavailable));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().canonicalize().unwrap().join("quarantine");
+        let limits = ListLimits::for_data_dir(true);
+        let absent = probe_vault(&vault, limits);
+        assert!(matches!(absent.stats, Ok(None)) && !absent.unavailable);
+        assert!(!vault.exists(), "the probe created the vault");
+        fs::create_dir_all(vault.join("meta")).unwrap();
+        let no_key = probe_vault(&vault, limits);
+        assert!(matches!(no_key.stats, Ok(Some(_))) && !no_key.unavailable);
+        assert!(!vault.join(".key").exists(), "the probe created a key");
+        fs::write(vault.join(".key"), b"short").unwrap();
+        let broken = probe_vault(&vault, limits);
+        assert!(broken.unavailable && broken.stats.is_err());
+        assert_eq!(fs::read(vault.join(".key")).unwrap(), b"short");
+    }
+
+    /// Contract A6: without `commit_sha`, `SignaturesNeverUpdated` only when
+    /// the database records no update either.
+    #[test]
+    fn never_updated_needs_no_commit_and_no_db_update() {
+        let mut probe = healthy_probe();
+        probe.info.signatures_commit = None;
+        probe.commit_written = None;
+        assert!(health(&probe).contains(&HealthWarning::SignaturesNeverUpdated));
+        probe.info.signature_db = Some(SignatureDbInfo {
+            version: 1,
+            sha256_count: 1,
+            md5_count: 0,
+            last_update: None,
+        });
+        assert!(health(&probe).contains(&HealthWarning::SignaturesNeverUpdated));
+        probe.info.signature_db = Some(SignatureDbInfo {
+            version: 1,
+            sha256_count: 1,
+            md5_count: 0,
+            last_update: Some(Utc::now()),
+        });
+        assert!(!health(&probe).contains(&HealthWarning::SignaturesNeverUpdated));
+    }
+
+    fn alert(name: &str, hour: u32) -> AlertRecord {
+        AlertRecord {
+            id: name.to_string(),
+            timestamp: NaiveDate::from_ymd_opt(2026, 3, 1)
+                .unwrap()
+                .and_hms_opt(hour, 0, 0)
+                .unwrap()
+                .and_utc(),
+            file_path: SdkPath::from(Path::new("/tmp/x")),
+            threat_name: name.to_string(),
+            verdict: Verdict::Malicious,
+            detection: "hash".to_string(),
+            actions: Vec::new(),
+            hostname: String::new(),
+        }
+    }
+
+    /// Contract A7: the day collector never holds more than its room and
+    /// keeps the newest records of the day, whatever order the file has.
+    #[test]
+    fn alert_history_day_collector_holds_at_most_limit() {
+        let mut collector = DayCollector::new(3);
+        for (i, hour) in [5, 1, 9, 3, 7, 0, 8, 2].into_iter().enumerate() {
+            collector.push(alert(&format!("h{hour}"), hour));
+            assert!(collector.records.len() <= 3, "after {i} pushes");
+        }
+        let names: Vec<String> = collector.newest_first().map(|a| a.threat_name).collect();
+        assert_eq!(names, ["h9", "h8", "h7"]);
+        let mut empty = DayCollector::new(0);
+        empty.push(alert("x", 1));
+        assert!(empty.records.is_empty());
+        // In file order (oldest first), the oldest leaves each time.
+        let mut ordered = DayCollector::new(2);
+        for hour in 0..10 {
+            ordered.push(alert(&format!("h{hour}"), hour));
+        }
+        let names: Vec<String> = ordered.newest_first().map(|a| a.threat_name).collect();
+        assert_eq!(names, ["h9", "h8"]);
     }
 }

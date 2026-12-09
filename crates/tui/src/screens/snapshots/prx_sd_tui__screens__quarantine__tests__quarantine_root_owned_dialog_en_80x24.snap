@@ -1,0 +1,26 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&root, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan ▶3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    
+┌ Quarantine ──────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ 3 files quarantined, 5.5 MiB                                                 │
+│ Filter: none; press / to filter by ID, threat or path                        │
+│                                                                              │
+│   ID  ┌ Restore into a directory owned by root? ─────────────────────┐       │
+│ ▶ 0a1b│                                                              │ce.exe │
+│   4e5f│ The directory /var/www is owned by root.                     │n.sh   │
+│   8c9d│                                                              │       │
+│       │ The file would be created there with this directory's owner. │       │
+│       │                                                              │       │
+│       │                ▶[ Cancel ]   [ Restore here ]                │       │
+│ Detail│                                                              │       │
+│   ID: │ y confirm · n or Esc cancel · Tab moves                      │       │
+│   SHA-└──────────────────────────────────────────────────────────────┘01234  │
+│   Path: /home/user/Downloads/invoice.exe                                     │
+│   Threat: Trojan.GenericKD.1                                                 │
+│   Quarantined: 2026-12-03 09:30                                              │
+│   Size: 1.5 MiB                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

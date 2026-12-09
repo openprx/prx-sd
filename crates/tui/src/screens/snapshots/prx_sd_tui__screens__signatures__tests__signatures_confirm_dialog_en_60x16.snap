@@ -1,0 +1,18 @@
+---
+source: crates/tui/src/screens/signatures.rs
+expression: "render_text(&app, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+  1…  2…  3 Quar.  4 Prot. ▶5 Sigs.  6 Net.  7 Config  8…   
+┌ Signatures ──────────────────────────────────────────────┐
+│                                                          │
+│ E┌ Update the signatures? ────────────────────────────┐  │
+│ S│ Local commit: 0123456789ab                         │… │
+│ L│ Remote commit: fedcba987654                        │  │
+│ L│ Source:                                            │  │
+│ Y│ https://github.com/openprx/prx-sd-signatures       │  │
+│ H│              ▶[ Cancel ]   [ Update ]              │  │
+│  │ y confirm · n or Esc cancel · Tab moves            │  │
+│ U└────────────────────────────────────────────────────┘  │
+│ A new version is available. Press u to update.           │
+└──────────────────────────────────────────────────────────┘

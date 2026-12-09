@@ -1,0 +1,18 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&app, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+  1 Status  2 Scan ▶3 Quar.  4 Prot.  5 Sigs.  6…  7…  8…   
+┌ Quarantine ──────────────────────────────────────────────┐
+│  ┌ Delete everything in the quarantine? ──────────────┐  │
+│ 3│ 3 files (5.5 MiB) will be deleted.                 │  │
+│ F│ This cannot be undone.                             │  │
+│  │ Type delete below, then confirm.                   │  │
+│  │ > _                                                │  │
+│ ▶│            ▶[ Cancel ]   [ Delete all ]            │e │
+│  │ Typing: Enter or Esc leaves the field for the      │h │
+│  │ buttons · Tab moves                                │  │
+│  └────────────────────────────────────────────────────┘  │
+│                                                          │
+└──────────────────────────────────────────────────────────┘

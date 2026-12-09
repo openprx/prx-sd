@@ -5,10 +5,18 @@ authors.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Compiles `SignatureDatabase::close` for the test fixtures of the crates
+# that depend on this one (P002 batch 1e-4 audit R2-F1). Only ever enabled
+# from `[dev-dependencies]` entries; release builds never carry it (checked
+# in CI).
+test-hooks = []
+
 [dependencies]
 heed = { workspace = true }
 sha2 = { workspace = true }
 md-5 = { workspace = true }
+sha1 = { workspace = true }
 serde = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
@@ -19,6 +27,7 @@ tokio = { workspace = true }
 yara-x = { workspace = true }
 yara-x-parser = { workspace = true }
 serde_json = { workspace = true }
+prx-sd-engine = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 prx-sd-safefs = { workspace = true }

@@ -5,7 +5,7 @@ expression: "text(&draw(&busy, 120, 40))"
  PRX-SD 9.9.9  /home/user/.prx-sd                                               ROOT   READ-ONLY   Service: not running 
                ┌ Quarantine ───────────────────────────────────────────────────────────────────────────────────────────┐
  1 Status      │                                                                                                       │
- 2 Scan        │ Not available in this build yet; use sd quarantine list.                                              │
+ 2 Scan        │ Reading the quarantine…                                                                               │
 ▶3 Quarantine  │                                                                                                       │
  4 Protection  │                                                                                                       │
  5 Signatures  │                                                                                                       │
@@ -40,5 +40,5 @@ expression: "text(&draw(&busy, 120, 40))"
                │                                                                                                       │
                │                                                                                                       │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   [ ] Prev/next   Esc Dismiss   ? Help   q Quit                                               
+ r d D Restore, Delete, Delete all (read-only mode)   / Filter   Esc Dismiss   ? Help   q Quit                          
  Warning: Unknown theme "nope"; using sublime (available: sublime, light, plain).

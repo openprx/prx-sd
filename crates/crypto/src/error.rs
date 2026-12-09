@@ -30,4 +30,20 @@ pub enum CryptoError {
     /// Any other provider failure (opaque).
     #[error("crypto provider error")]
     Provider,
+    /// The key id named by a signature is not among the pinned keys.
+    #[error("signing key is not pinned")]
+    KeyNotPinned,
+    /// The key is pinned for another role than the one bound to the label.
+    #[error("signing key is pinned for another role")]
+    RoleMismatch,
+    /// A pin table lists one key more than once.
+    #[error("a key is pinned more than once")]
+    PinConflict,
+    /// A detached signature file is over its cap, malformed, or not
+    /// `prx-sd-sig/1` for suite 1.
+    #[error("signature file is malformed")]
+    SigFileMalformed,
+    /// A signature file names another label than the one the caller expects.
+    #[error("signature file names another label")]
+    LabelMismatch,
 }

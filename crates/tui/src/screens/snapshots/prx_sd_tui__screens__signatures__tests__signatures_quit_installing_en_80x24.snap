@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/screens/signatures.rs
+expression: "render_text(&app, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/us…/.prx-sd  Signature update   USER   Service: not running
+  1 Status  2 Scan  3 Quar.  4 Prot. ▶5 Signatures  6 Network  7 Config  8 Logs 
+┌ Signatures ──────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Engine:             0.2.3                                                    │
+│ Signature database: version 7, 1200 SHA-256 and 300 MD5 hashes               │
+│ Last update:        2026-11-20 08:00  (12 days ago)                          │
+│ Local ┌ Quit? ───────────────────────────────────────────────────────┐       │
+│ YARA r│                                                              │       │
+│ Health│ Signature update is installing and cannot be stopped. It     │       │
+│       │ finishes first, then the TUI quits.                          │       │
+│ Update│                                                              │       │
+│ Instal│                    ▶[ Cancel ]   [ Quit ]                    │       │
+│ This s│                                                              │       │
+│ Remote│ y quit · n or Esc cancel · Tab moves                         │       │
+│ Messag└──────────────────────────────────────────────────────────────┘       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+                                                                                
+ Warning: Cancel the running update: the install step cannot be stopped; it     
+          finishes shortly

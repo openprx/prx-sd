@@ -15,6 +15,6 @@ expression: shown
 │     it can still write the database).                    │
 │                                                          │
 └────────────────────────────────────────────────────────▼─┘
- 1-8 Screens   : Commands   j/k Scroll   ? Help   q Quit    
+ r Refresh   Esc Dismiss   j/k Scroll   ? Help   q Quit     
  Warning: The data directory is not set up; nothing is      
           created with --read-only.

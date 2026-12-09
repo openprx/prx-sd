@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&changed, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan ▶3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    
+┌ Quarantine ──────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ 3 files quarantined, 5.5 MiB                                                 │
+│ Filter: none; press / to filter by ID, threat or path                        │
+│                                                                              │
+│   ID       Date             Threat           Size Original path              │
+│ ▶ 0a1b2c3d 2026-12-03 09:30 Trojan.Gener… 1.5 MiB /home/user/D…s/invoice.exe │
+│   4e5f6a7b 2026-12-03 09:30 Suspicious.S… 2.0 KiB /srv/data/scripts/run.sh   │
+│   8c9d0e1f 2026-12-03 09:30 Miner.Linux.… 4.0 MiB /tmp/.cache/miner          │
+│                                                                              │
+│                                                                              │
+│ Details                                                                      │
+│   ID: 0a1b2c3d-0000-4000-8000-000000000001                                   │
+│   SHA-256: 1234567890123456789012345678901234567890123456789012345678901234  │
+│   Path: /home/user/Downloads/invoice.exe                                     │
+│   Threat: Trojan.GenericKD.1                                                 │
+│   Quarantined: 2026-12-03 09:30                                              │
+│   Size: 1.5 MiB                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ r Restore   d Delete   D Delete all   / Filter   Esc Dismiss   ? Help   q Quit 
+ Error: Could not restore Trojan.GenericKD.1: Refused: The file changed during  
+        the operation and was left as it was; try again: Path: /var/www

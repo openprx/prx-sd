@@ -24,4 +24,4 @@ expression: "text(&draw(app, *w, *h))"
 │                                                                              │
 │ Recent threats                                                               │
 └────────────────────────────────────────────────────────────────────────────▼─┘
- 1-8 Screens   : Commands   r Refresh   j/k Scroll   ? Help   q Quit
+ r Refresh   j/k Scroll   ? Help   q Quit

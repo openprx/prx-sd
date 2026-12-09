@@ -132,6 +132,15 @@ pub trait ModelSource: Send + Sync {
 
     fn identity(&self) -> &SourceIdentity;
 
+    /// Checks that the object has not changed since the source was opened;
+    /// a change is [`SourceError::Changed`].
+    ///
+    /// Required, with no default: a wrapper source must forward it to the
+    /// source it reads from (as [`WindowSource`] does), or change detection
+    /// would silently stop. Only a source over immutable memory may return
+    /// `Ok(())` unconditionally.
+    fn verify_unchanged(&self) -> Result<(), SourceError>;
+
     /// Reads exactly `buf.len()` bytes or fails (`Io("short read")` before end of file).
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
         let mut done = 0usize;
@@ -214,6 +223,11 @@ impl ModelSource for SliceSource {
     fn identity(&self) -> &SourceIdentity {
         &self.identity
     }
+
+    fn verify_unchanged(&self) -> Result<(), SourceError> {
+        // The bytes are owned and immutable.
+        Ok(())
+    }
 }
 
 /// A range `[offset, offset + len)` of a parent source. Reads are charged by the parent.
@@ -274,6 +288,10 @@ impl ModelSource for WindowSource<'_> {
 
     fn identity(&self) -> &SourceIdentity {
         &self.identity
+    }
+
+    fn verify_unchanged(&self) -> Result<(), SourceError> {
+        self.parent.verify_unchanged()
     }
 }
 

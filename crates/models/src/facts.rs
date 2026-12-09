@@ -173,6 +173,9 @@ pub enum CoverageGap {
     StructureInvalid,
     AnalysisLimit,
     FormatHasNoView,
+    /// The excluded-region check of design 6.2.1 found an excluded extent that
+    /// is not inert (coverage `Partial { reason: "excluded region not inert" }`).
+    ExcludedNotInert,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +188,7 @@ pub enum FormatFacts {
     Npy(NpyFacts),
     Onnx(OnnxFacts),
     Tf(TfFacts),
+    Keras(KerasFacts),
     Template(TemplateFacts),
     Repo(RepoFacts),
     None,
@@ -204,11 +208,17 @@ pub struct GgufFacts {
     /// File order, at most 500,000.
     pub tensors: Vec<TensorEntry>,
     pub duplicate_tensor_names: Vec<String>,
+    /// The name of each ggml type the tensors use, from the type table that
+    /// did the analysis (the compiled table or a signed set's), sorted by
+    /// id; types that table does not know are absent.
+    pub type_names: Vec<(u32, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvEntry {
     pub key: String,
+    /// The GGUF value type as read (integers of every width share [`KvValue::Int`]).
+    pub value_type: u32,
     pub value: KvValue,
     pub offset: u64,
 }
@@ -362,12 +372,63 @@ pub struct OnnxFacts {
     pub metadata_props: Vec<(String, String)>,
     pub raw_data_ranges: u64,
     pub max_depth: u32,
+    /// File offset and length of every `raw_data` payload, in file order (the
+    /// extents the view provider excludes); at most one million, then
+    /// `raw_data_ranges` still counts and the coverage is not validated.
+    pub raw_data: Vec<(u64, u64)>,
+    /// Checks that needed the model directory and did not get it (design 4.3).
+    pub context_checks_skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TfFacts {
     pub ops: Vec<(String, u64)>,
     pub assets: Vec<(String, Option<MagicKind>)>,
+}
+
+/// What a Keras model file declares (`.h5` attributes, a `.keras` config, or
+/// the metadata of `keras_metadata.pb`); names and flags only.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KerasFacts {
+    pub keras_version: Option<String>,
+    pub backend: Option<String>,
+    pub layers: Vec<KerasLayer>,
+    /// Distinct `module` values of the config.
+    pub modules: Vec<String>,
+    pub h5_links: Vec<H5Link>,
+}
+
+/// An object of the config that names a class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KerasLayer {
+    pub class_name: String,
+    pub module: Option<String>,
+    /// A Lambda layer or a serialized lambda.
+    pub lambda: bool,
+}
+
+/// What a link of an HDF5 file points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum H5LinkKind {
+    /// An external link: another file.
+    External,
+    /// A soft link: a path inside the file.
+    Soft,
+    /// A virtual dataset: data from other files.
+    Virtual,
+    /// A dataset whose raw data is in an external file (old external storage).
+    ExternalStorage,
+}
+
+/// A link of an HDF5 file that is not a hard link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H5Link {
+    pub kind: H5LinkKind,
+    /// Path of the link in the file.
+    pub path: String,
+    /// `file:object` for an external link, the path of a soft link, empty otherwise.
+    pub target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,6 +466,10 @@ pub struct RepoFacts {
     pub hydra_targets: Vec<String>,
     pub kernel_keys: Vec<(String, String)>,
     pub base_model: Option<String>,
+    /// Checks that needed context (sibling configs, directory entries, adapter
+    /// tensors) the caller did not supply; skipped, never reported as findings
+    /// (design 4.3).
+    pub context_checks_skipped: Vec<String>,
 }
 
 #[cfg(test)]

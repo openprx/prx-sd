@@ -1,6 +1,7 @@
-//! Shape of every pickle opcode, protocols 0 to 5 (facts of the `CPython`
-//! pickle protocol, `Lib/pickletools.py`), for recognising a pickle from a few
-//! bytes without interpreting it.
+//! Shape of every pickle opcode, protocols 0 to 5.
+//!
+//! The facts are those of the `CPython` pickle protocol (`Lib/pickletools.py`), for recognising a
+//! pickle from a few bytes without interpreting it.
 //!
 //! Identification and the excluded-region head check (design 6.2.1 item 1)
 //! need only to know whether a byte sequence decodes as valid opcodes with
@@ -10,7 +11,7 @@
 
 /// How an opcode's argument is laid out after the opcode byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Arg {
+pub(crate) enum Arg {
     None,
     /// A fixed number of bytes.
     Fixed(usize),
@@ -29,7 +30,9 @@ enum Arg {
 }
 
 /// Argument layout and protocol of `op`, or `None` for a byte that is no opcode.
-const fn shape(op: u8) -> Option<(Arg, u8)> {
+///
+/// The pickle VM (`crate::pickle::vm::opcode`) decodes with this table too.
+pub(crate) const fn shape(op: u8) -> Option<(Arg, u8)> {
     Some(match op {
         // Protocol 0.
         b'(' | b'.' | b'0' | b'1' | b'2' | b'N' | b'R' | b'a' | b'b' | b'd' | b'l' | b'o' | b's' | b't' => {

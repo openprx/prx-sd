@@ -15,6 +15,6 @@ expression: shown
 │                                                          │
 │                                                          │
 └──────────────────────────────────────────────────────────┘
- 1-8 Screens   : Commands   r Refresh   ? Help   q Quit     
+ r Refresh   Esc Dismiss   ? Help   q Quit                  
  Warning: tui.json is a symbolic link, which is not         
           followed; it was ignored: /srv/prx-…2/tui.json

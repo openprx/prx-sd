@@ -25,6 +25,7 @@ prx-sd-safefs = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }
+notify = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -43,6 +44,7 @@ nix = { version = "0.29", features = ["fs", "signal", "user"] }
 
 [dev-dependencies]
 prx-sd-sdk = { path = ".", features = ["test-hooks"] }
+prx-sd-signatures = { workspace = true, features = ["test-hooks"] }
 
 [lints]
 workspace = true

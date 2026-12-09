@@ -10,14 +10,40 @@ repository.workspace = true
 # Design P011 MF0 2.1. MF1 is the foundation only: the `engine` feature and the
 # `prx-sd-engine` dependency arrive with the adapters (MF11, after P010 E3), and
 # each later batch adds the crates its parser needs (flate2, tar, minijinja, ...).
+[features]
+default = ["crypto"]
+# The `fingerprint` module (MF9; `provenance` joins in MF10): model identity
+# and reference manifests through `prx-sd-crypto` (design 2.1). `serde_json`
+# is a plain dependency since the container and repository engines (MF3, MF4)
+# read JSON without this feature.
+crypto = ["dep:prx-sd-crypto"]
+
 [dependencies]
+flate2 = { workspace = true }
+# Exact pin: the template AST comes from the unstable machinery, which has no
+# semver guarantee (design 2.2). Only `template::syntax` names this crate.
+minijinja = { version = "=3.1.0", default-features = false, features = [
+    "unstable_machinery",
+    "macros",
+    "multi_template",
+    "loop_controls",
+] }
 parking_lot = { workspace = true }
+prx-sd-crypto = { workspace = true, optional = true }
 prx-sd-safefs = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sevenz-rust2 = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
+sevenz-rust2 = { workspace = true, features = ["compress"] }
+# The `signing` feature turns on labelled signing for the manifest signature
+# tests; the `sd` binary never enables it.
+prx-sd-crypto = { workspace = true, features = ["signing"] }
 tempfile = "3"
 
 [lints]

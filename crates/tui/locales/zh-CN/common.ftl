@@ -71,6 +71,7 @@ common-too-small = 终端窗口太小（{ $width }x{ $height }），至少需要
 
 common-confirm-quit-title = 退出？
 common-confirm-job-running = 正在运行。退出将停止该任务。
+common-confirm-job-installing = 正在安装，无法中止。安装完成后才会退出。
 common-confirm-job-running-progress = 正在运行（{ $percent }%）。退出将停止该任务。
 common-confirm-keys = { $yes } 退出 · { $no } 或 { $esc } 取消 · Tab 切换
 common-button-cancel = 取消
@@ -89,3 +90,11 @@ common-error-terminal = 终端错误：{ $details }
 common-verdict-malicious = 恶意
 common-verdict-suspicious = 可疑
 common-verdict-clean = 无威胁
+
+common-input-capped = 输入最多保留 { $max } 个字符，其余已丢弃。
+common-dialog-keys = { $yes } 确认 · { $no } 或 { $esc } 取消 · Tab 切换
+common-dialog-keys-typed = 输入 { $word } 以启用按钮 · { $esc } 取消 · Tab 切换
+common-dialog-keys-field = { $yes } 确认 · { $no } 或 { $esc } 取消 · { $tab } 在输入框和按钮之间切换
+common-confirm-unsaved = 设置有未保存的更改。退出会丢弃它们。
+common-dialog-scroll = { $scrollkeys } 滚动文字（还有内容未显示）
+common-dialog-keys-typing = 输入中：{ $enter } 或 { $esc } 离开输入框并转到按钮 · { $tab } 切换

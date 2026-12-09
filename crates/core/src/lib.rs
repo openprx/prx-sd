@@ -26,16 +26,19 @@
 pub mod config;
 pub mod datadir;
 pub mod engine;
+pub mod engines;
 pub mod exclusions;
 pub mod limits;
 pub mod magic;
 #[cfg(target_os = "linux")]
 pub mod memscan;
+pub mod orchestrator;
 pub mod result;
 #[cfg(target_os = "linux")]
 pub mod rootkit;
 pub mod scanner;
 mod selfmatch;
+pub mod sigdb;
 pub mod virustotal;
 pub mod yara_levels;
 
@@ -45,6 +48,9 @@ pub use datadir::{DataDirTrust, UNTRUSTED_READ_CAP, UntrustedReason, untrusted_d
 pub use engine::ScanEngine;
 pub use exclusions::{ExclusionOffReason, ExclusionState};
 pub use magic::{FileType, detect_magic};
+pub use orchestrator::{Orchestrator, ScanOptions};
+// The types the engine and object incomplete entries carry.
+pub use prx_sd_engine::{EngineId, Limit};
 pub use prx_sd_safefs::FileStamp;
 pub use prx_sd_signatures::yara::RuleTier;
 pub use result::{
@@ -52,7 +58,17 @@ pub use result::{
     Incomplete, LevelSource, SELF_MATCH_DETAIL, ScanResult, Severity, SkipReason, ThreatLevel,
 };
 pub use scanner::{ScannedFile, WalkPlan};
+pub use sigdb::{
+    HashDbOffReason, HashDbState, SignatureDbDetail, SignatureDbOpen, SignatureDbProblem, SignatureStatsRead,
+    describe_detail, open_signature_db, read_signature_stats,
+};
 pub use yara_levels::{LevelPolicy, YaraLevels};
 
 #[cfg(test)]
+mod engine_port_tests;
+#[cfg(test)]
 mod exclusions_tests;
+#[cfg(test)]
+mod legacy_scan;
+#[cfg(test)]
+mod orchestrator_tests;

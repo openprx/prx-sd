@@ -1,4 +1,6 @@
-//! Screen 1, Status (plan 6.2): the overall verdict derived from the health
+//! Screen 1, Status (plan 6.2).
+//!
+//! The overall verdict derived from the health
 //! warnings, each warning with the keys that fix it, the service state, the
 //! signature database, the quarantine, threat records per day and the
 //! recent threats. Every name and path from the SDK is drawn as
@@ -8,7 +10,6 @@
 //! (`owner::poll_gate`); otherwise the screen says why and shows the
 //! service state and the capabilities alone.
 
-use chrono::{DateTime, FixedOffset, Utc};
 use prx_sd_sdk::{AlertRecord, Dashboard, DetectOnlyReason, Enforcement, HealthWarning, Privilege, ServiceState};
 
 use crate::app::{App, Load, ServiceView};
@@ -18,6 +19,7 @@ use crate::i18n::sdk::{Localize, owner_hint};
 use crate::i18n::{Msg, msg};
 use crate::owner::{Gate, sudo_tui_command, tui_command};
 use crate::sanitize::SafeText;
+use crate::screens::{size, when};
 use crate::theme::Token;
 use crate::wrap::wrap_styled;
 
@@ -120,10 +122,10 @@ const fn is_service_warning(warning: &HealthWarning) -> bool {
     )
 }
 
-/// The overall verdict of the current state (batch 4g TUI part, "Verdict
-/// rule"; contract A29b C8). The health and the service view are two probes
-/// at different moments; the service is judged again here, so a
-/// disagreement can only lose PROTECTED or MONITORING, never produce them:
+/// The overall verdict of the current state (batch 4g TUI part, "Verdict rule"; contract A29b C8).
+///
+/// The health and the service view are two probes at different moments; the service is judged again
+/// here, so a disagreement can only lose PROTECTED or MONITORING, never produce them:
 ///
 /// 1. dashboard not loaded, or the service check pending: NOT CHECKED;
 /// 2. any risk warning: AT RISK;
@@ -460,7 +462,7 @@ fn service_rows(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     }
 }
 
-fn gate_msg(app: &App, gate: Gate) -> Msg {
+pub fn gate_msg(app: &App, gate: Gate) -> Msg {
     match gate {
         Gate::ReadOnly => msg::status_gate_read_only(&SafeText::new(cli_commands::READ_ONLY_FLAG)),
         Gate::ForeignOwner { owner: 0 } => msg::status_gate_root_owned(&sudo_tui_command(&app.hint.data_dir)),
@@ -548,33 +550,6 @@ fn hanging_runs(
             p.fit(runs, w)
         })
         .collect()
-}
-
-/// `YYYY-MM-DD HH:MM` in local time (plan 6.10).
-fn when(time: DateTime<Utc>, offset: FixedOffset) -> SafeText {
-    SafeText::new(&time.with_timezone(&offset).format("%Y-%m-%d %H:%M").to_string())
-}
-
-/// A size in binary units, one decimal: value and unit symbol.
-fn size(bytes: u64) -> (SafeText, SafeText) {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes;
-    let mut tenths = 0u64;
-    let mut unit = 0usize;
-    while value >= 1024 && unit + 1 < UNITS.len() {
-        tenths = (value % 1024) * 10 / 1024;
-        value /= 1024;
-        unit += 1;
-    }
-    let shown = if unit == 0 {
-        value.to_string()
-    } else {
-        format!("{value}.{tenths}")
-    };
-    (
-        SafeText::new(&shown),
-        SafeText::new(UNITS.get(unit).copied().unwrap_or("B")),
-    )
 }
 
 fn dashboard_lines(app: &App, p: &Painter<'_>, dash: &Dashboard, w: usize) -> Vec<Painted> {

@@ -9,9 +9,11 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use prx_sd_core::DataDirTrust;
 use prx_sd_quarantine::{
-    AddOptions, AddStage, ListLimits, Quarantine, QuarantineDenied, QuarantineMeta, RestoreDenied, RestoreStage,
-    RestoreTo,
+    AddOptions, AddReport, AddStage, ListLimits, Quarantine, QuarantineDenied, QuarantineMeta, RestoreDenied,
+    RestoreStage, RestoreTo,
 };
+use prx_sd_remediation::audit::AuditLogger;
+use prx_sd_remediation::{RemediationAction, RemediationResult, ThreatAuditRecord};
 use prx_sd_safefs::error::{Denied, OpError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -22,6 +24,7 @@ use crate::error::{
 use crate::path::SdkPath;
 use crate::scan::Finding;
 use crate::settings::load_scan_config;
+use crate::status::Verdict;
 use crate::{Sdk, blocking};
 
 /// Identifier of a quarantine entry (a UUID).
@@ -106,6 +109,15 @@ pub struct QuarantineStats {
     /// than the bound, or unparsable (contract A32).
     #[serde(default)]
     pub skipped: u64,
+    /// Entries in the vault format of an earlier version (metadata format
+    /// 1 or 2) or with an unfinished migration; they restore, and
+    /// [`Sdk::start_quarantine_migration`] reseals them (P010 C2-F).
+    #[serde(default)]
+    pub legacy_entries: u64,
+    /// Entries whose encrypted file is missing or does not have the length
+    /// the record needs; never removed by a migration (P010 C2-F).
+    #[serde(default)]
+    pub damaged_entries: u64,
 }
 
 /// Options of [`Sdk::quarantine_restore`] (contract A2).
@@ -251,20 +263,31 @@ fn probe(path: &Path, operation: Operation) -> Result<Option<fs::Metadata>, SdkE
 
 /// Open an existing vault without creating anything: `None` when the vault
 /// directory, its key or its metadata directory does not exist.
-fn open_existing(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
+pub fn open_existing(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
     let op = Operation::ReadQuarantine;
     let key = dir.join(".key");
     let meta = dir.join("meta");
     if probe(dir, op)?.is_none() || probe(&key, op)?.is_none() || probe(&meta, op)?.is_none() {
         return Ok(None);
     }
-    // `Quarantine::new` opens the key without following a link and without
-    // blocking (a FIFO planted at `.key` cannot hang this call) and keeps the
-    // I/O error in its chain, so a permission problem maps to
-    // `PermissionDenied`.
-    Quarantine::new(dir.to_path_buf())
-        .map(Some)
-        .map_err(|e| SdkError::engine("failed to open quarantine vault", &e, op, Some(dir)))
+    open_vault_no_create(dir)
+}
+
+/// `Quarantine::open_existing` (P002 batch 1e design 15.6, 1e-2b-1 audit
+/// open question 11): the vault, `meta/` and the key are opened as
+/// `Quarantine::new` opens them (the key without following a link and
+/// without blocking), but nothing is created even when an entry vanished
+/// since the probes. The I/O error stays in the chain, so a permission
+/// problem maps to `PermissionDenied`.
+fn open_vault_no_create(dir: &Path) -> Result<Option<Quarantine>, SdkError> {
+    Quarantine::open_existing(dir).map_err(|e| {
+        SdkError::engine(
+            "failed to open quarantine vault",
+            &e,
+            Operation::ReadQuarantine,
+            Some(dir),
+        )
+    })
 }
 
 /// The bounds of a listing of the vault of `data_dir` (contract A32): one
@@ -476,7 +499,27 @@ fn map_add_error(err: &anyhow::Error, requested: &Path, vault_dir: &Path) -> Sdk
     SdkError::engine("failed to quarantine file", err, operation, Some(path))
 }
 
-fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -> Result<QuarantineId, SdkError> {
+pub fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -> Result<QuarantineId, SdkError> {
+    add_report(dir, path, threat_name, options)
+        .map(|report| QuarantineId(report.id))
+        .map_err(|failure| failure.error)
+}
+
+/// A failed add: the error for the caller and the text its audit record
+/// carries. Boxed in `add_report`'s result, as the error is large.
+struct AddFailure {
+    error: SdkError,
+    text: String,
+}
+
+/// The text the audit record of a failed quarantine carries, as `sd daemon`
+/// writes it: the refusal's own words, otherwise "quarantine failed: ...".
+fn failure_text(err: &anyhow::Error) -> String {
+    err.downcast_ref::<QuarantineDenied>()
+        .map_or_else(|| format!("quarantine failed: {err:#}"), ToString::to_string)
+}
+
+fn add_report(dir: &Path, path: &Path, threat_name: &str, options: AddOptions) -> Result<AddReport, Box<AddFailure>> {
     // Absolute against the current directory now, without resolving links,
     // so the stored original path never depends on a later process's current
     // directory. Every other check runs in the vault on descriptors (contract
@@ -484,29 +527,99 @@ fn add_blocking(dir: &Path, path: &Path, threat_name: &str, options: AddOptions)
     // `ops::make_absolute` keeps a trailing separator refused and pops only
     // leading `..` against the physical current directory (audit 1e-2b-2
     // F-1); its refusals map like the vault's.
-    let absolute = prx_sd_safefs::ops::make_absolute(path).map_err(|e| match e {
-        OpError::Denied(Denied::NotARegularFile { .. }) => {
-            SdkError::refused(Refusal::NotARegularFile, Some(SdkPath::from(path)))
-        }
-        other => SdkError::engine(
-            "failed to make path absolute",
-            &anyhow::Error::new(other),
-            Operation::ReadFile,
-            Some(path),
-        ),
+    let absolute = prx_sd_safefs::ops::make_absolute(path).map_err(|e| {
+        let text = format!("quarantine failed: {e}");
+        let error = match e {
+            OpError::Denied(Denied::NotARegularFile { .. }) => {
+                SdkError::refused(Refusal::NotARegularFile, Some(SdkPath::from(path)))
+            }
+            other => SdkError::engine(
+                "failed to make path absolute",
+                &anyhow::Error::new(other),
+                Operation::ReadFile,
+                Some(path),
+            ),
+        };
+        Box::new(AddFailure { error, text })
     })?;
     let vault = Quarantine::new(dir.to_path_buf()).map_err(|e| {
-        SdkError::engine(
-            "failed to open quarantine vault",
-            &e,
-            Operation::WriteQuarantine,
-            Some(dir),
-        )
+        Box::new(AddFailure {
+            error: SdkError::engine(
+                "failed to open quarantine vault",
+                &e,
+                Operation::WriteQuarantine,
+                Some(dir),
+            ),
+            text: failure_text(&e),
+        })
     })?;
-    vault
-        .add(&absolute, threat_name, options)
+    vault.add(&absolute, threat_name, options).map_err(|e| {
+        Box::new(AddFailure {
+            error: map_add_error(&e, &absolute, dir),
+            text: failure_text(&e),
+        })
+    })
+}
+
+/// What the audit record of a quarantine says about the threat: the level
+/// and detection type `sd daemon` records.
+#[derive(Debug, Clone)]
+pub struct AuditThreat {
+    /// `malicious`, `suspicious` or `clean`.
+    pub level: &'static str,
+    /// The detection type's name (`Hash`, `YaraRule`, ...), or `Unknown`.
+    pub detection_type: String,
+}
+
+impl AuditThreat {
+    /// The words of a verdict and detection kind.
+    pub fn of(verdict: Verdict, detection: Option<impl fmt::Debug>) -> Self {
+        Self {
+            level: match verdict {
+                Verdict::Malicious => "malicious",
+                Verdict::Suspicious => "suspicious",
+                Verdict::Clean => "clean",
+            },
+            detection_type: detection.map_or_else(|| "Unknown".to_string(), |d| format!("{d:?}")),
+        }
+    }
+}
+
+/// [`add_blocking`] that also writes an audit record of the attempt into
+/// `audit_dir`, with the fields `sd daemon` writes: the path, threat name,
+/// level and detection type, and one `Quarantined` action (its entry id and
+/// other names on success, the failure text otherwise). The record goes
+/// through the audit writer's no-follow append; a record that cannot be
+/// written is logged and does not change the quarantine's result.
+pub fn add_audited(
+    dir: &Path,
+    audit_dir: &Path,
+    path: &Path,
+    threat_name: &str,
+    options: AddOptions,
+    threat: &AuditThreat,
+) -> Result<QuarantineId, SdkError> {
+    let outcome = add_report(dir, path, threat_name, options);
+    let action = match &outcome {
+        Ok(report) => RemediationResult::success(RemediationAction::Quarantined {
+            quarantine_id: report.id.to_string(),
+        })
+        .with_other_links(Some(report.other_links)),
+        Err(failure) => RemediationResult::failure(
+            RemediationAction::Quarantined {
+                quarantine_id: String::new(),
+            },
+            failure.text.clone(),
+        ),
+    };
+    let record = ThreatAuditRecord::new(path, threat_name, threat.level, &threat.detection_type, vec![action]);
+    let logged = AuditLogger::new(audit_dir.to_path_buf()).and_then(|logger| logger.log(&record));
+    if let Err(e) = logged {
+        tracing::error!(error = %format!("{e:#}"), "failed to write the audit record of a quarantine");
+    }
+    outcome
         .map(|report| QuarantineId(report.id))
-        .map_err(|e| map_add_error(&e, &absolute, dir))
+        .map_err(|failure| failure.error)
 }
 
 fn restore_blocking(
@@ -536,11 +649,11 @@ fn restore_blocking(
 }
 
 impl Sdk {
-    fn quarantine_dir(&self) -> PathBuf {
+    pub(crate) fn quarantine_dir(&self) -> PathBuf {
         self.inner.paths.quarantine.as_path().to_path_buf()
     }
 
-    fn data_dir(&self) -> PathBuf {
+    pub(crate) fn data_dir(&self) -> PathBuf {
         self.inner.paths.data_dir.as_path().to_path_buf()
     }
 
@@ -615,6 +728,8 @@ impl Sdk {
     /// token it behaves like `quarantine_add` with that size limit. As root,
     /// into a vault that is not root's, only a file owned by the vault's
     /// single owner is accepted ([`Refusal::UntrustedVault`] otherwise).
+    /// Every attempt, successful or not, is recorded in the audit log with
+    /// the fields `sd daemon` writes.
     pub async fn quarantine_finding(&self, finding: &Finding) -> Result<QuarantineId, SdkError> {
         let dir = self.quarantine_dir();
         let data_dir = self.inner.paths.data_dir.as_path().to_path_buf();
@@ -622,10 +737,12 @@ impl Sdk {
         let path = finding.path.as_path().to_path_buf();
         let threat_name = finding.threat_name.clone().unwrap_or_else(|| "Unknown".to_string());
         let stamp = finding.file_token.map(prx_sd_core::FileStamp::from);
+        let audit_dir = self.inner.paths.audit.as_path().to_path_buf();
+        let threat = AuditThreat::of(finding.verdict, finding.detection);
         blocking(move || {
             let max_len = load_scan_config(&data_dir, &config_file)?.max_file_size;
             let options = AddOptions::new().expect_if(stamp).max_len(max_len);
-            add_blocking(&dir, &path, &threat_name, options)
+            add_audited(&dir, &audit_dir, &path, &threat_name, options, &threat)
         })
         .await
     }
@@ -718,19 +835,102 @@ pub fn stats_if_exists(dir: &Path, limits: ListLimits) -> Result<Option<Quaranti
     match open_existing(dir)? {
         None if probe(dir, Operation::ReadQuarantine)?.is_none() => Ok(None),
         None => Ok(Some(QuarantineStats::default())),
-        Some(vault) => {
-            let read = |e: anyhow::Error| {
-                SdkError::engine("failed to list quarantine", &e, Operation::ReadQuarantine, Some(dir))
+        Some(vault) => stats_of(&vault, dir, limits).map(Some),
+    }
+}
+
+/// Stats of an opened vault, read within `limits`.
+fn stats_of(vault: &Quarantine, dir: &Path, limits: ListLimits) -> Result<QuarantineStats, SdkError> {
+    let read =
+        |e: anyhow::Error| SdkError::engine("failed to list quarantine", &e, Operation::ReadQuarantine, Some(dir));
+    let (stats, listing) = vault.stats_limited(limits).map_err(read)?;
+    Ok(QuarantineStats {
+        count: u64::try_from(stats.count).unwrap_or(u64::MAX),
+        total_size: stats.total_size,
+        orphaned_files: stats.orphaned_files,
+        truncated: listing.truncated,
+        skipped: listing.skipped,
+        legacy_entries: stats.legacy_entries,
+        damaged_entries: stats.damaged_entries,
+    })
+}
+
+/// What a read-only look at the vault found, for the status calls
+/// (contract A10, P002 batch 1e design 6).
+pub struct VaultProbe {
+    /// The stats (`None` without a vault), or why they could not be read.
+    pub(crate) stats: Result<Option<QuarantineStats>, SdkError>,
+    /// The vault exists, but opening it failed
+    /// ([`crate::HealthWarning::QuarantineUnavailable`]).
+    pub(crate) unavailable: bool,
+    /// The vault was opened by root and is not trusted
+    /// ([`crate::HealthWarning::QuarantineVaultUntrusted`]).
+    pub(crate) untrusted: bool,
+}
+
+/// Whether a vault counts as untrusted for the effective uid `euid`: only
+/// root is at risk from a vault another user can change (design 2.7).
+pub const fn vault_untrusted_for(euid: u32, trusted: bool) -> bool {
+    euid == 0 && !trusted
+}
+
+/// The effective uid; never root on platforms without one.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    prx_sd_safefs::fsat::effective_uid()
+}
+
+#[cfg(not(unix))]
+const fn effective_uid() -> u32 {
+    u32::MAX
+}
+
+/// Look at the vault `dir` without creating anything: its stats, and
+/// whether it is unavailable or, for root, untrusted.
+pub fn probe_vault(dir: &Path, limits: ListLimits) -> VaultProbe {
+    let op = Operation::ReadQuarantine;
+    let present = |path: &Path| probe(path, op).map(|m| m.is_some());
+    let complete = match (present(dir), present(&dir.join(".key")), present(&dir.join("meta"))) {
+        (Ok(false), _, _) => {
+            return VaultProbe {
+                stats: Ok(None),
+                unavailable: false,
+                untrusted: false,
             };
-            let (stats, listing) = vault.stats_limited(limits).map_err(read)?;
-            Ok(Some(QuarantineStats {
-                count: u64::try_from(stats.count).unwrap_or(u64::MAX),
-                total_size: stats.total_size,
-                orphaned_files: stats.orphaned_files,
-                truncated: listing.truncated,
-                skipped: listing.skipped,
-            }))
         }
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            return VaultProbe {
+                stats: Err(e),
+                unavailable: false,
+                untrusted: false,
+            };
+        }
+        (Ok(true), Ok(key), Ok(meta)) => key && meta,
+    };
+    if !complete {
+        // A vault directory without its key or `meta/` holds nothing yet.
+        return VaultProbe {
+            stats: Ok(Some(QuarantineStats::default())),
+            unavailable: false,
+            untrusted: false,
+        };
+    }
+    match open_vault_no_create(dir) {
+        Ok(Some(vault)) => VaultProbe {
+            untrusted: vault_untrusted_for(effective_uid(), vault.is_trusted()),
+            stats: stats_of(&vault, dir, limits).map(Some),
+            unavailable: false,
+        },
+        Ok(None) => VaultProbe {
+            stats: Ok(None),
+            unavailable: false,
+            untrusted: false,
+        },
+        Err(e) => VaultProbe {
+            stats: Err(e),
+            unavailable: true,
+            untrusted: false,
+        },
     }
 }
 
@@ -745,9 +945,11 @@ mod tests {
             quarantine_time: Utc::now(),
             sha256: String::new(),
             file_size: 1,
-            nonce: [0; 12],
+            nonce: None,
             format_version: prx_sd_quarantine::META_FORMAT_VERSION,
             source: None,
+            crypto: None,
+            migrated_from: None,
         }
     }
 

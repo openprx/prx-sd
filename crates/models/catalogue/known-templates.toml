@@ -1,0 +1,142 @@
+# Known-good chat templates (plan P011 6.5, design 5.2): SHA-256 of the
+# whole template text. Hashes are facts. A match turns branch findings
+# (PM-TPL-020, PM-TPL-021) into the Info note PM-TPL-032; it never lowers an
+# SSTI or directive finding. With `line_endings = "tolerant"` the text also
+# matches after CRLF is read as LF and with one trailing newline more or
+# less (gguf-radar `known_templates.py`, MIT, reimplemented).
+#
+# A signed `model-rules` set may add entries.
+
+schema = "prx-known-templates/1"
+
+[[template]]
+sha256 = "14eb88260794ceb8fb4790b6314341141de651cf9bf7f7d6506f49ba41a70b88"
+name = "froggeric Qwen fixed chat template v17, file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "5a55571dba256b560b00ccd59eb88b72b916c234646e0c7a69a0d943442272b9"
+name = "froggeric Qwen fixed chat template v17, one-line file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "1839b811093c7cdcaf99801f489344642534871ef8e532751d0c0ee41a5ca7a6"
+name = "froggeric Qwen fixed chat template v18, file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "4421085c9d753b25c8c821fab3bc29652b7ff8d0365ba98ecc8b4b57610f9cb0"
+name = "froggeric Qwen fixed chat template v18, one-line file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "4649b3fa3db3fda4d51173ed4ff0175fde7ece8bbceb9d595d04d862020c9746"
+name = "froggeric Qwen fixed chat template v19, file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "b7264db49518bbe8af5d8865c33fcd52fdb25f1ea289dc4ed83c6eb283843bbb"
+name = "froggeric Qwen fixed chat template v19, one-line file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "27d22ab352efbb63cdcc379cc58924f16b2949931e6f185b959f8930efc9520b"
+name = "froggeric Qwen fixed chat template v20, file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "80c8164c0ab9832cadca55a34812c4018d36e32df354d4f2db230ea031a121ac"
+name = "froggeric Qwen fixed chat template v20, one-line file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "d203f3342d8a7f8474dd55563eece3a26e71b21c6f667c9db9c93b762b3bf997"
+name = "froggeric Qwen fixed chat template v21, file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "2e244ec30e9482a903fd4a153e62a04315dcbee915297e93377d4af742da6f6c"
+name = "froggeric Qwen fixed chat template v21, one-line file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "398edf5b5bb802fb6b9c9a8dba670d09f2aaeef6fdcaa0b2ca307265f59f78dc"
+name = "froggeric Qwen fixed chat template v22, file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "55df5c0fac18270ce101c0ab7805662f1e9abeea53b497f2190a8d5788a77e21"
+name = "froggeric Qwen fixed chat template v22, one-line file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "e4d4955420645f1a65fb89fc1a4ed676fee7cd8214e76a3f520c8c8f33784da7"
+name = "froggeric Qwen fixed chat template v22.1, file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "eeb13d2623eac5636b8fcc11366250500e32dd48faff29d1b731f7ef5dee5b48"
+name = "froggeric Qwen fixed chat template v22.1, one-line file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "55d027bfded4407d214e5718e2f2804de73e8439148297397655ff507a30f2a5"
+name = "froggeric Qwen fixed chat template v22.2, file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "d3cca7887326ef691608e3b85d4956ca75d73af27531faf3369a2c9d3e06e0f2"
+name = "froggeric Qwen fixed chat template v22.2, one-line file"
+source = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "b7a3a520a4bc1beae6a25d615f9215580df8eea926f488256c2bef74039433c0"
+name = "NVIDIA Nemotron Nano v2 chat template, tokenizer_config.json"
+source = "https://huggingface.co/nvidia/NVIDIA-Nemotron-Nano-9B-v2"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "52ae8e50fa083e63a0a5726eeffc85502089b82064aceb1bddf0366f7317b3f8"
+name = "NVIDIA Nemotron Nano v2 chat template, copy in llama.cpp"
+source = "https://github.com/ggml-org/llama.cpp"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "fcf7a096fe99a48fd9ad2b250bf9237e96e8f48bffec1c7ea4d3f225176cd40e"
+name = "ChatML"
+source = "canary known_templates/chatml.jinja"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "51cae80fbc29f47ae194cff291a4fbbd9358bc270b939b078bf25b489384b87e"
+name = "Llama 3"
+source = "canary known_templates/llama-3.jinja"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "6439f642d4e619817cc31f7d857831db78e40ec1b55500e84957d1e428169ed2"
+name = "Mistral instruct"
+source = "canary known_templates/mistral.jinja"
+line_endings = "tolerant"
+
+[[template]]
+sha256 = "f0206845c9ebc3abb4735d44f286eb81ce99238ad2accc710c6fc60e6cb8ccc8"
+name = "Qwen"
+source = "canary known_templates/qwen.jinja"
+line_endings = "tolerant"

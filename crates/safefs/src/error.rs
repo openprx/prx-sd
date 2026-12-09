@@ -90,6 +90,16 @@ pub enum Denied {
     /// The entry is not the file the caller expected: it was replaced or
     /// modified since its stamp was taken (P002 batch 1e design 14.2 item 4).
     FileChanged { path: PathBuf },
+    /// The file has more than one name (P002 batch 1e design 13.2). The
+    /// helpers of batch 1e-4 report a hard-linked file they skip through
+    /// [`crate::ops::AppendOutcome`]; the variant is for callers that refuse.
+    HardLinked { path: PathBuf, links: u64 },
+    /// The file belongs to a user the operation does not act for (design
+    /// 13.2; reported by the helpers through [`crate::ops::AppendOutcome`]).
+    ForeignOwner { path: PathBuf, uid: u32 },
+    /// The file is larger than the caller's limit; nothing was read
+    /// ([`crate::ops::read_regular_file`]).
+    TooLarge { path: PathBuf, len: u64, max: u64 },
 }
 
 impl Denied {
@@ -101,7 +111,10 @@ impl Denied {
             | Self::Symlink { path, .. }
             | Self::NotARegularFile { path }
             | Self::Changed { path }
-            | Self::FileChanged { path } => path,
+            | Self::FileChanged { path }
+            | Self::HardLinked { path, .. }
+            | Self::ForeignOwner { path, .. }
+            | Self::TooLarge { path, .. } => path,
         }
     }
 }
@@ -132,6 +145,11 @@ impl fmt::Display for Denied {
                 "the file at {} is not the one that was scanned (replaced or modified since); not changed",
                 path.display()
             ),
+            Self::HardLinked { path, links } => write!(f, "the file has {links} names: {}", path.display()),
+            Self::ForeignOwner { path, uid } => write!(f, "owned by another user (uid {uid}): {}", path.display()),
+            Self::TooLarge { path, len, max } => {
+                write!(f, "larger than {max} bytes ({len} bytes): {}", path.display())
+            }
         }
     }
 }

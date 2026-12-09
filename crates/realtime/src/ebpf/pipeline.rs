@@ -612,7 +612,9 @@ mod tests {
         assert_eq!(executor.scan_count.load(Ordering::Relaxed), 0);
     }
 
-    /// Test 3: Exec /tmp/evil followed by Connect — Correlator produces
+    /// Test 3.
+    ///
+    /// Exec /tmp/evil followed by Connect — Correlator produces
     /// ExecThenConnect alert.  AlertCooldown lets the first through and
     /// blocks the second identical alert.
     ///

@@ -1,0 +1,27 @@
+---
+source: crates/tui/src/screens/settings.rs
+expression: "render_text(&key, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs.  6 Network ▶7 Settings  8 Logs    
+┌ Settings ────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Configuration file: /home/user/.prx-sd/config.json                           │
+│                                                                              │
+│   Maximum file size    104857600                       bytes, 1 KiB to 4 GiB │
+│   Scan threads         4                               1 to 1024             │
+│   Time per file (ms)   30000                           100 to 600000         │
+│   Heuristic threshold  60                              0 to 100              │
+│   Scan archives        [x] on                                                │
+│   Archive depth        3                               0 to 16               │
+│   Excluded paths       /proc:*.iso                     entries separated by… │
+│   Update server URL    (none)                          https:// address, em… │
+│ ▶ VirusTotal API key   ••••••••••••••••••••••••••••_   never shown; X remov… │
+│                                                                              │
+│ never shown; X removes it                                                    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ Enter Edit   s Esc Save, Discard (no changes)   X Remove key   ? Help   q Quit

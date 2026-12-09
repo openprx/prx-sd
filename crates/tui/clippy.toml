@@ -21,6 +21,16 @@ allow-dbg-in-tests = true
 disallowed-methods = [
     { path = "std::sync::Mutex::new", reason = "Use parking_lot::Mutex (sync) or tokio::sync::Mutex (async)" },
     { path = "std::sync::RwLock::new", reason = "Use parking_lot::RwLock (sync) or tokio::sync::RwLock (async)" },
+    # P008 design 16.3, as in the workspace clippy.toml: the signature database only through the gate.
+    # The terminal UI depends only on prx-sd-sdk (its type boundary), so neither path can be named from
+    # crates/tui/src/gate_probe.rs and no probe compiles; the entries guard a future direct dependency.
+    # gate-probe: exempt prx_sd_signatures::database::SignatureDatabase::open (the TUI does not link prx-sd-signatures, so no probe compiles)
+    # gate-probe: exempt heed::EnvOpenOptions::open (the TUI does not link heed, so no probe compiles)
+    # gate-probe: exempt prx_sd_signatures::database::read_stats_read_only (the TUI does not link prx-sd-signatures, so no probe compiles)
+    { path = "prx_sd_signatures::database::SignatureDatabase::open", reason = "open the signature database only through prx_sd_core::open_signature_db", allow-invalid = true },
+    { path = "heed::EnvOpenOptions::open", reason = "LMDB environments are opened only behind prx_sd_core::open_signature_db", allow-invalid = true },
+    # P002 batch 1e-4 audit F-1: the read-only statistics only through prx_sd_core::read_signature_stats.
+    { path = "prx_sd_signatures::database::read_stats_read_only", reason = "read the signature database statistics only through prx_sd_core::read_signature_stats", allow-invalid = true },
     # Type-boundary gate of the terminal UI (plan P002, batch 3b): text
     # reaches a widget only through `crates/tui/src/i18n/render.rs`, from
     # catalogue messages and sanitised text. The targeted `expect`s are in
@@ -73,6 +83,7 @@ disallowed-methods = [
     { path = "crossterm::style::Print", reason = "only the terminal guard and the SGR writer write to the terminal" },
     { path = "crossterm::style::PrintStyledContent", reason = "only the terminal guard and the SGR writer write to the terminal" },
     { path = "crossterm::terminal::SetTitle", reason = "an untrusted title would reach the terminal inside an OSC sequence" },
+    { path = "prx_sd_tui::sanitize::SafeText::as_plain_string", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
     { path = "prx_sd_tui::sanitize::SafeText::as_display_string", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
     { path = "prx_sd_tui::sanitize::Segment::text", reason = "flattening drops the escape style; draw SafeText through i18n::render" },
 ]

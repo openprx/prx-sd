@@ -1,0 +1,26 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&overwrite, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan ▶3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    
+┌ Quarantine ──────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ 3 files quarantined, 5.5 MiB                                                 │
+│ Filter: none; press / to filter by ID, threat or path                        │
+│                                                                              │
+│   ID  ┌ Replace the existing file? ──────────────────────────────────┐       │
+│ ▶ 0a1b│                                                              │ce.exe │
+│   4e5f│ A file already exists at /var/www/index.php                  │n.sh   │
+│   8c9d│                                                              │       │
+│       │ Restoring replaces it with the quarantined file.             │       │
+│       │                                                              │       │
+│       │                  ▶[ Cancel ]   [ Replace ]                   │       │
+│ Detail│                                                              │       │
+│   ID: │ y confirm · n or Esc cancel · Tab moves                      │       │
+│   SHA-└──────────────────────────────────────────────────────────────┘01234  │
+│   Path: /home/user/Downloads/invoice.exe                                     │
+│   Threat: Trojan.GenericKD.1                                                 │
+│   Quarantined: 2026-12-03 09:30                                              │
+│   Size: 1.5 MiB                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

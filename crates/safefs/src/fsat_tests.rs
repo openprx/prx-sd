@@ -952,6 +952,9 @@ fn stamp_from_statat_equals_stamp_from_metadata() {
         assert_eq!(facts.kind, kind, "{name}");
         assert_eq!(Some(facts.stamp), crate::FileStamp::of(&meta), "{name}");
         assert_eq!(facts.nlink, std::os::unix::fs::MetadataExt::nlink(&meta), "{name}");
+        // Owner and mode of the entry itself (P008 design 16.4).
+        assert_eq!(facts.uid, std::os::unix::fs::MetadataExt::uid(&meta), "{name}");
+        assert_eq!(facts.mode, std::os::unix::fs::MetadataExt::mode(&meta), "{name}");
     }
     // The stamp of the opened descriptor equals the entry's.
     let file = open_file_nofollow(&walked.deepest, OsStr::new("f")).unwrap();
@@ -1028,4 +1031,51 @@ fn list_names_limited_stops_past_the_bound() {
     let (names, more) = list_names_limited(&dir, 0).unwrap();
     assert_eq!((names.len(), more), (0, true));
     assert_eq!(list_names(&dir).unwrap().len(), 5);
+}
+
+#[test]
+fn sync_dir_durable_syncs_and_reports_an_injected_error() {
+    let (_tmp, base) = base();
+    let dir = walk(&base, euid()).unwrap().deepest;
+    sync_dir_durable(&dir).unwrap();
+    let _guard = set_hook(|point| {
+        if point == Hook::BeforeDurableSync {
+            Err(io::Error::other("injected sync failure"))
+        } else {
+            Ok(())
+        }
+    });
+    let err = sync_dir_durable(&dir).unwrap_err();
+    assert_eq!(err.to_string(), "injected sync failure");
+}
+
+#[test]
+fn lock_dir_exclusive_excludes_a_second_locker_until_dropped() {
+    let (_tmp, base) = base();
+    let dir = walk(&base, euid()).unwrap().deepest;
+    let held = lock_dir_exclusive(&dir).unwrap();
+    // A second descriptor of the same directory cannot take the lock.
+    let other = rustix::fs::openat(
+        &dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    assert_eq!(
+        rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+        Err(Errno::WOULDBLOCK)
+    );
+    drop(held);
+    rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+}
+
+#[test]
+fn lock_unavailable_classifies_only_missing_lock_support() {
+    for errno in [Errno::NOLCK, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::BADF] {
+        assert!(lock_unavailable(&io::Error::from(errno)), "{errno:?}");
+    }
+    for errno in [Errno::ACCESS, Errno::INTR, Errno::IO] {
+        assert!(!lock_unavailable(&io::Error::from(errno)), "{errno:?}");
+    }
 }

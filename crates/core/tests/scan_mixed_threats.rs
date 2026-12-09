@@ -3,7 +3,8 @@
 //!
 //! Exercises the full detection pipeline with multiple detection methods active
 //! simultaneously and verifies correct aggregation.
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -203,12 +204,13 @@ rule DualTestEvil {
 
     let result = engine.scan_file(&path).await.expect("scan");
 
-    // Hash is checked first and returns early, so detection_type should be Hash.
+    // The hash layer names the result; the other engines still run after a
+    // hash hit (P010 E0-D1) but never take the name from it.
     assert_eq!(result.threat_level, ThreatLevel::Malicious);
     assert_eq!(
         result.detection_type,
         Some(DetectionType::Hash),
-        "hash match should take priority (fast-path early return)"
+        "hash match should take priority"
     );
 }
 

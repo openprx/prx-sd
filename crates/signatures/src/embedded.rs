@@ -75,10 +75,59 @@ pub fn embedded_sources_digest(files: &[EmbeddedRuleFile]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// The built-in SHA-256 blocklist compiled into the binary.
+///
+/// Moved here from the CLI (P008 batch 2 design 16.4): `<hex_hash>
+/// <malware_name>` per line, `#` for comments. First-run setup imports it into an empty signature
+/// database, and [`crate::HashSignatures::built_in`] looks it up in memory
+/// when no database is opened.
+pub const EMBEDDED_HASHES: &str = include_str!("../../../signatures-db/hashes/sha256_blocklist.txt");
+
+/// The entries of [`EMBEDDED_HASHES`]: `(hash bytes, name)`, in file order.
+///
+/// Parsed as the first-run import parsed them before the move (design 16.8
+/// f3-7: the same count): every `<hex> <name>` line whose hex decodes. A
+/// line that is empty, a comment, without a name or with invalid hex is
+/// skipped. The list also carries one 32-digit (MD5) EICAR line, which the
+/// import has always put into the SHA-256 table, where a SHA-256 lookup
+/// never matches it.
+pub fn embedded_sha256_entries() -> Vec<(Vec<u8>, String)> {
+    EMBEDDED_HASHES
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let (hex, name) = line.split_once(char::is_whitespace)?;
+            let name = name.trim();
+            let bytes = decode_hex(hex.trim())?;
+            (!bytes.is_empty() && !name.is_empty()).then(|| (bytes, name.to_string()))
+        })
+        .collect()
+}
+
+/// The bytes of the hexadecimal string `s`; `None` for an odd length or a
+/// character that is not a hex digit.
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| s.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_hex_rejects_odd_and_non_hex() {
+        assert_eq!(decode_hex("4d5a"), Some(vec![0x4d, 0x5a]));
+        assert_eq!(decode_hex("4d5"), None);
+        assert_eq!(decode_hex("zz"), None);
+    }
 
     #[test]
     fn embedded_rules_are_non_empty() {

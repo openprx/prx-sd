@@ -1,0 +1,43 @@
+---
+source: crates/tui/src/screens/scan.rs
+expression: "render_text(&idle, w, h)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+               ┌ Scan ─────────────────────────────────────────────────────────────────────────────────────────────────┐
+ 1 Status      │                                                                                                       │
+▶2 Scan        │ Target: /home/user/Downloads                                                                          │
+ 3 Quarantine  │ [x] Recursive (r)   [ ] List clean files (c)                                                          │
+ 4 Protection  │                                                                                                       │
+ 5 Signatures  │ Press t to type or paste a path (files and folders), then Enter to scan.                              │
+ 6 Network     │   Verdict    Threat                        Path                                                       │
+ 7 Settings    │   Findings appear here.                                                                               │
+ 8 Logs        │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   Enter Scan   Q Quarantine (no finding selected)   t Target   i Details      
+ e Errors   r Recursive   c Clean files   ? Help   q Quit

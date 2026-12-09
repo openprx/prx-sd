@@ -1,0 +1,26 @@
+---
+source: crates/tui/src/screens/quarantine.rs
+expression: "render_text(&restore, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan ▶3 Quarantine  4 Prot.  5 Sigs.  6 Net.  7 Config  8 Logs    
+┌ Quarantine ──────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ 3 files quarantined, 5.5 MiB                                                 │
+│ Filter┌ Restore this file? ──────────────────────────────────────────┐       │
+│       │ Threat: Trojan.GenericKD.1                                   │       │
+│   ID  │ SHA-256:                                                     │       │
+│ ▶ 0a1b│ 123456789012345678901234567890123456789012345678901234567890 │ce.exe │
+│   4e5f│ 1234                                                         │n.sh   │
+│   8c9d│ Restore to: /home/user/Downloads/invoice.exe                 │       │
+│       │ This writes a file detected as malicious back to disk.       │       │
+│       │ Another target (leave empty for the recorded path):          │       │
+│       │ > _                                                          │       │
+│ Detail│                  ▶[ Cancel ]   [ Restore ]                   │       │
+│   ID: │ Typing: Enter or Esc leaves the field for the buttons · Tab  │       │
+│   SHA-│ moves                                                        │01234  │
+│   Path└──────────────────────────────────────────────────────────────┘       │
+│   Threat: Trojan.GenericKD.1                                                 │
+│   Quarantined: 2026-12-03 09:30                                              │
+│   Size: 1.5 MiB                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

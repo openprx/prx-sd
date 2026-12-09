@@ -371,3 +371,492 @@ fn denied_display_never_contains_link_target() {
         assert!(!shown.contains("SECRET-TARGET-7f3a"), "{shown}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Batch 1e-4: write_file_atomically, append_line_no_follow, read_regular_file
+// (design 12.1, 13.2; mutation rows of 13.10). Inert test data only.
+// ---------------------------------------------------------------------------
+
+use std::ffi::OsString;
+use std::time::Duration;
+
+use super::{
+    AppendOutcome, FORCED_TEMP_NAMES, ModeRule, OwnerRule, WriteAttrs, append_line_no_follow, append_skip,
+    create_dir_all, read_regular_file, resolve_mode, resolve_owner, root_may_append, write_file_atomically,
+};
+
+const FIXED_0600: WriteAttrs = WriteAttrs {
+    mode: ModeRule::Fixed(0o600),
+    owner: OwnerRule::KeepExistingElseDirectory,
+};
+
+fn mkfifo(path: &Path) {
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// Run `f` on its own thread; fail if it does not return within 5 s (an
+/// open of a FIFO without `O_NONBLOCK` would hang).
+fn within_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("did not return in time (blocked)")
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+#[test]
+fn write_atomically_parent_swapped_writes_only_original_dir() {
+    // O_EXCL: a hard link to a file outside, planted at the temporary name
+    // the write takes first, is never opened: the write takes another name,
+    // the outside file keeps its content and does not become the result.
+    let (_tmp, base) = base();
+    let dir = base.join("d");
+    fs::create_dir(&dir).unwrap();
+    let outside = base.join("outside");
+    fs::write(&outside, b"outside").unwrap();
+    let planted = OsString::from(".prx-sd-planted.tmp");
+    fs::hard_link(&outside, dir.join(&planted)).unwrap();
+    FORCED_TEMP_NAMES.with(|n| n.borrow_mut().push_back(planted.clone()));
+    write_file_atomically(&dir.join("f"), b"new", FIXED_0600).unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), b"outside");
+    assert_eq!(fs::read(dir.join("f")).unwrap(), b"new");
+    assert_ne!(
+        fs::metadata(dir.join("f")).unwrap().ino(),
+        fs::metadata(&outside).unwrap().ino()
+    );
+    assert_eq!(fs::metadata(&outside).unwrap().nlink(), 2);
+    assert_eq!(names(&dir), vec![".prx-sd-planted.tmp".to_string(), "f".to_string()]);
+
+    // The parent is moved away after the walk and replaced by a link to
+    // `victim`, which holds a file of the same name: the write lands in the
+    // walked directory, the victim's file stays.
+    let shared = base.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let parent = shared.join("parent");
+    fs::create_dir(&parent).unwrap();
+    fs::write(parent.join("f"), b"old").unwrap();
+    let victim = base.join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("f"), b"victim").unwrap();
+    let moved = shared.join("moved");
+    let (p, m, v) = (parent.clone(), moved.clone(), victim.clone());
+    let guard = set_hook(move |point| {
+        if point == Hook::OpsAfterWalk {
+            fs::rename(&p, &m)?;
+            symlink(&v, &p)?;
+        }
+        Ok(())
+    });
+    write_file_atomically(&parent.join("f"), b"new", FIXED_0600).unwrap();
+    drop(guard);
+    assert_eq!(fs::read(moved.join("f")).unwrap(), b"new");
+    assert_eq!(names(&moved), vec!["f".to_string()]);
+    assert_eq!(fs::read(victim.join("f")).unwrap(), b"victim");
+    assert_eq!(names(&victim), vec!["f".to_string()]);
+}
+
+#[test]
+fn write_atomically_keeps_mode_0600() {
+    let (_tmp, base) = base();
+    // Replacing a 0644 file, and creating a new one: 0600 both times, the
+    // process's owner, nothing left behind.
+    let file = base.join("config.json");
+    fs::write(&file, b"{}").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    write_file_atomically(&file, b"{\"a\":1}", FIXED_0600).unwrap();
+    assert_eq!(mode_of(&file), 0o600);
+    assert_eq!(fs::read(&file).unwrap(), b"{\"a\":1}");
+    let fresh = base.join("fresh");
+    write_file_atomically(&fresh, b"x", FIXED_0600).unwrap();
+    assert_eq!(mode_of(&fresh), 0o600);
+    assert_eq!(fs::metadata(&fresh).unwrap().uid(), rustix::process::geteuid().as_raw());
+    assert_eq!(names(&base), vec!["config.json".to_string(), "fresh".to_string()]);
+
+    // A missing parent is not created; a link at the name is replaced, never
+    // written through.
+    assert!(matches!(
+        write_file_atomically(&base.join("missing").join("f"), b"x", FIXED_0600),
+        Err(OpError::NotFound { .. })
+    ));
+    assert!(fs::symlink_metadata(base.join("missing")).is_err());
+    let outside = base.join("outside");
+    fs::write(&outside, b"keep").unwrap();
+    let link = base.join("link");
+    symlink(&outside, &link).unwrap();
+    write_file_atomically(&link, b"new", FIXED_0600).unwrap();
+    assert!(fs::symlink_metadata(&link).unwrap().is_file());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+}
+
+#[test]
+fn write_atomically_keep_existing_mode_masks_0o755() {
+    let (_tmp, base) = base();
+    let rule = WriteAttrs {
+        mode: ModeRule::KeepExistingElse(0o644),
+        owner: OwnerRule::KeepExistingElseDirectory,
+    };
+    // setuid and group and other write are never carried over.
+    let file = base.join("lists");
+    fs::write(&file, b"old").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o4777)).unwrap();
+    write_file_atomically(&file, b"new", rule).unwrap();
+    assert_eq!(mode_of(&file), 0o755);
+    // An ordinary mode is kept.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    write_file_atomically(&file, b"newer", rule).unwrap();
+    assert_eq!(mode_of(&file), 0o640);
+    // No regular file at the name (nothing, or a link): the else mode.
+    let fresh = base.join("fresh");
+    write_file_atomically(&fresh, b"x", rule).unwrap();
+    assert_eq!(mode_of(&fresh), 0o644);
+    let target = base.join("target");
+    fs::write(&target, b"t").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = base.join("link");
+    symlink(&target, &link).unwrap();
+    write_file_atomically(&link, b"x", rule).unwrap();
+    assert_eq!(mode_of(&link), 0o644);
+    assert_eq!(mode_of(&target), 0o600);
+
+    // The rule itself.
+    assert_eq!(resolve_mode(ModeRule::KeepExistingElse(0o644), Some(0o100_4777)), 0o755);
+    assert_eq!(resolve_mode(ModeRule::KeepExistingElse(0o644), Some(0o100_0664)), 0o644);
+    assert_eq!(resolve_mode(ModeRule::KeepExistingElse(0o644), None), 0o644);
+    assert_eq!(resolve_mode(ModeRule::Fixed(0o600), Some(0o100_0777)), 0o600);
+}
+
+#[test]
+fn write_atomically_owner_rule() {
+    let rule = OwnerRule::KeepExistingElseDirectory;
+    // Root: the replaced file's owner, else the directory's.
+    assert_eq!(resolve_owner(rule, 0, Some((1000, 1000)), (0, 0)), Some((1000, 1000)));
+    assert_eq!(resolve_owner(rule, 0, None, (1000, 20)), Some((1000, 20)));
+    // Other users and the process rule: no fchown.
+    assert_eq!(resolve_owner(rule, 1000, Some((1000, 1000)), (1000, 20)), None);
+    assert_eq!(
+        resolve_owner(OwnerRule::Process, 0, Some((1000, 1000)), (1000, 20)),
+        None
+    );
+}
+
+#[test]
+fn append_skips_hard_linked_file() {
+    let (_tmp, base) = base();
+    // A new file is created with the create mode and gets the line.
+    let log = base.join("log");
+    assert_eq!(
+        append_line_no_follow(&log, "one", 0o600).unwrap(),
+        AppendOutcome::Appended
+    );
+    assert_eq!(
+        append_line_no_follow(&log, "two", 0o600).unwrap(),
+        AppendOutcome::Appended
+    );
+    assert_eq!(fs::read(&log).unwrap(), b"one\ntwo\n");
+    assert_eq!(mode_of(&log), 0o600);
+    // A second name for it: skipped, nothing written to either name.
+    let other = base.join("elsewhere");
+    fs::hard_link(&log, &other).unwrap();
+    assert_eq!(
+        append_line_no_follow(&log, "three", 0o600).unwrap(),
+        AppendOutcome::SkippedHardLinked { links: 2 }
+    );
+    assert_eq!(fs::read(&other).unwrap(), b"one\ntwo\n");
+}
+
+#[test]
+fn append_root_policy_skips_foreign_owner() {
+    // Root appends to its own files, and to the owner's file in a directory
+    // only that owner can write.
+    assert_eq!(append_skip(0, 1, 0, 1000, 0o40_1777), None);
+    assert_eq!(append_skip(0, 1, 1000, 1000, 0o40_0755), None);
+    // A file another user put into a shared directory (`/tmp`), or into a
+    // directory that is not theirs, or into their own directory that others
+    // can write: skipped.
+    let foreign = Some(AppendOutcome::SkippedForeignOwner { uid: 1000 });
+    assert_eq!(append_skip(0, 1, 1000, 0, 0o40_1777), foreign);
+    assert_eq!(append_skip(0, 1, 1000, 1001, 0o40_0755), foreign);
+    assert_eq!(append_skip(0, 1, 1000, 1000, 0o40_0775), foreign);
+    // Other users: only the link count.
+    assert_eq!(append_skip(1000, 1, 1001, 0, 0o40_1777), None);
+    assert_eq!(
+        append_skip(1000, 3, 1000, 1000, 0o40_0755),
+        Some(AppendOutcome::SkippedHardLinked { links: 3 })
+    );
+    assert!(root_may_append(0, 5, 0o40_0777));
+    assert!(!root_may_append(5, 5, 0o40_0757));
+}
+
+#[test]
+fn append_refuses_symlink_and_fifo() {
+    let (_tmp, base) = base();
+    // A link to a regular file outside: refused, the file unchanged.
+    let outside = base.join("outside");
+    fs::write(&outside, b"keep\n").unwrap();
+    let link = base.join("log");
+    symlink(&outside, &link).unwrap();
+    match denied(append_line_no_follow(&link, "x", 0o600)) {
+        Denied::Symlink { reason, .. } => assert_eq!(reason, SymlinkReason::TargetIsLink),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs::read(&outside).unwrap(), b"keep\n");
+    // A dangling link: refused, its target not created.
+    let dangling = base.join("dangling");
+    symlink(base.join("created"), &dangling).unwrap();
+    assert!(matches!(
+        denied(append_line_no_follow(&dangling, "x", 0o600)),
+        Denied::Symlink { .. }
+    ));
+    assert!(fs::symlink_metadata(base.join("created")).is_err());
+    // A FIFO without a reader: refused at once.
+    let fifo = base.join("fifo");
+    mkfifo(&fifo);
+    let f = fifo.clone();
+    let result = within_timeout(move || append_line_no_follow(&f, "x", 0o600));
+    assert_eq!(denied(result), Denied::NotARegularFile { path: fifo.clone() });
+    // A FIFO with a reader opens, and the type check refuses it before any
+    // write.
+    let reader = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+            .open(&fifo)
+            .unwrap()
+    };
+    let f = fifo.clone();
+    let result = within_timeout(move || append_line_no_follow(&f, "x", 0o600));
+    assert_eq!(denied(result), Denied::NotARegularFile { path: fifo });
+    let mut got = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut &reader, &mut got);
+    assert!(got.is_empty(), "written into the FIFO: {got:?}");
+    // A directory.
+    let dir = base.join("dir");
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(
+        denied(append_line_no_follow(&dir, "x", 0o600)),
+        Denied::NotARegularFile { path: dir }
+    );
+}
+
+#[test]
+fn read_regular_file_refuses_fifo_symlink_and_oversize() {
+    let (_tmp, base) = base();
+    let file = base.join("f");
+    // Absent, or below a missing directory: none.
+    assert!(read_regular_file(&file, 16).unwrap().is_none());
+    assert!(
+        read_regular_file(&base.join("missing").join("f"), 16)
+            .unwrap()
+            .is_none()
+    );
+    // A regular file within the cap.
+    fs::write(&file, b"content").unwrap();
+    let read = read_regular_file(&file, 16).unwrap().unwrap();
+    assert_eq!(read.bytes, b"content");
+    assert!(read.metadata.is_file());
+    // In place before the call: a link, a FIFO, an oversized file.
+    let outside = base.join("outside");
+    fs::write(&outside, b"secret").unwrap();
+    let link = base.join("link");
+    symlink(&outside, &link).unwrap();
+    assert!(matches!(
+        denied(read_regular_file(&link, 16)),
+        Denied::Symlink {
+            reason: SymlinkReason::TargetIsLink,
+            ..
+        }
+    ));
+    let fifo = base.join("fifo");
+    mkfifo(&fifo);
+    let f = fifo.clone();
+    assert_eq!(
+        denied(within_timeout(move || read_regular_file(&f, 16))),
+        Denied::NotARegularFile { path: fifo }
+    );
+    let big = base.join("big");
+    fs::write(&big, [b'x'; 17]).unwrap();
+    assert_eq!(
+        denied(read_regular_file(&big, 16)),
+        Denied::TooLarge {
+            path: big.clone(),
+            len: 17,
+            max: 16
+        }
+    );
+
+    // Swapped after the pre-check, before the open: the open and the
+    // descriptor checks hold on their own.
+    let swap = |path: PathBuf, into: fn(&Path)| {
+        within_timeout(move || {
+            fs::write(&path, b"ok").unwrap();
+            let p = path.clone();
+            let _guard = set_hook(move |point| {
+                if point == Hook::ReadBeforeOpen {
+                    fs::remove_file(&p)?;
+                    into(&p);
+                }
+                Ok(())
+            });
+            read_regular_file(&path, 16)
+        })
+    };
+    let swapped = base.join("swapped-link");
+    let result = swap(swapped, |p| {
+        symlink(p.with_file_name("outside"), p).unwrap();
+    });
+    assert!(
+        matches!(
+            denied(result),
+            Denied::Symlink {
+                reason: SymlinkReason::TargetIsLink,
+                ..
+            }
+        ),
+        "a link swapped in is not followed"
+    );
+    let swapped = base.join("swapped-fifo");
+    let result = swap(swapped.clone(), mkfifo);
+    assert_eq!(denied(result), Denied::NotARegularFile { path: swapped });
+    let swapped = base.join("swapped-big");
+    let result = swap(swapped.clone(), |p| fs::write(p, [b'x'; 32]).unwrap());
+    assert_eq!(
+        denied(result),
+        Denied::TooLarge {
+            path: swapped,
+            len: 32,
+            max: 16
+        }
+    );
+}
+
+/// A FIFO already in place is never opened, not even non-blocking: a writer
+/// blocked opening it stays blocked across the read (the `lstat` pre-check).
+#[test]
+fn read_regular_file_does_not_open_fifo() {
+    let (_tmp, base) = base();
+    let fifo = base.join("prx-sd.pid");
+    mkfifo(&fifo);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer_path = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        let file = fs::OpenOptions::new().write(true).open(&writer_path);
+        let _ = tx.send(());
+        drop(file);
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let f = fifo.clone();
+    assert_eq!(
+        denied(within_timeout(move || read_regular_file(&f, 64))),
+        Denied::NotARegularFile { path: fifo.clone() }
+    );
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the read end of the FIFO was opened"
+    );
+    // Release the writer.
+    let reader = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+            .open(&fifo)
+            .unwrap()
+    };
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(reader);
+    writer.join().unwrap();
+}
+
+#[test]
+fn create_dir_all_creates_private_levels_and_refuses_untrusted_links() {
+    let (_tmp, base) = base();
+    let deep = base.join("a").join("b");
+    assert_eq!(create_dir_all(&deep).unwrap(), deep);
+    assert_eq!(mode_of(&base.join("a")), 0o700);
+    assert_eq!(mode_of(&deep), 0o700);
+    // Existing: nothing changes.
+    assert_eq!(create_dir_all(&deep).unwrap(), deep);
+    // A link in a directory others can write is not followed.
+    let shared = base.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let elsewhere = base.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, shared.join("l")).unwrap();
+    assert!(matches!(
+        denied(create_dir_all(&shared.join("l").join("x"))),
+        Denied::Symlink { .. }
+    ));
+    assert_eq!(names(&elsewhere), Vec::<String>::new());
+    assert!(matches!(
+        denied(create_dir_all(Path::new("relative/dir"))),
+        Denied::RelativePath { .. }
+    ));
+}
+
+/// Root (container on the QA host): the replaced file's owner is kept, a
+/// new file takes the directory's owner.
+#[test]
+#[ignore = "needs root"]
+fn root_write_atomically_keeps_existing_owner() {
+    let (_tmp, base) = base();
+    let dir = base.join("user");
+    fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::chown(&dir, Some(1000), Some(1000)).unwrap();
+    let file = dir.join("config.json");
+    fs::write(&file, b"{}").unwrap();
+    std::os::unix::fs::chown(&file, Some(1001), Some(1001)).unwrap();
+    write_file_atomically(&file, b"{\"a\":1}", FIXED_0600).unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    assert_eq!((meta.uid(), meta.gid(), meta.mode() & 0o7777), (1001, 1001, 0o600));
+    let fresh = dir.join("fresh");
+    write_file_atomically(&fresh, b"x", FIXED_0600).unwrap();
+    let meta = fs::metadata(&fresh).unwrap();
+    assert_eq!((meta.uid(), meta.gid()), (1000, 1000));
+}
+
+/// Root: a file another user owns in a sticky world-writable directory is
+/// skipped; root's own file there is written.
+#[test]
+#[ignore = "needs root"]
+fn root_append_skips_foreign_owned_file() {
+    let (_tmp, base) = base();
+    let shared = base.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    let planted = shared.join("dns.log");
+    fs::write(&planted, b"").unwrap();
+    std::os::unix::fs::chown(&planted, Some(1000), Some(1000)).unwrap();
+    assert_eq!(
+        append_line_no_follow(&planted, "x", 0o600).unwrap(),
+        AppendOutcome::SkippedForeignOwner { uid: 1000 }
+    );
+    assert_eq!(fs::read(&planted).unwrap(), b"");
+    let own = shared.join("own.log");
+    assert_eq!(
+        append_line_no_follow(&own, "x", 0o600).unwrap(),
+        AppendOutcome::Appended
+    );
+}

@@ -1,6 +1,7 @@
-//! CLI smoke tests — verifies that every `sd` subcommand responds to
-//! `--help` with exit code 0.  These tests are intentionally minimal:
-//! they only exercise the argument-parsing layer, not any business logic.
+//! CLI smoke tests: every `sd` subcommand responds to `--help` with exit code 0.
+//!
+//! These tests are intentionally minimal: they only exercise the argument-parsing layer, not any
+//! business logic.
 //!
 //! Run with:
 //!   cargo test -p sd -- `commands_smoke`
@@ -77,6 +78,7 @@ help_smoke_test!(help_quarantine_restore, "quarantine", "restore");
 help_smoke_test!(help_quarantine_delete, "quarantine", "delete");
 help_smoke_test!(help_quarantine_delete_all, "quarantine", "delete-all");
 help_smoke_test!(help_quarantine_stats, "quarantine", "stats");
+help_smoke_test!(help_quarantine_migrate, "quarantine", "migrate");
 
 // ── Config sub-subcommands ────────────────────────────────────────────────────
 

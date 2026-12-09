@@ -11,7 +11,8 @@ cargo-fuzz = true
 # fuzz infrastructure of P010 R3.
 [dependencies]
 libfuzzer-sys = "0.4.13"
-prx-sd-models = { path = ".." }
+# The parsers only: the `crypto` feature (fingerprints) has no fuzz target yet.
+prx-sd-models = { path = "..", default-features = false }
 
 # Outside the main workspace.
 [workspace]
@@ -50,6 +51,20 @@ bench = false
 [[bin]]
 name = "sanitise"
 path = "fuzz_targets/sanitise.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "container"
+path = "fuzz_targets/container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keras_tf"
+path = "fuzz_targets/keras_tf.rs"
 test = false
 doc = false
 bench = false

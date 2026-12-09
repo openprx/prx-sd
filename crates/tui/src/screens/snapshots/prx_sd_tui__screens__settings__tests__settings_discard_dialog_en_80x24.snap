@@ -1,0 +1,26 @@
+---
+source: crates/tui/src/screens/settings.rs
+expression: "render_text(&discard, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs.  6 Network ▶7 Settings  8 Logs    
+┌ Settings ────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Configuration file: /home/user/.prx-sd/config.json                           │
+│ Unsaved changes                                                              │
+│ ▶ Maximum file size    104857600                       bytes, 1 KiB to 4 GiB │
+│   Scan┌ Discard the changes? ────────────────────────────────────────┐       │
+│   Time│                                                              │       │
+│   Heur│ What was edited is lost; the saved settings stay as they     │       │
+│   Scan│ are.                                                         │       │
+│   Arch│                                                              │       │
+│   Excl│                  ▶[ Cancel ]   [ Discard ]                   │ed by… │
+│   Upda│                                                              │s, em… │
+│   Viru│ y confirm · n or Esc cancel · Tab moves                      │remov… │
+│       └──────────────────────────────────────────────────────────────┘       │
+│ bytes, 1 KiB to 4 GiB                                                        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

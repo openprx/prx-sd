@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use prx_sd_signatures::{SignatureDatabase, YaraEngine, YaraScanStatus};
+use prx_sd_signatures::{HashSignatures, YaraEngine, YaraScanStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::limits::ProcessScanLimits;
@@ -310,7 +310,7 @@ fn process_name(pid: u32) -> String {
 pub fn scan_process(
     pid: u32,
     yara: &YaraEngine,
-    db: &SignatureDatabase,
+    db: &HashSignatures,
     levels: &LevelPolicy,
     timeout_per_file_ms: u64,
 ) -> Result<MemScanResult> {
@@ -422,7 +422,7 @@ pub fn scan_process(
 pub fn scan_process_unless_own(
     pid: u32,
     yara: &YaraEngine,
-    db: &SignatureDatabase,
+    db: &HashSignatures,
     levels: &LevelPolicy,
     timeout_per_file_ms: u64,
 ) -> Option<Result<MemScanResult>> {
@@ -446,7 +446,7 @@ pub fn scan_process_unless_own(
 /// accessed are silently skipped.
 pub fn scan_all_processes(
     yara: &YaraEngine,
-    db: &SignatureDatabase,
+    db: &HashSignatures,
     levels: &LevelPolicy,
     timeout_per_file_ms: u64,
 ) -> MemScanSummary {

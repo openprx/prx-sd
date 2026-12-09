@@ -1566,7 +1566,7 @@ dependencies = [
  "detection-bench-selfcheck",
  "detection-bench-tool",
  "flate2",
- "lzma-rust2",
+ "lzma-rust2 0.25.0",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -3604,6 +3604,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c7861572250348d13073a9035c6a83f3e583ec9a76a65ce92f338fe1107d8f5"
+
+[[package]]
 name = "mac_address"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4799,6 +4805,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "flate2",
  "libc",
+ "prx-sd-engine",
  "prx-sd-heuristic",
  "prx-sd-parsers",
  "prx-sd-quarantine",
@@ -4811,9 +4818,9 @@ dependencies = [
  "rand 0.8.8",
  "rayon",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tar",
  "tempfile",
  "tokio",
@@ -4829,6 +4836,8 @@ dependencies = [
  "openmls_traits",
  "parking_lot",
  "prx-sd-crypto",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
@@ -4838,12 +4847,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "prx-sd-engine"
+version = "0.2.3"
+dependencies = [
+ "chrono",
+ "prx-sd-safefs",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "prx-sd-heuristic"
 version = "0.2.3"
 dependencies = [
  "anyhow",
  "prx-sd-parsers",
  "serde",
+ "serde_json",
  "tracing",
  "tract-onnx",
 ]
@@ -4852,9 +4875,16 @@ dependencies = [
 name = "prx-sd-models"
 version = "0.2.3"
 dependencies = [
+ "flate2",
+ "minijinja",
  "parking_lot",
+ "prx-sd-crypto",
  "prx-sd-safefs",
+ "regex",
  "serde",
+ "serde_json",
+ "sevenz-rust2",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
@@ -4895,8 +4925,8 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "chrono",
+ "prx-sd-crypto",
  "prx-sd-safefs",
- "rand 0.8.8",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -4982,6 +5012,7 @@ dependencies = [
  "chrono",
  "flate2",
  "nix 0.29.0",
+ "notify",
  "parking_lot",
  "prx-sd-core",
  "prx-sd-quarantine",
@@ -5012,9 +5043,11 @@ dependencies = [
  "flate2",
  "heed",
  "md-5 0.10.6",
+ "prx-sd-engine",
  "prx-sd-safefs",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -5037,7 +5070,9 @@ dependencies = [
  "insta",
  "nix 0.29.0",
  "parking_lot",
+ "prx-sd-safefs",
  "prx-sd-sdk",
+ "prx-sd-signatures",
  "ratatui",
  "serde",
  "serde_json",
@@ -5958,6 +5993,18 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct 1.0.0",
  "serde",
+]
+
+[[package]]
+name = "sevenz-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e668242e054ba8b7360918104c30c6685bdedf847909a784cf267d002f40a6a"
+dependencies = [
+ "crc32fast",
+ "js-sys",
+ "lzma-rust2 0.26.0",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -8436,7 +8483,7 @@ dependencies = [
  "hmac 0.13.0",
  "indexmap",
  "libc",
- "lzma-rust2",
+ "lzma-rust2 0.25.0",
  "memchr",
  "nix 0.32.0",
  "pbkdf2",

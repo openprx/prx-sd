@@ -18,10 +18,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use aes_gcm::aead::OsRng;
 use anyhow::{Context, Result};
 use prx_sd_safefs::FileStamp;
-use rand::RngCore;
 
 use crate::key::KEY_LEN;
 use crate::target::RestoreDenied;
@@ -39,7 +37,7 @@ pub fn restore_refused(to: &Path) -> anyhow::Error {
 /// Which vault directory a vault file is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Area {
-    /// The vault directory (`<id>.enc`, `.key`).
+    /// The vault directory (`<id>.e3`, `<id>.enc`, `.key`).
     Vault,
     /// The metadata directory (`<id>.json`).
     Meta,
@@ -49,6 +47,39 @@ pub enum Area {
 #[derive(Debug)]
 pub struct NewFile {
     path: PathBuf,
+    file: fs::File,
+}
+
+impl NewFile {
+    /// The created file.
+    pub const fn file(&self) -> &fs::File {
+        &self.file
+    }
+}
+
+/// A vault file opened for reading (not a link, a regular file) and its
+/// size.
+#[derive(Debug)]
+pub struct Opened {
+    /// The open file.
+    pub file: fs::File,
+    /// Its size.
+    pub len: u64,
+}
+
+/// The exclusive lock of a vault: `File::lock` on `<vault>\.lock` (P010 C0
+/// design 4.5, F-C8); held until dropped.
+#[derive(Debug)]
+pub struct VaultLock {
+    _held: fs::File,
+}
+
+/// Name of the lock file in the vault directory.
+const LOCK_NAME: &str = ".lock";
+
+/// Whether an error of [`Store::lock`] means the file system offers no lock.
+pub fn lock_unavailable(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported
 }
 
 /// Free space is not checked on this platform.
@@ -149,17 +180,135 @@ impl Store {
 
     pub fn create(&self, area: Area, name: &str, data: &[u8]) -> Result<NewFile> {
         let path = self.file(area, name);
-        let mut file = fs::OpenOptions::new()
+        self.create_with(area, name, |mut file| {
+            file.write_all(data)
+                .with_context(|| format!("failed to write vault file: {}", path.display()))
+        })
+    }
+
+    /// Create `name` exclusively, let `write` fill it and sync it; removed
+    /// again when either fails.
+    pub fn create_with(&self, area: Area, name: &str, write: impl FnOnce(&fs::File) -> Result<()>) -> Result<NewFile> {
+        let path = self.file(area, name);
+        let file = fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&path)
             .with_context(|| format!("failed to create vault file: {}", path.display()))?;
-        if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        let written = write(&file).and_then(|()| {
+            file.sync_all()
+                .with_context(|| format!("failed to write vault file: {}", path.display()))
+        });
+        if let Err(e) = written {
             drop(file);
             let _ = fs::remove_file(&path);
-            return Err(anyhow::Error::new(e).context(format!("failed to write vault file: {}", path.display())));
+            return Err(e);
         }
-        Ok(NewFile { path })
+        Ok(NewFile { path, file })
+    }
+
+    /// Open `name` for reading when it is a regular file (a link is not
+    /// followed); `None` when it does not exist.
+    pub fn open_regular(&self, area: Area, name: &str) -> Result<Option<Opened>> {
+        let path = self.file(area, name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("failed to inspect: {}", path.display()))),
+        };
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("vault file is a symbolic link; not followed: {}", path.display());
+        }
+        if !meta.is_file() {
+            anyhow::bail!("vault file is not a regular file: {}", path.display());
+        }
+        let file = fs::File::open(&path).with_context(|| format!("failed to open vault file: {}", path.display()))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("failed to stat vault file: {}", path.display()))?
+            .len();
+        Ok(Some(Opened { file, len }))
+    }
+
+    /// The size of `name` when it is a regular file of the size `held` has
+    /// now. No stable file identity exists in `std` on this platform, so
+    /// the comparison is by type and size only (not hardened, design 2.8).
+    pub fn len_if_same(&self, area: Area, name: &str, held: &fs::File) -> Result<Option<u64>> {
+        let path = self.file(area, name);
+        let now = held
+            .metadata()
+            .with_context(|| format!("failed to stat vault file: {}", path.display()))?
+            .len();
+        Ok(self.regular_len(area, name)?.filter(|len| *len == now))
+    }
+
+    /// Whether two open files are the same file. No stable file identity
+    /// exists in `std` here, so this compares their sizes (not hardened,
+    /// design 2.8).
+    #[allow(clippy::unused_self)] // same signature as the Unix store
+    pub fn same_file(&self, a: &fs::File, b: &fs::File) -> Result<bool> {
+        let a = a.metadata().context("failed to stat vault file")?;
+        let b = b.metadata().context("failed to stat vault file")?;
+        Ok(a.is_file() && b.is_file() && a.len() == b.len())
+    }
+
+    /// Remove `name` when [`Self::len_if_same`] accepts it. Returns whether
+    /// it was removed.
+    pub fn unlink_if_same(&self, area: Area, name: &str, held: &fs::File) -> Result<bool> {
+        if self.len_if_same(area, name, held)?.is_none() {
+            return Ok(false);
+        }
+        self.remove_regular(area, name)
+    }
+
+    /// The size of `name` when it is a regular file (a link is not
+    /// followed); `None` otherwise.
+    pub fn regular_len(&self, area: Area, name: &str) -> Result<Option<u64>> {
+        let path = self.file(area, name);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => Ok(Some(m.len())),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("failed to inspect: {}", path.display()))),
+        }
+    }
+
+    /// Replace the record `name` in `meta\` through `<name>.migrate` and
+    /// `std::fs::rename` (`MoveFileExW` with replace; design 4.6).
+    pub fn replace_record(&self, name: &str, data: &[u8]) -> Result<()> {
+        let temp = format!("{name}.migrate");
+        self.remove_regular(Area::Meta, &temp)?;
+        let NewFile { path, file } = self.create(Area::Meta, &temp, data)?;
+        // Closed before the rename, so no sharing mode can refuse it.
+        drop(file);
+        let to = self.file(Area::Meta, name);
+        if let Err(e) = fs::rename(&path, &to) {
+            if let Err(removed) = fs::remove_file(&path) {
+                tracing::warn!(path = ?path, error = %removed, "failed to remove temporary vault record");
+            }
+            return Err(anyhow::Error::new(e).context(format!("failed to replace vault record: {}", to.display())));
+        }
+        Ok(())
+    }
+
+    /// Windows has no directory sync (design 4.6): a no-op.
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)] // same signature as the Unix store
+    pub const fn sync_durable(&self, _area: Area) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Take the vault's exclusive lock: `File::lock` on `<vault>\.lock`,
+    /// created when missing; blocks until granted.
+    pub fn lock(&self) -> io::Result<VaultLock> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.join(LOCK_NAME))?;
+        file.lock()?;
+        Ok(VaultLock { _held: file })
     }
 
     pub fn discard(&self, new: &NewFile) {
@@ -270,8 +419,9 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
 /// design 15.4a ([`crate::key`]): rung 1 is skipped, rung 2 is
 /// `persist_noclobber`, rung 3 an exclusive create without sharing.
 fn load_or_create_key(path: &Path) -> Result<[u8; KEY_LEN]> {
-    let mut key = [0u8; KEY_LEN];
-    OsRng.fill_bytes(&mut key);
+    let key = prx_sd_crypto::crypto()
+        .and_then(prx_sd_crypto::Crypto::random::<KEY_LEN>)
+        .context("failed to generate the vault key")?;
     let mut io = WindowsKeyIo {
         path: path.to_path_buf(),
     };

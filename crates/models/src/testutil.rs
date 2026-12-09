@@ -35,6 +35,47 @@ pub fn marker_pickle() -> Vec<u8> {
     v
 }
 
+/// Standard base64 with padding; test data only.
+pub fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let symbol = |v: u32| {
+        let i = usize::try_from(v & 0x3F).unwrap_or(0);
+        ALPHABET.get(i).map_or('=', |&b| char::from(b))
+    };
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk.first().copied().map_or(0, u32::from);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(symbol(n >> 18));
+        out.push(symbol(n >> 12));
+        out.push(if chunk.len() > 1 { symbol(n >> 6) } else { '=' });
+        out.push(if chunk.len() > 2 { symbol(n) } else { '=' });
+    }
+    out
+}
+
+/// A `BINUNICODE` opcode (`X`, 4-byte length) carrying `text`.
+pub fn binunicode(text: &[u8]) -> Vec<u8> {
+    let mut v = vec![b'X'];
+    v.extend_from_slice(&u32_of(len64(text)));
+    v.extend_from_slice(text);
+    v
+}
+
+/// A protocol 2 pickle that calls `module.name(arg)` with one allow-listed string argument.
+pub fn call_pickle(module: &str, name: &str, arg: &str) -> Vec<u8> {
+    let mut v = vec![0x80, 0x02, b'c'];
+    v.extend_from_slice(module.as_bytes());
+    v.push(b'\n');
+    v.extend_from_slice(name.as_bytes());
+    v.push(b'\n');
+    v.extend_from_slice(&binunicode(arg.as_bytes()));
+    v.extend_from_slice(&[0x85, b'R', b'.']);
+    v
+}
+
 /// CRC-32 (IEEE 802.3, as zip uses it), bitwise; test data only.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = u32::MAX;
@@ -280,6 +321,14 @@ mod tests {
         assert_eq!(l.headers.len(), 95);
         assert_eq!(l.end_record, l.cd.0 + 95);
         assert_eq!(l.central.len(), 95 + 22);
+    }
+
+    #[test]
+    fn base64_known_answers() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 
     #[test]

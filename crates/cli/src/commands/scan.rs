@@ -107,8 +107,9 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64) -
 /// `max_len` bytes, the scan configuration's `max_file_size` (design 15.2).
 async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64) -> Result<()> {
     // Each result is decided on its action basis: a self-match detection
-    // (the product's own rule text, design 4.7) never counts, any other
-    // detection keeps its full weight (audit MF-2).
+    // (the product's own rule text, design 4.7) and the incomplete-scan
+    // marker (P010 E1 audit S1) never count, any other detection keeps its
+    // full weight (audit MF-2).
     let threats: Vec<(&ScanResult, ActionBasis<'_>)> = results
         .iter()
         // A report-only result never leads to an action (design 5.5).
@@ -252,6 +253,9 @@ pub async fn run(
     let config = build_config(&trust, threads, exclude, default_exclusions);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
+    // Notes T1, T2 and T3 (design 16.5), once, before the scan, in every
+    // output form.
+    super::print_hash_db_notes(&engine);
 
     let start = Instant::now();
     // Skips of the walks (design 4.9); walked skipped files are not returned.
@@ -344,7 +348,8 @@ pub async fn run(
     #[allow(clippy::cast_possible_truncation)] // Scan duration won't exceed u64::MAX ms.
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
-    let totals = output::ScanTotals::new(&results, plan, errors, engine.exclusion_state());
+    let totals = output::ScanTotals::new(&results, plan, errors, engine.exclusion_state())
+        .with_hash_db(engine.hash_db_state(), engine.hash_db_detail());
     // Everything below (text, report, actions) uses the scanned results; a
     // skipped target is never shown as Clean (design 4.9).
     let scanned: Vec<ScanResult> = results.iter().filter(|r| r.skipped.is_none()).cloned().collect();
@@ -582,6 +587,72 @@ mod tests {
         }
         remediate_threats(&results, data.path(), LIMIT).await.unwrap();
         assert!(!files.path().join("malicious.bin").exists());
+        assert!(data.path().join("quarantine").exists());
+    }
+
+    /// P010 E1 audit S1: a result that is Suspicious only because its scan
+    /// is incomplete (an engine failed, a time limit) is reported, never
+    /// remediated, even when the policy acts on Suspicious results; a real
+    /// Suspicious detection beside the same incomplete entry still is.
+    #[tokio::test]
+    async fn remediate_takes_no_action_on_incomplete_only_results() {
+        let files = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let policy = RemediationPolicy {
+            on_suspicious: vec![prx_sd_remediation::policy::ActionType::Quarantine],
+            kill_processes: false,
+            clean_persistence: false,
+            ..RemediationPolicy::default()
+        };
+        policy.save(&data.path().join("remediation_policy.json")).unwrap();
+        let hash = prx_sd_core::EngineId::new("hash").unwrap();
+        let failed = prx_sd_core::Incomplete::Engine {
+            engine: hash.clone(),
+            limit: prx_sd_core::Limit::EngineUnavailable { engine: hash },
+        };
+        let time_limit = prx_sd_core::Incomplete::YaraTimeLimit {
+            tier: prx_sd_core::RuleTier::Disk,
+            limit_ms: 2000,
+        };
+        let mk = |name: &str| {
+            let p = files.path().join(name);
+            std::fs::write(&p, b"inert test content").unwrap();
+            p
+        };
+        let mut incomplete_only = Vec::new();
+        for (name, entries) in [
+            ("failed.bin", vec![failed.clone()]),
+            ("timed_out.bin", vec![time_limit.clone()]),
+        ] {
+            let mut r = ScanResult::clean(mk(name), 0);
+            r.mark_incomplete(entries);
+            assert_eq!(r.threat_level, ThreatLevel::Suspicious);
+            incomplete_only.push(r);
+        }
+        remediate_threats(&incomplete_only, data.path(), LIMIT).await.unwrap();
+        assert!(files.path().join("failed.bin").exists());
+        assert!(files.path().join("timed_out.bin").exists());
+        assert!(
+            !data.path().join("quarantine").exists(),
+            "vault opened for incomplete-only results"
+        );
+
+        // Control: a real Suspicious detection with the same entries acts.
+        let low = Detection::new(DetectionType::YaraRule, Severity::Low, LevelSource::RuleSeverity, "S");
+        let mut real = ScanResult::detected(
+            mk("real.bin"),
+            ThreatLevel::Suspicious,
+            DetectionType::YaraRule,
+            "S",
+            vec![],
+            0,
+        )
+        .with_detection(low);
+        real.mark_incomplete(vec![failed, time_limit]);
+        remediate_threats(std::slice::from_ref(&real), data.path(), LIMIT)
+            .await
+            .unwrap();
+        assert!(!files.path().join("real.bin").exists());
         assert!(data.path().join("quarantine").exists());
     }
 

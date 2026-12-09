@@ -12,6 +12,8 @@ use std::time::Duration;
 use prx_sd_safefs::fsat::{DirInfo, FileId};
 use prx_sd_safefs::hook::{Hook, set_hook};
 
+use sha2::{Digest, Sha256};
+
 use super::*;
 use crate::RestoreDenied;
 use crate::store::{VaultOwnerFacts, hard_link_allowed, root_add_permitted, vault_trusted};
@@ -435,7 +437,7 @@ fn add_records_source_attributes() {
         })
     );
     let json = fs::read_to_string(v.vault_dir().join("meta").join(format!("{id}.json"))).unwrap();
-    assert!(json.contains("\"format_version\": 2"), "{json}");
+    assert!(json.contains("\"format_version\": 3"), "{json}");
 }
 
 #[test]
@@ -472,13 +474,13 @@ fn vault_delete_unlinks_relative_to_vault_dir() {
     fs::rename(&vault_dir, &moved).unwrap();
     // Decoys with the entry's names at the old path.
     fs::create_dir_all(vault_dir.join("meta")).unwrap();
-    write(&vault_dir.join(format!("{id}.enc")), b"decoy");
+    write(&vault_dir.join(format!("{id}.e3")), b"decoy");
     write(&vault_dir.join("meta").join(format!("{id}.json")), b"decoy");
 
     v.delete(id).unwrap();
-    assert!(!moved.join(format!("{id}.enc")).exists());
+    assert!(!moved.join(format!("{id}.e3")).exists());
     assert!(!moved.join("meta").join(format!("{id}.json")).exists());
-    assert_eq!(fs::read(vault_dir.join(format!("{id}.enc"))).unwrap(), b"decoy");
+    assert_eq!(fs::read(vault_dir.join(format!("{id}.e3"))).unwrap(), b"decoy");
     assert_eq!(
         fs::read(vault_dir.join("meta").join(format!("{id}.json"))).unwrap(),
         b"decoy"
@@ -514,8 +516,8 @@ fn vault_refuses_symlinked_encrypted_file() {
     let file = base.join("x");
     write(&file, b"payload");
     let id = v.quarantine(&file, "Test.EncLink").unwrap();
-    let enc = v.vault_dir().join(format!("{id}.enc"));
-    let outside = base.join("outside.enc");
+    let enc = v.vault_dir().join(format!("{id}.e3"));
+    let outside = base.join("outside.e3");
     fs::rename(&enc, &outside).unwrap();
     symlink(&outside, &enc).unwrap();
     let err = format!("{:#}", v.restore(id, &base.join("out")).unwrap_err());
@@ -551,7 +553,7 @@ fn restore_refuses_newer_metadata_format() {
     let meta_file = v.vault_dir().join("meta").join(format!("{id}.json"));
     let json = fs::read_to_string(&meta_file)
         .unwrap()
-        .replace("\"format_version\": 2", "\"format_version\": 3");
+        .replace("\"format_version\": 3", "\"format_version\": 4");
     write(&meta_file, json.as_bytes());
 
     let out = base.join("out");
@@ -560,7 +562,7 @@ fn restore_refuses_newer_metadata_format() {
         err.downcast_ref::<RestoreDenied>(),
         Some(&RestoreDenied::UnsupportedFormat {
             path: meta_file,
-            version: 3
+            version: 4
         })
     );
     assert!(!out.exists());
@@ -1109,8 +1111,9 @@ fn add_and_restore_roundtrip_after_in_place_encryption() {
     let (_, meta) = only_entry(&v);
     assert_eq!(meta.sha256, sha256_hex(&content));
     assert_eq!(meta.file_size, content.len() as u64);
-    // The vault file is the ciphertext plus the 16-byte tag, not the plaintext.
-    let enc = fs::read(v.vault_dir().join(format!("{id}.enc"))).unwrap();
+    // The vault file is the ciphertext plus the 16-byte tag of its one
+    // segment, not the plaintext.
+    let enc = fs::read(v.vault_dir().join(format!("{id}.e3"))).unwrap();
     assert_eq!(enc.len(), content.len() + 16);
     assert_ne!(enc.get(..content.len()), Some(content.as_slice()));
     v.restore(id, &file).unwrap();
@@ -1407,8 +1410,8 @@ fn vault_key_race_reads_winner() {
     write(&file, b"raced");
     let id = v.quarantine(&file, "Test").unwrap();
     fs::copy(
-        vault_dir.join(format!("{id}.enc")),
-        base.join("winner").join(format!("{id}.enc")),
+        vault_dir.join(format!("{id}.e3")),
+        base.join("winner").join(format!("{id}.e3")),
     )
     .unwrap();
     fs::copy(
@@ -1555,7 +1558,7 @@ fn vault_key_rename_race_reads_winner() {
     let file = base.join("x");
     write(&file, b"raced rename");
     let id = v.quarantine(&file, "Test").unwrap();
-    for name in [format!("{id}.enc"), format!("meta/{id}.json")] {
+    for name in [format!("{id}.e3"), format!("meta/{id}.json")] {
         fs::copy(vault_dir.join(&name), base.join("winner").join(&name)).unwrap();
     }
     winner.restore(id, &file).unwrap();
@@ -1870,7 +1873,7 @@ fn orphaned_files_counted_and_removed() {
         "nothing the note promises is left"
     );
     assert!(!vault_dir.join(format!("{orphan}.enc")).exists());
-    assert!(vault_dir.join(format!("{kept}.enc")).exists());
+    assert!(vault_dir.join(format!("{kept}.e3")).exists());
     assert!(vault_dir.join("notes.enc").exists());
     assert!(vault_dir.join(format!("{dir_id}.enc")).is_dir());
     assert_eq!(v.list().unwrap().len(), 1);
@@ -1974,7 +1977,21 @@ fn vault_key_on_mount(mount: &Path, fs_name: &str, expect_create: bool) {
         v.store.key(),
         "{fs_name}: the second open reads the same key"
     );
-    again.restore(id, &file).unwrap();
+    // Design 4.3 rule 2: as root, a restore into a root-owned directory that
+    // is not sticky and world-writable (the mount point) needs the token of
+    // that directory. A non-root caller ignores it.
+    let mount_meta = fs::metadata(mount).unwrap();
+    let confirm = crate::DirConfirmation {
+        dev: mount_meta.dev(),
+        ino: mount_meta.ino(),
+    };
+    again
+        .restore_with_options(
+            id,
+            RestoreTo::Path(&file),
+            RestoreOptions::new().confirm_root_owned_directory(confirm),
+        )
+        .unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"inert payload on an image");
 
     // The directories exist, so the eight opens race on the key alone (a

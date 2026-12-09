@@ -804,6 +804,7 @@ pub async fn run(
     let config = build_config(&trust);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
+    super::print_hash_db_notes(&engine);
 
     println!(
         "{} Starting real-time monitor on {} path(s)",
@@ -1190,11 +1191,13 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
     let config = build_config(trust);
     let engine = ScanEngine::new(config).context("failed to initialise scan engine")?;
     super::write_yara_summary(&engine);
+    super::print_hash_db_notes(&engine);
 
     // When block_mode is enabled, set up a hash checker for pre-execution
-    // blocking. It looks up the engine's own signature database, the one of
-    // the directory the trust decision judged, and a report-only engine
-    // (untrusted data directory) never blocks (audit M1).
+    // blocking. It looks up the engine's own hashes: the signature database
+    // of the directory the trust decision judged, or the built-in hashes when
+    // the gate did not open it (design 16.4); a report-only engine (untrusted
+    // data directory) never blocks (audit M1).
     let mut monitor = if blocks_before_execution(block_mode, &engine) {
         let sigs_db = Arc::clone(&engine.signatures);
         let checker: prx_sd_realtime::linux::HashChecker = std::sync::Arc::new(move |hash: &[u8]| {
@@ -1479,6 +1482,51 @@ mod tests {
         let untrusted = ScanEngine::new(build_config(&super::super::decide_data_dir(dir.path()))).unwrap();
         assert!(untrusted.report_only());
         assert!(!blocks_before_execution(true, &untrusted));
+    }
+
+    /// f3-12 (design 16.8): the engines the monitor and the daemon build on
+    /// an untrusted data directory use only the built-in hashes and never
+    /// open its signature database (nothing is created in `signatures/`);
+    /// on a trusted one they use it.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_and_monitor_engines_use_builtin_on_untrusted() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use prx_sd_core::{HashDbOffReason, HashDbState};
+        const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("signatures")).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let trust = super::super::decide_data_dir(dir.path());
+        for (who, config) in [
+            ("monitor", build_config(&trust)),
+            ("daemon", super::super::daemon::build_config(&trust)),
+        ] {
+            let engine = ScanEngine::new(config).unwrap();
+            assert_eq!(
+                engine.hash_db_state(),
+                HashDbState::NotUsed {
+                    reason: HashDbOffReason::DataDirUntrusted
+                },
+                "{who}"
+            );
+            assert!(engine.signatures.as_database().is_none(), "{who}");
+            assert!(engine.scan_bytes(EICAR, "eicar").is_threat(), "{who}");
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("signatures")).unwrap().count(),
+            0,
+            "the signature database was opened"
+        );
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let trust = super::super::decide_data_dir(dir.path());
+        if trust.is_trusted() {
+            for config in [build_config(&trust), super::super::daemon::build_config(&trust)] {
+                assert_eq!(ScanEngine::new(config).unwrap().hash_db_state(), HashDbState::Used);
+            }
+        }
     }
     use prx_sd_core::{Detection, DetectionType, LevelSource, ScanResult, Severity, ThreatLevel};
 

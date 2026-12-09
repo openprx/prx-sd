@@ -19,6 +19,14 @@ allow-dbg-in-tests = true
 disallowed-methods = [
     { path = "std::sync::Mutex::new", reason = "Use parking_lot::Mutex (sync) or tokio::sync::Mutex (async)" },
     { path = "std::sync::RwLock::new", reason = "Use parking_lot::RwLock (sync) or tokio::sync::RwLock (async)" },
+    # P008 design 16.3: every signature database open in a shipped binary goes through the one gate,
+    # prx_sd_core::open_signature_db (crates/core/src/sigdb.rs), which allows these with a reason; so do
+    # the LMDB primitive itself, the root A28 path of the SDK install, and test fixtures. `allow-invalid`:
+    # crates that link neither crate cannot resolve the paths.
+    { path = "prx_sd_signatures::database::SignatureDatabase::open", reason = "open the signature database only through prx_sd_core::open_signature_db", allow-invalid = true },
+    { path = "heed::EnvOpenOptions::open", reason = "LMDB environments are opened only by prx_sd_signatures::SignatureDatabase::open, behind the gate", allow-invalid = true },
+    # P002 batch 1e-4 audit F-1: the read-only statistics only through prx_sd_core::read_signature_stats.
+    { path = "prx_sd_signatures::database::read_stats_read_only", reason = "read the signature database statistics only through prx_sd_core::read_signature_stats", allow-invalid = true },
 ]
 
 disallowed-types = [

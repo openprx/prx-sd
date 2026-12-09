@@ -8,15 +8,16 @@ use colored::Colorize;
 pub fn run(paths: &[std::path::PathBuf], data_dir: &Path) -> Result<()> {
     // One trust decision (audit R2-2), as in `sd import`.
     let trust = super::decide_data_dir(data_dir);
-    let work = super::require_writable_data_dir(&trust, "import-clamav");
-    let sig_dir = work.join("signatures");
-    let db = prx_sd_signatures::SignatureDatabase::open(&sig_dir).context("failed to open signature database")?;
+    super::require_writable_data_dir(&trust, "import-clamav");
+    // Through the gate (design 16.4), as in `sd import`.
+    let db = super::require_signature_db(&trust, "import-clamav")?;
 
     if paths.is_empty() {
         bail!("no ClamAV signature files specified");
     }
 
     let mut total_sha256 = 0usize;
+    let mut total_sha1 = 0usize;
     let mut total_md5 = 0usize;
     let mut total_ndb = 0usize;
     let mut total_logic_sigs = 0usize;
@@ -57,8 +58,8 @@ pub fn run(paths: &[std::path::PathBuf], data_dir: &Path) -> Result<()> {
         if stats.md5_imported > 0 {
             println!("  MD5 imported: {}", stats.md5_imported);
         }
-        if stats.sha1_skipped > 0 {
-            println!("  SHA-1 skipped: {} (not supported)", stats.sha1_skipped);
+        if stats.sha1_imported > 0 {
+            println!("  SHA-1 imported: {}", stats.sha1_imported);
         }
         if stats.ndb_count > 0 {
             println!("  NDB patterns: {} (skipped, requires YARA-X engine)", stats.ndb_count);
@@ -78,6 +79,7 @@ pub fn run(paths: &[std::path::PathBuf], data_dir: &Path) -> Result<()> {
         }
 
         total_sha256 += stats.sha256_imported;
+        total_sha1 += stats.sha1_imported;
         total_md5 += stats.md5_imported;
         total_ndb += stats.ndb_count;
         total_logic_sigs += stats.ldb_count;
@@ -86,6 +88,7 @@ pub fn run(paths: &[std::path::PathBuf], data_dir: &Path) -> Result<()> {
     println!();
     println!("{} ClamAV import complete", "success:".green().bold());
     println!("  Total SHA-256 hash entries imported: {total_sha256}");
+    println!("  Total SHA-1 hash entries imported: {total_sha1}");
     println!("  Total MD5 hash entries imported: {total_md5}");
     if total_ndb > 0 || total_logic_sigs > 0 {
         println!("  Pattern signatures found but not imported: {total_ndb} NDB + {total_logic_sigs} LDB");
@@ -96,6 +99,7 @@ pub fn run(paths: &[std::path::PathBuf], data_dir: &Path) -> Result<()> {
     println!();
     println!("Database totals:");
     println!("  SHA-256 entries: {}", db_stats.hash_count);
+    println!("  SHA-1 entries: {}", db_stats.sha1_count);
     println!("  MD5 entries: {}", db_stats.md5_count);
 
     Ok(())

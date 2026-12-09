@@ -396,16 +396,9 @@ pub struct RuleIdentity {
     pub rule: String,
 }
 
-/// The two compiled rule sets (design 7.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum RuleTier {
-    /// Set 1: the built-in rules compiled from the binary.
-    Builtin,
-    /// Set 2: everything loaded from `yara/` and `yara-local/`.
-    Disk,
-}
+/// The two compiled rule sets (design 7.2); defined in `prx-sd-engine` so
+/// that scan results can name a tier (P010 E1).
+pub use prx_sd_engine::RuleTier;
 
 /// How the scan of one tier ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -942,9 +935,11 @@ pub fn compiles_alone(src: &[u8]) -> bool {
 }
 
 impl YaraEngine {
-    /// Compile the built-in rules (set 1) and, unless the data directory is
-    /// not trusted, the rules under `roots.managed` and `roots.local`
-    /// (set 2), both with includes disabled (design 5.2-5.5).
+    /// Compile the built-in rules (set 1) and, if the data directory is trusted, the managed and
+    /// local rules (set 2).
+    ///
+    /// The rules under `roots.managed` and `roots.local` are compiled with includes disabled
+    /// (design 5.2-5.5).
     ///
     /// A missing root is not an error, and a file that fails is counted and
     /// skipped; the result is in [`YaraEngine::load_report`].

@@ -1124,7 +1124,9 @@ fn log_tail(path: &Path) -> String {
         .join("\n")
 }
 
-/// Root container only: the real `sd monitor` as root on a temporary data
+/// Root container only.
+///
+/// The real `sd monitor` as root on a temporary data
 /// directory, then the probe of the system location as root and, through
 /// `setpriv`, as `nobody`; finally SIGTERM, which must take the shutdown
 /// path and remove the socket.

@@ -7,7 +7,8 @@
 use std::collections::HashSet;
 
 use prx_sd_crypto::{
-    Crypto, CryptoError, HashLabel, KeyId, Label, PublicKey, Role, Signature, SigningKey, TreeHasher, crypto,
+    Crypto, CryptoError, HashLabel, KeyId, Label, Pin, PinnedKeys, PublicKey, Role, Signature, SigningKey, TreeHasher,
+    crypto,
 };
 
 fn c() -> &'static Crypto {
@@ -21,15 +22,9 @@ const ALL_LABELS: [Label; 4] = [
     Label::ModelManifest,
 ];
 
-/// A pinned key, as the updater crate pins them per role.
-struct Pin {
-    role: Role,
-    key: PublicKey,
-}
-
-/// The `.sig` verification order of design 2.3 after parsing: the expected
-/// label comes from the call site, the key must be pinned for the role bound to
-/// that label, then the labelled signature must verify.
+/// The `.sig` verification of design 2.3 after parsing, through the product
+/// verifier: the expected label comes from the call site and the key must be
+/// pinned for the role bound to it.
 fn verify_pinned(
     pins: &[Pin],
     key_id: &KeyId,
@@ -37,12 +32,10 @@ fn verify_pinned(
     content: &[u8],
     sig: &Signature,
 ) -> Result<(), CryptoError> {
-    let pinned = pins
-        .iter()
-        .filter(|candidate| candidate.role == expected.role())
-        .find(|candidate| c().key_id(&candidate.key).as_ref() == Ok(key_id))
-        .ok_or(CryptoError::BadSignature)?;
-    c().verify_labeled(&pinned.key, expected, content, sig)
+    let pinned = PinnedKeys::new(c(), pins)?;
+    pinned
+        .verify_pinned(c(), expected, key_id.as_bytes(), content, sig)
+        .map(|_| ())
 }
 
 fn key() -> SigningKey {
@@ -156,7 +149,128 @@ fn model_manifest_label_bound_to_signatures_role() {
         let id = c().key_id(&other.public_key()).unwrap();
         assert_eq!(
             verify_pinned(&pins, &id, Label::ModelManifest, manifest, &sig),
-            Err(CryptoError::BadSignature)
+            Err(CryptoError::RoleMismatch)
+        );
+    }
+}
+
+const ALL_ROLES: [Role; 3] = [Role::Signatures, Role::Releases, Role::Plugins];
+
+#[test]
+fn releases_key_never_verifies_model_manifest() {
+    let releases = key();
+    let signatures = key();
+    let pinned = PinnedKeys::new(
+        c(),
+        &[
+            Pin {
+                role: Role::Releases,
+                key: releases.public_key(),
+            },
+            Pin {
+                role: Role::Signatures,
+                key: signatures.public_key(),
+            },
+        ],
+    )
+    .unwrap();
+    let id = c().key_id(&releases.public_key()).unwrap();
+    assert_eq!(pinned.role_of(id.as_bytes()), Some(Role::Releases));
+    let manifest = b"{\"format\":\"prx-model-manifest/1\"}";
+    // Whatever label the Releases key signed under, and whatever key id the
+    // caller names, a model-manifest verification by it is refused.
+    for signed in ALL_LABELS {
+        let sig = c().sign_labeled(&releases, signed, manifest).unwrap();
+        assert_eq!(
+            pinned.verify_pinned(c(), Label::ModelManifest, id.as_bytes(), manifest, &sig),
+            Err(CryptoError::RoleMismatch),
+            "signed as {signed:?}"
+        );
+        let signatures_id = c().key_id(&signatures.public_key()).unwrap();
+        assert_eq!(
+            pinned.verify_pinned(c(), Label::ModelManifest, signatures_id.as_bytes(), manifest, &sig),
+            Err(CryptoError::BadSignature),
+            "signed as {signed:?}, presented under the Signatures key id"
+        );
+    }
+    // Its own label still verifies.
+    let sig = c().sign_labeled(&releases, Label::ReleasesChecksums, manifest).unwrap();
+    assert_eq!(
+        pinned.verify_pinned(c(), Label::ReleasesChecksums, id.as_bytes(), manifest, &sig),
+        Ok(id)
+    );
+}
+
+#[test]
+fn signatures_key_verifies_model_manifest() {
+    let signatures = key();
+    let pinned = PinnedKeys::new(
+        c(),
+        &[Pin {
+            role: Role::Signatures,
+            key: signatures.public_key(),
+        }],
+    )
+    .unwrap();
+    let id = c().key_id(&signatures.public_key()).unwrap();
+    let manifest = b"{\"format\":\"prx-model-manifest/1\"}";
+    let sig = c().sign_labeled(&signatures, Label::ModelManifest, manifest).unwrap();
+    assert_eq!(
+        pinned.verify_pinned(c(), Label::ModelManifest, id.as_bytes(), manifest, &sig),
+        Ok(id)
+    );
+    // An unknown key id is refused before any signature check.
+    assert_eq!(
+        pinned.verify_pinned(c(), Label::ModelManifest, &[7u8; 32], manifest, &sig),
+        Err(CryptoError::KeyNotPinned)
+    );
+}
+
+#[test]
+fn label_and_role_mismatch_refused() {
+    // For every role and every label: a key pinned for the role verifies a
+    // label only when that label is bound to the role.
+    for role in ALL_ROLES {
+        let signer = key();
+        let pinned = PinnedKeys::new(
+            c(),
+            &[Pin {
+                role,
+                key: signer.public_key(),
+            }],
+        )
+        .unwrap();
+        let id = c().key_id(&signer.public_key()).unwrap();
+        for label in ALL_LABELS {
+            let sig = c().sign_labeled(&signer, label, b"content").unwrap();
+            let result = pinned.verify_pinned(c(), label, id.as_bytes(), b"content", &sig);
+            if label.role() == role {
+                assert_eq!(result, Ok(id), "{role:?} {label:?}");
+            } else {
+                assert_eq!(result, Err(CryptoError::RoleMismatch), "{role:?} {label:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn key_pinned_twice_is_refused() {
+    let signer = key();
+    for second in ALL_ROLES {
+        let pins = [
+            Pin {
+                role: Role::Signatures,
+                key: signer.public_key(),
+            },
+            Pin {
+                role: second,
+                key: signer.public_key(),
+            },
+        ];
+        assert_eq!(
+            PinnedKeys::new(c(), &pins).unwrap_err(),
+            CryptoError::PinConflict,
+            "{second:?}"
         );
     }
 }

@@ -4,7 +4,8 @@
 //! scoring. Note: high entropy ALONE is no longer sufficient — the engine
 //! requires corroborating indicators to avoid false positives on legitimate
 //! compressed/encrypted files.
-
+// Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
+#![allow(clippy::disallowed_methods)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

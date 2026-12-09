@@ -76,6 +76,14 @@ impl Marker {
         }
     }
 
+    /// The mask of a hidden character in a secret input, one cell wide.
+    pub(crate) const fn mask(self) -> &'static str {
+        match self {
+            Self::Unicode => "\u{2022}",
+            Self::Ascii => "*",
+        }
+    }
+
     /// The mark of the current item (`▶` or `>`), one cell wide.
     pub(crate) const fn current(self) -> &'static str {
         match self {
@@ -330,9 +338,83 @@ impl SafeText {
         &self.segments
     }
 
+    /// Whether the first run is plain text that starts with `c`; a visible
+    /// escape never counts. For layout decisions only: nothing is flattened.
+    pub(crate) fn starts_with_plain(&self, c: char) -> bool {
+        self.segments
+            .first()
+            .is_some_and(|s| !s.escape && s.text.starts_with(c))
+    }
+
+    /// Whether the last run is plain text that ends with `c`; a visible
+    /// escape never counts. For layout decisions only: nothing is flattened.
+    pub(crate) fn ends_with_plain(&self, c: char) -> bool {
+        self.segments.last().is_some_and(|s| !s.escape && s.text.ends_with(c))
+    }
+
     /// The text as drawn, escapes included.
     pub fn as_display_string(&self) -> String {
         self.segments.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    /// The text as plain output on the normal screen (plan batch 4b, P2-3;
+    /// audit MF-6 and MF-R2-2): like [`Self::as_display_string`], but
+    /// reversible, by runs. A run of n literal backslashes followed by what
+    /// reads as one of this sanitiser's escapes (literal `x` and two hex
+    /// digits, or `u{`, or a real escape that starts with a backslash) is
+    /// written as 2n backslashes; any other run is copied. Reading back, a
+    /// run of k backslashes before escape-shaped text is k/2 literal
+    /// backslashes followed by literal text when k is even, and (k-1)/2
+    /// literal backslashes followed by a real escape when k is odd; any other
+    /// run is k literal backslashes. So `\` + ESC prints `\\\x1b` and the
+    /// literal text `\x1b` prints `\\x1b`. The marker segments for cut raw
+    /// input and elided marks (`...`, `+...`) are not escapes in this sense:
+    /// literal text can look the same, an accepted residual.
+    pub fn as_plain_string(&self) -> String {
+        enum Item<'a> {
+            Char(char),
+            Escape(&'a str),
+        }
+        let items: Vec<Item<'_>> = self
+            .segments
+            .iter()
+            .flat_map(|seg| {
+                if seg.escape {
+                    vec![Item::Escape(seg.text.as_str())]
+                } else {
+                    seg.text.chars().map(Item::Char).collect()
+                }
+            })
+            .collect();
+        let hex = |item: Option<&Item<'_>>| matches!(item, Some(Item::Char(c)) if c.is_ascii_hexdigit());
+        let mut out = String::new();
+        let mut at = 0;
+        while let Some(item) = items.get(at) {
+            match item {
+                Item::Escape(text) => out.push_str(text),
+                Item::Char('\\') => {
+                    let end = items
+                        .iter()
+                        .skip(at)
+                        .position(|i| !matches!(i, Item::Char('\\')))
+                        .map_or(items.len(), |n| at + n);
+                    let after = items.get(end);
+                    let reads_as_escape = match after {
+                        Some(Item::Escape(text)) => text.starts_with('\\'),
+                        Some(Item::Char('x')) => hex(items.get(end + 1)) && hex(items.get(end + 2)),
+                        Some(Item::Char('u')) => matches!(items.get(end + 1), Some(Item::Char('{'))),
+                        _ => false,
+                    };
+                    let run = end - at;
+                    out.push_str(&"\\".repeat(if reads_as_escape { run * 2 } else { run }));
+                    at = end;
+                    continue;
+                }
+                Item::Char(c) => out.push(*c),
+            }
+            at += 1;
+        }
+        out
     }
 
     fn units(&self) -> Vec<Unit<'_>> {
@@ -682,6 +764,22 @@ pub mod tests {
         }
     }
 
+    /// The layout predicates look at plain text only: an escape at either
+    /// end never matches, even when its visible form would.
+    #[test]
+    fn plain_edge_predicates_ignore_escapes() {
+        let label = SafeText::new("\u{ff08}name\u{ff1a}");
+        assert!(label.starts_with_plain('\u{ff08}'));
+        assert!(label.ends_with_plain('\u{ff1a}'));
+        assert!(!label.starts_with_plain('n'));
+        assert!(!label.ends_with_plain('e'));
+        let escaped = SafeText::new("\u{1b}x\u{1b}");
+        assert!(!escaped.starts_with_plain('\\'));
+        assert!(!escaped.ends_with_plain('b'));
+        assert!(!SafeText::default().starts_with_plain('a'));
+        assert!(!SafeText::default().ends_with_plain('a'));
+    }
+
     /// At most 16 combining marks per grapheme cluster are kept; the rest is
     /// one visible marker in the escape style (plan 6.7, bounds).
     #[test]
@@ -822,5 +920,91 @@ pub mod tests {
         assert_eq!(long.width(), 10_000);
         assert_eq!(long.truncate_end(80, Marker::Unicode).width(), 80);
         assert_eq!(long.truncate_middle(80, Marker::Unicode).width(), 80);
+    }
+
+    /// Read plain output back by runs, the rule of
+    /// [`SafeText::as_plain_string`]: a run of k backslashes before
+    /// escape-shaped text (`x` and two hex digits, or `u{`) is k/2 literal
+    /// backslashes and literal text when k is even, (k-1)/2 literal
+    /// backslashes and a real escape when k is odd; any other run is k
+    /// literal backslashes.
+    pub fn decode_plain(plain: &str) -> String {
+        let chars: Vec<char> = plain.chars().collect();
+        let mut out = String::new();
+        let mut at = 0;
+        while let Some(&c) = chars.get(at) {
+            if c != '\\' {
+                out.push(c);
+                at += 1;
+                continue;
+            }
+            let mut end = at;
+            while chars.get(end) == Some(&'\\') {
+                end += 1;
+            }
+            let run = end - at;
+            let hex = |i: usize| chars.get(end + i).is_some_and(char::is_ascii_hexdigit);
+            let x_escape = chars.get(end) == Some(&'x') && hex(1) && hex(2);
+            let u_escape = chars.get(end) == Some(&'u') && chars.get(end + 1) == Some(&'{');
+            if !(x_escape || u_escape) {
+                out.extend(std::iter::repeat_n('\\', run));
+                at = end;
+            } else if run % 2 == 0 {
+                out.extend(std::iter::repeat_n('\\', run / 2));
+                at = end;
+            } else {
+                out.extend(std::iter::repeat_n('\\', (run - 1) / 2));
+                let (digits, next) = if x_escape {
+                    (
+                        chars
+                            .get(end + 1..end + 3)
+                            .unwrap_or_default()
+                            .iter()
+                            .collect::<String>(),
+                        end + 3,
+                    )
+                } else {
+                    let close = chars
+                        .get(end..)
+                        .unwrap_or_default()
+                        .iter()
+                        .position(|c| *c == '}')
+                        .map_or(chars.len(), |n| end + n);
+                    (
+                        chars.get(end + 2..close).unwrap_or_default().iter().collect::<String>(),
+                        close + 1,
+                    )
+                };
+                out.extend(u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32));
+                at = next;
+            }
+        }
+        out
+    }
+
+    /// Audit MF-R2-2: the plain output reads back to its input for every
+    /// string of up to five characters from backslash, ESC, `x`, `1`, `b`,
+    /// U+202E and `a`; so no two inputs print alike.
+    #[test]
+    fn plain_output_round_trips_over_all_short_strings() {
+        const ALPHABET: [char; 7] = ['\\', '\u{1b}', 'x', '1', 'b', '\u{202e}', 'a'];
+        let mut level: Vec<String> = vec![String::new()];
+        let mut seen = std::collections::HashMap::new();
+        for _ in 0..=5 {
+            let mut next = Vec::new();
+            for input in &level {
+                let plain = SafeText::new(input).as_plain_string();
+                assert_eq!(decode_plain(&plain), *input, "{input:?} printed as {plain:?}");
+                assert!(
+                    seen.insert(plain.clone(), input.clone()).is_none(),
+                    "{input:?} prints like another string: {plain:?}"
+                );
+                for c in ALPHABET {
+                    next.push(format!("{input}{c}"));
+                }
+            }
+            level = next;
+        }
+        assert!(seen.len() > 19_000);
     }
 }

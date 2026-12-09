@@ -29,9 +29,22 @@ headers and carry a `NOTICE` and `LICENSE` beside them.
 - Taken: code ported (the Rust pickle scanner in
   `packages/modelaudit-picklescan/rust/src/`, its Python bindings dropped) and
   lists ported from the Python detectors.
-- Files: none yet. The pickle virtual machine (`crates/models/src/pickle/vm/*.rs`)
-  is added by a later batch, with `crates/models/src/pickle/vm/VENDORED.md`
-  listing the files, the commit and the local changes.
+- Also: the operation lists of `detectors/jit_script.py` (dangerous
+  `torch.ops` entries, dynamic compilation) ported as data in
+  `crates/models/src/repo/pycode.rs`, the extension and content checks as ideas
+  in `crates/models/src/repo/weights.rs`, and the Python operator types and
+  standard operator domains of `scanners/onnx_scanner.py` as lists in
+  `crates/models/src/onnx/mod.rs`. The TensorFlow dangerous-op families of
+  `detectors/suspicious_symbols.py` and the asset magics of
+  `scanners/tf_savedmodel_scanner.py` are ported as lists in
+  `crates/models/src/keras_tf/mod.rs`, and the Lambda-code name list and
+  gadget references of `scanners/keras_utils.py` as lists in
+  `crates/models/src/keras_tf/config.rs`.
+- Files: `crates/models/src/pickle/vm/*.rs` (the pickle virtual machine;
+  `crates/models/src/pickle/vm/VENDORED.md` lists the upstream file of each,
+  the commit and the local changes), `crates/models/catalogue/pickle-deny.toml`
+  and `crates/models/catalogue/pickle-allow.toml` (the deny and allow lists,
+  ported from `policy.rs` and the Python detectors).
 
 ```text
 MIT License
@@ -65,7 +78,8 @@ SOFTWARE.
 - Copyright: Copyright (c) 2022 Matthieu Maitre
 - Taken: list (names of dangerous globals). No code. picklescan's own
   `NOTICE.txt` concerns CPython code it bundles; PRX-SD takes none of it.
-- Files: none yet (the global name lists arrive with the pickle engine).
+- Files: `crates/models/catalogue/pickle-deny.toml` (names of dangerous
+  globals, merged with the ModelAudit lists).
 
 ## gguf-radar
 
@@ -78,7 +92,15 @@ SOFTWARE.
   `gguf_supply_chain_threats.yar`, shipped unmodified under CC BY 4.0 in
   `signatures-db/yara-third-party/gguf-radar/` with its own `LICENSE` and
   `NOTICE.md`.
-- Files: none yet (the GGUF engine and the rule file arrive with later batches).
+- Files: `crates/models/src/gguf/*.rs` (reimplemented ideas: caps, overlay and
+  padding checks, syscall stubs, dead quantisation blocks);
+  `crates/models/src/template/*.rs` (reimplemented ideas: SSTI names and
+  gadget strings, directive categories and combinations, constant folding,
+  known-template matching); `crates/models/catalogue/directives.toml`
+  (categories after `DIRECTIVE_RULES`, expressions rewritten),
+  `crates/models/catalogue/benign-domains.toml` and
+  `crates/models/catalogue/known-templates.toml` (hosts and hashes are facts);
+  the rule file arrives with a later batch.
 
 ## canary
 
@@ -87,8 +109,42 @@ SOFTWARE.
 - Commit: `8e41017`
 - Licence: MIT
 - Copyright: Copyright (c) 2026 Actual Intelligence LLC
-- Taken: checks reimplemented (credit). No code.
-- Files: none.
+- Taken: checks reimplemented (credit), no code; four known chat templates
+  copied unmodified as test data, with the MIT notice beside them.
+- Files: `crates/models/src/repo/mod.rs` (remote-code notice),
+  `crates/models/src/repo/weights.rs` (folder inventory),
+  `crates/models/src/gguf/meta.rs` (metadata against tensor shapes);
+  `crates/models/src/template/*.rs` (logic-bomb branches, concealing
+  codepoints, shell readings); `crates/models/src/tokenizer/*.rs` (tokenizer,
+  special-token and generation-config checks);
+  `crates/models/tests/data/known-templates/` (the four templates and
+  `NOTICE.md`).
+
+## ONNX
+
+- Upstream: <https://github.com/onnx/onnx>
+- Version: `v1.17.0`, file `onnx/onnx.proto`
+- Licence: Apache-2.0 (`SPDX-License-Identifier` header kept in the file)
+- Copyright: Copyright (c) ONNX Project Contributors
+- Taken: the file is vendored unmodified as `crates/models/proto/onnx.proto`,
+  with the licence text in `crates/models/proto/LICENSE-ONNX`. It is the
+  reference for the field numbers of the wire walker in
+  `crates/models/src/onnx/wire.rs`; nothing is generated from it at build time.
+- Files: `crates/models/proto/onnx.proto`, `crates/models/proto/LICENSE-ONNX`.
+
+## TensorFlow and Keras protobuf definitions
+
+- Upstream: <https://github.com/tensorflow/tensorflow> (`v2.18.0`, files under
+  `tensorflow/core/protobuf/` and `tensorflow/core/framework/`) and
+  <https://github.com/keras-team/keras> (`v2.15.0`, `keras/protobuf/`)
+- Licence: Apache-2.0 (`crates/models/proto/tf/LICENSE`; the Keras files keep
+  their own header)
+- Copyright: Copyright The TensorFlow Authors
+- Taken: the files are vendored unmodified in `crates/models/proto/tf/`
+  (`VENDORED.md` lists each). They are the reference for the field numbers of
+  the walker in `crates/models/src/keras_tf/tf.rs`; nothing is generated from
+  them at build time.
+- Files: `crates/models/proto/tf/*`.
 
 ## Credits without code
 
@@ -96,7 +152,9 @@ These projects informed the design. Nothing of their code or lists is copied
 into PRX-SD, so no file carries their licence.
 
 - **safetensors** (<https://github.com/huggingface/safetensors>, Apache-2.0):
-  behaviour of the reference reader, matched.
+  behaviour of the reference reader, matched
+  (`crates/models/src/safetensors/layout.rs` reimplements its offset, size and
+  dtype checks from the specification; no code is copied).
 - **gguf-guard** (<https://github.com/SecAI-Hub/gguf-guard>, commit `882ed70`,
   Apache-2.0): ideas (limits, statistics of weights), reimplemented.
 - **weightscan** (<https://github.com/burkesquires/weightscan>, MIT): idea of

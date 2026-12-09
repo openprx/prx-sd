@@ -7,8 +7,8 @@
 //! this version does not know renders a generic message and logs a warning.
 
 use prx_sd_sdk::{
-    ActionTaken, ConfigLayout, DetectOnlyReason, Enforcement, ErrorCode, HealthWarning, JobKind, Operation, Privilege,
-    Refusal, SdkError, ServiceProofFailure, ServiceState, Verdict,
+    ActionTaken, ConfigLayout, DataDirCause, DetectOnlyReason, DetectionKind, Enforcement, ErrorCode, HashDbOffReason,
+    HealthWarning, JobKind, Operation, Privilege, Refusal, SdkError, ServiceProofFailure, ServiceState, Verdict,
 };
 
 use super::{Msg, msg};
@@ -56,6 +56,8 @@ pub fn operation_parts(operation: Operation, ctx: &HintContext) -> Vec<Msg> {
         Operation::RestoreFile => vec![msg::errors_operation_restore_file(), owner_hint(ctx)],
         Operation::ReadFile => vec![msg::errors_operation_read_file()],
         Operation::WatchPath => vec![msg::errors_operation_watch_path()],
+        Operation::ReplaceFile => vec![msg::errors_operation_replace_file()],
+        Operation::RemoveFile => vec![msg::errors_operation_remove_file()],
         _ => vec![unknown("Operation")],
     }
 }
@@ -69,6 +71,7 @@ impl Localize for ErrorCode {
             Self::AlreadyExists => msg::errors_error_code_already_exists(),
             Self::PermissionDenied => msg::errors_error_code_permission_denied(),
             Self::Refused => msg::errors_error_code_refused(),
+            Self::NeedsConfirmation => msg::errors_error_code_needs_confirmation(),
             Self::NotSupported => msg::errors_error_code_not_supported(),
             Self::Busy => msg::errors_error_code_busy(),
             Self::Cancelled => msg::errors_error_code_cancelled(),
@@ -96,7 +99,43 @@ impl Localize for Refusal {
             Self::ArchiveEntryLink => msg::errors_refusal_archive_entry_link(),
             Self::ArchiveTooLarge => msg::errors_refusal_archive_too_large(),
             Self::DataDirNotTrusted => msg::errors_refusal_data_dir_not_trusted(),
+            // Contract A33; the path the error carries names the entry.
+            Self::SignatureDbUntrusted { .. } => msg::errors_refusal_signature_db_untrusted(),
+            Self::TargetChanged => msg::errors_refusal_target_changed(),
+            Self::HardLinked => msg::errors_refusal_hard_linked(),
+            Self::VaultFull => msg::errors_refusal_vault_full(),
+            Self::TooLarge => msg::errors_refusal_too_large(),
+            Self::UntrustedVault => msg::errors_refusal_untrusted_vault(),
+            Self::OwnershipNotApplied => msg::errors_refusal_ownership_not_applied(),
+            // Without the path the cause still reads; `error_parts` gives it.
+            Self::UntrustedDataDir { cause, owner } => untrusted_data_dir(*cause, *owner, &SafeText::default()),
             _ => unknown("Refusal"),
+        }
+    }
+}
+
+/// The message of a refusal because the data directory is not trusted
+/// (contract A28): one key per cause. As root, updates run only on a data
+/// directory whose whole path is root's; the text says to run as the
+/// directory's owner and never suggests `sudo`.
+fn untrusted_data_dir(cause: DataDirCause, owner: u32, path: &SafeText) -> Msg {
+    match cause {
+        DataDirCause::ForeignOwner => msg::errors_refusal_untrusted_data_dir_foreign_owner(u64::from(owner), path),
+        DataDirCause::WritableByOthers => msg::errors_refusal_untrusted_data_dir_writable_by_others(path),
+        DataDirCause::UntrustedMount => msg::errors_refusal_untrusted_data_dir_untrusted_mount(path),
+        DataDirCause::HardLinked => msg::errors_refusal_untrusted_data_dir_hard_linked(path),
+        _ => unknown("DataDirCause"),
+    }
+}
+
+impl Localize for DetectionKind {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::Hash => msg::errors_detection_kind_hash(),
+            Self::YaraRule => msg::errors_detection_kind_yara_rule(),
+            Self::Heuristic => msg::errors_detection_kind_heuristic(),
+            Self::Behavioral => msg::errors_detection_kind_behavioral(),
+            _ => unknown("DetectionKind"),
         }
     }
 }
@@ -155,6 +194,10 @@ impl Localize for HealthWarning {
             Self::SignaturesStale { days } => msg::errors_health_warning_signatures_stale(*days),
             Self::NoYaraRules => msg::errors_health_warning_no_yara_rules(),
             Self::SignatureDbUnreadable => msg::errors_health_warning_signature_db_unreadable(),
+            // Contract A33, message M2 of P008 design 16.7.
+            Self::SignatureDbUntrusted => {
+                msg::errors_health_warning_signature_db_untrusted(&SafeText::new(UPDATE_COMMAND))
+            }
             Self::ServiceNotDetected => msg::errors_health_warning_service_not_detected(),
             Self::StalePidFile { pid } => msg::errors_health_warning_stale_pid_file(u64::from(*pid)),
             Self::DataDirNotWritable => msg::errors_health_warning_data_dir_not_writable(),
@@ -173,6 +216,22 @@ impl Localize for HealthWarning {
             Self::YaraCountsMissing => msg::errors_health_warning_yara_counts_missing(),
             Self::DataDirUntrusted => msg::errors_health_warning_data_dir_untrusted(),
             _ => unknown("HealthWarning"),
+        }
+    }
+}
+
+/// The update command named in a message. Never translated (plan 6.10).
+const UPDATE_COMMAND: &str = "sd update";
+
+/// Why a scan did not use the signature database of the data directory
+/// (contract A33): message M1 of P008 design 16.7, shown under a scan result
+/// whose `ScanSummary::hash_db` is `not_used`.
+impl Localize for HashDbOffReason {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::DataDirUntrusted => msg::scan_hash_db_not_used_untrusted_dir(),
+            Self::DatabaseUntrusted => msg::scan_hash_db_not_used_untrusted_db(),
+            _ => unknown("HashDbOffReason"),
         }
     }
 }
@@ -274,6 +333,7 @@ fn subject(what: &'static str, detail: &str) -> Msg {
 fn invalid_field(field: &'static str, reason: &str) -> Msg {
     let reason = SafeText::new_capped(reason);
     match field {
+        "targets" => msg::errors_invalid_targets(&reason),
         "data_dir" => msg::errors_invalid_data_dir(&reason),
         "exclude_paths" => msg::errors_invalid_exclude_paths(&reason),
         "quarantine id" => msg::errors_invalid_quarantine_id(&reason),
@@ -301,6 +361,16 @@ pub fn error_parts(err: &SdkError, ctx: &HintContext) -> Vec<Msg> {
         SdkError::PermissionDenied { operation, path, .. } => {
             parts.extend(operation_parts(*operation, ctx));
             parts.extend(path.as_ref().map(path_detail));
+        }
+        SdkError::Refused {
+            reason: Refusal::UntrustedDataDir { cause, owner },
+            path,
+            ..
+        } => {
+            let path = path
+                .as_ref()
+                .map_or_else(SafeText::default, |p| SafeText::from_path(p.as_path()));
+            parts.push(untrusted_data_dir(*cause, *owner, &path));
         }
         SdkError::Refused { reason, path, .. } => {
             parts.push(reason.msg());
@@ -352,6 +422,7 @@ mod tests {
             ErrorCode::AlreadyExists,
             ErrorCode::PermissionDenied,
             ErrorCode::Refused,
+            ErrorCode::NeedsConfirmation,
             ErrorCode::NotSupported,
             ErrorCode::Busy,
             ErrorCode::Cancelled,
@@ -372,6 +443,40 @@ mod tests {
             Refusal::ArchiveEntryLink,
             Refusal::ArchiveTooLarge,
             Refusal::DataDirNotTrusted,
+            Refusal::SignatureDbUntrusted {
+                cause: prx_sd_sdk::SignatureDbCause::WritableByOthers,
+                owner: Some(0),
+            },
+            Refusal::TargetChanged,
+            Refusal::HardLinked,
+            Refusal::VaultFull,
+            Refusal::TooLarge,
+            Refusal::UntrustedVault,
+            Refusal::OwnershipNotApplied,
+            Refusal::UntrustedDataDir {
+                cause: DataDirCause::ForeignOwner,
+                owner: 1000,
+            },
+            Refusal::UntrustedDataDir {
+                cause: DataDirCause::WritableByOthers,
+                owner: 0,
+            },
+            Refusal::UntrustedDataDir {
+                cause: DataDirCause::UntrustedMount,
+                owner: 0,
+            },
+            Refusal::UntrustedDataDir {
+                cause: DataDirCause::HardLinked,
+                owner: 0,
+            },
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [
+            DetectionKind::Hash,
+            DetectionKind::YaraRule,
+            DetectionKind::Heuristic,
+            DetectionKind::Behavioral,
         ] {
             add(format!("{v:?}"), v.msg());
         }
@@ -384,6 +489,8 @@ mod tests {
             Operation::RestoreFile,
             Operation::ReadFile,
             Operation::WatchPath,
+            Operation::ReplaceFile,
+            Operation::RemoveFile,
         ] {
             add(format!("{v:?}"), operation_parts(v, &ctx(Some(1000))).remove(0));
         }
@@ -427,7 +534,11 @@ mod tests {
             HealthWarning::YaraCountsStale,
             HealthWarning::YaraCountsMissing,
             HealthWarning::DataDirUntrusted,
+            HealthWarning::SignatureDbUntrusted,
         ] {
+            add(format!("{v:?}"), v.msg());
+        }
+        for v in [HashDbOffReason::DataDirUntrusted, HashDbOffReason::DatabaseUntrusted] {
             add(format!("{v:?}"), v.msg());
         }
         // Every reason, as the health line it gives: the five wire values
@@ -496,7 +607,12 @@ mod tests {
     #[test]
     fn every_sdk_value_has_a_message() {
         let values = every_value();
-        assert_eq!(values.len(), 14 + 8 + 8 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9);
+        // The last three terms (contract A33): `HealthWarning::SignatureDbUntrusted`,
+        // the two `HashDbOffReason` values and `Refusal::SignatureDbUntrusted`.
+        assert_eq!(
+            values.len(),
+            15 + 18 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9 + 1 + 2 + 1
+        );
         // A reason's own message is its health line.
         for reason in ALL_REASONS {
             assert_eq!(
@@ -706,5 +822,51 @@ mod tests {
                 assert!(!line.contains("sudo"), "commands belong in arguments: {line}");
             }
         }
+    }
+
+    /// Audit MF-5 (contract A28): every cause of an untrusted data
+    /// directory has a message of its own in every locale, with the path,
+    /// the owner where the cause has one, and no `sudo`.
+    #[test]
+    fn untrusted_data_dir_refusal_has_a_message_per_cause() {
+        let catalog = Catalog::new();
+        let unknown = msg::errors_unknown_value();
+        let mut ids: Vec<&str> = Vec::new();
+        for cause in [
+            DataDirCause::ForeignOwner,
+            DataDirCause::WritableByOthers,
+            DataDirCause::UntrustedMount,
+            DataDirCause::HardLinked,
+        ] {
+            let err = SdkError::Refused {
+                reason: Refusal::UntrustedDataDir { cause, owner: 1234 },
+                path: Some(SdkPath::from(PathBuf::from("/home/u/.prx-sd"))),
+                detail: None,
+            };
+            let parts = error_parts(&err, &ctx(Some(1000)));
+            let detail = parts.last().unwrap();
+            assert_ne!(detail.id(), unknown.id(), "{cause:?}");
+            ids.push(detail.id());
+            for locale in Locale::ALL {
+                let text = catalog.plain(locale, detail);
+                assert!(text.contains("/home/u/.prx-sd"), "{cause:?} {locale:?}: {text}");
+                assert!(!text.contains("sudo"), "{cause:?} {locale:?}: {text}");
+                // The pseudo-locale accents the words; the commands stay as
+                // they are only in the real languages.
+                if locale != Locale::EnXa {
+                    assert!(text.contains("sd update"), "{cause:?} {locale:?}: {text}");
+                }
+                assert_eq!(text.contains("1234"), cause == DataDirCause::ForeignOwner, "{cause:?}");
+                assert!(
+                    !catalog
+                        .format(locale, detail)
+                        .iter()
+                        .any(|p| matches!(p, Part::MissingKey(_)))
+                );
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "one key per cause");
     }
 }

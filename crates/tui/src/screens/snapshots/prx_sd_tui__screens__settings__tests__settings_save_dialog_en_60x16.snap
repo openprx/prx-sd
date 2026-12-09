@@ -1,0 +1,18 @@
+---
+source: crates/tui/src/screens/settings.rs
+expression: "render_text(&save, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+  1 Status  2…  3…  4…  5 Sigs.  6 Net. ▶7 Config  8 Logs   
+┌ Settings ────────────────────────────────────────────────┐
+│  ┌ Save these changes? ───────────────────────────────┐  │
+│ C│ Scan threads: 4 -> 8                               │  │
+│ U│ Scan archives: on -> off                           │  │
+│ ▶│ Excluded paths: /proc:*.iso -> /proc:/sys          │  │
+│  │ The changes are written to the configuration file; │  │
+│  │ its other entries stay.                            │  │
+│  │               ▶[ Cancel ]   [ Save ]               │  │
+│  │ y confirm · n or Esc cancel · Tab moves            │  │
+│  └────────────────────────────────────────────────────┘  │
+│   Excluded paths       /proc:/sys                        │
+└──────────────────────────────────────────────────────────┘

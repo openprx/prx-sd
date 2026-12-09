@@ -1,4 +1,6 @@
-//! Terminal lifecycle (plan 6.8): a guard that enters raw mode, the
+//! Terminal lifecycle (plan 6.8).
+//!
+//! A guard that enters raw mode, the
 //! alternate screen, hides the cursor and enables bracketed paste, and
 //! restores all of it on drop, on error return and on panic.
 //!
@@ -20,6 +22,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+use crate::inflight::{self, InFlightWrites};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
@@ -156,6 +159,9 @@ struct Shared {
     /// The main path has finished restoring the terminal for good; the
     /// watchdog then does nothing.
     done: AtomicBool,
+    /// State-changing SDK calls in flight: the watchdog waits for them (up
+    /// to the second deadline) before it ends the process.
+    in_flight: Arc<InFlightWrites>,
 }
 
 impl Shared {
@@ -201,6 +207,7 @@ impl TerminalGuard {
             active: Mutex::new(false),
             fired: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            in_flight: Arc::new(InFlightWrites::default()),
         });
         let panicked = Arc::new(PanicSignal::default());
         {
@@ -285,6 +292,7 @@ impl TerminalGuard {
                 active: Mutex::new(false),
                 fired: AtomicBool::new(false),
                 done: AtomicBool::new(true),
+                in_flight: Arc::new(InFlightWrites::default()),
             }),
             panicked: Arc::new(PanicSignal::default()),
             previous_hook: Arc::new(|_| {}),
@@ -294,6 +302,11 @@ impl TerminalGuard {
     /// The panic signal raised by the hook.
     pub(crate) fn panic_signal(&self) -> Arc<PanicSignal> {
         Arc::clone(&self.panicked)
+    }
+
+    /// The state-changing calls in flight, which the watchdog waits for.
+    pub(crate) fn in_flight(&self) -> Arc<InFlightWrites> {
+        Arc::clone(&self.shared.in_flight)
     }
 
     /// A handle for the watchdog.
@@ -313,13 +326,27 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-    /// Unless the main path has finished restoring within `timeout`, restore
-    /// the terminal and run `on_expire` (on a thread of its own, independent
-    /// of the async runtime). The decision rests on the "done" flag, not on
-    /// whether the terminal is still in TUI mode, so a main-path restore that
-    /// blocks does not stop the watchdog; `on_expire` runs after at most
+    /// Restore the terminal and run `on_expire` unless the main path has finished within `timeout`.
+    ///
+    /// `on_expire` runs on a thread of its own, independent of the async runtime. The decision
+    /// rests on the "done" flag, not on whether the terminal is still in TUI mode, so a main-path
+    /// restore that blocks does not stop the watchdog; `on_expire` runs after at most
     /// [`RESTORE_BOUND`] more, whether or not the restore completed.
+    ///
+    /// A state-changing SDK call in flight is never cut: after the restore
+    /// the watchdog waits for such calls to return, up to
+    /// [`inflight::BOUND`], and only then runs `on_expire` (plan batch 4b).
     pub(crate) fn arm(&self, timeout: Duration, on_expire: impl FnOnce() + Send + 'static) {
+        self.arm_with(timeout, inflight::BOUND, on_expire);
+    }
+
+    /// [`Self::arm`] with the second deadline given.
+    pub(crate) fn arm_with(
+        &self,
+        timeout: Duration,
+        in_flight_bound: Duration,
+        on_expire: impl FnOnce() + Send + 'static,
+    ) {
         let shared = Arc::clone(&self.shared);
         let spawned = std::thread::Builder::new()
             .name("sd-tui-watchdog".into())
@@ -329,7 +356,11 @@ impl Watchdog {
                     return;
                 }
                 shared.fired.store(true, Ordering::SeqCst);
+                let in_flight = Arc::clone(&shared.in_flight);
                 restore_bounded(shared, RESTORE_BOUND);
+                if !in_flight.wait_idle_blocking(in_flight_bound) {
+                    tracing::warn!(running = in_flight.count(), "ending with a state change still running");
+                }
                 on_expire();
             });
         if let Err(e) = spawned {
@@ -408,6 +439,7 @@ mod tests {
             active: Mutex::new(active),
             fired: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            in_flight: Arc::new(InFlightWrites::default()),
         })
     }
 
@@ -495,6 +527,42 @@ mod tests {
         watchdog.shared.done.store(true, Ordering::SeqCst);
         assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err());
         assert_eq!(*rec.log.lock(), ["restore"]);
+    }
+
+    /// The watchdog does not end the process while a state-changing call is
+    /// in flight: it waits until the call returns, or until the second
+    /// deadline passes (plan batch 4b, "watchdog against in-flight writes").
+    #[test]
+    fn watchdog_waits_for_in_flight_state_change() {
+        let rec = Arc::new(Recorder::default());
+        let watchdog = Watchdog {
+            shared: shared(rec.clone(), true),
+        };
+        // A fake SDK call that blocks.
+        let call = watchdog.shared.in_flight.begin();
+        let (tx, rx) = mpsc::channel();
+        watchdog.arm_with(Duration::from_millis(10), Duration::from_secs(30), move || {
+            tx.send(()).unwrap();
+        });
+        // The terminal is restored, but the process is not ended.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(*rec.log.lock(), ["restore"]);
+        assert!(rx.try_recv().is_err(), "ended with a call in flight");
+        // The call returns: the process may end.
+        drop(call);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // A call that never returns holds the process only until the second
+        // deadline.
+        let watchdog = Watchdog {
+            shared: shared(Arc::new(Recorder::default()), true),
+        };
+        let _stuck = watchdog.shared.in_flight.begin();
+        let (tx, rx) = mpsc::channel();
+        watchdog.arm_with(Duration::from_millis(10), Duration::from_millis(200), move || {
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     /// A restore that blocks (stdout lock held by a stalled write) does not

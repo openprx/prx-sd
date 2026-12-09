@@ -1,4 +1,6 @@
-//! `detection-bench-frame`: the one stdin frame reader of design 15.2 (R3-F4), with the read deadlines of
+//! `detection-bench-frame`.
+//!
+//! The one stdin frame reader of design 15.2 (R3-F4), with the read deadlines of
 //! audit R4-F4. Unix only; the harness binaries run in Linux containers and the tests also run on macOS.
 //!
 //! A frame is one ASCII header line `PRXF1 <type> <length>\n` followed by exactly `<length>` payload bytes.

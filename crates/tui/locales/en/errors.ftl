@@ -20,6 +20,9 @@ errors-error-code-already-exists = Already exists
 # Error headline. Short.
 errors-error-code-permission-denied = Permission denied
 
+# Error headline: the operation needs a confirmation that this screen cannot give.
+errors-error-code-needs-confirmation = Confirmation needed
+
 # Error headline: the SDK refused an unsafe operation. Short.
 errors-error-code-refused = Refused
 
@@ -64,6 +67,10 @@ errors-path = Path: { $path }
 # $field (Text) the field's internal name, untranslated
 # $reason (Text) why it is invalid, untranslated
 errors-invalid-field = { $field }: { $reason }
+
+# Error details: the path to scan is invalid.
+# $reason (Text) why it is invalid, untranslated
+errors-invalid-targets = Scan target: { $reason }
 
 # Error details: the data directory option is invalid.
 # $reason (Text) why it is invalid, untranslated
@@ -147,12 +154,59 @@ errors-refusal-archive-too-large = The archive is too large
 # that would write into it, download what it names, change the hosts file
 # from it or use its filter lists was not started.
 errors-refusal-data-dir-not-trusted = The data directory is not trusted for this user: another user can change it, so nothing in it is used or changed. Run as its owner, or use a data directory only you can change
+# Refusal: the file changed while it was being handled, so it was left as it was.
+errors-refusal-target-changed = The file changed during the operation and was left as it was; try again
+
+# Refusal: the file has other hard links, so moving it would leave its content on disk.
+errors-refusal-hard-linked = The file has other hard links
+
+# Refusal: the file system of the quarantine is full.
+errors-refusal-vault-full = The file system of the quarantine is full; free some space and try again
+
+# Refusal: the file is larger than the quarantine accepts.
+errors-refusal-too-large = The file is too large for the quarantine
+
+# Refusal: the quarantine belongs to another user than root, so the recorded path is not trusted.
+errors-refusal-untrusted-vault = The quarantine belongs to another user; the recorded path is not used
+
+# Refusal: the file system did not apply the owner or the permissions.
+errors-refusal-ownership-not-applied = The file system did not apply the owner or the permissions
+
+# Refusal (root): the path of the data directory belongs to a user, so root
+# does not work in it. Never suggests sudo.
+# $owner (Number) the user ID that owns a directory on the path
+# $path (Text) the directory that was judged
+errors-refusal-untrusted-data-dir-foreign-owner = Running as root, the data directory is not used: its path belongs to uid { $owner } ({ $path }). Run sd tui or sd update as that user.
+
+# Refusal (root): other users can write to the data directory's path.
+# $path (Text) the directory that was judged
+errors-refusal-untrusted-data-dir-writable-by-others = Running as root, the data directory is not used: other users can write to its path ({ $path }). Run sd tui or sd update as the directory's owner.
+
+# Refusal (root): the data directory is on a file system whose ownership is
+# not trusted.
+# $path (Text) the directory that was judged
+errors-refusal-untrusted-data-dir-untrusted-mount = Running as root, the data directory is not used: its file system does not keep owners reliably ({ $path }). Run sd tui or sd update as the directory's owner.
+
+# Refusal (root): a signature database file has other hard links.
+# $path (Text) the file that was judged
+errors-refusal-untrusted-data-dir-hard-linked = Running as root, the data directory is not used: a signature database file has other hard links ({ $path }). Run sd tui or sd update as the directory's owner.
+
+# Refusal (contract A33): the signature database was not opened, because an
+# entry of it (named in the details) is a link, has the wrong type, belongs
+# to another user, can be changed by others, or the data directory changed.
+errors-refusal-signature-db-untrusted = The signature database was not opened: an entry of it can be changed by another user, is linked elsewhere, or has the wrong type. Fix the entry, or update as the data directory's owner
 
 ## Operations that need more privilege
 
 # Permission denied: changing the hosts file.
 # $command (Text) a command to run instead, never translated (sudo sd tui)
 errors-operation-modify-hosts-file = Changing the hosts file needs root; run { $command }
+
+# Permission denied: replacing a file. Its directory is not writable.
+errors-operation-replace-file = Replacing the file needs write access to its directory
+
+# Permission denied: removing the original after quarantining it. Its directory is not writable.
+errors-operation-remove-file = The file's directory is not writable for this user; the file was not quarantined
 
 # Permission denied: reading the data directory. A hint follows.
 errors-operation-read-data-dir = The data directory belongs to another user
@@ -324,6 +378,13 @@ errors-health-warning-yara-counts-missing = The YARA rules have not been counted
 # only the built-in rules load and automatic actions are off.
 errors-health-warning-data-dir-untrusted = The data directory is not trusted: only built-in rules load and automatic actions are off
 
+# Health warning (message M2 of P008 design 16.7): the signature database of
+# a trusted data directory was not opened, because a file in it can be
+# changed by another user or is linked elsewhere; scans use the built-in
+# hashes.
+# $command (Text) the update command, never translated (sd update)
+errors-health-warning-signature-db-untrusted = The signature database was not opened: a file in it can be changed by another user or is linked elsewhere. Run { $command } as the data directory's owner.
+
 ## Why the service could not be verified (after "Service: not verified")
 
 # The socket's directory is not owned by root or can be written by others.
@@ -413,3 +474,17 @@ errors-action-taken-whitelisted = Allowed
 
 # Any SDK value this version does not know (a newer SDK added it).
 errors-unknown-value = Unknown value
+
+## How a file was detected
+
+# Details of a finding: detected by a known-bad hash.
+errors-detection-kind-hash = Known hash
+
+# Details of a finding: detected by a YARA rule.
+errors-detection-kind-yara-rule = YARA rule
+
+# Details of a finding: detected by the heuristic score.
+errors-detection-kind-heuristic = Heuristic
+
+# Details of a finding: detected by behavioural analysis.
+errors-detection-kind-behavioral = Behaviour

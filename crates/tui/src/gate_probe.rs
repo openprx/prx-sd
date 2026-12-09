@@ -236,6 +236,11 @@ fn run() {
     ratatui::run(|_| {});
 }
 
+// probe: safe-text-plain expects method prx_sd_tui::sanitize::SafeText::as_plain_string
+fn plain(text: &SafeText) -> String {
+    text.as_plain_string()
+}
+
 // probe: safe-text-flattened expects method prx_sd_tui::sanitize::SafeText::as_display_string
 fn flatten(text: &SafeText) -> String {
     text.as_display_string()

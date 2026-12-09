@@ -1,0 +1,43 @@
+---
+source: crates/tui/src/screens/scan.rs
+expression: "render_text(&running_app(locale), w, h)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                Scan 42%   USER   Service: not running 
+               ┌ Scan ─────────────────────────────────────────────────────────────────────────────────────────────────┐
+ 1 Status      │                                                                                                       │
+▶2 Scan        │ Target: /srv/data                                                                                     │
+ 3 Quarantine  │ [x] Recursive (r)   [ ] List clean files (c)                                                          │
+ 4 Protection  │                                                                                                       │
+ 5 Signatures  │ [##########--------------] 42%  42 of 100 files                                                       │
+ 6 Network     │ 2.0 files/s · 0.1 MiB/s · elapsed 0:21 · left 0:29                                                    │
+ 7 Settings    │ Now: /srv/data/archive/2026/very/long/directory/name/file.bin                                         │
+ 8 Logs        │ Threats: 2 · Errors: 1                                                                                │
+               │   Verdict    Threat                        Path                                                       │
+               │ ▶ MALICIOUS  Trojan.GenericKD.1            /srv/data/a/invoice.exe                                    │
+               │   SUSPICIOUS Suspicious.Script             /srv/data/b/script.sh                                      │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   Enter r c Scan, Recursive, Clean files (scan running)   x Cancel            
+ Q Quarantine   t Target   i Details   e Errors   ? Help   q Quit
