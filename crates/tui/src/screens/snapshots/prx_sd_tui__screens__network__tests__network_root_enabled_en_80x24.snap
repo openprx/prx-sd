@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/screens/network.rs
+assertion_line: 2453
+expression: "render_text(&app, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   ROOT   Service: not running 
+  1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs. ▶6 Network  7 Settings  8 Logs    
+┌ Network ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Ad blocking: on                                                              │
+│ Running as root: turning ad blocking on and syncing are not offered here,    │
+│ because they would write root-owned files into this data directory. From a   │
+│ terminal, sudo sd adblock enable turns it on with root's own settings and    │
+│ lists.                                                                       │
+│                                                                              │
+│ Hosts file: /etc/hosts                                                       │
+│ Rules: 123456                                                                │
+│ Last sync: 2026-12-05 10:00                                                  │
+│                                                                              │
+│ Domain check                                                                 │
+│   Domain or URL: press c to type one                                         │
+│                                                                              │
+│ Filter lists                                                                 │
+│   EasyList                                 Ads           on   downloaded     │
+│   Tracker Lists                            Tracking      on   downloaded     │
+└────────────────────────────────────────────────────────────────────────────▼─┘
+ 1-8 Screens   : Commands   [ ] Prev/next   e Enable (already on)   x Disable   
+ s Sync (not offered as root)   c Check   j/k Scroll   ? Help   q Quit

@@ -1,0 +1,19 @@
+---
+source: crates/tui/src/screens/network.rs
+assertion_line: 2489
+expression: "render_text(&app, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  ROOT   Service: not running
+  1…  2…  3…  4 Prot.  5 Sigs. ▶6 Net.  7 Config  8 Logs    
+┌ Network ─────────────────────────────────────────────────┐
+│  ┌ Turn off ad blocking? ─────────────────────────────┐  │
+│ A│ Domains on the filter lists, malware domains       │  │
+│ d│ included, will no longer be blocked on this        │  │
+│ T│ computer, for every user.                          │g │
+│ o│ Hosts file: /etc/hosts                             │  │
+│ h│ PRX-SD's lines are removed from the hosts file;    │  │
+│  │ every other line stays as it is.                   │  │
+│ H│             ▶[ Cancel ]   [ Turn off ]             │  │
+│ L│ y confirm · n or Esc cancel · Tab moves            │  │
+│  └────────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────▼─┘

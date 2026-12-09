@@ -1,11 +1,12 @@
 ---
 source: crates/tui/src/render_tests.rs
+assertion_line: 1095
 expression: "text(&draw(app, *w, *h))"
 ---
  PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
                ┌ Status ───────────────────────────────────────────────────────────────────────────────────────────────┐
 ▶1 Status      │             ┌ Commands ────────────────────────────────────────────────────────────────┐              │
- 2 Scan        │ NOT CHECKED │ : Type to filter                                                   55/55 │              │
+ 2 Scan        │ NOT CHECKED │ : Type to filter                                                   59/59 │              │
  3 Quarantine  │             │                                                                          │              │
  4 Protection  │ Health      │▶ Status                                                                1 │              │
  5 Signatures  │   Reading th│  Scan                                                                  2 │              │
@@ -34,10 +35,10 @@ expression: "text(&draw(app, *w, *h))"
                │             │  Check for new signatures                                              c │              │
                │             │  Update the signatures                                                 u │              │
                │             │  Cancel the running update                             nothing to cancel │              │
-               │             │  Edit the selected setting                           settings not loaded │              │
-               │             │  Save the settings                                   settings not loaded │              │
-               │             │  Discard the changes                                          no changes │              │
-               │             │  Remove the stored VirusTotal key                    settings not loaded │              │
+               │             │  Turn on ad blocking                                  state not read yet │              │
+               │             │  Turn off ad blocking                                 state not read yet │              │
+               │             │  Download the filter lists again                      state not read yet │              │
+               │             │  Check a domain or URL against the filter lists       state not read yet │              │
                │             └────────────────────────────────────────────────────────────────────────▼─┘              │
                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
  1-8 Screens   : Commands   [ ] Prev/next   r Refresh   ? Help   q Quit

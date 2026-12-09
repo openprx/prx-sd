@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/screens/network.rs
+assertion_line: 2453
+expression: "render_text(&app, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   ROOT   Service: not running 
+  1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs. ▶6 Network  7 Settings  8 Logs    
+┌ Network ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Ad blocking: off (PRX-SD's lines were removed from the hosts file)           │
+│ The untrusted data directory still records "on"; it was not changed.         │
+│                                                                              │
+│ Hosts file: /etc/hosts                                                       │
+│ Last sync: 2026-12-05T10:00:00Z\x1b[2J                                       │
+│                                                                              │
+│ Domain check                                                                 │
+│   Domain or URL: not available (data directory not trusted)                  │
+│                                                                              │
+│ Filter lists                                                                 │
+│   EasyList                                                      Ads       on │
+│   Tracker \x1b]0;x\x07Lists                                     Tracking  on │
+│                                                                              │
+│ Blocked requests (6 newest)                                                  │
+│   2026-12-05 10:59  evil\x1b[2J\x1b]0;pwned\x07.example.com         Ads      │
+│   2026-12-05 10:58  rlo\u{202e}moc.live.example                     Tracking │
+└────────────────────────────────────────────────────────────────────────────▼─┘
+ 1-8 Screens   e s c Enable, Sync, Check (data directory not trusted)           
+ x Disable (already off)   j/k Scroll   ? Help   q Quit

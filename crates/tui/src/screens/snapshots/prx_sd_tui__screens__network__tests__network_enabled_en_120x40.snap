@@ -1,0 +1,44 @@
+---
+source: crates/tui/src/screens/network.rs
+assertion_line: 2455
+expression: "render_text(&snapshot_app(Locale::En, \"enabled\"), 120, 40)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                                                           USER   Service: not running 
+               ┌ Network ──────────────────────────────────────────────────────────────────────────────────────────────┐
+ 1 Status      │                                                                                                       │
+ 2 Scan        │ Ad blocking: on                                                                                       │
+ 3 Quarantine  │                                                                                                       │
+ 4 Protection  │ Hosts file: /etc/hosts                                                                                │
+ 5 Signatures  │ Rules: 123456                                                                                         │
+▶6 Network     │ Last sync: 2026-12-05 10:00                                                                           │
+ 7 Settings    │                                                                                                       │
+ 8 Logs        │ Domain check                                                                                          │
+               │   Domain or URL: press c to type one                                                                  │
+               │                                                                                                       │
+               │ Filter lists                                                                                          │
+               │   EasyList                                                          Ads           on   downloaded     │
+               │   Tracker Lists                                                     Tracking      on   downloaded     │
+               │   Malware Domains                                                   Malware       on   not downloaded │
+               │   Social Media                                                      Social media  off  not downloaded │
+               │   A list that is on but not downloaded blocks nothing until the lists are synced.                     │
+               │                                                                                                       │
+               │ Blocked requests (3 newest)                                                                           │
+               │   2026-12-05 10:59  ads.example.com                                                          Ads      │
+               │   2026-12-05 10:58  tracker.example.net                                                      Tracking │
+               │   2026-12-05 10:57  metrics.example.org                                                      Ads      │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               │                                                                                                       │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-8 Screens   : Commands   [ ] Prev/next   e Enable (already on)   x Disable   s Sync   c Check   ? Help   q Quit

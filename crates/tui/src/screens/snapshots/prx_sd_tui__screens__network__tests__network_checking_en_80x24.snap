@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/screens/network.rs
+assertion_line: 2453
+expression: "render_text(&app, 80, 24)"
+---
+ PRX-SD 9.9.9  /home/user/.prx-sd                   USER   Service: not running 
+  1 Status  2 Scan  3 Quar.  4 Prot.  5 Sigs. ▶6 Network  7 Settings  8 Logs    
+┌ Network ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│ Ad blocking: on                                                              │
+│                                                                              │
+│ Hosts file: /etc/hosts                                                       │
+│ Rules: 123456                                                                │
+│ Last sync: 2026-12-05 10:00                                                  │
+│                                                                              │
+│ Domain check                                                                 │
+│   Domain or URL: ads.example.com                                             │
+│   Checking…                                                                  │
+│                                                                              │
+│ Filter lists                                                                 │
+│   EasyList                                 Ads           on   downloaded     │
+│   Tracker Lists                            Tracking      on   downloaded     │
+│   Malware Domains                          Malware       on   not downloaded │
+│   Social Media                             Social media  off  not downloaded │
+│   A list that is on but not downloaded blocks nothing until the lists are    │
+└────────────────────────────────────────────────────────────────────────────▼─┘
+ 1-8 Screens   : Commands   [ ] Prev/next   e Enable (already on)   x Disable   
+ s Sync   c Check (working)   j/k Scroll   ? Help   q Quit

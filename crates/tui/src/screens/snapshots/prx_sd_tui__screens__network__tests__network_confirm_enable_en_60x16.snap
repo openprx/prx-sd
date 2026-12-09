@@ -1,0 +1,19 @@
+---
+source: crates/tui/src/screens/network.rs
+assertion_line: 2489
+expression: "render_text(&app, 60, 16)"
+---
+ PRX-SD 9.9.9  /home/u…/.prx-sd  USER   Service: not running
+  1…  2…  3…  4 Prot.  5 Sigs. ▶6 Net.  7 Config  8 Logs    
+┌ Network ─────────────────────────────────────────────────┐
+│                                                          │
+│ A┌ Turn on ad blocking? ──────────────────────────────┐  │
+│  │ Hosts file: /etc/hosts                             │  │
+│ H│ The domains of the enabled filter lists (123456    │  │
+│ R│ rules) will be written into the hosts file. Lists  │  │
+│ L│ that are out of date are downloaded first.         │  │
+│  │             ▶[ Cancel ]   [ Turn on ]              │  │
+│ D│ y confirm · n or Esc cancel · Tab moves            │  │
+│  └────────────────────────────────────────────────────┘  │
+│                                                          │
+└────────────────────────────────────────────────────────▼─┘
