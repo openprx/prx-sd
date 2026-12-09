@@ -125,7 +125,7 @@ pub fn retain(corpus: &Path, meta: &Path, dry_run: bool) -> io::Result<RetainCou
     let objects = corpus.join("objects");
     for p in std::fs::read_dir(&objects)? {
         let p = p?;
-        let prefix = p.file_name().to_str().map(str::to_owned).unwrap_or_default();
+        let prefix = p.file_name().to_str().map_or_default(str::to_owned);
         let pt = p.file_type()?;
         if !pt.is_dir() || prefix.len() != 2 {
             c.foreign_entries += 1;
@@ -133,7 +133,7 @@ pub fn retain(corpus: &Path, meta: &Path, dry_run: bool) -> io::Result<RetainCou
         }
         for o in std::fs::read_dir(p.path())? {
             let o = o?;
-            let name = o.file_name().to_str().map(str::to_owned).unwrap_or_default();
+            let name = o.file_name().to_str().map_or_default(str::to_owned);
             // file_type() does not follow links.
             if !o.file_type()?.is_file() || !is_object_name(&name, &prefix) {
                 c.foreign_entries += 1;

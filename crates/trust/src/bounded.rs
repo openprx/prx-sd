@@ -54,7 +54,7 @@ impl fmt::Display for Sha256 {
     }
 }
 
-const fn hex_value(c: u8) -> Option<u8> {
+pub(crate) const fn hex_value(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),

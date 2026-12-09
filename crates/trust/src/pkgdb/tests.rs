@@ -640,3 +640,33 @@ fn package_batch_releases_each_object_once() {
     // The first entry kept its trusted insert: the second does not release.
     assert_eq!(released(BIN, b"wrong"), 0);
 }
+
+#[test]
+fn md5_from_hex_accepts_lower_and_upper_case() {
+    let lower = md5_from_hex("00112233445566778899aabbccddeeff").unwrap();
+    let upper = md5_from_hex("00112233445566778899AABBCCDDEEFF").unwrap();
+    assert_eq!(lower, upper);
+    assert_eq!(lower[0], 0x00);
+    assert_eq!(lower[1], 0x11);
+    assert_eq!(lower[15], 0xff);
+}
+
+#[test]
+fn md5_from_hex_rejects_wrong_length() {
+    assert!(md5_from_hex("").is_none());
+    assert!(md5_from_hex(&"a".repeat(31)).is_none());
+    assert!(md5_from_hex(&"a".repeat(33)).is_none());
+}
+
+#[test]
+fn md5_from_hex_rejects_non_hex_character() {
+    assert!(md5_from_hex(&format!("{}g", "a".repeat(31))).is_none());
+    assert!(md5_from_hex(&format!("{} ", "a".repeat(31))).is_none());
+}
+
+#[test]
+fn md5_from_hex_rejects_sign_in_pair() {
+    assert!(md5_from_hex(&"+f".repeat(16)).is_none());
+    assert!(md5_from_hex(&"f+".repeat(16)).is_none());
+    assert!(md5_from_hex(&"-f".repeat(16)).is_none());
+}

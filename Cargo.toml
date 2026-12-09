@@ -37,7 +37,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Open-source antivirus engine with hash, YARA, and heuristic detection"
 repository = "https://github.com/openprx/prx-sd"
-rust-version = "1.95"
+rust-version = "1.98"
 
 [workspace.dependencies]
 # Async runtime

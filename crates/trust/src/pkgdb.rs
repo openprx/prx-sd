@@ -25,7 +25,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use crate::bounded::{BoundedStr, Sha256};
+use crate::bounded::{BoundedStr, Sha256, hex_value};
 use crate::index::{Digests, IndexError};
 use crate::key::{FsTable, IdentityKey, ObjKey};
 use crate::objsets::ObjectSets;
@@ -422,8 +422,8 @@ pub(crate) fn md5_from_hex(s: &str) -> Option<[u8; 16]> {
     }
     let mut out = [0u8; 16];
     for (dst, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        let text = std::str::from_utf8(pair).ok()?;
-        *dst = u8::from_str_radix(text, 16).ok()?;
+        let [hi, lo] = *pair;
+        *dst = (hex_value(hi)? << 4) | hex_value(lo)?;
     }
     Some(out)
 }
