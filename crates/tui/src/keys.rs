@@ -49,6 +49,10 @@ pub const ERRORS: &str = "e";
 /// Signatures screen.
 pub const CHECK: &str = "c";
 pub const UPDATE: &str = "u";
+/// Network screen (the check is [`CHECK`], as on the Signatures screen).
+pub const ENABLE: &str = "e";
+pub const DISABLE: &str = "x";
+pub const SYNC: &str = "s";
 /// Settings screen.
 pub const SAVE: &str = "s";
 pub const CLEAR_KEY: &str = "X";

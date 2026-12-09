@@ -700,6 +700,7 @@ fn pseudo_locale_shows_no_untranslated_text() {
     states.extend(crate::screens::quarantine::tests::pseudo_states());
     states.extend(crate::screens::settings::tests::pseudo_states());
     states.extend(crate::screens::signatures::tests::pseudo_states());
+    states.extend(crate::screens::network::tests::pseudo_states());
     for app in &states {
         for (w, h) in [(80, 24), (120, 40), (60, 16), (59, 15)] {
             for (y, row) in rows(&draw(app, w, h)).iter().enumerate() {
@@ -1659,6 +1660,7 @@ fn footer_shows_every_available_action_at_80_columns() {
     states.extend(crate::screens::quarantine::tests::pseudo_states());
     states.extend(crate::screens::settings::tests::pseudo_states());
     states.extend(crate::screens::signatures::tests::pseudo_states());
+    states.extend(crate::screens::network::tests::pseudo_states());
     let mut checked = 0;
     for mut app in states {
         if !matches!(app.modal, Modal::None) {

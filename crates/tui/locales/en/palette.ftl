@@ -162,6 +162,30 @@ palette-signatures-cancel-title = Cancel the running update
 # Footer key hint, Signatures screen: cancel. One word.
 palette-signatures-cancel-hint = Cancel
 
+# Palette and Help, Network screen: turn ad blocking on (asks first).
+palette-network-enable-title = Turn on ad blocking
+
+# Footer key hint, Network screen: turn ad blocking on. One word.
+palette-network-enable-hint = Enable
+
+# Palette and Help, Network screen: turn ad blocking off (asks first).
+palette-network-disable-title = Turn off ad blocking
+
+# Footer key hint, Network screen: turn ad blocking off. One word.
+palette-network-disable-hint = Disable
+
+# Palette and Help, Network screen: download the filter lists again.
+palette-network-sync-title = Download the filter lists again
+
+# Footer key hint, Network screen: download the filter lists again. One word.
+palette-network-sync-hint = Sync
+
+# Palette and Help, Network screen: check a domain or URL against the lists.
+palette-network-check-title = Check a domain or URL against the filter lists
+
+# Footer key hint, Network screen: check a domain. One word.
+palette-network-check-hint = Check
+
 # Palette and Help, Settings screen: edit the selected row.
 palette-settings-edit-title = Edit the selected setting
 
@@ -272,6 +296,16 @@ palette-reason-no-key = no key stored
 # Reason: the data directory is not trusted by this process (another user's
 # directory), so the action is not taken.
 palette-reason-untrusted-data-dir = data directory not trusted
+
+# Reason: the ad-block action is not offered while running as root (until
+# the ad-block hardening lands).
+palette-reason-network-root = not offered as root
+
+# Reason: changing the hosts file needs root.
+palette-reason-network-hosts-root = needs root for the hosts file
+
+# Reason: the ad-block state has not been read yet.
+palette-reason-network-not-read = state not read yet
 
 ## Commands that only the CLI offers
 

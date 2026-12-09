@@ -31,6 +31,7 @@ use crate::registry::{self, Action, Command};
 use crate::requests::{Reply, Request, ScanItem, UpdateItem};
 use crate::sanitize::SafeText;
 use crate::screen::Screen;
+use crate::screens::network::{Change, NetworkScreen};
 use crate::screens::quarantine::QuarantineScreen;
 use crate::screens::scan::ScanScreen;
 use crate::screens::settings::{ChangeLine, SettingsScreen};
@@ -213,9 +214,9 @@ impl StatusQueue {
     }
 }
 
-/// A running job (plan 6.3, "jobs outlive screens"). No job is started in
-/// this version: the Scan, Signatures, Network and Protection screens
-/// (batches 4a to 4f) add them.
+/// A running job (plan 6.3, "jobs outlive screens"): a scan, a signature
+/// update, an ad-block list sync (the Protection screen, batch 4f, adds the
+/// session monitor).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub(crate) kind: JobKind,
@@ -332,6 +333,11 @@ pub enum DialogKind {
     },
     /// Throw away what was edited in the settings form.
     DiscardSettings,
+    /// Turn ad blocking on: the hosts file it writes and the rules of the
+    /// lists on disk (plan 6.6).
+    AdblockEnable { hosts_file: SdkPath, rules: u64 },
+    /// Turn ad blocking off: the hosts file it edits.
+    AdblockDisable { hosts_file: SdkPath },
 }
 
 /// How long a confirmation dialog ignores `y` and `Enter` after it appears,
@@ -494,6 +500,7 @@ pub struct App {
     pub(crate) quarantine: QuarantineScreen,
     pub(crate) signatures: SignaturesScreen,
     pub(crate) settings: SettingsScreen,
+    pub(crate) network: NetworkScreen,
     pub(crate) logs: LogsView,
     /// What permission hints may suggest.
     pub(crate) hint: HintContext,
@@ -637,6 +644,7 @@ impl App {
             Screen::Scan => self.scan.editing,
             Screen::Quarantine => self.quarantine.filtering,
             Screen::Settings => self.settings.editing,
+            Screen::Network => self.network.editing,
             _ => false,
         }
     }
@@ -648,6 +656,7 @@ impl App {
             Screen::Scan if self.scan.editing => self.scan_input_key(name, key),
             Screen::Quarantine if self.quarantine.filtering => self.quarantine_filter_key(name, key),
             Screen::Settings if self.settings.editing => self.settings_input_key(name, key),
+            Screen::Network if self.network.editing => self.network_input_key(name, key),
             _ => None,
         }
     }
@@ -657,6 +666,7 @@ impl App {
             Screen::Scan => self.scan_paste(text),
             Screen::Quarantine => self.quarantine_paste(text),
             Screen::Settings => self.settings_paste(text),
+            Screen::Network => self.network_paste(text),
             _ => Effect::None,
         }
     }
@@ -732,6 +742,10 @@ impl App {
             Command::SettingsSave => self.settings_save(),
             Command::SettingsDiscard => self.settings_discard(),
             Command::SettingsClearKey => self.settings_clear_key(),
+            Command::NetworkEnable => self.network_enable(),
+            Command::NetworkDisable => self.network_disable(),
+            Command::NetworkSync => self.network_sync(),
+            Command::NetworkCheck => self.network_check(),
             Command::LogsLevel => {
                 self.logs.level = self.logs.level.next();
                 self.logs.offset = 0;
@@ -767,6 +781,7 @@ impl App {
             Screen::Quarantine => self.quarantine_load(),
             Screen::Signatures => self.signatures_shown(),
             Screen::Settings => self.settings_load(),
+            Screen::Network => self.network_load(),
             _ => {}
         }
     }
@@ -945,6 +960,8 @@ impl App {
             | DialogKind::DeleteAll { .. } => self.quarantine.busy.then(msg::palette_reason_busy),
             DialogKind::UpdateConfirm { .. } => crate::screens::signatures::update_unavailable(self),
             DialogKind::SaveSettings { .. } => self.settings.saving.then(msg::palette_reason_busy),
+            DialogKind::AdblockEnable { .. } => crate::screens::network::confirm_unavailable(self, Change::Enable),
+            DialogKind::AdblockDisable { .. } => crate::screens::network::confirm_unavailable(self, Change::Disable),
             DialogKind::QuarantineFinding { .. } | DialogKind::DiscardSettings => None,
         }
     }
@@ -978,6 +995,8 @@ impl App {
             DialogKind::UpdateConfirm { force, .. } => self.signatures_update_confirmed(force),
             DialogKind::SaveSettings { patch, .. } => self.settings_save_confirmed(patch),
             DialogKind::DiscardSettings => self.settings_discard_confirmed(),
+            DialogKind::AdblockEnable { .. } => self.network_start(Change::Enable),
+            DialogKind::AdblockDisable { .. } => self.network_start(Change::Disable),
         }
     }
 
@@ -988,6 +1007,7 @@ impl App {
             Screen::Quarantine => self.quarantine_scroll(name),
             Screen::Settings => self.settings_scroll(name),
             Screen::Status => scroll(&mut self.status_screen.offset, name, false),
+            Screen::Network => scroll(&mut self.network.offset, name, false),
             Screen::Logs => {
                 let moved = scroll(&mut self.logs.offset, name, true);
                 if moved {
@@ -1319,6 +1339,7 @@ pub mod tests {
             quarantine: QuarantineScreen::new(FixedOffset::east_opt(0).unwrap()),
             signatures: SignaturesScreen::new(FixedOffset::east_opt(0).unwrap()),
             settings: SettingsScreen::new(),
+            network: NetworkScreen::new(FixedOffset::east_opt(0).unwrap()),
             logs: LogsView::new(LogBuffer::new(crate::log::CAPACITY)),
             hint: HintContext {
                 data_dir: "/home/user/.prx-sd".into(),

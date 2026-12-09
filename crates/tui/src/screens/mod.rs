@@ -10,6 +10,7 @@ use crate::sanitize::SafeText;
 use crate::theme::Token;
 
 pub mod logs;
+pub mod network;
 pub mod quarantine;
 pub mod scan;
 pub mod settings;

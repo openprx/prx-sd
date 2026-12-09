@@ -8,6 +8,11 @@ pub const TUI: &str = "sd tui";
 /// The TUI as root: offered only for the hosts file (batch 3b, `sudo`
 /// rule) and, with `--data-dir`, for a data directory owned by root.
 pub const SUDO_TUI: &str = "sudo sd tui";
+/// The commands that turn ad blocking on and off as root: offered to a
+/// normal user, who cannot change the hosts file (`sudo` only for the hosts
+/// file, batch 3b).
+pub const SUDO_ADBLOCK_ENABLE: &str = "sudo sd adblock enable";
+pub const SUDO_ADBLOCK_DISABLE: &str = "sudo sd adblock disable";
 /// The update command, which covers an update server of the configuration.
 pub const UPDATE: &str = "sd update";
 /// The status command, offered when the terminal is too small.
@@ -24,7 +29,17 @@ pub const SYSTEM_DATA_DIR: &str = "/etc/prx-sd";
 
 /// Commands and flags the wrap helper keeps on one line inside messages
 /// (batch 3a UI review P2-6).
-pub const KEEP_WHOLE: [&str; 7] = [SUDO_TUI, TUI, STATUS, UPDATE, READ_ONLY_FLAG, DATA_DIR_FLAG, "NO_COLOR"];
+pub const KEEP_WHOLE: [&str; 9] = [
+    SUDO_ADBLOCK_ENABLE,
+    SUDO_ADBLOCK_DISABLE,
+    SUDO_TUI,
+    TUI,
+    STATUS,
+    UPDATE,
+    READ_ONLY_FLAG,
+    DATA_DIR_FLAG,
+    "NO_COLOR",
+];
 
 /// The command that covers a screen until the screen lands (plan 6.10 and
 /// batch 3a UI review P3-3).
@@ -58,10 +73,12 @@ pub const DNS_PROXY: &str = "sd dns-proxy";
 
 /// Every command shown (the pseudo-locale test allows their words).
 #[cfg(test)]
-pub const ALL: [&str; 28] = [
+pub const ALL: [&str; 30] = [
     TUI,
     UPDATE,
     SUDO_TUI,
+    SUDO_ADBLOCK_ENABLE,
+    SUDO_ADBLOCK_DISABLE,
     STATUS,
     LINE_COMMANDS,
     READ_ONLY_FLAG,

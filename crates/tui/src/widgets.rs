@@ -119,11 +119,16 @@ pub fn render(app: &App, catalog: &Catalog, frame: &mut Frame<'_>) {
     let status_rows = status_lines(app, &p, width);
     let status_height = u16::try_from(status_rows.len().max(1)).unwrap_or(1);
     let footer_height_of = |hints: &[Painted]| u16::try_from(hints.len()).unwrap_or(1).saturating_add(status_height);
-    // While the Status body overflows, the footer says how to scroll it.
+    // While the Status or Network body overflows, the footer says how to
+    // scroll it.
     let mut hint_rows = footer_lines(app, &p, width, false);
-    if app.screen == Screen::Status {
-        let content = content_rect(area, footer_height_of(&hint_rows), &p);
-        if screens::status::overflows(app, &p, content_body(content)) {
+    if matches!(app.screen, Screen::Status | Screen::Network) {
+        let content = content_body(content_rect(area, footer_height_of(&hint_rows), &p));
+        let overflows = match app.screen {
+            Screen::Network => screens::network::overflows(app, &p, content),
+            _ => screens::status::overflows(app, &p, content),
+        };
+        if overflows {
             hint_rows = footer_lines(app, &p, width, true);
         }
     }
@@ -827,10 +832,14 @@ fn render_content(app: &App, p: &Painter<'_>, frame: &mut Frame<'_>, area: Rect)
         Screen::Quarantine => screens::quarantine::render(app, p, frame, body),
         Screen::Signatures => screens::signatures::render(app, p, frame, body),
         Screen::Settings => screens::settings::render(app, p, frame, body),
-        screen => {
+        Screen::Network => {
+            let (above, below) = screens::network::render(app, p, frame, body);
+            scroll_marks(p, frame, area, above, below);
+        }
+        Screen::Protection => {
             // The placeholder names the screen's CLI equivalent (batch 3a UI
-            // review P3-3) and wraps.
-            let command = cli_commands::screen_command(screen);
+            // review P3-3) and wraps, until batch 4f lands.
+            let command = cli_commands::screen_command(Screen::Protection);
             let (text, _) = p.text(&msg::common_not_available(&SafeText::new(command)));
             let lines: Vec<Painted> = wrap::wrap(&text, &[command], width_of(body))
                 .iter()

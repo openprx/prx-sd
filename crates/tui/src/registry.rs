@@ -11,7 +11,7 @@ use crate::cli_commands;
 use crate::i18n::{Msg, msg};
 use crate::keys;
 use crate::screen::Screen;
-use crate::screens::{quarantine, scan, settings, signatures};
+use crate::screens::{network, quarantine, scan, settings, signatures};
 
 /// Where an action applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,10 @@ pub enum Command {
     SignaturesCheck,
     SignaturesUpdate,
     SignaturesCancel,
+    NetworkEnable,
+    NetworkDisable,
+    NetworkSync,
+    NetworkCheck,
     SettingsEdit,
     SettingsSave,
     SettingsDiscard,
@@ -226,7 +230,7 @@ const fn go_job(id: &'static str, kind: JobKind, title: fn() -> Msg, available: 
 }
 
 /// Every action, in footer and palette order.
-pub static ACTIONS: [Action; 43] = [
+pub static ACTIONS: [Action; 47] = [
     go(
         "screen.status",
         Screen::Status,
@@ -517,6 +521,58 @@ pub static ACTIONS: [Action; 43] = [
         state_changing: false,
         available: signatures::cancel_unavailable,
         aliases: &["stop update"],
+    },
+    Action {
+        id: "network.enable",
+        scope: Scope::Screen(Screen::Network),
+        keys: &[keys::ENABLE],
+        title: msg::palette_network_enable_title,
+        hint: Some(msg::palette_network_enable_hint),
+        command: Command::NetworkEnable,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: true,
+        available: network::enable_unavailable,
+        aliases: &["adblock enable"],
+    },
+    Action {
+        id: "network.disable",
+        scope: Scope::Screen(Screen::Network),
+        keys: &[keys::DISABLE],
+        title: msg::palette_network_disable_title,
+        hint: Some(msg::palette_network_disable_hint),
+        command: Command::NetworkDisable,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: true,
+        available: network::disable_unavailable,
+        aliases: &["adblock disable"],
+    },
+    Action {
+        id: "network.sync",
+        scope: Scope::Screen(Screen::Network),
+        keys: &[keys::SYNC],
+        title: msg::palette_network_sync_title,
+        hint: Some(msg::palette_network_sync_hint),
+        command: Command::NetworkSync,
+        footer: Footer::Shown(3),
+        destructive: false,
+        state_changing: true,
+        available: network::sync_unavailable,
+        aliases: &["adblock sync"],
+    },
+    Action {
+        id: "network.check",
+        scope: Scope::Screen(Screen::Network),
+        keys: &[keys::CHECK],
+        title: msg::palette_network_check_title,
+        hint: Some(msg::palette_network_check_hint),
+        command: Command::NetworkCheck,
+        footer: Footer::Shown(2),
+        destructive: false,
+        state_changing: false,
+        available: network::check_unavailable,
+        aliases: &["adblock check"],
     },
     Action {
         id: "settings.edit",

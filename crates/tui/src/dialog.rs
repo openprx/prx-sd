@@ -222,6 +222,20 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
                 confirm: msg::settings_save_confirm(),
             }
         }
+        DialogKind::AdblockEnable { hosts_file, rules } => Texts {
+            title: msg::network_confirm_enable_title(),
+            body: crate::screens::network::confirm_enable_parts(hosts_file, *rules),
+            keep: vec![1, 0],
+            label: None,
+            confirm: msg::network_button_enable(),
+        },
+        DialogKind::AdblockDisable { hosts_file } => Texts {
+            title: msg::network_confirm_disable_title(),
+            body: crate::screens::network::confirm_disable_parts(hosts_file),
+            keep: vec![1, 0],
+            label: None,
+            confirm: msg::network_button_disable(),
+        },
         DialogKind::DiscardSettings => Texts {
             title: msg::settings_discard_title(),
             body: vec![vec![msg::settings_discard_body()]],

@@ -8,7 +8,8 @@
 //! for it (plan batch 4b).
 
 use prx_sd_sdk::{
-    CancelToken, DeleteAllReport, EngineInfo, Finding, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions,
+    AdblockEnableReport, AdblockLogEntry, AdblockStatus, AdblockSyncReport, AdblockVerdict, CancelToken,
+    DeleteAllReport, EngineInfo, Finding, QuarantineEntry, QuarantineId, QuarantineStats, RestoreOptions,
     RestoreReport, RestoreTarget, ScanEvent, ScanRequest, ScanSummary, SdkError, Settings, SettingsPatch, UpdateEvent,
     UpdateOutcome, UpdateRequest,
 };
@@ -38,19 +39,38 @@ pub enum Call {
     /// Apply a change to `config.json`. The patch can carry the API key: its
     /// `Debug` is redacted, and it is never logged.
     SaveSettings(Box<SettingsPatch>),
+    /// Read the ad-blocking state (local cache only) and the newest entries
+    /// of the block log.
+    AdblockLoad,
+    /// Turn ad blocking on: writes the hosts file. Only after a confirmation.
+    AdblockEnable,
+    /// Turn ad blocking off: edits the hosts file. Only after a confirmation.
+    AdblockDisable,
+    /// Download the filter lists again.
+    AdblockSync,
+    /// Check a domain or URL against the cached lists.
+    AdblockCheck(String),
 }
 
 impl Call {
-    /// Whether the call changes state on disk (quarantine, settings): it
-    /// counts as in flight while it runs.
+    /// Whether the call changes state on disk (quarantine, settings, the
+    /// hosts file and the ad-block cache): it counts as in flight while it
+    /// runs.
     pub const fn changes_state(&self) -> bool {
         match self {
             Self::QuarantineFinding(_)
             | Self::QuarantineRestore { .. }
             | Self::QuarantineDelete(_)
             | Self::QuarantineDeleteAll
-            | Self::SaveSettings(_) => true,
-            Self::QuarantineLoad | Self::EngineInfo | Self::SettingsLoad => false,
+            | Self::SaveSettings(_)
+            | Self::AdblockEnable
+            | Self::AdblockDisable
+            | Self::AdblockSync => true,
+            Self::QuarantineLoad
+            | Self::EngineInfo
+            | Self::SettingsLoad
+            | Self::AdblockLoad
+            | Self::AdblockCheck(_) => false,
         }
     }
 }
@@ -94,6 +114,22 @@ pub enum Reply {
     SettingsLoaded(Result<Box<Settings>, SdkError>),
     /// `save_settings`: the settings after the change.
     SettingsSaved(Result<Box<Settings>, SdkError>),
+    /// `adblock_status` and `adblock_log`, each with its own result.
+    AdblockLoaded {
+        status: Result<Box<AdblockStatus>, SdkError>,
+        log: Result<Vec<AdblockLogEntry>, SdkError>,
+    },
+    /// `adblock_enable`.
+    AdblockEnabled(Result<AdblockEnableReport, SdkError>),
+    /// `adblock_disable`.
+    AdblockDisabled(Result<(), SdkError>),
+    /// `adblock_sync`.
+    AdblockSynced(Result<AdblockSyncReport, SdkError>),
+    /// `adblock_check`, with the input as it was sent.
+    AdblockChecked {
+        input: String,
+        result: Result<AdblockVerdict, SdkError>,
+    },
 }
 
 /// A request the loop carries out.

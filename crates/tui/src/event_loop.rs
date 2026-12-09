@@ -1336,6 +1336,17 @@ pub mod tests {
                 Call::EngineInfo => crate::requests::Reply::EngineInfoLoaded(Err(err)),
                 Call::SettingsLoad => crate::requests::Reply::SettingsLoaded(Err(err)),
                 Call::SaveSettings(_) => crate::requests::Reply::SettingsSaved(Err(err)),
+                Call::AdblockLoad => crate::requests::Reply::AdblockLoaded {
+                    status: Err(err),
+                    log: Err(SdkError::Cancelled),
+                },
+                Call::AdblockEnable => crate::requests::Reply::AdblockEnabled(Err(err)),
+                Call::AdblockDisable => crate::requests::Reply::AdblockDisabled(Err(err)),
+                Call::AdblockSync => crate::requests::Reply::AdblockSynced(Err(err)),
+                Call::AdblockCheck(input) => crate::requests::Reply::AdblockChecked {
+                    input,
+                    result: Err(err),
+                },
             })
         }
 
@@ -1462,6 +1473,45 @@ pub mod tests {
         ));
         assert_eq!(app.jobs, Vec::new());
         assert_eq!(sources.in_flight.count(), 0);
+    }
+
+    /// Batch 4d: an ad-block sync is a state change in flight until its
+    /// reply, which ends the job; the read that follows is not.
+    #[tokio::test]
+    async fn adblock_sync_is_in_flight_until_its_reply() {
+        let source = FakeSource::default();
+        let (mut sources, _ch) = make_sources(8);
+        let mut tasks = JoinSet::new();
+        let mut app = crate::screens::network::tests::app(true, crate::screens::network::tests::status(false, false));
+        app.network_start(crate::screens::network::Change::Sync);
+        for request in app.take_requests() {
+            carry_out(request, &mut app, &source, &mut tasks, &sources);
+        }
+        assert_eq!(sources.in_flight.count(), 1, "registered before the task runs");
+        assert_eq!(app.jobs.len(), 1);
+        let message = tokio::time::timeout(Duration::from_secs(5), sources.messages.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            message,
+            Message::Reply(crate::requests::Reply::AdblockSynced(Err(_)))
+        ));
+        while let Some(joined) = tasks.join_next().await {
+            joined.unwrap();
+        }
+        assert_eq!(sources.in_flight.count(), 0);
+        app.handle_message(message);
+        assert_eq!(app.jobs, Vec::new());
+        assert_eq!(app.network.busy, None);
+        // The read after the sync does not hold quit back.
+        for request in app.take_requests() {
+            carry_out(request, &mut app, &source, &mut tasks, &sources);
+        }
+        assert_eq!(sources.in_flight.count(), 0);
+        while let Some(joined) = tasks.join_next().await {
+            joined.unwrap();
+        }
     }
 
     pub struct Channels {

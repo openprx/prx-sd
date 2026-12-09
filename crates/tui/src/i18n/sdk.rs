@@ -7,8 +7,9 @@
 //! this version does not know renders a generic message and logs a warning.
 
 use prx_sd_sdk::{
-    ActionTaken, ConfigLayout, DataDirCause, DetectOnlyReason, DetectionKind, Enforcement, ErrorCode, HashDbOffReason,
-    HealthWarning, JobKind, Operation, Privilege, Refusal, SdkError, ServiceProofFailure, ServiceState, Verdict,
+    ActionTaken, AdblockCategory, ConfigLayout, DataDirCause, DetectOnlyReason, DetectionKind, Enforcement, ErrorCode,
+    HashDbOffReason, HealthWarning, JobKind, Operation, Privilege, Refusal, SdkError, ServiceProofFailure,
+    ServiceState, Verdict,
 };
 
 use super::{Msg, msg};
@@ -125,6 +126,20 @@ fn untrusted_data_dir(cause: DataDirCause, owner: u32, path: &SafeText) -> Msg {
         DataDirCause::UntrustedMount => msg::errors_refusal_untrusted_data_dir_untrusted_mount(path),
         DataDirCause::HardLinked => msg::errors_refusal_untrusted_data_dir_hard_linked(path),
         _ => unknown("DataDirCause"),
+    }
+}
+
+impl Localize for AdblockCategory {
+    fn msg(&self) -> Msg {
+        match self {
+            Self::Ads => msg::network_category_ads(),
+            Self::Tracking => msg::network_category_tracking(),
+            Self::Malware => msg::network_category_malware(),
+            Self::Social => msg::network_category_social(),
+            Self::Annoyances => msg::network_category_annoyances(),
+            Self::Unknown => msg::network_category_unknown(),
+            _ => unknown("AdblockCategory"),
+        }
     }
 }
 
@@ -502,6 +517,16 @@ mod tests {
         ] {
             add(format!("{v:?}"), v.msg());
         }
+        for v in [
+            AdblockCategory::Ads,
+            AdblockCategory::Tracking,
+            AdblockCategory::Malware,
+            AdblockCategory::Social,
+            AdblockCategory::Annoyances,
+            AdblockCategory::Unknown,
+        ] {
+            add(format!("{v:?}"), v.msg());
+        }
         for v in [Privilege::Root, Privilege::User { uid: 1000 }, Privilege::Unknown] {
             add(format!("{v:?}"), v.msg());
         }
@@ -607,11 +632,13 @@ mod tests {
     #[test]
     fn every_sdk_value_has_a_message() {
         let values = every_value();
-        // The last three terms (contract A33): `HealthWarning::SignatureDbUntrusted`,
-        // the two `HashDbOffReason` values and `Refusal::SignatureDbUntrusted`.
+        // The three terms before the last (contract A33):
+        // `HealthWarning::SignatureDbUntrusted`, the two `HashDbOffReason`
+        // values and `Refusal::SignatureDbUntrusted`; the last, the six
+        // `AdblockCategory` values (batch 4d).
         assert_eq!(
             values.len(),
-            15 + 18 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9 + 1 + 2 + 1
+            15 + 18 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9 + 1 + 2 + 1 + 6
         );
         // A reason's own message is its health line.
         for reason in ALL_REASONS {

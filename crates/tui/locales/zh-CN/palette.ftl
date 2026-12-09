@@ -60,6 +60,14 @@ palette-signatures-update-title = 更新特征库
 palette-signatures-update-hint = 更新
 palette-signatures-cancel-title = 取消正在运行的更新
 palette-signatures-cancel-hint = 取消
+palette-network-enable-title = 开启广告拦截
+palette-network-enable-hint = 开启
+palette-network-disable-title = 关闭广告拦截
+palette-network-disable-hint = 关闭
+palette-network-sync-title = 重新下载过滤列表
+palette-network-sync-hint = 同步
+palette-network-check-title = 用过滤列表检查域名或网址
+palette-network-check-hint = 检查
 palette-settings-edit-title = 编辑所选设置
 palette-settings-edit-hint = 编辑
 palette-settings-save-title = 保存设置
@@ -105,6 +113,9 @@ palette-reason-select-key-row = 请选择 API 密钥一行
 palette-reason-no-key = 没有已保存的密钥
 
 palette-reason-untrusted-data-dir = 数据目录不受信任
+palette-reason-network-root = root 下不提供
+palette-reason-network-hosts-root = 修改 hosts 文件需要 root
+palette-reason-network-not-read = 尚未读取状态
 
 ## 仅命令行提供的命令
 

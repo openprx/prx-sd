@@ -354,12 +354,11 @@ impl App {
         Effect::Redraw
     }
 
-    /// The reply to a call of this screen (and the end of the chain of
-    /// handlers: a reply that no screen knows changes nothing).
+    /// The reply to a call of this screen.
     pub(crate) fn handle_signatures_reply(&mut self, reply: Reply) -> Effect {
         match reply {
             Reply::EngineInfoLoaded(result) => self.handle_engine_info(result),
-            _ => Effect::None,
+            other => self.handle_network_reply(other),
         }
     }
 }

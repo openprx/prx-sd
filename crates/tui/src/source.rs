@@ -115,6 +115,17 @@ impl Source for SdkSource {
             Call::EngineInfo => Reply::EngineInfoLoaded(self.sdk.engine_info().await.map(Box::new)),
             Call::SettingsLoad => Reply::SettingsLoaded(self.sdk.settings().await.map(Box::new)),
             Call::SaveSettings(patch) => Reply::SettingsSaved(self.sdk.save_settings(*patch).await.map(Box::new)),
+            Call::AdblockLoad => Reply::AdblockLoaded {
+                status: self.sdk.adblock_status().await.map(Box::new),
+                log: self.sdk.adblock_log(crate::screens::network::LOG_LIMIT).await,
+            },
+            Call::AdblockEnable => Reply::AdblockEnabled(self.sdk.adblock_enable().await),
+            Call::AdblockDisable => Reply::AdblockDisabled(self.sdk.adblock_disable().await),
+            Call::AdblockSync => Reply::AdblockSynced(self.sdk.adblock_sync().await),
+            Call::AdblockCheck(input) => {
+                let result = self.sdk.adblock_check(&input).await;
+                Reply::AdblockChecked { input, result }
+            }
         }
     }
 }
