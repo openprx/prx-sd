@@ -294,7 +294,7 @@ impl TreePlacer {
     /// A placer over plain directories, which creates the control files a
     /// cgroupfs directory would have. Compiled only into tests.
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn new_unchecked(layout: CgroupLayout, mode: PlacementMode) -> Self {
+    pub const fn new_unchecked(layout: CgroupLayout, mode: PlacementMode) -> Self {
         Self {
             layout,
             mode,
@@ -377,13 +377,13 @@ impl TreePlacer {
     fn place_leaf(&self, tree_id: u64, root_tgid: u32, members: &[u32]) -> io::Result<Placement> {
         let leaf_pid = members.first().copied().unwrap_or(root_tgid);
         let leaf = self.layout.current_cgroup(leaf_pid)?;
-        if let Some(scope) = &self.scope {
-            if !cgroup_under(&leaf, scope) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "leaf outside the scope",
-                ));
-            }
+        if let Some(scope) = &self.scope
+            && !cgroup_under(&leaf, scope)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "leaf outside the scope",
+            ));
         }
         // Already placed (a later sweep): keep the existing directory.
         let dir = if leaf_is_tree_dir(&leaf, tree_id) {
@@ -435,10 +435,10 @@ impl TreePlacer {
                 tracing::warn!(level = %level.display(), error = %e, "cannot enable cgroup controllers");
             }
         }
-        if fresh || !limits_copied(&self.layout.user_slice(uid), &user) {
-            if let Err(e) = copy_limits(&self.layout.user_slice(uid), &user, self.fake) {
-                tracing::warn!(uid, error = %e, "cannot copy the user slice limits");
-            }
+        if (fresh || !limits_copied(&self.layout.user_slice(uid), &user))
+            && let Err(e) = copy_limits(&self.layout.user_slice(uid), &user, self.fake)
+        {
+            tracing::warn!(uid, error = %e, "cannot copy the user slice limits");
         }
         Ok(user)
     }
@@ -463,7 +463,7 @@ fn order_members(root: u32, members: &[Member]) -> Vec<Member> {
             .iter()
             .find(|m| m.tgid == root)
             .copied()
-            .unwrap_or(Member::pid(root)),
+            .unwrap_or_else(|| Member::pid(root)),
     );
     for m in members {
         if !out.iter().any(|o| o.tgid == m.tgid) {
@@ -712,7 +712,7 @@ mod tests {
         let stat = format!("50 (sh) S {}500 0 0", "1 ".repeat(18));
         fs::write(d.join("stat"), stat).unwrap();
         assert_eq!(layout.start_ticks(50), Some(500));
-        let placer = TreePlacer::new_unchecked(layout.clone(), PlacementMode::Slice);
+        let placer = TreePlacer::new_unchecked(layout, PlacementMode::Slice);
         let same = Member {
             tgid: 50,
             start_boottime: Some(5_000_000_000),

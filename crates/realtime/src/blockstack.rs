@@ -73,7 +73,7 @@ pub struct StackDevice {
     pub removable: bool,
     /// The device node; `None` when it could not be inspected.
     pub node: Option<NodeFacts>,
-    /// Network-backed: nbd, rbd, AoE, an iSCSI session or NVMe over fabrics.
+    /// Network-backed: nbd, rbd, `AoE`, an iSCSI session or `NVMe` over fabrics.
     pub network: bool,
 }
 
@@ -105,11 +105,13 @@ pub const fn writable_by_non_root(f: &FileFacts, disk_gid: Option<u32>) -> bool 
     f.mode & 0o020 != 0 && !group_ok
 }
 
-/// Whether the stack's metadata can be forged offline (`FS_NOTRUST`): it
-/// was not fully inspected, or any device in it is a loop device whose
-/// backing file is not root-owned or is writable by a non-root user, is
-/// removable or hot-pluggable, is network-backed, or has a node that is
-/// missing, carries an ACL, or is writable by a non-root user.
+/// Whether the stack's metadata can be forged offline (`FS_NOTRUST`).
+///
+/// It can when the stack was not fully inspected, or any device in it is a
+/// loop device whose backing file is not root-owned or is writable by a
+/// non-root user, is removable or hot-pluggable, is network-backed, or has
+/// a node that is missing, carries an ACL, or is writable by a non-root
+/// user.
 pub fn forgeable(stack: &BlockStack, disk_gid: Option<u32>) -> bool {
     if !stack.complete || stack.devices.is_empty() {
         return true;
@@ -120,10 +122,10 @@ pub fn forgeable(stack: &BlockStack, disk_gid: Option<u32>) -> bool {
             Some(None) => true,
             Some(Some(f)) => f.uid != 0 || writable_by_non_root(f, None),
         };
-        let node_risk = match &d.node {
-            None => true,
-            Some(n) => n.acl || writable_by_non_root(&n.facts, disk_gid),
-        };
+        let node_risk = d
+            .node
+            .as_ref()
+            .is_none_or(|n| n.acl || writable_by_non_root(&n.facts, disk_gid));
         loop_risk || d.removable || d.network || node_risk
     })
 }
@@ -173,8 +175,8 @@ fn mmc_removable(rel: &Path, devices_root: &Path) -> bool {
     true
 }
 
-/// Network-backed: an nbd, rbd or AoE device, a device below an iSCSI
-/// session (`session<n>`), or NVMe over fabrics (round 4).
+/// Network-backed: an nbd, rbd or `AoE` device, a device below an iSCSI
+/// session (`session<n>`), or `NVMe` over fabrics (round 4).
 fn network_backed(name: &str, rel: &Path) -> bool {
     let digit_after = |c: &str, p: &str| {
         c.strip_prefix(p)
@@ -190,7 +192,7 @@ fn network_backed(name: &str, rel: &Path) -> bool {
 /// Removable or hot-pluggable: a hot-plug bus in the path below
 /// `<sys>/devices`, an MMC device that is not soldered eMMC, or the device
 /// or any ancestor with a `removable` attribute of `1` (block) or
-/// `removable` (device core, for example an external-facing PCIe port
+/// `removable` (device core, for example an external-facing `PCIe` port
 /// behind Thunderbolt).
 fn removable(dev: &Path, devices_root: &Path) -> bool {
     let rel = dev.strip_prefix(devices_root).unwrap_or(dev);
@@ -248,8 +250,7 @@ pub fn inspect(sys: &Path, major: u32, minor: u32, insp: &dyn Inspector) -> Bloc
         }
         let name = dir
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         // A partition: its whole disk (the parent directory) is part of the stack.
         if dir.join("partition").exists() {
             match dir.parent() {
@@ -293,6 +294,8 @@ pub fn inspect(sys: &Path, major: u32, minor: u32, insp: &dyn Inspector) -> Bloc
 
 #[cfg(all(test, unix))]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
     use std::collections::HashMap;
     use std::os::unix::fs::symlink;
@@ -366,17 +369,17 @@ mod tests {
             d
         }
 
-        fn loop_backing(&self, dev: &Path, file: &str) {
+        fn loop_backing(dev: &Path, file: &str) {
             std::fs::create_dir_all(dev.join("loop")).unwrap();
             std::fs::write(dev.join("loop/backing_file"), format!("{file}\n")).unwrap();
         }
 
-        fn slave(&self, upper: &Path, lower: &Path) {
+        fn slave(upper: &Path, lower: &Path) {
             std::fs::create_dir_all(upper.join("slaves")).unwrap();
             symlink(lower, upper.join("slaves").join(lower.file_name().unwrap())).unwrap();
         }
 
-        fn attr(&self, dev: &Path, name: &str, value: &str) {
+        fn attr(dev: &Path, name: &str, value: &str) {
             std::fs::write(dev.join(name), format!("{value}\n")).unwrap();
         }
 
@@ -385,7 +388,7 @@ mod tests {
         }
     }
 
-    fn user_file() -> FileFacts {
+    const fn user_file() -> FileFacts {
         FileFacts {
             uid: 1000,
             gid: 1000,
@@ -393,7 +396,7 @@ mod tests {
         }
     }
 
-    fn root_file() -> FileFacts {
+    const fn root_file() -> FileFacts {
         FileFacts {
             uid: 0,
             gid: 0,
@@ -405,7 +408,7 @@ mod tests {
     fn fixed_disk_partition_is_trusted() {
         let sys = Sys::new();
         let disk = sys.dev("pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda", 8, 0);
-        sys.attr(&disk, "removable", "0");
+        Sys::attr(&disk, "removable", "0");
         sys.partition(
             "pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda/sda1",
             8,
@@ -422,7 +425,7 @@ mod tests {
     fn loop_partition_of_user_image_not_trusted() {
         let sys = Sys::new();
         let lo = sys.dev("virtual/block/loop0", 7, 0);
-        sys.loop_backing(&lo, "/home/u/disk.img");
+        Sys::loop_backing(&lo, "/home/u/disk.img");
         sys.partition("virtual/block/loop0/loop0p1", 259, 0);
         let mut fake = Fake::default();
         fake.files.insert("/home/u/disk.img".into(), user_file());
@@ -435,12 +438,12 @@ mod tests {
     fn dm_and_lvm_on_user_loop_not_trusted() {
         let sys = Sys::new();
         let lo = sys.dev("virtual/block/loop3", 7, 3);
-        sys.loop_backing(&lo, "/home/u/lvm.img");
+        Sys::loop_backing(&lo, "/home/u/lvm.img");
         let pv = sys.partition("virtual/block/loop3/loop3p1", 259, 3);
         let crypt = sys.dev("virtual/block/dm-0", 253, 0);
-        sys.slave(&crypt, &pv);
+        Sys::slave(&crypt, &pv);
         let lv = sys.dev("virtual/block/dm-1", 253, 1);
-        sys.slave(&lv, &crypt);
+        Sys::slave(&lv, &crypt);
         let mut fake = Fake::default();
         fake.files.insert("/home/u/lvm.img".into(), user_file());
         let stack = inspect(sys.root(), 253, 1, &fake);
@@ -463,16 +466,16 @@ mod tests {
             8,
             16,
         );
-        sys.attr(&usb, "removable", "0");
+        Sys::attr(&usb, "removable", "0");
         let part = sys.partition(
             "pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb/sdb1",
             8,
             17,
         );
         let crypt = sys.dev("virtual/block/dm-2", 253, 2);
-        sys.slave(&crypt, &part);
+        Sys::slave(&crypt, &part);
         let lv = sys.dev("virtual/block/dm-3", 253, 3);
-        sys.slave(&lv, &crypt);
+        Sys::slave(&lv, &crypt);
         assert!(
             sys.classify(253, 3, &Fake::default()),
             "LVM over dm-crypt over a USB disk"
@@ -483,8 +486,8 @@ mod tests {
     fn removable_media_not_trusted() {
         let sys = Sys::new();
         let sd = sys.dev("platform/fe320000.mmc/mmc_host/mmc1/mmc1:0001/block/mmcblk1", 179, 0);
-        sys.attr(&sd, "removable", "0");
-        sys.attr(
+        Sys::attr(&sd, "removable", "0");
+        Sys::attr(
             &sys.root().join("devices/platform/fe320000.mmc/mmc_host/mmc1/mmc1:0001"),
             "type",
             "SD",
@@ -492,8 +495,8 @@ mod tests {
         assert!(sys.classify(179, 0, &Fake::default()), "SD card behind an mmc host");
 
         let emmc = sys.dev("platform/fe330000.mmc/mmc_host/mmc0/mmc0:0001/block/mmcblk0", 179, 32);
-        sys.attr(&emmc, "removable", "0");
-        sys.attr(
+        Sys::attr(&emmc, "removable", "0");
+        Sys::attr(
             &sys.root().join("devices/platform/fe330000.mmc/mmc_host/mmc0/mmc0:0001"),
             "type",
             "MMC",
@@ -507,17 +510,17 @@ mod tests {
         assert!(!sys.classify(179, 34, &Fake::default()), "control: an eMMC partition");
 
         let unknown = sys.dev("platform/fe340000.mmc/mmc_host/mmc2/mmc2:aaaa/block/mmcblk2", 179, 64);
-        sys.attr(&unknown, "removable", "0");
+        Sys::attr(&unknown, "removable", "0");
         assert!(sys.classify(179, 64, &Fake::default()), "card type cannot be read");
 
         let fixed = sys.dev("pci0000:00/0000:00:1d.0/0000:3c:00.0/nvme/nvme0/nvme0n1", 259, 9);
-        sys.attr(&fixed, "removable", "0");
+        Sys::attr(&fixed, "removable", "0");
         assert!(!sys.classify(259, 9, &Fake::default()), "control: internal NVMe");
 
         // Thunderbolt NVMe: no bus name in the path, but an external-facing port.
         let tb = sys.dev("pci0000:00/0000:00:07.0/0000:05:00.0/nvme/nvme1/nvme1n1", 259, 10);
-        sys.attr(&tb, "removable", "0");
-        sys.attr(
+        Sys::attr(&tb, "removable", "0");
+        Sys::attr(
             &sys.root().join("devices/pci0000:00/0000:00:07.0"),
             "removable",
             "removable",
@@ -528,7 +531,7 @@ mod tests {
         );
 
         let floppy = sys.dev("platform/floppy.0/block/fd0", 2, 0);
-        sys.attr(&floppy, "removable", "1");
+        Sys::attr(&floppy, "removable", "1");
         assert!(sys.classify(2, 0, &Fake::default()), "sysfs removable=1");
 
         let fw = sys.dev(
@@ -536,7 +539,7 @@ mod tests {
             65,
             144,
         );
-        sys.attr(&fw, "removable", "0");
+        Sys::attr(&fw, "removable", "0");
         assert!(sys.classify(65, 144, &Fake::default()), "FireWire");
     }
 
@@ -550,14 +553,14 @@ mod tests {
         sys.dev("virtual/block/etherd!e0.1", 152, 16);
         assert!(sys.classify(152, 16, &Fake::default()), "ATA over Ethernet");
         let iscsi = sys.dev("platform/host7/session3/target7:0:0/7:0:0:1/block/sdq", 65, 0);
-        sys.attr(&iscsi, "removable", "0");
+        Sys::attr(&iscsi, "removable", "0");
         assert!(sys.classify(65, 0, &Fake::default()), "iSCSI session");
         sys.dev("virtual/nvme-fabrics/ctl/nvme4/nvme4n1", 259, 40);
         assert!(sys.classify(259, 40, &Fake::default()), "NVMe over fabrics");
         // LVM on top of an nbd device.
         let nbd1 = sys.dev("virtual/block/nbd1", 43, 32);
         let lv = sys.dev("virtual/block/dm-9", 253, 9);
-        sys.slave(&lv, &nbd1);
+        Sys::slave(&lv, &nbd1);
         assert!(sys.classify(253, 9, &Fake::default()), "LVM over nbd");
         assert!(!network_backed(
             "sda",
@@ -570,7 +573,7 @@ mod tests {
     fn user_owned_loop_image_not_trusted() {
         let sys = Sys::new();
         let lo = sys.dev("virtual/block/loop1", 7, 1);
-        sys.loop_backing(&lo, "/home/u/a.img");
+        Sys::loop_backing(&lo, "/home/u/a.img");
         let mut fake = Fake::default();
         fake.files.insert("/home/u/a.img".into(), user_file());
         assert!(sys.classify(7, 1, &fake), "user-owned backing file");
@@ -604,7 +607,7 @@ mod tests {
             32,
         );
         let dm = sys.dev("virtual/block/dm-5", 253, 5);
-        sys.slave(&dm, &disk);
+        Sys::slave(&dm, &disk);
         let mut fake = Fake::default();
         assert!(!sys.classify(253, 5, &fake), "control");
         fake.nodes.insert(

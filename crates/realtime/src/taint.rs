@@ -51,8 +51,9 @@ pub const PT_NETREAD: u32 = 1 << 13;
 /// Internal, not a design flag: the process is counted in `tree_members`
 /// (only the exiting thread that clears it counts down, audit S1).
 pub const PT_COUNTED: u32 = 1 << 31;
-/// Internal stop reason (audit round 2, G-R2-3): stopped by the lost
-/// `GOV_WRITTEN` fail-safe (1.10, audit M10). Each stopper sets its own
+/// Internal stop reason: stopped by the lost `GOV_WRITTEN` fail-safe.
+///
+/// Audit round 2, G-R2-3; design 1.10, audit M10. Each stopper sets its own
 /// reason with [`PT_SD_STOPPED`] and clears only its own reason
 /// ([`CTL_PROC_UNSTOP`]); the process resumes only when no reason is left.
 pub const PT_STOP_GOVLOST: u32 = 1 << 30;
@@ -270,7 +271,9 @@ impl<const N: usize> Wr<N> {
 // ── Object key (design 1.2) ─────────────────────────────────────────────────
 
 /// The object key every kernel map and record uses to name a filesystem
-/// object (design 1.2, M5). Same fields as the design's `ObjKey`; the
+/// object (design 1.2, M5).
+///
+/// Same fields as the design's `ObjKey`; the
 /// kernel layout (`struct obj_key`) orders them `fs, gen, subvol, ino` so
 /// that the 24 bytes carry no padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -421,7 +424,7 @@ impl TrustedVal {
     /// floor, a trusted class, and for a user grant the process's uid. (The
     /// kernel also refuses while a writer has the file open and on
     /// `FS_NOTRUST` filesystems.)
-    pub fn trusts(&self, ctime_ns: i64, size: u64, uid: u32, wgen: WgenState, current_wgen: u64) -> bool {
+    pub const fn trusts(&self, ctime_ns: i64, size: u64, uid: u32, wgen: WgenState, current_wgen: u64) -> bool {
         if self.ctime_ns != ctime_ns || self.size != size {
             return false;
         }
@@ -437,8 +440,10 @@ impl TrustedVal {
 }
 
 /// What the indexer read before hashing an object (TR-7, G1; audit round 3,
-/// R3-M1): its kernel key, the write generation it reserved, and the ctime
-/// and size of the descriptor it hashes. The trusted entry is inserted with
+/// R3-M1).
+///
+/// Its kernel key, the write generation it reserved, and the ctime and size
+/// of the descriptor it hashes. The trusted entry is inserted with
 /// exactly these values, never with values read after the hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WriteSnapshot {
@@ -714,7 +719,7 @@ impl ProcTrustFb {
     /// field 22 (start time in clock ticks) is `start_ticks`: the
     /// `start_boottime` check of the fallback (stale entries after pid reuse
     /// are rejected).
-    pub fn matches_start_ticks(&self, start_ticks: u64, ticks_per_sec: u64) -> bool {
+    pub const fn matches_start_ticks(&self, start_ticks: u64, ticks_per_sec: u64) -> bool {
         if ticks_per_sec == 0 {
             return false;
         }
@@ -963,7 +968,7 @@ impl TaintEvent {
         let tree_id = r.u64()?;
         let kind = EventKind::from_u32(r.u32()?);
         let tgid = r.u32()?;
-        let tid = r.u32()?;
+        let thread = r.u32()?;
         let uid = r.u32()?;
         let flags = r.u32()?;
         let aux = r.u32()?;
@@ -973,7 +978,7 @@ impl TaintEvent {
             tree_id,
             kind,
             tgid,
-            tid,
+            tid: thread,
             uid,
             flags,
             aux,
@@ -1046,8 +1051,10 @@ impl TrustRec {
 
     /// Decodes a whole iterator output; a trailing partial record is ignored.
     pub fn parse_all(b: &[u8]) -> Vec<Self> {
-        b.chunks_exact(Self::KERNEL_SIZE)
-            .filter_map(Self::from_kernel_bytes)
+        b.as_chunks::<{ Self::KERNEL_SIZE }>()
+            .0
+            .iter()
+            .filter_map(|c| Self::from_kernel_bytes(c))
             .collect()
     }
 }
@@ -1118,8 +1125,10 @@ impl CalibRec {
 
     /// Decodes a whole iterator output.
     pub fn parse_all(b: &[u8]) -> Vec<Self> {
-        b.chunks_exact(Self::KERNEL_SIZE)
-            .filter_map(Self::from_kernel_bytes)
+        b.as_chunks::<{ Self::KERNEL_SIZE }>()
+            .0
+            .iter()
+            .filter_map(|c| Self::from_kernel_bytes(c))
             .collect()
     }
 }
@@ -1364,7 +1373,9 @@ pub fn parse_kernel_release(r: &str) -> Option<(u32, u32)> {
 }
 
 /// Filesystem types eligible for trust (audit round 2: an allowlist, not a
-/// denylist): the local disk filesystems (ext2, ext3, ext4, xfs, btrfs,
+/// denylist).
+///
+/// They are the local disk filesystems (ext2, ext3, ext4, xfs, btrfs,
 /// f2fs; design 1.2 and the Lead decision of round 4) and tmpfs, whose
 /// content changes only through local writes the programs see. Every other
 /// type is `FS_NOTRUST`: overlay and other stacking filesystems (ecryptfs,
@@ -1444,17 +1455,18 @@ pub const fn dev_major_minor(dev: u64) -> (u32, u32) {
 }
 
 /// Numbers the superblocks of `mounts` that `known` (the kernel-encoded
-/// devices already in `fs_index`) lacks, starting after `next`, and returns
-/// the new entries and the new `next`. Numbers only grow, so a number is
+/// devices already in `fs_index`) lacks, starting after `next`.
+///
+/// Returns the new entries and the new `next`. Numbers only grow, so a number is
 /// never given to a second superblock, even across restarts when `next` is
 /// persisted (design 1.2, audit M8, G4). `notrust` classifies a mount.
-pub fn assign_fs_numbers(
-    known: &std::collections::HashSet<u32>,
+pub fn assign_fs_numbers<S: std::hash::BuildHasher>(
+    known: &std::collections::HashSet<u32, S>,
     mounts: &[MountRec],
     mut next: u32,
     notrust: impl Fn(&MountRec) -> bool,
 ) -> (Vec<(u32, FsEntry)>, u32) {
-    let mut seen = known.clone();
+    let mut seen: std::collections::HashSet<u32> = known.iter().copied().collect();
     let mut added = Vec::new();
     for m in mounts {
         if !seen.insert(m.kdev) {
@@ -1954,7 +1966,7 @@ mod tests {
         assert_eq!(a.get(1).map(|(_, e)| (e.fs, e.flags)), Some((2, FS_NOTRUST)));
         // Device 10 was torn down (gone from fs_index) and a new superblock got the
         // same device: it gets a new number, never the old one.
-        let known: std::collections::HashSet<u32> = [11].into_iter().collect();
+        let known: std::collections::HashSet<u32> = std::iter::once(11).collect();
         let (b, next) = assign_fs_numbers(&known, &[mount(10, "ext4")], next, |_| false);
         assert_eq!(b.first().map(|(_, e)| e.fs), Some(3));
         assert_eq!(next, 3);

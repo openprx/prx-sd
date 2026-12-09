@@ -3,7 +3,7 @@
 //! B0-L2 (with the revision 2, 4, 5, 6 and 6.1 additions), and the kernel
 //! claims KC-1 to KC-4, KC-9, KC-14 and KC-18.
 //!
-//! Root only (BPF, fanotify, cgroupfs, binfmt_misc, mount), so every test is
+//! Root only (BPF, fanotify, cgroupfs, `binfmt_misc`, mount), so every test is
 //! ignored and runs in the rootful lane on qa-vm (a disposable VM when KVM is
 //! available, else a rootful `--rm` container), on ext4 and on a
 //! btrfs-subvolume layout:
@@ -19,7 +19,7 @@
 //! process outside it, and tree cgroups are created inside it. A test build
 //! refuses to attach without a scope. The lane needs the host pid namespace
 //! (`--pid=host` for a container), because kernel tgids are global; the
-//! suite asserts it. Leftover `prxsdt*` binfmt_misc entries and `prxsd-b0-*`
+//! suite asserts it. Leftover `prxsdt*` `binfmt_misc` entries and `prxsd-b0-*`
 //! cgroups of earlier runs are removed at the start.
 //!
 //! Environment:
