@@ -888,6 +888,16 @@ fn wait_exe(pid: u32, want: &Path) {
     panic!("process {pid} never ran {}", want.display());
 }
 
+/// The processes in the test scope's `runner` cgroup that run `exe` (not zombies).
+fn scope_procs_running(h: &H, exe: &Path) -> Vec<u32> {
+    fs::read_to_string(h.scope.runner().join("cgroup.procs"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|p| exe_of(*p).is_some_and(|e| e == exe))
+        .collect()
+}
+
 /// Live children of `pid` (not zombies).
 fn children_of(pid: u32) -> Vec<u32> {
     let mut out = Vec::new();
@@ -1312,14 +1322,25 @@ fn proc_trust_full_fails_closed() {
         o.fallback_capacity = Some(CAP);
     });
     let ush = h.copy_exe(&h.sh.clone(), "fullsh");
+    // The shell waits on a FIFO before it forks: in tier 1 its fork past the
+    // capacity is refused and a non-interactive shell exits on that, which
+    // could happen before the governed check below ever saw its entry.
+    let go = h.path("fullsh-go");
+    let c = CString::new(go.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid path and a plain mode.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     let script = format!(
-        "i=0; while [ $i -lt 100 ]; do {} 30 & i=$((i+1)); done; wait",
+        "read x < {}; i=0; while [ $i -lt 100 ]; do {} 30 & i=$((i+1)); done; wait",
+        go.display(),
         h.sleep.display()
     );
     let pid = h.spawn(Command::new(&ush).arg("-c").arg(script).stderr(Stdio::null()));
     h.wait_governed(pid);
+    fs::write(&go, "go\n").unwrap();
     std::thread::sleep(Duration::from_secs(2));
-    let kids = children_of(pid);
+    // Every live sleep in the test scope, whether or not the shell is still
+    // there to be its parent (a shell that exited leaves them reparented).
+    let kids = scope_procs_running(&h, &h.sleep);
     assert!(
         kids.len() < 100,
         "some children were refused or killed ({} alive)",
@@ -2991,6 +3012,11 @@ impl LoopPart {
         while !sys.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
+        // udev processes the new loop device and re-reads its partition table,
+        // which drops and re-adds p1 for a moment (ENXIO): let it finish first.
+        if let Some(udevadm) = which_opt("udevadm") {
+            let _ = Command::new(udevadm).args(["settle", "--timeout=10"]).status();
+        }
         let mm = fs::read_to_string(&sys).expect("partition scanned");
         let (ma, mi) = mm.trim().split_once(':').unwrap();
         let part = PathBuf::from(format!("/dev/{name}p1"));
@@ -3001,6 +3027,10 @@ impl LoopPart {
             let rdev = libc::makedev(ma.parse().unwrap(), mi.parse().unwrap());
             // SAFETY: a valid path, a block-device mode and a device number read from sysfs.
             assert_eq!(unsafe { libc::mknod(c.as_ptr(), libc::S_IFBLK | 0o600, rdev) }, 0);
+        }
+        let deadline = Instant::now() + WAIT;
+        while fs::File::open(&part).is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
         let ok = Command::new(mkfs).args(["-q", "-F"]).arg(&part).status().unwrap();
         assert!(ok.success(), "mkfs.ext4 on the partition");
