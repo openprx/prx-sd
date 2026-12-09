@@ -722,6 +722,29 @@ impl H {
         snap.key
     }
 
+    /// The indexer's own refusal while a writer is open (S20, R3-M1;
+    /// `trust_file`'s writers check): with the generation unchanged since the
+    /// snapshot, only that check can refuse, and it leaves no entry.
+    fn assert_indexer_refuses_open_writer(&self, path: &Path, key: &ObjKey) {
+        let f = fs::File::open(path).unwrap();
+        let snap = self.maps.write_snapshot(&f).unwrap();
+        assert_eq!(snap.key, *key);
+        let err = self
+            .maps
+            .trust_file(&f, &snap, TrustClass::PackageVerified, 0, TRUST_ANY_UID)
+            .expect_err("no insert while a writer has the file open");
+        assert_eq!(
+            self.maps.write_gen_of(key).unwrap(),
+            snap.wgen,
+            "the generation did not move, so the writer check refused"
+        );
+        assert!(format!("{err:#}").contains("a writer has it open"), "{err:#}");
+        assert!(
+            self.maps.trusted(key).unwrap().is_none(),
+            "the refused insert left no entry"
+        );
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
@@ -1336,11 +1359,29 @@ fn proc_trust_full_fails_closed() {
     );
     let pid = h.spawn(Command::new(&ush).arg("-c").arg(script).stderr(Stdio::null()));
     h.wait_governed(pid);
-    fs::write(&go, "go\n").unwrap();
+    // Non-blocking: a shell that died before it opened the FIFO fails the test
+    // instead of hanging it (ENXIO while there is no reader).
+    let deadline = Instant::now() + WAIT;
+    let mut fifo = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&go)
+        {
+            Ok(f) => break f,
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("the shell never opened the FIFO: {e}"),
+        }
+    };
+    fifo.write_all(b"go\n").unwrap();
+    drop(fifo);
     std::thread::sleep(Duration::from_secs(2));
     // Every live sleep in the test scope, whether or not the shell is still
     // there to be its parent (a shell that exited leaves them reparented).
     let kids = scope_procs_running(&h, &h.sleep);
+    assert!(!kids.is_empty(), "the per-child entry check saw children");
     assert!(
         kids.len() < 100,
         "some children were refused or killed ({} alive)",
@@ -1864,6 +1905,46 @@ fn tier_reported_with_and_without_lsm_bpf() {
         assert_eq!(d.tier, Tier::Tier2);
     }
     assert!(report.btf && report.trampolines && report.fanotify_perm);
+    assert!(
+        report.sb_shutdown,
+        "generic_shutdown_super is traceable (design 1.2, G4)"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn no_superblock_teardown_hook_refuses_start() {
+    // F2 (Lead decision 2026-12-09): without fentry/generic_shutdown_super a
+    // stale fs_index entry could match old trust in either tier, so no tier is
+    // reported and the taint programs refuse to start, before pinning anything.
+    let _serial = SERIAL.lock();
+    let scope = Scope::new();
+    let report = probe::run_probes();
+    let d = taint::decide_tier(
+        &taint::ProbeReport {
+            sb_shutdown: false,
+            ..report
+        },
+        false,
+    );
+    assert_eq!(
+        (d.tier, d.refusal, d.off_reason),
+        (Tier::Off, None, Some(taint::OffReason::NoSuperblockTeardown))
+    );
+    let mut opts = TaintOptions::from_decision(&decision());
+    opts.pin_dir = PathBuf::from(format!(
+        "/sys/fs/bpf/prx-sd-test-{}-{}/v{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+        prx_sd_realtime::ebpf::loader::LAYOUT_VERSION
+    ));
+    opts.scope_cgroup = Some(scope.dir.clone());
+    opts.hide_sb_shutdown = true;
+    let err = TaintRuntime::start(&opts)
+        .err()
+        .expect("start refused without the teardown hook");
+    assert!(format!("{err:#}").contains("generic_shutdown_super"), "{err:#}");
+    assert!(!opts.pin_dir.parent().unwrap().exists(), "nothing was pinned");
 }
 
 #[test]
@@ -2346,7 +2427,9 @@ fn stale_write_gen_entry_untrusted_at_exec() {
     let writer = fs::OpenOptions::new().write(true).open(&p).unwrap();
     // The indexer refuses an insert while a writer is open (S20, R3-M1); an
     // entry loaded from persistent trust is not checked that way, so plant it.
-    let key = h.plant_trusted(&p, 0);
+    let key = h.maps.object_key(&fs::File::open(&p).unwrap()).unwrap().expect("keyed");
+    h.assert_indexer_refuses_open_writer(&p, &key);
+    assert_eq!(h.plant_trusted(&p, 0), key);
     let recorded = h.maps.trusted(&key).unwrap().expect("entry inserted").wgen;
     drop(writer); // no byte written: ctime and size stay, only the generation moves
     assert_ne!(
@@ -2369,8 +2452,9 @@ fn exec_while_writer_open_untrusted() {
     assert!(h.kernel_trusted(&p), "control: trusted with no writer");
     let writer = fs::OpenOptions::new().write(true).open(&p).unwrap();
     assert!(h.maps.trusted(&key).unwrap().is_none(), "the write-open ended trust");
+    h.assert_indexer_refuses_open_writer(&p, &key);
     // Re-inserted while the writer holds it open, at the current generation: the
-    // indexer refuses that (S20, R3-M1), so the entry is planted to reach the
+    // indexer refuses that (above), so the entry is planted to reach the
     // kernel's own i_writecount check at lookup.
     assert_eq!(h.plant_trusted(&p, 0), key);
     assert_eq!(
