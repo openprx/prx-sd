@@ -5,6 +5,8 @@ use anyhow::Result;
 use colored::Colorize;
 
 use prx_sd_core::{DataDirTrust, SignatureDbOpen};
+#[cfg(any(target_os = "linux", test))]
+use prx_sd_realtime::coverage::{CoverageRecord, MarkEvents, MarkMode, SkipRule};
 use prx_sd_sdk::{B0Tier, DegradedRow, DetectOnlyReason, Enforcement, Sdk, SdkOptions, SystemService};
 
 use crate::output;
@@ -290,9 +292,10 @@ fn is_process_running(pid: u32) -> bool {
 /// judged. On a directory that is not trusted, after the read-only notice,
 /// only the PID file is read ([`read_pid`]); the signature database and the
 /// vault are shown as [`NOT_READ`], and nothing in the directory is opened
-/// for writing or created.
+/// for writing or created. With `verbose`, the coverage record of the root
+/// fanotify service follows ([`print_coverage`]).
 #[allow(clippy::unnecessary_wraps)]
-pub async fn run(data_dir: &Path) -> Result<()> {
+pub async fn run(data_dir: &Path, verbose: bool) -> Result<()> {
     // Default protection first (Linux, where it exists): it is what an
     // ordinary user asks about.
     if cfg!(target_os = "linux") {
@@ -309,6 +312,15 @@ pub async fn run(data_dir: &Path) -> Result<()> {
         println!();
     }
 
+    run_data_dir(data_dir);
+    if verbose {
+        print_coverage();
+    }
+    Ok(())
+}
+
+/// The daemon, signature and vault lines of [`run`].
+fn run_data_dir(data_dir: &Path) {
     let trust = super::decide_data_dir(data_dir);
     if let Some(notice) = super::untrusted_listing_notice(&trust) {
         eprintln!("{} {notice}", "note:".yellow());
@@ -364,7 +376,7 @@ pub async fn run(data_dir: &Path) -> Result<()> {
     if !trust.is_trusted() {
         println!("  {:<22} {}", "Signatures:".bold(), NOT_READ.yellow());
         println!("  {:<22} {}", "Threats blocked:".bold(), NOT_READ.yellow());
-        return Ok(());
+        return;
     }
 
     // Signature database info, through the gate (design 16.4 and 16.5).
@@ -429,14 +441,269 @@ pub async fn run(data_dir: &Path) -> Result<()> {
     } else {
         println!("  {:<22} {}", "Threats blocked:".bold(), "0".dimmed());
     }
+}
 
-    Ok(())
+/// The coverage lines of `sd status --verbose` (P010 L0 2.2): the record the
+/// root fanotify service keeps at
+/// [`prx_sd_realtime::coverage::COVERAGE_FILE`], then the residuals.
+fn print_coverage() {
+    #[cfg(target_os = "linux")]
+    match read_coverage() {
+        Ok(Some(record)) => {
+            for (label, text) in coverage_lines(&record, is_process_running(record.pid)) {
+                println!("  {:<22} {text}", label.bold());
+            }
+        }
+        Ok(None) => println!(
+            "  {:<22} {}",
+            "Coverage:".bold(),
+            "not recorded (no fanotify monitor runs as root)".yellow()
+        ),
+        Err(e) => println!(
+            "  {:<22} {}",
+            "Coverage:".bold(),
+            format!("not read ({})", terminal_safe(&e)).yellow()
+        ),
+    }
+    #[cfg(not(target_os = "linux"))]
+    println!(
+        "  {:<22} {}",
+        "Coverage:".bold(),
+        "not recorded on this platform (Linux fanotify only)".dimmed()
+    );
+}
+
+/// The coverage record, when the root service wrote one: a regular file,
+/// never read through a link, at most
+/// [`prx_sd_realtime::coverage::MAX_COVERAGE_FILE_BYTES`], owned by root and
+/// not writable by group or others.
+#[cfg(target_os = "linux")]
+fn read_coverage() -> std::result::Result<Option<CoverageRecord>, String> {
+    use prx_sd_realtime::coverage::{COVERAGE_FILE, MAX_COVERAGE_FILE_BYTES};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Some(file) = prx_sd_safefs::ops::read_regular_file(Path::new(COVERAGE_FILE), MAX_COVERAGE_FILE_BYTES)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    if file.metadata.uid() != 0 || file.metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{COVERAGE_FILE} is not owned by root or is writable by group or others"
+        ));
+    }
+    CoverageRecord::from_json(&file.bytes)
+        .map(Some)
+        .map_err(|e| format!("{COVERAGE_FILE} is not a coverage record: {e}"))
+}
+
+/// Text from the record (mount points, types, errors) as safe to print:
+/// control characters, escape sequences and bidi controls shown as escapes.
+#[cfg(any(target_os = "linux", test))]
+fn terminal_safe(text: &str) -> String {
+    prx_sd_tui::terminal_safe_path(Path::new(text))
+}
+
+/// `N file system(s) watched, M skipped, K failed`.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn coverage_summary(record: &CoverageRecord) -> String {
+    format!(
+        "{} file system(s) watched, {} skipped, {} failed",
+        record.marked.len(),
+        record.skipped.len(),
+        record.failed.len()
+    )
+}
+
+/// The lines of the coverage record, as `(label, text)`: a summary, how marks
+/// are placed, one line per file system, and the residuals.
+/// `writer_running`: whether the process that wrote it still runs.
+#[cfg(any(target_os = "linux", test))]
+fn coverage_lines(record: &CoverageRecord, writer_running: bool) -> Vec<(&'static str, String)> {
+    use std::fmt::Write as _;
+    let mut summary = format!(
+        "{} (updated {})",
+        coverage_summary(record),
+        record.updated_at.format("%Y-%m-%d %H:%M:%S UTC")
+    );
+    if !writer_running {
+        let _ = write!(
+            summary,
+            "; recorded by PID {}, which is not running: out of date",
+            record.pid
+        );
+    }
+    let roots: Vec<String> = record.roots.iter().map(|r| terminal_safe(r)).collect();
+    let marks = match (record.mark_mode, &record.fallback) {
+        (MarkMode::Filesystem, _) => "one per file system".to_owned(),
+        (MarkMode::Mount, Some(why)) => format!("one per mount ({})", terminal_safe(why)),
+        (MarkMode::Mount, None) => "one per mount".to_owned(),
+    };
+    let network = if record.network_fs {
+        "watched (realtime.network_fs is true)"
+    } else {
+        "not watched (set realtime.network_fs to true to watch them)"
+    };
+    let mut lines = vec![
+        ("Coverage:", summary),
+        ("Coverage roots:", roots.join(", ")),
+        ("Marks:", marks),
+        ("Network file systems:", network.to_owned()),
+    ];
+    for fs in &record.marked {
+        let mut text = format!(
+            "watched  {}  {}  {}",
+            terminal_safe(&fs.mount_point),
+            terminal_safe(&fs.fs_type),
+            fs.device
+        );
+        if fs.events == MarkEvents::ExecOnly {
+            text.push_str(", program starts only");
+        }
+        if !fs.also_at.is_empty() {
+            let also: Vec<String> = fs.also_at.iter().map(|m| terminal_safe(m)).collect();
+            let _ = write!(text, ", also at {}", also.join(", "));
+        }
+        lines.push(("", text));
+    }
+    for fs in &record.skipped {
+        let rule = match fs.rule {
+            SkipRule::SkipList => "skip list: holds no programs or is not a file system",
+            SkipRule::NetworkFs => "network file system",
+        };
+        lines.push((
+            "",
+            format!(
+                "skipped  {}  {}  {}  ({rule})",
+                terminal_safe(&fs.mount_point),
+                terminal_safe(&fs.fs_type),
+                fs.device
+            ),
+        ));
+    }
+    for fs in &record.failed {
+        lines.push((
+            "",
+            format!(
+                "FAILED   {}  {}  {}  (not watched: {})",
+                terminal_safe(&fs.mount_point),
+                terminal_safe(&fs.fs_type),
+                fs.device,
+                terminal_safe(&fs.error)
+            ),
+        ));
+    }
+    lines.push((
+        "Not visible:",
+        "mounts in other mount namespaces (rootless containers, user namespaces)".to_owned(),
+    ));
+    lines.push((
+        "",
+        "a program started in the moment between a mount and its mark is not checked".to_owned(),
+    ));
+    lines
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    fn record() -> CoverageRecord {
+        CoverageRecord::from_json(
+            br#"{
+              "version": 1, "pid": 4242, "updated_at": "2026-12-09T10:00:00Z",
+              "mark_mode": "filesystem", "roots": ["/"], "network_fs": false,
+              "marked": [
+                {"mount_point": "/", "fs_type": "ext4", "source": "/dev/sda1", "device": "8:1", "events": "full"},
+                {"mount_point": "/home", "fs_type": "btrfs", "source": "/dev/sda2", "device": "0:31",
+                 "events": "full", "also_at": ["/srv/home"]},
+                {"mount_point": "/run/user/1000/gvfs", "fs_type": "fuse.gvfsd-fuse", "source": "gvfsd-fuse",
+                 "device": "0:50", "events": "exec_only"}
+              ],
+              "skipped": [
+                {"mount_point": "/mnt/nfs", "fs_type": "nfs4", "device": "0:60", "rule": "network_fs"},
+                {"mount_point": "/proc", "fs_type": "proc", "device": "0:22", "rule": "skip_list"}
+              ],
+              "failed": [
+                {"mount_point": "/mnt/\u001b[31mx", "fs_type": "xfs", "device": "253:3", "error": "Permission denied"}
+              ]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    /// P010 L0 2.2: `sd status --verbose` lists the coverage record and the
+    /// residuals; text from the record is escaped.
+    #[test]
+    fn coverage_lines_list_the_record_and_the_residuals() {
+        let rec = record();
+        assert_eq!(coverage_summary(&rec), "3 file system(s) watched, 2 skipped, 1 failed");
+        let lines = coverage_lines(&rec, true);
+        let text: Vec<String> = lines.iter().map(|(l, t)| format!("{l} {t}")).collect();
+        assert_eq!(
+            text[0],
+            "Coverage: 3 file system(s) watched, 2 skipped, 1 failed (updated 2026-12-09 10:00:00 UTC)"
+        );
+        assert_eq!(text[1], "Coverage roots: /");
+        assert_eq!(text[2], "Marks: one per file system");
+        assert_eq!(
+            text[3],
+            "Network file systems: not watched (set realtime.network_fs to true to watch them)"
+        );
+        assert_eq!(text[4], " watched  /  ext4  8:1");
+        assert_eq!(text[5], " watched  /home  btrfs  0:31, also at /srv/home");
+        assert_eq!(
+            text[6],
+            " watched  /run/user/1000/gvfs  fuse.gvfsd-fuse  0:50, program starts only"
+        );
+        assert_eq!(text[7], " skipped  /mnt/nfs  nfs4  0:60  (network file system)");
+        assert_eq!(
+            text[8],
+            " skipped  /proc  proc  0:22  (skip list: holds no programs or is not a file system)"
+        );
+        assert!(text[9].starts_with(" FAILED   /mnt/"), "{}", text[9]);
+        assert!(
+            !text[9].contains('\u{1b}'),
+            "an escape sequence reached the terminal: {:?}",
+            text[9]
+        );
+        assert!(
+            text[9].ends_with("xfs  253:3  (not watched: Permission denied)"),
+            "{}",
+            text[9]
+        );
+        assert_eq!(
+            text[10],
+            "Not visible: mounts in other mount namespaces (rootless containers, user namespaces)"
+        );
+        assert_eq!(
+            text[11],
+            " a program started in the moment between a mount and its mark is not checked"
+        );
+        assert_eq!(text.len(), 12);
+    }
+
+    #[test]
+    fn coverage_lines_say_when_the_record_is_stale_or_per_mount() {
+        let mut rec = record();
+        rec.mark_mode = MarkMode::Mount;
+        rec.fallback = Some(prx_sd_realtime::coverage::FALLBACK_NO_FILESYSTEM_MARKS.to_owned());
+        rec.network_fs = true;
+        let lines = coverage_lines(&rec, false);
+        assert!(
+            lines[0]
+                .1
+                .ends_with("; recorded by PID 4242, which is not running: out of date"),
+            "{}",
+            lines[0].1
+        );
+        assert_eq!(
+            lines[2].1,
+            "one per mount (the kernel has no FAN_MARK_FILESYSTEM (before Linux 4.20): one mark per mount)"
+        );
+        assert_eq!(lines[3].1, "watched (realtime.network_fs is true)");
+    }
 
     #[test]
     fn default_protection_is_told_in_plain_words() {

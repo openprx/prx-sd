@@ -1,6 +1,6 @@
-use std::ffi::CString;
+use std::ffi::CStr;
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt as _};
 use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 #[cfg(feature = "test-hooks")]
@@ -11,14 +11,18 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
+use crate::coverage::{CoverageRecord, MarkMode, RootScope};
 use crate::event::FileEvent;
 use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 use crate::monitor::FileSystemMonitor;
 use crate::own_processes::{Origin, OwnProcesses, SelfBinary, SelfMatch};
 use crate::rule_k::{ExecEvents, RuleKGate};
+
+mod marks;
 
 // ── fanotify constants ──────────────────────────────────────────────────────
 
@@ -33,6 +37,9 @@ const FAN_OPEN_PERM: u64 = 0x0001_0000;
 const FAN_CLOSE_WRITE: u64 = 0x0000_0008;
 const FAN_ACCESS_PERM: u64 = 0x0002_0000;
 const FAN_OPEN_EXEC_PERM: u64 = 0x0004_0000;
+/// The events every mark carries (FUSE: program starts only). Unchanged by
+/// batch L2-M; dropping `FAN_OPEN_PERM` belongs to L2 (L0 2.2).
+const MARK_MASK: u64 = FAN_OPEN_PERM | FAN_CLOSE_WRITE | FAN_OPEN_EXEC_PERM;
 /// The kernel's event queue overflowed; such an event carries `FAN_NOFD`.
 const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
 
@@ -85,20 +92,23 @@ fn fanotify_init(flags: libc::c_uint, event_f_flags: libc::c_uint) -> Result<i32
     }
 }
 
-fn fanotify_mark(
+/// `fanotify_mark(2)`. Called only by the control thread ([`marks`]), never
+/// by the reader.
+fn fanotify_mark_raw(
     fanotify_fd: i32,
     flags: libc::c_uint,
     mask: u64,
     dirfd: libc::c_int,
-    path: Option<&CString>,
-) -> Result<()> {
-    let pathname = path.map_or(std::ptr::null(), |p| p.as_ptr());
+    path: Option<&CStr>,
+) -> std::io::Result<()> {
+    let pathname = path.map_or(std::ptr::null(), CStr::as_ptr);
 
-    // SAFETY: All pointer arguments are either valid CString pointers or null.
-    // fanotify_fd is a valid fd from fanotify_init. Scalar args are passed by value.
+    // SAFETY: the path pointer is either null or points to a NUL-terminated
+    // string borrowed for the whole call. fanotify_fd is an fd from
+    // fanotify_init. Scalar args are passed by value.
     let ret = unsafe { libc::syscall(libc::SYS_fanotify_mark, fanotify_fd, flags, mask, dirfd, pathname) };
     if ret < 0 {
-        Err(std::io::Error::last_os_error()).context("fanotify_mark failed")
+        Err(std::io::Error::last_os_error())
     } else {
         Ok(())
     }
@@ -243,9 +253,15 @@ type RuleKLink = (Arc<RuleKGate>, Arc<dyn ExecEvents>);
 /// Process a single fanotify event of another process (the second pass).
 /// Returns true when the event descriptor was taken (an exec held for rule
 /// K): the caller must not close it.
+///
+/// A filesystem mark reports every event of its superblock (P010 L0 2.2), so
+/// an event whose path is outside every configured root (`scope`) is answered
+/// ALLOW at once when it is a permission event, and neither hashed nor
+/// passed on.
 fn process_fanotify_event(
     fanotify_fd: i32,
     meta: &FanotifyEventMetadata,
+    scope: &RootScope,
     hash_checker: Option<&HashChecker>,
     rule_k: Option<(&RuleKLink, &mut usize)>,
     tx: &mpsc::Sender<FileEvent>,
@@ -268,6 +284,12 @@ fn process_fanotify_event(
         }
         return false;
     };
+    if !scope.contains(path.as_os_str().as_bytes()) {
+        if is_perm {
+            write_response(fanotify_fd, meta.fd, true);
+        }
+        return;
+    }
 
     if emit == Emit::Execute
         && let Some(((gate, events), in_batch)) = rule_k
@@ -446,6 +468,8 @@ struct ReaderContext {
     self_binary: Option<Arc<SelfBinary>>,
     /// Exec and close-write events the channel could not take (L0 2.5).
     post_dropped: Arc<AtomicU64>,
+    /// The configured roots: events outside them are not passed on.
+    scope: Arc<RootScope>,
     #[cfg(feature = "test-hooks")]
     fault: Arc<AtomicU8>,
 }
@@ -488,6 +512,11 @@ fn hang_if_injected(fault: &AtomicU8) {
 /// Requires `CAP_SYS_ADMIN` capability or root privileges. Supports blocking
 /// (permission-based) events, allowing the monitor to deny file access before
 /// it completes.
+///
+/// Coverage (P010 L0 2.2, batch L2-M): every file system mounted at or below
+/// each path given to `start` is marked, one filesystem mark per superblock,
+/// minus a skip list; a control thread marks file systems mounted later and
+/// forgets unmounted ones. Events outside the given paths are not passed on.
 pub struct FanotifyMonitor {
     fanotify_fd: Option<i32>,
     tx: mpsc::Sender<FileEvent>,
@@ -507,6 +536,16 @@ pub struct FanotifyMonitor {
     self_binary: Option<Arc<SelfBinary>>,
     /// Exec and close-write events the channel could not take.
     post_dropped: Arc<AtomicU64>,
+    /// Mark network file systems too (`realtime.network_fs`).
+    network_fs: bool,
+    /// Where the control thread writes the coverage record.
+    coverage_file: Option<PathBuf>,
+    /// The current coverage record, kept by the control thread.
+    coverage: Arc<Mutex<Option<CoverageRecord>>>,
+    /// The control thread, after `start`.
+    control: Option<marks::ControlHandle>,
+    /// Tells the control thread to end.
+    control_stop: Arc<AtomicBool>,
     #[cfg(feature = "test-hooks")]
     fault: Arc<AtomicU8>,
 }
@@ -514,6 +553,10 @@ pub struct FanotifyMonitor {
 impl FanotifyMonitor {
     /// Create a new `FanotifyMonitor`.
     pub fn new(channel_capacity: usize) -> Self {
+        Self::build(channel_capacity, None)
+    }
+
+    fn build(channel_capacity: usize, hash_checker: Option<HashChecker>) -> Self {
         let (tx, rx) = mpsc::channel(channel_capacity);
         Self {
             fanotify_fd: None,
@@ -521,13 +564,18 @@ impl FanotifyMonitor {
             rx,
             running: Arc::new(AtomicBool::new(false)),
             event_loop_handle: None,
-            hash_checker: None,
+            hash_checker,
             rule_k: None,
             exec_events: None,
             liveness: None,
             own: Arc::new(OwnProcesses::new()),
             self_binary: None,
             post_dropped: Arc::new(AtomicU64::new(0)),
+            network_fs: false,
+            coverage_file: None,
+            coverage: Arc::new(Mutex::new(None)),
+            control: None,
+            control_stop: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         }
@@ -540,23 +588,38 @@ impl FanotifyMonitor {
     /// inside the fanotify event loop for every `FAN_OPEN_EXEC_PERM` event
     /// **before** the kernel is told to allow or deny the execution.
     pub fn with_hash_checker(channel_capacity: usize, checker: HashChecker) -> Self {
-        let (tx, rx) = mpsc::channel(channel_capacity);
-        Self {
-            fanotify_fd: None,
-            tx,
-            rx,
-            running: Arc::new(AtomicBool::new(false)),
-            event_loop_handle: None,
-            hash_checker: Some(checker),
-            rule_k: None,
-            exec_events: None,
-            liveness: None,
-            own: Arc::new(OwnProcesses::new()),
-            self_binary: None,
-            post_dropped: Arc::new(AtomicU64::new(0)),
-            #[cfg(feature = "test-hooks")]
-            fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
+        Self::build(channel_capacity, Some(checker))
+    }
+
+    /// Mark network file systems (`nfs`, `cifs`, ...) too, before `start`
+    /// (`realtime.network_fs`, L0 2.2). Off by default: they are skipped and
+    /// reported as skipped.
+    pub fn set_network_fs(&mut self, network_fs: bool) -> Result<()> {
+        if self.running.load(Ordering::Acquire) {
+            anyhow::bail!("realtime.network_fs is set before the fanotify monitor starts");
         }
+        self.network_fs = network_fs;
+        Ok(())
+    }
+
+    /// Write the coverage record to `path` (the root service:
+    /// [`crate::coverage::COVERAGE_FILE`]), before `start`. The file is
+    /// replaced by rename (mode 0644) after every change of the marks and
+    /// removed on `stop`; its directory is created (mode 0755) when absent
+    /// and must belong to this process's user, closed to group and others.
+    /// `None`: the record is kept in memory only ([`Self::coverage`]).
+    pub fn set_coverage_file(&mut self, path: Option<PathBuf>) -> Result<()> {
+        if self.running.load(Ordering::Acquire) {
+            anyhow::bail!("the coverage record path is set before the fanotify monitor starts");
+        }
+        self.coverage_file = path;
+        Ok(())
+    }
+
+    /// The current coverage record: the file systems marked, skipped (with
+    /// the rule) and failed. `None` before `start`.
+    pub fn coverage(&self) -> Option<CoverageRecord> {
+        self.coverage.lock().clone()
     }
 
     /// Return a mutable reference to the event receiver for draining events.
@@ -624,6 +687,39 @@ impl FanotifyMonitor {
             tracing::debug!("fanotify event loop exiting");
         })
         .context("failed to spawn fanotify event loop thread")
+    }
+
+    /// Stop the control thread first (the reader still answers the events
+    /// its last record write raises), then the reader: clear the running
+    /// flag, close the group fd and, with `join_reader`, join the reader.
+    /// Then remove the coverage record this process wrote; with the group
+    /// closed, that raises no event.
+    fn halt(&mut self, join_reader: bool) {
+        self.control_stop.store(true, Ordering::Release);
+        if let Some(control) = self.control.take()
+            && !control.join_bounded(marks::CONTROL_JOIN_BOUND)
+        {
+            tracing::warn!("fanotify control thread did not stop in time; closing the group without it");
+        }
+        self.running.store(false, Ordering::Release);
+        // The duplicate first: with every descriptor of the group closed the
+        // kernel allows the execs still held.
+        if let Some(events) = self.exec_events.take() {
+            events.close();
+        }
+        if let Some(fd) = self.fanotify_fd.take() {
+            // SAFETY: fd is a valid fanotify fd obtained from fanotify_init.
+            // We take() it to ensure it is closed exactly once.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        if join_reader && let Some(handle) = self.event_loop_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(path) = &self.coverage_file {
+            marks::remove_record(path);
+        }
     }
 }
 
@@ -888,6 +984,7 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
             let taken = process_fanotify_event(
                 fanotify_fd,
                 &meta,
+                &context.scope,
                 context.hash_checker.as_ref(),
                 context.rule_k.as_ref().map(|link| (link, &mut held_in_batch)),
                 tx,
@@ -910,22 +1007,31 @@ impl FileSystemMonitor for FanotifyMonitor {
             anyhow::bail!("fanotify monitor is already running");
         }
 
+        // The roots as mountinfo and the event paths name them: absolute,
+        // links resolved. Before fanotify_init, so no mark exists yet.
+        let mut roots = Vec::with_capacity(paths.len());
+        for path in paths {
+            let root =
+                std::fs::canonicalize(path).with_context(|| format!("failed to mark path: {}", path.display()))?;
+            roots.push(root.into_os_string().into_vec());
+        }
+        let scope = Arc::new(RootScope::new(roots));
+
         // Initialize fanotify with content class (for permission events) and non-blocking.
         let flags = FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK;
         let fd =
             fanotify_init(flags, EVENT_F_FLAGS).context("failed to initialize fanotify (requires CAP_SYS_ADMIN)")?;
-
-        // Mark each path for monitoring.
-        let mark_mask = FAN_OPEN_PERM | FAN_CLOSE_WRITE | FAN_OPEN_EXEC_PERM;
-
-        for path in paths {
-            let c_path = CString::new(path.as_os_str().as_bytes()).context("invalid path for fanotify")?;
-            fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_MOUNT, mark_mask, AT_FDCWD, Some(&c_path))
-                .with_context(|| format!("failed to mark path: {}", path.display()))?;
+        let mode = marks::probe_mark_mode(fd);
+        if mode == MarkMode::Mount {
+            tracing::warn!(
+                "fanotify: the kernel has no FAN_MARK_FILESYSTEM (before Linux 4.20); marking each mount instead"
+            );
         }
 
         self.fanotify_fd = Some(fd);
         self.running.store(true, Ordering::Release);
+        self.control_stop = Arc::new(AtomicBool::new(false));
+        *self.coverage.lock() = None;
 
         #[cfg(feature = "test-hooks")]
         if std::env::var_os("PRX_SD_TEST_READER_FAULT").is_some_and(|v| v == "hang") {
@@ -949,38 +1055,58 @@ impl FileSystemMonitor for FanotifyMonitor {
             own: Arc::clone(&self.own),
             self_binary: self.self_binary.clone(),
             post_dropped: Arc::clone(&self.post_dropped),
+            scope: Arc::clone(&scope),
             #[cfg(feature = "test-hooks")]
             fault: Arc::clone(&self.fault),
         };
-        let (handle, liveness) = Self::spawn_event_loop(fd, self.tx.clone(), context)?;
+        let (handle, liveness) = match Self::spawn_event_loop(fd, self.tx.clone(), context) {
+            Ok(spawned) => spawned,
+            Err(e) => {
+                self.halt(false);
+                return Err(e);
+            }
+        };
         self.event_loop_handle = Some(handle);
         self.liveness = Some(liveness);
 
-        tracing::info!("fanotify monitor started, watching {} path(s)", paths.len());
+        // The control thread places every mark (L0 2.2); the reader, already
+        // running, answers the events its record writes raise.
+        let (initial_tx, initial_rx) = tokio::sync::oneshot::channel();
+        let config = marks::ControlConfig {
+            group_fd: fd,
+            scope: Arc::clone(&scope),
+            network_fs: self.network_fs,
+            full_mask: MARK_MASK,
+            mode,
+            coverage_file: self.coverage_file.clone(),
+            stop: Arc::clone(&self.control_stop),
+            coverage: Arc::clone(&self.coverage),
+        };
+        match marks::spawn_control(config, initial_tx) {
+            Ok(control) => self.control = Some(control),
+            Err(e) => {
+                self.halt(true);
+                return Err(e).context("failed to spawn fanotify control thread");
+            }
+        }
+        let initial = initial_rx
+            .await
+            .unwrap_or_else(|_| Err("the fanotify control thread ended before marking".to_owned()));
+        if let Err(reason) = initial {
+            self.halt(true);
+            anyhow::bail!("fanotify: {reason}");
+        }
+
+        let (marked, skipped, failed) = self
+            .coverage()
+            .map_or((0, 0, 0), |c| (c.marked.len(), c.skipped.len(), c.failed.len()));
+        tracing::info!(paths = paths.len(), marked, skipped, failed, "fanotify monitor started");
 
         Ok(())
     }
 
     async fn stop(&mut self) -> Result<()> {
-        self.running.store(false, Ordering::Release);
-        // The duplicate first: with every descriptor of the group closed the
-        // kernel allows the execs still held.
-        if let Some(events) = self.exec_events.take() {
-            events.close();
-        }
-
-        if let Some(fd) = self.fanotify_fd.take() {
-            // SAFETY: fd is a valid fanotify fd obtained from fanotify_init.
-            // We take() it to ensure it is closed exactly once.
-            unsafe {
-                libc::close(fd);
-            }
-        }
-
-        if let Some(handle) = self.event_loop_handle.take() {
-            let _ = handle.join();
-        }
-
+        self.halt(true);
         tracing::info!("fanotify monitor stopped");
         Ok(())
     }
@@ -1057,13 +1183,9 @@ fn hash_file_from_fd(fd: i32) -> Option<[u8; 32]> {
 
 impl Drop for FanotifyMonitor {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
-        if let Some(fd) = self.fanotify_fd.take() {
-            // SAFETY: fd is a valid fanotify fd. take() ensures single close.
-            unsafe {
-                libc::close(fd);
-            }
-        }
+        // The reader is not joined here: a wedged reader must not hold the
+        // dropping thread.
+        self.halt(false);
     }
 }
 
@@ -1134,6 +1256,7 @@ mod tests {
             own,
             self_binary: None,
             post_dropped: Arc::new(AtomicU64::new(0)),
+            scope: Arc::new(RootScope::new([b"/".to_vec()])),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         };
@@ -1178,12 +1301,68 @@ mod tests {
             fd,
             pid: 4321,
         };
-        process_fanotify_event(-1, &meta(OPEN_PERM), None, None, &tx, &dropped);
+        let everything = RootScope::new([b"/".to_vec()]);
+        process_fanotify_event(-1, &meta(OPEN_PERM), &everything, None, None, &tx, &dropped);
         assert!(rx.try_recv().is_err(), "an open was passed on");
-        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), None, None, &tx, &dropped);
+        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), &everything, None, None, &tx, &dropped);
         assert!(matches!(rx.try_recv(), Ok(FileEvent::CloseWrite { pid: 4321, .. })));
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
         close_event_fd(fd);
+    }
+
+    /// L2-M (L0 2.2): a filesystem mark reports the whole superblock, so an
+    /// exec or close-write outside every configured root is not passed on,
+    /// and an exec there is answered without a hash.
+    #[test]
+    fn events_outside_the_roots_are_dropped_without_a_scan() {
+        use std::os::fd::IntoRawFd as _;
+        use std::os::unix::ffi::OsStringExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let inside = root.join("watched");
+        let outside = root.join("outside");
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let scope = RootScope::new([inside.clone().into_os_string().into_vec()]);
+        let hashed = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&hashed);
+        let checker: HashChecker = Arc::new(move |_: &[u8]| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let dropped = AtomicU64::new(0);
+        let meta = |mask, fd| FanotifyEventMetadata {
+            event_len: u32::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            vers: FANOTIFY_METADATA_VERSION,
+            reserved: 0,
+            metadata_len: u16::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            mask,
+            fd,
+            pid: 4321,
+        };
+        for (place, expect_event) in [(&outside, false), (&inside, true)] {
+            let file = place.join("f");
+            std::fs::write(&file, b"inert").unwrap();
+            for mask in [EXEC_PERM, FAN_CLOSE_WRITE] {
+                let fd = std::fs::File::open(&file).unwrap().into_raw_fd();
+                process_fanotify_event(-1, &meta(mask, fd), &scope, Some(&checker), &tx, &dropped);
+                close_event_fd(fd);
+                let got = rx.try_recv();
+                if expect_event {
+                    let path = got.expect("an event inside the root was not passed on").path().clone();
+                    assert_eq!(path, file, "{mask:#x}");
+                } else {
+                    assert!(got.is_err(), "an event outside the roots was passed on: {mask:#x}");
+                }
+            }
+        }
+        assert_eq!(
+            hashed.load(Ordering::Relaxed),
+            1,
+            "only the exec inside the root is hashed"
+        );
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
     /// L1-A1 11.2 rule 3: a close-write the channel cannot take is counted.
@@ -1259,6 +1438,7 @@ mod tests {
             own: Arc::new(OwnProcesses::new()),
             self_binary: Some(Arc::new(binary)),
             post_dropped: Arc::new(AtomicU64::new(0)),
+            scope: Arc::new(RootScope::new([b"/".to_vec()])),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         };

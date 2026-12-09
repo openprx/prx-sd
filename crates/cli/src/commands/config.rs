@@ -23,6 +23,9 @@ fn default_config() -> Value {
             "block_mode": false,
             "channel_capacity": 4096
         },
+        "realtime": {
+            "network_fs": false
+        },
         "update_server_url": null,
         "quarantine": {
             "auto_quarantine": false,

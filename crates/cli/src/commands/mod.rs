@@ -141,6 +141,24 @@ pub fn apply_config_json(
     prx_sd_core::config_file::apply_file_settings(config, doc, extras);
 }
 
+/// `realtime.network_fs` of `config.json` (P010 L0 2.2): whether the fanotify
+/// monitor marks network file systems (`nfs`, `cifs`, ...). False when unset;
+/// a value that is not a boolean is ignored with a warning.
+#[cfg(any(target_os = "linux", test))]
+pub fn config_realtime_network_fs(doc: Option<&serde_json::Value>) -> bool {
+    let Some(value) = doc
+        .and_then(|d| d.get("realtime"))
+        .and_then(|r| r.get("network_fs"))
+        .filter(|v| !v.is_null())
+    else {
+        return false;
+    };
+    value.as_bool().unwrap_or_else(|| {
+        tracing::warn!("config.json: realtime.network_fs must be true or false; network file systems stay unwatched");
+        false
+    })
+}
+
 /// The line shown when the data directory is not trusted (design 5.5).
 pub const UNTRUSTED_RULES_LINE: &str = "Rules from untrusted data directory not loaded";
 
@@ -561,6 +579,29 @@ pub fn other_links_note(other_links: u64) -> Option<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    /// P010 L0 2.2: `realtime.network_fs` defaults to false and takes only a
+    /// boolean.
+    #[test]
+    fn realtime_network_fs_is_opt_in() {
+        use serde_json::json;
+        assert!(!config_realtime_network_fs(None));
+        assert!(!config_realtime_network_fs(Some(&json!({}))));
+        assert!(!config_realtime_network_fs(Some(&json!({"realtime": {}}))));
+        assert!(!config_realtime_network_fs(Some(
+            &json!({"realtime": {"network_fs": null}})
+        )));
+        assert!(!config_realtime_network_fs(Some(
+            &json!({"realtime": {"network_fs": false}})
+        )));
+        assert!(!config_realtime_network_fs(Some(
+            &json!({"realtime": {"network_fs": "true"}})
+        )));
+        assert!(!config_realtime_network_fs(Some(&json!({"network_fs": true}))));
+        assert!(config_realtime_network_fs(Some(
+            &json!({"realtime": {"network_fs": true}})
+        )));
+    }
 
     /// Audit F-3: the notes are printed once per process, also when the
     /// monitor falls back from fanotify to notify.

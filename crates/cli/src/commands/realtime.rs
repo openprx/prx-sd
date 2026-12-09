@@ -622,9 +622,14 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
 /// `config.json`, which is read only when the data directory is trusted
 /// (P008 batch 2 design 5.5).
 fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
+    build_config_from(trust, super::read_config_json(trust).as_ref())
+}
+
+/// [`build_config`] from a `config.json` already read.
+fn build_config_from(trust: &Arc<DataDirTrust>, doc: Option<&serde_json::Value>) -> ScanConfig {
     let mut config = super::data_dir_config(trust);
     // `exclude_paths` only from root's own configuration (design 4.9).
-    super::apply_config_json(&mut config, trust, super::read_config_json(trust).as_ref(), false);
+    super::apply_config_json(&mut config, trust, doc, false);
     config
 }
 
@@ -1270,7 +1275,8 @@ async fn try_fanotify_monitor(
 
     use prx_sd_realtime::rule_k::{ExecRefusal, GateConfig, PostAction, RuleKGate, Scanners, post_action};
 
-    let config = build_config(trust);
+    let doc = super::read_config_json(trust);
+    let config = build_config_from(trust, doc.as_ref());
     let engine = Arc::new(ScanEngine::new(config).context("failed to initialise scan engine")?);
     super::write_yara_summary(&engine);
     super::print_hash_db_notes(&engine);
@@ -1324,6 +1330,12 @@ async fn try_fanotify_monitor(
     if let Some(binary) = trusted_self_binary() {
         monitor.set_self_binary(binary)?;
     }
+    // Coverage (P010 L0 2.2): network file systems only when configured; the
+    // root service publishes its record for `sd status --verbose`.
+    monitor.set_network_fs(super::config_realtime_network_fs(doc.as_ref()))?;
+    if super::effective_uid() == 0 {
+        monitor.set_coverage_file(Some(PathBuf::from(prx_sd_realtime::coverage::COVERAGE_FILE)))?;
+    }
 
     monitor.start(paths).await.context("failed to start fanotify monitor")?;
 
@@ -1335,6 +1347,13 @@ async fn try_fanotify_monitor(
     );
     for p in paths {
         println!("  {} {}", "Watching:".green(), p.display());
+    }
+    if let Some(coverage) = monitor.coverage() {
+        println!(
+            "  {} {}",
+            "Coverage:".green(),
+            super::status::coverage_summary(&coverage)
+        );
     }
 
     // Listen for the stop signals before the monitor announces itself, so a

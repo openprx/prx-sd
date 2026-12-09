@@ -520,7 +520,12 @@ enum Commands {
         input: String,
     },
     /// Show daemon status (running/stopped, PID, signature version, threats blocked).
-    Status,
+    Status {
+        /// Also show which file systems real-time monitoring covers (Linux
+        /// fanotify: watched, skipped and failed file systems).
+        #[arg(short, long)]
+        verbose: bool,
+    },
     /// Check GitHub Releases for a newer sd binary (installing it is refused until release binaries are signed).
     SelfUpdate {
         /// Only check if an update is available, and name the release asset for this platform.
@@ -927,7 +932,7 @@ async fn main() -> Result<()> {
             } => commands::email_alert::run_send(&threat_name, &threat_level, &file_path, &data_dir).await,
         },
         Commands::Report { output, input } => commands::report::run(&output, &input),
-        Commands::Status => commands::status::run(&data_dir).await,
+        Commands::Status { verbose } => commands::status::run(&data_dir, verbose).await,
         Commands::SelfUpdate { check_only } => commands::self_update::run(check_only, &data_dir).await,
         Commands::InstallIntegration => commands::integration::run(&data_dir),
         // The adblock commands download lists with a blocking HTTP client,

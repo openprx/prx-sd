@@ -4966,6 +4966,7 @@ dependencies = [
  "parking_lot",
  "prx-sd-realtime",
  "prx-sd-remediation",
+ "prx-sd-safefs",
  "prx-sd-trust",
  "psl",
  "regex",

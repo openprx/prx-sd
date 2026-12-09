@@ -323,6 +323,21 @@ With default protection on, with or without `--block`, a program running under i
 
 The deb and rpm packages ship the systemd units `prx-sd.service` (`sd monitor --backend fanotify --block /home /tmp /var/tmp --data-dir /etc/prx-sd`) and `prx-sd-dns.socket` (the DNS proxy of programs under default protection). The first install of a version that ships them enables and starts the service, so default protection is on without a further step; from then on your choice stands (`sudo systemctl disable --now prx-sd` turns it off, and later upgrades do not turn it back on). The service tells systemd it is ready only once default protection is attached and the monitor's marks are in place, and it keeps systemd's watchdog fed only while its own checks find it healthy; it restarts at once after any exit and is the last process the kernel kills under memory pressure. An upgrade restarts a running service, so the new version and its fixes take effect at once; the kernel programs stay pinned and keep protecting during the restart. Removing the package stops the service and removes the kernel programs. `install.sh` does the same when it is run as root (`curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | sudo bash`, or with passwordless sudo): it installs both units, the notices agent of each desktop session and the LibreOffice macro lock, gives the service the data directory `/etc/prx-sd`, and turns protection on at the first install (`--no-protection` installs it off); a re-install restarts the running service, and `--uninstall` removes the units and the kernel programs and keeps `/etc/prx-sd`. Run without root, it installs the scanner to `~/.local/bin` only and says how to turn protection on. The service's journal lines carry no personal data: paths in the homes, temporary and removable locations are cut to their location (`/home/…`) and network peers are left out, because every member of the `adm` group reads the journal; the full paths are in the root-only audit records and in each user's own notices. `PRX_SD_LOG_PATHS=1` in the service's environment (`systemctl edit prx-sd`) keeps them, for debugging.
 
+#### File systems the fanotify back end watches
+
+With the fanotify back end, each path given covers every file system mounted at or below it, not only the file system that holds it, and that includes file systems mounted after the monitor started. Under `/` that is every local file system of the host's mount namespace: a separate `/home`, `/var` or `/boot`, a tmpfs `/tmp`, `/dev/shm` and `/run/user/<uid>`, snap squashfs images, and the overlay file system of each container that a rootful runtime (docker, rootful podman, containerd) mounts in the host's namespace.
+
+- The monitor reads the mount table (`/proc/self/mountinfo`) and places one mark per file system. A file system mounted at several places (bind mounts, btrfs subvolumes) is marked once, and that mark covers all of its mount points.
+- A file system that holds no programs, or is not a file system, is not marked: `proc`, `sysfs`, `devtmpfs`, `devpts`, `cgroup`, `cgroup2`, `bpf`, `tracefs`, `debugfs`, `securityfs`, `pstore`, `configfs`, `mqueue`, `hugetlbfs`, `autofs` (the file system mounted on an autofs trigger is marked when it appears), `binfmt_misc`, `efivarfs`, `fusectl` and `nsfs`.
+- A FUSE file system (`fuse`, `fuseblk`, `fuse.*`) is watched for program starts only; files written there are not scanned on close.
+- A network file system (`nfs`, `nfs4`, `cifs`, `smb3`, `ceph`, `glusterfs`, `9p`, `afs`, also as `fuse.glusterfs`) is not watched unless `realtime.network_fs` is `true` in `config.json` (see [Configuration](#configuration)).
+- When a file system is mounted or unmounted, the monitor updates its marks at once: a new file system in scope is marked, and an unmounted one is dropped from the list.
+- A mark covers the whole file system, so events on it outside the given paths are ignored: they are not scanned and not passed on, and a program start there is allowed at once. A file reached through a mount point outside the given paths (for example a bind mount elsewhere) is outside them too.
+- `sd monitor` fails to start when the file system that holds one of the given paths refuses its mark, or when nothing at all is watched (for example a path on a network file system while `realtime.network_fs` is `false`). A file system below a given path that cannot be watched is logged as a coverage gap and listed as failed; the monitor tries it again on every change of the mount table.
+- On kernels without filesystem marks (before Linux 4.20) the monitor marks each mount instead, and the record says so.
+
+Run as root, the monitor keeps the lists of watched, skipped (with the rule) and failed file systems in `/run/prx-sd/coverage.json` (owned by root, mode 0644, replaced as a whole on every change, removed when the monitor stops); `sd status --verbose` shows them. Two limits remain. Mounts in other mount namespaces that the host's namespace does not see, notably rootless podman and other user-namespace containers, are not watched; their program starts are not checked by fanotify. And a program started in the moment between a mount and its mark is not checked.
+
 ### `sd daemon [PATHS...]`
 
 Run as a background daemon with real-time monitoring and automatic signature updates: every `--update-hours` hours it runs the same update as [`sd update`](#sd-update) (newest commit of the signature repository, its own archive, the trees replaced whole, the commit recorded last) and reloads the engine when something was installed. A failed check or install is logged and changes nothing that is recorded; with `update_server_url` set, the update is refused and logged as for `sd update`.
@@ -686,6 +701,16 @@ Every command that scans (`sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monito
 
 The one deliberate difference is `exclude_paths`: a user's `config.json` can be changed by anything running as that user, so the CLI takes exclusions from it only for root's own configuration and otherwise only from `--exclude`; the terminal UI keeps a user's exclusions in its Settings screen and applies them. Other keys (`update_server_url`, `quarantine.auto_quarantine` for the daemon, `community`) belong to their commands and are described there.
 
+### Real-time settings (`realtime`)
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `realtime.network_fs` | `false` | With `true`, the fanotify monitor also watches network file systems (`nfs`, `nfs4`, `cifs`, `smb3`, `ceph`, `glusterfs`, `9p`, `afs`) below its paths. Off by default: a stalled network server would hold the programs started from it while they are checked. A value that is not `true` or `false` is ignored with a warning. Read at start, like the rest of `config.json`, and only from a trusted data directory |
+
+```bash
+sd config set realtime.network_fs true
+```
+
 ### YARA rule severity overrides (`yara_levels`)
 
 The top-level `yara_levels` key in `<data-dir>/config.json` changes the severity of individual YARA rules or of whole rule sources. It is read by `sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monitor`, `sd daemon` and the SDK; `sd info` shows the caps it changes. Edit the file by hand:
@@ -911,9 +936,16 @@ Show whether default protection is on (Linux), then the daemon status including 
 
 ```bash
 sd status
+sd status --verbose
 ```
 
+| Option | Description |
+|--------|-------------|
+| `-v`, `--verbose` | Also show which file systems real-time monitoring covers (Linux fanotify) |
+
 The first line comes from the protection service's root-owned status socket, checked the same way as in `sd tui`, and needs no root: `ON` (refusals in the kernel), `ON (reduced)` (a kernel without the BPF LSM: refusals go through fanotify; the next line gives the exact `lsm=` kernel parameter that turns full protection on, built from the modules the kernel runs now, or says that the kernel is built without the BPF LSM), `OFF` (the service is not running, with the command that turns it on, or it runs but default protection could not start), `UNVERIFIED` (something answers on the socket but fails a check) or `UNKNOWN`. Lines under it say when the service is still learning the installed programs at its first start, when threats are only detected, and which protection rows run reduced on this system, each with what it leaves open (for example "a watched program can use ssh-agent, gpg-agent and the kernel keyring" in tier 2, or "the kernel refused some protection programs" when the kernel would not load one of them).
+
+With `--verbose`, the coverage record of the fanotify monitor that runs as root follows (see [File systems the fanotify back end watches](#file-systems-the-fanotify-back-end-watches)): a summary such as `Coverage: 5 file system(s) watched, 14 skipped, 0 failed (updated 2026-12-09 10:00:00 UTC)`, the paths it covers, whether marks are placed per file system or per mount, whether network file systems are watched, then one line per file system: `watched <mount point> <type> <device>` (with `program starts only` for FUSE and `also at <mount points>` for a file system mounted at several places), `skipped ... (skip list: holds no programs or is not a file system)` or `(network file system)`, and `FAILED ... (not watched: <error>)` for a coverage gap. Two lines under `Not visible:` state the limits: mounts in other mount namespaces, and the moment between a mount and its mark. Text from the record is shown with control characters escaped. A record whose writer is no longer running is marked `out of date`. Without a record the line is `Coverage: not recorded (no fanotify monitor runs as root)`; a record that is not a regular file owned by root and closed to group and others, or that does not parse, is not shown (`Coverage: not read (...)`). On macOS and Windows the line is `Coverage: not recorded on this platform (Linux fanotify only)`.
 
 The PID file (`prx-sd.pid` in the data directory) is read without following a link, only when it is a regular file, and only its first 64 bytes; anything else is shown as `no PID file`. On an untrusted data directory the read-only note comes first, and the PID file is all that is read: the signature database and the quarantine vault are not opened, and both lines say `not read (data directory not trusted)`. On a trusted data directory the signature database is opened only after the [signature database check](#signature-database-check); when it fails, the line is `Signatures: not opened (signatures/<entry> <problem>)`.
 
