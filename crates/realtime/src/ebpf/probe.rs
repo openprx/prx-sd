@@ -21,6 +21,7 @@ use std::path::Path;
     clippy::pedantic,
     clippy::nursery,
     clippy::all,
+    clippy::restriction,
     non_camel_case_types,
     non_upper_case_globals,
     non_snake_case,
