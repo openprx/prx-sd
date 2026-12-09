@@ -549,11 +549,17 @@ impl Helper {
     }
 
     /// The first output line starting with `prefix`, without the prefix.
+    ///
+    /// With one test thread libtest prints `test helper_entry ... ` before it
+    /// runs the helper and ends that line only when the test ends, so the
+    /// helper's first line arrives behind that lead; it is stripped here.
     fn expect(&self, prefix: &str) -> String {
+        const LIBTEST_LEAD: &str = "test helper_entry ... ";
         let deadline = Instant::now() + WAIT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.lines.recv_timeout(left) {
                 Ok(l) => {
+                    let l = l.strip_prefix(LIBTEST_LEAD).unwrap_or(&l);
                     if let Some(rest) = l.strip_prefix(prefix) {
                         return rest.trim().to_owned();
                     }
@@ -691,6 +697,29 @@ impl H {
         self.maps
             .trust_file(&f, &snap, TrustClass::PackageVerified, bits, TRUST_ANY_UID)
             .unwrap()
+    }
+
+    /// Inserts a trusted entry with the snapshot's values and no checks after
+    /// the insert, as an entry loaded from persistent trust arrives. The
+    /// indexer's [`Self::trust`] refuses while a writer is open (S20, R3-M1),
+    /// so the tests of the kernel's own lookup checks plant entries this way.
+    fn plant_trusted(&self, path: &Path, bits: u32) -> ObjKey {
+        let f = fs::File::open(path).unwrap();
+        let snap = self.maps.write_snapshot(&f).unwrap();
+        self.maps
+            .insert_trusted(
+                &snap.key,
+                &taint::TrustedVal {
+                    ctime_ns: snap.ctime_ns,
+                    size: snap.size,
+                    id_bits: bits,
+                    uid: TRUST_ANY_UID,
+                    class: TrustClass::PackageVerified,
+                    wgen: snap.wgen,
+                },
+            )
+            .unwrap();
+        snap.key
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -2294,7 +2323,9 @@ fn stale_write_gen_entry_untrusted_at_exec() {
     let mut h = H::new();
     let p = h.copy_exe(&h.sleep.clone(), "wgen-stale");
     let writer = fs::OpenOptions::new().write(true).open(&p).unwrap();
-    let key = h.trust(&p, 0);
+    // The indexer refuses an insert while a writer is open (S20, R3-M1); an
+    // entry loaded from persistent trust is not checked that way, so plant it.
+    let key = h.plant_trusted(&p, 0);
     let recorded = h.maps.trusted(&key).unwrap().expect("entry inserted").wgen;
     drop(writer); // no byte written: ctime and size stay, only the generation moves
     assert_ne!(
@@ -2313,10 +2344,19 @@ fn stale_write_gen_entry_untrusted_at_exec() {
 fn exec_while_writer_open_untrusted() {
     let h = H::new();
     let p = h.copy_exe(&h.sleep.clone(), "wgen-writer-open");
-    h.trust(&p, 0);
+    let key = h.trust(&p, 0);
     assert!(h.kernel_trusted(&p), "control: trusted with no writer");
     let writer = fs::OpenOptions::new().write(true).open(&p).unwrap();
-    h.trust(&p, 0); // re-inserted while the writer holds it open
+    assert!(h.maps.trusted(&key).unwrap().is_none(), "the write-open ended trust");
+    // Re-inserted while the writer holds it open, at the current generation: the
+    // indexer refuses that (S20, R3-M1), so the entry is planted to reach the
+    // kernel's own i_writecount check at lookup.
+    assert_eq!(h.plant_trusted(&p, 0), key);
+    assert_eq!(
+        h.maps.trusted(&key).unwrap().expect("planted").wgen,
+        h.maps.write_gen_of(&key).unwrap(),
+        "the generation matches: only the open writer can make it untrusted"
+    );
     let f = fs::File::open(&p).unwrap();
     assert!(h.maps.writers_open(&f).unwrap(), "the kernel sees the writer");
     assert!(!h.kernel_trusted(&p), "i_writecount > 0: untrusted at lookup");
@@ -2874,6 +2914,13 @@ fn lost_write_drain_resumes_only_its_own_stops() {
     ] {
         // SAFETY: stopping a child of this test.
         assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
+        // The stop takes effect only when the child next runs (one CPU in the
+        // lane): wait for it, or the release check below passes vacuously.
+        let deadline = Instant::now() + WAIT;
+        while proc_state(pid) != Some('T') && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(proc_state(pid), Some('T'), "process {pid} stopped");
         h.maps.or_flags(pid, None, bits).unwrap();
     }
     let (_svc, _rx) = h.events();
