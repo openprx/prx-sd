@@ -56,7 +56,7 @@ pub struct ProcessState {
     pub exec_path: Option<String>,
     /// Timestamp (monotonic ns) of the first exec event.
     pub exec_ts_ns: Option<u64>,
-    /// Recent file accesses (path, flags, monotonic_ns).
+    /// Recent file accesses (path, flags, `monotonic_ns`).
     /// Uses `VecDeque` for O(1) front eviction when cap is reached.
     pub recent_files: VecDeque<FileAccess>,
     /// Recent network connection targets.
@@ -105,6 +105,7 @@ impl ProcessCache {
     }
 
     /// Get a clone-able handle to the same underlying cache.
+    #[must_use]
     pub fn handle(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -115,6 +116,10 @@ impl ProcessCache {
     ///
     /// Creates a new entry if the process is not yet tracked, or updates
     /// the existing entry with event-specific data.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the guard is held while `state`, borrowed from it, is updated"
+    )]
     pub fn on_event(&self, event: &RuntimeEvent) {
         let key = ProcessKey {
             pid: event.pid,
@@ -143,7 +148,7 @@ impl ProcessCache {
 
         state.last_seen = now;
         if state.comm != event.comm {
-            state.comm = event.comm.clone();
+            state.comm.clone_from(&event.comm);
         }
 
         match &event.detail {
@@ -189,7 +194,7 @@ impl ProcessCache {
         map.get(key).cloned()
     }
 
-    /// Look up a process by PID alone (first match). Useful when mnt_ns
+    /// Look up a process by PID alone (first match). Useful when `mnt_ns`
     /// is not available from the caller. Returns a clone of the state.
     pub fn get_by_pid(&self, pid: u32) -> Option<ProcessState> {
         let map = self.inner.read();
@@ -227,7 +232,7 @@ impl ProcessCache {
         before - map.len()
     }
 
-    /// Iterate over all processes that have a non-None exec_path and are
+    /// Iterate over all processes that have a non-None `exec_path` and are
     /// not yet exited. Calls the closure with each matching state.
     pub fn for_each_active<F>(&self, mut f: F)
     where
@@ -722,7 +727,7 @@ mod tests {
         cache.on_event(&make_exec_event(100, 1, "/bin/sh"));
 
         // Add 20 connect events — should cap at MAX_RECENT_TARGETS (16).
-        for i in 0u32..20 {
+        for i in 0u16..20 {
             let event = RuntimeEvent {
                 ts_ns: u64::from(i) * 1000,
                 pid: 100,
@@ -737,7 +742,7 @@ mod tests {
                 comm: "sh".to_string(),
                 detail: EventDetail::Connect {
                     af: 2,
-                    port: 1000 + (i as u16),
+                    port: 1000 + i,
                     addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
                 },
             };
@@ -831,7 +836,7 @@ mod tests {
             None,
             "a pending-only tree waits"
         );
-        assert!(t.due(now + Duration::from_millis(800)).is_empty());
+        assert_eq!(t.due(now + Duration::from_millis(800)), Vec::<TreeAction>::new());
         let due = t.due(now + Duration::from_millis(900));
         assert_eq!(
             due,
@@ -866,7 +871,7 @@ mod tests {
                 root_tgid: 10
             })
         );
-        assert!(t.due(now + Duration::from_secs(2)).is_empty());
+        assert_eq!(t.due(now + Duration::from_secs(2)), Vec::<TreeAction>::new());
 
         t.on_event(
             &tree_event(EventKind::TreeNew, 2, 11, taint::PT_INTERP_PENDING),
@@ -935,7 +940,7 @@ mod tests {
         );
 
         t.placed(5, std::path::PathBuf::from("/cg/t5"));
-        let ids: HashMap<u64, u64> = [(5u64, 77u64)].into_iter().collect();
+        let ids: HashMap<u64, u64> = std::iter::once((5u64, 77u64)).collect();
         let stray = [rec(20, 5, taint::PT_UNTRUSTED, 77), rec(23, 5, taint::PT_UNTRUSTED, 1)];
         assert_eq!(
             t.sweep(&stray, &ids, now, 0),
@@ -976,8 +981,11 @@ mod tests {
         );
         // Started 400 ms ago: due 600 ms from now.
         let young = [rec(31, 9, taint::PT_INTERP_PENDING, 10 * sec)];
-        assert!(t.sweep(&young, &HashMap::new(), now, 10 * sec + 400_000_000).is_empty());
-        assert!(t.due(now + Duration::from_millis(500)).is_empty());
+        assert_eq!(
+            t.sweep(&young, &HashMap::new(), now, 10 * sec + 400_000_000),
+            Vec::<TreeAction>::new()
+        );
+        assert_eq!(t.due(now + Duration::from_millis(500)), Vec::<TreeAction>::new());
         assert_eq!(t.due(now + Duration::from_millis(600)).len(), 1);
     }
 
@@ -992,7 +1000,7 @@ mod tests {
         );
         t.placed(4, std::path::PathBuf::from("/cg/t4"));
         let live = [rec(13, 4, taint::PT_UNTRUSTED, 0)];
-        assert!(t.sweep(&live, &HashMap::new(), now, 0).is_empty());
+        assert_eq!(t.sweep(&live, &HashMap::new(), now, 0), Vec::<TreeAction>::new());
         assert!(
             t.sweep(&[], &HashMap::new(), now, 0).is_empty(),
             "one miss is not enough"
@@ -1001,7 +1009,7 @@ mod tests {
             t.sweep(&live, &HashMap::new(), now, 0).is_empty(),
             "a member seen again resets the count"
         );
-        assert!(t.sweep(&[], &HashMap::new(), now, 0).is_empty());
+        assert_eq!(t.sweep(&[], &HashMap::new(), now, 0), Vec::<TreeAction>::new());
         assert_eq!(
             t.sweep(&[], &HashMap::new(), now, 0),
             vec![TreeAction::Remove {

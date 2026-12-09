@@ -54,7 +54,9 @@
     clippy::missing_const_for_fn,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_possible_wrap
+    clippy::cast_possible_wrap,
+    // Every test holds its harness `H` (programs, pins, test scope) to its end on purpose.
+    clippy::significant_drop_tightening
 )]
 
 use std::ffi::CString;
@@ -185,11 +187,11 @@ fn helper_threads(args: &[String]) {
 
 /// `exec_worker <path> <args...>`: on GO, a non-leader thread execs `<path>`.
 fn helper_exec_worker(args: &[String]) {
-    let argv = args.to_vec();
+    let exec_args = args.to_vec();
     say(&format!("READY {}", std::process::id()));
     wait_go();
     let t = std::thread::spawn(move || {
-        let e = execv(&argv);
+        let e = execv(&exec_args);
         say(&format!("EXECFAIL {e}"));
     });
     t.join().unwrap();
@@ -206,11 +208,11 @@ fn helper_fexecve(args: &[String]) {
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
     assert!(fd >= 0, "open {}", args[0]);
     let c = cstrings(args);
-    let mut argv: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
-    argv.push(std::ptr::null());
+    let mut arg_ptrs: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
+    arg_ptrs.push(std::ptr::null());
     let envp: [*const libc::c_char; 1] = [std::ptr::null()];
     // SAFETY: valid descriptor and NULL-terminated arrays that outlive the call.
-    unsafe { libc::fexecve(fd, argv.as_ptr(), envp.as_ptr()) };
+    unsafe { libc::fexecve(fd, arg_ptrs.as_ptr(), envp.as_ptr()) };
     say(&format!("EXECFAIL {}", std::io::Error::last_os_error()));
 }
 
@@ -423,7 +425,7 @@ fn assert_host_pidns() {
     );
 }
 
-/// Suite start: removes `prxsdt*` binfmt_misc entries and `prxsd-b0-*`
+/// Suite start: removes `prxsdt*` `binfmt_misc` entries and `prxsd-b0-*`
 /// cgroups that an earlier, interrupted run left behind (design 1.10).
 fn suite_start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -725,10 +727,10 @@ impl H {
     fn wait_entry(&self, pid: u32, pred: impl Fn(&ProcTrust) -> bool) -> Option<ProcTrust> {
         let deadline = Instant::now() + WAIT;
         loop {
-            if let Some(e) = self.entry(pid) {
-                if pred(&e) {
-                    return Some(e);
-                }
+            if let Some(e) = self.entry(pid)
+                && pred(&e)
+            {
+                return Some(e);
             }
             if Instant::now() > deadline {
                 return self.entry(pid);
@@ -782,13 +784,13 @@ impl H {
         }
     }
 
-    fn exe(&self) -> PathBuf {
+    fn exe() -> PathBuf {
         std::env::current_exe().unwrap()
     }
 
     /// An untrusted copy of this test binary.
     fn untrusted_exe(&self) -> PathBuf {
-        self.copy_exe(&self.exe(), "helper-copy")
+        self.copy_exe(&Self::exe(), "helper-copy")
     }
 
     /// A service thread with a placer over a plain directory (events only;
@@ -833,10 +835,10 @@ impl Drop for H {
 fn wait_event(rx: &mpsc::Receiver<TaintEvent>, pred: impl Fn(&TaintEvent) -> bool) -> TaintEvent {
     let deadline = Instant::now() + WAIT;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        if let Ok(ev) = rx.recv_timeout(left) {
-            if pred(&ev) {
-                return ev;
-            }
+        if let Ok(ev) = rx.recv_timeout(left)
+            && pred(&ev)
+        {
+            return ev;
         }
     }
     panic!("event never arrived");
@@ -1076,12 +1078,12 @@ fn fexecve_untrusted_script_is_tainted() {
         "fx.sh",
         &format!("#!{}\nexec {} 30\n", h.sh.display(), h.sleep.display()),
     );
-    let helper = h.helper(&h.exe(), "fexecve", &[s.to_str().unwrap()]);
+    let helper = h.helper(&H::exe(), "fexecve", &[s.to_str().unwrap()]);
     let e = h.wait_governed(helper.pid());
     assert_ne!(e.flags & PT_UNTRUSTED, 0);
 }
 
-/// Registers a binfmt_misc format for `.prxsdt` files run by `interp`; removed on drop.
+/// Registers a `binfmt_misc` format for `.prxsdt` files run by `interp`; removed on drop.
 struct BinfmtFormat(PathBuf);
 
 impl BinfmtFormat {
@@ -1127,10 +1129,10 @@ fn kc9_bprm_check_sees_each_binfmt_level() {
 
     // #! script: the script first, then its interpreter.
     let s = h.script("kc9.sh", &format!("#!{}\ntrue\n", h.sh.display()));
-    let s_key = h.maps.object_key(&fs::File::open(&s).unwrap()).unwrap().unwrap();
+    let script_key = h.maps.object_key(&fs::File::open(&s).unwrap()).unwrap().unwrap();
     let pid = h.spawn(&mut Command::new(&s));
     let first = wait_event(&rx, |e| e.kind == EventKind::BprmLevel && e.tgid == pid);
-    assert_eq!(first.obj, s_key, "level 1 is the script");
+    assert_eq!(first.obj, script_key, "level 1 is the script");
     assert_eq!(first.aux, 1, "the script is untrusted");
     let second = wait_event(&rx, |e| e.kind == EventKind::BprmLevel && e.tgid == pid);
     assert_eq!(second.obj, sh_key, "level 2 is the interpreter");
@@ -1363,7 +1365,7 @@ fn fork_from_worker_thread_child_governed() {
 fn hijack_flag_visible_to_existing_threads() {
     let h = H::new();
     let file = h.path("hijack-write");
-    let mut helper = h.helper(&h.exe(), "threads", &[file.to_str().unwrap()]);
+    let mut helper = h.helper(&H::exe(), "threads", &[file.to_str().unwrap()]);
     let pid: u32 = helper.expect("READY ").parse().unwrap();
     h.assert_not_governed(pid);
     // TR-6 plumbing: a hijack flag set on the leader after the thread exists.
@@ -1461,7 +1463,7 @@ fn nonleader_exec_of_untrusted_script_governed_in(fallback: bool) {
         "nl.sh",
         &format!("#!{}\nexec {} 30\n", h.sh.display(), h.sleep.display()),
     );
-    let mut helper = h.helper(&h.exe(), "exec_worker", &[s.to_str().unwrap()]);
+    let mut helper = h.helper(&H::exe(), "exec_worker", &[s.to_str().unwrap()]);
     let pid: u32 = helper.expect("READY ").parse().unwrap();
     h.assert_not_governed(pid);
     helper.go();
@@ -1492,7 +1494,7 @@ fn nonleader_exec_of_binfmt_misc_target_governed_in(fallback: bool) {
     let baseline = h.maps.counter(taint::CNT_FB_USED).unwrap();
     let _fmt = BinfmtFormat::register(&h.sh);
     let t = h.script("nl.prxsdt", &format!("exec {} 30\n", h.sleep.display()));
-    let mut helper = h.helper(&h.exe(), "exec_worker", &[t.to_str().unwrap()]);
+    let mut helper = h.helper(&H::exe(), "exec_worker", &[t.to_str().unwrap()]);
     let pid: u32 = helper.expect("READY ").parse().unwrap();
     h.assert_not_governed(pid);
     helper.go();
@@ -1565,7 +1567,7 @@ fn flag_set_by_other_thread_during_exec_survives() {
     );
     h.trust(&s, 0);
     let group = PermGroup::new(&sh2, libc::FAN_OPEN_EXEC_PERM);
-    let mut helper = h.helper(&h.exe(), "exec_worker", &[s.to_str().unwrap()]);
+    let mut helper = h.helper(&H::exe(), "exec_worker", &[s.to_str().unwrap()]);
     let pid: u32 = helper.expect("READY ").parse().unwrap();
     h.assert_not_governed(pid);
     helper.go();
@@ -1688,17 +1690,22 @@ fn btrfs_subvol(parent: &Path, name: &str) -> PathBuf {
     let mut args = [0u8; 4096];
     args[8..8 + name.len()].copy_from_slice(name.as_bytes());
     // SAFETY: BTRFS_IOC_SUBVOL_CREATE reads a 4096-byte struct btrfs_ioctl_vol_args.
-    let rc = unsafe { libc::ioctl(dir.as_raw_fd(), 0x5000_940E as _, args.as_mut_ptr()) };
+    let rc = unsafe { libc::ioctl(dir.as_raw_fd(), BTRFS_IOC_SUBVOL_CREATE, args.as_mut_ptr()) };
     assert_eq!(rc, 0, "subvolume create: {}", std::io::Error::last_os_error());
     path
 }
+
+/// `BTRFS_IOC_SUBVOL_CREATE`: `_IOW(0x94, 14, struct btrfs_ioctl_vol_args)`.
+const BTRFS_IOC_SUBVOL_CREATE: libc::Ioctl = 0x5000_940E;
+/// `BTRFS_IOC_INO_LOOKUP`: `_IOWR(0x94, 18, struct btrfs_ioctl_ino_lookup_args)`.
+const BTRFS_IOC_INO_LOOKUP: libc::Ioctl = 0xD000_9412;
 
 /// The subvolume id of an open file (`BTRFS_IOC_INO_LOOKUP` with tree id 0).
 fn btrfs_tree_id(f: &fs::File) -> u64 {
     let mut args = [0u8; 4096];
     args[8..16].copy_from_slice(&256u64.to_ne_bytes()); // BTRFS_FIRST_FREE_OBJECTID
     // SAFETY: BTRFS_IOC_INO_LOOKUP reads and writes a 4096-byte struct btrfs_ioctl_ino_lookup_args.
-    let rc = unsafe { libc::ioctl(f.as_raw_fd(), 0xD000_9412 as _, args.as_mut_ptr()) };
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), BTRFS_IOC_INO_LOOKUP, args.as_mut_ptr()) };
     assert_eq!(rc, 0, "ino lookup: {}", std::io::Error::last_os_error());
     u64::from_ne_bytes(args[..8].try_into().unwrap())
 }
@@ -2084,7 +2091,7 @@ fn clone_into_cgroup_refused_for_governed_t1() {
     let r: i32 = helper.expect("CLONE3 ").parse().unwrap();
     assert_eq!(r, EPERM, "task_alloc refuses CLONE_INTO_CGROUP for a governed process");
     // The same call from a trusted, ungoverned helper is not refused by B0.
-    let trusted = h.helper(&h.exe(), "clone_into_cgroup", &[target]);
+    let trusted = h.helper(&H::exe(), "clone_into_cgroup", &[target]);
     let r: i32 = trusted.expect("CLONE3 ").parse().unwrap();
     assert_ne!(r, EPERM);
 }
@@ -2271,7 +2278,7 @@ fn inherited_cgroup_fd_write_refused_t1() {
         return;
     }
     let procs = h.scope.runner().join("cgroup.procs");
-    let mut helper = h.helper(&h.exe(), "cgwrite_fd", &[procs.to_str().unwrap()]);
+    let mut helper = h.helper(&H::exe(), "cgwrite_fd", &[procs.to_str().unwrap()]);
     let pid: u32 = helper.expect("READY ").parse().unwrap();
     h.assert_not_governed(pid);
     h.maps.or_flags(pid, None, PT_HIJACKED).unwrap();

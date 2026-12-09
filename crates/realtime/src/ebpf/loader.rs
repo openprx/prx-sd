@@ -135,7 +135,7 @@ impl EbpfRuntime {
     }
 
     /// Get a reference to the shared metrics.
-    pub fn metrics(&self) -> &Arc<EbpfMetrics> {
+    pub const fn metrics(&self) -> &Arc<EbpfMetrics> {
         &self.metrics
     }
 
@@ -186,26 +186,23 @@ fn run_reader(
     let mut ring_builder = libbpf_rs::RingBufferBuilder::new();
     ring_builder
         .add(&skel.maps.events, move |data: &[u8]| {
-            match events::decode_event(data) {
-                Some(event) => {
-                    metrics_cb.inc_event(event.kind);
-                    match tx_cb.try_send(event) {
-                        Ok(()) => {}
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                            // Channel full — drop the event and record it.
-                            metrics_cb.inc_dropped();
-                            tracing::trace!("eBPF event dropped (channel full)");
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                            // Receiver dropped — we should stop.
-                            return 1;
-                        }
+            if let Some(event) = events::decode_event(data) {
+                metrics_cb.inc_event(event.kind);
+                match tx_cb.try_send(event) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        // Channel full — drop the event and record it.
+                        metrics_cb.inc_dropped();
+                        tracing::trace!("eBPF event dropped (channel full)");
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        // Receiver dropped — we should stop.
+                        return 1;
                     }
                 }
-                None => {
-                    metrics_cb.inc_decode_error();
-                    tracing::trace!("failed to decode BPF event ({} bytes)", data.len());
-                }
+            } else {
+                metrics_cb.inc_decode_error();
+                tracing::trace!("failed to decode BPF event ({} bytes)", data.len());
             }
             0
         })
@@ -222,7 +219,7 @@ fn run_reader(
         stamp.stamp();
         // Poll with 100ms timeout so we can check the running flag.
         match ring.poll(std::time::Duration::from_millis(100)) {
-            Ok(_) => {}
+            Ok(()) => {}
             Err(e) => {
                 metrics.inc_poll_error();
                 // EINTR is normal on signal delivery.
@@ -235,10 +232,10 @@ fn run_reader(
 
         // Read kernel-side BPF drop counter every ~10 seconds (100 polls × 100ms).
         poll_count = poll_count.wrapping_add(1);
-        if poll_count % 100 == 0 {
-            if let Some(drops) = read_bpf_drops(&skel.maps.drop_cnt) {
-                metrics.set_bpf_drops(drops);
-            }
+        if poll_count.is_multiple_of(100)
+            && let Some(drops) = read_bpf_drops(&skel.maps.drop_cnt)
+        {
+            metrics.set_bpf_drops(drops);
         }
     }
 
@@ -255,9 +252,8 @@ fn run_reader(
 /// array map.  Returns `None` on read failure.
 fn read_bpf_drops(map: &libbpf_rs::Map) -> Option<u64> {
     let key = 0u32.to_ne_bytes();
-    let values = match map.lookup_percpu(&key, libbpf_rs::MapFlags::ANY) {
-        Ok(Some(vals)) => vals,
-        _ => return None,
+    let Ok(Some(values)) = map.lookup_percpu(&key, libbpf_rs::MapFlags::ANY) else {
+        return None;
     };
 
     let mut total: u64 = 0;
@@ -317,7 +313,8 @@ use taint_skel::{TaintSkel, TaintSkelBuilder};
 /// Root of sd's pinned BPF state (design 1.11).
 pub const PIN_ROOT: &str = "/sys/fs/bpf/prx-sd";
 /// Version of the pinned map layout; a change needs the migration of B0-L2S.
-/// 2: write generation, gov_lost, tree_cgroup, fs_retired, the 48-byte
+///
+/// 2: write generation, `gov_lost`, `tree_cgroup`, `fs_retired`, the 48-byte
 /// `taint_cfg` (fix round 2). 3: `gov_lost` keyed by object and tree, the
 /// write-generation table sized from `trusted_inode` (fix round 3).
 pub const LAYOUT_VERSION: u32 = 3;
@@ -325,9 +322,10 @@ pub const LAYOUT_VERSION: u32 = 3;
 pub const FALLBACK_CAP_MAX: u32 = 4_194_304;
 /// Capacity of `trusted_inode` (`max_entries` in `taint.bpf.c`).
 pub const TRUSTED_CAP: u32 = 2_097_152;
-/// Room in the write-generation table beyond one entry per trusted object:
-/// reservations of objects being hashed, and entries of objects whose trust
-/// ended but whose inode is still cached (audit round 2, R2-M1).
+/// Room in the write-generation table beyond one entry per trusted object.
+///
+/// It holds reservations of objects being hashed, and entries of objects whose
+/// trust ended but whose inode is still cached (audit round 2, R2-M1).
 pub const WGEN_HEADROOM: u32 = 262_144;
 /// Default capacity of the write-generation table (TR-7): every trusted
 /// object plus headroom, so the floor is reached only when the trusted set
@@ -509,10 +507,10 @@ fn mount_notrust(m: &MountRec) -> bool {
         .filter(|md| md.file_type().is_block_device());
     let disk_gid = disk_gid();
     // The mount source node itself, which may be a name other than /dev/<DEVNAME>.
-    if let Some(md) = &node_md {
-        if blockstack::writable_by_non_root(&file_facts(md), disk_gid) || has_posix_acl(Path::new(&m.source)) {
-            return true;
-        }
+    if let Some(md) = &node_md
+        && (blockstack::writable_by_non_root(&file_facts(md), disk_gid) || has_posix_acl(Path::new(&m.source)))
+    {
+        return true;
     }
     // btrfs reports an anonymous device in mountinfo; its source names the real one.
     let (major, minor) = match &node_md {
@@ -595,6 +593,10 @@ fn run_syscall_prog(prog: BorrowedFd<'_>, req: &CtlReq) -> Result<CtlReq> {
     CtlReq::from_kernel_bytes(&ctx).ok_or_else(|| anyhow::anyhow!("short control reply"))
 }
 
+/// The calibration input of an open file: the kernel runtime filesystem
+/// number, the btrfs subvolume, the `FS_*` flags and the filesystem UUID.
+pub type FsCalibration = (u32, u64, u32, Option<[u8; 16]>);
+
 /// What a flag change through the service control left behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CtlOutcome {
@@ -607,8 +609,9 @@ pub struct CtlOutcome {
 /// `pidfd_open` (re-exported for callers of [`TaintMaps::lookup_pidfd`]).
 pub use super::probe::pidfd_open;
 
-/// Shared handles on the pinned taint maps. Cheap to clone; every method
-/// is one or a few system calls and never opens a file other than
+/// Shared handles on the pinned taint maps.
+///
+/// Cheap to clone; every method is one or a few system calls and never opens a file other than
 /// `/proc/<pid>/stat` (fallback mode), the iterator descriptors and, for
 /// the filesystem table, `/proc/self/mountinfo` and sysfs.
 #[derive(Clone)]
@@ -745,6 +748,10 @@ impl TaintMaps {
     /// Sends one request to the kernel-side control (audit M2): the
     /// `SEC("syscall")` program where the kernel has `bpf_task_from_pid`,
     /// else the `iter/task` program reading `ctl_req`.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lock serialises the whole request: the ctl_req write, the iterator run and the reply read"
+    )]
     fn ctl(&self, req: CtlReq) -> Result<CtlReq> {
         let mut tid_filter = self.inner.ctl.lock();
         if let Some(prog) = &self.inner.ctl_syscall_prog {
@@ -1051,10 +1058,7 @@ impl TaintMaps {
     /// filesystem has no key. An indexer that inserts into the kernel map
     /// takes a [`Self::write_snapshot`] instead and passes it on.
     pub fn write_gen_for_file(&self, file: &std::fs::File) -> Result<Option<u64>> {
-        match self.object_key(file)? {
-            Some(key) => self.write_gen(&key).map(Some),
-            None => Ok(None),
-        }
+        self.object_key(file)?.map(|key| self.write_gen(&key)).transpose()
     }
 
     /// Whether anyone has the file open for writing now (`i_writecount > 0`,
@@ -1067,7 +1071,7 @@ impl TaintMaps {
     /// open file: the kernel runtime filesystem number, the btrfs subvolume,
     /// the `FS_*` flags and the filesystem UUID (`None` when it has none).
     /// `None` when the superblock is not in `fs_index`.
-    pub fn fs_calibration(&self, file: &std::fs::File) -> Result<Option<(u32, u64, u32, Option<[u8; 16]>)>> {
+    pub fn fs_calibration(&self, file: &std::fs::File) -> Result<Option<FsCalibration>> {
         let rec = self.calib_of(file)?;
         Ok(rec.key.map(|k| (k.fs, k.subvol, rec.fs_flags, rec.uuid)))
     }
@@ -1192,10 +1196,9 @@ impl TaintMaps {
                 .fs_index
                 .lookup(&k, MapFlags::ANY)
                 .context("fs_index lookup")?
+                && let Some(e) = FsEntry::from_kernel_bytes(&v)
             {
-                if let Some(e) = FsEntry::from_kernel_bytes(&v) {
-                    current.insert(kdev, e);
-                }
+                current.insert(kdev, e);
             }
         }
         let mounted: HashSet<u32> = mounts.iter().map(|m| m.kdev).collect();
@@ -1254,6 +1257,7 @@ impl TaintMaps {
             current.insert(*kdev, *entry);
         }
         table.by_kdev = current;
+        drop(table);
         Ok(added.len())
     }
 
@@ -1342,6 +1346,7 @@ impl TaintMaps {
             .update(&kdev.to_ne_bytes(), &entry.to_kernel_bytes(), MapFlags::ANY)
             .context("fs_index update")?;
         table.by_kdev.insert(kdev, entry);
+        drop(table);
         Ok(())
     }
 
@@ -1495,6 +1500,10 @@ fn get_version(file: &std::fs::File) -> Result<u32> {
 
 /// Which optional kernel functions the running kernel has.
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one independent availability flag per probed kernel function"
+)]
 struct KernelFuncs {
     release_task: bool,
     path_truncate: bool,
@@ -1524,6 +1533,10 @@ impl KernelFuncs {
 
 /// Everything one load of the taint object depends on.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent load options, each read by its own map or program setting"
+)]
 struct LoadPlan {
     maps_dir: PathBuf,
     task_storage: bool,
@@ -1555,7 +1568,7 @@ fn pinned_capacity(path: &Path) -> Option<u32> {
     MapHandle::from_pinned_path(path)
         .ok()
         .and_then(|m| libbpf_rs::MapCore::info(&m).ok())
-        .map(|i| i.max_entries)
+        .map(|i| i.info.max_entries)
 }
 
 /// Opens and loads the taint object per `plan`; `with_syscall` selects the
@@ -1960,7 +1973,7 @@ impl TaintRuntime {
     }
 
     /// The shared map handles.
-    pub fn maps(&self) -> &TaintMaps {
+    pub const fn maps(&self) -> &TaintMaps {
         &self.maps
     }
 
@@ -1997,11 +2010,13 @@ impl TaintRuntime {
 
 // ── The service (design 1.10) ───────────────────────────────────────────────
 
-/// The service side of B0-L2: consumes the critical ring, places trees in
-/// their cgroups (pending interpreter trees 1 s after they start), sweeps the
-/// tree members every second, removes ended trees, keeps the filesystem
-/// table current and purges retired filesystem numbers, and recovers lost
-/// `gov_written` records (records them, then resumes the stopped writers).
+/// The service side of B0-L2.
+///
+/// It consumes the critical ring, places trees in their cgroups (pending
+/// interpreter trees 1 s after they start), sweeps the tree members every
+/// second, removes ended trees, keeps the filesystem table current and purges
+/// retired filesystem numbers, and recovers lost `gov_written` records
+/// (records them, then resumes the stopped writers).
 pub struct TaintService {
     running: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -2143,9 +2158,9 @@ fn run_taint_service(
     stamp: &SourceStamp,
 ) -> Result<()> {
     use super::state::{TreeAction, TreeTable};
-    let observer = hooks.observer;
     use std::cell::RefCell;
     use std::rc::Rc;
+    let observer = hooks.observer;
 
     let ring_map = maps.crit_ring()?;
     let queue: Rc<RefCell<Vec<TaintEvent>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2169,10 +2184,10 @@ fn run_taint_service(
 
     while running.load(Ordering::Acquire) {
         stamp.stamp();
-        if let Err(e) = ring.poll(std::time::Duration::from_millis(50)) {
-            if e.kind() != libbpf_rs::ErrorKind::Interrupted {
-                tracing::warn!("crit_ring poll: {e}");
-            }
+        if let Err(e) = ring.poll(std::time::Duration::from_millis(50))
+            && e.kind() != libbpf_rs::ErrorKind::Interrupted
+        {
+            tracing::warn!("crit_ring poll: {e}");
         }
         let now = Instant::now();
         let boot_now = boottime_ns();
@@ -2218,19 +2233,16 @@ fn run_taint_service(
             if recs.is_none() {
                 recs = maps.members().ok();
             }
-            if let Some(r) = &recs {
-                if let Err(e) = recover_gov_lost(maps, r, observer) {
-                    tracing::warn!("lost gov_written recovery failed: {e:#}");
-                }
+            if let Some(r) = &recs
+                && let Err(e) = recover_gov_lost(maps, r, observer)
+            {
+                tracing::warn!("lost gov_written recovery failed: {e:#}");
             }
         }
         if actions.is_empty() {
             continue;
         }
-        let recs = match recs {
-            Some(r) => r,
-            None => maps.members().unwrap_or_default(),
-        };
+        let recs = recs.unwrap_or_else(|| maps.members().unwrap_or_default());
         for action in actions {
             match action {
                 TreeAction::Place {
@@ -2261,10 +2273,10 @@ fn run_taint_service(
                     }
                 }
                 TreeAction::Remove { tree_id, cgroup } => {
-                    if let Some(path) = cgroup {
-                        if let Err(e) = placer.remove(&path) {
-                            tracing::debug!(tree_id, error = %e, "tree cgroup not removed");
-                        }
+                    if let Some(path) = cgroup
+                        && let Err(e) = placer.remove(&path)
+                    {
+                        tracing::debug!(tree_id, error = %e, "tree cgroup not removed");
                     }
                     cgroup_ids.remove(&tree_id);
                     if let Err(e) = maps.delete_tree_state(tree_id) {

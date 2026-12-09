@@ -590,7 +590,7 @@ pub async fn run(
 
     // 2b. Optionally start eBPF runtime.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    let _ebpf_handle = if ebpf_enabled {
+    let ebpf_handle = if ebpf_enabled {
         match start_ebpf_sidecar(ebpf_policy.as_deref(), &trust).await {
             Ok(handle) => {
                 println!("{} eBPF runtime attached", ">>>".green().bold());
@@ -631,7 +631,7 @@ pub async fn run(
     // loop below and ends the daemon when the watcher dies (4g-F1); the eBPF
     // sidecar is watched as well, fatal only without --ebpf-fail-open.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    let sidecar = _ebpf_handle
+    let sidecar = ebpf_handle
         .as_ref()
         .map(|handle| ("ebpf", handle.pipeline.liveness(), !ebpf_fail_open));
     #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
@@ -880,7 +880,7 @@ pub async fn run(
     drop(watcher);
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    if let Some(mut handle) = _ebpf_handle {
+    if let Some(mut handle) = ebpf_handle {
         handle.pipeline.stop();
         println!("{} eBPF pipeline detached", ">>>".green().bold());
     }

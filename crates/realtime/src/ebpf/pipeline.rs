@@ -159,7 +159,7 @@ impl EbpfPipeline {
     }
 
     /// Get a reference to the shared metrics.
-    pub fn metrics(&self) -> &Arc<EbpfMetrics> {
+    pub const fn metrics(&self) -> &Arc<EbpfMetrics> {
         &self.metrics
     }
 
@@ -170,7 +170,7 @@ impl EbpfPipeline {
     }
 
     /// Get a reference to the process cache.
-    pub fn cache(&self) -> &ProcessCache {
+    pub const fn cache(&self) -> &ProcessCache {
         &self.cache
     }
 
@@ -208,10 +208,10 @@ impl AlertCooldown {
         let mut entries = self.entries.lock();
         let key = (rule, pid);
 
-        if let Some(last) = entries.get(&key) {
-            if now.duration_since(*last) < self.window {
-                return false;
-            }
+        if let Some(last) = entries.get(&key)
+            && now.duration_since(*last) < self.window
+        {
+            return false;
         }
 
         entries.insert(key, now);
@@ -262,11 +262,9 @@ async fn pipeline_loop(
         }
 
         // 3. Run policy evaluation.
-        let policy_matches = if let Some(ref engine) = policy_engine {
-            engine.evaluate(&event)
-        } else {
-            Vec::new()
-        };
+        let policy_matches = policy_engine
+            .as_ref()
+            .map_or_else(Vec::new, |engine| engine.evaluate(&event));
 
         // 4. Dispatch actions for policy matches.
         if let Some(ref sender) = action_sender {
@@ -296,7 +294,7 @@ async fn pipeline_loop(
 
         // Periodic cooldown eviction (every 200 events).
         cooldown_evict_counter = cooldown_evict_counter.wrapping_add(1);
-        if cooldown_evict_counter % 200 == 0 {
+        if cooldown_evict_counter.is_multiple_of(200) {
             cooldown.evict();
         }
     }
@@ -330,7 +328,7 @@ async fn eviction_loop(cache: ProcessCache, metrics: Arc<EbpfMetrics>) {
 // ── Tests ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::super::correlate::AlertSeverity;
     use super::*;
@@ -347,6 +345,10 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU32, Ordering};
 
+        #[expect(
+            clippy::struct_field_names,
+            reason = "each field counts the calls of one executor method"
+        )]
         pub struct MockExecutor {
             pub scan_count: AtomicU32,
             pub mem_scan_count: AtomicU32,
@@ -460,9 +462,9 @@ mod tests {
 
     // ── Synthetic E2E tests ─────────────────────────────────────────────
 
-    /// Test 1: Exec from /tmp triggers exec_suspicious_dir policy rule,
-    /// which dispatches Alert + TriggerFileScan.  MockExecutor must receive
-    /// exactly 1 scan_file call.
+    /// Test 1: Exec from /tmp triggers `exec_suspicious_dir` policy rule,
+    /// which dispatches Alert + `TriggerFileScan`.  `MockExecutor` must receive
+    /// exactly 1 `scan_file` call.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     #[tokio::test]
     async fn synthetic_exec_from_tmp_triggers_scan() {
@@ -539,9 +541,9 @@ mod tests {
         assert_eq!(executor.mem_scan_count.load(Ordering::Relaxed), 0);
     }
 
-    /// Test 2: Connect to port 4444 triggers common_c2_ports policy rule,
-    /// which dispatches Alert + TriggerMemoryScan.  MockExecutor must receive
-    /// exactly 1 scan_memory call.
+    /// Test 2: Connect to port 4444 triggers `common_c2_ports` policy rule,
+    /// which dispatches Alert + `TriggerMemoryScan`.  `MockExecutor` must receive
+    /// exactly 1 `scan_memory` call.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     #[tokio::test]
     async fn synthetic_connect_to_c2_port_triggers_memscan() {
@@ -615,10 +617,10 @@ mod tests {
     /// Test 3.
     ///
     /// Exec /tmp/evil followed by Connect — Correlator produces
-    /// ExecThenConnect alert.  AlertCooldown lets the first through and
+    /// `ExecThenConnect` alert.  `AlertCooldown` lets the first through and
     /// blocks the second identical alert.
     ///
-    /// This test drives Correlator + AlertCooldown directly (no async
+    /// This test drives Correlator + `AlertCooldown` directly (no async
     /// pipeline needed) to avoid wall-clock sensitivity.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     #[test]
@@ -650,7 +652,7 @@ mod tests {
     }
 
     /// Test 4: Three Exec events for the same /tmp path are deduplicated
-    /// by ActionSender — MockExecutor must receive only 1 scan_file call.
+    /// by `ActionSender` — `MockExecutor` must receive only 1 `scan_file` call.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     #[tokio::test]
     async fn policy_match_dedup_only_one_scan() {
@@ -729,7 +731,7 @@ mod tests {
         );
     }
 
-    /// Test 5: ProcessCache correctly tracks comm and exec_path for a
+    /// Test 5: `ProcessCache` correctly tracks comm and `exec_path` for a
     /// process after an Exec event.
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     #[test]

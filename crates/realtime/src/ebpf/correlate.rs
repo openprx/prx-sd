@@ -139,7 +139,7 @@ pub struct Correlator {
 
 impl Correlator {
     /// Create a new correlator backed by the given process cache.
-    pub fn new(cache: ProcessCache) -> Self {
+    pub const fn new(cache: ProcessCache) -> Self {
         Self { cache }
     }
 
@@ -218,12 +218,14 @@ impl Correlator {
 
     /// Rule: file drop → exec from suspicious location.
     ///
-    /// If a file was recently written (seen as FileOpen with write flags)
+    /// If a file was recently written (seen as `FileOpen` with write flags)
     /// and now being exec'd from /tmp, /dev/shm, etc.
     fn check_drop_and_exec(&self, event: &RuntimeEvent, alerts: &mut Vec<CorrelationAlert>) {
-        let exec_path = match &event.detail {
-            EventDetail::Exec { filename, .. } => filename,
-            _ => return,
+        let EventDetail::Exec {
+            filename: exec_path, ..
+        } = &event.detail
+        else {
+            return;
         };
 
         // Only check if exec is from a suspicious directory.
@@ -315,9 +317,8 @@ impl Correlator {
 
     /// Rule: multiple sensitive file accesses from one process.
     fn check_sensitive_access(&self, event: &RuntimeEvent, alerts: &mut Vec<CorrelationAlert>) {
-        let current_path = match &event.detail {
-            EventDetail::FileOpen { path, .. } => path,
-            _ => return,
+        let EventDetail::FileOpen { path: current_path, .. } = &event.detail else {
+            return;
         };
 
         // Check if the current access is to a sensitive path.
@@ -338,10 +339,11 @@ impl Correlator {
         let now = Instant::now();
         let mut sensitive_paths: Vec<&str> = Vec::new();
         for fa in &state.recent_files {
-            if now.duration_since(fa.wall) <= SENSITIVE_ACCESS_WINDOW && is_sensitive_path(&fa.path) {
-                if !sensitive_paths.iter().any(|&p| p == fa.path) {
-                    sensitive_paths.push(&fa.path);
-                }
+            if now.duration_since(fa.wall) <= SENSITIVE_ACCESS_WINDOW
+                && is_sensitive_path(&fa.path)
+                && !sensitive_paths.iter().any(|&p| p == fa.path)
+            {
+                sensitive_paths.push(&fa.path);
             }
         }
 
@@ -366,8 +368,8 @@ impl Correlator {
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 /// Check if open flags indicate a write operation.
-/// O_WRONLY = 1, O_RDWR = 2, O_CREAT = 0x40, O_TRUNC = 0x200
-fn is_write_flags(flags: i32) -> bool {
+/// `O_WRONLY` = 1, `O_RDWR` = 2, `O_CREAT` = 0x40, `O_TRUNC` = 0x200
+const fn is_write_flags(flags: i32) -> bool {
     let access_mode = flags & 0x3; // O_ACCMODE
     let has_creat = flags & 0x40 != 0;
     let has_trunc = flags & 0x200 != 0;

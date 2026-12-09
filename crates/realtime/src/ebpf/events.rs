@@ -14,7 +14,7 @@ pub enum RuntimeEventKind {
 
 impl RuntimeEventKind {
     /// Convert from the BPF `prxsd_event_kind` integer tag.
-    pub fn from_bpf(kind: u32) -> Option<Self> {
+    pub const fn from_bpf(kind: u32) -> Option<Self> {
         match kind {
             1 => Some(Self::Exec),
             2 => Some(Self::FileOpen),
@@ -108,6 +108,7 @@ impl fmt::Display for RuntimeEvent {
 /// Decode a raw byte slice from the BPF ring buffer into a `RuntimeEvent`.
 ///
 /// Returns `None` if the data is too short or has an unknown event kind.
+#[expect(clippy::similar_names, reason = "pid and ppid are the kernel's own field names")]
 pub fn decode_event(data: &[u8]) -> Option<RuntimeEvent> {
     // The minimum size is the common header (prxsd_event).
     // Header layout (from prxsd.h):
@@ -175,15 +176,15 @@ pub fn decode_event(data: &[u8]) -> Option<RuntimeEvent> {
             let addr = if af == 2 {
                 // IPv4
                 let mut octets = [0u8; 4];
-                if data.len() >= HDR_SIZE + 6 + 4 {
-                    octets.copy_from_slice(&data[HDR_SIZE + 6..HDR_SIZE + 10]);
+                if let Some(src) = data.get(HDR_SIZE + 6..HDR_SIZE + 10) {
+                    octets.copy_from_slice(src);
                 }
                 IpAddr::V4(Ipv4Addr::from(octets))
             } else {
                 // IPv6
                 let mut octets = [0u8; 16];
-                if data.len() >= HDR_SIZE + 10 + 16 {
-                    octets.copy_from_slice(&data[HDR_SIZE + 10..HDR_SIZE + 26]);
+                if let Some(src) = data.get(HDR_SIZE + 10..HDR_SIZE + 26) {
+                    octets.copy_from_slice(src);
                 }
                 IpAddr::V6(Ipv6Addr::from(octets))
             };
@@ -218,23 +219,24 @@ pub fn decode_event(data: &[u8]) -> Option<RuntimeEvent> {
 /// Read a fixed-size array from a byte slice at the given offset.
 fn read_array<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
     let mut arr = [0u8; N];
-    let end = (offset + N).min(data.len());
-    if offset < end {
-        let len = end - offset;
-        arr[..len].copy_from_slice(&data[offset..end]);
+    let end = offset.saturating_add(N).min(data.len());
+    if let Some(src) = data.get(offset..end) {
+        for (dst, b) in arr.iter_mut().zip(src) {
+            *dst = *b;
+        }
     }
     arr
 }
 
 /// Read a C string (null-terminated) from a byte slice.
 fn read_cstr(data: &[u8], offset: usize, max_len: usize) -> String {
-    let end = (offset + max_len).min(data.len());
-    if offset >= end {
+    let end = offset.saturating_add(max_len).min(data.len());
+    let Some(slice) = data.get(offset..end) else {
         return String::new();
-    }
-    let slice = &data[offset..end];
-    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    String::from_utf8_lossy(&slice[..nul]).into_owned()
+    };
+    // `split` always yields at least one piece: the bytes before the first NUL.
+    let text = slice.split(|&b| b == 0).next().unwrap_or(slice);
+    String::from_utf8_lossy(text).into_owned()
 }
 
 #[cfg(test)]
@@ -345,8 +347,8 @@ mod tests {
         buf.extend_from_slice(&filename);
         // argv: 128 bytes
         let mut argv = [0u8; 128];
-        let args = b"--flag";
-        argv[..args.len()].copy_from_slice(args);
+        let flag = b"--flag";
+        argv[..flag.len()].copy_from_slice(flag);
         buf.extend_from_slice(&argv);
 
         let event = decode_event(&buf).unwrap();
@@ -497,8 +499,8 @@ mod tests {
         let event = decode_event(&buf).unwrap();
         match &event.detail {
             EventDetail::Exec { filename, argv } => {
-                assert!(filename.is_empty());
-                assert!(argv.is_empty());
+                assert_eq!(filename, "");
+                assert_eq!(argv, "");
             }
             _ => panic!("expected Exec detail"),
         }

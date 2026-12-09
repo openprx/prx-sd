@@ -97,7 +97,7 @@ pub trait ActionExecutor: Send + Sync {
 
 // ── Dedup cache ────────────────────────────────────────────────────────
 
-/// Key for deduplication: (action_type, target).
+/// Key for deduplication: (`action_type`, target).
 #[derive(Hash, PartialEq, Eq, Clone, Debug)]
 struct DedupKey {
     action: PolicyAction,
@@ -125,10 +125,10 @@ impl DedupCache {
         let now = Instant::now();
         let mut entries = self.entries.lock();
 
-        if let Some(last) = entries.get(key) {
-            if now.duration_since(*last) < self.window {
-                return false;
-            }
+        if let Some(last) = entries.get(key)
+            && now.duration_since(*last) < self.window
+        {
+            return false;
         }
 
         entries.insert(key.clone(), now);
@@ -156,6 +156,7 @@ impl DedupCache {
 // ── Dispatcher config ──────────────────────────────────────────────────
 
 /// Configuration for the action dispatcher.
+#[derive(Debug, Clone, Copy)]
 pub struct DispatcherConfig {
     /// Size of the bounded action queue.
     pub queue_size: usize,
@@ -211,7 +212,7 @@ pub fn requests_from_match(m: &PolicyMatch) -> Vec<ActionRequest> {
 }
 
 /// Convert `AlertSeverity` → `PolicySeverity` for the request.
-fn severity_from_alert(s: super::correlate::AlertSeverity) -> PolicySeverity {
+const fn severity_from_alert(s: super::correlate::AlertSeverity) -> PolicySeverity {
     match s {
         super::correlate::AlertSeverity::Low => PolicySeverity::Low,
         super::correlate::AlertSeverity::Medium => PolicySeverity::Medium,
@@ -224,7 +225,7 @@ fn severity_from_alert(s: super::correlate::AlertSeverity) -> PolicySeverity {
 
 /// Clone-able handle for sending action requests into the bounded queue.
 ///
-/// The sender performs dedup checks and backpressure (try_send) before
+/// The sender performs dedup checks and backpressure (`try_send`) before
 /// enqueuing. If the queue is full, the request is dropped and a metric
 /// is incremented.
 #[derive(Clone)]
@@ -443,6 +444,10 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A mock executor that records calls.
+    #[expect(
+        clippy::struct_field_names,
+        reason = "each field counts the calls of one executor method"
+    )]
     struct MockExecutor {
         scan_count: AtomicU32,
         mem_scan_count: AtomicU32,

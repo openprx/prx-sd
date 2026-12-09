@@ -62,7 +62,7 @@ pub enum PolicyRuleKind {
     Connect,
 }
 
-/// Severity level for serde (mirrors AlertSeverity).
+/// Severity level for serde (mirrors `AlertSeverity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicySeverity {
@@ -112,11 +112,11 @@ pub struct PolicyRule {
     pub enabled: bool,
 }
 
-fn default_severity() -> PolicySeverity {
+const fn default_severity() -> PolicySeverity {
     PolicySeverity::Medium
 }
 
-fn default_enabled() -> bool {
+const fn default_enabled() -> bool {
     true
 }
 
@@ -178,7 +178,7 @@ pub struct PolicyEngine {
 
 impl PolicyEngine {
     /// Create an engine with no rules.
-    pub fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self { rules: Vec::new() }
     }
 
@@ -212,7 +212,7 @@ impl PolicyEngine {
     }
 
     /// Return the number of loaded rules.
-    pub fn rule_count(&self) -> usize {
+    pub const fn rule_count(&self) -> usize {
         self.rules.len()
     }
 
@@ -244,12 +244,12 @@ impl Default for PolicyEngine {
 
 fn evaluate_rule(rule: &PolicyRule, event: &RuntimeEvent) -> Option<PolicyMatch> {
     // Check event kind matches rule kind.
-    let kind_matches = match (rule.kind, event.kind) {
-        (PolicyRuleKind::Exec, RuntimeEventKind::Exec) => true,
-        (PolicyRuleKind::FileOpen, RuntimeEventKind::FileOpen) => true,
-        (PolicyRuleKind::Connect, RuntimeEventKind::Connect) => true,
-        _ => false,
-    };
+    let kind_matches = matches!(
+        (rule.kind, event.kind),
+        (PolicyRuleKind::Exec, RuntimeEventKind::Exec)
+            | (PolicyRuleKind::FileOpen, RuntimeEventKind::FileOpen)
+            | (PolicyRuleKind::Connect, RuntimeEventKind::Connect)
+    );
     if !kind_matches {
         return None;
     }
@@ -269,10 +269,7 @@ fn evaluate_rule(rule: &PolicyRule, event: &RuntimeEvent) -> Option<PolicyMatch>
 
     // Check path prefix match.
     if !rule.match_path_prefix.is_empty() {
-        let path = match event_path {
-            Some(p) => p,
-            None => return None,
-        };
+        let path = event_path?;
         let prefix_match = rule
             .match_path_prefix
             .iter()
@@ -284,10 +281,7 @@ fn evaluate_rule(rule: &PolicyRule, event: &RuntimeEvent) -> Option<PolicyMatch>
 
     // Check path suffix match.
     if !rule.match_path_suffix.is_empty() {
-        let path = match event_path {
-            Some(p) => p,
-            None => return None,
-        };
+        let path = event_path?;
         let suffix_match = rule
             .match_path_suffix
             .iter()
@@ -299,10 +293,7 @@ fn evaluate_rule(rule: &PolicyRule, event: &RuntimeEvent) -> Option<PolicyMatch>
 
     // Check port range match.
     if let Some([low, high]) = rule.match_port_range {
-        let port = match event_port {
-            Some(p) => p,
-            None => return None,
-        };
+        let port = event_port?;
         if port < low || port > high {
             return None;
         }

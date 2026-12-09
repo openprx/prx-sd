@@ -121,6 +121,27 @@ pub struct MetricsSnapshot {
     pub actions_dropped: u64,
 }
 
+impl std::fmt::Display for MetricsSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "eBPF Runtime Metrics:")?;
+        writeln!(f, "  events total:    {}", self.events_total)?;
+        writeln!(f, "    exec:          {}", self.events_exec)?;
+        writeln!(f, "    file_open:     {}", self.events_file_open)?;
+        writeln!(f, "    connect:       {}", self.events_connect)?;
+        writeln!(f, "    exit:          {}", self.events_exit)?;
+        writeln!(f, "  dropped:         {}", self.events_dropped)?;
+        writeln!(f, "  decode errors:   {}", self.events_decode_errors)?;
+        writeln!(f, "  poll errors:     {}", self.ringbuf_poll_errors)?;
+        writeln!(f, "  bpf ringbuf drops: {}", self.bpf_ringbuf_drops)?;
+        writeln!(f, "  alerts fired:    {}", self.correlation_alerts)?;
+        writeln!(f, "  policy matches:  {}", self.policy_matches)?;
+        writeln!(f, "  actions sent:    {}", self.actions_dispatched)?;
+        writeln!(f, "  actions dropped: {}", self.actions_dropped)?;
+        writeln!(f, "  process cache:   {}", self.process_cache_size)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -182,27 +203,6 @@ mod tests {
         let display = format!("{s}");
         assert!(display.contains("events total:"));
         assert!(display.contains("bpf ringbuf drops:"));
-        assert!(display.contains("5"));
-    }
-}
-
-impl std::fmt::Display for MetricsSnapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "eBPF Runtime Metrics:")?;
-        writeln!(f, "  events total:    {}", self.events_total)?;
-        writeln!(f, "    exec:          {}", self.events_exec)?;
-        writeln!(f, "    file_open:     {}", self.events_file_open)?;
-        writeln!(f, "    connect:       {}", self.events_connect)?;
-        writeln!(f, "    exit:          {}", self.events_exit)?;
-        writeln!(f, "  dropped:         {}", self.events_dropped)?;
-        writeln!(f, "  decode errors:   {}", self.events_decode_errors)?;
-        writeln!(f, "  poll errors:     {}", self.ringbuf_poll_errors)?;
-        writeln!(f, "  bpf ringbuf drops: {}", self.bpf_ringbuf_drops)?;
-        writeln!(f, "  alerts fired:    {}", self.correlation_alerts)?;
-        writeln!(f, "  policy matches:  {}", self.policy_matches)?;
-        writeln!(f, "  actions sent:    {}", self.actions_dispatched)?;
-        writeln!(f, "  actions dropped: {}", self.actions_dropped)?;
-        writeln!(f, "  process cache:   {}", self.process_cache_size)?;
-        Ok(())
+        assert!(display.contains('5'));
     }
 }
