@@ -1093,6 +1093,16 @@ impl CalibRec {
     /// Size of `struct calib_rec`.
     pub const KERNEL_SIZE: usize = 88;
 
+    /// Whether an `fstat` of the descriptor number, read after the
+    /// calibration, still shows the file the kernel calibrated: same inode
+    /// number, ctime and size. A descriptor closed and reused in between for
+    /// a file on another filesystem with the same inode number (a root inode,
+    /// btrfs 256) must not map that filesystem's `st_dev` to this record's
+    /// filesystem number.
+    pub fn matches_fstat(&self, ino: u64, ctime_ns: i64, size: u64) -> bool {
+        self.key.is_some_and(|k| k.ino == ino) && self.ctime_ns == ctime_ns && self.size == size
+    }
+
     /// Decodes one record.
     pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
         let mut r = Rd::new(b);
@@ -1223,6 +1233,11 @@ pub enum OffReason {
     NoFanotifyPerm,
     /// Lockdown `confidentiality`.
     LockdownConfidentiality,
+    /// `generic_shutdown_super` cannot be traced: a torn-down superblock's
+    /// `fs_index` entry would stay live until the next refresh, so a new
+    /// superblock on the same device number could match the old one's trust
+    /// in either tier (design 1.2, G4). Fails closed: no tier, no trust.
+    NoSuperblockTeardown,
 }
 
 /// Raw results of the kernel feature probes of design 1.8 that this batch
@@ -1244,6 +1259,9 @@ pub struct ProbeReport {
     pub security_path: bool,
     /// A test `fentry` program loads and attaches.
     pub trampolines: bool,
+    /// A test `fentry/generic_shutdown_super` program loads and attaches, so
+    /// filesystem numbers retire at superblock teardown (design 1.2, G4).
+    pub sb_shutdown: bool,
     /// Task storage used from a tracing program and looked up by pidfd.
     pub task_storage: bool,
     /// The kernel has the 6.2 task-storage semantics (`bpf_task_storage_get_recur`):
@@ -1304,6 +1322,8 @@ pub const fn decide_tier(r: &ProbeReport, disable_fmod_ret: bool) -> TierDecisio
         Some(OffReason::LockdownConfidentiality)
     } else if !r.trampolines {
         Some(OffReason::NoTrampolines)
+    } else if !r.sb_shutdown {
+        Some(OffReason::NoSuperblockTeardown)
     } else if !r.fanotify_perm {
         Some(OffReason::NoFanotifyPerm)
     } else {
@@ -1849,10 +1869,51 @@ mod tests {
     }
 
     #[test]
+    fn no_superblock_teardown_hook_is_no_tier() {
+        // Without fentry/generic_shutdown_super a stale fs_index entry could
+        // match old trust in either tier: neither tier is reported, B0 is off
+        // with the reason, whatever refusal the kernel would offer.
+        let full = ProbeReport {
+            btf: true,
+            trampolines: true,
+            sb_shutdown: true,
+            fanotify_perm: true,
+            lsm_active: true,
+            lsm_prog: true,
+            fmod_ret: true,
+            security_path: true,
+            task_storage: true,
+            task_storage_recur: true,
+            bpffs: true,
+            link_pinning: true,
+            ..Default::default()
+        };
+        assert_eq!(decide_tier(&full, false).tier, Tier::Tier1);
+        let no_hook = ProbeReport {
+            sb_shutdown: false,
+            ..full
+        };
+        for disable_fmod_ret in [false, true] {
+            let d = decide_tier(&no_hook, disable_fmod_ret);
+            assert_eq!(d.tier, Tier::Off);
+            assert_eq!(d.refusal, None);
+            assert_eq!(d.off_reason, Some(OffReason::NoSuperblockTeardown));
+            assert!(!d.path_rows, "no tier 1 path rows without tier 1");
+        }
+        // A kernel without trampolines reports that first: the hook probe is an fentry program too.
+        let no_tramp = ProbeReport {
+            trampolines: false,
+            ..no_hook
+        };
+        assert_eq!(decide_tier(&no_tramp, false).off_reason, Some(OffReason::NoTrampolines));
+    }
+
+    #[test]
     fn tier_reported_with_and_without_lsm_bpf() {
         let base = ProbeReport {
             btf: true,
             trampolines: true,
+            sb_shutdown: true,
             fanotify_perm: true,
             task_storage: true,
             task_storage_recur: true,
@@ -1990,6 +2051,41 @@ mod tests {
         assert_eq!(next, 3);
         assert_eq!(dev_major_minor(0x0803), (8, 3));
         assert_eq!(dev_major_minor((259u64 << 8) | 1), (259, 1));
+    }
+
+    #[test]
+    fn calibration_matches_only_the_same_file() {
+        let rec = CalibRec {
+            fd: 7,
+            dev: kernel_dev(8, 1),
+            magic: 0xEF53,
+            mode: 0o100_755,
+            ctime_ns: 1_700_000_000_123_456_789,
+            size: 4096,
+            key: Some(ObjKey {
+                fs: 3,
+                subvol: 0,
+                ino: 256,
+                generation: 9,
+            }),
+            trusted: false,
+            writers: 0,
+            fs_flags: 0,
+            uuid: None,
+        };
+        assert!(rec.matches_fstat(256, 1_700_000_000_123_456_789, 4096));
+        // The descriptor number was reused for another file with the same inode number.
+        assert!(
+            !rec.matches_fstat(256, 1_700_000_000_123_456_790, 4096),
+            "ctime differs"
+        );
+        assert!(!rec.matches_fstat(256, 1_700_000_000_123_456_789, 4097), "size differs");
+        assert!(
+            !rec.matches_fstat(257, 1_700_000_000_123_456_789, 4096),
+            "inode differs"
+        );
+        let keyless = CalibRec { key: None, ..rec };
+        assert!(!keyless.matches_fstat(256, 1_700_000_000_123_456_789, 4096));
     }
 
     #[test]

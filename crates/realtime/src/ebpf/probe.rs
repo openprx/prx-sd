@@ -44,13 +44,14 @@ const FAN_CLOEXEC: u32 = 0x0000_0001;
 const FAN_REPORT_PIDFD: u32 = 0x0000_0080;
 
 /// Every program of the probe object, by name.
-const PROGRAMS: [&str; 16] = [
+const PROGRAMS: [&str; 17] = [
     "probe_lsm_file_open",
     "probe_lsm_task_alloc",
     "probe_fmod_task_alloc",
     "probe_lsm_file_permission",
     "probe_fmod_file_permission",
     "probe_fentry",
+    "probe_sb_shutdown",
     "probe_task_storage",
     "probe_read_kernel",
     "kc1_file_open",
@@ -72,6 +73,7 @@ fn select(open: &mut OpenProbeSkel<'_>, only: &str) {
         ("probe_lsm_file_permission", &mut p.probe_lsm_file_permission),
         ("probe_fmod_file_permission", &mut p.probe_fmod_file_permission),
         ("probe_fentry", &mut p.probe_fentry),
+        ("probe_sb_shutdown", &mut p.probe_sb_shutdown),
         ("probe_task_storage", &mut p.probe_task_storage),
         ("probe_read_kernel", &mut p.probe_read_kernel),
         ("kc1_file_open", &mut p.kc1_file_open),
@@ -117,6 +119,7 @@ fn program<'a, 'obj>(skel: &'a ProbeSkel<'obj>, only: &str) -> &'a libbpf_rs::Pr
         "probe_lsm_file_permission" => &skel.progs.probe_lsm_file_permission,
         "probe_fmod_file_permission" => &skel.progs.probe_fmod_file_permission,
         "probe_fentry" => &skel.progs.probe_fentry,
+        "probe_sb_shutdown" => &skel.progs.probe_sb_shutdown,
         "probe_task_storage" => &skel.progs.probe_task_storage,
         "probe_read_kernel" => &skel.progs.probe_read_kernel,
         "kc1_file_open" => &skel.progs.kc1_file_open,
@@ -229,20 +232,26 @@ fn memfd() -> Option<OwnedFd> {
 }
 
 /// Loads and attaches `only`, targets this thread, and checks that `op`
-/// fails with `EPERM`: a program that attaches but does not refuse does not
-/// count (audit S5).
+/// fails with `EPERM` and that the program itself refused it (its hit
+/// counter moved): a program that attaches but does not refuse does not
+/// count, nor does another LSM that denies the operation (audit S5).
 fn refusal_ok(only: &str, op: SelfTestOp) -> bool {
     let fd = if matches!(op, SelfTestOp::Write) { memfd() } else { None };
     let r = with_program(only, |skel| {
+        // SAFETY: `hits` is a plain u64 in the mapped .bss, valid for the skeleton's life;
+        // volatile so the store happens before the operation that triggers the program.
+        unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!(skel.maps.bss_data.hits), 0) };
         set_target(skel, current_tid());
         let errno = run_self_test_op(op, fd.as_ref());
         set_target(skel, 0);
-        Ok(errno)
+        // SAFETY: as above; the kernel writes it concurrently, so read it volatile.
+        let hits = unsafe { std::ptr::read_volatile(std::ptr::addr_of!(skel.maps.bss_data.hits)) };
+        Ok((errno, hits))
     });
     match r {
-        Ok(errno) if errno == libc::EPERM => true,
-        Ok(errno) => {
-            tracing::warn!("tier 1 self-test {only} did not refuse (errno {errno})");
+        Ok((errno, hits)) if errno == libc::EPERM && hits > 0 => true,
+        Ok((errno, hits)) => {
+            tracing::warn!("tier 1 self-test {only} did not refuse (errno {errno}, program refusals {hits})");
             false
         }
         Err(e) => {
@@ -400,6 +409,7 @@ pub fn run_probes() -> ProbeReport {
         (false, false, false, false, false)
     };
     let task_storage_recur = btf && task_storage_recur_ok();
+    let sb_shutdown = btf && load_attach_ok("probe_sb_shutdown");
 
     ProbeReport {
         btf,
@@ -408,6 +418,7 @@ pub fn run_probes() -> ProbeReport {
         fmod_ret,
         security_path,
         trampolines,
+        sb_shutdown,
         task_storage,
         task_storage_recur,
         bpffs: statfs_magic(Path::new("/sys/fs/bpf")) == Some(BPF_FS_MAGIC),

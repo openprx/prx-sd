@@ -77,6 +77,13 @@ int BPF_PROG(probe_fentry, struct file *file)
     return 0;
 }
 
+/* Superblock teardown is traceable, so filesystem numbers retire at once (design 1.2, G4). */
+SEC("fentry/generic_shutdown_super")
+int BPF_PROG(probe_sb_shutdown, struct super_block *sb)
+{
+    return 0;
+}
+
 /* ── Tier 1 self-tests (audit S5): each refuses the target thread's operation ── */
 
 #define MAY_WRITE 0x2

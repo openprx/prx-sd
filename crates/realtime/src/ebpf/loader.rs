@@ -356,6 +356,9 @@ pub struct TaintOptions {
     pub scope_cgroup: Option<PathBuf>,
     /// Capacity of the write-generation table; `None` is [`WGEN_CAP_DEFAULT`].
     pub wgen_capacity: Option<u32>,
+    /// Tests only: start as if `generic_shutdown_super` could not be traced.
+    #[cfg(feature = "test-hooks")]
+    pub hide_sb_shutdown: bool,
 }
 
 impl TaintOptions {
@@ -376,6 +379,8 @@ impl TaintOptions {
             trace_bprm: false,
             scope_cgroup: None,
             wgen_capacity: None,
+            #[cfg(feature = "test-hooks")]
+            hide_sb_shutdown: false,
         }
     }
 }
@@ -1413,13 +1418,13 @@ impl TaintMaps {
             let Some(key) = rec.key else { continue };
             let Ok(raw) = i32::try_from(rec.fd) else { continue };
             // SAFETY: the descriptor number came from this process's own table and is only
-            // duplicated; a closed or reused number fails or is rejected by the inode check below.
+            // duplicated; a closed or reused number fails or is rejected by the identity check below.
             let fd = unsafe { BorrowedFd::borrow_raw(raw) };
             let Ok(dup) = fd.try_clone_to_owned() else { continue };
             let Ok(md) = std::fs::File::from(dup).metadata() else {
                 continue;
             };
-            if md.ino() == key.ino {
+            if rec.matches_fstat(md.ino(), ctime_ns_of(&md), md.size()) {
                 self.inner.dev_map.lock().insert(md.dev(), (key.fs, key.subvol));
             }
         }
@@ -1796,6 +1801,22 @@ impl TaintRuntime {
             anyhow::bail!("a test build attaches the taint programs only with a test scope (scope_cgroup)");
         }
         check_capabilities().context("eBPF capability check failed")?;
+        // Design 1.2, G4: without the teardown hook a torn-down superblock's
+        // fs_index entry stays live until the next refresh, so a new
+        // superblock on the same device number could match old trust. No
+        // tier is honest then (`OffReason::NoSuperblockTeardown`): refuse,
+        // before anything is pinned.
+        #[cfg(feature = "test-hooks")]
+        let hidden = opts.hide_sb_shutdown;
+        #[cfg(not(feature = "test-hooks"))]
+        let hidden = false;
+        let funcs = KernelFuncs::probe();
+        if !funcs.sb_shutdown || hidden {
+            anyhow::bail!(
+                "generic_shutdown_super cannot be traced: filesystem numbers would not retire at teardown, \
+                 so the taint programs are not started (default protection off)"
+            );
+        }
         let maps_dir = opts.pin_dir.join("maps");
         let links_dir = opts.pin_dir.join("links");
         for d in [&opts.pin_dir, &maps_dir, &links_dir] {
@@ -1834,12 +1855,8 @@ impl TaintRuntime {
             );
         }
 
-        let funcs = KernelFuncs::probe();
         if !funcs.release_task && task_storage {
             tracing::warn!("fentry/release_task unavailable: exec-window flags rely on the exec copy only (KC-18)");
-        }
-        if !funcs.sb_shutdown {
-            tracing::warn!("generic_shutdown_super not traceable: filesystem numbers retire at the next sweep only");
         }
         let tier1 = opts.tier == Tier::Tier1;
         let plan = LoadPlan {
