@@ -1491,6 +1491,22 @@ pub fn assign_fs_numbers<S: std::hash::BuildHasher>(
     (added, next)
 }
 
+/// Drops every cached `st_dev` to `(fs, subvol)` mapping whose filesystem
+/// number is no longer live (not in `live`, the numbers `fs_index` holds
+/// after a refresh).
+///
+/// A device number outlives its superblock: a loop device mounted again, or
+/// a loop partition node handed to the next image, has the same `st_dev`
+/// under a new superblock and a new number (design 1.2, G4). A cached
+/// mapping would keep deriving keys under the retired number, so the
+/// userspace key would no longer be the kernel's.
+pub fn prune_dev_map<S: std::hash::BuildHasher, T: std::hash::BuildHasher>(
+    dev_map: &mut std::collections::HashMap<u64, (u32, u64), S>,
+    live: &std::collections::HashSet<u32, T>,
+) {
+    dev_map.retain(|_, (fs, _)| live.contains(fs));
+}
+
 /// Hash of the boot id (64-bit FNV-1a), part of every tree id.
 pub fn boot_id_hash(boot_id: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1974,6 +1990,25 @@ mod tests {
         assert_eq!(next, 3);
         assert_eq!(dev_major_minor(0x0803), (8, 3));
         assert_eq!(dev_major_minor((259u64 << 8) | 1), (259, 1));
+    }
+
+    #[test]
+    fn dev_map_drops_numbers_no_longer_live() {
+        // st_dev 0x700 (a loop device) was number 3; it was unmounted and mounted
+        // again, and the refresh numbered the new superblock 5. st_dev 0x801 keeps 4.
+        let mut dev_map: std::collections::HashMap<u64, (u32, u64)> =
+            [(0x700, (3, 0)), (0x801, (4, 0)), (0x2a, (4, 256))]
+                .into_iter()
+                .collect();
+        let live: std::collections::HashSet<u32> = [4, 5].into_iter().collect();
+        prune_dev_map(&mut dev_map, &live);
+        assert_eq!(dev_map.get(&0x700), None, "the retired number is never derived again");
+        assert_eq!(dev_map.get(&0x801), Some(&(4, 0)));
+        assert_eq!(
+            dev_map.get(&0x2a),
+            Some(&(4, 256)),
+            "a subvolume of a live superblock stays"
+        );
     }
 
     #[test]

@@ -1256,6 +1256,10 @@ impl TaintMaps {
                 .context("fs_index update")?;
             current.insert(*kdev, *entry);
         }
+        // A device whose superblock was torn down and mounted again keeps its
+        // st_dev under a new number: forget the mappings of numbers no longer live.
+        let live: HashSet<u32> = current.values().map(|e| e.fs).collect();
+        taint::prune_dev_map(&mut self.inner.dev_map.lock(), &live);
         table.by_kdev = current;
         drop(table);
         Ok(added.len())
