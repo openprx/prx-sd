@@ -25,8 +25,8 @@
 
 use chrono::FixedOffset;
 use prx_sd_sdk::{
-    AdblockEnableReport, AdblockLogEntry, AdblockStatus, AdblockSyncReport, AdblockVerdict, HealthWarning, JobKind,
-    Privilege, SdkError,
+    AdblockCategory, AdblockEnableReport, AdblockLogEntry, AdblockStatus, AdblockSyncReport, AdblockVerdict,
+    HealthWarning, JobKind, Privilege, SdkError,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -50,8 +50,7 @@ pub const LOG_LIMIT: u32 = 200;
 /// Longest check input the SDK accepts, in bytes.
 pub const CHECK_LIMIT: usize = 2048;
 
-/// Widest action and category columns of the block log.
-const LOG_ACTION_MAX: usize = 10;
+/// Widest category column of the block log.
 const LOG_CATEGORY_MAX: usize = 12;
 
 /// A change of the ad-blocking state; one runs at a time.
@@ -194,12 +193,15 @@ impl App {
         Effect::Redraw
     }
 
-    /// `x`: ask before turning ad blocking off.
+    /// `x`: ask before turning ad blocking off. The dialog names what
+    /// stops being blocked; the rule count is left out when the lists of an
+    /// untrusted data directory were not read.
     pub(crate) fn network_disable(&mut self) -> Effect {
-        let Some((hosts_file, _)) = self.network_facts() else {
+        let Some((hosts_file, rules)) = self.network_facts() else {
             return Effect::None;
         };
-        self.modal = Modal::Dialog(Box::new(Dialog::new(DialogKind::AdblockDisable { hosts_file })));
+        let rules = (!untrusted(self)).then_some(rules);
+        self.modal = Modal::Dialog(Box::new(Dialog::new(DialogKind::AdblockDisable { hosts_file, rules })));
         Effect::Redraw
     }
 
@@ -421,6 +423,11 @@ pub fn untrusted(app: &App) -> bool {
     from_status || from_health
 }
 
+/// The loaded state says ad blocking is on.
+fn enabled(app: &App) -> bool {
+    matches!(&app.network.status, Load::Loaded(s) if s.enabled)
+}
+
 fn busy(app: &App) -> Option<Msg> {
     app.network.busy.map(|_| msg::palette_reason_busy())
 }
@@ -436,6 +443,9 @@ pub fn enable_unavailable(app: &App) -> Option<Msg> {
     }
     if untrusted(app) {
         return Some(msg::palette_reason_untrusted_data_dir());
+    }
+    if enabled(app) {
+        return Some(msg::palette_reason_network_already_on());
     }
     // Batch 1f is not merged: no turn-on as root until it is.
     if is_root(app) {
@@ -453,6 +463,11 @@ pub fn disable_unavailable(app: &App) -> Option<Msg> {
     }
     if !matches!(app.network.status, Load::Loaded(_)) {
         return Some(msg::palette_reason_network_not_read());
+    }
+    // An untrusted directory's state is only what it records, so turning
+    // off stays offered until the hosts lines are known to be gone.
+    if app.network.hosts_cleared || (!untrusted(app) && !enabled(app)) {
+        return Some(msg::palette_reason_network_already_off());
     }
     if is_root(app) {
         return None;
@@ -543,7 +558,10 @@ fn state_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
         Load::Loaded(status) => {
             // From an untrusted directory the state is only what it
             // records, not what the hosts file holds.
+            // After root removed the hosts lines the hosts file blocks
+            // nothing, whatever the directory records.
             let (m, token) = match (status.enabled, status.untrusted_data_dir) {
+                _ if view.hosts_cleared => (msg::network_state_hosts_cleared(), Token::Text),
                 (true, false) => (msg::network_state_enabled(), Token::Success),
                 (false, false) => (msg::network_state_disabled(), Token::Text),
                 (true, true) => (msg::network_state_recorded_enabled(), Token::Text),
@@ -570,39 +588,39 @@ fn state_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
         };
         out.extend(message_lines(p, &m, Token::Progress, 0, w));
     }
-    if untrusted(app) {
-        // Root may still remove the product's hosts lines (contract A32).
-        let notice = if is_root(app) {
-            msg::network_untrusted_notice_root()
+    // One note at most: what an untrusted directory leaves (root may still
+    // remove PRX-SD's hosts lines, contract A32), why root cannot turn on
+    // or sync here, or what a normal user can run instead.
+    let note = if untrusted(app) {
+        Some(if view.hosts_cleared {
+            (msg::network_note_hosts_cleared(), Token::TextMuted)
+        } else if is_root(app) {
+            (msg::network_untrusted_notice_root(), Token::Warning)
         } else {
-            msg::network_untrusted_notice()
+            (msg::network_untrusted_notice(), Token::Warning)
+        })
+    } else if is_root(app) {
+        let command = SafeText::new(cli_commands::SUDO_ADBLOCK_ENABLE);
+        Some((msg::network_note_root(&command), Token::Warning))
+    } else if app.status_screen.capabilities.is_some() && !hosts_writable(app) {
+        // The command that fits the state: turn on while off, off while on.
+        let command = if enabled(app) {
+            cli_commands::SUDO_ADBLOCK_DISABLE
+        } else {
+            cli_commands::SUDO_ADBLOCK_ENABLE
         };
-        out.extend(message_lines(p, &notice, Token::Warning, 0, w));
-        if view.hosts_cleared {
-            out.extend(message_lines(
-                p,
-                &msg::network_note_hosts_cleared(),
-                Token::TextMuted,
-                0,
-                w,
-            ));
-        }
-    }
-    if is_root(app) {
-        out.extend(message_lines(p, &msg::network_note_root(), Token::Warning, 0, w));
-    } else if app.status_screen.capabilities.is_some() && !hosts_writable(app) && !untrusted(app) {
-        for note in [
-            msg::network_note_hosts_root(&SafeText::new(cli_commands::SUDO_ADBLOCK_ENABLE)),
-            msg::network_note_hosts_root_disable(&SafeText::new(cli_commands::SUDO_ADBLOCK_DISABLE)),
-        ] {
-            out.extend(message_lines(p, &note, Token::TextMuted, 0, w));
-        }
+        Some((msg::network_note_hosts_root(&SafeText::new(command)), Token::TextMuted))
+    } else {
+        None
+    };
+    if let Some((m, token)) = note {
+        out.extend(message_lines(p, &m, token, 0, w));
     }
     out
 }
 
 /// The hosts file, the rule count and the last sync of the loaded state.
-fn fact_lines(p: &Painter<'_>, status: &AdblockStatus, w: usize) -> Vec<Painted> {
+fn fact_lines(p: &Painter<'_>, status: &AdblockStatus, offset: FixedOffset, w: usize) -> Vec<Painted> {
     let hosts = SafeText::from_path(status.hosts_file.as_path());
     let mut out = message_lines(p, &msg::network_hosts_file(&hosts), Token::Text, 0, w);
     // A data directory that is not trusted has no list read or counted.
@@ -620,10 +638,19 @@ fn fact_lines(p: &Painter<'_>, status: &AdblockStatus, w: usize) -> Vec<Painted>
         .as_deref()
         .filter(|s| !s.is_empty())
         .map_or_else(msg::network_last_sync_never, |s| {
-            msg::network_last_sync(&SafeText::new_capped(s))
+            msg::network_last_sync(&sync_time(s, offset))
         });
     out.extend(message_lines(p, &sync, Token::Text, 0, w));
     out
+}
+
+/// The last sync in local time (plan 6.10), or the recorded text as it is
+/// when it is not an RFC 3339 time.
+fn sync_time(raw: &str, offset: FixedOffset) -> SafeText {
+    chrono::DateTime::parse_from_rfc3339(raw.trim()).map_or_else(
+        |_| SafeText::new_capped(raw),
+        |t| when(t.with_timezone(&chrono::Utc), offset),
+    )
 }
 
 /// The check section: the heading, the input line (its index in the
@@ -647,6 +674,10 @@ fn check_lines(app: &App, p: &Painter<'_>, w: usize) -> (Vec<Painted>, usize) {
     }
     let input_row = out.len();
     out.push(p.fit(runs, w));
+    if view.editing {
+        let hint = msg::network_check_input_hint(&SafeText::new(keys::ENTER), &SafeText::new(keys::ESC));
+        out.extend(message_lines(p, &hint, Token::TextDim, 2, w));
+    }
     if view.checking {
         out.extend(message_lines(p, &msg::network_check_running(), Token::Progress, 2, w));
         return (out, input_row);
@@ -664,6 +695,11 @@ fn check_lines(app: &App, p: &Painter<'_>, w: usize) -> (Vec<Painted>, usize) {
         (msg::network_check_allowed(&shown.input), Token::Success)
     };
     out.extend(message_lines(p, &head, token, 2, w));
+    // The lists match whatever the state; say when nothing blocks it now.
+    let off = view.hosts_cleared || matches!(&view.status, Load::Loaded(s) if !s.enabled);
+    if off {
+        out.extend(message_lines(p, &msg::network_check_not_active(), Token::Warning, 2, w));
+    }
     if !verdict.filter.is_empty() {
         let filter = SafeText::new_capped(&verdict.filter);
         out.extend(message_lines(
@@ -732,13 +768,29 @@ fn list_lines(p: &Painter<'_>, status: &AdblockStatus, w: usize) -> Vec<Painted>
         runs.push(Run::Pad(2, Token::Surface));
         runs.extend(cell(p, categories.get(i).unwrap_or(&none), Token::TextMuted, cat_w));
         runs.push(Run::Pad(2, Token::Surface));
-        let state_token = if list.enabled { Token::Success } else { Token::TextMuted };
+        // A list that is on but has no local copy protects nothing.
+        let idle = show_stored && list.enabled && !list.cached;
+        let state_token = match (list.enabled, idle) {
+            (true, true) => Token::Warning,
+            (true, false) => Token::Success,
+            (false, _) => Token::TextMuted,
+        };
         runs.extend(cell(p, switched.get(i).unwrap_or(&none), state_token, state_w));
         if show_stored {
             runs.push(Run::Pad(2, Token::Surface));
-            runs.extend(cell(p, stored.get(i).unwrap_or(&none), Token::TextMuted, stored_w - 2));
+            let stored_token = if idle { Token::Warning } else { Token::TextMuted };
+            runs.extend(cell(p, stored.get(i).unwrap_or(&none), stored_token, stored_w - 2));
         }
         out.push(p.fit(runs, w));
+    }
+    if show_stored && status.lists.iter().any(|l| l.enabled && !l.cached) {
+        out.extend(message_lines(
+            p,
+            &msg::network_lists_not_downloaded(),
+            Token::Warning,
+            2,
+            w,
+        ));
     }
     out
 }
@@ -747,6 +799,23 @@ fn log_time(p: &Painter<'_>, entry: &AdblockLogEntry, offset: FixedOffset) -> Sa
     entry
         .timestamp
         .map_or_else(|| p.text(&msg::network_log_no_time()).0, |t| when(t, offset))
+}
+
+/// A log record's category: the catalogue's name for a known one (the log
+/// stores the engine's category name), the sanitised text otherwise.
+fn log_category(p: &Painter<'_>, raw: &str) -> SafeText {
+    let known = [
+        ("ads", AdblockCategory::Ads),
+        ("tracking", AdblockCategory::Tracking),
+        ("malware", AdblockCategory::Malware),
+        ("social", AdblockCategory::Social),
+        ("annoyances", AdblockCategory::Annoyances),
+        ("unknown", AdblockCategory::Unknown),
+    ];
+    known
+        .iter()
+        .find(|(name, _)| raw.trim().eq_ignore_ascii_case(name))
+        .map_or_else(|| SafeText::new_capped(raw), |(_, c)| p.text(&c.msg()).0)
 }
 
 /// The block log: a heading and one row per entry (newest first, at most
@@ -765,12 +834,12 @@ pub fn log_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
                 return out;
             }
             let times: Vec<SafeText> = shown.iter().map(|e| log_time(p, e, view.utc_offset)).collect();
-            let actions: Vec<SafeText> = shown.iter().map(|e| SafeText::new_capped(&e.action)).collect();
-            let categories: Vec<SafeText> = shown.iter().map(|e| SafeText::new_capped(&e.category)).collect();
+            // Every record is a block (the heading says so): the action
+            // column is left out.
+            let categories: Vec<SafeText> = shown.iter().map(|e| log_category(p, &e.category)).collect();
             let time_w = widest(&times);
-            let action_w = widest(&actions).min(LOG_ACTION_MAX);
             let cat_w = widest(&categories).min(LOG_CATEGORY_MAX);
-            let domain_w = w.saturating_sub(2 + time_w + 2 + 2 + action_w + 2 + cat_w).max(12);
+            let domain_w = w.saturating_sub(2 + time_w + 2 + 2 + cat_w).max(12);
             let none = SafeText::default();
             for (i, entry) in shown.iter().enumerate() {
                 let domain = SafeText::new_capped(&entry.domain);
@@ -778,8 +847,6 @@ pub fn log_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
                 runs.extend(cell(p, times.get(i).unwrap_or(&none), Token::TextMuted, time_w));
                 runs.push(Run::Pad(2, Token::Surface));
                 runs.extend(cell(p, &domain, Token::Text, domain_w));
-                runs.push(Run::Pad(2, Token::Surface));
-                runs.extend(cell(p, actions.get(i).unwrap_or(&none), Token::TextMuted, action_w));
                 runs.push(Run::Pad(2, Token::Surface));
                 runs.extend(cell(p, categories.get(i).unwrap_or(&none), Token::TextMuted, cat_w));
                 out.push(p.fit(runs, w));
@@ -805,7 +872,7 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize) -> (Vec<Painted>, usize) {
     };
     if let Some(status) = loaded {
         out.push(Painted::default());
-        out.extend(fact_lines(p, status, w));
+        out.extend(fact_lines(p, status, app.network.utc_offset, w));
     }
     out.push(Painted::default());
     let (check, input_row) = check_lines(app, p, w);
@@ -824,15 +891,16 @@ pub fn lines(app: &App, p: &Painter<'_>, w: usize) -> (Vec<Painted>, usize) {
 }
 
 /// The first row shown: the stored offset within the body, moved so that
-/// the check input stays in view while it has the keyboard.
+/// the check input and the key hint under it stay in view while the input
+/// has the keyboard (the input wins when only one row fits).
 fn first_row(app: &App, total: usize, rows: usize, input_row: usize) -> usize {
     let offset = app.network.offset.min(total.saturating_sub(rows));
     if !app.network.editing || rows == 0 {
         offset
     } else if input_row < offset {
         input_row
-    } else if input_row >= offset + rows {
-        input_row + 1 - rows
+    } else if input_row + 2 > offset + rows {
+        (input_row + 2).saturating_sub(rows).min(input_row)
     } else {
         offset
     }
@@ -864,9 +932,15 @@ pub fn confirm_enable_parts(hosts_file: &prx_sd_sdk::SdkPath, rules: u64) -> Vec
     ]
 }
 
-/// The texts of the turn-off confirmation (plan 6.6: the hosts file).
-pub fn confirm_disable_parts(hosts_file: &prx_sd_sdk::SdkPath) -> Vec<Vec<Msg>> {
+/// The texts of the turn-off confirmation (UI review P1-1): what stops
+/// being blocked first, then the hosts file, then how it changes.
+pub fn confirm_disable_parts(hosts_file: &prx_sd_sdk::SdkPath, rules: Option<u64>) -> Vec<Vec<Msg>> {
+    let consequence = rules.map_or_else(
+        msg::network_confirm_disable_consequence_unread,
+        msg::network_confirm_disable_consequence,
+    );
     vec![
+        vec![consequence],
         vec![msg::network_confirm_hosts(&SafeText::from_path(hosts_file.as_path()))],
         vec![msg::network_confirm_disable_body()],
     ]
@@ -1066,18 +1140,34 @@ pub mod tests {
         let untrusted_reason = || Some(msg::palette_reason_untrusted_data_dir());
         let busy_reason = || Some(msg::palette_reason_busy());
         let not_read = || Some(msg::palette_reason_network_not_read());
-        // A normal user whose hosts file is writable: everything is offered.
-        assert_eq!(reasons(&app(true, status(false, false))), [None, None, None, None]);
+        let already_on = || Some(msg::palette_reason_network_already_on());
+        let already_off = || Some(msg::palette_reason_network_already_off());
+        // A normal user whose hosts file is writable: everything is offered
+        // but the change to the state it is already in (UI review P2-1).
+        assert_eq!(
+            reasons(&app(true, status(false, false))),
+            [None, already_off(), None, None]
+        );
+        assert_eq!(
+            reasons(&app(true, status(true, false))),
+            [already_on(), None, None, None]
+        );
         // Without hosts-file access: on and off are dimmed with the root
         // hint; sync and check work.
         assert_eq!(
             reasons(&app(false, status(false, false))),
-            [hosts_root(), hosts_root(), None, None]
+            [hosts_root(), already_off(), None, None]
+        );
+        assert_eq!(
+            reasons(&app(false, status(true, false))),
+            [already_on(), hosts_root(), None, None]
         );
         // Root: turning on and syncing are not offered (batch 1f).
-        let mut root = app(true, status(true, false));
+        let mut root = app(true, status(false, false));
         root.header.privilege = Privilege::Root;
-        assert_eq!(reasons(&root), [root_reason(), None, root_reason(), None]);
+        assert_eq!(reasons(&root), [root_reason(), already_off(), root_reason(), None]);
+        root.network.status = Load::Loaded(Box::new(status(true, false)));
+        assert_eq!(reasons(&root), [already_on(), None, root_reason(), None]);
         // An untrusted data directory, from the state: read-only for a
         // normal user; root can still turn blocking off.
         let all_untrusted = [
@@ -1093,6 +1183,13 @@ pub mod tests {
             reasons(&untrusted_root),
             [untrusted_reason(), None, untrusted_reason(), untrusted_reason()]
         );
+        // The state of an untrusted directory is only recorded: turning off
+        // stays offered to root while it says "off", until the hosts lines
+        // are known to be gone.
+        untrusted_root.network.status = Load::Loaded(Box::new(status(false, true)));
+        assert_eq!(reasons(&untrusted_root).get(1), Some(&None));
+        untrusted_root.network.hosts_cleared = true;
+        assert_eq!(reasons(&untrusted_root).get(1), Some(&already_off()));
         // The health warning alone has the same effect.
         let mut health = app(true, status(false, false));
         health.status_screen.dashboard = Load::Loaded(crate::screens::status::tests::dashboard(
@@ -1107,7 +1204,7 @@ pub mod tests {
         // One check at a time.
         let mut checking = app(true, status(false, false));
         checking.network.checking = true;
-        assert_eq!(reasons(&checking), [None, None, None, busy_reason()]);
+        assert_eq!(reasons(&checking), [None, already_off(), None, busy_reason()]);
         // Before the state is read the dialogs have no hosts file to name,
         // and an untrusted data directory is not known yet (audit F-1).
         let mut unread = app(true, status(false, false));
@@ -1258,17 +1355,32 @@ pub mod tests {
             },
         );
         assert!(app.network.hosts_cleared);
-        // The note is in the body; the status line holds the done message
-        // until it is dismissed or replaced.
+        // UI review P1-4: the first line says the hosts file blocks nothing
+        // now, and one note says what the directory still records. The
+        // status line holds the done message until it is dismissed or
+        // replaced.
         let note = msg::network_note_hosts_cleared();
-        for (w, h) in [(120, 40), (80, 24)] {
+        for (w, h) in [(120, 40), (80, 24), (60, 16)] {
             assert!(body_shows(&app, w, h, &note), "{}", render_text(&app, w, h));
             assert!(
-                body_shows(&app, w, h, &msg::network_state_recorded_enabled()),
+                body_shows(&app, w, h, &msg::network_state_hosts_cleared()),
                 "{}",
                 render_text(&app, w, h)
             );
         }
+        let root_note = msg::network_note_root(&SafeText::new(cli_commands::SUDO_ADBLOCK_ENABLE));
+        for gone in [
+            msg::network_state_recorded_enabled(),
+            msg::network_untrusted_notice_root(),
+            root_note,
+        ] {
+            assert!(!body_shows(&app, 120, 40, &gone), "{gone:?}");
+        }
+        // Nothing is left to turn off.
+        assert_eq!(
+            disable_unavailable(&app),
+            Some(msg::palette_reason_network_already_off())
+        );
         // Once the recorded setting is off, the note goes.
         reply(
             &mut app,
@@ -1503,9 +1615,21 @@ pub mod tests {
         }
         assert!(calls(&mut app).is_empty());
         assert_eq!(app.jobs, Vec::new());
-        let shown = render_text(&app, 120, 40);
-        assert!(shown.contains("Running as root"), "{shown}");
-        // Turning off is offered as root.
+        // The note says why and gives the way forward (UI review P1-5).
+        let note = msg::network_note_root(&SafeText::new(cli_commands::SUDO_ADBLOCK_ENABLE));
+        for locale in [Locale::En, Locale::ZhCn] {
+            app.locale = locale;
+            for (w, h) in [(120, 40), (80, 24), (60, 16)] {
+                assert!(
+                    body_shows(&app, w, h, &note),
+                    "{locale:?} {w}x{h}\n{}",
+                    render_text(&app, w, h)
+                );
+            }
+        }
+        app.locale = Locale::En;
+        // Turning off is offered as root while blocking is on.
+        app.network.status = Load::Loaded(Box::new(status(true, false)));
         key(&mut app, ch('x'));
         assert!(is_dialog(&app, false));
     }
@@ -1517,28 +1641,39 @@ pub mod tests {
         assert!(matches!(app.modal, Modal::None));
         let shown = warning(&app).unwrap();
         assert!(shown.parts.contains(&msg::palette_reason_network_hosts_root()));
-        // Audit F-5: both hints, with the command and the point that it acts
-        // system-wide, stay whole at every size and in both languages.
-        let hints = [
-            msg::network_note_hosts_root(&SafeText::new(cli_commands::SUDO_ADBLOCK_ENABLE)),
-            msg::network_note_hosts_root_disable(&SafeText::new(cli_commands::SUDO_ADBLOCK_DISABLE)),
-        ];
-        for locale in [Locale::En, Locale::ZhCn] {
-            app.locale = locale;
-            for (w, h) in [(120, 40), (80, 24), (60, 16)] {
-                for hint in &hints {
+        // Audit F-5, UI review P2-6: one hint with the command that fits the
+        // state (turn on while off, off while on), saying it acts with
+        // root's own settings; whole at every size and in both languages.
+        for (enabled, command, other) in [
+            (
+                false,
+                cli_commands::SUDO_ADBLOCK_ENABLE,
+                cli_commands::SUDO_ADBLOCK_DISABLE,
+            ),
+            (
+                true,
+                cli_commands::SUDO_ADBLOCK_DISABLE,
+                cli_commands::SUDO_ADBLOCK_ENABLE,
+            ),
+        ] {
+            app.network.status = Load::Loaded(Box::new(status(enabled, false)));
+            let hint = msg::network_note_hosts_root(&SafeText::new(command));
+            for locale in [Locale::En, Locale::ZhCn] {
+                app.locale = locale;
+                for (w, h) in [(120, 40), (80, 24), (60, 16)] {
                     assert!(
-                        body_shows(&app, w, h, hint),
+                        body_shows(&app, w, h, &hint),
                         "{locale:?} {w}x{h}: {hint:?}\n{}",
                         render_text(&app, w, h)
                     );
+                    assert!(!body_text(&app, w, h).contains(&squash(other)), "{other}");
                 }
             }
+            app.locale = Locale::En;
         }
-        app.locale = Locale::En;
+        app.network.status = Load::Loaded(Box::new(status(false, false)));
         let body = body_text(&app, 80, 24);
-        assert!(body.contains(&squash(cli_commands::SUDO_ADBLOCK_ENABLE)), "{body}");
-        assert!(body.contains("system-widesettingsandlists"), "{body}");
+        assert!(body.contains("root'sownsettingsandlists,nottheonesshownhere"), "{body}");
         let hints = footer_hints(&app);
         let enable = hints.iter().find(|h| h.key == keys::ENABLE).unwrap();
         assert_eq!(enable.unavailable, Some(msg::palette_reason_network_hosts_root()));
@@ -1643,8 +1778,11 @@ pub mod tests {
         );
         assert!(!app.network.checking);
         let shown = render_text(&app, 120, 40);
-        assert!(shown.contains("ads.example.com is blocked (Ads)"), "{shown}");
-        assert!(shown.contains("Filter: EasyList"), "{shown}");
+        assert!(
+            shown.contains("ads.example.com matches the filter lists (Ads)"),
+            "{shown}"
+        );
+        assert!(shown.contains("List: EasyList"), "{shown}");
         assert!(shown.contains("Rule: ||ads.example.com^"), "{shown}");
         reply(
             &mut app,
@@ -1654,7 +1792,7 @@ pub mod tests {
             },
         );
         let shown = render_text(&app, 120, 40);
-        assert!(shown.contains("example.org is not blocked"), "{shown}");
+        assert!(shown.contains("example.org matches no enabled filter list"), "{shown}");
         assert!(!shown.contains("Rule:"), "{shown}");
         let refused = SdkError::Refused {
             reason: Refusal::DataDirNotTrusted,
@@ -1823,7 +1961,7 @@ pub mod tests {
         ];
         // The two confirmation dialogs.
         for opener in ['e', 'x'] {
-            let mut app = app(true, status(true, false));
+            let mut app = app(true, status(opener == 'x', false));
             key(&mut app, ch(opener));
             assert!(matches!(app.modal, Modal::Dialog(_)), "{opener}");
             for pasted in pastes {
@@ -1886,10 +2024,181 @@ pub mod tests {
             assert_dialog_keeps(
                 &off,
                 &[
-                    msg::network_confirm_disable_body(),
+                    msg::network_confirm_disable_consequence(123_456),
                     msg::network_confirm_hosts(&SafeText::new("/etc/hosts")),
                 ],
             );
+        }
+        // Root on an untrusted directory: the consequence without a count.
+        let mut root = app(true, status(true, true));
+        root.header.privilege = Privilege::Root;
+        key(&mut root, ch('x'));
+        assert_dialog_keeps(&root, &[msg::network_confirm_disable_consequence_unread()]);
+    }
+
+    /// UI review P1-1: the turn-off dialog opens with what stops being
+    /// blocked, then names the hosts file, then how it changes.
+    #[test]
+    fn turn_off_dialog_leads_with_the_consequence() {
+        let catalog = Catalog::new();
+        let mut app = app(true, status(true, false));
+        key(&mut app, ch('x'));
+        let shown = dialog_text(&app, 120, 40);
+        let at = |m: &Msg| shown.find(&squash(&catalog.plain(Locale::En, m)));
+        let consequence = at(&msg::network_confirm_disable_consequence(123_456)).expect("consequence");
+        let hosts = at(&msg::network_confirm_hosts(&SafeText::new("/etc/hosts"))).expect("hosts");
+        let how = at(&msg::network_confirm_disable_body()).expect("how");
+        assert!(consequence < hosts && hosts < how, "{shown}");
+        assert!(shown.contains("malwaredomainsincluded"), "{shown}");
+    }
+
+    /// UI review P1-2: the verdict is a match against the lists, and while
+    /// blocking is off the screen says nothing blocks it now.
+    #[test]
+    fn check_verdict_is_a_list_match_and_says_when_blocking_is_off() {
+        let not_active = msg::network_check_not_active();
+        for (enabled, cleared, says_off) in [(false, false, true), (true, false, false), (true, true, true)] {
+            let mut app = app(true, status(enabled, cleared));
+            app.network.hosts_cleared = cleared;
+            app.network.check = Some(CheckShown {
+                input: SafeText::new("ads.example.com"),
+                verdict: verdict(true),
+            });
+            let blocked = msg::network_check_blocked(&SafeText::new("ads.example.com"), &SafeText::new("Ads"));
+            assert!(body_shows(&app, 120, 40, &blocked), "{}", render_text(&app, 120, 40));
+            assert_eq!(body_shows(&app, 120, 40, &not_active), says_off, "{enabled} {cleared}");
+        }
+        let body = body_text(&app(true, status(false, false)), 120, 40);
+        assert!(!body.contains("isblocked"), "{body}");
+    }
+
+    /// UI review P1-3: log categories are the catalogue's names in every
+    /// locale, an unknown one is shown sanitised, and the action column is
+    /// gone (every record is a block).
+    #[test]
+    fn log_categories_are_translated_and_the_action_column_is_gone() {
+        let mut app = app(true, status(true, false));
+        let entry = |domain: &str, category: &str| -> AdblockLogEntry {
+            serde_json::from_value(json!({
+                "timestamp": "2026-12-05T10:00:00Z", "domain": domain, "url": "https://d.example/",
+                "category": category, "source": "dns", "action": "blocked"
+            }))
+            .unwrap()
+        };
+        let expected = [
+            ("d1.example", "Ads", "Ads"),
+            ("d2.example", "tracking", "Tracking"),
+            ("d3.example", "MALWARE", "Malware"),
+            ("d4.example", "odd\u{1b}[2J", "odd\\x1b[2J"),
+        ];
+        app.network.log = Load::Loaded(expected.iter().map(|(d, c, _)| entry(d, c)).collect());
+        let shown = render_text(&app, 100, 40);
+        for (domain, _, want) in expected {
+            let row = shown.lines().find(|r| r.contains(domain)).expect(domain);
+            let content = row.split('\u{2502}').nth(1).unwrap_or_default();
+            assert!(content.trim_end().ends_with(want), "{row:?} {want}");
+            assert!(!content.contains("blocked"), "{row:?}");
+        }
+        app.locale = Locale::ZhCn;
+        let shown = render_text(&app, 100, 40);
+        assert!(
+            shown.contains("\u{5e7f}\u{544a}") && shown.contains("\u{8ddf}\u{8e2a}"),
+            "{shown}"
+        );
+        assert!(!shown.contains("blocked") && !shown.contains("tracking"), "{shown}");
+    }
+
+    /// UI review P2-2: the last sync is shown in local time; text that is
+    /// not a time is shown as it is, sanitised.
+    #[test]
+    fn last_sync_is_local_time() {
+        let mut app = app(true, status(true, false));
+        app.network.utc_offset = FixedOffset::east_opt(2 * 3600).unwrap();
+        let body = body_text(&app, 120, 40);
+        assert!(body.contains("Lastsync:2026-12-0512:00"), "{body}");
+        if let Load::Loaded(s) = &mut app.network.status {
+            s.last_sync = Some("yesterday\u{1b}[2J".into());
+        }
+        let body = body_text(&app, 120, 40);
+        assert!(body.contains("Lastsync:yesterday\\x1b[2J"), "{body}");
+        if let Load::Loaded(s) = &mut app.network.status {
+            s.last_sync = None;
+        }
+        assert!(body_shows(&app, 120, 40, &msg::network_last_sync_never()));
+    }
+
+    /// UI review P2-3: a list that is on but not downloaded is marked and
+    /// explained; a trusted screen with every list downloaded has no
+    /// warning, and an untrusted one shows no download column at all.
+    #[test]
+    fn lists_on_but_not_downloaded_are_marked() {
+        let warning = msg::network_lists_not_downloaded();
+        let app = app(true, status(true, false));
+        assert!(body_shows(&app, 120, 40, &warning), "{}", render_text(&app, 120, 40));
+        let mut cached = self::app(true, status(true, false));
+        if let Load::Loaded(s) = &mut cached.network.status {
+            for list in &mut s.lists {
+                list.cached = true;
+            }
+        }
+        assert!(!body_shows(&cached, 120, 40, &warning));
+        assert!(!body_shows(&self::app(true, status(true, true)), 120, 40, &warning));
+    }
+
+    /// The footer rows under the content frame, joined.
+    fn footer_text(app: &App, w: u16, h: u16) -> String {
+        let shown = render_text(app, w, h);
+        let rows: Vec<&str> = shown.lines().collect();
+        let last_frame = rows
+            .iter()
+            .rposition(|r| r.starts_with('\u{2514}') || r.contains(" \u{2514}"))
+            .unwrap_or(0);
+        rows.iter().skip(last_frame + 1).copied().collect::<Vec<_>>().join("\n")
+    }
+
+    /// UI review P2-4: the scroll hint is in the footer while the body
+    /// overflows, but not under a confirmation or the palette, where `j`
+    /// and `k` do not scroll the screen.
+    #[test]
+    fn footer_has_no_scroll_hint_under_a_dialog_or_the_palette() {
+        let domains: Vec<String> = (0..30).map(|i| format!("d{i}.example")).collect();
+        let refs: Vec<&str> = domains.iter().map(String::as_str).collect();
+        let mut app = app(true, status(true, false));
+        app.network.log = Load::Loaded(log(&refs));
+        assert!(
+            footer_text(&app, 80, 24).contains(keys::SCROLL),
+            "{}",
+            render_text(&app, 80, 24)
+        );
+        key(&mut app, ch('x'));
+        assert!(is_dialog(&app, false));
+        assert!(
+            !footer_text(&app, 80, 24).contains(keys::SCROLL),
+            "{}",
+            render_text(&app, 80, 24)
+        );
+        key(&mut app, press(KeyCode::Esc));
+        app.modal = Modal::Palette(crate::palette::PaletteState {
+            query: String::new(),
+            selected: 0,
+        });
+        assert!(
+            !footer_text(&app, 80, 24).contains(keys::SCROLL),
+            "{}",
+            render_text(&app, 80, 24)
+        );
+    }
+
+    /// UI review P2-7: while the check input has the keyboard, a line under
+    /// it says what Enter and Esc do.
+    #[test]
+    fn check_input_says_what_enter_and_esc_do() {
+        let mut app = app(true, status(true, false));
+        let hint = msg::network_check_input_hint(&SafeText::new(keys::ENTER), &SafeText::new(keys::ESC));
+        assert!(!body_shows(&app, 80, 24, &hint));
+        key(&mut app, ch('c'));
+        for (w, h) in [(80, 24), (60, 16)] {
+            assert!(body_shows(&app, w, h, &hint), "{}", render_text(&app, w, h));
         }
     }
 
@@ -1905,14 +2214,19 @@ pub mod tests {
             "long.example.com.long.example.com.long.example.com.long.example.com.long.example.com",
         ];
         let mut a = match state {
-            "disabled" | "confirm_enable" => app(true, status(false, false)),
+            "disabled" | "confirm_enable" | "check_verdict_disabled" => app(true, status(false, false)),
             "enable_dimmed_user" => app(false, status(false, false)),
             "enable_dimmed_root" => {
-                let mut a = app(true, status(true, false));
+                let mut a = app(true, status(false, false));
                 a.header.privilege = Privilege::Root;
                 a
             }
             "untrusted" => app(true, status(true, true)),
+            "untrusted_root" => {
+                let mut a = app(true, status(true, true));
+                a.header.privilege = Privilege::Root;
+                a
+            }
             "untrusted_root_cleared" => {
                 let mut a = app(true, status(true, true));
                 a.header.privilege = Privilege::Root;
@@ -1922,18 +2236,47 @@ pub mod tests {
             _ => app(true, status(true, false)),
         };
         a.network.log = Load::Loaded(log(
-            if matches!(state, "hostile_log" | "untrusted" | "untrusted_root_cleared") {
+            if matches!(
+                state,
+                "hostile_log" | "untrusted" | "untrusted_root" | "untrusted_root_cleared"
+            ) {
                 &hostile
             } else {
                 &normal
             },
         ));
         match state {
-            "check_verdict" => {
+            "check_verdict" | "check_verdict_disabled" => {
                 a.network.check = Some(CheckShown {
                     input: SafeText::new("ads.example.com"),
                     verdict: verdict(true),
                 });
+            }
+            "loading" => {
+                a.network.status = Load::Loading;
+                a.network.log = Load::Loading;
+            }
+            "load_failed" => {
+                a.handle_message(Message::Reply(Reply::AdblockLoaded {
+                    status: Err(SdkError::Corrupt {
+                        what: "hosts file",
+                        detail: "larger than 16777216 bytes".into(),
+                    }),
+                    log: Err(SdkError::Cancelled),
+                }));
+            }
+            "syncing" => {
+                key(&mut a, ch('s'));
+                a.take_requests();
+            }
+            "empty" => {
+                if let Load::Loaded(s) = &mut a.network.status {
+                    s.enabled = false;
+                    s.lists.clear();
+                    s.total_rules = 0;
+                    s.last_sync = None;
+                }
+                a.network.log = Load::Loaded(Vec::new());
             }
             "hostile_log" => {
                 a.network.check = Some(CheckShown {
@@ -1975,9 +2318,15 @@ pub mod tests {
             "enable_dimmed_user",
             "enable_dimmed_root",
             "untrusted",
+            "untrusted_root",
             "untrusted_root_cleared",
             "confirm_enable",
             "confirm_disable",
+            "check_verdict_disabled",
+            "loading",
+            "load_failed",
+            "syncing",
+            "empty",
         ];
         for state in states {
             let app = snapshot_app(Locale::En, state);
@@ -1988,10 +2337,29 @@ pub mod tests {
             render_text(&snapshot_app(Locale::En, "enabled"), 120, 40)
         );
         for (tag, locale) in [("zh_cn", Locale::ZhCn), ("en_xa", Locale::EnXa)] {
-            for state in ["enabled", "enable_dimmed_user", "untrusted", "confirm_enable"] {
+            for state in [
+                "enabled",
+                "enable_dimmed_user",
+                "untrusted",
+                "confirm_enable",
+                "confirm_disable",
+            ] {
                 let app = snapshot_app(locale, state);
                 insta::assert_snapshot!(format!("network_{state}_{tag}_80x24"), render_text(&app, 80, 24));
             }
+        }
+        // The smallest size (UI review P1-6).
+        for (state, tag, locale) in [
+            ("confirm_disable", "en", Locale::En),
+            ("confirm_disable", "zh_cn", Locale::ZhCn),
+            ("confirm_enable", "en", Locale::En),
+            ("confirm_enable", "zh_cn", Locale::ZhCn),
+            ("enabled", "en", Locale::En),
+            ("enable_dimmed_user", "zh_cn", Locale::ZhCn),
+            ("untrusted_root_cleared", "en", Locale::En),
+        ] {
+            let app = snapshot_app(locale, state);
+            insta::assert_snapshot!(format!("network_{state}_{tag}_60x16"), render_text(&app, 60, 16));
         }
     }
 
@@ -2142,7 +2510,7 @@ pub mod tests {
         }
         let shown = app.network.check.as_ref().expect("a verdict");
         assert!(!shown.verdict.blocked, "no list is cached");
-        assert!(render_text(&app, 120, 40).contains("ads.example.com is not blocked"));
+        assert!(render_text(&app, 120, 40).contains("ads.example.com matches no enabled filter list"));
         assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "127.0.0.1 localhost\n");
     }
 }

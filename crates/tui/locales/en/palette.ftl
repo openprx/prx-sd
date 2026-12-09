@@ -307,6 +307,12 @@ palette-reason-network-hosts-root = needs root for the hosts file
 # Reason: the ad-block state has not been read yet.
 palette-reason-network-not-read = state not read yet
 
+# Reason: ad blocking is already turned on.
+palette-reason-network-already-on = already on
+
+# Reason: ad blocking is already turned off.
+palette-reason-network-already-off = already off
+
 ## Commands that only the CLI offers
 
 # Palette and Help: CLI only, scan the memory of running processes.

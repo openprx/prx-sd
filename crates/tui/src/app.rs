@@ -336,8 +336,9 @@ pub enum DialogKind {
     /// Turn ad blocking on: the hosts file it writes and the rules of the
     /// lists on disk (plan 6.6).
     AdblockEnable { hosts_file: SdkPath, rules: u64 },
-    /// Turn ad blocking off: the hosts file it edits.
-    AdblockDisable { hosts_file: SdkPath },
+    /// Turn ad blocking off: the hosts file it edits and the rules of the
+    /// enabled lists (`None` when the lists were not read).
+    AdblockDisable { hosts_file: SdkPath, rules: Option<u64> },
 }
 
 /// How long a confirmation dialog ignores `y` and `Enter` after it appears,

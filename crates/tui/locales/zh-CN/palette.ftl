@@ -116,6 +116,8 @@ palette-reason-untrusted-data-dir = 数据目录不受信任
 palette-reason-network-root = root 下不提供
 palette-reason-network-hosts-root = 修改 hosts 文件需要 root
 palette-reason-network-not-read = 尚未读取状态
+palette-reason-network-already-on = 已开启
+palette-reason-network-already-off = 已关闭
 
 ## 仅命令行提供的命令
 

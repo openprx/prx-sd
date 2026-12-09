@@ -571,7 +571,9 @@ fn footer_lines(app: &App, p: &Painter<'_>, width: usize, scrolls: bool) -> Vec<
     } else {
         footer_hints(app)
     };
-    if scrolls {
+    // Under a confirmation or the palette `j`/`k` do not scroll the screen
+    // (Help scrolls itself with them).
+    if scrolls && matches!(app.modal, Modal::None | Modal::Help { .. }) {
         let at = hints
             .iter()
             .position(|h| h.priority == NEVER_DROPPED)

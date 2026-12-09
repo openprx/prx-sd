@@ -229,10 +229,11 @@ fn dialog_texts(dialog: &Dialog) -> Texts {
             label: None,
             confirm: msg::network_button_enable(),
         },
-        DialogKind::AdblockDisable { hosts_file } => Texts {
+        DialogKind::AdblockDisable { hosts_file, rules } => Texts {
             title: msg::network_confirm_disable_title(),
-            body: crate::screens::network::confirm_disable_parts(hosts_file),
-            keep: vec![1, 0],
+            body: crate::screens::network::confirm_disable_parts(hosts_file, *rules),
+            // The consequence first, then the hosts file.
+            keep: vec![0, 1],
             label: None,
             confirm: msg::network_button_disable(),
         },

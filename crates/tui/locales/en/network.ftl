@@ -13,11 +13,15 @@ network-state-disabled = Ad blocking: off
 
 # Network, first line, when the data directory is not trusted: the setting
 # recorded there is on (the hosts file may differ).
-network-state-recorded-enabled = Ad blocking: on, as recorded in the untrusted data folder
+network-state-recorded-enabled = Ad blocking: on, as recorded in the untrusted data directory
 
 # Network, first line, when the data directory is not trusted: the setting
 # recorded there is off (the hosts file may differ).
-network-state-recorded-disabled = Ad blocking: off, as recorded in the untrusted data folder
+network-state-recorded-disabled = Ad blocking: off, as recorded in the untrusted data directory
+
+# Network, first line, after root turned blocking off on an untrusted data
+# directory: the hosts file no longer blocks anything.
+network-state-hosts-cleared = Ad blocking: off (PRX-SD's lines were removed from the hosts file)
 
 # Network, first line, until the state has been read.
 network-state-unknown = Ad blocking: not read yet
@@ -39,26 +43,24 @@ network-busy-syncing = Downloading the filter lists…
 network-untrusted-notice = Read-only: the data directory is not trusted because another user can change it. The lists are shown as configured and none was read. Nothing is downloaded, checked or changed.
 
 # Network, notice under the first line, running as root: the data directory
-# is not trusted, and the only action left is removing the product's lines
-# from the hosts file.
-network-untrusted-notice-root = The data folder is not trusted. Only turning blocking off is possible: the product's own lines are removed from the hosts file; lists and settings are not changed.
+# is not trusted, and the only action left is removing PRX-SD's lines from
+# the hosts file.
+network-untrusted-notice-root = The data directory is not trusted. Only turning blocking off is possible: PRX-SD's lines are removed from the hosts file; lists and settings are not changed.
 
 # Network, note after root turned blocking off on an untrusted data
-# directory, while the setting recorded there still says on.
-network-note-hosts-cleared = The product's lines were removed from the hosts file. The on/off setting in the untrusted data folder was left as it is, so it still reads on.
+# directory, while the setting recorded there still says on. Replaces the
+# notice above.
+network-note-hosts-cleared = The untrusted data directory still records "on"; it was not changed.
 
-# Network, note: running as root, turning on and syncing are not offered.
-network-note-root = Running as root: turning ad blocking on and syncing are not offered, because they would write the filter files into the data directory as root. Use a normal user account.
+# Network, note: running as root, turning on and syncing are not offered;
+# the way forward is the command line.
+# $command (Text) the command to run, never translated (sudo sd adblock enable)
+network-note-root = Running as root: turning ad blocking on and syncing are not offered here, because they would write root-owned files into this data directory. From a terminal, { $command } turns it on with root's own settings and lists.
 
 # Network, note: a normal user cannot change the hosts file. The command
-# acts on root's own configuration and lists, not on those shown here.
-# $command (Text) the command to run, never translated (sudo sd adblock enable)
-network-note-hosts-root = Needs root: { $command } uses the system-wide settings and lists, not these.
-
-# Network, note: a normal user cannot turn ad blocking off without root.
-# The command acts on root's own configuration, not on the one shown here.
-# $command (Text) the command to run, never translated (sudo sd adblock disable)
-network-note-hosts-root-disable = { $command } turns it off system-wide.
+# acts on root's own settings and lists, not on those shown here.
+# $command (Text) the command to run, never translated (sudo sd adblock enable, or disable while blocking is on)
+network-note-hosts-root = Turning ad blocking on or off edits the hosts file, which needs root. From a terminal, { $command } does it with root's own settings and lists, not the ones shown here.
 
 # Network, line: the hosts file that turning ad blocking on or off edits.
 # $path (Text) the hosts file path
@@ -69,7 +71,7 @@ network-hosts-file = Hosts file: { $path }
 network-rules = Rules: { $count }
 
 # Network, line: when the lists were last downloaded.
-# $time (Text) the time as recorded on disk, untranslated
+# $time (Text) local time YYYY-MM-DD HH:MM, or the text recorded on disk when it is not a time
 network-last-sync = Last sync: { $time }
 
 # Network, line: the lists were never downloaded.
@@ -77,7 +79,7 @@ network-last-sync-never = Last sync: never
 
 ## Domain check
 
-# Network, section heading: checking a domain or URL.
+# Network, section heading: checking a domain or URL against the lists.
 network-check-heading = Domain check
 
 # Network, check section: label before the input. Ends with a colon and a
@@ -86,23 +88,32 @@ network-check-label = Domain or URL:{ " " }
 
 # Network, check input line, while the input is empty and not in use.
 # $key (Text) the key that starts typing, never translated (c)
-network-check-placeholder = press { $key } to check a domain or URL against the lists
+network-check-placeholder = press { $key } to type one
+
+# Network, line under the check input while it has the keyboard.
+# $enter (Text) the key name, never translated (Enter)
+# $esc (Text) the key name, never translated (Esc)
+network-check-input-hint = { $enter } checks · { $esc } leaves
 
 # Network, check section while the check runs.
 network-check-running = Checking…
 
-# Network, check result: the input is blocked.
+# Network, check result: a filter list matches the input. It says nothing
+# about whether the hosts file blocks it.
 # $input (Text) what was checked, as typed
-# $category (Text) the category of the block, from network-category-*
-network-check-blocked = { $input } is blocked ({ $category })
+# $category (Text) the category of the match, from network-category-*
+network-check-blocked = { $input } matches the filter lists ({ $category })
 
-# Network, check result: the input is not blocked.
+# Network, check result: no enabled filter list matches the input.
 # $input (Text) what was checked, as typed
-network-check-allowed = { $input } is not blocked
+network-check-allowed = { $input } matches no enabled filter list
 
-# Network, check result detail: the filter that matched.
-# $filter (Text) the filter name, untranslated
-network-check-filter = Filter: { $filter }
+# Network, check result, added while ad blocking is off.
+network-check-not-active = Ad blocking is off, so it is not blocked now.
+
+# Network, check result detail: the list that matched.
+# $filter (Text) the list name, untranslated
+network-check-filter = List: { $filter }
 
 # Network, check result detail: the rule that matched.
 # $rule (Text) the rule, untranslated
@@ -137,6 +148,10 @@ network-list-cached = downloaded
 
 # Network, lists table: no local copy of the list yet. At most 14 cells.
 network-list-not-cached = not downloaded
+
+# Network, warning under the lists table: a list that is on but not
+# downloaded blocks nothing.
+network-lists-not-downloaded = A list that is on but not downloaded blocks nothing until the lists are synced.
 
 ## Categories of lists and blocked requests
 
@@ -189,8 +204,16 @@ network-confirm-hosts = Hosts file: { $path }
 # $rules (Number) rules in the lists on disk
 network-confirm-enable-body = The domains of the enabled filter lists ({ $rules } rules) will be written into the hosts file. Lists that are out of date are downloaded first.
 
-# Dialog body: what turning ad blocking off does.
-network-confirm-disable-body = The lines PRX-SD wrote will be removed from the hosts file. Every other line stays as it is.
+# Dialog body, first paragraph: what the user loses by turning ad blocking off.
+# $rules (Number) rules in the enabled lists
+network-confirm-disable-consequence = Domains on the enabled filter lists ({ $rules } rules), malware domains included, will no longer be blocked on this computer, for every user.
+
+# Dialog body, first paragraph, when the lists were not read (the data
+# directory is not trusted): what the user loses by turning ad blocking off.
+network-confirm-disable-consequence-unread = Domains on the filter lists, malware domains included, will no longer be blocked on this computer, for every user.
+
+# Dialog body, last paragraph: how turning ad blocking off changes the hosts file.
+network-confirm-disable-body = PRX-SD's lines are removed from the hosts file; every other line stays as it is.
 
 # Dialog button: turn ad blocking on. One or two words.
 network-button-enable = Turn on
@@ -210,7 +233,7 @@ network-done-disabled = Ad blocking is off.
 
 # Status line: root turned ad blocking off on an untrusted data directory;
 # only the hosts file changed.
-network-done-disabled-untrusted = The product's lines were removed from the hosts file. The on/off setting in the untrusted data folder was left as it is.
+network-done-disabled-untrusted = PRX-SD's lines were removed from the hosts file. The on/off setting in the untrusted data directory was left as it is.
 
 # Status line: the lists were downloaded again.
 # $synced (Number) lists downloaded
