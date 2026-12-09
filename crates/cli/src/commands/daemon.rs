@@ -636,6 +636,11 @@ pub async fn run(
         .map(|handle| ("ebpf", handle.pipeline.liveness(), !ebpf_fail_open));
     #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
     let sidecar = None;
+    // Listen for the stop signals before the service starts and announces
+    // itself, so a signal sent on the announcement takes the shutdown path
+    // (and the PID file is removed).
+    let shutdown = super::realtime::shutdown_signal();
+    tokio::pin!(shutdown);
     let mut guard = ServiceGuard::start(
         &trust,
         realtime::watched_count(&paths),
@@ -652,8 +657,6 @@ pub async fn run(
             remove_pid_file(path);
         }
     })?;
-    let shutdown = super::realtime::shutdown_signal();
-    tokio::pin!(shutdown);
 
     // 3b. Background migration of vault entries of earlier versions (P010
     // C2-F), now that the service is up: under the vault lock, skipped

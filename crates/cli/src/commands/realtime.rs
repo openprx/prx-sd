@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
-use tokio::signal;
 
 use prx_sd_core::{DataDirTrust, FileStamp, ScanConfig, ScanEngine, ThreatLevel};
 use prx_sd_realtime::event::FileEvent;
@@ -39,29 +38,63 @@ pub(super) const SOURCE_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// service manager restarts the service.
 pub(super) const EXIT_SOURCE_FAILED: i32 = 70;
 
-/// Resolves on Ctrl+C or SIGINT, and on Unix also on SIGTERM (the signal a
+/// Listens for Ctrl+C or SIGINT, and on Unix also for SIGTERM (the signal a
 /// service manager stops a service with), so that both take the same
 /// shutdown path: the status socket is removed and the PID file deleted.
-/// Create it once, before the event loop, so no signal between two loop
-/// iterations is missed.
-pub(super) async fn shutdown_signal() {
+///
+/// The listeners are installed when this function is called, not when the
+/// returned future is first polled: a signal that arrives in between is kept
+/// and resolves the future on its first poll. Call it once, before the
+/// service announces that it is active, so a signal sent on that
+/// announcement never meets the default disposition and kills the process
+/// past the shutdown path.
+pub(super) fn shutdown_signal() -> impl Future<Output = ()> {
     #[cfg(unix)]
-    {
+    let (interrupt, terminate) = {
         use tokio::signal::unix::{SignalKind, signal as unix_signal};
-        match unix_signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                }
-                return;
-            }
-            Err(e) => tracing::warn!(error = %e, "cannot listen for SIGTERM; only Ctrl+C stops the monitor"),
-        }
+        let interrupt = unix_signal(SignalKind::interrupt())
+            .inspect_err(|e| tracing::error!(error = %e, "cannot listen for Ctrl+C"))
+            .ok();
+        let terminate = unix_signal(SignalKind::terminate())
+            .inspect_err(|e| tracing::warn!(error = %e, "cannot listen for SIGTERM; only Ctrl+C stops the monitor"))
+            .ok();
+        (interrupt, terminate)
+    };
+    #[cfg(not(unix))]
+    let interrupt = tokio::signal::windows::ctrl_c()
+        .inspect_err(|e| tracing::error!(error = %e, "cannot listen for Ctrl+C"))
+        .ok();
+    async move {
+        #[cfg(unix)]
+        tokio::select! {
+            () = received(interrupt) => {}
+            () = received(terminate) => {}
+        };
+        #[cfg(not(unix))]
+        received(interrupt).await;
     }
-    if let Err(e) = signal::ctrl_c().await {
-        tracing::error!(error = %e, "cannot listen for Ctrl+C");
-        std::future::pending::<()>().await;
+}
+
+/// Resolves when the listener receives its signal; never without a
+/// listener.
+#[cfg(unix)]
+async fn received(listener: Option<tokio::signal::unix::Signal>) {
+    match listener {
+        Some(mut listener) => {
+            listener.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Resolves when the listener receives Ctrl+C; never without a listener.
+#[cfg(not(unix))]
+async fn received(listener: Option<tokio::signal::windows::CtrlC>) {
+    match listener {
+        Some(mut listener) => {
+            listener.recv().await;
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -837,6 +870,10 @@ pub async fn run(
     // Protected directory enforcer (blocks unauthorised writes to sensitive paths).
     let protected_dirs = ProtectedDirsEnforcer::new(ProtectedDirsConfig::default());
 
+    // Listen for the stop signals before the service starts and announces
+    // itself, so a signal sent on the announcement takes the shutdown path.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     let mut guard = ServiceGuard::start(
         &trust,
         watched_count(&paths),
@@ -847,8 +884,6 @@ pub async fn run(
         None,
     )
     .await?;
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
 
     println!(
         "\n{} Monitoring active. Press {} to stop.\n",
@@ -1233,6 +1268,11 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
         println!("  {} {}", "Watching:".green(), p.display());
     }
 
+    // Listen for the stop signals before the monitor announces itself, so a
+    // signal sent on the announcement takes the shutdown path.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     println!(
         "\n{} Monitoring active. Press {} to stop.\n",
         ">>>".green().bold(),
@@ -1252,8 +1292,6 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
         None,
     )
     .await?;
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
 
     // Drain events from the fanotify receiver. Permission events were
     // answered by the reader; the service's own events (its scans and its
@@ -1376,6 +1414,11 @@ async fn try_ebpf_monitor(
         }
     };
 
+    // Listen for the stop signals before the service starts and announces
+    // itself, so a signal sent on the announcement takes the shutdown path.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     // The programs load and attach in the reader thread: the status socket
     // starts only once they are attached (P002 batch 4g-F1). The eBPF
     // pipeline watches the whole system, one scope, and only with a policy
@@ -1409,9 +1452,6 @@ async fn try_ebpf_monitor(
         "{} eBPF pipeline started — streaming events + correlation (Ctrl+C to stop)",
         ">>>".green().bold()
     );
-
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
 
     // Stream events + alerts until Ctrl+C.
     loop {
@@ -1742,6 +1782,23 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(outcome, BlockOutcome::Removed { other_links: Some(0) });
         assert!(!path.exists());
+    }
+
+    /// The stop listeners exist as soon as `shutdown_signal` returns: a
+    /// SIGTERM sent before its future is first polled is kept and resolves
+    /// it, instead of ending the process by the default disposition (as a
+    /// SIGTERM sent on the "Monitoring active" line did while the listener
+    /// was installed only on the first poll).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_before_first_poll_takes_the_shutdown_path() {
+        let shutdown = shutdown_signal();
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        tokio::time::timeout(Duration::from_secs(30), shutdown).await.unwrap();
     }
 
     /// A run that is not root binds no status socket, and still gets a

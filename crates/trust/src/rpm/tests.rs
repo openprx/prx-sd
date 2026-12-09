@@ -172,6 +172,7 @@ fn rpm_configuration_and_key_locations_are_trust_anchors() {
         "/etc/pki/tls/openssl.d/pkcs11.conf",
         "/etc/ssl/openssl.cnf",
         "/etc/ssl/openssl.cnf.d/local.cnf",
+        "/usr/lib/ssl/openssl.cnf",
         "/etc/crypto-policies/back-ends/opensslcnf.config",
         "/usr/share/crypto-policies/DEFAULT/opensslcnf.txt",
     ];
