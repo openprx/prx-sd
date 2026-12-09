@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(e.grants.first().map(|(u, _)| *u), Some(1000));
         let e = explain(&fx.store, &fx.sets, ActiveAllowlist::default(), &path, 1002).unwrap();
         assert_eq!(e.class, TrustClass::Untrusted);
-        assert!(e.grants.is_empty());
+        assert_eq!(e.grants, Vec::<(u32, AllowGrant)>::new());
         assert_eq!(bit_names(bits::INTERP | bits::SHELL), vec!["INTERP", "SHELL"]);
     }
 }

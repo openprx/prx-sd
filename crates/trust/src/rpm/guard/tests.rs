@@ -206,9 +206,9 @@ fn loader_configuration_and_cache_name_candidates() {
     fx.file("lib64/glibc-hwcaps/x86-64-v3/libx.so.1", b"x");
     fx.file("lib64/tls/libx.so.1", b"x");
     fx.file("opt/elsewhere/libx.so.1", b"x");
-    let mut cached: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    cached.insert("libx.so.1".to_owned(), vec![fx.root.join("opt/elsewhere/libx.so.1")]);
-    let found = candidates("libx.so.1", &[fx.root.join("lib64")], &cached);
+    let mut loader_map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    loader_map.insert("libx.so.1".to_owned(), vec![fx.root.join("opt/elsewhere/libx.so.1")]);
+    let found = candidates("libx.so.1", &[fx.root.join("lib64")], &loader_map);
     assert_eq!(found.len(), 4, "{found:?}");
 }
 

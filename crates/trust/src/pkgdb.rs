@@ -1,5 +1,7 @@
 //! Package trust (design 1.1 `package-verified`, TR-11, TR-12; P010 T2
-//! absorbed): installed-package databases of dpkg, rpm, pacman and apk, the
+//! absorbed).
+//!
+//! Installed-package databases of dpkg, rpm, pacman and apk, the
 //! signed-repository origin of each package, the files each owns with their
 //! database digests, and verification of downloaded archives into `pkgfile`.
 //!
@@ -166,13 +168,15 @@ fn read_index_file(path: &Path, expected: (Sha256, u64)) -> Option<String> {
 /// quoted string, or else the first word (`"true";`, `yes`, `1`, `on`).
 fn true_word(value: &str) -> bool {
     let value = value.trim_start();
-    let word = match value.strip_prefix('"') {
-        Some(rest) => rest.split('"').next().unwrap_or_default(),
-        None => value
-            .split(|c: char| c.is_whitespace() || c == ';' || c == '}')
-            .next()
-            .unwrap_or_default(),
-    };
+    let word = value.strip_prefix('"').map_or_else(
+        || {
+            value
+                .split(|c: char| c.is_whitespace() || c == ';' || c == '}')
+                .next()
+                .unwrap_or_default()
+        },
+        |rest| rest.split('"').next().unwrap_or_default(),
+    );
     matches!(
         word.trim().to_ascii_lowercase().as_str(),
         "true" | "yes" | "1" | "on" | "enable"
@@ -229,16 +233,16 @@ fn uri_to_file_name(uri: &str) -> String {
         }
         _ => uri,
     };
-    let joined = match rest.strip_prefix("//") {
-        Some(authority_and_path) => {
+    let joined = rest.strip_prefix("//").map_or_else(
+        || rest.to_owned(),
+        |authority_and_path| {
             let (authority, path) = authority_and_path
                 .find('/')
                 .map_or((authority_and_path, ""), |at| authority_and_path.split_at(at));
             let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
             format!("{host}{path}")
-        }
-        None => rest.to_owned(),
-    };
+        },
+    );
     let mut out = String::with_capacity(joined.len());
     for b in joined.trim_end_matches('/').bytes() {
         if b == b'/' {
@@ -277,10 +281,9 @@ fn trusted_one_line(text: &str) -> Vec<String> {
             continue;
         };
         let rest = rest.trim_start();
-        let (options, rest) = match rest.strip_prefix('[') {
-            Some(r) => r.split_once(']').unwrap_or((r, "")),
-            None => ("", rest),
-        };
+        let (options, rest) = rest
+            .strip_prefix('[')
+            .map_or(("", rest), |r| r.split_once(']').unwrap_or((r, "")));
         let trusted = options.split_whitespace().any(|o| {
             o.split_once('=')
                 .is_some_and(|(k, v)| k.eq_ignore_ascii_case("trusted") && true_word(v))
@@ -418,7 +421,7 @@ pub(crate) fn md5_from_hex(s: &str) -> Option<[u8; 16]> {
         return None;
     }
     let mut out = [0u8; 16];
-    for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    for (dst, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
         let text = std::str::from_utf8(pair).ok()?;
         *dst = u8::from_str_radix(text, 16).ok()?;
     }
@@ -658,9 +661,7 @@ pub fn inspect(file: &File) -> std::io::Result<Inspection> {
     let digests = crate::index::digests_of(&buf);
     let elf = buf.starts_with(b"\x7fELF");
     let needed = if elf {
-        goblin::elf::Elf::parse(&buf)
-            .map(|e| e.libraries.iter().map(|s| (*s).to_owned()).collect())
-            .unwrap_or_default()
+        goblin::elf::Elf::parse(&buf).map_or_default(|e| e.libraries.iter().map(|s| (*s).to_owned()).collect())
     } else {
         Vec::new()
     };
@@ -869,13 +870,13 @@ pub fn index_packages(
             ));
         }
         let scripts = package_scripts(pkg, origin_ok);
-        store.put_provenance_batch(provs)?;
+        store.put_provenance_batch(&provs)?;
         counts.verified =
             counts
                 .verified
                 .saturating_sub(recheck_generations(store, &*opts.write_gen, inserted, &mut releases)?);
         releases.finish(&*opts.write_gen);
-        store.put_pkg_batch(pkgs)?;
+        store.put_pkg_batch(&pkgs)?;
         store.put_pkg_scripts(scripts)?;
     }
     let managers: HashSet<PkgManager> = packages.iter().map(|p| p.manager).collect();
@@ -1136,8 +1137,7 @@ pub fn verify_archive(
     let verified_by = apt
         .packages
         .get(&(name.clone(), version.clone(), arch.clone()))
-        .map(|(_, r)| r.clone())
-        .unwrap_or_default();
+        .map_or_default(|(_, r)| r.clone());
     let rec = PkgFileRecord {
         manager: PkgManager::Dpkg,
         package: BoundedStr::truncated(name),

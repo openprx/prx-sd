@@ -241,7 +241,10 @@ fn trust_allow_refused_on_identity_change() {
         idx.grant(shown, current, 1000, "ok", false),
         Err(GrantError::IdentityChanged)
     ));
-    assert!(fx.store.grants(10).unwrap().is_empty());
+    assert_eq!(
+        fx.store.grants(10).unwrap(),
+        Vec::<(IdentityKey, u32, crate::records::AllowGrant)>::new()
+    );
     assert_eq!(idx.classify(&current, 1000).unwrap().class, TrustClass::Untrusted);
 }
 
@@ -335,6 +338,7 @@ impl WriteGenSource for ScriptedGen {
         self.reserved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut gens = self.gens.lock();
         let value = if gens.len() > 1 { gens.remove(0) } else { gens[0] };
+        drop(gens);
         Ok(Some(value))
     }
 

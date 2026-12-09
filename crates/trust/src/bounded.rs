@@ -19,8 +19,7 @@ impl Sha256 {
             return None;
         }
         let mut out = [0u8; 32];
-        for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-            let [hi, lo] = <[u8; 2]>::try_from(pair).ok()?;
+        for (dst, &[hi, lo]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
             *dst = (hex_value(hi)? << 4) | hex_value(lo)?;
         }
         Some(Self(out))
@@ -242,11 +241,11 @@ impl<T, const N: usize> BoundedVec<T, N> {
         self.0.iter()
     }
 
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }

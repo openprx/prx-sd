@@ -58,14 +58,12 @@ pub fn device_name(sys: &Path, major: u64, minor: u64) -> String {
         return format!("dm:{uuid}");
     }
     let real = std::fs::canonicalize(&node).unwrap_or(node);
-    let (disk, part) = match first_of(&real, &["partition"]) {
-        Some(part) => (real.parent().map(Path::to_path_buf).unwrap_or_default(), part),
-        None => (real.clone(), "0".to_owned()),
-    };
-    match first_of(&disk, &["wwid", "device/wwid", "device/serial", "serial"]) {
-        Some(hw) => format!("hw:{hw}:{part}"),
-        None => format!("dev:{major}:{minor}"),
-    }
+    let (disk, part) = first_of(&real, &["partition"]).map_or_else(
+        || (real.clone(), "0".to_owned()),
+        |part| (real.parent().map_or_default(Path::to_path_buf), part),
+    );
+    first_of(&disk, &["wwid", "device/wwid", "device/serial", "serial"])
+        .map_or_else(|| format!("dev:{major}:{minor}"), |hw| format!("hw:{hw}:{part}"))
 }
 
 /// The backing block devices of a filesystem whose files report `st_dev`.

@@ -72,7 +72,7 @@ async fn trust_explain_reads_the_index() {
     fs::write(&file, b"\x7fELF swapped").unwrap();
     let e = sdk.trust_explain(&file).await.unwrap();
     assert_eq!(e.class, TrustClassView::Untrusted);
-    assert!(e.identity_bits.is_empty());
+    assert_eq!(e.identity_bits, Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -127,7 +127,10 @@ async fn trust_list_filtered_by_caller_uid() {
 #[tokio::test]
 async fn trust_list_without_index_is_empty() {
     let (_tmp, _data_dir, sdk) = sdk();
-    assert!(sdk.trust_list(TrustFilter::default()).await.unwrap().is_empty());
+    assert_eq!(
+        sdk.trust_list(TrustFilter::default()).await.unwrap(),
+        Vec::<TrustEntry>::new()
+    );
 }
 
 #[test]

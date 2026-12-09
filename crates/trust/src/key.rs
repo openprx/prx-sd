@@ -336,6 +336,7 @@ impl FsTable {
             return Err(BindError::Retired(entry.fs));
         }
         state.by_dev.insert(st_dev, entry);
+        drop(state);
         Ok(())
     }
 
@@ -391,6 +392,7 @@ impl FsTable {
             }
         }
         state.by_dev.insert(st_dev, entry);
+        drop(state);
         Ok(entry)
     }
 
@@ -507,6 +509,7 @@ impl FsTable {
 }
 
 #[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // the other platforms' variant fails
 fn dev_ino(meta: &std::fs::Metadata) -> Result<(u64, u64), KeyError> {
     use std::os::unix::fs::MetadataExt;
     Ok((meta.dev(), meta.ino()))

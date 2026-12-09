@@ -62,7 +62,7 @@ fn fingerprints_from_armored_and_binary_keys() {
     assert_eq!(key_fingerprints(armored(&packet).as_bytes()), vec![fp.clone()]);
     // A new-format subkey packet (tag 14) is listed as well.
     let sub = key_body(9);
-    let mut both = packet.clone();
+    let mut both = packet;
     both.push(0xc0 | 14);
     both.push(u8::try_from(sub.len()).unwrap());
     both.extend_from_slice(&sub);
@@ -73,7 +73,7 @@ fn fingerprints_from_armored_and_binary_keys() {
     assert!(fp.matches_id(&hex[32..]));
     assert!(fp.matches_id(&hex[24..].to_ascii_uppercase()));
     assert!(!fp.matches_id(&hex[..8]));
-    assert!(key_fingerprints(b"not a key").is_empty());
+    assert_eq!(key_fingerprints(b"not a key"), Vec::<Fingerprint>::new());
     assert_eq!(base64_decode(&base64_encode(b"round trip!")).unwrap(), b"round trip!");
 }
 
@@ -401,7 +401,10 @@ fn installed_query_output_framing_is_checked() {
     let (pkgs, holds) = installed_packages(&format!("{bash}{meta}"), &debug, &keyring);
     assert!(holds);
     assert_eq!(pkgs.len(), 2);
-    assert!(pkgs.iter().find(|p| p.name == "basesystem").unwrap().files.is_empty());
+    assert_eq!(
+        pkgs.iter().find(|p| p.name == "basesystem").unwrap().files,
+        Vec::<(PathBuf, Option<FileDigest>)>::new()
+    );
     assert!(pkgs.iter().find(|p| p.name == "bash").unwrap().signed_origin);
     // The injection: an unsigned header (12) whose one file name carries a
     // newline and a complete line for the signed header 11.
@@ -475,7 +478,7 @@ fn rpm_header_key_id_must_be_unique_and_private() {
     assert!(keyring_with(&fp, &[]).signed_by(&id));
     let mut twin = fp.clone();
     twin.bytes[0] ^= 0xff; // same low 32 bits, other key
-    assert!(!keyring_with(&fp, &[twin.clone()]).signed_by(&id));
+    assert!(!keyring_with(&fp, &[twin]).signed_by(&id));
     let outside = KeyringView {
         private: BTreeSet::new(),
         system: vec![fp],

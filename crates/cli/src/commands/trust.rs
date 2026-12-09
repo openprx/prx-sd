@@ -244,7 +244,7 @@ pub async fn run_list(data_dir: &Path, class: Option<TrustClassView>, limit: usi
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
-        let by = e.granted_by.map(|u| format!(" (uid {u})")).unwrap_or_default();
+        let by = e.granted_by.map_or_default(|u| format!(" (uid {u})"));
         println!("{class:<18} {}{by}", safe(&e.first_path));
     }
     println!("{} entries", entries.len());

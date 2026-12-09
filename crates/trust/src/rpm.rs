@@ -187,7 +187,7 @@ pub fn armor_blocks(text: &str) -> Vec<Vec<u8>> {
 /// checked, and unparsable data yields what was found before it.
 pub fn key_fingerprints(data: &[u8]) -> Vec<Fingerprint> {
     let blocks = if data.starts_with(b"-----BEGIN") {
-        std::str::from_utf8(data).map(armor_blocks).unwrap_or_default()
+        std::str::from_utf8(data).map_or_default(armor_blocks)
     } else {
         vec![data.to_vec()]
     };
@@ -968,8 +968,7 @@ pub fn build_private_keyring(
     let records = guard
         .run(&pubkey_query(home, dbpath), None)
         .filter(|(ok, _, _)| *ok)
-        .map(|(_, out, _)| pubkey_records(&out))
-        .unwrap_or_default();
+        .map_or_default(|(_, out, _)| pubkey_records(&out));
     let system: Vec<Fingerprint> = records.iter().flat_map(|r| key_fingerprints(r.as_bytes())).collect();
     sources.extend(records.into_iter().map(|r| KeySource {
         origin: "gpg-pubkey".to_owned(),

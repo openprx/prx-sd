@@ -235,7 +235,7 @@ pub fn run(
                 origin_probe,
                 &mut rec,
             )?;
-            if rec.inspected % 256 == 0 {
+            if rec.inspected.is_multiple_of(256) {
                 progress(&rec);
             }
         }

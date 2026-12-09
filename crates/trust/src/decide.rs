@@ -128,6 +128,8 @@ pub enum CommandMatch {
 /// The object of a decision. For a rename, `Access::Rename::source_member`
 /// says whether this view is the source object (renamed away) or the target
 /// (the name renamed into or over).
+// Independent facts of the object as the kernel reports them, each a flag.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ObjectView {
     /// By object first, path matcher add-only (M4).
@@ -355,14 +357,16 @@ const fn rank(rule: RefuseRule) -> u8 {
     }
 }
 
-const fn stronger(current: Option<RefuseRule>, candidate: RefuseRule) -> Option<RefuseRule> {
+const fn stronger(current: Option<RefuseRule>, candidate: RefuseRule) -> RefuseRule {
     match current {
-        Some(c) if rank(c) <= rank(candidate) => Some(c),
-        _ => Some(candidate),
+        Some(c) if rank(c) <= rank(candidate) => c,
+        _ => candidate,
     }
 }
 
 /// What a file-level access does, for the set rules.
+// One flag per kind of file operation the set rules distinguish.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy)]
 struct FileOp {
     any: bool,
@@ -395,35 +399,35 @@ fn set_refusal(object: &ObjectView, op: FileOp) -> Option<RefuseRule> {
     // rename or rmdir of a holding directory. Credential-store files the
     // tree created itself are its own files (S4).
     if s.has(SetMask::CREDENTIAL_STORES) && !object.own_tree_created && op.any {
-        out = stronger(out, RefuseRule::A1);
+        out = Some(stronger(out, RefuseRule::A1));
     }
     if s.has(SetMask::HOLDING) && (op.rename || op.rmdir) {
-        out = stronger(out, RefuseRule::A1);
+        out = Some(stronger(out, RefuseRule::A1));
     }
     // A6: security tools and trust anchors; the system manager's control
     // FIFO is handled with the root rows in `decide`.
     if (s.has(SetMask::SECURITY_TOOLS) || s.has(SetMask::TRUST_ANCHORS))
         && (op.write || op.create || op.unlink || op.rename || op.link || op.rmdir)
     {
-        out = stronger(out, RefuseRule::A6);
+        out = Some(stronger(out, RefuseRule::A6));
     }
     // A5: kernel code and control.
     if (s.has(SetMask::KERNEL_CODE) || s.has(SetMask::KERNEL_CONTROL))
         && (op.write || op.create || op.rename || op.link)
     {
-        out = stronger(out, RefuseRule::A5);
+        out = Some(stronger(out, RefuseRule::A5));
     }
     // A2: backups.
     if s.has(SetMask::BACKUPS) && (op.write || op.unlink || op.rename || op.rmdir) {
-        out = stronger(out, RefuseRule::A2);
+        out = Some(stronger(out, RefuseRule::A2));
     }
     if object.block_dev && op.write {
-        out = stronger(out, RefuseRule::A2);
+        out = Some(stronger(out, RefuseRule::A2));
     }
     // A3: persistence: write-open, create, mkdir, symlink, link into,
     // rename into.
     if s.has(SetMask::PERSISTENCE) && (op.write || op.create || op.into) {
-        out = stronger(out, RefuseRule::A3);
+        out = Some(stronger(out, RefuseRule::A3));
     }
     out
 }

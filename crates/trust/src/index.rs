@@ -1,7 +1,8 @@
-//! The trust index: classification of identities, re-admission by digest,
-//! `user-allowed` grants and remembered answers, and re-derivation of
-//! `signed-allowlist` trust on a `trust-data` change (design 1.1, 1.3, 5.3,
-//! 5.4; P007-update-format 6.10.3).
+//! The trust index (design 1.1, 1.3, 5.3, 5.4; P007-update-format 6.10.3).
+//!
+//! Classification of identities, re-admission by digest, `user-allowed`
+//! grants and remembered answers, and re-derivation of `signed-allowlist`
+//! trust on a `trust-data` change.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -394,19 +395,16 @@ impl<'a> TrustIndex<'a> {
                     continue;
                 }
                 let listed = p.sha256.is_some_and(|s| active.hashes.contains(&s));
-                match (listed, active.digest) {
-                    (true, Some(digest)) => {
-                        p.signer = Signer::SignedAllowlist {
-                            list_version: active.serial,
-                            list_digest: digest,
-                        };
-                    }
-                    _ => {
-                        p.trust = TrustClass::Untrusted;
-                        p.reason = TrustReason::Revoked;
-                        p.signer = Signer::None;
-                        p.bits = 0;
-                    }
+                if let (true, Some(digest)) = (listed, active.digest) {
+                    p.signer = Signer::SignedAllowlist {
+                        list_version: active.serial,
+                        list_digest: digest,
+                    };
+                } else {
+                    p.trust = TrustClass::Untrusted;
+                    p.reason = TrustReason::Revoked;
+                    p.signer = Signer::None;
+                    p.bits = 0;
                 }
                 changes.push((key.to_vec(), p));
             }

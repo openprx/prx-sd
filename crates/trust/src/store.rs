@@ -357,9 +357,9 @@ impl TrustStore {
 
     /// Stores many records in one transaction (the baseline, the package
     /// indexer).
-    pub fn put_provenance_batch(&self, items: Vec<(IdentityKey, Provenance)>) -> Result<(), StoreError> {
+    pub fn put_provenance_batch(&self, items: &[(IdentityKey, Provenance)]) -> Result<(), StoreError> {
         let mut encoded = Vec::with_capacity(items.len());
-        for (id, prov) in &items {
+        for (id, prov) in items {
             encoded.push((id.to_bytes(), prov.encode()?));
         }
         let cap = self.limits.prov;
@@ -479,9 +479,9 @@ impl TrustStore {
         self.read(|r, d| Ok(d.pkg.get(r, &obj.to_bytes())?.and_then(records::decode)))
     }
 
-    pub fn put_pkg_batch(&self, items: Vec<(ObjKey, PkgRecord)>) -> Result<(), StoreError> {
+    pub fn put_pkg_batch(&self, items: &[(ObjKey, PkgRecord)]) -> Result<(), StoreError> {
         let mut encoded = Vec::with_capacity(items.len());
-        for (obj, rec) in &items {
+        for (obj, rec) in items {
             encoded.push((obj.to_bytes(), records::encode(rec).ok_or(StoreError::Encode)?));
         }
         self.write(move |w, d| {
@@ -621,13 +621,17 @@ impl TrustStore {
         let shown: BoundedPath<512> = BoundedPath::sanitised(path);
         let cap = self.limits.prev;
         self.write(move |w, d| {
-            let mut rec: Prevalence = d.prev.get(w, &sha.0)?.and_then(records::decode).unwrap_or(Prevalence {
-                first_seen_ms: now_ms,
-                last_seen_ms: now_ms,
-                count: 0,
-                paths: crate::bounded::BoundedVec::new(),
-                last_verdict: None,
-            });
+            let mut rec: Prevalence = d
+                .prev
+                .get(w, &sha.0)?
+                .and_then(records::decode)
+                .unwrap_or_else(|| Prevalence {
+                    first_seen_ms: now_ms,
+                    last_seen_ms: now_ms,
+                    count: 0,
+                    paths: crate::bounded::BoundedVec::new(),
+                    last_verdict: None,
+                });
             rec.last_seen_ms = now_ms;
             rec.count = rec.count.saturating_add(1);
             if !rec.paths.iter().any(|p| p == &shown) {
@@ -701,15 +705,14 @@ impl TrustStore {
     /// `uid` is `None`. Returns how many were removed.
     pub fn remove_allow(&self, id: IdentityKey, uid: Option<u32>) -> Result<u64, StoreError> {
         self.write(move |w, d| {
-            let keys: Vec<Vec<u8>> = match uid {
-                Some(uid) => vec![allow_key(&id, uid).to_vec()],
-                None => {
-                    let mut keys = Vec::new();
-                    for entry in d.allow.prefix_iter(w, &id.to_bytes())? {
-                        keys.push(entry?.0.to_vec());
-                    }
-                    keys
+            let keys: Vec<Vec<u8>> = if let Some(uid) = uid {
+                vec![allow_key(&id, uid).to_vec()]
+            } else {
+                let mut keys = Vec::new();
+                for entry in d.allow.prefix_iter(w, &id.to_bytes())? {
+                    keys.push(entry?.0.to_vec());
                 }
+                keys
             };
             let mut removed = 0;
             for key in keys {
@@ -886,7 +889,7 @@ fn allow_key(id: &IdentityKey, uid: u32) -> [u8; IDENTITY_KEY_LEN + 4] {
     out
 }
 
-fn is_map_full(err: &StoreError) -> bool {
+const fn is_map_full(err: &StoreError) -> bool {
     matches!(err, StoreError::Heed(heed::Error::Mdb(MdbError::MapFull)))
 }
 
@@ -918,7 +921,7 @@ fn run_write<R>(
     }
 }
 
-fn is_map_resized(err: &heed::Error) -> bool {
+const fn is_map_resized(err: &heed::Error) -> bool {
     matches!(err, heed::Error::Mdb(MdbError::MapResized))
 }
 
@@ -949,15 +952,12 @@ fn evict_prov(w: &mut RwTxn<'_>, d: &Dbs, cap: u64, now_ms: i64) -> Result<(), S
     let mut candidates: Vec<(u8, i64, Vec<u8>)> = Vec::new();
     for entry in d.prov.iter(w)? {
         let (key, value) = entry?;
-        let candidate = match Provenance::decode(value) {
-            None => Some((0, i64::MIN)),
-            Some(p) => match p.gone_since_ms {
-                Some(gone) if !p.executed && now_ms.saturating_sub(gone) >= 30 * DAY_MS => Some((1, gone)),
-                Some(gone) => Some((2, gone)),
-                None if p.answers.is_empty() => Some((3, p.first_seen_ms)),
-                None => None,
-            },
-        };
+        let candidate = Provenance::decode(value).map_or(Some((0, i64::MIN)), |p| match p.gone_since_ms {
+            Some(gone) if !p.executed && now_ms.saturating_sub(gone) >= 30 * DAY_MS => Some((1, gone)),
+            Some(gone) => Some((2, gone)),
+            None if p.answers.is_empty() => Some((3, p.first_seen_ms)),
+            None => None,
+        });
         if let Some((rank, age)) = candidate {
             candidates.push((rank, age, key.to_vec()));
         }
@@ -1130,7 +1130,7 @@ mod tests {
         let mut gone = record(100);
         gone.gone_since_ms = Some(now - 40 * DAY_MS);
         store.put_provenance(id(100), &gone).unwrap();
-        let mut gone_exec = gone.clone();
+        let mut gone_exec = gone;
         gone_exec.executed = true;
         store.put_provenance(id(101), &gone_exec).unwrap();
         // Then enough live identities without answers to overflow twice.
@@ -1479,7 +1479,7 @@ mod tests {
             record_ctime_ns: None,
         };
         store
-            .put_pkg_batch(vec![(id(1).obj, row("kept")), (id(2).obj, row("gone"))])
+            .put_pkg_batch(&[(id(1).obj, row("kept")), (id(2).obj, row("gone"))])
             .unwrap();
         let installed = [(PkgManager::Dpkg, "kept".to_owned(), "1".to_owned(), "amd64".to_owned())]
             .into_iter()

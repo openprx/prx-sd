@@ -546,7 +546,7 @@ fn release_without_gpg_gives_no_signed_origin() {
     std::fs::write(lists.join("deb.example.org_debian_dists_stable_Release.gpg"), b"sig").unwrap();
     assert!(!apt(&fx).packages.is_empty());
     // A governed-written Release.gpg does not count either.
-    let index = load_apt_index(&fx.root, &|p| p.to_string_lossy().ends_with(".gpg"));
+    let index = load_apt_index(&fx.root, &|p| p.extension().is_some_and(|e| e == "gpg"));
     assert!(index.packages.is_empty());
 }
 

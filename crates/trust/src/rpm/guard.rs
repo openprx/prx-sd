@@ -365,7 +365,7 @@ impl Checker<'_> {
             return Ok(());
         };
         let text = String::from_utf8_lossy(&self.read_checked(&real, LOADER_FILE_MAX)?).into_owned();
-        let base = real.parent().map(Path::to_path_buf).unwrap_or_default();
+        let base = real.parent().map_or_default(Path::to_path_buf);
         for raw in text.lines() {
             let line = raw.split('#').next().unwrap_or_default().trim();
             if line.is_empty() || line.starts_with("hwcap") {
