@@ -146,11 +146,13 @@
 /*
  * Object key (design 1.2). The design's Rust order is fs, subvol, ino, gen;
  * the kernel layout puts the two u32 fields first so the 24 bytes carry no
- * padding. Userspace converts field by field.
+ * padding. Userspace converts field by field. The generation field is named
+ * `generation`, not `gen`: libbpf-cargo copies C field names into the Rust
+ * skeleton unescaped, and `gen` is a reserved keyword in Rust 2024.
  */
 struct obj_key {
     __u32 fs;
-    __u32 gen;
+    __u32 generation;
     __u64 subvol;
     __u64 ino;
 };
@@ -216,7 +218,7 @@ struct taint_cfg {
     __u32 calib_tgid;   /* the task whose descriptors key_calib reports */
     __u64 boot_id;      /* hash of /proc/sys/kernel/random/boot_id */
     __u64 scope_cgroup; /* 0: every task (production); else only tasks in this cgroup or below (tests, audit M1) */
-    __u32 gen;          /* generation of the programs that act; others return at once (audit S4) */
+    __u32 generation;   /* generation of the programs that act; others return at once (audit S4) */
     __u32 storage_mode; /* STORAGE_*: fixed by the first start, kept by every restart */
     __u32 fs_next;      /* next fs_index number; numbers are never reused (audit M8, G4) */
     __u32 scope_level;  /* informational: cgroup level of scope_cgroup */

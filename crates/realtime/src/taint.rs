@@ -273,9 +273,11 @@ impl<const N: usize> Wr<N> {
 /// The object key every kernel map and record uses to name a filesystem
 /// object (design 1.2, M5).
 ///
-/// Same fields as the design's `ObjKey`; the
-/// kernel layout (`struct obj_key`) orders them `fs, gen, subvol, ino` so
-/// that the 24 bytes carry no padding.
+/// Same fields as the design's `ObjKey`, with its `gen` named `generation`
+/// as in `taint.h` (`gen` is reserved in Rust 2024 and libbpf-cargo does not
+/// escape it in the generated skeleton); the kernel layout
+/// (`struct obj_key`) orders them `fs, generation, subvol, ino` so that the
+/// 24 bytes carry no padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ObjKey {
     /// Index into the service's filesystem table (one entry per superblock).
@@ -285,7 +287,7 @@ pub struct ObjKey {
     /// `i_ino`.
     pub ino: u64,
     /// `i_generation` where the filesystem has it, else 0.
-    pub r#gen: u32,
+    pub generation: u32,
 }
 
 impl ObjKey {
@@ -296,7 +298,7 @@ impl ObjKey {
     pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
         let mut w = Wr::<{ Self::KERNEL_SIZE }>::new();
         w.u32(self.fs);
-        w.u32(self.r#gen);
+        w.u32(self.generation);
         w.u64(self.subvol);
         w.u64(self.ino);
         w.done()
@@ -313,14 +315,14 @@ impl ObjKey {
             fs,
             subvol,
             ino,
-            r#gen: generation,
+            generation,
         })
     }
 }
 
 impl fmt::Display for ObjKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}:{}", self.fs, self.subvol, self.ino, self.r#gen)
+        write!(f, "{}:{}:{}:{}", self.fs, self.subvol, self.ino, self.generation)
     }
 }
 
@@ -848,7 +850,7 @@ pub struct TaintCfg {
     /// (the test scope, audit M1).
     pub scope_cgroup: u64,
     /// Generation of the programs that act (restart replacement, audit S4).
-    pub r#gen: u32,
+    pub generation: u32,
     /// `STORAGE_*`: fixed by the first start, kept by every restart.
     pub storage_mode: u32,
     /// The next `fs_index` number; numbers are never reused (G4).
@@ -870,7 +872,7 @@ impl TaintCfg {
         w.u32(self.calib_tgid);
         w.u64(self.boot_id);
         w.u64(self.scope_cgroup);
-        w.u32(self.r#gen);
+        w.u32(self.generation);
         w.u32(self.storage_mode);
         w.u32(self.fs_next);
         w.u32(self.scope_level);
@@ -887,7 +889,7 @@ impl TaintCfg {
             calib_tgid: r.u32()?,
             boot_id: r.u64()?,
             scope_cgroup: r.u64()?,
-            r#gen: r.u32()?,
+            generation: r.u32()?,
             storage_mode: r.u32()?,
             fs_next: r.u32()?,
             scope_level: r.u32()?,
@@ -1551,7 +1553,7 @@ mod tests {
             calib_tgid: 2,
             boot_id: 3,
             scope_cgroup: 4,
-            r#gen: 5,
+            generation: 5,
             storage_mode: STORAGE_FB,
             fs_next: 6,
             scope_level: 7,
@@ -1586,7 +1588,7 @@ mod tests {
                 fs: 3,
                 subvol: 5,
                 ino: 6,
-                r#gen: 4,
+                generation: 4,
             },
             tree_id: 0xfeed,
         };
@@ -1600,7 +1602,7 @@ mod tests {
             fs: 3,
             subvol: 257,
             ino: 0x1122_3344_5566,
-            r#gen: 9,
+            generation: 9,
         };
         let b = k.to_kernel_bytes();
         assert_eq!(b.get(..4), Some(&3u32.to_ne_bytes()[..]));
@@ -1768,7 +1770,7 @@ mod tests {
                 fs: 1,
                 subvol: 0,
                 ino: 42,
-                r#gen: 7,
+                generation: 7,
             },
         };
         assert_eq!(TaintEvent::from_kernel_bytes(&ev.to_kernel_bytes()), Some(ev));
@@ -1804,7 +1806,7 @@ mod tests {
                 fs: 2,
                 subvol: 0,
                 ino: 9,
-                r#gen: 1,
+                generation: 1,
             }
             .to_kernel_bytes(),
         );

@@ -71,7 +71,7 @@ const volatile __u32 use_task_storage = 1;
 const volatile __u32 fb_cap = 1;
 /* 1 when the btrfs subvolume key may be read (KC-14 probe). */
 const volatile __u32 btrfs_key_ok = 0;
-/* The generation of this program set; it acts only while taint_cfg.gen equals it. */
+/* The generation of this program set; it acts only while taint_cfg.generation equals it. */
 const volatile __u32 my_gen = 0;
 /* 1 when the tier 1 refusal programs are attached (they then own governed writes). */
 const volatile __u32 tier1_progs = 0;
@@ -303,7 +303,7 @@ static __always_inline bool task_in_scope(struct task_struct *t, struct taint_cf
 static __always_inline struct taint_cfg *active_for(struct task_struct *t)
 {
     struct taint_cfg *c = cfg();
-    if (!c || c->gen != my_gen)
+    if (!c || c->generation != my_gen)
         return NULL;
     if (!task_in_scope(t, c))
         return NULL;
@@ -319,7 +319,7 @@ static __always_inline struct taint_cfg *active(void)
 static __always_inline bool active_global(void)
 {
     struct taint_cfg *c = cfg();
-    return c && c->gen == my_gen;
+    return c && c->generation == my_gen;
 }
 
 static __always_inline bool governed(__u32 flags)
@@ -414,7 +414,7 @@ static __always_inline bool obj_key_of(struct inode *inode, struct obj_key *k, _
     __u32 flags = fe->flags;
     k->fs = fe->fs;
     k->ino = BPF_CORE_READ(inode, i_ino);
-    k->gen = (flags & FS_HAS_GEN) ? BPF_CORE_READ(inode, i_generation) : 0;
+    k->generation = (flags & FS_HAS_GEN) ? BPF_CORE_READ(inode, i_generation) : 0;
     k->subvol = 0;
     if (BPF_CORE_READ(sb, s_magic) == BTRFS_SUPER_MAGIC)
         k->subvol = btrfs_subvol(inode);
@@ -561,7 +561,7 @@ static __always_inline bool emit(__u32 kind, struct task_struct *t, __u64 tree, 
         e->obj = *obj;
     } else {
         e->obj.fs = 0;
-        e->obj.gen = 0;
+        e->obj.generation = 0;
         e->obj.subvol = 0;
         e->obj.ino = 0;
     }

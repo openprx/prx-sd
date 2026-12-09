@@ -1389,7 +1389,7 @@ impl TaintMaps {
             fs,
             subvol,
             ino: md.ino(),
-            r#gen: generation,
+            generation,
         }))
     }
 
@@ -1763,7 +1763,7 @@ impl TaintRuntime {
     ///    generation, do nothing;
     /// 4. every new program is attached and its link pinned under
     ///    `links/g<n+1>/`;
-    /// 5. `taint_cfg.gen` flips to `n + 1` in one map write: from then on
+    /// 5. `taint_cfg.generation` flips to `n + 1` in one map write: from then on
     ///    only the new programs act;
     /// 6. the old generation's links are unpinned, which detaches them.
     ///
@@ -1798,7 +1798,7 @@ impl TaintRuntime {
         } else {
             None
         };
-        let prev_gen = prev.map_or(0, |c| c.r#gen);
+        let prev_gen = prev.map_or(0, |c| c.generation);
         let task_storage = match prev.map(|c| c.storage_mode) {
             Some(taint::STORAGE_TASK) => true,
             Some(taint::STORAGE_FB) => false,
@@ -1898,7 +1898,7 @@ impl TaintRuntime {
             c.boot_id = taint::boot_id_hash(&boot_id);
             c.scope_cgroup = scope_cgroup;
             c.scope_level = scope_level;
-            c.r#gen = prev_gen;
+            c.generation = prev_gen;
             c.storage_mode = if task_storage {
                 taint::STORAGE_TASK
             } else {
@@ -1927,7 +1927,7 @@ impl TaintRuntime {
         }
 
         // 5. Flip.
-        maps.update_cfg(|c| c.r#gen = plan.my_gen)?;
+        maps.update_cfg(|c| c.generation = plan.my_gen)?;
 
         // 6. Detach the old generation.
         for old in stale_link_paths(&links_dir, &gen_dir) {
