@@ -35,12 +35,28 @@ static __always_inline bool is_target(void)
     return target_tid != 0 && tid == target_tid;
 }
 
+/* fmod_ret programs: the KC-1 checks choose the error through refuse_errno. */
 static __always_inline int refuse(void)
 {
     if (!is_target())
         return 0;
     __sync_fetch_and_add(&hits, 1);
     return -refuse_errno;
+}
+
+#define EPERM 1
+
+/*
+ * LSM programs: the verifier requires a return value in [-MAX_ERRNO, 0]
+ * (enforced since 6.12) and loses the bounds of a negated variable, so the
+ * error is a constant. The tier 1 self-tests expect EPERM.
+ */
+static __always_inline int refuse_lsm(void)
+{
+    if (!is_target())
+        return 0;
+    __sync_fetch_and_add(&hits, 1);
+    return -EPERM;
 }
 
 /* ── Feature probes ──────────────────────────────────────────────────── */
@@ -50,7 +66,7 @@ int BPF_PROG(probe_lsm_file_open, struct file *file, int ret)
 {
     if (ret)
         return ret;
-    return refuse();
+    return refuse_lsm();
 }
 
 SEC("fentry/security_file_open")
@@ -70,7 +86,7 @@ int BPF_PROG(probe_lsm_task_alloc, struct task_struct *task, unsigned long clone
 {
     if (ret)
         return ret;
-    return refuse();
+    return refuse_lsm();
 }
 
 SEC("fmod_ret/security_task_alloc")
@@ -88,7 +104,7 @@ int BPF_PROG(probe_lsm_file_permission, struct file *file, int mask, int ret)
         return ret;
     if (!(mask & MAY_WRITE))
         return 0;
-    return refuse();
+    return refuse_lsm();
 }
 
 SEC("fmod_ret/security_file_permission")
