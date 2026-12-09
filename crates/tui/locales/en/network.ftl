@@ -11,6 +11,14 @@ network-state-enabled = Ad blocking: on
 # Network, first line: ad blocking is turned off.
 network-state-disabled = Ad blocking: off
 
+# Network, first line, when the data directory is not trusted: the setting
+# recorded there is on (the hosts file may differ).
+network-state-recorded-enabled = Ad blocking: on, as recorded in the untrusted data folder
+
+# Network, first line, when the data directory is not trusted: the setting
+# recorded there is off (the hosts file may differ).
+network-state-recorded-disabled = Ad blocking: off, as recorded in the untrusted data folder
+
 # Network, first line, until the state has been read.
 network-state-unknown = Ad blocking: not read yet
 
@@ -30,16 +38,27 @@ network-busy-syncing = Downloading the filter lists…
 # another user, so the screen only looks.
 network-untrusted-notice = Read-only: the data directory is not trusted because another user can change it. The lists are shown as configured and none was read. Nothing is downloaded, checked or changed.
 
+# Network, notice under the first line, running as root: the data directory
+# is not trusted, and the only action left is removing the product's lines
+# from the hosts file.
+network-untrusted-notice-root = The data folder is not trusted. Only turning blocking off is possible: the product's own lines are removed from the hosts file; lists and settings are not changed.
+
+# Network, note after root turned blocking off on an untrusted data
+# directory, while the setting recorded there still says on.
+network-note-hosts-cleared = The product's lines were removed from the hosts file. The on/off setting in the untrusted data folder was left as it is, so it still reads on.
+
 # Network, note: running as root, turning on and syncing are not offered.
 network-note-root = Running as root: turning ad blocking on and syncing are not offered, because they would write the filter files into the data directory as root. Use a normal user account.
 
-# Network, note: a normal user cannot change the hosts file.
+# Network, note: a normal user cannot change the hosts file. The command
+# acts on root's own configuration and lists, not on those shown here.
 # $command (Text) the command to run, never translated (sudo sd adblock enable)
-network-note-hosts-root = Changing the hosts file needs root: run { $command }
+network-note-hosts-root = Changing the hosts file needs root. { $command } turns blocking on with the system-wide (root) configuration and lists, not the lists shown here.
 
 # Network, note: a normal user cannot turn ad blocking off without root.
+# The command acts on root's own configuration, not on the one shown here.
 # $command (Text) the command to run, never translated (sudo sd adblock disable)
-network-note-hosts-root-disable = To turn ad blocking off, run { $command }
+network-note-hosts-root-disable = { $command } turns blocking off for the system-wide (root) configuration.
 
 # Network, line: the hosts file that turning ad blocking on or off edits.
 # $path (Text) the hosts file path
@@ -188,6 +207,10 @@ network-done-enabled = Ad blocking is on: { $domains } domains blocked, { $lists
 
 # Status line: ad blocking was turned off.
 network-done-disabled = Ad blocking is off.
+
+# Status line: root turned ad blocking off on an untrusted data directory;
+# only the hosts file changed.
+network-done-disabled-untrusted = The product's lines were removed from the hosts file. The on/off setting in the untrusted data folder was left as it is.
 
 # Status line: the lists were downloaded again.
 # $synced (Number) lists downloaded

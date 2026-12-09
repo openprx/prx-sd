@@ -96,6 +96,10 @@ pub struct NetworkScreen {
     /// A check is in flight.
     pub(crate) checking: bool,
     pub(crate) check: Option<CheckShown>,
+    /// Root turned blocking off on an untrusted data directory: the hosts
+    /// lines are gone, but the setting recorded in the directory was left
+    /// as it is (contract A32), so the state may still read "on".
+    pub(crate) hosts_cleared: bool,
     /// Offset of local time, for the log times.
     pub(crate) utc_offset: FixedOffset,
     /// First body row shown.
@@ -113,6 +117,7 @@ impl NetworkScreen {
             editing: false,
             checking: false,
             check: None,
+            hosts_cleared: false,
             utc_offset,
             offset: 0,
         }
@@ -300,7 +305,12 @@ impl App {
         let again = self.network.reading == Reading::Again;
         self.network.reading = Reading::Idle;
         match status {
-            Ok(status) => self.network.status = Load::Loaded(status),
+            Ok(status) => {
+                // The note on cleared hosts lines lasts while the untrusted
+                // directory still records "on".
+                self.network.hosts_cleared &= status.untrusted_data_dir && status.enabled;
+                self.network.status = Load::Loaded(status);
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "reading the ad-block state failed");
                 let parts = error_parts(&err, &self.hint);
@@ -327,7 +337,17 @@ impl App {
     }
 
     fn network_disabled(&mut self, result: Result<(), SdkError>) -> Effect {
-        let done = result.map(|()| msg::network_done_disabled());
+        // Root on an untrusted data directory: the SDK removes the hosts
+        // lines only and leaves the recorded setting (contract A32).
+        let untrusted = untrusted(self);
+        let done = result.map(|()| {
+            if untrusted {
+                self.network.hosts_cleared = true;
+                msg::network_done_disabled_untrusted()
+            } else {
+                msg::network_done_disabled()
+            }
+        });
         self.network_changed(msg::palette_network_disable_title(), done)
     }
 
@@ -448,6 +468,10 @@ pub fn sync_unavailable(app: &App) -> Option<Msg> {
     if let Some(reason) = busy(app) {
         return Some(reason);
     }
+    // Until the state is read, an untrusted data directory is not known.
+    if !matches!(app.network.status, Load::Loaded(_)) {
+        return Some(msg::palette_reason_network_not_read());
+    }
     if untrusted(app) {
         return Some(msg::palette_reason_untrusted_data_dir());
     }
@@ -457,6 +481,10 @@ pub fn sync_unavailable(app: &App) -> Option<Msg> {
 
 /// Why the check is unavailable, if it is.
 pub fn check_unavailable(app: &App) -> Option<Msg> {
+    // Until the state is read, an untrusted data directory is not known.
+    if !matches!(app.network.status, Load::Loaded(_)) {
+        return Some(msg::palette_reason_network_not_read());
+    }
     if untrusted(app) {
         return Some(msg::palette_reason_untrusted_data_dir());
     }
@@ -513,10 +541,13 @@ fn state_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
     let mut out = Vec::new();
     match &view.status {
         Load::Loaded(status) => {
-            let (m, token) = if status.enabled {
-                (msg::network_state_enabled(), Token::Success)
-            } else {
-                (msg::network_state_disabled(), Token::Text)
+            // From an untrusted directory the state is only what it
+            // records, not what the hosts file holds.
+            let (m, token) = match (status.enabled, status.untrusted_data_dir) {
+                (true, false) => (msg::network_state_enabled(), Token::Success),
+                (false, false) => (msg::network_state_disabled(), Token::Text),
+                (true, true) => (msg::network_state_recorded_enabled(), Token::Text),
+                (false, true) => (msg::network_state_recorded_disabled(), Token::Text),
             };
             out.push(p.fit(vec![p.run(&m, token)], w).bold());
         }
@@ -540,7 +571,22 @@ fn state_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
         out.extend(message_lines(p, &m, Token::Progress, 0, w));
     }
     if untrusted(app) {
-        out.extend(message_lines(p, &msg::network_untrusted_notice(), Token::Warning, 0, w));
+        // Root may still remove the product's hosts lines (contract A32).
+        let notice = if is_root(app) {
+            msg::network_untrusted_notice_root()
+        } else {
+            msg::network_untrusted_notice()
+        };
+        out.extend(message_lines(p, &notice, Token::Warning, 0, w));
+        if view.hosts_cleared {
+            out.extend(message_lines(
+                p,
+                &msg::network_note_hosts_cleared(),
+                Token::TextMuted,
+                0,
+                w,
+            ));
+        }
     }
     if is_root(app) {
         out.extend(message_lines(p, &msg::network_note_root(), Token::Warning, 0, w));
@@ -1044,10 +1090,190 @@ pub mod tests {
         let mut checking = app(true, status(false, false));
         checking.network.checking = true;
         assert_eq!(reasons(&checking), [None, None, None, busy_reason()]);
-        // Before the state is read the dialogs have no hosts file to name.
+        // Before the state is read the dialogs have no hosts file to name,
+        // and an untrusted data directory is not known yet (audit F-1).
         let mut unread = app(true, status(false, false));
         unread.network.status = Load::Loading;
-        assert_eq!(reasons(&unread), [not_read(), not_read(), None, None]);
+        assert_eq!(reasons(&unread), [not_read(), not_read(), not_read(), not_read()]);
+        unread.network.status = Load::Failed(Vec::new());
+        assert_eq!(reasons(&unread), [not_read(), not_read(), not_read(), not_read()]);
+    }
+
+    /// Audit F-1: `s` and `c` pressed before the first read reply make no
+    /// call, so an untrusted data directory never sees a sync or a check.
+    #[test]
+    fn sync_and_check_wait_for_the_first_read() {
+        let mut app = fixture(Locale::En, sublime());
+        app.status_screen.capabilities = Some(capabilities(true));
+        key(&mut app, ch('6'));
+        assert!(matches!(calls(&mut app).as_slice(), [Call::AdblockLoad]));
+        key(&mut app, ch('s'));
+        assert!(warning(&app).is_some_and(|w| w.parts.contains(&msg::palette_reason_network_not_read())));
+        assert_eq!(app.network.busy, None);
+        assert_eq!(app.jobs, Vec::new());
+        key(&mut app, ch('c'));
+        assert!(!app.network.editing);
+        assert!(warning(&app).is_some_and(|w| w.parts.contains(&msg::palette_reason_network_not_read())));
+        assert!(calls(&mut app).is_empty());
+        assert!(!app.network.checking);
+        // The read reports an untrusted directory: still nothing is offered.
+        reply(
+            &mut app,
+            Reply::AdblockLoaded {
+                status: Ok(Box::new(status(false, true))),
+                log: Ok(Vec::new()),
+            },
+        );
+        for k in ['s', 'c'] {
+            key(&mut app, ch(k));
+        }
+        assert!(!app.network.editing);
+        assert!(calls(&mut app).is_empty());
+    }
+
+    /// Audit F-2: a dialog confirmed after the data directory became
+    /// untrusted (from the state or the health) or the hosts-file access was
+    /// lost starts nothing and says why.
+    #[test]
+    fn stale_dialog_rechecks_trust_and_hosts_access() {
+        let refused = |app: &mut App, reason: Msg| {
+            assert_eq!(key(app, ch('y')), Effect::Redraw);
+            assert!(matches!(app.modal, Modal::None));
+            assert!(calls(app).is_empty());
+            assert_eq!(app.network.busy, None);
+            let shown = warning(app).expect("a warning");
+            assert!(shown.parts.contains(&reason), "{shown:?}");
+        };
+        // Turn-on; a reload reports the directory untrusted.
+        let mut app = app(true, status(false, false));
+        key(&mut app, ch('e'));
+        assert!(is_dialog(&app, true));
+        app.network.status = Load::Loaded(Box::new(status(false, true)));
+        refused(&mut app, msg::palette_reason_untrusted_data_dir());
+        // Turn-on; the dashboard health gains the warning.
+        let mut app = self::app(true, status(false, false));
+        key(&mut app, ch('e'));
+        app.status_screen.dashboard = Load::Loaded(crate::screens::status::tests::dashboard(
+            r#"{"type": "data_dir_untrusted"}"#,
+            "",
+        ));
+        refused(&mut app, msg::palette_reason_untrusted_data_dir());
+        // Turn-off as a normal user; the hosts file is no longer writable.
+        let mut app = self::app(true, status(true, false));
+        key(&mut app, ch('x'));
+        assert!(is_dialog(&app, false));
+        app.status_screen.capabilities = Some(capabilities(false));
+        refused(&mut app, msg::palette_reason_network_hosts_root());
+        // Turn-on; the hosts file is no longer writable.
+        let mut app = self::app(true, status(false, false));
+        key(&mut app, ch('e'));
+        app.status_screen.capabilities = Some(capabilities(false));
+        refused(&mut app, msg::palette_reason_network_hosts_root());
+    }
+
+    /// Audit F-3: both confirmations ignore `y` and `Enter` on Confirm
+    /// until they are armed (400 ms outside tests); `n` works at once.
+    #[test]
+    fn network_dialogs_wait_for_the_arm_delay() {
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let arm = |app: &mut App, at: std::time::Instant| {
+            if let Modal::Dialog(d) = &mut app.modal {
+                d.armed_at = at;
+            }
+        };
+        for (opener, enabled) in [('e', false), ('x', true)] {
+            let mut app = app(true, status(enabled, false));
+            key(&mut app, ch(opener));
+            arm(&mut app, later);
+            assert_eq!(key(&mut app, ch('y')), Effect::None, "{opener}");
+            key(&mut app, press(KeyCode::Tab));
+            assert_eq!(key(&mut app, press(KeyCode::Enter)), Effect::None, "{opener}");
+            assert!(matches!(app.modal, Modal::Dialog(_)), "{opener}");
+            assert!(calls(&mut app).is_empty(), "{opener}");
+            assert_eq!(app.network.busy, None, "{opener}");
+            // Armed: `y` answers.
+            arm(&mut app, std::time::Instant::now());
+            assert_eq!(key(&mut app, ch('y')), Effect::Redraw, "{opener}");
+            let sent = calls(&mut app);
+            if opener == 'e' {
+                assert!(matches!(sent.as_slice(), [Call::AdblockEnable]), "{sent:?}");
+            } else {
+                assert!(matches!(sent.as_slice(), [Call::AdblockDisable]), "{sent:?}");
+            }
+            // `n` closes during the guard.
+            let mut app = self::app(true, status(enabled, false));
+            key(&mut app, ch(opener));
+            arm(&mut app, later);
+            assert_eq!(key(&mut app, ch('n')), Effect::Redraw, "{opener}");
+            assert!(matches!(app.modal, Modal::None), "{opener}");
+            assert!(calls(&mut app).is_empty(), "{opener}");
+        }
+    }
+
+    /// Audit F-4: as root on an untrusted data directory the screen says
+    /// that only turning off is possible, labels the state as recorded in
+    /// the directory, and after the turn-off says that the hosts lines were
+    /// removed and the recorded setting kept, while the re-read still says
+    /// "on".
+    #[test]
+    fn root_turn_off_on_an_untrusted_directory_tells_what_changed() {
+        let mut app = app(true, status(true, true));
+        app.header.privilege = Privilege::Root;
+        let shown = render_text(&app, 120, 40);
+        assert!(shown.contains("Only turning blocking off is possible"), "{shown}");
+        assert!(!shown.contains("Nothing is downloaded, checked or changed"), "{shown}");
+        assert!(
+            shown.contains("on, as recorded in the untrusted data folder"),
+            "{shown}"
+        );
+        key(&mut app, ch('x'));
+        assert!(is_dialog(&app, false));
+        key(&mut app, ch('y'));
+        assert!(matches!(calls(&mut app).as_slice(), [Call::AdblockDisable]));
+        reply(&mut app, Reply::AdblockDisabled(Ok(())));
+        let done = app.current_status().unwrap();
+        assert_eq!(done.kind, StatusKind::Info);
+        assert_eq!(done.parts, vec![msg::network_done_disabled_untrusted()]);
+        // The state is read again; it still records "on".
+        assert!(matches!(calls(&mut app).as_slice(), [Call::AdblockLoad]));
+        reply(
+            &mut app,
+            Reply::AdblockLoaded {
+                status: Ok(Box::new(status(true, true))),
+                log: Ok(Vec::new()),
+            },
+        );
+        assert!(app.network.hosts_cleared);
+        let shown = render_text(&app, 120, 40);
+        assert!(shown.contains("lines were removed from the hosts file"), "{shown}");
+        assert!(
+            shown.contains("on, as recorded in the untrusted data folder"),
+            "{shown}"
+        );
+        // Once the recorded setting is off, the note goes.
+        reply(
+            &mut app,
+            Reply::AdblockLoaded {
+                status: Ok(Box::new(status(false, true))),
+                log: Ok(Vec::new()),
+            },
+        );
+        assert!(!app.network.hosts_cleared);
+        assert!(!render_text(&app, 120, 40).contains("lines were removed from the hosts file"));
+        // A normal user's notice still says nothing is changed, and a
+        // trusted turn-off has the plain message.
+        let user = self::app(true, status(true, true));
+        assert!(render_text(&user, 120, 40).contains("Nothing is downloaded, checked or changed"));
+        let mut trusted = self::app(true, status(true, false));
+        key(&mut trusted, ch('x'));
+        key(&mut trusted, ch('y'));
+        trusted.take_requests();
+        reply(&mut trusted, Reply::AdblockDisabled(Ok(())));
+        assert_eq!(
+            trusted.current_status().unwrap().parts,
+            vec![msg::network_done_disabled()]
+        );
+        assert!(!trusted.network.hosts_cleared);
     }
 
     #[test]
@@ -1274,6 +1500,9 @@ pub mod tests {
         let body = render_text(&app, 120, 40);
         assert!(body.contains(cli_commands::SUDO_ADBLOCK_ENABLE), "{body}");
         assert!(body.contains(cli_commands::SUDO_ADBLOCK_DISABLE), "{body}");
+        // Audit F-5: the hints say the commands act on root's configuration.
+        assert!(body.contains("system-wide (root) configuration and lists"), "{body}");
+        assert!(body.contains("not the lists shown here"), "{body}");
         let hints = footer_hints(&app);
         let enable = hints.iter().find(|h| h.key == keys::ENABLE).unwrap();
         assert_eq!(enable.unavailable, Some(msg::palette_reason_network_hosts_root()));
@@ -1648,13 +1877,21 @@ pub mod tests {
                 a
             }
             "untrusted" => app(true, status(true, true)),
+            "untrusted_root_cleared" => {
+                let mut a = app(true, status(true, true));
+                a.header.privilege = Privilege::Root;
+                a.network.hosts_cleared = true;
+                a
+            }
             _ => app(true, status(true, false)),
         };
-        a.network.log = Load::Loaded(log(if matches!(state, "hostile_log" | "untrusted") {
-            &hostile
-        } else {
-            &normal
-        }));
+        a.network.log = Load::Loaded(log(
+            if matches!(state, "hostile_log" | "untrusted" | "untrusted_root_cleared") {
+                &hostile
+            } else {
+                &normal
+            },
+        ));
         match state {
             "check_verdict" => {
                 a.network.check = Some(CheckShown {
@@ -1702,6 +1939,7 @@ pub mod tests {
             "enable_dimmed_user",
             "enable_dimmed_root",
             "untrusted",
+            "untrusted_root_cleared",
             "confirm_enable",
             "confirm_disable",
         ];
@@ -1803,6 +2041,11 @@ pub mod tests {
             changing.take_requests();
             states.push(changing);
         }
+        let mut untrusted_root = base(true, made(true, true));
+        untrusted_root.header.privilege = Privilege::Root;
+        states.push(untrusted_root.clone());
+        untrusted_root.network.hosts_cleared = true;
+        states.push(untrusted_root);
         let mut unread = base(true, made(false, false));
         unread.network.status = Load::Loading;
         unread.network.log = Load::Loading;

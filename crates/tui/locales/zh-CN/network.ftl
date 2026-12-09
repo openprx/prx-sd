@@ -2,15 +2,19 @@
 
 network-state-enabled = 广告拦截：开
 network-state-disabled = 广告拦截：关
+network-state-recorded-enabled = 广告拦截：开（不可信数据目录中的记录）
+network-state-recorded-disabled = 广告拦截：关（不可信数据目录中的记录）
 network-state-unknown = 广告拦截：尚未读取
 network-load-failed = 广告拦截：无法读取状态。
 network-busy-enabling = 正在开启广告拦截…
 network-busy-disabling = 正在关闭广告拦截…
 network-busy-syncing = 正在下载过滤列表…
 network-untrusted-notice = 只读：数据目录不可信，因为其他用户可以修改它。列表按配置显示，均未读取。不会下载、检查或更改任何内容。
+network-untrusted-notice-root = 数据目录不可信。只能关闭拦截：仅从 hosts 文件中移除本产品写入的行；列表和设置不会更改。
+network-note-hosts-cleared = 本产品写入的行已从 hosts 文件中移除。不可信数据目录中的开关设置保持不变，因此仍显示为开。
 network-note-root = 当前以 root 运行：不提供开启广告拦截和同步，因为这会以 root 身份把过滤文件写入数据目录。请使用普通用户账户。
-network-note-hosts-root = 修改 hosts 文件需要 root：请运行 { $command }
-network-note-hosts-root-disable = 要关闭广告拦截，请运行 { $command }
+network-note-hosts-root = 修改 hosts 文件需要 root。{ $command } 使用系统范围（root）的配置和列表开启拦截，而不是这里显示的列表。
+network-note-hosts-root-disable = { $command } 关闭系统范围（root）配置的拦截。
 network-hosts-file = hosts 文件：{ $path }
 network-rules = 规则：{ $count }
 network-last-sync = 上次同步：{ $time }
@@ -69,4 +73,5 @@ network-button-disable = 关闭
 
 network-done-enabled = 广告拦截已开启：拦截 { $domains } 个域名，加载 { $lists } 个列表。
 network-done-disabled = 广告拦截已关闭。
+network-done-disabled-untrusted = 本产品写入的行已从 hosts 文件中移除。不可信数据目录中的开关设置保持不变。
 network-done-synced = 过滤列表已下载：{ $synced } 个列表，{ $rules } 条规则。
