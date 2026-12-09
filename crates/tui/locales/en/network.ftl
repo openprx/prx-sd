@@ -90,6 +90,11 @@ network-check-label = Domain or URL:{ " " }
 # $key (Text) the key that starts typing, never translated (c)
 network-check-placeholder = press { $key } to type one
 
+# Network, check input line, while the input is empty and the check is not
+# offered: the reason instead of the key.
+# $reason (Text) why, from palette-reason-*
+network-check-unavailable = not available ({ $reason })
+
 # Network, line under the check input while it has the keyboard.
 # $enter (Text) the key name, never translated (Enter)
 # $esc (Text) the key name, never translated (Esc)
@@ -178,6 +183,9 @@ network-category-unknown = Unknown
 # Network, section heading: the newest blocked requests.
 # $count (Number) the number of entries shown
 network-log-heading = Blocked requests ({ $count } newest)
+
+# Network, section heading of the block log when it has no entry.
+network-log-heading-none = Blocked requests
 
 # Network, log section: nothing has been blocked.
 network-log-empty = No blocked requests recorded.

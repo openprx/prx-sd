@@ -25,6 +25,7 @@ network-last-sync-never = 上次同步：从未
 network-check-heading = 域名检查
 network-check-label = 域名或网址：
 network-check-placeholder = 按 { $key } 输入
+network-check-unavailable = 不可用（{ $reason }）
 network-check-input-hint = { $enter } 检查 · { $esc } 退出
 network-check-running = 正在检查…
 network-check-blocked = { $input } 在过滤列表中（{ $category }）
@@ -58,6 +59,7 @@ network-category-unknown = 未知
 ## 拦截记录
 
 network-log-heading = 被拦截的请求（最新 { $count } 条）
+network-log-heading-none = 被拦截的请求
 network-log-empty = 没有被拦截的请求记录。
 network-log-failed = 无法读取拦截记录。
 network-log-no-time = --

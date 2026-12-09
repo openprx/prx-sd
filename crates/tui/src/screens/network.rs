@@ -671,10 +671,15 @@ fn check_lines(app: &App, p: &Painter<'_>, w: usize) -> (Vec<Painted>, usize) {
     let room = w.saturating_sub(2 + label.width());
     let mut runs = vec![Run::Pad(2, Token::Surface), label];
     if view.input.is_empty() && !view.editing {
-        runs.push(p.run(
-            &msg::network_check_placeholder(&SafeText::new(keys::CHECK)),
-            Token::TextDim,
-        ));
+        // The placeholder offers `c` only while the check is offered; else
+        // it gives the reason (a check in flight shows below).
+        if !view.checking {
+            let m = check_unavailable(app).map_or_else(
+                || msg::network_check_placeholder(&SafeText::new(keys::CHECK)),
+                |reason| msg::network_check_unavailable(&p.text(&reason).0),
+            );
+            runs.push(p.run(&m, Token::TextDim));
+        }
     } else {
         runs.extend(view.input.runs(view.editing, room, p.marker()));
     }
@@ -834,7 +839,12 @@ pub fn log_lines(app: &App, p: &Painter<'_>, w: usize) -> Vec<Painted> {
                 .iter()
                 .take(usize::try_from(LOG_LIMIT).unwrap_or(usize::MAX))
                 .collect();
-            let mut out = vec![heading(p, &msg::network_log_heading(count(shown.len())), w)];
+            let title = if shown.is_empty() {
+                msg::network_log_heading_none()
+            } else {
+                msg::network_log_heading(count(shown.len()))
+            };
+            let mut out = vec![heading(p, &title, w)];
             if shown.is_empty() {
                 out.extend(message_lines(p, &msg::network_log_empty(), Token::TextMuted, 2, w));
                 return out;
@@ -2079,6 +2089,38 @@ pub mod tests {
         }
     }
 
+    /// UI review round 2: the placeholder offers `c` only while the check
+    /// is offered, and gives the reason otherwise; an empty log has a
+    /// heading without a count.
+    #[test]
+    fn placeholder_and_empty_log_tell_the_truth() {
+        let offer = msg::network_check_placeholder(&SafeText::new(keys::CHECK));
+        let app = app(true, status(true, false));
+        assert!(body_shows(&app, 80, 24, &offer));
+        let catalog = Catalog::new();
+        let painter = Painter::new(&catalog, Locale::En, sublime(), false);
+        let mut loading = self::app(true, status(true, false));
+        loading.network.status = Load::Loading;
+        let mut failed = self::app(true, status(true, false));
+        failed.network.status = Load::Failed(Vec::new());
+        let mut untrusted_root = self::app(true, status(true, true));
+        untrusted_root.header.privilege = Privilege::Root;
+        for app in [loading, failed, self::app(true, status(true, true)), untrusted_root] {
+            let reason = check_unavailable(&app).expect("not offered");
+            let shown = msg::network_check_unavailable(&painter.text(&reason).0);
+            assert!(!body_shows(&app, 80, 24, &offer), "{}", render_text(&app, 80, 24));
+            assert!(body_shows(&app, 80, 24, &shown), "{}", render_text(&app, 80, 24));
+        }
+        let mut checking = self::app(true, status(true, false));
+        checking.network.checking = true;
+        assert!(!body_shows(&checking, 80, 24, &offer));
+        // The empty log.
+        let empty = self::app(true, status(true, false));
+        assert!(body_shows(&empty, 120, 40, &msg::network_log_heading_none()));
+        assert!(!body_shows(&empty, 120, 40, &msg::network_log_heading(0)));
+        assert!(body_shows(&empty, 120, 40, &msg::network_log_empty()));
+    }
+
     /// UI review P1-1: the turn-off dialog opens with what stops being
     /// blocked, then names the hosts file, then how it changes.
     #[test]
@@ -2257,7 +2299,7 @@ pub mod tests {
             "long.example.com.long.example.com.long.example.com.long.example.com.long.example.com",
         ];
         let mut a = match state {
-            "disabled" | "confirm_enable" | "check_verdict_disabled" => app(true, status(false, false)),
+            "disabled" | "confirm_enable" | "check_verdict_disabled" | "enabling" => app(true, status(false, false)),
             "enable_dimmed_user" => app(false, status(false, false)),
             "enable_dimmed_root" => {
                 let mut a = app(true, status(false, false));
@@ -2265,7 +2307,7 @@ pub mod tests {
                 a
             }
             "untrusted" => app(true, status(true, true)),
-            "untrusted_root" => {
+            "untrusted_root" | "confirm_disable_untrusted_root" => {
                 let mut a = app(true, status(true, true));
                 a.header.privilege = Privilege::Root;
                 a
@@ -2276,12 +2318,21 @@ pub mod tests {
                 a.network.hosts_cleared = true;
                 a
             }
+            "root_enabled" => {
+                let mut a = app(true, status(true, false));
+                a.header.privilege = Privilege::Root;
+                a
+            }
             _ => app(true, status(true, false)),
         };
         a.network.log = Load::Loaded(log(
             if matches!(
                 state,
-                "hostile_log" | "untrusted" | "untrusted_root" | "untrusted_root_cleared"
+                "hostile_log"
+                    | "untrusted"
+                    | "untrusted_root"
+                    | "untrusted_root_cleared"
+                    | "confirm_disable_untrusted_root"
             ) {
                 &hostile
             } else {
@@ -2334,8 +2385,28 @@ pub mod tests {
             "confirm_enable" => {
                 key(&mut a, ch('e'));
             }
-            "confirm_disable" => {
+            "confirm_disable" | "confirm_disable_untrusted_root" => {
                 key(&mut a, ch('x'));
+            }
+            "enabling" => {
+                key(&mut a, ch('e'));
+                key(&mut a, ch('y'));
+                a.take_requests();
+            }
+            "disabling" => {
+                key(&mut a, ch('x'));
+                key(&mut a, ch('y'));
+                a.take_requests();
+            }
+            "checking" => {
+                a.network.input.set("ads.example.com");
+                a.network.checking = true;
+            }
+            "check_allowed" => {
+                a.network.check = Some(CheckShown {
+                    input: SafeText::new("example.org"),
+                    verdict: verdict(false),
+                });
             }
             "check_input" => {
                 key(&mut a, ch('c'));
@@ -2370,6 +2441,12 @@ pub mod tests {
             "load_failed",
             "syncing",
             "empty",
+            "confirm_disable_untrusted_root",
+            "enabling",
+            "disabling",
+            "checking",
+            "check_allowed",
+            "root_enabled",
         ];
         for state in states {
             let app = snapshot_app(Locale::En, state);
@@ -2391,6 +2468,12 @@ pub mod tests {
                 insta::assert_snapshot!(format!("network_{state}_{tag}_80x24"), render_text(&app, 80, 24));
             }
         }
+        // UI review round 2: the turn-off dialog as root on an untrusted
+        // directory and the root note, in zh-CN.
+        for state in ["confirm_disable_untrusted_root", "enable_dimmed_root"] {
+            let app = snapshot_app(Locale::ZhCn, state);
+            insta::assert_snapshot!(format!("network_{state}_zh_cn_80x24"), render_text(&app, 80, 24));
+        }
         // The smallest size (UI review P1-6).
         for (state, tag, locale) in [
             ("confirm_disable", "en", Locale::En),
@@ -2400,6 +2483,7 @@ pub mod tests {
             ("enabled", "en", Locale::En),
             ("enable_dimmed_user", "zh_cn", Locale::ZhCn),
             ("untrusted_root_cleared", "en", Locale::En),
+            ("confirm_disable_untrusted_root", "en", Locale::En),
         ] {
             let app = snapshot_app(locale, state);
             insta::assert_snapshot!(format!("network_{state}_{tag}_60x16"), render_text(&app, 60, 16));
