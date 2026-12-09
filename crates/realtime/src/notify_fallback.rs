@@ -49,7 +49,11 @@ impl NotifyMonitor {
                 EventKind::Remove(_) => Some(FileEvent::Delete { path }),
                 EventKind::Access(notify::event::AccessKind::Open(_)) => Some(FileEvent::Open { path, pid: 0 }),
                 EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)) => {
-                    Some(FileEvent::CloseWrite { path, pid: 0 })
+                    Some(FileEvent::CloseWrite {
+                        path,
+                        pid: 0,
+                        file: None,
+                    })
                 }
                 _ => None,
             };

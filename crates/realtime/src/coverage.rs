@@ -9,22 +9,24 @@
 //! - [`parse_mountinfo`]: the mount table, with its octal escapes, optional
 //!   fields and separator;
 //! - [`fs_policy`] and [`plan`]: the skip list, FUSE (excluded by rule, as is
-//!   everything mounted below a FUSE mount), network file systems (only with
-//!   `realtime.network_fs = true`), and which file systems are in scope,
-//!   deduplicated by superblock;
+//!   everything mounted below a FUSE mount, by mount tree or by path), network
+//!   file systems (only with `realtime.network_fs = true`), mount points
+//!   hidden by a later mount (never opened), and which file systems are in
+//!   scope, deduplicated by superblock;
 //! - [`MarkState::refresh`]: the diff against what is already marked, which
 //!   marks every in-scope file system again (a device number or mount id can
 //!   be reused), retries failed ones and forgets removed ones;
 //! - [`ScopeMap`]: the event filter, because a filesystem mark reports the
-//!   whole superblock. It is keyed by mount id, so a file under a root that is
-//!   reached through a bind mount elsewhere is still in scope;
+//!   whole superblock. It is keyed by mount id and checked against the
+//!   device, so a file under a root that is reached through a bind mount
+//!   elsewhere is still in scope, and a reused mount id is not trusted;
 //! - [`CoverageRecord`]: the lists marked, skipped, excluded (each with its
 //!   rule) and failed, written to [`COVERAGE_FILE`] for `sd status --verbose`.
 //!
 //! The module compiles on every platform so that `sd status` can read the
 //! record and the logic is tested everywhere; only the Linux monitor marks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -305,9 +307,32 @@ pub enum MountScope {
 /// under `/home` reached through a bind mount at `/app` is in scope. A mount
 /// the table does not know (another mount namespace, a detached tree, a
 /// mount newer than the table) is scanned.
+///
+/// A mount id is reused once its mount is gone, so the map also keeps each
+/// mount's device and an event is scanned when the device of its file
+/// differs from its entry's (L2-M security re-check N3): a mount that took a
+/// stale entry's id is then treated as unknown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeMap {
-    mounts: BTreeMap<u32, MountScope>,
+    mounts: BTreeMap<u32, MapEntry>,
+}
+
+/// One mount of a [`ScopeMap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapEntry {
+    scope: MountScope,
+    /// `(major, minor)` of the mount's superblock (mountinfo field 3).
+    device: (u32, u32),
+}
+
+/// What the kernel says about the mount of an event's file: `statx` on the
+/// event descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventMount {
+    /// `stx_mnt_id` with `STATX_MNT_ID` (Linux 5.8): the id mountinfo shows.
+    pub id: u32,
+    /// `(stx_dev_major, stx_dev_minor)`: the device of the file.
+    pub device: (u32, u32),
 }
 
 impl ScopeMap {
@@ -348,32 +373,45 @@ impl ScopeMap {
                     MountScope::Within(within)
                 }
             };
-            mounts.insert(entry.mount_id, scope);
+            mounts.insert(
+                entry.mount_id,
+                MapEntry {
+                    scope,
+                    device: (entry.major, entry.minor),
+                },
+            );
         }
         Self { mounts }
     }
 
     /// The scope of the mount `mount_id`, when the table knows it.
     pub fn get(&self, mount_id: u32) -> Option<&MountScope> {
-        self.mounts.get(&mount_id)
+        self.mounts.get(&mount_id).map(|entry| &entry.scope)
     }
 
-    /// Whether an event is scanned. `mount_id`: the mount of the event's
-    /// file, `None` when the kernel cannot say (before Linux 5.8); `path`:
-    /// its path, `None` when it cannot be read.
+    /// Whether an event is scanned. `mount`: the mount of the event's file,
+    /// `None` when the kernel cannot say (before Linux 5.8); `path`: its
+    /// path, `None` when it cannot be read.
     ///
-    /// An unknown mount, an unreadable path and an unknown mount id are all
-    /// scanned; an event is dropped only when its mount is known to hold
-    /// nothing under a root, or its path is known to be outside the part of
-    /// its mount that is. Without a mount id the roots filter the path.
-    pub fn wants(&self, mount_id: Option<u32>, path: Option<&[u8]>, fallback: &RootScope) -> bool {
-        let Some(id) = mount_id else {
+    /// An unknown mount, a mount whose device is not the file's, an
+    /// unreadable path and an unknown mount id are all scanned; an event is
+    /// dropped only when its mount is known to hold nothing under a root, or
+    /// its path is known to be outside the part of its mount that is.
+    /// Without a mount id the roots filter the path.
+    pub fn wants(&self, mount: Option<EventMount>, path: Option<&[u8]>, fallback: &RootScope) -> bool {
+        let Some(mount) = mount else {
             return path.is_none_or(|p| fallback.contains(p));
         };
-        match self.get(id) {
-            None | Some(MountScope::Inside) => true,
-            Some(MountScope::Outside) => false,
-            Some(MountScope::Within(dirs)) => path.is_none_or(|p| dirs.iter().any(|dir| at_or_below(p, dir))),
+        let Some(entry) = self.mounts.get(&mount.id) else {
+            return true;
+        };
+        if entry.device != mount.device {
+            return true;
+        }
+        match &entry.scope {
+            MountScope::Inside => true,
+            MountScope::Outside => false,
+            MountScope::Within(dirs) => path.is_none_or(|p| dirs.iter().any(|dir| at_or_below(p, dir))),
         }
     }
 }
@@ -400,8 +438,9 @@ pub enum ExcludeRule {
     /// A FUSE file system (`fuse`, `fuseblk`, `fuse.*`): its daemon could
     /// stall the reader that answers every permission event.
     Fuse,
-    /// Mounted below a FUSE mount: marking it, and naming its events, would
-    /// resolve paths through FUSE.
+    /// Mounted below a FUSE mount, in the mount tree or by path (a FUSE
+    /// mount on a directory above its mount point): marking it, and naming
+    /// its events, would resolve paths through FUSE.
     UnderFuse,
 }
 
@@ -448,9 +487,9 @@ pub fn fs_policy(fs_type: &str, network_fs: bool) -> FsPolicy {
     FsPolicy::Mark
 }
 
-/// Whether the mount point of `entries[index]` is looked up through a FUSE
-/// file system: its parent mount is FUSE and it is mounted below that
-/// mount's top (not stacked on it), or the parent's own mount point is.
+/// Whether `entries[index]` hangs below a FUSE mount in the mount tree: its
+/// parent mount is FUSE and it is mounted below that mount's top (not
+/// stacked on it), or the parent's own mount point is.
 fn under_fuse(entries: &[MountEntry], index: usize) -> bool {
     let mut current = entries.get(index);
     // At most one step per mount: a malformed table cannot loop.
@@ -472,6 +511,82 @@ fn under_fuse(entries: &[MountEntry], index: usize) -> bool {
         current = Some(parent);
     }
     false
+}
+
+/// `/`, every directory above the absolute `path`, then `path` itself.
+fn path_and_ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let above = path
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, byte)| **byte == b'/')
+        .filter_map(move |(end, _)| path.get(..end));
+    std::iter::once(&b"/"[..])
+        .chain(above)
+        .chain((path != b"/").then_some(path))
+}
+
+/// Whether `entries[index]` hangs below the mount `ancestor_id` in the mount
+/// tree.
+fn descends_from(entries: &[MountEntry], by_id: &BTreeMap<u32, usize>, index: usize, ancestor_id: u32) -> bool {
+    let mut current = entries.get(index);
+    // At most one step per mount: a malformed table cannot loop.
+    for _ in 0..entries.len() {
+        let Some(child) = current else {
+            return false;
+        };
+        if child.parent_id == child.mount_id {
+            return false;
+        }
+        if child.parent_id == ancestor_id {
+            return true;
+        }
+        current = by_id.get(&child.parent_id).and_then(|&i| entries.get(i));
+    }
+    false
+}
+
+/// The mounts (indices) whose mount point is hidden by a later mount (L2-M
+/// security re-check N1).
+///
+/// A mount is hidden when a mount later in the table sits on its mount point
+/// or on a directory above it and is not one of its ancestors in the mount
+/// tree: a lookup of the mount point then lands in the later mount. The
+/// table lists mounts in the order they were attached. The monitor never
+/// opens a hidden mount point.
+fn hidden_mounts(entries: &[MountEntry]) -> BTreeSet<usize> {
+    let mut by_point: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
+    let mut by_id = BTreeMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        by_point.entry(entry.mount_point.as_slice()).or_default().push(i);
+        by_id.insert(entry.mount_id, i);
+    }
+    let covered_by = |i: usize, j: usize| {
+        j > i
+            && entries
+                .get(j)
+                .is_some_and(|over| !descends_from(entries, &by_id, i, over.mount_id))
+    };
+    entries
+        .iter()
+        .enumerate()
+        .filter(|&(i, entry)| {
+            path_and_ancestors(&entry.mount_point)
+                .filter_map(|point| by_point.get(point))
+                .flatten()
+                .any(|&j| covered_by(i, j))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Whether the mount point of `entry` lies strictly below one of
+/// `fuse_points`, the mount points of the FUSE mounts that are not hidden:
+/// its lookup then goes through FUSE, whatever the mount tree says (N1).
+fn below_fuse_point(entry: &MountEntry, fuse_points: &[&[u8]]) -> bool {
+    fuse_points
+        .iter()
+        .any(|point| *point != entry.mount_point.as_slice() && at_or_below(&entry.mount_point, point))
 }
 
 // ── plan ───────────────────────────────────────────────────────────────────
@@ -515,6 +630,9 @@ pub struct Plan {
     pub skipped: BTreeMap<MarkKey, (MountEntry, SkipRule)>,
     /// Excluded by rule, and not marked through another mount.
     pub excluded: BTreeMap<MarkKey, (MountEntry, ExcludeRule)>,
+    /// The mount ids in `wanted` whose mount point is hidden by a later
+    /// mount: never opened (N1).
+    pub hidden: BTreeSet<u32>,
     /// For each root of the scope, in order, the key of the file system that
     /// holds it (`None` when no mount does).
     pub root_keys: Vec<Option<MarkKey>>,
@@ -536,10 +654,13 @@ fn holding_mount<'a>(entries: &'a [MountEntry], root: &[u8]) -> Option<(usize, &
 /// For each root: the file system that holds it and every file system
 /// mounted at or below it, minus the skip list, FUSE and whatever is mounted
 /// below a FUSE mount, and (without `network_fs`) network file systems.
+/// Below FUSE means below it in the mount tree or, for a FUSE mount that is
+/// not hidden, below its mount point (L2-M security re-check N1): a FUSE
+/// mount stacked on a directory above a mount hides that mount's point.
 /// Deduplicated by [`MarkKey`]: bind mounts of one superblock add nothing in
 /// [`MarkMode::Filesystem`].
 pub fn plan(entries: &[MountEntry], scope: &RootScope, network_fs: bool, mode: MarkMode) -> Plan {
-    let mut selected = std::collections::BTreeSet::new();
+    let mut selected = BTreeSet::new();
     let mut root_keys = Vec::with_capacity(scope.roots().len());
     for root in scope.roots() {
         let holding = holding_mount(entries, root);
@@ -559,14 +680,26 @@ pub fn plan(entries: &[MountEntry], scope: &RootScope, network_fs: bool, mode: M
         root_keys,
         ..Plan::default()
     };
+    let hidden = hidden_mounts(entries);
+    let fuse_points: Vec<&[u8]> = entries
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| is_fuse(&e.fs_type) && !hidden.contains(i))
+        .map(|(_, e)| e.mount_point.as_slice())
+        .collect();
     for (i, entry) in entries.iter().enumerate().filter(|(i, _)| selected.contains(i)) {
         let key = MarkKey::of(entry, mode);
         let policy = match fs_policy(&entry.fs_type, network_fs) {
-            FsPolicy::Mark | FsPolicy::Skip(SkipRule::NetworkFs) if under_fuse(entries, i) => {
+            FsPolicy::Mark | FsPolicy::Skip(SkipRule::NetworkFs)
+                if under_fuse(entries, i) || below_fuse_point(entry, &fuse_points) =>
+            {
                 FsPolicy::Exclude(ExcludeRule::UnderFuse)
             }
             policy => policy,
         };
+        if policy == FsPolicy::Mark && hidden.contains(&i) {
+            out.hidden.insert(entry.mount_id);
+        }
         match policy {
             FsPolicy::Skip(rule) => {
                 out.skipped.entry(key).or_insert_with(|| (entry.clone(), rule));
@@ -583,6 +716,10 @@ pub fn plan(entries: &[MountEntry], scope: &RootScope, network_fs: bool, mode: M
 }
 
 // ── marking state ──────────────────────────────────────────────────────────
+
+/// Why a mount point is not marked through: another mount sits on it or
+/// above it.
+pub const COVERED_MOUNT_POINT: &str = "the mount point is covered by a later mount";
 
 /// Places one mark through a mount point.
 pub trait Marker {
@@ -665,6 +802,14 @@ fn other_mount_points(mounts: &[MountEntry], used: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the mark of `fs` went through one of `mounts`: same mount point,
+/// type and source.
+fn marked_through_one_of(fs: &MarkedFs, mounts: &[MountEntry]) -> bool {
+    mounts
+        .iter()
+        .any(|m| m.mount_point_lossy() == fs.mount_point && m.fs_type == fs.fs_type && m.source == fs.source)
+}
+
 impl MarkState {
     /// Bring the marks in line with `plan`: forget file systems no longer in
     /// scope (unmounted, or moved out of every root), and mark every wanted
@@ -675,7 +820,9 @@ impl MarkState {
     /// key can name a new file system between two refreshes, and only a new
     /// mark makes the record true. The call is idempotent for a superblock
     /// that is still marked. A key whose new mark is refused moves to the
-    /// failed list.
+    /// failed list. A hidden mount point is never opened (N1): a file system
+    /// whose every in-scope mount point is hidden keeps the mark it already
+    /// had through one of them, and is a failure otherwise.
     ///
     /// Forgetting removes nothing from the kernel: a superblock that is
     /// unmounted takes its marks with it, and one that is still mounted
@@ -700,7 +847,13 @@ impl MarkState {
             let previous = self.marked.remove(key);
             let mut error = String::from("no mount point to mark through");
             let mut done = None;
+            let mut tried = false;
             for mount in mounts {
+                if plan.hidden.contains(&mount.mount_id) {
+                    error = format!("{}: {COVERED_MOUNT_POINT}", mount.mount_point_lossy());
+                    continue;
+                }
+                tried = true;
                 match marker.mark(mount) {
                     Ok(()) => {
                         done = Some(mount);
@@ -725,6 +878,12 @@ impl MarkState {
                     changes.marked.push(fs.mount_point.clone());
                 }
                 self.marked.insert(*key, fs);
+            } else if let Some(fs) = previous.as_ref().filter(|p| !tried && marked_through_one_of(p, mounts)) {
+                // Every mount point of the file system is hidden, so none is
+                // opened (N1). Its mark stays: the hidden mount it went
+                // through keeps that file system (or mount) alive, so the key
+                // cannot name another one.
+                self.marked.insert(*key, fs.clone());
             } else if let Some(first) = mounts.first() {
                 let fresh = previous.is_some() || self.failed.get(key).is_none_or(|f| f.error != error);
                 if fresh {
@@ -1062,27 +1221,45 @@ mod tests {
         let table = bind_table();
         let roots = scope(&["/home/u"]);
         let map = ScopeMap::build(&table, &roots);
+        // The mount as statx names it: its id and the device of its entry.
+        let on = |id: u32| {
+            let device = table
+                .iter()
+                .find(|e| e.mount_id == id)
+                .map_or((0, 99), |e| (e.major, e.minor));
+            Some(EventMount { id, device })
+        };
         // Known mounts.
-        assert!(map.wants(Some(3), Some(b"/app/x"), &roots));
-        assert!(map.wants(Some(2), Some(b"/home/u/x"), &roots));
-        assert!(!map.wants(Some(2), Some(b"/home/v/x"), &roots));
-        assert!(!map.wants(Some(4), Some(b"/srv/other/x"), &roots));
-        assert!(!map.wants(Some(5), Some(b"/tmp/x"), &roots));
+        assert!(map.wants(on(3), Some(b"/app/x"), &roots));
+        assert!(map.wants(on(2), Some(b"/home/u/x"), &roots));
+        assert!(!map.wants(on(2), Some(b"/home/v/x"), &roots));
+        assert!(!map.wants(on(4), Some(b"/srv/other/x"), &roots));
+        assert!(!map.wants(on(5), Some(b"/tmp/x"), &roots));
         // A path that cannot be read (M4): scanned unless the mount holds
         // nothing in scope.
-        assert!(map.wants(Some(2), None, &roots));
-        assert!(map.wants(Some(3), None, &roots));
-        assert!(!map.wants(Some(5), None, &roots));
+        assert!(map.wants(on(2), None, &roots));
+        assert!(map.wants(on(3), None, &roots));
+        assert!(!map.wants(on(5), None, &roots));
         // A mount the table does not know: scanned, whatever the path says.
-        assert!(map.wants(Some(99), Some(b"/elsewhere"), &roots));
-        assert!(map.wants(Some(99), None, &roots));
+        assert!(map.wants(on(99), Some(b"/elsewhere"), &roots));
+        assert!(map.wants(on(99), None, &roots));
         // No mount id (old kernel): the roots filter the path; no path:
         // scanned.
         assert!(map.wants(None, Some(b"/home/u/x"), &roots));
         assert!(!map.wants(None, Some(b"/app/x"), &roots));
         assert!(map.wants(None, None, &roots));
+        // N3: a mount id reused by another file system before the next
+        // table names another device: scanned, whatever the entry says.
+        assert!(map.wants(Some(EventMount { id: 5, device: (8, 1) }), Some(b"/tmp/x"), &roots));
+        assert!(map.wants(
+            Some(EventMount { id: 4, device: (0, 31) }),
+            Some(b"/srv/other/x"),
+            &roots
+        ));
+        assert!(map.wants(Some(EventMount { id: 2, device: (8, 1) }), Some(b"/home/v/x"), &roots));
+        assert!(map.wants(Some(EventMount { id: 5, device: (0, 31) }), None, &roots));
         // An empty map (before the first table): everything is scanned.
-        assert!(ScopeMap::default().wants(Some(5), Some(b"/tmp/x"), &roots));
+        assert!(ScopeMap::default().wants(on(5), Some(b"/tmp/x"), &roots));
     }
 
     #[test]
@@ -1236,6 +1413,107 @@ mod tests {
         assert!(!under_fuse(&table, 0));
         assert!(!under_fuse(&table, 2));
         assert!(!under_fuse(&table, 9));
+    }
+
+    #[test]
+    fn path_and_ancestors_lists_every_directory_above() {
+        let list: Vec<&[u8]> = path_and_ancestors(b"/home/u/data").collect();
+        assert_eq!(list, [&b"/"[..], b"/home", b"/home/u", b"/home/u/data"]);
+        let list: Vec<&[u8]> = path_and_ancestors(b"/").collect();
+        assert_eq!(list, [&b"/"[..]]);
+    }
+
+    /// N1: a mount is hidden by a later mount on its point or above it,
+    /// unless that later mount is its ancestor in the tree; not by an
+    /// earlier one, nor by one on a sibling path.
+    #[test]
+    fn hidden_mounts_are_covered_by_a_later_mount_on_or_above_their_point() {
+        let table = vec![
+            entry_in(1, 1, (8, 1), "/", "ext4"),
+            entry_in(2, 1, (8, 2), "/home", "ext4"),
+            entry_in(3, 2, (8, 3), "/home/u/data", "ext4"),
+            entry_in(4, 2, (0, 60), "/home/u", "tmpfs"),
+            entry_in(5, 1, (0, 61), "/mnt", "tmpfs"),
+            entry_in(6, 5, (0, 62), "/mnt", "tmpfs"),
+            entry_in(7, 1, (0, 63), "/srv/a", "tmpfs"),
+            entry_in(8, 1, (0, 64), "/srv/ab", "tmpfs"),
+            // Listed before its parent (moved there): not hidden by it.
+            entry_in(9, 10, (0, 65), "/opt/x/y", "tmpfs"),
+            entry_in(10, 1, (0, 66), "/opt/x", "tmpfs"),
+        ];
+        let hidden: Vec<u32> = hidden_mounts(&table).into_iter().map(|i| table[i].mount_id).collect();
+        assert_eq!(hidden, [3, 5]);
+    }
+
+    /// N1: a FUSE mount on a directory above a wanted mount (a sibling in
+    /// the mount tree, mounted later) puts that mount point below FUSE: the
+    /// mount is excluded by rule and never opened.
+    #[test]
+    fn plan_excludes_a_mount_below_a_fuse_mount_point_by_path() {
+        let table = vec![
+            entry_in(1, 1, (8, 1), "/", "ext4"),
+            entry_in(2, 1, (8, 2), "/home", "ext4"),
+            // An admin data disk inside a user's home directory.
+            entry_in(3, 2, (8, 3), "/home/u/data", "ext4"),
+            // The user's FUSE mount with allow_other on that home directory:
+            // a child of /home, not a parent of the data disk.
+            entry_in(4, 2, (0, 60), "/home/u", "fuse.evil"),
+            // A network file system there, and a mount inside FUSE.
+            entry_in(5, 2, (0, 61), "/home/u/data/nfs", "nfs4"),
+            entry_in(6, 4, (0, 62), "/home/u/later", "tmpfs"),
+            // A sibling path that only shares a prefix.
+            entry_in(7, 2, (8, 4), "/home/u2", "ext4"),
+        ];
+        let p = plan(&table, &scope(&["/home"]), true, MarkMode::Filesystem);
+        let sb = |major, minor| MarkKey::Superblock { major, minor };
+        assert_eq!(p.excluded[&sb(0, 60)].1, ExcludeRule::Fuse);
+        for key in [sb(8, 3), sb(0, 61), sb(0, 62)] {
+            assert_eq!(p.excluded[&key].1, ExcludeRule::UnderFuse, "{key:?}");
+        }
+        let wanted: Vec<MarkKey> = p.wanted.keys().copied().collect();
+        assert_eq!(wanted, [sb(8, 2), sb(8, 4)]);
+        assert!(p.hidden.is_empty(), "{:?}", p.hidden);
+
+        let mut state = MarkState::default();
+        let mut marker = FakeMarker::default();
+        let changes = state.refresh(&p, &mut marker);
+        assert_eq!(
+            marker.calls,
+            ["/home", "/home/u2"],
+            "a mount point below FUSE was opened"
+        );
+        assert!(changes.failed.is_empty(), "{:?}", changes.failed);
+        assert_eq!(state.record(header()).excluded.len(), 4);
+    }
+
+    /// N1: a FUSE mount that is itself hidden (a later mount on its point)
+    /// is not on the lookup path; what it covered is hidden too, so it is
+    /// never opened, and recorded as covered.
+    #[test]
+    fn plan_hidden_fuse_mount_is_not_on_the_path() {
+        let table = vec![
+            entry_in(1, 1, (8, 1), "/", "ext4"),
+            entry_in(2, 1, (8, 2), "/home", "ext4"),
+            entry_in(3, 2, (8, 3), "/home/u/data", "ext4"),
+            entry_in(4, 2, (0, 60), "/home/u", "fuse.evil"),
+            entry_in(5, 4, (0, 61), "/home/u", "tmpfs"),
+        ];
+        let p = plan(&table, &scope(&["/home"]), false, MarkMode::Filesystem);
+        let sb = |major, minor| MarkKey::Superblock { major, minor };
+        assert_eq!(p.excluded[&sb(0, 60)].1, ExcludeRule::Fuse);
+        let wanted: Vec<MarkKey> = p.wanted.keys().copied().collect();
+        assert_eq!(wanted, [sb(0, 61), sb(8, 2), sb(8, 3)]);
+        assert_eq!(p.hidden.iter().copied().collect::<Vec<u32>>(), [3]);
+
+        let mut state = MarkState::default();
+        let mut marker = FakeMarker::default();
+        let changes = state.refresh(&p, &mut marker);
+        assert!(!marker.calls.contains(&"/home/u/data".to_owned()), "{:?}", marker.calls);
+        assert_eq!(
+            state.failure(&sb(8, 3)),
+            Some(format!("/home/u/data: {COVERED_MOUNT_POINT}").as_str())
+        );
+        assert_eq!(changes.failed.len(), 1);
     }
 
     #[test]
@@ -1463,6 +1741,58 @@ mod tests {
             )]
         );
         assert_eq!(state.record(header()).failed.len(), 1);
+    }
+
+    /// N1: a file system marked through a mount point that a later mount
+    /// then hides keeps its mark and is not opened again; one never marked
+    /// is a failure; one whose hidden mount is another file system under the
+    /// same key is a failure too.
+    #[test]
+    fn refresh_keeps_the_mark_of_a_mount_point_hidden_since() {
+        let sb = |major, minor| MarkKey::Superblock { major, minor };
+        let before = vec![entry(1, (8, 1), "/", "ext4"), entry(2, (0, 30), "/mnt/data", "tmpfs")];
+        let mut after = before.clone();
+        after.push(entry(3, (0, 31), "/mnt", "tmpfs"));
+        let roots = scope(&["/"]);
+
+        let mut state = MarkState::default();
+        state.refresh(
+            &plan(&before, &roots, false, MarkMode::Filesystem),
+            &mut FakeMarker::default(),
+        );
+        assert!(state.is_marked(&sb(0, 30)));
+        let mut marker = FakeMarker::default();
+        let changes = state.refresh(&plan(&after, &roots, false, MarkMode::Filesystem), &mut marker);
+        assert_eq!(marker.calls, ["/", "/mnt"], "a hidden mount point was opened");
+        assert!(
+            state.is_marked(&sb(0, 30)),
+            "the mark of a hidden mount point was dropped"
+        );
+        assert!(changes.failed.is_empty(), "{:?}", changes.failed);
+        assert_eq!(changes.marked, ["/mnt"]);
+
+        let mut fresh = MarkState::default();
+        let changes = fresh.refresh(
+            &plan(&after, &roots, false, MarkMode::Filesystem),
+            &mut FakeMarker::default(),
+        );
+        assert_eq!(
+            fresh.failure(&sb(0, 30)),
+            Some(format!("/mnt/data: {COVERED_MOUNT_POINT}").as_str())
+        );
+        assert_eq!(changes.failed.len(), 1);
+
+        let mut swapped = after.clone();
+        swapped[1].source = "another".to_owned();
+        let changes = state.refresh(
+            &plan(&swapped, &roots, false, MarkMode::Filesystem),
+            &mut FakeMarker::default(),
+        );
+        assert!(
+            !state.is_marked(&sb(0, 30)),
+            "a hidden mount of another file system kept the mark"
+        );
+        assert_eq!(changes.failed.len(), 1);
     }
 
     // ── record ──

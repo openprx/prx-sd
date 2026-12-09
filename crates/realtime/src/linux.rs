@@ -5,7 +5,7 @@ use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use crate::coverage::{CoverageRecord, MarkMode, RootScope, ScopeMap};
-use crate::event::FileEvent;
+use crate::coverage::{CoverageRecord, EventMount, MarkMode, RootScope, ScopeMap};
+use crate::event::{EventFile, FileEvent};
 use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 use crate::monitor::FileSystemMonitor;
 use crate::own_processes::{Origin, OwnProcesses, SelfBinary, SelfMatch};
@@ -56,6 +56,10 @@ const FANOTIFY_METADATA_VERSION: u8 = 3;
 const EVENT_F_FLAGS: libc::c_uint = (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC).cast_unsigned();
 /// Longest `start` waits for the control thread's first mark set.
 const CONTROL_START_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+/// Most event files ([`EventFile`]) posted events hold at once (L2-M
+/// security re-check N2): a burst of events with unreadable paths cannot use
+/// up the descriptors the kernel needs for new events.
+const MAX_HELD_FILES: usize = 64;
 
 /// Most events one `read` can return: the read buffer holds this many
 /// metadata records, and every event is at least one record long.
@@ -124,11 +128,11 @@ fn fd_to_path(fd: i32) -> Option<PathBuf> {
     std::fs::read_link(&link).ok()
 }
 
-/// The id of the mount the open file `fd` is on (`statx` with
-/// `STATX_MNT_ID`, Linux 5.8); `None` when the kernel cannot say. An
-/// fstat-class call on the event fd, within the reader's rule S1;
+/// The mount the open file `fd` is on (`statx` with `STATX_MNT_ID`, Linux
+/// 5.8) and the device of the file; `None` when the kernel cannot name the
+/// mount. An fstat-class call on the event fd, within the reader's rule S1;
 /// `AT_STATX_DONT_SYNC` keeps a network file system from asking its server.
-fn event_mount_id(fd: i32) -> Option<u32> {
+fn event_mount(fd: i32) -> Option<EventMount> {
     // SAFETY: statx is plain integer data, for which all zeroes is a valid
     // value.
     let mut buf: libc::statx = unsafe { std::mem::zeroed() };
@@ -148,7 +152,10 @@ fn event_mount_id(fd: i32) -> Option<u32> {
     if ret != 0 || buf.stx_mask & libc::STATX_MNT_ID == 0 {
         return None;
     }
-    u32::try_from(buf.stx_mnt_id).ok()
+    Some(EventMount {
+        id: u32::try_from(buf.stx_mnt_id).ok()?,
+        device: (buf.stx_dev_major, buf.stx_dev_minor),
+    })
 }
 
 /// At most one log line per interval for a repeated condition, with a count
@@ -281,6 +288,21 @@ fn send_post_event(tx: &mpsc::Sender<FileEvent>, event: FileEvent, post_dropped:
 /// The rule K gate of the reader and the answer side of its held events.
 type RuleKLink = (Arc<RuleKGate>, Arc<dyn ExecEvents>);
 
+/// Where the reader passes events on.
+struct Post<'a> {
+    tx: &'a mpsc::Sender<FileEvent>,
+    /// Exec and close-write events the channel could not take (L0 2.5).
+    dropped: &'a AtomicU64,
+    /// The event files posted events hold, at most [`MAX_HELD_FILES`].
+    held_files: &'a Arc<AtomicUsize>,
+}
+
+impl Post<'_> {
+    fn send(&self, event: FileEvent) {
+        send_post_event(self.tx, event, self.dropped);
+    }
+}
+
 static UNRESOLVED_PATHS: LogLimiter = LogLimiter::new();
 
 /// Process a single fanotify event of another process (the second pass).
@@ -295,16 +317,16 @@ static UNRESOLVED_PATHS: LogLimiter = LogLimiter::new();
 ///
 /// An event whose path cannot be read (longer than `PATH_MAX`, for one) is in
 /// scope too (M4): a program start is still hashed and answered by the
-/// checker, never allowed unchecked; nothing is passed on, since there is no
-/// path to scan, and a warning says so.
+/// checker, never allowed unchecked. It is passed on with an empty path and a
+/// duplicate of its descriptor (N2), so the file is still scanned and a
+/// write still counts for the ransomware detector; a warning says so.
 fn process_fanotify_event(
     fanotify_fd: i32,
     meta: &FanotifyEventMetadata,
     filter: (&ScopeMap, &RootScope),
     hash_checker: Option<&HashChecker>,
     rule_k: Option<(&RuleKLink, &mut usize)>,
-    tx: &mpsc::Sender<FileEvent>,
-    post_dropped: &AtomicU64,
+    post: &Post<'_>,
 ) -> bool {
     if emit_kind(meta.mask) == Emit::Nothing {
         // FAN_OPEN_PERM (no longer in the mask): allowed, not passed on.
@@ -315,16 +337,16 @@ fn process_fanotify_event(
     }
     let resolved = Resolved {
         path: fd_to_path(meta.fd),
-        mount_id: event_mount_id(meta.fd),
+        mount: event_mount(meta.fd),
     };
-    process_resolved(fanotify_fd, meta, resolved, filter, hash_checker, rule_k, tx, post_dropped)
+    process_resolved(fanotify_fd, meta, resolved, filter, hash_checker, rule_k, post)
 }
 
 /// What the reader found out about an event's file: its path and its mount,
 /// each `None` when it cannot be read.
 struct Resolved {
     path: Option<PathBuf>,
-    mount_id: Option<u32>,
+    mount: Option<EventMount>,
 }
 
 /// [`process_fanotify_event`] once the path and the mount are known.
@@ -335,15 +357,14 @@ fn process_resolved(
     filter: (&ScopeMap, &RootScope),
     hash_checker: Option<&HashChecker>,
     rule_k: Option<(&RuleKLink, &mut usize)>,
-    tx: &mpsc::Sender<FileEvent>,
-    post_dropped: &AtomicU64,
+    post: &Post<'_>,
 ) -> bool {
     let pid = meta.pid.cast_unsigned();
     let emit = emit_kind(meta.mask);
     let is_perm = is_permission(meta.mask);
-    let Resolved { path, mount_id } = resolved;
+    let Resolved { path, mount } = resolved;
     let (scope_map, scope) = filter;
-    if !scope_map.wants(mount_id, path.as_deref().map(|p| p.as_os_str().as_bytes()), scope) {
+    if !scope_map.wants(mount, path.as_deref().map(|p| p.as_os_str().as_bytes()), scope) {
         if is_perm {
             write_response(fanotify_fd, meta.fd, true);
         }
@@ -355,17 +376,18 @@ fn process_resolved(
     {
         // Rule K (B0-L10): the gate answers within the exec budget; the
         // reader reads on at once and never hashes (rule S1).
+        let (path, held_file) = path_or_file(path, meta.fd, post, "program start", pid, mount);
         // SAFETY: `meta.fd` is this event's descriptor, valid and owned by
         // the event; the `File` takes it over and the caller does not close
         // it (the return value below).
         let file = unsafe { std::fs::File::from_raw_fd(meta.fd) };
         gate.submit(events, file, pid, *in_batch);
         *in_batch += 1;
-        if let Some(path) = path {
-            send_post_event(tx, FileEvent::Execute { path, pid }, post_dropped);
-        } else {
-            warn_unresolved("program start", pid, mount_id, true);
-        }
+        post.send(FileEvent::Execute {
+            path,
+            pid,
+            file: held_file,
+        });
         return true;
     }
 
@@ -377,26 +399,24 @@ fn process_resolved(
 
         // Answer first: a stalled journal must not delay the response.
         write_response(fanotify_fd, meta.fd, allow);
-        let Some(path) = path else {
-            warn_unresolved("program start", pid, mount_id, allow);
-            return false;
-        };
         if !allow {
-            tracing::warn!("BLOCKED execution of malicious file: {} (pid={})", path.display(), pid);
+            // Every denial has its own line, a path or not (re-check 2c).
+            let shown = path
+                .as_deref()
+                .map_or_else(|| "(path could not be read)".to_owned(), |p| p.display().to_string());
+            tracing::warn!("BLOCKED execution of malicious file: {} (pid={})", shown, pid);
         }
-        send_post_event(tx, FileEvent::Execute { path, pid }, post_dropped);
+        let (path, file) = path_or_file(path, meta.fd, post, "program start", pid, mount);
+        post.send(FileEvent::Execute { path, pid, file });
     } else {
         // Not a permission event in this mask; answered if it ever is one.
         if is_perm {
             write_response(fanotify_fd, meta.fd, true);
         }
-        let Some(path) = path else {
-            warn_unresolved("close after a write", pid, mount_id, true);
-            return false;
-        };
         // The writer's thread-group id: the ransomware detector counts per
         // process (P010 L1).
-        send_post_event(tx, FileEvent::CloseWrite { path, pid }, post_dropped);
+        let (path, file) = path_or_file(path, meta.fd, post, "close after a write", pid, mount);
+        post.send(FileEvent::CloseWrite { path, pid, file });
     }
     false
 }
@@ -480,17 +500,49 @@ pub fn raise_fd_limit() -> std::io::Result<u64> {
     Ok(wanted)
 }
 
+/// The path of an in-scope event to pass on, or, when it could not be read,
+/// an empty path and the file itself (N2), with a rate-limited warning.
+///
+/// Called after the event is answered (rule S1): a duplicate of the event
+/// descriptor, as the hash already takes, and an allocation. `None` for the
+/// file when [`MAX_HELD_FILES`] are held or the duplicate fails; the event is
+/// still passed on, so a write still counts for the ransomware detector.
+fn path_or_file(
+    path: Option<PathBuf>,
+    fd: i32,
+    post: &Post<'_>,
+    kind: &'static str,
+    pid: u32,
+    mount: Option<EventMount>,
+) -> (PathBuf, Option<EventFile>) {
+    if let Some(path) = path {
+        return (path, None);
+    }
+    let file = if fd < 0 {
+        None
+    } else {
+        // SAFETY: fd is the event fd the kernel handed over for this event
+        // (not -1); the reader closes it only after the event is processed,
+        // which outlives this borrow. try_hold duplicates it
+        // (F_DUPFD_CLOEXEC), so the event fd itself is not closed here.
+        EventFile::try_hold(unsafe { BorrowedFd::borrow_raw(fd) }, post.held_files, MAX_HELD_FILES)
+    };
+    warn_unresolved(kind, pid, mount, file.is_some());
+    (PathBuf::new(), file)
+}
+
 /// An in-scope event whose path could not be read, after it was answered.
-fn warn_unresolved(kind: &'static str, pid: u32, mount_id: Option<u32>, allowed: bool) {
+fn warn_unresolved(kind: &'static str, pid: u32, mount: Option<EventMount>, scanned: bool) {
     if let Some(suppressed) = UNRESOLVED_PATHS.allow() {
         tracing::warn!(
             kind,
             pid,
-            mount_id = ?mount_id,
-            allowed,
+            mount_id = ?mount.map(|m| m.id),
+            scanned,
             suppressed,
-            "fanotify: the path of an event could not be read; a program start was still checked by hash, but \
-             the file is not passed on for a scan"
+            "fanotify: the path of an event could not be read; a program start was still checked by hash, and \
+             the file is passed on to be scanned through its descriptor unless too many are held (scanned = \
+             false)"
         );
     }
 }
@@ -562,6 +614,8 @@ struct ReaderContext {
     /// The event filter by mount id, replaced by the control thread on every
     /// mount table; the reader takes one snapshot per batch.
     scope_map: Arc<Mutex<Arc<ScopeMap>>>,
+    /// The event files posted events hold (N2).
+    held_files: Arc<AtomicUsize>,
     #[cfg(feature = "test-hooks")]
     fault: Arc<AtomicU8>,
 }
@@ -1041,6 +1095,11 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
     let mut buf = vec![0u8; BATCH_EVENTS * FAN_EVENT_METADATA_LEN];
     let mut batch: Vec<Pending> = Vec::with_capacity(BATCH_EVENTS);
     let mut overflows: u64 = 0;
+    let post = Post {
+        tx,
+        dropped: &context.post_dropped,
+        held_files: &context.held_files,
+    };
 
     while context.running.load(Ordering::Relaxed) {
         stamp.stamp();
@@ -1114,8 +1173,7 @@ fn run_event_loop(fanotify_fd: i32, tx: &mpsc::Sender<FileEvent>, context: &Read
                 (scope_map.as_ref(), context.scope.as_ref()),
                 context.hash_checker.as_ref(),
                 context.rule_k.as_ref().map(|link| (link, &mut held_in_batch)),
-                tx,
-                &context.post_dropped,
+                &post,
             );
             if !taken {
                 close_event_fd(meta.fd);
@@ -1158,6 +1216,12 @@ impl FileSystemMonitor for FanotifyMonitor {
         self.fanotify_fd = Some(fd);
         self.running.store(true, Ordering::Release);
         self.control_stop = Arc::new(AtomicBool::new(false));
+        // Single start (L2-M security re-check N5): the product starts each
+        // monitor once. `coverage` and `scope_map` are shared across starts,
+        // so a control thread of an earlier start that is still blocked in a
+        // mark could, when it wakes, publish its map and record into this
+        // start's before it sees its stop flag. A monitor that is restarted
+        // needs a fresh pair per start, as `control_stop` already is.
         *self.coverage.lock() = None;
         *self.scope_map.lock() = Arc::new(ScopeMap::default());
 
@@ -1185,6 +1249,7 @@ impl FileSystemMonitor for FanotifyMonitor {
             post_dropped: Arc::clone(&self.post_dropped),
             scope: Arc::clone(&scope),
             scope_map: Arc::clone(&self.scope_map),
+            held_files: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::clone(&self.fault),
         };
@@ -1402,6 +1467,7 @@ mod tests {
             post_dropped: Arc::new(AtomicU64::new(0)),
             scope: Arc::new(RootScope::new([b"/".to_vec()])),
             scope_map: Arc::new(Mutex::new(Arc::new(ScopeMap::default()))),
+            held_files: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         };
@@ -1436,6 +1502,12 @@ mod tests {
         // and is only logged), a real event fd, a channel with room.
         let (tx, mut rx) = mpsc::channel(8);
         let dropped = AtomicU64::new(0);
+        let held = Arc::new(AtomicUsize::new(0));
+        let post = Post {
+            tx: &tx,
+            dropped: &dropped,
+            held_files: &held,
+        };
         let scratch = tempfile::tempfile().unwrap();
         let fd = scratch.try_clone().unwrap().into_raw_fd();
         let meta = |mask| FanotifyEventMetadata {
@@ -1449,9 +1521,9 @@ mod tests {
         };
         let everything = RootScope::new([b"/".to_vec()]);
         let filter = (&ScopeMap::default(), &everything);
-        process_fanotify_event(-1, &meta(OPEN_PERM), filter, None, None, &tx, &dropped);
+        process_fanotify_event(-1, &meta(OPEN_PERM), filter, None, None, &post);
         assert!(rx.try_recv().is_err(), "an open was passed on");
-        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), filter, None, None, &tx, &dropped);
+        process_fanotify_event(-1, &meta(FAN_CLOSE_WRITE), filter, None, None, &post);
         assert!(matches!(rx.try_recv(), Ok(FileEvent::CloseWrite { pid: 4321, .. })));
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
         close_event_fd(fd);
@@ -1483,6 +1555,12 @@ mod tests {
         });
         let (tx, mut rx) = mpsc::channel(8);
         let dropped = AtomicU64::new(0);
+        let held = Arc::new(AtomicUsize::new(0));
+        let post = Post {
+            tx: &tx,
+            dropped: &dropped,
+            held_files: &held,
+        };
         let meta = |mask, fd| FanotifyEventMetadata {
             event_len: u32::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
             vers: FANOTIFY_METADATA_VERSION,
@@ -1497,12 +1575,13 @@ mod tests {
             std::fs::write(&file, b"inert").unwrap();
             for mask in [EXEC_PERM, FAN_CLOSE_WRITE] {
                 let fd = std::fs::File::open(&file).unwrap().into_raw_fd();
-                process_fanotify_event(-1, &meta(mask, fd), (&map, &scope), Some(&checker), None, &tx, &dropped);
+                process_fanotify_event(-1, &meta(mask, fd), (&map, &scope), Some(&checker), None, &post);
                 close_event_fd(fd);
                 let got = rx.try_recv();
                 if expect_event {
-                    let path = got.expect("an event inside the root was not passed on").path().clone();
-                    assert_eq!(path, file, "{mask:#x}");
+                    let event = got.expect("an event inside the root was not passed on");
+                    assert_eq!(event.path(), &file, "{mask:#x}");
+                    assert!(event.file().is_none(), "an event with a path holds its file: {mask:#x}");
                 } else {
                     assert!(got.is_err(), "an event outside the roots was passed on: {mask:#x}");
                 }
@@ -1516,12 +1595,16 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
-    /// L2-M security check M4: an exec whose path cannot be read is in
-    /// scope: it is hashed (and would be denied on a match), and nothing is
-    /// passed on, since there is no path to scan. Also with a mount known to
-    /// hold only part of a root, and without a mount id.
+    /// L2-M security check M4 and re-check N2: an event whose path cannot be
+    /// read is in scope. An exec is hashed (and would be denied on a match);
+    /// both an exec and a close-write are passed on with an empty path and
+    /// the file itself, which reads the same bytes; past the cap of held
+    /// files the event is still passed on, without its file. Also with a
+    /// mount known to hold only part of a root, an unknown mount, a mount id
+    /// reused by another device, and no mount id.
     #[test]
-    fn exec_with_an_unreadable_path_is_still_hashed() {
+    fn events_with_an_unreadable_path_are_passed_on_with_their_file() {
+        use std::io::Write as _;
         use std::os::fd::IntoRawFd as _;
         let table = vec![crate::coverage::MountEntry {
             mount_id: 7,
@@ -1543,43 +1626,104 @@ mod tests {
         });
         let (tx, mut rx) = mpsc::channel(8);
         let dropped = AtomicU64::new(0);
-        let scratch = tempfile::tempfile().unwrap();
-        for mount_id in [Some(7), Some(99), None] {
-            let fd = scratch.try_clone().unwrap().into_raw_fd();
-            let meta = FanotifyEventMetadata {
-                event_len: u32::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
-                vers: FANOTIFY_METADATA_VERSION,
-                reserved: 0,
-                metadata_len: u16::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
-                mask: EXEC_PERM,
-                fd,
-                pid: 4321,
-            };
-            let resolved = Resolved { path: None, mount_id };
-            process_resolved(-1, &meta, resolved, (&map, &scope), Some(&checker), None, &tx, &dropped);
-            close_event_fd(fd);
-            assert!(rx.try_recv().is_err(), "an event without a path was passed on");
+        let held = Arc::new(AtomicUsize::new(0));
+        let post = Post {
+            tx: &tx,
+            dropped: &dropped,
+            held_files: &held,
+        };
+        let mut scratch = tempfile::tempfile().unwrap();
+        scratch.write_all(b"inert").unwrap();
+        let meta = |mask, fd| FanotifyEventMetadata {
+            event_len: u32::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            vers: FANOTIFY_METADATA_VERSION,
+            reserved: 0,
+            metadata_len: u16::try_from(FAN_EVENT_METADATA_LEN).unwrap(),
+            mask,
+            fd,
+            pid: 4321,
+        };
+        let mounts = [
+            Some(EventMount { id: 7, device: (8, 1) }),
+            Some(EventMount { id: 99, device: (8, 1) }),
+            Some(EventMount { id: 7, device: (0, 31) }),
+            None,
+        ];
+        for mount in mounts {
+            for mask in [EXEC_PERM, FAN_CLOSE_WRITE] {
+                let fd = scratch.try_clone().unwrap().into_raw_fd();
+                let resolved = Resolved { path: None, mount };
+                process_resolved(-1, &meta(mask, fd), resolved, (&map, &scope), Some(&checker), None, &post);
+                close_event_fd(fd);
+                let event = rx.try_recv().expect("an event without a path was not passed on");
+                assert!(event.path().as_os_str().is_empty(), "{event:?}");
+                assert_eq!(event.pid(), Some(4321));
+                let file = event.file().expect("an event without a path came without its file");
+                assert_eq!(
+                    std::fs::read(file.proc_path()).unwrap(),
+                    b"inert",
+                    "{mount:?} {mask:#x}"
+                );
+                drop(event);
+                assert_eq!(held.load(Ordering::Acquire), 0, "a received file was not released");
+            }
         }
         assert_eq!(
             hashed.load(Ordering::Relaxed),
-            3,
+            4,
             "an exec without a path was not hashed"
         );
+
+        // At the cap: passed on (the write still counts), without a file.
+        held.store(MAX_HELD_FILES, Ordering::Release);
+        let fd = scratch.try_clone().unwrap().into_raw_fd();
+        let resolved = Resolved {
+            path: None,
+            mount: None,
+        };
+        process_resolved(
+            -1,
+            &meta(FAN_CLOSE_WRITE, fd),
+            resolved,
+            (&map, &scope),
+            Some(&checker),
+            None,
+            &post,
+        );
+        close_event_fd(fd);
+        let event = rx.try_recv().expect("an event past the cap was not passed on");
+        assert!(
+            matches!(
+                event,
+                FileEvent::CloseWrite {
+                    pid: 4321,
+                    file: None,
+                    ..
+                }
+            ),
+            "{event:?}"
+        );
+        assert_eq!(held.load(Ordering::Acquire), MAX_HELD_FILES);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
-    /// Q1: the reader's `statx` names the same mount as fdinfo, on a kernel
-    /// that has `STATX_MNT_ID` (Linux 5.8).
+    /// Q1, N3: the reader's `statx` names the same mount as fdinfo and the
+    /// same device as `fstat`, on a kernel that has `STATX_MNT_ID` (Linux
+    /// 5.8).
     #[test]
-    fn event_mount_id_matches_fdinfo() {
+    fn event_mount_matches_fdinfo_and_fstat() {
         use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
         let file = tempfile::tempfile().unwrap();
         let fd = file.as_raw_fd();
         let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
         let expected = crate::coverage::parse_fdinfo_mnt_id(&fdinfo);
-        if let Some(id) = event_mount_id(fd) {
-            assert_eq!(Some(id), expected);
+        let dev = file.metadata().unwrap().dev();
+        if let Some(mount) = event_mount(fd) {
+            assert_eq!(Some(mount.id), expected);
+            assert_eq!(mount.device, (libc::major(dev), libc::minor(dev)));
         }
-        assert_eq!(event_mount_id(-1), None);
+        assert_eq!(event_mount(-1), None);
     }
 
     /// L1-A1 11.2 rule 3: a close-write the channel cannot take is counted.
@@ -1590,6 +1734,7 @@ mod tests {
         let close_write = |n: u32| FileEvent::CloseWrite {
             path: std::path::PathBuf::from(format!("/watched/f{n}")),
             pid: 77,
+            file: None,
         };
         send_post_event(&tx, close_write(1), &dropped);
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
@@ -1599,6 +1744,7 @@ mod tests {
             FileEvent::Execute {
                 path: "/watched/x".into(),
                 pid: 77,
+                file: None,
             },
             &dropped,
         );
@@ -1657,6 +1803,7 @@ mod tests {
             post_dropped: Arc::new(AtomicU64::new(0)),
             scope: Arc::new(RootScope::new([b"/".to_vec()])),
             scope_map: Arc::new(Mutex::new(Arc::new(ScopeMap::default()))),
+            held_files: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-hooks")]
             fault: Arc::new(AtomicU8::new(ReaderFault::NONE)),
         };

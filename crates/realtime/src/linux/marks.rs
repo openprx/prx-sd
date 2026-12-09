@@ -20,12 +20,11 @@
 //! mount operation, so it would not shorten that moment by much and would
 //! need a second fanotify group.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::fd::AsRawFd as _;
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,8 +35,9 @@ use prx_sd_safefs::ops::{ModeRule, OwnerRule, WriteAttrs, write_file_atomically}
 
 use super::{AT_FDCWD, FAN_CLOSE_WRITE, FAN_MARK_ADD, FAN_MARK_MOUNT, LogLimiter, fanotify_mark_raw};
 use crate::coverage::{
-    CoverageRecord, FALLBACK_NO_FILESYSTEM_MARKS, HEARTBEAT_INTERVAL_SECS, MAX_COVERAGE_FILE_BYTES, MarkKey, MarkMode,
-    MarkState, Marker, MountEntry, RecordHeader, RootScope, ScopeMap, parse_fdinfo_mnt_id, parse_mountinfo, plan,
+    COVERED_MOUNT_POINT, CoverageRecord, FALLBACK_NO_FILESYSTEM_MARKS, HEARTBEAT_INTERVAL_SECS,
+    MAX_COVERAGE_FILE_BYTES, MarkKey, MarkMode, MarkState, Marker, MountEntry, RecordHeader, RootScope, ScopeMap,
+    parse_fdinfo_mnt_id, parse_mountinfo, plan,
 };
 use crate::liveness::{SourceLiveness, SourceStamp, spawn_reader};
 
@@ -115,37 +115,120 @@ impl Marker for KernelMarker {
     }
 }
 
-/// Open `path` with `O_PATH`: no permission event, no read of the file
-/// system, and no call into a FUSE daemon.
-fn open_path(path: &Path, directory: bool) -> io::Result<File> {
-    let mut flags = libc::O_PATH | libc::O_NOFOLLOW;
+/// Open the absolute `path` with `O_PATH` (no permission event, no read of
+/// the file) without following a symbolic link in any component (L2-M
+/// security re-check N1): `openat2` with `RESOLVE_NO_SYMLINKS |
+/// RESOLVE_NO_MAGICLINKS` (Linux 5.6), or, where the kernel or a seccomp
+/// filter refuses that call, [`open_path_walk`]. A link planted in place of a
+/// directory of the path is refused instead of followed.
+fn open_path(path: &[u8], directory: bool) -> io::Result<File> {
+    if !path.starts_with(b"/") {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let mut flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     if directory {
         flags |= libc::O_DIRECTORY;
     }
-    std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)
+    let full = CString::new(path).map_err(io::Error::other)?;
+    match openat2_no_links(&full, flags) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => open_path_walk(path, flags),
+        opened => opened.map(File::from),
+    }
+}
+
+/// The fallback of [`open_path`]: one `openat` per component of the absolute
+/// `path`, each with `O_NOFOLLOW`, each one but the last with
+/// `O_DIRECTORY`; the last with `flags`. `.`, `..` and empty components are
+/// refused. A final link is opened itself, not followed.
+fn open_path_walk(path: &[u8], flags: libc::c_int) -> io::Result<File> {
+    let rest = path
+        .strip_prefix(b"/")
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let mut current = open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)?;
+    if rest.is_empty() {
+        return Ok(File::from(current));
+    }
+    let mut components = rest.split(|byte| *byte == b'/').peekable();
+    while let Some(component) = components.next() {
+        if component.is_empty() || component == b"." || component == b".." {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let name = CString::new(component).map_err(io::Error::other)?;
+        let step = if components.peek().is_some() {
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC
+        } else {
+            flags
+        };
+        current = open_at(current.as_raw_fd(), &name, step)?;
+    }
+    Ok(File::from(current))
+}
+
+/// `openat2(AT_FDCWD, path, {flags, resolve: RESOLVE_NO_SYMLINKS |
+/// RESOLVE_NO_MAGICLINKS})`.
+fn openat2_no_links(path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: open_how is plain integer data, for which all zeroes is a valid
+    // value (and the value the kernel expects in every field not set here).
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = u64::try_from(flags).map_err(io::Error::other)?;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    // SAFETY: path is a NUL-terminated string and how a valid open_how, both
+    // borrowed for the whole call; the size passed is the size of how.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            &raw const how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = libc::c_int::try_from(ret).map_err(io::Error::other)?;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `openat(dirfd, name, flags)`.
+fn open_at(dirfd: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: name is a NUL-terminated string borrowed for the whole call;
+    // dirfd is AT_FDCWD or a descriptor the caller holds open for the call.
+    let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Mark the file system (or mount) of `mount` through its mount point.
 ///
-/// The mount point is opened first and its mount id compared with the
-/// table's, so a mount point covered by a later mount (or replaced since the
-/// table was read) is refused instead of marking the file system on top; when
+/// The mount point is opened first, without following links
+/// ([`open_path`]), and its mount id compared with the table's, so a mount
+/// point covered by a later mount (or replaced since the table was read) is
+/// refused instead of marking the file system on top; when
 /// the kernel does not say which mount it is on, the mark is refused too
 /// (fail closed, L2-M security check F4). The mark then goes through the held
 /// descriptor: a directory as `"."` relative to it, a file bind mount as
 /// `/proc/self/fd/<held>`, which names the held file and is not resolved
 /// again from the mount point.
 fn mark_through(group_fd: i32, flags: libc::c_uint, mask: u64, mount: &MountEntry) -> io::Result<()> {
-    let path = Path::new(OsStr::from_bytes(&mount.mount_point));
+    let path = mount.mount_point.as_slice();
     let (directory, held) = match open_path(path, true) {
         Ok(held) => (true, held),
         Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => (false, open_path(path, false)?),
         Err(e) => return Err(e),
     };
+    // The per-component walk opens a final link itself (O_PATH|O_NOFOLLOW).
+    if !directory && held.metadata()?.file_type().is_symlink() {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
     let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", held.as_raw_fd()))?;
     match parse_fdinfo_mnt_id(&fdinfo) {
         Some(id) if id == mount.mount_id => {}
-        Some(_) => return Err(io::Error::other("the mount point is covered by a later mount")),
+        Some(_) => return Err(io::Error::other(COVERED_MOUNT_POINT)),
         None => {
             return Err(io::Error::other(
                 "the kernel does not say which mount the mount point is on",
@@ -625,6 +708,68 @@ mod tests {
         }
     }
 
+    /// N1: a mount point is opened without following a link in any
+    /// component, by `openat2` and by the walk alike.
+    #[test]
+    fn open_path_follows_no_link() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("file"), b"inert").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(real.join("file"), root.join("file-link")).unwrap();
+        let bytes = |p: &Path| p.as_os_str().as_bytes().to_vec();
+        let dir = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
+        let file = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+        assert!(open_path(&bytes(&real.join("sub")), true).is_ok());
+        assert!(open_path(&bytes(&real.join("file")), false).is_ok());
+        assert_eq!(
+            open_path(&bytes(&real.join("file")), true).unwrap_err().raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+        assert!(
+            open_path(&bytes(&root.join("link").join("sub")), true).is_err(),
+            "a link was followed"
+        );
+        assert!(
+            open_path(&bytes(&root.join("link")), true).is_err(),
+            "a final link was followed"
+        );
+        assert_eq!(
+            open_path(b"relative", true).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+
+        assert!(open_path_walk(&bytes(&real.join("sub")), dir).is_ok());
+        assert!(open_path_walk(b"/", dir).is_ok());
+        assert_eq!(
+            open_path_walk(&bytes(&root.join("link").join("sub")), dir)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTDIR),
+            "the walk followed a link"
+        );
+        assert_eq!(
+            open_path_walk(&bytes(&root.join("link")), dir)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+        // A final link with the file flags is opened itself, which
+        // mark_through refuses.
+        let opened = open_path_walk(&bytes(&root.join("file-link")), file).unwrap();
+        assert!(opened.metadata().unwrap().file_type().is_symlink());
+        let dotted = [bytes(&root), b"/real/../real/sub".to_vec()].concat();
+        assert_eq!(
+            open_path_walk(&dotted, dir).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert!(open_path_walk(b"relative", dir).is_err());
+    }
+
     /// F11: `wait_for_change` times out without a change, and reports a
     /// descriptor that is not open.
     #[test]
@@ -662,6 +807,49 @@ mod tests {
         std::fs::remove_file(&record).unwrap();
         control.publish();
         assert!(!record.exists(), "a heartbeat was written without a table");
+    }
+
+    /// M3: with the table read and the content unchanged, the record is
+    /// not written again before the heartbeat is due, and is written again,
+    /// with a newer heartbeat and the same content, once the last write is
+    /// 10 s old.
+    #[test]
+    fn heartbeat_rewrites_the_record_after_ten_seconds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = tmp.path().join("coverage.json");
+        let read = || CoverageRecord::from_json(&std::fs::read(&record).unwrap()).unwrap();
+        let (mut control, _liveness) = control(config(Some(record.clone()), &["/"]));
+        let mut table = std::io::Cursor::new(b"1 0 8:1 / / rw - proc proc rw\n".to_vec());
+        control.refresh(&mut table).unwrap();
+        control.publish();
+        let first = read();
+
+        std::fs::remove_file(&record).unwrap();
+        control.publish();
+        assert!(
+            !record.exists(),
+            "the record was written again before the heartbeat was due"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        control.last_write = Instant::now().checked_sub(Duration::from_secs(
+            HEARTBEAT_INTERVAL_SECS.unsigned_abs().saturating_add(1),
+        ));
+        control.publish();
+        let second = read();
+        assert!(
+            second.heartbeat_at > first.heartbeat_at,
+            "heartbeat {} not after {}",
+            second.heartbeat_at,
+            first.heartbeat_at
+        );
+        assert!(second.same_content(&first), "the heartbeat changed the content");
+        assert_eq!(second.updated_at, first.updated_at);
+        let since = control
+            .last_write
+            .expect("the heartbeat write was not recorded")
+            .elapsed();
+        assert!(since < Duration::from_secs(5), "{since:?}");
     }
 
     /// F4, F11: a mark the kernel refuses is a failure; the root's own file

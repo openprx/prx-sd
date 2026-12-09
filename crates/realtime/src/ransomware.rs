@@ -504,6 +504,7 @@ mod tests {
         let exec = FileEvent::Execute {
             path: PathBuf::from("/tmp/x"),
             pid: 32,
+            file: None,
         };
         assert_eq!(det.on_file_event(&open), RansomwareVerdict::Clean);
         assert_eq!(det.on_file_event(&exec), RansomwareVerdict::Clean);

@@ -41,6 +41,7 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
                 FileEvent::CloseWrite {
                     path: p.clone(),
                     pid: 0,
+                    file: None,
                 }
             }
             notify::EventKind::Remove(_) => FileEvent::Delete { path: p.clone() },

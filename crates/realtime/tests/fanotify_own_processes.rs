@@ -260,7 +260,7 @@ async fn ransomware_detector_gets_real_pids_from_fanotify() {
         let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await else {
             continue;
         };
-        if let FileEvent::CloseWrite { path, pid } = &event
+        if let FileEvent::CloseWrite { path, pid, .. } = &event
             && path.starts_with(&root)
         {
             close_write_pids.push(*pid);

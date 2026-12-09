@@ -76,7 +76,7 @@ pub mod macos;
 pub use adblock_filter::{AdblockCategory, AdblockConfig, AdblockFilterManager, AdblockResult, AdblockStats};
 pub use dns_filter::{DnsFilter, DnsVerdict};
 pub use dns_proxy::{DnsProxy, DnsProxyConfig};
-pub use event::{FileEvent, FileEventAction};
+pub use event::{EventFile, FileEvent, FileEventAction};
 pub use ioc_filter::{IocFilter, IocStats, IocVerdict};
 pub use liveness::{SourceLiveness, SourceStamp};
 pub use monitor::FileSystemMonitor;

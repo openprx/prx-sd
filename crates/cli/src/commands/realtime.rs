@@ -672,6 +672,7 @@ fn notify_to_file_events(event: &notify::Event) -> Vec<FileEvent> {
                 FileEvent::CloseWrite {
                     path: p.clone(),
                     pid: 0,
+                    file: None,
                 }
             }
             notify::EventKind::Remove(_) => FileEvent::Delete { path: p.clone() },
@@ -1124,6 +1125,18 @@ enum PostScan {
     QuarantineUnderGate,
 }
 
+/// What the fanotify loop scans for `event`, and whether a detection may be
+/// quarantined (L2-M security re-check N2).
+///
+/// Its path; or, when the reader could not read the path, the file the event
+/// holds, through `/proc/self/fd`, which has no path to quarantine from.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn fanotify_scan_target(event: &FileEvent) -> (PathBuf, bool) {
+    event
+        .file()
+        .map_or_else(|| (event.path().clone(), true), |file| (file.proc_path(), false))
+}
+
 #[cfg(any(target_os = "linux", test))]
 const fn fanotify_post_scan(event: &FileEvent) -> PostScan {
     match event {
@@ -1476,7 +1489,9 @@ async fn try_fanotify_monitor(
                 };
                 response.observe(&event);
                 let post_scan = fanotify_post_scan(&event);
-                let file_path = event.path();
+                // `event` holds the file of an unreadable path until the
+                // scan is done.
+                let (file_path, may_quarantine) = fanotify_scan_target(&event);
                 if post_scan == PostScan::None || !file_path.is_file() {
                     continue;
                 }
@@ -1487,9 +1502,9 @@ async fn try_fanotify_monitor(
                     _ => None,
                 };
                 guard.hold(SCAN_HOLD);
-                match engine.scan_file(file_path).await {
+                match engine.scan_file(&file_path).await {
                     Ok(result) => {
-                        print_fanotify_result(file_path, &result);
+                        print_fanotify_result(&file_path, &result);
                         if let (Some((pid, tree)), Some(k)) = (writer, &b0_rule_k) {
                             let verdict = super::rule_k::verdict_of(&result);
                             if let (PostAction::StopTreeAndQuarantine { tree_id }, prx_sd_realtime::rule_k::KVerdict::Refuse { threat, .. }) =
@@ -1498,21 +1513,36 @@ async fn try_fanotify_monitor(
                                 guard.with_action_lease(|| {
                                     let queued = k.stopper.stop_tree(tree_id);
                                     tracing::warn!(tree_id, pid, path = %file_path.display(), threat = %threat, "rule K: governed tree wrote a known-bad file; stopping it");
-                                    follow.tree_stopped(file_path, threat, pid, tree_id, queued);
-                                    let evidence = super::rule_k::ScanEvidence {
-                                        stamp: result.file_stamp,
-                                        detection_type: result
-                                            .action_basis()
-                                            .detection_type
-                                            .map_or_else(|| "Unknown".to_owned(), |d| format!("{d:?}")),
-                                    };
-                                    follow.quarantine(file_path, threat, Some(&evidence));
+                                    follow.tree_stopped(&file_path, threat, pid, tree_id, queued);
+                                    if may_quarantine {
+                                        let evidence = super::rule_k::ScanEvidence {
+                                            stamp: result.file_stamp,
+                                            detection_type: result
+                                                .action_basis()
+                                                .detection_type
+                                                .map_or_else(|| "Unknown".to_owned(), |d| format!("{d:?}")),
+                                        };
+                                        follow.quarantine(&file_path, threat, Some(&evidence));
+                                    } else {
+                                        tracing::warn!(
+                                            pid,
+                                            "rule K: detected file whose path could not be read is not quarantined"
+                                        );
+                                    }
                                 });
                                 continue;
                             }
                         }
                         if post_scan == PostScan::QuarantineUnderGate {
-                            guard.with_action_lease(|| response.quarantine_if_permitted(&result, file_path));
+                            if may_quarantine {
+                                guard.with_action_lease(|| response.quarantine_if_permitted(&result, &file_path));
+                            } else if result.threat_level != ThreatLevel::Clean {
+                                tracing::warn!(
+                                    pid = ?event.pid(),
+                                    "a detected file whose path could not be read is not quarantined: there \
+                                     is no path to move it from"
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -1813,6 +1843,7 @@ mod tests {
                 FileEvent::CloseWrite {
                     path: path.clone(),
                     pid: 7,
+                    file: None,
                 },
                 PostScan::QuarantineUnderGate,
             ),
@@ -1820,6 +1851,7 @@ mod tests {
                 FileEvent::Execute {
                     path: path.clone(),
                     pid: 7,
+                    file: None,
                 },
                 PostScan::Report,
             ),
@@ -1835,6 +1867,36 @@ mod tests {
         for (event, expected) in cases {
             assert_eq!(fanotify_post_scan(&event), expected, "{event:?}");
         }
+    }
+
+    /// N2: an event with a path is scanned by it and may be quarantined; an
+    /// event whose path could not be read is scanned through the file it
+    /// holds and is never quarantined.
+    #[cfg(unix)]
+    #[test]
+    fn fanotify_scan_target_uses_the_held_file_without_a_path() {
+        use std::os::fd::AsFd as _;
+        use std::sync::atomic::AtomicUsize;
+        let named = FileEvent::CloseWrite {
+            path: PathBuf::from("/watched/f"),
+            pid: 7,
+            file: None,
+        };
+        assert_eq!(fanotify_scan_target(&named), (PathBuf::from("/watched/f"), true));
+
+        let scratch = tempfile::tempfile().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let file = prx_sd_realtime::event::EventFile::try_hold(scratch.as_fd(), &count, 1).unwrap();
+        let expected = file.proc_path();
+        let unnamed = FileEvent::CloseWrite {
+            path: PathBuf::new(),
+            pid: 7,
+            file: Some(file),
+        };
+        let (target, may_quarantine) = fanotify_scan_target(&unnamed);
+        assert_eq!(target, expected);
+        assert!(target.starts_with("/proc/self/fd/"), "{}", target.display());
+        assert!(!may_quarantine);
     }
 
     /// With `--block`, a close-write result is quarantined where the gate
@@ -1897,6 +1959,7 @@ mod tests {
             let event = FileEvent::CloseWrite {
                 path: PathBuf::from(format!("/watched/f{i}")),
                 pid: 4242,
+                file: None,
             };
             last = response.observe(&event);
         }
@@ -1908,6 +1971,7 @@ mod tests {
         let unattributed = FileEvent::CloseWrite {
             path: PathBuf::from("/watched/g"),
             pid: 0,
+            file: None,
         };
         assert_eq!(response.observe(&unattributed), RansomwareVerdict::Clean);
     }

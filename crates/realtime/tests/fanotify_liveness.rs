@@ -109,6 +109,66 @@ async fn root_fanotify_drop_after_reader_death_releases_execs() {
     assert!(ran);
 }
 
+/// L2-M security check M2(b), re-check test gap: no open waits for the
+/// reader. With the reader hung on a program start (the exec stays held), a
+/// plain open, a read and a write-and-close of a file on the marked mount
+/// complete at once. They run in this process: an open permission event would
+/// wait for the hung reader whoever opened, since the pre-pass that allows
+/// the service's own events runs only after the reader reads the event.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "root only: fanotify; run in the root container"]
+async fn root_fanotify_plain_open_completes_while_the_reader_hangs() {
+    use std::io::{Read as _, Write as _};
+    let _serial = serial().await;
+    let dir = tempfile::tempdir().unwrap();
+    let program = exec_copy(dir.path());
+    let data = dir.path().join("data");
+    std::fs::write(&data, b"inert").unwrap();
+    let (monitor, liveness) = started(dir.path()).await;
+    monitor.inject_reader_fault(ReaderFault::Hang);
+
+    let (exec_tx, exec_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ran = std::process::Command::new(&program).status().is_ok_and(|s| s.success());
+        let _ = exec_tx.send(ran);
+    });
+    assert!(
+        exec_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the program start was not held: the reader did not hang"
+    );
+
+    let (open_tx, open_rx) = std::sync::mpsc::channel();
+    let target = data.clone();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(&target).and_then(|mut f| f.read_to_end(&mut bytes));
+        let written = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&target)
+            .and_then(|mut f| f.write_all(b" more"));
+        let _ = open_tx.send((read.is_ok() && written.is_ok() && bytes == b"inert", started.elapsed()));
+    });
+    let (ok, took) = open_rx
+        .recv_timeout(DEAD_WITHIN)
+        .expect("a plain open waited for the hung reader");
+    assert!(ok, "the open, read or write failed");
+    assert!(took < Duration::from_millis(100), "the open took {took:?}");
+    assert!(
+        exec_rx.try_recv().is_err(),
+        "the reader stopped hanging before the open completed"
+    );
+    assert!(!liveness.is_dead(), "a hung reader keeps its stamp");
+
+    // What the exit path does: the group is closed, so the held program start
+    // is allowed by the kernel. The hung reader thread is left behind.
+    drop(monitor);
+    let ran = exec_rx
+        .recv_timeout(DEAD_WITHIN)
+        .expect("the held program start was not released by the drop");
+    assert!(ran);
+}
+
 // ── Round 2: no self-wait, prompt answers, per-event stamps ──────────────────
 
 /// Samples `liveness.age_ms()` every 5 ms until dropped; the maximum seen.
