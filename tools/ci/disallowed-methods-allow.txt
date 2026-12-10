@@ -18,6 +18,7 @@ crates/core/src/sigdb_tests.rs	1	cfg(test) module file: tests of the signature d
 crates/core/src/virustotal.rs	1	cfg(test) module: test fixtures build signature databases directly
 crates/quarantine/src/deny.rs	2	fixed root-owned rule roots (P002 batch 1e design 2.4 step 3)
 crates/quarantine/src/path_fallback.rs	1	non-Unix path fallback (P002 batch 1e design 2.8)
+crates/realtime/src/ebpf/loader.rs	1	one-time 'static libbpf OpenObject storage per loaded skeleton; no key material (P007-update-format 3.3)
 crates/safefs/src/ops_fallback.rs	1	non-Unix path fallback (P002 batch 1e design 2.8)
 crates/sdk/src/scan.rs	1	test fixture builds the signature database directly
 crates/sdk/src/update/install.rs	2	root install path behind the A28 checks (P008 design 16.4) and a test fixture
