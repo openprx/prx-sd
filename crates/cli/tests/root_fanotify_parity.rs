@@ -5,15 +5,19 @@
 //! a malicious file quarantined under the automatic-action gate with
 //! `--block`.
 //!
-//! Root only and Linux only: run in the root container with
+//! Root only and Linux only: run in the disposable VM lane with
 //! `cargo test -p sd --test root_fanotify_parity -- --ignored`. Inert data
-//! only (the EICAR test string and a plain text sample). `TMPDIR` must be a
-//! private tmpfs: the marks cover its whole mount. The tests start one `sd`
-//! each and share the status socket path, so they take a process-wide lock
-//! and stop `sd` with SIGTERM, which removes the socket.
+//! only (the EICAR test string and a plain text sample). The marks cover a
+//! whole superblock, with program-start permission events, so each test
+//! watches a tmpfs it mounted itself ([`support::DedicatedFs`]). The tests
+//! start one `sd` each and share the status socket path, so they take a
+//! process-wide lock and stop `sd` with SIGTERM, which removes the socket.
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../../realtime/tests/support/mod.rs"]
+mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,9 +46,9 @@ fn read(path: &Path) -> String {
 }
 
 /// A watched directory and a trusted data directory with the built-in
-/// EICAR and PUA rules, on the marked mount; output files outside it.
+/// EICAR and PUA rules, on the marked tmpfs; output files outside it.
 struct Setup {
-    _tmp: tempfile::TempDir,
+    _fs: support::DedicatedFs,
     data: PathBuf,
     watched: PathBuf,
     _out_dir: tempfile::TempDir,
@@ -56,11 +60,12 @@ impl Setup {
     fn new() -> Self {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         assert_eq!(fs::metadata("/proc/self").unwrap().uid(), 0, "run as root");
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let marked = support::DedicatedFs::new();
+        let root = marked.path().to_path_buf();
         let data = root.join("data");
         let watched = root.join("watched");
         fs::create_dir(&watched).unwrap();
+        support::refuse_shared_fs(&watched);
         for dir in ["signatures", "yara", "quarantine"] {
             fs::create_dir_all(data.join(dir)).unwrap();
         }
@@ -78,12 +83,12 @@ impl Setup {
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
         }
         fs::write(data.join("config.json"), b"{}").unwrap();
-        // Output lives outside the marked mount.
+        // Output lives outside the marked tmpfs.
         let out_dir = tempfile::Builder::new().tempdir_in("/var/tmp").unwrap();
         let stdout = out_dir.path().join("sd.out");
         let stderr = out_dir.path().join("sd.err");
         Self {
-            _tmp: tmp,
+            _fs: marked,
             data,
             watched,
             _out_dir: out_dir,
@@ -166,7 +171,7 @@ impl Drop for Monitor {
 }
 
 #[test]
-#[ignore = "root only: fanotify; run in the root container"]
+#[ignore = "root only: fanotify permission marks; run in the VM lane"]
 fn fanotify_close_write_malicious_is_quarantined_under_gate() {
     let _serial = SERIAL.blocking_lock();
     let setup = Setup::new();
@@ -219,7 +224,7 @@ fn fanotify_close_write_malicious_is_quarantined_under_gate() {
 /// or started file was dropped from the event channel (`post_dropped=0` at
 /// stop).
 #[test]
-#[ignore = "root only: fanotify; run in the root container"]
+#[ignore = "root only: fanotify permission marks; run in the VM lane"]
 fn reads_are_not_scanned_and_writes_are_scanned_once() {
     let _serial = SERIAL.blocking_lock();
     let setup = Setup::new();
@@ -258,7 +263,7 @@ fn reads_are_not_scanned_and_writes_are_scanned_once() {
 /// L1 acceptance: EICAR written once gives exactly one post scan; the
 /// service's own scan and quarantine work raise none.
 #[test]
-#[ignore = "root only: fanotify; run in the root container"]
+#[ignore = "root only: fanotify permission marks; run in the VM lane"]
 fn root_sd_monitor_eicar_write_scanned_once() {
     let _serial = SERIAL.blocking_lock();
     let setup = Setup::new();
@@ -284,7 +289,7 @@ fn root_sd_monitor_eicar_write_scanned_once() {
 
 /// L1 acceptance: a 60 s idle run scans nothing.
 #[test]
-#[ignore = "root only: fanotify; run in the root container"]
+#[ignore = "root only: fanotify permission marks; run in the VM lane"]
 fn root_sd_monitor_idle_run_scans_nothing() {
     let _serial = SERIAL.blocking_lock();
     let setup = Setup::new();

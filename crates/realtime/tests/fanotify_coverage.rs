@@ -2,7 +2,7 @@
 //! claims K4 and K5 of 2.7).
 //!
 //! Root only (fanotify and mount need `CAP_SYS_ADMIN`), so every test is
-//! ignored and runs in the rootful lane:
+//! ignored and runs in the disposable VM lane:
 //! `cargo test -p prx-sd-realtime --test fanotify_coverage -- --ignored`.
 //! Inert: the only file systems are tmpfs, bind and mqueue (or proc) mounts
 //! the tests make below their own temporary directories and detach again,
@@ -10,12 +10,15 @@
 //! connection is aborted before it is detached); the only files are plain
 //! text written by a child shell. The test process
 //! is the service here (pre-pass rule 1 answers its own events and passes
-//! none on), so every write under test comes from a child. The tests take a
-//! process-wide lock: each group marks the superblock of the temporary
-//! directory.
+//! none on), so every write under test comes from a child. Each group places
+//! program-start permission marks, so every test roots its marks in a tmpfs
+//! it mounted itself ([`support::DedicatedFs`]), holds a hard
+//! [`support::Watchdog`] and takes a process-wide lock.
 
 #![cfg(all(target_os = "linux", feature = "test-hooks"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
+
+mod support;
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt as _;
@@ -28,7 +31,8 @@ use prx_sd_realtime::coverage::{CoverageRecord, ExcludeRule, MarkMode, SkipRule}
 use prx_sd_realtime::event::FileEvent;
 use prx_sd_realtime::linux::FanotifyMonitor;
 
-/// Held for a whole test: every group marks the same superblock.
+/// Held for a whole test: the watchdog's clean-up kills every process below
+/// the test process.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const WITHIN: Duration = Duration::from_secs(3);
@@ -92,16 +96,27 @@ impl Drop for Mounted {
     }
 }
 
-/// The temporary directory, canonical, as mountinfo and the events name it.
-fn base() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().canonicalize().unwrap();
-    (dir, path)
+/// A tmpfs of the test's own and its root, canonical, as mountinfo and the
+/// events name it.
+fn base() -> (support::DedicatedFs, PathBuf) {
+    let fs = support::DedicatedFs::new();
+    let path = fs.path().to_path_buf();
+    (fs, path)
+}
+
+/// Fails the test when one of `roots` is on a shared file system.
+fn refuse_shared(roots: &[PathBuf]) {
+    for root in roots {
+        support::refuse_shared_fs(root);
+    }
 }
 
 async fn started(roots: &[PathBuf]) -> FanotifyMonitor {
+    refuse_shared(roots);
     let mut monitor = FanotifyMonitor::new(4096);
     monitor.start(roots).await.expect("fanotify start (root needed)");
+    let record = monitor.coverage().expect("a coverage record after start");
+    support::assert_marks_dedicated(record.marked.iter().map(|m| m.device.as_str()));
     monitor
 }
 
@@ -182,9 +197,10 @@ async fn assert_close_write(monitor: &mut FanotifyMonitor, file: &Path) {
 // ── K5: a file system mounted after start ──────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+#[ignore = "root only: fanotify and mount; run in the VM lane"]
 async fn root_tmpfs_mounted_after_start_is_marked_and_reports_events() {
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, root) = base();
     let mut monitor = started(std::slice::from_ref(&root)).await;
     let point = root.join("late");
@@ -205,9 +221,10 @@ async fn root_tmpfs_mounted_after_start_is_marked_and_reports_events() {
 // ── K4: a second file system under the root at start ───────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+#[ignore = "root only: fanotify and mount; run in the VM lane"]
 async fn root_second_filesystem_under_root_at_start_is_covered() {
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, root) = base();
     let point = root.join("second");
     let mount = Mounted::tmpfs(&point);
@@ -225,9 +242,10 @@ async fn root_second_filesystem_under_root_at_start_is_covered() {
 // ── Superblock dedupe ──────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+#[ignore = "root only: fanotify and mount; run in the VM lane"]
 async fn root_bind_mount_is_not_double_marked() {
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, root) = base();
     let first = root.join("a");
     let second = root.join("b");
@@ -251,14 +269,15 @@ async fn root_bind_mount_is_not_double_marked() {
 // ── Skip list ──────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+#[ignore = "root only: fanotify and mount; run in the VM lane"]
 async fn root_skip_list_filesystem_is_not_marked() {
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, root) = base();
     let point = root.join("skipped");
     let mount = Mounted::mount("mqueue", &point, Some("mqueue"), 0)
         .or_else(|_| Mounted::mount("proc", &point, Some("proc"), 0))
-        .expect("mount mqueue or proc (privileged rootful lane needed)");
+        .expect("mount mqueue or proc (root needed)");
     let monitor = started(std::slice::from_ref(&root)).await;
     let record = monitor.coverage().unwrap();
     let skipped = record
@@ -276,9 +295,10 @@ async fn root_skip_list_filesystem_is_not_marked() {
 // ── Unmount ────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+#[ignore = "root only: fanotify and mount; run in the VM lane"]
 async fn root_unmounted_filesystem_leaves_coverage() {
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, root) = base();
     let mut monitor = started(std::slice::from_ref(&root)).await;
     let point = root.join("gone");
@@ -294,9 +314,10 @@ async fn root_unmounted_filesystem_leaves_coverage() {
 // ── Path filter ────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+#[ignore = "root only: fanotify and mount; run in the VM lane"]
 async fn root_write_outside_the_roots_on_a_marked_superblock_is_not_reported() {
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, top) = base();
     // A superblock of the test's own: the root is one directory of it.
     let fs = top.join("fs");
@@ -327,9 +348,10 @@ async fn root_write_outside_the_roots_on_a_marked_superblock_is_not_reported() {
 /// the roots is reported; one through a bind of a directory outside the root
 /// is not.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+#[ignore = "root only: fanotify and mount; run in the VM lane"]
 async fn root_write_through_a_bind_mount_outside_the_roots_is_reported() {
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, top) = base();
     let fs = top.join("fs");
     let mount = Mounted::tmpfs(&fs);
@@ -366,10 +388,11 @@ async fn root_write_through_a_bind_mount_outside_the_roots_is_reported() {
 /// its connection is aborted (the `/dev/fuse` descriptor closed) before it is
 /// detached. Skipped where `/dev/fuse` cannot be opened.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+#[ignore = "root only: fanotify and mount; run in the VM lane"]
 async fn root_fuse_mount_is_excluded_by_rule() {
     use std::os::fd::AsRawFd as _;
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let Ok(device) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/fuse") else {
         return;
     };
@@ -413,10 +436,12 @@ async fn root_fuse_mount_is_excluded_by_rule() {
 /// L2-M security check M3: a control thread that hangs before its first mark
 /// set fails the start within its bound, with a clear error.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify; run in the rootful lane"]
+#[ignore = "root only: fanotify; run in the VM lane"]
 async fn root_hanging_control_thread_fails_the_start() {
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, root) = base();
+    refuse_shared(std::slice::from_ref(&root));
     let mut monitor = FanotifyMonitor::new(4096);
     monitor.inject_control_hang();
     let began = Instant::now();
@@ -436,9 +461,10 @@ async fn root_hanging_control_thread_fails_the_start() {
 /// M3: a control thread that hangs later stops stamping its liveness, which
 /// the service guard watches; the reader's stays fresh.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify; run in the rootful lane"]
+#[ignore = "root only: fanotify; run in the VM lane"]
 async fn root_hanging_control_thread_goes_stale() {
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, root) = base();
     let mut monitor = started(std::slice::from_ref(&root)).await;
     let control = monitor.control_liveness().expect("control liveness after start");
@@ -459,13 +485,16 @@ async fn root_hanging_control_thread_goes_stale() {
 // ── The record file ────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify and mount; run in the rootful lane"]
+#[ignore = "root only: fanotify and mount; run in the VM lane"]
 async fn root_coverage_record_is_written_0644_and_removed_on_stop() {
     use std::os::unix::fs::MetadataExt as _;
     let _serial = SERIAL.lock().await;
+    let _watchdog = support::Watchdog::arm();
     let (_dir, root) = base();
-    let (_run, run) = base();
+    let run_dir = tempfile::tempdir().unwrap();
+    let run = run_dir.path().canonicalize().unwrap();
     let file = run.join("prx-sd").join("coverage.json");
+    refuse_shared(std::slice::from_ref(&root));
     let mut monitor = FanotifyMonitor::new(4096);
     monitor.set_coverage_file(Some(file.clone()));
     monitor

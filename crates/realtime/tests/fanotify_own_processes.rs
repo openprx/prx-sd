@@ -3,12 +3,13 @@
 //! F2-L4 and 4).
 //!
 //! Root only (fanotify needs `CAP_SYS_ADMIN`), so every test is ignored and
-//! runs in the root container:
+//! runs in the disposable VM lane:
 //! `cargo test -p prx-sd-realtime --test fanotify_own_processes -- --ignored`.
 //! Inert data only: copies of `/bin/true` and plain text files. The marks
-//! cover the whole mount of the temporary directory, which may be the root
-//! mount (a tmpfs of its own keeps the other events out). The tests share
-//! that mount, so each one takes a process-wide lock for its whole run.
+//! cover a whole superblock, with program-start permission events: each test
+//! marks only a tmpfs it mounted itself ([`support::DedicatedFs`]) and holds a
+//! hard [`support::Watchdog`]. Each one takes a process-wide lock for its
+//! whole run.
 //!
 //! The test process is the service here: its own events are answered by
 //! pre-pass rule 1, so every exec and write under test comes from a child.
@@ -19,6 +20,8 @@
 
 #![cfg(all(target_os = "linux", feature = "test-hooks"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
 
 use std::fs::File;
 use std::io::Write as _;
@@ -34,7 +37,8 @@ use prx_sd_realtime::linux::{FanotifyMonitor, HashChecker};
 use prx_sd_realtime::own_processes::{HeldExit, Origin, OwnProcesses, SelfBinary};
 use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, RansomwareVerdict};
 
-/// Held for a whole test: every group marks the same mount.
+/// Held for a whole test: the watchdog's clean-up kills every process below
+/// the test process.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const EPERM: i32 = 1;
@@ -69,11 +73,16 @@ fn allow_all() -> HashChecker {
     Arc::new(|_: &[u8]| false)
 }
 
+/// Starts `monitor` on `dir`, which must be on a [`support::DedicatedFs`];
+/// fails the test when a mark landed on a shared file system.
 async fn start(mut monitor: FanotifyMonitor, dir: &Path) -> FanotifyMonitor {
+    support::refuse_shared_fs(dir);
     monitor
         .start(&[dir.to_path_buf()])
         .await
         .expect("fanotify start (root needed)");
+    let record = monitor.coverage().expect("a coverage record after start");
+    support::assert_marks_dedicated(record.marked.iter().map(|m| m.device.as_str()));
     monitor
 }
 
@@ -112,10 +121,11 @@ fn exec_errno(program: &Path) -> Option<i32> {
 // ── K16 and section 4: published workers and the sd binary ─────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify; run in the root container"]
+#[ignore = "root only: fanotify permission marks; run in the VM lane"]
 async fn published_worker_exec_is_denied() {
     let _serial = SERIAL.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let _watchdog = support::Watchdog::arm();
+    let dir = support::DedicatedFs::new();
     let program = exec_copy(dir.path(), "true-copy");
     let mut monitor = start(FanotifyMonitor::with_hash_checker(4096, allow_all()), dir.path()).await;
     let own = monitor.own_processes();
@@ -130,10 +140,11 @@ async fn published_worker_exec_is_denied() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify; run in the root container"]
+#[ignore = "root only: fanotify permission marks; run in the VM lane"]
 async fn worker_exec_allowed_by_self_binary_identity() {
     let _serial = SERIAL.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let _watchdog = support::Watchdog::arm();
+    let dir = support::DedicatedFs::new();
     let sd = exec_copy(dir.path(), "sd");
     let other = exec_copy(dir.path(), "other");
     let mut monitor = FanotifyMonitor::with_hash_checker(4096, deny_test_programs());
@@ -155,10 +166,11 @@ async fn worker_exec_allowed_by_self_binary_identity() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify; run in the root container"]
+#[ignore = "root only: fanotify permission marks; run in the VM lane"]
 async fn hardened_mode_respawns_workers_with_zero_ready() {
     let _serial = SERIAL.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let _watchdog = support::Watchdog::arm();
+    let dir = support::DedicatedFs::new();
     let sd = exec_copy(dir.path(), "sd");
     let other = exec_copy(dir.path(), "other");
     let mut monitor = FanotifyMonitor::with_hash_checker(4096, deny_test_programs());
@@ -202,10 +214,11 @@ async fn hardened_mode_respawns_workers_with_zero_ready() {
 /// descriptor stands in for the real spawner's
 /// `execveat(fd, "", AT_EMPTY_PATH)` (L2 replaces it).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify; run in the root container"]
+#[ignore = "root only: fanotify permission marks; run in the VM lane"]
 async fn worker_respawn_after_binary_upgrade_in_hardened_mode() {
     let _serial = SERIAL.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let _watchdog = support::Watchdog::arm();
+    let dir = support::DedicatedFs::new();
     let sd = exec_copy(dir.path(), "sd");
     let held = File::open(&sd).unwrap();
     let mut monitor = FanotifyMonitor::with_hash_checker(4096, deny_test_programs());
@@ -232,10 +245,11 @@ async fn worker_respawn_after_binary_upgrade_in_hardened_mode() {
 // ── Section 2.4: the ransomware detector gets real PIDs ────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "root only: fanotify; run in the root container"]
+#[ignore = "root only: fanotify permission marks; run in the VM lane"]
 async fn ransomware_detector_gets_real_pids_from_fanotify() {
     let _serial = SERIAL.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let _watchdog = support::Watchdog::arm();
+    let dir = support::DedicatedFs::new();
     let root = dir.path().canonicalize().unwrap();
     let mut monitor = start(FanotifyMonitor::new(4096), &root).await;
 
