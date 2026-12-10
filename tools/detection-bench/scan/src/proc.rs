@@ -5,6 +5,13 @@
 //! their own threads, so a child that fills one pipe cannot dead-lock the
 //! harness. Standard error is kept only as a byte count: its text is never
 //! written anywhere (design 11.1).
+//!
+//! This is the only place the scanner starts a child (a test checks the
+//! sources). A child never inherits the scanner's standard output or error:
+//! both are pipes read here, so only the scanner's own status lines reach its
+//! stdout. A child is started only while the scanner is not dumpable (audit
+//! MF3), so it cannot reach the scanner's descriptors through
+//! `/proc/<pid>/fd` either.
 
 use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
@@ -53,6 +60,12 @@ fn ending_of(status: ExitStatus) -> Ending {
 /// Runs `cmd` with standard input closed, capturing its output, and kills it
 /// after `timeout`.
 pub fn run_captured(mut cmd: Command, timeout: Duration) -> std::io::Result<Captured> {
+    if !detection_bench_selfcheck::is_not_dumpable() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to start a child while the scanner is dumpable",
+        ));
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let start = Instant::now();
     let mut child = cmd.spawn()?;
@@ -104,6 +117,8 @@ mod tests {
 
     #[test]
     fn captures_exit_and_timeout() {
+        // As `main` does before any child (audit MF3); the runner refuses otherwise.
+        detection_bench_selfcheck::set_not_dumpable().unwrap();
         let mut c = Command::new("/bin/sh");
         c.args(["-c", "echo out; echo err >&2; exit 3"]);
         let r = run_captured(c, Duration::from_secs(10)).unwrap();
@@ -115,5 +130,32 @@ mod tests {
         c.arg("5");
         let r = run_captured(c, Duration::from_millis(200)).unwrap();
         assert_eq!(r.ending, Ending::Timeout);
+    }
+
+    /// Every child of the scanner goes through `run_captured`: no other module
+    /// spawns a process or hands a child the scanner's own stdio.
+    #[test]
+    fn no_child_is_started_outside_run_captured() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut checked = 0;
+        for e in std::fs::read_dir(&src).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_none_or(|x| x != "rs") || path.ends_with("proc.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for needle in [
+                ".spawn(",
+                ".output(",
+                ".status(",
+                "Stdio::inherit",
+                "process::exec",
+                "CommandExt",
+            ] {
+                assert!(!text.contains(needle), "{} uses {needle}", path.display());
+            }
+            checked += 1;
+        }
+        assert!(checked > 5);
     }
 }

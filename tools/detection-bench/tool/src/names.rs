@@ -28,6 +28,14 @@ pub const MAX_TARBALL_ENTRIES: u64 = 200_000;
 /// is never stricter than the scan).
 pub const MAX_TARBALL_CONTENT: u64 = 768 * 1024 * 1024;
 
+/// Most decompressed bytes of one signature tarball.
+///
+/// Every byte the gzip decoder yields counts, tar headers and the data of skipped entries included (audit
+/// F6), so a gzip bomb of large entries outside `yara/` and `hashes/` stops here instead of spinning until
+/// the compressed cap. The whole set is about 51 MB uncompressed in
+/// December 2026; the cap leaves room above [`MAX_TARBALL_CONTENT`] for headers and the other directories.
+pub const MAX_TARBALL_STREAM: u64 = 1024 * 1024 * 1024;
+
 /// The fixed heuristic name patterns of `sd` (`crates/core/src/result.rs`).
 pub fn is_heuristic_name(name: &str) -> bool {
     name.strip_prefix("Heuristic.Score.")
@@ -182,20 +190,68 @@ fn invalid(what: &'static str) -> io::Error {
 /// every regular file under `hashes/`. Links, pax headers and every other entry type are skipped. The path
 /// must name a regular file, not a link.
 pub fn add_prxsd_tarball(index: &mut NameIndex, path: &Path) -> io::Result<u64> {
-    let meta = std::fs::symlink_metadata(path)?;
+    let file = open_regular_nofollow(path)?;
+    add_prxsd_tar(index, flate2::read::GzDecoder::new(file.take(MAX_TARBALL)))
+}
+
+/// Opens a regular file without following a link (`O_NOFOLLOW`; `O_NONBLOCK` so a FIFO cannot block the open)
+/// and checks the open descriptor, not the path (audit F6): regular file, at most [`MAX_TARBALL`] bytes.
+fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(invalid("signature tarball is not a regular file"));
     }
     if meta.len() > MAX_TARBALL {
         return Err(invalid("signature tarball too large"));
     }
-    let file = std::fs::File::open(path)?;
-    add_prxsd_tar(index, flate2::read::GzDecoder::new(file.take(MAX_TARBALL)))
+    Ok(file)
 }
 
-/// The tar walk of [`add_prxsd_tarball`], over the uncompressed tar stream.
+/// A reader that fails once more than `left` bytes have come through.
+struct StreamCap<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for StreamCap<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Ask for at most one byte past the cap, so crossing it is seen without reading further.
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left.saturating_add(1)).unwrap_or(usize::MAX));
+        let Some(part) = buf.get_mut(..want) else {
+            return Ok(0);
+        };
+        let n = self.inner.read(part)?;
+        let n64 = n as u64;
+        if n64 > self.left {
+            return Err(invalid("signature tarball decompresses past its cap"));
+        }
+        self.left -= n64;
+        Ok(n)
+    }
+}
+
+/// The tar walk of [`add_prxsd_tarball`], over the uncompressed tar stream, at most [`MAX_TARBALL_STREAM`]
+/// bytes of it.
 pub fn add_prxsd_tar<R: Read>(index: &mut NameIndex, reader: R) -> io::Result<u64> {
-    let mut archive = tar::Archive::new(reader);
+    add_prxsd_tar_capped(index, reader, MAX_TARBALL_STREAM)
+}
+
+fn add_prxsd_tar_capped<R: Read>(index: &mut NameIndex, reader: R, stream_cap: u64) -> io::Result<u64> {
+    let mut archive = tar::Archive::new(StreamCap {
+        inner: reader,
+        left: stream_cap,
+    });
     let (mut files, mut entries, mut total) = (0u64, 0u64, 0u64);
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -420,6 +476,50 @@ mod tests {
         let plain = dir.path().join("plain.tar.gz");
         std::fs::write(&plain, b"not a gzip stream").unwrap();
         assert!(add_prxsd_tarball(&mut NameIndex::default(), &plain).is_err());
+        // A directory, and a FIFO (which must not block the open), are refused by the descriptor check.
+        assert!(add_prxsd_tarball(&mut NameIndex::default(), dir.path()).is_err());
+        let fifo = dir.path().join("fifo.tar.gz");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(add_prxsd_tarball(&mut NameIndex::default(), &fifo).is_err());
+    }
+
+    #[test]
+    fn prxsd_tar_counts_skipped_entries_against_the_stream_cap() {
+        let top = "prx-sd-signatures-0123456789abcdef0123456789abcdef01234567";
+        let mut b = tar::Builder::new(Vec::new());
+        // A large zero-filled entry outside the contract directories: skipped, but decompressed.
+        tar_entry(
+            &mut b,
+            &format!("{top}/bomb/zeros.bin"),
+            tar::EntryType::Regular,
+            &vec![0u8; 256 * 1024],
+        );
+        tar_entry(
+            &mut b,
+            &format!("{top}/yara/a.yar"),
+            tar::EntryType::Regular,
+            b"rule After_Bomb { condition: true }",
+        );
+        let tar = b.into_inner().unwrap();
+        // Under a cap above the whole stream it is read through; below it, the walk stops with an error
+        // before the rule after the skipped entry is reached.
+        let mut ok = NameIndex::default();
+        assert_eq!(add_prxsd_tar_capped(&mut ok, &tar[..], tar.len() as u64).unwrap(), 1);
+        assert!(ok.allows("After_Bomb"));
+        let mut capped = NameIndex::default();
+        assert!(add_prxsd_tar_capped(&mut capped, &tar[..], 128 * 1024).is_err());
+        assert!(!capped.allows("After_Bomb"));
+        // Through gzip as stored: the compressed file is tiny, the cap applies to the decompressed bytes.
+        let tgz = gzip(&tar);
+        assert!(tgz.len() < 16 * 1024);
+        let mut gz = NameIndex::default();
+        assert!(add_prxsd_tar_capped(&mut gz, flate2::read::GzDecoder::new(&tgz[..]), 128 * 1024).is_err());
     }
 
     fn cvd(magic: &str, version: u32, files: &[(&str, &[u8])]) -> Vec<u8> {

@@ -204,6 +204,11 @@ enum Outcome {
 }
 
 fn main() -> ExitCode {
+    // No other process of the same UID may open this process's `/proc/<pid>/fd` (audit MF3).
+    if let Err(e) = detection_bench_selfcheck::set_not_dumpable() {
+        eprintln!("prx-bench-tool: set_not_dumpable: {e}");
+        return ExitCode::from(2);
+    }
     let cli = Cli::parse();
     match run(cli.cmd) {
         Ok(Outcome::Pass) => ExitCode::SUCCESS,

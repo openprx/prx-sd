@@ -116,6 +116,12 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
+    // First, before any child exists: a compromised `sd` or `clamscan` of the same UID must not be able to
+    // open this process's `/proc/<pid>/fd` (audit MF3). The child runner checks the flag again.
+    if let Err(e) = detection_bench_selfcheck::set_not_dumpable() {
+        eprintln!("prx-bench-scan: set_not_dumpable: {e}");
+        return ExitCode::from(2);
+    }
     match dispatch(Cli::parse().cmd) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),

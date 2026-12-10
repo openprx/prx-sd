@@ -30,8 +30,10 @@
 //! if the kernel ever granted the exec, the call would fail with `ENOENT`
 //! before the process image is replaced.
 
+pub mod dumpable;
 pub mod ns;
 
+pub use dumpable::{is_not_dumpable, set_not_dumpable};
 pub use ns::{NsObserved, NsSys, probe_ns};
 
 /// `memfd_create` flags of the seccomp marker call: exactly `0x4000_0000`.

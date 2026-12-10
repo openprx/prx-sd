@@ -480,6 +480,11 @@ fn run(cli: Cli) -> Result<(), Fail> {
 }
 
 fn main() -> ExitCode {
+    // No other process of the same UID may open this process's `/proc/<pid>/fd` (audit MF3).
+    if detection_bench_selfcheck::set_not_dumpable().is_err() {
+        say("error=set_not_dumpable");
+        return ExitCode::from(2);
+    }
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
