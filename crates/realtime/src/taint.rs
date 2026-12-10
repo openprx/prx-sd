@@ -1520,6 +1520,58 @@ pub fn parse_mountinfo_line(line: &str) -> Option<MountRec> {
     })
 }
 
+/// Which names below `/dev` the filesystem classifier may look up, decided
+/// from the mount table text alone (P010 rule F-1; audit M9).
+///
+/// A lookup is allowed only when the topmost mount on `/dev` is a
+/// `devtmpfs` and the name lies in it: not at or below any other mount
+/// under `/dev` (`/dev/shm`, `/dev/mqueue`, `/dev/pts`, `/dev/hugepages`
+/// and the rest), where a user may create files or mount FUSE.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevMounts {
+    /// The topmost mount on `/dev` is a `devtmpfs`.
+    pub devtmpfs: bool,
+    /// Mount points below `/dev`, as printed in mountinfo.
+    pub sub: Vec<String>,
+}
+
+impl DevMounts {
+    /// Reads the `/dev` mounts out of the parsed mount table (in mountinfo
+    /// order, so the last mount on `/dev` is the topmost).
+    pub fn from_mounts(mounts: &[MountRec]) -> Self {
+        Self {
+            devtmpfs: mounts
+                .iter()
+                .rev()
+                .find(|m| m.mount_point == "/dev")
+                .is_some_and(|m| m.fstype == "devtmpfs"),
+            sub: mounts
+                .iter()
+                .filter(|m| m.mount_point.starts_with("/dev/"))
+                .map(|m| m.mount_point.clone())
+                .collect(),
+        }
+    }
+
+    /// Whether `rel` (a name relative to `/dev`) may be looked up: plain
+    /// components only (no `.`, `..`, empty component or mountinfo escape),
+    /// and not at or below a mount under `/dev`.
+    pub fn allows(&self, rel: &str) -> bool {
+        if !self.devtmpfs
+            || rel.is_empty()
+            || rel.contains('\\')
+            || rel.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+        {
+            return false;
+        }
+        let full = format!("/dev/{rel}");
+        !self
+            .sub
+            .iter()
+            .any(|mp| full == *mp || full.strip_prefix(mp.as_str()).is_some_and(|r| r.starts_with('/')))
+    }
+}
+
 /// `(major, minor)` of a userspace `dev_t` (`st_dev`, `st_rdev`; glibc encoding).
 pub const fn dev_major_minor(dev: u64) -> (u32, u32) {
     let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
@@ -2205,6 +2257,54 @@ mod tests {
         };
         assert!(snap.identity_matches(10, 20));
         assert!(!snap.identity_matches(11, 20) && !snap.identity_matches(10, 21));
+    }
+
+    #[test]
+    fn dev_lookups_stay_in_devtmpfs() {
+        let rec = |mp: &str, fstype: &str| MountRec {
+            kdev: 1,
+            fstype: fstype.to_owned(),
+            mount_point: mp.to_owned(),
+            source: "none".to_owned(),
+        };
+        let mounts = [
+            rec("/", "ext4"),
+            rec("/dev", "devtmpfs"),
+            rec("/dev/shm", "tmpfs"),
+            rec("/dev/pts", "devpts"),
+            rec("/dev/mqueue", "mqueue"),
+            rec("/dev/hugepages", "hugetlbfs"),
+            rec("/dev/shm/u/f", "fuse"),
+        ];
+        let d = DevMounts::from_mounts(&mounts);
+        assert!(d.devtmpfs);
+        for ok in ["loop0", "loop0p1", "dm-3", "mapper/luks-1", "vda", "shmx", "ptsx/y"] {
+            assert!(d.allows(ok), "{ok}");
+        }
+        for bad in [
+            "shm",
+            "shm/img",
+            "shm/u/f/img",
+            "pts/0",
+            "mqueue/q",
+            "hugepages/x",
+            "",
+            "a//b",
+            "./loop0",
+            "mapper/../shm/x",
+            "a\\040b",
+        ] {
+            assert!(!d.allows(bad), "{bad:?}");
+        }
+        // /dev not a devtmpfs (a container's tmpfs), or overmounted: nothing.
+        let tmpfs_dev = DevMounts::from_mounts(&[rec("/", "ext4"), rec("/dev", "tmpfs")]);
+        assert!(!tmpfs_dev.allows("loop0"));
+        let over = DevMounts::from_mounts(&[rec("/dev", "devtmpfs"), rec("/dev", "fuse")]);
+        assert!(!over.allows("loop0"));
+        assert!(
+            !DevMounts::from_mounts(&[rec("/", "ext4")]).allows("loop0"),
+            "no /dev mount"
+        );
     }
 
     #[test]

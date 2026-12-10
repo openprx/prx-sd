@@ -500,16 +500,31 @@ struct OpenHow {
 /// world-writable directory such as `/dev/shm`, and fails instead. Symlinks
 /// that stay inside `/dev` (`/dev/mapper/<name>`) are followed. A kernel
 /// without `openat2` (before 5.6) resolves nothing, which fails closed.
-struct DevDir(OwnedFd);
+///
+/// Before any lookup, the mount table text decides ([`taint::DevMounts`]):
+/// `/dev` must be a `devtmpfs`, and a name at or below another mount under
+/// `/dev` (`/dev/shm`, `/dev/mqueue`, `/dev/pts`, `/dev/hugepages`) is
+/// refused without being walked.
+struct DevDir {
+    fd: OwnedFd,
+    mounts: taint::DevMounts,
+}
 
 impl DevDir {
-    fn open() -> Option<Self> {
-        std::fs::OpenOptions::new()
+    /// `None` when `/dev` is not a `devtmpfs` by the mount table, or cannot
+    /// be opened: every lookup then fails closed.
+    fn open(mounts: &[MountRec]) -> Option<Self> {
+        let mounts = taint::DevMounts::from_mounts(mounts);
+        if !mounts.devtmpfs {
+            return None;
+        }
+        let fd = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open("/dev")
-            .ok()
-            .map(|f| Self(f.into()))
+            .ok()?
+            .into();
+        Some(Self { fd, mounts })
     }
 
     /// The node `rel` beneath `/dev`: its metadata (`fstat` of an `O_PATH`
@@ -517,6 +532,9 @@ impl DevDir {
     /// through the descriptor's `/proc/self/fd` link, which is not a path
     /// walk into any user mount).
     fn lookup(&self, rel: &str) -> Option<(std::fs::Metadata, bool)> {
+        if !self.mounts.allows(rel) {
+            return None;
+        }
         let path = std::ffi::CString::new(rel).ok()?;
         let how = OpenHow {
             flags: u64::try_from(libc::O_PATH | libc::O_CLOEXEC).ok()?,
@@ -528,7 +546,7 @@ impl DevDir {
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_openat2,
-                self.0.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 path.as_ptr(),
                 &raw const how,
                 std::mem::size_of::<OpenHow>(),
@@ -1295,7 +1313,7 @@ impl TaintMaps {
             .map(|(k, _)| *k)
             .collect();
         let disk_gid = disk_gid();
-        let dev = DevDir::open();
+        let dev = DevDir::open(&mounts);
         let mut verdicts: HashMap<u32, Option<NotrustReason>> = HashMap::new();
         for m in &mounts {
             if !settled.contains(&m.kdev) && !verdicts.contains_key(&m.kdev) {
