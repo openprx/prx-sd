@@ -1291,6 +1291,9 @@ async fn root_beacon_verified_for_root_and_nobody() {
             .arg(&data)
             .args(["--log-level", "info", "monitor"])
             .arg(&watched)
+            // No fanotify marks: the test checks only the beacon, and an
+            // exec-permission mark would cover the whole TMPDIR file system.
+            .args(["--backend", "notify"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())

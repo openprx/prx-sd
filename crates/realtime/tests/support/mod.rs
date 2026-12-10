@@ -23,14 +23,19 @@
 
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest a root test with a permission listener may run.
 pub const WATCHDOG_BOUND: Duration = Duration::from_secs(60);
+
+/// How often the watchdog thread notes the descendants it sees.
+const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
 fn dev_of(path: &Path) -> u64 {
     std::fs::metadata(path)
@@ -146,9 +151,53 @@ impl Drop for DedicatedFs {
     }
 }
 
-/// The processes below this one (children, grandchildren, ...), from the
-/// parent pid in `/proc/<pid>/stat`.
-fn descendants() -> Vec<u32> {
+/// Field 22 of `/proc/<pid>/stat`: the start time of the process in clock
+/// ticks since boot. With the pid it names one process for good, so a reused
+/// pid never matches the value recorded for its earlier owner.
+fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the command name in parentheses the fields restart at field 3
+    // (state), so field 22 is the 20th one.
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Process groups of the children the tests started through [`spawn_grouped`]
+/// (the group id is the leader's pid), as a lock-free ring: no `std` lock
+/// (disallowed in this workspace) and no `unsafe`. A slot holds the group id,
+/// 0 when empty.
+const GROUP_SLOTS: usize = 256;
+static GROUPS: [AtomicU32; GROUP_SLOTS] = [const { AtomicU32::new(0) }; GROUP_SLOTS];
+static NEXT_GROUP: AtomicUsize = AtomicUsize::new(0);
+
+/// Spawns `command` as the leader of a fresh process group and records the
+/// group, so a [`Watchdog`] can SIGKILL the child and everything it forked in
+/// one `kill`, whatever the parent chain and whether or not the children were
+/// reparented. Every test child that may hold a program start or a copy of a
+/// fanotify descriptor goes through here.
+pub fn spawn_grouped(command: &mut Command) -> std::io::Result<Child> {
+    let child = command.process_group(0).spawn()?;
+    let slot = NEXT_GROUP.fetch_add(1, Ordering::Relaxed) % GROUP_SLOTS;
+    if let Some(cell) = GROUPS.get(slot) {
+        cell.store(child.id(), Ordering::SeqCst);
+    }
+    Ok(child)
+}
+
+fn recorded_groups() -> Vec<u32> {
+    let mut groups: Vec<u32> = GROUPS
+        .iter()
+        .map(|g| g.load(Ordering::SeqCst))
+        .filter(|g| *g != 0)
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups
+}
+
+/// The processes below this one (children, grandchildren, ...) with their
+/// start times, from the parent pid in `/proc/<pid>/stat`.
+fn descendants() -> Vec<(u32, u64)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -169,31 +218,65 @@ fn descendants() -> Vec<u32> {
         found.extend(links.iter().filter(|(_, ppid)| *ppid == parent).map(|(pid, _)| *pid));
         next += 1;
     }
-    found.split_off(1)
+    found
+        .split_off(1)
+        .into_iter()
+        .filter_map(|pid| Some((pid, start_time(pid)?)))
+        .collect()
 }
 
-/// SIGKILL every process below this one. A child that was forked while this
-/// process held a fanotify descriptor keeps a copy of it until its exec
-/// completes; while its exec waits on that group, the group outlives every
-/// close in this process. Killing the child releases the copy.
-fn kill_descendants() {
-    let pids = descendants();
-    if pids.is_empty() {
-        return;
+/// Adds the descendants not seen before, each with its start time.
+fn note_new(seen: &mut Vec<(u32, u64)>) {
+    for (pid, start) in descendants() {
+        if !seen.iter().any(|(p, _)| *p == pid) {
+            seen.push((pid, start));
+        }
     }
+}
+
+fn run_kill(args: &[String]) {
     let _ = Command::new("kill")
-        .arg("-KILL")
-        .args(pids.iter().map(ToString::to_string))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 }
 
+/// SIGKILL every process the test started: first each recorded process
+/// group, then, as a fallback for descendants outside every recorded group
+/// (spawned without [`spawn_grouped`], or having left their group), the
+/// processes below this one. `seen` holds the (pid, start time) pairs the
+/// watchdog sampled earlier; a process is killed only while its start time
+/// still equals the one recorded when it was first seen, so a pid that was
+/// reused is never signalled. A child that held a copy of a fanotify
+/// descriptor keeps it until its exec completes; killing it releases the
+/// copy.
+fn kill_all(seen: &mut Vec<(u32, u64)>) {
+    for pgid in recorded_groups() {
+        // A live leader must still be the process that was spawned; a gone
+        // leader leaves at most orphans, and while any member exists the id
+        // cannot be taken by another process.
+        run_kill(&["-s".to_owned(), "KILL".to_owned(), "--".to_owned(), format!("-{pgid}")]);
+    }
+    note_new(seen);
+    let victims: Vec<String> = seen
+        .iter()
+        .filter(|(pid, start)| start_time(*pid) == Some(*start))
+        .map(|(pid, _)| pid.to_string())
+        .collect();
+    if !victims.is_empty() {
+        let mut args = vec!["-s".to_owned(), "KILL".to_owned(), "--".to_owned()];
+        args.extend(victims);
+        run_kill(&args);
+    }
+}
+
 /// A hard bound on one root test, held for the test's whole run.
 ///
 /// When the test is still running after the bound, the watchdog thread kills
-/// every process below the test process (the `sd` under test, held program
+/// every process group the test recorded and every process below the test
+/// process (the `sd` under test, held program
 /// starts, children that hold a copy of a fanotify descriptor), then aborts
 /// the test process. The exit closes every fanotify descriptor the process
 /// holds, the kernel allows every pending permission event of those groups,
@@ -201,7 +284,7 @@ fn kill_descendants() {
 /// also kills any process the test left behind.
 pub struct Watchdog {
     disarm: Option<mpsc::Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Vec<(u32, u64)>>>,
 }
 
 impl Watchdog {
@@ -212,8 +295,21 @@ impl Watchdog {
         let thread = std::thread::Builder::new()
             .name("root-test-watchdog".to_owned())
             .spawn(move || {
-                if armed.recv_timeout(WATCHDOG_BOUND) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    fire(&test);
+                // Sample the descendants while the test runs, so each pid is
+                // tied to its start time from the first sighting.
+                let mut seen: Vec<(u32, u64)> = Vec::new();
+                let started = Instant::now();
+                loop {
+                    let left = WATCHDOG_BOUND.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        fire(&test, &mut seen);
+                    }
+                    match armed.recv_timeout(left.min(SAMPLE_EVERY)) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            note_new(&mut seen);
+                        }
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return seen,
+                    }
                 }
             })
             .expect("spawn the watchdog thread");
@@ -227,14 +323,12 @@ impl Watchdog {
 impl Drop for Watchdog {
     fn drop(&mut self) {
         drop(self.disarm.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        kill_descendants();
+        let mut seen = self.thread.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        kill_all(&mut seen);
     }
 }
 
-fn fire(test: &str) -> ! {
+fn fire(test: &str, seen: &mut Vec<(u32, u64)>) -> ! {
     // Straight to the descriptor: the harness's output capture would be lost
     // with the abort.
     let _ = writeln!(
@@ -243,7 +337,7 @@ fn fire(test: &str) -> ! {
          which closes its fanotify descriptors and releases every pending permission event",
         WATCHDOG_BOUND.as_secs()
     );
-    kill_descendants();
+    kill_all(seen);
     std::process::abort();
 }
 

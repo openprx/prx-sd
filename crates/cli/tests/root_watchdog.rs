@@ -53,12 +53,13 @@ fn wait_until(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
 /// shell is not on the marked file system, so its start never waits.
 fn spawn_exec(program: &Path) -> Reaped {
     Reaped(
-        Command::new("/bin/sh")
-            .args(["-c", "exec \"$0\""])
-            .arg(program)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
+        support::spawn_grouped(
+            Command::new("/bin/sh")
+                .args(["-c", "exec \"$0\""])
+                .arg(program)
+                .stdout(Stdio::null()),
+        )
+        .unwrap(),
     )
 }
 
@@ -100,18 +101,19 @@ fn root_sd_monitor_hung_reader_exits_70() {
     support::refuse_shared_fs(&watched);
 
     let mut sd = Reaped(
-        Command::new(env!("CARGO_BIN_EXE_sd"))
-            .arg("--data-dir")
-            .arg(&data)
-            .args(["--log-level", "info", "monitor"])
-            .arg(&watched)
-            .args(["--backend", "fanotify", "--block"])
-            .env("PRX_SD_TEST_READER_FAULT", "hang")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap(),
+        support::spawn_grouped(
+            Command::new(env!("CARGO_BIN_EXE_sd"))
+                .arg("--data-dir")
+                .arg(&data)
+                .args(["--log-level", "info", "monitor"])
+                .arg(&watched)
+                .args(["--backend", "fanotify", "--block"])
+                .env("PRX_SD_TEST_READER_FAULT", "hang")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap()),
+        )
+        .unwrap(),
     );
     assert!(
         wait_until(Duration::from_secs(20), || Path::new(SOCKET).exists()

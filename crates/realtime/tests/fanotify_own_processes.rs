@@ -91,13 +91,14 @@ async fn start(mut monitor: FanotifyMonitor, dir: &Path) -> FanotifyMonitor {
 /// The `exec` keeps the same process. With `own`, its PID is published as a
 /// worker before the line is sent, and its exit is acknowledged after it ends.
 fn shell_exec(program: &Path, own: Option<&OwnProcesses>) -> ExitStatus {
-    let mut shell = Command::new("/bin/sh")
-        .args(["-c", "read _ && exec \"$0\""])
-        .arg(program)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut shell = support::spawn_grouped(
+        Command::new("/bin/sh")
+            .args(["-c", "read _ && exec \"$0\""])
+            .arg(program)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
     if let Some(own) = own {
         own.publish_worker(0, shell.id()).unwrap();
     }
@@ -183,8 +184,7 @@ async fn hardened_mode_respawns_workers_with_zero_ready() {
     // Spawn, Ready (published), exit held, slot cleared, reaped: three
     // rounds, each with no worker ready while the next one starts.
     for round in 0..3 {
-        let child = Command::new(&sd)
-            .spawn()
+        let child = support::spawn_grouped(&mut Command::new(&sd))
             .unwrap_or_else(|e| panic!("round {round}: worker spawn refused: {e}"));
         let pid = child.id();
         own.publish_worker(0, pid).unwrap();
@@ -254,11 +254,12 @@ async fn ransomware_detector_gets_real_pids_from_fanotify() {
     let mut monitor = start(FanotifyMonitor::new(4096), &root).await;
 
     // One child writes five files itself (a builtin with a redirection).
-    let mut writer = Command::new("/bin/sh")
-        .args(["-c", "for i in 1 2 3 4 5; do echo inert > \"$0/f$i.txt\"; done"])
-        .arg(&root)
-        .spawn()
-        .unwrap();
+    let mut writer = support::spawn_grouped(
+        Command::new("/bin/sh")
+            .args(["-c", "for i in 1 2 3 4 5; do echo inert > \"$0/f$i.txt\"; done"])
+            .arg(&root),
+    )
+    .unwrap();
     let writer_pid = writer.id();
     assert!(writer.wait().unwrap().success());
 

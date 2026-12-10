@@ -148,12 +148,13 @@ async fn root_fanotify_plain_open_completes_while_the_reader_hangs() {
     let program = exec_copy(dir.path());
     let data = dir.path().join("data");
     std::fs::write(&data, b"inert").unwrap();
-    let mut held = std::process::Command::new("/bin/sh")
-        .args(["-c", "read _ && exec \"$0\""])
-        .arg(&program)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut held = support::spawn_grouped(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "read _ && exec \"$0\""])
+            .arg(&program)
+            .stdin(std::process::Stdio::piped()),
+    )
+    .unwrap();
     let (monitor, liveness) = started(dir.path()).await;
     monitor.inject_reader_fault(ReaderFault::Hang);
 
@@ -435,12 +436,13 @@ async fn fanotify_skips_own_pid_events() {
     // A whole line: `read` returns non-zero at end of file without a newline.
     std::fs::write(&worker_file, b"inert\n").unwrap();
     let worker_file = worker_file.canonicalize().unwrap();
-    let mut worker = std::process::Command::new("/bin/sh")
-        .args(["-c", "read _ && read line < \"$0\" && echo inert >> \"$0\""])
-        .arg(&worker_file)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut worker = support::spawn_grouped(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "read _ && read line < \"$0\" && echo inert >> \"$0\""])
+            .arg(&worker_file)
+            .stdin(std::process::Stdio::piped()),
+    )
+    .unwrap();
     let own_set = monitor.own_processes();
     own_set.publish_worker(0, worker.id()).unwrap();
     {
