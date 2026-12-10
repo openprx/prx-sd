@@ -205,14 +205,21 @@ struct Got {
 }
 
 impl Fetcher {
-    pub fn new(src: &UpdateSource, info: &ClientInfo) -> Result<Self, UpdateError> {
+    /// `extra_root` is a PEM root added to the built-in roots; only the
+    /// `test-hooks` build passes one (a loopback TLS mirror in tests).
+    pub fn new(src: &UpdateSource, info: &ClientInfo, extra_root: Option<&[u8]>) -> Result<Self, UpdateError> {
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(UpdateError::io_msg(
                 "the update client must not run inside an async runtime",
             ));
         }
         let layout = Layout::new(src)?;
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if let Some(pem) = extra_root {
+            let root = reqwest::Certificate::from_pem(pem).map_err(|_| UpdateError::network("invalid test root"))?;
+            builder = builder.add_root_certificate(root);
+        }
+        let client = builder
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(IDLE_TIMEOUT)

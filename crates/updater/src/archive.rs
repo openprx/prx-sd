@@ -16,6 +16,10 @@ use crate::{SetKind, UpdateError};
 /// Largest zstd window accepted (`window_log_max(27)`, 128 MiB).
 pub const WINDOW_LOG_MAX: u32 = 27;
 const COPY_BUF: usize = 64 * 1024;
+/// Cap of a GNU long-name payload (5.5 allows 512-byte paths).
+pub const LONG_NAME_MAX: u64 = 4 * 1024;
+/// Cap of one pax extended header's records.
+pub const PAX_HEADER_MAX: u64 = 8 * 1024;
 
 struct HashingWriter<'a> {
     file: &'a mut File,
@@ -139,28 +143,69 @@ pub fn unpack(bundle: File, tree: &Dir, kind: SetKind, index: &Index, unpacked_s
     let mut written: HashSet<String> = HashSet::with_capacity(index.files.len());
     let mut total: u64 = 0;
     let mut buf = vec![0u8; COPY_BUF];
-    for entry in archive.entries().map_err(malformed)? {
+    // Raw iteration: the extension headers (GNU long name, pax `x`) come
+    // back as entries, so their payloads are read here under a cap instead
+    // of whole into memory by the tar crate (audit F8).
+    let mut long_name: Option<Vec<u8>> = None;
+    let mut pax: Option<Vec<u8>> = None;
+    for entry in archive.entries().map_err(malformed)?.raw(true) {
         let mut entry = entry.map_err(malformed)?;
         let header = entry.header();
         if header.as_ustar().is_none() && header.as_gnu().is_none() {
             return Err(refused("unrecognised tar header"));
         }
         let entry_type = header.entry_type();
+        if entry_type.is_gnu_longname() {
+            if long_name.is_some() {
+                return Err(refused("two long names for one entry"));
+            }
+            let mut name = read_extension(&mut entry, LONG_NAME_MAX, "long name over the cap")?;
+            while name.last() == Some(&0) {
+                name.pop();
+            }
+            long_name = Some(name);
+            continue;
+        }
+        if entry_type.is_pax_local_extensions() {
+            if pax.is_some() {
+                return Err(refused("two pax headers for one entry"));
+            }
+            pax = Some(read_extension(&mut entry, PAX_HEADER_MAX, "pax header over the cap")?);
+            continue;
+        }
+        let entry_long_name = long_name.take();
+        let entry_pax = pax.take();
         if entry_type.is_dir() {
             continue;
         }
         if !entry_type.is_file() {
             return Err(refused(type_refusal(entry_type)));
         }
-        if let Some(extensions) = entry.pax_extensions().map_err(malformed)? {
-            for ext in extensions {
+        let mut pax_path: Option<Vec<u8>> = None;
+        if let Some(records) = entry_pax.as_deref() {
+            for ext in tar::PaxExtensions::new(records) {
                 let ext = ext.map_err(malformed)?;
-                if ext.key_bytes().starts_with(b"GNU.sparse") {
+                let key = ext.key_bytes();
+                if key.starts_with(b"GNU.sparse") {
                     return Err(refused("sparse entry"));
+                }
+                if key == b"path" {
+                    pax_path = Some(ext.value_bytes().to_vec());
+                } else if key == b"size" {
+                    // Raw iteration reads the header size; a pax size that
+                    // disagrees would make parsers see different archives.
+                    let pax_size = std::str::from_utf8(ext.value_bytes())
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok());
+                    if pax_size != Some(entry.size()) {
+                        return Err(refused("pax size differs from the header"));
+                    }
                 }
             }
         }
-        let path_bytes = entry.path_bytes();
+        let path_bytes = pax_path
+            .or(entry_long_name)
+            .unwrap_or_else(|| entry.header().path_bytes().into_owned());
         let path = std::str::from_utf8(&path_bytes)
             .map_err(|_| refused("path not UTF-8"))?
             .to_string();
@@ -175,6 +220,9 @@ pub fn unpack(bundle: File, tree: &Dir, kind: SetKind, index: &Index, unpacked_s
         if size != expected.size {
             return Err(UpdateError::IndexMismatch);
         }
+        // Defence in depth: with every size equal to its index entry and no
+        // duplicates, the total cannot pass the index total, which the
+        // manifest checks against the kind cap before any download.
         total = total.checked_add(size).ok_or(UpdateError::IndexMismatch)?;
         if total > unpacked_size {
             return Err(UpdateError::IndexMismatch);
@@ -204,8 +252,29 @@ pub fn unpack(bundle: File, tree: &Dir, kind: SetKind, index: &Index, unpacked_s
             return Err(UpdateError::IndexMismatch);
         }
     }
+    if long_name.is_some() || pax.is_some() {
+        return Err(refused("extension header without an entry"));
+    }
     if written.len() != index.files.len() {
         return Err(UpdateError::IndexMismatch);
     }
     Ok(())
+}
+
+/// Reads the payload of an extension header, refusing one above `cap`
+/// before reading any of it.
+fn read_extension<R: Read>(entry: &mut tar::Entry<'_, R>, cap: u64, reason: &str) -> Result<Vec<u8>, UpdateError> {
+    let size = entry.size();
+    if size > cap {
+        return Err(refused(reason));
+    }
+    let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    entry
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(malformed)?;
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) != size {
+        return Err(refused("malformed archive"));
+    }
+    Ok(out)
 }

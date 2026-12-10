@@ -12,8 +12,8 @@ use chrono::{DateTime, Duration, Utc};
 use crate::fsx::Dir;
 use crate::grammar::Serial;
 use crate::keys::Keyring;
-use crate::state::{KindState, State};
-use crate::store::{DataDir, Store, TREE, VerifiedSet, check_set, read_pointer};
+use crate::state::{KindState, Op, State};
+use crate::store::{DataDir, Store, TREE, VerifiedSet, check_set, fallback_candidates, read_pointer};
 use crate::{Clock, SetKind, UpdateError, Warning};
 
 /// A signed set that passed 6.9.
@@ -112,7 +112,7 @@ pub fn open_current(
     if !unverified {
         return Ok(none);
     }
-    if let Some(set) = first_kept(&dir, kind, &ks, crypto, keys, pointer.ok().flatten()) {
+    if let Some(set) = first_fallback(&dir, kind, &ks, crypto, keys, pointer.ok().flatten()) {
         let serial = set.serial;
         return Ok(OpenSet::Signed(Box::new(signed(
             &data_dir_path(data_dir, kind, serial),
@@ -132,18 +132,28 @@ fn data_dir_path(data_dir: &DataDir, kind: SetKind, serial: Serial) -> PathBuf {
     data_dir.set_path(kind, serial)
 }
 
-fn first_kept(
+/// The first fallback candidate that passes 6.9 (read-only twin of the
+/// recovery fallback). Blocked serials are never candidates (audit M1). With
+/// a pending rollback (a crash mid-rollback) its target comes first and the
+/// set rolled back from is never offered.
+fn first_fallback(
     dir: &Dir,
     kind: SetKind,
     ks: &KindState,
     crypto: &prx_sd_crypto::Crypto,
     keys: &Keyring,
-    skip: Option<Serial>,
+    pointer: Option<Serial>,
 ) -> Option<VerifiedSet> {
-    let mut kept = ks.kept.clone();
-    kept.sort_by(|a, b| b.cmp(a));
-    kept.into_iter()
-        .filter(|s| Some(*s) != skip)
+    let mut skip: Vec<Serial> = pointer.into_iter().collect();
+    let (first, forced) = match &ks.pending {
+        Some(p) if p.op == Op::Rollback => {
+            skip.extend(p.previous_current.filter(|prev| *prev != p.serial));
+            (Some(p.serial), p.force.then_some(p.serial))
+        }
+        _ => (None, None),
+    };
+    fallback_candidates(ks, first, &skip, forced)
+        .into_iter()
         .find_map(|s| check_set(dir, kind, s, crypto, keys, ks.epoch_floor, None).ok())
 }
 

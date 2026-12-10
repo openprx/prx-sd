@@ -34,7 +34,7 @@ use chrono::Duration as Days;
 use common::*;
 use prx_sd_updater::{
     FailPoint, KindOutcome, KindResult, OpenSet, RollbackOptions, Serial, SetKind, TestHooks, UpdateError,
-    UpdateOptions, Warning,
+    UpdateOptions, UpdateSource, Warning,
 };
 use serde_json::Value;
 
@@ -57,6 +57,7 @@ fn rollback_with(env: &Env, force: bool, fail_at: Option<FailPoint>) -> Result<K
         hooks: TestHooks {
             fail_at,
             free_space: None,
+            ..TestHooks::default()
         },
     };
     prx_sd_updater::rollback(&env.data_dir(), &env.keys.keyring, S, &opts)
@@ -475,14 +476,61 @@ fn expired_set_stays_in_use_with_warning() {
 #[test]
 fn redirect_to_http_is_refused() {
     let env = Env::new();
-    let b = env.release(S, Days::hours(1)).build_with(&env.keys.sig[0]);
-    env.server.publish(&b);
+    // An https mirror (loopback TLS with the test CA as an extra root).
+    let tls = Server::start_tls();
+    let source = UpdateSource::Mirror {
+        base: tls.base(),
+        allow_plain_http: false,
+    };
+    let opts = UpdateOptions {
+        hooks: TestHooks {
+            tls_root_pem: Some(TLS.ca_pem.as_slice()),
+            ..TestHooks::default()
+        },
+        ..env.opts()
+    };
+    let run = || {
+        let report = prx_sd_updater::update(
+            &env.data_dir(),
+            &env.keys.keyring,
+            &source,
+            &env.client(),
+            &[S],
+            &opts,
+            &|_| {},
+        )
+        .unwrap();
+        report.outcome(S).unwrap().clone()
+    };
+    // Control: over https the release installs.
+    let first = env.release(S, Days::hours(2)).build_with(&env.keys.sig[0]);
+    tls.publish(&first);
+    assert!(matches!(run(), KindResult::Updated { .. }));
+    let before = env.snapshot(S);
+    // The https mirror redirects to plain http (a loopback server that
+    // serves the same release): refused, and never fetched.
+    let next = env.release(S, Days::hours(1)).build_with(&env.keys.sig[0]);
+    tls.publish(&next);
+    env.server.publish(&next);
+    let tagged = format!("/v1/tags/{}/signatures.manifest.json", next.tag);
+    tls.set(
+        "/v1/signatures.manifest.json",
+        Route::Redirect(format!("{}{tagged}", env.server.base())),
+    );
+    assert_refused_matches(&run(), |e| matches!(e, UpdateError::Network { .. }));
+    assert_active_set_unchanged(&before, &env.snapshot(S));
+    assert!(
+        env.server.paths().is_empty(),
+        "the http URL was requested: {:?}",
+        env.server.paths()
+    );
+    // A plain-http loopback mirror may not redirect off loopback either.
     env.server.set(
         "/v1/signatures.manifest.json",
-        Route::Redirect(format!("http://192.0.2.1/v1/tags/{}/signatures.manifest.json", b.tag)),
+        Route::Redirect(format!("http://192.0.2.1{tagged}")),
     );
     assert_refused_matches(&env.update(S), |e| matches!(e, UpdateError::Network { .. }));
-    assert_eq!(env.pointer(S), None);
+    assert_active_set_unchanged(&before, &env.snapshot(S));
 }
 
 #[test]
@@ -516,4 +564,111 @@ fn no_credentials_on_redirect() {
     let before = env.snapshot(S);
     assert_refused_matches(&env.update(S), |e| matches!(e, UpdateError::Network { .. }));
     assert_active_set_unchanged(&before, &env.snapshot(S));
+}
+
+fn damage(env: &Env, serial: u64) {
+    std::fs::remove_file(set_file(env, S, serial, "tree/ioc/ip-blocklist.txt")).unwrap();
+}
+
+fn recover(env: &Env) -> Vec<Warning> {
+    prx_sd_updater::recover(&env.data_dir(), &env.keys.keyring, &env.clock).unwrap()
+}
+
+fn assert_builtin(env: &Env) {
+    match open(env, S) {
+        OpenSet::Builtin { kind, .. } => assert_eq!(kind, S),
+        OpenSet::Signed(set) => panic!("opened set {} instead of the built-in tier", set.serial),
+    }
+}
+
+#[test]
+fn rolled_back_set_never_returns_when_target_fails_open() {
+    let env = Env::new();
+    let a = install(&env, Days::hours(2));
+    let b = install(&env, Days::hours(1));
+    rollback(&env).unwrap();
+    damage(&env, a.serial);
+    // B is kept, newest, intact and blocked: never the fallback.
+    match open(&env, S) {
+        OpenSet::Builtin { warning, .. } => assert_eq!(warning, Some(Warning::SetUnverified { kind: S })),
+        OpenSet::Signed(set) => panic!("opened set {}", set.serial),
+    }
+    assert!(recover(&env).contains(&Warning::SetUnverified { kind: S }));
+    assert_eq!(env.pointer(S), None);
+    let ks = env.kind_state(S);
+    assert!(ks["current"].is_null());
+    assert_eq!(serials(&ks["blocked"]), vec![b.serial]);
+    assert!(
+        env.set_dirs(S).contains(&b.serial.to_string()),
+        "the blocked set stays for --force"
+    );
+    assert_builtin(&env);
+    // An update run (which recovers first) does not bring it back either.
+    let report = env.update_with(&[S], &env.opts()).unwrap();
+    assert_refused(report.outcome(S).unwrap(), &UpdateError::Blocked { serial: b.serial });
+    assert_eq!(env.pointer(S), None);
+}
+
+#[test]
+fn rolled_back_set_skipped_for_older_kept_set() {
+    let env = Env::new();
+    let a = install(&env, Days::hours(3));
+    let b = install(&env, Days::hours(2));
+    let c = install(&env, Days::hours(1));
+    // C to B (C blocked), then B fails: A is the fallback, never C.
+    rollback(&env).unwrap();
+    damage(&env, b.serial);
+    match open(&env, S) {
+        OpenSet::Signed(set) => assert_eq!(set.serial.get(), a.serial),
+        other @ OpenSet::Builtin { .. } => panic!("{other:?}"),
+    }
+    recover(&env);
+    assert_eq!(env.pointer(S), Some(a.serial.to_string()));
+    assert!(serials(&env.kind_state(S)["blocked"]).contains(&c.serial));
+}
+
+/// A rollback from B to A that crashed before the switch, with the pointer
+/// then naming neither set.
+fn crash_mid_rollback_pointer_elsewhere(env: &Env) -> (Built, Built) {
+    let a = install(env, Days::hours(2));
+    let b = install(env, Days::hours(1));
+    assert!(rollback_with(env, false, Some(FailPoint::BeforeSwitch)).is_err());
+    assert!(!env.kind_state(S)["pending"].is_null());
+    std::fs::write(env.kind_dir(S).join("current"), "20200101000000\n").unwrap();
+    (a, b)
+}
+
+#[test]
+fn crash_mid_rollback_pointer_naming_neither_never_selects_source() {
+    let env = Env::new();
+    let (a, b) = crash_mid_rollback_pointer_elsewhere(&env);
+    match open(&env, S) {
+        OpenSet::Signed(set) => assert_eq!(set.serial.get(), a.serial, "the rollback target, never B"),
+        other @ OpenSet::Builtin { .. } => panic!("{other:?}"),
+    }
+    recover(&env);
+    let ks = env.kind_state(S);
+    assert!(ks["pending"].is_null());
+    assert_eq!(ks["current"], a.serial);
+    assert_eq!(env.pointer(S), Some(a.serial.to_string()));
+    assert_eq!(serials(&ks["blocked"]), vec![b.serial]);
+}
+
+#[test]
+fn crash_mid_rollback_with_failing_target_falls_back_to_builtin() {
+    let env = Env::new();
+    let (a, b) = crash_mid_rollback_pointer_elsewhere(&env);
+    damage(&env, a.serial);
+    assert_builtin(&env);
+    assert!(recover(&env).contains(&Warning::SetUnverified { kind: S }));
+    let ks = env.kind_state(S);
+    assert!(ks["pending"].is_null());
+    assert!(ks["current"].is_null());
+    assert_eq!(env.pointer(S), None);
+    assert_eq!(
+        serials(&ks["blocked"]),
+        vec![b.serial],
+        "the source is blocked, not chosen"
+    );
+    assert_builtin(&env);
 }

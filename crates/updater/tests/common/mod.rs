@@ -38,10 +38,10 @@
 )]
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as Days, TimeZone, Utc};
@@ -51,7 +51,47 @@ use prx_sd_updater::{
     ClientInfo, Clock, DataDir, Keyring, KindValidator, PinEpoch, Semver, SetKind, UpdateError, UpdateOptions,
     UpdateReport, UpdateSource, Validators,
 };
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
+
+/// A test CA and a loopback server certificate issued by it, generated
+/// once per test process (nothing of it is stored in the repository).
+pub struct TlsFixture {
+    /// The CA certificate, PEM: the extra root of the `test-hooks` build.
+    pub ca_pem: Vec<u8>,
+    server_der: Vec<u8>,
+    server_pkcs8: Vec<u8>,
+}
+
+pub static TLS: LazyLock<TlsFixture> = LazyLock::new(|| {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+        SanType,
+    };
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "prx-sd updater test CA");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let server_key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params.distinguished_name.push(DnType::CommonName, "127.0.0.1");
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress(std::net::IpAddr::from([127, 0, 0, 1])));
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let server = params.signed_by(&server_key, &issuer).unwrap();
+    TlsFixture {
+        ca_pem: ca_cert.pem().into_bytes(),
+        server_der: server.der().to_vec(),
+        server_pkcs8: server_key.serialize_der(),
+    }
+});
 
 pub fn crypto() -> &'static Crypto {
     prx_sd_crypto::crypto().unwrap()
@@ -459,29 +499,68 @@ pub enum Route {
 /// A local HTTP/1.1 server in the mirror layout.
 pub struct Server {
     pub port: u16,
+    scheme: &'static str,
     routes: Arc<Mutex<HashMap<String, Route>>>,
     pub requests: Arc<Mutex<Vec<Request>>>,
 }
 
 impl Server {
     pub fn start() -> Self {
+        Self::start_with(None)
+    }
+
+    /// An HTTPS server on 127.0.0.1 with the generated server certificate
+    /// of [`TLS`] (issued by its test CA, which only the `test-hooks` build
+    /// can add as a root).
+    pub fn start_tls() -> Self {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let certs = vec![CertificateDer::from(TLS.server_der.clone())];
+        let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TLS.server_pkcs8.clone()));
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, private)
+            .unwrap();
+        Self::start_with(Some(Arc::new(config)))
+    }
+
+    fn start_with(tls: Option<Arc<rustls::ServerConfig>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let routes: Arc<Mutex<HashMap<String, Route>>> = Arc::default();
         let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
         let (r, q) = (routes.clone(), requests.clone());
+        let scheme = if tls.is_some() { "https" } else { "http" };
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                let (r, q) = (r.clone(), q.clone());
-                std::thread::spawn(move || serve(stream, &r, &q));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let (r, q, tls) = (r.clone(), q.clone(), tls.clone());
+                std::thread::spawn(move || match tls {
+                    None => serve(stream, &r, &q),
+                    Some(config) => {
+                        let Ok(conn) = rustls::ServerConnection::new(config) else {
+                            return;
+                        };
+                        let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+                        serve(&mut tls_stream, &r, &q);
+                        tls_stream.conn.send_close_notify();
+                        let _ = tls_stream.flush();
+                    }
+                });
             }
         });
-        Self { port, routes, requests }
+        Self {
+            port,
+            scheme,
+            routes,
+            requests,
+        }
     }
 
     pub fn base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("{}://127.0.0.1:{}", self.scheme, self.port)
     }
 
     pub fn set(&self, path: &str, route: Route) {
@@ -518,21 +597,26 @@ impl Server {
     }
 }
 
-fn serve(stream: TcpStream, routes: &Mutex<HashMap<String, Route>>, requests: &Mutex<Vec<Request>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return;
-    }
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-    let mut headers = Vec::new();
-    loop {
-        let mut h = String::new();
-        if reader.read_line(&mut h).is_err() || h == "\r\n" || h.is_empty() {
-            break;
+fn serve<S: Read + Write>(mut stream: S, routes: &Mutex<HashMap<String, Route>>, requests: &Mutex<Vec<Request>>) {
+    // The request head, byte by byte up to the blank line (64 KiB cap).
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 64 * 1024 || !matches!(stream.read(&mut byte), Ok(1)) {
+            return;
         }
-        if let Some((k, v)) = h.trim_end().split_once(':') {
+        head.push(byte[0]);
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = text.split("\r\n");
+    let path = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+    let mut headers = Vec::new();
+    for h in lines.filter(|l| !l.is_empty()) {
+        if let Some((k, v)) = h.split_once(':') {
             headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
         }
     }
@@ -541,7 +625,6 @@ fn serve(stream: TcpStream, routes: &Mutex<HashMap<String, Route>>, requests: &M
         headers,
     });
     let route = routes.lock().get(&path).cloned();
-    let mut stream = stream;
     let response = match route {
         Some(Route::Body(status, body)) => {
             let mut r = format!(

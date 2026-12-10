@@ -35,6 +35,12 @@ prx-sd-crypto = { workspace = true, features = ["signing"] }
 prx-sd-updater = { workspace = true, features = ["test-hooks"] }
 parking_lot = { workspace = true }
 tempfile = "3"
+# A loopback TLS mirror for the redirect tests; the same rustls and ring the
+# HTTPS client already links (no new crypto crate).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The test CA and server certificate of that mirror, generated at test time
+# (no key material in the repository); ring backend, as above.
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [lints]
 workspace = true

@@ -46,6 +46,9 @@ pub struct TestHooks {
     pub fail_at: Option<FailPoint>,
     /// Pretend the file system of `sets/` has this many bytes free.
     pub free_space: Option<u64>,
+    /// One more trusted root (PEM) for the HTTPS client, so a test can run
+    /// a loopback TLS mirror. Feature `test-hooks` only.
+    pub tls_root_pem: Option<&'static [u8]>,
 }
 
 /// Options of an update run.
@@ -155,7 +158,11 @@ pub fn update(
     }
     let mut warnings = store::recover(&store, &mut state, crypto, keys, wall)?;
     store::remove_staging_leftovers(&store);
-    let fetcher = Fetcher::new(src, client)?;
+    #[cfg(feature = "test-hooks")]
+    let extra_root = opts.hooks.tls_root_pem;
+    #[cfg(not(feature = "test-hooks"))]
+    let extra_root = None;
+    let fetcher = Fetcher::new(src, client, extra_root)?;
     let run = Run {
         crypto,
         keys,

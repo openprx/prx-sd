@@ -51,6 +51,7 @@ fn failing(env: &Env, point: FailPoint) -> UpdateOptions<'_> {
         hooks: TestHooks {
             fail_at: Some(point),
             free_space: None,
+            ..TestHooks::default()
         },
         ..env.opts()
     }
@@ -63,6 +64,7 @@ fn rollback_opts(env: &Env, force: bool, fail_at: Option<FailPoint>) -> Rollback
         hooks: TestHooks {
             fail_at,
             free_space: None,
+            ..TestHooks::default()
         },
     }
 }

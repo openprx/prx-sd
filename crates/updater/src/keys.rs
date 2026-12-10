@@ -168,6 +168,8 @@ mod tests {
     use super::*;
     use crate::grammar::hex;
 
+    // The three pin-table tests run over the empty table until the key
+    // ceremony (P007-2); they stay as they are until then.
     #[test]
     fn compiled_pin_table_loads() {
         let crypto = prx_sd_crypto::crypto().unwrap();

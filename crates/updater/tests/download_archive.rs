@@ -437,6 +437,39 @@ fn index_mismatch_after_unpack_is_refused() {
 
 #[test]
 fn unpacked_size_over_index_total_is_refused() {
+    // Every listed file is within the single-file cap (256 MiB), but their
+    // total is over the kind's unpacked cap (2 GiB): refused from the signed
+    // manifest, before the index or the bundle is fetched.
+    let env = Env::new();
+    let before = installed(&env);
+    let mut r = env.release(S, Days::hours(1));
+    let file_size: u64 = 256 << 20;
+    let count: u64 = 9;
+    let mut index = r.index_value();
+    let files: Vec<Value> = (0..count)
+        .map(|i| json!({"path": format!("hashes/sha256/part{i}.txt"), "size": file_size, "sha256": "00".repeat(32)}))
+        .collect();
+    index["files"] = json!(files);
+    r.index_json = Some(serde_json::to_vec(&index).unwrap());
+    let b = r
+        .patch(move |m| {
+            m["index"]["files"] = json!(count);
+            m["index"]["unpacked_size"] = json!(file_size * count);
+        })
+        .build_with(&env.keys.sig[0]);
+    assert!(file_size * count > 2 << 30);
+    let result = offer(&env, &before, &b);
+    assert_refused_matches(&result, |e| matches!(e, UpdateError::ManifestInvalid { .. }));
+    let paths = env.server.paths();
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.ends_with(&b.index_name) || p.ends_with(&b.full_name))
+    );
+}
+
+#[test]
+fn archive_entry_over_index_size_is_refused() {
     let env = Env::new();
     let before = installed(&env);
     let mut r = env.release(S, Days::hours(1));
@@ -474,4 +507,121 @@ fn zstd_window_over_limit_is_refused() {
     r.bundle = Some(enc.finish().unwrap());
     let b = r.build_with(&env.keys.sig[0]);
     assert_refused_matches(&offer(&env, &before, &b), is_entry_refused);
+}
+
+/// A release whose bundle holds `prefix` entries, then one file entry
+/// named `header_name` carrying the data of index path `path`.
+fn with_extension(env: &Env, ago: Days, path: &str, prefix: Vec<TarEntry>, header_name: &[u8]) -> Built {
+    let mut r = env.release(S, ago);
+    r.files.insert(path.to_string(), b"192.0.2.44\n".to_vec());
+    let mut entries: Vec<TarEntry> = r
+        .files
+        .iter()
+        .filter(|(p, _)| p.as_str() != path)
+        .map(|(p, d)| TarEntry::File(p.as_bytes().to_vec(), d.clone()))
+        .collect();
+    entries.extend(prefix);
+    entries.push(TarEntry::File(header_name.to_vec(), b"192.0.2.44\n".to_vec()));
+    r.entries = Some(entries);
+    r.build_with(&env.keys.sig[0])
+}
+
+fn long_name_entry(name: &[u8]) -> TarEntry {
+    let mut payload = name.to_vec();
+    payload.push(0);
+    TarEntry::Raw(b"././@LongLink".to_vec(), b'L', payload, Vec::new())
+}
+
+fn pax_entry(records: Vec<u8>) -> TarEntry {
+    TarEntry::Raw(b"PaxHeader".to_vec(), b'x', records, Vec::new())
+}
+
+#[test]
+fn tar_oversized_long_name_or_pax_header_is_refused() {
+    let env = Env::new();
+    let before = installed(&env);
+    let path = "ioc/listed.txt";
+    // A GNU long name over 4 KiB.
+    let b = with_extension(
+        &env,
+        Days::minutes(50),
+        path,
+        vec![long_name_entry(&vec![b'a'; 5000])],
+        b"placeholder",
+    );
+    assert_refused(
+        &offer(&env, &before, &b),
+        &UpdateError::ArchiveEntryRefused {
+            reason: "long name over the cap".into(),
+        },
+    );
+    // A pax header over 8 KiB.
+    let mut records = format!("path={path}").into_bytes();
+    records.extend(std::iter::repeat_n(b' ', 9000));
+    let mut record = format!("{} ", records.len() + 6).into_bytes();
+    record.extend(records);
+    record.push(b'\n');
+    let b = with_extension(&env, Days::minutes(49), path, vec![pax_entry(record)], b"placeholder");
+    assert_refused(
+        &offer(&env, &before, &b),
+        &UpdateError::ArchiveEntryRefused {
+            reason: "pax header over the cap".into(),
+        },
+    );
+    // A long name with no entry after it.
+    let mut r = env.release(S, Days::minutes(48));
+    let mut entries: Vec<TarEntry> = r
+        .files
+        .iter()
+        .map(|(p, d)| TarEntry::File(p.as_bytes().to_vec(), d.clone()))
+        .collect();
+    entries.push(long_name_entry(b"ioc/dangling.txt"));
+    r.entries = Some(entries);
+    let b = r.build_with(&env.keys.sig[0]);
+    assert_refused(
+        &offer(&env, &before, &b),
+        &UpdateError::ArchiveEntryRefused {
+            reason: "extension header without an entry".into(),
+        },
+    );
+    // A pax size that disagrees with the header.
+    let b = with_extension(
+        &env,
+        Days::minutes(47),
+        path,
+        vec![pax_entry(b"12 size=999\n".to_vec())],
+        path.as_bytes(),
+    );
+    assert_refused(
+        &offer(&env, &before, &b),
+        &UpdateError::ArchiveEntryRefused {
+            reason: "pax size differs from the header".into(),
+        },
+    );
+}
+
+#[test]
+fn tar_long_name_and_pax_path_within_caps_are_accepted() {
+    // The names come from the extension headers, not the placeholder
+    // header names, which are not in the index.
+    let env = Env::new();
+    installed(&env);
+    let long = format!("ioc/{}.txt", "l".repeat(120));
+    let b = with_extension(
+        &env,
+        Days::minutes(50),
+        &long,
+        vec![long_name_entry(long.as_bytes())],
+        b"placeholder",
+    );
+    env.server.publish(&b);
+    assert!(matches!(env.update(S), KindResult::Updated { .. }), "long name");
+    assert!(env.snapshot(S).files.contains_key(&format!("tree/{long}")));
+    let path = "ioc/from-pax.txt";
+    let record = format!("path={path}\n");
+    let record = format!("{} {record}", record.len() + 3).into_bytes();
+    let b = with_extension(&env, Days::minutes(40), path, vec![pax_entry(record)], b"placeholder");
+    env.server.publish(&b);
+    assert!(matches!(env.update(S), KindResult::Updated { .. }), "pax path");
+    assert!(env.snapshot(S).files.contains_key(&format!("tree/{path}")));
 }

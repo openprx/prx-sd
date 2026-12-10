@@ -462,7 +462,26 @@ pub fn recover(
                 continue;
             }
             ks.pending = None;
-            fallback(&dir, kind, &mut ks, p.previous_current, crypto, keys)?;
+            if p.op == Op::Rollback {
+                // The pointer names neither set. The rollback's target is
+                // the user's choice and completes when it verifies; the set
+                // rolled back from is blocked and never offered (audit M1).
+                let target = check_set(&dir, kind, p.serial, crypto, keys, ks.epoch_floor, Some(p.digest));
+                if target.is_ok() && (p.force || !ks.blocked.contains(&p.serial)) {
+                    write_pointer(&dir, p.serial)?;
+                    commit_rollback(&mut ks, &p);
+                    tracing::info!(kind = %kind, serial = %p.serial, "recovery completed an interrupted rollback");
+                    state.kinds.insert(kind, ks);
+                    continue;
+                }
+                if let Some(prev) = p.previous_current
+                    && prev != p.serial
+                {
+                    ks.block(prev);
+                }
+            }
+            let first = if p.op == Op::Rollback { None } else { p.previous_current };
+            fallback(&dir, kind, &mut ks, first, crypto, keys)?;
             warnings.push(Warning::SetUnverified { kind });
             state.kinds.insert(kind, ks);
             continue;
@@ -486,9 +505,33 @@ pub fn recover(
     Ok(warnings)
 }
 
-/// The open fallback of 6.9 for a store: the first of `first` and the
-/// `kept` sets (newest first) that passes 6.9 becomes current, and the
-/// pointer is rewritten to it (or removed).
+/// The fallback candidates of 6.9 in order: `first`, then the `kept` sets
+/// newest first. A serial in `blocked` is never a candidate (6.7: a set
+/// rolled back from comes back only with `--force`; audit M1) unless it is
+/// `forced`; `skip` and duplicates are left out.
+pub fn fallback_candidates(
+    ks: &KindState,
+    first: Option<Serial>,
+    skip: &[Serial],
+    forced: Option<Serial>,
+) -> Vec<Serial> {
+    let mut kept = ks.kept.clone();
+    kept.sort_by(|a, b| b.cmp(a));
+    let mut out: Vec<Serial> = Vec::new();
+    for serial in first.into_iter().chain(kept) {
+        let blocked = ks.blocked.contains(&serial) && forced != Some(serial);
+        if blocked || skip.contains(&serial) || out.contains(&serial) {
+            continue;
+        }
+        out.push(serial);
+    }
+    out
+}
+
+/// The open fallback of 6.9 for a store: the first of
+/// [`fallback_candidates`] that passes 6.9 becomes current, and the pointer
+/// is rewritten to it; with none, the pointer is removed and the kind runs
+/// on the built-in tier.
 fn fallback(
     dir: &Dir,
     kind: SetKind,
@@ -497,11 +540,7 @@ fn fallback(
     crypto: &Crypto,
     keys: &Keyring,
 ) -> Result<(), UpdateError> {
-    let mut candidates: Vec<Serial> = first.into_iter().collect();
-    let mut kept = ks.kept.clone();
-    kept.sort_by(|a, b| b.cmp(a));
-    candidates.extend(kept);
-    for serial in candidates {
+    for serial in fallback_candidates(ks, first, &[], None) {
         if let Ok(set) = check_set(dir, kind, serial, crypto, keys, ks.epoch_floor, None) {
             write_pointer(dir, serial)?;
             ks.current = Some(serial);
