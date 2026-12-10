@@ -174,6 +174,22 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestRecord>, SchemaError> 
     Ok(records)
 }
 
+/// Parses a whole manifest and requires it to be byte-identical to its canonical form.
+///
+/// The canonical form is the writer's own output: no whitespace, key order, escape or field the writer would
+/// not produce, and nothing but records. The manifest copy to the host (11.6) passes only through this check.
+pub fn parse_canonical_manifest(bytes: &[u8]) -> Result<Vec<ManifestRecord>, SchemaError> {
+    let records = parse_manifest(bytes)?;
+    if records.is_empty() {
+        return Err(SchemaError::Invalid("empty manifest"));
+    }
+    let mut again = records.clone();
+    if write_manifest(&mut again)? != bytes {
+        return Err(SchemaError::Invalid("manifest not in canonical form"));
+    }
+    Ok(records)
+}
+
 /// The content of `SEALED` for a manifest: its SHA-256 and a newline (7).
 pub fn seal(manifest: &[u8]) -> String {
     format!("{}\n", sha256_hex(manifest))
@@ -246,6 +262,25 @@ mod tests {
         assert!(crate::canonical::parse_document::<ManifestRecord>(bad_path.as_bytes()).is_err());
         let wrong_schema = line.replace(SCHEMA, "prx-corpus-manifest/2");
         assert!(crate::canonical::parse_document::<ManifestRecord>(wrong_schema.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn canonical_manifest_refuses_anything_but_the_writer_output() {
+        let mut records = vec![record(&"b".repeat(64)), record(&"a".repeat(64))];
+        let bytes = write_manifest(&mut records).unwrap();
+        assert_eq!(parse_canonical_manifest(&bytes).unwrap().len(), 2);
+        // Valid JSON lines the writer would not produce: a space, CRLF, a blank line, an escaped character.
+        let text = String::from_utf8(bytes).unwrap();
+        for bad in [
+            text.replacen("\"corpus_kind\":", "\"corpus_kind\": ", 1),
+            text.replace('\n', "\r\n"),
+            text.replacen('\n', "\n\n", 1),
+            text.replacen("\"mirai\"", "\"mira\\u0069\"", 1),
+        ] {
+            assert!(parse_canonical_manifest(bad.as_bytes()).is_err());
+        }
+        assert!(parse_canonical_manifest(b"").is_err());
+        assert!(parse_canonical_manifest(b"{\"schema\":\"prx-bench/1\"}\n").is_err());
     }
 
     #[test]

@@ -93,7 +93,7 @@ impl std::fmt::Display for ExportError {
 
 impl std::error::Error for ExportError {}
 
-fn io_err(e: impl std::fmt::Display) -> ExportError {
+pub(crate) fn io_err(e: impl std::fmt::Display) -> ExportError {
     ExportError::Io(e.to_string().split_whitespace().take(4).collect::<Vec<_>>().join("_"))
 }
 
@@ -102,7 +102,7 @@ pub type Files = BTreeMap<String, Vec<u8>>;
 
 /// Reads one allow-listed file from an open directory: `O_NOFOLLOW`,
 /// regular, one link, under its cap.
-fn read_regular(dir: &OwnedFd, name: &str, cap: u64) -> Result<Vec<u8>, ExportError> {
+pub(crate) fn read_regular(dir: &OwnedFd, name: &str, cap: u64) -> Result<Vec<u8>, ExportError> {
     let fd = rustix::fs::openat(
         dir,
         name,
@@ -498,7 +498,7 @@ pub fn read_tar<R: Read>(reader: R) -> Result<Files, ExportError> {
     Ok(files)
 }
 
-fn open_dir_nofollow(dir: &OwnedFd, name: &str) -> Result<OwnedFd, ExportError> {
+pub(crate) fn open_dir_nofollow(dir: &OwnedFd, name: &str) -> Result<OwnedFd, ExportError> {
     rustix::fs::openat(
         dir,
         name,

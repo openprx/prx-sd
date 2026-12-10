@@ -13,6 +13,9 @@ use crate::forms::Id;
 /// The schema string of a resolved record.
 pub const SCHEMA: &str = "prx-corpus-resolved/1";
 
+/// The one file in `prx-corpus-meta/inbox/` that `import --kind resolved` writes and `fetch` reads (4.1, 6.3).
+pub const INBOX_FILE: &str = "resolved.jsonl";
+
 /// One observed member of a delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

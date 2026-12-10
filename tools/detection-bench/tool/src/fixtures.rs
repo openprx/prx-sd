@@ -203,3 +203,51 @@ pub fn waiver_for(id: &Id, finding: &str) -> Vec<Waiver> {
         expires: Date::new("2027-06-30").unwrap(),
     }]
 }
+
+/// One malicious manifest record whose only delivery is `hex` (inert data).
+pub fn manifest_record(hex: &str) -> detection_bench_schema::manifest::ManifestRecord {
+    use detection_bench_schema::enums::{HashPublication, MlUse};
+    use detection_bench_schema::manifest::{Delivery, ManifestRecord, SCHEMA, Terms};
+    let id = Id::new(hex).unwrap();
+    ManifestRecord {
+        schema: SCHEMA.to_owned(),
+        object_sha256: None,
+        deliveries: vec![Delivery {
+            delivered_path: Delivery::path_for(&id, true),
+            delivered_sha256: id,
+            member: None,
+            source: Label::new("mb").unwrap(),
+            source_ref: Lineage::new(hex).unwrap(),
+            fetched_at: Timestamp::new("2026-12-08T03:00:00Z").unwrap(),
+            terms: Terms {
+                benchmark: true,
+                ml_use: MlUse::Forbidden,
+                consent_ref: None,
+                hash_publication: HashPublication::Allowed,
+            },
+        }],
+        first_seen: None,
+        source_signature: Some(Name::new("Mirai").unwrap()),
+        source_tags: vec![Label::new("elf").unwrap()],
+        source_file_type: Some(Label::new("elf").unwrap()),
+        family: Label::new("mirai").unwrap(),
+        platform: Platform::Linux,
+        corpus_kind: CorpusKind::Malware,
+        size: None,
+        partial: false,
+        ranges: vec![],
+    }
+}
+
+/// Writes a sealed snapshot `meta/snapshots/<name>/{manifest.jsonl,SEALED}`
+/// with one record per delivered hash; returns the manifest bytes.
+pub fn sealed_snapshot(meta: &std::path::Path, name: &str, hexes: &[String]) -> Vec<u8> {
+    use detection_bench_schema::manifest::{seal, write_manifest};
+    let dir = meta.join("snapshots").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut recs: Vec<_> = hexes.iter().map(|h| manifest_record(h)).collect();
+    let bytes = write_manifest(&mut recs).unwrap();
+    std::fs::write(dir.join("manifest.jsonl"), &bytes).unwrap();
+    std::fs::write(dir.join("SEALED"), seal(&bytes)).unwrap();
+    bytes
+}

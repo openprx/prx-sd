@@ -41,12 +41,18 @@ enum ImportKind {
     Sources,
     Resolved,
     Baseline,
+    /// A clean pins file, to `inbox/<name>.toml` (needs `--name`).
+    Pins,
+    /// The family alias table, to `inbox/aliases.toml`.
+    Aliases,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum HostKind {
     Export,
     HostFp,
+    /// A sealed manifest from `export --manifest`, to `--dest/<snapshot>.jsonl`.
+    Manifest,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -72,25 +78,41 @@ enum Cmd {
         /// The 40-hex commit of a `builtin` tar (its directory name).
         #[arg(long)]
         commit: Option<String>,
-    },
-    /// Validated tar of the run volume to stdout (design 11.6).
-    Export {
+        /// The pins set name of a `pins` file (`[a-z0-9-]{1,32}`).
         #[arg(long)]
-        run: String,
+        name: Option<String>,
     },
-    /// Host side of an export, or of a host-fp scan (design 11.6, 9.6).
+    /// Validated tar of the run volume to stdout (design 11.6), or with
+    /// `--manifest` the checked manifest of one sealed snapshot.
+    Export {
+        #[arg(long, required_unless_present = "manifest", conflicts_with = "manifest")]
+        run: Option<String>,
+        /// A sealed snapshot ID: its `manifest.jsonl`, unchanged, to stdout.
+        #[arg(long)]
+        manifest: Option<String>,
+    },
+    /// Host side of an export, of a host-fp scan, or of a manifest (design 11.6, 9.6).
     HostImport {
         #[arg(long, value_enum, default_value = "export")]
         kind: HostKind,
         #[arg(long)]
-        date: String,
+        date: Option<String>,
         #[arg(long)]
-        batch: String,
+        batch: Option<String>,
         #[arg(long)]
-        run_id: String,
+        run_id: Option<String>,
         /// The workspace `reports/` directory.
         #[arg(long)]
-        reports: PathBuf,
+        reports: Option<PathBuf>,
+        /// `manifest`: the snapshot ID.
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// `manifest`: the expected SHA-256, from `bench/corpus/snapshots.jsonl`.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// `manifest`: the workspace `bench/corpus/manifests/` directory.
+        #[arg(long)]
+        dest: Option<PathBuf>,
     },
     /// Validate one document.
     Validate { kind: String, file: PathBuf },
@@ -256,15 +278,41 @@ fn run(cmd: Cmd) -> Result<Outcome> {
             size,
             sha256,
             commit,
-        } => import(kind, size, sha256.as_deref(), commit.as_deref()),
-        Cmd::Export { run } => export(&run),
+            name,
+        } => import(kind, size, sha256.as_deref(), commit.as_deref(), name.as_deref()),
+        Cmd::Export { run, manifest } => match (run, manifest) {
+            (Some(run), None) => export(&run),
+            (None, Some(snapshot)) => export_manifest(&snapshot),
+            _ => bail!("give exactly one of --run and --manifest"),
+        },
         Cmd::HostImport {
             kind,
             date,
             batch,
             run_id,
             reports,
-        } => host_import(kind, &date, &batch, &run_id, &reports),
+            snapshot,
+            sha256,
+            dest,
+        } => {
+            if matches!(kind, HostKind::Manifest) {
+                if date.is_some() || batch.is_some() || run_id.is_some() || reports.is_some() {
+                    bail!("--date, --batch, --run-id and --reports are not accepted with --kind manifest");
+                }
+                let (Some(snapshot), Some(sha256), Some(dest)) = (snapshot, sha256, dest) else {
+                    bail!("--kind manifest needs --snapshot, --sha256 and --dest");
+                };
+                host_import_manifest(&snapshot, &sha256, &dest)
+            } else {
+                if snapshot.is_some() || sha256.is_some() || dest.is_some() {
+                    bail!("--snapshot, --sha256 and --dest are accepted only with --kind manifest");
+                }
+                let (Some(date), Some(batch), Some(run_id), Some(reports)) = (date, batch, run_id, reports) else {
+                    bail!("--date, --batch, --run-id and --reports are required");
+                };
+                host_import(kind, &date, &batch, &run_id, &reports)
+            }
+        }
         Cmd::Validate { kind, file } => {
             let bytes = read_capped(&file, DOC_CAP)?;
             match validate::validate(&kind, &bytes) {
@@ -368,10 +416,19 @@ fn run(cmd: Cmd) -> Result<Outcome> {
 }
 
 #[cfg(unix)]
-fn import(kind: ImportKind, size: u64, sha256: Option<&str>, commit: Option<&str>) -> Result<Outcome> {
+fn import(
+    kind: ImportKind,
+    size: u64,
+    sha256: Option<&str>,
+    commit: Option<&str>,
+    name: Option<&str>,
+) -> Result<Outcome> {
     use detection_bench_tool::import as imp;
     if commit.is_some() && !matches!(kind, ImportKind::Builtin) {
         bail!("--commit is accepted only with --kind builtin");
+    }
+    if name.is_some() != matches!(kind, ImportKind::Pins) {
+        bail!("--name is required with --kind pins and accepted only there");
     }
     require_selfcheck()?;
     let target = Path::new(TARGET);
@@ -396,9 +453,23 @@ fn import(kind: ImportKind, size: u64, sha256: Option<&str>, commit: Option<&str
         ImportKind::Sources => imp::read_exact_size(&mut stdin, size, imp::MAX_DOC_BYTES)
             .and_then(|b| imp::import_sources(&b, target))
             .map(|()| "import=ok kind=sources".to_owned()),
-        ImportKind::Resolved => imp::read_exact_size(&mut stdin, size, imp::MAX_DOC_BYTES)
+        ImportKind::Resolved => imp::read_exact_size(&mut stdin, size, imp::MAX_INBOX_BYTES)
             .and_then(|b| imp::import_resolved(&b, target))
-            .map(|n| format!("import=ok kind=resolved file={n}")),
+            .map(|n| {
+                format!(
+                    "import=ok kind=resolved file={} records={n}",
+                    detection_bench_schema::resolved::INBOX_FILE
+                )
+            }),
+        ImportKind::Pins => {
+            let name = name.unwrap_or_default();
+            imp::read_exact_size(&mut stdin, size, imp::MAX_INBOX_BYTES)
+                .and_then(|b| imp::import_pins(&b, name, target))
+                .map(|n| format!("import=ok kind=pins name={name} objects={n}"))
+        }
+        ImportKind::Aliases => imp::read_exact_size(&mut stdin, size, imp::MAX_INBOX_BYTES)
+            .and_then(|b| imp::import_aliases(&b, target))
+            .map(|n| format!("import=ok kind=aliases aliases={n}")),
         ImportKind::Baseline => imp::read_exact_size(&mut stdin, size, imp::MAX_DOC_BYTES)
             .and_then(|b| imp::import_baseline(&b, target))
             .map(|n| format!("import=ok kind=baseline file={n}")),
@@ -425,6 +496,44 @@ fn export(run: &str) -> Result<Outcome> {
         }
         Err(e) => {
             eprintln!("{e}");
+            Ok(Outcome::Fail)
+        }
+    }
+}
+
+/// `export --manifest`: the checked manifest bytes to stdout; refusals on
+/// stderr, like the run export.
+#[cfg(unix)]
+fn export_manifest(snapshot: &str) -> Result<Outcome> {
+    require_selfcheck_quiet()?;
+    match detection_bench_tool::manifest_copy::export_manifest(Path::new(META), snapshot) {
+        Ok(bytes) => {
+            std::io::stdout().lock().write_all(&bytes)?;
+            Ok(Outcome::Pass)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(Outcome::Fail)
+        }
+    }
+}
+
+/// `host-import --kind manifest` (host side, macOS build).
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)] // the same signature as its non-unix twin, which refuses with an error
+fn host_import_manifest(snapshot: &str, sha256: &str, dest: &Path) -> Result<Outcome> {
+    let stdin = std::io::stdin().lock();
+    match detection_bench_tool::manifest_copy::host_import_manifest(stdin, dest, snapshot, sha256) {
+        Ok(r) => {
+            println!(
+                "host_import=ok kind=manifest snapshot={snapshot} records={} existing={}",
+                r.records,
+                if r.existing { "yes" } else { "no" }
+            );
+            Ok(Outcome::Pass)
+        }
+        Err(e) => {
+            println!("{e}");
             Ok(Outcome::Fail)
         }
     }
@@ -460,6 +569,7 @@ fn host_import(kind: HostKind, date: &str, batch: &str, run_id: &str, reports: &
         HostKind::HostFp => {
             host_import_fp(stdin, reports, &target).map(|n| format!("host_import=ok kind=host-fp hits={n}"))
         }
+        HostKind::Manifest => bail!("--kind manifest has its own arguments"),
     };
     match r {
         Ok(line) => {
@@ -559,13 +669,23 @@ fn snapshot_rootfs(image_ref: &str) -> Result<Outcome> {
 }
 
 #[cfg(not(unix))]
-fn import(_: ImportKind, _: u64, _: Option<&str>, _: Option<&str>) -> Result<Outcome> {
+fn import(_: ImportKind, _: u64, _: Option<&str>, _: Option<&str>, _: Option<&str>) -> Result<Outcome> {
     bail!("import needs a unix host")
 }
 
 #[cfg(not(unix))]
 fn export(_: &str) -> Result<Outcome> {
     bail!("export needs a unix host")
+}
+
+#[cfg(not(unix))]
+fn export_manifest(_: &str) -> Result<Outcome> {
+    bail!("export needs a unix host")
+}
+
+#[cfg(not(unix))]
+fn host_import_manifest(_: &str, _: &str, _: &Path) -> Result<Outcome> {
+    bail!("host-import needs a unix host")
 }
 
 #[cfg(not(unix))]

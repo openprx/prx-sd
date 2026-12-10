@@ -10,6 +10,8 @@ pub mod features;
 pub(crate) mod fixtures;
 #[cfg(unix)]
 pub mod import;
+#[cfg(unix)]
+pub mod manifest_copy;
 pub mod mlgate;
 pub mod names;
 pub mod report;

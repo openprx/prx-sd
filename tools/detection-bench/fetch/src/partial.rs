@@ -8,18 +8,10 @@
 //! The planner works on the pieces fetched so far and either returns the final ranges or the ranges it still
 //! needs to read; the caller fetches those and asks again.
 
-use serde::{Deserialize, Serialize};
-
 use crate::walker::{self, rd16, rd32, rd64};
 
-/// The formats with a known non-tensor layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PartialFormat {
-    Gguf,
-    Safetensors,
-    PytorchZip,
-}
+/// The formats with a known non-tensor layout (defined with the pins schema, which names them).
+pub use detection_bench_schema::pins::PartialFormat;
 
 /// Size limits of 16.2.
 #[derive(Debug, Clone, Copy)]

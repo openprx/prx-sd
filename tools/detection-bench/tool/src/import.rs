@@ -24,7 +24,15 @@
 //!   `inbox/sources.toml`.
 //! - `resolved`: `resolved.jsonl` lines, each referring to a delivery in a
 //!   sealed snapshot manifest under `snapshots/`, written to
-//!   `inbox/resolved/<sha256>.jsonl`.
+//!   `inbox/resolved.jsonl` (design 4.1, 6.3), the one file `fetch` reads.
+//!   A new import replaces the previous one, so the file always holds one
+//!   run's resolved hashes; import it right before the seal that uses its
+//!   snapshot as `--base`.
+//! - `pins` (with `--name <name>`): a `prx-clean-pins/1` file, validated by the
+//!   parser `clean-fetch` uses, written to `inbox/<name>.toml` (replacing).
+//!   The names of the other inbox files are reserved.
+//! - `aliases`: the family alias table (design 8.1), validated by the parser
+//!   the scan step uses, written to `inbox/aliases.toml` (replacing).
 //! - `baseline`: a `prx-bench-baseline/1` whose `self_sha256` matches,
 //!   written to `<self_sha256>.json`.
 
@@ -34,10 +42,12 @@ use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
+use detection_bench_schema::aliases::{INBOX_FILE as ALIASES_FILE, parse_aliases};
 use detection_bench_schema::baseline::BaselineFile;
 use detection_bench_schema::canonical::{hex_lower, parse_document};
 use detection_bench_schema::manifest::parse_manifest;
-use detection_bench_schema::resolved::parse_resolved;
+use detection_bench_schema::pins::{self, PinsFile};
+use detection_bench_schema::resolved::{INBOX_FILE as RESOLVED_FILE, parse_resolved};
 use detection_bench_schema::sources::{SourcesFile, extract_front_matter};
 use rustix::fs::{AtFlags, Mode, OFlags};
 use sha2::{Digest, Sha256};
@@ -46,6 +56,12 @@ pub const MAX_SRC_ENTRIES: usize = 50_000;
 pub const MAX_SRC_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Largest non-src import (sources, resolved, baseline).
 pub const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest inbox file the fetcher and the scan step read.
+///
+/// It equals `INBOX_CAP` of the fetcher's store: resolved hashes, pins and
+/// aliases are capped here, so an import never succeeds with a file its
+/// reader would refuse.
+pub const MAX_INBOX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Why an import was refused. The message never contains input bytes.
 #[derive(Debug, PartialEq, Eq)]
@@ -558,8 +574,12 @@ pub fn sealed_deliveries(meta: &Path) -> Result<BTreeSet<String>, ImportError> {
     Ok(out)
 }
 
-/// Imports `resolved.jsonl`; `meta` is the target `prx-corpus-meta`.
-pub fn import_resolved(bytes: &[u8], meta: &Path) -> Result<String, ImportError> {
+/// Imports `resolved.jsonl`; `meta` is the target `prx-corpus-meta`. Writes
+/// (replacing) `inbox/resolved.jsonl` and returns the record count.
+pub fn import_resolved(bytes: &[u8], meta: &Path) -> Result<usize, ImportError> {
+    if bytes.len() as u64 > MAX_INBOX_BYTES {
+        return Err(ImportError::Size);
+    }
     let records = parse_resolved(bytes).map_err(|_| ImportError::Invalid("resolved_schema".into()))?;
     if records.is_empty() {
         return Err(ImportError::Invalid("resolved_empty".into()));
@@ -568,9 +588,35 @@ pub fn import_resolved(bytes: &[u8], meta: &Path) -> Result<String, ImportError>
     if records.iter().any(|r| !known.contains(r.delivered_sha256.as_str())) {
         return Err(ImportError::Invalid("resolved_unknown_delivery".into()));
     }
-    let name = format!("{}.jsonl", hex_lower(&Sha256::digest(bytes)));
-    write_new(meta, &["inbox", "resolved"], &name, bytes, false)?;
-    Ok(name)
+    write_new(meta, &["inbox"], RESOLVED_FILE, bytes, true)?;
+    Ok(records.len())
+}
+
+/// Imports a clean pins file as `inbox/<name>.toml` (replacing); returns the
+/// number of pinned objects.
+pub fn import_pins(bytes: &[u8], name: &str, meta: &Path) -> Result<usize, ImportError> {
+    if !pins::name_ok(name) {
+        return Err(ImportError::Name);
+    }
+    if bytes.len() as u64 > MAX_INBOX_BYTES {
+        return Err(ImportError::Size);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ImportError::Invalid("utf8".into()))?;
+    let f = PinsFile::parse(text).map_err(|_| ImportError::Invalid("pins_schema".into()))?;
+    write_new(meta, &["inbox"], &format!("{name}.toml"), bytes, true)?;
+    Ok(f.objects.len())
+}
+
+/// Imports the family alias table as `inbox/aliases.toml` (replacing);
+/// returns the number of aliases.
+pub fn import_aliases(bytes: &[u8], meta: &Path) -> Result<usize, ImportError> {
+    if bytes.len() as u64 > MAX_INBOX_BYTES {
+        return Err(ImportError::Size);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ImportError::Invalid("utf8".into()))?;
+    let a = parse_aliases(text).map_err(|_| ImportError::Invalid("aliases_schema".into()))?;
+    write_new(meta, &["inbox"], ALIASES_FILE, bytes, true)?;
+    Ok(a.len())
 }
 
 /// Imports a baseline after checking its schema and `self_sha256`.
@@ -873,6 +919,132 @@ pub(crate) mod tests {
         assert!(import_resolved(b"{\"schema\":\"x\"}\n", meta.path()).is_err());
         assert!(import_resolved(b"not json\n", meta.path()).is_err());
         assert!(!meta.path().join("inbox").exists());
+    }
+
+    fn resolved_line(delivered: &str, member: u32) -> String {
+        format!(
+            "{{\"corrupt\":false,\"delivered_sha256\":\"{delivered}\",\"file_type\":\"elf\",\"member\":{member},\"object_sha256\":\"{}\",\"schema\":\"prx-corpus-resolved/1\",\"size\":10}}\n",
+            "c".repeat(64)
+        )
+    }
+
+    #[test]
+    fn import_resolved_writes_the_one_inbox_file_fetch_reads_and_replaces_it() {
+        let meta = tempfile::tempdir().unwrap();
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        crate::fixtures::sealed_snapshot(meta.path(), "corpus-20261208", &[a.clone(), b.clone()]);
+        let first = format!("{}{}", resolved_line(&a, 0), resolved_line(&a, 1));
+        assert_eq!(import_resolved(first.as_bytes(), meta.path()), Ok(2));
+        // The path the fetcher reads (`Meta::apply_resolved`): inbox/resolved.jsonl, nothing else.
+        let inbox = meta.path().join("inbox");
+        assert_eq!(std::fs::read(inbox.join(RESOLVED_FILE)).unwrap(), first.as_bytes());
+        assert_eq!(RESOLVED_FILE, "resolved.jsonl");
+        // A second import replaces the first; no temporary or per-hash file stays behind.
+        let second = resolved_line(&b, 0);
+        assert_eq!(import_resolved(second.as_bytes(), meta.path()), Ok(1));
+        assert_eq!(std::fs::read(inbox.join(RESOLVED_FILE)).unwrap(), second.as_bytes());
+        let names: Vec<_> = std::fs::read_dir(&inbox)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec![RESOLVED_FILE.to_owned()]);
+        // A refused import leaves the previous file untouched.
+        assert!(import_resolved(resolved_line(&"d".repeat(64), 0).as_bytes(), meta.path()).is_err());
+        assert_eq!(std::fs::read(inbox.join(RESOLVED_FILE)).unwrap(), second.as_bytes());
+        // Over the fetcher's inbox cap: refused before parsing.
+        let big = vec![b' '; usize::try_from(MAX_INBOX_BYTES).unwrap() + 1];
+        assert_eq!(import_resolved(&big, meta.path()), Err(ImportError::Size));
+    }
+
+    #[test]
+    fn import_resolved_does_not_follow_a_planted_link() {
+        let meta = tempfile::tempdir().unwrap();
+        let a = "a".repeat(64);
+        crate::fixtures::sealed_snapshot(meta.path(), "corpus-20261208", std::slice::from_ref(&a));
+        let inbox = meta.path().join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let outside = meta.path().join("outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, inbox.join(RESOLVED_FILE)).unwrap();
+        assert_eq!(import_resolved(resolved_line(&a, 0).as_bytes(), meta.path()), Ok(1));
+        // The link itself was replaced by the rename; its target is unchanged.
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        assert!(
+            !std::fs::symlink_metadata(inbox.join(RESOLVED_FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    const PINS: &str = r#"schema = "prx-clean-pins/1"
+[[object]]
+source = "debian"
+kind = "clean"
+name = "coreutils"
+version = "9.1-1"
+url = "https://deb.debian.org/debian/pool/main/c/coreutils/coreutils_9.1-1_arm64.deb"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+size = 10
+released = "2026-01-01"
+platform = "linux"
+"#;
+
+    #[test]
+    fn import_pins_validates_and_writes_inbox_name_toml() {
+        let meta = tempfile::tempdir().unwrap();
+        assert_eq!(import_pins(PINS.as_bytes(), "core", meta.path()), Ok(1));
+        assert_eq!(
+            std::fs::read(meta.path().join("inbox/core.toml")).unwrap(),
+            PINS.as_bytes()
+        );
+        // Replacing an existing set is allowed (the owner revises pins).
+        let none = "schema = \"prx-clean-pins/1\"\n";
+        assert_eq!(import_pins(none.as_bytes(), "core", meta.path()), Ok(0));
+        assert_eq!(
+            std::fs::read(meta.path().join("inbox/core.toml")).unwrap(),
+            none.as_bytes()
+        );
+        // Reserved and malformed names never reach the file system.
+        for bad in ["sources", "aliases", "resolved", "../x", "Core", ""] {
+            assert_eq!(
+                import_pins(PINS.as_bytes(), bad, meta.path()),
+                Err(ImportError::Name),
+                "{bad}"
+            );
+        }
+        assert!(!meta.path().join("inbox/sources.toml").exists());
+        // Schema failures: wrong schema string, plain http, unknown field, not UTF-8.
+        for bad in [
+            PINS.replace("prx-clean-pins/1", "prx-clean-pins/9"),
+            PINS.replace("https://", "http://"),
+            format!("{PINS}extra = true\n"),
+        ] {
+            assert!(matches!(
+                import_pins(bad.as_bytes(), "other", meta.path()),
+                Err(ImportError::Invalid(_))
+            ));
+        }
+        assert!(import_pins(&[0xff, 0xfe], "other", meta.path()).is_err());
+        assert!(!meta.path().join("inbox/other.toml").exists());
+    }
+
+    #[test]
+    fn import_aliases_validates_and_writes_inbox_aliases_toml() {
+        let meta = tempfile::tempdir().unwrap();
+        let good = b"[aliases]\n\"Mirai.B\" = \"mirai\"\n\"Gafgyt\" = \"bashlite\"\n";
+        assert_eq!(import_aliases(good, meta.path()), Ok(2));
+        assert_eq!(std::fs::read(meta.path().join("inbox/aliases.toml")).unwrap(), good);
+        for bad in [
+            &b"[aliases]\n\"x\" = \"Not A Label\"\n"[..],
+            b"[other]\n\"x\" = \"y\"\n",
+            b"[aliases]\n\"A\" = \"a\"\n\"a\" = \"b\"\n",
+            b"not toml = = 1",
+        ] {
+            assert!(matches!(import_aliases(bad, meta.path()), Err(ImportError::Invalid(_))));
+        }
+        // The accepted table is still in place after the refusals.
+        assert_eq!(std::fs::read(meta.path().join("inbox/aliases.toml")).unwrap(), good);
     }
 
     #[test]

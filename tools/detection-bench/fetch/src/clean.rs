@@ -6,11 +6,13 @@
 //! Pins come from a validated `prx-clean-pins/1` file in the meta inbox (`inbox/<name>.toml`).
 
 use detection_bench_schema::canonical::sha256_hex;
-use detection_bench_schema::enums::{CorpusKind, Platform};
-use detection_bench_schema::forms::{Commit, Date, Id, Label, Lineage, Timestamp};
+use detection_bench_schema::enums::CorpusKind;
+use detection_bench_schema::forms::{Date, Id, Label, Lineage, Timestamp};
 use detection_bench_schema::manifest::{Delivery, ManifestRecord, SCHEMA as MANIFEST_SCHEMA, Terms};
 use detection_bench_schema::sources::SourcesFile;
 use serde::Deserialize;
+
+pub use detection_bench_schema::pins::{Exclude, HfPin, Pin, PinKind, PinRange, PinsFile};
 
 use crate::env::{Clock, Sleeper};
 use crate::http::{Http, HttpError};
@@ -20,7 +22,7 @@ use crate::store::{FetchErrorRecord, FetchState, Meta, ObjectStore};
 use crate::terms;
 
 /// The schema string of a pins file.
-pub const PINS_SCHEMA: &str = "prx-clean-pins/1";
+pub const PINS_SCHEMA: &str = detection_bench_schema::pins::SCHEMA;
 
 /// The default `model-clean` storage budget (16.1): 120 GiB.
 pub const DEFAULT_MODEL_BUDGET: u64 = 120 << 30;
@@ -28,121 +30,10 @@ pub const DEFAULT_MODEL_BUDGET: u64 = 120 << 30;
 /// The minimum age of a pinned release (5.2).
 pub const MIN_AGE_DAYS: i64 = 30;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PinKind {
-    Clean,
-    ModelClean,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PinRange {
-    pub offset: u64,
-    pub length: u64,
-    pub sha256: Id,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HfPin {
-    pub repo: String,
-    pub revision: Commit,
-    pub file: String,
-}
-
-/// One pinned object.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Pin {
-    pub source: Label,
-    pub kind: PinKind,
-    pub name: String,
-    pub version: String,
-    #[serde(default)]
-    pub ecosystem: Option<String>,
-    pub url: String,
-    pub sha256: Id,
-    pub size: u64,
-    pub released: Date,
-    pub platform: Platform,
-    /// Counts toward a bucket's "full" quota: fetched whole up to 2 GiB.
-    #[serde(default)]
-    pub full: bool,
-    #[serde(default)]
-    pub format: Option<PartialFormat>,
-    #[serde(default, rename = "range")]
-    pub ranges: Vec<PinRange>,
-    #[serde(default)]
-    pub hf: Option<HfPin>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Exclude {
-    pub name: String,
-    pub reason: String,
-}
-
-/// A whole pins file.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PinsFile {
-    pub schema: String,
-    #[serde(default)]
-    pub model_budget_bytes: Option<u64>,
-    #[serde(default, rename = "exclude")]
-    pub excludes: Vec<Exclude>,
-    #[serde(default, rename = "object")]
-    pub objects: Vec<Pin>,
-}
-
-fn plain(s: &str, max: usize) -> bool {
-    !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
-}
-
-impl PinsFile {
-    /// Parses and validates a pins file.
-    pub fn parse(text: &str) -> Result<Self, CleanError> {
-        let f: Self = toml::from_str(text).map_err(|_| CleanError::Pins("toml"))?;
-        if f.schema != PINS_SCHEMA {
-            return Err(CleanError::Pins("schema"));
-        }
-        for p in &f.objects {
-            let names_ok =
-                plain(&p.name, 214) && plain(&p.version, 128) && p.ecosystem.as_deref().is_none_or(|e| plain(e, 32));
-            if !names_ok || !p.url.starts_with("https://") || !plain(&p.url, 2048) {
-                return Err(CleanError::Pins("name, version, ecosystem or url"));
-            }
-            if p.hf
-                .as_ref()
-                .is_some_and(|h| !plain(&h.repo, 128) || !plain(&h.file, 512))
-            {
-                return Err(CleanError::Pins("hf"));
-            }
-            if p.excluded_by(&f.excludes) {
-                return Err(CleanError::Pins("an excluded package is pinned"));
-            }
-        }
-        if f.excludes
-            .iter()
-            .any(|e| !plain(&e.name, 214) || e.reason.trim().is_empty())
-        {
-            return Err(CleanError::Pins("exclude entries need a name and a reason"));
-        }
-        Ok(f)
-    }
-}
-
-impl Pin {
-    fn excluded_by(&self, excludes: &[Exclude]) -> bool {
-        excludes.iter().any(|e| e.name == self.name)
-    }
-
-    fn source_ref(&self) -> Result<Lineage, CleanError> {
-        Lineage::encode(format!("{}:{}@{}#{}", self.source, self.name, self.version, self.sha256).as_bytes())
-            .map_err(|_| CleanError::Pins("source_ref"))
-    }
+/// The pin lineage of an object (`<source>:<name>@<version>#<sha256>`), its `source_ref` in the manifest.
+fn source_ref(pin: &Pin) -> Result<Lineage, CleanError> {
+    Lineage::encode(format!("{}:{}@{}#{}", pin.source, pin.name, pin.version, pin.sha256).as_bytes())
+        .map_err(|_| CleanError::Pins("source_ref"))
 }
 
 /// Why a clean fetch stopped.
@@ -336,7 +227,7 @@ pub async fn run<H: Http, T: Clock + Sleeper>(
     let save = |st: &FetchState| meta.save_state(st).map_err(|e| CleanError::Store(e.to_string()));
     let today = Date::from_unix(time.now_unix());
     for pin in order {
-        let sref = pin.source_ref()?;
+        let sref = source_ref(pin)?;
         if state.is_done(sref.as_str()) {
             continue;
         }

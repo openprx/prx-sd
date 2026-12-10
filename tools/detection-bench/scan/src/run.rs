@@ -126,23 +126,10 @@ pub fn load_manifest(meta: &Path, snapshot: &Label, expected: &Id) -> Result<Vec
 
 /// The alias table `bench/corpus/aliases.toml`, imported to
 /// `/meta/inbox/aliases.toml`: `[aliases]` with `"<signature>" = "<family>"`.
+/// The importer validates it with the same parser.
 pub fn load_aliases(bytes: &[u8]) -> Result<BTreeMap<String, Label>> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Raw {
-        #[serde(default)]
-        aliases: BTreeMap<String, String>,
-    }
-    let raw: Raw = toml::from_str(std::str::from_utf8(bytes)?)?;
-    raw.aliases
-        .into_iter()
-        .map(|(k, v)| {
-            Ok((
-                k.to_ascii_lowercase(),
-                Label::new(v).map_err(|e| anyhow!("alias family: {e}"))?,
-            ))
-        })
-        .collect()
+    let text = std::str::from_utf8(bytes)?;
+    Ok(detection_bench_schema::aliases::parse_aliases(text)?)
 }
 
 /// The family of a record (design 8.1).
@@ -769,7 +756,8 @@ pub fn run(args: &RunArgs) -> Result<RunSummary> {
         )
     });
     let sources = SourcesFile::parse(&sources_text)?;
-    let aliases_bytes = std::fs::read(a.meta.join("inbox/aliases.toml")).unwrap_or_default();
+    let aliases_bytes =
+        std::fs::read(a.meta.join("inbox").join(detection_bench_schema::aliases::INBOX_FILE)).unwrap_or_default();
     let aliases = if aliases_bytes.is_empty() {
         BTreeMap::new()
     } else {

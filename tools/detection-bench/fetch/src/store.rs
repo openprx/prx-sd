@@ -18,7 +18,7 @@ use detection_bench_schema::canonical::{sha256_hex, to_canonical_pretty};
 use detection_bench_schema::enums::Platform;
 use detection_bench_schema::forms::{Date, Id, Label, Name, Timestamp};
 use detection_bench_schema::manifest::{Delivery, ManifestRecord, parse_manifest, seal, write_manifest};
-use detection_bench_schema::resolved::parse_resolved;
+use detection_bench_schema::resolved::{INBOX_FILE as RESOLVED_INBOX_FILE, parse_resolved};
 use detection_bench_schema::sources::SourcesFile;
 use serde::{Deserialize, Serialize};
 
@@ -298,11 +298,12 @@ impl Meta {
         parse_manifest(&manifest).map_err(|_| StoreError::Invalid("manifest"))
     }
 
-    /// Applies `inbox/resolved.jsonl` to `records` (6.3). The fetcher reads resolved hashes from the inbox only,
+    /// Applies `inbox/resolved.jsonl` ([`RESOLVED_INBOX_FILE`], the file `prx-bench-tool import --kind resolved`
+    /// writes) to `records` (6.3). The fetcher reads resolved hashes from the inbox only,
     /// never from a run volume. Every line must validate and name a delivery of `records`; one bad line refuses
     /// the whole file. Corrupt members are dropped. Returns how many records were resolved.
     pub fn apply_resolved(&self, records: &mut Vec<ManifestRecord>) -> Result<usize, StoreError> {
-        let path = self.root.join("inbox").join("resolved.jsonl");
+        let path = self.root.join("inbox").join(RESOLVED_INBOX_FILE);
         if fs::symlink_metadata(&path).is_err() {
             return Ok(0);
         }
