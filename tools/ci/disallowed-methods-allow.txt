@@ -1,0 +1,44 @@
+# Sites that may allow or expect clippy::disallowed_methods, read by
+# tools/ci/check-pinned-keys.sh (P007-update-format 3.3 item 1).
+# One line per file: <file>\t<count>\t<reason>. <count> is the exact number
+# of allow or expect attributes naming the lint in that file; a file without
+# a line may carry none. A count that no longer matches fails too, so the
+# list cannot rot. Adding or raising a line is a reviewed change.
+#
+# Allowed by rule and therefore not listed: crates/updater/src/keys.rs,
+# crates/crypto/src/pinned.rs, files under a crate-level tests/ directory,
+# a tests.rs declared `#[cfg(test)]` directly above `mod tests;` in its
+# parent module, and crates/tui/src/gate_probe.rs.
+crates/core/benches/scan_bench.rs	1	benchmark fixture builds the signature database directly
+crates/core/src/engine.rs	1	cfg(test) module: test fixtures build signature databases directly
+crates/core/src/exclusions_tests.rs	1	cfg(test) module file: test fixtures build signature databases directly
+crates/core/src/scanner.rs	1	cfg(test) module: test fixtures build signature databases directly
+crates/core/src/sigdb.rs	2	the signature database gate and its read-only twin (P008 design 16.3, audit F-1)
+crates/core/src/sigdb_tests.rs	1	cfg(test) module file: tests of the signature database gate
+crates/core/src/virustotal.rs	1	cfg(test) module: test fixtures build signature databases directly
+crates/quarantine/src/deny.rs	2	fixed root-owned rule roots (P002 batch 1e design 2.4 step 3)
+crates/quarantine/src/path_fallback.rs	1	non-Unix path fallback (P002 batch 1e design 2.8)
+crates/safefs/src/ops_fallback.rs	1	non-Unix path fallback (P002 batch 1e design 2.8)
+crates/sdk/src/scan.rs	1	test fixture builds the signature database directly
+crates/sdk/src/update/install.rs	2	root install path behind the A28 checks (P008 design 16.4) and a test fixture
+crates/signatures/src/clamav.rs	1	cfg(test) module: test fixtures build signature databases directly
+crates/signatures/src/database.rs	4	the LMDB primitive behind prx_sd_core's gate, and its cfg(test) module
+crates/signatures/src/hash_signatures.rs	1	cfg(test) module: test fixtures build signature databases directly
+crates/trust/src/sys.rs	1	the trust store LMDB environment (B0 design 1.3), never the signature database
+crates/trust/src/trustdata.rs	1	cfg(test) module: a test pin set (P007-update-format 3.3)
+crates/tui/build.rs	1	the build script talks to Cargo through standard output
+crates/tui/src/i18n/catalog.rs	3	plain text for the normal screen and the log, and the cfg(test) module
+crates/tui/src/i18n/render.rs	1	the type-boundary gate: the one module that builds ratatui text
+crates/tui/src/lib.rs	1	plain text for the CLI's messages on the normal screen
+crates/tui/src/log.rs	1	cfg(test) module: tests compare the visible text
+crates/tui/src/owner.rs	1	test: compares the visible text
+crates/tui/src/render_tests.rs	1	cfg(test) module file: tests build hostile SDK paths
+crates/tui/src/sanitize.rs	1	cfg(test) module: tests compare the visible text
+crates/tui/src/screens/quarantine.rs	1	cfg(test) module: tests compare the visible text
+crates/tui/src/screens/scan.rs	1	cfg(test) module: tests compare the visible text
+crates/tui/src/screens/settings.rs	1	cfg(test) module: tests compare the visible text
+crates/tui/src/screens/signatures.rs	1	cfg(test) module: tests compare the visible text
+crates/tui/src/sgr.rs	1	the SGR writer, the one sink for rendered frames
+crates/tui/src/terminal.rs	3	the terminal guard's fixed control sequences and queries
+crates/tui/src/wrap.rs	2	splits sanitised segments without flattening, and the cfg(test) module
+crates/updater/src/validate.rs	1	a fresh set database in the update's own staging directory

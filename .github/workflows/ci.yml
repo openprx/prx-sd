@@ -83,6 +83,26 @@ jobs:
           tools/path-call-check/check-allows.sh
           tools/path-call-check/check-allows.sh --self-test
 
+      # P007-update-format 3.3 (S8): clippy.toml disallows the pin constructors
+      # and the leak functions; this checks where allows of that lint may
+      # sit (tools/ci/disallowed-methods-allow.txt), that the pin module reads
+      # nothing at run or build time, and that no setting names a key. The
+      # self-test plants one violation of each kind and expects it caught.
+      - name: Pinned-key guard
+        run: |
+          tools/ci/check-pinned-keys.sh
+          tools/ci/check-pinned-keys.sh --self-test
+
+      # P007-update-format 13.4: the update client depends on neither the
+      # legacy delta format (bincode) nor a second Ed25519 crate directly;
+      # ed25519-dalek reaches it only through the OpenMLS provider of
+      # prx-sd-crypto, so the count is over direct dependencies.
+      - name: Updater dependency boundary
+        run: |
+          set -o pipefail
+          n=$(cargo tree -p prx-sd-updater -e normal --depth 1 | grep -c -E 'bincode|ed25519-dalek' || true)
+          [ "$n" = 0 ] || { cargo tree -p prx-sd-updater -e normal --depth 1; exit 1; }
+
       # P002 batch 1e design 13.9 and 14.7 item 3: no tempfile in the normal
       # dependencies, and no CWD-relative call except the root open.
       # Every target is covered. The Windows build of prx-sd-quarantine uses
