@@ -18,6 +18,16 @@ use detection_bench_schema::forms::{Name, UNKNOWN};
 /// Largest single signature file read (`.yar`, hash list, `ClamAV` member).
 pub const MAX_SIG_FILE: u64 = 512 * 1024 * 1024;
 
+/// Largest compressed signature tarball read (the cap `sigs-fetch` stores under).
+pub const MAX_TARBALL: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Most tar entries read from one signature tarball (the scan step's unpack cap).
+pub const MAX_TARBALL_ENTRIES: u64 = 200_000;
+
+/// Most signature bytes read from one tarball (the scan step's unpack cap, which also counts `ioc/`, so this
+/// is never stricter than the scan).
+pub const MAX_TARBALL_CONTENT: u64 = 768 * 1024 * 1024;
+
 /// The fixed heuristic name patterns of `sd` (`crates/core/src/result.rs`).
 pub fn is_heuristic_name(name: &str) -> bool {
     name.strip_prefix("Heuristic.Score.")
@@ -160,6 +170,85 @@ pub fn add_prxsd_dir(index: &mut NameIndex, root: &Path) -> io::Result<u64> {
     Ok(files)
 }
 
+fn invalid(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// Walks a `prxsd/<commit>.tar.gz` exactly as `sigs-fetch` stores it.
+///
+/// The fetcher has no tar code, so the set is never unpacked in `prx-bench-sigs`; the scan step unpacks it
+/// into its own tmpfs. Nothing is written here: the tar is read as a stream, the single top-level directory of a GitHub tarball is skipped, and
+/// only the contract directories the scan step writes are read: every `.yar`/`.yara` file under `yara/` and
+/// every regular file under `hashes/`. Links, pax headers and every other entry type are skipped. The path
+/// must name a regular file, not a link.
+pub fn add_prxsd_tarball(index: &mut NameIndex, path: &Path) -> io::Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(invalid("signature tarball is not a regular file"));
+    }
+    if meta.len() > MAX_TARBALL {
+        return Err(invalid("signature tarball too large"));
+    }
+    let file = std::fs::File::open(path)?;
+    add_prxsd_tar(index, flate2::read::GzDecoder::new(file.take(MAX_TARBALL)))
+}
+
+/// The tar walk of [`add_prxsd_tarball`], over the uncompressed tar stream.
+pub fn add_prxsd_tar<R: Read>(index: &mut NameIndex, reader: R) -> io::Result<u64> {
+    let mut archive = tar::Archive::new(reader);
+    let (mut files, mut entries, mut total) = (0u64, 0u64, 0u64);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        entries += 1;
+        if entries > MAX_TARBALL_ENTRIES {
+            return Err(invalid("too many signature tar entries"));
+        }
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            continue;
+        }
+        let raw = entry.path_bytes().into_owned();
+        let Ok(name) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let mut parts = name.split('/');
+        let (Some(_top), Some(dir)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let rest: Vec<&str> = parts.collect();
+        if rest.is_empty() || rest.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+            continue;
+        }
+        // The same extension rule as the directory walk of `add_prxsd_dir`.
+        let yara = dir == "yara"
+            && rest.last().is_some_and(|f| {
+                Path::new(f)
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| matches!(x, "yar" | "yara"))
+            });
+        if !yara && dir != "hashes" {
+            continue;
+        }
+        if entry.size() > MAX_SIG_FILE {
+            return Err(invalid("signature file too large"));
+        }
+        total += entry.size();
+        if total > MAX_TARBALL_CONTENT {
+            return Err(invalid("signature set too large"));
+        }
+        let mut text = Vec::new();
+        (&mut entry).take(MAX_SIG_FILE).read_to_end(&mut text)?;
+        let text = String::from_utf8_lossy(&text);
+        if yara {
+            index.add_yara(&text);
+        } else {
+            index.add_hash_list(&text);
+        }
+        files += 1;
+    }
+    Ok(files)
+}
+
 /// Reads a `ClamAV` `.cvd`/`.cld` file: a 512-byte header, then a (gzip
 /// compressed for `.cvd`) tar of signature files. Returns the database
 /// version from the header.
@@ -170,7 +259,7 @@ pub fn add_clamav_db(index: &mut NameIndex, path: &Path) -> io::Result<u32> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short cvd"))?;
     let header = String::from_utf8_lossy(header);
     let mut fields = header.split(':');
-    if fields.next() != Some("`ClamAV`-VDB") {
+    if fields.next() != Some("ClamAV-VDB") {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a `ClamAV` database"));
     }
     let version: u32 = fields
@@ -234,5 +323,140 @@ mod tests {
         assert!(NameIndex::parse(b"bad name with spaces\n").is_err());
         assert_eq!(index_file_name("a1b2", "27000").unwrap(), "a1b2-27000.txt");
         assert!(index_file_name("../x", "1").is_none());
+    }
+
+    fn tar_entry(b: &mut tar::Builder<Vec<u8>>, name: &str, kind: tar::EntryType, data: &[u8]) {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(kind);
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        if kind == tar::EntryType::Symlink {
+            h.set_link_name("../../hashes/sha256/list.txt").unwrap();
+        }
+        b.append_data(&mut h, name, data).unwrap();
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn index_reads_prxsd_tarball_contract_dirs_only() {
+        let top = "prx-sd-signatures-0123456789abcdef0123456789abcdef01234567";
+        let mut b = tar::Builder::new(Vec::new());
+        tar_entry(
+            &mut b,
+            "pax_global_header",
+            tar::EntryType::XGlobalHeader,
+            b"52 comment=x\n",
+        );
+        tar_entry(&mut b, &format!("{top}/"), tar::EntryType::Directory, b"");
+        tar_entry(
+            &mut b,
+            &format!("{top}/yara/src/a.yar"),
+            tar::EntryType::Regular,
+            b"rule Tar_Rule_A { condition: true }",
+        );
+        tar_entry(
+            &mut b,
+            &format!("{top}/yara/src/b.yara"),
+            tar::EntryType::Regular,
+            b"rule Tar_Rule_B { condition: true }",
+        );
+        tar_entry(
+            &mut b,
+            &format!("{top}/hashes/sha256/list.txt"),
+            tar::EntryType::Regular,
+            b"# c\nabcdef Tar.Hash.Name\n",
+        );
+        // Outside the contract directories, not a rule file, or not a regular file: skipped.
+        tar_entry(
+            &mut b,
+            &format!("{top}/ioc/x.yar"),
+            tar::EntryType::Regular,
+            b"rule Ioc_Rule { condition: true }",
+        );
+        tar_entry(
+            &mut b,
+            &format!("{top}/top.yar"),
+            tar::EntryType::Regular,
+            b"rule Top_Rule { condition: true }",
+        );
+        tar_entry(
+            &mut b,
+            &format!("{top}/yara/src/notes.txt"),
+            tar::EntryType::Regular,
+            b"rule Txt_Rule { condition: true }",
+        );
+        tar_entry(
+            &mut b,
+            &format!("{top}/yara/src/link.yar"),
+            tar::EntryType::Symlink,
+            b"",
+        );
+        let tgz = gzip(&b.into_inner().unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0123456789abcdef0123456789abcdef01234567.tar.gz");
+        std::fs::write(&path, &tgz).unwrap();
+        let mut i = NameIndex::default();
+        assert_eq!(add_prxsd_tarball(&mut i, &path).unwrap(), 3);
+        for n in ["Tar_Rule_A", "Tar_Rule_B", "Tar.Hash.Name"] {
+            assert!(i.allows(n), "{n}");
+        }
+        for n in ["Ioc_Rule", "Top_Rule", "Txt_Rule"] {
+            assert!(!i.allows(n), "{n}");
+        }
+        assert_eq!(i.len(), 3);
+
+        // A link in place of the tarball is refused.
+        let link = dir.path().join("link.tar.gz");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(add_prxsd_tarball(&mut NameIndex::default(), &link).is_err());
+        // Not gzip: refused.
+        let plain = dir.path().join("plain.tar.gz");
+        std::fs::write(&plain, b"not a gzip stream").unwrap();
+        assert!(add_prxsd_tarball(&mut NameIndex::default(), &plain).is_err());
+    }
+
+    fn cvd(magic: &str, version: u32, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut header =
+            format!("{magic}:10 Dec 2026 00-00 +0000:{version}:2:90:md5:dsig:builder:1765324800").into_bytes();
+        header.resize(512, b' ');
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in files {
+            tar_entry(&mut b, name, tar::EntryType::Regular, data);
+        }
+        header.extend(gzip(&b.into_inner().unwrap()));
+        header
+    }
+
+    #[test]
+    fn clamav_db_header_is_the_plain_clamav_vdb_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("daily.cvd");
+        std::fs::write(
+            &good,
+            cvd(
+                "ClamAV-VDB",
+                27000,
+                &[(
+                    "daily.hdb",
+                    b"44d88612fea8a8f36de82e1278abb02f:68:Eicar-Test-Signature:73\n",
+                )],
+            ),
+        )
+        .unwrap();
+        let mut i = NameIndex::default();
+        assert_eq!(add_clamav_db(&mut i, &good).unwrap(), 27000);
+        assert!(i.allows("Eicar-Test-Signature"));
+        for magic in ["`ClamAV`-VDB", "ClamAV-VDX"] {
+            let bad = dir.path().join("bad.cvd");
+            std::fs::write(&bad, cvd(magic, 27000, &[])).unwrap();
+            assert!(add_clamav_db(&mut NameIndex::default(), &bad).is_err(), "{magic}");
+        }
     }
 }

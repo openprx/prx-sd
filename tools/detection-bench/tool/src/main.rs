@@ -483,7 +483,14 @@ fn index_names(prxsd: &str, sd: &str, clamav_dir: &str) -> Result<Outcome> {
     }
     let sigs = Path::new(SIGS);
     let mut index = names::NameIndex::default();
-    let f1 = names::add_prxsd_dir(&mut index, &sigs.join("prxsd").join(prxsd))?;
+    // `sigs-fetch` stores the set as delivered, `prxsd/<commit>.tar.gz` (the fetcher has no tar code); an
+    // unpacked `prxsd/<commit>/` directory is read when it exists.
+    let prxsd_dir = sigs.join("prxsd").join(prxsd);
+    let f1 = if std::fs::symlink_metadata(&prxsd_dir).is_ok_and(|m| m.is_dir()) {
+        names::add_prxsd_dir(&mut index, &prxsd_dir)?
+    } else {
+        names::add_prxsd_tarball(&mut index, &sigs.join("prxsd").join(format!("{prxsd}.tar.gz")))?
+    };
     let f2 = names::add_prxsd_dir(&mut index, &sigs.join("prxsd-builtin").join(sd))?;
     let mut version = None;
     let clam = sigs.join("clamav").join(clamav_dir);
