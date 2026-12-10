@@ -296,16 +296,16 @@ mod taint_skel {
 use crate::blockstack::{self, NodeFacts};
 use crate::cgroup::{Member, TreePlacer};
 use crate::taint::{
-    self, CNT_MAX, CalibRec, CtlReq, FileFacts, FsEntry, GovLostKey, GovLostVal, MountRec, ObjKey, OpenIntentKey,
-    ProcTrust, ProcTrustFb, Refusal, TaintCfg, TaintEvent, Tier, TierDecision, TreeState, TrustClass, TrustRec,
-    TrustedVal, WgenState, WriteSnapshot,
+    self, CNT_MAX, CalibRec, CtlReq, FileFacts, FsEntry, GovLostKey, GovLostVal, MountRec, NotrustReason, ObjKey,
+    OpenIntentKey, ProcTrust, ProcTrustFb, Refusal, TaintCfg, TaintEvent, Tier, TierDecision, TreeState, TrustClass,
+    TrustRec, TrustedVal, WgenState, WriteSnapshot,
 };
 use libbpf_rs::{MapFlags, MapHandle};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use taint_skel::{TaintSkel, TaintSkelBuilder};
@@ -482,56 +482,125 @@ fn ctime_ns_of(md: &std::fs::Metadata) -> i64 {
     md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec())
 }
 
-/// Reads loop backing files and device nodes for the block-stack walk.
-struct SysInspector;
+/// `struct open_how` of `openat2(2)` (the libc one cannot be built outside libc).
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
 
-impl blockstack::Inspector for SysInspector {
-    fn backing_file(&self, path: &Path) -> Option<FileFacts> {
-        std::fs::metadata(path).ok().map(|md| file_facts(&md))
+/// The `/dev` directory as a descriptor, for looking up device nodes
+/// without a path walk that a user can redirect (P010 rule F-1; audit M9 and
+/// re-check 3 F-S5).
+///
+/// Names are resolved beneath it with `openat2` and `RESOLVE_BENEATH |
+/// RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS`: a lookup never leaves the
+/// `/dev` mount, so it never enters a FUSE or other mount a user placed in a
+/// world-writable directory such as `/dev/shm`, and fails instead. Symlinks
+/// that stay inside `/dev` (`/dev/mapper/<name>`) are followed. A kernel
+/// without `openat2` (before 5.6) resolves nothing, which fails closed.
+struct DevDir(OwnedFd);
+
+impl DevDir {
+    fn open() -> Option<Self> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open("/dev")
+            .ok()
+            .map(|f| Self(f.into()))
     }
 
+    /// The node `rel` beneath `/dev`: its metadata (`fstat` of an `O_PATH`
+    /// descriptor) and whether it carries an extended POSIX ACL (read
+    /// through the descriptor's `/proc/self/fd` link, which is not a path
+    /// walk into any user mount).
+    fn lookup(&self, rel: &str) -> Option<(std::fs::Metadata, bool)> {
+        let path = std::ffi::CString::new(rel).ok()?;
+        let how = OpenHow {
+            flags: u64::try_from(libc::O_PATH | libc::O_CLOEXEC).ok()?,
+            mode: 0,
+            resolve: libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS,
+        };
+        // SAFETY: openat2 with a valid directory descriptor, a NUL-terminated path and an
+        // `open_how` of exactly the size passed; the kernel only reads them.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.0.as_raw_fd(),
+                path.as_ptr(),
+                &raw const how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        let fd = i32::try_from(rc).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: a descriptor the kernel just returned; nothing else owns it.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let md = file.metadata().ok()?;
+        let acl = has_posix_acl(Path::new(&format!("/proc/self/fd/{fd}")));
+        drop(file);
+        Some((md, acl))
+    }
+}
+
+/// Reads the device nodes under `/dev` for the block-stack walk, through
+/// [`DevDir`]; never a loop's backing file (audit M9, P010 rule F-1).
+/// Without a `/dev` descriptor no node is found, which fails closed.
+struct SysInspector<'a>(Option<&'a DevDir>);
+
+impl blockstack::Inspector for SysInspector<'_> {
     fn node(&self, devname: &str) -> Option<NodeFacts> {
-        let path = Path::new("/dev").join(devname);
-        let md = std::fs::metadata(&path).ok()?;
+        let (md, acl) = self.0?.lookup(devname)?;
         md.file_type().is_block_device().then(|| NodeFacts {
             facts: file_facts(&md),
-            acl: has_posix_acl(&path),
+            acl,
         })
     }
 }
 
-/// Whether nothing on the mount may be trusted (`FS_NOTRUST`): a type
-/// outside the allowlist, or a block-backed filesystem whose device stack
-/// can be forged offline or cannot be inspected (design 1.2, G3; audit
-/// round 2, R2-M2 and G-R2-1).
-fn mount_notrust(m: &MountRec) -> bool {
+/// The part of a mount source below `/dev/`: the only sources the
+/// classifier looks up, and only beneath the `/dev` descriptor ([`DevDir`]).
+fn dev_source(source: &str) -> Option<&str> {
+    source.strip_prefix("/dev/").filter(|r| !r.is_empty())
+}
+
+/// Why nothing on the mount may be trusted (`FS_NOTRUST`); `None` when it
+/// may be: a type outside the allowlist, or a block-backed filesystem whose
+/// device stack can be forged offline, contains a loop device, or cannot be
+/// inspected (design 1.2, G3; audit round 2, R2-M2 and G-R2-1; P010 L0
+/// re-check 2, M9).
+///
+/// Reads sysfs, and nodes beneath the `/dev` descriptor only; no path a
+/// user can mount on is walked and no file is opened other than `O_PATH`
+/// descriptors on `/dev`. It may still take a while on a deep stack, so
+/// callers run it without holding any lock.
+fn mount_notrust_reason(m: &MountRec, disk_gid: Option<u32>, dev: Option<&DevDir>) -> Option<NotrustReason> {
     if taint::fs_type_notrust(&m.fstype) {
-        return true;
+        return Some(NotrustReason::FsType);
     }
     if !taint::fs_type_block_backed(&m.fstype) {
-        return false; // tmpfs: no device to forge
+        return None; // tmpfs: no device to forge
     }
-    let node_md = m
-        .source
-        .starts_with('/')
-        .then(|| std::fs::metadata(&m.source).ok())
-        .flatten()
-        .filter(|md| md.file_type().is_block_device());
-    let disk_gid = disk_gid();
+    let node = dev_source(&m.source)
+        .zip(dev)
+        .and_then(|(rel, d)| d.lookup(rel))
+        .filter(|(md, _)| md.file_type().is_block_device());
     // The mount source node itself, which may be a name other than /dev/<DEVNAME>.
-    if let Some(md) = &node_md
-        && (blockstack::writable_by_non_root(&file_facts(md), disk_gid) || has_posix_acl(Path::new(&m.source)))
+    if let Some((md, acl)) = &node
+        && (*acl || blockstack::writable_by_non_root(&file_facts(md), disk_gid))
     {
-        return true;
+        return Some(NotrustReason::NodeWritable);
     }
     // btrfs reports an anonymous device in mountinfo; its source names the real one.
-    let (major, minor) = match &node_md {
-        Some(md) => taint::dev_major_minor(md.rdev()),
-        None if m.kdev >> 20 == 0 => return true, // anonymous device and no source node: cannot inspect
+    let (major, minor) = match &node {
+        Some((md, _)) => taint::dev_major_minor(md.rdev()),
+        // Anonymous device and no source node under /dev: cannot inspect.
+        None if m.kdev >> 20 == 0 => return Some(NotrustReason::Uninspectable),
         None => (m.kdev >> 20, m.kdev & 0x000f_ffff),
     };
-    blockstack::forgeable(
-        &blockstack::inspect(Path::new("/sys"), major, minor, &SysInspector),
+    blockstack::forge_reason(
+        &blockstack::inspect(Path::new("/sys"), major, minor, &SysInspector(dev)),
         disk_gid,
     )
 }
@@ -540,6 +609,10 @@ fn mount_notrust(m: &MountRec) -> bool {
 #[derive(Debug, Default)]
 struct FsTable {
     by_kdev: HashMap<u32, FsEntry>,
+    /// Why an entry carries `FS_NOTRUST`, for the entries this service
+    /// classified. An entry with a final reason is not classified again; one
+    /// in the pending loop state is, so a final reason found later replaces it.
+    reasons: HashMap<u32, NotrustReason>,
 }
 
 impl FsTable {
@@ -625,7 +698,8 @@ pub use super::probe::pidfd_open;
 ///
 /// Cheap to clone; every method is one or a few system calls and never opens a file other than
 /// `/proc/<pid>/stat` (fallback mode), the iterator descriptors and, for
-/// the filesystem table, `/proc/self/mountinfo` and sysfs.
+/// the filesystem table, `/proc/self/mountinfo`, sysfs, `/etc/group` and
+/// `O_PATH` descriptors on `/dev` (never a path into a mount a user can make).
 #[derive(Clone)]
 pub struct TaintMaps {
     inner: Arc<MapsInner>,
@@ -1193,12 +1267,43 @@ impl TaintMaps {
     /// - classifies every mount again and sets `FS_NOTRUST` on entries that
     ///   now need it (a device node whose mode or ACL changed, a new lower
     ///   device). `FS_NOTRUST` is never cleared for a superblock: content
-    ///   forged while it was exposed stays suspect.
+    ///   forged while it was exposed stays suspect. The recorded reason keeps
+    ///   `loop_backed_unverified` apart from the final reasons (a final one
+    ///   found later replaces it), so that a later batch can lift that state
+    ///   alone on a verified probe result (P010 L0 re-check 3, F-S1).
+    ///
+    /// The classification reads sysfs and `/dev` and runs before the table
+    /// lock is taken; under the lock only BPF map operations and memory
+    /// remain, so no filesystem can hold the table (P010 rule F-1; audit M9).
+    /// A mount left unclassified by that pass (its entry changed in between)
+    /// is numbered at the next refresh; until then it has no entry and is
+    /// never trusted.
     ///
     /// Returns the number of new entries.
     pub fn refresh_fs_table(&self) -> Result<usize> {
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").context("read mountinfo")?;
         let mounts: Vec<MountRec> = mountinfo.lines().filter_map(taint::parse_mountinfo_line).collect();
+        // Entries untrusted for a final reason are not classified again; the
+        // pending loop state is, so a final reason found later replaces it.
+        let settled: HashSet<u32> = self
+            .inner
+            .fs_table
+            .lock()
+            .reasons
+            .iter()
+            .filter(|(_, r)| !r.lifted_by_verification())
+            .map(|(k, _)| *k)
+            .collect();
+        let disk_gid = disk_gid();
+        let dev = DevDir::open();
+        let mut verdicts: HashMap<u32, Option<NotrustReason>> = HashMap::new();
+        for m in &mounts {
+            if !settled.contains(&m.kdev) && !verdicts.contains_key(&m.kdev) {
+                verdicts.insert(m.kdev, mount_notrust_reason(m, disk_gid, dev.as_ref()));
+            }
+        }
+        drop(dev);
+        let mut marked: Vec<(u32, u32, NotrustReason)> = Vec::new();
         let mut table = self.inner.fs_table.lock();
         let mut current = HashMap::new();
         for k in self.inner.fs_index.keys() {
@@ -1229,11 +1334,22 @@ impl TaintMaps {
             delete_key(&self.inner.fs_index, &kdev.to_ne_bytes(), "fs_index")?;
             current.remove(&kdev);
         }
+        // A reason belongs to a superblock: one torn down since is classified afresh.
+        table
+            .reasons
+            .retain(|kdev, _| current.get(kdev).is_some_and(|e| e.flags & taint::FS_NOTRUST != 0));
         // Re-classify what is already numbered; only ever adds FS_NOTRUST.
-        let mut checked = HashSet::new();
         for m in &mounts {
             let Some(e) = current.get_mut(&m.kdev) else { continue };
-            if e.flags & taint::FS_NOTRUST != 0 || !checked.insert(m.kdev) || !mount_notrust(m) {
+            let Some(&Some(reason)) = verdicts.get(&m.kdev) else {
+                continue;
+            };
+            if e.flags & taint::FS_NOTRUST != 0 {
+                // Record the reason; a final one replaces the pending loop state.
+                let keep = table.reasons.get(&m.kdev).is_some_and(|r| !r.lifted_by_verification());
+                if !keep {
+                    table.reasons.insert(m.kdev, reason);
+                }
                 continue;
             }
             let updated = FsEntry {
@@ -1246,7 +1362,11 @@ impl TaintMaps {
                 .fs_index
                 .update(&m.kdev.to_ne_bytes(), &updated.to_kernel_bytes(), MapFlags::EXIST)
             {
-                Ok(()) => *e = updated,
+                Ok(()) => {
+                    *e = updated;
+                    table.reasons.insert(m.kdev, reason);
+                    marked.push((m.kdev, e.fs, reason));
+                }
                 Err(err) if err.kind() == libbpf_rs::ErrorKind::NotFound => {}
                 Err(err) => return Err(err).context("fs_index update"),
             }
@@ -1255,7 +1375,15 @@ impl TaintMaps {
         let mut cfg = self.cfg()?;
         let max_used = current.values().map(|e| e.fs).max().unwrap_or(0);
         let known: HashSet<u32> = current.keys().copied().collect();
-        let (added, next) = taint::assign_fs_numbers(&known, &mounts, cfg.fs_next.max(max_used), mount_notrust);
+        // Only mounts classified above are numbered now.
+        let classified: Vec<MountRec> = mounts
+            .iter()
+            .filter(|m| verdicts.contains_key(&m.kdev))
+            .cloned()
+            .collect();
+        let (added, next) = taint::assign_fs_numbers(&known, &classified, cfg.fs_next.max(max_used), |m| {
+            verdicts.get(&m.kdev).is_some_and(Option::is_some)
+        });
         // Persist the counter first: a crash after an insert never hands out a number twice.
         if next != cfg.fs_next {
             cfg.fs_next = next;
@@ -1267,6 +1395,10 @@ impl TaintMaps {
                 .update(&kdev.to_ne_bytes(), &entry.to_kernel_bytes(), MapFlags::ANY)
                 .context("fs_index update")?;
             current.insert(*kdev, *entry);
+            if let Some(&Some(reason)) = verdicts.get(kdev) {
+                table.reasons.insert(*kdev, reason);
+                marked.push((*kdev, entry.fs, reason));
+            }
         }
         // A device whose superblock was torn down and mounted again keeps its
         // st_dev under a new number: forget the mappings of numbers no longer live.
@@ -1274,7 +1406,22 @@ impl TaintMaps {
         taint::prune_dev_map(&mut self.inner.dev_map.lock(), &live);
         table.by_kdev = current;
         drop(table);
+        for (kdev, fs, reason) in marked {
+            tracing::info!(
+                kdev,
+                fs,
+                reason = reason.code(),
+                "filesystem holds no trust (FS_NOTRUST)"
+            );
+        }
         Ok(added.len())
+    }
+
+    /// Why the filesystem of a kernel-encoded device carries `FS_NOTRUST`,
+    /// as this service classified it; `None` when it is trusted, unknown, or
+    /// was marked by an earlier generation and not classified since.
+    pub fn notrust_reason(&self, kdev: u32) -> Option<NotrustReason> {
+        self.inner.fs_table.lock().reasons.get(&kdev).copied()
     }
 
     /// Deletes every `trusted_inode` and `wgen` entry under a retired
@@ -1343,7 +1490,10 @@ impl TaintMaps {
     }
 
     /// Marks a filesystem's flags in `fs_index` (tests only: `FS_NOTRUST` on
-    /// a tmpfs stands in for FUSE and network filesystems in the kernel path).
+    /// a tmpfs stands in for FUSE and network filesystems in the kernel path;
+    /// clearing it on a loop-backed filesystem stands in for a loop that a
+    /// later probe verified). Clearing it also forgets the recorded reason,
+    /// so the next refresh classifies the filesystem again.
     #[cfg(feature = "test-hooks")]
     pub fn set_fs_flags(&self, file: &std::fs::File, flags: u32) -> Result<()> {
         let key = self
@@ -1362,6 +1512,9 @@ impl TaintMaps {
             .update(&kdev.to_ne_bytes(), &entry.to_kernel_bytes(), MapFlags::ANY)
             .context("fs_index update")?;
         table.by_kdev.insert(kdev, entry);
+        if flags & taint::FS_NOTRUST == 0 {
+            table.reasons.remove(&kdev);
+        }
         drop(table);
         Ok(())
     }

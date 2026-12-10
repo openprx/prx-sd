@@ -34,6 +34,8 @@
 //! - `PRXSD_TEST_REQUIRE_LOOP=1`: `losetup` and `mkfs.ext4` must be present
 //!   (loop-device tests); otherwise those tests skip.
 //! - `PRXSD_TEST_REQUIRE_OVERLAY=1`: an overlayfs mount must succeed.
+//! - `PRXSD_TEST_REQUIRE_FUSE=1`: `/dev/fuse` must open and a FUSE mount
+//!   (with no daemon) must succeed; otherwise the stalled-FUSE test skips.
 //!
 //! Inert only: copies of `/bin/true`, `sleep` and `sh`, shell scripts that
 //! sleep, small tmpfs, overlay and loop-backed ext4 mounts made by the test,
@@ -74,9 +76,9 @@ use prx_sd_realtime::cgroup::{CgroupLayout, DEFAULT_CGROUP_ROOT, Member, Placeme
 use prx_sd_realtime::ebpf::probe::{self, Kc1Hook};
 use prx_sd_realtime::ebpf::{GOV_RECOVERED, TaintMaps, TaintOptions, TaintRuntime, TaintService};
 use prx_sd_realtime::taint::{
-    self, EventKind, FS_NOTRUST, ObjKey, PT_EXEC_UNTRUSTED, PT_HIJACKED, PT_INTERP_PENDING, PT_ROOTCRED, PT_SD_STOPPED,
-    PT_STOP_GOVLOST, PT_UNTRUSTED, ProcTrust, ProcTrustFb, Refusal, TRUST_ANY_UID, TaintEvent, Tier, TierDecision,
-    TrustClass,
+    self, EventKind, FS_NOTRUST, NotrustReason, ObjKey, PT_EXEC_UNTRUSTED, PT_HIJACKED, PT_INTERP_PENDING, PT_ROOTCRED,
+    PT_SD_STOPPED, PT_STOP_GOVLOST, PT_UNTRUSTED, ProcTrust, ProcTrustFb, Refusal, TRUST_ANY_UID, TaintEvent, Tier,
+    TierDecision, TrustClass,
 };
 
 static SERIAL: parking_lot::Mutex<()> = parking_lot::const_mutex(());
@@ -2787,6 +2789,91 @@ impl Drop for LoopFs {
     }
 }
 
+const LOOP_UNVERIFIED: Option<NotrustReason> = Some(NotrustReason::LoopBackedUnverified);
+
+/// Clears `FS_NOTRUST` on the filesystem of `path`: a stand-in for a loop
+/// device that a later batch's probe verified as root-attached, for tests
+/// whose subject is not the classification (audit M9: every loop-backed
+/// filesystem is untrusted until then).
+fn clear_notrust(h: &H, path: &Path) {
+    let flags = h.maps.fs_entry(kdev_of(path)).unwrap().expect("keyed").flags;
+    h.maps
+        .set_fs_flags(&fs::File::open(path).unwrap(), flags & !FS_NOTRUST)
+        .unwrap();
+}
+
+/// A FUSE mount whose daemon never answers: `/dev/fuse` is opened and the
+/// mount made, but nothing reads the device, so the kernel's `FUSE_INIT`
+/// stays unanswered and every lookup under the mount waits (P010 L0 12.1
+/// fact 4). Dropping it aborts the connection (the only device descriptor
+/// is closed, which fails every waiting request) and detaches the mount.
+struct StalledFuse {
+    dir: PathBuf,
+    dev: Option<fs::File>,
+}
+
+impl StalledFuse {
+    /// Mounts over `dir`, or `None` (a skip; a failure with
+    /// `PRXSD_TEST_REQUIRE_FUSE=1`).
+    fn mount(dir: &Path) -> Option<Self> {
+        let required = std::env::var("PRXSD_TEST_REQUIRE_FUSE").is_ok_and(|v| v == "1");
+        let dev = match fs::OpenOptions::new().read(true).write(true).open("/dev/fuse") {
+            Ok(f) => f,
+            Err(e) => {
+                assert!(!required, "/dev/fuse: {e}");
+                eprintln!("skipped: /dev/fuse: {e}");
+                return None;
+            }
+        };
+        let data = format!("fd={},rootmode=40000,user_id=0,group_id=0", dev.as_raw_fd());
+        if let Err(e) = mount_fs("prxsd-stall", dir, "fuse", Some(&data)) {
+            assert!(!required, "fuse mount: {e}");
+            eprintln!("skipped: fuse mount: {e}");
+            return None;
+        }
+        Some(Self {
+            dir: dir.to_path_buf(),
+            dev: Some(dev),
+        })
+    }
+
+    /// Aborts the connection: every request waiting on it fails at once.
+    fn abort(&mut self) {
+        self.dev.take();
+    }
+}
+
+impl Drop for StalledFuse {
+    fn drop(&mut self) {
+        self.abort();
+        let t = CString::new(self.dir.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid path.
+        unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) };
+    }
+}
+
+/// Runs `refresh_fs_table` on another thread and waits at most `bound`; on
+/// a timeout `unblock` runs before the thread is joined.
+fn refresh_within(h: &H, bound: Duration, unblock: impl FnOnce()) -> Option<Duration> {
+    let maps = h.maps.clone();
+    let (tx, rx) = mpsc::channel();
+    let t0 = Instant::now();
+    let t = std::thread::spawn(move || {
+        let r = maps.refresh_fs_table().map(|_| ()).map_err(|e| format!("{e:#}"));
+        let _ = tx.send(r);
+    });
+    let got = rx.recv_timeout(bound);
+    let took = t0.elapsed();
+    if got.is_err() {
+        unblock();
+    }
+    let _ = t.join();
+    got.ok().map(|r| {
+        r.expect("refresh_fs_table");
+        took
+    })
+}
+
 #[test]
 #[ignore = "root only: BPF, loop devices and mount; run in the rootful lane"]
 fn remount_same_loop_device_old_key_never_matches() {
@@ -2796,15 +2883,25 @@ fn remount_same_loop_device_old_key_never_matches() {
     let mnt = h.path("loop-a");
     mount_fs(&lo.dev, &mnt, "ext4", None).unwrap();
     h.maps.refresh_fs_table().unwrap();
+    assert_eq!(
+        h.maps.notrust_reason(kdev_of(&mnt)),
+        LOOP_UNVERIFIED,
+        "a root-owned image is untrusted too (audit M9)"
+    );
     let f = mnt.join("x");
     fs::copy(&h.sleep, &f).unwrap();
     fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    // The subject is the key, not the classification: clear FS_NOTRUST on
+    // both superblocks so that only the key decides.
+    clear_notrust(&h, &f);
     let old_key = h.trust(&f, 0);
-    assert!(h.kernel_trusted(&f), "control: a root-owned image is trusted");
+    assert!(h.kernel_trusted(&f), "control: trusted once FS_NOTRUST is cleared");
     umount(&mnt);
 
     mount_fs(&lo.dev, &mnt, "ext4", None).unwrap();
     h.maps.refresh_fs_table().unwrap();
+    assert_eq!(h.maps.notrust_reason(kdev_of(&mnt)), LOOP_UNVERIFIED);
+    clear_notrust(&h, &f);
     let new_key = h
         .maps
         .object_key(&fs::File::open(&f).unwrap())
@@ -2835,6 +2932,7 @@ fn user_owned_loop_image_not_trusted() {
     h.maps.refresh_fs_table().unwrap();
     let entry = h.maps.fs_entry(kdev_of(&mnt)).unwrap().expect("keyed");
     assert_ne!(entry.flags & FS_NOTRUST, 0, "user-owned loop image is FS_NOTRUST");
+    assert_eq!(h.maps.notrust_reason(kdev_of(&mnt)), LOOP_UNVERIFIED);
     let f = mnt.join("x");
     fs::copy(&h.sleep, &f).unwrap();
     fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
@@ -3142,7 +3240,7 @@ impl Drop for LoopPart {
 #[ignore = "root only: BPF, loop devices and mount; run in the rootful lane"]
 fn loop_partition_of_user_image_not_trusted() {
     // R2-M2: loop0p1 has no loop/ directory of its own; the whole loop device
-    // and its user-owned backing file are part of its stack.
+    // is part of its stack. Audit M9: whoever owns the image, it is untrusted.
     let Some((losetup, mkfs)) = loop_tools() else { return };
     let Some(sfdisk) = which_opt("sfdisk") else {
         assert!(
@@ -3153,57 +3251,138 @@ fn loop_partition_of_user_image_not_trusted() {
         return;
     };
     let h = H::new();
-    for (uid, untrusted) in [(1000, true), (0, false)] {
+    for uid in [1000, 0] {
         let lp = LoopPart::new(&h.path(&format!("part-{uid}.img")), uid, &losetup, &mkfs, &sfdisk);
         let mnt = h.path(&format!("loop-part-{uid}"));
         mount_fs(lp.part.to_str().unwrap(), &mnt, "ext4", None).unwrap();
         h.maps.refresh_fs_table().unwrap();
         let entry = h.maps.fs_entry(kdev_of(&mnt)).unwrap().expect("keyed");
-        assert_eq!(
-            entry.flags & FS_NOTRUST != 0,
-            untrusted,
+        assert_ne!(
+            entry.flags & FS_NOTRUST,
+            0,
             "partition of an image owned by uid {uid}: {entry:?}"
         );
+        assert_eq!(h.maps.notrust_reason(kdev_of(&mnt)), LOOP_UNVERIFIED, "uid {uid}");
         let f = mnt.join("x");
         fs::copy(&h.sleep, &f).unwrap();
         fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
         h.trust(&f, 0);
-        assert_eq!(h.kernel_trusted(&f), !untrusted);
+        assert!(!h.kernel_trusted(&f), "uid {uid}");
         umount(&mnt);
     }
 }
 
 #[test]
 #[ignore = "root only: BPF, loop devices and mount; run in the rootful lane"]
-fn backing_file_made_user_owned_after_mount_becomes_notrust() {
-    // Round 2 should-fix: classification is evaluated again at every refresh;
-    // FS_NOTRUST is added when the stack becomes forgeable and never removed.
+fn loop_fs_notrust_set_again_at_every_refresh() {
+    // Round 2 should-fix and audit M9: classification is evaluated again at
+    // every refresh, so an entry without FS_NOTRUST on a loop gets it back.
     let Some((losetup, mkfs)) = loop_tools() else { return };
     let h = H::new();
-    let image = h.path("later.img");
-    let lo = LoopFs::new(&image, 0, &losetup, &mkfs);
+    let lo = LoopFs::new(&h.path("later.img"), 0, &losetup, &mkfs);
     let mnt = h.path("loop-later");
     mount_fs(&lo.dev, &mnt, "ext4", None).unwrap();
     h.maps.refresh_fs_table().unwrap();
     let kdev = kdev_of(&mnt);
-    assert_eq!(h.maps.fs_entry(kdev).unwrap().unwrap().flags & FS_NOTRUST, 0, "control");
-    let c = CString::new(image.as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: a valid path and plain ids.
-    assert_eq!(unsafe { libc::chown(c.as_ptr(), 1000, 1000) }, 0);
+    assert_ne!(
+        h.maps.fs_entry(kdev).unwrap().unwrap().flags & FS_NOTRUST,
+        0,
+        "at mount"
+    );
+    let f = mnt.join("x");
+    fs::write(&f, b"x").unwrap();
+    clear_notrust(&h, &f);
+    assert_eq!(h.maps.fs_entry(kdev).unwrap().unwrap().flags & FS_NOTRUST, 0, "cleared");
+    assert_eq!(h.maps.notrust_reason(kdev), None);
     h.maps.refresh_fs_table().unwrap();
     assert_ne!(
         h.maps.fs_entry(kdev).unwrap().unwrap().flags & FS_NOTRUST,
         0,
-        "now FS_NOTRUST"
+        "set again by the next refresh"
     );
-    // SAFETY: as above.
-    assert_eq!(unsafe { libc::chown(c.as_ptr(), 0, 0) }, 0);
+    assert_eq!(h.maps.notrust_reason(kdev), LOOP_UNVERIFIED);
     h.maps.refresh_fs_table().unwrap();
     assert_ne!(
         h.maps.fs_entry(kdev).unwrap().unwrap().flags & FS_NOTRUST,
         0,
         "and it stays"
     );
+    umount(&mnt);
+}
+
+#[test]
+#[ignore = "root only: BPF, loop devices, FUSE and mount; run in the rootful lane"]
+fn loop_backed_by_stalled_fuse_path_refresh_bounded_and_untrusted() {
+    // Audit M9, P010 rule F-1: a loop whose backing_file text resolves into a
+    // FUSE mount whose daemon never answers. Any path walk of that text from
+    // the service would wait for good, holding the filesystem table; the
+    // refresh must finish within the bound and the filesystem be untrusted.
+    let Some((losetup, mkfs)) = loop_tools() else { return };
+    let h = H::new();
+    let shadow = h.path("fuse-shadow");
+    fs::create_dir_all(&shadow).unwrap();
+    let lo = LoopFs::new(&shadow.join("img"), 1000, &losetup, &mkfs);
+    let mnt = h.path("loop-on-fuse");
+    mount_fs(&lo.dev, &mnt, "ext4", None).unwrap();
+    let kdev = kdev_of(&mnt);
+    // From here the text <shadow>/img resolves through the stalled mount.
+    let Some(mut fuse) = StalledFuse::mount(&shadow) else {
+        umount(&mnt);
+        return;
+    };
+    let took = refresh_within(&h, Duration::from_secs(10), || fuse.abort());
+    let entry = h.maps.fs_entry(kdev).unwrap();
+    let reason = h.maps.notrust_reason(kdev);
+    drop(fuse);
+    umount(&mnt);
+    let took = took.expect("refresh_fs_table finished within 10 s with a loop backed through a stalled FUSE mount");
+    eprintln!("refresh took {took:?}");
+    let entry = entry.expect("keyed");
+    assert_ne!(entry.flags & FS_NOTRUST, 0, "loop-backed: FS_NOTRUST");
+    assert_eq!(reason, LOOP_UNVERIFIED);
+}
+
+#[test]
+#[ignore = "root only: BPF, loop devices and mount; run in the rootful lane"]
+fn loop_backing_text_spoofed_root_owned_still_untrusted() {
+    // Audit M9 (the M1 spoof): the user's image sits on a mount that is then
+    // lazily detached. The backing_file text is then the image's path inside
+    // the detached mount, which the user chose to equal the path of a
+    // root-owned host file (here the trusted copy of sleep). The text names a
+    // root-owned file the loop does not read; the classification never
+    // consults it.
+    let Some((losetup, mkfs)) = loop_tools() else { return };
+    let h = H::new();
+    let holder = h.path("spoof-holder");
+    mount_fs("tmpfs", &holder, "tmpfs", Some("size=40m")).unwrap();
+    let image = holder.join(h.sleep.strip_prefix("/").unwrap());
+    fs::create_dir_all(image.parent().unwrap()).unwrap();
+    let lo = LoopFs::new(&image, 1000, &losetup, &mkfs);
+    let mnt = h.path("loop-spoof");
+    mount_fs(&lo.dev, &mnt, "ext4", None).unwrap();
+    let t = CString::new(holder.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid path.
+    assert_eq!(unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) }, 0);
+    let name = Path::new(&lo.dev).file_name().unwrap().to_string_lossy().into_owned();
+    let text = fs::read_to_string(format!("/sys/block/{name}/loop/backing_file")).unwrap();
+    let named = fs::metadata(text.trim()).expect("the text names an existing file");
+    eprintln!("backing_file text: {}", text.trim());
+    assert!(
+        named.uid() == 0 && named.mode() & 0o022 == 0,
+        "the text names a root-owned file not writable by others: {} {:o}",
+        named.uid(),
+        named.mode()
+    );
+    h.maps.refresh_fs_table().unwrap();
+    let kdev = kdev_of(&mnt);
+    let entry = h.maps.fs_entry(kdev).unwrap().expect("keyed");
+    assert_ne!(entry.flags & FS_NOTRUST, 0, "spoofed text: still FS_NOTRUST");
+    assert_eq!(h.maps.notrust_reason(kdev), LOOP_UNVERIFIED);
+    let f = mnt.join("x");
+    fs::copy(&h.sleep, &f).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    h.trust(&f, 0);
+    assert!(!h.kernel_trusted(&f));
     umount(&mnt);
 }
 

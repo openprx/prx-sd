@@ -1418,6 +1418,58 @@ pub fn fs_type_block_backed(fstype: &str) -> bool {
     matches!(fstype, "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "f2fs")
 }
 
+/// Why a filesystem holds no trust (`FS_NOTRUST`, design 1.2), as logs and
+/// status report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NotrustReason {
+    /// A type outside [`TRUST_ELIGIBLE_FS`]: overlayfs, FUSE, the network
+    /// filesystems, squashfs and every other type.
+    FsType,
+    /// A loop device somewhere in the stack: the mounted device, the whole
+    /// disk of a partition, or a device under dm, LVM, md or dm-crypt. The
+    /// backing file is never looked up from the service, because that path
+    /// walk can enter a user's FUSE mount and hang (P010 rule F-1), and the
+    /// `backing_file` text can name a file other than the one the loop reads.
+    /// Until a separate probe verifies loops that root attached (P010 L0
+    /// 12.14.1, 12.15.2), every loop-backed filesystem is untrusted.
+    ///
+    /// The one reason a later batch may lift, on a verified probe result only
+    /// (P010 L0 re-check 3, F-S1); in this batch it means untrusted, like the
+    /// rest. It is reported only when no final reason applies.
+    LoopBackedUnverified,
+    /// Removable or hot-pluggable media in the stack.
+    Removable,
+    /// A network-backed block device in the stack (nbd, rbd, `AoE`, iSCSI,
+    /// `NVMe` over fabrics).
+    NetworkBlock,
+    /// A device node in the stack carries an ACL or is writable by a non-root
+    /// user.
+    NodeWritable,
+    /// Part of the stack could not be inspected.
+    Uninspectable,
+}
+
+impl NotrustReason {
+    /// Whether this is the pending-verification state that a verified probe
+    /// may lift (a later batch). Every other reason is final: `FS_NOTRUST`
+    /// set for it is never cleared for the superblock.
+    pub const fn lifted_by_verification(self) -> bool {
+        matches!(self, Self::LoopBackedUnverified)
+    }
+
+    /// The stable reason code.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::FsType => "fs_type_not_eligible",
+            Self::LoopBackedUnverified => "loop_backed_unverified",
+            Self::Removable => "removable_media",
+            Self::NetworkBlock => "network_block_device",
+            Self::NodeWritable => "device_node_writable",
+            Self::Uninspectable => "stack_uninspectable",
+        }
+    }
+}
+
 /// Owner and mode of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileFacts {
@@ -2153,6 +2205,27 @@ mod tests {
         };
         assert!(snap.identity_matches(10, 20));
         assert!(!snap.identity_matches(11, 20) && !snap.identity_matches(10, 21));
+    }
+
+    #[test]
+    fn notrust_reason_codes_are_distinct() {
+        let all = [
+            NotrustReason::FsType,
+            NotrustReason::LoopBackedUnverified,
+            NotrustReason::Removable,
+            NotrustReason::NetworkBlock,
+            NotrustReason::NodeWritable,
+            NotrustReason::Uninspectable,
+        ];
+        let codes: std::collections::HashSet<&str> = all.iter().map(|r| r.code()).collect();
+        assert_eq!(codes.len(), all.len());
+        assert_eq!(NotrustReason::LoopBackedUnverified.code(), "loop_backed_unverified");
+        let liftable: Vec<NotrustReason> = all.into_iter().filter(|r| r.lifted_by_verification()).collect();
+        assert_eq!(
+            liftable,
+            [NotrustReason::LoopBackedUnverified],
+            "only the loop state is liftable"
+        );
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! G-R2-1).
 //!
 //! A filesystem whose metadata can be forged offline must not hold trust: a
-//! loop device whose backing file a user can rewrite, removable or
-//! hot-pluggable media, and block devices whose node a user can write. The
+//! loop device, removable or hot-pluggable media, and block devices whose
+//! node a user can write. The
 //! mounted device is rarely the device that carries the risk: a partition
 //! of a loop device (`loop0p1`), device-mapper, LVM, md or dm-crypt over a
 //! loop device or a USB disk all show a root-owned `root:disk 0660` node at
@@ -12,8 +12,16 @@
 //!
 //! - for a partition, its whole-disk device as well;
 //! - every device under `slaves/`, recursively, down to the leaves;
-//! - every rule (loop backing file, removable, node owner, mode and ACL) on
-//!   every device found.
+//! - every rule (loop device, removable, node owner, mode and ACL) on every
+//!   device found.
+//!
+//! Every loop device counts as forgeable, whoever owns its backing file
+//! (audit M9 of the P010 L0 re-check 2). The backing file is never looked
+//! up: `loop/backing_file` is a path text, and resolving it from the service
+//! can walk into a user's FUSE mount and block for good (P010 rule F-1),
+//! while a lazily detached or namespaced mount makes the text name a
+//! root-owned file that is not the one the loop reads. Only sysfs and the
+//! device nodes under `/dev` are read.
 //!
 //! Anything that cannot be inspected (a missing sysfs entry, an unreadable
 //! `uevent`, a missing device node, a stack deeper than [`MAX_STACK`])
@@ -22,7 +30,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::taint::FileFacts;
+use crate::taint::{FileFacts, NotrustReason};
 
 /// Most devices inspected in one stack; a larger stack is not inspected
 /// further and counts as forgeable.
@@ -49,12 +57,9 @@ pub struct NodeFacts {
     pub acl: bool,
 }
 
-/// What is read outside sysfs: the loop backing file and the device nodes.
+/// What is read outside sysfs: the device nodes under `/dev` (devtmpfs,
+/// where no user can mount). Nothing else is resolved by path.
 pub trait Inspector {
-    /// Owner, group and mode of a loop device's backing file (following
-    /// links); `None` when it cannot be inspected.
-    fn backing_file(&self, path: &Path) -> Option<FileFacts>;
-
     /// The block device node `/dev/<devname>`; `None` when it is missing,
     /// not a block device, or cannot be inspected.
     fn node(&self, devname: &str) -> Option<NodeFacts>;
@@ -65,8 +70,8 @@ pub trait Inspector {
 pub struct StackDevice {
     /// The sysfs directory name (`loop0`, `loop0p1`, `dm-0`, `sdb`).
     pub name: String,
-    /// Loop device: `Some(None)` when the backing file cannot be inspected.
-    pub loop_backing: Option<Option<FileFacts>>,
+    /// A loop device (a `loop/` attribute directory, or a `loop<N>` name).
+    pub is_loop: bool,
     /// Removable or hot-pluggable: the block `removable` attribute is 1, an
     /// ancestor device reports `removable`, or the path runs through a
     /// hot-plug bus.
@@ -105,29 +110,41 @@ pub const fn writable_by_non_root(f: &FileFacts, disk_gid: Option<u32>) -> bool 
     f.mode & 0o020 != 0 && !group_ok
 }
 
-/// Whether the stack's metadata can be forged offline (`FS_NOTRUST`).
+/// Why the stack's metadata can be forged offline (`FS_NOTRUST`); `None`
+/// when it cannot.
 ///
-/// It can when the stack was not fully inspected, or any device in it is a
-/// loop device whose backing file is not root-owned or is writable by a
-/// non-root user, is removable or hot-pluggable, is network-backed, or has
-/// a node that is missing, carries an ACL, or is writable by a non-root
-/// user.
-pub fn forgeable(stack: &BlockStack, disk_gid: Option<u32>) -> bool {
+/// It can when the stack was not fully inspected, a device is removable or
+/// hot-pluggable, is network-backed, or has a node that is missing, carries
+/// an ACL, or is writable by a non-root user, or any device is a loop device.
+///
+/// The final reasons come first: [`NotrustReason::LoopBackedUnverified`] is
+/// reported only when nothing else is wrong, so lifting it after a verified
+/// probe (a later batch) can never lift a stack that is forgeable for another
+/// reason.
+pub fn forge_reason(stack: &BlockStack, disk_gid: Option<u32>) -> Option<NotrustReason> {
     if !stack.complete || stack.devices.is_empty() {
-        return true;
+        return Some(NotrustReason::Uninspectable);
     }
-    stack.devices.iter().any(|d| {
-        let loop_risk = match &d.loop_backing {
-            None => false,
-            Some(None) => true,
-            Some(Some(f)) => f.uid != 0 || writable_by_non_root(f, None),
-        };
-        let node_risk = d
-            .node
-            .as_ref()
-            .is_none_or(|n| n.acl || writable_by_non_root(&n.facts, disk_gid));
-        loop_risk || d.removable || d.network || node_risk
+    let final_reason = stack.devices.iter().find_map(|d| match &d.node {
+        _ if d.removable => Some(NotrustReason::Removable),
+        _ if d.network => Some(NotrustReason::NetworkBlock),
+        None => Some(NotrustReason::Uninspectable),
+        Some(n) if n.acl || writable_by_non_root(&n.facts, disk_gid) => Some(NotrustReason::NodeWritable),
+        Some(_) => None,
+    });
+    final_reason.or_else(|| {
+        stack
+            .devices
+            .iter()
+            .any(|d| d.is_loop)
+            .then_some(NotrustReason::LoopBackedUnverified)
     })
+}
+
+/// A `loop<N>` device name, or a partition of one (`loop<N>p<M>`).
+fn loop_name(name: &str) -> bool {
+    name.strip_prefix("loop")
+        .is_some_and(|r| r.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
 }
 
 fn read_trimmed(p: &Path) -> Option<String> {
@@ -271,11 +288,8 @@ pub fn inspect(sys: &Path, major: u32, minor: u32, insp: &dyn Inspector) -> Bloc
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => stack.complete = false,
         }
-        let loop_backing = dir.join("loop").is_dir().then(|| {
-            read_trimmed(&dir.join("loop/backing_file"))
-                .filter(|p| !p.is_empty())
-                .and_then(|p| insp.backing_file(Path::new(&p)))
-        });
+        // Never `loop/backing_file`: see the module documentation.
+        let is_loop = loop_name(&name) || dir.join("loop").is_dir();
         let node = devname_of(&dir).and_then(|n| insp.node(&n));
         if node.is_none() {
             stack.complete = false;
@@ -285,7 +299,7 @@ pub fn inspect(sys: &Path, major: u32, minor: u32, insp: &dyn Inspector) -> Bloc
             removable: removable(&dir, &devices_root),
             network: network_backed(&name, rel),
             name,
-            loop_backing,
+            is_loop,
             node,
         });
     }
@@ -307,19 +321,18 @@ mod tests {
     };
     const DISK_GID: Option<u32> = Some(6);
 
-    /// Backing files and nodes by name; every node defaults to `root:disk 0660`.
+    /// Nodes by name; every node defaults to `root:disk 0660`.
     #[derive(Default)]
     struct Fake {
-        files: HashMap<PathBuf, FileFacts>,
         nodes: HashMap<String, NodeFacts>,
         missing_nodes: HashSet<String>,
     }
 
-    impl Inspector for Fake {
-        fn backing_file(&self, path: &Path) -> Option<FileFacts> {
-            self.files.get(path).copied()
-        }
+    fn forgeable(stack: &BlockStack, disk_gid: Option<u32>) -> bool {
+        forge_reason(stack, disk_gid).is_some()
+    }
 
+    impl Inspector for Fake {
         fn node(&self, devname: &str) -> Option<NodeFacts> {
             if self.missing_nodes.contains(devname) {
                 return None;
@@ -384,25 +397,15 @@ mod tests {
         }
 
         fn classify(&self, major: u32, minor: u32, fake: &Fake) -> bool {
-            forgeable(&inspect(self.root(), major, minor, fake), DISK_GID)
+            self.reason(major, minor, fake).is_some()
+        }
+
+        fn reason(&self, major: u32, minor: u32, fake: &Fake) -> Option<NotrustReason> {
+            forge_reason(&inspect(self.root(), major, minor, fake), DISK_GID)
         }
     }
 
-    const fn user_file() -> FileFacts {
-        FileFacts {
-            uid: 1000,
-            gid: 1000,
-            mode: 0o600,
-        }
-    }
-
-    const fn root_file() -> FileFacts {
-        FileFacts {
-            uid: 0,
-            gid: 0,
-            mode: 0o600,
-        }
-    }
+    const LOOP: Option<NotrustReason> = Some(NotrustReason::LoopBackedUnverified);
 
     #[test]
     fn fixed_disk_partition_is_trusted() {
@@ -419,19 +422,17 @@ mod tests {
         assert!(stack.complete);
         assert_eq!(stack.devices.len(), 2, "the partition and its whole disk");
         assert!(!forgeable(&stack, DISK_GID));
+        assert!(stack.devices.iter().all(|d| !d.is_loop));
     }
 
     #[test]
     fn loop_partition_of_user_image_not_trusted() {
+        // loop0p1 has no loop/ directory of its own: its whole disk is in the stack.
         let sys = Sys::new();
         let lo = sys.dev("virtual/block/loop0", 7, 0);
         Sys::loop_backing(&lo, "/home/u/disk.img");
         sys.partition("virtual/block/loop0/loop0p1", 259, 0);
-        let mut fake = Fake::default();
-        fake.files.insert("/home/u/disk.img".into(), user_file());
-        assert!(sys.classify(259, 0, &fake), "loop0p1 of a user-owned image");
-        fake.files.insert("/home/u/disk.img".into(), root_file());
-        assert!(!sys.classify(259, 0, &fake), "control: a root-owned image");
+        assert_eq!(sys.reason(259, 0, &Fake::default()), LOOP, "loop0p1 of a user image");
     }
 
     #[test]
@@ -444,17 +445,14 @@ mod tests {
         Sys::slave(&crypt, &pv);
         let lv = sys.dev("virtual/block/dm-1", 253, 1);
         Sys::slave(&lv, &crypt);
-        let mut fake = Fake::default();
-        fake.files.insert("/home/u/lvm.img".into(), user_file());
-        let stack = inspect(sys.root(), 253, 1, &fake);
+        let stack = inspect(sys.root(), 253, 1, &Fake::default());
         let names: HashSet<&str> = stack.devices.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["dm-1", "dm-0", "loop3p1", "loop3"].into_iter().collect());
-        assert!(
-            forgeable(&stack, DISK_GID),
-            "LVM over dm-crypt over a user loop partition"
+        assert_eq!(
+            forge_reason(&stack, DISK_GID),
+            LOOP,
+            "LVM over dm-crypt over a loop partition"
         );
-        fake.files.insert("/home/u/lvm.img".into(), root_file());
-        assert!(!sys.classify(253, 1, &fake), "control: a root-owned image");
     }
 
     #[test]
@@ -574,28 +572,109 @@ mod tests {
         let sys = Sys::new();
         let lo = sys.dev("virtual/block/loop1", 7, 1);
         Sys::loop_backing(&lo, "/home/u/a.img");
+        assert_eq!(sys.reason(7, 1, &Fake::default()), LOOP);
+    }
+
+    #[test]
+    fn every_loop_is_untrusted_whatever_its_backing_text() {
+        // Audit M9: the backing_file text is never resolved, so neither a
+        // root-owned path in it (a spoof through a lazily detached mount) nor a
+        // path into a stalled FUSE mount changes or delays the answer.
+        let sys = Sys::new();
+        let root_img = sys.dev("virtual/block/loop4", 7, 4);
+        Sys::loop_backing(&root_img, "/var/lib/snapd/snaps/core_1.snap");
+        assert_eq!(sys.reason(7, 4, &Fake::default()), LOOP, "a root-owned path");
+        // A FIFO in place of the image: an open would block. It is never opened
+        // or looked up.
+        let fifo = sys.root().join("stall");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let fifo_img = sys.dev("virtual/block/loop5", 7, 5);
+        Sys::loop_backing(&fifo_img, &fifo.to_string_lossy());
+        assert_eq!(sys.reason(7, 5, &Fake::default()), LOOP, "a path that would block");
+        // No backing text at all, and no loop/ directory (a bare loop<N> name).
+        sys.dev("virtual/block/loop6", 7, 6);
+        assert_eq!(sys.reason(7, 6, &Fake::default()), LOOP, "a bare loop name");
+        // A loop under otherwise trusted storage still wins: dm over a fixed disk and a loop.
+        let disk = sys.dev(
+            "pci0000:00/0000:00:17.0/ata3/host2/target2:0:0/2:0:0:0/block/sdd",
+            8,
+            48,
+        );
+        let dm = sys.dev("virtual/block/dm-6", 253, 6);
+        Sys::slave(&dm, &disk);
+        assert_eq!(
+            sys.reason(253, 6, &Fake::default()),
+            None,
+            "control: dm over a fixed disk"
+        );
+        Sys::slave(&dm, &root_img);
+        assert_eq!(sys.reason(253, 6, &Fake::default()), LOOP, "dm with a loop leg");
+    }
+
+    #[test]
+    fn final_reasons_win_over_loop_backed_unverified() {
+        // Only loop_backed_unverified may be lifted by a later verified probe, so
+        // a loop stack that is forgeable for another reason must report that one.
+        let sys = Sys::new();
+        let lo = sys.dev("virtual/block/loop7", 7, 7);
         let mut fake = Fake::default();
-        fake.files.insert("/home/u/a.img".into(), user_file());
-        assert!(sys.classify(7, 1, &fake), "user-owned backing file");
-        fake.files.insert(
-            "/home/u/a.img".into(),
-            FileFacts {
-                uid: 0,
-                gid: 100,
-                mode: 0o664,
+        fake.nodes.insert(
+            "loop7".into(),
+            NodeFacts {
+                facts: ROOT_DISK,
+                acl: true,
             },
         );
-        assert!(sys.classify(7, 1, &fake), "backing file writable by a user group");
-        fake.files.clear();
-        assert!(
-            sys.classify(7, 1, &fake),
-            "backing file that cannot be inspected (deleted)"
+        assert_eq!(
+            sys.reason(7, 7, &fake),
+            Some(NotrustReason::NodeWritable),
+            "a uaccess ACL"
         );
-        fake.files.insert("/home/u/a.img".into(), root_file());
-        assert!(
-            !sys.classify(7, 1, &fake),
-            "control: root-owned, not writable by others"
+        fake.missing_nodes.insert("loop7".into());
+        assert_eq!(sys.reason(7, 7, &fake), Some(NotrustReason::Uninspectable), "no node");
+        // LVM over a loop leg and a USB disk.
+        let usb = sys.dev("pci0000:00/0000:00:14.0/usb3/3-1/3-1:1.0/host8/block/sdg", 8, 96);
+        let lv = sys.dev("virtual/block/dm-8", 253, 8);
+        Sys::slave(&lv, &lo);
+        Sys::slave(&lv, &usb);
+        let fake = Fake::default();
+        assert_eq!(sys.reason(253, 8, &fake), Some(NotrustReason::Removable), "a USB leg");
+        sys.dev("virtual/block/nbd3", 43, 96);
+        let lv2 = sys.dev("virtual/block/dm-10", 253, 10);
+        Sys::slave(&lv2, &lo);
+        Sys::slave(&lv2, &sys.root().join("devices/virtual/block/nbd3"));
+        assert_eq!(
+            sys.reason(253, 10, &fake),
+            Some(NotrustReason::NetworkBlock),
+            "an nbd leg"
         );
+        assert!(NotrustReason::LoopBackedUnverified.lifted_by_verification());
+        assert!(!NotrustReason::NodeWritable.lifted_by_verification());
+    }
+
+    #[test]
+    fn reasons_name_the_risk() {
+        let sys = Sys::new();
+        sys.dev("pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/host5/block/sde", 8, 64);
+        assert_eq!(sys.reason(8, 64, &Fake::default()), Some(NotrustReason::Removable));
+        sys.dev("virtual/block/nbd2", 43, 64);
+        assert_eq!(sys.reason(43, 64, &Fake::default()), Some(NotrustReason::NetworkBlock));
+        let disk = sys.dev(
+            "pci0000:00/0000:00:17.0/ata4/host3/target3:0:0/3:0:0:0/block/sdf",
+            8,
+            80,
+        );
+        Sys::attr(&disk, "removable", "0");
+        let mut fake = Fake::default();
+        fake.nodes.insert(
+            "sdf".into(),
+            NodeFacts {
+                facts: ROOT_DISK,
+                acl: true,
+            },
+        );
+        assert_eq!(sys.reason(8, 80, &fake), Some(NotrustReason::NodeWritable));
+        assert_eq!(sys.reason(8, 99, &fake), Some(NotrustReason::Uninspectable));
     }
 
     #[test]
