@@ -777,8 +777,11 @@ pub struct FailedFs {
 /// What one [`MarkState::refresh`] changed, for the log (mount points).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changes {
-    /// Newly marked, or now marked through another file system under a
-    /// reused key.
+    /// Newly marked, now marked through another mount point of the same
+    /// file system (the earlier one went away, or one earlier in table order
+    /// can be marked through again), or now marked through another file
+    /// system under a reused key. Marks are placed in [`MarkKey`] order, so
+    /// the list is in that order too.
     pub marked: Vec<String>,
     pub forgotten: Vec<String>,
     /// Newly failed, or failed with another error than before.
@@ -1713,10 +1716,16 @@ mod tests {
         assert_eq!(changes, Changes::default());
         assert_eq!(marker.calls.iter().filter(|m| *m == "/c").count(), 2);
 
-        // It succeeds later: moved from failed to marked.
+        // Both succeed later. /c moves from failed to marked. /a is first
+        // in table order for its superblock, so the mark now goes through
+        // /a and that move is reported too, as a move after an unmount is.
         marker.refuse.clear();
         let changes = state.refresh(&p, &mut marker);
-        assert_eq!(changes.marked, ["/c"]);
+        assert_eq!(changes.marked, ["/a", "/c"]);
+        let record = state.record(header());
+        let tmpfs = record.marked.iter().find(|m| m.device == "0:30").unwrap();
+        assert_eq!(tmpfs.mount_point, "/a");
+        assert_eq!(tmpfs.also_at, ["/b"]);
         assert!(state.failure(&xfs).is_none());
         assert!(state.is_marked(&xfs));
     }
@@ -1763,7 +1772,9 @@ mod tests {
         assert!(state.is_marked(&sb(0, 30)));
         let mut marker = FakeMarker::default();
         let changes = state.refresh(&plan(&after, &roots, false, MarkMode::Filesystem), &mut marker);
-        assert_eq!(marker.calls, ["/", "/mnt"], "a hidden mount point was opened");
+        // Marks go in key order, superblock (0, 31) before (8, 1); (0, 30)
+        // is reached only through its hidden mount point and is skipped.
+        assert_eq!(marker.calls, ["/mnt", "/"], "a hidden mount point was opened");
         assert!(
             state.is_marked(&sb(0, 30)),
             "the mark of a hidden mount point was dropped"
