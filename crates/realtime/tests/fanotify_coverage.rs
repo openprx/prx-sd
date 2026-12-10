@@ -236,8 +236,8 @@ async fn root_bind_mount_is_not_double_marked() {
     let mut monitor = started(std::slice::from_ref(&root)).await;
     let record = monitor.coverage().unwrap();
     let marked = marked_at(&record, &first).expect("the tmpfs is marked");
-    let same: Vec<_> = record.marked.iter().filter(|m| m.device == marked.device).collect();
-    assert_eq!(same.len(), 1, "one mark per superblock: {record:#?}");
+    let same = record.marked.iter().filter(|m| m.device == marked.device).count();
+    assert_eq!(same, 1, "one mark per superblock: {record:#?}");
     assert_eq!(marked.also_at, [shown(&second)]);
     // The one mark covers writes through the bind mount too.
     let file = second.join("through-bind.txt");
@@ -313,10 +313,7 @@ async fn root_write_outside_the_roots_on_a_marked_superblock_is_not_reported() {
     let inside = watched.join("reported.txt");
     child_write(&inside);
     let seen = close_writes(&mut monitor, WITHIN, Some(&inside)).await;
-    assert!(
-        seen.iter().any(|p| *p == inside),
-        "the write inside was not reported: {seen:?}"
-    );
+    assert!(seen.contains(&inside), "the write inside was not reported: {seen:?}");
     assert!(
         !seen.iter().any(|p| p.starts_with(&outside)),
         "a write outside the roots was reported: {seen:?}"
@@ -351,7 +348,7 @@ async fn root_write_through_a_bind_mount_outside_the_roots_is_reported() {
     child_write(&through_bind);
     let seen = close_writes(&mut monitor, WITHIN, Some(&through_bind)).await;
     assert!(
-        seen.iter().any(|p| *p == through_bind),
+        seen.contains(&through_bind),
         "the write under the root through a bind mount was not reported: {seen:?}"
     );
     assert!(

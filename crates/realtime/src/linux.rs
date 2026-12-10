@@ -1292,13 +1292,15 @@ impl FileSystemMonitor for FanotifyMonitor {
         // Bounded (L2-M security check M3): a control thread that hangs on
         // its first mark set fails the start, so the service manager
         // restarts the service instead of waiting for ever.
-        let initial = match tokio::time::timeout(CONTROL_START_BOUND, initial_rx).await {
-            Ok(answer) => answer.unwrap_or_else(|_| Err("the fanotify control thread ended before marking".to_owned())),
-            Err(_) => Err(format!(
-                "the fanotify control thread did not finish marking within {} s",
-                CONTROL_START_BOUND.as_secs()
-            )),
-        };
+        let initial = tokio::time::timeout(CONTROL_START_BOUND, initial_rx).await.map_or_else(
+            |_| {
+                Err(format!(
+                    "the fanotify control thread did not finish marking within {} s",
+                    CONTROL_START_BOUND.as_secs()
+                ))
+            },
+            |answer| answer.unwrap_or_else(|_| Err("the fanotify control thread ended before marking".to_owned())),
+        );
         if let Err(reason) = initial {
             self.halt(true);
             anyhow::bail!("fanotify: {reason}");

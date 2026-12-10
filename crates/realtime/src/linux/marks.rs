@@ -278,8 +278,10 @@ fn hang_if_injected(hang: &AtomicBool, stop: &AtomicBool) {
 /// The control thread, with a bounded join.
 pub(super) struct ControlHandle {
     handle: std::thread::JoinHandle<()>,
-    /// Disconnected when the thread ends (its sender is dropped).
-    done: std::sync::mpsc::Receiver<()>,
+    /// Disconnected when the thread ends (its sender is dropped). Behind a
+    /// lock only because an mpsc receiver is not `Sync`, and the monitor that
+    /// holds this handle must be.
+    done: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl ControlHandle {
@@ -287,7 +289,7 @@ impl ControlHandle {
     /// (it is left to end on its own).
     pub(super) fn join_bounded(self, bound: Duration) -> bool {
         if matches!(
-            self.done.recv_timeout(bound),
+            self.done.into_inner().recv_timeout(bound),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ) {
             return false;
@@ -313,7 +315,13 @@ pub(super) fn spawn_control(
         // on a thread that has ended.
         drop(done_tx);
     })?;
-    Ok((ControlHandle { handle, done }, liveness))
+    Ok((
+        ControlHandle {
+            handle,
+            done: parking_lot::Mutex::new(done),
+        },
+        liveness,
+    ))
 }
 
 struct Control {
@@ -650,8 +658,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
     use crate::liveness::source_liveness;
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     fn config(coverage_file: Option<PathBuf>, roots: &[&str]) -> ControlConfig {
         ControlConfig {
