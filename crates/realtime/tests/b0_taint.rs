@@ -307,6 +307,10 @@ fn helper_clone_into_cgroup(args: &[String]) {
 /// domain cgroup (`EOPNOTSUPP`), so no thread is ever created here.
 fn helper_clone_thread_into_cgroup(args: &[String]) {
     let dir = fs::File::open(&args[0]).unwrap();
+    // Allowed under the Box::leak ban: the clone3 child needs a stack that
+    // outlives this helper process's call; test-only, no key material
+    // (P007-update-format 3.3).
+    #[allow(clippy::disallowed_methods)]
     let stack: &'static mut [u8] = Box::leak(vec![0u8; 1 << 16].into_boxed_slice());
     let mut ca = CloneArgs {
         flags: CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | CLONE_INTO_CGROUP,

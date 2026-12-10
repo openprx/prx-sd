@@ -1763,6 +1763,10 @@ fn pinned_capacity(path: &Path) -> Option<u32> {
 fn load_taint(plan: &LoadPlan, with_syscall: bool) -> Result<TaintSkel<'static>> {
     // The object storage must outlive the skeleton, which the runtime keeps
     // for its whole life; one small leak per load.
+    // Allowed under the Box::leak ban: libbpf-rs `OpenObject` needs `'static`
+    // storage, it is allocated once per loaded skeleton, and it holds no key
+    // material; the ban targets key data (P007-update-format 3.3).
+    #[allow(clippy::disallowed_methods)]
     let storage: &'static mut MaybeUninit<libbpf_rs::OpenObject> = Box::leak(Box::new(MaybeUninit::uninit()));
     let mut open = TaintSkelBuilder::default().open(storage).context("open taint object")?;
     let dir = &plan.maps_dir;

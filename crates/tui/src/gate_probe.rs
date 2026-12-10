@@ -179,6 +179,10 @@ fn set_char(cell: &mut Cell, name: &str) {
 
 // probe: block-border-set expects method ratatui_widgets::block::Block::border_set
 fn border_set(name: &str) {
+    // Allowed under the Box::leak ban: ratatui symbol fields need `&'static str`;
+    // probe code compiled only with `--cfg gate_probe`, no key material
+    // (P007-update-format 3.3).
+    #[allow(clippy::disallowed_methods)]
     let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
     let _ = Block::bordered().border_set(ratatui::symbols::border::Set {
         top_left: leaked,
@@ -188,6 +192,10 @@ fn border_set(name: &str) {
 
 // probe: block-shadow expects method ratatui_widgets::block::Block::shadow
 fn shadow(name: &str) {
+    // Allowed under the Box::leak ban: ratatui symbol fields need `&'static str`;
+    // probe code compiled only with `--cfg gate_probe`, no key material
+    // (P007-update-format 3.3).
+    #[allow(clippy::disallowed_methods)]
     let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
     let _ = Block::bordered().shadow(ratatui::widgets::Shadow::symbol(leaked));
 }
@@ -313,6 +321,10 @@ fn bar_group(name: &str) {
 
 // probe: scrollbar-type expects type ratatui_widgets::scrollbar::Scrollbar
 fn scrollbar(name: &str) {
+    // Allowed under the Box::leak ban: ratatui symbol fields need `&'static str`;
+    // probe code compiled only with `--cfg gate_probe`, no key material
+    // (P007-update-format 3.3).
+    #[allow(clippy::disallowed_methods)]
     let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
     let _ = ratatui::widgets::Scrollbar::default().begin_symbol(Some(leaked));
 }
