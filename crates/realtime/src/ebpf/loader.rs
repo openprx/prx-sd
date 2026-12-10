@@ -293,7 +293,7 @@ mod taint_skel {
     include!(concat!(env!("OUT_DIR"), "/taint.skel.rs"));
 }
 
-use crate::blockstack::{self, NodeFacts, SourceNode};
+use crate::blockstack::{self, Lookup, NodeFacts, SourceNode};
 use crate::cgroup::{Member, TreePlacer};
 use crate::taint::{
     self, CNT_MAX, CalibRec, CtlReq, FileFacts, FsEntry, GovLostKey, GovLostVal, MountRec, NotrustReason, NotrustState,
@@ -575,73 +575,98 @@ impl DevDir {
     /// descriptor) and whether it carries an extended POSIX ACL (read
     /// through the descriptor's `/proc/self/fd` link, which is not a path
     /// walk into any user mount).
-    fn lookup(&self, rel: &str) -> Option<(std::fs::Metadata, bool)> {
+    ///
+    /// [`Lookup::Missing`] when the name is refused by the mount table or is
+    /// not there (ENOENT, ENOTDIR); [`Lookup::Retry`] for any other failure.
+    /// An EAGAIN in particular says nothing about the device: any user can
+    /// force it on a walk through a `..` link by moving `rename_lock` or
+    /// `mount_lock` (B0-L2F audit MF-1).
+    fn lookup(&self, rel: &str) -> Lookup<(std::fs::Metadata, bool)> {
         if !self.mounts.allows(rel) {
-            return None;
+            return Lookup::Missing;
         }
-        let path = std::ffi::CString::new(rel).ok()?;
+        let Ok(path) = std::ffi::CString::new(rel) else {
+            return Lookup::Missing;
+        };
+        let Ok(flags) = u64::try_from(libc::O_PATH | libc::O_CLOEXEC) else {
+            return Lookup::Retry;
+        };
         let how = OpenHow {
-            flags: u64::try_from(libc::O_PATH | libc::O_CLOEXEC).ok()?,
+            flags,
             mode: 0,
             resolve: libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS,
         };
-        // EAGAIN: a rename or mount anywhere raced the RESOLVE_BENEATH walk; the
-        // man page asks for a retry (bounded here; a failure is transient, F-F).
-        let mut tries = 0;
-        let rc = loop {
-            // SAFETY: openat2 with a valid directory descriptor, a NUL-terminated path and an
-            // `open_how` of exactly the size passed; the kernel only reads them.
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_openat2,
-                    self.fd.as_raw_fd(),
-                    path.as_ptr(),
-                    &raw const how,
-                    std::mem::size_of::<OpenHow>(),
-                )
-            };
-            tries += 1;
-            if rc >= 0 || tries >= OPENAT2_TRIES || std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)
-            {
-                break rc;
-            }
+        // SAFETY: openat2 with a valid directory descriptor, a NUL-terminated path and an
+        // `open_how` of exactly the size passed; the kernel only reads them.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.fd.as_raw_fd(),
+                path.as_ptr(),
+                &raw const how,
+                std::mem::size_of::<OpenHow>(),
+            )
         };
-        let fd = i32::try_from(rc).ok().filter(|fd| *fd >= 0)?;
+        let Some(fd) = i32::try_from(rc).ok().filter(|fd| *fd >= 0) else {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR) => Lookup::Missing,
+                _ => Lookup::Retry,
+            };
+        };
         // SAFETY: a descriptor the kernel just returned; nothing else owns it.
         let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        let md = file.metadata().ok()?;
+        let Ok(md) = file.metadata() else {
+            return Lookup::Retry;
+        };
         let acl = has_posix_acl(Path::new(&format!("/proc/self/fd/{fd}")));
         drop(file);
-        Some((md, acl))
+        Lookup::Found((md, acl))
     }
 }
-
-/// Attempts of one `openat2` lookup that the kernel answers with EAGAIN.
-const OPENAT2_TRIES: u32 = 4;
 
 /// Reads the device nodes under `/dev` for the block-stack walk, through
 /// [`DevDir`]; never a loop's backing file (audit M9, P010 rule F-1).
 /// Without a `/dev` descriptor no node is found, which fails closed.
 struct SysInspector<'a>(Option<&'a DevDir>);
 
-impl blockstack::Inspector for SysInspector<'_> {
-    fn node(&self, devname: &str) -> Option<NodeFacts> {
-        let (md, acl) = self.0?.lookup(devname)?;
-        md.file_type().is_block_device().then(|| NodeFacts {
-            facts: file_facts(&md),
-            acl,
-        })
+impl SysInspector<'_> {
+    /// A block device node beneath `/dev`; anything else there is missing.
+    fn block_node(&self, rel: &str) -> Lookup<(std::fs::Metadata, bool)> {
+        let Some(dev) = self.0 else {
+            return Lookup::Missing;
+        };
+        match dev.lookup(rel) {
+            Lookup::Found((md, acl)) if md.file_type().is_block_device() => Lookup::Found((md, acl)),
+            Lookup::Found(_) | Lookup::Missing => Lookup::Missing,
+            Lookup::Retry => Lookup::Retry,
+        }
     }
+}
 
-    fn source(&self, rel: &str) -> Option<SourceNode> {
-        let (md, acl) = self.0?.lookup(rel)?;
-        md.file_type().is_block_device().then(|| SourceNode {
-            node: NodeFacts {
+impl blockstack::Inspector for SysInspector<'_> {
+    fn node(&self, devname: &str) -> Lookup<NodeFacts> {
+        match self.block_node(devname) {
+            Lookup::Found((md, acl)) => Lookup::Found(NodeFacts {
                 facts: file_facts(&md),
                 acl,
-            },
-            rdev: taint::dev_major_minor(md.rdev()),
-        })
+            }),
+            Lookup::Missing => Lookup::Missing,
+            Lookup::Retry => Lookup::Retry,
+        }
+    }
+
+    fn source(&self, rel: &str) -> Lookup<SourceNode> {
+        match self.block_node(rel) {
+            Lookup::Found((md, acl)) => Lookup::Found(SourceNode {
+                node: NodeFacts {
+                    facts: file_facts(&md),
+                    acl,
+                },
+                rdev: taint::dev_major_minor(md.rdev()),
+            }),
+            Lookup::Missing => Lookup::Missing,
+            Lookup::Retry => Lookup::Retry,
+        }
     }
 }
 
@@ -651,7 +676,8 @@ impl blockstack::Inspector for SysInspector<'_> {
 /// the `/dev` descriptor only; no path a user can mount on is walked and no
 /// file is opened other than `O_PATH` descriptors on `/dev`. It may still
 /// take a while on a deep stack, so callers run it without holding any lock.
-fn mount_notrust_reason(m: &MountRec, disk_gid: Option<u32>, dev: Option<&DevDir>) -> Option<NotrustReason> {
+/// [`blockstack::NoVerdict`] when a node lookup gave no answer.
+fn mount_notrust_reason(m: &MountRec, disk_gid: Option<u32>, dev: Option<&DevDir>) -> blockstack::Verdict {
     blockstack::mount_forge_reason(Path::new("/sys"), m, &SysInspector(dev), disk_gid)
 }
 
@@ -1344,8 +1370,10 @@ impl TaintMaps {
     /// is applied only to a device whose records did not change in between;
     /// after numbering it is read once more, and a clean entry just added
     /// whose records changed is marked transient (audit F-D). A mount left
-    /// unclassified (its records changed) is numbered at the next refresh;
-    /// until then it has no entry and is never trusted.
+    /// unclassified (its records changed, or a node lookup gave no answer:
+    /// B0-L2F audit MF-1) is numbered at the next refresh; until then it has
+    /// no entry and is never trusted. An entry left unclassified keeps its
+    /// flags and state, and no transient failure is counted for it.
     ///
     /// Returns the number of new entries.
     pub fn refresh_fs_table(&self) -> Result<usize> {
@@ -1364,10 +1392,17 @@ impl TaintMaps {
             .collect();
         let disk_gid = disk_gid();
         let dev = DevDir::open(&mounts);
+        // A device whose classification gave no verdict (a lookup without an
+        // answer, MF-1) is left out: its entry keeps its state and a new mount
+        // waits for the next refresh. Each device is classified once.
         let mut verdicts: HashMap<u32, Option<NotrustReason>> = HashMap::new();
+        let mut tried: HashSet<u32> = HashSet::new();
         for m in &mounts {
-            if !settled.contains(&m.kdev) && !verdicts.contains_key(&m.kdev) {
-                verdicts.insert(m.kdev, mount_notrust_reason(m, disk_gid, dev.as_ref()));
+            if !settled.contains(&m.kdev)
+                && tried.insert(m.kdev)
+                && let Ok(v) = mount_notrust_reason(m, disk_gid, dev.as_ref())
+            {
+                verdicts.insert(m.kdev, v);
             }
         }
         drop(dev);
@@ -1414,10 +1449,10 @@ impl TaintMaps {
             .reasons
             .retain(|kdev, _| current.get(kdev).is_some_and(|e| e.flags & taint::FS_NOTRUST != 0));
         // Classify what is already numbered again (taint::reclassify).
-        for (&kdev, &verdict) in &verdicts {
+        for (kdev, action) in taint::reclass_plan(&current, &table.reasons, &verdicts) {
             let Some(e) = current.get_mut(&kdev) else { continue };
             let flagged = e.flags & taint::FS_NOTRUST != 0;
-            match taint::reclassify(flagged, table.reasons.get(&kdev).copied(), verdict) {
+            match action {
                 Reclass::Keep => {}
                 Reclass::Mark(state) if flagged => {
                     table.reasons.insert(kdev, state);

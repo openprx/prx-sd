@@ -29,11 +29,17 @@
 //! ([`NotrustReason::UninspectableTransient`]), so the next refresh looks
 //! again (audit F-F of the B0-L2 M9 spot check).
 //!
+//! A node lookup that fails for any reason other than "not there" (an
+//! `openat2` EAGAIN, which any user can force on a walk through `..`) gives
+//! no verdict at all ([`NoVerdict`]): the entry keeps its state and a new
+//! mount waits for the next refresh (audit MF-1 of the B0-L2F audit).
+//!
 //! The mounted device decides, never the mount source text
-//! ([`mount_forge_reason`], audit F-A): the source is whatever the mounter
-//! passed, and a content-derived link (`/dev/disk/by-label/<L>`) can be
-//! pointed elsewhere after the mount. btrfs reports an anonymous device, so
-//! its member devices are read from `/sys/fs/btrfs/<fsid>/devices/`.
+//! ([`mount_forge_reason`], audit F-A and F-F2): the source is whatever the
+//! mounter passed, and a content-derived link (`/dev/disk/by-label/<L>`) can
+//! be pointed elsewhere after the mount. btrfs reports an anonymous device,
+//! so its source is mapped to a device through sysfs alone and its member
+//! devices are read from `/sys/fs/btrfs/<fsid>/devices/`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -65,6 +71,39 @@ pub struct NodeFacts {
     pub acl: bool,
 }
 
+/// The answer of one lookup beneath `/dev`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup<T> {
+    /// Found, and of the kind asked for.
+    Found(T),
+    /// Not there, or not a block device.
+    Missing,
+    /// Any other failure (an `openat2` EAGAIN, an `fstat` error): no answer
+    /// this time, and nothing may be concluded from it.
+    Retry,
+}
+
+impl<T> Lookup<T> {
+    /// The value when found.
+    pub fn found(self) -> Option<T> {
+        match self {
+            Self::Found(v) => Some(v),
+            Self::Missing | Self::Retry => None,
+        }
+    }
+}
+
+/// No verdict this refresh: a lookup failed in a way that says nothing about the device.
+///
+/// The caller leaves an existing entry as it is, does not number a new
+/// mount, and counts no transient failure (B0-L2F audit MF-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoVerdict;
+
+/// A classification: why nothing on the mount may be trusted, `None` when it
+/// may be, or [`NoVerdict`].
+pub type Verdict = Result<Option<NotrustReason>, NoVerdict>;
+
 /// The block device node a mount source names, as the inspector found it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceNode {
@@ -77,14 +116,13 @@ pub struct SourceNode {
 /// What is read outside sysfs: the device nodes under `/dev` (devtmpfs,
 /// where no user can mount). Nothing else is resolved by path.
 pub trait Inspector {
-    /// The block device node `/dev/<devname>`; `None` when it is missing,
-    /// not a block device, or cannot be inspected.
-    fn node(&self, devname: &str) -> Option<NodeFacts>;
+    /// The block device node `/dev/<devname>` (the kernel's name: no `..`
+    /// in the walk).
+    fn node(&self, devname: &str) -> Lookup<NodeFacts>;
 
     /// The block device node `/dev/<rel>` that a mount source names, with
-    /// its device number; `None` when it is missing, not a block device, or
-    /// cannot be inspected.
-    fn source(&self, rel: &str) -> Option<SourceNode>;
+    /// its device number.
+    fn source(&self, rel: &str) -> Lookup<SourceNode>;
 }
 
 /// One device of the stack.
@@ -113,6 +151,8 @@ pub struct BlockStack {
     pub complete: bool,
     /// The stack is deeper than [`MAX_STACK`]: not inspected further, for good.
     pub overflow: bool,
+    /// A node lookup answered [`Lookup::Retry`].
+    pub retry: bool,
 }
 
 /// A file or node is writable by a non-root user: a non-root owner, write
@@ -149,6 +189,12 @@ pub const fn writable_by_non_root(f: &FileFacts, disk_gid: Option<u32>) -> bool 
 /// never lift a stack that is forgeable for another reason. A transient
 /// failure never hides a final reason found on the devices that were read.
 pub fn forge_reason(stack: &BlockStack, disk_gid: Option<u32>) -> Option<NotrustReason> {
+    classify_stack(stack, disk_gid).unwrap_or(Some(NotrustReason::UninspectableTransient))
+}
+
+/// [`forge_reason`], with [`NoVerdict`] when a node lookup answered
+/// [`Lookup::Retry`] and no final reason was found on the devices read.
+pub fn classify_stack(stack: &BlockStack, disk_gid: Option<u32>) -> Verdict {
     let final_reason = stack.devices.iter().find_map(|d| match &d.node {
         _ if d.removable => Some(NotrustReason::Removable),
         _ if d.network => Some(NotrustReason::NetworkBlock),
@@ -156,19 +202,22 @@ pub fn forge_reason(stack: &BlockStack, disk_gid: Option<u32>) -> Option<Notrust
         _ => None,
     });
     if final_reason.is_some() {
-        return final_reason;
+        return Ok(final_reason);
     }
     if stack.overflow {
-        return Some(NotrustReason::Uninspectable);
+        return Ok(Some(NotrustReason::Uninspectable));
+    }
+    if stack.retry {
+        return Err(NoVerdict);
     }
     if !stack.complete || stack.devices.is_empty() || stack.devices.iter().any(|d| d.node.is_none()) {
-        return Some(NotrustReason::UninspectableTransient);
+        return Ok(Some(NotrustReason::UninspectableTransient));
     }
-    stack
+    Ok(stack
         .devices
         .iter()
         .any(|d| d.is_loop)
-        .then_some(NotrustReason::LoopBackedUnverified)
+        .then_some(NotrustReason::LoopBackedUnverified))
 }
 
 /// A `loop<N>` device name, or a partition of one (`loop<N>p<M>`).
@@ -277,6 +326,7 @@ pub fn inspect(sys: &Path, major: u32, minor: u32, insp: &dyn Inspector) -> Bloc
         devices: Vec::new(),
         complete: true,
         overflow: false,
+        retry: false,
     };
     let Ok(top) = std::fs::canonicalize(sys.join("dev/block").join(format!("{major}:{minor}"))) else {
         stack.complete = false;
@@ -322,7 +372,14 @@ pub fn inspect(sys: &Path, major: u32, minor: u32, insp: &dyn Inspector) -> Bloc
         }
         // Never `loop/backing_file`: see the module documentation.
         let is_loop = loop_name(&name) || dir.join("loop").is_dir();
-        let node = devname_of(&dir).and_then(|n| insp.node(&n));
+        let node = match devname_of(&dir).map(|n| insp.node(&n)) {
+            Some(Lookup::Found(n)) => Some(n),
+            Some(Lookup::Retry) => {
+                stack.retry = true;
+                None
+            }
+            Some(Lookup::Missing) | None => None,
+        };
         if node.is_none() {
             stack.complete = false;
         }
@@ -346,11 +403,13 @@ pub fn inspect_all(sys: &Path, devs: &[(u32, u32)], insp: &dyn Inspector) -> Blo
         devices: Vec::new(),
         complete: !devs.is_empty(),
         overflow: false,
+        retry: false,
     };
     for &(major, minor) in devs {
         let s = inspect(sys, major, minor, insp);
         all.complete &= s.complete;
         all.overflow |= s.overflow;
+        all.retry |= s.retry;
         all.devices.extend(s.devices);
         if all.devices.len() > MAX_STACK {
             all.complete = false;
@@ -374,20 +433,36 @@ fn kernel_name(sys: &Path, dev: (u32, u32)) -> Option<String> {
     devname_of(&dir)
 }
 
-/// Whether `rel`, a mount source below `/dev/`, names block device `dev` by
-/// a name no user can point elsewhere: the kernel's own name, or
-/// `mapper/<name>` where `<name>` is the device-mapper name the kernel holds
-/// for `dev` (only root names dm devices). A content-derived link
-/// (`disk/by-label/<L>`, `disk/by-uuid/<U>`) is not such a name. `None` when
-/// sysfs cannot be read.
-fn names_device(sys: &Path, rel: &str, dev: (u32, u32)) -> Option<bool> {
-    let name = kernel_name(sys, dev)?;
-    if rel == name {
-        return Some(true);
+/// The block device a btrfs mount source names, from sysfs alone (audit
+/// MF-1: no walk under `/dev`, where a `mapper/<name>` link to `../dm-N`
+/// can be made to fail with EAGAIN by any user).
+///
+/// Only names no user can point elsewhere count: a kernel name, read as
+/// `<sys>/class/block/<name>` and confirmed by its `DEVNAME`, or
+/// `mapper/<name>` where `<name>` is the `dm/name` of exactly one device in
+/// `<sys>/block`. `None` when nothing in sysfs has that name.
+fn source_device(sys: &Path, rel: &str) -> Option<(u32, u32)> {
+    if rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return None;
     }
-    Some(rel.strip_prefix("mapper/").is_some_and(|n| {
-        read_trimmed(&sys.join("dev/block").join(format!("{}:{}/dm/name", dev.0, dev.1))).is_some_and(|d| d == n)
-    }))
+    if let Some(name) = rel.strip_prefix("mapper/") {
+        let mut found = None;
+        for e in std::fs::read_dir(sys.join("block")).ok()? {
+            let dir = e.ok()?.path();
+            if read_trimmed(&dir.join("dm/name")).is_some_and(|n| n == name) {
+                if found.is_some() {
+                    return None; // two devices with one dm name: never pick one
+                }
+                found = Some(parse_dev(&read_trimmed(&dir.join("dev"))?)?);
+            }
+        }
+        return found;
+    }
+    // sysfs spells a `/` in a kernel name as `!` (`cciss!c0d0`).
+    let dev = parse_dev(&read_trimmed(
+        &sys.join("class/block").join(rel.replace('/', "!")).join("dev"),
+    )?)?;
+    (kernel_name(sys, dev)? == rel).then_some(dev)
 }
 
 /// The member devices of the mounted btrfs filesystem that holds `dev`.
@@ -431,70 +506,54 @@ pub fn dev_source(source: &str) -> Option<&str> {
 /// It may not be for a type outside the allowlist, or a block-backed
 /// filesystem whose device stack can be forged offline, contains a loop
 /// device, or cannot be inspected (design 1.2, G3; audit round 2, R2-M2 and
-/// G-R2-1; P010 L0 re-check 2, M9; B0-L2 M9 spot check F-A).
+/// G-R2-1; P010 L0 re-check 2, M9; B0-L2 M9 spot check F-A; B0-L2F audit
+/// MF-1 and F-F2). [`NoVerdict`] when a node lookup gave no answer.
 ///
 /// The mounted device decides, never the source text:
 ///
 /// - A real device number (`major != 0`) is inspected as such. A source node
-///   under `/dev` is checked as well (owner, mode, ACL) when it is that very
-///   device; when it is another device, the source text no longer names the
-///   mount (a relabelled `by-label` link, say) and the mount is
-///   [`NotrustReason::UninspectableTransient`].
-/// - An anonymous device is inspected only for btrfs. Its source must name a
-///   device by the kernel's name or its `mapper/` name ([`names_device`]);
-///   any other source is final [`NotrustReason::Uninspectable`]. Every member
-///   of the filesystem that holds that device is inspected.
+///   under `/dev` is checked as well (owner, mode, ACL) only when it is that
+///   very device. When the source names another device, or its lookup fails
+///   in any way, the source is ignored: the mounted device's own node, found
+///   by its kernel name, is checked in the stack.
+/// - An anonymous device is inspected only for btrfs. Its source is mapped
+///   to a device through sysfs alone ([`source_device`]); a content-derived
+///   link under `disk/` is final [`NotrustReason::Uninspectable`]. Every
+///   member of the filesystem that holds that device is inspected.
 ///
 /// Reads sysfs, and nodes through `insp` only; it may take a while on a deep
 /// stack, so callers run it without holding any lock.
-pub fn mount_forge_reason(
-    sys: &Path,
-    m: &MountRec,
-    insp: &dyn Inspector,
-    disk_gid: Option<u32>,
-) -> Option<NotrustReason> {
+pub fn mount_forge_reason(sys: &Path, m: &MountRec, insp: &dyn Inspector, disk_gid: Option<u32>) -> Verdict {
     if taint::fs_type_notrust(&m.fstype) {
-        return Some(NotrustReason::FsType);
+        return Ok(Some(NotrustReason::FsType));
     }
     if !taint::fs_type_block_backed(&m.fstype) {
-        return None; // tmpfs: no device to forge
+        return Ok(None); // tmpfs: no device to forge
     }
     let rel = dev_source(&m.source);
-    let source = rel.and_then(|r| insp.source(r));
-    let node_writable = |s: &SourceNode| s.node.acl || writable_by_non_root(&s.node.facts, disk_gid);
     let kdev = (m.kdev >> 20, m.kdev & 0x000f_ffff);
     if kdev.0 != 0 {
-        if let Some(s) = &source {
-            if s.rdev != kdev {
-                return Some(NotrustReason::UninspectableTransient);
-            }
-            if node_writable(s) {
-                return Some(NotrustReason::NodeWritable);
-            }
+        if let Some(Lookup::Found(s)) = rel.map(|r| insp.source(r))
+            && s.rdev == kdev
+            && (s.node.acl || writable_by_non_root(&s.node.facts, disk_gid))
+        {
+            return Ok(Some(NotrustReason::NodeWritable));
         }
-        return forge_reason(&inspect(sys, kdev.0, kdev.1, insp), disk_gid);
+        return classify_stack(&inspect(sys, kdev.0, kdev.1, insp), disk_gid);
     }
     if m.fstype != "btrfs" {
-        return Some(NotrustReason::Uninspectable);
+        return Ok(Some(NotrustReason::Uninspectable));
     }
-    let Some(rel) = rel else {
-        return Some(NotrustReason::Uninspectable);
+    let Some(rel) = rel.filter(|r| !r.starts_with("disk/")) else {
+        return Ok(Some(NotrustReason::Uninspectable));
     };
-    let Some(s) = source else {
-        return Some(NotrustReason::UninspectableTransient);
+    let Some(dev) = source_device(sys, rel) else {
+        return Ok(Some(NotrustReason::UninspectableTransient));
     };
-    match names_device(sys, rel, s.rdev) {
-        None => return Some(NotrustReason::UninspectableTransient),
-        Some(false) => return Some(NotrustReason::Uninspectable),
-        Some(true) => {}
-    }
-    if node_writable(&s) {
-        return Some(NotrustReason::NodeWritable);
-    }
-    let Some(members) = btrfs_members(sys, s.rdev) else {
-        return Some(NotrustReason::UninspectableTransient);
+    let Some(members) = btrfs_members(sys, dev) else {
+        return Ok(Some(NotrustReason::UninspectableTransient));
     };
-    forge_reason(&inspect_all(sys, &members, insp), disk_gid)
+    classify_stack(&inspect_all(sys, &members, insp), disk_gid)
 }
 
 #[cfg(all(test, unix))]
@@ -518,7 +577,10 @@ mod tests {
     struct Fake {
         nodes: HashMap<String, NodeFacts>,
         missing_nodes: HashSet<String>,
+        /// Node lookups that fail with something other than "not there" (EAGAIN).
+        retry_nodes: HashSet<String>,
         sources: HashMap<String, SourceNode>,
+        retry_sources: HashSet<String>,
     }
 
     impl Fake {
@@ -552,18 +614,24 @@ mod tests {
     }
 
     impl Inspector for Fake {
-        fn node(&self, devname: &str) -> Option<NodeFacts> {
-            if self.missing_nodes.contains(devname) {
-                return None;
+        fn node(&self, devname: &str) -> Lookup<NodeFacts> {
+            if self.retry_nodes.contains(devname) {
+                return Lookup::Retry;
             }
-            Some(self.nodes.get(devname).copied().unwrap_or(NodeFacts {
+            if self.missing_nodes.contains(devname) {
+                return Lookup::Missing;
+            }
+            Lookup::Found(self.nodes.get(devname).copied().unwrap_or(NodeFacts {
                 facts: ROOT_DISK,
                 acl: false,
             }))
         }
 
-        fn source(&self, rel: &str) -> Option<SourceNode> {
-            self.sources.get(rel).copied()
+        fn source(&self, rel: &str) -> Lookup<SourceNode> {
+            if self.retry_sources.contains(rel) {
+                return Lookup::Retry;
+            }
+            self.sources.get(rel).copied().map_or(Lookup::Missing, Lookup::Found)
         }
     }
 
@@ -596,6 +664,10 @@ mod tests {
             .unwrap();
             std::fs::write(d.join("dev"), format!("{major}:{minor}\n")).unwrap();
             symlink(&d, self.root().join(format!("dev/block/{major}:{minor}"))).unwrap();
+            for dir in ["class/block", "block"] {
+                std::fs::create_dir_all(self.root().join(dir)).unwrap();
+                symlink(&d, self.root().join(dir).join(&name)).unwrap();
+            }
             d
         }
 
@@ -631,6 +703,10 @@ mod tests {
         }
 
         fn mount_reason(&self, m: &MountRec, fake: &Fake) -> Option<NotrustReason> {
+            self.mount_verdict(m, fake).unwrap()
+        }
+
+        fn mount_verdict(&self, m: &MountRec, fake: &Fake) -> Verdict {
             mount_forge_reason(self.root(), m, fake, DISK_GID)
         }
 
@@ -945,8 +1021,53 @@ mod tests {
             devices: Vec::new(),
             complete: false,
             overflow: true,
+            retry: false,
         };
         assert_eq!(forge_reason(&deep, DISK_GID), Some(NotrustReason::Uninspectable));
+    }
+
+    #[test]
+    fn lookup_without_an_answer_gives_no_verdict() {
+        // B0-L2F audit MF-1: an EAGAIN says nothing about the device. It never
+        // becomes a transient (counted) failure, and never hides a final reason.
+        let sys = Sys::new();
+        let disk = sys.dev(
+            "pci0000:00/0000:00:17.0/ata6/host5/target5:0:0/5:0:0:0/block/sdj",
+            8,
+            144,
+        );
+        Sys::attr(&disk, "removable", "0");
+        let dm = sys.dev("virtual/block/dm-13", 253, 13);
+        Sys::slave(&dm, &disk);
+        let on_dm = mount(taint::kernel_dev(253, 13), "ext4", "/dev/mapper/vg-root");
+        let mut fake = Fake::default();
+        assert_eq!(sys.mount_verdict(&on_dm, &fake), Ok(None), "control: clean");
+        fake.retry_nodes.insert("sdj".into());
+        assert_eq!(
+            sys.mount_verdict(&on_dm, &fake),
+            Err(NoVerdict),
+            "a lower node without an answer"
+        );
+        assert!(inspect(sys.root(), 253, 13, &fake).retry);
+        assert_eq!(
+            sys.reason(253, 13, &fake),
+            Some(NotrustReason::UninspectableTransient),
+            "forge_reason alone stays fail-closed"
+        );
+        // A final reason found on the devices read still wins.
+        let usb = sys.dev("pci0000:00/0000:00:14.0/usb5/5-1/5-1:1.0/host10/block/sdk", 8, 160);
+        let lv = sys.dev("virtual/block/dm-14", 253, 14);
+        Sys::slave(&lv, &usb);
+        Sys::slave(&lv, &disk);
+        let on_lv = mount(taint::kernel_dev(253, 14), "ext4", "/dev/dm-14");
+        assert_eq!(sys.mount_verdict(&on_lv, &fake), Ok(Some(NotrustReason::Removable)));
+        // "Not there" is still transient.
+        fake.retry_nodes.clear();
+        fake.missing_nodes.insert("sdj".into());
+        assert_eq!(
+            sys.mount_verdict(&on_dm, &fake),
+            Ok(Some(NotrustReason::UninspectableTransient))
+        );
     }
 
     #[test]
@@ -969,8 +1090,8 @@ mod tests {
         fake.source_to("disk/by-label/L", (8, 1));
         assert_eq!(
             sys.mount_reason(&on_loop, &fake),
-            Some(NotrustReason::UninspectableTransient),
-            "relabelled: the link names a fixed partition, the mount is the loop"
+            LOOP,
+            "relabelled: the link names a fixed partition; the mounted loop decides (F-F2)"
         );
         fake.source_to("disk/by-label/L", (7, 0));
         assert_eq!(sys.mount_reason(&on_loop, &fake), LOOP, "the link names the loop again");
@@ -1009,8 +1130,13 @@ mod tests {
         );
         assert_eq!(
             sys.mount_reason(&on_disk, &fake),
-            Some(NotrustReason::UninspectableTransient)
+            None,
+            "a source naming another device is ignored"
         );
+        // A source lookup that fails (EAGAIN through a `..` link) is ignored too:
+        // the mounted device's own node is found by its kernel name.
+        fake.retry_sources.insert("sda1".into());
+        assert_eq!(sys.mount_verdict(&on_disk, &fake), Ok(None));
         // Types.
         let fake = Fake::default();
         assert_eq!(
@@ -1055,18 +1181,10 @@ mod tests {
         sys.btrfs("bbbb-multi", &[&multi_first, &loop2]);
         sys.btrfs("cccc-image", &[&loop3]);
         sys.btrfs("dddd-crypt", &[&dm0]);
+        // btrfs sources are mapped through sysfs alone: no source lookup under /dev.
         let mut fake = Fake::default();
-        for (rel, rdev) in [
-            ("sda2", (8, 2)),
-            ("sdc1", (8, 33)),
-            ("loop3", (7, 3)),
-            ("dm-0", (253, 0)),
-            ("mapper/luks-1", (253, 0)),
-            ("mapper/other", (253, 0)),
-            ("disk/by-label/L", (8, 2)),
-        ] {
-            fake.source_to(rel, rdev);
-        }
+        fake.retry_sources
+            .extend(["sda2", "mapper/luks-1", "dm-0"].map(String::from));
         let btrfs = |minor: u32, source: &str| mount(taint::kernel_dev(0, minor), "btrfs", source);
         assert_eq!(
             sys.mount_reason(&btrfs(45, "/dev/sda2"), &fake),
@@ -1087,8 +1205,8 @@ mod tests {
         assert_eq!(sys.mount_reason(&btrfs(48, "/dev/dm-0"), &fake), None);
         assert_eq!(
             sys.mount_reason(&btrfs(48, "/dev/mapper/other"), &fake),
-            Some(NotrustReason::Uninspectable),
-            "a mapper link whose name is not the device's dm name"
+            Some(NotrustReason::UninspectableTransient),
+            "no device holds that dm name"
         );
         // Relabel: the image's filesystem was mounted through a by-label link
         // that now names the fixed root disk, a member of another btrfs.
@@ -1102,15 +1220,18 @@ mod tests {
             Some(NotrustReason::Uninspectable),
             "no source under /dev"
         );
-        fake.sources.remove("sda2");
         assert_eq!(
-            sys.mount_reason(&btrfs(45, "/dev/sda2"), &fake),
+            sys.mount_reason(&btrfs(45, "/dev/sdz9"), &fake),
             Some(NotrustReason::UninspectableTransient),
-            "the source node cannot be found now"
+            "no device of that name in sysfs now"
+        );
+        assert_eq!(
+            sys.mount_reason(&btrfs(45, "/dev/../sda2"), &fake),
+            Some(NotrustReason::UninspectableTransient),
+            "a source with a `..` component names nothing"
         );
         // A device no mounted btrfs lists, and a member list with a dangling link.
         fixed("sde", 64);
-        fake.source_to("sde", (8, 64));
         assert_eq!(
             sys.mount_reason(&btrfs(50, "/dev/sde"), &fake),
             Some(NotrustReason::UninspectableTransient)
@@ -1122,11 +1243,13 @@ mod tests {
             sys.root().join("fs/btrfs/eeee-partial/devices/gone"),
         )
         .unwrap();
-        fake.source_to("sdf", (8, 80));
         assert_eq!(
             sys.mount_reason(&btrfs(51, "/dev/sdf"), &fake),
             Some(NotrustReason::UninspectableTransient)
         );
+        // A member node lookup without an answer gives no verdict, never a transient one.
+        fake.retry_nodes.insert("sda2".into());
+        assert_eq!(sys.mount_verdict(&btrfs(45, "/dev/sda2"), &fake), Err(NoVerdict));
         let mut members = btrfs_members(sys.root(), (7, 2)).unwrap();
         members.sort_unstable();
         assert_eq!(members, [(7, 2), (8, 33)], "found through any member");

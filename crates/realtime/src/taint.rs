@@ -1592,6 +1592,33 @@ pub struct FileFacts {
     pub mode: u32,
 }
 
+/// What a refresh does with each numbered entry ([`reclassify`]), for the
+/// devices in `verdicts` only.
+///
+/// A device without a verdict (its mount records changed between two reads,
+/// it is settled, or a lookup gave no answer: audit MF-1 of the B0-L2F audit)
+/// is left out: its entry keeps its flags and state, and no transient
+/// failure is counted for it.
+pub fn reclass_plan<S1, S2, S3>(
+    entries: &std::collections::HashMap<u32, FsEntry, S1>,
+    recorded: &std::collections::HashMap<u32, NotrustState, S2>,
+    verdicts: &std::collections::HashMap<u32, Option<NotrustReason>, S3>,
+) -> Vec<(u32, Reclass)>
+where
+    S1: std::hash::BuildHasher,
+    S2: std::hash::BuildHasher,
+    S3: std::hash::BuildHasher,
+{
+    verdicts
+        .iter()
+        .filter_map(|(kdev, verdict)| {
+            let e = entries.get(kdev)?;
+            let r = reclassify(e.flags & FS_NOTRUST != 0, recorded.get(kdev).copied(), *verdict);
+            (r != Reclass::Keep).then_some((*kdev, r))
+        })
+        .collect()
+}
+
 /// One line of `/proc/self/mountinfo`, reduced to what the filesystem table needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountRec {
@@ -2624,6 +2651,52 @@ mod tests {
                 "{r:?}"
             );
         }
+    }
+
+    #[test]
+    fn device_without_a_verdict_keeps_its_entry_and_count() {
+        // Audit MF-1: a lookup that gave no answer (an openat2 EAGAIN a user
+        // forced) leaves the device out of the verdicts. A clean entry stays
+        // unflagged, and a transient entry's failure count does not move.
+        let entry = |fs: u32, flags: u32| FsEntry { fs, flags, magic: 0 };
+        let entries: std::collections::HashMap<u32, FsEntry> = [
+            (1, entry(1, FS_HAS_GEN)),
+            (2, entry(2, FS_HAS_GEN | FS_NOTRUST)),
+            (3, entry(3, FS_HAS_GEN)),
+        ]
+        .into_iter()
+        .collect();
+        let transient = NotrustState {
+            reason: NotrustReason::UninspectableTransient,
+            failures: 3,
+        };
+        let recorded: std::collections::HashMap<u32, NotrustState> = std::iter::once((2, transient)).collect();
+        // Device 3 classifies transient; 1 and 2 have no verdict.
+        let verdicts: std::collections::HashMap<u32, Option<NotrustReason>> =
+            std::iter::once((3, Some(NotrustReason::UninspectableTransient))).collect();
+        let plan = reclass_plan(&entries, &recorded, &verdicts);
+        assert_eq!(
+            plan,
+            [(
+                3,
+                Reclass::Mark(NotrustState::first(NotrustReason::UninspectableTransient))
+            )],
+            "only the device with a verdict changes"
+        );
+        assert_eq!(reclass_plan(&entries, &recorded, &std::collections::HashMap::new()), []);
+        // With a transient verdict, device 2 counts one more failure; without one it would not.
+        let verdicts: std::collections::HashMap<u32, Option<NotrustReason>> =
+            std::iter::once((2, Some(NotrustReason::UninspectableTransient))).collect();
+        assert_eq!(
+            reclass_plan(&entries, &recorded, &verdicts),
+            [(
+                2,
+                Reclass::Mark(NotrustState {
+                    reason: NotrustReason::UninspectableTransient,
+                    failures: 4
+                })
+            )]
+        );
     }
 
     #[test]

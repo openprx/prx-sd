@@ -3443,7 +3443,7 @@ fn loop_mounted_through_relabelled_link_not_trusted() {
     // (mount(2) with /dev/disk/by-label/<L>, no canonicalisation). The user
     // relabels the image so that udev points the link at a fixed disk with the
     // same label. The classifier must inspect the mounted device, not the disk
-    // the link names now.
+    // the link names now; the link is ignored (B0-L2F audit F-F2).
     let Some((losetup, mkfs)) = loop_tools() else { return };
     let Some(fixed) = block_dev_node(Path::new("/")) else {
         assert!(
@@ -3454,6 +3454,11 @@ fn loop_mounted_through_relabelled_link_not_trusted() {
         return;
     };
     let h = H::new();
+    // Control (audit F-T1): the disk the link will name classifies clean, so the
+    // old code, which inspected the link's target, would have trusted the loop.
+    let root = kdev_of(Path::new("/"));
+    let root_entry = h.maps.fs_entry(root).unwrap().expect("root keyed");
+    let root_reason = h.maps.notrust_reason(root);
     let lo = LoopFs::new(&h.path("relabel.img"), 1000, &losetup, &mkfs);
     let link = LabelLink::new(&format!("prxsd-relabel-{}", std::process::id()), &lo.dev);
     let mnt = h.path("loop-relabel");
@@ -3464,26 +3469,29 @@ fn loop_mounted_through_relabelled_link_not_trusted() {
     h.maps.refresh_fs_table().unwrap();
     let entry = h.maps.fs_entry(kdev).unwrap().expect("keyed");
     let reason = h.maps.notrust_reason(kdev);
+    let root_after = h.maps.fs_entry(root).unwrap().expect("root keyed").flags & FS_NOTRUST;
     let f = mnt.join("x");
     fs::copy(&h.sleep, &f).unwrap();
     fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
     h.trust(&f, 0);
     let trusted = h.kernel_trusted(&f);
-    // The link names the image again: the loop state replaces the transient one.
-    link.point_at(&lo.dev);
-    h.maps.refresh_fs_table().unwrap();
-    let reason_after = h.maps.notrust_reason(kdev);
     umount(&mnt);
     drop(link);
     eprintln!("link pointed at {fixed}: {entry:?} {reason:?}");
+    assert_eq!(
+        root_entry.flags & FS_NOTRUST,
+        0,
+        "control: the root disk {fixed} classifies clean"
+    );
+    assert_eq!(root_reason, None, "control: the root disk {fixed} classifies clean");
     assert_ne!(
         entry.flags & FS_NOTRUST,
         0,
         "a relabelled link never makes the loop trusted"
     );
-    assert_eq!(reason, TRANSIENT, "the source no longer names the mounted device");
+    assert_eq!(reason, LOOP_UNVERIFIED, "the mounted loop decides, not the link");
     assert!(!trusted, "the kernel refuses trust on the loop's filesystem");
-    assert_eq!(reason_after, LOOP_UNVERIFIED);
+    assert_eq!(root_after, 0, "the root disk is untouched");
 }
 
 /// A brd RAM disk `/dev/ram0` with a fresh ext4 (fixed, local storage that
@@ -3538,20 +3546,34 @@ impl Drop for RamDisk {
     }
 }
 
+/// Removes the device node `node` (as while udev re-creates it).
+fn remove_node(node: &str) {
+    fs::remove_file(node).unwrap();
+}
+
+/// Creates `/dev/<name>` again as the block device of `/sys/block/<name>/dev`, mode 0600.
+fn make_node(node: &str) {
+    let name = Path::new(node).file_name().unwrap().to_string_lossy().into_owned();
+    let mm = fs::read_to_string(format!("/sys/block/{name}/dev")).unwrap();
+    let (ma, mi) = mm.trim().split_once(':').unwrap();
+    let c = CString::new(node).unwrap();
+    let rdev = libc::makedev(ma.parse().unwrap(), mi.parse().unwrap());
+    // SAFETY: a valid path, a block-device mode and a device number read from sysfs.
+    assert_eq!(unsafe { libc::mknod(c.as_ptr(), libc::S_IFBLK | 0o600, rdev) }, 0);
+}
+
 #[test]
-#[ignore = "root only: BPF, loop devices, a RAM disk and mount; run in the rootful lane"]
-fn transient_mismatch_lifted_then_final_after_retries() {
-    // Spot check F-F: a transient failure is untrusted, inspected again at the
-    // next refresh, and its mark is cleared once the mount classifies clean;
-    // after TRANSIENT_RETRIES failed retries it is final. Here the transient
-    // cause is a source link that names another device for a while.
-    let Some((losetup, mkfs)) = loop_tools() else { return };
+#[ignore = "root only: BPF, a RAM disk and mount; run in the rootful lane"]
+fn transient_missing_node_lifted_then_final_after_retries() {
+    // Spot check F-F: a device node that is not there for a while (udev
+    // re-creating it) is transient: untrusted, inspected again at the next
+    // refresh, and its mark is cleared once the mount classifies clean; after
+    // TRANSIENT_RETRIES failed retries it is final.
+    let Some((_, mkfs)) = loop_tools() else { return };
     let Some(ram) = RamDisk::new(&mkfs) else { return };
     let h = H::new();
-    let lo = LoopFs::new(&h.path("elsewhere.img"), 0, &losetup, &mkfs);
-    let link = LabelLink::new(&format!("prxsd-lift-{}", std::process::id()), &ram.dev);
     let mnt = h.path("ram");
-    mount_fs(link.source(), &mnt, "ext4", None).unwrap();
+    mount_fs(&ram.dev, &mnt, "ext4", None).unwrap();
     let kdev = kdev_of(&mnt);
     let notrust = |h: &H| h.maps.fs_entry(kdev).unwrap().expect("keyed").flags & FS_NOTRUST != 0;
     h.maps.refresh_fs_table().unwrap();
@@ -3561,28 +3583,27 @@ fn transient_mismatch_lifted_then_final_after_retries() {
     fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
     h.trust(&f, 0);
     let control_trusted = h.kernel_trusted(&f);
-    // The link names another device: transient, untrusted.
-    link.point_at(&lo.dev);
+    // The node is gone: transient, untrusted.
+    remove_node(&ram.dev);
     h.maps.refresh_fs_table().unwrap();
     let marked = (notrust(&h), h.maps.notrust_reason(kdev), h.kernel_trusted(&f));
-    // It names the RAM disk again: the mark is lifted, the old trust counts again.
-    link.point_at(&ram.dev);
+    // It is back: the mark is lifted, the old trust counts again.
+    make_node(&ram.dev);
     h.maps.refresh_fs_table().unwrap();
     let lifted = (notrust(&h), h.maps.notrust_reason(kdev), h.kernel_trusted(&f));
-    // Elsewhere for good: transient through every retry, then final.
-    link.point_at(&lo.dev);
+    // Gone for good: transient through every retry, then final.
+    remove_node(&ram.dev);
     let mut seen = Vec::new();
     for _ in 0..=TRANSIENT_RETRIES {
         h.maps.refresh_fs_table().unwrap();
         seen.push(h.maps.notrust_reason(kdev));
     }
-    link.point_at(&ram.dev);
+    make_node(&ram.dev);
     h.maps.refresh_fs_table().unwrap();
     let final_state = (notrust(&h), h.maps.notrust_reason(kdev), h.kernel_trusted(&f));
     umount(&mnt);
-    drop(link);
     drop(ram);
-    assert_eq!(control, (false, None), "control: a fixed RAM disk named through a link");
+    assert_eq!(control, (false, None), "control: a fixed RAM disk");
     assert!(control_trusted, "control: trusted on the RAM disk");
     assert_eq!(marked, (true, TRANSIENT, false), "a transient state never grants trust");
     assert_eq!(lifted, (false, None, true), "lifted once the mount classifies clean");
