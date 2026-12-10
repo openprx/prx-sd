@@ -98,7 +98,10 @@ fn fetch_never_logs_auth_key() {
             tracing::warn!(body = %redactor.body_excerpt(&r.body), url = %redactor.url(&format!("http://{addr}/{KEY}?k={KEY}")), "echo");
             // A forced connection error with the key in the URL.
             let bad = format!("http://{closed}/api/{KEY}/?auth={KEY}");
-            assert_eq!(get_file(&http, &bad, &key, &"b".repeat(64), 1 << 20, &redactor).await, FileOutcome::Retry);
+            assert_eq!(
+                get_file(&http, &bad, &key, &"b".repeat(64), 1 << 20, &redactor).await,
+                FileOutcome::Retry("transport_connect".to_owned())
+            );
             let e = http.get(&bad, None, 1024).await.unwrap_err();
             assert!(!e.to_string().contains(KEY), "transport errors are reduced to without_url()");
         });

@@ -15,7 +15,7 @@ use detection_bench_fetch::env::{Clock, SystemClock, TokioSleeper};
 use detection_bench_fetch::http::ReqwestHttp;
 use detection_bench_fetch::keyfmt::{AuthKey, KeyFormat, read_key_from_stdin};
 use detection_bench_fetch::logging::{SharedWriter, subscriber};
-use detection_bench_fetch::mb::{self, MbConfig, Outcome};
+use detection_bench_fetch::mb::{self, FailStats, MbConfig, Outcome};
 use detection_bench_fetch::os::{self, OsConfig};
 use detection_bench_fetch::redact::Redactor;
 use detection_bench_fetch::store::{FetchState, Meta, ObjectStore, open_log};
@@ -212,14 +212,28 @@ fn cmd_fetch(
     let time = Clocked;
     match (source, key) {
         (Source::Mb, Some(key)) => rt.block_on(async {
-            if state.selection.is_empty() {
-                let cands = mb::collect_metadata(&http, mb_cfg, &key, &redactor).await?;
-                let mut sel = mb::select(cands, mb_cfg, time.now_unix());
-                sel.retain(|s| !known.contains(&s.source_ref));
-                state.selection = sel;
-                meta.save_state(&state)?;
+            let mut fails = FailStats::default();
+            let result = async {
+                if state.selection.is_empty() {
+                    let cands = mb::collect_metadata(&http, mb_cfg, &key, &redactor, &mut fails).await?;
+                    let mut sel = mb::select(cands, mb_cfg, time.now_unix());
+                    sel.retain(|s| !known.contains(&s.source_ref));
+                    state.selection = sel;
+                    meta.save_state(&state)?;
+                }
+                Ok::<Outcome, Fail>(
+                    mb::download(
+                        &http, &key, &store, meta, &mut state, &terms, mb_cfg, &time, &redactor, &mut fails,
+                    )
+                    .await?,
+                )
             }
-            let out = mb::download(&http, &key, &store, meta, &mut state, &terms, mb_cfg, &time, &redactor).await?;
+            .await;
+            // The counts are printed whether the run passed or stopped, so a stop names its cause; a stopped run
+            // reports `outcome=stopped`, which fetch.sh never reads as a pass.
+            for line in fails.lines() {
+                say(&line);
+            }
             let today = Date::from_unix(time.now_unix());
             say(&format!(
                 "selected={} stored={} refused={} requests_today={} outcome={}",
@@ -227,13 +241,13 @@ fn cmd_fetch(
                 state.records.len(),
                 state.errors.len(),
                 state.requests_on(&today),
-                if out == Outcome::Complete {
-                    "complete"
-                } else {
-                    "daily_cap"
+                match &result {
+                    Ok(Outcome::Complete) => "complete",
+                    Ok(Outcome::DailyCap) => "daily_cap",
+                    Err(_) => "stopped",
                 }
             ));
-            Ok::<(), Fail>(())
+            result.map(|_| ())
         }),
         (Source::Os, None) => rt.block_on(async {
             let commit = commit.ok_or_else(|| Fail("error=commit_required".to_owned(), 2))?;

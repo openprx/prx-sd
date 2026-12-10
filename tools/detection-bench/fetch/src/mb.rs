@@ -139,6 +139,100 @@ pub enum MbError {
     Store(String),
 }
 
+/// The phase of a fetch run a failure belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Phase {
+    Metadata,
+    Download,
+}
+
+impl Phase {
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Metadata => "metadata",
+            Self::Download => "download",
+        }
+    }
+}
+
+/// At most this many `fail_class` lines; the rest are summed into one `fail_class=more` line.
+pub const MAX_CLASS_LINES: usize = 32;
+
+/// The failure counts of one run, printed as status lines whether the run passes or stops.
+///
+/// A class is built only from fixed words and numbers: `http_<status>`, `transport_<kind>`,
+/// `refused_<walker reason>`, `metadata_unparsed`, `query_status`. No URL, key, body or sample data is kept;
+/// the first failing endpoint is kept as its host name alone.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FailStats {
+    counts: BTreeMap<(Phase, String), u64>,
+    first: Option<(Phase, String, String)>,
+}
+
+impl FailStats {
+    /// Counts one failure of `class` in `phase` against the endpoint `url`.
+    pub fn note(&mut self, phase: Phase, class: &str, url: &str, redactor: &Redactor) {
+        *self.counts.entry((phase, class.to_owned())).or_insert(0) += 1;
+        if self.first.is_none() {
+            self.first = Some((phase, class.to_owned(), host_of(url, redactor)));
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.counts.values().sum()
+    }
+
+    /// The status lines: `fail_class=<class> phase=<phase> count=<n>` per class, at most
+    /// [`MAX_CLASS_LINES`] of them, then `fail_host=<host> phase=<phase> class=<class>` for the first failure.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .counts
+            .iter()
+            .take(MAX_CLASS_LINES)
+            .map(|((phase, class), n)| format!("fail_class={class} phase={} count={n}", phase.word()))
+            .collect();
+        let rest: u64 = self.counts.values().skip(MAX_CLASS_LINES).sum();
+        if rest > 0 {
+            out.push(format!("fail_class=more phase=all count={rest}"));
+        }
+        if let Some((phase, class, host)) = &self.first {
+            out.push(format!("fail_host={host} phase={} class={class}", phase.word()));
+        }
+        out
+    }
+}
+
+/// The host of an endpoint, lowercase, or `invalid` when it is not a plain host name or address, holds a run
+/// of 20 or more letters and digits, or the redactor finds key material in it.
+fn host_of(url: &str, redactor: &Redactor) -> String {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    let plain = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    // No run of 20 or more letters and digits: a key never rides in a host name, in any case.
+    let no_long_run = host
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .all(|run| run.len() < 20);
+    if plain && no_long_run && redactor.text(&host) == host {
+        host
+    } else {
+        "invalid".to_owned()
+    }
+}
+
+/// The failure class of a request error.
+fn http_error_class(e: &HttpError) -> String {
+    match e {
+        HttpError::Transport(kind, _) => format!("transport_{}", kind.word()),
+        HttpError::TooLarge(_) => "refused_too_large".to_owned(),
+    }
+}
+
 /// How a download run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -223,13 +317,27 @@ async fn query<H: Http>(
     key: &AuthKey,
     form: &[(&str, &str)],
     redactor: &Redactor,
+    fails: &mut FailStats,
 ) -> Result<Vec<Candidate>, MbError> {
-    let resp = http.post_form(&cfg.api, form, Some(key), 64 << 20).await.map_err(|e| {
-        tracing::warn!(url = %redactor.url(&cfg.api), error = %redactor.text(&e.to_string()), "metadata request failed");
-        MbError::Transport
-    })?;
+    let resp = match http.post_form(&cfg.api, form, Some(key), 64 << 20).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(url = %redactor.url(&cfg.api), error = %redactor.text(&e.to_string()), "metadata request failed");
+            fails.note(Phase::Metadata, &http_error_class(&e), &cfg.api, redactor);
+            return Err(MbError::Transport);
+        }
+    };
     tracing::info!(url = %redactor.url(&cfg.api), status = resp.status, "metadata response");
-    parse_metadata(&resp)
+    let parsed = parse_metadata(&resp);
+    if let Err(e) = &parsed {
+        let class = match e {
+            MbError::HttpStatus(s) => format!("http_{s}"),
+            MbError::QueryStatus(_) => "query_status".to_owned(),
+            _ => "metadata_unparsed".to_owned(),
+        };
+        fails.note(Phase::Metadata, &class, &cfg.api, redactor);
+    }
+    parsed
 }
 
 /// Collects candidates: `get_file_type` per plan type, `get_siginfo` for the largest Linux and macOS
@@ -239,6 +347,7 @@ pub async fn collect_metadata<H: Http>(
     cfg: &MbConfig,
     key: &AuthKey,
     redactor: &Redactor,
+    fails: &mut FailStats,
 ) -> Result<Vec<Candidate>, MbError> {
     let mut all = Vec::new();
     for t in PLAN.iter().flat_map(|b| b.types.iter()) {
@@ -250,6 +359,7 @@ pub async fn collect_metadata<H: Http>(
                 key,
                 &[("query", "get_file_type"), ("file_type", t), ("limit", &limit)],
                 redactor,
+                fails,
             )
             .await?,
         );
@@ -275,6 +385,7 @@ pub async fn collect_metadata<H: Http>(
                     key,
                     &[("query", "get_siginfo"), ("signature", &sig), ("limit", "1000")],
                     redactor,
+                    fails,
                 )
                 .await?,
             );
@@ -286,6 +397,7 @@ pub async fn collect_metadata<H: Http>(
                 key,
                 &[("query", "get_recent"), ("selector", "time")],
                 redactor,
+                fails,
             )
             .await?,
         );
@@ -386,8 +498,8 @@ pub enum FileOutcome {
     Archive(Vec<u8>),
     /// A refusal recorded as `fetch_error` with this reason.
     Refused(&'static str),
-    /// A retryable failure (429, 5xx, transport).
-    Retry,
+    /// A retryable failure (429, 5xx, transport), with its failure class.
+    Retry(String),
     /// A non-retryable HTTP status.
     Fatal(u16),
 }
@@ -417,11 +529,11 @@ pub async fn get_file<H: Http>(
         }
         Err(e) => {
             tracing::warn!(%url, error = %redactor.text(&e.to_string()), "get_file failed");
-            FileOutcome::Retry
+            FileOutcome::Retry(http_error_class(&e))
         }
         Ok(r) if r.status == 429 || r.status >= 500 => {
             tracing::warn!(%url, status = r.status, "get_file retryable status");
-            FileOutcome::Retry
+            FileOutcome::Retry(format!("http_{}", r.status))
         }
         Ok(r) if r.status != 200 => {
             tracing::warn!(%url, status = r.status, body = %redactor.body_excerpt(&r.body), "get_file refused");
@@ -457,6 +569,7 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
     cfg: &MbConfig,
     time: &T,
     redactor: &Redactor,
+    fails: &mut FailStats,
 ) -> Result<Outcome, MbError> {
     let source = Label::new(state.source.as_str()).map_err(|_| MbError::Store("source".to_owned()))?;
     let save = |st: &FetchState| meta.save_state(st).map_err(|e| MbError::Store(e.to_string()));
@@ -484,7 +597,8 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
         first = false;
         state.count_request(&Date::from_unix(time.now_unix()));
         match get_file(http, &cfg.api, key, &sel.source_ref, cfg.body_cap, redactor).await {
-            FileOutcome::Retry => {
+            FileOutcome::Retry(class) => {
+                fails.note(Phase::Download, &class, &cfg.api, redactor);
                 failures += 1;
                 if failures >= cfg.max_failures {
                     save(state)?;
@@ -496,10 +610,12 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
                 continue;
             }
             FileOutcome::Fatal(status) => {
+                fails.note(Phase::Download, &format!("http_{status}"), &cfg.api, redactor);
                 save(state)?;
                 return Err(MbError::HttpStatus(status));
             }
             FileOutcome::Refused(reason) => {
+                fails.note(Phase::Download, &format!("refused_{reason}"), &cfg.api, redactor);
                 state.errors.push(FetchErrorRecord {
                     source_ref: sel.source_ref.clone(),
                     reason: reason.to_owned(),
@@ -562,9 +678,9 @@ pub(crate) mod tests {
         fn next(&self, desc: String) -> Result<HttpResponse, HttpError> {
             self.requests.lock().push(desc);
             self.responses.lock().pop_front().unwrap_or_else(|| {
-                self.default
-                    .clone()
-                    .ok_or_else(|| HttpError::Transport("no scripted response".to_owned()))
+                self.default.clone().ok_or_else(|| {
+                    HttpError::Transport(crate::http::TransportKind::Connect, "no scripted response".to_owned())
+                })
             })
         }
     }
@@ -660,6 +776,7 @@ pub(crate) mod tests {
             &cfg,
             &time,
             &Redactor::default(),
+            &mut FailStats::default(),
         ));
         assert_eq!(out, Ok(Outcome::DailyCap));
         assert_eq!(http.requests.lock().len(), 3);
@@ -681,6 +798,7 @@ pub(crate) mod tests {
             &cfg,
             &time,
             &Redactor::default(),
+            &mut FailStats::default(),
         ));
         assert_eq!(again, Ok(Outcome::DailyCap));
         assert_eq!(http.requests.lock().len(), 3);
@@ -695,6 +813,7 @@ pub(crate) mod tests {
             &cfg,
             &time,
             &Redactor::default(),
+            &mut FailStats::default(),
         ));
         assert_eq!(next, Ok(Outcome::Complete));
         assert_eq!(http.requests.lock().len(), 5);
@@ -730,6 +849,7 @@ pub(crate) mod tests {
             &MbConfig::default(),
             &time,
             &Redactor::default(),
+            &mut FailStats::default(),
         ));
         assert_eq!(out, Ok(Outcome::Complete));
         assert_eq!(st.records.len(), 0);
@@ -756,6 +876,7 @@ pub(crate) mod tests {
             &MbConfig::default(),
             &time,
             &Redactor::default(),
+            &mut FailStats::default(),
         ))
         .unwrap();
         assert_eq!(st.errors.first().map(|e| e.reason.as_str()), Some("unencrypted_member"));
@@ -784,6 +905,7 @@ pub(crate) mod tests {
             ..FetchState::default()
         };
         st.selection = selection(1);
+        let mut stats = FailStats::default();
         let out = rt().block_on(download(
             &http,
             &key,
@@ -794,10 +916,19 @@ pub(crate) mod tests {
             &MbConfig::default(),
             &time,
             &Redactor::default(),
+            &mut stats,
         ));
         assert_eq!(out, Err(MbError::TooManyFailures));
         let s: Vec<u64> = time.sleeps.lock().iter().map(Duration::as_secs).collect();
         assert_eq!(s, vec![60, 2, 120, 2, 240, 2, 480, 2]);
+        // The stop names its class and host.
+        assert_eq!(
+            stats.lines(),
+            vec![
+                "fail_class=http_429 phase=download count=5".to_owned(),
+                "fail_host=mb-api.abuse.ch phase=download class=http_429".to_owned(),
+            ]
+        );
         // A 403 stops at once.
         let http = MockHttp {
             default: Some(HttpResponse {
@@ -823,9 +954,170 @@ pub(crate) mod tests {
             &MbConfig::default(),
             &time,
             &Redactor::default(),
+            &mut FailStats::default(),
         ));
         assert_eq!(out, Err(MbError::HttpStatus(403)));
         assert_eq!(http.requests.lock().len(), 1);
+    }
+
+    /// The shape `lib/capture.pl` keeps: printable ASCII, `key=value` tokens of its value alphabet, and no run
+    /// of 20 or more letters and digits.
+    fn capture_safe(line: &str) -> bool {
+        let tokens_ok = line.split(' ').all(|t| {
+            t.split_once('=').is_some_and(|(k, v)| {
+                !k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.:/,+@%-".contains(&b))
+            })
+        });
+        let mut run = 0usize;
+        let no_long_run = line.bytes().all(|b| {
+            run = if b.is_ascii_alphanumeric() { run + 1 } else { 0 };
+            run < 20
+        });
+        tokens_ok && no_long_run
+    }
+
+    #[test]
+    fn failure_lines_count_every_class_and_stay_capture_safe() {
+        let key = key_from(TEST_KEY);
+        let redactor = Redactor::new(Some(key.bytes()));
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new(dir.path().join("corpus"));
+        let meta = Meta::new(dir.path().join("meta"));
+        let json = HttpResponse {
+            status: 200,
+            content_type: Some("application/json".into()),
+            body: br#"{"query_status":"file_not_found"}"#.to_vec(),
+        };
+        let unencrypted = ok(archive(&[Entry::Plain("x")]));
+        let http = MockHttp {
+            responses: Arc::new(Mutex::new(VecDeque::from(vec![
+                Ok(json),
+                Err(HttpError::Transport(crate::http::TransportKind::Timeout, "t".into())),
+                Ok(HttpResponse {
+                    status: 524,
+                    content_type: None,
+                    body: b"origin timeout".to_vec(),
+                }),
+                Ok(unencrypted),
+                Err(HttpError::TooLarge(1)),
+            ]))),
+            default: Some(ok(archive(&[Entry::Aes("x")]))),
+            ..MockHttp::default()
+        };
+        let time = FakeTime::at(NOON_2026_12_08);
+        let mut st = FetchState {
+            source: "mb".into(),
+            snapshot: "u".into(),
+            ..FetchState::default()
+        };
+        st.selection = selection(5);
+        // The key in the endpoint path: only the host is ever kept.
+        let cfg = MbConfig {
+            api: format!("https://mb-api.abuse.ch/{TEST_KEY}/api/v1/"),
+            ..MbConfig::default()
+        };
+        let mut stats = FailStats::default();
+        let out = rt().block_on(download(
+            &http,
+            &key,
+            &store,
+            &meta,
+            &mut st,
+            &terms(),
+            &cfg,
+            &time,
+            &redactor,
+            &mut stats,
+        ));
+        assert_eq!(out, Ok(Outcome::Complete));
+        let lines = stats.lines();
+        assert_eq!(
+            lines,
+            vec![
+                "fail_class=http_524 phase=download count=1".to_owned(),
+                "fail_class=refused_json_body phase=download count=1".to_owned(),
+                "fail_class=refused_too_large phase=download count=1".to_owned(),
+                "fail_class=refused_unencrypted_member phase=download count=1".to_owned(),
+                "fail_class=transport_timeout phase=download count=1".to_owned(),
+                "fail_host=mb-api.abuse.ch phase=download class=refused_json_body".to_owned(),
+            ]
+        );
+        assert_eq!(stats.total(), 5);
+        for l in &lines {
+            assert!(capture_safe(l), "{l}");
+            assert!(!l.contains(TEST_KEY) && !l.contains("abuse.ch/"), "{l}");
+        }
+        // A host that is not a plain name, or that carries the key, is printed as `invalid`.
+        assert_eq!(host_of("not a url", &redactor), "invalid");
+        assert_eq!(
+            host_of(
+                &format!("https://{}.example/", TEST_KEY.to_ascii_lowercase()),
+                &redactor
+            ),
+            "invalid"
+        );
+        assert_eq!(
+            host_of("https://MB-API.abuse.ch:443/x?k=v", &redactor),
+            "mb-api.abuse.ch"
+        );
+        // The number of class lines is bounded.
+        let mut many = FailStats::default();
+        for s in 500..600u16 {
+            many.note(Phase::Download, &format!("http_{s}"), "https://h.example/", &redactor);
+        }
+        let lines = many.lines();
+        assert_eq!(lines.len(), MAX_CLASS_LINES + 2);
+        assert_eq!(
+            lines.get(MAX_CLASS_LINES).map(String::as_str),
+            Some("fail_class=more phase=all count=68")
+        );
+    }
+
+    #[test]
+    fn metadata_failures_are_counted() {
+        let key = key_from(TEST_KEY);
+        let http = MockHttp {
+            default: Some(HttpResponse {
+                status: 503,
+                content_type: None,
+                body: vec![],
+            }),
+            ..MockHttp::default()
+        };
+        let mut stats = FailStats::default();
+        let out = rt().block_on(collect_metadata(
+            &http,
+            &MbConfig::default(),
+            &key,
+            &Redactor::default(),
+            &mut stats,
+        ));
+        assert_eq!(out, Err(MbError::HttpStatus(503)));
+        assert_eq!(
+            stats.lines(),
+            vec![
+                "fail_class=http_503 phase=metadata count=1".to_owned(),
+                "fail_host=mb-api.abuse.ch phase=metadata class=http_503".to_owned(),
+            ]
+        );
+        let http = MockHttp::default();
+        let mut stats = FailStats::default();
+        let out = rt().block_on(collect_metadata(
+            &http,
+            &MbConfig::default(),
+            &key,
+            &Redactor::default(),
+            &mut stats,
+        ));
+        assert_eq!(out, Err(MbError::Transport));
+        assert_eq!(
+            stats.lines().first().map(String::as_str),
+            Some("fail_class=transport_connect phase=metadata count=1")
+        );
     }
 
     #[test]

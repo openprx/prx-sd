@@ -171,7 +171,7 @@ async fn fetch_partial<H: Http>(
                 for (off, len) in ranges {
                     let resp = http.get(&pin.url, Some((off, len)), len).await.map_err(|e| match e {
                         HttpError::TooLarge(_) => "range_too_large",
-                        HttpError::Transport(_) => "transport",
+                        HttpError::Transport(..) => "transport",
                     })?;
                     if resp.status != 206 || resp.body.len() as u64 != len {
                         return Err("range_refused");
@@ -300,7 +300,7 @@ async fn fetch_whole<H: Http>(
         tracing::warn!(url = %redactor.url(&pin.url), error = %redactor.text(&e.to_string()), "clean fetch failed");
         match e {
             HttpError::TooLarge(_) => "pin_mismatch",
-            HttpError::Transport(_) => "transport",
+            HttpError::Transport(..) => "transport",
         }
     })?;
     if resp.status != 200 {
@@ -382,7 +382,7 @@ mod tests {
             let f = self
                 .files
                 .get(url)
-                .ok_or_else(|| HttpError::Transport("404".to_owned()))?;
+                .ok_or_else(|| HttpError::Transport(crate::http::TransportKind::Other, "404".to_owned()))?;
             Ok(match range {
                 None => HttpResponse {
                     status: 200,
@@ -406,7 +406,10 @@ mod tests {
             _: Option<&AuthKey>,
             _: u64,
         ) -> impl std::future::Future<Output = Result<HttpResponse, HttpError>> {
-            std::future::ready(Err(HttpError::Transport("unused".to_owned())))
+            std::future::ready(Err(HttpError::Transport(
+                crate::http::TransportKind::Other,
+                "unused".to_owned(),
+            )))
         }
         fn get(
             &self,
