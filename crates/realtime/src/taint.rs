@@ -1445,8 +1445,17 @@ pub enum NotrustReason {
     /// A device node in the stack carries an ACL or is writable by a non-root
     /// user.
     NodeWritable,
-    /// Part of the stack could not be inspected.
+    /// Part of the stack cannot be inspected, for good: a stack deeper than
+    /// the walk follows, an anonymous device that is not btrfs, a btrfs source
+    /// that does not name its device by the kernel's own name, or a transient
+    /// failure that did not clear within [`TRANSIENT_RETRIES`] refreshes.
     Uninspectable,
+    /// A lookup failed this time (a sysfs entry or device node missing, as
+    /// while udev sets a device up, or a mount source that no longer names
+    /// the mounted device): untrusted now and inspected again at the next
+    /// refresh, at most [`TRANSIENT_RETRIES`] times, after which it is
+    /// [`Self::Uninspectable`] (audit F-F of the B0-L2 M9 spot check).
+    UninspectableTransient,
 }
 
 impl NotrustReason {
@@ -1455,6 +1464,18 @@ impl NotrustReason {
     /// set for it is never cleared for the superblock.
     pub const fn lifted_by_verification(self) -> bool {
         matches!(self, Self::LoopBackedUnverified)
+    }
+
+    /// Whether this is the transient state that the next refresh inspects
+    /// again ([`Self::UninspectableTransient`]).
+    pub const fn transient(self) -> bool {
+        matches!(self, Self::UninspectableTransient)
+    }
+
+    /// Whether the reason is final: the entry is not classified again for the
+    /// superblock's lifetime.
+    pub const fn settled(self) -> bool {
+        !self.lifted_by_verification() && !self.transient()
     }
 
     /// The stable reason code.
@@ -1466,7 +1487,97 @@ impl NotrustReason {
             Self::NetworkBlock => "network_block_device",
             Self::NodeWritable => "device_node_writable",
             Self::Uninspectable => "stack_uninspectable",
+            Self::UninspectableTransient => "stack_uninspectable_transient",
         }
+    }
+}
+
+/// Refreshes that inspect a transient-uninspectable entry again after the first failure.
+///
+/// That is about 10 s at the service's 1 s refresh. When the last of them
+/// fails too, the entry is final [`NotrustReason::Uninspectable`].
+pub const TRANSIENT_RETRIES: u32 = 10;
+
+/// What the service recorded for an entry that carries `FS_NOTRUST`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotrustState {
+    /// Why the entry holds no trust.
+    pub reason: NotrustReason,
+    /// Consecutive transient verdicts, the first included (0 for any other reason).
+    pub failures: u32,
+}
+
+impl NotrustState {
+    /// A state for `reason` found for the first time.
+    pub const fn first(reason: NotrustReason) -> Self {
+        Self {
+            reason,
+            failures: if reason.transient() { 1 } else { 0 },
+        }
+    }
+}
+
+/// What a refresh does with an entry after classifying its mount again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reclass {
+    /// Nothing changes.
+    Keep,
+    /// The entry holds `FS_NOTRUST` (set now when it is not yet) with this state.
+    Mark(NotrustState),
+    /// `FS_NOTRUST` is cleared and the state forgotten: the service set it for
+    /// a transient state only, and the mount now classifies clean.
+    Lift,
+}
+
+/// The next state of an entry (audit F-F): `flagged` when it carries
+/// `FS_NOTRUST`, `recorded` what this service recorded for it, `verdict` the
+/// classification just made (`None`: nothing found that may be forged).
+///
+/// - A final reason is never classified again or replaced.
+/// - A final verdict replaces the loop state and the transient state.
+/// - The loop state replaces the transient state and is replaced only by a
+///   final reason; neither a clean nor a transient verdict changes it.
+/// - A transient verdict counts a failure; after [`TRANSIENT_RETRIES`]
+///   retries it becomes final [`NotrustReason::Uninspectable`]. On an entry
+///   that an earlier service generation marked (flagged, nothing recorded) it
+///   is final at once, because only a mark this service made for a transient
+///   state may be lifted.
+/// - A clean verdict lifts only the transient state. It never clears the mark
+///   of an entry that holds any other state or none.
+pub const fn reclassify(flagged: bool, recorded: Option<NotrustState>, verdict: Option<NotrustReason>) -> Reclass {
+    let rec_reason = match recorded {
+        Some(s) => Some(s.reason),
+        None => None,
+    };
+    if let Some(r) = rec_reason
+        && r.settled()
+    {
+        return Reclass::Keep;
+    }
+    let rec_transient = matches!(rec_reason, Some(NotrustReason::UninspectableTransient));
+    let rec_loop = matches!(rec_reason, Some(NotrustReason::LoopBackedUnverified));
+    match verdict {
+        None if rec_transient => Reclass::Lift,
+        None => Reclass::Keep,
+        Some(NotrustReason::UninspectableTransient) => {
+            if rec_loop {
+                return Reclass::Keep;
+            }
+            let failures = match recorded {
+                Some(s) if rec_transient => s.failures.saturating_add(1),
+                _ if flagged => u32::MAX, // marked by an earlier generation: never lifted
+                _ => 1,
+            };
+            if failures > TRANSIENT_RETRIES {
+                Reclass::Mark(NotrustState::first(NotrustReason::Uninspectable))
+            } else {
+                Reclass::Mark(NotrustState {
+                    reason: NotrustReason::UninspectableTransient,
+                    failures,
+                })
+            }
+        }
+        Some(r) => Reclass::Mark(NotrustState::first(r)),
     }
 }
 
@@ -1484,6 +1595,8 @@ pub struct FileFacts {
 /// One line of `/proc/self/mountinfo`, reduced to what the filesystem table needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountRec {
+    /// The mount id (the first field).
+    pub mount_id: u32,
     /// `sb->s_dev` (kernel encoding).
     pub kdev: u32,
     /// Filesystem type.
@@ -1497,7 +1610,7 @@ pub struct MountRec {
 /// Parses one `/proc/self/mountinfo` line.
 pub fn parse_mountinfo_line(line: &str) -> Option<MountRec> {
     let mut fields = line.split_whitespace();
-    let _id = fields.next()?;
+    let mount_id = fields.next()?.parse().ok()?;
     let _parent = fields.next()?;
     let devs = fields.next()?;
     let _root = fields.next()?;
@@ -1513,11 +1626,41 @@ pub fn parse_mountinfo_line(line: &str) -> Option<MountRec> {
     let (maj, min) = devs.split_once(':')?;
     let kdev = kernel_dev(maj.parse().ok()?, min.parse().ok()?);
     Some(MountRec {
+        mount_id,
         kdev,
         fstype,
         mount_point,
         source,
     })
+}
+
+/// The devices whose records are the same in two reads of the mount table.
+///
+/// Same means the same mount ids, types and sources (audit F-D of the B0-L2
+/// M9 spot check). A device missing from either read is not in the set.
+///
+/// A verdict computed from the first read is applied only to these: a
+/// superblock torn down in between, whose anonymous device number a new mount
+/// took (a user's FUSE mount on the number of a trusted tmpfs), shows a new
+/// mount id, type or source.
+pub fn stable_kdevs(before: &[MountRec], after: &[MountRec]) -> std::collections::HashSet<u32> {
+    fn group(mounts: &[MountRec]) -> std::collections::HashMap<u32, Vec<(u32, &str, &str)>> {
+        let mut by: std::collections::HashMap<u32, Vec<(u32, &str, &str)>> = std::collections::HashMap::new();
+        for m in mounts {
+            by.entry(m.kdev)
+                .or_default()
+                .push((m.mount_id, m.fstype.as_str(), m.source.as_str()));
+        }
+        for v in by.values_mut() {
+            v.sort_unstable();
+        }
+        by
+    }
+    let (a, b) = (group(before), group(after));
+    a.iter()
+        .filter(|(k, v)| b.get(*k).is_some_and(|w| w == *v))
+        .map(|(k, _)| *k)
+        .collect()
 }
 
 /// Which names below `/dev` the filesystem classifier may look up, decided
@@ -1531,6 +1674,9 @@ pub fn parse_mountinfo_line(line: &str) -> Option<MountRec> {
 pub struct DevMounts {
     /// The topmost mount on `/dev` is a `devtmpfs`.
     pub devtmpfs: bool,
+    /// The device of that `devtmpfs` (kernel encoding); the `/dev` descriptor
+    /// must be on it (audit F-C).
+    pub kdev: Option<u32>,
     /// Mount points below `/dev`, as printed in mountinfo.
     pub sub: Vec<String>,
 }
@@ -1539,18 +1685,29 @@ impl DevMounts {
     /// Reads the `/dev` mounts out of the parsed mount table (in mountinfo
     /// order, so the last mount on `/dev` is the topmost).
     pub fn from_mounts(mounts: &[MountRec]) -> Self {
+        let top = mounts
+            .iter()
+            .rev()
+            .find(|m| m.mount_point == "/dev")
+            .filter(|m| m.fstype == "devtmpfs");
         Self {
-            devtmpfs: mounts
-                .iter()
-                .rev()
-                .find(|m| m.mount_point == "/dev")
-                .is_some_and(|m| m.fstype == "devtmpfs"),
+            devtmpfs: top.is_some(),
+            kdev: top.map(|m| m.kdev),
             sub: mounts
                 .iter()
                 .filter(|m| m.mount_point.starts_with("/dev/"))
                 .map(|m| m.mount_point.clone())
                 .collect(),
         }
+    }
+
+    /// Whether a descriptor whose `st_dev` is `st_dev` lies on the topmost
+    /// `devtmpfs` the mount table names (audit F-C): the table is read first
+    /// and `/dev` opened by path afterwards, so a mount placed on `/dev` in
+    /// between would otherwise be searched.
+    pub fn same_dev(&self, st_dev: u64) -> bool {
+        let (major, minor) = dev_major_minor(st_dev);
+        self.devtmpfs && self.kdev == Some(kernel_dev(major, minor))
     }
 
     /// Whether `rel` (a name relative to `/dev`) may be looked up: plain
@@ -1578,6 +1735,13 @@ pub const fn dev_major_minor(dev: u64) -> (u32, u32) {
     let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
     #[allow(clippy::cast_possible_truncation)] // both fit in 32 bits by construction
     (major as u32, minor as u32)
+}
+
+/// The userspace `dev_t` (`st_dev`, glibc encoding) of `(major, minor)`;
+/// the inverse of [`dev_major_minor`].
+pub const fn user_dev(major: u32, minor: u32) -> u64 {
+    let (major, minor) = (major as u64, minor as u64);
+    ((major & 0xffff_f000) << 32) | ((major & 0xfff) << 8) | ((minor & 0xffff_ff00) << 12) | (minor & 0xff)
 }
 
 /// Numbers the superblocks of `mounts` that `known` (the kernel-encoded
@@ -2114,6 +2278,7 @@ mod tests {
         assert_eq!(
             m,
             Some(MountRec {
+                mount_id: 36,
                 kdev: kernel_dev(98, 0),
                 fstype: "ext3".into(),
                 mount_point: "/mnt2".into(),
@@ -2131,6 +2296,7 @@ mod tests {
     #[test]
     fn fs_numbers_never_reused_assignment() {
         let mount = |kdev, fstype: &str| MountRec {
+            mount_id: 40,
             kdev,
             fstype: fstype.into(),
             mount_point: "/m".into(),
@@ -2262,6 +2428,7 @@ mod tests {
     #[test]
     fn dev_lookups_stay_in_devtmpfs() {
         let rec = |mp: &str, fstype: &str| MountRec {
+            mount_id: 40,
             kdev: 1,
             fstype: fstype.to_owned(),
             mount_point: mp.to_owned(),
@@ -2308,6 +2475,158 @@ mod tests {
     }
 
     #[test]
+    fn dev_descriptor_must_be_on_the_topmost_devtmpfs() {
+        // Audit F-C: the `/dev` descriptor is opened after the table is read; it
+        // must be on the device of the devtmpfs record the table names.
+        let rec = |mp: &str, fstype: &str, kdev: u32| MountRec {
+            mount_id: 40,
+            kdev,
+            fstype: fstype.to_owned(),
+            mount_point: mp.to_owned(),
+            source: "none".to_owned(),
+        };
+        let devtmpfs = kernel_dev(0, 5);
+        let d = DevMounts::from_mounts(&[rec("/", "ext4", kernel_dev(8, 1)), rec("/dev", "devtmpfs", devtmpfs)]);
+        assert_eq!(d.kdev, Some(devtmpfs));
+        assert!(d.same_dev(user_dev(0, 5)), "the descriptor is on the devtmpfs");
+        assert!(!d.same_dev(user_dev(0, 77)), "a mount placed on /dev after the read");
+        assert!(!d.same_dev(user_dev(8, 1)));
+        // The last record on /dev is the topmost: an older devtmpfs below a newer one.
+        let stacked = DevMounts::from_mounts(&[
+            rec("/dev", "devtmpfs", kernel_dev(0, 5)),
+            rec("/dev", "devtmpfs", kernel_dev(0, 6)),
+        ]);
+        assert!(stacked.same_dev(user_dev(0, 6)) && !stacked.same_dev(user_dev(0, 5)));
+        let tmpfs = DevMounts::from_mounts(&[rec("/dev", "tmpfs", kernel_dev(0, 5))]);
+        assert_eq!(tmpfs.kdev, None);
+        assert!(!tmpfs.same_dev(user_dev(0, 5)), "not a devtmpfs: nothing matches");
+        // user_dev inverts dev_major_minor, large numbers included.
+        for (ma, mi) in [(0, 5), (8, 1), (259, 3), (253, 300), (4095, 0xf_ffff), (511, 70_000)] {
+            assert_eq!(dev_major_minor(user_dev(ma, mi)), (ma, mi));
+        }
+        assert_eq!(user_dev(8, 3), 0x0803);
+    }
+
+    #[test]
+    fn stale_mount_records_are_not_numbered() {
+        // Audit F-D: a trusted tmpfs on anonymous device 0:50 is torn down and a
+        // user's FUSE mount takes the number between the two reads.
+        let rec = |id: u32, kdev: u32, fstype: &str, source: &str| MountRec {
+            mount_id: id,
+            kdev,
+            fstype: fstype.to_owned(),
+            mount_point: "/run/user/1001".to_owned(),
+            source: source.to_owned(),
+        };
+        let root = rec(20, kernel_dev(8, 1), "ext4", "/dev/sda1");
+        let tmp = rec(70, kernel_dev(0, 50), "tmpfs", "tmpfs");
+        let before = [root.clone(), tmp.clone()];
+        assert_eq!(
+            stable_kdevs(&before, &before),
+            [kernel_dev(8, 1), kernel_dev(0, 50)].into_iter().collect()
+        );
+        let fuse = rec(71, kernel_dev(0, 50), "fuse.sshfs", "u@h:");
+        let after = [root.clone(), fuse];
+        assert_eq!(
+            stable_kdevs(&before, &after),
+            std::iter::once(kernel_dev(8, 1)).collect()
+        );
+        // A reused mount id with another type, and the same type from another source.
+        let same_id = [root.clone(), rec(70, kernel_dev(0, 50), "fuse", "u")];
+        assert!(!stable_kdevs(&before, &same_id).contains(&kernel_dev(0, 50)));
+        let other_source = [root.clone(), rec(70, kernel_dev(0, 50), "tmpfs", "none")];
+        assert!(!stable_kdevs(&before, &other_source).contains(&kernel_dev(0, 50)));
+        // Gone in the second read; and a second mount of the same superblock.
+        assert!(!stable_kdevs(&before, std::slice::from_ref(&root)).contains(&kernel_dev(0, 50)));
+        let bind = [root.clone(), tmp.clone(), rec(72, kernel_dev(0, 50), "tmpfs", "tmpfs")];
+        assert!(!stable_kdevs(&before, &bind).contains(&kernel_dev(0, 50)));
+        // Order does not matter.
+        let reordered = [tmp, root];
+        assert_eq!(stable_kdevs(&before, &reordered).len(), 2);
+        assert_eq!(
+            parse_mountinfo_line("x 35 98:0 / /m rw - ext4 /dev/sda1 rw"),
+            None,
+            "a mount id that is no number"
+        );
+    }
+
+    #[test]
+    fn transient_uninspectable_retries_then_final() {
+        use NotrustReason::{
+            FsType, LoopBackedUnverified as Loop, Removable, Uninspectable, UninspectableTransient as Transient,
+        };
+        let st = |reason, failures| NotrustState { reason, failures };
+        // A clean entry that fails a lookup: untrusted, transient, one failure.
+        assert_eq!(
+            reclassify(false, None, Some(Transient)),
+            Reclass::Mark(st(Transient, 1))
+        );
+        // Retried at every refresh; a clean verdict lifts only this state.
+        assert_eq!(
+            reclassify(true, Some(st(Transient, 1)), Some(Transient)),
+            Reclass::Mark(st(Transient, 2))
+        );
+        assert_eq!(reclassify(true, Some(st(Transient, 4)), None), Reclass::Lift);
+        // The bound: after TRANSIENT_RETRIES retries it is final.
+        let mut state = match reclassify(false, None, Some(Transient)) {
+            Reclass::Mark(s) => s,
+            other => panic!("{other:?}"),
+        };
+        for _ in 0..TRANSIENT_RETRIES {
+            assert_eq!(state.reason, Transient);
+            state = match reclassify(true, Some(state), Some(Transient)) {
+                Reclass::Mark(s) => s,
+                other => panic!("{other:?}"),
+            };
+        }
+        assert_eq!(state, st(Uninspectable, 0), "final after the last retry");
+        assert_eq!(
+            reclassify(true, Some(state), None),
+            Reclass::Keep,
+            "final: never lifted"
+        );
+        assert_eq!(reclassify(true, Some(state), Some(Transient)), Reclass::Keep);
+        // Other verdicts replace the transient state.
+        assert_eq!(
+            reclassify(true, Some(st(Transient, 2)), Some(Removable)),
+            Reclass::Mark(st(Removable, 0))
+        );
+        assert_eq!(
+            reclassify(true, Some(st(Transient, 2)), Some(Loop)),
+            Reclass::Mark(st(Loop, 0))
+        );
+        // The loop state is replaced only by a final reason, never lifted by a refresh.
+        assert_eq!(reclassify(true, Some(st(Loop, 0)), Some(Transient)), Reclass::Keep);
+        assert_eq!(reclassify(true, Some(st(Loop, 0)), None), Reclass::Keep);
+        assert_eq!(
+            reclassify(true, Some(st(Loop, 0)), Some(FsType)),
+            Reclass::Mark(st(FsType, 0))
+        );
+        // A mark an earlier generation made (nothing recorded) is never lifted.
+        assert_eq!(reclassify(true, None, None), Reclass::Keep);
+        assert_eq!(
+            reclassify(true, None, Some(Transient)),
+            Reclass::Mark(st(Uninspectable, 0))
+        );
+        assert_eq!(reclassify(true, None, Some(Loop)), Reclass::Mark(st(Loop, 0)));
+        // A clean entry stays clean; a new verdict marks it.
+        assert_eq!(reclassify(false, None, None), Reclass::Keep);
+        assert_eq!(reclassify(false, None, Some(Loop)), Reclass::Mark(st(Loop, 0)));
+        // Final reasons stay whatever the verdict.
+        for v in [None, Some(Transient), Some(Loop), Some(Removable)] {
+            assert_eq!(reclassify(true, Some(st(FsType, 0)), v), Reclass::Keep, "{v:?}");
+        }
+        // No verdict lifts anything but the transient state.
+        for r in [FsType, Loop, Removable, Uninspectable] {
+            assert_ne!(
+                reclassify(true, Some(NotrustState::first(r)), None),
+                Reclass::Lift,
+                "{r:?}"
+            );
+        }
+    }
+
+    #[test]
     fn notrust_reason_codes_are_distinct() {
         let all = [
             NotrustReason::FsType,
@@ -2316,6 +2635,7 @@ mod tests {
             NotrustReason::NetworkBlock,
             NotrustReason::NodeWritable,
             NotrustReason::Uninspectable,
+            NotrustReason::UninspectableTransient,
         ];
         let codes: std::collections::HashSet<&str> = all.iter().map(|r| r.code()).collect();
         assert_eq!(codes.len(), all.len());
@@ -2325,6 +2645,15 @@ mod tests {
             liftable,
             [NotrustReason::LoopBackedUnverified],
             "only the loop state is liftable"
+        );
+        let unsettled: Vec<NotrustReason> = all.into_iter().filter(|r| !r.settled()).collect();
+        assert_eq!(
+            unsettled,
+            [
+                NotrustReason::LoopBackedUnverified,
+                NotrustReason::UninspectableTransient
+            ],
+            "only the loop and transient states are classified again"
         );
     }
 
