@@ -86,14 +86,18 @@ pub const PLAN: &[Bucket] = &[
     },
 ];
 
-/// Download limits (6.2 step 3).
+/// Download limits (6.2 step 3, amended H1-e).
 #[derive(Debug, Clone)]
 pub struct MbConfig {
     pub api: String,
     pub daily_cap: u64,
     pub spacing: Duration,
+    /// The back-off before the second try of a sample, doubled before each further try.
     pub backoff_start: Duration,
     pub backoff_max: Duration,
+    /// Tries per sample on a transport error or a 5xx; then it is recorded as `retry_exhausted_<class>`.
+    pub sample_tries: u32,
+    /// The run stops once this many distinct samples in a row end as `retry_exhausted`.
     pub max_failures: u32,
     pub body_cap: u64,
     pub window_days: i64,
@@ -112,6 +116,7 @@ impl Default for MbConfig {
             spacing: Duration::from_secs(2),
             backoff_start: Duration::from_secs(60),
             backoff_max: Duration::from_secs(3600),
+            sample_tries: 3,
             max_failures: 5,
             body_cap: 256 << 20,
             window_days: 365,
@@ -133,6 +138,9 @@ pub enum MbError {
     Metadata,
     #[error("too_many_failures")]
     TooManyFailures,
+    /// HTTP 429: the run stops at once and never retries a rate-limited API; a later run resumes.
+    #[error("rate_limited")]
+    RateLimited,
     #[error("transport")]
     Transport,
     #[error("store: {0}")]
@@ -144,6 +152,8 @@ pub enum MbError {
 pub enum Phase {
     Metadata,
     Download,
+    /// The refusals recorded in the fetch state, earlier runs of the snapshot included.
+    Recorded,
 }
 
 impl Phase {
@@ -151,6 +161,7 @@ impl Phase {
         match self {
             Self::Metadata => "metadata",
             Self::Download => "download",
+            Self::Recorded => "recorded",
         }
     }
 }
@@ -161,8 +172,9 @@ pub const MAX_CLASS_LINES: usize = 32;
 /// The failure counts of one run, printed as status lines whether the run passes or stops.
 ///
 /// A class is built only from fixed words and numbers: `http_<status>`, `transport_<kind>`,
-/// `refused_<walker reason>`, `metadata_unparsed`, `query_status`. No URL, key, body or sample data is kept;
-/// the first failing endpoint is kept as its host name alone.
+/// `refused_<walker reason>`, `retry_exhausted_<class>`, `metadata_unparsed`, `query_status`, and for
+/// `phase=recorded` the reasons of the fetch state. No URL, key, body or sample data is kept; the first failing
+/// endpoint is kept as its host name alone.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FailStats {
     counts: BTreeMap<(Phase, String), u64>,
@@ -175,6 +187,22 @@ impl FailStats {
         *self.counts.entry((phase, class.to_owned())).or_insert(0) += 1;
         if self.first.is_none() {
             self.first = Some((phase, class.to_owned(), host_of(url, redactor)));
+        }
+    }
+
+    /// Counts the reasons recorded in the fetch state under `phase=recorded`, so samples refused or exhausted in
+    /// an earlier run of the snapshot stay countable after a resume. A reason that is not a plain word counts as
+    /// `other`.
+    pub fn note_recorded(&mut self, errors: &[FetchErrorRecord]) {
+        for e in errors {
+            let plain = !e.reason.is_empty()
+                && e.reason.len() <= 64
+                && e.reason
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                && e.reason.split('_').all(|run| run.len() < 20);
+            let class = if plain { e.reason.as_str() } else { "other" };
+            *self.counts.entry((Phase::Recorded, class.to_owned())).or_insert(0) += 1;
         }
     }
 
@@ -328,6 +356,10 @@ async fn query<H: Http>(
         }
     };
     tracing::info!(url = %redactor.url(&cfg.api), status = resp.status, "metadata response");
+    if resp.status == 429 {
+        fails.note(Phase::Metadata, "http_429", &cfg.api, redactor);
+        return Err(MbError::RateLimited);
+    }
     let parsed = parse_metadata(&resp);
     if let Err(e) = &parsed {
         let class = match e {
@@ -498,8 +530,10 @@ pub enum FileOutcome {
     Archive(Vec<u8>),
     /// A refusal recorded as `fetch_error` with this reason.
     Refused(&'static str),
-    /// A retryable failure (429, 5xx, transport), with its failure class.
+    /// A retryable failure (5xx, transport), with its failure class.
     Retry(String),
+    /// HTTP 429: never retried.
+    RateLimited,
     /// A non-retryable HTTP status.
     Fatal(u16),
 }
@@ -531,7 +565,11 @@ pub async fn get_file<H: Http>(
             tracing::warn!(%url, error = %redactor.text(&e.to_string()), "get_file failed");
             FileOutcome::Retry(http_error_class(&e))
         }
-        Ok(r) if r.status == 429 || r.status >= 500 => {
+        Ok(r) if r.status == 429 => {
+            tracing::warn!(%url, status = r.status, "get_file rate limited");
+            FileOutcome::RateLimited
+        }
+        Ok(r) if r.status >= 500 => {
             tracing::warn!(%url, status = r.status, "get_file retryable status");
             FileOutcome::Retry(format!("http_{}", r.status))
         }
@@ -553,11 +591,14 @@ pub async fn get_file<H: Http>(
     }
 }
 
-/// The download loop of 6.2 step 3.
+/// The download loop of 6.2 step 3 (amended H1-e).
 ///
-/// At most `daily_cap` requests per UTC day, `spacing` between requests, back-off from `backoff_start` doubling
-/// to `backoff_max` on 429, 5xx and transport errors, stop after `max_failures` consecutive failures. The state
-/// is saved after every object.
+/// At most `daily_cap` requests per UTC day and `spacing` between requests. A transport error or a 5xx gets at
+/// most `sample_tries` tries on that sample, with back-off from `backoff_start` doubling to `backoff_max`; then
+/// the sample is recorded in the fetch state as `retry_exhausted_<class>` (never in a snapshot), marked done so
+/// a resume skips it, and the run moves on. The run stops with `too_many_failures` once `max_failures`
+/// distinct samples in a row end that way, and at once with `rate_limited` on HTTP 429. The state is saved
+/// after every object.
 #[allow(clippy::too_many_arguments)]
 pub async fn download<H: Http, T: Clock + Sleeper>(
     http: &H,
@@ -573,7 +614,9 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
 ) -> Result<Outcome, MbError> {
     let source = Label::new(state.source.as_str()).map_err(|_| MbError::Store("source".to_owned()))?;
     let save = |st: &FetchState| meta.save_state(st).map_err(|e| MbError::Store(e.to_string()));
-    let mut failures = 0u32;
+    // Tries on the current sample, and distinct samples in a row that ended as `retry_exhausted`.
+    let mut tries = 0u32;
+    let mut exhausted_in_row = 0u32;
     let mut first = true;
     // Collected first: the loop mutates `state`, which the filter borrows.
     #[allow(clippy::needless_collect)]
@@ -597,16 +640,34 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
         first = false;
         state.count_request(&Date::from_unix(time.now_unix()));
         match get_file(http, &cfg.api, key, &sel.source_ref, cfg.body_cap, redactor).await {
+            FileOutcome::RateLimited => {
+                fails.note(Phase::Download, "http_429", &cfg.api, redactor);
+                save(state)?;
+                return Err(MbError::RateLimited);
+            }
             FileOutcome::Retry(class) => {
                 fails.note(Phase::Download, &class, &cfg.api, redactor);
-                failures += 1;
-                if failures >= cfg.max_failures {
-                    save(state)?;
+                tries += 1;
+                if tries < cfg.sample_tries {
+                    let factor = 1u32.checked_shl(tries - 1).unwrap_or(u32::MAX);
+                    time.sleep(cfg.backoff_start.saturating_mul(factor).min(cfg.backoff_max))
+                        .await;
+                    continue;
+                }
+                let reason = format!("retry_exhausted_{class}");
+                fails.note(Phase::Download, &reason, &cfg.api, redactor);
+                state.errors.push(FetchErrorRecord {
+                    source_ref: sel.source_ref.clone(),
+                    reason,
+                });
+                state.done.push(sel.source_ref.clone());
+                save(state)?;
+                tries = 0;
+                exhausted_in_row += 1;
+                if exhausted_in_row >= cfg.max_failures {
                     return Err(MbError::TooManyFailures);
                 }
-                let factor = 1u32.checked_shl(failures - 1).unwrap_or(u32::MAX);
-                time.sleep(cfg.backoff_start.saturating_mul(factor).min(cfg.backoff_max))
-                    .await;
+                current = queue.next();
                 continue;
             }
             FileOutcome::Fatal(status) => {
@@ -634,7 +695,8 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
                 ));
             }
         }
-        failures = 0;
+        tries = 0;
+        exhausted_in_row = 0;
         state.done.push(sel.source_ref.clone());
         save(state)?;
         current = queue.next();
@@ -883,81 +945,236 @@ pub(crate) mod tests {
         assert!(!dir.path().join("corpus/objects").exists());
     }
 
-    #[test]
-    fn backoff_doubles_and_stops_after_five_failures() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ObjectStore::new(dir.path().join("corpus"));
-        let meta = Meta::new(dir.path().join("meta"));
-        let busy = HttpResponse {
-            status: 429,
+    fn status(code: u16) -> HttpResponse {
+        HttpResponse {
+            status: code,
             content_type: None,
             body: vec![],
-        };
-        let http = MockHttp {
-            default: Some(busy),
+        }
+    }
+
+    /// A temporary corpus and meta volume with a fake clock, for download runs.
+    struct Run {
+        _dir: tempfile::TempDir,
+        store: ObjectStore,
+        meta: Meta,
+        time: FakeTime,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                store: ObjectStore::new(dir.path().join("corpus")),
+                meta: Meta::new(dir.path().join("meta")),
+                time: FakeTime::at(NOON_2026_12_08),
+                _dir: dir,
+            }
+        }
+
+        fn state(n: usize) -> FetchState {
+            let mut st = FetchState {
+                source: "mb".into(),
+                snapshot: "corpus-20261208".into(),
+                ..FetchState::default()
+            };
+            st.selection = selection(n);
+            st
+        }
+
+        fn go(&self, http: &MockHttp, st: &mut FetchState) -> (Result<Outcome, MbError>, FailStats) {
+            let mut fails = FailStats::default();
+            let out = rt().block_on(download(
+                http,
+                &key_from(TEST_KEY),
+                &self.store,
+                &self.meta,
+                st,
+                &terms(),
+                &MbConfig::default(),
+                &self.time,
+                &Redactor::default(),
+                &mut fails,
+            ));
+            (out, fails)
+        }
+
+        fn sleeps(&self) -> Vec<u64> {
+            self.time.sleeps.lock().iter().map(Duration::as_secs).collect()
+        }
+    }
+
+    fn scripted(head: Vec<Result<HttpResponse, HttpError>>, default: HttpResponse) -> MockHttp {
+        MockHttp {
+            responses: Arc::new(Mutex::new(VecDeque::from(head))),
+            default: Some(default),
             ..MockHttp::default()
-        };
-        let time = FakeTime::at(NOON_2026_12_08);
-        let key = key_from(TEST_KEY);
-        let mut st = FetchState {
-            source: "mb".into(),
-            snapshot: "s".into(),
-            ..FetchState::default()
-        };
-        st.selection = selection(1);
-        let mut stats = FailStats::default();
-        let out = rt().block_on(download(
-            &http,
-            &key,
-            &store,
-            &meta,
-            &mut st,
-            &terms(),
-            &MbConfig::default(),
-            &time,
-            &Redactor::default(),
-            &mut stats,
-        ));
-        assert_eq!(out, Err(MbError::TooManyFailures));
-        let s: Vec<u64> = time.sleeps.lock().iter().map(Duration::as_secs).collect();
-        assert_eq!(s, vec![60, 2, 120, 2, 240, 2, 480, 2]);
-        // The stop names its class and host.
+        }
+    }
+
+    #[test]
+    fn one_bad_sample_is_skipped_after_three_tries() {
+        let run = Run::new();
+        let http = scripted(
+            vec![Ok(status(503)), Ok(status(503)), Ok(status(503))],
+            ok(archive(&[Entry::Aes("x")])),
+        );
+        let mut st = Run::state(3);
+        let (out, fails) = run.go(&http, &mut st);
+        assert_eq!(out, Ok(Outcome::Complete));
         assert_eq!(
-            stats.lines(),
+            http.requests.lock().len(),
+            5,
+            "three tries on the bad sample, one on each other"
+        );
+        // Back-off 60 s and 120 s between the tries, the 2 s spacing before every request but the first.
+        assert_eq!(run.sleeps(), vec![60, 2, 120, 2, 2, 2]);
+        assert_eq!(st.records.len(), 2);
+        assert_eq!(
+            st.errors,
+            vec![FetchErrorRecord {
+                source_ref: format!("{:064x}", 0),
+                reason: "retry_exhausted_http_503".into(),
+            }]
+        );
+        assert!(st.is_done(&format!("{:064x}", 0)) && st.complete);
+        assert_eq!(
+            fails.lines(),
             vec![
-                "fail_class=http_429 phase=download count=5".to_owned(),
-                "fail_host=mb-api.abuse.ch phase=download class=http_429".to_owned(),
+                "fail_class=http_503 phase=download count=3".to_owned(),
+                "fail_class=retry_exhausted_http_503 phase=download count=1".to_owned(),
+                "fail_host=mb-api.abuse.ch phase=download class=http_503".to_owned(),
             ]
         );
-        // A 403 stops at once.
+        // Transport errors are retried within the same cap.
+        let run = Run::new();
+        let t = || Err(HttpError::Transport(crate::http::TransportKind::Timeout, "t".into()));
+        let http = scripted(vec![t(), t(), t()], ok(archive(&[Entry::Aes("x")])));
+        let mut st = Run::state(2);
+        assert_eq!(run.go(&http, &mut st).0, Ok(Outcome::Complete));
+        assert_eq!(
+            st.errors.first().map(|e| e.reason.as_str()),
+            Some("retry_exhausted_transport_timeout")
+        );
+        assert_eq!(st.records.len(), 1);
+        // A sample that recovers on its third try is stored.
+        let run = Run::new();
+        let http = scripted(vec![Ok(status(502)), Ok(status(502))], ok(archive(&[Entry::Aes("x")])));
+        let mut st = Run::state(1);
+        assert_eq!(run.go(&http, &mut st).0, Ok(Outcome::Complete));
+        assert_eq!((st.records.len(), st.errors.len()), (1, 0));
+    }
+
+    #[test]
+    fn five_bad_samples_in_a_row_stop_the_run() {
+        let run = Run::new();
+        // Four bad samples, one good one (which breaks the row), then bad samples until five in a row.
+        let mut head: Vec<Result<HttpResponse, HttpError>> = (0..12).map(|_| Ok(status(500))).collect();
+        head.push(Ok(ok(archive(&[Entry::Aes("x")]))));
+        let http = scripted(head, status(500));
+        let mut st = Run::state(12);
+        let (out, fails) = run.go(&http, &mut st);
+        assert_eq!(out, Err(MbError::TooManyFailures));
+        assert_eq!(http.requests.lock().len(), 12 + 1 + 15);
+        assert_eq!(st.done.len(), 10, "four exhausted, one stored, five exhausted");
+        assert_eq!(st.records.len(), 1);
+        assert_eq!(st.errors.len(), 9);
+        assert!(st.errors.iter().all(|e| e.reason == "retry_exhausted_http_500"));
+        assert!(!st.complete);
+        assert_eq!(
+            fails.lines().get(1).map(String::as_str),
+            Some("fail_class=retry_exhausted_http_500 phase=download count=9")
+        );
+        // The state on disk holds the same, for the resume.
+        let saved = run
+            .meta
+            .load_state(&Label::new("mb").unwrap(), &Label::new("corpus-20261208").unwrap())
+            .unwrap();
+        assert_eq!(saved.done.len(), 10);
+        // Any other non-200 status still stops at once.
+        let run = Run::new();
+        let http = scripted(vec![], status(403));
+        let mut st = Run::state(2);
+        assert_eq!(run.go(&http, &mut st).0, Err(MbError::HttpStatus(403)));
+        assert_eq!(http.requests.lock().len(), 1);
+    }
+
+    #[test]
+    fn rate_limit_stops_at_once_without_retry() {
+        let run = Run::new();
+        let http = scripted(vec![Ok(ok(archive(&[Entry::Aes("x")])))], status(429));
+        let mut st = Run::state(3);
+        let (out, fails) = run.go(&http, &mut st);
+        assert_eq!(out, Err(MbError::RateLimited));
+        assert_eq!(out.unwrap_err().to_string(), "rate_limited");
+        assert_eq!(http.requests.lock().len(), 2, "no retry after the 429");
+        assert_eq!(
+            run.sleeps(),
+            vec![2],
+            "no back-off: only the spacing before the second request"
+        );
+        assert_eq!(
+            st.done.len(),
+            1,
+            "the rate-limited sample is not done: a later run resumes it"
+        );
+        assert_eq!(st.errors, vec![]);
+        assert_eq!(
+            fails.lines().first().map(String::as_str),
+            Some("fail_class=http_429 phase=download count=1")
+        );
+        // The same in the metadata phase.
+        let http = scripted(vec![], status(429));
+        let mut fails = FailStats::default();
+        let out = rt().block_on(collect_metadata(
+            &http,
+            &MbConfig::default(),
+            &key_from(TEST_KEY),
+            &Redactor::default(),
+            &mut fails,
+        ));
+        assert_eq!(out, Err(MbError::RateLimited));
+        assert_eq!(http.requests.lock().len(), 1);
+    }
+
+    #[test]
+    fn resume_skips_exhausted_samples_and_counts_them() {
+        let run = Run::new();
+        let http = scripted(vec![Ok(status(503)), Ok(status(503)), Ok(status(503))], status(429));
+        let mut st = Run::state(3);
+        assert_eq!(run.go(&http, &mut st).0, Err(MbError::RateLimited));
+        assert_eq!(st.errors.len(), 1);
+        // The later run loads the state and never asks for the exhausted sample again.
+        let mut st = run
+            .meta
+            .load_state(&Label::new("mb").unwrap(), &Label::new("corpus-20261208").unwrap())
+            .unwrap();
         let http = MockHttp {
-            default: Some(HttpResponse {
-                status: 403,
-                content_type: None,
-                body: vec![],
-            }),
+            default: Some(ok(archive(&[Entry::Aes("x")]))),
             ..MockHttp::default()
         };
-        let mut st = FetchState {
-            source: "mb".into(),
-            snapshot: "t".into(),
-            ..FetchState::default()
-        };
-        st.selection = selection(2);
-        let out = rt().block_on(download(
-            &http,
-            &key,
-            &store,
-            &meta,
-            &mut st,
-            &terms(),
-            &MbConfig::default(),
-            &time,
-            &Redactor::default(),
-            &mut FailStats::default(),
-        ));
-        assert_eq!(out, Err(MbError::HttpStatus(403)));
-        assert_eq!(http.requests.lock().len(), 1);
+        let (out, mut fails) = run.go(&http, &mut st);
+        assert_eq!(out, Ok(Outcome::Complete));
+        let asked = http.requests.lock().clone();
+        assert_eq!(asked.len(), 2);
+        assert!(
+            asked.iter().all(|r| !r.contains(&format!("{:064x}", 0))),
+            "the exhausted sample is skipped"
+        );
+        assert_eq!(st.records.len(), 2);
+        // It stays countable.
+        fails.note_recorded(&st.errors);
+        assert_eq!(
+            fails.lines(),
+            vec!["fail_class=retry_exhausted_http_503 phase=recorded count=1".to_owned()]
+        );
+        // A recorded reason that is not a plain word is counted as `other`.
+        let mut odd = FailStats::default();
+        odd.note_recorded(&[FetchErrorRecord {
+            source_ref: "x".into(),
+            reason: "Not Plain".into(),
+        }]);
+        assert_eq!(odd.lines(), vec!["fail_class=other phase=recorded count=1".to_owned()]);
     }
 
     /// The shape `lib/capture.pl` keeps: printable ASCII, `key=value` tokens of its value alphabet, and no run

@@ -230,7 +230,9 @@ fn cmd_fetch(
             }
             .await;
             // The counts are printed whether the run passed or stopped, so a stop names its cause; a stopped run
-            // reports `outcome=stopped`, which fetch.sh never reads as a pass.
+            // reports `outcome=stopped`, which fetch.sh never reads as a pass. The refusals and exhausted samples
+            // recorded in the state, earlier runs included, are counted under `phase=recorded`.
+            fails.note_recorded(&state.errors);
             for line in fails.lines() {
                 say(&line);
             }
