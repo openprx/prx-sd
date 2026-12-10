@@ -505,6 +505,7 @@ pub(crate) mod tests {
         dir
     }
 
+    #[allow(clippy::disallowed_methods)] // a test pin set (P007-update-format 3.3)
     pub fn trust_keys(key: &SigningKey, role: Role) -> PinnedKeys {
         PinnedKeys::new(
             crypto().unwrap(),

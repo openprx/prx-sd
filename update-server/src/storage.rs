@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use ed25519_dalek::SigningKey;
 use tracing::info;
 
-use prx_sd_updater::delta::{DeltaPatch, encode_delta};
+use crate::legacy::delta::{DeltaPatch, encode_delta};
 
 /// Manages on-disk storage of signed delta patches and full snapshots.
 pub struct SignatureStorage {
@@ -107,7 +107,7 @@ impl SignatureStorage {
         let compressed = encode_delta(patch).context("failed to encode delta patch")?;
 
         // Sign the compressed payload: [64-byte sig][compressed data].
-        let signed = prx_sd_updater::sign_payload(signing_key, &compressed);
+        let signed = crate::legacy::verify::sign_payload(signing_key, &compressed);
 
         // Write delta file.
         let delta_path = self.delta_path(current, new_version);

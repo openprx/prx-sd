@@ -1,10 +1,13 @@
-//! Cross-crate integration tests: core + signatures + updater collaboration.
+//! Cross-crate integration tests: core + signatures collaboration.
 //!
 //! These tests exercise complex scenarios that span multiple crates:
-//!   - Signature hot-reload after delta patch application
+//!   - Signature hot-reload after new hashes are imported
 //!   - Signature revocation to clear false positives
 //!   - Dual-engine (hash + YARA) cooperative detection
-//!   - Cryptographic integrity verification of update payloads
+//!
+//! The legacy delta and payload formats these scenarios once went through
+//! were removed from `prx-sd-updater` by P007 batch 4; the signed set format
+//! is tested in `crates/updater/tests/`.
 // Test fixtures build signature databases directly; shipped code goes through prx_sd_core::open_signature_db.
 #![allow(clippy::disallowed_methods)]
 #![allow(
@@ -39,14 +42,8 @@
 )]
 use std::fs;
 
-use chrono::Utc;
-use ed25519_dalek::SigningKey;
-use rand::{RngCore, rngs::OsRng};
-
 use prx_sd_core::{DetectionType, ScanConfig, ScanEngine, ThreatLevel};
 use prx_sd_signatures::SignatureDatabase;
-use prx_sd_updater::delta::{DeltaPatch, RuleAction, YaraRuleEntry, decode_delta, encode_delta};
-use prx_sd_updater::verify::{sign_payload, verify_payload};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -107,20 +104,11 @@ impl TestDirs {
     }
 }
 
-/// Generate an Ed25519 keypair.
-fn generate_keypair() -> (SigningKey, ed25519_dalek::VerifyingKey) {
-    let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
-    let sk = SigningKey::from_bytes(&seed);
-    let vk = sk.verifying_key();
-    (sk, vk)
-}
-
 // ---------------------------------------------------------------------------
 // Scenario 5: signature_hot_reload_detects_new_threat
 // ---------------------------------------------------------------------------
 
-/// After a delta patch is applied (encode → sign → verify → decode → import),
+/// After new hashes are imported,
 /// `reload_signatures` makes the engine detect a previously-unknown file.
 #[tokio::test]
 async fn signature_hot_reload_detects_new_threat() {
@@ -140,36 +128,16 @@ async fn signature_hot_reload_detects_new_threat() {
         "file must be clean before signature import"
     );
 
-    // -- Step 2: construct DeltaPatch -----------------------------------------
+    // -- Step 2: the new hash entry ------------------------------------------
     let file_hash = prx_sd_signatures::hash::sha256_hash(malware_payload);
-    let patch = DeltaPatch {
-        version: 2,
-        timestamp: Utc::now(),
-        add_hashes: vec![(file_hash.clone(), "NewMalware.APT29".to_string())],
-        remove_hashes: vec![],
-        yara_rules: vec![],
-    };
-
-    // -- Step 3: encode → sign → verify → decode (full pipeline) --------------
-    let compressed = encode_delta(&patch).expect("encode_delta");
-
-    let (sk, vk) = generate_keypair();
-    let signed = sign_payload(&sk, &compressed);
-    let verified_data = verify_payload(&vk, &signed).expect("verify_payload");
-    let decoded = decode_delta(&verified_data).expect("decode_delta");
-
-    // Sanity: roundtrip preserves the patch content.
-    assert_eq!(decoded.version, 2);
-    assert_eq!(decoded.add_hashes.len(), 1);
-    assert_eq!(decoded.add_hashes[0].0, file_hash);
-    assert_eq!(decoded.add_hashes[0].1, "NewMalware.APT29");
+    let add_hashes = vec![(file_hash, "NewMalware.APT29".to_string())];
 
     // -- Step 4: import into DB then drop DB before reload --------------------
     {
         let db = dirs.open_db();
-        let imported = db.import_hashes(&decoded.add_hashes).expect("import");
+        let imported = db.import_hashes(&add_hashes).expect("import");
         assert_eq!(imported, 1);
-        db.set_version(decoded.version).expect("set_version");
+        db.set_version(2).expect("set_version");
         // db drops here
     }
 
@@ -201,7 +169,7 @@ async fn signature_hot_reload_detects_new_threat() {
 // Scenario 6: signature_revocation_clears_false_positive
 // ---------------------------------------------------------------------------
 
-/// After removing a hash via delta patch, a previously-flagged file becomes clean.
+/// After removing a hash, a previously-flagged file becomes clean.
 #[tokio::test]
 async fn signature_revocation_clears_false_positive() {
     let dirs = TestDirs::new();
@@ -233,26 +201,13 @@ async fn signature_revocation_clears_false_positive() {
         "pre-revocation detection must be Hash-based"
     );
 
-    // -- Step 2: construct revocation DeltaPatch ------------------------------
-    let revoke_patch = DeltaPatch {
-        version: 3,
-        timestamp: Utc::now(),
-        add_hashes: vec![],
-        remove_hashes: vec![file_hash.clone()],
-        yara_rules: vec![],
-    };
-
-    // -- Step 3: encode → decode roundtrip verification -----------------------
-    let compressed = encode_delta(&revoke_patch).expect("encode");
-    let decoded = decode_delta(&compressed).expect("decode");
-    assert_eq!(decoded.version, 3);
-    assert_eq!(decoded.remove_hashes.len(), 1);
-    assert_eq!(decoded.remove_hashes[0], file_hash);
+    // -- Step 2: the hash to revoke -------------------------------------------
+    let remove_hashes = vec![file_hash.clone()];
 
     // -- Step 4: apply revocation to DB → drop → reload -----------------------
     {
         let db = dirs.open_db();
-        let removed = db.remove_hashes(&decoded.remove_hashes).expect("remove");
+        let removed = db.remove_hashes(&remove_hashes).expect("remove");
         assert_eq!(removed, 1, "exactly 1 hash must be removed");
         let stats_after = db.get_stats().expect("stats after");
         assert_eq!(stats_after.hash_count, 0, "hash_count must be 0 after revocation");
@@ -364,76 +319,4 @@ async fn dual_engine_hash_yara_variant_detection() {
 
     // Cleanup YARA file so it doesn't interfere with other tests.
     let _ = fs::remove_file(&yara_path);
-}
-
-// ---------------------------------------------------------------------------
-// Scenario 8: tampered_signature_update_rejected
-// ---------------------------------------------------------------------------
-
-/// Cryptographic integrity verification: only legitimately signed payloads
-/// pass verification; tampered data, wrong key, and truncated payloads are
-/// all rejected.
-#[tokio::test]
-async fn tampered_signature_update_rejected() {
-    // -- Step 1: create two keypairs (A = legitimate, B = attacker) -----------
-    let (sk_a, vk_a) = generate_keypair();
-    let (sk_b, _vk_b) = generate_keypair();
-
-    // -- Step 2: construct and encode a DeltaPatch ----------------------------
-    let patch = DeltaPatch {
-        version: 99,
-        timestamp: Utc::now(),
-        add_hashes: vec![(vec![0xde; 32], "Trojan.Tamper.Test".to_string())],
-        remove_hashes: vec![],
-        yara_rules: vec![YaraRuleEntry {
-            name: "test_rule".to_string(),
-            content: "rule test { condition: true }".to_string(),
-            action: RuleAction::Add,
-        }],
-    };
-    let encoded = encode_delta(&patch).expect("encode");
-
-    // -- Step 3: legitimate sign → verify → success ---------------------------
-    let signed_a = sign_payload(&sk_a, &encoded);
-    let verified = verify_payload(&vk_a, &signed_a);
-    assert!(verified.is_ok(), "legitimate signature must verify");
-
-    let recovered_data = verified.unwrap();
-    let decoded = decode_delta(&recovered_data).expect("decode after verify");
-    assert_eq!(decoded.version, 99);
-    assert_eq!(decoded.add_hashes.len(), 1);
-    assert_eq!(decoded.add_hashes[0].1, "Trojan.Tamper.Test");
-    assert_eq!(decoded.yara_rules.len(), 1);
-    assert_eq!(decoded.yara_rules[0].action, RuleAction::Add);
-
-    // -- Step 4: tamper last byte of signed payload → Err ---------------------
-    let mut tampered = signed_a.clone();
-    if let Some(last) = tampered.last_mut() {
-        *last ^= 0xff;
-    }
-    let tamper_result = verify_payload(&vk_a, &tampered);
-    assert!(tamper_result.is_err(), "tampered payload must fail verification");
-
-    // -- Step 5: wrong key signs same data → Err with legitimate pubkey ------
-    let signed_b = sign_payload(&sk_b, &encoded);
-    let wrong_key_result = verify_payload(&vk_a, &signed_b);
-    assert!(
-        wrong_key_result.is_err(),
-        "payload signed by wrong key must fail verification"
-    );
-
-    // -- Step 6: truncated payload (only 63 bytes) → Err ----------------------
-    let short_payload = vec![0u8; 63];
-    let short_result = verify_payload(&vk_a, &short_payload);
-    assert!(
-        short_result.is_err(),
-        "payload shorter than 64 bytes must fail verification"
-    );
-
-    // -- Step 7: summary assertion — 1 success, 3 failures --------------------
-    // (Already asserted above; this is a documentation-level summary.)
-    // Legitimate sign+verify: OK
-    // Tampered data: Err
-    // Wrong signing key: Err
-    // Truncated payload: Err
 }

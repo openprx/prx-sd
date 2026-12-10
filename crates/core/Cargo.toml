@@ -34,12 +34,8 @@ prx-sd-quarantine = { workspace = true }
 prx-sd-heuristic = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
-rand = { workspace = true }
 prx-sd-sandbox = { workspace = true }
-prx-sd-updater = { workspace = true }
 prx-sd-realtime = { workspace = true }
-ed25519-dalek = { workspace = true }
-chrono = { workspace = true }
 
 [[bench]]
 name = "scan_bench"

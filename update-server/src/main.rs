@@ -10,6 +10,7 @@
 //! - `KEY_FILE` - Path to Ed25519 signing key (default: `./data/signing.key`)
 //! - `ADMIN_TOKEN` - Bearer token required for `POST /admin/publish` (optional)
 
+mod legacy;
 mod routes;
 mod signing;
 mod storage;

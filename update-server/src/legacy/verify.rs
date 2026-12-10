@@ -3,35 +3,10 @@
 //! Payload wire format: `[64 bytes Ed25519 signature][data]`.
 //! The signature covers exactly the `data` portion that follows it.
 
-use anyhow::{Context, Result, ensure};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 
 /// Size of an Ed25519 signature in bytes.
 const SIGNATURE_LEN: usize = 64;
-
-/// Verify a signed payload and return the data portion.
-///
-/// The `payload` is expected to be `[64-byte Ed25519 signature][data]`.
-/// Returns the `data` slice (copied into a `Vec`) if the signature is valid
-/// over that data. Returns an error if the payload is too short or the
-/// signature does not verify.
-pub fn verify_payload(key: &VerifyingKey, payload: &[u8]) -> Result<Vec<u8>> {
-    ensure!(
-        payload.len() > SIGNATURE_LEN,
-        "payload too short: expected at least {} bytes, got {}",
-        SIGNATURE_LEN + 1,
-        payload.len()
-    );
-
-    let (sig_bytes, data) = payload.split_at(SIGNATURE_LEN);
-
-    let sig = Signature::from_slice(sig_bytes).context("invalid Ed25519 signature bytes")?;
-
-    key.verify(data, &sig)
-        .map_err(|e| anyhow::anyhow!("signature verification failed: {e}"))?;
-
-    Ok(data.to_vec())
-}
 
 /// Sign data and return a payload with the signature prepended.
 ///
@@ -50,8 +25,34 @@ pub fn sign_payload(key: &SigningKey, data: &[u8]) -> Vec<u8> {
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use anyhow::{Context, Result, ensure};
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use rand::{RngCore, rngs::OsRng};
+
+    /// Verify a signed payload and return the data portion.
+    ///
+    /// The `payload` is expected to be `[64-byte Ed25519 signature][data]`.
+    /// Returns the `data` slice (copied into a `Vec`) if the signature is valid
+    /// over that data. Returns an error if the payload is too short or the
+    /// signature does not verify. The server only signs; verification is kept
+    /// for the round-trip tests until batch 7 removes the module.
+    fn verify_payload(key: &VerifyingKey, payload: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            payload.len() > SIGNATURE_LEN,
+            "payload too short: expected at least {} bytes, got {}",
+            SIGNATURE_LEN + 1,
+            payload.len()
+        );
+
+        let (sig_bytes, data) = payload.split_at(SIGNATURE_LEN);
+
+        let sig = Signature::from_slice(sig_bytes).context("invalid Ed25519 signature bytes")?;
+
+        key.verify(data, &sig)
+            .map_err(|e| anyhow::anyhow!("signature verification failed: {e}"))?;
+
+        Ok(data.to_vec())
+    }
 
     fn generate_keypair() -> (SigningKey, VerifyingKey) {
         let mut seed = [0u8; 32];

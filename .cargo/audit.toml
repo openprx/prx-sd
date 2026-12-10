@@ -6,8 +6,9 @@ ignore = [
     # %Y-%m-%d strings; the CLI reads the local zone (Local::now) for display only; no attacker-supplied zone
     # names. Replaced by jiff in P004 batch 8 (chrono to jiff). Entry expires 2027-03-31.
     "RUSTSEC-2026-0543",
-    # bincode 1.3.3 (unmaintained notice, not a vulnerability). Path: prx-sd-updater (delta.rs) -> bincode.
-    # Only used for the legacy update-server delta format. Removed by P007 batch 4. Entry expires 2027-03-31.
+    # bincode 1.3.3 (unmaintained notice, not a vulnerability). Path: prx-sd-update-server (src/legacy/delta.rs,
+    # moved out of prx-sd-updater by P007 batch 4) -> bincode. Only used for the legacy update-server delta format;
+    # removed with the legacy routes by P007 batch 7. Entry expires 2027-03-31.
     "RUSTSEC-2025-0141",
     # P010 C1 (P010-crypto-design.md sections 1.4 and 7): advisories of the openmls_rust_crypto 0.6.0 graph, none
     # reachable in our use; tools/ci/check-advisory-scope.sh proves that only the provider pulls the affected

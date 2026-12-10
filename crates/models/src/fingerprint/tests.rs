@@ -1,6 +1,7 @@
 //! Tests of `prx-fp/1`, the manifests, their signatures, the diff and the
 //! PM-FP rules, on synthetic, inert GGUF files built in memory (tensor bytes
 //! are counting patterns; the overlay payload is the allow-listed marker).
+#![allow(clippy::disallowed_methods)] // test pin sets (P007-update-format 3.3 item 1)
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

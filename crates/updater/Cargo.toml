@@ -5,22 +5,36 @@ authors.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Failure injection and a free-space override for the crash and space tests
+# (`UpdateOptions::hooks`). Only ever enabled from the `[dev-dependencies]`
+# entry below; release builds never carry it.
+test-hooks = []
+
 [dependencies]
+prx-sd-crypto = { workspace = true }
 prx-sd-signatures = { workspace = true }
 reqwest = { workspace = true }
-ed25519-dalek = { workspace = true }
 zstd = { workspace = true }
+tar = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-bincode = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
+thiserror = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+prx-sd-safefs = { workspace = true }
+rustix = { workspace = true, features = ["std", "fs"] }
+
 [dev-dependencies]
+# Signing keys for the test releases, and the gated hooks of this crate.
+prx-sd-crypto = { workspace = true, features = ["signing"] }
+prx-sd-updater = { workspace = true, features = ["test-hooks"] }
+parking_lot = { workspace = true }
 tempfile = "3"
-rand = { workspace = true }
 
 [lints]
 workspace = true

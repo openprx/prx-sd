@@ -27,11 +27,21 @@ disallowed-methods = [
     { path = "heed::EnvOpenOptions::open", reason = "LMDB environments are opened only by prx_sd_signatures::SignatureDatabase::open, behind the gate", allow-invalid = true },
     # P002 batch 1e-4 audit F-1: the read-only statistics only through prx_sd_core::read_signature_stats.
     { path = "prx_sd_signatures::database::read_stats_read_only", reason = "read the signature database statistics only through prx_sd_core::read_signature_stats", allow-invalid = true },
+    # P007-update-format 3.1 and 3.3: trusted keys come only from the compiled pin table in
+    # crates/updater/src/keys.rs (`keys::compiled`); tests allow this at file level.
+    { path = "prx_sd_updater::keys::Keyring::from_table", reason = "pinned keys come only from crates/updater/src/keys.rs (P007-update-format 3.3)", allow-invalid = true },
+    { path = "prx_sd_crypto::PinnedKeys::new", reason = "pinned keys come only from crates/updater/src/keys.rs (P007-update-format 3.3)", allow-invalid = true },
+    # `Pin::new` arrives with P007-0c (private `Pin` fields); until then the entry resolves nowhere.
+    { path = "prx_sd_crypto::Pin::new", reason = "pins exist only in crates/updater/src/keys.rs", allow-invalid = true },
+    { path = "std::boxed::Box::leak", reason = "no 'static data from run-time values; see P007-update-format 3.3" },
+    { path = "std::vec::Vec::leak", reason = "no 'static data from run-time values; see P007-update-format 3.3" },
+    { path = "std::string::String::leak", reason = "no 'static data from run-time values; see P007-update-format 3.3" },
 ]
 
 disallowed-types = [
     { path = "std::sync::Mutex", reason = "Use parking_lot::Mutex" },
     { path = "std::sync::RwLock", reason = "Use parking_lot::RwLock" },
+    { path = "once_cell::sync::Lazy", reason = "use std::sync::LazyLock; never around keys (P007-update-format 3.3)", allow-invalid = true },
 ]
 
 doc-valid-idents = ["LLM", "AI", "API", "PRX", "OpenPRX", "SDK", "UUID", "URL", "WASM", "MCP", "WAF", "YARA", "LMDB", "PE", "ELF", "MachO", "EICAR", ".."]

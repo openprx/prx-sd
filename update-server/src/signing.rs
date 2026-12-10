@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use tracing::info;
 
-use prx_sd_updater::sign_payload;
+use crate::legacy::verify::sign_payload;
 
 /// Load an Ed25519 keypair from a file, or generate and save a new one.
 ///

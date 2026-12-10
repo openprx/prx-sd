@@ -11,7 +11,7 @@ use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use tracing::{error, info, warn};
 
-use prx_sd_updater::delta::DeltaPatch;
+use crate::legacy::delta::DeltaPatch;
 
 use crate::storage::SignatureStorage;
 
@@ -179,7 +179,7 @@ pub async fn publish(
     }
 
     // Decompress and deserialize the patch from the raw body.
-    let patch: DeltaPatch = prx_sd_updater::delta::decode_delta(&body).map_err(|e| {
+    let patch: DeltaPatch = crate::legacy::delta::decode_delta(&body).map_err(|e| {
         error!(error = %e, "failed to decode published delta patch");
         AppError::bad_request(format!("invalid delta patch: {e}"))
     })?;

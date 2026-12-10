@@ -2,6 +2,7 @@
 //! [`PinnedKeys::verify_signed_file`] runs the whole C0 2.3 order, and
 //! operator plugin keys are pinned for `Plugins` only. The `signing` feature
 //! is on for these tests (dev-dependency on the crate itself).
+#![allow(clippy::disallowed_methods)] // test pin sets (P007-update-format 3.3 item 1)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use prx_sd_crypto::{Crypto, CryptoError, Label, Pin, PinnedKeys, Role, SIG_FILE_MAX, SIG_FORMAT, SigningKey, crypto};

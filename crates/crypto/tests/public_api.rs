@@ -2,6 +2,7 @@
 //! signatures with role binding, key IDs, and the streamed labelled hash.
 //! The `signing` feature is on for these tests (dev-dependency on the crate
 //! itself), so the gated code runs.
+#![allow(clippy::disallowed_methods)] // test pin sets (P007-update-format 3.3 item 1)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::HashSet;
