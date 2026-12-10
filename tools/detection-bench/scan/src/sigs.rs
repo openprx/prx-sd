@@ -9,7 +9,9 @@
 //! a regular file (the pax global header GitHub writes is skipped); names
 //! must be relative, without `..`, `.`, empty components or NUL; no
 //! duplicates; at most [`MAX_ENTRIES`] entries, [`MAX_FILE`] per file and
-//! [`MAX_TOTAL`] in total. The single top-level directory of a GitHub
+//! [`MAX_TOTAL`] in total. Every inflated byte, of skipped entries too,
+//! counts against [`MAX_STREAM`], so a gzip bomb in an entry outside the
+//! contract cannot run the inflater unbounded. The single top-level directory of a GitHub
 //! tarball is stripped, and only the contract directories `yara/`, `ioc/`
 //! and `hashes/` are written. Files are created with
 //! `O_CREAT|O_EXCL|O_NOFOLLOW` in a directory this step has just made.
@@ -34,6 +36,10 @@ pub const MAX_FILE: u64 = 512 * 1024 * 1024;
 pub const MAX_TOTAL: u64 = 768 * 1024 * 1024;
 /// The compressed tarball cap, the same as the fetcher's.
 pub const MAX_TARBALL: u64 = 2 * 1024 * 1024 * 1024;
+/// The uncompressed tar stream cap: every byte the inflater produces, headers
+/// and skipped entries included (the same cap as `index-names` uses for this
+/// tarball).
+pub const MAX_STREAM: u64 = 1024 * 1024 * 1024;
 
 /// The top-level directories `sd update` reads (the repository contract).
 pub const CONTRACT_DIRS: [&str; 3] = ["yara", "ioc", "hashes"];
@@ -137,8 +143,37 @@ fn unpack_inner<R: Read>(tarball: R, dest: &Path, create: &mut Create<'_>) -> io
     unpack_tar(flate2::read::GzDecoder::new(tarball.take(MAX_TARBALL)), dest, create)
 }
 
+/// A reader that fails once more than `left` bytes have come through.
+struct StreamCap<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for StreamCap<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Ask for at most one byte past the cap, so crossing it is seen without reading further.
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left.saturating_add(1)).unwrap_or(usize::MAX));
+        let Some(part) = buf.get_mut(..want) else {
+            return Ok(0);
+        };
+        let n = self.inner.read(part)?;
+        let n64 = n as u64;
+        if n64 > self.left {
+            return Err(invalid("tarball decompresses past its cap"));
+        }
+        self.left -= n64;
+        Ok(n)
+    }
+}
+
 fn unpack_tar<R: Read>(tar: R, dest: &Path, create: &mut Create<'_>) -> io::Result<Unpacked> {
-    let mut archive = tar::Archive::new(tar);
+    unpack_tar_capped(tar, dest, create, MAX_STREAM)
+}
+
+fn unpack_tar_capped<R: Read>(tar: R, dest: &Path, create: &mut Create<'_>, cap: u64) -> io::Result<Unpacked> {
+    let mut archive = tar::Archive::new(StreamCap { inner: tar, left: cap });
     let mut out = Unpacked::default();
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut top: Option<String> = None;
@@ -217,9 +252,28 @@ pub fn resolve(sigs: &Path, data: &Path) -> Result<PathBuf, SigsError> {
     if dest.is_dir() {
         return Ok(dest);
     }
-    let f = rustix::fs::open(sigs, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
-    unpack(File::from(f), &dest)?;
+    unpack(open_tarball(sigs)?, &dest)?;
     Ok(dest)
+}
+
+/// Opens the tarball without following a link (`O_NOFOLLOW`; `O_NONBLOCK` so a
+/// FIFO cannot block the open) and checks the descriptor, not the path: a
+/// regular file of at most [`MAX_TARBALL`] bytes.
+fn open_tarball(path: &Path) -> io::Result<File> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid("signature tarball is not a regular file"));
+    }
+    if meta.len() > MAX_TARBALL {
+        return Err(invalid("signature tarball too large"));
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -403,6 +457,77 @@ mod tests {
         std::fs::create_dir(&out).unwrap();
         let e = unpack_tar(zero_tar(&[half, half + 1]), &out, &mut sink).unwrap_err();
         assert_eq!(e.to_string(), "tarball too large");
+    }
+
+    #[test]
+    fn signature_unpack_counts_skipped_entries_against_the_stream_cap() {
+        let mut sink = |_: &Path| -> io::Result<Box<dyn Write>> { Ok(Box::new(io::sink())) };
+        let d = tempfile::tempdir().unwrap();
+        // An entry outside the contract is skipped, not written, but its inflated bytes still count.
+        let mut head = Vec::new();
+        raw_entry(&mut head, b"top/", b'5', b"");
+        let mut hdr = Vec::new();
+        raw_entry(&mut hdr, b"top/bomb.bin", b'0', b"");
+        let size: u64 = 1024 * 1024;
+        hdr[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        hdr[148..156].copy_from_slice(b"        ");
+        let sum: u32 = hdr[..512].iter().map(|&b| u32::from(b)).sum();
+        hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let tar = || {
+            io::Cursor::new(head.clone())
+                .chain(io::Cursor::new(hdr.clone()))
+                .chain(io::repeat(0).take(size))
+                .chain(io::Cursor::new(vec![0u8; 1024]))
+        };
+        let out = d.path().join("over");
+        std::fs::create_dir(&out).unwrap();
+        let err = unpack_tar_capped(tar(), &out, &mut sink, 64 * 1024).unwrap_err();
+        assert_eq!(err.to_string(), "tarball decompresses past its cap");
+        // The same stream within the cap passes, with nothing written.
+        let out = d.path().join("under");
+        std::fs::create_dir(&out).unwrap();
+        let got = unpack_tar_capped(tar(), &out, &mut sink, 4 * 1024 * 1024).unwrap();
+        assert_eq!((got.files, got.bytes, got.skipped_outside_contract), (0, 0, 1));
+        // The real cap holds the written total and its headers.
+        const { assert!(MAX_STREAM > MAX_TOTAL) };
+    }
+
+    #[test]
+    fn resolve_opens_only_a_regular_file_without_following_links() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        let commit = "b".repeat(40);
+        let real = d.path().join("real.tar.gz");
+        std::fs::write(&real, gz(&good())).unwrap();
+        // A link named <commit>.tar.gz is refused by O_NOFOLLOW.
+        let link = d.path().join(format!("{commit}.tar.gz"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(resolve(&link, &data).is_err());
+        assert!(!data.join("sigs").join(&commit).exists());
+        // A directory opens, and is refused by the descriptor check, not by the path.
+        let e = open_tarball(d.path()).unwrap_err();
+        assert_eq!(e.to_string(), "signature tarball is not a regular file");
+        // A FIFO does not block the open and is refused by the descriptor check (rustix has no
+        // mknodat on macOS, so this part runs on Linux).
+        #[cfg(target_os = "linux")]
+        {
+            let commit2 = "c".repeat(40);
+            let fifo = d.path().join(format!("{commit2}.tar.gz"));
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            let e = open_tarball(&fifo).unwrap_err();
+            assert_eq!(e.to_string(), "signature tarball is not a regular file");
+            assert!(resolve(&fifo, &data).is_err());
+            assert!(!data.join("sigs").join(&commit2).exists());
+        }
+        // A regular file passes the descriptor check.
+        assert!(open_tarball(&real).unwrap().metadata().unwrap().is_file());
     }
 
     #[test]
