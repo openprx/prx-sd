@@ -530,6 +530,45 @@ pub fn procs(dir: &Path) -> io::Result<Vec<u32>> {
     Ok(parse_cgroup_procs(&fs::read_to_string(dir.join("cgroup.procs"))?))
 }
 
+/// Child cgroups below this depth are not walked; the kernel's own limit
+/// (`cgroup.max.depth`) is far lower in practice for a tree cgroup.
+const MAX_WALK_DEPTH: usize = 32;
+
+/// The processes in `dir` and in every cgroup below it: the processes that
+/// `cgroup.freeze` and `cgroup.kill` on `dir` act on.
+///
+/// A descendant that vanished during the walk is skipped; one that cannot
+/// be read is an error (the caller cannot then know that it holds no
+/// foreign process). A descendant below [`MAX_WALK_DEPTH`] is an error too.
+pub fn procs_below(dir: &Path) -> io::Result<Vec<u32>> {
+    let mut out = procs(dir)?;
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        let rd = match fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for e in rd {
+            let e = e?;
+            if !e.file_type()?.is_dir() {
+                continue;
+            }
+            if depth >= MAX_WALK_DEPTH {
+                return Err(io::Error::other(format!("cgroup below {} too deep", dir.display())));
+            }
+            let child = e.path();
+            match procs(&child) {
+                Ok(p) => out.extend(p),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
+            stack.push((child, depth.saturating_add(1)));
+        }
+    }
+    Ok(out)
+}
+
 /// Kills every process in `dir` and its descendants (`cgroup.kill` = 1, Linux 5.14).
 ///
 /// The kernel sends `SIGKILL` without `check_kill_permission` (claim
@@ -864,6 +903,25 @@ mod tests {
         assert!(events(&dir).unwrap().frozen);
         fs::write(dir.join("cgroup.procs"), "7\n8\n").unwrap();
         assert_eq!(super::procs(&dir).unwrap(), vec![7, 8]);
+    }
+
+    #[test]
+    fn procs_below_walks_every_child_cgroup() {
+        let (_t, layout) = fixture();
+        let dir = layout.slice_tree_dir(1000, 6);
+        let child = dir.join("made-by-root");
+        let grandchild = child.join("deeper");
+        fs::create_dir_all(&grandchild).unwrap();
+        fs::write(dir.join("cgroup.procs"), "10\n").unwrap();
+        fs::write(child.join("cgroup.procs"), "").unwrap();
+        fs::write(grandchild.join("cgroup.procs"), "99\n").unwrap();
+        let mut all = procs_below(&dir).unwrap();
+        all.sort_unstable();
+        assert_eq!(all, vec![10, 99], "a process in a grandchild cgroup is seen");
+        // A child cgroup without a readable cgroup.procs that still exists:
+        // treated as vanished only when it is gone.
+        fs::remove_file(grandchild.join("cgroup.procs")).unwrap();
+        assert_eq!(procs_below(&dir).unwrap(), vec![10]);
     }
 
     #[test]
