@@ -254,6 +254,10 @@ pub mod bits {
     pub const NETFETCH: u16 = 1 << 6;
     /// Helper identity of the package-manager family (TR-11).
     pub const PKGHELPER: u16 = 1 << 7;
+    /// Member of the `security-processes` set (2.3, A6).
+    pub const SECPROC: u16 = 1 << 8;
+    /// Member of the `credential-processes` set (2.3, 2.4 H-1).
+    pub const CREDPROC: u16 = 1 << 9;
 }
 
 /// The provenance record of one identity (design 1.3).
@@ -478,6 +482,9 @@ mod tests {
         assert_eq!(bits::FWD, 1 << 4);
         assert_eq!(bits::CMDPAT, 1 << 5);
         assert_eq!(bits::NETFETCH, 1 << 6);
+        // `ID_SECPROC` and `ID_CREDPROC` of B0-L2M `memory.h`.
+        assert_eq!(bits::SECPROC, 1 << 8);
+        assert_eq!(bits::CREDPROC, 1 << 9);
         assert_eq!(bits::PKGHELPER, 1 << 7);
     }
 }

@@ -1,0 +1,9 @@
+# Compiled floor of the security-processes set (B0 design 2.3, S12; identity
+# bit SECPROC). Every signal from a governed process to these is refused in
+# tier 1 (A6). sd's own processes and the per-user agent are registered by
+# the service by process, not by this list.
+format = "prx-sd-object-set/2"
+version = 2026121101
+id = "security-processes"
+names = ["auditd", "falco", "clamd", "osqueryd", "apparmor_parser", "aa-notify", "setroubleshootd", "restorecond",
+         "mcstransd"]

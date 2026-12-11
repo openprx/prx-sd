@@ -372,7 +372,7 @@ impl SetFile {
 }
 
 /// The compiled floor: every set file compiled into the binary.
-pub const COMPILED_FILES: [(&str, &str); 16] = [
+pub const COMPILED_FILES: [(&str, &str); 18] = [
     (
         "object-sets/security-tools.toml",
         include_str!("../data/object-sets/security-tools.toml"),
@@ -432,6 +432,14 @@ pub const COMPILED_FILES: [(&str, &str); 16] = [
     (
         "object-sets/interpreters.toml",
         include_str!("../data/object-sets/interpreters.toml"),
+    ),
+    (
+        "object-sets/credential-processes.toml",
+        include_str!("../data/object-sets/credential-processes.toml"),
+    ),
+    (
+        "object-sets/security-processes.toml",
+        include_str!("../data/object-sets/security-processes.toml"),
     ),
     (
         "command-patterns/linux.toml",
@@ -699,6 +707,12 @@ impl ObjectSets {
         }
         if in_names(SetId::Forwarders) {
             out |= bits::FWD;
+        }
+        if in_names(SetId::SecurityProcesses) {
+            out |= bits::SECPROC;
+        }
+        if in_names(SetId::CredentialProcesses) {
+            out |= bits::CREDPROC;
         }
         if self.command_patterns.iter().any(|c| c.binary == name) {
             out |= bits::CMDPAT;
@@ -1077,6 +1091,13 @@ mod tests {
         assert_ne!(b("/usr/bin/btrfs") & bits::CMDPAT, 0);
         assert_ne!(b("/usr/bin/ssh") & bits::FWD, 0);
         assert_eq!(b("/usr/bin/ls"), 0);
+        // B0-L2M (2.3): the process sets matched by identity at exec.
+        assert_ne!(b("/usr/bin/ssh-agent") & bits::CREDPROC, 0);
+        assert_ne!(b("/usr/bin/kwalletd6") & bits::CREDPROC, 0);
+        assert_ne!(b("/usr/lib/firefox/firefox") & bits::CREDPROC, 0);
+        assert_ne!(b("/usr/sbin/auditd") & bits::SECPROC, 0);
+        assert_eq!(b("/usr/sbin/auditd") & bits::CREDPROC, 0);
+        assert_eq!(b("/usr/bin/ssh") & (bits::CREDPROC | bits::SECPROC), 0);
         let linked = sets.identity_bits(Path::new("/opt/app/bin/tool"), &["libpython3.12.so.1.0".to_owned()]);
         assert_ne!(linked & bits::INTERP, 0);
     }
