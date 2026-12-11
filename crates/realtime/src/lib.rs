@@ -39,6 +39,7 @@ pub mod protected_dirs;
 pub mod ransomware;
 pub mod registry_monitor;
 pub mod taint;
+pub mod taint_entry;
 pub mod url_scanner;
 
 #[cfg(target_os = "linux")]

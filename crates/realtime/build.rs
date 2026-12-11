@@ -41,6 +41,8 @@ fn linux_ebpf_build() -> BuildResult {
 
     println!("cargo:rerun-if-changed=src/bpf/prxsd.h");
     println!("cargo:rerun-if-changed=src/bpf/taint.h");
+    println!("cargo:rerun-if-changed=src/bpf/entry.h");
+    println!("cargo:rerun-if-changed=src/bpf/entry.bpf.h");
     println!("cargo:rerun-if-changed=src/bpf/vmlinux.h");
     Ok(())
 }

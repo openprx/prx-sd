@@ -293,6 +293,9 @@ mod taint_skel {
     include!(concat!(env!("OUT_DIR"), "/taint.skel.rs"));
 }
 
+/// B0-L2E entry-point taint: its probes, pins, attach list and table writes.
+mod entry;
+
 use crate::blockstack::{self, NodeFacts};
 use crate::cgroup::{Member, TreePlacer};
 use crate::taint::{
@@ -753,6 +756,8 @@ struct MapsInner {
     /// `st_dev` (as `stat` reports it) to `(fs, subvol)`, from calibration.
     dev_map: Mutex<HashMap<u64, (u32, u64)>>,
     ticks: u64,
+    /// The entry-point taint maps (B0-L2E).
+    entry: entry::EntryMaps,
 }
 
 fn handle(map: &libbpf_rs::MapMut<'_>, name: &str) -> Result<MapHandle> {
@@ -1734,6 +1739,7 @@ struct LoadPlan {
     lsm: bool,
     fmod: bool,
     funcs: KernelFuncs,
+    entry: entry::EntryFuncs,
 }
 
 impl LoadPlan {
@@ -1826,6 +1832,8 @@ fn load_taint(plan: &LoadPlan, with_syscall: bool) -> Result<TaintSkel<'static>>
         }
     }
 
+    entry::configure(&mut open, plan)?;
+
     let f = plan.funcs;
     let (lsm, fmod) = (plan.lsm, plan.fmod);
     let (fput, file_free) = plan.release_prog();
@@ -1864,7 +1872,7 @@ fn attach_list<'a, 'obj>(
     let (lsm, fmod) = (plan.lsm, plan.fmod);
     let (fput, file_free) = plan.release_prog();
     let pick = |l: &'a libbpf_rs::ProgramMut<'obj>, m: &'a libbpf_rs::ProgramMut<'obj>| if lsm { l } else { m };
-    vec![
+    let mut list = vec![
         ("taint_fork", &p.taint_fork, true),
         ("taint_bprm_creds", &p.taint_bprm_creds, true),
         ("taint_bprm_check", &p.taint_bprm_check, true),
@@ -1915,7 +1923,9 @@ fn attach_list<'a, 'obj>(
             pick(&p.taint_t1_inode_rename_lsm, &p.taint_t1_inode_rename_fmod),
             lsm || fmod,
         ),
-    ]
+    ];
+    list.extend(entry::attach_list(skel, plan));
+    list
 }
 
 /// The generation directories under `links/` other than `keep`, and links
@@ -2056,7 +2066,21 @@ impl TaintRuntime {
             lsm: tier1 && opts.refusal == Some(Refusal::Lsm),
             fmod: tier1 && opts.refusal == Some(Refusal::FmodRet),
             funcs,
+            entry: entry::EntryFuncs::probe(),
         };
+        if !plan.entry.bpf_loop {
+            tracing::warn!(
+                "bpf_loop unavailable: interpreter arguments are not parsed, so explicit script operands are not \
+                 bound (degraded TR-4)"
+            );
+        }
+        let unrecorded = plan.entry.unrecorded_pipe_fills();
+        if !unrecorded.is_empty() {
+            tracing::warn!(
+                ?unrecorded,
+                "pipe fill paths without a program: an unrecorded pipe counts as network data once records are lost (KC-16)"
+            );
+        }
 
         // 2. Load; without the kfunc control program where the kernel refuses it.
         let (skel, with_syscall) = match load_taint(&plan, true) {
@@ -2107,6 +2131,7 @@ impl TaintRuntime {
                 fs_table: Mutex::new(FsTable::default()),
                 dev_map: Mutex::new(HashMap::new()),
                 ticks: ticks_per_sec(),
+                entry: entry::EntryMaps::new(&skel, task_storage)?,
             }),
         };
 
@@ -2128,6 +2153,11 @@ impl TaintRuntime {
             };
         })?;
         maps.refresh_fs_table()?;
+        // The managers' locations (TR-11); without them every untrusted file a manager reads governs it.
+        match maps.load_pkg_dirs(Path::new("/")) {
+            Ok(dirs) => tracing::debug!(count = dirs.len(), "package manager locations loaded"),
+            Err(e) => tracing::warn!("package manager locations not loaded: {e:#}"),
+        }
 
         // 4. Attach the new generation.
         let gen_dir = links_dir.join(format!("g{}", plan.my_gen));
