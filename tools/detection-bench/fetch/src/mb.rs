@@ -99,6 +99,8 @@ pub struct MbConfig {
     pub sample_tries: u32,
     /// The run stops once this many distinct samples in a row end as `retry_exhausted`.
     pub max_failures: u32,
+    /// The run stops when more than this many samples in a row are refused (`refusal_streak`).
+    pub max_refusals_in_row: u32,
     pub body_cap: u64,
     pub window_days: i64,
     /// Trial mode: at most this many objects per source type string.
@@ -118,6 +120,7 @@ impl Default for MbConfig {
             backoff_max: Duration::from_secs(3600),
             sample_tries: 3,
             max_failures: 5,
+            max_refusals_in_row: 10,
             body_cap: 256 << 20,
             window_days: 365,
             per_type_limit: None,
@@ -147,6 +150,14 @@ pub enum MbError {
     /// say): the run stops at once and the sample stays pending, so it is never silently refused.
     #[error("json_stop")]
     JsonStop,
+    /// An HTTP 200 answer to `get_file` that is neither JSON nor a ZIP archive (an empty body or an HTML page,
+    /// say): the run stops at once and the sample stays pending.
+    #[error("body_stop")]
+    BodyStop,
+    /// More than [`MbConfig::max_refusals_in_row`] samples in a row were refused: the run stops, and the sample
+    /// that would have exceeded the limit stays pending.
+    #[error("refusal_streak")]
+    RefusalStreak,
     #[error("store: {0}")]
     Store(String),
 }
@@ -176,7 +187,8 @@ pub const MAX_CLASS_LINES: usize = 32;
 /// The failure counts of one run, printed as status lines whether the run passes or stops.
 ///
 /// A class is built only from fixed words and numbers: `http_<status>`, `transport_<kind>`,
-/// `refused_<walker reason>`, `retry_exhausted_<class>`, `metadata_unparsed`, `query_status`, and for
+/// `refused_<walker reason>`, `refused_json_<status>`, `retry_exhausted_<class>`, `json_stop_<word>`,
+/// `body_stop_<word>`, `refusal_streak`, `metadata_unparsed`, `query_status`, and for
 /// `phase=recorded` the reasons of the fetch state. No URL, key, body or sample data is kept; the first failing
 /// endpoint is kept as its host name alone.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -565,6 +577,23 @@ fn classify_file_json(body: &[u8]) -> FileOutcome {
     FileOutcome::JsonStop(FILE_STOP_WORDS.iter().find(|w| **w == qs).copied().unwrap_or("other"))
 }
 
+/// The local file header signature that every `get_file` sample archive starts with.
+const ZIP_LOCAL_HEADER: &[u8] = b"PK\x03\x04";
+
+/// The class word of a non-JSON HTTP 200 answer that is not a sample archive at all, or `None` when the body starts
+/// like a ZIP archive (which the walker then checks): `empty` for no bytes or only whitespace, `html` when the
+/// first other byte is `<`, `not_zip` for anything else.
+fn body_stop_word(body: &[u8]) -> Option<&'static str> {
+    if body.starts_with(ZIP_LOCAL_HEADER) {
+        return None;
+    }
+    Some(match body.iter().find(|b| !b.is_ascii_whitespace()) {
+        None => "empty",
+        Some(b'<') => "html",
+        Some(_) => "not_zip",
+    })
+}
+
 /// What one `get_file` request produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOutcome {
@@ -574,6 +603,8 @@ pub enum FileOutcome {
     Refused(&'static str),
     /// A JSON answer that is not a documented refusal of the sample: the run stops (class `json_stop_<word>`).
     JsonStop(&'static str),
+    /// A non-JSON answer that is not a ZIP archive at all: the run stops (class `body_stop_<word>`).
+    BodyStop(&'static str),
     /// A retryable failure (5xx, transport), with its failure class.
     Retry(String),
     /// HTTP 429: never retried.
@@ -625,13 +656,19 @@ pub async fn get_file<H: Http>(
             tracing::info!(%url, body = %redactor.body_excerpt(&r.body), "get_file returned JSON");
             classify_file_json(&r.body)
         }
-        Ok(r) => match walker::walk(&r.body, true) {
-            Ok(_) => FileOutcome::Archive(r.body),
-            Err(e) => {
-                tracing::info!(%url, reason = e.reason(), "get_file archive refused by the walker");
-                FileOutcome::Refused(e.reason())
+        Ok(r) => {
+            if let Some(word) = body_stop_word(&r.body) {
+                tracing::warn!(%url, word, "get_file answer is not an archive");
+                return FileOutcome::BodyStop(word);
             }
-        },
+            match walker::walk(&r.body, true) {
+                Ok(_) => FileOutcome::Archive(r.body),
+                Err(e) => {
+                    tracing::info!(%url, reason = e.reason(), "get_file archive refused by the walker");
+                    FileOutcome::Refused(e.reason())
+                }
+            }
+        }
     }
 }
 
@@ -641,9 +678,11 @@ pub async fn get_file<H: Http>(
 /// most `sample_tries` tries on that sample, with back-off from `backoff_start` doubling to `backoff_max`; then
 /// the sample is recorded in the fetch state as `retry_exhausted_<class>` (never in a snapshot), marked done so
 /// a resume skips it, and the run moves on. The run stops with `too_many_failures` once `max_failures`
-/// distinct samples in a row end that way, at once with `rate_limited` on HTTP 429, and at once with
-/// `json_stop` on a JSON answer that is not a documented refusal of the sample (`file_not_found`,
-/// `illegal_sha256_hash`); a stopped sample is not marked done. The state is saved after every object.
+/// distinct samples in a row end that way, at once with `rate_limited` on HTTP 429, at once with `json_stop` on a
+/// JSON answer that is not a documented refusal of the sample (`file_not_found`, `illegal_sha256_hash`), at once
+/// with `body_stop` on any other answer that is not a ZIP archive at all, and with `refusal_streak` instead of
+/// refusing a sample when `max_refusals_in_row` samples in a row were already refused; a stopped sample is not
+/// marked done. The state is saved after every object.
 #[allow(clippy::too_many_arguments)]
 pub async fn download<H: Http, T: Clock + Sleeper>(
     http: &H,
@@ -662,6 +701,8 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
     // Tries on the current sample, and distinct samples in a row that ended as `retry_exhausted`.
     let mut tries = 0u32;
     let mut exhausted_in_row = 0u32;
+    // Samples in a row that were refused; a stored sample or an exhausted one ends the row.
+    let mut refused_in_row = 0u32;
     let mut first = true;
     // Collected first: the loop mutates `state`, which the filter borrows.
     #[allow(clippy::needless_collect)]
@@ -708,6 +749,7 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
                 state.done.push(sel.source_ref.clone());
                 save(state)?;
                 tries = 0;
+                refused_in_row = 0;
                 exhausted_in_row += 1;
                 if exhausted_in_row >= cfg.max_failures {
                     return Err(MbError::TooManyFailures);
@@ -720,12 +762,23 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
                 save(state)?;
                 return Err(MbError::JsonStop);
             }
+            FileOutcome::BodyStop(word) => {
+                fails.note(Phase::Download, &format!("body_stop_{word}"), &cfg.api, redactor);
+                save(state)?;
+                return Err(MbError::BodyStop);
+            }
             FileOutcome::Fatal(status) => {
                 fails.note(Phase::Download, &format!("http_{status}"), &cfg.api, redactor);
                 save(state)?;
                 return Err(MbError::HttpStatus(status));
             }
             FileOutcome::Refused(reason) => {
+                if refused_in_row >= cfg.max_refusals_in_row {
+                    fails.note(Phase::Download, "refusal_streak", &cfg.api, redactor);
+                    save(state)?;
+                    return Err(MbError::RefusalStreak);
+                }
+                refused_in_row += 1;
                 fails.note(Phase::Download, &format!("refused_{reason}"), &cfg.api, redactor);
                 state.errors.push(FetchErrorRecord {
                     source_ref: sel.source_ref.clone(),
@@ -733,6 +786,7 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
                 });
             }
             FileOutcome::Archive(bytes) => {
+                refused_in_row = 0;
                 let delivered = store.put(&bytes, true).map_err(|e| MbError::Store(e.to_string()))?;
                 let source_ref = Lineage::new(sel.source_ref.as_str()).map_err(|_| MbError::Store("ref".to_owned()))?;
                 state.records.push(record_for(
@@ -1135,6 +1189,119 @@ pub(crate) mod tests {
             fails.lines().first().map(String::as_str),
             Some("fail_class=refused_json_illegal_sha256_hash phase=download count=1")
         );
+    }
+
+    #[test]
+    fn non_archive_answers_stop_the_run() {
+        // Only a body that starts like a ZIP archive goes to the walker; anything else is not a sample.
+        assert_eq!(body_stop_word(b""), Some("empty"));
+        assert_eq!(body_stop_word(b" \r\n\t"), Some("empty"));
+        assert_eq!(
+            body_stop_word(b"<!DOCTYPE html><title>Maintenance</title>"),
+            Some("html")
+        );
+        assert_eq!(body_stop_word(b"\n  <html>"), Some("html"));
+        assert_eq!(body_stop_word(b"Service temporarily unavailable"), Some("not_zip"));
+        assert_eq!(body_stop_word(b"\x1f\x8b\x08\x00"), Some("not_zip"));
+        assert_eq!(
+            body_stop_word(b"PK\x05\x06"),
+            Some("not_zip"),
+            "an empty archive holds no sample"
+        );
+        assert_eq!(body_stop_word(b"PK\x03\x04"), None);
+        assert_eq!(body_stop_word(&archive(&[Entry::Aes("x")])), None);
+        for (body, word) in [
+            (b"".to_vec(), "empty"),
+            (b"<html><body>Please log in</body></html>".to_vec(), "html"),
+            (b"daily download limit reached, come back tomorrow".to_vec(), "not_zip"),
+        ] {
+            let run = Run::new();
+            let http = scripted(
+                vec![Ok(ok(archive(&[Entry::Aes("x")]))), Ok(ok(body))],
+                ok(archive(&[Entry::Aes("y")])),
+            );
+            let mut st = Run::state(3);
+            let (out, fails) = run.go(&http, &mut st);
+            assert_eq!(out, Err(MbError::BodyStop), "{word}");
+            assert_eq!(out.unwrap_err().to_string(), "body_stop");
+            assert_eq!(
+                http.requests.lock().len(),
+                2,
+                "no retry and no further sample after the stop"
+            );
+            assert_eq!((st.records.len(), st.errors.len(), st.done.len()), (1, 0, 1));
+            assert!(!st.is_done(&format!("{:064x}", 1)), "the stopped sample stays pending");
+            assert!(!st.complete);
+            let lines = fails.lines();
+            assert_eq!(
+                lines,
+                vec![
+                    format!("fail_class=body_stop_{word} phase=download count=1"),
+                    format!("fail_host=mb-api.abuse.ch phase=download class=body_stop_{word}"),
+                ]
+            );
+            for l in &lines {
+                assert!(
+                    capture_safe(l) && !l.contains("log in") && !l.contains("tomorrow"),
+                    "{l}"
+                );
+            }
+            let saved = run
+                .meta
+                .load_state(&Label::new("mb").unwrap(), &Label::new("corpus-20261208").unwrap())
+                .unwrap();
+            assert_eq!((saved.done.len(), saved.errors.len()), (1, 0));
+        }
+        // A body that starts like an archive but breaks its structure is still one refused sample.
+        let run = Run::new();
+        let http = scripted(
+            vec![Ok(ok(b"PK\x03\x04 broken".to_vec()))],
+            ok(archive(&[Entry::Aes("x")])),
+        );
+        let mut st = Run::state(2);
+        assert_eq!(run.go(&http, &mut st).0, Ok(Outcome::Complete));
+        assert_eq!(st.errors.first().map(|e| e.reason.as_str()), Some("structure"));
+        assert_eq!(st.records.len(), 1);
+    }
+
+    #[test]
+    fn more_than_ten_refusals_in_a_row_stop_the_run() {
+        let refused = || Ok(ok(br#"{"query_status":"file_not_found"}"#.to_vec()));
+        // Ten refusals, one stored sample (which ends the row), then refusals until the row passes ten.
+        let mut head: Vec<Result<HttpResponse, HttpError>> = (0..10).map(|_| refused()).collect();
+        head.push(Ok(ok(archive(&[Entry::Aes("x")]))));
+        let run = Run::new();
+        let http = scripted(head, ok(br#"{"query_status":"file_not_found"}"#.to_vec()));
+        let mut st = Run::state(30);
+        let (out, fails) = run.go(&http, &mut st);
+        assert_eq!(out, Err(MbError::RefusalStreak));
+        assert_eq!(out.unwrap_err().to_string(), "refusal_streak");
+        assert_eq!(http.requests.lock().len(), 10 + 1 + 11);
+        assert_eq!((st.records.len(), st.errors.len(), st.done.len()), (1, 20, 21));
+        assert!(
+            !st.is_done(&format!("{:064x}", 21)),
+            "the sample past the limit stays pending"
+        );
+        assert!(!st.complete);
+        let lines = fails.lines();
+        assert_eq!(
+            lines,
+            vec![
+                "fail_class=refusal_streak phase=download count=1".to_owned(),
+                "fail_class=refused_json_file_not_found phase=download count=20".to_owned(),
+                "fail_host=mb-api.abuse.ch phase=download class=refused_json_file_not_found".to_owned(),
+            ]
+        );
+        assert!(lines.iter().all(|l| capture_safe(l)));
+        // Exactly ten refusals in a row are within the limit, and an exhausted sample also ends the row.
+        let mut head: Vec<Result<HttpResponse, HttpError>> = (0..10).map(|_| refused()).collect();
+        head.extend([Ok(status(503)), Ok(status(503)), Ok(status(503))]);
+        head.extend((0..10).map(|_| refused()));
+        let run = Run::new();
+        let http = scripted(head, ok(archive(&[Entry::Aes("x")])));
+        let mut st = Run::state(22);
+        assert_eq!(run.go(&http, &mut st).0, Ok(Outcome::Complete));
+        assert_eq!((st.records.len(), st.errors.len()), (1, 21));
     }
 
     fn status(code: u16) -> HttpResponse {
