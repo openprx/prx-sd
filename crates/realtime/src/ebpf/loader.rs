@@ -366,6 +366,13 @@ pub struct TaintOptions {
     /// Tests only: start as if `generic_shutdown_super` could not be traced.
     #[cfg(feature = "test-hooks")]
     pub hide_sb_shutdown: bool,
+    /// Flip `taint_cfg.generation` to the new programs inside
+    /// [`TaintRuntime::start`]. `false` leaves them attached but inactive
+    /// (the previous generation, if any, keeps acting) until
+    /// [`TaintRuntime::activate`]: the service fills `trusted_inode` from the
+    /// trust index first, and governs only from the end of the first-run
+    /// baseline (P000-D8).
+    pub activate: bool,
 }
 
 impl TaintOptions {
@@ -388,6 +395,7 @@ impl TaintOptions {
             wgen_capacity: None,
             #[cfg(feature = "test-hooks")]
             hide_sb_shutdown: false,
+            activate: true,
         }
     }
 }
@@ -1095,6 +1103,25 @@ impl TaintMaps {
     /// Removes a trusted identity.
     pub fn remove_trusted(&self, key: &ObjKey) -> Result<()> {
         delete_key(&self.inner.trusted_inode, &key.to_kernel_bytes(), "trusted_inode")
+    }
+
+    /// Every trusted entry the kernel holds now (the service reconciles its
+    /// view with it after a restart on pinned state). An entry removed while
+    /// the map is walked may be missing, one that does not decode is skipped.
+    pub fn trusted_entries(&self) -> Result<Vec<(ObjKey, TrustedVal)>> {
+        let map = &self.inner.trusted_inode;
+        let mut out = Vec::new();
+        for k in map.keys() {
+            let Some(key) = ObjKey::from_kernel_bytes(&k) else { continue };
+            if let Some(v) = map
+                .lookup(&k, MapFlags::ANY)
+                .context("trusted_inode lookup")?
+                .and_then(|b| TrustedVal::from_kernel_bytes(&b))
+            {
+                out.push((key, v));
+            }
+        }
+        Ok(out)
     }
 
     /// The global write generation and the floor (TR-7, G1).
@@ -1958,6 +1985,8 @@ pub struct TaintRuntime {
     maps: TaintMaps,
     pin_dir: PathBuf,
     generation: u32,
+    /// `taint_cfg.generation` names this runtime's programs.
+    active: bool,
 }
 
 impl TaintRuntime {
@@ -1976,6 +2005,8 @@ impl TaintRuntime {
     /// 5. `taint_cfg.generation` flips to `n + 1` in one map write: from then on
     ///    only the new programs act;
     /// 6. the old generation's links are unpinned, which detaches them.
+    ///
+    /// With `opts.activate` false, steps 5 and 6 wait for [`Self::activate`].
     ///
     /// Test builds refuse to start without a test scope (design 1.10).
     pub fn start(opts: &TaintOptions) -> Result<Self> {
@@ -2148,17 +2179,6 @@ impl TaintRuntime {
             link.pin(&path).with_context(|| format!("pin link {name}"))?;
         }
 
-        // 5. Flip.
-        maps.update_cfg(|c| c.generation = plan.my_gen)?;
-
-        // 6. Detach the old generation.
-        for old in stale_link_paths(&links_dir, &gen_dir) {
-            if let Err(e) = unpin_links(&old) {
-                tracing::warn!("old taint links not removed: {e:#}");
-            }
-        }
-        // Mounts that appeared while loading.
-        maps.refresh_fs_table()?;
         tracing::info!(
             tier = opts.tier.as_str(),
             task_storage,
@@ -2166,13 +2186,48 @@ impl TaintRuntime {
             scope = scope_cgroup,
             "B0 taint programs attached"
         );
-
-        Ok(Self {
+        let mut rt = Self {
             _skel: skel,
             maps,
             pin_dir: opts.pin_dir.clone(),
             generation: plan.my_gen,
-        })
+            active: false,
+        };
+        if opts.activate {
+            rt.activate()?;
+        }
+        Ok(rt)
+    }
+
+    /// Steps 5 and 6 of [`Self::start`]: `taint_cfg.generation` flips to this
+    /// runtime's programs in one map write, then the links of every other
+    /// generation are unpinned. Until then the previous generation (after a
+    /// restart on pinned state) or nothing (a fresh start) acts. Idempotent.
+    pub fn activate(&mut self) -> Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        // 5. Flip.
+        self.maps.update_cfg(|c| c.generation = self.generation)?;
+        self.active = true;
+
+        // 6. Detach the old generation.
+        let links_dir = self.pin_dir.join("links");
+        let gen_dir = links_dir.join(format!("g{}", self.generation));
+        for old in stale_link_paths(&links_dir, &gen_dir) {
+            if let Err(e) = unpin_links(&old) {
+                tracing::warn!("old taint links not removed: {e:#}");
+            }
+        }
+        // Mounts that appeared while loading.
+        self.maps.refresh_fs_table()?;
+        tracing::info!(generation = self.generation, "B0 taint programs active");
+        Ok(())
+    }
+
+    /// Whether this runtime's programs are the ones that act.
+    pub const fn is_active(&self) -> bool {
+        self.active
     }
 
     /// The shared map handles.

@@ -392,6 +392,31 @@ impl TrustStore {
         })
     }
 
+    /// Sets the write generation of existing records in one transaction:
+    /// the service's kernel fill (TR-7, G1), whose kernel entry for an
+    /// identity loaded again (after a reboot, or after the entry was gone)
+    /// carries the generation of that load, so later lookups compare with
+    /// it. A record that is gone or no longer decodes is skipped. Returns
+    /// how many records changed.
+    pub fn set_write_generations(&self, items: Vec<(IdentityKey, u64)>) -> Result<u64, StoreError> {
+        self.write(move |w, d| {
+            let mut changed = 0;
+            for (id, generation) in &items {
+                let key = id.to_bytes();
+                let Some(mut prov) = d.prov.get(w, &key)?.and_then(Provenance::decode) else {
+                    continue;
+                };
+                if prov.write_gen == Some(*generation) {
+                    continue;
+                }
+                prov.write_gen = Some(*generation);
+                d.prov.put(w, &key, &prov.encode()?)?;
+                changed += 1;
+            }
+            Ok(changed)
+        })
+    }
+
     /// Every readable record, in key order, up to `limit`.
     pub fn provenance_records(&self, limit: usize) -> Result<Vec<(IdentityKey, Provenance)>, StoreError> {
         self.read(|r, d| {
@@ -406,6 +431,21 @@ impl TrustStore {
                 }
             }
             Ok(out)
+        })
+    }
+
+    /// Calls `f` with every readable record, in key order, inside one read
+    /// transaction (the service's kernel fill, design 1.10). `f` must not
+    /// use the store: a second transaction on the same thread fails.
+    pub fn for_each_provenance(&self, mut f: impl FnMut(IdentityKey, Provenance)) -> Result<(), StoreError> {
+        self.read(|r, d| {
+            for entry in d.prov.iter(r)? {
+                let (key, value) = entry?;
+                if let (Some(id), Some(prov)) = (IdentityKey::from_bytes(key), Provenance::decode(value)) {
+                    f(id, prov);
+                }
+            }
+            Ok(())
         })
     }
 
@@ -1102,6 +1142,41 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    /// The service's fill walks every record in key order, the same set
+    /// `provenance_records` returns.
+    #[test]
+    fn for_each_provenance_walks_every_record_in_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore::open(&dir.path().join("trust")).unwrap();
+        for ino in [5, 1, 3] {
+            store.put_provenance(id(ino), &record(1)).unwrap();
+        }
+        let mut seen = Vec::new();
+        store.for_each_provenance(|id, p| seen.push((id, p))).unwrap();
+        assert_eq!(seen, store.provenance_records(usize::MAX).unwrap());
+        let inos: Vec<u64> = seen.iter().map(|(id, _)| id.obj.ino).collect();
+        assert_eq!(inos, vec![1, 3, 5]);
+    }
+
+    /// The fill's generation update changes only records that exist and
+    /// differ, in one transaction.
+    #[test]
+    fn set_write_generations_updates_existing_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore::open(&dir.path().join("trust")).unwrap();
+        let mut same = record(1);
+        same.write_gen = Some(7);
+        store.put_provenance(id(1), &same).unwrap();
+        store.put_provenance(id(2), &record(1)).unwrap();
+        let changed = store
+            .set_write_generations(vec![(id(1), 7), (id(2), 9), (id(3), 4)])
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(store.provenance(&id(1)).unwrap().unwrap().write_gen, Some(7));
+        assert_eq!(store.provenance(&id(2)).unwrap().unwrap().write_gen, Some(9));
+        assert_eq!(store.provenance(&id(3)).unwrap(), None);
     }
 
     #[test]

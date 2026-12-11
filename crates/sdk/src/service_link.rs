@@ -24,6 +24,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -33,7 +34,7 @@ pub use prx_sd_realtime::liveness::SourceLiveness;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
-use crate::status::{DetectOnlyReason, Enforcement, SystemService};
+use crate::status::{B0Tier, DetectOnlyReason, Enforcement, SystemService};
 #[cfg(unix)]
 use crate::status::{ServiceProof, ServiceProofFailure};
 
@@ -272,6 +273,10 @@ const CODE_PARTIAL_COVERAGE: u8 = 4;
 const CODE_UNCONFINED_WORKERS: u8 = 5;
 /// `detect_only` without a reason.
 const CODE_DETECT_ONLY: u8 = 6;
+/// Contract A29d: default protection does not enforce its core.
+const CODE_DEFAULT_PROTECTION_OFF: u8 = 7;
+/// Contract A29d: the first-run baseline is still running.
+const CODE_BASELINE_PENDING: u8 = 8;
 
 /// The byte of `detect_only` with `reason`; the client-only reasons are
 /// stored as `detect_only` without a reason.
@@ -282,12 +287,14 @@ const fn detect_only_code(reason: DetectOnlyReason) -> u8 {
         DetectOnlyReason::VerdictUnavailable => CODE_VERDICT_UNAVAILABLE,
         DetectOnlyReason::PartialCoverage => CODE_PARTIAL_COVERAGE,
         DetectOnlyReason::UnconfinedWorkers => CODE_UNCONFINED_WORKERS,
+        DetectOnlyReason::DefaultProtectionOff => CODE_DEFAULT_PROTECTION_OFF,
+        DetectOnlyReason::BaselinePending => CODE_BASELINE_PENDING,
         DetectOnlyReason::Unspecified | DetectOnlyReason::NotReported => CODE_DETECT_ONLY,
     }
 }
 
-/// The state a byte stands for; a byte outside `0..=6` reads as
-/// `detect_only` without a reason. Never [`Enforcement::Unknown`].
+/// The state a byte stands for; a byte outside `0..=8` reads as
+/// `detect_only` without a reason (A29d). Never [`Enforcement::Unknown`].
 const fn decode_enforcement(code: u8) -> (Enforcement, Option<DetectOnlyReason>) {
     let reason = match code {
         CODE_BLOCKING => return (Enforcement::Blocking, None),
@@ -296,6 +303,8 @@ const fn decode_enforcement(code: u8) -> (Enforcement, Option<DetectOnlyReason>)
         CODE_VERDICT_UNAVAILABLE => Some(DetectOnlyReason::VerdictUnavailable),
         CODE_PARTIAL_COVERAGE => Some(DetectOnlyReason::PartialCoverage),
         CODE_UNCONFINED_WORKERS => Some(DetectOnlyReason::UnconfinedWorkers),
+        CODE_DEFAULT_PROTECTION_OFF => Some(DetectOnlyReason::DefaultProtectionOff),
+        CODE_BASELINE_PENDING => Some(DetectOnlyReason::BaselinePending),
         _ => None,
     };
     (Enforcement::DetectOnly, reason)
@@ -349,6 +358,61 @@ impl PartialEq for EnforcementCell {
 
 impl Eq for EnforcementCell {}
 
+/// Tier codes of a [`B0Cell`]: fixed, never enum discriminants.
+const TIER_OFF: u64 = 0;
+const TIER_T2: u64 = 1;
+const TIER_T1_LSM: u64 = 2;
+const TIER_T1_FMOD_RET: u64 = 3;
+
+/// The B0 tier and degraded rows the service reports (contract A29d).
+///
+/// One word holds both, so a reply never pairs one tier with another tier's
+/// rows; the beacon reads it at reply time. The service sets it; nothing
+/// derives it from the back end. Default: tier `off`, no rows. Cheap to
+/// clone; clones share the state.
+#[derive(Debug, Clone, Default)]
+pub struct B0Cell(Arc<AtomicU64>);
+
+impl B0Cell {
+    /// A cell that reports tier `off` and no degraded row.
+    pub fn off() -> Self {
+        Self::default()
+    }
+
+    /// Report `tier` and the degraded-row set `degraded` from now on.
+    /// [`B0Tier::Unknown`] is stored as `off`: a service always knows.
+    pub fn set(&self, tier: B0Tier, degraded: u32) {
+        let code = match tier {
+            B0Tier::T2 => TIER_T2,
+            B0Tier::T1Lsm => TIER_T1_LSM,
+            B0Tier::T1FmodRet => TIER_T1_FMOD_RET,
+            B0Tier::Off | B0Tier::Unknown => TIER_OFF,
+        };
+        self.0.store((code << 32) | u64::from(degraded), Ordering::Release);
+    }
+
+    /// The current tier (never [`B0Tier::Unknown`]) and degraded-row set.
+    pub fn load(&self) -> (B0Tier, u32) {
+        let word = self.0.load(Ordering::Acquire);
+        let tier = match word >> 32 {
+            TIER_T2 => B0Tier::T2,
+            TIER_T1_LSM => B0Tier::T1Lsm,
+            TIER_T1_FMOD_RET => B0Tier::T1FmodRet,
+            _ => B0Tier::Off,
+        };
+        (tier, u32::try_from(word & u64::from(u32::MAX)).unwrap_or(0))
+    }
+}
+
+/// Two cells are equal when they report the same state now.
+impl PartialEq for B0Cell {
+    fn eq(&self, other: &Self) -> bool {
+        self.load() == other.load()
+    }
+}
+
+impl Eq for B0Cell {}
+
 /// What the beacon reports about the service besides its pid, start time and
 /// heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,6 +427,8 @@ pub struct BeaconInfo {
     /// Read at reply time (contract A29b). Default: detection only, no
     /// authorisation source (fail-safe).
     pub enforcement: EnforcementCell,
+    /// Read at reply time (contract A29d). Default: tier `off`, no rows.
+    pub b0: B0Cell,
     /// `data_dir` is the resolved directory a trust decision judged: it is
     /// reported as it is and not resolved a second time, so the beacon names
     /// the directory the service works in even if a link has changed since.
@@ -376,8 +442,16 @@ impl BeaconInfo {
             watching,
             backend,
             enforcement: EnforcementCell::detect_only(DetectOnlyReason::NoAuthSource),
+            b0: B0Cell::off(),
             judged: false,
         }
+    }
+
+    /// Report the state of `b0` instead of the default (contract A29d).
+    #[must_use]
+    pub fn with_b0(mut self, b0: B0Cell) -> Self {
+        self.b0 = b0;
+        self
     }
 
     /// Report the state of `enforcement` instead of the default.
@@ -427,6 +501,48 @@ struct Reply {
         skip_serializing_if = "Option::is_none"
     )]
     detect_only_reason: Option<DetectOnlyReason>,
+    /// Contract A29d. Parsed so that it never fails: absent, or anything but
+    /// a wire tier, is [`B0Tier::Unknown`].
+    #[serde(default, deserialize_with = "lenient_tier")]
+    b0_tier: B0Tier,
+    /// Contract A29d. Parsed so that it never fails: absent, or anything but
+    /// a `u32`, is `None` (the probe reports 0 with `degraded_unknown`).
+    #[serde(
+        default,
+        deserialize_with = "lenient_degraded",
+        skip_serializing_if = "Option::is_none"
+    )]
+    b0_degraded: Option<u32>,
+}
+
+/// A wire tier as such; any other JSON value is [`B0Tier::Unknown`].
+#[cfg(unix)]
+fn lenient_tier<'de, D: serde::Deserializer<'de>>(de: D) -> Result<B0Tier, D::Error> {
+    Ok(match serde_json::Value::deserialize(de)? {
+        serde_json::Value::String(s) => B0Tier::from_wire(&s).unwrap_or(B0Tier::Unknown),
+        _ => B0Tier::Unknown,
+    })
+}
+
+/// A `u32` as such; any other JSON value is `None`, never an error.
+#[cfg(unix)]
+fn lenient_degraded<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
+    Ok(serde_json::Value::deserialize(de)?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok()))
+}
+
+/// The tier with the longest wire value (contract A29d): the reply template
+/// is size-checked with it.
+#[cfg(unix)]
+fn longest_wire_tier() -> B0Tier {
+    B0Tier::WIRE.into_iter().fold(B0Tier::Off, |longest, tier| {
+        if tier.wire().map_or(0, str::len) > longest.wire().map_or(0, str::len) {
+            tier
+        } else {
+            longest
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -630,9 +746,10 @@ mod unix {
     use tokio::sync::Semaphore;
 
     use super::{
-        BeaconInfo, CONNECTION_DEADLINE, DetectOnlyReason, Enforcement, EnforcementCell, Heartbeat, MAGIC,
+        B0Cell, BeaconInfo, CONNECTION_DEADLINE, DetectOnlyReason, Enforcement, EnforcementCell, Heartbeat, MAGIC,
         MAX_CONNECTIONS, MAX_HEARTBEAT_AGE_SECS, PROBE_DEADLINE, PROTO, REPLY_MAX, REQUEST, REQUEST_MAX, Reply,
         ServiceBeacon, ServiceLink, ServiceProof, ServiceProofFailure, SystemService, longest_wire_reason,
+        longest_wire_tier,
     };
     use crate::path::SdkPath;
 
@@ -655,6 +772,7 @@ mod unix {
         template: Reply,
         heartbeat: Heartbeat,
         enforcement: EnforcementCell,
+        b0: B0Cell,
     }
 
     impl State {
@@ -662,6 +780,9 @@ mod unix {
             let mut reply = self.template.clone();
             reply.heartbeat_age_secs = self.heartbeat.reported_age_secs_at(std::time::Instant::now());
             (reply.enforcement, reply.detect_only_reason) = self.enforcement.load();
+            let (tier, degraded) = self.b0.load();
+            reply.b0_tier = tier;
+            reply.b0_degraded = Some(degraded);
             reply.encode()
         }
     }
@@ -689,6 +810,9 @@ mod unix {
             // The longest the cell can make it (contract A29b C5).
             enforcement: Enforcement::DetectOnly,
             detect_only_reason: Some(longest_wire_reason()),
+            // The longest tier and a 10-digit row set (contract A29d).
+            b0_tier: longest_wire_tier(),
+            b0_degraded: Some(u32::MAX),
         };
         // Refuse at start, not on every request, a reply that cannot fit,
         // whatever the enforcement cell holds later.
@@ -708,6 +832,7 @@ mod unix {
             template,
             heartbeat,
             enforcement: info.enforcement,
+            b0: info.b0,
         });
         let task = tokio::spawn(accept_loop(listener, state));
         Ok(ServiceBeacon { socket, identity, task })
@@ -869,6 +994,9 @@ mod unix {
             backend: reply.backend,
             enforcement,
             detect_only_reason,
+            b0_tier: reply.b0_tier,
+            b0_degraded: reply.b0_degraded.unwrap_or(0),
+            b0_degraded_unknown: reply.b0_degraded.is_none(),
         })
     }
 
@@ -894,7 +1022,8 @@ mod tests {
 
     use prx_sd_realtime::liveness::source_liveness;
 
-    use super::{DetectOnlyReason, Enforcement, EnforcementCell, Heartbeat};
+    use super::{B0Cell, DetectOnlyReason, Enforcement, EnforcementCell, Heartbeat};
+    use crate::status::B0Tier;
 
     const SEC: Duration = Duration::from_secs(1);
 
@@ -975,9 +1104,9 @@ mod tests {
         assert!(heartbeat.loop_age_ms_at(Instant::now() + 70 * SEC) >= 9_000);
     }
 
-    /// Contract A29c: each state and reason has its fixed byte, `0` to `6`,
-    /// and round-trips through it; a byte outside the range reads as
-    /// detection only without a reason.
+    /// Contracts A29c and A29d: each state and reason has its fixed byte,
+    /// `0` to `8`, and round-trips through it; a byte outside the range reads
+    /// as detection only without a reason.
     #[test]
     fn enforcement_cell_codes_are_fixed() {
         let cases = [
@@ -988,6 +1117,8 @@ mod tests {
             (4, Enforcement::DetectOnly, Some(DetectOnlyReason::PartialCoverage)),
             (5, Enforcement::DetectOnly, Some(DetectOnlyReason::UnconfinedWorkers)),
             (6, Enforcement::DetectOnly, None),
+            (7, Enforcement::DetectOnly, Some(DetectOnlyReason::DefaultProtectionOff)),
+            (8, Enforcement::DetectOnly, Some(DetectOnlyReason::BaselinePending)),
         ];
         for (code, enforcement, reason) in cases {
             assert_eq!(super::decode_enforcement(code), (enforcement, reason), "byte {code}");
@@ -1010,7 +1141,7 @@ mod tests {
             assert_eq!(cell.load(), (Enforcement::DetectOnly, None));
         }
         // Unreachable bytes fail safe: never blocking, never a reason.
-        for code in 7..=u8::MAX {
+        for code in 9..=u8::MAX {
             assert_eq!(
                 super::decode_enforcement(code),
                 (Enforcement::DetectOnly, None),
@@ -1027,6 +1158,23 @@ mod tests {
             cell.load(),
             (Enforcement::DetectOnly, Some(DetectOnlyReason::VerdictUnavailable))
         );
+    }
+
+    /// Contract A29d: the cell holds one tier and one row set together; the
+    /// default is `off` with no rows; `Unknown` is stored as `off`.
+    #[test]
+    fn b0_cell_round_trips_every_tier_and_row_set() {
+        let cell = B0Cell::off();
+        assert_eq!(cell.load(), (B0Tier::Off, 0));
+        let clone = cell.clone();
+        for tier in B0Tier::WIRE {
+            for rows in [0, 1, 1 << 16, 1 << 31, u32::MAX] {
+                cell.set(tier, rows);
+                assert_eq!(clone.load(), (tier, rows), "{tier:?} {rows}");
+            }
+        }
+        cell.set(B0Tier::Unknown, 7);
+        assert_eq!(cell.load(), (B0Tier::Off, 7));
     }
 
     #[test]

@@ -1043,6 +1043,8 @@ pub mod tests {
             "verdict_unavailable",
             "partial_coverage",
             "unconfined_workers",
+            "default_protection_off",
+            "baseline_pending",
         ]
         .into_iter()
         .map(|reason| {
@@ -1345,6 +1347,8 @@ pub mod tests {
             ("verdict_unavailable", DetectOnlyReason::VerdictUnavailable),
             ("partial_coverage", DetectOnlyReason::PartialCoverage),
             ("unconfined_workers", DetectOnlyReason::UnconfinedWorkers),
+            ("default_protection_off", DetectOnlyReason::DefaultProtectionOff),
+            ("baseline_pending", DetectOnlyReason::BaselinePending),
         ] {
             cases.push((
                 format!("detect only {wire}"),

@@ -367,6 +367,15 @@ errors-health-warning-service-detect-only-partial-coverage = The protection serv
 # confinement.
 errors-health-warning-service-detect-only-unconfined-workers = The protection service does not block threats because its scan processes are not isolated (no scan user or system-call filter)
 
+# Health warning, protection mode: default protection (unknown programs
+# governed) does not run, or does not yet protect credentials, persistence,
+# security tools, file versions and the stop of harmful programs.
+errors-health-warning-service-detect-only-default-protection-off = The protection service does not block threats because default protection for unknown programs is not fully running
+
+# Health warning, protection mode: the first inventory of installed programs
+# is still running; default protection starts when it ends.
+errors-health-warning-service-detect-only-baseline-pending = The protection service does not block threats yet because its first inventory of installed programs is still running
+
 # Health warning: rule files failed to compile in the last engine build.
 # $count (Number) how many rule files failed
 errors-health-warning-yara-rule-files-failed = { $count ->
