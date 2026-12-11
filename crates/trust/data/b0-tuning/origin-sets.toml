@@ -1,0 +1,26 @@
+# Compiled floor of the origin sets (B0 design 1.6 `b0-tuning/origin-sets.toml`, 3.9; batch B0-L6).
+#
+# Relaxing data: a verified trust-data set may replace a list while its relaxing data is in force
+# (`prx_sd_trust::origin::effective_origin_sets`); otherwise these lists apply. Names match the
+# resolved basename of a trusted executable (one path component, `*` and `?` wildcards), like the
+# name sets of `object-sets/`. Membership only labels where a file came from; it never grants trust.
+schema = "prx-sd-b0-tuning/1"
+
+[origin_sets]
+# Files these create are `Download`, with the host of `user.xdg.origin.url` when the browser set it.
+browsers = ["firefox", "firefox-bin", "firefox-esr", "librewolf", "waterfox", "chrome", "google-chrome",
+            "google-chrome-stable", "google-chrome-beta", "chromium", "chromium-browser", "brave", "brave-browser",
+            "msedge", "microsoft-edge", "vivaldi-bin", "opera", "epiphany", "falkon", "konqueror", "midori",
+            "yandex_browser"]
+# Saved attachments are `Download` (no host).
+mail_clients = ["thunderbird", "thunderbird-bin", "betterbird", "evolution", "geary", "kmail", "claws-mail",
+                "sylpheed", "balsa", "mailspring", "mutt", "neomutt", "aerc", "alpine"]
+# Extracted members are `Extracted` (the archive is not known to the journal).
+archive_tools = ["tar", "bsdtar", "gtar", "unzip", "7z", "7za", "7zr", "7zz", "unrar", "unar", "cpio", "bsdcpio",
+                 "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "lz4", "lzip", "file-roller",
+                 "ark", "engrampa", "xarchiver"]
+# Outputs are `LocalBuild` (built on this computer). `compile` and `link` are the Go tools under
+# `pkg/tool/<os_arch>/`; coreutils `link` creates no file, so its membership is harmless.
+toolchains = ["ld", "ld.bfd", "ld.gold", "ld.lld", "lld", "mold", "*-ld", "*-ld.bfd", "*-ld.gold", "collect2", "as",
+              "*-as", "rustc", "go", "compile", "link", "javac", "kotlinc", "ghc", "zig", "tcc", "swiftc", "nim", "fpc",
+              "ldc2", "dmd", "gfortran", "*-gfortran"]

@@ -9,6 +9,7 @@
 //! - [`decide`]: the decision function (1.7);
 //! - [`index`]: classification, re-admission and grants (1.1, 5.3);
 //! - [`interp`]: interpreter grammars and implicit operands for the kernel (TR-4);
+//! - [`origin`]: the creation journal and origin derivation (3.9, B0-L6);
 //! - [`pkgdb`]: package trust (TR-11, TR-12);
 //! - [`baseline`]: the first-run baseline (1.1 `learned`, TR-5);
 //! - [`rpm`]: rpm signed origin, and [`child`]: the seam for B0-L2's
@@ -26,6 +27,7 @@ pub mod index;
 pub mod interp;
 pub mod key;
 pub mod objsets;
+pub mod origin;
 pub mod pattern;
 pub mod pkgdb;
 pub mod provenance;
@@ -44,6 +46,7 @@ pub use decide::{Access, Decision, ObjectView, RefuseRule, TreeView, decide};
 pub use index::{Classification, TrustIndex};
 pub use key::{BindError, FsEntry, FsTable, IdentityKey, KeyError, ObjKey};
 pub use objsets::{ObjectSets, SetId, SetMask};
+pub use origin::{Actor, CreationRecord, Media, OriginJournal, OriginRole, OriginSets};
 pub use provenance::{Answer, Origin, PkgManager, PromptTrigger, Provenance, Signer, TrustClass, TrustReason};
 pub use store::{StoreError, StoreLimits, TrustStore};
 pub use trustdata::{TrustData, TrustDataStatus};

@@ -254,6 +254,18 @@ pub mod bits {
     pub const NETFETCH: u16 = 1 << 6;
     /// Helper identity of the package-manager family (TR-11).
     pub const PKGHELPER: u16 = 1 << 7;
+    // Bits 8 and 9 are taken by B0-L2M (`SECPROC`, `CREDPROC`).
+    /// Member of the `browsers` origin set (3.9, B0-L6).
+    pub const BROWSER: u16 = 1 << 10;
+    /// Member of the `mail-clients` origin set (3.9, B0-L6).
+    pub const MAIL_CLIENT: u16 = 1 << 11;
+    /// Member of the `archive-tools` origin set (3.9, B0-L6).
+    pub const ARCHIVE_TOOL: u16 = 1 << 12;
+    /// Member of the `toolchains` origin set (3.9, B0-L6).
+    pub const TOOLCHAIN: u16 = 1 << 13;
+    /// Every origin-role bit: an identity carrying one makes the kernel
+    /// report its creations to the creation journal.
+    pub const ORIGIN_ROLES: u16 = BROWSER | MAIL_CLIENT | ARCHIVE_TOOL | TOOLCHAIN;
 }
 
 /// The provenance record of one identity (design 1.3).
@@ -479,5 +491,11 @@ mod tests {
         assert_eq!(bits::CMDPAT, 1 << 5);
         assert_eq!(bits::NETFETCH, 1 << 6);
         assert_eq!(bits::PKGHELPER, 1 << 7);
+        // `ID_*` of B0-L6 `origin.h`.
+        assert_eq!(bits::BROWSER, 1 << 10);
+        assert_eq!(bits::MAIL_CLIENT, 1 << 11);
+        assert_eq!(bits::ARCHIVE_TOOL, 1 << 12);
+        assert_eq!(bits::TOOLCHAIN, 1 << 13);
+        assert_eq!(bits::ORIGIN_ROLES, 0x3c00);
     }
 }

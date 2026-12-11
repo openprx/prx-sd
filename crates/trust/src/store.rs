@@ -13,6 +13,7 @@ use parking_lot::RwLock;
 
 use crate::bounded::{BoundedPath, Sha256};
 use crate::key::{IDENTITY_KEY_LEN, IdentityKey, ObjKey};
+use crate::origin::CreationRecord;
 use crate::provenance::Provenance;
 use crate::records::{
     self, AllowGrant, BaselineRecord, ByShaRecord, GovWritten, PkgFileRecord, PkgRecord, PkgScriptRecord, Prevalence,
@@ -35,7 +36,7 @@ pub const STORE_SCHEMA: u32 = 1;
 /// design, 15.3) appends tables here: [`TrustStore::open`] creates the
 /// missing ones and leaves tables it does not know untouched, so no existing
 /// table is migrated.
-pub const TABLES: [(&str, u32); 9] = [
+pub const TABLES: [(&str, u32); 10] = [
     ("meta", 1),
     ("prov", 1),
     ("by_sha", 1),
@@ -45,6 +46,7 @@ pub const TABLES: [(&str, u32); 9] = [
     ("gov_written", 1),
     ("prev", 1),
     ("allow", 1),
+    ("created", 1),
 ];
 const META_FS_NEXT: &[u8] = b"fs_stable_next";
 const META_FS_STABLE_PREFIX: &str = "fs_stable/";
@@ -88,6 +90,8 @@ pub const GOV_WRITTEN_UNKNOWN_TREE: u64 = u64::MAX;
 const MAX_DBS: u32 = 64;
 const WRITE_QUEUE: usize = 64;
 const DAY_MS: i64 = 86_400_000;
+/// Journal records untouched for this long are pruned (design 1.3 `created`).
+pub const CREATED_RETENTION_MS: i64 = 30 * DAY_MS;
 
 const META_SCHEMA: &[u8] = b"schema";
 const META_BASELINE: &[u8] = b"baseline";
@@ -101,6 +105,8 @@ pub struct StoreLimits {
     pub prov: u64,
     pub gov_written: u64,
     pub prev: u64,
+    /// The creation journal (design 3.9).
+    pub created: u64,
 }
 
 impl Default for StoreLimits {
@@ -109,6 +115,7 @@ impl Default for StoreLimits {
             prov: 2_000_000,
             gov_written: 4_000_000,
             prev: 1_000_000,
+            created: 1_000_000,
         }
     }
 }
@@ -125,6 +132,7 @@ pub struct Dbs {
     pub gov_written: Db,
     pub prev: Db,
     pub allow: Db,
+    pub created: Db,
 }
 
 /// A store failure.
@@ -227,6 +235,7 @@ impl TrustStore {
             gov_written: create("gov_written")?,
             prev: create("prev")?,
             allow: create("allow")?,
+            created: create("created")?,
         };
         // A fresh environment gets the schema; a malformed value, or a store
         // that holds records but no schema, is refused (audit M4).
@@ -242,6 +251,7 @@ impl TrustStore {
                     dbs.gov_written,
                     dbs.prev,
                     dbs.allow,
+                    dbs.created,
                 ];
                 for table in tables {
                     if table.len(&wtxn)? != 0 {
@@ -687,6 +697,69 @@ impl TrustStore {
         })
     }
 
+    // ---- created (creation journal, design 3.9) ----------------------------
+
+    /// The creation record of `obj`; `None` when absent or unreadable.
+    pub fn created(&self, obj: ObjKey) -> Result<Option<CreationRecord>, StoreError> {
+        self.read(|r, d| Ok(d.created.get(r, &obj.to_bytes())?.and_then(records::decode)))
+    }
+
+    /// Changes the creation record of `obj` in one transaction; `f` gets the
+    /// current record and returns the new one (`None` deletes, or keeps
+    /// nothing when there was none). Evicts the least recently touched
+    /// records when the journal is over capacity.
+    pub fn update_created<F, R>(&self, obj: ObjKey, f: F) -> Result<R, StoreError>
+    where
+        F: Fn(Option<CreationRecord>) -> (Option<CreationRecord>, R) + Send + 'static,
+        R: Send + 'static,
+    {
+        let cap = self.limits.created;
+        self.write(move |w, d| {
+            let key = obj.to_bytes();
+            let current = d.created.get(w, &key)?.and_then(records::decode::<CreationRecord>);
+            let had = current.is_some();
+            let (next, out) = f(current);
+            match next {
+                Some(rec) => {
+                    d.created
+                        .put(w, &key, &records::encode(&rec).ok_or(StoreError::Encode)?)?;
+                    if !had {
+                        evict_created(w, d, cap)?;
+                    }
+                }
+                None if had => {
+                    d.created.delete(w, &key)?;
+                }
+                None => {}
+            }
+            Ok(out)
+        })
+    }
+
+    /// Removes journal records not touched for [`CREATED_RETENTION_MS`]
+    /// (30 days) and records that do not decode; returns how many.
+    pub fn prune_created(&self, now_ms: i64) -> Result<u64, StoreError> {
+        self.write(move |w, d| {
+            let mut stale = Vec::new();
+            for entry in d.created.iter(w)? {
+                let (key, value) = entry?;
+                let expired = records::decode::<CreationRecord>(value)
+                    .is_none_or(|r| now_ms.saturating_sub(r.touched_ms) >= CREATED_RETENTION_MS);
+                if expired {
+                    stale.push(key.to_vec());
+                }
+            }
+            for key in &stale {
+                d.created.delete(w, key)?;
+            }
+            Ok(stale.len() as u64)
+        })
+    }
+
+    pub fn created_count(&self) -> Result<u64, StoreError> {
+        self.read(|r, d| Ok(d.created.len(r)?))
+    }
+
     // ---- allow ------------------------------------------------------------
 
     pub fn allow(&self, id: &IdentityKey, uid: u32) -> Result<Option<AllowGrant>, StoreError> {
@@ -975,6 +1048,29 @@ fn evict_prov(w: &mut RwTxn<'_>, d: &Dbs, cap: u64, now_ms: i64) -> Result<(), S
 }
 
 /// Evicts the least recently seen `prev` records down to 95% of `cap`.
+/// Evicts the least recently touched journal records down to 95 % of `cap`
+/// (design 1.3 `created`: LRU). Losing a record only makes the object's
+/// origin `Unknown`; the trust facts live in `gov_written`.
+fn evict_created(w: &mut RwTxn<'_>, d: &Dbs, cap: u64) -> Result<(), StoreError> {
+    let len = d.created.len(w)?;
+    if len <= cap {
+        return Ok(());
+    }
+    let target = cap.saturating_sub(cap / 20);
+    let need = usize::try_from(len.saturating_sub(target)).unwrap_or(usize::MAX);
+    let mut by_age: Vec<(i64, Vec<u8>)> = Vec::new();
+    for entry in d.created.iter(w)? {
+        let (key, value) = entry?;
+        let touched = records::decode::<CreationRecord>(value).map_or(i64::MIN, |r| r.touched_ms);
+        by_age.push((touched, key.to_vec()));
+    }
+    by_age.sort_unstable_by_key(|(touched, _)| *touched);
+    for (_, key) in by_age.into_iter().take(need) {
+        d.created.delete(w, &key)?;
+    }
+    Ok(())
+}
+
 fn evict_prev(w: &mut RwTxn<'_>, d: &Dbs, cap: u64) -> Result<(), StoreError> {
     let len = d.prev.len(w)?;
     if len <= cap {
