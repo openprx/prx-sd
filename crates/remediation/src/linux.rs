@@ -9,23 +9,187 @@
 //! [`crate::persistence`]): nothing is written, removed or disabled.
 
 use std::collections::BTreeSet;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
 use crate::PersistenceType;
 use crate::persistence::{PersistenceFinding, Scan, read_text};
 
-/// Kill a process by PID using SIGKILL.
+/// Kill a process by PID using SIGKILL, through a pidfd (P010 X2).
+///
+/// The caller has no start time to check, so this is only as safe against
+/// pid reuse as the caller's pid; callers that know the start time use
+/// [`ProcessRef::open`] with an [`ExpectedStart`].
 pub fn kill_process(pid: u32) -> Result<()> {
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-
-    #[allow(clippy::cast_possible_wrap)]
-    let nix_pid = Pid::from_raw(pid as i32);
-    kill(nix_pid, Signal::SIGKILL).with_context(|| format!("failed to kill process {pid}"))?;
+    let Some(process) = ProcessRef::open(pid, ExpectedStart::Any).with_context(|| format!("pidfd for {pid}"))? else {
+        anyhow::bail!("failed to kill process {pid}: no such process");
+    };
+    process
+        .signal(ProcSignal::Kill)
+        .with_context(|| format!("failed to kill process {pid}"))?;
     tracing::info!(pid = pid, "killed process via SIGKILL");
     Ok(())
+}
+
+// ── Processes held by a pidfd (P010 X2, B0-L4 tree stop) ────────────────────
+
+/// The start time a process must have for a pid to still name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedStart {
+    /// No check (the pid was learnt a moment ago from a trusted source).
+    Any,
+    /// `/proc/<pid>/stat` field 22, in clock ticks since boot.
+    Ticks(u64),
+    /// The kernel's `task->start_boottime` in nanoseconds (as a BPF task
+    /// iterator reports it); `/proc` prints it divided down to clock ticks.
+    BootNs(u64),
+}
+
+impl ExpectedStart {
+    /// Whether a process whose `/proc` start time is `ticks` (at `ticks_per_sec`) is the expected one.
+    pub const fn matches(self, ticks: u64, ticks_per_sec: u64) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Ticks(t) => t == ticks,
+            Self::BootNs(ns) => {
+                if ticks_per_sec == 0 {
+                    return false;
+                }
+                let ns_per_tick = 1_000_000_000 / ticks_per_sec;
+                ns_per_tick != 0 && ns / ns_per_tick == ticks
+            }
+        }
+    }
+}
+
+/// The signals the tree stop and the remediation send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcSignal {
+    /// `SIGKILL`.
+    Kill,
+    /// `SIGSTOP`.
+    Stop,
+    /// `SIGCONT`.
+    Cont,
+}
+
+impl ProcSignal {
+    const fn raw(self) -> rustix::process::Signal {
+        match self {
+            Self::Kill => rustix::process::Signal::KILL,
+            Self::Stop => rustix::process::Signal::STOP,
+            Self::Cont => rustix::process::Signal::CONT,
+        }
+    }
+}
+
+/// Field 22 (start time in clock ticks) of a `/proc/<pid>/stat` line.
+pub fn parse_stat_start_ticks(stat: &str) -> Option<u64> {
+    let after = stat.rsplit_once(')')?.1;
+    // Field 3 (state) is the first after the command; field 22 is 19 further.
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The start time of process `pid` in clock ticks (`/proc/<pid>/stat` field 22).
+pub fn start_ticks(pid: u32) -> Option<u64> {
+    parse_stat_start_ticks(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Clock ticks per second of `/proc/<pid>/stat`.
+pub fn ticks_per_second() -> u64 {
+    rustix::param::clock_ticks_per_second()
+}
+
+/// A process held by a pidfd (`pidfd_open`, Linux 5.3).
+///
+/// A signal sent through the descriptor reaches the process it was opened
+/// on, or nobody: never a later process that reused the pid. The descriptor
+/// becomes readable when the process has exited, which tells a zombie that
+/// still holds its pid from a live process.
+#[derive(Debug)]
+pub struct ProcessRef {
+    pid: u32,
+    fd: OwnedFd,
+}
+
+impl ProcessRef {
+    /// Opens a pidfd on thread-group leader `pid` and checks that the
+    /// process it names still has the `expected` start time. The check runs
+    /// after the open: a process the pid named before the open and still
+    /// names after it held it throughout, so the descriptor is on that
+    /// process.
+    ///
+    /// `Ok(None)` when no such process exists any more, or when the pid now
+    /// names another process (reuse).
+    pub fn open(pid: u32, expected: ExpectedStart) -> io::Result<Option<Self>> {
+        let Some(p) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else {
+            return Ok(None);
+        };
+        let fd = match rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::SRCH) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !matches!(expected, ExpectedStart::Any) {
+            let Some(ticks) = start_ticks(pid) else {
+                return Ok(None); // gone between the open and the read
+            };
+            if !expected.matches(ticks, ticks_per_second()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self { pid, fd }))
+    }
+
+    /// The pid the descriptor was opened on.
+    pub const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Sends `sig` (`pidfd_send_signal`). `Ok(false)` when the process has
+    /// already gone (`ESRCH`).
+    pub fn signal(&self, sig: ProcSignal) -> io::Result<bool> {
+        match rustix::process::pidfd_send_signal(&self.fd, sig.raw()) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::SRCH) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether the process has exited (the descriptor is readable); a zombie counts as exited.
+    pub fn has_exited(&self) -> io::Result<bool> {
+        self.wait_exit(Duration::ZERO)
+    }
+
+    /// Waits up to `timeout` for the process to exit; true once it has.
+    pub fn wait_exit(&self, timeout: Duration) -> io::Result<bool> {
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            let left = deadline.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
+            let ts = rustix::event::Timespec {
+                tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(left.subsec_nanos()),
+            };
+            let mut fds = [rustix::event::PollFd::new(&self.fd, rustix::event::PollFlags::IN)];
+            match rustix::event::poll(&mut fds, Some(&ts)) {
+                Ok(_) => {
+                    return Ok(fds.first().is_some_and(|f| !f.revents().is_empty()));
+                }
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl AsFd for ProcessRef {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
 }
 
 /// Report the persistence entries that name `path`; nothing is changed.
@@ -325,5 +489,64 @@ mod tests {
     #[test]
     fn isolation_succeeds_when_every_command_succeeds() {
         isolate_with(|_| Ok(())).expect("all commands succeeded");
+    }
+
+    #[test]
+    fn stat_start_ticks_parsed_after_the_command_name() {
+        // A command name with spaces and a closing parenthesis inside it.
+        let stat = format!("42 (a) b (c)) S {}777 0 0", "1 ".repeat(18));
+        assert_eq!(parse_stat_start_ticks(&stat), Some(777));
+        assert_eq!(parse_stat_start_ticks("42 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn expected_start_matches_ticks_and_boot_ns() {
+        assert!(ExpectedStart::Any.matches(5, 100));
+        assert!(ExpectedStart::Ticks(500).matches(500, 100));
+        assert!(!ExpectedStart::Ticks(500).matches(501, 100));
+        // 5.009 s at 100 Hz is tick 500.
+        assert!(ExpectedStart::BootNs(5_009_000_000).matches(500, 100));
+        assert!(!ExpectedStart::BootNs(5_010_000_000).matches(500, 100));
+        assert!(!ExpectedStart::BootNs(5_000_000_000).matches(500, 0));
+    }
+
+    /// An inert child (`sleep`) of this test, killed through a pidfd.
+    #[test]
+    fn pidfd_kill_reaches_the_process_and_reports_exit() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let start = start_ticks(pid).expect("start time of the child");
+        let p = ProcessRef::open(pid, ExpectedStart::Ticks(start))
+            .expect("pidfd_open")
+            .expect("the child is there");
+        assert_eq!(p.pid(), pid);
+        assert!(!p.has_exited().expect("poll"), "the child runs");
+        assert!(p.signal(ProcSignal::Kill).expect("pidfd_send_signal"));
+        assert!(p.wait_exit(Duration::from_secs(5)).expect("poll"), "the child exited");
+        // A zombie: still exited, signalling it is harmless.
+        assert!(p.has_exited().expect("poll"));
+        let status = child.wait().expect("wait");
+        assert!(!status.success());
+    }
+
+    #[test]
+    fn pidfd_open_refuses_a_different_start_time() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let start = start_ticks(pid).expect("start time of the child");
+        // The pid names a process that started at another time: treated as reused.
+        let wrong = ProcessRef::open(pid, ExpectedStart::Ticks(start.wrapping_add(1))).expect("pidfd_open");
+        assert!(wrong.is_none(), "a pid with another start time is never held");
+        let _ = child.kill();
+        let _ = child.wait();
+        // Reaped: the pid names nothing (or, after reuse, another start time).
+        let gone = ProcessRef::open(pid, ExpectedStart::Ticks(start)).expect("pidfd_open");
+        assert!(gone.is_none());
     }
 }
