@@ -93,12 +93,24 @@ const volatile __u32 use_task_storage = 1;
 const volatile __u32 btrfs_key_ok = 0;
 /* The generation of this program set; it acts only while net_cfg.generation equals it. */
 const volatile __u32 my_gen = 0;
-/* 1 when the tier 1 refusal programs of this unit are attached. */
-const volatile __u32 tier1_progs = 0;
-/* 1 when the cgroup programs may call bpf_get_current_pid_tgid (KC-6). */
+/*
+ * 1 when the cgroup programs may call bpf_get_current_pid_tgid (KC-6).
+ *
+ * 0 is the KC-6 fallback (degraded row D-P1 as this unit implements it,
+ * restated): the cgroup programs then cannot tell which process uses a
+ * socket. They decide on the socket's tag, which names the governed process
+ * that last connected or sent on it, so a socket shared between a tree that
+ * read a document and another process (another governed tree without a
+ * document read, or a trusted process) can be raced: the cgroup decision
+ * may use the other process's tag and allow the reading tree's connect or
+ * send. That needs a second, cooperating process in another tree or a
+ * trusted one; the tier 2 egress backstop has the same exposure, and
+ * cgroup/sock_create is not loaded (it needs the same helper), so in tier 2
+ * the creator of a refused inet socket is killed instead. The tier 1 send
+ * refusal reads the caller from current and is not affected. The loader
+ * reports the fallback as D-P1 (status bit 7) and sets no NCF_TGID_CHECK.
+ */
 const volatile __u32 tgid_check = 1;
-/* 1 when cgroup/sock_create is attached (it needs bpf_get_current_pid_tgid too). */
-const volatile __u32 cg_sock_create = 1;
 
 /* ── Shared B0-L2 maps (reused from their pins by the loader) ────────── */
 
@@ -186,8 +198,14 @@ struct {
     __type(value, struct dns_orig);
 } sk_dns SEC(".maps");
 
+/*
+ * Which tree sent a query to the proxy (MF-3). A plain hash: an entry is
+ * never evicted by other traffic; the service drops entries idle for a
+ * minute. A query without an entry is decided by the proxy as governed with
+ * a missing state (fail closed).
+ */
 struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);
     __type(key, struct dns_client_key);
     __type(value, struct dns_client_val);
@@ -225,13 +243,46 @@ struct {
     __type(value, __u64);
 } p1_seen SEC(".maps");
 
-/* security_socket_create to cgroup/sock_create relay, by thread id: the caller's PT_* flags. */
+/*
+ * security_socket_create to cgroup/sock_create relay, by thread id: the
+ * caller's PT_* flags. A plain hash (S-2): an entry is never evicted; it is
+ * deleted by cgroup/sock_create, and by the exit of __sock_create when the
+ * creation failed before it. A full map kills the creator (fail closed).
+ */
 struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 16384);
     __type(key, __u32);
     __type(value, __u32);
 } sock_gov SEC(".maps");
+
+/*
+ * The per-thread refusal decision (MF-2): the fentry programs, which may
+ * read socket storage, decide; the tier 1 LSM and fmod_ret programs of the
+ * same call only take the decision. An entry lives for one call.
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct t1_key);
+    __type(value, __u32);
+} t1_verdict SEC(".maps");
+
+/* Loopback TCP connections of governed clients, for the accepting side (D-1). */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct conn_key);
+    __type(value, struct conn_val);
+} conn_peer SEC(".maps");
+
+/* The Unix sockets of local name resolvers (D-3), written by the service. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 64);
+    __type(key, struct sock_ino_key);
+    __type(value, __u32);
+} resolver_sock SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -299,6 +350,13 @@ static __always_inline struct net_cfg *ncfg(void)
     return c;
 }
 
+/* Whether this generation is current and `bit` (NCF_*) is set. */
+static __always_inline bool ncf(__u32 bit)
+{
+    struct net_cfg *c = ncfg();
+    return c && (c->flags & bit);
+}
+
 static __always_inline struct taint_cfg *tcfg(void)
 {
     __u32 zero = 0;
@@ -342,6 +400,11 @@ static __always_inline bool governed(__u32 flags)
 static __always_inline __u32 task_uid(struct task_struct *t)
 {
     return BPF_CORE_READ(t, cred, uid.val);
+}
+
+static __always_inline __u32 task_euid(struct task_struct *t)
+{
+    return BPF_CORE_READ(t, cred, euid.val);
 }
 
 /* Read-only proc_trust lookup of the thread-group leader (design 1.4, R3-1). */
@@ -452,7 +515,9 @@ static __always_inline void emit(struct ev_args *a, const struct obj_key *obj)
     e->tree_id = a->tree;
     e->kind = a->kind;
     e->tgid = a->tgid;
-    e->uid = a->uid;
+    /* Prompts and answers are routed by the tree's uid (M20, S-5), never the task's. */
+    struct tree_state *ts = a->tree ? bpf_map_lookup_elem(&tree_state, &a->tree) : NULL;
+    e->uid = ts ? ts->uid : a->uid;
     e->tree_flags = a->tflags;
     e->family = a->family;
     e->proto = a->proto;
@@ -468,6 +533,49 @@ static __always_inline void emit(struct ev_args *a, const struct obj_key *obj)
         e->obj.ino = 0;
     }
     bpf_ringbuf_submit(e, 0);
+}
+
+/*
+ * Fail closed (S-1, S-2, S-6, MF-2): state a governed decision depends on
+ * could not be stored, so the caller is killed before its system call
+ * returns. Counted under `idx` and reported.
+ */
+static __always_inline void kill_closed(struct task_struct *cur, __u64 tree, __u32 idx)
+{
+    ncnt(idx);
+    ncnt(NCNT_KILLED);
+    bpf_send_signal(SIGKILL);
+    struct ev_args a = {};
+    a.tree = tree;
+    a.kind = NEV_FAIL_CLOSED;
+    a.aux = idx;
+    a.tgid = BPF_CORE_READ(cur, tgid);
+    a.uid = task_uid(cur);
+    emit(&a, NULL);
+}
+
+/*
+ * Records the refusal of the current call at `hook` for the tier 1 LSM or
+ * fmod_ret program of the same call (MF-2); a full map kills the caller.
+ */
+static __always_inline void set_verdict(struct task_struct *cur, __u64 tree, __u32 hook)
+{
+    struct t1_key k = {.tid = BPF_CORE_READ(cur, pid), .hook = hook};
+    __u32 v = EPERM;
+    if (bpf_map_update_elem(&t1_verdict, &k, &v, BPF_ANY) != 0)
+        kill_closed(cur, tree, NCNT_VERDICT_FAIL);
+}
+
+/* The tier 1 side: the decision of this call at `hook`, taken once. */
+static __always_inline int take_verdict(__u32 hook)
+{
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct t1_key k = {.tid = BPF_CORE_READ(cur, pid), .hook = hook};
+    __u32 *v = bpf_map_lookup_elem(&t1_verdict, &k);
+    if (!v)
+        return 0;
+    bpf_map_delete_elem(&t1_verdict, &k);
+    return -EPERM;
 }
 
 /* ── Object key and identity (as taint.bpf.c, read-only) ─────────────── */
@@ -616,6 +724,30 @@ static __always_inline bool sock_peer(struct sock *sk, bool *remote, __u32 *fami
 
 /* ── Socket tags ─────────────────────────────────────────────────────── */
 
+/*
+ * Socket pointers handed to helpers are BTF pointers (MF-1): `sock->sk` is
+ * read by direct dereference (the verifier tracks `struct socket::sk` as a
+ * trusted-or-null pointer), never through BPF_CORE_READ, which yields a
+ * scalar that bpf_sk_storage_get refuses.
+ */
+static __always_inline struct sock *sk_of(struct socket *sock)
+{
+    if (!sock)
+        return NULL;
+    return sock->sk;
+}
+
+/* The socket of a socket file (bpf_sock_from_file, MF-1). */
+static __always_inline struct sock *file_sock(struct file *file)
+{
+    if (!file)
+        return NULL;
+    struct socket *sock = bpf_sock_from_file(file);
+    if (!sock)
+        return NULL;
+    return sock->sk;
+}
+
 static __always_inline struct sk_tag *tag_get(struct sock *sk, bool create)
 {
     if (!sk)
@@ -644,34 +776,70 @@ static __always_inline struct sk_tag *tag_user(struct sock *sk, struct task_stru
     return tg;
 }
 
-/* Records the binder or listener of a socket (1.12, 4.2 1a). */
-static __always_inline void tag_owner(struct sock *sk, struct task_struct *cur, bool listener)
+/*
+ * Records the binder or listener of a socket (1.12, 4.2 1a): a governed
+ * tree, a trusted identity with identity bits (forwarders, resolvers,
+ * command servers, local-admin daemons), or a root daemon that is not
+ * governed (SKT_ROOT_OWNER). `t` is the holder (current, or the task of the
+ * descriptor walk).
+ */
+static __always_inline void tag_owner(struct sock *sk, struct task_struct *t, bool listener)
 {
-    struct proc_trust *p = gov_of(cur);
-    __u32 bits = exe_id_bits(cur);
+    struct proc_trust *p = gov_of(t);
+    __u32 bits = p ? 0 : exe_id_bits(t);
+    bool root = !p && task_euid(t) == 0;
     /* Ordinary trusted listeners without identity bits need no storage. */
-    if (!p && !bits) {
+    if (!p && !bits && !root) {
         struct sk_tag *old = tag_get(sk, false);
         if (!old)
             return;
         old->owner_tree = 0;
         old->id_bits = 0;
-        __sync_fetch_and_and(&old->flags, ~SKT_OWNER_GOV);
+        __sync_fetch_and_and(&old->flags, ~(SKT_OWNER_GOV | SKT_ROOT_OWNER));
         return;
     }
     struct sk_tag *tg = tag_get(sk, true);
-    if (!tg)
+    if (!tg) {
+        if (p)
+            kill_closed(t, p->tree_id, NCNT_TAG_FAIL);
         return;
-    tg->id_bits = p ? 0 : bits; /* a governed forwarder is a governed tree, not a shipped forwarder */
+    }
+    tg->id_bits = bits; /* a governed forwarder is a governed tree, not a shipped forwarder */
     if (p) {
         tg->owner_tree = p->tree_id;
         __sync_fetch_and_or(&tg->flags, SKT_OWNER_GOV);
+        __sync_fetch_and_and(&tg->flags, ~SKT_ROOT_OWNER);
     } else {
         tg->owner_tree = 0;
         __sync_fetch_and_and(&tg->flags, ~SKT_OWNER_GOV);
+        if (root)
+            __sync_fetch_and_or(&tg->flags, SKT_ROOT_OWNER);
+        else
+            __sync_fetch_and_and(&tg->flags, ~SKT_ROOT_OWNER);
     }
     if (listener)
         __sync_fetch_and_or(&tg->flags, SKT_LISTENER);
+}
+
+/*
+ * The governed user of a socket was recorded, or the caller dies (S-1): a
+ * governed socket without its tag would pass the cgroup programs and the
+ * egress backstop as not governed. Tier 1 sends are refused instead
+ * (`t1_hook`, 0 for none).
+ */
+static __always_inline struct sk_tag *tag_user_closed(struct sock *sk, struct task_struct *cur, struct proc_trust *p,
+                                                      __u32 t1_hook)
+{
+    struct sk_tag *tg = tag_user(sk, cur, p);
+    if (tg || !p)
+        return tg;
+    if (t1_hook) {
+        ncnt(NCNT_TAG_FAIL);
+        set_verdict(cur, p->tree_id, t1_hook);
+    } else {
+        kill_closed(cur, p->tree_id, NCNT_TAG_FAIL);
+    }
+    return NULL;
 }
 
 /* Carries the document flag from `from` to the governed tree `to` (4.5). */
@@ -744,10 +912,12 @@ static __always_inline void sock_event(struct task_struct *cur, struct proc_trus
 }
 
 /*
- * Both tiers: records the governed caller for cgroup/sock_create (inet
- * families), which then refuses raw and ICMP sockets. Tier 2 has no
- * in-kernel refusal for the other families: their governed creator is
- * killed before the call returns (D-SOCK).
+ * Both tiers. Inet families: records the governed caller for
+ * cgroup/sock_create, which refuses raw and ICMP sockets (EPERM). Tier 2
+ * has no in-kernel refusal before the socket exists, so the governed
+ * creator of a socket outside the family table is also killed before the
+ * call returns, for inet types and protocols as for the other families
+ * (D-SOCK, S-2). In tier 1 the refusal program refuses every family.
  */
 SEC("fentry/security_socket_create")
 int BPF_PROG(net_socket_create, int family, int type, int protocol, int kern)
@@ -756,25 +926,37 @@ int BPF_PROG(net_socket_create, int family, int type, int protocol, int kern)
         return 0;
     struct task_struct *cur = bpf_get_current_task_btf();
     __u32 tid = BPF_CORE_READ(cur, pid);
-    if (!active_for(cur)) {
+    if (!active_for(cur))
         return 0;
-    }
     struct proc_trust *p = gov_of(cur);
-    if (!p) {
+    bool inet = family == AF_INET || family == AF_INET6;
+    if (!p || !inet || !ncf(NCF_SOCK_CREATE)) {
+        /* cgroup/sock_create does not run for this creation: no relay. */
         bpf_map_delete_elem(&sock_gov, &tid);
-        return 0;
+    } else {
+        __u32 flags = p->flags;
+        if (bpf_map_update_elem(&sock_gov, &tid, &flags, BPF_ANY) != 0) {
+            kill_closed(cur, p->tree_id, NCNT_SOCK_GOV_FULL);
+            return 0;
+        }
     }
-    __u32 flags = p->flags;
-    bpf_map_update_elem(&sock_gov, &tid, &flags, BPF_ANY);
-    if (tier1_progs)
+    if (!p || family_allowed(family, type, protocol))
         return 0;
-    /* Inet families are refused by cgroup/sock_create when it is attached. */
-    if ((family == AF_INET || family == AF_INET6) && cg_sock_create)
+    if (ncf(NCF_T1_CREATE))
         return 0;
-    if (!family_allowed(family, type, protocol)) {
-        sock_event(cur, p, family, type, protocol, NEVA_KILLED);
-        bpf_send_signal(SIGKILL);
-    }
+    sock_event(cur, p, family, type, protocol, NEVA_KILLED);
+    ncnt(NCNT_KILLED);
+    bpf_send_signal(SIGKILL);
+    return 0;
+}
+
+/* The relay entry of a creation that failed before cgroup/sock_create ran (S-2). */
+SEC("fexit/__sock_create")
+int BPF_PROG(net_sock_create_exit, struct net *net, int family, int type, int protocol, struct socket **res, int kern,
+             int ret)
+{
+    __u32 tid = (__u32)bpf_get_current_pid_tgid();
+    bpf_map_delete_elem(&sock_gov, &tid);
     return 0;
 }
 
@@ -830,6 +1012,40 @@ int net_sock_create(struct bpf_sock *ctx)
     return 0;
 }
 
+/*
+ * Every socket a governed process creates carries its tree from the start
+ * (S-11, D-1): owner_tree names the creator, so replies to an autobound or
+ * unnamed socket (UDP, Unix datagram, socketpair) find the governed tree
+ * behind it, and user_tree is set before the first use.
+ */
+SEC("fentry/security_socket_post_create")
+int BPF_PROG(net_socket_post_create, struct socket *sock, int family, int type, int protocol, int kern)
+{
+    if (kern)
+        return 0;
+    struct task_struct *cur = bpf_get_current_task_btf();
+    if (!active_for(cur))
+        return 0;
+    struct proc_trust *p = gov_of(cur);
+    if (!p)
+        return 0;
+    if (family != AF_INET && family != AF_INET6 && family != AF_UNIX)
+        return 0;
+    struct sock *sk = sk_of(sock);
+    if (!sk)
+        return 0;
+    struct sk_tag *tg = tag_get(sk, true);
+    if (!tg) {
+        kill_closed(cur, p->tree_id, NCNT_TAG_FAIL);
+        return 0;
+    }
+    tg->owner_tree = p->tree_id;
+    tg->user_tree = p->tree_id;
+    tg->user_tgid = BPF_CORE_READ(cur, tgid);
+    __sync_fetch_and_or(&tg->flags, SKT_OWNER_GOV | SKT_USER_GOV);
+    return 0;
+}
+
 /* ── Tags kept current from the caller's taint (KC-6, R2-4) ──────────── */
 
 SEC("fentry/security_socket_connect")
@@ -838,20 +1054,47 @@ int BPF_PROG(net_socket_connect, struct socket *sock, struct sockaddr *address, 
     struct task_struct *cur = bpf_get_current_task_btf();
     if (!active_for(cur))
         return 0;
-    struct sock *sk = BPF_CORE_READ(sock, sk);
-    __u16 fam = BPF_CORE_READ(sk, __sk_common.skc_family);
+    struct sock *sk = sk_of(sock);
+    if (!sk)
+        return 0;
+    __u16 fam = sk->__sk_common.skc_family;
     if (fam != AF_INET && fam != AF_INET6)
         return 0;
-    tag_user(sk, cur, gov_of(cur));
+    tag_user_closed(sk, cur, gov_of(cur), 0);
     return 0;
 }
 
+static __always_inline void send_event(struct task_struct *cur, struct proc_trust *p, __u32 f, bool missing,
+                                       struct sock *sk, __u32 family, __u32 port, __u32 addr[4], __u32 aux)
+{
+    if (!prompt_due(p->tree_id))
+        return;
+    struct ev_args a = {};
+    a.tree = p->tree_id;
+    a.kind = NEV_SEND;
+    a.tflags = f;
+    a.family = family;
+    a.proto = BPF_CORE_READ(sk, sk_protocol);
+    a.port = port;
+    a.aux = (missing ? NEVA_TREE_MISSING : 0) | aux;
+    a.tgid = BPF_CORE_READ(cur, tgid);
+    a.uid = task_uid(cur);
+    __builtin_memcpy(a.addr, addr, 16);
+    emit(&a, NULL);
+}
+
 /*
- * A send on an inet socket: the tag follows the caller (held, inherited
- * and received sockets are tagged here at their first use, R2-4); a
- * governed send on a connected non-loopback socket sets TS_NET_CONNECTED.
- * Through a Unix or loopback relay socket, the document flag goes to the
- * peer tree (4.5).
+ * A send. The tag follows the caller (held, inherited and received sockets
+ * are tagged here at their first use, R2-4); a governed send on a connected
+ * non-loopback socket sets TS_NET_CONNECTED; through a Unix or loopback
+ * relay socket, the document flag goes to the peer tree (4.5, D-1).
+ *
+ * This program also takes the tier 1 decision for sends on connected
+ * sockets (MF-2: the refusal programs may not read socket storage): a
+ * stopping tree, or a document read without an Allow, on a socket connected
+ * to a non-loopback peer, a shipped forwarder or a root daemon (inet or
+ * Unix, D-2). The refusal program of the same call refuses. In tier 2 a
+ * Unix forwarder send is not refused (D-UFWD); it raises the prompt.
  */
 SEC("fentry/security_socket_sendmsg")
 int BPF_PROG(net_socket_sendmsg, struct socket *sock, struct msghdr *msg, int size)
@@ -859,32 +1102,66 @@ int BPF_PROG(net_socket_sendmsg, struct socket *sock, struct msghdr *msg, int si
     struct task_struct *cur = bpf_get_current_task_btf();
     if (!active_for(cur))
         return 0;
-    struct sock *sk = BPF_CORE_READ(sock, sk);
-    __u16 fam = BPF_CORE_READ(sk, __sk_common.skc_family);
+    struct sock *sk = sk_of(sock);
+    if (!sk)
+        return 0;
+    __u16 fam = sk->__sk_common.skc_family;
     struct proc_trust *p = gov_of(cur);
+    bool t1 = ncf(NCF_T1_SEND);
     if (fam == AF_UNIX) {
         if (!p)
             return 0;
         struct sk_tag *tg = tag_get(sk, false);
-        if (tg && (tg->flags & SKT_RELAY_PEER))
+        if (!tg)
+            return 0;
+        if (tg->flags & SKT_RELAY_PEER)
             relay_doc(p->tree_id, tg->peer_tree, cur, NEVA_UNIX);
+        if (tg->flags & SKT_FWD_PEER) {
+            bool missing = false;
+            __u32 f = tree_flags(p->tree_id, &missing);
+            if (!(f & TS_STOPPING) && !p1_refuses(f)) {
+                tree_or(p->tree_id, TS_NET_CONNECTED);
+                return 0;
+            }
+            __u32 none[4] = {};
+            ncnt(NCNT_SEND_REFUSED);
+            tree_count(p->tree_id, 0, false, true);
+            if (t1)
+                set_verdict(cur, p->tree_id, T1H_SEND);
+            send_event(cur, p, f, missing, sk, AF_UNIX, 0, none, NEVA_UNIX | NEVA_FORWARDER);
+        }
         return 0;
     }
     if (fam != AF_INET && fam != AF_INET6)
         return 0;
-    struct sk_tag *tg = tag_user(sk, cur, p);
+    struct sk_tag *tg = tag_user_closed(sk, cur, p, t1 ? T1H_SEND : 0);
     if (!p || !tg)
         return 0;
     bool remote = false;
     __u32 family = 0, port = 0, addr[4] = {};
-    if (sock_peer(sk, &remote, &family, addr, &port)) {
-        if (remote) {
-            __sync_fetch_and_or(&tg->flags, SKT_REMOTE);
-            tree_or(p->tree_id, TS_NET_CONNECTED);
-        } else if (tg->flags & SKT_RELAY_PEER) {
-            relay_doc(p->tree_id, tg->peer_tree, cur, NEVA_LOOPBACK);
-        }
+    if (!sock_peer(sk, &remote, &family, addr, &port))
+        return 0; /* unconnected: cgroup/sendmsg decides with the destination */
+    if (remote) {
+        __sync_fetch_and_or(&tg->flags, SKT_REMOTE);
+    } else if (tg->flags & SKT_RELAY_PEER) {
+        relay_doc(p->tree_id, tg->peer_tree, cur, NEVA_LOOPBACK);
     }
+    bool fwd = tg->flags & SKT_FWD_PEER;
+    if (!remote && !fwd)
+        return 0;
+    bool missing = false;
+    __u32 f = tree_flags(p->tree_id, &missing);
+    if (!(f & TS_STOPPING) && !p1_refuses(f)) {
+        if (!missing)
+            tree_or(p->tree_id, TS_NET_CONNECTED);
+        return 0;
+    }
+    if (!t1)
+        return 0; /* tier 2: the egress backstop drops (both tiers) */
+    ncnt(NCNT_SEND_REFUSED);
+    tree_count(p->tree_id, 0, false, true);
+    set_verdict(cur, p->tree_id, T1H_SEND);
+    send_event(cur, p, f, missing, sk, family, port, addr, fwd ? NEVA_FORWARDER : 0);
     return 0;
 }
 
@@ -897,15 +1174,17 @@ int BPF_PROG(net_socket_recvmsg, struct socket *sock, struct msghdr *msg, int si
     struct proc_trust *p = gov_of(cur);
     if (!p)
         return 0;
-    struct sock *sk = BPF_CORE_READ(sock, sk);
-    __u16 fam = BPF_CORE_READ(sk, __sk_common.skc_family);
+    struct sock *sk = sk_of(sock);
+    if (!sk)
+        return 0;
+    __u16 fam = sk->__sk_common.skc_family;
     if (fam != AF_INET && fam != AF_INET6)
         return 0;
     bool remote = false;
     __u32 family = 0, port = 0, addr[4] = {};
     if (!sock_peer(sk, &remote, &family, addr, &port) || !remote)
         return 0;
-    struct sk_tag *tg = tag_user(sk, cur, p);
+    struct sk_tag *tg = tag_user_closed(sk, cur, p, 0);
     if (tg)
         __sync_fetch_and_or(&tg->flags, SKT_REMOTE);
     tree_or(p->tree_id, TS_NET_CONNECTED);
@@ -918,7 +1197,9 @@ int BPF_PROG(net_socket_bind, struct socket *sock, struct sockaddr *address, int
     struct task_struct *cur = bpf_get_current_task_btf();
     if (!active_for(cur))
         return 0;
-    tag_owner(BPF_CORE_READ(sock, sk), cur, false);
+    struct sock *sk = sk_of(sock);
+    if (sk)
+        tag_owner(sk, cur, false);
     return 0;
 }
 
@@ -928,7 +1209,9 @@ int BPF_PROG(net_socket_listen, struct socket *sock, int backlog)
     struct task_struct *cur = bpf_get_current_task_btf();
     if (!active_for(cur))
         return 0;
-    tag_owner(BPF_CORE_READ(sock, sk), cur, true);
+    struct sock *sk = sk_of(sock);
+    if (sk)
+        tag_owner(sk, cur, true);
     return 0;
 }
 
@@ -948,10 +1231,10 @@ int BPF_PROG(net_sock_graft, struct sock *sk, struct socket *parent)
     struct proc_trust *p = gov_of(cur);
     if (!p)
         return 0;
-    __u16 fam = BPF_CORE_READ(sk, __sk_common.skc_family);
+    __u16 fam = sk->__sk_common.skc_family;
     if (fam != AF_INET && fam != AF_INET6)
         return 0;
-    struct sk_tag *tg = tag_user(sk, cur, p);
+    struct sk_tag *tg = tag_user_closed(sk, cur, p, 0);
     bool remote = false;
     __u32 family = 0, port = 0, addr[4] = {};
     if (!sock_peer(sk, &remote, &family, addr, &port) || !remote)
@@ -978,17 +1261,6 @@ int BPF_PROG(net_sock_graft, struct sock *sk, struct socket *parent)
     return 0;
 }
 
-/* The socket of a socket file (SOCKET_I). */
-static __always_inline struct sock *file_sock(struct file *file)
-{
-    struct inode *inode = BPF_CORE_READ(file, f_inode);
-    if (!inode || (BPF_CORE_READ(inode, i_mode) & S_IFMT) != S_IFSOCK)
-        return NULL;
-    __u64 off = bpf_core_field_offset(struct socket_alloc, vfs_inode);
-    struct socket_alloc *sa = (void *)((char *)inode - off);
-    return BPF_CORE_READ(sa, socket.sk);
-}
-
 /* A socket received over SCM_RIGHTS by a governed process (R2-4.2). */
 SEC("fentry/security_file_receive")
 int BPF_PROG(net_file_receive, struct file *file)
@@ -1002,10 +1274,10 @@ int BPF_PROG(net_file_receive, struct file *file)
     struct sock *sk = file_sock(file);
     if (!sk)
         return 0;
-    __u16 fam = BPF_CORE_READ(sk, __sk_common.skc_family);
+    __u16 fam = sk->__sk_common.skc_family;
     if (fam != AF_INET && fam != AF_INET6)
         return 0;
-    struct sk_tag *tg = tag_user(sk, cur, p);
+    struct sk_tag *tg = tag_user_closed(sk, cur, p, 0);
     bool remote = false;
     __u32 family = 0, port = 0, addr[4] = {};
     if (sock_peer(sk, &remote, &family, addr, &port) && remote) {
@@ -1016,7 +1288,30 @@ int BPF_PROG(net_file_receive, struct file *file)
     return 0;
 }
 
-/* Unix stream connect: a relay to a listener of another governed tree (4.5). */
+/* Whether the Unix listener `other` is bound at a resolver socket path (D-3). */
+static __always_inline bool resolver_path(struct sock *other)
+{
+    struct unix_sock *u = (void *)other;
+    struct inode *inode = BPF_CORE_READ(u, path.dentry, d_inode);
+    if (!inode)
+        return false;
+    struct sock_ino_key k = {};
+    k.dev = BPF_CORE_READ(inode, i_sb, s_dev);
+    k.ino = BPF_CORE_READ(inode, i_ino);
+    return bpf_map_lookup_elem(&resolver_sock, &k) != NULL;
+}
+
+/*
+ * Unix stream connect:
+ * - to a resolver's socket (by path or identity, D-3): a governed connect is
+ *   refused in tier 1, so the C library falls back to DNS on port 53 and
+ *   the proxy; tier 2 cannot refuse it (D-RESOLV), and counts it;
+ * - to a shipped forwarder's listener (D-2): the client's socket counts as
+ *   a send, for every caller (a process hijacked later, S-7); after a
+ *   document read a governed connect is refused in tier 1;
+ * - to a listener of another governed tree: a relay both ways (4.5).
+ * The refusal itself is taken by the tier 1 program of the same call (MF-2).
+ */
 SEC("fentry/security_unix_stream_connect")
 int BPF_PROG(net_unix_stream_connect, struct sock *sock, struct sock *other, struct sock *newsk)
 {
@@ -1025,6 +1320,52 @@ int BPF_PROG(net_unix_stream_connect, struct sock *sock, struct sock *other, str
         return 0;
     struct proc_trust *p = gov_of(cur);
     struct sk_tag *peer = tag_get(other, false);
+    __u32 bits = peer ? peer->id_bits : 0;
+    if (p && ((bits & ID_RESOLVER) || resolver_path(other))) {
+        ncnt(NCNT_RESOLVER);
+        tree_count(p->tree_id, 0, false, true);
+        if (ncf(NCF_T1_UCONN))
+            set_verdict(cur, p->tree_id, T1H_UCONN);
+        if (prompt_due(p->tree_id)) {
+            struct ev_args a = {};
+            a.tree = p->tree_id;
+            a.kind = NEV_RESOLVER;
+            a.aux = NEVA_UNIX | NEVA_RESOLVER;
+            a.tgid = BPF_CORE_READ(cur, tgid);
+            a.uid = task_uid(cur);
+            emit(&a, NULL);
+        }
+        return 0;
+    }
+    if (bits & ID_FWD) {
+        struct sk_tag *mine = tag_get(sock, p != NULL);
+        if (mine)
+            __sync_fetch_and_or(&mine->flags, SKT_FWD_PEER);
+        else if (p)
+            kill_closed(cur, p->tree_id, NCNT_TAG_FAIL);
+        if (!p)
+            return 0;
+        bool missing = false;
+        __u32 f = tree_flags(p->tree_id, &missing);
+        if (!(f & TS_STOPPING) && !p1_refuses(f))
+            return 0;
+        ncnt(NCNT_CONNECT_REFUSED);
+        tree_count(p->tree_id, 0, false, true);
+        if (ncf(NCF_T1_UCONN))
+            set_verdict(cur, p->tree_id, T1H_UCONN);
+        if (prompt_due(p->tree_id)) {
+            struct ev_args a = {};
+            a.tree = p->tree_id;
+            a.kind = NEV_CONNECT;
+            a.tflags = f;
+            a.family = AF_UNIX;
+            a.aux = NEVA_UNIX | NEVA_FORWARDER | (missing ? NEVA_TREE_MISSING : 0);
+            a.tgid = BPF_CORE_READ(cur, tgid);
+            a.uid = task_uid(cur);
+            emit(&a, NULL);
+        }
+        return 0;
+    }
     if (!peer || !(peer->flags & SKT_OWNER_GOV) || !peer->owner_tree)
         return 0;
     __u64 owner = peer->owner_tree;
@@ -1034,20 +1375,50 @@ int BPF_PROG(net_unix_stream_connect, struct sock *sock, struct sock *other, str
     if (mine) {
         mine->peer_tree = owner;
         __sync_fetch_and_or(&mine->flags, SKT_RELAY_PEER);
+    } else {
+        kill_closed(cur, p->tree_id, NCNT_TAG_FAIL);
+        return 0;
     }
     relay_doc(p->tree_id, owner, cur, NEVA_UNIX);
     /* The server's end relays back to the client's tree. */
-    {
-        struct sk_tag *srv = tag_get(newsk, true);
-        if (srv) {
-            srv->peer_tree = p->tree_id;
-            srv->owner_tree = owner;
-            __sync_fetch_and_or(&srv->flags, SKT_RELAY_PEER | SKT_OWNER_GOV);
-        }
+    struct sk_tag *srv = tag_get(newsk, true);
+    if (srv) {
+        srv->peer_tree = p->tree_id;
+        srv->owner_tree = owner;
+        __sync_fetch_and_or(&srv->flags, SKT_RELAY_PEER | SKT_OWNER_GOV);
+    } else {
+        kill_closed(cur, p->tree_id, NCNT_TAG_FAIL);
     }
     return 0;
 }
 
+static __always_inline int t1_unix_connect(void)
+{
+    if (!ncfg())
+        return 0;
+    return take_verdict(T1H_UCONN);
+}
+
+SEC("lsm/unix_stream_connect")
+int BPF_PROG(net_t1_unix_connect_lsm, struct sock *sock, struct sock *other, struct sock *newsk, int ret)
+{
+    if (ret)
+        return ret;
+    return t1_unix_connect();
+}
+
+SEC("fmod_ret/security_unix_stream_connect")
+int BPF_PROG(net_t1_unix_connect_fmod, struct sock *sock, struct sock *other, struct sock *newsk, int ret)
+{
+    if (ret)
+        return ret;
+    return t1_unix_connect();
+}
+
+/*
+ * Unix datagrams: to a socket of another governed tree, named or not (its
+ * owner is the creating tree, S-11), the document flag goes to that tree.
+ */
 SEC("fentry/security_unix_may_send")
 int BPF_PROG(net_unix_may_send, struct socket *sock, struct socket *other)
 {
@@ -1057,10 +1428,102 @@ int BPF_PROG(net_unix_may_send, struct socket *sock, struct socket *other)
     struct proc_trust *p = gov_of(cur);
     if (!p)
         return 0;
-    struct sk_tag *peer = tag_get(BPF_CORE_READ(other, sk), false);
+    struct sk_tag *peer = tag_get(sk_of(other), false);
     if (peer && (peer->flags & SKT_OWNER_GOV))
         relay_doc(p->tree_id, peer->owner_tree, cur, NEVA_UNIX);
     return 0;
+}
+
+/*
+ * Loopback TCP relays from server to client (D-1). The client's side is
+ * recorded when its connection is established (it is always before the
+ * server's, which waits for the client's ACK); the server's accepted socket
+ * is marked when it is established, so data from a server tree that read a
+ * document reaches a governed client tree with the flag, whoever accepts.
+ */
+static __always_inline bool sockops_key(struct bpf_sock *sk, struct conn_key *k, bool client_side)
+{
+    __u32 fam = sk->family;
+    k->family = fam;
+    __u32 lp = sk->src_port;
+    __u32 rp = bpf_ntohs((__u16)sk->dst_port);
+    __u32 l[4] = {}, r[4] = {};
+    bool loop;
+    if (fam == AF_INET) {
+        l[0] = sk->src_ip4;
+        r[0] = sk->dst_ip4;
+        loop = v4_loopback(r[0]);
+    } else if (fam == AF_INET6) {
+        l[0] = sk->src_ip6[0];
+        l[1] = sk->src_ip6[1];
+        l[2] = sk->src_ip6[2];
+        l[3] = sk->src_ip6[3];
+        r[0] = sk->dst_ip6[0];
+        r[1] = sk->dst_ip6[1];
+        r[2] = sk->dst_ip6[2];
+        r[3] = sk->dst_ip6[3];
+        loop = v6_loopback(r);
+    } else {
+        return false;
+    }
+    if (!loop)
+        return false;
+    if (client_side) {
+        __builtin_memcpy(k->client, l, 16);
+        __builtin_memcpy(k->server, r, 16);
+        k->client_port = lp;
+        k->server_port = rp;
+    } else {
+        __builtin_memcpy(k->client, r, 16);
+        __builtin_memcpy(k->server, l, 16);
+        k->client_port = rp;
+        k->server_port = lp;
+    }
+    return true;
+}
+
+SEC("sockops")
+int net_sockops(struct bpf_sock_ops *skops)
+{
+    __u32 op = skops->op;
+    if (op != BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB && op != BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB)
+        return 1;
+    if (!ncfg())
+        return 1;
+    struct bpf_sock *sk = skops->sk;
+    if (!sk)
+        return 1;
+    struct conn_key k = {};
+    if (op == BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB) {
+        struct sk_tag *tg = bpf_sk_storage_get(&sk_tag, sk, 0, 0);
+        if (!tg || !(tg->flags & SKT_USER_GOV) || !tg->user_tree)
+            return 1;
+        if (!sockops_key(sk, &k, true))
+            return 1;
+        struct conn_val v = {.tree_id = tg->user_tree, .ts_ns = bpf_ktime_get_boot_ns()};
+        if (bpf_map_update_elem(&conn_peer, &k, &v, BPF_ANY) != 0) {
+            /* No room: the client tree may receive a document from the server (fail closed). */
+            ncnt(NCNT_RELAY_FULL);
+            tree_or(tg->user_tree, TS_DOC_READ);
+        }
+        return 1;
+    }
+    if (!sockops_key(sk, &k, false))
+        return 1;
+    struct conn_val *v = bpf_map_lookup_elem(&conn_peer, &k);
+    if (!v)
+        return 1;
+    __u64 client = v->tree_id;
+    bpf_map_delete_elem(&conn_peer, &k);
+    struct sk_tag *tg = bpf_sk_storage_get(&sk_tag, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
+    if (!tg) {
+        ncnt(NCNT_RELAY_FULL);
+        tree_or(client, TS_DOC_READ);
+        return 1;
+    }
+    tg->peer_tree = client;
+    __sync_fetch_and_or(&tg->flags, SKT_RELAY_PEER);
+    return 1;
 }
 
 /* ── The cgroup decision (design 4.2 steps 1 to 5) ───────────────────── */

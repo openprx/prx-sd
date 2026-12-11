@@ -1,0 +1,10 @@
+# Compiled floor of the resolvers set (B0-L7N, design gap D-3; identity bit RESOLVER).
+# Local name resolvers. A governed connect to a loopback listener of one of these identities
+# on a port other than 53 is refused, so governed name resolution goes through the port-53
+# rewrite to sd's proxy. Their Unix sockets are listed in socket-objects, class `resolver`.
+format = "prx-sd-object-set/2"
+version = 2026121102
+id = "resolvers"
+names = ["systemd-resolved", "nscd", "unscd", "dnsmasq", "unbound", "stubby", "dnscrypt-proxy", "named", "kresd",
+         "knot-resolver", "pdns_recursor", "coredns", "smartdns", "dnsproxy", "cloudflared", "doh-client",
+         "https_dns_proxy", "avahi-daemon"]

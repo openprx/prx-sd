@@ -254,6 +254,12 @@ pub mod bits {
     pub const NETFETCH: u16 = 1 << 6;
     /// Helper identity of the package-manager family (TR-11).
     pub const PKGHELPER: u16 = 1 << 7;
+    /// Local name resolver (B0-L7N D-3): a governed connect to its loopback
+    /// listener off port 53 is refused.
+    pub const RESOLVER: u16 = 1 << 8;
+    /// Privileged daemon with a loopback control listener (B0-L7N): a
+    /// governed connect to its loopback listener is refused.
+    pub const LOCALADMIN: u16 = 1 << 9;
 }
 
 /// The provenance record of one identity (design 1.3).
@@ -478,6 +484,8 @@ mod tests {
         assert_eq!(bits::FWD, 1 << 4);
         assert_eq!(bits::CMDPAT, 1 << 5);
         assert_eq!(bits::NETFETCH, 1 << 6);
+        assert_eq!(bits::RESOLVER, 1 << 8);
+        assert_eq!(bits::LOCALADMIN, 1 << 9);
         assert_eq!(bits::PKGHELPER, 1 << 7);
     }
 }

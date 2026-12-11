@@ -74,6 +74,8 @@
 #define ID_CMDPAT     (1u << 5)
 #define ID_NETFETCH   (1u << 6)
 #define ID_PKGHELPER  (1u << 7) /* manager-family helper identity (TR-11) */
+#define ID_RESOLVER   (1u << 8) /* a local name resolver (B0-L7N, D-3) */
+#define ID_LOCALADMIN (1u << 9) /* a privileged daemon with a loopback control listener (B0-L7N) */
 
 /* ── Trust classes as stored in trusted_inode (design 1.1, 1.3) ───────── */
 
