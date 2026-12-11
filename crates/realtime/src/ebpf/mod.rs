@@ -18,6 +18,7 @@ pub mod pipeline;
 pub mod policy;
 pub mod probe;
 pub mod state;
+pub mod stop;
 
 pub use actions::{
     AUTOMATIC_ACTION_DISABLED, ActionDispatcher, ActionExecutor, ActionResult, ActionSender, DispatcherConfig,
@@ -30,3 +31,4 @@ pub use metrics::EbpfMetrics;
 pub use pipeline::{EbpfPipeline, PipelineOutput, PolicyConfig};
 pub use policy::{PolicyAction, PolicyEngine, PolicyMatch, PolicyRule, PolicySeverity};
 pub use state::{ProcessCache, TreeAction, TreeTable};
+pub use stop::{StopOptions, StopRuntime, TaintTreeSource, spawn_stop_worker, stop_config};
