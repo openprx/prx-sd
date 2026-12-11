@@ -32,6 +32,14 @@
 #define PT_OPERAND_BOUND   (1u << 12)
 #define PT_NETREAD         (1u << 13)
 /*
+ * Internal pending bit, not a design flag (B0-L2M, L1-6): an exec level was
+ * untrusted only because its file is memory-only (memfd, deleted file). Set
+ * at security_bprm_check like PT_EXEC_UNTRUSTED and applied and cleared at
+ * sched_process_exec: a process that was not governed gets PT_PENDING_HASH,
+ * a governed one PT_UNTRUSTED. Never copied at fork.
+ */
+#define PT_EXEC_MEMONLY    (1u << 14)
+/*
  * Internal, not a design flag: the process is counted in tree_members.
  * Set and cleared with atomic operations so only one exiting thread
  * decrements the count (audit S1). Never copied at fork.
@@ -54,7 +62,7 @@
 /* Flags TR-1 does not copy into a child (design 1.5 TR-1). */
 #define PT_FORK_NOCOPY                                                                                   \
     (PT_NETIO | PT_NETREAD | PT_INTERP_PENDING | PT_OPERAND_BOUND | PT_EXEC_UNTRUSTED | PT_PKGFILE | PT_COUNTED | \
-     PT_SD_STOPPED | PT_STOP_REASONS)
+     PT_SD_STOPPED | PT_STOP_REASONS | PT_EXEC_MEMONLY)
 
 /* ── Tree state flags (design 1.4) ────────────────────────────────────── */
 

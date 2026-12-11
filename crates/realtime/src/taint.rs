@@ -48,6 +48,11 @@ pub const PT_PKGFILE: u32 = 1 << 11;
 pub const PT_OPERAND_BOUND: u32 = 1 << 12;
 /// Has itself read from a network-data pipe or Unix socket; not inherited (TR-5).
 pub const PT_NETREAD: u32 = 1 << 13;
+/// Internal, not a design flag: an exec level was untrusted only because its file is memory-only.
+///
+/// B0-L2M, L1-6 (memfd, deleted file); applied at exec as
+/// [`PT_PENDING_HASH`] (not governed before) or [`PT_UNTRUSTED`].
+pub const PT_EXEC_MEMONLY: u32 = 1 << 14;
 /// Internal, not a design flag: the process is counted in `tree_members`
 /// (only the exiting thread that clears it counts down, audit S1).
 pub const PT_COUNTED: u32 = 1 << 31;
@@ -74,17 +79,22 @@ pub const PT_FORK_NOCOPY: u32 = PT_NETIO
     | PT_PKGFILE
     | PT_COUNTED
     | PT_SD_STOPPED
-    | PT_STOP_REASONS;
+    | PT_STOP_REASONS
+    | PT_EXEC_MEMONLY;
 
 /// `governed(p)` of design 1.4.
 pub const fn governed(flags: u32) -> bool {
     flags & PT_GOVERNED_MASK != 0
 }
 
-/// Governed only through `PT_INTERP_PENDING`: the tree cgroup placement waits
-/// until the operand binds, another governed flag arrives, or 1 s has passed.
+/// Governed only through `PT_INTERP_PENDING` or `PT_PENDING_HASH`.
+///
+/// The tree cgroup placement waits until the operand binds or the content
+/// hash resolves, another governed flag arrives, or 1 s has passed (B0-L2M
+/// adds the hash, which resolves within the same delay).
 pub const fn pending_only(flags: u32) -> bool {
-    flags & PT_GOVERNED_MASK == PT_INTERP_PENDING
+    let g = flags & PT_GOVERNED_MASK;
+    g != 0 && g & !(PT_INTERP_PENDING | PT_PENDING_HASH) == 0
 }
 
 /// The flags a child receives from its parent at fork (TR-1), before the
@@ -203,13 +213,13 @@ pub const fn tree_flags_or_default(found: Option<&TreeState>) -> u32 {
 
 // ── Byte encoding ───────────────────────────────────────────────────────────
 
-struct Rd<'a> {
+pub(crate) struct Rd<'a> {
     b: &'a [u8],
     at: usize,
 }
 
 impl<'a> Rd<'a> {
-    const fn new(b: &'a [u8]) -> Self {
+    pub(crate) const fn new(b: &'a [u8]) -> Self {
         Self { b, at: 0 }
     }
 
@@ -220,11 +230,11 @@ impl<'a> Rd<'a> {
         s.try_into().ok()
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         self.take::<4>().map(u32::from_ne_bytes)
     }
 
-    fn u64(&mut self) -> Option<u64> {
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         self.take::<8>().map(u64::from_ne_bytes)
     }
 
@@ -233,17 +243,17 @@ impl<'a> Rd<'a> {
     }
 }
 
-struct Wr<const N: usize> {
+pub(crate) struct Wr<const N: usize> {
     buf: [u8; N],
     at: usize,
 }
 
 impl<const N: usize> Wr<N> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { buf: [0; N], at: 0 }
     }
 
-    fn put(&mut self, b: &[u8]) {
+    pub(crate) fn put(&mut self, b: &[u8]) {
         let end = self.at.saturating_add(b.len());
         if let Some(d) = self.buf.get_mut(self.at..end) {
             d.copy_from_slice(b);
@@ -251,11 +261,11 @@ impl<const N: usize> Wr<N> {
         self.at = end;
     }
 
-    fn u32(&mut self, v: u32) {
+    pub(crate) fn u32(&mut self, v: u32) {
         self.put(&v.to_ne_bytes());
     }
 
-    fn u64(&mut self, v: u64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.put(&v.to_ne_bytes());
     }
 
@@ -263,7 +273,7 @@ impl<const N: usize> Wr<N> {
         self.put(&v.to_ne_bytes());
     }
 
-    const fn done(self) -> [u8; N] {
+    pub(crate) const fn done(self) -> [u8; N] {
         self.buf
     }
 }
@@ -564,6 +574,12 @@ pub const CTL_TREE_AND: u32 = 4;
 /// `CTL_PROC_UNSTOP`: clear one stop reason, and [`PT_SD_STOPPED`] when no
 /// reason is left; result 1 means the caller resumes the process.
 pub const CTL_PROC_UNSTOP: u32 = 5;
+/// The content-hash result for a `PT_PENDING_HASH` process (B0-L2M, L1-6).
+///
+/// `bits` 1 trusted (the flag is cleared), 0 untrusted (it becomes
+/// `PT_UNTRUSTED`). `result` 1: no governed flag is left; 0: still governed;
+/// 2: the process was not pending.
+pub const CTL_PROC_PENDING: u32 = 6;
 
 /// `struct ctl_req`: one flag change the kernel applies atomically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -916,6 +932,12 @@ pub enum EventKind {
     TreeReleased,
     /// Test trace: one binfmt level seen by `security_bprm_check` (KC-9).
     BprmLevel,
+    /// A memory-only exec by a process that was not governed: hash its image (B0-L2M, L1-6).
+    PendingHash,
+    /// A trusted process became `PT_HIJACKED` (B0-L2M, 2.4); `aux` is the trigger.
+    Hijack,
+    /// Tier 2: a writer of a mapped trusted object was stopped for the mapper sweep (G2).
+    MapSweep,
     /// A kind this build does not know.
     Unknown(u32),
 }
@@ -931,6 +953,9 @@ impl EventKind {
             5 => Self::FailClosed,
             6 => Self::TreeReleased,
             7 => Self::BprmLevel,
+            8 => Self::PendingHash,
+            9 => Self::Hijack,
+            10 => Self::MapSweep,
             other => Self::Unknown(other),
         }
     }
@@ -998,6 +1023,9 @@ impl TaintEvent {
             EventKind::FailClosed => 5,
             EventKind::TreeReleased => 6,
             EventKind::BprmLevel => 7,
+            EventKind::PendingHash => 8,
+            EventKind::Hijack => 9,
+            EventKind::MapSweep => 10,
             EventKind::Unknown(v) => v,
         };
         let mut w = Wr::<{ Self::KERNEL_SIZE }>::new();
@@ -1797,6 +1825,12 @@ mod tests {
         }
         assert!(pending_only(PT_INTERP_PENDING | PT_NETDATA));
         assert!(!pending_only(PT_INTERP_PENDING | PT_UNTRUSTED));
+        // B0-L2M: a memory-only image waits for its hash like an unbound operand.
+        assert!(pending_only(PT_PENDING_HASH));
+        assert!(pending_only(PT_PENDING_HASH | PT_INTERP_PENDING | PT_NETIO));
+        assert!(!pending_only(PT_PENDING_HASH | PT_HIJACKED));
+        assert!(!pending_only(PT_NETIO));
+        assert!(!governed(PT_EXEC_MEMONLY));
     }
 
     #[test]
@@ -1806,6 +1840,7 @@ mod tests {
         // TR-4 (d): an unbound operand at fork governs the child.
         assert_eq!(fork_copy(PT_INTERP_PENDING), PT_INTERP);
         assert_eq!(fork_copy(PT_OPERAND_BOUND), 0);
+        assert_eq!(fork_copy(PT_EXEC_MEMONLY | PT_PENDING_HASH), PT_PENDING_HASH);
         // Internal and stop markers are never inherited.
         assert_eq!(fork_copy(PT_UNTRUSTED | PT_COUNTED | PT_SD_STOPPED), PT_UNTRUSTED);
         assert_eq!(

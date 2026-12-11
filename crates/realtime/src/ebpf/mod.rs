@@ -25,7 +25,10 @@ pub use actions::{
 };
 pub use correlate::{AlertRule, AlertSeverity, CorrelationAlert, Correlator};
 pub use events::{RuntimeEvent, RuntimeEventKind};
-pub use loader::{CtlOutcome, EbpfRuntime, GOV_RECOVERED, TaintMaps, TaintOptions, TaintRuntime, TaintService};
+pub use loader::{
+    CtlOutcome, EbpfRuntime, GOV_RECOVERED, MemLink, MemService, MemServiceConfig, NameLoad, TaintMaps, TaintOptions,
+    TaintRuntime, TaintService,
+};
 pub use metrics::EbpfMetrics;
 pub use pipeline::{EbpfPipeline, PipelineOutput, PolicyConfig};
 pub use policy::{PolicyAction, PolicyEngine, PolicyMatch, PolicyRule, PolicySeverity};

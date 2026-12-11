@@ -827,6 +827,41 @@ mod tests {
     }
 
     #[test]
+    fn pending_hash_tree_waits_and_trusted_hash_releases_it() {
+        // B0-L2M, L1-6: a memory-only exec by a non-governed process.
+        let mut t = TreeTable::new();
+        let now = Instant::now();
+        let ev = tree_event(EventKind::TreeNew, 11, 60, taint::PT_PENDING_HASH);
+        assert_eq!(
+            t.on_event(&ev, now, Duration::ZERO),
+            None,
+            "the hash resolves within the delay"
+        );
+        // A trusted hash: the service synthesises TreeReleased, nothing was placed.
+        let rel = tree_event(EventKind::TreeReleased, 11, 60, 0);
+        assert_eq!(
+            t.on_event(&rel, now + Duration::from_millis(30), Duration::ZERO),
+            Some(TreeAction::Remove {
+                tree_id: 11,
+                cgroup: None
+            })
+        );
+        assert_eq!(t.due(now + Duration::from_secs(2)), Vec::<TreeAction>::new());
+        // An untrusted hash: PT_UNTRUSTED arrives, the kernel asks for placement now.
+        let ev = tree_event(EventKind::TreeNew, 12, 61, taint::PT_PENDING_HASH);
+        assert_eq!(t.on_event(&ev, now, Duration::ZERO), None);
+        let place = tree_event(EventKind::PlaceNow, 12, 61, taint::PT_UNTRUSTED);
+        assert_eq!(
+            t.on_event(&place, now + Duration::from_millis(30), Duration::ZERO),
+            Some(TreeAction::Place {
+                tree_id: 12,
+                uid: 1000,
+                root_tgid: 61
+            })
+        );
+    }
+
+    #[test]
     fn pending_never_binding_tree_placed_after_one_second() {
         let mut t = TreeTable::new();
         let now = Instant::now();

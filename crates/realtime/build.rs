@@ -41,6 +41,9 @@ fn linux_ebpf_build() -> BuildResult {
 
     println!("cargo:rerun-if-changed=src/bpf/prxsd.h");
     println!("cargo:rerun-if-changed=src/bpf/taint.h");
+    // B0-L2M: the memory layer's unit, included by taint.bpf.c.
+    println!("cargo:rerun-if-changed=src/bpf/memory.h");
+    println!("cargo:rerun-if-changed=src/bpf/memory.bpf.c");
     println!("cargo:rerun-if-changed=src/bpf/vmlinux.h");
     Ok(())
 }
