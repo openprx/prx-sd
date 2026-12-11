@@ -1,5 +1,8 @@
-# Compiled floor of the forwarders set (B0 design 4.5, Lead decision 4; identity bit FWD).
+# Compiled floor of the forwarders set (B0 design 4.2 step 1a, 4.5, Lead decision 4; identity bit FWD).
+# A loopback connect to an inet listener of one of these identities counts as a non-loopback send after
+# a document read. `ssh` listens on inet only for its -D, -L and -R forwards.
 format = "prx-sd-object-set/2"
-version = 2026120802
+version = 2026121101
 id = "forwarders"
-names = ["ssh"]
+names = ["ssh", "tor", "privoxy", "polipo", "3proxy", "danted", "sockd", "squid", "tinyproxy", "cloudflared",
+         "docker-proxy", "slirp4netns", "pasta", "passt"]

@@ -7,6 +7,7 @@
 //!   rule M values (1.6, 1.12, 1.10);
 //! - [`trustdata`]: verified `trust-data` sets (1.6, P007 6.9);
 //! - [`decide`]: the decision function (1.7);
+//! - [`documents`]: documents for P1 and the sync roots (4.3, 4.5);
 //! - [`index`]: classification, re-admission and grants (1.1, 5.3);
 //! - [`pkgdb`]: package trust (TR-11, TR-12);
 //! - [`baseline`]: the first-run baseline (1.1 `learned`, TR-5);
@@ -19,6 +20,7 @@ pub mod bounded;
 pub mod child;
 pub mod decide;
 pub mod devid;
+pub mod documents;
 pub mod explain;
 pub mod fsutil;
 pub mod index;

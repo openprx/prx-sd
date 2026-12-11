@@ -583,6 +583,20 @@ impl ObjectSets {
         }
     }
 
+    /// Adds the paths a dynamic extractor found (`dynamic = [...]` of a set
+    /// file, for example `syncthing-folders` of `sync-roots`, 4.5) as a new
+    /// tier of `id`. Dynamic paths only add membership, like local additions
+    /// (`!` entries are ignored); a path that does not compile is skipped.
+    pub fn add_dynamic(&mut self, id: SetId, patterns: &[String], homes: &Homes) {
+        let mut t = Tier::default();
+        for p in patterns.iter().filter(|p| !p.starts_with('!')) {
+            t.includes.extend(pattern::compile(p, homes).unwrap_or_default());
+        }
+        if !t.includes.is_empty() {
+            self.paths.entry(id).or_default().push(t);
+        }
+    }
+
     /// The path sets `path` belongs to by the path matcher. The answer may
     /// only add to object membership (M4); it is never used to remove.
     pub fn sets_of(&self, path: &Path) -> SetMask {
@@ -1062,6 +1076,23 @@ mod tests {
         ));
     }
 
+    /// `syncthing-folders` roots (4.5, S9) join `sync-roots` and only add.
+    #[test]
+    fn dynamic_sync_roots_add_membership() {
+        let mut sets = ObjectSets::compiled(&homes());
+        let probe = Path::new("/srv/share/team/a.pdf");
+        assert!(!sets.sets_of(probe).has(SetMask::SYNC_ROOTS));
+        sets.add_dynamic(
+            SetId::SyncRoots,
+            &["/srv/share/team/**".to_owned(), "!/srv/share/team/**".to_owned()],
+            &homes(),
+        );
+        assert!(
+            sets.sets_of(probe).has(SetMask::SYNC_ROOTS),
+            "an exclusion cannot remove it"
+        );
+    }
+
     #[test]
     fn identity_bits_by_name_and_linkage() {
         let sets = ObjectSets::compiled(&homes());
@@ -1076,6 +1107,17 @@ mod tests {
         assert_ne!(b("/usr/lib/apt/methods/http") & bits::PKGHELPER, 0);
         assert_ne!(b("/usr/bin/btrfs") & bits::CMDPAT, 0);
         assert_ne!(b("/usr/bin/ssh") & bits::FWD, 0);
+        // Design 4.2 step 1a: the shipped forwarders.
+        for fwd in [
+            "/usr/bin/tor",
+            "/usr/sbin/privoxy",
+            "/usr/sbin/squid",
+            "/usr/bin/cloudflared",
+            "/usr/bin/pasta",
+        ] {
+            assert_ne!(b(fwd) & bits::FWD, 0, "{fwd}");
+        }
+        assert_eq!(b("/usr/bin/sshd") & bits::FWD, 0);
         assert_eq!(b("/usr/bin/ls"), 0);
         let linked = sets.identity_bits(Path::new("/opt/app/bin/tool"), &["libpython3.12.so.1.0".to_owned()]);
         assert_ne!(linked & bits::INTERP, 0);

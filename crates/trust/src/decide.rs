@@ -255,9 +255,12 @@ pub enum Access {
     UnixConnect {
         listener: ListenerClass,
     },
+    /// `socket(2)`: `kind` may carry `SOCK_NONBLOCK` and `SOCK_CLOEXEC`;
+    /// `protocol` is the third argument (0 for the family's default).
     SockCreate {
         family: u16,
         kind: u16,
+        protocol: u16,
     },
     Signal {
         target: TargetClass,
@@ -332,9 +335,34 @@ const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
 const AF_NETLINK: u16 = 16;
 const AF_ALG: u16 = 38;
-const SOCK_RAW: u16 = 3;
+const SOCK_STREAM: u16 = 1;
+const SOCK_DGRAM: u16 = 2;
+const IPPROTO_TCP: u16 = 6;
+const IPPROTO_UDP: u16 = 17;
+const IPPROTO_MPTCP: u16 = 262;
 /// The socket type without `SOCK_NONBLOCK` and `SOCK_CLOEXEC`.
 const SOCK_TYPE_MASK: u16 = 0xf;
+
+/// The family table of design 4.2 (M16).
+///
+/// Allowed: `AF_INET` and `AF_INET6` stream (TCP, MPTCP) and datagram (UDP)
+/// sockets, `AF_UNIX`, `AF_NETLINK` and `AF_ALG`. Raw inet sockets, ICMP datagram sockets (4.4) and every other
+/// family (`AF_PACKET`, `AF_BLUETOOTH`, `AF_VSOCK`, `AF_CAN`, `AF_TIPC`,
+/// `AF_RDS`, `AF_XDP`, ...) are refused to governed processes. The kernel
+/// table (`family_allowed` in `net.bpf.c`) is the same.
+pub const fn socket_allowed(family: u16, kind: u16, protocol: u16) -> bool {
+    // The type may carry SOCK_NONBLOCK and SOCK_CLOEXEC (audit S10).
+    let kind = kind & SOCK_TYPE_MASK;
+    match family {
+        AF_UNIX | AF_NETLINK | AF_ALG => true,
+        AF_INET | AF_INET6 => match kind {
+            SOCK_STREAM => matches!(protocol, 0 | IPPROTO_TCP | IPPROTO_MPTCP),
+            SOCK_DGRAM => matches!(protocol, 0 | IPPROTO_UDP),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 /// Signals whose default action dumps core (M21).
 const fn core_dumping(sig: u8) -> bool {
@@ -506,11 +534,8 @@ pub fn decide(tree: &TreeView, object: &ObjectView, access: Access) -> Decision 
         },
         Access::Connect { scope, listener } => decide_connect(tree, scope, listener),
         Access::UnixConnect { listener } => decide_unix(tree, root, listener),
-        Access::SockCreate { family, kind } => {
-            let allowed = matches!(family, AF_INET | AF_INET6 | AF_UNIX | AF_NETLINK | AF_ALG);
-            // The type may carry SOCK_NONBLOCK and SOCK_CLOEXEC (audit S10).
-            let raw_inet = matches!(family, AF_INET | AF_INET6) && kind & SOCK_TYPE_MASK == SOCK_RAW;
-            if allowed && !raw_inet {
+        Access::SockCreate { family, kind, protocol } => {
+            if socket_allowed(family, kind, protocol) {
                 Decision::Allow
             } else {
                 Decision::Refuse(RefuseRule::Egress)
