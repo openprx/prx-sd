@@ -18,7 +18,8 @@
 use super::loader::{TaintMaps, TaintRuntime, check_capabilities};
 use crate::cgroup::CgroupLayout;
 use crate::stop::{
-    ProcStopOps, StopConfig, StopFollowUp, StopHandle, StopWorker, StoppingMarker, TreeMember, TreeSource,
+    KernelRefusals, ProcStopOps, REFUSAL_HOOKS, StopConfig, StopFollowUp, StopHandle, StopWorker, StoppingMarker,
+    TreeMember, TreeSource,
 };
 use crate::taint::{self, Refusal, Tier, TierDecision};
 use anyhow::{Context, Result};
@@ -63,31 +64,23 @@ pub const STOP_CNT_CONNECT: u32 = 3;
 pub const STOP_CNT_FORK: u32 = 4;
 /// Refused signals to processes outside the tree.
 pub const STOP_CNT_SIGNAL: u32 = 5;
-/// Refused `SIGCONT`s.
+/// Refused `SIGCONT`s: from a member, or to a member from anyone but the service.
 pub const STOP_CNT_SIGCONT: u32 = 6;
 /// Refused `ptrace` attaches, access checks and `PTRACE_TRACEME`.
 pub const STOP_CNT_PTRACE: u32 = 7;
 /// KC-11 trace: `security_task_kill` calls aimed at the traced tgid.
 pub const STOP_CNT_KC11: u32 = 8;
+/// Refused SIGIO arming by members (`F_SETOWN`, `F_SETSIG`, `O_ASYNC` and
+/// their ioctls), and SIGIO deliveries from a member's I/O out of the tree.
+pub const STOP_CNT_SIGIO: u32 = 9;
+/// Refused new writable shared file mappings (`mmap`, `mprotect`).
+pub const STOP_CNT_MMAP: u32 = 10;
 /// Number of counters.
-pub const STOP_CNT_MAX: u32 = 9;
+pub const STOP_CNT_MAX: u32 = 11;
 
-/// The refusal hooks, in the order of the programs in `stop.bpf.c`. The
-/// LSM program attaches to `bpf_lsm_<hook>`, the `fmod_ret` program to
-/// `security_<hook>`; a hook whose function the kernel lacks is not loaded.
-const HOOKS: [&str; 11] = [
-    "file_open",
-    "file_permission",
-    "path_truncate",
-    "file_truncate",
-    "inode_unlink",
-    "inode_rename",
-    "socket_connect",
-    "task_alloc",
-    "task_kill",
-    "ptrace_access_check",
-    "ptrace_traceme",
-];
+/// Number of refusal hooks ([`REFUSAL_HOOKS`]: the order of the programs in
+/// `stop.bpf.c`; a hook whose kernel function is missing is not loaded).
+const N_HOOKS: usize = REFUSAL_HOOKS.len();
 
 /// How to load the stop unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,21 +158,25 @@ struct Plan {
     lsm: bool,
     fmod: bool,
     trace: bool,
-    /// Per entry of [`HOOKS`]: the hook's function exists for the chosen mode.
-    present: [bool; 11],
+    /// Per entry of [`REFUSAL_HOOKS`]: the hook's function exists for the
+    /// chosen mode. `None` when no refusal loads: tier 2, or the kernel's
+    /// BTF could not be read (then no hook is known to exist).
+    present: Option<[bool; N_HOOKS]>,
 }
 
 impl Plan {
     fn new(opts: &StopOptions) -> Self {
         let (lsm, fmod) = (opts.lsm(), opts.fmod());
-        let mut present = [false; 11];
+        let mut present = None;
         if lsm || fmod {
             // One parse of the kernel BTF for every hook (as `probe::kernel_has_func` reads it).
             match libbpf_rs::Btf::from_vmlinux() {
                 Ok(btf) => {
-                    for (slot, hook) in present.iter_mut().zip(HOOKS) {
+                    let mut p = [false; N_HOOKS];
+                    for (slot, hook) in p.iter_mut().zip(REFUSAL_HOOKS) {
                         *slot = hook_present(&btf, lsm, hook);
                     }
+                    present = Some(p);
                 }
                 Err(e) => tracing::warn!("kernel BTF unreadable; no tree-stop refusal attached: {e}"),
             }
@@ -193,7 +190,7 @@ impl Plan {
     }
 
     fn has(&self, i: usize) -> bool {
-        self.present.get(i).copied().unwrap_or(false)
+        self.present.and_then(|p| p.get(i).copied()).unwrap_or(false)
     }
 
     fn lsm_on(&self, i: usize) -> bool {
@@ -204,20 +201,17 @@ impl Plan {
         self.fmod && self.has(i)
     }
 
-    const fn refusals(&self) -> bool {
-        self.lsm || self.fmod
+    /// Whether any refusal program loads.
+    fn any(&self) -> bool {
+        (0..N_HOOKS).any(|i| self.lsm_on(i) || self.fmod_on(i))
     }
 
-    fn missing(&self) -> Vec<&'static str> {
-        if !self.refusals() {
-            return Vec::new();
+    /// What the attached refusals amount to.
+    fn refusals(&self) -> KernelRefusals {
+        if !self.lsm && !self.fmod {
+            return KernelRefusals::Absent;
         }
-        HOOKS
-            .iter()
-            .zip(self.present)
-            .filter(|(_, p)| !*p)
-            .map(|(h, _)| *h)
-            .collect()
+        KernelRefusals::from_attached(self.present.as_ref().map(<[bool; N_HOOKS]>::as_slice))
     }
 }
 
@@ -299,6 +293,16 @@ fn open_and_load<'obj>(
     p.stop_ptrace_access_fmod.set_autoload(plan.fmod_on(9));
     p.stop_ptrace_traceme_lsm.set_autoload(plan.lsm_on(10));
     p.stop_ptrace_traceme_fmod.set_autoload(plan.fmod_on(10));
+    p.stop_sigiotask_lsm.set_autoload(plan.lsm_on(11));
+    p.stop_sigiotask_fmod.set_autoload(plan.fmod_on(11));
+    p.stop_fcntl_lsm.set_autoload(plan.lsm_on(12));
+    p.stop_fcntl_fmod.set_autoload(plan.fmod_on(12));
+    p.stop_ioctl_lsm.set_autoload(plan.lsm_on(13));
+    p.stop_ioctl_fmod.set_autoload(plan.fmod_on(13));
+    p.stop_mmap_lsm.set_autoload(plan.lsm_on(14));
+    p.stop_mmap_fmod.set_autoload(plan.fmod_on(14));
+    p.stop_mprotect_lsm.set_autoload(plan.lsm_on(15));
+    p.stop_mprotect_fmod.set_autoload(plan.fmod_on(15));
     p.stop_kc11_trace.set_autoload(plan.trace);
 
     open.load().context("load stop programs")
@@ -356,6 +360,14 @@ fn attach_list<'a, 'obj>(
             "stop_ptrace_traceme",
             pick(10, &p.stop_ptrace_traceme_lsm, &p.stop_ptrace_traceme_fmod),
         ),
+        (
+            "stop_sigiotask",
+            pick(11, &p.stop_sigiotask_lsm, &p.stop_sigiotask_fmod),
+        ),
+        ("stop_fcntl", pick(12, &p.stop_fcntl_lsm, &p.stop_fcntl_fmod)),
+        ("stop_ioctl", pick(13, &p.stop_ioctl_lsm, &p.stop_ioctl_fmod)),
+        ("stop_mmap", pick(14, &p.stop_mmap_lsm, &p.stop_mmap_fmod)),
+        ("stop_mprotect", pick(15, &p.stop_mprotect_lsm, &p.stop_mprotect_fmod)),
     ];
     let mut out: Vec<(&'static str, &'a libbpf_rs::ProgramMut<'obj>, bool)> =
         rows.into_iter().map(|(name, (prog, on))| (name, prog, on)).collect();
@@ -390,8 +402,7 @@ fn unpin_dir(dir: &Path) -> Result<()> {
 /// The attached stop refusals (and, in tests, the KC-11 trace).
 pub struct StopRuntime {
     dir: PathBuf,
-    refusals: bool,
-    missing: Vec<&'static str>,
+    refusals: KernelRefusals,
     counters: Option<MapHandle>,
     #[cfg(feature = "test-hooks")]
     trace: Option<MapHandle>,
@@ -402,7 +413,6 @@ impl std::fmt::Debug for StopRuntime {
         f.debug_struct("StopRuntime")
             .field("dir", &self.dir)
             .field("refusals", &self.refusals)
-            .field("missing", &self.missing)
             .finish_non_exhaustive()
     }
 }
@@ -414,11 +424,10 @@ impl StopRuntime {
     pub fn start(taint: &TaintRuntime, opts: &StopOptions) -> Result<Self> {
         let dir = taint.pin_dir().join("stop");
         let plan = Plan::new(opts);
-        if !plan.refusals() && !plan.trace {
+        if !plan.any() && !plan.trace {
             return Ok(Self {
                 dir,
-                refusals: false,
-                missing: Vec::new(),
+                refusals: KernelRefusals::Absent,
                 counters: None,
                 #[cfg(feature = "test-hooks")]
                 trace: None,
@@ -460,34 +469,38 @@ impl StopRuntime {
         let counters = MapHandle::try_from(&skel.maps.stop_counters).context("handle on stop_counters")?;
         #[cfg(feature = "test-hooks")]
         let trace = MapHandle::try_from(&skel.maps.stop_trace).context("handle on stop_trace")?;
-        let missing = plan.missing();
-        if !missing.is_empty() {
+        let refusals = if plan.any() {
+            plan.refusals()
+        } else {
+            KernelRefusals::Absent
+        };
+        if let KernelRefusals::Partial(missing) = &refusals {
             tracing::warn!(?missing, "tree-stop refusals without their kernel hook");
         }
         tracing::info!(
-            refusals = plan.refusals(),
+            full = refusals.is_full(),
             lsm = plan.lsm,
             generation = next,
             "B0 tree-stop programs attached"
         );
         Ok(Self {
             dir,
-            refusals: plan.refusals(),
-            missing,
+            refusals,
             counters: Some(counters),
             #[cfg(feature = "test-hooks")]
             trace: Some(trace),
         })
     }
 
-    /// Whether the tier 1 refusals of design 3.7 step 1 are attached.
+    /// Whether every essential tier 1 refusal of design 3.7 step 1 is attached.
     pub const fn refusals_in_kernel(&self) -> bool {
-        self.refusals
+        self.refusals.is_full()
     }
 
-    /// Refusal hooks the kernel lacks (each one a refusal not made).
-    pub fn missing_hooks(&self) -> &[&'static str] {
-        &self.missing
+    /// Which tier 1 refusals are attached ([`KernelRefusals::Partial`] names
+    /// the essential hooks the kernel lacks).
+    pub fn kernel_refusals(&self) -> KernelRefusals {
+        self.refusals.clone()
     }
 
     /// One counter (`STOP_CNT_*`); 0 when nothing is loaded.
@@ -535,12 +548,12 @@ impl StopRuntime {
 #[derive(Clone)]
 pub struct TaintTreeSource {
     maps: TaintMaps,
-    refusals: bool,
+    refusals: KernelRefusals,
 }
 
 impl TaintTreeSource {
-    /// A source over `maps`; `refusals` is [`StopRuntime::refusals_in_kernel`].
-    pub const fn new(maps: TaintMaps, refusals: bool) -> Self {
+    /// A source over `maps`; `refusals` is [`StopRuntime::kernel_refusals`].
+    pub const fn new(maps: TaintMaps, refusals: KernelRefusals) -> Self {
         Self { maps, refusals }
     }
 }
@@ -579,8 +592,8 @@ impl TreeSource for TaintTreeSource {
         self.maps.tree_cgroup(tree_id)
     }
 
-    fn refusals_in_kernel(&self) -> bool {
-        self.refusals
+    fn kernel_refusals(&self) -> KernelRefusals {
+        self.refusals.clone()
     }
 }
 
@@ -591,12 +604,12 @@ impl StoppingMarker for TaintTreeSource {
 }
 
 /// Starts the stop worker over the pinned taint maps. `layout` is the tree
-/// placer's layout (so a test scope applies to both); `refusals_in_kernel`
-/// is [`StopRuntime::refusals_in_kernel`] (false when the stop unit did not
-/// load). Every finished stop goes to `follow_up` (B0-L5).
+/// placer's layout (so a test scope applies to both); `refusals` is
+/// [`StopRuntime::kernel_refusals`] ([`KernelRefusals::Absent`] when the stop
+/// unit did not load). Every finished stop goes to `follow_up` (B0-L5).
 pub fn spawn_stop_worker<F>(
     maps: TaintMaps,
-    refusals_in_kernel: bool,
+    refusals: KernelRefusals,
     layout: CgroupLayout,
     cfg: StopConfig,
     follow_up: F,
@@ -604,7 +617,66 @@ pub fn spawn_stop_worker<F>(
 where
     F: StopFollowUp<std::os::fd::OwnedFd> + 'static,
 {
-    let source = TaintTreeSource::new(maps, refusals_in_kernel);
+    let source = TaintTreeSource::new(maps, refusals);
     let marker: Arc<dyn StoppingMarker> = Arc::new(source.clone());
     StopWorker::spawn(ProcStopOps::new(source, layout), cfg, marker, follow_up)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn plan(lsm: bool, present: Option<[bool; N_HOOKS]>) -> Plan {
+        Plan {
+            lsm,
+            fmod: !lsm,
+            trace: false,
+            present,
+        }
+    }
+
+    fn without(names: &[&str]) -> Option<[bool; N_HOOKS]> {
+        let mut p = [true; N_HOOKS];
+        for (slot, h) in p.iter_mut().zip(REFUSAL_HOOKS) {
+            *slot = !names.contains(&h);
+        }
+        Some(p)
+    }
+
+    #[test]
+    fn plan_full_only_with_every_essential_hook() {
+        assert_eq!(plan(true, without(&[])).refusals(), KernelRefusals::Full);
+        assert_eq!(
+            plan(false, without(&["file_truncate"])).refusals(),
+            KernelRefusals::Full
+        );
+        assert_eq!(
+            plan(true, without(&["path_truncate"])).refusals(),
+            KernelRefusals::Partial(vec!["path_truncate"])
+        );
+        assert_eq!(
+            plan(true, without(&["task_kill", "file_mprotect"])).refusals(),
+            KernelRefusals::Partial(vec!["task_kill", "file_mprotect"])
+        );
+        let p = plan(true, without(&["mmap_file"]));
+        assert!(p.lsm_on(0) && !p.fmod_on(0) && !p.lsm_on(14));
+        assert!(p.any());
+    }
+
+    #[test]
+    fn plan_without_btf_attaches_nothing() {
+        let p = plan(true, None);
+        assert_eq!(p.refusals(), KernelRefusals::Absent);
+        assert!(!p.any());
+        assert!((0..N_HOOKS).all(|i| !p.lsm_on(i) && !p.fmod_on(i)));
+        let tier2 = Plan {
+            lsm: false,
+            fmod: false,
+            trace: false,
+            present: without(&[]),
+        };
+        assert_eq!(tier2.refusals(), KernelRefusals::Absent);
+        assert!(!tier2.any());
+    }
 }

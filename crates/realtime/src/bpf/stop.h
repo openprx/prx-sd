@@ -15,15 +15,17 @@
 #define __PRXSD_STOP_H
 
 /* Indices of `stop_counters`: tier 1 refusals of members of a stopping tree. */
-#define STOP_CNT_WRITE    0 /* write-open, write through a descriptor, truncate */
+#define STOP_CNT_WRITE    0  /* write-open, write through a descriptor, truncate */
 #define STOP_CNT_UNLINK   1
 #define STOP_CNT_RENAME   2
 #define STOP_CNT_CONNECT  3
-#define STOP_CNT_FORK     4 /* task_alloc: fork, clone, thread creation */
-#define STOP_CNT_SIGNAL   5 /* a signal to a process outside the tree */
-#define STOP_CNT_SIGCONT  6 /* SIGCONT to any process */
-#define STOP_CNT_PTRACE   7 /* ptrace attach or access check, PTRACE_TRACEME */
-#define STOP_CNT_KC11     8 /* KC-11 trace: security_task_kill calls aimed at stop_trace's tgid */
-#define STOP_CNT_MAX      9
+#define STOP_CNT_FORK     4  /* task_alloc: fork, clone, thread creation */
+#define STOP_CNT_SIGNAL   5  /* a signal to a process outside the tree */
+#define STOP_CNT_SIGCONT  6  /* SIGCONT from a member, or to a member from anyone but the service */
+#define STOP_CNT_PTRACE   7  /* ptrace attach or access check, PTRACE_TRACEME */
+#define STOP_CNT_KC11     8  /* KC-11 trace: security_task_kill calls aimed at stop_trace's tgid */
+#define STOP_CNT_SIGIO    9  /* SIGIO arming (F_SETOWN, F_SETSIG, O_ASYNC) or delivery out of the tree */
+#define STOP_CNT_MMAP     10 /* a new writable shared file mapping (mmap or mprotect) */
+#define STOP_CNT_MAX      11
 
 #endif /* __PRXSD_STOP_H */

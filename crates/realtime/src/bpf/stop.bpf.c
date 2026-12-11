@@ -8,9 +8,17 @@
 //       tree's tree_state, the kernel refuses every write-open, unlink,
 //       rename, connect and fork by members, every signal from a member to a
 //       process outside the tree, every SIGCONT from a member, and every
-//       ptrace by a member. Writes through descriptors a member already holds
-//       and truncation are refused as well: they are the writes the
-//       write-open refusal would otherwise let through until the freeze.
+//       ptrace by a member. Writes through descriptors a member already holds,
+//       truncation and new writable shared file mappings are refused as well:
+//       they are the writes the write-open refusal would otherwise let
+//       through until the freeze. SIGCONT to a member is refused from anyone
+//       but the service (a SIGSTOP freeze cannot be undone by another
+//       process), and so is the SIGIO path around security_task_kill:
+//       members cannot arm it (F_SETOWN, F_SETSIG, O_ASYNC, FIOSETOWN,
+//       SIOCSPGRP, FIOASYNC), and a delivery armed before t0 neither sends
+//       SIGCONT to a member nor reaches out of the tree from a member's I/O.
+//       Residual: writes through a shared mapping made before t0 pass no
+//       hook; the freeze ends them.
 //   1.8 KC-11: a write to cgroup.kill signals the members without
 //       check_kill_permission, so security_task_kill never runs for them.
 //
@@ -41,6 +49,17 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define O_TRUNC 00001000
 #define MAY_WRITE 0x2
 #define MAY_APPEND 0x8
+#define F_SETFL 4
+#define F_SETOWN 8
+#define F_SETSIG 10
+#define F_SETOWN_EX 15
+#define FASYNC 020000
+#define FIOASYNC 0x5452
+#define FIOSETOWN 0x8901
+#define SIOCSPGRP 0x8902
+#define PROT_WRITE 0x2
+#define MAP_SHARED 0x01 /* MAP_SHARED_VALIDATE (0x03) has the bit too */
+#define VM_SHARED 0x00000008
 #define SCOPE_MAX_DEPTH 32
 
 /* 1: proc_trust is BPF task storage; 0: the fallback hash (set by the loader, as for taint). */
@@ -201,25 +220,90 @@ static __always_inline int stop_file_permission(int mask)
     return refuse_if_stopping(STOP_CNT_WRITE);
 }
 
+/* Whether the current task is the service (taint_cfg.sd_tgid). */
+static __always_inline bool current_is_sd(void)
+{
+    struct taint_cfg *c = cfg();
+    return c && c->sd_tgid && (__u32)(bpf_get_current_pid_tgid() >> 32) == c->sd_tgid;
+}
+
 /*
  * A member of a stopping tree may signal members of its own tree, except
  * with SIGCONT, which could resume what the stop froze with SIGSTOP; every
- * signal to a process outside the tree is refused (M14).
+ * signal to a process outside the tree is refused (M14). SIGCONT to a member
+ * of a stopping tree is refused from anyone but the service.
  */
 static __always_inline int stop_task_kill(struct task_struct *target, int sig)
 {
     __u64 tree = stopping_tree(bpf_get_current_task_btf());
-    if (!tree)
+    if (tree) {
+        if (sig == SIGCONT) {
+            stop_count(STOP_CNT_SIGCONT);
+            return -EPERM;
+        }
+        if (tree_of(target) != tree) {
+            stop_count(STOP_CNT_SIGNAL);
+            return -EPERM;
+        }
         return 0;
-    if (sig == SIGCONT) {
+    }
+    if (sig == SIGCONT && stopping_tree(target) && !current_is_sd()) {
         stop_count(STOP_CNT_SIGCONT);
         return -EPERM;
     }
-    if (tree_of(target) != tree) {
-        stop_count(STOP_CNT_SIGNAL);
+    return 0;
+}
+
+/*
+ * SIGIO delivery (send_sigio), which never passes security_task_kill: no
+ * SIGCONT to a member of a stopping tree, and no signal out of a stopping
+ * tree from I/O a member triggers. `sig` 0 is SIGIO.
+ */
+static __always_inline int stop_sigiotask(struct task_struct *tsk, int sig)
+{
+    if (sig == SIGCONT && stopping_tree(tsk)) {
+        stop_count(STOP_CNT_SIGCONT);
+        return -EPERM;
+    }
+    __u64 tree = stopping_tree(bpf_get_current_task_btf());
+    if (tree && tree_of(tsk) != tree) {
+        stop_count(STOP_CNT_SIGIO);
         return -EPERM;
     }
     return 0;
+}
+
+/* Arming SIGIO by a member: owner, signal number, O_ASYNC. */
+static __always_inline int stop_fcntl(unsigned int cmd, unsigned long arg)
+{
+    if (cmd == F_SETOWN || cmd == F_SETOWN_EX || cmd == F_SETSIG || (cmd == F_SETFL && (arg & FASYNC)))
+        return refuse_if_stopping(STOP_CNT_SIGIO);
+    return 0;
+}
+
+static __always_inline int stop_ioctl(unsigned int cmd)
+{
+    if (cmd == FIOSETOWN || cmd == SIOCSPGRP || cmd == FIOASYNC)
+        return refuse_if_stopping(STOP_CNT_SIGIO);
+    return 0;
+}
+
+/* A new writable shared mapping of a file. */
+static __always_inline int stop_mmap(struct file *file, unsigned long prot, unsigned long flags)
+{
+    if (!file || !(prot & PROT_WRITE) || !(flags & MAP_SHARED))
+        return 0;
+    return refuse_if_stopping(STOP_CNT_MMAP);
+}
+
+/* Write access added to a shared file mapping. */
+static __always_inline int stop_mprotect(struct vm_area_struct *vma, unsigned long prot)
+{
+    if (!(prot & PROT_WRITE) || !vma)
+        return 0;
+    if (!BPF_CORE_READ(vma, vm_file) || !(BPF_CORE_READ(vma, vm_flags) & VM_SHARED))
+        return 0;
+    return refuse_if_stopping(STOP_CNT_MMAP);
 }
 
 /* ── Write-opens, writes through descriptors, truncation ─────────────── */
@@ -412,6 +496,90 @@ int BPF_PROG(stop_ptrace_traceme_fmod, struct task_struct *parent, int ret)
     if (ret)
         return ret;
     return refuse_if_stopping(STOP_CNT_PTRACE);
+}
+
+/* ── SIGIO: arming by members, and delivery ──────────────────────────── */
+
+SEC("lsm/file_send_sigiotask")
+int BPF_PROG(stop_sigiotask_lsm, struct task_struct *tsk, struct fown_struct *fown, int sig, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_sigiotask(tsk, sig);
+}
+
+SEC("fmod_ret/security_file_send_sigiotask")
+int BPF_PROG(stop_sigiotask_fmod, struct task_struct *tsk, struct fown_struct *fown, int sig, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_sigiotask(tsk, sig);
+}
+
+SEC("lsm/file_fcntl")
+int BPF_PROG(stop_fcntl_lsm, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_fcntl(cmd, arg);
+}
+
+SEC("fmod_ret/security_file_fcntl")
+int BPF_PROG(stop_fcntl_fmod, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_fcntl(cmd, arg);
+}
+
+SEC("lsm/file_ioctl")
+int BPF_PROG(stop_ioctl_lsm, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_ioctl(cmd);
+}
+
+SEC("fmod_ret/security_file_ioctl")
+int BPF_PROG(stop_ioctl_fmod, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_ioctl(cmd);
+}
+
+/* ── Writable shared mappings ────────────────────────────────────────── */
+
+SEC("lsm/mmap_file")
+int BPF_PROG(stop_mmap_lsm, struct file *file, unsigned long reqprot, unsigned long prot, unsigned long flags, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_mmap(file, prot, flags);
+}
+
+SEC("fmod_ret/security_mmap_file")
+int BPF_PROG(stop_mmap_fmod, struct file *file, unsigned long prot, unsigned long flags, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_mmap(file, prot, flags);
+}
+
+SEC("lsm/file_mprotect")
+int BPF_PROG(stop_mprotect_lsm, struct vm_area_struct *vma, unsigned long reqprot, unsigned long prot, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_mprotect(vma, prot);
+}
+
+SEC("fmod_ret/security_file_mprotect")
+int BPF_PROG(stop_mprotect_fmod, struct vm_area_struct *vma, unsigned long reqprot, unsigned long prot, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_mprotect(vma, prot);
 }
 
 /* ── KC-11 trace (tests only; never attached by the service) ─────────── */

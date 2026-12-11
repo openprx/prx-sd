@@ -65,8 +65,9 @@ use prx_sd_realtime::ebpf::{
     StopOptions, StopRuntime, TaintMaps, TaintOptions, TaintRuntime, TaintService, TaintTreeSource, probe,
 };
 use prx_sd_realtime::stop::{
-    CgroupKill, Delivery, FreezeOutcome, Liveness, ProcStopOps, StopCause, StopConfig, StopDegradation, StopOps,
-    StopReport, StopRequest, StopSignal, StopWorker, StoppingMarker, TreeMember, X7_BOUND, run_stop,
+    CgroupKill, Delivery, FreezeOutcome, KernelRefusals, Liveness, ProcExeCapture, ProcStopOps, StopCause, StopConfig,
+    StopDegradation, StopOps, StopReport, StopRequest, StopSignal, StopWorker, StoppingMarker, TreeMember, X7_BOUND,
+    run_stop,
 };
 use prx_sd_realtime::taint::{self, ProcTrust, Tier, TierDecision};
 
@@ -569,7 +570,7 @@ impl H {
 
     fn ops(&self) -> ProcStopOps<TaintTreeSource> {
         ProcStopOps::new(
-            TaintTreeSource::new(self.maps.clone(), self.stop_rt.refusals_in_kernel()),
+            TaintTreeSource::new(self.maps.clone(), self.stop_rt.kernel_refusals()),
             self.scope.layout(),
         )
     }
@@ -798,6 +799,7 @@ struct Observe {
 
 impl StopOps for Observe {
     type Exe = std::os::fd::OwnedFd;
+    type Capture = ProcExeCapture;
     fn now(&self) -> Instant {
         self.inner.now()
     }
@@ -846,11 +848,17 @@ impl StopOps for Observe {
     fn liveness(&mut self, m: &TreeMember) -> Liveness {
         self.inner.liveness(m)
     }
-    fn capture_exe(&mut self, m: &TreeMember) -> Option<Self::Exe> {
-        self.inner.capture_exe(m)
+    fn same_process(&mut self, m: &TreeMember) -> bool {
+        self.inner.same_process(m)
     }
-    fn refusals_in_kernel(&self) -> bool {
-        self.inner.refusals_in_kernel()
+    fn tracer(&mut self, m: &TreeMember) -> Option<u32> {
+        self.inner.tracer(m)
+    }
+    fn capturer(&self) -> ProcExeCapture {
+        self.inner.capturer()
+    }
+    fn kernel_refusals(&self) -> KernelRefusals {
+        self.inner.kernel_refusals()
     }
 }
 
@@ -998,7 +1006,7 @@ fn attempts(h: &mut H) -> Option<(Vec<(String, i32)>, i64, i64)> {
     let before_sig = h.counter(STOP_CNT_SIGNAL);
     let before_ptrace = h.counter(STOP_CNT_PTRACE);
     assert!(
-        TaintTreeSource::new(h.maps.clone(), true)
+        TaintTreeSource::new(h.maps.clone(), KernelRefusals::Full)
             .mark_stopping(tree_id)
             .unwrap()
     );
@@ -1133,7 +1141,7 @@ fn stop_worker_runs_requested_stop_and_reports() {
     let h = H::new();
     let (mut helper, tree_id, _dir, _pids) = placed_tree(&h, 1);
     let (tx, rx) = mpsc::channel();
-    let source = TaintTreeSource::new(h.maps.clone(), h.stop_rt.refusals_in_kernel());
+    let source = TaintTreeSource::new(h.maps.clone(), h.stop_rt.kernel_refusals());
     let marker: Arc<dyn StoppingMarker> = Arc::new(source.clone());
     let (mut worker, handle) = StopWorker::spawn(
         ProcStopOps::new(source, h.scope.layout()),

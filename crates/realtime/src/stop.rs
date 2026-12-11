@@ -5,38 +5,52 @@
 //! The sequence, run by [`run_stop`] for one tree:
 //!
 //! 1. **Stopping** (`t0`): `TS_STOPPING` is set in the tree's `tree_state`.
-//!    From then on the tier 1 programs of `bpf/stop.bpf.c` refuse every
-//!    write, unlink, rename, connect and fork by members, every signal from a
-//!    member to a process outside the tree, every `SIGCONT` from a member and
-//!    every `ptrace` by a member (M14). [`StopHandle::request`] sets the flag
-//!    in the caller's thread before it queues the stop, so `t0` is the
-//!    moment of the decision, not the moment the worker picks it up.
+//!    From then on the tier 1 programs of `bpf/stop.bpf.c` refuse, for
+//!    members: every write (new write-opens, writes through descriptors
+//!    already held, truncation, new writable shared mappings), unlink,
+//!    rename, connect and fork, every signal to a process outside the tree,
+//!    every `SIGCONT`, every `ptrace`, and the arming of SIGIO delivery
+//!    (M14). `SIGCONT` to a member is refused from anyone but the service.
+//!    [`StopHandle::request`] sets the flag in the caller's thread before it
+//!    queues the stop, so `t0` is the moment of the decision, not the moment
+//!    a worker picks it up. Writes through a shared mapping made before `t0`
+//!    pass no hook; they end with the freeze.
 //! 2. **Freeze**: `cgroup.freeze` = 1 on the tree cgroup, then a wait for
 //!    `frozen 1` in `cgroup.events` (target 100 ms, timeout 500 ms). Members
 //!    the task iterator reports outside that cgroup, and every member when
 //!    the tree has no cgroup or there is no cgroup v2 freezer, get `SIGSTOP`
-//!    top-down (oldest first, so a parent is stopped before the children it
-//!    could still fork) through pidfds, repeated until two passes find no
-//!    new member.
-//! 3. **Kill**: `cgroup.kill` when every process in the tree cgroup carries
-//!    the tree id (a foreign process moved in by root makes the kill use the
-//!    sweep alone, and the cgroup is thawed afterwards so the foreign process
-//!    runs on; R2-3), **then always** a sweep: every task the iterator lists
-//!    with the tree id, wherever its cgroup is, gets `SIGKILL` through a
-//!    pidfd opened with the start-time check, repeated until a sweep finds no
-//!    live member. X7 bound: no member running 1 s after `t0`.
+//!    top-down (members that trace other members first, then oldest first, so
+//!    a parent is stopped before the children it could still fork), re-sent
+//!    on every pass and once more just before the kill, until two passes
+//!    find no new member. A member traced by a process outside the tree is
+//!    killed at once: its tracer could swallow or undo the `SIGSTOP`.
+//! 3. **Kill**: `cgroup.kill` when every process in the tree cgroup and in
+//!    the cgroups below it carries the tree id (a foreign process moved in by
+//!    root makes the kill use the sweep alone, and the cgroup is thawed
+//!    afterwards so the foreign process runs on; R2-3), **then always** a
+//!    sweep: every task the iterator lists with the tree id, wherever its
+//!    cgroup is, gets `SIGKILL` through a pidfd opened with the start-time
+//!    check, repeated until a sweep finds no live member. X7 bound: no member
+//!    running 1 s after `t0`. A frozen cgroup on which `cgroup.kill` was not
+//!    used is thawed at the end, whatever happened, so nothing foreign stays
+//!    frozen.
 //!
 //! Restore, quarantine, the audit record and the notification (steps 4 to 6)
 //! belong to B0-L5, which receives a [`StopReport`] through
 //! [`StopFollowUp`]. The report carries an `O_PATH` descriptor on each
-//! member's executable, taken while the tree was frozen, for the quarantine
-//! of step 5.
+//! member's executable that could be taken: the capture runs on its own
+//! thread from the moment the tree is frozen, beside the kill, which never
+//! waits for it.
+//!
+//! Stops of different trees run concurrently on a small pool
+//! ([`StopConfig::workers`]), so a member that does not die never holds back
+//! the stop of another tree.
 //!
 //! The engine is generic over [`StopOps`], so the order of the steps is unit
 //! tested against a simulated process table; the Linux operations (pidfds,
 //! cgroupfs, `/proc`) are [`ProcStopOps`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -47,6 +61,7 @@ use std::time::{Duration, Instant};
 /// Target time for the cgroup freeze to report `frozen 1` (design 3.7 step 2).
 pub const FREEZE_TARGET: Duration = Duration::from_millis(100);
 /// The freeze wait gives up after this long and the stop goes on to the kill.
+/// The first member listing is retried for as long.
 pub const FREEZE_TIMEOUT: Duration = Duration::from_millis(500);
 /// X7: no member may run this long after `t0` (design 3.7 step 3, P000 X7).
 pub const X7_BOUND: Duration = Duration::from_secs(1);
@@ -60,6 +75,11 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub const MAX_SIGSTOP_PASSES: u32 = 64;
 /// Consecutive `SIGSTOP` passes without a new member that end the freeze.
 pub const QUIET_PASSES: u32 = 2;
+/// Stops that run at the same time, one per tree.
+pub const STOP_WORKERS: usize = 4;
+/// How long the report waits, after the sweep, for executable handles the
+/// capture thread is still taking.
+pub const CAPTURE_WAIT: Duration = Duration::from_millis(200);
 
 /// Why a tree is stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,6 +120,8 @@ pub struct StopConfig {
     /// The cgroup v2 freezer exists (probe of design 1.8); without it every
     /// member is stopped with `SIGSTOP`.
     pub cgroup_freezer: bool,
+    /// See [`STOP_WORKERS`] (at least one).
+    pub workers: usize,
 }
 
 impl Default for StopConfig {
@@ -111,7 +133,85 @@ impl Default for StopConfig {
             poll_interval: POLL_INTERVAL,
             max_sigstop_passes: MAX_SIGSTOP_PASSES,
             cgroup_freezer: true,
+            workers: STOP_WORKERS,
         }
+    }
+}
+
+// ── The kernel refusals of step 1 ───────────────────────────────────────────
+
+/// The hooks of the refusal programs in `bpf/stop.bpf.c`, in program order.
+/// The LSM program of a hook attaches to `bpf_lsm_<hook>`, the `fmod_ret`
+/// program to `security_<hook>`.
+pub const REFUSAL_HOOKS: [&str; 16] = [
+    "file_open",
+    "file_permission",
+    "path_truncate",
+    "file_truncate",
+    "inode_unlink",
+    "inode_rename",
+    "socket_connect",
+    "task_alloc",
+    "task_kill",
+    "ptrace_access_check",
+    "ptrace_traceme",
+    "file_send_sigiotask",
+    "file_fcntl",
+    "file_ioctl",
+    "mmap_file",
+    "file_mprotect",
+];
+
+/// Index of `path_truncate` in [`REFUSAL_HOOKS`].
+const HOOK_PATH_TRUNCATE: usize = 2;
+/// Index of `file_truncate` in [`REFUSAL_HOOKS`].
+const HOOK_FILE_TRUNCATE: usize = 3;
+
+/// Which refusals of design 3.7 step 1 the kernel makes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KernelRefusals {
+    /// Every essential hook is attached.
+    Full,
+    /// Some refusal programs are attached, but not these essential hooks.
+    Partial(Vec<&'static str>),
+    /// None (tier 2, no BTF, or the stop programs did not load).
+    Absent,
+}
+
+impl KernelRefusals {
+    /// What a set of attached hooks (one flag per entry of [`REFUSAL_HOOKS`])
+    /// amounts to; `None` when nothing could be attached (tier 2, or the
+    /// kernel's BTF was unreadable).
+    ///
+    /// Every hook is essential except `file_truncate`, which exists from Linux
+    /// 6.2 on: before that `ftruncate(2)` goes through `path_truncate`, so its
+    /// absence is accepted only while `path_truncate` is attached.
+    pub fn from_attached(attached: Option<&[bool]>) -> Self {
+        let Some(at) = attached else {
+            return Self::Absent;
+        };
+        let has = |i: usize| at.get(i).copied().unwrap_or(false);
+        let mut missing: Vec<&'static str> = REFUSAL_HOOKS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != HOOK_FILE_TRUNCATE && !has(*i))
+            .map(|(_, h)| *h)
+            .collect();
+        if !has(HOOK_FILE_TRUNCATE) && !has(HOOK_PATH_TRUNCATE) {
+            missing.push("file_truncate");
+        }
+        if missing.is_empty() {
+            Self::Full
+        } else if (0..REFUSAL_HOOKS.len()).any(has) {
+            Self::Partial(missing)
+        } else {
+            Self::Absent
+        }
+    }
+
+    /// Whether every essential refusal is made.
+    pub const fn is_full(&self) -> bool {
+        matches!(self, Self::Full)
     }
 }
 
@@ -124,14 +224,14 @@ pub enum StopPhase {
     Requested,
     /// Step 1 done: `TS_STOPPING` set (or found missing, a degraded row).
     Stopping,
-    /// Step 2 done: the freeze ran (confirmed, timed out, or by `SIGSTOP`).
+    /// Step 2 done: the freeze ran (confirmed, timed out, by `SIGSTOP`, or
+    /// skipped because the members could not be listed).
     Frozen,
     /// Step 3 running: `cgroup.kill` and the sweeps.
     Killing,
     /// No member is left running.
     Gone,
-    /// The stop could not finish: the member list failed, or members still
-    /// ran at the kill deadline.
+    /// Members still ran at the kill deadline.
     Failed,
 }
 
@@ -291,14 +391,25 @@ pub enum Liveness {
     Exited,
 }
 
+/// Takes handles on members' executables, on a thread of its own.
+pub trait ExeCapture: Send + 'static {
+    /// The handle (an `O_PATH` descriptor on Linux).
+    type Exe: Send + 'static;
+    /// A handle on the executable of the process `m` names, if it still runs.
+    fn capture(&mut self, m: &TreeMember) -> Option<Self::Exe>;
+}
+
 /// The kernel, cgroupfs and process operations of the stop.
 ///
-/// Errors of the member list fail the stop; the other operations report what
-/// happened and the engine decides. Implementations never signal a process
-/// other than the one a [`TreeMember`] names (pid and start time).
+/// The operations report what happened and the engine decides; a failed
+/// member list is retried. Implementations never signal a process other
+/// than the one a [`TreeMember`] names (pid and start time); the engine
+/// checks [`Self::same_process`] before every signal as well.
 pub trait StopOps {
-    /// What [`Self::capture_exe`] returns (an `O_PATH` descriptor on Linux).
-    type Exe;
+    /// What the executable capture returns.
+    type Exe: Send + 'static;
+    /// The executable capture.
+    type Capture: ExeCapture<Exe = Self::Exe>;
 
     /// The clock.
     fn now(&self) -> Instant;
@@ -319,18 +430,23 @@ pub trait StopOps {
     fn frozen(&mut self, cg: &TreeCgroup) -> io::Result<bool>;
     /// `cgroup.freeze` = 0.
     fn thaw(&mut self, cg: &TreeCgroup) -> io::Result<()>;
-    /// `cgroup.procs`.
+    /// The processes in the cgroup and in every cgroup below it (what
+    /// `cgroup.kill` would kill).
     fn procs(&mut self, cg: &TreeCgroup) -> io::Result<Vec<u32>>;
     /// `cgroup.kill` = 1 (`Unsupported` before Linux 5.14).
     fn cgroup_kill(&mut self, cg: &TreeCgroup) -> io::Result<()>;
+    /// Whether `m.tgid` still names the process that started at `m.start_boottime`.
+    fn same_process(&mut self, m: &TreeMember) -> bool;
     /// Sends `sig` to the process `m` names, never to a reused pid.
     fn signal(&mut self, m: &TreeMember, sig: StopSignal) -> Delivery;
     /// Whether the process `m` names still runs.
     fn liveness(&mut self, m: &TreeMember) -> Liveness;
-    /// A handle on the member's executable, for the quarantine (B0-L5).
-    fn capture_exe(&mut self, m: &TreeMember) -> Option<Self::Exe>;
-    /// Whether the tier 1 stop refusals of step 1 are attached.
-    fn refusals_in_kernel(&self) -> bool;
+    /// The tracer of the process `m` names (`TracerPid` of its leader), if any.
+    fn tracer(&mut self, m: &TreeMember) -> Option<u32>;
+    /// A capture of executables, to run on its own thread.
+    fn capturer(&self) -> Self::Capture;
+    /// Which tier 1 stop refusals of step 1 are attached.
+    fn kernel_refusals(&self) -> KernelRefusals;
 }
 
 // ── The report ──────────────────────────────────────────────────────────────
@@ -350,32 +466,39 @@ pub enum FreezeOutcome {
     NoCgroup,
     /// No cgroup v2 freezer on this host: `SIGSTOP`.
     NoFreezer,
+    /// The member list could not be read within the freeze timeout: nothing
+    /// was frozen; the sweep killed by tree id as soon as the list could be read.
+    Unlisted,
 }
 
 /// What became of `cgroup.kill` in step 3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CgroupKill {
-    /// Written; every process in the cgroup carried the tree id.
+    /// Written; every process in the cgroup and below it carried the tree id.
     Used,
-    /// Not written: these processes in the tree cgroup do not carry the tree
-    /// id (moved in by root); the sweep alone killed the members and the
-    /// cgroup was thawed afterwards (R2-3).
+    /// Not written: these processes in the tree cgroup or below it do not
+    /// carry the tree id (moved in by root); the sweep alone killed the
+    /// members and the cgroup was thawed afterwards (R2-3).
     SkippedForeign(Vec<u32>),
     /// The tree has no cgroup.
     NoCgroup,
     /// `cgroup.kill` does not exist (kernel before 5.14).
     Unavailable,
-    /// Reading `cgroup.procs` or writing `cgroup.kill` failed.
+    /// Listing the members or the cgroup's processes, or writing
+    /// `cgroup.kill`, failed; the sweep alone killed and the cgroup was thawed.
     Failed,
 }
 
 /// A part of the stop that ran in a weaker form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StopDegradation {
     /// Tier 2, or the stop programs did not load: the refusals of step 1
     /// (signals, `SIGCONT`, `ptrace`, fork, connect, unlink, rename, writes)
     /// are not made in the kernel between `t0` and the freeze.
     NoKernelRefusals,
+    /// Only some refusal programs are attached: the refusals of these hooks
+    /// are not made between `t0` and the freeze.
+    PartialKernelRefusals(Vec<&'static str>),
     /// The tree had no `tree_state`, so `TS_STOPPING` could not be set and
     /// the tier 1 refusals did not apply.
     StoppingNotMarked,
@@ -385,6 +508,11 @@ pub enum StopDegradation {
     FreezeTimedOut,
     /// `cgroup.kill` was unavailable or failed; the sweep alone killed.
     CgroupKillUnavailable,
+    /// A member traced by a process outside the tree was killed at once
+    /// instead of being stopped (its tracer could undo a `SIGSTOP`).
+    TracedByOutsider,
+    /// The member list could not be read within the freeze timeout: no freeze.
+    MembersUnlisted,
 }
 
 /// One member the stop saw, with the handle on its executable.
@@ -392,8 +520,8 @@ pub enum StopDegradation {
 pub struct StoppedMember<E> {
     /// The member.
     pub member: TreeMember,
-    /// Its executable, captured while the tree was frozen (`None` when it
-    /// had exited, or the capture failed).
+    /// Its executable (`None` when it had exited before the capture got to
+    /// it, the capture failed, or the member was first seen after the freeze).
     pub exe: Option<E>,
 }
 
@@ -423,16 +551,15 @@ pub struct StopReport<E> {
     pub cgroup: Option<TreeCgroup>,
     /// Step 2.
     pub freeze: FreezeOutcome,
-    /// `SIGSTOP` passes run (0 when the cgroup freeze covered the tree and
-    /// the first two passes found nobody outside it, which still counts 2).
+    /// `SIGSTOP` passes run (at least [`QUIET_PASSES`] when the members could be listed).
     pub sigstop_passes: u32,
-    /// Members stopped with `SIGSTOP`.
+    /// Distinct members that received `SIGSTOP`.
     pub sigstopped: usize,
     /// Step 3, `cgroup.kill`.
     pub cgroup_kill: CgroupKill,
     /// Sweeps run.
     pub sweeps: u32,
-    /// `SIGKILL`s delivered by the sweeps (the `cgroup.kill` ones are not counted).
+    /// `SIGKILL`s delivered by the engine (the `cgroup.kill` ones are not counted).
     pub killed: usize,
     /// Timings.
     pub timings: StopTimings,
@@ -501,6 +628,8 @@ pub struct StopRequest {
     pub t0: Instant,
 }
 
+type Captured<E> = mpsc::Receiver<((u32, u64), E)>;
+
 struct Run<'a, O: StopOps> {
     ops: &'a mut O,
     cfg: &'a StopConfig,
@@ -509,6 +638,14 @@ struct Run<'a, O: StopOps> {
     machine: StopMachine,
     report: StopReport<O::Exe>,
     seen: HashSet<(u32, u64)>,
+    /// Members a `SIGSTOP` pass has handled (stopped, exited, or killed early).
+    stop_seen: HashSet<(u32, u64)>,
+    /// Members a `SIGSTOP` reached.
+    stop_sent: HashSet<(u32, u64)>,
+    /// `SIGKILL`s delivered (each member once).
+    signalled: HashSet<(u32, u64)>,
+    /// The cgroup this stop froze.
+    frozen_cg: Option<TreeCgroup>,
 }
 
 impl<O: StopOps> Run<'_, O> {
@@ -525,14 +662,6 @@ impl<O: StopOps> Run<'_, O> {
         }
     }
 
-    fn fail(mut self, why: String) -> StopReport<O::Exe> {
-        tracing::error!(tree_id = self.tree, "tree stop failed: {why}");
-        self.enter(StopPhase::Failed);
-        self.report.error = Some(why);
-        self.report.phase = self.machine.phase();
-        self.report
-    }
-
     fn members(&mut self) -> anyhow::Result<Vec<TreeMember>> {
         let own = std::process::id();
         let mut v = self.ops.members(self.tree)?;
@@ -542,8 +671,52 @@ impl<O: StopOps> Run<'_, O> {
         Ok(v)
     }
 
+    /// Whether the process `m` names still runs; a pid that names another
+    /// process now counts as exited (checked here, not only in the ops).
+    fn alive(&mut self, m: &TreeMember) -> bool {
+        self.ops.same_process(m) && self.ops.liveness(m) == Liveness::Running
+    }
+
+    /// Sends `sig` to the process `m` names, after the engine's own
+    /// start-time check.
+    fn send(&mut self, m: &TreeMember, sig: StopSignal) -> Delivery {
+        if !self.ops.same_process(m) {
+            return Delivery::Gone;
+        }
+        self.ops.signal(m, sig)
+    }
+
+    /// `SIGKILL` to a member not killed yet; a failed delivery is retried later.
+    fn kill_once(&mut self, m: &TreeMember) {
+        if !self.signalled.insert(m.key()) {
+            return;
+        }
+        match self.send(m, StopSignal::Kill) {
+            Delivery::Sent => self.report.killed = self.report.killed.saturating_add(1),
+            Delivery::Gone => {}
+            Delivery::Failed => {
+                self.signalled.remove(&m.key());
+            }
+        }
+    }
+
+    /// The first member listing, retried until the freeze timeout (S-5).
+    fn first_listing(&mut self) -> Option<Vec<TreeMember>> {
+        let start = self.ops.now();
+        loop {
+            match self.members() {
+                Ok(v) => return Some(v),
+                Err(e) => tracing::warn!(tree_id = self.tree, "tree members: {e:#}"),
+            }
+            if self.ops.now().saturating_duration_since(start) >= self.cfg.freeze_timeout {
+                return None;
+            }
+            self.ops.sleep(self.cfg.poll_interval);
+        }
+    }
+
     /// Step 2: the cgroup freeze, then `SIGSTOP` for members outside it.
-    fn freeze(&mut self, members: &[TreeMember], cg: Option<&TreeCgroup>) -> anyhow::Result<()> {
+    fn freeze(&mut self, members: &[TreeMember], cg: Option<&TreeCgroup>) -> Option<u64> {
         let frozen_id = match cg {
             None => {
                 self.report.freeze = if self.cfg.cgroup_freezer {
@@ -559,6 +732,7 @@ impl<O: StopOps> Run<'_, O> {
             }
             Some(cg) => match self.ops.freeze(cg) {
                 Ok(()) => {
+                    self.frozen_cg = Some(cg.clone());
                     let confirmed = self.wait_frozen(cg);
                     if !confirmed {
                         self.report.degrade(StopDegradation::FreezeTimedOut);
@@ -576,7 +750,8 @@ impl<O: StopOps> Run<'_, O> {
         if frozen_id.is_none() {
             self.report.degrade(StopDegradation::FreezeBySigstop);
         }
-        self.sigstop_passes(members, frozen_id)
+        self.sigstop_passes(members, frozen_id);
+        frozen_id
     }
 
     fn wait_frozen(&mut self, cg: &TreeCgroup) -> bool {
@@ -596,63 +771,154 @@ impl<O: StopOps> Run<'_, O> {
         }
     }
 
-    /// `SIGSTOP` top-down to every member outside the frozen cgroup (every
-    /// member without one), repeated until [`QUIET_PASSES`] passes in a row
-    /// find no new member.
-    fn sigstop_passes(&mut self, first: &[TreeMember], frozen_id: Option<u64>) -> anyhow::Result<()> {
-        let mut stopped: HashSet<(u32, u64)> = HashSet::new();
+    /// `SIGSTOP` passes over the members outside the frozen cgroup (every
+    /// member without one) until [`QUIET_PASSES`] passes in a row find no
+    /// new member. A pass whose listing fails ends the passes: the kill
+    /// follows, and the sweep retries the listing.
+    fn sigstop_passes(&mut self, first: &[TreeMember], frozen_id: Option<u64>) {
         let mut quiet = 0u32;
         let mut members = first.to_vec();
         while quiet < QUIET_PASSES && self.report.sigstop_passes < self.cfg.max_sigstop_passes {
             if self.report.sigstop_passes > 0 {
-                members = self.members()?;
+                match self.members() {
+                    Ok(v) => members = v,
+                    Err(e) => {
+                        tracing::warn!(tree_id = self.tree, "tree members during the freeze: {e:#}");
+                        break;
+                    }
+                }
             }
             self.report.sigstop_passes = self.report.sigstop_passes.saturating_add(1);
-            let mut targets: Vec<TreeMember> = members
-                .iter()
-                .filter(|m| frozen_id != Some(m.cgroup_id) && !stopped.contains(&m.key()))
-                .copied()
-                .collect();
-            sigstop_order(&mut targets);
-            let mut found = 0usize;
-            for m in &targets {
-                stopped.insert(m.key());
-                if self.ops.liveness(m) == Liveness::Exited {
-                    continue;
-                }
-                found = found.saturating_add(1);
-                if self.ops.signal(m, StopSignal::Stop) == Delivery::Sent {
-                    self.report.sigstopped = self.report.sigstopped.saturating_add(1);
-                }
-            }
-            quiet = if found == 0 { quiet.saturating_add(1) } else { 0 };
+            let new = self.stop_outside(&members, frozen_id);
+            quiet = if new == 0 { quiet.saturating_add(1) } else { 0 };
         }
-        Ok(())
     }
 
-    /// Step 3, first half: `cgroup.kill` when the cgroup holds members only.
-    /// Returns the cgroup to thaw after the sweep (foreign processes).
-    fn cgroup_kill(&mut self, cg: &TreeCgroup) -> anyhow::Result<Option<TreeCgroup>> {
-        let members = self.members()?;
+    /// One `SIGSTOP` pass; returns the members it saw for the first time.
+    ///
+    /// Members that trace other members go first (a younger tracer could
+    /// otherwise resume its tracee or swallow its `SIGSTOP`), then oldest
+    /// first. A member traced from outside the tree is killed at once. Every
+    /// live target gets `SIGSTOP` again on every pass, so a `SIGCONT` the
+    /// kernel could not refuse (tier 2) is undone.
+    fn stop_outside(&mut self, members: &[TreeMember], frozen_id: Option<u64>) -> usize {
+        let all: HashSet<u32> = members.iter().map(|m| m.tgid).collect();
+        let mut targets: Vec<TreeMember> = members
+            .iter()
+            .filter(|m| frozen_id != Some(m.cgroup_id))
+            .copied()
+            .collect();
+        let tracer_of: HashMap<u32, u32> = targets
+            .iter()
+            .filter_map(|m| Some((m.tgid, self.ops.tracer(m)?)))
+            .collect();
+        let tracers: HashSet<u32> = tracer_of.values().filter(|t| all.contains(t)).copied().collect();
+        sigstop_order(&mut targets);
+        targets.sort_by_key(|m| !tracers.contains(&m.tgid));
+        let mut new = 0usize;
+        for m in &targets {
+            let first_time = self.stop_seen.insert(m.key());
+            if !self.alive(m) {
+                continue;
+            }
+            if first_time {
+                new = new.saturating_add(1);
+            }
+            if tracer_of.get(&m.tgid).is_some_and(|t| !all.contains(t)) {
+                self.report.degrade(StopDegradation::TracedByOutsider);
+                self.kill_once(m);
+                continue;
+            }
+            if self.send(m, StopSignal::Stop) == Delivery::Sent {
+                self.stop_sent.insert(m.key());
+            }
+        }
+        self.report.sigstopped = self.stop_sent.len();
+        new
+    }
+
+    /// Starts the executable capture on its own thread, for every member
+    /// seen so far.
+    fn start_capture(&self) -> Option<Captured<O::Exe>> {
+        let list: Vec<TreeMember> = self.report.members.iter().map(|s| s.member).collect();
+        let mut cap = self.ops.capturer();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("b0-stop-exe".to_owned())
+            .spawn(move || {
+                for m in &list {
+                    if let Some(e) = cap.capture(m)
+                        && tx.send((m.key(), e)).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => Some(rx),
+            Err(e) => {
+                tracing::warn!(tree_id = self.tree, error = %e, "executable capture thread");
+                None
+            }
+        }
+    }
+
+    /// Collects what the capture took, waiting at most [`CAPTURE_WAIT`].
+    fn finish_capture(&mut self, rx: &Captured<O::Exe>) {
+        let until = Instant::now().checked_add(CAPTURE_WAIT);
+        loop {
+            let left = until.map_or(Duration::ZERO, |u| u.saturating_duration_since(Instant::now()));
+            match rx.recv_timeout(left) {
+                Ok((key, exe)) => {
+                    if let Some(slot) = self.report.members.iter_mut().find(|s| s.member.key() == key) {
+                        slot.exe = Some(exe);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    tracing::debug!(
+                        tree_id = self.tree,
+                        "executable capture still running; report sent without the rest"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Step 3, first half: `cgroup.kill` when the cgroup and every cgroup
+    /// below it hold members only.
+    fn cgroup_kill(&mut self, cg: &TreeCgroup) {
+        let members = match self.members() {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(tree_id = self.tree, "tree members before cgroup.kill: {e:#}");
+                self.report.cgroup_kill = CgroupKill::Failed;
+                self.report.degrade(StopDegradation::CgroupKillUnavailable);
+                return;
+            }
+        };
         let ours: HashSet<u32> = members.iter().map(|m| m.tgid).collect();
         let procs = match self.ops.procs(cg) {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(tree_id = self.tree, error = %e, "cgroup.procs of the tree cgroup");
+                tracing::warn!(tree_id = self.tree, error = %e, "processes of the tree cgroup");
                 self.report.cgroup_kill = CgroupKill::Failed;
                 self.report.degrade(StopDegradation::CgroupKillUnavailable);
-                return Ok(None);
+                return;
             }
         };
-        let foreign: Vec<u32> = procs.into_iter().filter(|p| !ours.contains(p)).collect();
+        let mut foreign: Vec<u32> = procs.into_iter().filter(|p| !ours.contains(p)).collect();
         if !foreign.is_empty() {
+            foreign.sort_unstable();
+            foreign.dedup();
             tracing::warn!(
                 tree_id = self.tree,
                 ?foreign,
                 "processes without the tree id in the tree cgroup; killing by sweep alone"
             );
             self.report.cgroup_kill = CgroupKill::SkippedForeign(foreign);
-            return Ok(Some(cg.clone()));
+            return;
         }
         self.report.cgroup_kill = match self.ops.cgroup_kill(cg) {
             Ok(()) => CgroupKill::Used,
@@ -666,39 +932,22 @@ impl<O: StopOps> Run<'_, O> {
                 CgroupKill::Failed
             }
         };
-        Ok(None)
-    }
-
-    /// `SIGKILL` to a live member not signalled yet; a failed delivery is
-    /// retried by the next sweep.
-    fn kill_once(&mut self, m: &TreeMember, signalled: &mut HashSet<(u32, u64)>) {
-        if !signalled.insert(m.key()) {
-            return;
-        }
-        match self.ops.signal(m, StopSignal::Kill) {
-            Delivery::Sent => self.report.killed = self.report.killed.saturating_add(1),
-            Delivery::Gone => {}
-            Delivery::Failed => {
-                signalled.remove(&m.key());
-            }
-        }
     }
 
     /// Step 3, second half: sweeps until no member with the tree id runs.
     /// Returns false at the kill deadline.
     fn sweep(&mut self) -> bool {
-        let mut signalled: HashSet<(u32, u64)> = HashSet::new();
         loop {
             self.report.sweeps = self.report.sweeps.saturating_add(1);
             match self.members() {
                 Ok(members) => {
                     let mut live = 0usize;
                     for m in &members {
-                        if self.ops.liveness(m) == Liveness::Exited {
+                        if !self.alive(m) {
                             continue;
                         }
                         live = live.saturating_add(1);
-                        self.kill_once(m, &mut signalled);
+                        self.kill_once(m);
                     }
                     if live == 0 {
                         return true;
@@ -716,8 +965,12 @@ impl<O: StopOps> Run<'_, O> {
     }
 
     fn run(mut self) -> StopReport<O::Exe> {
-        if !self.ops.refusals_in_kernel() {
-            self.report.degrade(StopDegradation::NoKernelRefusals);
+        match self.ops.kernel_refusals() {
+            KernelRefusals::Full => {}
+            KernelRefusals::Partial(missing) => {
+                self.report.degrade(StopDegradation::PartialKernelRefusals(missing));
+            }
+            KernelRefusals::Absent => self.report.degrade(StopDegradation::NoKernelRefusals),
         }
 
         // Step 1 (idempotent: the requester normally set it already).
@@ -732,74 +985,71 @@ impl<O: StopOps> Run<'_, O> {
         self.enter(StopPhase::Stopping);
 
         // Step 2.
-        let members = match self.members() {
-            Ok(m) => m,
-            Err(e) => return self.fail(format!("tree members: {e:#}")),
+        let (cg, frozen_id) = if let Some(members) = self.first_listing() {
+            let cg = self.ops.tree_cgroup(self.tree, &members);
+            self.report.cgroup.clone_from(&cg);
+            let frozen_id = self.freeze(&members, cg.as_ref());
+            (cg, frozen_id)
+        } else {
+            tracing::error!(tree_id = self.tree, "tree members unreadable; killing by tree-id sweep");
+            self.report.freeze = FreezeOutcome::Unlisted;
+            self.report.degrade(StopDegradation::MembersUnlisted);
+            (None, None)
         };
-        let cg = self.ops.tree_cgroup(self.tree, &members);
-        self.report.cgroup.clone_from(&cg);
-        if let Err(e) = self.freeze(&members, cg.as_ref()) {
-            return self.fail(format!("tree members during the freeze: {e:#}"));
-        }
         if let Err(e) = self.ops.mark_frozen(self.tree) {
             tracing::debug!(tree_id = self.tree, "TS_FROZEN not set: {e:#}");
         }
         self.enter(StopPhase::Frozen);
         self.report.timings.frozen_after = Some(self.elapsed());
 
-        // The executables, while nothing of the tree runs (quarantine, step 5).
-        for i in 0..self.report.members.len() {
-            let Some(m) = self.report.members.get(i).map(|s| s.member) else {
-                continue;
-            };
-            if self.ops.liveness(&m) == Liveness::Exited {
-                continue;
-            }
-            let exe = self.ops.capture_exe(&m);
-            if let Some(slot) = self.report.members.get_mut(i) {
-                slot.exe = exe;
-            }
-        }
+        // The executables, beside the kill, which never waits for them (quarantine, step 5).
+        let capture = self.start_capture();
 
-        // Step 3.
+        // Step 3. A SIGSTOP freeze is renewed once more just before the kill.
         self.enter(StopPhase::Killing);
-        let mut thaw_after = None;
+        if !self.stop_sent.is_empty()
+            && let Ok(members) = self.members()
+        {
+            self.stop_outside(&members, frozen_id);
+        }
         if let Some(cg) = cg.as_ref() {
-            match self.cgroup_kill(cg) {
-                Ok(t) => thaw_after = t,
-                Err(e) => {
-                    tracing::warn!(tree_id = self.tree, "tree members before cgroup.kill: {e:#}");
-                    self.report.cgroup_kill = CgroupKill::Failed;
-                }
-            }
+            self.cgroup_kill(cg);
         } else {
             self.report.cgroup_kill = CgroupKill::NoCgroup;
         }
         let gone = self.sweep();
-        if let Some(cg) = thaw_after
-            && matches!(self.report.freeze, FreezeOutcome::Cgroup { .. })
-            && let Err(e) = self.ops.thaw(&cg)
+        // A frozen cgroup that cgroup.kill did not empty may hold foreign
+        // processes (or the check could not run): it never stays frozen.
+        if let Some(fcg) = self.frozen_cg.take()
+            && self.report.cgroup_kill != CgroupKill::Used
+            && let Err(e) = self.ops.thaw(&fcg)
         {
-            tracing::warn!(tree_id = self.tree, error = %e, "foreign processes left frozen in the tree cgroup");
+            tracing::warn!(tree_id = self.tree, error = %e, "tree cgroup left frozen");
         }
-        if !gone {
+        if let Some(rx) = capture {
+            self.finish_capture(&rx);
+        }
+        if gone {
+            self.report.timings.gone_after = Some(self.elapsed());
+            self.enter(StopPhase::Gone);
+            tracing::info!(
+                tree_id = self.tree,
+                cause = self.report.cause.as_str(),
+                members = self.report.members.len(),
+                gone_ms = self.report.timings.gone_after.map_or(0, |d| d.as_millis()),
+                "tree stopped"
+            );
+        } else {
             let why = format!(
                 "members still running {} ms after t0 ({} sweeps)",
                 self.elapsed().as_millis(),
                 self.report.sweeps
             );
-            return self.fail(why);
+            tracing::error!(tree_id = self.tree, "tree stop failed: {why}");
+            self.enter(StopPhase::Failed);
+            self.report.error = Some(why);
         }
-        self.report.timings.gone_after = Some(self.elapsed());
-        self.enter(StopPhase::Gone);
         self.report.phase = self.machine.phase();
-        tracing::info!(
-            tree_id = self.tree,
-            cause = self.report.cause.as_str(),
-            members = self.report.members.len(),
-            gone_ms = self.report.timings.gone_after.map_or(0, |d| d.as_millis()),
-            "tree stopped"
-        );
         self.report
     }
 }
@@ -812,13 +1062,17 @@ pub fn run_stop<O: StopOps>(ops: &mut O, req: &StopRequest, cfg: &StopConfig) ->
         machine: StopMachine::new(req.t0),
         report: StopReport::new(req.tree_id, req.cause, req.t0),
         seen: HashSet::new(),
+        stop_seen: HashSet::new(),
+        stop_sent: HashSet::new(),
+        signalled: HashSet::new(),
+        frozen_cg: None,
         ops,
         cfg,
     };
     run.run()
 }
 
-// ── The worker and the interface for B0-L5 ──────────────────────────────────
+// ── The worker pool and the interface for B0-L5 ─────────────────────────────
 
 /// Sets `TS_STOPPING` at the moment of the decision (the requester's thread).
 pub trait StoppingMarker: Send + Sync {
@@ -827,7 +1081,8 @@ pub trait StoppingMarker: Send + Sync {
 }
 
 /// Receives every finished stop: B0-L5 restores, quarantines, audits and
-/// notifies (design 3.7 steps 4 to 6). Runs on the stop worker's thread.
+/// notifies (design 3.7 steps 4 to 6). Runs on the dispatcher thread, one
+/// report at a time.
 pub trait StopFollowUp<E>: Send {
     /// One finished stop (gone or failed).
     fn stopped(&mut self, report: StopReport<E>);
@@ -839,7 +1094,7 @@ impl<E, F: FnMut(StopReport<E>) + Send> StopFollowUp<E> for F {
     }
 }
 
-/// Asks the stop worker to stop a tree. Cheap to clone.
+/// Asks the stop workers to stop a tree. Cheap to clone.
 #[derive(Clone)]
 pub struct StopHandle {
     tx: mpsc::Sender<StopRequest>,
@@ -848,7 +1103,7 @@ pub struct StopHandle {
 
 impl StopHandle {
     /// Sets `TS_STOPPING` now (`t0`, design 3.7 step 1) and queues the stop.
-    /// False when the worker has ended.
+    /// False when the workers have ended.
     pub fn request(&self, tree_id: u64, cause: StopCause) -> bool {
         let t0 = Instant::now();
         match self.marker.mark_stopping(tree_id) {
@@ -870,50 +1125,150 @@ impl std::fmt::Debug for StopHandle {
 /// not run twice; beyond this the memory starts over.
 const DONE_CAP: usize = 65_536;
 
-/// The thread that runs the stops, one at a time, in request order.
+/// How often the dispatcher looks for finished stops while no request arrives.
+const DISPATCH_TICK: Duration = Duration::from_millis(5);
+
+/// The stop workers: a dispatcher thread and a pool of stop threads.
+///
+/// Each of the [`StopConfig::workers`] threads runs one stop at a time, so
+/// stops of different trees run concurrently; requests beyond the pool wait
+/// in request order; a tree queued, running or already gone is not run twice.
 #[derive(Debug)]
 pub struct StopWorker {
     running: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+struct Dispatch<E, F> {
+    workers: Vec<mpsc::Sender<StopRequest>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    idle: Vec<usize>,
+    pending: VecDeque<StopRequest>,
+    active: HashSet<u64>,
+    done: HashSet<u64>,
+    done_rx: mpsc::Receiver<(usize, StopReport<E>)>,
+    follow_up: F,
+}
+
+impl<E, F: StopFollowUp<E>> Dispatch<E, F> {
+    fn reap(&mut self) {
+        while let Ok((i, report)) = self.done_rx.try_recv() {
+            self.idle.push(i);
+            self.active.remove(&report.tree_id);
+            if report.gone() {
+                if self.done.len() >= DONE_CAP {
+                    self.done.clear();
+                }
+                self.done.insert(report.tree_id);
+            }
+            self.follow_up.stopped(report);
+        }
+    }
+
+    fn dispatch(&mut self) {
+        while !self.pending.is_empty() {
+            let Some(i) = self.idle.pop() else { return };
+            let Some(req) = self.pending.pop_front() else {
+                self.idle.push(i);
+                return;
+            };
+            let sent = self.workers.get(i).is_some_and(|w| w.send(req).is_ok());
+            if !sent {
+                tracing::error!(tree_id = req.tree_id, worker = i, "stop worker gone");
+                self.active.remove(&req.tree_id);
+            }
+        }
+    }
+
+    fn accept(&mut self, req: StopRequest) {
+        if self.active.contains(&req.tree_id) || self.done.contains(&req.tree_id) {
+            tracing::debug!(tree_id = req.tree_id, "tree already stopping or stopped");
+            return;
+        }
+        self.active.insert(req.tree_id);
+        self.pending.push_back(req);
+    }
+
+    fn busy(&self) -> bool {
+        !self.pending.is_empty() || self.idle.len() < self.workers.len()
+    }
+
+    fn close(mut self) {
+        self.workers.clear();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        self.reap();
+    }
+}
+
 impl StopWorker {
-    /// Starts the worker over `ops`; every finished stop goes to `follow_up`.
+    /// Starts the workers over clones of `ops`; every finished stop goes to
+    /// `follow_up`.
     pub fn spawn<O, F>(
-        mut ops: O,
+        ops: O,
         cfg: StopConfig,
         marker: Arc<dyn StoppingMarker>,
-        mut follow_up: F,
+        follow_up: F,
     ) -> io::Result<(Self, StopHandle)>
     where
-        O: StopOps + Send + 'static,
+        O: StopOps + Clone + Send + 'static,
         F: StopFollowUp<O::Exe> + 'static,
     {
         let (tx, rx) = mpsc::channel::<StopRequest>();
+        let (done_tx, done_rx) = mpsc::channel::<(usize, StopReport<O::Exe>)>();
+        let n = cfg.workers.max(1);
+        let mut d = Dispatch {
+            workers: Vec::with_capacity(n),
+            threads: Vec::with_capacity(n),
+            idle: (0..n).rev().collect(),
+            pending: VecDeque::new(),
+            active: HashSet::new(),
+            done: HashSet::new(),
+            done_rx,
+            follow_up,
+        };
+        let mut all_ops: Vec<O> = (1..n).map(|_| ops.clone()).collect();
+        all_ops.push(ops);
+        for (i, mut wops) in all_ops.into_iter().enumerate() {
+            let (wtx, wrx) = mpsc::channel::<StopRequest>();
+            let dtx = done_tx.clone();
+            let t = std::thread::Builder::new()
+                .name(format!("b0-stop-{i}"))
+                .spawn(move || {
+                    while let Ok(req) = wrx.recv() {
+                        let report = run_stop(&mut wops, &req, &cfg);
+                        if dtx.send((i, report)).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            d.workers.push(wtx);
+            d.threads.push(t);
+        }
+        drop(done_tx);
         let running = Arc::new(AtomicBool::new(true));
         let r = Arc::clone(&running);
-        let thread = std::thread::Builder::new().name("b0-stop".to_owned()).spawn(move || {
-            let mut done: HashMap<u64, Instant> = HashMap::new();
-            while r.load(Ordering::Acquire) {
-                let req = match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(req) => req,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                if done.contains_key(&req.tree_id) {
-                    tracing::debug!(tree_id = req.tree_id, "tree already stopped");
-                    continue;
-                }
-                let report = run_stop(&mut ops, &req, &cfg);
-                if report.gone() {
-                    if done.len() >= DONE_CAP {
-                        done.clear();
+        let thread = std::thread::Builder::new()
+            .name("b0-stop-dispatch".to_owned())
+            .spawn(move || {
+                let mut open = true;
+                while r.load(Ordering::Acquire) && (open || d.busy()) {
+                    d.reap();
+                    d.dispatch();
+                    if !open {
+                        std::thread::sleep(DISPATCH_TICK);
+                        continue;
                     }
-                    done.insert(req.tree_id, req.t0);
+                    match rx.recv_timeout(DISPATCH_TICK) {
+                        Ok(req) => d.accept(req),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => open = false,
+                    }
                 }
-                follow_up.stopped(report);
-            }
-        })?;
+                drop(rx);
+                d.close();
+            })?;
         Ok((
             Self {
                 running,
@@ -923,7 +1278,7 @@ impl StopWorker {
         ))
     }
 
-    /// Ends the worker after the stop it is running, and waits for it.
+    /// Ends the workers after the stops they are running, and waits for them.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
         if let Some(t) = self.thread.take() {
@@ -952,18 +1307,19 @@ pub trait TreeSource: Send + Sync {
     fn members(&self, tree_id: u64) -> anyhow::Result<Vec<TreeMember>>;
     /// The cgroup id the tree was placed in.
     fn tree_cgroup_id(&self, tree_id: u64) -> anyhow::Result<Option<u64>>;
-    /// Whether the tier 1 stop refusals are attached.
-    fn refusals_in_kernel(&self) -> bool;
+    /// Which tier 1 stop refusals are attached.
+    fn kernel_refusals(&self) -> KernelRefusals;
 }
 
 /// The Linux [`StopOps`]: signals through pidfds opened with the start-time
-/// check (`prx-sd-remediation`), the tree cgroup under `layout`, and
-/// `O_PATH` descriptors on `/proc/<pid>/exe`.
+/// check (`prx-sd-remediation`, with its `kill(2)` fallback), the tree cgroup
+/// under `layout`, and `O_PATH` descriptors on `/proc/<pid>/exe`.
 ///
 /// It keeps no descriptor between calls: every signal and every liveness
 /// check opens its own pidfd, so a tree of any size never exhausts the
 /// service's descriptor limit.
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 pub struct ProcStopOps<S> {
     source: S,
     layout: crate::cgroup::CgroupLayout,
@@ -981,13 +1337,14 @@ impl<S: TreeSource> ProcStopOps<S> {
     pub const fn source(&self) -> &S {
         &self.source
     }
+}
 
-    fn open(m: &TreeMember) -> Result<Option<prx_sd_remediation::linux::ProcessRef>, io::Error> {
-        prx_sd_remediation::linux::ProcessRef::open(
-            m.tgid,
-            prx_sd_remediation::linux::ExpectedStart::BootNs(m.start_boottime),
-        )
-    }
+#[cfg(target_os = "linux")]
+fn open_member(m: &TreeMember) -> Result<Option<prx_sd_remediation::linux::ProcessRef>, io::Error> {
+    prx_sd_remediation::linux::ProcessRef::open(
+        m.tgid,
+        prx_sd_remediation::linux::ExpectedStart::BootNs(m.start_boottime),
+    )
 }
 
 /// Whether `dir`'s last component is the cgroup of tree `tree_id`
@@ -999,9 +1356,51 @@ fn is_tree_dir(dir: &std::path::Path, tree_id: u64) -> bool {
         .is_some_and(|n| n == format!("t{tree_id:016x}") || n == format!("sd-tree-{tree_id:016x}"))
 }
 
+/// `TracerPid` of a `/proc/<pid>/status` text; `None` when not traced.
+pub fn parse_tracer_pid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("TracerPid:"))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|p| *p != 0)
+}
+
+/// The Linux [`ExeCapture`]: an `O_PATH` descriptor on `/proc/<pid>/exe`,
+/// taken while a pidfd holds the process and checked against its start time
+/// afterwards.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcExeCapture;
+
+#[cfg(target_os = "linux")]
+impl ExeCapture for ProcExeCapture {
+    type Exe = std::os::fd::OwnedFd;
+
+    fn capture(&mut self, m: &TreeMember) -> Option<Self::Exe> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Held first, so the checks below are about the process the pidfd names.
+        let p = open_member(m).ok()??;
+        // O_PATH: the magic link is resolved without opening the file, so a
+        // FUSE-served executable cannot stall the capture.
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+            .open(format!("/proc/{}/exe", m.tgid))
+            .ok()?;
+        // Still the same process after the open (the pid was not reused meanwhile).
+        let ticks = prx_sd_remediation::linux::start_ticks(m.tgid)?;
+        let expected = prx_sd_remediation::linux::ExpectedStart::BootNs(m.start_boottime);
+        if !expected.matches(ticks, prx_sd_remediation::linux::ticks_per_second()) || p.has_exited().unwrap_or(true) {
+            return None;
+        }
+        Some(std::os::fd::OwnedFd::from(f))
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl<S: TreeSource> StopOps for ProcStopOps<S> {
     type Exe = std::os::fd::OwnedFd;
+    type Capture = ProcExeCapture;
 
     fn now(&self) -> Instant {
         Instant::now()
@@ -1054,16 +1453,23 @@ impl<S: TreeSource> StopOps for ProcStopOps<S> {
     }
 
     fn procs(&mut self, cg: &TreeCgroup) -> io::Result<Vec<u32>> {
-        crate::cgroup::procs(&cg.path)
+        crate::cgroup::procs_below(&cg.path)
     }
 
     fn cgroup_kill(&mut self, cg: &TreeCgroup) -> io::Result<()> {
         crate::cgroup::kill(&cg.path)
     }
 
+    fn same_process(&mut self, m: &TreeMember) -> bool {
+        prx_sd_remediation::linux::start_ticks(m.tgid).is_some_and(|t| {
+            prx_sd_remediation::linux::ExpectedStart::BootNs(m.start_boottime)
+                .matches(t, prx_sd_remediation::linux::ticks_per_second())
+        })
+    }
+
     fn signal(&mut self, m: &TreeMember, sig: StopSignal) -> Delivery {
         use prx_sd_remediation::linux::ProcSignal;
-        let p = match Self::open(m) {
+        let p = match open_member(m) {
             Ok(Some(p)) => p,
             Ok(None) => return Delivery::Gone,
             Err(e) => {
@@ -1079,7 +1485,7 @@ impl<S: TreeSource> StopOps for ProcStopOps<S> {
             Ok(true) => Delivery::Sent,
             Ok(false) => Delivery::Gone,
             Err(e) => {
-                tracing::debug!(tgid = m.tgid, error = %e, "pidfd_send_signal");
+                tracing::debug!(tgid = m.tgid, error = %e, "signal");
                 Delivery::Failed
             }
         }
@@ -1087,819 +1493,27 @@ impl<S: TreeSource> StopOps for ProcStopOps<S> {
 
     fn liveness(&mut self, m: &TreeMember) -> Liveness {
         // Unknown (an open or poll error) counts as running: the sweep goes on.
-        match Self::open(m) {
+        match open_member(m) {
             Ok(None) => Liveness::Exited,
             Ok(Some(p)) if p.has_exited().unwrap_or(false) => Liveness::Exited,
             Ok(Some(_)) | Err(_) => Liveness::Running,
         }
     }
 
-    fn capture_exe(&mut self, m: &TreeMember) -> Option<Self::Exe> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // Held first, so the checks below are about the process the pidfd names.
-        let p = Self::open(m).ok()??;
-        // O_PATH: the magic link is resolved without opening the file, so a
-        // FUSE-served executable cannot stall the stop.
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-            .open(format!("/proc/{}/exe", m.tgid))
-            .ok()?;
-        // Still the same process after the open (the pid was not reused meanwhile).
-        let ticks = prx_sd_remediation::linux::start_ticks(m.tgid)?;
-        let expected = prx_sd_remediation::linux::ExpectedStart::BootNs(m.start_boottime);
-        if !expected.matches(ticks, prx_sd_remediation::linux::ticks_per_second()) || p.has_exited().unwrap_or(true) {
-            return None;
-        }
-        Some(std::os::fd::OwnedFd::from(f))
+    fn tracer(&mut self, m: &TreeMember) -> Option<u32> {
+        parse_tracer_pid(&std::fs::read_to_string(format!("/proc/{}/status", m.tgid)).ok()?)
     }
 
-    fn refusals_in_kernel(&self) -> bool {
-        self.source.refusals_in_kernel()
+    fn capturer(&self) -> ProcExeCapture {
+        ProcExeCapture
+    }
+
+    fn kernel_refusals(&self) -> KernelRefusals {
+        self.source.kernel_refusals()
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    // ── A simulated process table ─────────────────────────────────────────────
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum State {
-        Running,
-        Stopped,
-        Frozen,
-        /// Exits at the next sleep.
-        Dying,
-        Exited,
-    }
-
-    #[derive(Debug, Clone)]
-    struct Proc {
-        member: TreeMember,
-        /// Carries the tree id (a foreign process does not).
-        in_tree: bool,
-        state: State,
-    }
-
-    /// What the fake saw, in order.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum Call {
-        MarkStopping,
-        MarkFrozen,
-        Freeze,
-        Thaw,
-        CgroupKill,
-        Signal(u32, StopSignal),
-        Capture(u32),
-    }
-
-    const TREE: u64 = 0x77;
-    const CG: u64 = 900;
-
-    #[allow(clippy::struct_excessive_bools, reason = "one switch per simulated kernel condition")]
-    struct Fake {
-        clock: Instant,
-        procs: BTreeMap<u32, Proc>,
-        calls: Vec<Call>,
-        has_state: bool,
-        cgroup: bool,
-        freeze_ok: bool,
-        /// `frozen 1` appears after this many reads.
-        frozen_after_reads: u32,
-        reads: u32,
-        cgroup_kill: io::ErrorKind,
-        cgroup_kill_ok: bool,
-        /// Forks done at the given call: (on freeze write, child) inside the cgroup.
-        fork_on_freeze: Vec<TreeMember>,
-        /// Forks done during the first SIGSTOP pass, outside the cgroup.
-        fork_on_first_stop: Vec<TreeMember>,
-        /// A process that ignores SIGKILL (uninterruptible sleep) for good.
-        unkillable: Option<u32>,
-        refusals: bool,
-    }
-
-    impl Fake {
-        fn new() -> Self {
-            Self {
-                clock: Instant::now(),
-                procs: BTreeMap::new(),
-                calls: Vec::new(),
-                has_state: true,
-                cgroup: true,
-                freeze_ok: true,
-                frozen_after_reads: 2,
-                reads: 0,
-                cgroup_kill: io::ErrorKind::Other,
-                cgroup_kill_ok: true,
-                fork_on_freeze: Vec::new(),
-                fork_on_first_stop: Vec::new(),
-                unkillable: None,
-                refusals: true,
-            }
-        }
-
-        fn add(&mut self, tgid: u32, start: u64, cgroup_id: u64) -> TreeMember {
-            let m = TreeMember {
-                tgid,
-                start_boottime: start,
-                cgroup_id,
-                flags: 1,
-                uid: 1000,
-            };
-            self.procs.insert(
-                tgid,
-                Proc {
-                    member: m,
-                    in_tree: true,
-                    state: State::Running,
-                },
-            );
-            m
-        }
-
-        fn add_foreign(&mut self, tgid: u32) {
-            let mut m = self.add(tgid, 1, CG);
-            m.flags = 0;
-            if let Some(p) = self.procs.get_mut(&tgid) {
-                p.in_tree = false;
-                p.member = m;
-            }
-        }
-
-        fn running(&self, tgid: u32) -> bool {
-            self.procs.get(&tgid).is_some_and(|p| p.state != State::Exited)
-        }
-
-        fn pos(&self, call: &Call) -> usize {
-            self.calls
-                .iter()
-                .position(|c| c == call)
-                .unwrap_or_else(|| panic!("{call:?} never happened: {:?}", self.calls))
-        }
-
-        fn spawn_child(&mut self, m: TreeMember, frozen: bool) {
-            self.procs.insert(
-                m.tgid,
-                Proc {
-                    member: m,
-                    in_tree: true,
-                    state: if frozen { State::Frozen } else { State::Running },
-                },
-            );
-        }
-    }
-
-    impl StopOps for Fake {
-        type Exe = u32;
-
-        fn now(&self) -> Instant {
-            self.clock
-        }
-
-        fn sleep(&mut self, d: Duration) {
-            self.clock += d;
-            for p in self.procs.values_mut() {
-                if p.state == State::Dying && Some(p.member.tgid) != self.unkillable {
-                    p.state = State::Exited;
-                }
-            }
-        }
-
-        fn mark_stopping(&mut self, _tree_id: u64) -> anyhow::Result<bool> {
-            self.calls.push(Call::MarkStopping);
-            Ok(self.has_state)
-        }
-
-        fn mark_frozen(&mut self, _tree_id: u64) -> anyhow::Result<()> {
-            self.calls.push(Call::MarkFrozen);
-            Ok(())
-        }
-
-        fn members(&mut self, tree_id: u64) -> anyhow::Result<Vec<TreeMember>> {
-            assert_eq!(tree_id, TREE);
-            // The kernel keeps a zombie's entry until it is reaped: exited ones are listed too.
-            Ok(self.procs.values().filter(|p| p.in_tree).map(|p| p.member).collect())
-        }
-
-        fn tree_cgroup(&mut self, _tree_id: u64, members: &[TreeMember]) -> Option<TreeCgroup> {
-            (self.cgroup && members.iter().any(|m| m.cgroup_id == CG)).then(|| TreeCgroup {
-                path: PathBuf::from("/sys/fs/cgroup/prx-sd.slice/trees/u1000/t0000000000000077"),
-                id: CG,
-            })
-        }
-
-        fn freeze(&mut self, _cg: &TreeCgroup) -> io::Result<()> {
-            self.calls.push(Call::Freeze);
-            if !self.freeze_ok {
-                return Err(io::Error::other("write failed"));
-            }
-            for p in self.procs.values_mut() {
-                if p.member.cgroup_id == CG && p.state == State::Running {
-                    p.state = State::Frozen;
-                }
-            }
-            // A child forked at the freeze inside the cgroup is born frozen.
-            for m in std::mem::take(&mut self.fork_on_freeze) {
-                self.spawn_child(m, m.cgroup_id == CG);
-            }
-            Ok(())
-        }
-
-        fn frozen(&mut self, _cg: &TreeCgroup) -> io::Result<bool> {
-            self.reads += 1;
-            Ok(self.reads >= self.frozen_after_reads)
-        }
-
-        fn thaw(&mut self, _cg: &TreeCgroup) -> io::Result<()> {
-            self.calls.push(Call::Thaw);
-            for p in self.procs.values_mut() {
-                if p.state == State::Frozen {
-                    p.state = State::Running;
-                }
-            }
-            Ok(())
-        }
-
-        fn procs(&mut self, _cg: &TreeCgroup) -> io::Result<Vec<u32>> {
-            Ok(self
-                .procs
-                .values()
-                .filter(|p| p.member.cgroup_id == CG && p.state != State::Exited)
-                .map(|p| p.member.tgid)
-                .collect())
-        }
-
-        fn cgroup_kill(&mut self, _cg: &TreeCgroup) -> io::Result<()> {
-            if !self.cgroup_kill_ok {
-                return Err(io::Error::from(self.cgroup_kill));
-            }
-            self.calls.push(Call::CgroupKill);
-            for p in self.procs.values_mut() {
-                if p.member.cgroup_id == CG && p.state != State::Exited {
-                    p.state = State::Dying;
-                }
-            }
-            Ok(())
-        }
-
-        fn signal(&mut self, m: &TreeMember, sig: StopSignal) -> Delivery {
-            let Some(p) = self.procs.get_mut(&m.tgid) else {
-                return Delivery::Gone;
-            };
-            if p.member.start_boottime != m.start_boottime || p.state == State::Exited {
-                return Delivery::Gone;
-            }
-            assert!(p.in_tree, "a foreign process was signalled: {}", m.tgid);
-            self.calls.push(Call::Signal(m.tgid, sig));
-            match sig {
-                StopSignal::Stop => {
-                    if p.state == State::Running {
-                        p.state = State::Stopped;
-                    }
-                    let forks = std::mem::take(&mut self.fork_on_first_stop);
-                    for c in forks {
-                        self.spawn_child(c, false);
-                    }
-                }
-                StopSignal::Kill => p.state = State::Dying,
-            }
-            Delivery::Sent
-        }
-
-        fn liveness(&mut self, m: &TreeMember) -> Liveness {
-            match self.procs.get(&m.tgid) {
-                Some(p) if p.member.start_boottime == m.start_boottime && p.state != State::Exited => Liveness::Running,
-                _ => Liveness::Exited,
-            }
-        }
-
-        fn capture_exe(&mut self, m: &TreeMember) -> Option<u32> {
-            self.calls.push(Call::Capture(m.tgid));
-            Some(m.tgid)
-        }
-
-        fn refusals_in_kernel(&self) -> bool {
-            self.refusals
-        }
-    }
-
-    fn req(f: &Fake) -> StopRequest {
-        StopRequest {
-            tree_id: TREE,
-            cause: StopCause::RuleM,
-            t0: f.clock,
-        }
-    }
-
-    fn run(f: &mut Fake) -> StopReport<u32> {
-        let r = req(f);
-        run_stop(f, &r, &StopConfig::default())
-    }
-
-    // ── The state machine ─────────────────────────────────────────────────────
-
-    #[test]
-    fn stop_phases_advance_only_in_order() {
-        let t = Instant::now();
-        let mut m = StopMachine::new(t);
-        assert_eq!(m.phase(), StopPhase::Requested);
-        // No freeze before TS_STOPPING, no kill before the freeze, no "gone" before the kill.
-        for wrong in [StopPhase::Frozen, StopPhase::Killing, StopPhase::Gone] {
-            assert_eq!(
-                m.advance(wrong, t),
-                Err(InvalidTransition {
-                    from: StopPhase::Requested,
-                    to: wrong
-                })
-            );
-        }
-        m.advance(StopPhase::Stopping, t).unwrap();
-        assert!(m.advance(StopPhase::Killing, t).is_err());
-        m.advance(StopPhase::Frozen, t).unwrap();
-        assert!(m.advance(StopPhase::Gone, t).is_err());
-        m.advance(StopPhase::Killing, t).unwrap();
-        m.advance(StopPhase::Gone, t).unwrap();
-        assert!(m.phase().is_final());
-        // Nothing after a final phase, not even a failure.
-        assert!(m.advance(StopPhase::Failed, t).is_err());
-        assert!(m.advance(StopPhase::Stopping, t).is_err());
-        let phases: Vec<StopPhase> = m.history().iter().map(|(p, _)| *p).collect();
-        assert_eq!(
-            phases,
-            [
-                StopPhase::Requested,
-                StopPhase::Stopping,
-                StopPhase::Frozen,
-                StopPhase::Killing,
-                StopPhase::Gone
-            ]
-        );
-        assert_eq!(m.entered_at(StopPhase::Killing), Some(t));
-    }
-
-    #[test]
-    fn stop_can_fail_from_every_phase_that_is_not_final() {
-        for from in [
-            StopPhase::Requested,
-            StopPhase::Stopping,
-            StopPhase::Frozen,
-            StopPhase::Killing,
-        ] {
-            assert!(from.may_advance(StopPhase::Failed), "{from:?}");
-        }
-        for from in [StopPhase::Gone, StopPhase::Failed] {
-            assert!(!from.may_advance(StopPhase::Failed), "{from:?}");
-        }
-    }
-
-    #[test]
-    fn sigstop_order_is_oldest_first() {
-        let m = |tgid, start| TreeMember {
-            tgid,
-            start_boottime: start,
-            cgroup_id: 0,
-            flags: 1,
-            uid: 0,
-        };
-        // A parent always started before its children, whatever the pids.
-        let mut v = vec![m(300, 30), m(100, 50), m(200, 10), m(150, 30)];
-        sigstop_order(&mut v);
-        let order: Vec<u32> = v.iter().map(|m| m.tgid).collect();
-        assert_eq!(order, [200, 150, 300, 100]);
-    }
-
-    // ── The sequence ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn stop_marks_freezes_then_kills_and_always_sweeps() {
-        let mut f = Fake::new();
-        f.add(10, 100, CG);
-        f.add(11, 200, CG);
-        let rep = run(&mut f);
-        assert!(rep.gone(), "{rep:?}");
-        assert!(rep.gone_within(X7_BOUND), "{:?}", rep.timings);
-        // Order: TS_STOPPING, freeze, TS_FROZEN, executables, cgroup.kill.
-        let stopping = f.pos(&Call::MarkStopping);
-        let freeze = f.pos(&Call::Freeze);
-        let frozen = f.pos(&Call::MarkFrozen);
-        let capture = f.pos(&Call::Capture(10));
-        let kill = f.pos(&Call::CgroupKill);
-        assert!(stopping < freeze && freeze < frozen && frozen < capture && capture < kill);
-        assert_eq!(rep.freeze, FreezeOutcome::Cgroup { confirmed: true });
-        assert_eq!(rep.cgroup_kill, CgroupKill::Used);
-        assert!(rep.sweeps >= 1, "the sweep always runs after cgroup.kill");
-        // Every member inside the frozen cgroup: no SIGSTOP; two quiet passes end the freeze.
-        assert_eq!(rep.sigstopped, 0);
-        assert_eq!(rep.sigstop_passes, QUIET_PASSES);
-        assert!(rep.degraded.is_empty(), "{:?}", rep.degraded);
-        assert!(!f.running(10) && !f.running(11));
-        let exes: Vec<Option<u32>> = rep.members.iter().map(|m| m.exe).collect();
-        assert_eq!(exes, [Some(10), Some(11)]);
-    }
-
-    #[test]
-    fn m_freeze_includes_late_fork_inside_and_outside_the_cgroup() {
-        let mut f = Fake::new();
-        f.add(10, 100, CG);
-        // Forked at the moment of the freeze into the tree cgroup: born frozen.
-        f.fork_on_freeze.push(TreeMember {
-            tgid: 12,
-            start_boottime: 300,
-            cgroup_id: CG,
-            flags: 1,
-            uid: 1000,
-        });
-        // A member outside the cgroup (placed late, or moved by tainted root),
-        // which forks while the first SIGSTOP pass runs.
-        f.add(20, 150, 555);
-        f.fork_on_first_stop.push(TreeMember {
-            tgid: 21,
-            start_boottime: 400,
-            cgroup_id: 555,
-            flags: 1,
-            uid: 1000,
-        });
-        let rep = run(&mut f);
-        assert!(rep.gone(), "{rep:?}");
-        // The late fork outside the cgroup was found by a later pass and stopped before the kill.
-        let stop21 = f.pos(&Call::Signal(21, StopSignal::Stop));
-        assert!(stop21 < f.pos(&Call::CgroupKill));
-        assert!(f.calls.contains(&Call::Signal(20, StopSignal::Stop)));
-        assert!(
-            !f.calls.contains(&Call::Signal(12, StopSignal::Stop)),
-            "frozen by the cgroup"
-        );
-        // Members outside the cgroup die by the sweep.
-        assert!(f.calls.contains(&Call::Signal(20, StopSignal::Kill)));
-        assert!(f.calls.contains(&Call::Signal(21, StopSignal::Kill)));
-        for tgid in [10, 12, 20, 21] {
-            assert!(!f.running(tgid), "{tgid} still runs");
-        }
-        let seen: Vec<u32> = rep.members.iter().map(|m| m.member.tgid).collect();
-        assert_eq!(seen.len(), 4, "{seen:?}");
-        assert!(rep.sigstop_passes > QUIET_PASSES, "a pass found the late fork");
-    }
-
-    #[test]
-    fn sigstop_fallback_without_cgroup_is_top_down_until_two_quiet_passes() {
-        let mut f = Fake::new();
-        f.cgroup = false;
-        f.add(30, 500, 1);
-        f.add(31, 100, 1); // the oldest: stopped first
-        f.add(32, 300, 1);
-        let rep = run(&mut f);
-        assert!(rep.gone());
-        assert_eq!(rep.freeze, FreezeOutcome::NoCgroup);
-        assert_eq!(rep.cgroup_kill, CgroupKill::NoCgroup);
-        assert!(rep.degraded.contains(&StopDegradation::FreezeBySigstop));
-        let stops: Vec<u32> = f
-            .calls
-            .iter()
-            .filter_map(|c| match c {
-                Call::Signal(t, StopSignal::Stop) => Some(*t),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(stops, [31, 32, 30]);
-        // One pass that found members, then two that found none.
-        assert_eq!(rep.sigstop_passes, 1 + QUIET_PASSES);
-        assert_eq!(rep.sigstopped, 3);
-        // Every SIGSTOP comes before the first SIGKILL.
-        let first_kill = f
-            .calls
-            .iter()
-            .position(|c| matches!(c, Call::Signal(_, StopSignal::Kill)))
-            .unwrap();
-        let last_stop = f
-            .calls
-            .iter()
-            .rposition(|c| matches!(c, Call::Signal(_, StopSignal::Stop)))
-            .unwrap();
-        assert!(last_stop < first_kill);
-        assert_eq!(rep.killed, 3);
-    }
-
-    #[test]
-    fn no_freezer_means_sigstop_even_with_a_cgroup() {
-        let mut f = Fake::new();
-        f.add(10, 1, CG);
-        let r = req(&f);
-        let cfg = StopConfig {
-            cgroup_freezer: false,
-            ..StopConfig::default()
-        };
-        let rep = run_stop(&mut f, &r, &cfg);
-        assert!(rep.gone());
-        assert_eq!(rep.freeze, FreezeOutcome::NoFreezer);
-        assert!(!f.calls.contains(&Call::Freeze));
-        assert!(f.calls.contains(&Call::Signal(10, StopSignal::Stop)));
-        // The cgroup still exists, so cgroup.kill is still used.
-        assert_eq!(rep.cgroup_kill, CgroupKill::Used);
-    }
-
-    #[test]
-    fn failed_freeze_write_falls_back_to_sigstop_of_every_member() {
-        let mut f = Fake::new();
-        f.freeze_ok = false;
-        f.add(10, 1, CG);
-        f.add(11, 2, CG);
-        let rep = run(&mut f);
-        assert!(rep.gone());
-        assert_eq!(rep.freeze, FreezeOutcome::CgroupFailed);
-        assert!(f.calls.contains(&Call::Signal(10, StopSignal::Stop)));
-        assert!(f.calls.contains(&Call::Signal(11, StopSignal::Stop)));
-        assert!(rep.degraded.contains(&StopDegradation::FreezeBySigstop));
-    }
-
-    #[test]
-    fn freeze_timeout_goes_on_to_the_kill() {
-        let mut f = Fake::new();
-        f.frozen_after_reads = u32::MAX;
-        f.add(10, 1, CG);
-        let rep = run(&mut f);
-        assert!(rep.gone());
-        assert_eq!(rep.freeze, FreezeOutcome::Cgroup { confirmed: false });
-        assert!(rep.degraded.contains(&StopDegradation::FreezeTimedOut));
-        let frozen_after = rep.timings.frozen_after.unwrap();
-        assert!(frozen_after >= FREEZE_TIMEOUT && frozen_after < FREEZE_TIMEOUT + Duration::from_millis(50));
-        assert!(rep.gone_within(X7_BOUND));
-    }
-
-    #[test]
-    fn rule_m_kill_spares_foreign_tasks_in_tree_cgroup() {
-        let mut f = Fake::new();
-        f.add(10, 1, CG);
-        f.add(11, 2, CG);
-        f.add_foreign(99); // moved into the tree cgroup by root, no tree id
-        let rep = run(&mut f);
-        assert!(rep.gone(), "{rep:?}");
-        assert_eq!(rep.cgroup_kill, CgroupKill::SkippedForeign(vec![99]));
-        assert!(!f.calls.contains(&Call::CgroupKill));
-        assert!(f.calls.contains(&Call::Signal(10, StopSignal::Kill)));
-        assert!(f.calls.contains(&Call::Signal(11, StopSignal::Kill)));
-        // Thawed after the sweep, so the foreign process runs on.
-        let thaw = f.pos(&Call::Thaw);
-        assert!(f.pos(&Call::Signal(11, StopSignal::Kill)) < thaw);
-        assert_eq!(f.procs[&99].state, State::Running);
-        assert!(rep.members.iter().all(|m| m.member.tgid != 99));
-    }
-
-    #[test]
-    fn m_kill_sweeps_tree_id_after_cgroup_kill() {
-        let mut f = Fake::new();
-        f.add(10, 1, CG);
-        // Left the cgroup through CLONE_INTO_CGROUP (tainted root in tier 2):
-        // only the tree id finds it.
-        f.add(40, 5, 4242);
-        let rep = run(&mut f);
-        assert!(rep.gone());
-        assert_eq!(rep.cgroup_kill, CgroupKill::Used);
-        let kill_cg = f.pos(&Call::CgroupKill);
-        let kill_40 = f.pos(&Call::Signal(40, StopSignal::Kill));
-        assert!(kill_cg < kill_40);
-        assert!(!f.running(40));
-    }
-
-    #[test]
-    fn cgroup_kill_unavailable_kills_by_sweep() {
-        let mut f = Fake::new();
-        f.cgroup_kill_ok = false;
-        f.cgroup_kill = io::ErrorKind::Unsupported;
-        f.add(10, 1, CG);
-        let rep = run(&mut f);
-        assert!(rep.gone());
-        assert_eq!(rep.cgroup_kill, CgroupKill::Unavailable);
-        assert!(rep.degraded.contains(&StopDegradation::CgroupKillUnavailable));
-        assert!(f.calls.contains(&Call::Signal(10, StopSignal::Kill)));
-    }
-
-    #[test]
-    fn reused_pid_is_never_signalled() {
-        let mut f = Fake::new();
-        f.cgroup = false;
-        let m = f.add(10, 100, 1);
-        // The pid now names another process: same pid, another start time.
-        f.procs.insert(
-            10,
-            Proc {
-                member: TreeMember {
-                    start_boottime: 999,
-                    ..m
-                },
-                in_tree: false,
-                state: State::Running,
-            },
-        );
-        let r = req(&f);
-        let mut ops = ListOnly {
-            inner: &mut f,
-            list: vec![m],
-        };
-        let rep = run_stop(&mut ops, &r, &StopConfig::default());
-        assert!(rep.gone(), "a member whose pid was reused has exited");
-        assert!(f.calls.iter().all(|c| !matches!(c, Call::Signal(10, _))));
-        assert_eq!(f.procs[&10].state, State::Running);
-    }
-
-    /// Lists a fixed member set (a record the iterator took before the pid was reused).
-    struct ListOnly<'a> {
-        inner: &'a mut Fake,
-        list: Vec<TreeMember>,
-    }
-
-    impl StopOps for ListOnly<'_> {
-        type Exe = u32;
-        fn now(&self) -> Instant {
-            self.inner.now()
-        }
-        fn sleep(&mut self, d: Duration) {
-            self.inner.sleep(d);
-        }
-        fn mark_stopping(&mut self, t: u64) -> anyhow::Result<bool> {
-            self.inner.mark_stopping(t)
-        }
-        fn mark_frozen(&mut self, t: u64) -> anyhow::Result<()> {
-            self.inner.mark_frozen(t)
-        }
-        fn members(&mut self, _t: u64) -> anyhow::Result<Vec<TreeMember>> {
-            Ok(self.list.clone())
-        }
-        fn tree_cgroup(&mut self, _t: u64, _m: &[TreeMember]) -> Option<TreeCgroup> {
-            None
-        }
-        fn freeze(&mut self, cg: &TreeCgroup) -> io::Result<()> {
-            self.inner.freeze(cg)
-        }
-        fn frozen(&mut self, cg: &TreeCgroup) -> io::Result<bool> {
-            self.inner.frozen(cg)
-        }
-        fn thaw(&mut self, cg: &TreeCgroup) -> io::Result<()> {
-            self.inner.thaw(cg)
-        }
-        fn procs(&mut self, cg: &TreeCgroup) -> io::Result<Vec<u32>> {
-            self.inner.procs(cg)
-        }
-        fn cgroup_kill(&mut self, cg: &TreeCgroup) -> io::Result<()> {
-            self.inner.cgroup_kill(cg)
-        }
-        fn signal(&mut self, m: &TreeMember, s: StopSignal) -> Delivery {
-            self.inner.signal(m, s)
-        }
-        fn liveness(&mut self, m: &TreeMember) -> Liveness {
-            self.inner.liveness(m)
-        }
-        fn capture_exe(&mut self, m: &TreeMember) -> Option<u32> {
-            self.inner.capture_exe(m)
-        }
-        fn refusals_in_kernel(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn member_that_never_dies_fails_the_stop_at_the_deadline() {
-        let mut f = Fake::new();
-        f.add(10, 1, CG);
-        f.unkillable = Some(10);
-        let rep = run(&mut f);
-        assert_eq!(rep.phase, StopPhase::Failed);
-        assert!(!rep.gone() && !rep.gone_within(X7_BOUND));
-        assert!(rep.error.as_deref().unwrap_or("").contains("still running"));
-        assert!(f.clock.saturating_duration_since(rep.t0) >= KILL_DEADLINE);
-        // Signalled once, not once per sweep.
-        let kills = f
-            .calls
-            .iter()
-            .filter(|c| **c == Call::Signal(10, StopSignal::Kill))
-            .count();
-        assert_eq!(kills, 1);
-    }
-
-    #[test]
-    fn missing_tree_state_and_tier2_are_reported_degraded() {
-        let mut f = Fake::new();
-        f.has_state = false;
-        f.refusals = false;
-        f.add(10, 1, CG);
-        let rep = run(&mut f);
-        assert!(rep.gone());
-        assert!(rep.degraded.contains(&StopDegradation::StoppingNotMarked));
-        assert!(rep.degraded.contains(&StopDegradation::NoKernelRefusals));
-    }
-
-    #[test]
-    fn empty_tree_is_gone_at_once() {
-        let mut f = Fake::new();
-        let rep = run(&mut f);
-        assert!(rep.gone());
-        assert_eq!(rep.sweeps, 1);
-        assert!(rep.members.is_empty());
-    }
-
-    #[test]
-    fn exited_members_do_not_hold_the_sweep() {
-        let mut f = Fake::new();
-        f.cgroup = false;
-        f.add(10, 1, 1);
-        f.procs.get_mut(&10).unwrap().state = State::Exited; // a zombie still listed
-        let rep = run(&mut f);
-        assert!(rep.gone());
-        assert_eq!(rep.killed, 0);
-        assert_eq!(rep.members[0].exe, None, "no executable for an exited member");
-    }
-
-    // ── The worker ────────────────────────────────────────────────────────────
-
-    struct Marker(std::sync::atomic::AtomicU64);
-
-    impl StoppingMarker for Marker {
-        fn mark_stopping(&self, tree_id: u64) -> anyhow::Result<bool> {
-            self.0.store(tree_id, Ordering::SeqCst);
-            Ok(true)
-        }
-    }
-
-    /// A Send fake for the worker thread (real clock, no process table needed).
-    struct Empty;
-
-    impl StopOps for Empty {
-        type Exe = ();
-        fn now(&self) -> Instant {
-            Instant::now()
-        }
-        fn sleep(&mut self, _d: Duration) {}
-        fn mark_stopping(&mut self, _t: u64) -> anyhow::Result<bool> {
-            Ok(true)
-        }
-        fn mark_frozen(&mut self, _t: u64) -> anyhow::Result<()> {
-            Ok(())
-        }
-        fn members(&mut self, _t: u64) -> anyhow::Result<Vec<TreeMember>> {
-            Ok(Vec::new())
-        }
-        fn tree_cgroup(&mut self, _t: u64, _m: &[TreeMember]) -> Option<TreeCgroup> {
-            None
-        }
-        fn freeze(&mut self, _cg: &TreeCgroup) -> io::Result<()> {
-            Ok(())
-        }
-        fn frozen(&mut self, _cg: &TreeCgroup) -> io::Result<bool> {
-            Ok(true)
-        }
-        fn thaw(&mut self, _cg: &TreeCgroup) -> io::Result<()> {
-            Ok(())
-        }
-        fn procs(&mut self, _cg: &TreeCgroup) -> io::Result<Vec<u32>> {
-            Ok(Vec::new())
-        }
-        fn cgroup_kill(&mut self, _cg: &TreeCgroup) -> io::Result<()> {
-            Ok(())
-        }
-        fn signal(&mut self, _m: &TreeMember, _s: StopSignal) -> Delivery {
-            Delivery::Gone
-        }
-        fn liveness(&mut self, _m: &TreeMember) -> Liveness {
-            Liveness::Exited
-        }
-        fn capture_exe(&mut self, _m: &TreeMember) -> Option<()> {
-            None
-        }
-        fn refusals_in_kernel(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn worker_marks_at_request_runs_once_and_hands_the_report_on() {
-        let marker = Arc::new(Marker(std::sync::atomic::AtomicU64::new(0)));
-        let (tx, rx) = mpsc::channel::<(u64, StopCause, StopPhase)>();
-        let (mut worker, handle) =
-            StopWorker::spawn(Empty, StopConfig::default(), marker.clone(), move |r: StopReport<()>| {
-                let _ = tx.send((r.tree_id, r.cause, r.phase));
-            })
-            .unwrap();
-        assert!(handle.request(5, StopCause::RuleK));
-        // TS_STOPPING is set in the requester's thread, before the worker runs.
-        assert_eq!(marker.0.load(Ordering::SeqCst), 5);
-        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(got, (5, StopCause::RuleK, StopPhase::Gone));
-        // A second request for a tree already gone is not run again.
-        assert!(handle.request(5, StopCause::RuleM));
-        assert!(handle.request(6, StopCause::RuleM));
-        let next = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(next.0, 6);
-        worker.stop();
-        assert!(!handle.request(7, StopCause::RuleM), "the worker has ended");
-    }
-
-    #[test]
-    fn cause_names() {
-        assert_eq!(StopCause::RuleM.as_str(), "rule_m");
-        assert_eq!(StopCause::RuleK.as_str(), "rule_k");
-        assert_eq!(StopCause::Behaviour.as_str(), "behaviour");
-    }
-}
+#[path = "stop_tests.rs"]
+mod tests;
