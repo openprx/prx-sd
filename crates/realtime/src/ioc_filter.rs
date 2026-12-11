@@ -115,6 +115,12 @@ impl IocFilter {
         Ok(count)
     }
 
+    /// The blocked addresses, for the kernel's IOC address maps (B0 design
+    /// 4.4: connect and send refused for governed trees).
+    pub fn ips(&self) -> impl Iterator<Item = &IpAddr> + '_ {
+        self.malicious_ips.iter()
+    }
+
     /// Check whether the given IP address is in the blocklist.
     pub fn check_ip(&self, ip: &IpAddr) -> bool {
         self.malicious_ips.contains(ip)
@@ -298,6 +304,14 @@ mod tests {
         let tmp = write_temp_file(content);
         let filter = IocFilter::load_ip_blocklist(&tmp).unwrap();
         assert_eq!(filter.stats().ip_count, 2);
+    }
+
+    #[test]
+    fn ips_lists_the_blocked_addresses() {
+        let mut filter = IocFilter::new();
+        filter.malicious_ips.insert("203.0.113.7".parse().unwrap());
+        let ips: Vec<String> = filter.ips().map(ToString::to_string).collect();
+        assert_eq!(ips, vec!["203.0.113.7".to_owned()]);
     }
 
     #[test]

@@ -20,10 +20,12 @@ fn linux_ebpf_build() -> BuildResult {
     // (source, skeleton file). `taint` and `probe` use BPF atomics with fetch
     // (`__sync_fetch_and_or`, compare-and-swap), which need the v3 ISA
     // (kernel 5.12; the B0 baseline is 5.14).
-    let skeletons: [(&str, &str, &[&str]); 3] = [
+    let skeletons: [(&str, &str, &[&str]); 4] = [
         ("src/bpf/prxsd.bpf.c", "prxsd.skel.rs", &[]),
         ("src/bpf/taint.bpf.c", "taint.skel.rs", &["-mcpu=v3"]),
         ("src/bpf/probe.bpf.c", "probe.skel.rs", &["-mcpu=v3"]),
+        // B0-L7N network layer: atomics with fetch on map values, as taint.
+        ("src/bpf/net.bpf.c", "net.skel.rs", &["-mcpu=v3"]),
     ];
 
     for (source, skel, args) in skeletons {
@@ -41,6 +43,7 @@ fn linux_ebpf_build() -> BuildResult {
 
     println!("cargo:rerun-if-changed=src/bpf/prxsd.h");
     println!("cargo:rerun-if-changed=src/bpf/taint.h");
+    println!("cargo:rerun-if-changed=src/bpf/net.h");
     println!("cargo:rerun-if-changed=src/bpf/vmlinux.h");
     Ok(())
 }

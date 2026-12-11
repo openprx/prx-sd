@@ -2,6 +2,13 @@
 //!
 //! Listens on UDP port 53, checks each DNS query against multiple filter
 //! engines, and either blocks (returns 0.0.0.0) or forwards to upstream DNS.
+//!
+//! [`governed`] is the B0 proxy for governed process trees (P000 B0 design
+//! 4.4 and 4.5): socket-activated on `127.0.83.68:53`, UDP and TCP, with the
+//! same filters ([`DnsFilters`]) answering `NXDOMAIN` for governed trees and
+//! the DNS tunnelling rule refusing queries after a document read.
+
+pub mod governed;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
@@ -41,7 +48,7 @@ impl Default for DnsProxyConfig {
 // ── Blocking reason ──────────────────────────────────────────────────────────
 
 /// Why a query was blocked (for logging).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum BlockReason {
     Adblock,
     DnsBlocklist,
@@ -60,20 +67,41 @@ struct QueryLogEntry {
 
 // ── DNS proxy ────────────────────────────────────────────────────────────────
 
-/// Local DNS proxy that wires together adblock, `dns_filter`, and `ioc_filter`.
-pub struct DnsProxy {
-    config: DnsProxyConfig,
+/// The filter engines of the proxies: adblock, `dns_filter` and `ioc_filter`.
+pub struct DnsFilters {
     adblock: Option<AdblockFilterManager>,
     dns_filter: DnsFilter,
     ioc_filter: IocFilter,
 }
 
-impl DnsProxy {
-    /// Create a new DNS proxy, loading filter data from `data_dir`.
+impl DnsFilters {
+    /// Filters that block nothing.
+    pub fn empty() -> Self {
+        Self {
+            adblock: None,
+            dns_filter: DnsFilter::new(),
+            ioc_filter: IocFilter::new(),
+        }
+    }
+
+    /// Filters from the given engines.
+    pub const fn from_parts(
+        adblock: Option<AdblockFilterManager>,
+        dns_filter: DnsFilter,
+        ioc_filter: IocFilter,
+    ) -> Self {
+        Self {
+            adblock,
+            dns_filter,
+            ioc_filter,
+        }
+    }
+
+    /// Loads the filter data from `data_dir`.
     ///
     /// Missing filter files are tolerated: the corresponding engine simply
     /// starts empty and will not block anything.
-    pub fn new(config: DnsProxyConfig, data_dir: &Path) -> Result<Self> {
+    pub fn load(data_dir: &Path) -> Self {
         // Adblock engine
         let adblock_dir = data_dir.join("adblock");
         let adblock = match AdblockFilterManager::init(&adblock_dir) {
@@ -115,11 +143,58 @@ impl DnsProxy {
             }
         }
 
-        Ok(Self {
-            config,
+        Self {
             adblock,
             dns_filter,
             ioc_filter,
+        }
+    }
+
+    /// The IOC engine (its addresses feed the kernel's IOC maps).
+    pub const fn ioc(&self) -> &IocFilter {
+        &self.ioc_filter
+    }
+
+    /// Check a domain against all filter engines.
+    ///
+    /// Returns `(blocked, reason)`.
+    pub fn check_domain(&self, domain: &str) -> (bool, Option<BlockReason>) {
+        // 1. Adblock (fast, 173K rules)
+        if let Some(ref adblock) = self.adblock
+            && adblock.check_domain(domain)
+        {
+            return (true, Some(BlockReason::Adblock));
+        }
+
+        // 2. DNS custom blocklist
+        if let super::dns_filter::DnsVerdict::Blocked { .. } = self.dns_filter.check(domain) {
+            return (true, Some(BlockReason::DnsBlocklist));
+        }
+
+        // 3. IOC malicious domains
+        if self.ioc_filter.check_domain(domain) {
+            return (true, Some(BlockReason::IocMalicious));
+        }
+
+        (false, None)
+    }
+}
+
+/// Local DNS proxy that wires together adblock, `dns_filter`, and `ioc_filter`.
+pub struct DnsProxy {
+    config: DnsProxyConfig,
+    filters: DnsFilters,
+}
+
+impl DnsProxy {
+    /// Create a new DNS proxy, loading filter data from `data_dir`.
+    ///
+    /// Missing filter files are tolerated: the corresponding engine simply
+    /// starts empty and will not block anything.
+    pub fn new(config: DnsProxyConfig, data_dir: &Path) -> Result<Self> {
+        Ok(Self {
+            config,
+            filters: DnsFilters::load(data_dir),
         })
     }
 
@@ -153,7 +228,7 @@ impl DnsProxy {
             };
             let domain = extract_domain_from_query(query);
 
-            let (blocked, reason) = domain.as_ref().map_or((false, None), |d| self.check_domain(d));
+            let (blocked, reason) = domain.as_ref().map_or((false, None), |d| self.filters.check_domain(d));
 
             let response = if blocked {
                 build_blocked_response(query)
@@ -184,30 +259,6 @@ impl DnsProxy {
                 log_query(d, blocked, reason, &src, log);
             }
         }
-    }
-
-    /// Check a domain against all filter engines.
-    ///
-    /// Returns `(blocked, reason)`.
-    fn check_domain(&self, domain: &str) -> (bool, Option<BlockReason>) {
-        // 1. Adblock (fast, 173K rules)
-        if let Some(ref adblock) = self.adblock
-            && adblock.check_domain(domain)
-        {
-            return (true, Some(BlockReason::Adblock));
-        }
-
-        // 2. DNS custom blocklist
-        if let super::dns_filter::DnsVerdict::Blocked { .. } = self.dns_filter.check(domain) {
-            return (true, Some(BlockReason::DnsBlocklist));
-        }
-
-        // 3. IOC malicious domains
-        if self.ioc_filter.check_domain(domain) {
-            return (true, Some(BlockReason::IocMalicious));
-        }
-
-        (false, None)
     }
 }
 
