@@ -548,6 +548,23 @@ int BPF_PROG(stop_ioctl_fmod, struct file *file, unsigned int cmd, unsigned long
     return stop_ioctl(cmd);
 }
 
+/* The 32-bit ioctl(2) on Linux 6.8+ (before, it went through file_ioctl). */
+SEC("lsm/file_ioctl_compat")
+int BPF_PROG(stop_ioctl_compat_lsm, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_ioctl(cmd);
+}
+
+SEC("fmod_ret/security_file_ioctl_compat")
+int BPF_PROG(stop_ioctl_compat_fmod, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+    if (ret)
+        return ret;
+    return stop_ioctl(cmd);
+}
+
 /* ── Writable shared mappings ────────────────────────────────────────── */
 
 SEC("lsm/mmap_file")

@@ -66,7 +66,18 @@ struct Fake {
     fail_listings: std::ops::Range<u32>,
     listings: u32,
     /// `TracerPid` per pid.
-    tracers: HashMap<u32, u32>,
+    /// Tracer processes per pid.
+    tracers: HashMap<u32, Vec<u32>>,
+    /// Executable names per pid (default: one executable per pid).
+    exe_names: HashMap<u32, String>,
+    /// Set by `cgroup.kill`: the capture finds no executable afterwards.
+    killed: Arc<AtomicBool>,
+    /// Real time each capture takes.
+    capture_delay: Duration,
+    /// A capture that blocks this long (real time).
+    capture_block: Option<(u32, Duration)>,
+    /// Real time `cgroup.kill` was written.
+    kill_real: Option<Instant>,
 }
 
 impl Fake {
@@ -89,6 +100,11 @@ impl Fake {
             fail_listings: 0..0,
             listings: 0,
             tracers: HashMap::new(),
+            exe_names: HashMap::new(),
+            killed: Arc::new(AtomicBool::new(false)),
+            capture_delay: Duration::ZERO,
+            capture_block: None,
+            kill_real: None,
         }
     }
 
@@ -156,13 +172,33 @@ impl Fake {
     }
 }
 
-/// The fake's capture: the pid stands for the executable handle.
-struct FakeCapture;
+/// The fake's capture: the pid stands for the executable handle. After
+/// `cgroup.kill` the members' executables can no longer be resolved.
+struct FakeCapture {
+    names: HashMap<u32, String>,
+    killed: Arc<AtomicBool>,
+    delay: Duration,
+    block: Option<(u32, Duration)>,
+}
 
 impl ExeCapture for FakeCapture {
     type Exe = u32;
+    fn exe_name(&mut self, m: &TreeMember) -> Option<String> {
+        Some(
+            self.names
+                .get(&m.tgid)
+                .cloned()
+                .unwrap_or_else(|| format!("/x/{}", m.tgid)),
+        )
+    }
     fn capture(&mut self, m: &TreeMember) -> Option<u32> {
-        Some(m.tgid)
+        if let Some((tgid, d)) = self.block
+            && tgid == m.tgid
+        {
+            std::thread::sleep(d);
+        }
+        std::thread::sleep(self.delay);
+        (!self.killed.load(Ordering::SeqCst)).then_some(m.tgid)
     }
 }
 
@@ -256,6 +292,8 @@ impl StopOps for Fake {
             return Err(io::Error::from(self.cgroup_kill));
         }
         self.calls.push(Call::CgroupKill);
+        self.killed.store(true, Ordering::SeqCst);
+        self.kill_real = Some(Instant::now());
         for p in self.procs.values_mut() {
             assert!(
                 p.in_tree || !Self::in_tree_cgroup(p.member.cgroup_id),
@@ -307,12 +345,17 @@ impl StopOps for Fake {
         }
     }
 
-    fn tracer(&mut self, m: &TreeMember) -> Option<u32> {
-        self.tracers.get(&m.tgid).copied()
+    fn tracers(&mut self, m: &TreeMember) -> Vec<u32> {
+        self.tracers.get(&m.tgid).cloned().unwrap_or_default()
     }
 
     fn capturer(&self) -> FakeCapture {
-        FakeCapture
+        FakeCapture {
+            names: self.exe_names.clone(),
+            killed: Arc::clone(&self.killed),
+            delay: self.capture_delay,
+            block: self.capture_block,
+        }
     }
 
     fn kernel_refusals(&self) -> KernelRefusals {
@@ -374,6 +417,15 @@ fn refusals_full_only_with_every_essential_hook() {
         KernelRefusals::Partial(vec!["task_kill", "mmap_file"])
     );
     assert!(!KernelRefusals::from_attached(Some(&attached(&["file_fcntl"]))).is_full());
+    // Before Linux 6.8 there is no file_ioctl_compat; file_ioctl covers the 32-bit ioctl.
+    assert_eq!(
+        KernelRefusals::from_attached(Some(&attached(&["file_ioctl_compat"]))),
+        KernelRefusals::Full
+    );
+    assert_eq!(
+        KernelRefusals::from_attached(Some(&attached(&["file_ioctl", "file_ioctl_compat"]))),
+        KernelRefusals::Partial(vec!["file_ioctl", "file_ioctl_compat"])
+    );
 }
 
 #[test]
@@ -487,6 +539,29 @@ fn tracer_pid_parsed_from_status() {
     assert_eq!(parse_tracer_pid("Name:\tx\nTracerPid:\t4242\nUid:\t0\n"), Some(4242));
     assert_eq!(parse_tracer_pid("TracerPid:\t0\n"), None);
     assert_eq!(parse_tracer_pid("Name:\tx\n"), None);
+    // A tracer thread is mapped to its process through the `Tgid:` line.
+    assert_eq!(
+        parse_status_u32("Name:\tx\nTgid:\t300\nPid:\t301\n", "Tgid:"),
+        Some(300)
+    );
+    assert_eq!(parse_status_u32("Pid:\t301\n", "Tgid:"), None);
+}
+
+#[test]
+fn any_thread_traced_from_outside_kills_the_member_at_once() {
+    let mut f = Fake::new();
+    f.cgroup = false;
+    f.add(60, 100, 1);
+    f.add(61, 200, 1);
+    // One thread traced by a member, another by a debugger outside the tree.
+    f.tracers.insert(61, vec![60, 7777]);
+    let rep = run(&mut f);
+    assert!(rep.gone());
+    assert!(rep.degraded.contains(&StopDegradation::TracedByOutsider));
+    assert!(!f.calls.contains(&Call::Signal(61, StopSignal::Stop)));
+    assert!(f.pos(&Call::Signal(61, StopSignal::Kill)) < f.pos(&Call::MarkFrozen));
+    // The member tracer is stopped first.
+    assert_eq!(f.stops().first(), Some(&60));
 }
 
 // ── The sequence ────────────────────────────────────────────────────────────
@@ -519,6 +594,48 @@ fn stop_marks_freezes_then_kills_and_always_sweeps() {
     // The executables were captured on the side.
     let exes: Vec<Option<u32>> = rep.members.iter().map(|m| m.exe).collect();
     assert_eq!(exes, [Some(10), Some(11)]);
+}
+
+#[test]
+fn root_and_each_executable_are_captured_before_the_kill() {
+    let mut f = Fake::new();
+    f.capture_delay = Duration::from_millis(1);
+    f.add(10, 1, CG); // the root
+    f.exe_names.insert(10, "/home/u/dl/payload".to_owned());
+    for tgid in 11..=40 {
+        f.add(tgid, u64::from(tgid), CG);
+        f.exe_names.insert(tgid, "/usr/bin/sleep".to_owned());
+    }
+    f.add(41, 99, CG); // the youngest, another executable
+    f.exe_names.insert(41, "/tmp/dropped (deleted)".to_owned());
+    let rep = run(&mut f);
+    assert!(rep.gone());
+    let captured: Vec<u32> = rep
+        .members
+        .iter()
+        .filter(|m| m.exe.is_some())
+        .map(|m| m.member.tgid)
+        .collect();
+    // The root, the oldest member of the shared executable, and the youngest
+    // with its own executable; the duplicates came after the kill and found nothing.
+    assert_eq!(captured, [10, 11, 41]);
+}
+
+#[test]
+fn capture_before_the_kill_is_bounded() {
+    let mut f = Fake::new();
+    f.add(10, 1, CG);
+    f.capture_block = Some((10, Duration::from_secs(2)));
+    let start = Instant::now();
+    let rep = run(&mut f);
+    assert!(rep.gone());
+    let waited = f.kill_real.unwrap().saturating_duration_since(start);
+    assert!(
+        waited >= CAPTURE_BEFORE_KILL,
+        "the kill waited for the capture: {waited:?}"
+    );
+    assert!(waited < Duration::from_secs(1), "but not past its bound: {waited:?}");
+    assert!(rep.members.iter().all(|m| m.exe.is_none()));
 }
 
 #[test]
@@ -593,7 +710,7 @@ fn member_tracer_is_stopped_before_its_older_tracee() {
     f.cgroup = false;
     f.add(40, 100, 1); // the tracee, older
     f.add(41, 900, 1); // its tracer, a younger member
-    f.tracers.insert(40, 41);
+    f.tracers.insert(40, vec![41]);
     let rep = run(&mut f);
     assert!(rep.gone());
     assert_eq!(f.stops().get(..2), Some(&[41, 40][..]), "the tracer first");
@@ -606,7 +723,7 @@ fn member_traced_from_outside_the_tree_is_killed_at_once() {
     f.cgroup = false;
     f.add(50, 100, 1);
     f.add(51, 200, 1);
-    f.tracers.insert(51, 7777); // a debugger outside the tree
+    f.tracers.insert(51, vec![7777]); // a debugger outside the tree
     let rep = run(&mut f);
     assert!(rep.gone());
     assert!(rep.degraded.contains(&StopDegradation::TracedByOutsider));
@@ -849,11 +966,11 @@ impl StopOps for ListOnly<'_> {
     fn liveness(&mut self, m: &TreeMember) -> Liveness {
         self.inner.liveness(m)
     }
-    fn tracer(&mut self, m: &TreeMember) -> Option<u32> {
-        self.inner.tracer(m)
+    fn tracers(&mut self, m: &TreeMember) -> Vec<u32> {
+        self.inner.tracers(m)
     }
     fn capturer(&self) -> FakeCapture {
-        FakeCapture
+        self.inner.capturer()
     }
     fn kernel_refusals(&self) -> KernelRefusals {
         KernelRefusals::Full
@@ -953,6 +1070,9 @@ struct NoCapture;
 
 impl ExeCapture for NoCapture {
     type Exe = ();
+    fn exe_name(&mut self, _m: &TreeMember) -> Option<String> {
+        None
+    }
     fn capture(&mut self, _m: &TreeMember) -> Option<()> {
         None
     }
@@ -1011,8 +1131,8 @@ impl StopOps for PoolFake {
             Liveness::Running
         }
     }
-    fn tracer(&mut self, _m: &TreeMember) -> Option<u32> {
-        None
+    fn tracers(&mut self, _m: &TreeMember) -> Vec<u32> {
+        Vec::new()
     }
     fn capturer(&self) -> NoCapture {
         NoCapture

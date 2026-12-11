@@ -303,6 +303,8 @@ fn open_and_load<'obj>(
     p.stop_mmap_fmod.set_autoload(plan.fmod_on(14));
     p.stop_mprotect_lsm.set_autoload(plan.lsm_on(15));
     p.stop_mprotect_fmod.set_autoload(plan.fmod_on(15));
+    p.stop_ioctl_compat_lsm.set_autoload(plan.lsm_on(16));
+    p.stop_ioctl_compat_fmod.set_autoload(plan.fmod_on(16));
     p.stop_kc11_trace.set_autoload(plan.trace);
 
     open.load().context("load stop programs")
@@ -368,6 +370,10 @@ fn attach_list<'a, 'obj>(
         ("stop_ioctl", pick(13, &p.stop_ioctl_lsm, &p.stop_ioctl_fmod)),
         ("stop_mmap", pick(14, &p.stop_mmap_lsm, &p.stop_mmap_fmod)),
         ("stop_mprotect", pick(15, &p.stop_mprotect_lsm, &p.stop_mprotect_fmod)),
+        (
+            "stop_ioctl_compat",
+            pick(16, &p.stop_ioctl_compat_lsm, &p.stop_ioctl_compat_fmod),
+        ),
     ];
     let mut out: Vec<(&'static str, &'a libbpf_rs::ProgramMut<'obj>, bool)> =
         rows.into_iter().map(|(name, (prog, on))| (name, prog, on)).collect();
@@ -662,6 +668,15 @@ mod tests {
         let p = plan(true, without(&["mmap_file"]));
         assert!(p.lsm_on(0) && !p.fmod_on(0) && !p.lsm_on(14));
         assert!(p.any());
+        // Before Linux 6.8 there is no file_ioctl_compat; file_ioctl covers the 32-bit ioctl.
+        assert_eq!(
+            plan(true, without(&["file_ioctl_compat"])).refusals(),
+            KernelRefusals::Full
+        );
+        assert_eq!(
+            plan(true, without(&["file_ioctl", "file_ioctl_compat"])).refusals(),
+            KernelRefusals::Partial(vec!["file_ioctl", "file_ioctl_compat"])
+        );
     }
 
     #[test]

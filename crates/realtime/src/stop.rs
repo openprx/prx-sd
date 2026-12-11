@@ -38,9 +38,12 @@
 //! Restore, quarantine, the audit record and the notification (steps 4 to 6)
 //! belong to B0-L5, which receives a [`StopReport`] through
 //! [`StopFollowUp`]. The report carries an `O_PATH` descriptor on each
-//! member's executable that could be taken: the capture runs on its own
-//! thread from the moment the tree is frozen, beside the kill, which never
-//! waits for it.
+//! member's executable that could be taken. The capture runs on its own
+//! thread from the moment the tree is frozen: it takes the oldest member
+//! (the root, while it lives) and one member of every other executable
+//! first, and the kill waits for that first pass while the tree is frozen,
+//! at most [`CAPTURE_BEFORE_KILL`]; the other members are captured beside
+//! the kill, which does not wait for them.
 //!
 //! Stops of different trees run concurrently on a small pool
 //! ([`StopConfig::workers`]), so a member that does not die never holds back
@@ -80,6 +83,9 @@ pub const STOP_WORKERS: usize = 4;
 /// How long the report waits, after the sweep, for executable handles the
 /// capture thread is still taking.
 pub const CAPTURE_WAIT: Duration = Duration::from_millis(200);
+/// How long the kill waits, with the tree frozen, for the handles on the
+/// root's executable and on each distinct executable of the tree.
+pub const CAPTURE_BEFORE_KILL: Duration = Duration::from_millis(50);
 
 /// Why a tree is stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,7 +149,7 @@ impl Default for StopConfig {
 /// The hooks of the refusal programs in `bpf/stop.bpf.c`, in program order.
 /// The LSM program of a hook attaches to `bpf_lsm_<hook>`, the `fmod_ret`
 /// program to `security_<hook>`.
-pub const REFUSAL_HOOKS: [&str; 16] = [
+pub const REFUSAL_HOOKS: [&str; 17] = [
     "file_open",
     "file_permission",
     "path_truncate",
@@ -160,12 +166,17 @@ pub const REFUSAL_HOOKS: [&str; 16] = [
     "file_ioctl",
     "mmap_file",
     "file_mprotect",
+    "file_ioctl_compat",
 ];
 
 /// Index of `path_truncate` in [`REFUSAL_HOOKS`].
 const HOOK_PATH_TRUNCATE: usize = 2;
 /// Index of `file_truncate` in [`REFUSAL_HOOKS`].
 const HOOK_FILE_TRUNCATE: usize = 3;
+/// Index of `file_ioctl` in [`REFUSAL_HOOKS`].
+const HOOK_FILE_IOCTL: usize = 13;
+/// Index of `file_ioctl_compat` in [`REFUSAL_HOOKS`].
+const HOOK_FILE_IOCTL_COMPAT: usize = 16;
 
 /// Which refusals of design 3.7 step 1 the kernel makes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -183,9 +194,17 @@ impl KernelRefusals {
     /// amounts to; `None` when nothing could be attached (tier 2, or the
     /// kernel's BTF was unreadable).
     ///
-    /// Every hook is essential except `file_truncate`, which exists from Linux
-    /// 6.2 on: before that `ftruncate(2)` goes through `path_truncate`, so its
-    /// absence is accepted only while `path_truncate` is attached.
+    /// The loader attaches a program to every hook whose kernel function
+    /// exists (and fails when one does not attach), so a hook not attached is
+    /// one the kernel lacks. Every hook is essential, except two that only
+    /// newer kernels have, each essential where it exists:
+    ///
+    /// - `file_truncate` (Linux 6.2): before it, `ftruncate(2)` goes through
+    ///   `path_truncate`, so its absence is accepted only while
+    ///   `path_truncate` is attached;
+    /// - `file_ioctl_compat` (Linux 6.8): before it, the 32-bit `ioctl(2)`
+    ///   goes through `file_ioctl`, so its absence is accepted only while
+    ///   `file_ioctl` is attached.
     pub fn from_attached(attached: Option<&[bool]>) -> Self {
         let Some(at) = attached else {
             return Self::Absent;
@@ -194,11 +213,19 @@ impl KernelRefusals {
         let mut missing: Vec<&'static str> = REFUSAL_HOOKS
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i != HOOK_FILE_TRUNCATE && !has(*i))
+            .filter(|(i, _)| *i != HOOK_FILE_TRUNCATE && *i != HOOK_FILE_IOCTL_COMPAT && !has(*i))
             .map(|(_, h)| *h)
             .collect();
-        if !has(HOOK_FILE_TRUNCATE) && !has(HOOK_PATH_TRUNCATE) {
-            missing.push("file_truncate");
+        for (newer, older) in [
+            (HOOK_FILE_TRUNCATE, HOOK_PATH_TRUNCATE),
+            (HOOK_FILE_IOCTL_COMPAT, HOOK_FILE_IOCTL),
+        ] {
+            if !has(newer)
+                && !has(older)
+                && let Some(h) = REFUSAL_HOOKS.get(newer)
+            {
+                missing.push(h);
+            }
         }
         if missing.is_empty() {
             Self::Full
@@ -395,8 +422,54 @@ pub enum Liveness {
 pub trait ExeCapture: Send + 'static {
     /// The handle (an `O_PATH` descriptor on Linux).
     type Exe: Send + 'static;
+    /// A cheap name of the executable `m` runs, telling executables apart
+    /// before any handle is taken (on Linux the link text of
+    /// `/proc/<pid>/exe`: the kernel's path of the file, marked deleted when
+    /// the file at that path was replaced, so two names are two files).
+    fn exe_name(&mut self, m: &TreeMember) -> Option<String>;
     /// A handle on the executable of the process `m` names, if it still runs.
     fn capture(&mut self, m: &TreeMember) -> Option<Self::Exe>;
+}
+
+/// What the capture thread sends.
+enum CaptureMsg<E> {
+    /// A handle on a member's executable.
+    Exe((u32, u64), E),
+    /// The root and one member of each executable are done.
+    FirstPassDone,
+}
+
+/// The capture thread's order: oldest first, so the root comes first while
+/// it lives; one member per executable name in a first pass, the rest after.
+fn capture_all<C: ExeCapture>(cap: &mut C, mut list: Vec<TreeMember>, tx: &mpsc::Sender<CaptureMsg<C::Exe>>) {
+    sigstop_order(&mut list);
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut later = Vec::new();
+    for m in list {
+        let name = cap.exe_name(&m).filter(|n| !taken.contains(n));
+        let Some(name) = name else {
+            later.push(m);
+            continue;
+        };
+        let Some(e) = cap.capture(&m) else {
+            later.push(m);
+            continue;
+        };
+        taken.insert(name);
+        if tx.send(CaptureMsg::Exe(m.key(), e)).is_err() {
+            return;
+        }
+    }
+    if tx.send(CaptureMsg::FirstPassDone).is_err() {
+        return;
+    }
+    for m in later {
+        if let Some(e) = cap.capture(&m)
+            && tx.send(CaptureMsg::Exe(m.key(), e)).is_err()
+        {
+            return;
+        }
+    }
 }
 
 /// The kernel, cgroupfs and process operations of the stop.
@@ -441,8 +514,9 @@ pub trait StopOps {
     fn signal(&mut self, m: &TreeMember, sig: StopSignal) -> Delivery;
     /// Whether the process `m` names still runs.
     fn liveness(&mut self, m: &TreeMember) -> Liveness;
-    /// The tracer of the process `m` names (`TracerPid` of its leader), if any.
-    fn tracer(&mut self, m: &TreeMember) -> Option<u32>;
+    /// The processes (thread-group ids) tracing any thread of the process `m`
+    /// names; empty when none is traced.
+    fn tracers(&mut self, m: &TreeMember) -> Vec<u32>;
     /// A capture of executables, to run on its own thread.
     fn capturer(&self) -> Self::Capture;
     /// Which tier 1 stop refusals of step 1 are attached.
@@ -628,7 +702,7 @@ pub struct StopRequest {
     pub t0: Instant,
 }
 
-type Captured<E> = mpsc::Receiver<((u32, u64), E)>;
+type Captured<E> = mpsc::Receiver<CaptureMsg<E>>;
 
 struct Run<'a, O: StopOps> {
     ops: &'a mut O,
@@ -808,11 +882,17 @@ impl<O: StopOps> Run<'_, O> {
             .filter(|m| frozen_id != Some(m.cgroup_id))
             .copied()
             .collect();
-        let tracer_of: HashMap<u32, u32> = targets
+        let tracer_of: HashMap<u32, Vec<u32>> = targets
             .iter()
-            .filter_map(|m| Some((m.tgid, self.ops.tracer(m)?)))
+            .map(|m| (m.tgid, self.ops.tracers(m)))
+            .filter(|(_, t)| !t.is_empty())
             .collect();
-        let tracers: HashSet<u32> = tracer_of.values().filter(|t| all.contains(t)).copied().collect();
+        let tracers: HashSet<u32> = tracer_of
+            .values()
+            .flatten()
+            .filter(|t| all.contains(t))
+            .copied()
+            .collect();
         sigstop_order(&mut targets);
         targets.sort_by_key(|m| !tracers.contains(&m.tgid));
         let mut new = 0usize;
@@ -824,7 +904,10 @@ impl<O: StopOps> Run<'_, O> {
             if first_time {
                 new = new.saturating_add(1);
             }
-            if tracer_of.get(&m.tgid).is_some_and(|t| !all.contains(t)) {
+            if tracer_of
+                .get(&m.tgid)
+                .is_some_and(|ts| ts.iter().any(|t| !all.contains(t)))
+            {
                 self.report.degrade(StopDegradation::TracedByOutsider);
                 self.kill_once(m);
                 continue;
@@ -845,15 +928,7 @@ impl<O: StopOps> Run<'_, O> {
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("b0-stop-exe".to_owned())
-            .spawn(move || {
-                for m in &list {
-                    if let Some(e) = cap.capture(m)
-                        && tx.send((m.key(), e)).is_err()
-                    {
-                        break;
-                    }
-                }
-            });
+            .spawn(move || capture_all(&mut cap, list, &tx));
         match spawned {
             Ok(_) => Some(rx),
             Err(e) => {
@@ -863,23 +938,38 @@ impl<O: StopOps> Run<'_, O> {
         }
     }
 
-    /// Collects what the capture took, waiting at most [`CAPTURE_WAIT`].
-    fn finish_capture(&mut self, rx: &Captured<O::Exe>) {
-        let until = Instant::now().checked_add(CAPTURE_WAIT);
+    /// Whether the members are held still (frozen by the cgroup, or stopped
+    /// with `SIGSTOP`), so waiting for the capture gives them no time to act.
+    const fn held_still(&self) -> bool {
+        matches!(
+            self.report.freeze,
+            FreezeOutcome::Cgroup { confirmed: true }
+                | FreezeOutcome::NoCgroup
+                | FreezeOutcome::NoFreezer
+                | FreezeOutcome::CgroupFailed
+        )
+    }
+
+    /// Collects what the capture took for at most `wait` (real time), until
+    /// its first pass is done when `first_pass` is set, else until it ends.
+    fn collect_capture(&mut self, rx: &Captured<O::Exe>, wait: Duration, first_pass: bool) {
+        let until = Instant::now().checked_add(wait);
         loop {
             let left = until.map_or(Duration::ZERO, |u| u.saturating_duration_since(Instant::now()));
             match rx.recv_timeout(left) {
-                Ok((key, exe)) => {
+                Ok(CaptureMsg::Exe(key, exe)) => {
                     if let Some(slot) = self.report.members.iter_mut().find(|s| s.member.key() == key) {
                         slot.exe = Some(exe);
                     }
                 }
+                Ok(CaptureMsg::FirstPassDone) => {
+                    if first_pass {
+                        return;
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    tracing::debug!(
-                        tree_id = self.tree,
-                        "executable capture still running; report sent without the rest"
-                    );
+                    tracing::debug!(tree_id = self.tree, first_pass, "executable capture still running");
                     return;
                 }
             }
@@ -1002,8 +1092,15 @@ impl<O: StopOps> Run<'_, O> {
         self.enter(StopPhase::Frozen);
         self.report.timings.frozen_after = Some(self.elapsed());
 
-        // The executables, beside the kill, which never waits for them (quarantine, step 5).
+        // The executables (quarantine, step 5): the root and one member of
+        // each executable while the tree is held still, bounded; the rest
+        // beside the kill.
         let capture = self.start_capture();
+        if let Some(rx) = capture.as_ref()
+            && self.held_still()
+        {
+            self.collect_capture(rx, CAPTURE_BEFORE_KILL, true);
+        }
 
         // Step 3. A SIGSTOP freeze is renewed once more just before the kill.
         self.enter(StopPhase::Killing);
@@ -1027,7 +1124,7 @@ impl<O: StopOps> Run<'_, O> {
             tracing::warn!(tree_id = self.tree, error = %e, "tree cgroup left frozen");
         }
         if let Some(rx) = capture {
-            self.finish_capture(&rx);
+            self.collect_capture(&rx, CAPTURE_WAIT, false);
         }
         if gone {
             self.report.timings.gone_after = Some(self.elapsed());
@@ -1356,13 +1453,31 @@ fn is_tree_dir(dir: &std::path::Path, tree_id: u64) -> bool {
         .is_some_and(|n| n == format!("t{tree_id:016x}") || n == format!("sd-tree-{tree_id:016x}"))
 }
 
-/// `TracerPid` of a `/proc/<pid>/status` text; `None` when not traced.
-pub fn parse_tracer_pid(status: &str) -> Option<u32> {
+/// A numeric field (`"Tgid:"`, `"TracerPid:"`) of a `/proc/<id>/status` text.
+pub fn parse_status_u32(status: &str, field: &str) -> Option<u32> {
     status
         .lines()
-        .find_map(|l| l.strip_prefix("TracerPid:"))
+        .find_map(|l| l.strip_prefix(field))
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|p| *p != 0)
+}
+
+/// `TracerPid` of a `/proc/<id>/status` text (a thread id); `None` when not traced.
+pub fn parse_tracer_pid(status: &str) -> Option<u32> {
+    parse_status_u32(status, "TracerPid:").filter(|p| *p != 0)
+}
+
+/// The tracer of thread `thread` of process `tgid`, as the tracer's thread-group id.
+#[cfg(target_os = "linux")]
+fn thread_tracer(tgid: u32, thread: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{tgid}/task/{thread}/status")).ok()?;
+    let tracer = parse_tracer_pid(&status)?;
+    // `TracerPid` names the tracing thread; its process is what the tree is checked against.
+    let tracer_status = std::fs::read_to_string(format!("/proc/{tracer}/status")).ok();
+    Some(
+        tracer_status
+            .and_then(|s| parse_status_u32(&s, "Tgid:"))
+            .unwrap_or(tracer),
+    )
 }
 
 /// The Linux [`ExeCapture`]: an `O_PATH` descriptor on `/proc/<pid>/exe`,
@@ -1375,6 +1490,13 @@ pub struct ProcExeCapture;
 #[cfg(target_os = "linux")]
 impl ExeCapture for ProcExeCapture {
     type Exe = std::os::fd::OwnedFd;
+
+    fn exe_name(&mut self, m: &TreeMember) -> Option<String> {
+        // readlink of the magic link: the kernel's path of the file, no file system call.
+        std::fs::read_link(format!("/proc/{}/exe", m.tgid))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
 
     fn capture(&mut self, m: &TreeMember) -> Option<Self::Exe> {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -1500,8 +1622,19 @@ impl<S: TreeSource> StopOps for ProcStopOps<S> {
         }
     }
 
-    fn tracer(&mut self, m: &TreeMember) -> Option<u32> {
-        parse_tracer_pid(&std::fs::read_to_string(format!("/proc/{}/status", m.tgid)).ok()?)
+    fn tracers(&mut self, m: &TreeMember) -> Vec<u32> {
+        // Every thread: ptrace attaches to one thread, not to the process.
+        let Ok(dir) = std::fs::read_dir(format!("/proc/{}/task", m.tgid)) else {
+            return Vec::new();
+        };
+        let mut out: Vec<u32> = dir
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|tid| thread_tracer(m.tgid, tid))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     fn capturer(&self) -> ProcExeCapture {
