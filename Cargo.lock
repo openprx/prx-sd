@@ -4965,6 +4965,7 @@ dependencies = [
  "notify",
  "parking_lot",
  "prx-sd-realtime",
+ "prx-sd-trust",
  "regex",
  "reqwest",
  "serde",

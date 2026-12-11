@@ -366,6 +366,8 @@ pub struct TaintOptions {
     /// Tests only: start as if `generic_shutdown_super` could not be traced.
     #[cfg(feature = "test-hooks")]
     pub hide_sb_shutdown: bool,
+    /// Who clears absent mode after the start (B0-L2S, design 1.11).
+    pub arm: super::pin::ArmAt,
 }
 
 impl TaintOptions {
@@ -388,6 +390,7 @@ impl TaintOptions {
             wgen_capacity: None,
             #[cfg(feature = "test-hooks")]
             hide_sb_shutdown: false,
+            arm: super::pin::ArmAt::Start,
         }
     }
 }
@@ -643,7 +646,7 @@ impl FsTable {
 
 /// Runs an iterator program to completion and returns its output; `tid`
 /// limits a task iterator to one thread (Linux 6.1).
-fn run_iter(prog: BorrowedFd<'_>, tid: Option<u32>) -> Result<Vec<u8>> {
+pub(super) fn run_iter(prog: BorrowedFd<'_>, tid: Option<u32>) -> Result<Vec<u8>> {
     use libbpf_rs::libbpf_sys as sys;
     let mut info = sys::bpf_iter_link_info::default();
     let mut opts = sys::bpf_link_create_opts {
@@ -1854,6 +1857,52 @@ fn load_taint(plan: &LoadPlan, with_syscall: bool) -> Result<TaintSkel<'static>>
     open.load().context("load taint programs")
 }
 
+/// The self-protection load that goes with a taint load (B0-L2S).
+fn sp_plan(plan: &LoadPlan) -> super::pin::SpPlan {
+    super::pin::SpPlan {
+        maps_dir: plan.maps_dir.clone(),
+        task_storage: plan.task_storage,
+        fb_cap: plan.fb_cap,
+        btrfs_key: plan.btrfs_key,
+        my_gen: plan.my_gen,
+        lsm: plan.lsm,
+        fmod: plan.fmod,
+    }
+}
+
+/// Loads both objects per `probe` (whose maps directory is a scratch
+/// directory) and reads back the definition of every map they pin.
+fn probe_specs(probe: &LoadPlan) -> Result<HashMap<String, crate::selfprot::MapSpec>> {
+    let taint = load_taint(probe, false)?;
+    let sp = match super::pin::load_selfprot(&sp_plan(probe)) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!("self-protection object not probed: {e:#}");
+            None
+        }
+    };
+    let specs = super::pin::pinned_specs(&probe.maps_dir);
+    drop(sp);
+    drop(taint);
+    specs
+}
+
+/// The map definitions of this build's layout (design 1.11, upgrade with a
+/// new map layout): both objects loaded into a scratch directory next to
+/// `pin_dir`, read back, and unpinned. Nothing is attached.
+fn probe_layout(plan: &LoadPlan, pin_dir: &Path) -> Result<HashMap<String, crate::selfprot::MapSpec>> {
+    let scratch = super::pin::probe_dir(pin_dir);
+    super::pin::clear_dir(&scratch);
+    let maps_dir = scratch.join("maps");
+    super::pin::make_dir(&maps_dir)?;
+    let specs = probe_specs(&LoadPlan {
+        maps_dir,
+        ..plan.clone()
+    });
+    super::pin::clear_dir(&scratch);
+    specs
+}
+
 /// The programs to attach, by link name: `(name, program, enabled)`.
 fn attach_list<'a, 'obj>(
     skel: &'a TaintSkel<'obj>,
@@ -1958,6 +2007,9 @@ pub struct TaintRuntime {
     maps: TaintMaps,
     pin_dir: PathBuf,
     generation: u32,
+    /// The self-protection object (B0-L2S); `None` when it did not load.
+    selfprot: Option<super::pin::SelfProtection>,
+    start_kind: crate::selfprot::StartKind,
 }
 
 impl TaintRuntime {
@@ -2024,6 +2076,15 @@ impl TaintRuntime {
         } else {
             None
         };
+        // Design 1.11, upgrade with a new map layout: no state of this layout,
+        // but an older layout next to it.
+        let from_pins = prev.is_some();
+        let old_layout = if from_pins {
+            None
+        } else {
+            super::pin::find_old_layout(&opts.pin_dir)?
+        };
+        let prev = prev.or_else(|| old_layout.as_ref().and_then(|o| o.cfg));
         let prev_gen = prev.map_or(0, |c| c.generation);
         let task_storage = match prev.map(|c| c.storage_mode) {
             Some(taint::STORAGE_TASK) => true,
@@ -2057,6 +2118,30 @@ impl TaintRuntime {
             fmod: tier1 && opts.refusal == Some(Refusal::FmodRet),
             funcs,
         };
+        // A migration keeps the capacities of the old layout and plans every
+        // map from the definitions a probe load reports; any error leaves the
+        // old layout in force.
+        let plan = match &old_layout {
+            Some(o) => {
+                let old_maps = o.dir.join("maps");
+                LoadPlan {
+                    fb_cap: pinned_capacity(&old_maps.join("proc_trust_fb")).unwrap_or(plan.fb_cap),
+                    wgen_cap: pinned_capacity(&old_maps.join("wgen")).unwrap_or(plan.wgen_cap),
+                    ..plan
+                }
+            }
+            None => plan,
+        };
+        let migration = match old_layout {
+            Some(o) => {
+                let specs = probe_layout(&plan, &opts.pin_dir)?;
+                let m = super::pin::Migration::plan(o, &specs, &plan.maps_dir)?;
+                m.pin_reused()?;
+                Some(m)
+            }
+            None => None,
+        };
+        let migrated_from = migration.as_ref().map(super::pin::Migration::version);
 
         // 2. Load; without the kfunc control program where the kernel refuses it.
         let (skel, with_syscall) = match load_taint(&plan, true) {
@@ -2066,6 +2151,17 @@ impl TaintRuntime {
                 (load_taint(&plan, false)?, false)
             }
         };
+        let sp_plan = sp_plan(&plan);
+        let sp_skel = match super::pin::load_selfprot(&sp_plan) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!("B0 self-protection not loaded (degraded: D-SVC, D-ROOT): {e:#}");
+                None
+            }
+        };
+        if let Some(m) = &migration {
+            m.copy(super::pin::Pass::First)?;
+        }
 
         let maps = TaintMaps {
             inner: Arc::new(MapsInner {
@@ -2128,6 +2224,17 @@ impl TaintRuntime {
             };
         })?;
         maps.refresh_fs_table()?;
+        // Self-protection configuration and sets; absent mode until armed.
+        let mut selfprot = match sp_skel {
+            Some(s) => match super::pin::SelfProtection::new(s, maps.clone(), &plan.maps_dir, opts.tier) {
+                Ok(sp) => Some(sp),
+                Err(e) => {
+                    tracing::error!("B0 self-protection not configured (degraded: D-SVC, D-ROOT): {e:#}");
+                    None
+                }
+            },
+            None => None,
+        };
 
         // 4. Attach the new generation.
         let gen_dir = links_dir.join(format!("g{}", plan.my_gen));
@@ -2147,9 +2254,17 @@ impl TaintRuntime {
             let mut link = prog.attach().with_context(|| format!("attach {name}"))?;
             link.pin(&path).with_context(|| format!("pin link {name}"))?;
         }
+        if let Some(sp) = &selfprot {
+            super::pin::attach_selfprot(sp.skel(), &sp_plan, &gen_dir)?;
+        }
 
         // 5. Flip.
         maps.update_cfg(|c| c.generation = plan.my_gen)?;
+        if let Some(m) = migration
+            && let Err(e) = m.finish()
+        {
+            tracing::warn!("old layout not fully retired: {e:#}");
+        }
 
         // 6. Detach the old generation.
         for old in stale_link_paths(&links_dir, &gen_dir) {
@@ -2167,12 +2282,43 @@ impl TaintRuntime {
             "B0 taint programs attached"
         );
 
+        let start_kind = match (from_pins, migrated_from) {
+            (true, _) => crate::selfprot::StartKind::Restarted,
+            (false, Some(from)) => crate::selfprot::StartKind::Migrated { from },
+            (false, None) => crate::selfprot::StartKind::Fresh,
+        };
+        if opts.arm == super::pin::ArmAt::Start
+            && let Some(sp) = selfprot.as_mut()
+            && let Err(e) = sp.arm(&mut |_| {})
+        {
+            tracing::error!("B0 self-protection not armed: {e:#}");
+        }
+
         Ok(Self {
             _skel: skel,
             maps,
             pin_dir: opts.pin_dir.clone(),
             generation: plan.my_gen,
+            selfprot,
+            start_kind,
         })
+    }
+
+    /// How the start found its pinned state: a `Fresh` start is followed by
+    /// [`super::pin::SelfProtection::reconstruct`] once the trust data is
+    /// loaded (design 1.11).
+    pub const fn start_kind(&self) -> crate::selfprot::StartKind {
+        self.start_kind
+    }
+
+    /// The self-protection object, when it loaded.
+    pub const fn selfprot(&self) -> Option<&super::pin::SelfProtection> {
+        self.selfprot.as_ref()
+    }
+
+    /// The self-protection object, to arm or stop it.
+    pub const fn selfprot_mut(&mut self) -> Option<&mut super::pin::SelfProtection> {
+        self.selfprot.as_mut()
     }
 
     /// The shared map handles.
