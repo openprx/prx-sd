@@ -391,8 +391,10 @@ const FILE_BASE: FileOp = FileOp {
     into: false,
 };
 
-/// The set refusal for a file-level access, by precedence.
-const fn set_refusal(object: &ObjectView, op: FileOp) -> Option<RefuseRule> {
+/// The set refusal for a file-level access, by precedence. `pkgfile` is
+/// `PT_PKGFILE` on the subject: the X-12 exception for the manager's own
+/// database files.
+const fn set_refusal(object: &ObjectView, op: FileOp, pkgfile: bool) -> Option<RefuseRule> {
     let s = object.sets;
     let mut out = None;
     // A1: any access to a member; rename, link or unlink of a member;
@@ -406,9 +408,16 @@ const fn set_refusal(object: &ObjectView, op: FileOp) -> Option<RefuseRule> {
     }
     // A6: security tools and trust anchors; the system manager's control
     // FIFO is handled with the root rows in `decide`.
-    if (s.has(SetMask::SECURITY_TOOLS) || s.has(SetMask::TRUST_ANCHORS))
-        && (op.write || op.create || op.unlink || op.rename || op.link || op.rmdir)
-    {
+    let modifies = op.write || op.create || op.unlink || op.rename || op.link || op.rmdir;
+    // X-12: a manager that opened an untrusted package file (`PT_PKGFILE`)
+    // may write its own database, and nothing else of `trust-anchors`
+    // (repository metadata stays refused, revision 6.1).
+    let own_db = pkgfile && s.has(SetMask::PKGDB) && !s.has(SetMask::REPOSITORY_METADATA);
+    if (s.has(SetMask::SECURITY_TOOLS) || (s.has(SetMask::TRUST_ANCHORS) && !own_db)) && modifies {
+        out = Some(stronger(out, RefuseRule::A6));
+    }
+    // F-B0L3-2: any directory above a trust anchor keeps its name.
+    if s.has(SetMask::ANCHOR_ANCESTOR) && (op.rename || op.rmdir) {
         out = Some(stronger(out, RefuseRule::A6));
     }
     // A5: kernel code and control.
@@ -417,11 +426,11 @@ const fn set_refusal(object: &ObjectView, op: FileOp) -> Option<RefuseRule> {
     {
         out = Some(stronger(out, RefuseRule::A5));
     }
-    // A2: backups.
-    if s.has(SetMask::BACKUPS) && (op.write || op.unlink || op.rename || op.rmdir) {
+    // A2: backups; a link is a second name the store's owner cannot see (3.3).
+    if s.has(SetMask::BACKUPS) && (op.write || op.unlink || op.rename || op.rmdir || op.link) {
         out = Some(stronger(out, RefuseRule::A2));
     }
-    if object.block_dev && op.write {
+    if (object.block_dev || s.has(SetMask::RAW_DEVICE)) && op.write {
         out = Some(stronger(out, RefuseRule::A2));
     }
     // A3: persistence: write-open, create, mkdir, symlink, link into,
@@ -536,7 +545,7 @@ pub fn decide(tree: &TreeView, object: &ObjectView, access: Access) -> Decision 
 }
 
 fn decide_file(tree: &TreeView, root: bool, object: &ObjectView, access: Access, op: FileOp) -> Decision {
-    if let Some(rule) = set_refusal(object, op) {
+    if let Some(rule) = set_refusal(object, op, tree.flags.has(ProcFlags::PKGFILE)) {
         return Decision::Refuse(rule);
     }
     // Governed root may not write the system manager's control FIFO

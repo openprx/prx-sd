@@ -140,6 +140,15 @@ impl SetMask {
     pub const INITCTL: u32 = 1 << 12;
     /// Repository metadata, part of `trust-anchors` (revision 6.1, 1.6).
     pub const REPOSITORY_METADATA: u32 = 1 << 13;
+    /// A directory above a `trust-anchors` member (any level below `/`):
+    /// a governed rename or rmdir is refused (F-B0L3-2).
+    pub const ANCHOR_ANCESTOR: u32 = 1 << 14;
+    /// A package manager's own database file, part of `trust-anchors`: the
+    /// only anchor a `PT_PKGFILE` manager may write (X-12, 3.5).
+    pub const PKGDB: u32 = 1 << 15;
+    /// A raw-device node: block devices and SCSI or NVMe passthrough
+    /// character devices (A2, 3.3 M13; B0-L2S audit cross-lane item).
+    pub const RAW_DEVICE: u32 = 1 << 16;
 
     pub const EMPTY: Self = Self(0);
 
@@ -170,6 +179,15 @@ impl SetMask {
         }
         if self.has(Self::REPOSITORY_METADATA) {
             out.push("trust-anchors (repository metadata)");
+        }
+        if self.has(Self::ANCHOR_ANCESTOR) {
+            out.push("trust-anchors (holding directory)");
+        }
+        if self.has(Self::PKGDB) {
+            out.push("trust-anchors (package database)");
+        }
+        if self.has(Self::RAW_DEVICE) {
+            out.push("backups (raw device)");
         }
         out
     }
@@ -474,6 +492,17 @@ pub const PACKAGE_HELPERS: [&str; 6] = [
     "packagekit-direct",
 ];
 
+/// The package managers' own database files (X-12, 3.5): the only
+/// `trust-anchors` a manager carrying `PT_PKGFILE` may write. Repository
+/// sources, keyrings, metadata and the bootloader stay refused.
+pub const PACKAGE_DATABASES: [&str; 5] = [
+    "/var/lib/dpkg/**",
+    "/var/lib/rpm/**",
+    "/usr/lib/sysimage/rpm/**",
+    "/var/lib/pacman/local/**",
+    "/lib/apk/db/**",
+];
+
 /// Shared libraries whose linkage makes a binary an interpreter (1.1, M2).
 pub const INTERPRETER_RUNTIMES: [&str; 7] = [
     "libpython",
@@ -484,6 +513,22 @@ pub const INTERPRETER_RUNTIMES: [&str; 7] = [
     "liblua",
     "libtcl",
 ];
+
+/// `/run/user/*/rest` back to `$XDG_RUNTIME_DIR/rest`; other text unchanged.
+pub fn runtime_source(source: &str) -> String {
+    source
+        .strip_prefix("/run/user/*/")
+        .map_or_else(|| source.to_owned(), |rest| format!("$XDG_RUNTIME_DIR/{rest}"))
+}
+
+/// Whether `path` is one of a package manager's own database files (X-12).
+pub fn is_package_database(path: &Path) -> bool {
+    let probe = Homes { homes: Vec::new() };
+    PACKAGE_DATABASES
+        .iter()
+        .flat_map(|p| pattern::compile(p, &probe).unwrap_or_default())
+        .any(|p| p.matches(path))
+}
 
 /// One tier of a set: includes, and exclusions that apply only to this
 /// tier's includes (so a shipped `!` never removes a compiled entry).
@@ -611,7 +656,52 @@ impl ObjectSets {
         if self.is_repository_metadata(path) {
             mask = mask.with(SetMask::REPOSITORY_METADATA);
         }
+        if mask.has(SetMask::TRUST_ANCHORS) && is_package_database(path) {
+            mask = mask.with(SetMask::PKGDB);
+        }
+        if self.anchor_ancestor(path) {
+            mask = mask.with(SetMask::ANCHOR_ANCESTOR);
+        }
         mask
+    }
+
+    /// Whether `path` is a directory above a `trust-anchors` member, at any
+    /// level below `/` (F-B0L3-2): a pattern of the set can match something
+    /// strictly below it. `/` itself is never one (it cannot be renamed).
+    pub fn anchor_ancestor(&self, path: &Path) -> bool {
+        if path.parent().is_none() {
+            return false;
+        }
+        self.paths
+            .get(&SetId::TrustAnchors)
+            .into_iter()
+            .flatten()
+            .flat_map(|t| &t.includes)
+            .any(|p| p.matches_strictly_below(path))
+    }
+
+    /// The compiled include and exclude patterns of a path set, one pair per
+    /// tier (the kernel compiler, B0-L3 `setmap`).
+    pub fn tiers(&self, id: SetId) -> impl Iterator<Item = (&[Pattern], &[Pattern])> {
+        let tiers: &[Tier] = self.paths.get(&id).map_or(&[], Vec::as_slice);
+        tiers.iter().map(|t| (t.includes.as_slice(), t.excludes.as_slice()))
+    }
+
+    /// Socket directories of command servers (`command-servers` paths, 1.12
+    /// F-6), as source text with `$XDG_RUNTIME_DIR/` restored.
+    pub fn command_server_dirs(&self) -> Vec<String> {
+        self.paths
+            .get(&SetId::CommandServers)
+            .into_iter()
+            .flatten()
+            .flat_map(|t| &t.includes)
+            .map(|p| runtime_source(&p.to_source()))
+            .collect()
+    }
+
+    /// The holding-directory patterns of `credential-stores`.
+    pub fn holding_tiers(&self) -> impl Iterator<Item = (&[Pattern], &[Pattern])> {
+        self.holding.iter().map(|t| (t.includes.as_slice(), t.excludes.as_slice()))
     }
 
     /// Whether `path` is repository metadata (revision 6.1, 1.6 and 3.5): a

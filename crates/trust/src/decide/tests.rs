@@ -247,6 +247,43 @@ fn rows() -> Vec<Row> {
         row("a2_backup_unlink", Governed, BACKUP, Access::Unlink, refuse(A2)),
         row("a2_backup_rename", Governed, BACKUP, RENAME_SRC, refuse(A2)),
         row("a2_backup_truncate", Governed, BACKUP, Access::Truncate, refuse(A2)),
+        row("a2_backup_link", Governed, BACKUP, Access::Link, refuse(A2)),
+        row(
+            "a2_raw_device_write_open",
+            GovernedRoot,
+            obj(SetMask::RAW_DEVICE),
+            W,
+            refuse(A2),
+        ),
+        row("a2_raw_device_read_open", GovernedRoot, obj(SetMask::RAW_DEVICE), R, ALLOW),
+        row(
+            "a6_anchor_ancestor_rename",
+            GovernedRoot,
+            obj(SetMask::ANCHOR_ANCESTOR),
+            RENAME_SRC,
+            refuse(A6),
+        ),
+        row(
+            "a6_anchor_ancestor_rmdir",
+            GovernedRoot,
+            obj(SetMask::ANCHOR_ANCESTOR),
+            Access::Rmdir,
+            refuse(A6),
+        ),
+        row(
+            "a6_anchor_ancestor_create_inside",
+            GovernedRoot,
+            obj(SetMask::ANCHOR_ANCESTOR),
+            Access::Create,
+            ALLOW,
+        ),
+        row(
+            "a6_pkgdb_write_without_pkgfile",
+            GovernedRoot,
+            obj(SetMask::TRUST_ANCHORS | SetMask::PKGDB),
+            W,
+            refuse(A6),
+        ),
         row(
             "a2_snapshot_ioctl",
             Governed,
@@ -783,5 +820,99 @@ fn raw_socket_flags_are_masked() {
             }
         ),
         ALLOW
+    );
+}
+
+/// Every set object of the compiled floor, for the path-level tests below.
+fn floor() -> ObjectSets {
+    ObjectSets::compiled(&Homes {
+        homes: vec!["/root".to_owned(), "/home/alice".to_owned()],
+    })
+}
+
+fn governed_root() -> TreeView {
+    TreeView::from_flags(
+        ProcFlags(ProcFlags::UNTRUSTED | ProcFlags::ROOTCRED),
+        Some(TreeFlags(0)),
+    )
+}
+
+fn at(sets: &ObjectSets, path: &str) -> ObjectView {
+    ObjectView {
+        sets: sets.sets_of(Path::new(path)),
+        ..NONE
+    }
+}
+
+/// F-B0L3-2: a governed rename or rmdir of any directory that holds a
+/// `trust-anchors` member, at any level below `/`, is refused; other
+/// directories keep the ordinary rules.
+#[test]
+fn trust_anchor_parent_rename_refused() {
+    let sets = floor();
+    let t = governed_root();
+    for dir in [
+        "/var/lib/dpkg",
+        "/var/lib/dpkg/info",
+        "/var/lib",
+        "/var",
+        "/etc/apt",
+        "/etc/apt/sources.list.d",
+        "/etc",
+        "/usr/share/keyrings",
+        "/var/cache/dnf",
+        "/var/lib/apt/lists",
+        "/boot",
+        "/boot/grub",
+    ] {
+        let o = at(&sets, dir);
+        assert_eq!(
+            decide(&t, &o, RENAME_SRC),
+            Decision::Refuse(RefuseRule::A6),
+            "rename of {dir}"
+        );
+        assert_eq!(
+            decide(&t, &o, Access::Rmdir),
+            Decision::Refuse(RefuseRule::A6),
+            "rmdir of {dir}"
+        );
+    }
+    assert!(!sets.sets_of(Path::new("/")).has(SetMask::ANCHOR_ANCESTOR));
+    for dir in ["/home/alice/projects", "/srv/data", "/opt/tool"] {
+        let o = at(&sets, dir);
+        assert_eq!(decide(&t, &o, RENAME_SRC), Decision::Allow, "rename of {dir}");
+    }
+}
+
+/// X-12: only the manager that opened an untrusted package file writes its
+/// own database; repository metadata, sources and keyrings stay refused, and
+/// governed root without `PT_PKGFILE` is refused the database too
+/// (`package_db_rewrite_by_governed_root_refused`).
+#[test]
+fn pkgfile_manager_writes_only_its_database() {
+    let sets = floor();
+    let pkgmgr = TreeView::from_flags(
+        ProcFlags(ProcFlags::INTERP | ProcFlags::PKGFILE | ProcFlags::ROOTCRED),
+        Some(TreeFlags(0)),
+    );
+    let status = at(&sets, "/var/lib/dpkg/status");
+    assert!(status.sets.has(SetMask::PKGDB));
+    assert_eq!(decide(&pkgmgr, &status, W), Decision::Allow);
+    for refused in [
+        "/var/lib/apt/lists/deb.debian.org_dists_stable_InRelease",
+        "/etc/apt/sources.list",
+        "/usr/share/keyrings/debian-archive-keyring.gpg",
+        "/boot/vmlinuz",
+    ] {
+        assert_eq!(
+            decide(&pkgmgr, &at(&sets, refused), W),
+            Decision::Refuse(RefuseRule::A6),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        decide(&governed_root(), &status, W),
+        Decision::Refuse(RefuseRule::A6),
+        "package_db_rewrite_by_governed_root_refused"
     );
 }

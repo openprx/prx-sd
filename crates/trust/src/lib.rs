@@ -29,6 +29,7 @@ pub mod pkgdb;
 pub mod provenance;
 pub mod records;
 pub mod rpm;
+pub mod setmap;
 pub mod store;
 mod sys;
 #[cfg(all(test, unix))]
