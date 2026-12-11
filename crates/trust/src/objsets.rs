@@ -195,6 +195,15 @@ pub struct InterpreterEntry {
     pub inline_program: bool,
     #[serde(default)]
     pub applet: bool,
+    /// What the first non-option argument is (TR-4): `operand` (the
+    /// default), `inline` (program text, as for awk; the default when
+    /// `inline_program` is set), `skip` (make targets) or `stop` (a class
+    /// name or a command, no operand).
+    #[serde(default)]
+    pub nonopt: Option<String>,
+    /// Non-option words skipped before the operand (`deno run x.ts`).
+    #[serde(default)]
+    pub skip: Vec<String>,
 }
 
 /// One `[[implicit]]` entry (R2-6).
@@ -280,6 +289,8 @@ pub enum SetFileError {
         pattern: String,
         error: PatternError,
     },
+    #[error("{file}: unknown non-option kind `{kind}` (operand, inline, skip or stop)")]
+    NonOpt { file: String, kind: String },
     #[error("{file}: unknown interpreter class `{class}`")]
     Class { file: String, class: String },
     /// A socket class outside [`SOCKET_CLASSES`] (audit S6).
@@ -358,6 +369,14 @@ impl SetFile {
             })?;
         }
         for entry in &parsed.interpreter {
+            if let Some(kind) = &entry.nonopt
+                && !crate::interp::NONOPT_KINDS.contains(&kind.as_str())
+            {
+                return Err(SetFileError::NonOpt {
+                    file: file.to_owned(),
+                    kind: kind.clone(),
+                });
+            }
             for class in &entry.class {
                 if class != "INTERP" && class != "SHELL" {
                     return Err(SetFileError::Class {

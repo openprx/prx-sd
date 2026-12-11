@@ -1,10 +1,14 @@
 # Compiled floor of the interpreters set (B0 design 1.1, 1.6, TR-4; identity bits INTERP and SHELL).
+# Per entry: `inline` options end with inline code, `stdin` options with code on standard input,
+# `takes_value` options consume the next argument, `module` options name a module (H-6),
+# `operand` options name the code file; `nonopt` says what the first non-option argument is
+# (operand by default, inline with `inline_program`), `skip` lists words passed over before it.
 format = "prx-sd-object-set/2"
-version = 2026120802
+version = 2026121101
 id = "interpreters"
 
 [[interpreter]]
-names = ["bash", "sh", "dash", "zsh", "ksh", "mksh", "fish"]
+names = ["bash", "sh", "dash", "zsh", "ksh", "mksh", "fish", "ash", "hush"]
 class = ["INTERP", "SHELL"]
 inline = ["-c"]
 stdin = ["-s", "-"]
@@ -39,6 +43,7 @@ names = ["php", "php*"]
 class = ["INTERP"]
 inline = ["-r"]
 stdin = ["-"]
+operand = ["-f"]
 takes_value = ["-d", "-c"]
 [[interpreter]]
 names = ["lua", "lua*", "luajit"]
@@ -60,12 +65,14 @@ inline_program = true
 names = ["java"]
 class = ["INTERP"]
 operand = ["-jar"]
-takes_value = ["-cp", "-classpath", "--class-path"]
+takes_value = ["-cp", "-classpath", "--class-path", "-p", "--module-path"]
+nonopt = "stop"
 [[interpreter]]
 names = ["make", "gmake"]
 class = ["INTERP"]
-operand = ["-f"]
-takes_value = ["-C"]
+operand = ["-f", "--file", "--makefile"]
+takes_value = ["-C", "-I", "-o", "-W", "--directory", "--include-dir"]
+nonopt = "skip"
 [[interpreter]]
 names = ["Rscript"]
 class = ["INTERP"]
@@ -77,12 +84,15 @@ inline = ["-e", "-E"]
 [[interpreter]]
 names = ["gdb"]
 class = ["INTERP"]
-operand = ["-x"]
-inline = ["-ex"]
+operand = ["-x", "-command", "--command"]
+inline = ["-ex", "-eval-command", "--eval-command"]
+nonopt = "stop"
 [[interpreter]]
 names = ["env"]
 class = ["INTERP"]
-inline = ["-S"]
+inline = ["-S", "--split-string"]
+takes_value = ["-u", "--unset", "-C", "--chdir"]
+nonopt = "stop"
 [[interpreter]]
 names = ["busybox", "toybox"]
 class = ["INTERP", "SHELL"]
@@ -91,14 +101,17 @@ applet = true
 names = ["deno"]
 class = ["INTERP"]
 inline = ["eval"]
+skip = ["run", "test", "bench"]
 [[interpreter]]
 names = ["bun"]
 class = ["INTERP"]
 inline = ["-e", "--eval"]
+skip = ["run", "test"]
 [[interpreter]]
 names = ["pwsh", "pwsh-preview"]
 class = ["INTERP"]
 inline = ["-c", "-Command", "-EncodedCommand"]
+operand = ["-f", "-File"]
 [[interpreter]]
 names = ["osascript"]
 class = ["INTERP"]
