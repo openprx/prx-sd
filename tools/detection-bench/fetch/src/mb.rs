@@ -143,6 +143,10 @@ pub enum MbError {
     RateLimited,
     #[error("transport")]
     Transport,
+    /// A JSON answer to `get_file` that is not a documented refusal of one sample (a quota or account message,
+    /// say): the run stops at once and the sample stays pending, so it is never silently refused.
+    #[error("json_stop")]
+    JsonStop,
     #[error("store: {0}")]
     Store(String),
 }
@@ -523,6 +527,44 @@ pub fn record_for(
     }
 }
 
+/// The `get_file` answers that refuse one sample for good, with the reason recorded for each.
+///
+/// These are the `query_status` values the `MalwareBazaar` API documents for "Download malware sample" that
+/// concern the sample itself. Every other JSON answer stops the run.
+pub const FILE_REFUSALS: &[(&str, &str)] = &[
+    ("file_not_found", "json_file_not_found"),
+    ("illegal_sha256_hash", "json_illegal_sha256_hash"),
+];
+
+/// The other documented `query_status` values, named in the class `json_stop_<word>` of a stopped run.
+///
+/// Any value outside this list is `other`, and a body without a string `query_status` is `unparsed`. The
+/// source's own text is never printed.
+pub const FILE_STOP_WORDS: &[&str] = &[
+    "no_sha256_hash",
+    "http_post_expected",
+    "no_api_key",
+    "user_blacklisted",
+    "unknown_auth_key",
+    "ok",
+];
+
+/// Classifies a JSON answer to `get_file`: a documented per-sample refusal, or a stop of the run.
+fn classify_file_json(body: &[u8]) -> FileOutcome {
+    #[derive(Deserialize)]
+    struct Status {
+        query_status: String,
+    }
+    let Ok(status) = serde_json::from_slice::<Status>(body) else {
+        return FileOutcome::JsonStop("unparsed");
+    };
+    let qs = status.query_status.as_str();
+    if let Some((_, reason)) = FILE_REFUSALS.iter().find(|(s, _)| *s == qs) {
+        return FileOutcome::Refused(reason);
+    }
+    FileOutcome::JsonStop(FILE_STOP_WORDS.iter().find(|w| **w == qs).copied().unwrap_or("other"))
+}
+
 /// What one `get_file` request produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOutcome {
@@ -530,6 +572,8 @@ pub enum FileOutcome {
     Archive(Vec<u8>),
     /// A refusal recorded as `fetch_error` with this reason.
     Refused(&'static str),
+    /// A JSON answer that is not a documented refusal of the sample: the run stops (class `json_stop_<word>`).
+    JsonStop(&'static str),
     /// A retryable failure (5xx, transport), with its failure class.
     Retry(String),
     /// HTTP 429: never retried.
@@ -579,7 +623,7 @@ pub async fn get_file<H: Http>(
         }
         Ok(r) if r.looks_like_json() => {
             tracing::info!(%url, body = %redactor.body_excerpt(&r.body), "get_file returned JSON");
-            FileOutcome::Refused("json_body")
+            classify_file_json(&r.body)
         }
         Ok(r) => match walker::walk(&r.body, true) {
             Ok(_) => FileOutcome::Archive(r.body),
@@ -597,8 +641,9 @@ pub async fn get_file<H: Http>(
 /// most `sample_tries` tries on that sample, with back-off from `backoff_start` doubling to `backoff_max`; then
 /// the sample is recorded in the fetch state as `retry_exhausted_<class>` (never in a snapshot), marked done so
 /// a resume skips it, and the run moves on. The run stops with `too_many_failures` once `max_failures`
-/// distinct samples in a row end that way, and at once with `rate_limited` on HTTP 429. The state is saved
-/// after every object.
+/// distinct samples in a row end that way, at once with `rate_limited` on HTTP 429, and at once with
+/// `json_stop` on a JSON answer that is not a documented refusal of the sample (`file_not_found`,
+/// `illegal_sha256_hash`); a stopped sample is not marked done. The state is saved after every object.
 #[allow(clippy::too_many_arguments)]
 pub async fn download<H: Http, T: Clock + Sleeper>(
     http: &H,
@@ -669,6 +714,11 @@ pub async fn download<H: Http, T: Clock + Sleeper>(
                 }
                 current = queue.next();
                 continue;
+            }
+            FileOutcome::JsonStop(word) => {
+                fails.note(Phase::Download, &format!("json_stop_{word}"), &cfg.api, redactor);
+                save(state)?;
+                return Err(MbError::JsonStop);
             }
             FileOutcome::Fatal(status) => {
                 fails.note(Phase::Download, &format!("http_{status}"), &cfg.api, redactor);
@@ -915,7 +965,10 @@ pub(crate) mod tests {
         ));
         assert_eq!(out, Ok(Outcome::Complete));
         assert_eq!(st.records.len(), 0);
-        assert_eq!(st.errors.first().map(|e| e.reason.as_str()), Some("json_body"));
+        assert_eq!(
+            st.errors.first().map(|e| e.reason.as_str()),
+            Some("json_file_not_found")
+        );
         assert!(!dir.path().join("corpus/objects").exists(), "nothing may be written");
         // An unencrypted archive is refused the same way.
         let http = MockHttp {
@@ -943,6 +996,145 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(st.errors.first().map(|e| e.reason.as_str()), Some("unencrypted_member"));
         assert!(!dir.path().join("corpus/objects").exists());
+    }
+
+    #[test]
+    fn get_file_json_answers_are_classified() {
+        let c = |b: &str| classify_file_json(b.as_bytes());
+        // The two documented per-sample refusals of `get_file`.
+        assert_eq!(
+            c(r#"{"query_status":"file_not_found"}"#),
+            FileOutcome::Refused("json_file_not_found")
+        );
+        assert_eq!(
+            c(r#"{"query_status":"illegal_sha256_hash","data":null}"#),
+            FileOutcome::Refused("json_illegal_sha256_hash")
+        );
+        // Every other documented value stops the run under its own word.
+        for w in FILE_STOP_WORDS {
+            assert_eq!(
+                c(&format!(r#"{{"query_status":"{w}"}}"#)),
+                FileOutcome::JsonStop(w),
+                "{w}"
+            );
+        }
+        // `illegal_hash` is the `get_info` name, not a documented `get_file` answer; unknown values (a quota
+        // message, say) stop as `other`, and the source's text is never kept.
+        for v in ["illegal_hash", "daily_download_limit_reached", "FILE_NOT_FOUND", ""] {
+            assert_eq!(
+                c(&format!(r#"{{"query_status":"{v}"}}"#)),
+                FileOutcome::JsonStop("other"),
+                "{v}"
+            );
+        }
+        // A body without a string `query_status` stops as `unparsed`.
+        for b in [
+            "[]",
+            r#"{"data":1}"#,
+            r#"{"query_status":5}"#,
+            r#"{"query_status":null}"#,
+            "{not json",
+            "",
+        ] {
+            assert_eq!(c(b), FileOutcome::JsonStop("unparsed"), "{b}");
+        }
+    }
+
+    #[test]
+    fn json_stop_halts_the_run_and_keeps_the_sample_pending() {
+        let run = Run::new();
+        let quota = HttpResponse {
+            status: 200,
+            content_type: Some("application/json".into()),
+            body: br#"{"query_status":"daily_download_limit_reached","data":"come back tomorrow"}"#.to_vec(),
+        };
+        let http = scripted(
+            vec![Ok(ok(archive(&[Entry::Aes("x")]))), Ok(quota)],
+            ok(archive(&[Entry::Aes("y")])),
+        );
+        let mut st = Run::state(3);
+        let (out, fails) = run.go(&http, &mut st);
+        assert_eq!(out, Err(MbError::JsonStop));
+        assert_eq!(out.unwrap_err().to_string(), "json_stop");
+        assert_eq!(
+            http.requests.lock().len(),
+            2,
+            "no retry and no further sample after the stop"
+        );
+        assert_eq!(run.sleeps(), vec![2], "no back-off");
+        assert_eq!((st.records.len(), st.errors.len(), st.done.len()), (1, 0, 1));
+        assert!(
+            !st.is_done(&format!("{:064x}", 1)),
+            "the stopped sample is never marked refused"
+        );
+        assert!(!st.complete);
+        let lines = fails.lines();
+        assert_eq!(
+            lines,
+            vec![
+                "fail_class=json_stop_other phase=download count=1".to_owned(),
+                "fail_host=mb-api.abuse.ch phase=download class=json_stop_other".to_owned(),
+            ]
+        );
+        for l in &lines {
+            assert!(
+                capture_safe(l) && !l.contains("daily") && !l.contains("tomorrow"),
+                "{l}"
+            );
+        }
+        // The saved state is the same, and the resume asks for the stopped sample again.
+        let mut st = run
+            .meta
+            .load_state(&Label::new("mb").unwrap(), &Label::new("corpus-20261208").unwrap())
+            .unwrap();
+        assert_eq!((st.done.len(), st.errors.len()), (1, 0));
+        let http = MockHttp {
+            default: Some(ok(archive(&[Entry::Aes("y")]))),
+            ..MockHttp::default()
+        };
+        assert_eq!(run.go(&http, &mut st).0, Ok(Outcome::Complete));
+        assert!(
+            http.requests
+                .lock()
+                .first()
+                .is_some_and(|r| r.contains(&format!("{:064x}", 1)))
+        );
+        assert_eq!((st.records.len(), st.errors.len()), (3, 0));
+        // A JSON content type over a body that is not JSON stops the same way, as `unparsed`.
+        let run = Run::new();
+        let odd = HttpResponse {
+            status: 200,
+            content_type: Some("application/json".into()),
+            body: b"PK\x03\x04 not json".to_vec(),
+        };
+        let http = scripted(vec![Ok(odd)], ok(archive(&[Entry::Aes("x")])));
+        let mut st = Run::state(2);
+        let (out, fails) = run.go(&http, &mut st);
+        assert_eq!(out, Err(MbError::JsonStop));
+        assert_eq!(
+            fails.lines().first().map(String::as_str),
+            Some("fail_class=json_stop_unparsed phase=download count=1")
+        );
+        assert!(st.done.is_empty() && st.errors.is_empty());
+        // A documented refusal is recorded and the run goes on.
+        let run = Run::new();
+        let illegal = ok(br#"{"query_status":"illegal_sha256_hash"}"#.to_vec());
+        let http = scripted(vec![Ok(illegal)], ok(archive(&[Entry::Aes("x")])));
+        let mut st = Run::state(2);
+        let (out, fails) = run.go(&http, &mut st);
+        assert_eq!(out, Ok(Outcome::Complete));
+        assert_eq!(
+            st.errors,
+            vec![FetchErrorRecord {
+                source_ref: format!("{:064x}", 0),
+                reason: "json_illegal_sha256_hash".into(),
+            }]
+        );
+        assert_eq!(st.records.len(), 1);
+        assert_eq!(
+            fails.lines().first().map(String::as_str),
+            Some("fail_class=refused_json_illegal_sha256_hash phase=download count=1")
+        );
     }
 
     fn status(code: u16) -> HttpResponse {
@@ -1256,11 +1448,11 @@ pub(crate) mod tests {
             lines,
             vec![
                 "fail_class=http_524 phase=download count=1".to_owned(),
-                "fail_class=refused_json_body phase=download count=1".to_owned(),
+                "fail_class=refused_json_file_not_found phase=download count=1".to_owned(),
                 "fail_class=refused_too_large phase=download count=1".to_owned(),
                 "fail_class=refused_unencrypted_member phase=download count=1".to_owned(),
                 "fail_class=transport_timeout phase=download count=1".to_owned(),
-                "fail_host=mb-api.abuse.ch phase=download class=refused_json_body".to_owned(),
+                "fail_host=mb-api.abuse.ch phase=download class=refused_json_file_not_found".to_owned(),
             ]
         );
         assert_eq!(stats.total(), 5);
