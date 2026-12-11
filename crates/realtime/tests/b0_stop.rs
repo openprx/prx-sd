@@ -19,9 +19,10 @@
 //! ungoverned bystander `sleep`s in process groups of their own. A
 //! [`support::Watchdog`] bounds every test and thaws and kills what is left.
 //!
-//! **Inert only.** The helpers sleep, fork `sleep`, open, unlink and rename
-//! files in the test's own temporary directory, connect to a closed local
-//! port, and signal or `ptrace` a bystander `sleep` of the test. The
+//! **Inert only.** The helpers sleep, fork `sleep`, open, write, map,
+//! truncate, unlink and rename files in the test's own temporary directory,
+//! connect to a closed local port, and signal or `ptrace` a bystander `sleep`
+//! of the test. The
 //! mass-encryption behaviour that triggers rule M is not simulated here; the
 //! stop is requested directly, as rule M and rule K request it.
 
@@ -48,7 +49,7 @@ use b0_stop_support as support;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
@@ -58,8 +59,8 @@ use std::time::{Duration, Instant};
 
 use prx_sd_realtime::cgroup::{self, CgroupLayout, DEFAULT_CGROUP_ROOT, PlacementMode, TreePlacer};
 use prx_sd_realtime::ebpf::stop::{
-    STOP_CNT_CONNECT, STOP_CNT_FORK, STOP_CNT_KC11, STOP_CNT_PTRACE, STOP_CNT_RENAME, STOP_CNT_SIGCONT,
-    STOP_CNT_SIGNAL, STOP_CNT_UNLINK, STOP_CNT_WRITE,
+    STOP_CNT_CONNECT, STOP_CNT_FORK, STOP_CNT_KC11, STOP_CNT_MMAP, STOP_CNT_PTRACE, STOP_CNT_RENAME, STOP_CNT_SIGCONT,
+    STOP_CNT_SIGIO, STOP_CNT_SIGNAL, STOP_CNT_UNLINK, STOP_CNT_WRITE,
 };
 use prx_sd_realtime::ebpf::{
     StopOptions, StopRuntime, TaintMaps, TaintOptions, TaintRuntime, TaintService, TaintTreeSource, probe,
@@ -77,6 +78,11 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 const WAIT: Duration = Duration::from_secs(5);
 const EPERM: i32 = 1;
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+/// Content of the file the `attempts` helper holds open across `t0`.
+const HELD: &[u8] = b"held-data";
+const PAGE: usize = 4096;
+/// `F_SETSIG` (`fcntl.h`; not exported by `libc` for every target).
+const F_SETSIG: libc::c_int = 10;
 
 // ── Helper process (a copy of this test binary) ─────────────────────────────
 
@@ -98,6 +104,7 @@ fn helper_entry() {
         "tree" => helper_tree(&args),
         "forker" => helper_forker(),
         "attempts" => helper_attempts(&args),
+        "outsider" => helper_outsider(&args),
         "clone_into" => helper_clone_into(&args),
         other => panic!("unknown helper mode {other}"),
     }
@@ -123,6 +130,23 @@ fn errno_of<T>(r: &std::io::Result<T>) -> i32 {
 
 fn last_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// The errno of a libc call that returns -1 on failure, 0 on success.
+fn rc_errno(rc: libc::c_int) -> i32 {
+    if rc == -1 { last_errno() } else { 0 }
+}
+
+/// The errno of a shared `mmap` of `fd`, 0 on success (the mapping is removed again).
+fn mmap_errno(fd: libc::c_int, prot: libc::c_int) -> i32 {
+    // SAFETY: a new mapping of a file this helper opened; never accessed, unmapped at once.
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), PAGE, prot, libc::MAP_SHARED, fd, 0) };
+    if p == libc::MAP_FAILED {
+        return last_errno();
+    }
+    // SAFETY: the mapping just made, of PAGE bytes.
+    unsafe { libc::munmap(p, PAGE) };
+    0
 }
 
 /// `tree <n>`: forks `n` `sleep 30` children and one `sh -c 'sleep 30 & wait'`
@@ -156,19 +180,54 @@ fn helper_forker() {
     }
 }
 
-/// `attempts <dir> <bystander pid>`: forks a `sleep` member first; on GO
-/// (sent while the tree is stopping), tries every refused operation of
-/// design 3.7 step 1 and keeps the errnos; prints them only on a second GO,
-/// sent once the test cleared `TS_STOPPING` again (while stopping, writes to
-/// stdout are refused too).
+/// `attempts <dir> <bystander pid>`: forks a `sleep` member first and opens
+/// `victim2` for writing with a read-only shared mapping of it; on GO (sent
+/// while the tree is stopping), tries every refused operation of design 3.7
+/// step 1, the `ptrace` attach last, and keeps the errnos; prints them only
+/// on a second GO, sent once the test cleared `TS_STOPPING` again (while
+/// stopping, writes to stdout are refused too).
 fn helper_attempts(args: &[String]) {
     let dir = PathBuf::from(&args[0]);
     let bystander: libc::pid_t = args[1].parse().unwrap();
     let member_child = Command::new(sleep_bin()).arg("30").spawn().unwrap();
     let member = member_child.id() as libc::pid_t;
+    // Opened for writing, and mapped shared read-only, before t0.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("victim2"))
+        .unwrap();
+    let fd = held.as_raw_fd();
+    // SAFETY: a read-only shared mapping of the file just opened; only its protection is changed below.
+    let ro = unsafe { libc::mmap(std::ptr::null_mut(), PAGE, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+    assert_ne!(ro, libc::MAP_FAILED, "read-only shared mapping of victim2");
     say(&format!("READY {} {member}", std::process::id()));
     wait_go();
     let mut r: Vec<(&str, i32)> = Vec::new();
+    // Writes through the descriptor held across t0 (MF-2).
+    r.push(("HELDWRITE", errno_of(&(&held).write(b"X"))));
+    r.push(("PWRITE", errno_of(&held.write_at(b"Y", 1))));
+    // SAFETY: fallocate on the descriptor this helper holds.
+    let fa = unsafe { libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 0, 2) };
+    r.push(("FALLOCATE", rc_errno(fa)));
+    r.push(("FTRUNCATE", errno_of(&held.set_len(0))));
+    // SIGIO arming (S-1).
+    // SAFETY: fcntl on the descriptor this helper holds.
+    let so = unsafe { libc::fcntl(fd, libc::F_SETOWN, bystander) };
+    r.push(("FSETOWN", rc_errno(so)));
+    // SAFETY: as above.
+    let ss = unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGCONT) };
+    r.push(("FSETSIG", rc_errno(ss)));
+    // SAFETY: as above.
+    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    let sa = unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_ASYNC) };
+    r.push(("FASYNC", rc_errno(sa)));
+    // Writable shared mappings (S-2).
+    r.push(("MMAPSHARED", mmap_errno(fd, libc::PROT_READ | libc::PROT_WRITE)));
+    // SAFETY: the read-only mapping made above, of PAGE bytes.
+    let mp = unsafe { libc::mprotect(ro, PAGE, libc::PROT_READ | libc::PROT_WRITE) };
+    r.push(("MPROTECT", rc_errno(mp)));
     let w = fs::OpenOptions::new().write(true).open(dir.join("victim"));
     r.push(("WRITEOPEN", errno_of(&w)));
     // O_RDONLY | O_TRUNC truncates without FMODE_WRITE.
@@ -220,6 +279,42 @@ fn helper_attempts(args: &[String]) {
     for (k, v) in r {
         say(&format!("{k} {v}"));
     }
+    say("DONE");
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// `outsider <dir> <member pid>`: a process of another tree; on GO (sent
+/// while the member's tree is stopping), does what the stop refuses members
+/// and prints each errno at once, then `DONE`.
+fn helper_outsider(args: &[String]) {
+    let dir = PathBuf::from(&args[0]);
+    let member: libc::pid_t = args[1].parse().unwrap();
+    say(&format!("READY {}", std::process::id()));
+    wait_go();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("outsider"));
+    say(&format!("WRITEOPEN {}", errno_of(&f)));
+    let f = f.unwrap();
+    say(&format!("WRITE {}", errno_of(&(&f).write(b"outsider"))));
+    say(&format!("FTRUNCATE {}", errno_of(&f.set_len(PAGE as u64))));
+    say(&format!(
+        "MMAPSHARED {}",
+        mmap_errno(f.as_raw_fd(), libc::PROT_READ | libc::PROT_WRITE)
+    ));
+    // SAFETY: fcntl on the descriptor just opened; the owner is this process.
+    let so = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETOWN, std::process::id() as libc::pid_t) };
+    say(&format!("FSETOWN {}", rc_errno(so)));
+    let fork = Command::new(sleep_bin()).arg("0").status();
+    say(&format!("FORK {}", errno_of(&fork)));
+    // SAFETY: a signal 0 (no signal) to a process the test started.
+    let k0 = unsafe { libc::kill(member, 0) };
+    say(&format!("SIG0 {}", rc_errno(k0)));
     say("DONE");
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -720,13 +815,31 @@ fn m_freeze_includes_late_fork() {
     // Let it fork a while, so forks race the freeze.
     wait_some(|| (h.running_members(tree_id).len() >= 10).then_some(()));
     let before = h.running_members(tree_id).len();
-    let rep = h.stop(tree_id, &h.config());
+    let mut ops = Observe::new(h.ops(), tree_id);
+    let rep = observed_stop(&mut ops, tree_id, &h.config());
     assert_gone(&h, &rep);
     assert!(
         rep.members.len() >= before,
         "every member forked up to the freeze was seen ({} < {before})",
         rep.members.len()
     );
+    assert_eq!(rep.cgroup_kill, CgroupKill::Used);
+    if rep.freeze == (FreezeOutcome::Cgroup { confirmed: true }) {
+        // The forks that raced the freeze were frozen with the tree, not left running.
+        let at_freeze = ops.at_freeze.expect("the freeze was observed");
+        let kill = ops.at_kill.as_ref().expect("cgroup.kill was observed");
+        assert!(kill.frozen, "cgroup.events shows frozen 1 at cgroup.kill");
+        assert!(
+            kill.running.is_empty(),
+            "no task in the tree cgroup runs at cgroup.kill: {:?}",
+            kill.running
+        );
+        assert!(
+            kill.members >= at_freeze,
+            "the members at the kill include every one at the freeze ({} < {at_freeze})",
+            kill.members
+        );
+    }
     // Nothing forked after the freeze or the kill escaped: the cgroup is empty.
     if let Some(cg) = &rep.cgroup
         && cg.path.exists()
@@ -748,22 +861,8 @@ fn sigstop_fallback_without_cgroup() {
     for p in &pids {
         h.wait_governed(*p);
     }
-    let mut ops = Observe {
-        inner: h.ops(),
-        tree_id,
-        stopped_at_first_kill: None,
-    };
-    let t0 = Instant::now();
-    assert!(ops.mark_stopping(tree_id).unwrap());
-    let rep = run_stop(
-        &mut ops,
-        &StopRequest {
-            tree_id,
-            cause: StopCause::RuleK,
-            t0,
-        },
-        &h.config(),
-    );
+    let mut ops = Observe::new(h.ops(), tree_id);
+    let rep = observed_stop(&mut ops, tree_id, &h.config());
     assert_gone(&h, &rep);
     assert_eq!(rep.freeze, FreezeOutcome::NoCgroup);
     assert_eq!(rep.cgroup_kill, CgroupKill::NoCgroup);
@@ -790,11 +889,53 @@ fn sigstop_fallback_without_cgroup() {
     helper2.reap();
 }
 
-/// [`ProcStopOps`] that notes the state of every member at the first `SIGKILL`.
+/// What the tree cgroup looked like when `cgroup.kill` was written.
+#[derive(Debug)]
+struct AtKill {
+    /// `frozen 1` in `cgroup.events`.
+    frozen: bool,
+    /// Tasks in the cgroup (and below it) in state `R`.
+    running: Vec<u32>,
+    /// Members the iterator listed.
+    members: usize,
+}
+
+/// [`ProcStopOps`] that notes the state of every member at the first
+/// `SIGKILL`, the member count right after the freeze, and the tree cgroup
+/// at `cgroup.kill`.
 struct Observe {
     inner: ProcStopOps<TaintTreeSource>,
     tree_id: u64,
     stopped_at_first_kill: Option<Vec<(u32, Option<char>)>>,
+    at_freeze: Option<usize>,
+    at_kill: Option<AtKill>,
+}
+
+impl Observe {
+    fn new(inner: ProcStopOps<TaintTreeSource>, tree_id: u64) -> Self {
+        Self {
+            inner,
+            tree_id,
+            stopped_at_first_kill: None,
+            at_freeze: None,
+            at_kill: None,
+        }
+    }
+}
+
+/// Sets `TS_STOPPING` and runs the stop through `ops`.
+fn observed_stop(ops: &mut Observe, tree_id: u64, cfg: &StopConfig) -> StopReport<std::os::fd::OwnedFd> {
+    let t0 = Instant::now();
+    assert!(ops.mark_stopping(tree_id).unwrap());
+    run_stop(
+        ops,
+        &StopRequest {
+            tree_id,
+            cause: StopCause::RuleK,
+            t0,
+        },
+        cfg,
+    )
 }
 
 impl StopOps for Observe {
@@ -819,7 +960,9 @@ impl StopOps for Observe {
         self.inner.tree_cgroup(t, m)
     }
     fn freeze(&mut self, cg: &prx_sd_realtime::stop::TreeCgroup) -> std::io::Result<()> {
-        self.inner.freeze(cg)
+        self.inner.freeze(cg)?;
+        self.at_freeze = Some(self.inner.members(self.tree_id).as_ref().map_or(0, Vec::len));
+        Ok(())
     }
     fn frozen(&mut self, cg: &prx_sd_realtime::stop::TreeCgroup) -> std::io::Result<bool> {
         self.inner.frozen(cg)
@@ -831,6 +974,18 @@ impl StopOps for Observe {
         self.inner.procs(cg)
     }
     fn cgroup_kill(&mut self, cg: &prx_sd_realtime::stop::TreeCgroup) -> std::io::Result<()> {
+        let frozen = cgroup::events(&cg.path).is_ok_and(|e| e.frozen);
+        let running = cgroup::procs_below(&cg.path)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| support::state(*p) == Some('R'))
+            .collect();
+        let members = self.inner.members(self.tree_id).as_ref().map_or(0, Vec::len);
+        self.at_kill = Some(AtKill {
+            frozen,
+            running,
+            members,
+        });
         self.inner.cgroup_kill(cg)
     }
     fn signal(&mut self, m: &TreeMember, sig: StopSignal) -> Delivery {
@@ -995,6 +1150,7 @@ fn attempts(h: &mut H) -> Option<(Vec<(String, i32)>, i64, i64)> {
         return None;
     }
     fs::write(h.path("victim"), b"data").unwrap();
+    fs::write(h.path("victim2"), HELD).unwrap();
     fs::write(h.path("other"), b"data").unwrap();
     let (bystander, _) = h.bystander();
     let dir = h.dir.path().to_str().unwrap().to_owned();
@@ -1025,6 +1181,15 @@ fn attempts(h: &mut H) -> Option<(Vec<(String, i32)>, i64, i64)> {
         "SIGTERMOUT",
         "SIGCONTIN",
         "SIG0IN",
+        "HELDWRITE",
+        "PWRITE",
+        "FALLOCATE",
+        "FTRUNCATE",
+        "FSETOWN",
+        "FSETSIG",
+        "FASYNC",
+        "MMAPSHARED",
+        "MPROTECT",
         "PTRACE",
     ];
     let out = keys
@@ -1039,16 +1204,16 @@ fn attempts(h: &mut H) -> Option<(Vec<(String, i32)>, i64, i64)> {
 #[ignore = "root only: BPF; run in the rootful container (tier 1)"]
 fn stopping_tree_refused_writes_and_forks() {
     let mut h = H::new();
-    let c0: Vec<i64> = [
+    let counters = [
         STOP_CNT_WRITE,
         STOP_CNT_UNLINK,
         STOP_CNT_RENAME,
         STOP_CNT_CONNECT,
         STOP_CNT_FORK,
-    ]
-    .iter()
-    .map(|i| h.counter(*i))
-    .collect();
+        STOP_CNT_SIGIO,
+        STOP_CNT_MMAP,
+    ];
+    let c0: Vec<i64> = counters.iter().map(|i| h.counter(*i)).collect();
     let Some((r, before_sig, before_ptrace)) = attempts(&mut h) else {
         return;
     };
@@ -1062,28 +1227,33 @@ fn stopping_tree_refused_writes_and_forks() {
         "FORK",
         "SIG0OUT",
         "SIGTERMOUT",
+        "HELDWRITE",
+        "PWRITE",
+        "FALLOCATE",
+        "FTRUNCATE",
+        "FSETOWN",
+        "FSETSIG",
+        "FASYNC",
+        "MMAPSHARED",
+        "MPROTECT",
         "PTRACE",
     ] {
         assert_eq!(get(k), EPERM, "{k} refused while stopping");
     }
     assert_eq!(get("SIG0IN"), 0, "a signal inside the tree stays allowed");
-    let c1: Vec<i64> = [
-        STOP_CNT_WRITE,
-        STOP_CNT_UNLINK,
-        STOP_CNT_RENAME,
-        STOP_CNT_CONNECT,
-        STOP_CNT_FORK,
-    ]
-    .iter()
-    .map(|i| h.counter(*i))
-    .collect();
+    let c1: Vec<i64> = counters.iter().map(|i| h.counter(*i)).collect();
     for (i, (a, b)) in c0.iter().zip(&c1).enumerate() {
-        assert!(b > a, "counter {i} counted the refusal");
+        assert!(b > a, "counter {} counted the refusal", counters[i]);
     }
+    // Write-open, O_TRUNC, held write, pwrite, fallocate, ftruncate.
+    assert!(c1[0] >= c0[0] + 6, "every write was counted: {} -> {}", c0[0], c1[0]);
+    assert!(c1[5] >= c0[5] + 3, "F_SETOWN, F_SETSIG and O_ASYNC were counted");
+    assert!(c1[6] >= c0[6] + 2, "mmap and mprotect were counted");
     assert!(h.counter(STOP_CNT_SIGNAL) >= before_sig + 2);
     assert!(h.counter(STOP_CNT_PTRACE) > before_ptrace);
-    // The files are untouched.
+    // The files are untouched, the one written through the held descriptor included.
     assert_eq!(fs::read(h.path("victim")).unwrap(), b"data");
+    assert_eq!(fs::read(h.path("victim2")).unwrap(), HELD, "victim2 is byte-identical");
     assert!(h.path("other").exists() && !h.path("renamed").exists());
 }
 
@@ -1098,6 +1268,89 @@ fn stopping_tree_sigcont_refused_t1() {
     let get = |k: &str| r.iter().find(|(n, _)| n == k).unwrap().1;
     assert_eq!(get("SIGCONTIN"), EPERM, "SIGCONT refused even inside the tree");
     assert!(h.counter(STOP_CNT_SIGCONT) > before);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container (tier 1)"]
+fn stopping_tree_sigcont_from_non_member_refused_t1() {
+    let h = H::new();
+    if !h.tier1() {
+        eprintln!("skipped: tier 1 only (this kernel runs {:?})", h.decision.tier);
+        return;
+    }
+    let (mut helper, tree_id, _dir, pids) = placed_tree(&h, 1);
+    let member = pids[0];
+    let before = h.counter(STOP_CNT_SIGCONT);
+    assert!(
+        TaintTreeSource::new(h.maps.clone(), KernelRefusals::Full)
+            .mark_stopping(tree_id)
+            .unwrap()
+    );
+    // From a process that is neither a member nor the service: a shell of the test.
+    let st = Command::new("/bin/sh")
+        .args(["-c", &format!("kill -s CONT {member}")])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!st.success(), "SIGCONT to a member of a stopping tree is refused");
+    assert!(h.counter(STOP_CNT_SIGCONT) > before, "the refusal was counted");
+    // The service (sd_tgid is this test process) may still send it.
+    // SAFETY: a signal to a process this test started.
+    let rc = unsafe { libc::kill(member as libc::pid_t, libc::SIGCONT) };
+    assert_eq!(rc, 0, "the service is not refused");
+    let rep = h.stop(tree_id, &h.config());
+    assert_gone(&h, &rep);
+    helper.reap();
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container (tier 1)"]
+fn stopping_tree_refusals_spare_non_members_t1() {
+    let h = H::new();
+    if !h.tier1() {
+        eprintln!("skipped: tier 1 only (this kernel runs {:?})", h.decision.tier);
+        return;
+    }
+    let (mut helper, tree_id, _dir, pids) = placed_tree(&h, 1);
+    let dir = h.dir.path().to_str().unwrap().to_owned();
+    let mut outsider = h.helper("outsider", &[&dir, &pids[0].to_string()]);
+    let opid: u32 = outsider.expect("READY ").parse().unwrap();
+    assert_ne!(
+        h.wait_governed(opid).tree_id,
+        tree_id,
+        "the outsider is a tree of its own"
+    );
+    assert!(
+        TaintTreeSource::new(h.maps.clone(), KernelRefusals::Full)
+            .mark_stopping(tree_id)
+            .unwrap()
+    );
+    outsider.go();
+    for k in [
+        "WRITEOPEN",
+        "WRITE",
+        "FTRUNCATE",
+        "MMAPSHARED",
+        "FSETOWN",
+        "FORK",
+        "SIG0",
+    ] {
+        assert_eq!(
+            outsider.expect(&format!("{k} ")),
+            "0",
+            "{k} by a non-member while another tree stops"
+        );
+    }
+    let _ = outsider.expect("DONE");
+    let rep = h.stop(tree_id, &h.config());
+    assert_gone(&h, &rep);
+    assert!(rep.members.iter().all(|m| m.member.tgid != opid));
+    assert_eq!(
+        support::state(opid).map(|c| c != 'Z'),
+        Some(true),
+        "the outsider still runs"
+    );
+    helper.reap();
 }
 
 // ── KC-11 ───────────────────────────────────────────────────────────────────
