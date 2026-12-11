@@ -454,6 +454,100 @@ impl TreePlacer {
     }
 }
 
+// ── The tree stop: freeze, membership, kill (design 3.7 steps 2 and 3) ──────
+
+/// The two keys of a cgroup's `cgroup.events` that the stop reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CgroupEvents {
+    /// `populated 1`: the cgroup or a descendant has a live process.
+    pub populated: bool,
+    /// `frozen 1`: every task of the cgroup is frozen (cgroup v2 freezer, 5.2).
+    pub frozen: bool,
+}
+
+/// Parses a `cgroup.events` file (`key value` lines).
+pub fn parse_cgroup_events(content: &str) -> CgroupEvents {
+    let mut ev = CgroupEvents::default();
+    for line in content.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(key), Some(value)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let on = value == "1";
+        match key {
+            "populated" => ev.populated = on,
+            "frozen" => ev.frozen = on,
+            _ => {}
+        }
+    }
+    ev
+}
+
+/// Parses a `cgroup.procs` file: one pid per line.
+pub fn parse_cgroup_procs(content: &str) -> Vec<u32> {
+    content.lines().filter_map(|l| l.trim().parse().ok()).collect()
+}
+
+/// Writes `value` to an existing control file of `dir`; a missing file is
+/// `Unsupported` (no cgroup v2 freezer, a kernel before 5.14 for
+/// `cgroup.kill`). A control file is never created.
+fn write_control(dir: &Path, file: &str, value: &str) -> io::Result<()> {
+    let path = dir.join(file);
+    let mut f = match fs::OpenOptions::new().write(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{} is missing", path.display()),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    f.write_all(value.as_bytes())
+}
+
+/// Freezes the cgroup `dir` (`cgroup.freeze` = 1).
+///
+/// Every task in it and in its descendants stops at its next return to user
+/// space, and tasks forked into it later are born frozen (a late fork stays
+/// inside the freeze).
+pub fn freeze(dir: &Path) -> io::Result<()> {
+    write_control(dir, "cgroup.freeze", "1")
+}
+
+/// Thaws the cgroup `dir` (`cgroup.freeze` = 0).
+pub fn thaw(dir: &Path) -> io::Result<()> {
+    write_control(dir, "cgroup.freeze", "0")
+}
+
+/// The `cgroup.events` of `dir`.
+pub fn events(dir: &Path) -> io::Result<CgroupEvents> {
+    Ok(parse_cgroup_events(&fs::read_to_string(dir.join("cgroup.events"))?))
+}
+
+/// The processes (thread-group ids) in `dir` itself (`cgroup.procs`).
+pub fn procs(dir: &Path) -> io::Result<Vec<u32>> {
+    Ok(parse_cgroup_procs(&fs::read_to_string(dir.join("cgroup.procs"))?))
+}
+
+/// Kills every process in `dir` and its descendants (`cgroup.kill` = 1, Linux 5.14).
+///
+/// The kernel sends `SIGKILL` without `check_kill_permission` (claim
+/// KC-11), and processes forked into the cgroup while the kill runs are
+/// killed too.
+pub fn kill(dir: &Path) -> io::Result<()> {
+    write_control(dir, "cgroup.kill", "1")
+}
+
+/// The cgroup directory of process `tgid` when its cgroup id is
+/// `cgroup_id` (the directory's inode number on cgroup v2, which is what
+/// the task iterator reports and [`Placement::cgroup_id`] records).
+pub fn dir_of_member(layout: &CgroupLayout, tgid: u32, cgroup_id: u64) -> Option<PathBuf> {
+    let rel = layout.current_cgroup(tgid).ok()?;
+    let dir = layout.root().join(rel.trim_start_matches('/'));
+    (fs::metadata(&dir).ok()?.ino() == cgroup_id).then_some(dir)
+}
+
 /// The root first (with its start time when a member carries it), then every
 /// other member once.
 fn order_members(root: u32, members: &[Member]) -> Vec<Member> {
@@ -727,6 +821,62 @@ mod tests {
         assert_eq!(procs(&p.path), vec!["50"]);
         assert!(start_matches(5_000_000_000, 500, 100));
         assert!(!start_matches(5_000_000_000, 500, 0));
+    }
+
+    #[test]
+    fn events_and_procs_parse() {
+        assert_eq!(
+            parse_cgroup_events("populated 1\nfrozen 0\n"),
+            CgroupEvents {
+                populated: true,
+                frozen: false
+            }
+        );
+        assert_eq!(
+            parse_cgroup_events("frozen 1\npopulated 0\nbogus\n"),
+            CgroupEvents {
+                populated: false,
+                frozen: true
+            }
+        );
+        assert_eq!(parse_cgroup_events(""), CgroupEvents::default());
+        assert_eq!(parse_cgroup_procs("12\n 13 \n\nx\n14\n"), vec![12, 13, 14]);
+    }
+
+    #[test]
+    fn freeze_thaw_and_kill_write_existing_control_files_only() {
+        let (_t, layout) = fixture();
+        let dir = layout.slice_tree_dir(1000, 5);
+        fs::create_dir_all(&dir).unwrap();
+        // No control files: nothing is created, the operation is unsupported.
+        for r in [freeze(&dir), thaw(&dir), kill(&dir)] {
+            assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        }
+        assert!(!dir.join("cgroup.freeze").exists() && !dir.join("cgroup.kill").exists());
+
+        fs::write(dir.join("cgroup.freeze"), "").unwrap();
+        fs::write(dir.join("cgroup.kill"), "").unwrap();
+        freeze(&dir).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("cgroup.freeze")).unwrap(), "1");
+        kill(&dir).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("cgroup.kill")).unwrap(), "1");
+        fs::write(dir.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
+        assert!(events(&dir).unwrap().frozen);
+        fs::write(dir.join("cgroup.procs"), "7\n8\n").unwrap();
+        assert_eq!(super::procs(&dir).unwrap(), vec![7, 8]);
+    }
+
+    #[test]
+    fn member_dir_found_by_cgroup_id() {
+        let (_t, layout) = fixture();
+        let rel = "/prx-sd.slice/trees/u1000/t0000000000000005";
+        let dir = layout.root().join(rel.trim_start_matches('/'));
+        fs::create_dir_all(&dir).unwrap();
+        set_proc_cgroup(&layout, 42, rel);
+        let id = fs::metadata(&dir).unwrap().ino();
+        assert_eq!(dir_of_member(&layout, 42, id), Some(dir));
+        assert_eq!(dir_of_member(&layout, 42, id.wrapping_add(1)), None, "another cgroup");
+        assert_eq!(dir_of_member(&layout, 43, id), None, "no such process");
     }
 
     #[test]
