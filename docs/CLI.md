@@ -228,6 +228,7 @@ The self-match check (see [Default exclusions](#default-exclusions)) runs only w
 | `source` | YARA source directory (`builtin`, `local` for files directly in `yara/`, `mixed`), or `virustotal`; absent for hash and heuristic |
 | `namespace` | YARA namespace: the rule file's path without extension (`elastic/x/y`, `local/mine`, `builtin/test/eicar`); absent for other layers |
 | `score` | Heuristic score (heuristic layer only) |
+| `author` | The `author` metadata of a rule from a downloaded third-party source, control characters replaced; absent for built-in rules, rules without one, and other layers. Some rule licences (the Detection Rule License of `signature-base`) require messages about a match to keep it, so the detail line also ends with `, author: <author>` |
 | `capped` | `true` when a cap (low `confidence`, the cap of a third-party source, or a `max` in `yara_levels`) lowered the severity |
 | `uncapped_severity` | The severity before the cap; present only when `capped` is `true` |
 | `self_match` | `true` when the self-match cap lowered the detection (see [Default exclusions](#default-exclusions)); absent otherwise |

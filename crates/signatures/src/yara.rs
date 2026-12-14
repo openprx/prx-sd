@@ -114,6 +114,12 @@ pub struct YaraMatch {
     /// at most [`MAX_META_ENTRIES`] entries.
     /// Untrusted text: sanitise before display.
     pub meta: Vec<(String, RuleMetaValue)>,
+    /// The rule's `author` metadata (first text value, key compared
+    /// case-insensitively, cut to [`MAX_META_TEXT_CHARS`] characters, control
+    /// and bidirectional characters replaced), read apart from [`Self::meta`]
+    /// so that it never takes the place of a severity key. Some rule licences
+    /// (Detection Rule License 1.1) require detection messages to keep it.
+    pub author: Option<String>,
     /// The matches of every pattern of the rule, private patterns included,
     /// for the self-match cap (P008 batch 2 design 4.7).
     pub patterns: Vec<PatternMatches>,
@@ -220,6 +226,25 @@ fn cut_text(s: &str) -> String {
 fn cut_bytes(bytes: &[u8]) -> String {
     let head = bytes.get(..bytes.len().min(4 * MAX_META_TEXT_CHARS)).unwrap_or(bytes);
     cut_text(&String::from_utf8_lossy(head))
+}
+
+/// The first text `author` metadata of a rule, key compared
+/// case-insensitively, cut to [`MAX_META_TEXT_CHARS`] characters, with
+/// control and bidirectional characters replaced
+/// ([`crate::summary::display_text`]); `None` when empty after trimming.
+fn rule_author<'a, I>(metadata: I) -> Option<String>
+where
+    I: Iterator<Item = (&'a str, yara_x::MetaValue<'a>)>,
+{
+    let text = metadata
+        .filter(|(key, _)| key.eq_ignore_ascii_case("author"))
+        .find_map(|(_, value)| match value {
+            yara_x::MetaValue::String(s) => Some(cut_text(s)),
+            yara_x::MetaValue::Bytes(b) => Some(cut_bytes(b)),
+            _ => None,
+        })?;
+    let text = crate::summary::display_text(text.trim());
+    (!text.is_empty()).then_some(text)
 }
 
 /// Copy the allow-listed metadata of a rule: keys compared
@@ -572,6 +597,7 @@ impl RuleSet {
                     source,
                     file_stem,
                     meta: allowlisted_meta(rule.metadata()),
+                    author: rule_author(rule.metadata()),
                     patterns: pattern_matches(&rule),
                 }
             })
@@ -1117,6 +1143,38 @@ mod tests {
             .iter()
             .find(|m| m.name == name)
             .unwrap_or_else(|| panic!("no match {name}"))
+    }
+
+    #[test]
+    fn author_is_read_apart_from_the_allow_listed_metadata() {
+        let long = "x".repeat(MAX_META_TEXT_CHARS + 40);
+        let rules = format!(
+            "rule Credited {{ meta: Author = \"Jane\\tDoe\" severity = \"high\" \
+             strings: $m = \"CREDITED-MARKER\" condition: $m }}\n\
+             rule Blank {{ meta: author = \"   \" strings: $m = \"BLANK-MARKER\" condition: $m }}\n\
+             rule Long {{ meta: author = \"{long}\" strings: $m = \"LONG-MARKER\" condition: $m }}\n\
+             rule Number {{ meta: author = 7 strings: $m = \"NUMBER-MARKER\" condition: $m }}\n"
+        );
+        let (_dir, engine) = engine_with(&[("third/credit.yar", rules.as_str())]);
+        let matches = scan(&engine, b"CREDITED-MARKER BLANK-MARKER LONG-MARKER NUMBER-MARKER");
+
+        let credited = find(&matches, "Credited");
+        // The tab is a control character: replaced, never printed raw.
+        assert_eq!(credited.author.as_deref(), Some("Jane\u{fffd}Doe"));
+        assert!(
+            credited.meta.iter().any(|(k, _)| k == "severity"),
+            "severity still read"
+        );
+        assert!(
+            credited.meta.iter().all(|(k, _)| k != "author"),
+            "author is not in meta"
+        );
+        assert_eq!(find(&matches, "Blank").author, None);
+        assert_eq!(
+            find(&matches, "Long").author.as_deref().map(|a| a.chars().count()),
+            Some(MAX_META_TEXT_CHARS)
+        );
+        assert_eq!(find(&matches, "Number").author, None, "only text is an author");
     }
 
     #[test]

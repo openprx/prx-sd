@@ -204,6 +204,11 @@ pub struct Detection {
     /// Heuristic score.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<u32>,
+    /// The `author` metadata of a third-party YARA rule, control characters
+    /// replaced; kept because some rule licences require detection messages
+    /// to carry it. Absent for built-in rules and other layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     /// A cap (low `confidence` meta, the shipped cap of a low-trust source, or
     /// the user's per-source `max`) lowered the severity.
     #[serde(default)]
@@ -241,6 +246,7 @@ impl Detection {
             source: None,
             namespace: None,
             score: None,
+            author: None,
             capped: false,
             uncapped_severity: None,
             self_match: false,

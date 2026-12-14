@@ -173,7 +173,7 @@ Update signatures:
 
 `sd update` downloads the newest commit of [openprx/prx-sd-signatures](https://github.com/openprx/prx-sd-signatures) from GitHub — no configuration needed. The download is the archive of exactly the commit it checked, over TLS; the archive itself is not signed yet. The new `yara/` and `ioc/` trees replace the old ones, so rules withdrawn upstream are removed, and the commit is recorded only when every step succeeded. `sd daemon` runs the same update every `--update-hours` hours.
 
-The upstream rule sets keep their own licences (CC-BY-NC, GPL-2.0, Elastic License and others, listed in that repository's README); PRX-SD's MIT/Apache-2.0 licence does not cover them. Check them before you redistribute the rules or use them commercially.
+The upstream rule sets keep their own licences (among them GPL-2.0, Elastic License 2.0 and the Detection Rule License 1.1; see that repository); PRX-SD's MIT/Apache-2.0 licence does not cover them. Check them before you redistribute the rules or use them commercially.
 
 ```bash
 # Default: downloads from GitHub (no config needed)

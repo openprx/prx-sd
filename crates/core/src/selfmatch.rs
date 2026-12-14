@@ -346,6 +346,7 @@ mod tests {
             source: "builtin".into(),
             file_stem: "ns".into(),
             meta: Vec::new(),
+            author: None,
             patterns,
         }
     }

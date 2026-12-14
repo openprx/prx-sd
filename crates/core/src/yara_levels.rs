@@ -835,6 +835,11 @@ impl LevelPolicy {
         d.namespace = Some(m.namespace.clone());
         d.capped = c.capped;
         d.uncapped_severity = c.uncapped_severity;
+        // Credit third-party authors only: the built-in rules are the
+        // project's own (`author = "prx-sd"`).
+        if m.source != SOURCE_BUILTIN {
+            d.author.clone_from(&m.author);
+        }
         d
     }
 }
@@ -932,10 +937,26 @@ pub struct YaraOutcome {
     pub level: ThreatLevel,
     /// First non-info match in [`detection_order`].
     pub threat_name: Option<String>,
-    /// `yara rule: <rule> (<severity>)` per match, in [`detection_order`].
+    /// `yara rule: <rule> (<severity>)` per match, in [`detection_order`],
+    /// followed by `, author: <author>` for a rule outside the built-in set
+    /// that names one ([`detail`]).
     pub details: Vec<String>,
     /// One detection per match, in [`detection_order`].
     pub detections: Vec<Detection>,
+}
+
+/// The detail line of one YARA detection.
+///
+/// `yara rule: <rule> (<severity>)`, then `, author: <author>` when the
+/// detection carries one ([`LevelPolicy::detection`] sets it for rules from
+/// outside the built-in set). Some upstream rule licences (Detection Rule
+/// License 1.1) require a message based on a match to keep the rule's author.
+pub fn detail(d: &Detection) -> String {
+    let line = format!("yara rule: {} ({})", d.name, d.severity);
+    match d.author.as_deref() {
+        Some(author) => format!("{line}, author: {author}"),
+        None => line,
+    }
 }
 
 /// Cap the self-match `d` at medium when it is above medium, keeping the
@@ -972,10 +993,7 @@ impl YaraOutcome {
             .iter()
             .find(|d| d.severity > Severity::Info)
             .map(|d| d.name.clone());
-        let details = detections
-            .iter()
-            .map(|d| format!("yara rule: {} ({})", d.name, d.severity))
-            .collect();
+        let details = detections.iter().map(detail).collect();
         Self {
             level,
             threat_name,
@@ -1036,6 +1054,7 @@ mod tests {
             source: source.to_string(),
             file_stem: stem.to_string(),
             meta: meta.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect(),
+            author: None,
             patterns: Vec::new(),
         }
     }
@@ -1616,6 +1635,38 @@ mod tests {
             serde_json::to_value(YaraLevels::default()).expect("serialise"),
             json!({})
         );
+    }
+
+    #[test]
+    fn third_party_authors_are_kept_in_the_detection_and_its_detail() {
+        let p = LevelPolicy::default();
+        let credited = |source: &str, name: &str| YaraMatch {
+            author: Some("Jane Doe".into()),
+            ..m(source, "f", name, &[("severity", text("high"))])
+        };
+        let out = classify_matches(
+            &p,
+            &[
+                credited("signature-base", "SB"),
+                credited("builtin", "BI"),
+                m("elastic", "f", "EL", &[("severity", text("low"))]),
+            ],
+        );
+        assert_eq!(
+            out.details,
+            [
+                "yara rule: BI (high)",
+                // signature-base is capped at medium.
+                "yara rule: SB (medium), author: Jane Doe",
+                "yara rule: EL (low)"
+            ]
+        );
+        // The structured detection carries it for third-party rules only;
+        // absent, not null, otherwise.
+        let json = serde_json::to_value(&out.detections).expect("serialise");
+        assert!(json[0].get("author").is_none(), "built-in rules are not credited");
+        assert_eq!(json[1]["author"], "Jane Doe");
+        assert!(json[2].get("author").is_none(), "no author meta");
     }
 
     #[test]
