@@ -515,6 +515,29 @@ mod tests {
         assert_eq!(data_dir_untrusted_reason(501, 0o40750, true, 501), None);
     }
 
+    /// The precondition of most tests in this workspace, checked once with
+    /// one clear message: their fixtures are data directories created in the
+    /// temporary directory, and the trust rule refuses a directory on a
+    /// `nosuid`, FUSE or ownership-ignoring mount, or one that another user
+    /// can change. On such a host hundreds of tests fail with
+    /// `DataDirUntrusted`; this test names the cause. CI runs it before the
+    /// suite (CONTRIBUTING.md, "Test environment").
+    #[test]
+    fn test_environment_temporary_directory_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = DataDirTrust::assess(dir.path());
+        assert!(
+            trust.is_trusted(),
+            "TEST ENVIRONMENT: a directory created in the temporary directory ({}) is not a trusted data \
+             directory: {}. Most tests of this workspace keep their data directories there and will fail. The \
+             trust rule refuses directories on nosuid, FUSE or ownership-ignoring mounts and directories another \
+             user can change. Run the tests with TMPDIR on a trusted mount, for example: mkdir -p ~/tmp && \
+             TMPDIR=~/tmp cargo test --workspace (see CONTRIBUTING.md, Test environment).",
+            std::env::temp_dir().display(),
+            trust.reason().map_or("unknown reason", UntrustedReason::describe),
+        );
+    }
+
     #[test]
     fn temporary_data_dir_is_trusted_and_config_is_read() {
         let dir = tempfile::tempdir().unwrap();

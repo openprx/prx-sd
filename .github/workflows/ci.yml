@@ -247,6 +247,12 @@ jobs:
         if: runner.os == 'Linux'
         run: test "$(id -u)" -ne 0
 
+      # P012-2: most tests keep their data directories in TMPDIR, which the
+      # data-directory trust rule must accept; this one test names the cause
+      # when it does not (a nosuid or FUSE TMPDIR), before the suite fails.
+      - name: Check the test environment
+        run: cargo test -p prx-sd-core --lib test_environment_temporary_directory_is_trusted
+
       - name: Run tests
         run: cargo test --workspace
 

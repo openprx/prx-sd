@@ -46,6 +46,16 @@ cargo clippy -- -D warnings
 cargo test
 ```
 
+### Test environment
+
+Most tests create data directories in the temporary directory (`TMPDIR`, else `/tmp`), and PRX-SD trusts a data directory only when another user cannot change it: not on a `nosuid`, FUSE or ownership-ignoring mount, and no directory above it writable by others unless it is sticky (`/tmp` is fine). On a host whose temporary directory fails that rule, hundreds of tests fail with `DataDirUntrusted`. Check first:
+
+```bash
+cargo test -p prx-sd-core --lib test_environment_temporary_directory_is_trusted
+```
+
+If it fails, its message names the reason; run the suite with `TMPDIR` on a trusted mount, for example `mkdir -p ~/tmp && TMPDIR=~/tmp cargo test --workspace`. The refusal itself is tested separately: the mount predicate in `crates/safefs` (`mount_trust_refuses_nosuid_fuse_and_ignored_ownership`), and, as root on Linux, tests that mount a `nosuid` tmpfs and assert the refusal (`root_update_on_a_nosuid_mount_is_refused` in `crates/sdk/tests/update.rs`, `root_walk_refuses_symlink_on_nosuid_mount` in `crates/quarantine`). The tests marked `#[ignore = "needs root ..."]` run only in an isolated root container: `cargo test -p <crate> ... -- --ignored --test-threads=1` as root, with `TMPDIR` on a private mount without `nosuid`.
+
 ## What to Contribute
 
 ### Good First Issues
