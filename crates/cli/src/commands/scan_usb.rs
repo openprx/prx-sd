@@ -18,15 +18,9 @@ const MOUNT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1)
 /// `config.json` is read only when it is trusted (P008 batch 2 design 5.5).
 fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
     let mut config = super::data_dir_config(trust);
-
-    // Load the VT API key and YARA level overrides from config.json if present.
-    let doc = super::read_config_json(trust);
-    if let Some(key) = doc.as_ref().and_then(|d| d.get("vt_api_key")).and_then(|v| v.as_str()) {
-        config.vt_api_key = key.to_string();
-    }
-    super::apply_yara_levels(&mut config, doc.as_ref());
-    super::apply_scan_timeout(&mut config, doc.as_ref());
-
+    // No VirusTotal key: the mount is walked as a directory, and only the
+    // single-file path queries VirusTotal.
+    super::apply_config_json(&mut config, trust, super::read_config_json(trust).as_ref(), false);
     config
 }
 

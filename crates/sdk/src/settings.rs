@@ -18,7 +18,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use prx_sd_core::config::TIMEOUT_PER_FILE_MS_RANGE;
-use prx_sd_core::{DataDirTrust, ScanConfig, YaraLevels};
+use prx_sd_core::config_file::{
+    ARCHIVE_DEPTH, ARCHIVES, EXCLUDES, Extras, Field, HEURISTIC, MAX_FILE_SIZE, MAX_SCAN_THREADS, SCAN_FIELDS,
+    SCAN_THREADS, TIMEOUT, VT_KEY, apply_file_settings, nested, typed,
+};
+use prx_sd_core::{DataDirTrust, ScanConfig};
 use prx_sd_safefs::ops::{self, ModeRule, OwnerRule, WriteAttrs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -33,7 +37,6 @@ const MAX_EXCLUDES: usize = 1_000;
 const MAX_EXCLUDE_LEN: usize = 4_096;
 const MAX_URL_LEN: usize = 2_048;
 const MAX_KEY_LEN: usize = 256;
-const MAX_SCAN_THREADS: u32 = 1024;
 /// Largest `config.json` read; a larger file is [`SdkError::Corrupt`].
 const CONFIG_MAX: u64 = 1024 * KIB;
 
@@ -148,86 +151,12 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-/// A setting as stored: its top-level key and its key in the nested `scan`
-/// object, if it has one.
-struct Field {
-    flat: &'static str,
-    nested: Option<&'static str>,
-}
-
-const MAX_FILE_SIZE: Field = Field {
-    flat: "max_file_size",
-    nested: Some("max_file_size"),
-};
-const SCAN_THREADS: Field = Field {
-    flat: "scan_threads",
-    nested: Some("threads"),
-};
-const TIMEOUT: Field = Field {
-    flat: "timeout_per_file_ms",
-    nested: Some("timeout_per_file_ms"),
-};
-const HEURISTIC: Field = Field {
-    flat: "heuristic_threshold",
-    nested: Some("heuristic_threshold"),
-};
-const ARCHIVES: Field = Field {
-    flat: "scan_archives",
-    nested: Some("scan_archives"),
-};
-const ARCHIVE_DEPTH: Field = Field {
-    flat: "max_archive_depth",
-    nested: Some("max_archive_depth"),
-};
-const EXCLUDES: Field = Field {
-    flat: "exclude_paths",
-    nested: Some("exclude_paths"),
-};
-const VT_KEY: Field = Field {
-    flat: "vt_api_key",
-    nested: Some("vt_api_key"),
-};
+// The keys and their reading are shared with every other consumer of
+// `config.json` (`prx_sd_core::config_file`, P012-4).
 const UPDATE_URL: Field = Field {
     flat: "update_server_url",
     nested: None,
 };
-
-const SCAN_FIELDS: [&Field; 8] = [
-    &MAX_FILE_SIZE,
-    &SCAN_THREADS,
-    &TIMEOUT,
-    &HEURISTIC,
-    &ARCHIVES,
-    &ARCHIVE_DEPTH,
-    &EXCLUDES,
-    &VT_KEY,
-];
-
-fn nested(doc: &Map<String, Value>) -> Option<&Map<String, Value>> {
-    doc.get("scan").and_then(Value::as_object)
-}
-
-/// The stored value of a field: top level first, then nested; `null` counts
-/// as absent.
-fn lookup<'a>(doc: &'a Map<String, Value>, field: &Field) -> Option<&'a Value> {
-    let flat = doc.get(field.flat).filter(|v| !v.is_null());
-    flat.or_else(|| {
-        field
-            .nested
-            .and_then(|key| nested(doc)?.get(key))
-            .filter(|v| !v.is_null())
-    })
-}
-
-fn typed<T: serde::de::DeserializeOwned>(doc: &Map<String, Value>, field: &Field, default: T) -> T {
-    match lookup(doc, field) {
-        None => default,
-        Some(value) => serde_json::from_value(value.clone()).unwrap_or_else(|e| {
-            tracing::warn!(key = field.flat, error = %e, "ignoring config value of the wrong type");
-            default
-        }),
-    }
-}
 
 fn layout_of(doc: &Map<String, Value>) -> ConfigLayout {
     let flat = SCAN_FIELDS
@@ -563,46 +492,18 @@ pub fn load_scan_config(data_dir: &Path, file: &Path) -> Result<ScanConfig, SdkE
             Map::new()
         }
     };
-    let defaults = ScanConfig::default();
-    let threads: u32 = typed(
+    let mut config = ScanConfig::default().with_data_dir_trust(trust);
+    // The TUI's Settings screen is where a user keeps their exclusions; the
+    // SDK never gives the VirusTotal key to the engine.
+    apply_file_settings(
+        &mut config,
         &doc,
-        &SCAN_THREADS,
-        u32::try_from(defaults.scan_threads).unwrap_or(u32::MAX),
+        Extras {
+            exclude_paths: true,
+            vt_api_key: false,
+        },
     );
-    let mut config = ScanConfig::default()
-        .with_data_dir_trust(trust)
-        .with_max_file_size(typed(&doc, &MAX_FILE_SIZE, defaults.max_file_size))
-        // The file is not validated on read; keep a hand-edited value sane.
-        .with_scan_threads(usize::try_from(threads.min(MAX_SCAN_THREADS)).unwrap_or(1))
-        .with_timeout(timeout_in_range(typed(&doc, &TIMEOUT, defaults.timeout_per_file_ms)))
-        .with_heuristic_threshold(typed(&doc, &HEURISTIC, defaults.heuristic_threshold));
-    config.scan_archives = typed(&doc, &ARCHIVES, defaults.scan_archives);
-    config.max_archive_depth = typed(&doc, &ARCHIVE_DEPTH, defaults.max_archive_depth);
-    config.exclude_paths = typed(&doc, &EXCLUDES, defaults.exclude_paths);
-    if let Some(value) = doc.get("yara_levels") {
-        let (levels, warnings) = YaraLevels::from_config_value(value);
-        for warning in &warnings {
-            tracing::warn!("config.json: {warning}");
-        }
-        config.yara_levels = levels;
-    }
     Ok(config)
-}
-
-/// `ms` when it is in the settings range of `timeout_per_file_ms`, else the
-/// default with a warning: the file is not validated on read, and the value
-/// sets the YARA time limits (P008 batch 2 design 7.2).
-fn timeout_in_range(ms: u64) -> u64 {
-    if TIMEOUT_PER_FILE_MS_RANGE.contains(&ms) {
-        return ms;
-    }
-    let default = ScanConfig::default().timeout_per_file_ms;
-    tracing::warn!(
-        value = ms,
-        default,
-        "config.json: timeout_per_file_ms out of range; using the default"
-    );
-    default
 }
 
 impl Sdk {
@@ -656,16 +557,20 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn out_of_range_timeout_on_read_keeps_the_default() {
-        assert_eq!(timeout_in_range(100), 100);
-        assert_eq!(timeout_in_range(600_000), 600_000);
-        assert_eq!(timeout_in_range(99), 30_000);
-        assert_eq!(timeout_in_range(600_001), 30_000);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.json");
         std::fs::write(&file, r#"{"scan": {"timeout_per_file_ms": 5}}"#).unwrap();
         assert_eq!(load_scan_config(dir.path(), &file).unwrap().timeout_per_file_ms, 30_000);
         std::fs::write(&file, r#"{"timeout_per_file_ms": 2000}"#).unwrap();
         assert_eq!(load_scan_config(dir.path(), &file).unwrap().timeout_per_file_ms, 2000);
+        for (ms, expected) in [(100, 100), (600_000, 600_000), (99, 30_000), (600_001, 30_000)] {
+            std::fs::write(&file, format!(r#"{{"timeout_per_file_ms": {ms}}}"#)).unwrap();
+            assert_eq!(
+                load_scan_config(dir.path(), &file).unwrap().timeout_per_file_ms,
+                expected,
+                "{ms}"
+            );
+        }
     }
 
     #[test]

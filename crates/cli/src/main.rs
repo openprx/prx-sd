@@ -261,9 +261,14 @@ enum Commands {
     Scan {
         /// Path to scan (file or directory).
         path: PathBuf,
-        /// Recurse into subdirectories (default for directories).
-        #[arg(short, long, default_value_t = true)]
+        /// Recurse into subdirectories (the default for directories; kept
+        /// for compatibility).
+        #[arg(short, long, overrides_with = "no_recursive")]
         recursive: bool,
+        /// Scan only the files directly in the directory, not its
+        /// subdirectories.
+        #[arg(long, overrides_with = "recursive")]
+        no_recursive: bool,
         /// Output results as JSON instead of human-readable text.
         #[arg(long, conflicts_with = "json_object")]
         json: bool,
@@ -591,7 +596,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Scan {
             path,
-            recursive,
+            recursive: _,
+            no_recursive,
             json,
             json_object,
             threads,
@@ -611,7 +617,7 @@ async fn main() -> Result<()> {
             };
             let outcome = commands::scan::run(
                 path,
-                recursive,
+                !no_recursive,
                 output_form,
                 threads,
                 auto_quarantine,
@@ -765,6 +771,23 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--recursive` was a flag that defaulted to true and could not be
+    /// turned off; `--no-recursive` turns it off, the last of the two wins.
+    #[test]
+    fn scan_recursion_can_be_turned_off() {
+        use clap::Parser as _;
+        let no_recursive = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Scan { no_recursive, .. } => no_recursive,
+            _ => panic!("not a scan"),
+        };
+        assert!(!no_recursive(&["sd", "scan", "/x"]));
+        assert!(!no_recursive(&["sd", "scan", "-r", "/x"]));
+        assert!(!no_recursive(&["sd", "scan", "/x", "--recursive"]));
+        assert!(no_recursive(&["sd", "scan", "/x", "--no-recursive"]));
+        assert!(!no_recursive(&["sd", "scan", "/x", "--no-recursive", "--recursive"]));
+        assert!(no_recursive(&["sd", "scan", "--recursive", "/x", "--no-recursive"]));
+    }
 
     #[test]
     fn first_run_line_escapes_hostile_data_dir() {

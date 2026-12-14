@@ -22,26 +22,15 @@ fn build_config(
     default_exclusions: bool,
 ) -> ScanConfig {
     let mut config = super::data_dir_config(trust);
-
+    // config.json first (the scan settings, the VirusTotal key, and
+    // `exclude_paths` of root's own configuration only: design 4.9, audit
+    // P2-4), then the flags, which win.
+    super::apply_config_json(&mut config, trust, super::read_config_json(trust).as_ref(), true);
     if let Some(t) = threads {
         config = config.with_scan_threads(t);
     }
     config.default_exclusions = default_exclusions;
-
-    // Load the VT API key and YARA level overrides from config.json if present.
-    let doc = super::read_config_json(trust);
-    // `--exclude`, plus `exclude_paths` of root's own configuration only
-    // (design 4.9, audit P2-4).
-    config.exclude_paths = exclude;
-    config
-        .exclude_paths
-        .extend(super::config_exclude_paths(trust, doc.as_ref()));
-    if let Some(key) = doc.as_ref().and_then(|d| d.get("vt_api_key")).and_then(|v| v.as_str()) {
-        config.vt_api_key = key.to_string();
-    }
-    super::apply_yara_levels(&mut config, doc.as_ref());
-    super::apply_scan_timeout(&mut config, doc.as_ref());
-
+    config.exclude_paths.extend(exclude);
     config
 }
 

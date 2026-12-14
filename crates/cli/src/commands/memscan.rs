@@ -15,9 +15,7 @@ use prx_sd_core::{DataDirTrust, ScanConfig, ScanEngine, ThreatLevel};
 /// data directory is trusted (P008 batch 2 design 5.5).
 fn build_config(trust: &Arc<DataDirTrust>) -> ScanConfig {
     let mut config = super::data_dir_config(trust);
-    let doc = super::read_config_json(trust);
-    super::apply_yara_levels(&mut config, doc.as_ref());
-    super::apply_scan_timeout(&mut config, doc.as_ref());
+    super::apply_config_json(&mut config, trust, super::read_config_json(trust).as_ref(), false);
     config
 }
 

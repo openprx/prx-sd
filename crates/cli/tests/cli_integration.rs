@@ -3013,3 +3013,41 @@ fn trust_revoke_without_index_removes_nothing() {
         .success()
         .stdout(predicate::str::contains("0 grant(s) removed"));
 }
+
+/// P012-4 (audit B03): `sd config set scan.max_file_size` governs `sd scan`,
+/// as it governs the TUI: every consumer reads `config.json` through
+/// `prx_sd_core::config_file`.
+#[test]
+fn config_set_size_limit_applies_to_scan() {
+    let data = setup_data_dir();
+    let targets = tempfile::tempdir().unwrap();
+    fs::write(targets.path().join("small.txt"), "tiny").unwrap();
+    fs::write(targets.path().join("large.txt"), "x".repeat(100)).unwrap();
+    let target = targets.path().to_str().unwrap();
+
+    let summary = |doc: &serde_json::Value| {
+        (
+            doc["summary"]["scanned"].clone(),
+            doc["summary"]["skipped_too_large"].clone(),
+        )
+    };
+    let before = sd_json(data.path(), &["scan", target, "--json-object"]);
+    assert_eq!(
+        summary(&before),
+        (serde_json::json!(2), serde_json::json!(0)),
+        "{before:#}"
+    );
+
+    sd_cmd()
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["config", "set", "scan.max_file_size", "16"])
+        .assert()
+        .success();
+    let after = sd_json(data.path(), &["scan", target, "--json-object"]);
+    assert_eq!(
+        summary(&after),
+        (serde_json::json!(1), serde_json::json!(1)),
+        "{after:#}"
+    );
+}

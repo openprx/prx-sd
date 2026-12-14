@@ -14,9 +14,9 @@ expression: shown.as_str()
 │ Health:             no problem found                                         │
 │                                                                              │
 │ Update                                                                       │
-│ The configuration sets update_server_url. The terminal interface updates     │
-│ from the public repository only; run sd update to use your server.           │
-│                                                                              │
+│ The configuration sets update_server_url, which this version does not        │
+│ support; sd update refuses it too. Clear Update server URL in Settings to    │
+│ update from the public repository.                                           │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -24,4 +24,4 @@ expression: shown.as_str()
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- c u Check, Update (update server set; use the CLI)   ? Help   q Quit
+ c u Check, Update (update server set; not supported)   ? Help   q Quit

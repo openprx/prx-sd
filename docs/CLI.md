@@ -29,10 +29,11 @@ sd scan /path --json-object --strict-exit
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `-r, --recursive <BOOL>` | Recurse into subdirectories | `true` for directories |
+| `-r, --recursive` | Recurse into subdirectories | on for directories |
+| `--no-recursive` | Scan only the files directly in the directory; each is scanned like a single file, so with a `vt_api_key` it is also looked up on VirusTotal | |
 | `--json` | Output results as JSON (an array of results) | |
 | `--json-object` | Output one JSON object with the results and a summary that counts skipped files; see [JSON output](#json-output) | |
-| `-t, --threads <NUM>` | Number of scanner threads | CPU count |
+| `-t, --threads <NUM>` | Number of scanner threads | `scan_threads` of `config.json`, else the CPU count |
 | `--auto-quarantine` | Automatically quarantine files whose verdict is `Malicious`; refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) | |
 | `--remediate` | Auto-remediate: kill processes, quarantine, report persistence entries (report-only, see [Remediation Policy](#remediation-policy)); refused (exit code 2) with an [untrusted data directory](#untrusted-data-directory) | |
 | `-e, --exclude <PATTERN>` | Glob patterns to exclude (repeatable) | |
@@ -76,7 +77,7 @@ Skipped files are counted, never reported as Clean. The text summary adds `Skipp
 
 **Copies of the product's rule text.** A YARA detection on a file that carries a byte-identical copy of a loaded rule, with every match of that rule inside the copied rule text, is capped at `Suspicious` when the rule no longer fires once that rule text is blanked out: the file is scanned again by the same rule set with every byte of the verified rule text replaced by a space (same length, everything else unchanged). A rule that still fires through another part of its condition (`$a or uint32(0) == ...`, `filesize`, a reference to another rule) keeps its full severity, and so does every rule when that second scan does not complete. A file that is byte for byte a loaded rule file is capped without the second scan. The capped detection carries `"self_match": true`, the result `"signature_source": true` and the detail `self-match: file contains PRX-SD's own rule text; YARA verdict capped at Suspicious`. Automatic actions (`--auto-quarantine`, `--remediate` with `on_malicious` or `on_suspicious`, the daemon, `sd monitor --block`) and the audit record are decided from the detections that are not self-matches: a file whose only detection is a self-match is not acted on, while another detection on the same file (a different rule, a hash or heuristic match) is acted on at its own level and named in the audit record. A match outside the rule text (in a comment, in appended data, in an edited rule), a rule that matched without a pattern, a file over 4 MiB, and a hash or heuristic detection keep their full severity. A built-in rule capped this way does not hide a disk rule of the same source and name that detected something else in the file.
 
-**Exclusions from `config.json`.** `sd scan`, `sd monitor` and `sd daemon` read `exclude_paths` from `<data-dir>/config.json` only when they run as root and the data directory is root's own (trusted and owned by root), for example to keep a root service from reporting other users' rule stores. A user's `config.json` is not read for exclusions by the CLI; use `--exclude`.
+**Exclusions from `config.json`.** The CLI commands (`sd scan`, `sd scan-usb`, `sd monitor`, `sd daemon`) read `exclude_paths` from `<data-dir>/config.json` only when they run as root and the data directory is root's own (trusted and owned by root), for example to keep a root service from reporting other users' rule stores. A user's `config.json` is not read for exclusions by the CLI; use `--exclude`.
 
 #### Acting on the file that was scanned
 
@@ -181,7 +182,7 @@ Text output lists the details of each threat with the rule's severity, for examp
 YARA scans each file in two tiers, each with its own scanner and time limit: first the built-in rules compiled into `sd`, then the rules from `<data-dir>/yara/` and `yara-local/`.
 
 - The built-in tier's limit is 5 seconds, or half a second per MiB of the file when that is more (50 s for a 100 MiB file). It does not shrink when you lower `timeout_per_file_ms`.
-- The disk tier's limit is `timeout_per_file_ms` from `config.json`, rounded up to whole seconds and at least 2 s (default 30 000, so 30 s). The key is read at the top level, else as `scan.timeout_per_file_ms`, by `sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monitor`, `sd daemon` and the SDK, and only from a [trusted data directory](#untrusted-data-directory). A value outside 100 to 600 000 (milliseconds), or one that is not a whole number, is not applied: the default is used and one warning is logged.
+- The disk tier's limit is `timeout_per_file_ms` from `config.json`, rounded up to whole seconds and at least 2 s (default 30 000, so 30 s). The key is read at the top level, else as `scan.timeout_per_file_ms`, by every command that scans and by the SDK (see [Settings in `config.json`](#settings-in-configjson)), and only from a [trusted data directory](#untrusted-data-directory). A value outside 100 to 600 000 (milliseconds), or one that is not a whole number, is not applied: the default is used and one warning is logged.
 - YARA-X counts the limit in whole seconds, so a limit of N seconds stops the scan after N-1 to N seconds.
 
 A tier that hits its limit loses its matches, and the file is reported as **incomplete**:
@@ -571,7 +572,7 @@ Manage engine configuration.
 ```bash
 sd config show
 sd config set scan.max_file_size 104857600
-sd config set scan.follow_symlinks true
+sd config set scan.scan_archives false
 sd config reset
 ```
 
@@ -584,6 +585,24 @@ sd config reset
 Values support JSON types: boolean (`true`/`false`), numbers, `null`, arrays, objects.
 
 The command reads and writes `config.json` of the data directory that its [trust decision](#untrusted-data-directory) judged. With an untrusted data directory, `set` and `reset` are refused (exit code 2), and `show` shows the file read-only with a note; the scan commands do not apply it there.
+
+### Settings in `config.json`
+
+Every command that scans (`sd scan`, `sd scan-usb`, `sd scan-memory`, `sd monitor`, `sd daemon`, `sd trust baseline`) and the SDK, which the terminal UI uses, read the scan settings of `config.json` the same way. A key is read at the top level first, then in the nested `scan` object that `sd config set scan.<key>` writes; `null` counts as absent. A value of the wrong type is skipped with a warning in the log and the default applies. Nothing is read from an [untrusted data directory](#untrusted-data-directory).
+
+| Top-level key | `sd config set` key | Default | Read by | Effect |
+|---|---|---|---|---|
+| `max_file_size` | `scan.max_file_size` | 104857600 (100 MiB) | every command, SDK | Larger files are skipped and counted (`Skipped (too large)`); also the size limit of automatic quarantine |
+| `scan_threads` | `scan.threads` | CPU count | every command, SDK | Threads of a directory scan (at most 1024); `sd scan --threads` wins |
+| `timeout_per_file_ms` | `scan.timeout_per_file_ms` | 30000 | every command, SDK | The disk YARA tier's time limit; 100 to 600000, otherwise the default (see [Time limits](#time-limits)) |
+| `heuristic_threshold` | `scan.heuristic_threshold` | 60 | every command, SDK | Heuristic score from which a file is `Malicious` |
+| `scan_archives` | `scan.scan_archives` | `true` | every command, SDK | Look inside archives |
+| `max_archive_depth` | `scan.max_archive_depth` | 3 | every command, SDK | How many archives deep to look |
+| `yara_levels` | (edit the file) | none | every command, SDK | [YARA rule severity overrides](#yara-rule-severity-overrides-yara_levels) |
+| `exclude_paths` | `scan.exclude_paths` | `[]` | CLI: only root with root's own data directory; SDK: always | Glob patterns that are not scanned; see [Exclusions from `config.json`](#default-exclusions) |
+| `vt_api_key` | `scan.vt_api_key` | empty | `sd scan` only | VirusTotal lookup of files no local layer flagged, for a file target and `--no-recursive`; recursive directory scans, `sd scan-usb`, the real-time commands and the SDK never query VirusTotal |
+
+The one deliberate difference is `exclude_paths`: a user's `config.json` can be changed by anything running as that user, so the CLI takes exclusions from it only for root's own configuration and otherwise only from `--exclude`; the terminal UI keeps a user's exclusions in its Settings screen and applies them. Other keys (`update_server_url`, `quarantine.auto_quarantine` for the daemon, `community`) belong to their commands and are described there.
 
 ### YARA rule severity overrides (`yara_levels`)
 

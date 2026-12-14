@@ -24,6 +24,7 @@
 //! ```
 
 pub mod config;
+pub mod config_file;
 pub mod datadir;
 pub mod engine;
 pub mod engines;
