@@ -95,9 +95,10 @@ signatures-loading = Reading the signature summary…
 # Signatures screen, heading of the update part.
 signatures-update-heading = Update
 
-# Signatures screen: the configuration names an update server of its own.
-# $command (Text) the command that uses it, never translated (sd update)
-signatures-legacy-server = The configuration sets update_server_url. The terminal interface updates from the public repository only; run { $command } to use your server.
+# Signatures screen: the configuration names an update server of its own,
+# which this version does not support.
+# $command (Text) the CLI update command, never translated (sd update)
+signatures-legacy-server = The configuration sets update_server_url, which this version does not support; { $command } refuses it too. Clear Update server URL in Settings to update from the public repository.
 
 # Signatures screen, before any check.
 # $check (Text) the key that checks, never translated (c)

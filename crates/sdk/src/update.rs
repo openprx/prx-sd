@@ -40,9 +40,10 @@ use crate::settings::validate_url_field;
 const GITHUB_COMMITS_API_URL: &str =
     "https://api.github.com/repos/openprx/prx-sd-signatures/commits?per_page=1&sha=main";
 
-/// Tarball of the `main` branch of the public signature repository.
+/// Start of the tarball URL of one commit of the public signature
+/// repository (`<prefix><commit>.tar.gz`).
 #[cfg(unix)]
-const GITHUB_TARBALL_URL: &str = "https://github.com/openprx/prx-sd-signatures/archive/refs/heads/main.tar.gz";
+const GITHUB_TARBALL_URL_PREFIX: &str = "https://github.com/openprx/prx-sd-signatures/archive/";
 
 const MIB: u64 = 1024 * 1024;
 
@@ -134,7 +135,9 @@ pub enum SignatureSource {
         /// Returns a JSON array of commits, newest first, in the GitHub
         /// commits API format.
         commits_api_url: String,
-        /// Returns the gzip-compressed tarball of that commit.
+        /// Returns the gzip-compressed tarball of that commit. Asked as
+        /// given: unlike the public repository, whose tarball is asked for
+        /// by the commit id read, this URL names no commit.
         tarball_url: String,
     },
 }
@@ -189,12 +192,23 @@ impl UpdateLimits {
 /// A running signature update.
 pub type UpdateJob = Job<UpdateEvent, UpdateOutcome>;
 
+/// Where the tarball of a source comes from.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+enum Tarball {
+    /// `<prefix><commit>.tar.gz`: the archive of exactly the commit read
+    /// (audit 2026-12-14 F3).
+    PerCommit(&'static str),
+    /// One URL, whatever the commit.
+    Fixed(String),
+}
+
 /// The two endpoints of a source, validated.
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 struct Endpoints {
     commits: String,
-    tarball: String,
+    tarball: Tarball,
 }
 
 /// Refuse a custom source whose URLs are neither `https://` nor loopback
@@ -219,16 +233,25 @@ impl Endpoints {
         Ok(match source {
             SignatureSource::GitHubDefault => Self {
                 commits: GITHUB_COMMITS_API_URL.to_string(),
-                tarball: GITHUB_TARBALL_URL.to_string(),
+                tarball: Tarball::PerCommit(GITHUB_TARBALL_URL_PREFIX),
             },
             SignatureSource::Custom {
                 commits_api_url,
                 tarball_url,
             } => Self {
                 commits: commits_api_url.clone(),
-                tarball: tarball_url.clone(),
+                tarball: Tarball::Fixed(tarball_url.clone()),
             },
         })
+    }
+
+    /// The tarball URL of `commit`, a commit id `http::latest_commit`
+    /// checked.
+    fn tarball_of(&self, commit: &str) -> String {
+        match &self.tarball {
+            Tarball::PerCommit(prefix) => format!("{prefix}{commit}.tar.gz"),
+            Tarball::Fixed(url) => url.clone(),
+        }
     }
 }
 
@@ -396,10 +419,11 @@ async fn run(
     }
 
     let limits = sdk.inner.update_limits;
+    let tarball_url = endpoints.tarball_of(&remote.sha);
     let (staging, archive_file) = blocking(move || install::Staging::create(&data_dir, guard_euid)).await?;
     let downloaded = http::download(
         &client,
-        &endpoints.tarball,
+        &tarball_url,
         archive_file,
         limits.max_download,
         &events,
@@ -685,14 +709,20 @@ mod tests {
     fn endpoints_follow_the_source() {
         let endpoints = Endpoints::of(&SignatureSource::GitHubDefault).unwrap();
         assert!(endpoints.commits.starts_with("https://"));
-        assert!(endpoints.tarball.starts_with("https://"));
+        // Audit 2026-12-14 F3: the public tarball is the commit read, never
+        // the moving head of `main`.
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            endpoints.tarball_of(commit),
+            format!("https://github.com/openprx/prx-sd-signatures/archive/{commit}.tar.gz")
+        );
         let custom = Endpoints::of(&SignatureSource::Custom {
             commits_api_url: "http://127.0.0.1:9/c".to_string(),
             tarball_url: "http://127.0.0.1:9/t".to_string(),
         })
         .unwrap();
         assert_eq!(custom.commits, "http://127.0.0.1:9/c");
-        assert_eq!(custom.tarball, "http://127.0.0.1:9/t");
+        assert_eq!(custom.tarball_of(commit), "http://127.0.0.1:9/t");
         assert!(
             Endpoints::of(&SignatureSource::Custom {
                 commits_api_url: "http://example.org/c".to_string(),

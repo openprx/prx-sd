@@ -892,13 +892,16 @@ fn import_hash_tree(dir: &Dir, db: &SignatureDatabase, depth: usize) -> Result<u
                 if ext != "txt" && ext != "csv" {
                     continue;
                 }
-                let Ok(mut file) = fsat::open_file_nofollow(dir, &name) else {
-                    continue;
+                // A file that cannot be opened or read as UTF-8 fails the
+                // install, so `commit_sha` is not written and the next
+                // update tries again (audit 2026-12-14 F4), as `sd update`.
+                let unreadable = |e: &dyn std::fmt::Display| SdkError::Corrupt {
+                    what: "signature hash file",
+                    detail: format!("{}: {e}", Path::new(&name).display()),
                 };
+                let mut file = fsat::open_file_nofollow(dir, &name).map_err(|e| unreadable(&e))?;
                 let mut text = String::new();
-                if file.read_to_string(&mut text).is_err() {
-                    continue; // not UTF-8: skipped, as `sd update` does
-                }
+                file.read_to_string(&mut text).map_err(|e| unreadable(&e))?;
                 total = total.saturating_add(import_hash_text(&text, db)?);
             }
             _ => {}

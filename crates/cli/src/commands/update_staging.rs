@@ -218,30 +218,34 @@ pub fn extract_normalised<R: Read>(archive: &mut tar::Archive<R>, dest: &Path) -
     Ok(report)
 }
 
-/// Copy the regular files and directories under `src` into `dst`,
-/// overwriting files. Entries are judged with `lstat` and links are never
-/// followed, in the source or at the destination.
-pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in walkdir::WalkDir::new(src).min_depth(1).follow_links(false) {
-        let entry = entry?;
-        let rel = entry.path().strip_prefix(src).context("path strip_prefix failed")?;
-        let target = dst.join(rel);
-        let kind = entry.file_type();
-        if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
-            tracing::warn!(path = ?target, "link at the destination left in place, not written through");
-            continue;
+/// Replace the tree `name` of the data directory `data_dir` with `src`, a
+/// directory unpacked inside `staging`. The live tree, when there is one, is
+/// first moved into `staging` (and removed with it), then `src` is moved
+/// into its place; both are renames inside the data directory. The result is
+/// exactly the downloaded tree, so a file withdrawn upstream is gone, as with
+/// the SDK's update job (audit 2026-12-14 A03). A link, or anything other
+/// than a directory, at the live name is refused and left in place; when the
+/// second rename fails, the first is undone.
+pub fn replace_tree(staging: &Staging, src: &Path, data_dir: &Path, name: &str) -> Result<()> {
+    let live = data_dir.join(name);
+    let old = staging.path().join(format!("previous-{name}"));
+    let had_live = match fs::symlink_metadata(&live) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("{} is a symbolic link; not replaced", live.display())
         }
-        if kind.is_dir() {
-            fs::create_dir_all(&target)?;
-        } else if kind.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(entry.path(), &target)?;
-        } else {
-            tracing::warn!(path = ?entry.path(), "not a regular file; not copied");
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => anyhow::bail!("{} is not a directory; not replaced", live.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).with_context(|| format!("failed to inspect {}", live.display())),
+    };
+    if had_live {
+        fs::rename(&live, &old).with_context(|| format!("failed to move {} aside", live.display()))?;
+    }
+    if let Err(e) = fs::rename(src, &live) {
+        if had_live && let Err(undo) = fs::rename(&old, &live) {
+            tracing::error!(error = %undo, path = ?live, "cannot move the previous signature tree back");
         }
+        return Err(e).with_context(|| format!("failed to install {}", live.display()));
     }
     Ok(())
 }
@@ -524,29 +528,56 @@ mod tests {
         assert_eq!(plain_relative(Path::new(".")), None);
     }
 
+    /// The staged tree replaces the live one whole: a withdrawn file is
+    /// gone, the old tree ends in the staging directory, and a link at the
+    /// live name is refused and left in place.
     #[cfg(unix)]
     #[test]
-    fn copy_never_follows_links() {
+    fn replace_tree_installs_exactly_the_staged_tree_and_refuses_a_link() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
-        let dst = tmp.path().join("dst");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(data.join("yara/feed")).unwrap();
+        fs::write(data.join("yara/feed/withdrawn.yar"), b"old").unwrap();
+        fs::write(data.join("yara/kept.yar"), b"old").unwrap();
+
+        let staging = staging_dir(&data).unwrap();
+        let src = staging.path().join("root/yara");
+        fs::create_dir_all(src.join("feed")).unwrap();
+        fs::write(src.join("kept.yar"), b"new").unwrap();
+        fs::write(src.join("feed/added.yar"), b"new").unwrap();
+        replace_tree(&staging, &src, &data, "yara").unwrap();
+        assert_eq!(fs::read(data.join("yara/kept.yar")).unwrap(), b"new");
+        assert_eq!(fs::read(data.join("yara/feed/added.yar")).unwrap(), b"new");
+        assert!(!data.join("yara/feed/withdrawn.yar").exists());
+        assert!(staging.path().join("previous-yara/feed/withdrawn.yar").exists());
+
+        // A first install: nothing to move aside.
+        let src = staging.path().join("root/ioc");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("ips.txt"), b"192.0.2.1\n").unwrap();
+        replace_tree(&staging, &src, &data, "ioc").unwrap();
+        assert_eq!(fs::read(data.join("ioc/ips.txt")).unwrap(), b"192.0.2.1\n");
+
+        // A link at the live name is neither followed nor replaced.
         let outside = tmp.path().join("outside");
-        fs::create_dir_all(src.join("sub")).unwrap();
         fs::create_dir_all(&outside).unwrap();
-        fs::create_dir_all(&dst).unwrap();
-        fs::write(src.join("sub/a.yar"), b"a").unwrap();
-        fs::write(src.join("b.yar"), b"new").unwrap();
-        fs::write(outside.join("secret"), b"secret").unwrap();
-        std::os::unix::fs::symlink(outside.join("secret"), src.join("link.yar")).unwrap();
-        std::os::unix::fs::symlink(&outside, src.join("dirlink")).unwrap();
-        // A link at the destination is not written through.
-        fs::write(outside.join("victim"), b"victim").unwrap();
-        std::os::unix::fs::symlink(outside.join("victim"), dst.join("b.yar")).unwrap();
-        copy_dir_recursive(&src, &dst).unwrap();
-        assert_eq!(fs::read(dst.join("sub/a.yar")).unwrap(), b"a");
-        assert!(fs::symlink_metadata(dst.join("link.yar")).is_err());
-        assert!(fs::symlink_metadata(dst.join("dirlink")).is_err());
-        assert_eq!(fs::read(outside.join("victim")).unwrap(), b"victim");
+        fs::write(outside.join("victim.yar"), b"victim").unwrap();
+        fs::remove_dir_all(data.join("yara")).unwrap();
+        std::os::unix::fs::symlink(&outside, data.join("yara")).unwrap();
+        let src = staging.path().join("root2/yara");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("x.yar"), b"new").unwrap();
+        assert!(replace_tree(&staging, &src, &data, "yara").is_err());
+        assert!(
+            fs::symlink_metadata(data.join("yara"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(outside.join("victim.yar")).unwrap(), b"victim");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        drop(staging);
+        assert_eq!(fs::read(outside.join("victim.yar")).unwrap(), b"victim");
     }
 
     #[cfg(unix)]

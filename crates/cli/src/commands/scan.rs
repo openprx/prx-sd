@@ -45,8 +45,7 @@ fn build_config(
     config
 }
 
-/// Quarantine the scanned file of `result` using the AES-256-GCM encrypted
-/// vault: only while the file at its path still carries the scan's stamp
+/// Quarantine the scanned file of `result` in the encrypted vault: only while the file at its path still carries the scan's stamp
 /// (design 14.2 item 6), and at most `max_len` bytes, the scan
 /// configuration's `max_file_size` (design 15.2 item 2). A refused add leaves
 /// the file in place and is not retried with another method (design 2.5).
@@ -67,28 +66,53 @@ fn quarantine_file(
     Ok(report)
 }
 
+/// Where `sd scan` writes its progress and status lines: standard output
+/// for text, standard error with `--json` and `--json-object`, whose
+/// standard output carries the JSON document and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lines {
+    Stdout,
+    Stderr,
+}
+
+impl Lines {
+    const fn of(output_form: ScanOutput) -> Self {
+        match output_form {
+            ScanOutput::Text => Self::Stdout,
+            ScanOutput::Json | ScanOutput::JsonObject => Self::Stderr,
+        }
+    }
+
+    fn say(self, line: impl std::fmt::Display) {
+        match self {
+            Self::Stdout => println!("{line}"),
+            Self::Stderr => eprintln!("{line}"),
+        }
+    }
+}
+
 /// `--auto-quarantine`: quarantine the results that permit an automatic
 /// action ([`ScanResult::permits_automatic_action`]) and return the paths
 /// that were quarantined. `max_len` is the scan configuration's
 /// `max_file_size`.
-fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64) -> Vec<PathBuf> {
+fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64, lines: Lines) -> Vec<PathBuf> {
     let threats: Vec<&ScanResult> = results.iter().filter(|r| r.permits_automatic_action()).collect();
     let mut quarantined = Vec::new();
     if threats.is_empty() {
         return quarantined;
     }
-    println!(
+    lines.say(format_args!(
         "\n{} quarantining {} malicious file(s)...",
         ">>>".yellow().bold(),
         threats.len()
-    );
+    ));
     for r in threats {
         let threat_name = r.threat_name.as_deref().unwrap_or("Unknown");
         match quarantine_file(r, threat_name, data_dir, max_len) {
             Ok(report) => {
-                println!("  {} {}", "Quarantined:".red().bold(), r.path.display());
+                lines.say(format_args!("  {} {}", "Quarantined:".red().bold(), r.path.display()));
                 if let Some(note) = super::other_links_note(report.other_links) {
-                    println!("    {} {note}", "note:".yellow());
+                    lines.say(format_args!("    {} {note}", "note:".yellow()));
                 }
                 quarantined.push(r.path.clone());
             }
@@ -105,7 +129,7 @@ fn quarantine_permitted(results: &[ScanResult], data_dir: &Path, max_len: u64) -
 /// Run remediation for detected threats. Each action is bound to the scanned
 /// file (`ScanResult::file_stamp`, design 14.2); a quarantine accepts at most
 /// `max_len` bytes, the scan configuration's `max_file_size` (design 15.2).
-async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64) -> Result<()> {
+async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64, lines: Lines) -> Result<()> {
     // Each result is decided on its action basis: a self-match detection
     // (the product's own rule text, design 4.7) and the incomplete-scan
     // marker (P010 E1 audit S1) never count, any other detection keeps its
@@ -142,7 +166,11 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
         .context("failed to initialise remediation engine")?
         .with_quarantine_max_len(max_len);
 
-    println!("\n{} remediating {} threat(s)...", ">>>".yellow().bold(), threats.len());
+    lines.say(format_args!(
+        "\n{} remediating {} threat(s)...",
+        ">>>".yellow().bold(),
+        threats.len()
+    ));
 
     for (r, basis) in threats {
         let threat_name = basis.threat_name.unwrap_or("Unknown");
@@ -161,7 +189,7 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
             .await;
 
         // Print remediation results.
-        println!("\n  {} {}", "File:".bold(), r.path.display());
+        lines.say(format_args!("\n  {} {}", "File:".bold(), r.path.display()));
         for action_result in &actions {
             let status = if action_result.success {
                 "OK".green().bold()
@@ -169,8 +197,8 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
                 "FAIL".red().bold()
             };
             match action_result.other_links.and_then(super::other_links_note) {
-                Some(note) => println!("    [{}] {:?} ({note})", status, action_result.action),
-                None => println!("    [{}] {:?}", status, action_result.action),
+                Some(note) => lines.say(format_args!("    [{}] {:?} ({note})", status, action_result.action)),
+                None => lines.say(format_args!("    [{}] {:?}", status, action_result.action)),
             }
             if let Some(err) = &action_result.error {
                 eprintln!("      {}", err.as_str().red());
@@ -178,7 +206,7 @@ async fn remediate_threats(results: &[ScanResult], data_dir: &Path, max_len: u64
         }
     }
 
-    println!("\n{} remediation complete", "success:".green().bold());
+    lines.say(format_args!("\n{} remediation complete", "success:".green().bold()));
 
     Ok(())
 }
@@ -217,6 +245,54 @@ pub enum ScanOutput {
     JsonObject,
 }
 
+/// What a scan found, as `sd scan --strict-exit` reports it in its exit
+/// status (audit 2026-12-14 A06). Without `--strict-exit` the exit status is
+/// 0 whatever the scan found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanOutcome {
+    /// Every file the scan had to cover was scanned completely, and nothing
+    /// was found.
+    Clean,
+    /// Nothing was found, but the scan did not cover everything: a file
+    /// could not be scanned, a scan stopped at a limit or an engine failed,
+    /// a file was too large, or a file named on the command line was
+    /// skipped.
+    Incomplete,
+    /// At least one scanned file is Suspicious or Malicious on its own
+    /// detections ([`ScanResult::action_basis`]: the incomplete-scan marker
+    /// and self-match detections do not count).
+    Threat,
+}
+
+impl ScanOutcome {
+    /// The outcome of `results` (skipped results included) and their
+    /// `totals`. A threat outranks an incomplete scan.
+    pub fn of(results: &[ScanResult], totals: &output::ScanTotals) -> Self {
+        let threat = results
+            .iter()
+            .filter(|r| r.skipped.is_none())
+            .any(|r| r.action_basis().level != ThreatLevel::Clean);
+        let named_target_skipped = results.iter().any(|r| r.skipped.is_some());
+        if threat {
+            Self::Threat
+        } else if totals.incomplete > 0 || totals.errors > 0 || totals.skipped_too_large > 0 || named_target_skipped {
+            Self::Incomplete
+        } else {
+            Self::Clean
+        }
+    }
+
+    /// The exit status of `--strict-exit`: 0 clean, 1 threat, 3 incomplete.
+    /// (2 is an error or a refusal, decided before there is an outcome.)
+    pub const fn exit_code(self) -> i32 {
+        match self {
+            Self::Clean => 0,
+            Self::Threat => 1,
+            Self::Incomplete => 3,
+        }
+    }
+}
+
 /// The `--json-object` document.
 #[derive(serde::Serialize)]
 struct JsonObject<'a> {
@@ -242,8 +318,9 @@ pub async fn run(
     default_exclusions: bool,
     report: Option<PathBuf>,
     data_dir: &Path,
-) -> Result<()> {
+) -> Result<ScanOutcome> {
     let json_output = output_form != ScanOutput::Text;
+    let lines = Lines::of(output_form);
     // Trust of the data directory first, decided once (design 5.5, audit
     // M1): automatic actions are refused for an untrusted one, its
     // config.json is not read, and everything below works on the directory
@@ -350,6 +427,7 @@ pub async fn run(
 
     let totals = output::ScanTotals::new(&results, plan, errors, engine.exclusion_state())
         .with_hash_db(engine.hash_db_state(), engine.hash_db_detail());
+    let outcome = ScanOutcome::of(&results, &totals);
     // Everything below (text, report, actions) uses the scanned results; a
     // skipped target is never shown as Clean (design 4.9).
     let scanned: Vec<ScanResult> = results.iter().filter(|r| r.skipped.is_none()).cloned().collect();
@@ -413,7 +491,7 @@ pub async fn run(
     if let Some(report_path) = &report {
         let html = super::report::generate_html_report(&results, &path.display().to_string(), elapsed_ms);
         super::report::write_report(report_path, &html)?;
-        println!("Report saved to {}", report_path.display());
+        lines.say(format_args!("Report saved to {}", report_path.display()));
     }
 
     // Remediation (--remediate) takes precedence over --auto-quarantine
@@ -423,17 +501,17 @@ pub async fn run(
     let max_len = engine.config().max_file_size;
     match trust.trusted_dir() {
         Some(work) if remediate => {
-            if let Err(e) = remediate_threats(&results, work, max_len).await {
+            if let Err(e) = remediate_threats(&results, work, max_len, lines).await {
                 eprintln!("\n{} remediation error: {e:#}", "Error:".red().bold());
             }
         }
         Some(work) if auto_quarantine => {
-            quarantine_permitted(&results, work, max_len);
+            quarantine_permitted(&results, work, max_len, lines);
         }
         _ => {}
     }
 
-    Ok(())
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -475,11 +553,70 @@ mod tests {
         ]
     }
 
+    /// The `--strict-exit` outcome of `results` with `errors` files that
+    /// could not be scanned.
+    fn outcome(results: &[ScanResult], errors: usize) -> ScanOutcome {
+        let totals = output::ScanTotals::new(
+            results,
+            WalkPlan::default(),
+            errors,
+            prx_sd_core::ExclusionState::Active,
+        );
+        ScanOutcome::of(results, &totals)
+    }
+
+    /// Audit 2026-12-14 A06: a detection is 1, a clean scan 0, an
+    /// incomplete one 3, and a detection outranks an incomplete scan.
+    #[test]
+    fn strict_exit_outcome_separates_threat_incomplete_and_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let three = three_results(dir.path());
+        // Info-only is Clean; Suspicious and Malicious are threats.
+        assert_eq!(outcome(&three[..1], 0), ScanOutcome::Clean);
+        assert_eq!(outcome(&three[1..2], 0), ScanOutcome::Threat);
+        assert_eq!(outcome(&three, 0), ScanOutcome::Threat);
+        assert_eq!(ScanOutcome::Clean.exit_code(), 0);
+        assert_eq!(ScanOutcome::Threat.exit_code(), 1);
+        assert_eq!(ScanOutcome::Incomplete.exit_code(), 3);
+
+        // A file that failed to scan makes a clean scan incomplete, not a
+        // threat; beside a detection the detection wins.
+        assert_eq!(outcome(&three[..1], 1), ScanOutcome::Incomplete);
+        assert_eq!(outcome(&three, 1), ScanOutcome::Threat);
+
+        // The incomplete-scan marker alone is not a threat.
+        let mut timed_out = ScanResult::clean(dir.path().join("info.bin"), 0);
+        timed_out.mark_incomplete(vec![prx_sd_core::Incomplete::YaraTimeLimit {
+            tier: prx_sd_core::RuleTier::Disk,
+            limit_ms: 2000,
+        }]);
+        assert_eq!(timed_out.threat_level, ThreatLevel::Suspicious);
+        assert_eq!(outcome(std::slice::from_ref(&timed_out), 0), ScanOutcome::Incomplete);
+
+        // A named target that was skipped was not scanned.
+        let too_large = ScanResult::skipped(dir.path().join("info.bin"), SkipReason::TooLarge { limit: 1 });
+        assert_eq!(outcome(std::slice::from_ref(&too_large), 0), ScanOutcome::Incomplete);
+        let excluded = ScanResult::skipped(dir.path().join("info.bin"), SkipReason::UserExclusion);
+        assert_eq!(outcome(std::slice::from_ref(&excluded), 0), ScanOutcome::Incomplete);
+
+        // Files a walk skipped on purpose (exclusions) do not count.
+        let mut plan = WalkPlan::default();
+        plan.skipped_default_exclusion = 2;
+        plan.skipped_user_exclusion = 3;
+        let totals = output::ScanTotals::new(&three[..1], plan, 0, prx_sd_core::ExclusionState::Active);
+        assert_eq!(ScanOutcome::of(&three[..1], &totals), ScanOutcome::Clean);
+        // A file a walk skipped as too large does.
+        let mut plan = WalkPlan::default();
+        plan.skipped_too_large = 1;
+        let totals = output::ScanTotals::new(&three[..1], plan, 0, prx_sd_core::ExclusionState::Active);
+        assert_eq!(ScanOutcome::of(&three[..1], &totals), ScanOutcome::Incomplete);
+    }
+
     #[test]
     fn scan_auto_quarantine_quarantines_only_what_the_gate_permits() {
         let dir = tempfile::tempdir().unwrap();
         let results = three_results(dir.path());
-        let done = quarantine_permitted(&results, dir.path(), LIMIT);
+        let done = quarantine_permitted(&results, dir.path(), LIMIT, Lines::Stdout);
         assert_eq!(done, [dir.path().join("malicious.bin")]);
         assert!(dir.path().join("info.bin").exists());
         assert!(dir.path().join("suspicious.bin").exists());
@@ -502,7 +639,10 @@ mod tests {
             vec![],
             0,
         )];
-        assert_eq!(quarantine_permitted(&results, dir.path(), LIMIT), Vec::<PathBuf>::new());
+        assert_eq!(
+            quarantine_permitted(&results, dir.path(), LIMIT, Lines::Stdout),
+            Vec::<PathBuf>::new()
+        );
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"inert test content");
     }
@@ -534,7 +674,7 @@ mod tests {
         // Rewritten after the scan: another length, so the stamp differs.
         std::fs::write(&result.path, b"rewritten after the scan, longer").unwrap();
         assert_eq!(
-            quarantine_permitted(std::slice::from_ref(&result), dir.path(), LIMIT),
+            quarantine_permitted(std::slice::from_ref(&result), dir.path(), LIMIT, Lines::Stdout),
             Vec::<PathBuf>::new()
         );
         assert_eq!(
@@ -544,7 +684,7 @@ mod tests {
         // Control: the same result for an unchanged file is quarantined.
         let unchanged = stamped_result(dir.path(), "u.bin", b"inert test content");
         assert_eq!(
-            quarantine_permitted(std::slice::from_ref(&unchanged), dir.path(), LIMIT),
+            quarantine_permitted(std::slice::from_ref(&unchanged), dir.path(), LIMIT, Lines::Stdout),
             std::slice::from_ref(&unchanged.path)
         );
         assert!(!unchanged.path.exists());
@@ -569,7 +709,9 @@ mod tests {
         for r in &mut results {
             r.report_only = true;
         }
-        remediate_threats(&results, data.path(), LIMIT).await.unwrap();
+        remediate_threats(&results, data.path(), LIMIT, Lines::Stdout)
+            .await
+            .unwrap();
         assert!(files.path().join("suspicious.bin").exists());
         assert!(files.path().join("malicious.bin").exists());
         assert!(
@@ -585,7 +727,9 @@ mod tests {
         for r in &mut results {
             r.report_only = false;
         }
-        remediate_threats(&results, data.path(), LIMIT).await.unwrap();
+        remediate_threats(&results, data.path(), LIMIT, Lines::Stdout)
+            .await
+            .unwrap();
         assert!(!files.path().join("malicious.bin").exists());
         assert!(data.path().join("quarantine").exists());
     }
@@ -629,7 +773,9 @@ mod tests {
             assert_eq!(r.threat_level, ThreatLevel::Suspicious);
             incomplete_only.push(r);
         }
-        remediate_threats(&incomplete_only, data.path(), LIMIT).await.unwrap();
+        remediate_threats(&incomplete_only, data.path(), LIMIT, Lines::Stdout)
+            .await
+            .unwrap();
         assert!(files.path().join("failed.bin").exists());
         assert!(files.path().join("timed_out.bin").exists());
         assert!(
@@ -649,7 +795,7 @@ mod tests {
         )
         .with_detection(low);
         real.mark_incomplete(vec![failed, time_limit]);
-        remediate_threats(std::slice::from_ref(&real), data.path(), LIMIT)
+        remediate_threats(std::slice::from_ref(&real), data.path(), LIMIT, Lines::Stdout)
             .await
             .unwrap();
         assert!(!files.path().join("real.bin").exists());
@@ -674,14 +820,18 @@ mod tests {
         for r in &mut results {
             r.signature_source = true;
         }
-        remediate_threats(&results, data.path(), LIMIT).await.unwrap();
+        remediate_threats(&results, data.path(), LIMIT, Lines::Stdout)
+            .await
+            .unwrap();
         assert!(files.path().join("suspicious.bin").exists());
         assert!(files.path().join("malicious.bin").exists());
         // Control: the same results without the self-match mark are acted on.
         for r in &mut results {
             r.signature_source = false;
         }
-        remediate_threats(&results, data.path(), LIMIT).await.unwrap();
+        remediate_threats(&results, data.path(), LIMIT, Lines::Stdout)
+            .await
+            .unwrap();
         assert!(!files.path().join("suspicious.bin").exists());
         assert!(!files.path().join("malicious.bin").exists());
     }
@@ -705,13 +855,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = stamped_result(dir.path(), "big.bin", b"inert test content");
         assert_eq!(
-            quarantine_permitted(std::slice::from_ref(&result), dir.path(), 10),
+            quarantine_permitted(std::slice::from_ref(&result), dir.path(), 10, Lines::Stdout),
             Vec::<PathBuf>::new()
         );
         assert_eq!(std::fs::read(&result.path).unwrap(), b"inert test content");
         // Control: a limit of the file's size accepts it.
         assert_eq!(
-            quarantine_permitted(std::slice::from_ref(&result), dir.path(), 18),
+            quarantine_permitted(std::slice::from_ref(&result), dir.path(), 18, Lines::Stdout),
             [result.path]
         );
     }

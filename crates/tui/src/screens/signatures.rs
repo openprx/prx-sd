@@ -9,7 +9,8 @@
 //! The update is a job of the SDK (`Sdk::start_signature_update`); the
 //! screen keeps what the job reports and never blocks on it. When
 //! `update_server_url` is set the SDK refuses the job, and the screen says
-//! that the TUI uses the public repository only and `sd update` is needed.
+//! that this version does not support a self-hosted server (`sd update`
+//! refuses it too) and that clearing the setting restores updates.
 //! Commit hashes and messages are untrusted text and drawn as `SafeText`.
 
 use chrono::{DateTime, FixedOffset, Utc};

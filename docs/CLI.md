@@ -24,6 +24,7 @@ sd scan /tmp --auto-quarantine --remediate
 sd scan /path --json
 sd scan /path --json-object
 sd scan /path --report report.html
+sd scan /path --json-object --strict-exit
 ```
 
 | Option | Description | Default |
@@ -37,6 +38,22 @@ sd scan /path --report report.html
 | `-e, --exclude <PATTERN>` | Glob patterns to exclude (repeatable) | |
 | `--no-default-exclusions` | Scan the product's own data for this run; see [Default exclusions](#default-exclusions) | |
 | `--report <PATH>` | Export results as self-contained HTML report | |
+| `--strict-exit` | Report the outcome in the exit code; see [Exit codes](#exit-codes) | |
+
+With `--json` and `--json-object`, standard output carries the JSON document and nothing else: `Report saved to <PATH>` (with `--report`) and the progress lines of `--auto-quarantine` and `--remediate` go to standard error.
+
+#### Exit codes
+
+Without `--strict-exit`, `sd scan` exits 0 whatever the scan found, and 1 when the command fails (2 for the refusals this page names). With `--strict-exit` the exit code is the outcome, for scripts and CI jobs:
+
+| Code | Meaning |
+|------|---------|
+| `0` | Every file the scan had to cover was scanned completely, and nothing was found |
+| `1` | At least one scanned file is `Suspicious` or `Malicious` on its own detections (the incomplete-scan marker and [copies of the product's rule text](#default-exclusions) do not count). A threat outranks an incomplete scan |
+| `2` | The command failed or was refused (for example `--auto-quarantine` with an untrusted data directory) |
+| `3` | Nothing was found, but the scan is incomplete: a file could not be scanned, a scan stopped at a time or size limit or an engine failed (`incomplete` in the `--json-object` summary), a file was too large, or a file named on the command line was skipped |
+
+Files a directory walk skips on purpose (default exclusions, `--exclude`) do not make a scan incomplete. A scan with an [untrusted data directory](#untrusted-data-directory), which uses only the built-in rules and hashes, is judged on what it scanned; the `--json-object` summary says which hashes were used (`hash_db`).
 
 With `--json`, each result of a file scanned on Unix carries a `file_stamp` object (`dev`, `ino`, `size`, `ctime_sec`, `ctime_nsec`): the identity of the scanned file, used to refuse acting on a file that changed after the scan. It is absent on Windows, for archive members, and when the file changed while it was read.
 
@@ -296,7 +313,7 @@ With the fanotify back end, a file is scanned once each time a process closes it
 
 ### `sd daemon [PATHS...]`
 
-Run as a background daemon with real-time monitoring and automatic updates.
+Run as a background daemon with real-time monitoring and automatic signature updates: every `--update-hours` hours it runs the same update as [`sd update`](#sd-update) (newest commit of the signature repository, its own archive, the trees replaced whole, the commit recorded last) and reloads the engine when something was installed. A failed check or install is logged and changes nothing that is recorded; with `update_server_url` set, the update is refused and logged as for `sd update`.
 
 ```bash
 sd daemon
@@ -310,7 +327,7 @@ sd daemon /home /tmp --update-hours 2
 
 Default monitored paths: `/home`, `/tmp`.
 
-With an [untrusted data directory](#untrusted-data-directory) the daemon reports detections but takes no automatic action, does not read `config.json` (so no auto-quarantine and no update server) and logs that at start.
+With an [untrusted data directory](#untrusted-data-directory) the daemon reports detections but takes no automatic action, does not read `config.json` (so no auto-quarantine) and does not update signatures, and logs that at start.
 
 ### eBPF policy actions
 
@@ -463,16 +480,19 @@ Check for and apply signature database updates.
 sd update
 sd update --check-only
 sd update --force
-sd update --server-url https://custom-server.example.com
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--check-only` | Only check if an update is available |
 | `--force` | Force re-download even if already up to date |
-| `--server-url <URL>` | Override the update server URL |
+| `--server-url <URL>` | A self-hosted update server: refused in this version (see below) |
 
-`sd update` refuses an [untrusted data directory](#untrusted-data-directory) (exit code 2) and writes nothing into it. Otherwise it unpacks the download into a staging directory inside the data directory (`.update-staging-*`, mode `0700`, removed when the update ends) and installs only below the data directory it checked when it started, resolved, so a link at the data directory path cannot redirect its writes. Only regular files and directories are unpacked, with modes `0644` and `0755` whatever the archive says; links, devices, FIFOs and paths that leave the staging directory are rejected and counted, and links are never followed when the trees are copied. Each update holds a lock on a `.lock` file inside its staging directory. Staging directories an interrupted update left behind are removed at the next update, only when they are directories owned by you, more than an hour old, and not locked by a running update; a link with such a name is left in place. The update copies the downloaded `yara/` and `ioc/` trees; it never writes `yara-local/`. After an update that changed the rule files, it builds the scan engine once and writes the YARA counts that `sd info` shows.
+`sd update` asks GitHub for the newest commit of `main` of [openprx/prx-sd-signatures](https://github.com/openprx/prx-sd-signatures), and when it differs from the one recorded in `signatures/commit_sha` (or with `--force`) downloads the archive of exactly that commit (`archive/<commit>.tar.gz`), never the moving head of the branch. A commit id that is not 40 or 64 lowercase hexadecimal digits is refused. The archive is fetched over TLS; it is not signed yet. The new `yara/` and `ioc/` trees replace the installed ones as a whole, so a rule file withdrawn upstream is removed; `hashes/` is imported into the signature database. Any hash file that cannot be read as UTF-8 text, or whose entries the database does not take, fails the update; `signatures/commit_sha` is written last, only when every step succeeded, so the next update tries again after a failure.
+
+A self-hosted update server (`--server-url`, or `update_server_url` in `config.json`, when not empty) is refused after the checks below and before any request, with `update server <URL> is set (--server-url or update_server_url in config.json), but this version cannot update from a self-hosted server; nothing was downloaded. Remove the setting to update from github.com/openprx/prx-sd-signatures` and exit code 1. Earlier versions asked such a server for `/manifest.json` and stored its payload where nothing read it; signed updates from a self-hosted mirror come with the verified update path.
+
+`sd update` refuses an [untrusted data directory](#untrusted-data-directory) (exit code 2) and writes nothing into it. Otherwise it unpacks the download into a staging directory inside the data directory (`.update-staging-*`, mode `0700`, removed when the update ends) and installs only below the data directory it checked when it started, resolved, so a link at the data directory path cannot redirect its writes. Only regular files and directories are unpacked, with modes `0644` and `0755` whatever the archive says; links, devices, FIFOs and paths that leave the staging directory are rejected and counted, and the trees are moved into place by rename, never copied through a link; a link, or anything other than a directory, at `yara` or `ioc` in the data directory is refused and left in place. Each update holds a lock on a `.lock` file inside its staging directory. Staging directories an interrupted update left behind are removed at the next update, only when they are directories owned by you, more than an hour old, and not locked by a running update; a link with such a name is left in place. The update replaces the `yara/` and `ioc/` trees (the previous trees are moved into the staging directory and removed with it); it never writes `yara-local/`, the place for your own rules. After an update that changed the rule files, it builds the scan engine once and writes the YARA counts that `sd info` shows.
 
 ### `sd import <PATH>`
 
@@ -860,16 +880,17 @@ Supported file managers:
 
 ### `sd self-update`
 
-Check for and apply binary updates from GitHub Releases.
+Check GitHub Releases for a newer `sd`.
 
 ```bash
-sd self-update
 sd self-update --check-only
 ```
 
 | Option | Description |
 |--------|-------------|
-| `--check-only` | Only check if an update is available |
+| `--check-only` | Only check if an update is available, and name the release asset for this platform |
+
+The release asset of a platform is `sd-<os>-<arch>` (`sd-linux-x86_64`, `sd-linux-aarch64`, `sd-macos-x86_64`, `sd-macos-aarch64`, `sd-windows-x86_64.exe`), with `<asset>.sha256` beside it. Installing is refused in this version: the release binaries are not signed yet, and `sd` replaces itself only with a verified binary. Without `--check-only`, when a newer release exists, the command prints where to get it (the release page, or a package manager) and exits with code 2; when the installed version is current it exits 0. The install script (`install.sh`) compares the downloaded binary with the published `.sha256` and refuses a mismatch.
 
 ---
 

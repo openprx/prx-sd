@@ -104,7 +104,7 @@ palette-reason-quarantine-empty = 隔离区为空
 palette-reason-quarantine-unreadable = 无法读取隔离区
 
 palette-reason-update-running = 正在更新
-palette-reason-legacy-server = 已设置更新服务器；请使用命令行
+palette-reason-legacy-server = 已设置更新服务器；不支持
 palette-reason-no-update-to-cancel = 没有可取消的更新
 palette-reason-update-installing = 安装步骤无法中止，即将完成
 palette-reason-settings-not-loaded = 设置尚未载入

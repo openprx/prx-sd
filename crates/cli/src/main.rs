@@ -288,6 +288,9 @@ enum Commands {
         /// Export results as HTML report to this path.
         #[arg(long)]
         report: Option<PathBuf>,
+        /// Exit 1 when a threat is found, 3 when the scan is incomplete, 2 on an error (default: 0 unless the command fails).
+        #[arg(long)]
+        strict_exit: bool,
     },
     /// Start real-time file system monitoring.
     Monitor {
@@ -435,9 +438,9 @@ enum Commands {
     },
     /// Show daemon status (running/stopped, PID, signature version, threats blocked).
     Status,
-    /// Check for and apply engine updates (binary + signatures).
+    /// Check GitHub Releases for a newer sd binary (installing it is refused until release binaries are signed).
     SelfUpdate {
-        /// Only check if an update is available, don't download.
+        /// Only check if an update is available, and name the release asset for this platform.
         #[arg(long)]
         check_only: bool,
     },
@@ -597,6 +600,7 @@ async fn main() -> Result<()> {
             exclude,
             no_default_exclusions,
             report,
+            strict_exit,
         } => {
             let output_form = if json_object {
                 commands::scan::ScanOutput::JsonObject
@@ -605,7 +609,7 @@ async fn main() -> Result<()> {
             } else {
                 commands::scan::ScanOutput::Text
             };
-            commands::scan::run(
+            let outcome = commands::scan::run(
                 path,
                 recursive,
                 output_form,
@@ -617,7 +621,21 @@ async fn main() -> Result<()> {
                 report,
                 &data_dir,
             )
-            .await
+            .await;
+            if !strict_exit {
+                return outcome.map(|_| ());
+            }
+            // `--strict-exit` (audit 2026-12-14 A06): the outcome is the exit
+            // status, and an error is 2, never the 1 of a detection.
+            let code = match outcome {
+                Ok(outcome) => outcome.exit_code(),
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    2
+                }
+            };
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            std::process::exit(code)
         }
         Commands::Monitor {
             paths,

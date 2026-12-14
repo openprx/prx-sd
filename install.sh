@@ -211,8 +211,41 @@ resolve_artifact_name() {
 
 ARTIFACT_NAME="$(resolve_artifact_name)"
 
+# Download `$1` to `$2`; `$3` is "progress" for a progress bar.
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        if [ "${3:-}" = "progress" ]; then
+            curl -fSL --progress-bar -o "$2" "$1"
+        else
+            curl -fsSL -o "$2" "$1"
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if [ "${3:-}" = "progress" ]; then
+            wget -q --show-progress -O "$2" "$1"
+        else
+            wget -q -O "$2" "$1"
+        fi
+    else
+        die "Neither curl nor wget found. Please install one and retry."
+    fi
+}
+
+# SHA-256 of file `$1`, lowercase hex.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        die "Neither sha256sum nor shasum found; cannot check the download."
+    fi
+}
+
+# Download the binary and its published checksum into TEMP_DIR, and refuse
+# a binary whose SHA-256 differs from the published one. This proves the
+# download is the file the release published, not who built it.
 download_binary() {
-    local url tmp_dir tmp_file
+    local url expected actual
 
     if [ "$VERSION" = "latest" ]; then
         url="${DOWNLOAD_BASE}/latest/download/${ARTIFACT_NAME}"
@@ -220,39 +253,36 @@ download_binary() {
         url="${DOWNLOAD_BASE}/download/${VERSION}/${ARTIFACT_NAME}"
     fi
 
-    tmp_dir="$(mktemp -d)"
-    tmp_file="${tmp_dir}/sd"
-
     info "Downloading PRX-SD (${VERSION}) for ${OS}/${ARCH}..."
     info "  URL: ${url}"
+    fetch "$url" "$BINARY_PATH" progress \
+        || die "Download failed. Check that the version and platform are correct."
+    fetch "${url}.sha256" "${BINARY_PATH}.sha256" \
+        || die "Could not download ${ARTIFACT_NAME}.sha256; the binary was not installed."
 
-    if command -v curl >/dev/null 2>&1; then
-        if ! curl -fSL --progress-bar -o "$tmp_file" "$url"; then
-            rm -rf "$tmp_dir"
-            die "Download failed. Check that the version and platform are correct."
-        fi
-    elif command -v wget >/dev/null 2>&1; then
-        if ! wget -q --show-progress -O "$tmp_file" "$url"; then
-            rm -rf "$tmp_dir"
-            die "Download failed. Check that the version and platform are correct."
-        fi
-    else
-        rm -rf "$tmp_dir"
-        die "Neither curl nor wget found. Please install one and retry."
+    expected="$(awk 'NR == 1 {print tolower($1)}' "${BINARY_PATH}.sha256")"
+    case "$expected" in
+        *[!0-9a-f]* | "") die "${ARTIFACT_NAME}.sha256 holds no SHA-256; the binary was not installed." ;;
+    esac
+    [ "${#expected}" -eq 64 ] || die "${ARTIFACT_NAME}.sha256 holds no SHA-256; the binary was not installed."
+    actual="$(sha256_of "$BINARY_PATH")"
+    if [ "$actual" != "$expected" ]; then
+        die "SHA-256 mismatch for ${ARTIFACT_NAME} (expected ${expected}, got ${actual}); the binary was not installed."
     fi
-
-    chmod +x "$tmp_file"
-    echo "$tmp_file"
+    success "SHA-256 matches ${ARTIFACT_NAME}.sha256"
+    chmod +x "$BINARY_PATH"
 }
 
-BINARY_PATH="$(download_binary)"
-TEMP_DIR="$(dirname "$BINARY_PATH")"
+TEMP_DIR="$(mktemp -d)"
+BINARY_PATH="${TEMP_DIR}/sd"
 
 # Ensure cleanup on exit
 cleanup() {
     rm -rf "$TEMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+download_binary
 
 # --- Install binary ----------------------------------------------------------
 

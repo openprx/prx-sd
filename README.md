@@ -2,22 +2,22 @@
 
 **Open-source antivirus engine for Linux, macOS, and Windows.**
 
-PRX-SD provides multi-layered threat detection combining hash signatures, YARA rules, heuristic analysis, and machine learning — with real-time file system protection, CLI tooling, and a desktop GUI.
+PRX-SD provides multi-layered threat detection combining hash signatures, YARA rules and heuristic analysis — with real-time file system protection, a command-line interface and a terminal user interface (`sd tui`).
 
 ## Features
 
-- **Multi-layer Detection** — SHA-256/MD5 hash matching, 38K+ YARA rules (via YARA-X), heuristic scoring, and optional ONNX-based ML inference
-- **Real-time Protection** — File system monitoring with process interception (fanotify on Linux, FSEvents on macOS, ReadDirectoryChangesW on Windows); fanotify pre-execution blocking requires root and is Linux only
+- **Multi-layer Detection** — SHA-256/MD5 hash matching, YARA rules via YARA-X (a small built-in set in the binary; about 40,000 more from `sd update`), and heuristic scoring. ONNX-based ML inference is an optional library feature (`prx-sd-heuristic`, feature `onnx`) and is not part of the release binaries
+- **Real-time Protection** — File system monitoring with process interception (fanotify on Linux, FSEvents on macOS, ReadDirectoryChangesW on Windows); fanotify pre-execution blocking of programs whose hash is on the blocklist requires root and is Linux only; `sd tui` shows whether a running service blocks or only detects
 - **Ransomware Defense** — Detects bulk encryption patterns and auto-blocks malicious processes
 - **Memory Scanning** — Scan running process memory for in-memory threats (Linux only, requires root)
 - **Network Protection** — IOC-based IP/domain/URL filtering, DNS proxy with adblock engine
-- **Automated Response** — Kill processes, quarantine files (AES-256-GCM encrypted vault), clean persistence mechanisms
+- **Automated Response** — Kill processes, quarantine files in an encrypted vault (AES-128-GCM in authenticated 1 MiB segments, keys derived with HKDF-SHA256; entries written by older versions with AES-256-GCM are still read and migrated), report persistence entries
 - **ClamAV Compatible** — Import ClamAV `.cvd`/`.hdb`/`.hsb` signature databases
-- **VirusTotal Integration** — Cloud lookup for unknown files (free API, 500 queries/day)
+- **VirusTotal Integration** — Optional cloud lookup for files no local layer flagged, with your own API key (free API, 500 queries/day); used for single files and non-recursive scans, not for recursive directory scans
 - **Rootkit Detection** — Hidden process detection, kernel module verification, LD_PRELOAD checks (Linux only, requires root)
 - **eBPF Runtime Monitoring** — Kernel-level syscall tracing and anomaly detection (Linux only, feature-gated via `--features ebpf`)
-- **Sandboxing** — Process isolation via ptrace/seccomp/namespaces with behavior analysis
-- **Plugin System** — Extend with custom WebAssembly (WASM) plugins
+- **Sandboxing** (library crate, not yet part of `sd`) — Process isolation via ptrace/seccomp/namespaces with behavior analysis; Linux only, the Windows back end is not implemented
+- **Plugin System** (library crate, not yet part of `sd`) — WebAssembly (WASM) plugin runtime
 - **Cross-platform** — Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64)
 
 ## Installation
@@ -44,7 +44,7 @@ scoop install sd
 ### Build from Source
 
 ```bash
-# Prerequisites: Rust 1.70+, pkg-config, openssl-dev
+# Prerequisites: Rust 1.98+ (edition 2024), pkg-config, openssl-dev
 git clone https://github.com/openprx/prx-sd.git
 cd prx-sd
 cargo build --release
@@ -81,12 +81,17 @@ sd info
 ### Output Formats
 
 ```bash
-# JSON output (for scripting)
+# JSON output (for scripting); standard output carries only the JSON document
 sd scan /path --json
 
 # HTML report
 sd scan /path --report report.html
+
+# CI: exit 1 when a threat is found, 3 when the scan is incomplete, 2 on an error
+sd scan /path --json-object --strict-exit
 ```
+
+Without `--strict-exit`, `sd scan` exits 0 whatever it finds, unless the command itself fails.
 
 ## Detection Pipeline
 
@@ -94,10 +99,10 @@ sd scan /path --report report.html
 File Input -> Magic Number Detection (PE/ELF/MachO/PDF/ZIP/Office)
   |
   +-- 1. Hash Matching     (LMDB O(1) lookup — fastest)
-  +-- 2. YARA-X Rules      (38K+ pattern matching rules)
+  +-- 2. YARA-X Rules      (built-in set, plus the rule set `sd update` installs)
   +-- 3. Heuristic Analysis (entropy, suspicious APIs, packer detection)
-  +-- 4. ML Inference       (ONNX models via tract — optional)
-  +-- 5. VirusTotal Cloud   (API fallback for unknown files)
+  +-- 4. ML Inference       (ONNX models via tract — optional library feature, not in release binaries)
+  +-- 5. VirusTotal Cloud   (optional API fallback; single files and non-recursive scans)
   |
   +-> Aggregate -> Verdict: Clean / Suspicious / Malicious
 ```
@@ -109,16 +114,18 @@ PRX-SD is a Cargo workspace with modular crates:
 | Crate | Purpose |
 |-------|---------|
 | `cli` | Command-line interface (`sd` binary) |
+| `tui` | Terminal user interface (`sd tui`) |
+| `sdk` | Engine API used by the terminal interface |
 | `core` | Scan engine coordination |
 | `signatures` | Hash database (LMDB) + YARA-X rule engine |
 | `parsers` | Binary format parsers (PE/ELF/MachO/PDF/Office) |
 | `heuristic` | Heuristic scoring + ML model inference |
 | `realtime` | File system monitoring + ransomware detection |
-| `quarantine` | AES-256-GCM encrypted quarantine vault |
+| `quarantine` | Encrypted quarantine vault (AES-128-GCM segments; reads and migrates older AES-256-GCM entries) |
 | `remediation` | Threat response (kill/quarantine/cleanup) |
-| `sandbox` | Process isolation + behavior analysis |
-| `plugins` | WebAssembly plugin runtime (Wasmtime) |
-| `updater` | Signature update client (Ed25519 verified) |
+| `sandbox` | Process isolation + behavior analysis (not linked into `sd`) |
+| `plugins` | WebAssembly plugin runtime (Wasmtime; not linked into `sd`) |
+| `updater` | Client for signed signature sets (Ed25519); `sd update` does not use it yet |
 
 See [Architecture](docs/ARCHITECTURE.md) for details.
 
@@ -146,15 +153,15 @@ PRX-SD provides 20+ commands. Here are the most common ones:
 | `sd dns-proxy` | Local DNS proxy with filtering |
 | `sd info` | Engine and database info |
 | `sd status` | Daemon status |
-| `sd self-update` | Update the sd binary |
+| `sd self-update --check-only` | Check for a newer `sd` release (installing it is done with the install script or a package manager) |
 
 See [CLI Reference](docs/CLI.md) for the full command documentation.
 
 ## Signature Database
 
-PRX-SD ships with a minimal embedded signature set for basic detection out of the box. For comprehensive protection, use the [prx-sd-signatures](https://github.com/openprx/prx-sd-signatures) repository which aggregates 38,800+ YARA rules and threat intelligence from multiple sources:
+PRX-SD ships with a minimal embedded signature set for basic detection out of the box. For comprehensive protection, use the [prx-sd-signatures](https://github.com/openprx/prx-sd-signatures) repository which aggregates about 40,000 YARA rules and threat intelligence from multiple sources:
 
-- **abuse.ch** — MalwareBazaar, URLhaus, Feodo Tracker
+- **abuse.ch** — MalwareBazaar, URLhaus, ThreatFox
 - **Neo23x0/signature-base** — APT and crime detection rules
 - **Yara-Rules/rules** — Community YARA rules
 - **ReversingLabs** — Commercial-grade open-source rules
@@ -164,7 +171,9 @@ PRX-SD ships with a minimal embedded signature set for basic detection out of th
 
 Update signatures:
 
-`sd update` downloads from [openprx/prx-sd-signatures](https://github.com/openprx/prx-sd-signatures) on GitHub by default — no configuration needed. A custom update server URL can be set for air-gapped or mirrored environments.
+`sd update` downloads the newest commit of [openprx/prx-sd-signatures](https://github.com/openprx/prx-sd-signatures) from GitHub — no configuration needed. The download is the archive of exactly the commit it checked, over TLS; the archive itself is not signed yet. The new `yara/` and `ioc/` trees replace the old ones, so rules withdrawn upstream are removed, and the commit is recorded only when every step succeeded. `sd daemon` runs the same update every `--update-hours` hours.
+
+The upstream rule sets keep their own licences (CC-BY-NC, GPL-2.0, Elastic License and others, listed in that repository's README); PRX-SD's MIT/Apache-2.0 licence does not cover them. Check them before you redistribute the rules or use them commercially.
 
 ```bash
 # Default: downloads from GitHub (no config needed)
@@ -175,14 +184,9 @@ sd update --check-only
 
 # Force re-download
 sd update --force
-
-# Use a custom update server (for air-gapped environments)
-sd config set update_server_url https://my-mirror.example.com/v1
-sd update
-
-# Reset to GitHub default
-sd config set update_server_url null
 ```
+
+Self-hosted update servers (`--server-url`, `update_server_url`) are not supported in this version: `sd update` refuses them and downloads nothing. Remove the setting with `sd config set update_server_url null`.
 
 ## Platform Support
 

@@ -270,12 +270,13 @@ fn update_repairs_installed_modes_before_the_network() {
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
     assert_eq!(mode("yara/feed/r.yar"), 0o664);
-    // A run that cannot reach the server still repairs, first.
+    // A run that is refused (a self-hosted server is not supported) still
+    // repairs, first.
     let output = sd_in(dd, home.path())
         .args(["update", "--server-url", "http://127.0.0.1:9"])
         .output()
         .unwrap();
-    assert!(!output.status.success(), "nothing listens: {output:?}");
+    assert!(!output.status.success(), "self-hosted server accepted: {output:?}");
     assert_eq!(mode("yara/feed/r.yar"), 0o644);
     assert_eq!(mode("yara/feed"), 0o755);
 }

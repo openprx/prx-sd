@@ -268,8 +268,9 @@ palette-reason-quarantine-empty = quarantine empty
 # Reason: a signature update or its check is running.
 palette-reason-update-running = update running
 
-# Reason: the configuration names an update server, which only the CLI uses.
-palette-reason-legacy-server = update server set; use the CLI
+# Reason: the configuration names an update server, which this version does
+# not support.
+palette-reason-legacy-server = update server set; not supported
 
 # Reason: the quarantine could not be read, so there is no entry to act on.
 palette-reason-quarantine-unreadable = quarantine not readable

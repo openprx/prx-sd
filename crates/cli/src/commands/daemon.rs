@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,127 +241,64 @@ fn send_notification(title: &str, body: &str) {
     }
 }
 
-/// Check for signature updates by running the update-server flow.
+/// Check for signature updates and install them, from the same source and
+/// with the same install as `sd update` (audit 2026-12-14 F6): the newest
+/// commit of the signature repository, its own tarball, the trees replaced
+/// whole and the hashes imported, the commit recorded last.
 ///
-/// Returns `Ok(true)` if new signatures were downloaded, `Ok(false)` if
-/// already up to date, or an error on failure.
-async fn auto_update_signatures(trust: &DataDirTrust) -> Result<bool> {
-    #[derive(serde::Deserialize)]
-    struct UpdateManifest {
-        version: u64,
-        sha256: String,
-        size: u64,
-        payload_url: String,
-    }
-
+/// Returns `Ok(true)` when new signatures were installed (the caller then
+/// reloads the engine), `Ok(false)` when they are current or the data
+/// directory is not trusted, or an error. A configured `update_server_url`
+/// is an error: this version has no client for a self-hosted server.
+async fn auto_update_signatures(trust: &Arc<DataDirTrust>) -> Result<bool> {
     // An untrusted data directory is never updated (audit N2), and its
     // config.json is not read. The update writes only below the trusted
     // directory the daemon's decision judged (audit M1).
-    let Some(data_dir) = trust.trusted_dir() else {
+    let Some(data_dir) = trust.trusted_dir().map(Path::to_path_buf) else {
         tracing::debug!("data directory not trusted; daemon auto-update skipped");
         return Ok(false);
     };
+    if let Some(url) = super::update::configured_server_url(trust) {
+        anyhow::bail!("{}", super::update::self_hosted_refusal(&url));
+    }
 
-    let sig_dir = data_dir.join("signatures");
-    std::fs::create_dir_all(&sig_dir)?;
-
-    // Read local version.
-    let version_file = sig_dir.join("version");
-    let local_version: u64 = std::fs::read_to_string(&version_file)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-
-    // Read server URL from config. If not configured, skip auto-update
-    // (users should run `sd update` manually or set up a custom server).
-    let server_url = {
-        if let Some(url) = super::read_config_json(trust).and_then(|val| {
-            val.get("update_server_url")
-                .and_then(|v| v.as_str())
-                .map(std::string::ToString::to_string)
-        }) {
-            url
-        } else {
-            tracing::debug!("no custom update_server_url configured, skipping daemon auto-update");
-            return Ok(false);
-        }
-    };
-
-    let manifest_url = format!("{}/manifest.json", server_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-
-    let manifest: UpdateManifest = match client.get(&manifest_url).send().await {
-        Ok(resp) => match resp.error_for_status() {
-            Ok(resp) => resp.json().await.context("failed to parse update manifest")?,
-            Err(e) => {
-                tracing::warn!(error = %e, "update server returned error");
-                return Ok(false);
-            }
-        },
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to reach update server");
-            return Ok(false);
-        }
-    };
-
-    if manifest.version <= local_version {
-        tracing::debug!(
-            local = local_version,
-            remote = manifest.version,
-            "signatures already up to date"
-        );
+    let client = super::update::build_client()?;
+    let remote = super::update::latest_commit(&client).await?;
+    if super::update::read_local_commit(&data_dir).as_deref() == Some(remote.sha.as_str()) {
+        tracing::debug!(commit = %remote.sha, "signatures are up to date");
         return Ok(false);
     }
+    let tarball = super::update::download_commit(&client, &remote.sha).await?;
+
+    // The signature database through the gate (design 16.4), and the
+    // install, off the async workers.
+    let trust = Arc::clone(trust);
+    let sha = remote.sha.clone();
+    let installed = tokio::task::spawn_blocking(move || -> Result<super::update::Installed> {
+        let db = match prx_sd_core::open_signature_db(&trust).context("failed to open signature database")? {
+            prx_sd_core::SignatureDbOpen::Opened(db) => db,
+            prx_sd_core::SignatureDbOpen::NotUsed { detail, .. } => {
+                anyhow::bail!("{}", super::signature_db_refusal(&trust, "update", detail))
+            }
+        };
+        super::install_modes::repair(&data_dir);
+        let installed = super::update::install_tarball(&tarball, &sha, &data_dir, &db);
+        // Also after a partial install: the archive's modes must not reach
+        // the loader (audit MF-1).
+        super::install_modes::repair(&data_dir);
+        installed
+    })
+    .await
+    .context("signature install task failed")??;
 
     tracing::info!(
-        local = local_version,
-        remote = manifest.version,
-        size = manifest.size,
-        "downloading signature update"
+        commit = %remote.sha,
+        yara_files = ?installed.yara_files,
+        ioc_files = ?installed.ioc_files,
+        hashes_imported = installed.hashes.map_or(0, |h| h.imported),
+        rejected_entries = installed.rejected_entries,
+        "signatures updated"
     );
-
-    let payload_url = if manifest.payload_url.starts_with("http") {
-        manifest.payload_url.clone()
-    } else {
-        format!(
-            "{}/{}",
-            server_url.trim_end_matches('/'),
-            manifest.payload_url.trim_start_matches('/')
-        )
-    };
-
-    let response = client
-        .get(&payload_url)
-        .send()
-        .await
-        .context("failed to download update payload")?
-        .error_for_status()
-        .context("update download failed")?;
-
-    let bytes = response.bytes().await.context("failed to read update payload body")?;
-
-    // Verify SHA-256.
-    {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        let hash_bytes = hasher.finalize();
-        let digest = hash_bytes.iter().fold(String::new(), |mut acc, b| {
-            let _ = write!(acc, "{b:02x}");
-            acc
-        });
-        if digest != manifest.sha256 {
-            anyhow::bail!("SHA-256 mismatch: expected {}, got {}", manifest.sha256, digest);
-        }
-    }
-
-    // Write payload and update version marker.
-    std::fs::write(sig_dir.join("update.bin"), &bytes)?;
-    std::fs::write(sig_dir.join("version"), manifest.version.to_string())?;
-
-    tracing::info!(version = manifest.version, "signatures updated");
     Ok(true)
 }
 

@@ -35,7 +35,6 @@ chrono = { workspace = true }
 walkdir = { workspace = true }
 notify = { workspace = true }
 reqwest = { workspace = true }
-sha2 = { workspace = true }
 lettre = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
