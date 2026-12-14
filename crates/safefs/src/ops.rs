@@ -149,7 +149,9 @@ pub fn write_file_atomically(path: &Path, bytes: &[u8], attrs: WriteAttrs) -> Re
 /// creating it with `create_mode` when it does not exist (design 12.1).
 ///
 /// On Unix: the parent is walked from `/`; the file is opened relative to it
-/// with `O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK`. A symbolic link at
+/// with `O_APPEND | O_NOFOLLOW | O_NONBLOCK`, and a missing one is created
+/// with `O_CREAT | O_EXCL` (an `O_CREAT` open of an existing file of another
+/// user fails under Linux `fs.protected_regular`). A symbolic link at
 /// the name is refused ([`Denied::Symlink`]), anything but a regular file
 /// too ([`Denied::NotARegularFile`]; a FIFO never blocks the call). A file
 /// with more than one name is skipped ([`AppendOutcome::SkippedHardLinked`]).
@@ -535,14 +537,23 @@ mod imp {
         let euid = fsat::effective_uid();
         let (dir, dir_path, shown) = walk_parent(parent, name, euid)?;
         hook(Hook::OpsAfterWalk).map_err(io_at(&shown))?;
-        let flags = OFlags::WRONLY
-            | OFlags::APPEND
-            | OFlags::CREATE
-            | OFlags::NOFOLLOW
-            | OFlags::NONBLOCK
-            | OFlags::NOCTTY
-            | OFlags::CLOEXEC;
-        let file = match rustix::fs::openat(&dir, name, flags, mode_bits(create_mode)) {
+        let flags =
+            OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let open = |flags: OFlags| rustix::fs::openat(&dir, name, flags, mode_bits(create_mode));
+        // An existing file is opened without `O_CREAT`: Linux
+        // `fs.protected_regular` refuses an `O_CREAT` open of another user's
+        // file in a sticky world-writable directory, root included, which
+        // would turn the owner check below into an error. A missing file is
+        // created with `O_EXCL`; when another process creates it in between,
+        // that file is opened and checked like any other.
+        let opened = match open(flags) {
+            Err(Errno::NOENT) => match open(flags | OFlags::CREATE | OFlags::EXCL) {
+                Err(Errno::EXIST) => open(flags),
+                created => created,
+            },
+            existing => existing,
+        };
+        let file = match opened {
             Ok(fd) => File::from(fd),
             Err(Errno::LOOP) => return Err(target_is_link(&dir, &dir_path, name, shown)),
             // A FIFO without a reader (`O_NONBLOCK | O_WRONLY`), a directory.
