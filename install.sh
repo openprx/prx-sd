@@ -163,6 +163,14 @@ do_uninstall() {
                 /usr/lib64/libreoffice/share/registry/prx-sd.xcd \
                 "${SERVICE_DATA_DIR}/.default-protection-enabled"
             $MAYBE_SUDO systemctl daemon-reload 2>/dev/null || true
+            # A tree rule M froze stays frozen once sd is gone: it ends as
+            # rule M ends it (killed), never hung.
+            $MAYBE_SUDO sh -c 'find /sys/fs/cgroup -xdev -type d \( -name "sd-tree-*" -o -path "/sys/fs/cgroup/prx-sd.slice/trees/u*/t*" \) 2>/dev/null |
+                while IFS= read -r d; do
+                    if [ "$(cat "$d/cgroup.freeze" 2>/dev/null)" = 1 ]; then
+                        while IFS= read -r p; do kill -9 "$p" 2>/dev/null || true; done < "$d/cgroup.procs"
+                    fi
+                done' || true
             # The kernel programs of default protection stay pinned when the
             # service stops; uninstalling removes them.
             if [ -d /sys/fs/bpf/prx-sd ]; then

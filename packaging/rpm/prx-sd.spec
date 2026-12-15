@@ -68,6 +68,14 @@ if [ "$1" -eq 0 ]; then
         systemctl stop prx-sd.service prx-sd-dns.socket 2>/dev/null || true
         systemctl disable prx-sd.service prx-sd-dns.socket 2>/dev/null || true
     fi
+    # A tree rule M froze stays frozen once sd is gone: it ends as rule M
+    # ends it (killed; it stopped while destroying files), never hung.
+    find /sys/fs/cgroup -xdev -type d \( -name 'sd-tree-*' -o -path '/sys/fs/cgroup/prx-sd.slice/trees/u*/t*' \) 2>/dev/null |
+        while IFS= read -r d; do
+            if [ "$(cat "$d/cgroup.freeze" 2>/dev/null)" = 1 ]; then
+                while IFS= read -r p; do kill -9 "$p" 2>/dev/null || true; done < "$d/cgroup.procs"
+            fi
+        done || true
     # The kernel programs stay pinned when the service stops; removing the
     # package removes them.
     if [ -d /sys/fs/bpf/prx-sd ]; then
