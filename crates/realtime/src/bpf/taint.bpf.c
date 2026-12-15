@@ -1080,6 +1080,21 @@ static __always_inline void cmdpat_hold(struct task_struct *p, struct linux_binp
         bpf_send_signal(SIGKILL);
 }
 
+/*
+ * A command held at exec that opens or writes a file was resumed by someone
+ * other than the service, which clears PT_STOP_CMDPAT before it resumes one.
+ * The stop program refuses a SIGCONT sent to it, but the SIGCONT the kernel
+ * sends an orphaned stopped process group never passes security_task_kill:
+ * the command is killed at its first file access instead.
+ */
+static __always_inline bool held_resumed(struct proc_trust *p)
+{
+    if (!p || !(p->flags & PT_STOP_CMDPAT))
+        return false;
+    bpf_send_signal(SIGKILL);
+    return true;
+}
+
 /* After the new image is committed and before its first instruction (KC-4). */
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(taint_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
@@ -1223,12 +1238,14 @@ int BPF_PROG(taint_file_open, struct file *file)
         return 0;
     if (orphan_kill(cur))
         return 0;
+    struct proc_trust *p = trust_of_group(cur);
+    if (held_resumed(p))
+        return 0;
 
     struct inode *inode = BPF_CORE_READ(file, f_inode);
     if (!inode)
         return 0;
     bool write = open_writes(file);
-    struct proc_trust *p = trust_of_group(cur);
     bool gov = p && governed(p->flags);
 
     /*
@@ -1273,9 +1290,11 @@ int BPF_PROG(taint_file_permission, struct file *file, int mask)
         return 0;
     if (orphan_kill(cur))
         return 0;
+    struct proc_trust *p = trust_of_group(cur);
+    if (held_resumed(p))
+        return 0;
     if (tier1_progs)
         return 0; /* the tier 1 program records it and refuses when it cannot */
-    struct proc_trust *p = trust_of_group(cur);
     if (!p || !governed(p->flags))
         return 0;
     struct inode *inode = BPF_CORE_READ(file, f_inode);

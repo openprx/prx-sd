@@ -172,6 +172,18 @@ static __always_inline __u64 tree_of(struct task_struct *t)
     return p ? p->tree_id : 0;
 }
 
+/* Whether `t` is a command held at exec for the service's decision (PT_STOP_CMDPAT). */
+static __always_inline bool held_command(struct task_struct *t)
+{
+    if (!t)
+        return false;
+    struct task_struct *l = t->group_leader;
+    if (!l)
+        return false;
+    struct proc_trust *p = leader_trust(l);
+    return p && (p->flags & PT_STOP_CMDPAT);
+}
+
 /* The tree of `t` when that tree is stopping (TS_STOPPING) and `t` is in the test scope, else 0. */
 static __always_inline __u64 stopping_tree(struct task_struct *t)
 {
@@ -231,7 +243,8 @@ static __always_inline bool current_is_sd(void)
  * A member of a stopping tree may signal members of its own tree, except
  * with SIGCONT, which could resume what the stop froze with SIGSTOP; every
  * signal to a process outside the tree is refused (M14). SIGCONT to a member
- * of a stopping tree is refused from anyone but the service.
+ * of a stopping tree, or to a command held at exec, is refused from anyone
+ * but the service.
  */
 static __always_inline int stop_task_kill(struct task_struct *target, int sig)
 {
@@ -247,7 +260,7 @@ static __always_inline int stop_task_kill(struct task_struct *target, int sig)
         }
         return 0;
     }
-    if (sig == SIGCONT && stopping_tree(target) && !current_is_sd()) {
+    if (sig == SIGCONT && (stopping_tree(target) || held_command(target)) && !current_is_sd()) {
         stop_count(STOP_CNT_SIGCONT);
         return -EPERM;
     }
@@ -261,7 +274,7 @@ static __always_inline int stop_task_kill(struct task_struct *target, int sig)
  */
 static __always_inline int stop_sigiotask(struct task_struct *tsk, int sig)
 {
-    if (sig == SIGCONT && stopping_tree(tsk)) {
+    if (sig == SIGCONT && (stopping_tree(tsk) || held_command(tsk))) {
         stop_count(STOP_CNT_SIGCONT);
         return -EPERM;
     }

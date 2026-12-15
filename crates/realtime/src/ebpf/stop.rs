@@ -64,7 +64,8 @@ pub const STOP_CNT_CONNECT: u32 = 3;
 pub const STOP_CNT_FORK: u32 = 4;
 /// Refused signals to processes outside the tree.
 pub const STOP_CNT_SIGNAL: u32 = 5;
-/// Refused `SIGCONT`s: from a member, or to a member from anyone but the service.
+/// Refused `SIGCONT`s: from a member, or to a member or a held command from
+/// anyone but the service.
 pub const STOP_CNT_SIGCONT: u32 = 6;
 /// Refused `ptrace` attaches, access checks and `PTRACE_TRACEME`.
 pub const STOP_CNT_PTRACE: u32 = 7;
