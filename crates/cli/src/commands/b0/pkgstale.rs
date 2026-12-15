@@ -47,7 +47,7 @@ fn stamp(path: &Path) -> Option<(i64, u64)> {
 /// The fingerprint of the databases under `root`. A directory counts with
 /// itself and its direct entries (the rpm databases are several files;
 /// pacman adds and removes one directory per package).
-pub fn fingerprint(root: &Path) -> Fingerprint {
+pub fn fingerprint(root: &Path, homes: &[PathBuf]) -> Fingerprint {
     let mut files = Vec::new();
     for rel in DATABASES {
         let path = root.join(rel);
@@ -67,10 +67,15 @@ pub fn fingerprint(root: &Path) -> Fingerprint {
             files.extend(inner);
         }
     }
-    // A Flatpak update deploys a new commit and moves its `active` link.
+    // A Flatpak update deploys a new commit and moves its `active` link,
+    // in the system installation or a user's own.
+    let user = homes
+        .iter()
+        .flat_map(|h| prx_sd_trust::baseline::flatpak_deployments_in(&h.join(prx_sd_trust::baseline::FLATPAK_USER)));
     files.extend(
         prx_sd_trust::baseline::flatpak_deployments(root)
             .into_iter()
+            .chain(user)
             .map(|d| (d.strip_prefix(root).unwrap_or(&d).to_string_lossy().into_owned(), 0, 0)),
     );
     Fingerprint { files }
@@ -171,19 +176,19 @@ mod tests {
     fn fingerprint_follows_database_files_and_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        assert_eq!(fingerprint(root), Fingerprint::default());
+        assert_eq!(fingerprint(root, &[]), Fingerprint::default());
         std::fs::create_dir_all(root.join("var/lib/dpkg")).unwrap();
         std::fs::write(root.join("var/lib/dpkg/status"), b"Package: a\n").unwrap();
         std::fs::create_dir_all(root.join("var/lib/rpm")).unwrap();
         std::fs::write(root.join("var/lib/rpm/rpmdb.sqlite"), b"x").unwrap();
-        let first = fingerprint(root);
+        let first = fingerprint(root, &[]);
         let names: Vec<&str> = first.files.iter().map(|(n, _, _)| n.as_str()).collect();
         assert_eq!(
             names,
             ["var/lib/dpkg/status", "var/lib/rpm", "var/lib/rpm/rpmdb.sqlite"]
         );
         std::fs::write(root.join("var/lib/dpkg/status"), b"Package: a\nPackage: b\n").unwrap();
-        assert_ne!(fingerprint(root), first);
+        assert_ne!(fingerprint(root, &[]), first);
 
         // A Flatpak update: a new commit and its `active` link.
         let branch = root.join("var/lib/flatpak/app/org.example.App/x86_64/stable");
@@ -191,10 +196,10 @@ mod tests {
         std::fs::create_dir_all(branch.join(&old).join("files")).unwrap();
         std::fs::create_dir_all(branch.join(&new).join("files")).unwrap();
         std::os::unix::fs::symlink(&old, branch.join("active")).unwrap();
-        let before = fingerprint(root);
+        let before = fingerprint(root, &[]);
         std::fs::remove_file(branch.join("active")).unwrap();
         std::os::unix::fs::symlink(&new, branch.join("active")).unwrap();
-        assert_ne!(fingerprint(root), before);
+        assert_ne!(fingerprint(root, &[]), before);
 
         let path = stamp_path(root);
         assert_eq!(load(&path), None);

@@ -335,6 +335,11 @@ fn spawn_indexer(
     Ok((job_tx, done_rx))
 }
 
+/// The homes of the system's users (`/etc/passwd`).
+fn system_homes() -> Vec<PathBuf> {
+    Homes::system().homes.into_iter().map(PathBuf::from).collect()
+}
+
 // ── Snap images from the store ─────────────────────────────────────────────
 
 /// How often the worker looks for newly verified snap images.
@@ -907,7 +912,7 @@ impl Worker {
         if self.job_running {
             return;
         }
-        let fp = pkgstale::fingerprint(&self.ctx.root);
+        let fp = pkgstale::fingerprint(&self.ctx.root, &system_homes());
         if self.pkg_watch.due(fp.clone(), now) {
             self.start_job(Job::Reindex(fp));
         }
@@ -1022,7 +1027,7 @@ impl Worker {
                         "baseline",
                         json!({ "learned": rec.learned, "package_verified": rec.package_verified }),
                     );
-                    let fp = pkgstale::fingerprint(&self.ctx.root);
+                    let fp = pkgstale::fingerprint(&self.ctx.root, &system_homes());
                     if let Err(e) = pkgstale::save(&pkgstale::stamp_path(&self.ctx.data_dir), &fp) {
                         tracing::warn!("package fingerprint not saved: {e:#}");
                     }

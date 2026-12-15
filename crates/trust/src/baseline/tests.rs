@@ -389,3 +389,20 @@ fn flatpak_deployment_writable_by_others_is_not_trusted() {
         TrustClass::Untrusted
     );
 }
+
+#[test]
+fn flatpak_user_installation_is_package_verified() {
+    let fx = Fixture::new();
+    let new = "d".repeat(64);
+    let rt = "home/alice/.local/share/flatpak/runtime/org.gnome.Platform/x86_64/47";
+    fx.file(&format!("{rt}/{new}/files/lib/libgtk-4.so.1"), b"\x7fELF gtk");
+    std::os::unix::fs::symlink(&new, fx.root.join(rt).join("active")).unwrap();
+    let o = opts(&fx, &["home/alice"], start_after_files());
+    let mut rec = BaselineRecord::default();
+    index_flatpak(&fx.store, &fx.table, &fx.sets, &o, &mut rec).unwrap();
+    assert_eq!(rec.package_verified, 1, "{rec:?}");
+    assert_eq!(
+        class(&fx, &format!("{rt}/{new}/files/lib/libgtk-4.so.1")).class,
+        TrustClass::PackageVerified
+    );
+}

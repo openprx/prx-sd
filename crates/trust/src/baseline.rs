@@ -193,6 +193,8 @@ fn code_extension(path: &Path) -> bool {
 
 /// Where the system-wide Flatpak installation lives, relative to the root.
 pub const FLATPAK_SYSTEM: &str = "var/lib/flatpak";
+/// Where a user's own Flatpak installation lives, relative to the home.
+pub const FLATPAK_USER: &str = ".local/share/flatpak";
 
 /// The `files` directories of the system Flatpak installation's active
 /// deployments.
@@ -200,6 +202,11 @@ pub const FLATPAK_SYSTEM: &str = "var/lib/flatpak";
 /// Every `{app,runtime}/<id>/<arch>/<branch>/active` link that names a commit directory beside it. No link other than `active` is
 /// followed, and only to a commit name (64 hex digits).
 pub fn flatpak_deployments(root: &Path) -> Vec<PathBuf> {
+    flatpak_deployments_in(&root.join(FLATPAK_SYSTEM))
+}
+
+/// [`flatpak_deployments`] of the installation at `base`.
+pub fn flatpak_deployments_in(base: &Path) -> Vec<PathBuf> {
     fn dirs(path: &Path) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(path) else {
             return Vec::new();
@@ -213,7 +220,6 @@ pub fn flatpak_deployments(root: &Path) -> Vec<PathBuf> {
         out.sort();
         out
     }
-    let base = root.join(FLATPAK_SYSTEM);
     let mut out = Vec::new();
     for kind in ["app", "runtime"] {
         for id in dirs(&base.join(kind)) {
@@ -262,8 +268,8 @@ fn owned_dir(path: &Path, owner: u32) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == owner && m.mode() & 0o022 == 0)
 }
 
-/// Trusts the code files of the system Flatpak installation's active
-/// deployments.
+/// Trusts the code files of the Flatpak installations' active deployments:
+/// the system's, and each home's own.
 ///
 /// They become `package-verified` with origin `AppStore("flatpak")` (Lead
 /// decision 2026-12-15). Flatpak checks a commit's signature before
@@ -282,10 +288,36 @@ pub fn index_flatpak(
     rec: &mut BaselineRecord,
 ) -> Result<(), IndexError> {
     use std::os::unix::fs::MetadataExt as _;
-    let base = opts.root.join(FLATPAK_SYSTEM);
-    let owner = opts.package_owner_uid;
-    for files in flatpak_deployments(&opts.root) {
-        if !owned_chain(&base, &files, owner) {
+    let mut installs = vec![(opts.root.join(FLATPAK_SYSTEM), opts.package_owner_uid, false)];
+    for home in &opts.homes {
+        // A user's installation is that user's; a governed process of the
+        // user writing or linking into it makes the object `gov_written`.
+        if let Ok(md) = std::fs::symlink_metadata(home) {
+            installs.push((home.join(FLATPAK_USER), md.uid(), true));
+        }
+    }
+    for (base, owner, user) in installs {
+        index_flatpak_install(store, table, sets, opts, &base, owner, user, rec)?;
+    }
+    Ok(())
+}
+
+/// [`index_flatpak`] for the installation at `base`, owned by `owner`.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn index_flatpak_install(
+    store: &TrustStore,
+    table: &FsTable,
+    sets: &ObjectSets,
+    opts: &BaselineOptions,
+    base: &Path,
+    owner: u32,
+    user: bool,
+    rec: &mut BaselineRecord,
+) -> Result<(), IndexError> {
+    use std::os::unix::fs::MetadataExt as _;
+    for files in flatpak_deployments_in(base) {
+        if !owned_chain(base, &files, owner) {
             continue;
         }
         let walker = walkdir::WalkDir::new(&files)
@@ -300,7 +332,7 @@ pub fn index_flatpak(
             let Ok((file, meta)) = crate::fsutil::open_regular(entry.path()) else {
                 continue;
             };
-            if meta.uid() != owner || meta.mode() & 0o022 != 0 {
+            if meta.uid() != owner || meta.mode() & 0o022 != 0 || (user && has_origin_url(&file)) {
                 continue;
             }
             let mut head = [0u8; 4];
