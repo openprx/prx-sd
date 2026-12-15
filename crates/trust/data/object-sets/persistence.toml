@@ -1,6 +1,6 @@
 # Compiled floor of the persistence set (B0 design 1.6, A3; membership rule M8).
 format = "prx-sd-object-set/2"
-version = 2026121501
+version = 2026121502
 id = "persistence"
 os = ["linux"]
 access = "write"
@@ -34,16 +34,23 @@ paths = ["/etc/cron*/**", "/var/spool/cron/**", "/etc/anacrontab", "/etc/systemd
          "/usr/share/{xsessions,wayland-sessions,thumbnailers}/**", "/etc/gdm3/**", "/etc/lightdm/**", "/etc/sddm*",
          "/etc/default/**", "/etc/sysconfig/**", "/etc/ld.so.conf",
          "~/{.bashrc,.bash_profile,.bash_login,.bash_logout,.bash_aliases,.profile,.zshrc,.zprofile,.zshenv,.zlogin,.zlogout}",
-         "~/.bashrc.d/**", "~/.config/fish/{config.fish,conf.d/**,functions/**}",
+         "~/.bashrc.d/**", "~/.bash_completion", "~/.oh-my-zsh/custom/**", "~/.config/fish/{config.fish,conf.d/**,functions/**}",
+         # a command earlier in PATH than the real one captures passwords (fake sudo); no installer puts these here
+         "~/{.local/bin,bin}/{sudo,su,doas,pkexec,run0,ssh,scp,sftp,passwd,gpg,gpg2,login}",
          "~/.config/environment.d/*.conf", "~/.pam_environment", "~/{.xprofile,.xsessionrc,.xinitrc,.xsession}",
          "~/.config/{i3/config,sway/config,hypr/*.conf}", "~/.config/plasma-workspace/env/*.sh",
          "~/.local/share/gnome-shell/extensions/**", "~/.local/share/plasma/**", "~/.local/share/kwin/scripts/**",
+         "~/.config/autostart-scripts/**", "~/.config/plasma-workspace/shutdown/**", "~/{.kde,.kde4}/Autostart/**",
+         "~/.config/xfce4/xfconf/xfce-perchannel-xml/{xfce4-keyboard-shortcuts.xml,xfce4-session.xml}",
+         "~/.config/lxsession/*/autostart", "~/.config/openbox/{autostart,environment}",
          "~/.config/dconf/user",
          "~/.ssh/{authorized_keys,authorized_keys2,rc,config,environment}",
          "~/{.gitconfig,.config/git/config}",
          "~/.local/lib/python*/site-packages/{*.pth,usercustomize.py,sitecustomize.py}",
          # browser and editor code read at tool start (F-B0L3-1, B0-M0 M0-S13; M8 rule)
-         "~/.mozilla/firefox/*/{user.js,prefs.js}", "~/.mozilla/firefox/*/extensions/**",
+         "~/{.mozilla/firefox,snap/firefox/common/.mozilla/firefox,.var/app/org.mozilla.firefox/.mozilla/firefox}/*/{user.js,prefs.js}",
+         "~/{.mozilla/firefox,snap/firefox/common/.mozilla/firefox,.var/app/org.mozilla.firefox/.mozilla/firefox}/*/extensions/**",
+         "~/snap/chromium/common/chromium/*/Extensions/**", "~/snap/chromium/common/chromium/NativeMessagingHosts/**",
          "~/{.config,snap/*/common/.config,.var/app/*/config}/{google-chrome,google-chrome-beta,chromium,BraveSoftware/Brave-Browser,microsoft-edge,vivaldi,opera}/*/Extensions/**",
          "~/{.config,snap/*/common/.config,.var/app/*/config}/{google-chrome,google-chrome-beta,chromium,BraveSoftware/Brave-Browser,microsoft-edge,vivaldi,opera}/NativeMessagingHosts/**",
          "~/.mozilla/native-messaging-hosts/**",

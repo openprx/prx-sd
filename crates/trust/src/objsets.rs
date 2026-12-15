@@ -1168,6 +1168,31 @@ mod tests {
         assert!(sets.sockets().iter().any(|s| s.class == "credential-agent"));
     }
 
+    /// Persistence the desktops and shells read that the first floor missed,
+    /// and the names a fake `sudo` would take earlier in PATH.
+    #[test]
+    fn persistence_floor_covers_desktop_autostarts_and_path_shadows() {
+        let sets = ObjectSets::compiled(&homes());
+        for p in [
+            "/home/alice/.local/bin/sudo",
+            "/home/alice/bin/ssh",
+            "/home/alice/.bash_completion",
+            "/home/alice/.oh-my-zsh/custom/evil.zsh",
+            "/home/alice/.config/autostart-scripts/x.sh",
+            "/home/alice/.config/openbox/autostart",
+            "/home/alice/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml",
+            "/home/alice/snap/firefox/common/.mozilla/firefox/abc.default/user.js",
+            "/home/alice/snap/chromium/common/chromium/Default/Extensions/x/manifest.json",
+        ] {
+            assert!(sets.sets_of(Path::new(p)).has(SetMask::PERSISTENCE), "{p}");
+        }
+        assert!(
+            !sets
+                .sets_of(Path::new("/home/alice/.local/bin/uv"))
+                .has(SetMask::PERSISTENCE)
+        );
+    }
+
     /// The stores infostealers go for first: snap and flatpak browser
     /// profiles (Ubuntu's Firefox is a snap), mail clients, wallet
     /// extensions, legacy wallets, cloud and remote-access credentials.
