@@ -1168,6 +1168,42 @@ mod tests {
         assert!(sets.sockets().iter().any(|s| s.class == "credential-agent"));
     }
 
+    /// The stores infostealers go for first: snap and flatpak browser
+    /// profiles (Ubuntu's Firefox is a snap), mail clients, wallet
+    /// extensions, legacy wallets, cloud and remote-access credentials.
+    #[test]
+    fn credential_floor_covers_common_stealer_targets() {
+        let sets = ObjectSets::compiled(&homes());
+        for p in [
+            "/home/alice/snap/firefox/common/.mozilla/firefox/abc.default/logins.json",
+            "/home/alice/.var/app/org.mozilla.firefox/.mozilla/firefox/abc.default/key4.db",
+            "/home/alice/.thunderbird/x.default-release/logins.json",
+            "/home/alice/.mozilla/firefox/abc.default/storage/default/moz-extension+++1234/idb/x.sqlite",
+            "/home/alice/.config/google-chrome/Default/Login Data For Account",
+            "/home/alice/.config/google-chrome/Default/Local Extension Settings/nkbihfbeogaeaoehlefnkodbefgpgknn/000003.log",
+            "/home/alice/snap/chromium/common/chromium/Default/Cookies",
+            "/home/alice/.bitcoin/wallet.dat",
+            "/home/alice/.config/git/credentials",
+            "/home/alice/.config/rclone/rclone.conf",
+            "/home/alice/.config/filezilla/sitemanager.xml",
+            "/home/alice/.local/share/remmina/group_rdp_x.remmina",
+            "/etc/wireguard/wg0.conf",
+        ] {
+            assert!(sets.sets_of(Path::new(p)).has(SetMask::CREDENTIAL_STORES), "{p}");
+        }
+        assert!(
+            sets.sets_of(Path::new(
+                "/home/alice/snap/firefox/common/.mozilla/firefox/abc.default"
+            ))
+            .has(SetMask::HOLDING)
+        );
+        assert!(
+            !sets
+                .sets_of(Path::new("/home/alice/.config/google-chrome/Default/Preferences"))
+                .has(SetMask::CREDENTIAL_STORES)
+        );
+    }
+
     /// Audit S9 and revision 6.1 (1.6): the compiled floor names sd's own
     /// files, the version stores, the credential agents and the repository
     /// metadata.
