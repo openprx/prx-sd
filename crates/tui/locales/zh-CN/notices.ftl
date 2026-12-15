@@ -1,0 +1,34 @@
+## Refused
+
+notices-refused-title = PRX-SD 拦截了一个程序
+notices-refused-secrets = { $program } 试图读取您的密码、密钥或其他机密信息。
+notices-refused-backups = { $program } 试图更改您的备份或磁盘。
+notices-refused-startup = { $program } 试图让自己开机自动运行。
+notices-refused-kernel = { $program } 试图更改内核或内核设置。
+notices-refused-security = { $program } 试图更改安全工具。
+notices-refused-service = { $program } 试图与受保护的系统服务通信。
+notices-refused-other = { $program } 试图访问受保护的文件。
+notices-refused-object = 文件：{ $path }
+notices-refused-allow = 如果您信任此程序：{ $command }
+
+## Stopped
+
+notices-stopped-title = PRX-SD 停止了一个程序
+notices-stopped-destroying = { $program } 已被停止：它正在破坏文件。
+notices-stopped-persistence = { $program } 已被停止：它试图把自己设为开机自动运行。
+notices-stopped-takeover = { $program } 已被停止：它试图控制另一个程序。
+notices-stopped-other = { $program } 已被停止：它违反了保护规则。
+notices-stopped-undo = 可用以下命令撤销它所做的更改：{ $command }
+
+## Reverted and restored
+
+notices-reverted-title = PRX-SD 撤销了一项更改
+notices-reverted-body = { $program } 更改了 { $path }；之前的版本已恢复。
+notices-restored-title = PRX-SD 恢复了您的文件
+notices-restored-body = { $program } 更改的 { $count } 个文件已恢复。
+
+## Other
+
+notices-more-title = PRX-SD
+notices-more-body = 另有 { $count } 条保护通知：sd agent --list
+notices-unknown-program = 某个程序

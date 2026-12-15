@@ -19,6 +19,7 @@ mod inflight;
 mod input;
 mod keys;
 mod log;
+mod notice;
 mod owner;
 mod palette;
 mod prefs;
@@ -53,6 +54,7 @@ use prx_sd_sdk::{Sdk, SdkOptions};
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
+pub use notice::{NoticeFacts, NoticeKind, NoticeText};
 pub use owner::root_guard_owner;
 pub use screen::Screen;
 

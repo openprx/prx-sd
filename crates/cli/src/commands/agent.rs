@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 
+use prx_sd_tui::NoticeText;
+
 use super::b0::notices::{self, Notice};
 
 /// How often the notice file is read.
@@ -103,13 +105,17 @@ fn read_new(file: &Path, pos: Position) -> Result<(Vec<Notice>, Position)> {
 
 /// The notices of one round as notifications: at most [`SHOW_MAX`], then
 /// one that counts the rest.
-fn rounds(new: &[Notice]) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = new.iter().take(SHOW_MAX).map(Notice::text).collect();
+fn rounds(text: &NoticeText, new: &[Notice]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = new
+        .iter()
+        .take(SHOW_MAX)
+        .map(|n| {
+            let (title, body) = text.text(&n.facts());
+            (title, body.join("\n"))
+        })
+        .collect();
     if new.len() > SHOW_MAX {
-        out.push((
-            "PRX-SD".to_owned(),
-            format!("{} more protection notices: sd agent --list", new.len() - SHOW_MAX),
-        ));
+        out.push(text.more(u64::try_from(new.len() - SHOW_MAX).unwrap_or(u64::MAX)));
     }
     out
 }
@@ -130,12 +136,15 @@ pub fn run_list() -> Result<()> {
         Err(e) => return Err(e).context("cannot read the notices"),
     };
     let all = notices::parse(&text);
+    let words = NoticeText::from_environment();
     for n in all.iter().rev().take(50).rev() {
         let at = chrono::DateTime::from_timestamp_millis(n.at_ms)
             .map_or_default(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
-        let (title, body) = n.text();
+        let (title, body) = words.text(&n.facts());
         println!("{at}  {title}");
-        println!("    {}", prx_sd_tui::terminal_safe_path(Path::new(&body)));
+        for line in body {
+            println!("    {line}");
+        }
     }
     if all.is_empty() {
         println!("No protection notices.");
@@ -152,6 +161,8 @@ pub fn run() -> Result<()> {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| Position::parse(&t));
     let first_start = saved.is_none();
+    let words = NoticeText::from_environment();
+    tracing::debug!(locale = words.locale_tag(), "protection agent started");
     let mut pos = saved.unwrap_or_default();
     loop {
         if file.exists() {
@@ -160,7 +171,7 @@ pub fn run() -> Result<()> {
                     let cut = chrono::Utc::now().timestamp_millis() - FIRST_START_WINDOW_MS;
                     let recent = first_start && pos == Position::default();
                     let shown: Vec<Notice> = new.into_iter().filter(|n| !recent || n.at_ms >= cut).collect();
-                    for (title, body) in rounds(&shown) {
+                    for (title, body) in rounds(&words, &shown) {
                         notify(&title, &body);
                     }
                     if next != pos {
@@ -234,10 +245,11 @@ mod tests {
     #[test]
     fn a_burst_is_summed_up() {
         let many: Vec<Notice> = (0..7).map(|i| Notice::new(Kind::Refused, i)).collect();
-        let shown = rounds(&many);
+        let en = NoticeText::for_tag("en");
+        let shown = rounds(&en, &many);
         assert_eq!(shown.len(), SHOW_MAX + 1);
         assert!(shown.last().unwrap().1.starts_with("3 more"));
-        assert_eq!(rounds(many.get(..2).unwrap()).len(), 2);
+        assert_eq!(rounds(&en, many.get(..2).unwrap()).len(), 2);
     }
 
     #[test]

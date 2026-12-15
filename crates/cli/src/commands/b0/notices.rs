@@ -99,62 +99,20 @@ impl Notice {
         self
     }
 
-    /// Title and body of the desktop notification (plain text).
-    pub fn text(&self) -> (String, String) {
-        let prog = if self.program.is_empty() {
-            "A program".to_owned()
-        } else {
-            self.program.clone()
-        };
-        match self.kind {
-            Kind::Refused => {
-                let what = match self.rule.as_str() {
-                    "A1" => "read your passwords, keys or other secrets",
-                    "A2" => "change your backups or a disk",
-                    "A3" => "make itself start automatically",
-                    "A5" => "change the kernel or its settings",
-                    "A6" => "change a security tool",
-                    "SVC" => "talk to a protected system service",
-                    _ => "access a protected file",
-                };
-                let at = if self.path.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", self.path)
-                };
-                let allow = if self.program.is_empty() {
-                    String::new()
-                } else {
-                    format!(" If you trust this program: sudo sd trust allow {}", self.program)
-                };
-                (
-                    "PRX-SD blocked a program".to_owned(),
-                    format!("{prog} tried to {what}{at}.{allow}"),
-                )
-            }
-            Kind::Stopped => {
-                let why = match self.rule.as_str() {
-                    "rule_m" => "it was destroying files",
-                    "persistence" => "it tried to install itself to run at start-up",
-                    "rule_k" => "it tried to take over another program",
-                    _ => "it broke a protection rule",
-                };
-                (
-                    "PRX-SD stopped a program".to_owned(),
-                    format!(
-                        "{prog} was stopped: {why}. Its changes can be undone with: sudo sd recover --tree {}",
-                        self.tree
-                    ),
-                )
-            }
-            Kind::Reverted => (
-                "PRX-SD undid a change".to_owned(),
-                format!("{prog} changed {}; the earlier version is back.", self.path),
-            ),
-            Kind::Restored => (
-                "PRX-SD restored your files".to_owned(),
-                format!("{} file(s) changed by {prog} were put back.", self.count),
-            ),
+    /// The facts the agent turns into text in the user's language.
+    pub fn facts(&self) -> prx_sd_tui::NoticeFacts<'_> {
+        prx_sd_tui::NoticeFacts {
+            kind: match self.kind {
+                Kind::Refused => prx_sd_tui::NoticeKind::Refused,
+                Kind::Stopped => prx_sd_tui::NoticeKind::Stopped,
+                Kind::Reverted => prx_sd_tui::NoticeKind::Reverted,
+                Kind::Restored => prx_sd_tui::NoticeKind::Restored,
+            },
+            program: &self.program,
+            path: &self.path,
+            rule: &self.rule,
+            count: self.count,
+            tree: self.tree,
         }
     }
 }
@@ -299,13 +257,20 @@ mod tests {
         assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o711);
         let back = parse(&std::fs::read_to_string(&file).unwrap());
         assert_eq!(back, vec![n.clone(), s.clone()]);
-        let (title, body) = n.text();
+        let en = prx_sd_tui::NoticeText::for_tag("en");
+        let (title, body) = en.text(&n.facts());
         assert_eq!(title, "PRX-SD blocked a program");
-        assert!(body.contains("passwords, keys or other secrets"));
-        assert!(body.ends_with("sudo sd trust allow /home/a/Downloads/tool"));
-        assert!(s.text().1.contains("sudo sd recover --tree 7"));
-        let bare = Notice::new(Kind::Refused, 1).rule("A6").text().1;
-        assert_eq!(bare, "A program tried to change a security tool.");
+        assert!(body.iter().any(|l| l.contains("passwords, keys or other secrets")));
+        assert!(
+            body.iter()
+                .any(|l| l.ends_with("sudo sd trust allow /home/a/Downloads/tool"))
+        );
+        assert!(
+            en.text(&s.facts())
+                .1
+                .iter()
+                .any(|l| l.contains("sudo sd recover --tree 7"))
+        );
     }
 
     #[test]
