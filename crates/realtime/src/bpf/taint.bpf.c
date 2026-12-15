@@ -1099,11 +1099,30 @@ static __always_inline bool held_resumed(struct proc_trust *p)
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(taint_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
 {
-    /* The entry-point rules run after TR-4 (d) cleared the previous image's operand. */
-    if (taint_exec_base(p, bprm)) {
+    (void)taint_exec_base(p, bprm);
+    return 0;
+}
+
+/*
+ * The entry-point rules (B0-L2E) and the listed commands (3.3) at exec, each in a program of its own on the same
+ * tracepoint: inlined into taint_exec together they took it past the verifier's budget of one million processed
+ * instructions (E2BIG at load). They are attached after taint_exec in this order, so the entry-point rules run
+ * after TR-4 (d) cleared the previous image's operand, and the hold sees the flags exec set. A process taint_exec
+ * killed (orphan, no entry for an untrusted image) dies at its first return to user space whatever these do.
+ */
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(taint_exec_entry, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
+{
+    if (active_for(p))
         entry_exec(p, bprm);
+    return 0;
+}
+
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(taint_exec_cmdpat, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
+{
+    if (active_for(p))
         cmdpat_hold(p, bprm);
-    }
     return 0;
 }
 

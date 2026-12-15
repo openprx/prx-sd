@@ -2518,6 +2518,8 @@ fn attach_list<'a, 'obj>(
             plan.task_storage && f.release_task,
         ),
         ("taint_exec", &p.taint_exec, true),
+        ("taint_exec_entry", &p.taint_exec_entry, true),
+        ("taint_exec_cmdpat", &p.taint_exec_cmdpat, true),
         ("taint_exit", &p.taint_exit, true),
         ("taint_file_open", &p.taint_file_open, true),
         ("taint_file_permission", &p.taint_file_permission, true),
