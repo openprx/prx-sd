@@ -38,6 +38,9 @@ pub enum Kind {
     Reverted,
     /// Files a stopped program changed were put back.
     Restored,
+    /// Default protection began protecting (once, when the first-run
+    /// baseline finished).
+    Active,
 }
 
 /// One notice.
@@ -107,6 +110,7 @@ impl Notice {
                 Kind::Stopped => prx_sd_tui::NoticeKind::Stopped,
                 Kind::Reverted => prx_sd_tui::NoticeKind::Reverted,
                 Kind::Restored => prx_sd_tui::NoticeKind::Restored,
+                Kind::Active => prx_sd_tui::NoticeKind::Active,
             },
             program: &self.program,
             path: &self.path,
@@ -159,6 +163,34 @@ pub fn post(uid: u32, n: &Notice) {
     if let Err(e) = append(Path::new(DIR), uid, n, gid_of(uid)) {
         tracing::debug!(uid, "notice not written: {e:#}");
     }
+}
+
+/// Posts `n` to every person with an account: uids from 1000 (the usual
+/// first user id) with a login shell, not `nobody`.
+pub fn post_people(n: &Notice) {
+    let Ok(text) = std::fs::read_to_string("/etc/passwd") else {
+        return;
+    };
+    for uid in people_in(&text) {
+        post(uid, n);
+    }
+}
+
+/// The uids of people in a passwd text (see [`post_people`]).
+fn people_in(passwd: &str) -> Vec<u32> {
+    let mut out: Vec<u32> = passwd
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            let uid = f.get(2)?.parse::<u32>().ok()?;
+            let shell = f.get(6)?;
+            let login = !shell.ends_with("nologin") && !shell.ends_with("/false") && !shell.is_empty();
+            ((1000..65534).contains(&uid) && login).then_some(uid)
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// The primary gid of `uid` from `/etc/passwd`.
@@ -312,5 +344,13 @@ mod tests {
         assert_eq!(gid_in(p, 1001), Some(100));
         assert_eq!(gid_in(p, 0), Some(0));
         assert_eq!(gid_in(p, 1002), None);
+    }
+
+    #[test]
+    fn people_are_the_login_accounts_from_1000() {
+        let p = "root:x:0:0:root:/root:/bin/bash\nsshd:x:110:65534::/run/sshd:/usr/sbin/nologin\n\
+                 alice:x:1000:1000::/home/alice:/bin/bash\nsvc:x:1002:1002::/srv:/bin/false\n\
+                 nobody:x:65534:65534::/nonexistent:/bin/sh\nbob:x:1001:100::/home/bob:/bin/zsh\nbad:x:z:1::/:/bin/sh\n";
+        assert_eq!(people_in(p), vec![1000, 1001]);
     }
 }

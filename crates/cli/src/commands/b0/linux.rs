@@ -1036,6 +1036,9 @@ impl Worker {
                     }
                     self.pkg_watch.imported(fp);
                     self.fill_and_activate(u64::from(rec.id))?;
+                    // Once: the people of this computer learn that they are
+                    // protected from now on.
+                    super::notices::post_people(&super::notices::Notice::new(super::notices::Kind::Active, 0));
                 }
                 Done::Baseline(Err(e)) => {
                     // Nothing is governed without a baseline (P000-D8): the

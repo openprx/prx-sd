@@ -21,6 +21,8 @@ pub enum NoticeKind {
     Reverted,
     /// The files a stopped tree changed were put back.
     Restored,
+    /// Default protection began protecting (once, after its first start).
+    Active,
 }
 
 /// The facts of one notice, as the service recorded them.
@@ -153,6 +155,10 @@ impl NoticeText {
             NoticeKind::Restored => (
                 self.plain(&msg::notices_restored_title()),
                 vec![self.plain(&msg::notices_restored_body(f.count, &program))],
+            ),
+            NoticeKind::Active => (
+                self.plain(&msg::notices_active_title()),
+                vec![self.plain(&msg::notices_active_body())],
             ),
         }
     }
@@ -392,6 +398,7 @@ mod tests {
                 NoticeKind::Stopped,
                 NoticeKind::Reverted,
                 NoticeKind::Restored,
+                NoticeKind::Active,
             ] {
                 let (title, body) = t.text(&facts(kind, "A3"));
                 assert!(!title.starts_with("notices-"), "{title}");

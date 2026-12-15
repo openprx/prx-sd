@@ -125,6 +125,15 @@ notices-restored-body = { $count ->
    *[other] { $count } files changed by { $program } were put back.
 }
 
+## Protection on
+
+# Title, once, when default protection starts protecting after its first
+# start (it learned the installed programs).
+notices-active-title = PRX-SD protects this computer
+
+# Body of the notification above.
+notices-active-body = Default protection is on: programs you download run with limits, cannot read your passwords or make themselves start with the computer, and changes they make to your files can be undone.
+
 ## Other
 
 # Title of the notification that sums up a burst.

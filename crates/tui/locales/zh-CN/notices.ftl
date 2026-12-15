@@ -34,6 +34,11 @@ notices-reverted-body = { $program } 更改了 { $path }；之前的版本已恢
 notices-restored-title = PRX-SD 恢复了您的文件
 notices-restored-body = { $program } 更改的 { $count } 个文件已恢复。
 
+## Protection on
+
+notices-active-title = PRX-SD 正在保护这台电脑
+notices-active-body = 默认防护已开启：您下载的程序在受限状态下运行，不能读取您的密码，也不能让自己开机自动运行；它们对您文件的更改可以撤销。
+
 ## Other
 
 notices-more-title = PRX-SD
