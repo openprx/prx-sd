@@ -25,8 +25,10 @@ PRX-SD provides multi-layered threat detection combining hash signatures, YARA r
 ### Install Script (Linux / macOS)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | sudo bash
 ```
+
+On Linux this turns default protection on (`sd status` shows it); `--no-protection` (`... | sudo bash -s -- --no-protection`) installs it off. Without `sudo`, only the scanner is installed, to `~/.local/bin`.
 
 ### Homebrew (macOS / Linux)
 

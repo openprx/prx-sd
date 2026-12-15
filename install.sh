@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # PRX-SD Installer
-# Usage: curl -fsSL https://get.prx-sd.dev | bash
-#        or: ./install.sh [--prefix /usr/local] [--uninstall]
+# Usage: curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | sudo bash
+#        or: ./install.sh [--prefix /usr/local] [--no-protection] [--uninstall]
+#
+# A system install (as root, or with sudo) on Linux turns default protection
+# on, as the deb and rpm packages do: the service runs as root on its own
+# data directory /etc/prx-sd, and each desktop session gets the notices
+# agent. A user install (~/.local, no root) installs the scanner only.
 #
 # Environment variables:
-#   PRX_SD_PREFIX   - Installation prefix (default: /usr/local or ~/.local)
-#   PRX_SD_DATA_DIR - Data directory (default: ~/.prx-sd)
-#   PRX_SD_VERSION  - Version to install (default: latest)
+#   PRX_SD_PREFIX        - Installation prefix (default: /usr/local or ~/.local)
+#   PRX_SD_DATA_DIR      - Your own data directory for sd (default: ~/.prx-sd)
+#   PRX_SD_VERSION       - Version to install (default: latest)
+#   PRX_SD_NO_PROTECTION - 1: install the service but do not turn it on
 
 set -euo pipefail
 
@@ -31,6 +37,10 @@ PREFIX=""
 UNINSTALL=0
 DATA_DIR="${PRX_SD_DATA_DIR:-}"
 VERSION="${PRX_SD_VERSION:-latest}"
+NO_PROTECTION="${PRX_SD_NO_PROTECTION:-0}"
+# The protection service's own data directory (root's default, as packaged).
+SERVICE_DATA_DIR="/etc/prx-sd"
+PROTECTION_STATE="not installed"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -46,6 +56,8 @@ while [ $# -gt 0 ]; do
             VERSION="$2"; shift 2 ;;
         --version=*)
             VERSION="${1#*=}"; shift ;;
+        --no-protection)
+            NO_PROTECTION=1; shift ;;
         --uninstall)
             UNINSTALL=1; shift ;;
         -h|--help)
@@ -57,8 +69,9 @@ Usage:
 
 Options:
   --prefix DIR       Installation prefix (default: /usr/local or ~/.local)
-  --data-dir DIR     Data directory (default: ~/.prx-sd)
+  --data-dir DIR     Your own data directory for sd (default: ~/.prx-sd)
   --version VER      Version to install (default: latest)
+  --no-protection    Install the protection service but do not turn it on
   --uninstall        Remove PRX-SD and all associated files
   -h, --help         Show this help
 USAGE
@@ -109,6 +122,10 @@ if [ -z "$PREFIX" ]; then
 fi
 
 BIN_DIR="${PREFIX}/bin"
+# As root, sd's own default is the service's directory (as packaged).
+if [ -z "$DATA_DIR" ] && [ "$(id -u)" = "0" ] && [ "$(uname -s)" = "Linux" ]; then
+    DATA_DIR="$SERVICE_DATA_DIR"
+fi
 DATA_DIR="${DATA_DIR:-${HOME}/.prx-sd}"
 
 MAYBE_SUDO=""
@@ -140,7 +157,9 @@ do_uninstall() {
             $MAYBE_SUDO systemctl stop prx-sd-dns.socket 2>/dev/null || true
             $MAYBE_SUDO systemctl disable prx-sd-dns.socket 2>/dev/null || true
             $MAYBE_SUDO rm -f "$service_file" /etc/systemd/system/prx-sd-dns.socket \
-                /usr/share/polkit-1/actions/org.sylvode.prx-sd.policy
+                /usr/share/polkit-1/actions/org.sylvode.prx-sd.policy \
+                /etc/xdg/autostart/prx-sd-agent.desktop \
+                "${SERVICE_DATA_DIR}/.default-protection-enabled"
             $MAYBE_SUDO systemctl daemon-reload 2>/dev/null || true
             # The kernel programs of default protection stay pinned when the
             # service stops; uninstalling removes them.
@@ -148,6 +167,9 @@ do_uninstall() {
                 $MAYBE_SUDO rm -rf --one-file-system /sys/fs/bpf/prx-sd 2>/dev/null || true
             fi
             success "Removed systemd service"
+            if [ -d "$SERVICE_DATA_DIR" ]; then
+                info "Kept ${SERVICE_DATA_DIR} (the service's quarantine and version records); remove it by hand if you want it gone"
+            fi
         fi
     fi
 
@@ -325,6 +347,27 @@ install_systemd_service() {
         warn "systemctl not found; skipping systemd service installation."
         return
     fi
+    # The service runs as root: only a system install can set it up.
+    if [ "$(id -u)" != "0" ] && [ "$MAYBE_SUDO" != "sudo" ]; then
+        warn "Default protection needs a system install (root). Installed the scanner only."
+        echo "  To turn protection on, re-run as root:"
+        echo "    curl -fsSL https://raw.githubusercontent.com/openprx/prx-sd/main/install.sh | sudo bash"
+        PROTECTION_STATE="not installed (user install)"
+        return
+    fi
+
+    # The service's own data directory, root's and not writable by others
+    # (sd run as root uses it by default, so `sudo sd trust allow` and
+    # `sudo sd recover` act on what the service keeps).
+    $MAYBE_SUDO install -d -m 0755 -o root -g root "$SERVICE_DATA_DIR"
+    if [ "$DATA_DIR" = "$SERVICE_DATA_DIR" ]; then
+        : # fetched above
+    elif info "Fetching signatures for the protection service..." \
+        && $MAYBE_SUDO "${BIN_DIR}/sd" --data-dir "$SERVICE_DATA_DIR" update >/dev/null 2>&1; then
+        success "Signatures ready in ${SERVICE_DATA_DIR}"
+    else
+        warn "Could not download signatures for the service (offline?); it starts with the built-in set."
+    fi
 
     local service_file="/etc/systemd/system/prx-sd.service"
     info "Installing systemd service..."
@@ -351,7 +394,7 @@ TimeoutStartSec=15min
 # The fanotify back end with blocking (P010 L0-D4): a host where fanotify
 # fails does not silently become detect-only. Default protection starts with
 # it (P000-D8: governed from the end of the first-run baseline).
-ExecStart=${BIN_DIR}/sd monitor --backend fanotify --block /home /tmp /var/tmp --data-dir ${DATA_DIR}
+ExecStart=${BIN_DIR}/sd monitor --backend fanotify --block /home /tmp /var/tmp --data-dir ${SERVICE_DATA_DIR}
 # The DNS proxy socket of governed programs, held by systemd across restarts.
 Sockets=prx-sd-dns.socket
 Restart=always
@@ -435,9 +478,54 @@ EOF
 EOF
     fi
 
+    # The protection notices of each desktop session (sd agent): what was
+    # refused, stopped or put back, and the "Trust this program" button.
+    $MAYBE_SUDO install -d -m 0755 /etc/xdg/autostart
+    $MAYBE_SUDO tee /etc/xdg/autostart/prx-sd-agent.desktop >/dev/null <<EOF
+[Desktop Entry]
+Type=Application
+Name=PRX-SD protection notices
+Comment=Tells you what default protection blocked, stopped or put back
+Exec=${BIN_DIR}/sd agent
+Icon=security-high
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+
     $MAYBE_SUDO systemctl daemon-reload
     success "Systemd service installed at ${service_file}"
-    info "  Enable with: sudo systemctl enable --now prx-sd"
+
+    # Default protection is on by default, as with the packages: the first
+    # install turns it on (the service then learns the programs already
+    # installed); afterwards the administrator's choice stands, and a
+    # re-install restarts a running service so the new binary runs at once.
+    local marker="${SERVICE_DATA_DIR}/.default-protection-enabled"
+    if [ ! -d /run/systemd/system ]; then
+        warn "systemd is not running; protection is installed but not started."
+        PROTECTION_STATE="installed, not started (no systemd)"
+    elif [ "$NO_PROTECTION" = "1" ]; then
+        PROTECTION_STATE="installed, off (--no-protection)"
+        info "  Turn it on with: sudo systemctl enable --now prx-sd"
+    elif [ ! -e "$marker" ]; then
+        if $MAYBE_SUDO systemctl enable prx-sd-dns.socket prx-sd.service >/dev/null 2>&1; then
+            $MAYBE_SUDO touch "$marker"
+            $MAYBE_SUDO systemctl --no-block restart prx-sd.service || true
+            PROTECTION_STATE="on (starting; sd status shows when it is ready)"
+            success "Default protection is on."
+            info "  Turn it off with: sudo systemctl disable --now prx-sd"
+        else
+            warn "The protection service could not be enabled; see: systemctl status prx-sd"
+            PROTECTION_STATE="installed, could not be enabled"
+        fi
+    else
+        $MAYBE_SUDO systemctl --no-block try-restart prx-sd.service || true
+        if systemctl is-enabled prx-sd.service >/dev/null 2>&1; then
+            PROTECTION_STATE="on"
+        else
+            PROTECTION_STATE="off (turned off earlier; sudo systemctl enable --now prx-sd turns it on)"
+        fi
+    fi
 }
 
 # --- Install launchd plist (macOS) -------------------------------------------
@@ -563,10 +651,13 @@ printf "${GREEN}${BOLD}PRX-SD installed successfully!${RESET}\n"
 echo ""
 echo "  Binary:    ${BIN_DIR}/sd"
 echo "  Data dir:  ${DATA_DIR}"
+if [ "$OS" = "linux" ]; then
+    echo "  Default protection: ${PROTECTION_STATE}"
+fi
 echo ""
 echo "Quick start:"
 echo "  sd scan /path/to/check       # Scan files for threats"
-echo "  sd monitor /home /tmp         # Start real-time protection"
+echo "  sd status                     # Is default protection on?"
 echo "  sd update                     # Update signature database"
 echo "  sd info                       # Show engine status"
 echo ""
