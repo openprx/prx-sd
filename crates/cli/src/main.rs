@@ -595,17 +595,21 @@ struct Cli {
     #[arg(long, default_value = "warn", global = true)]
     log_level: String,
 
-    /// Base data directory (signatures, quarantine, config). Defaults to ~/.prx-sd/.
+    /// Base data directory (signatures, quarantine, config). Defaults to ~/.prx-sd/, and for root to the
+    /// packaged service's /etc/prx-sd when it is installed.
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 }
 
 impl Cli {
-    /// Resolve the data directory, creating it if it does not exist.
-    /// The data directory: `--data-dir`, or `~/.prx-sd`. Creates nothing.
+    /// The data directory: `--data-dir`, the packaged service's for root
+    /// ([`packaged_data_dir`]), or `~/.prx-sd`. Creates nothing.
     fn data_dir_path(&self) -> PathBuf {
         self.data_dir.as_ref().map_or_else(
             || {
+                if let Some(dir) = packaged_data_dir() {
+                    return dir;
+                }
                 let home = std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
                     .unwrap_or_else(|_| "/tmp".to_string());
@@ -614,6 +618,29 @@ impl Cli {
             Clone::clone,
         )
     }
+}
+
+/// The data directory of the packaged service (`prx-sd.service`).
+#[cfg(target_os = "linux")]
+const PACKAGED_DATA_DIR: &str = "/etc/prx-sd";
+
+/// For root, the packaged service's data directory when the packages
+/// installed it (a root-owned directory nobody else can write): `sudo sd
+/// trust allow`, `sudo sd recover` and the other administration commands
+/// then act on the store the service uses, not on root's own.
+#[cfg(target_os = "linux")]
+fn packaged_data_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    if prx_sd_safefs::fsat::effective_uid() != 0 {
+        return None;
+    }
+    let md = std::fs::symlink_metadata(PACKAGED_DATA_DIR).ok()?;
+    (md.is_dir() && md.uid() == 0 && md.mode() & 0o022 == 0).then(|| PathBuf::from(PACKAGED_DATA_DIR))
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn packaged_data_dir() -> Option<PathBuf> {
+    None
 }
 
 /// Create the data directory and run first-time initialization if it is

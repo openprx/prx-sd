@@ -7,7 +7,7 @@ PRX-SD provides the `sd` command-line tool for threat detection and system prote
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--log-level <LEVEL>` | Logging verbosity: `trace`, `debug`, `info`, `warn`, `error`. Log messages go to stderr; stdout carries only the command output (for example the `--json` array) | `warn` |
-| `--data-dir <PATH>` | Data directory for signatures, quarantine, config | `~/.prx-sd/` |
+| `--data-dir <PATH>` | Data directory for signatures, quarantine, config | `~/.prx-sd/`; for root on Linux, `/etc/prx-sd` when the packages installed it (the protection service's data directory) |
 
 ---
 
