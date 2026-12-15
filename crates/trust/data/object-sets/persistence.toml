@@ -1,6 +1,6 @@
 # Compiled floor of the persistence set (B0 design 1.6, A3; membership rule M8).
 format = "prx-sd-object-set/2"
-version = 2026120802
+version = 2026120803
 id = "persistence"
 os = ["linux"]
 access = "write"
@@ -39,5 +39,17 @@ paths = ["/etc/cron*/**", "/var/spool/cron/**", "/etc/anacrontab", "/etc/systemd
          "~/.config/dconf/user",
          "~/.ssh/{authorized_keys,authorized_keys2,rc,config,environment}",
          "~/{.gitconfig,.config/git/config}",
-         "~/.local/lib/python*/site-packages/{*.pth,usercustomize.py,sitecustomize.py}"]
+         "~/.local/lib/python*/site-packages/{*.pth,usercustomize.py,sitecustomize.py}",
+         # browser and editor code read at tool start (F-B0L3-1, B0-M0 M0-S13; M8 rule)
+         "~/.mozilla/firefox/*/{user.js,prefs.js}", "~/.mozilla/firefox/*/extensions/**",
+         "~/{.config,snap/*/common/.config,.var/app/*/config}/{google-chrome,google-chrome-beta,chromium,BraveSoftware/Brave-Browser,microsoft-edge,vivaldi,opera}/*/Extensions/**",
+         "~/{.config,snap/*/common/.config,.var/app/*/config}/{google-chrome,google-chrome-beta,chromium,BraveSoftware/Brave-Browser,microsoft-edge,vivaldi,opera}/NativeMessagingHosts/**",
+         "~/.mozilla/native-messaging-hosts/**",
+         "/etc/opt/chrome/native-messaging-hosts/**", "/etc/chromium/native-messaging-hosts/**",
+         "/etc/opt/edge/native-messaging-hosts/**", "/etc/opt/brave/native-messaging-hosts/**",
+         "/usr/lib/mozilla/native-messaging-hosts/**", "/usr/lib64/mozilla/native-messaging-hosts/**",
+         "/usr/lib/mozilla/extensions/**", "/usr/share/mozilla/extensions/**",
+         "/etc/firefox/policies/**", "/usr/lib/firefox/distribution/**",
+         "~/{.vscode,.vscode-oss,.vscode-insiders,.cursor,.windsurf}/extensions/**",
+         "~/.vscode-server/extensions/**", "~/.var/app/com.visualstudio.code/data/vscode/extensions/**"]
 dynamic = ["shell-rc-sourced"]

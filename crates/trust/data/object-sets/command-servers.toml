@@ -1,7 +1,11 @@
 # Compiled floor of the command-servers set (B0 design 1.12; identity bit CMDSRV).
 format = "prx-sd-object-set/2"
-version = 2026120802
+version = 2026120803
 id = "command-servers"
 names = ["tmux", "screen", "emacs", "emacs-*", "nvim", "vim", "kitty", "wezterm", "wezterm-mux-server", "code", "codium",
          "ssh", "podman", "dockerd", "containerd", "rootlesskit", "systemd", "sshd", "xrdp", "Xvnc", "x0vncserver",
          "vncserver", "Xtigervnc"]
+# Socket directories of command servers (1.12, F-6): a governed mkdir of one is
+# refused in tier 1 (class CMDSRV_DIR of the B0-L2M name map). Paths only.
+paths = ["/tmp/tmux-*", "/tmp/emacs*", "$XDG_RUNTIME_DIR/emacs", "$XDG_RUNTIME_DIR/nvim*", "$XDG_RUNTIME_DIR/kitty-*",
+         "/run/screen/S-*"]

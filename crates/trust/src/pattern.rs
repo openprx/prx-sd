@@ -39,6 +39,15 @@ enum Comp {
     Glob(String),
 }
 
+/// One component of a compiled pattern, as [`Pattern::components`] shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternComp<'a> {
+    /// `**`.
+    AnyDepth,
+    /// One component; `*` matches any run of characters.
+    Glob(&'a str),
+}
+
 /// One compiled pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
@@ -88,6 +97,51 @@ impl Pattern {
         states.get(n).copied().unwrap_or(false)
     }
 
+    /// Whether some path strictly below `path` can match: after `path`'s
+    /// components, a state with components left is still live (F-B0L3-2:
+    /// `path` holds a possible member).
+    pub fn matches_strictly_below(&self, path: &Path) -> bool {
+        let n = self.comps.len();
+        self.run(path).is_some_and(|states| states.iter().take(n).any(|s| *s))
+    }
+
+    /// The live states after `path`; `None` when no state is live.
+    fn run(&self, path: &Path) -> Option<Vec<bool>> {
+        let n = self.comps.len();
+        let mut states = vec![false; n + 1];
+        if let Some(first) = states.first_mut() {
+            *first = true;
+        }
+        self.close(&mut states);
+        for c in path.components() {
+            let part = match c {
+                Component::RootDir | Component::Prefix(_) | Component::CurDir => continue,
+                Component::ParentDir => return None,
+                Component::Normal(s) => s.to_string_lossy(),
+            };
+            let mut next = vec![false; n + 1];
+            for (i, comp) in self.comps.iter().enumerate() {
+                if !states.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                match comp {
+                    Comp::AnyDepth => set(&mut next, i),
+                    Comp::Glob(g) => {
+                        if glob_component(g, &part) {
+                            set(&mut next, i + 1);
+                        }
+                    }
+                }
+            }
+            self.close(&mut next);
+            if !next.iter().any(|s| *s) {
+                return None;
+            }
+            states = next;
+        }
+        Some(states)
+    }
+
     /// Epsilon closure: a `**` may match no component.
     fn close(&self, states: &mut [bool]) {
         for (i, comp) in self.comps.iter().enumerate() {
@@ -95,6 +149,31 @@ impl Pattern {
                 set(states, i + 1);
             }
         }
+    }
+
+    /// The components, for the kernel compiler (B0-L3 `setmap`).
+    pub fn components(&self) -> impl Iterator<Item = PatternComp<'_>> {
+        self.comps.iter().map(|c| match c {
+            Comp::AnyDepth => PatternComp::AnyDepth,
+            Comp::Glob(g) => PatternComp::Glob(g.as_str()),
+        })
+    }
+
+    /// The pattern as source text (`/a/**/b*`), after brace and home
+    /// expansion.
+    pub fn to_source(&self) -> String {
+        let mut out = String::new();
+        for c in &self.comps {
+            out.push('/');
+            match c {
+                Comp::AnyDepth => out.push_str("**"),
+                Comp::Glob(g) => out.push_str(g),
+            }
+        }
+        if out.is_empty() {
+            out.push('/');
+        }
+        out
     }
 
     /// The literal leading components before the first wildcard, as a path
