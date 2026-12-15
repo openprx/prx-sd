@@ -162,10 +162,12 @@ impl NoticeText {
     /// meet (an autostart entry, a send after a document read) offer one: a
     /// program refused reading secrets or touching backups, the kernel or
     /// security tools is one click from a stealer's goal, so those keep the
-    /// command in the text for whoever knows the program. `None` for every
-    /// other notice (a flagged update is never offered for trust).
+    /// command in the text for whoever knows the program. A script that
+    /// sent (`P1S`) could only be trusted whole, not for sending alone, so
+    /// it keeps the command too. `None` for every other notice (a flagged
+    /// update is never offered for trust).
     pub fn allow_action(&self, f: &NoticeFacts<'_>) -> Option<(String, bool)> {
-        if f.kind != NoticeKind::Refused || f.program.is_empty() || !matches!(f.rule, "A3" | "P1" | "P1S") {
+        if f.kind != NoticeKind::Refused || f.program.is_empty() || !matches!(f.rule, "A3" | "P1") {
             return None;
         }
         let send = f.rule == "P1";
@@ -280,13 +282,14 @@ mod tests {
         }
         let send = NoticeFacts { rule: "P1", ..named };
         assert_eq!(t.allow_action(&send), Some(("Let it send…".to_owned(), true)));
-        // A script an interpreter ran: the send refusal's text, full trust.
+        // A script an interpreter ran: the send refusal's text, full trust
+        // offered only as a command.
         let script = NoticeFacts {
             rule: "P1S",
             path: "",
             ..named
         };
-        assert_eq!(t.allow_action(&script), Some(("Trust this program…".to_owned(), false)));
+        assert_eq!(t.allow_action(&script), None);
         assert_eq!(
             t.text(&script).1,
             vec![
