@@ -77,8 +77,8 @@ use prx_sd_realtime::ebpf::probe::{self, Kc1Hook};
 use prx_sd_realtime::ebpf::{GOV_RECOVERED, TaintMaps, TaintOptions, TaintRuntime, TaintService};
 use prx_sd_realtime::taint::{
     self, EventKind, FS_NOTRUST, NotrustReason, ObjKey, PT_EXEC_UNTRUSTED, PT_HIJACKED, PT_INTERP_PENDING, PT_ROOTCRED,
-    PT_SD_STOPPED, PT_STOP_GOVLOST, PT_UNTRUSTED, ProcTrust, ProcTrustFb, Refusal, TRUST_ANY_UID, TaintEvent, Tier,
-    TierDecision, TrustClass,
+    PT_SD_STOPPED, PT_STOP_GOVLOST, PT_UNTRUSTED, ProcTrust, ProcTrustFb, Refusal, TRANSIENT_RETRIES, TRUST_ANY_UID,
+    TaintEvent, Tier, TierDecision, TrustClass,
 };
 
 static SERIAL: parking_lot::Mutex<()> = parking_lot::const_mutex(());
@@ -3334,16 +3334,294 @@ fn loop_backed_by_stalled_fuse_path_refresh_bounded_and_untrusted() {
         umount(&mnt);
         return;
     };
+    // Control (spot check F-B): a plain stat of the backing path really blocks
+    // on this kernel. It is released when the connection is aborted below.
+    let (probe_tx, probe_rx) = mpsc::channel();
+    let probe_path = shadow.join("img");
+    let probe = std::thread::spawn(move || {
+        let r = fs::metadata(&probe_path).map(|_| ()).map_err(|e| e.to_string());
+        let _ = probe_tx.send(r);
+    });
+    let stat_blocked = matches!(
+        probe_rx.recv_timeout(Duration::from_secs(1)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
     let took = refresh_within(&h, Duration::from_secs(10), || fuse.abort());
     let entry = h.maps.fs_entry(kdev).unwrap();
     let reason = h.maps.notrust_reason(kdev);
     drop(fuse);
+    // Bounded: a stat that the abort did not release is left behind, and fails below.
+    let released = !stat_blocked || probe_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    if released {
+        let _ = probe.join();
+    }
     umount(&mnt);
+    assert!(
+        stat_blocked,
+        "control: a stat of the backing path through the stalled FUSE mount returned within 1 s"
+    );
+    assert!(
+        released,
+        "the stalled stat returned once the FUSE connection was aborted"
+    );
     let took = took.expect("refresh_fs_table finished within 10 s with a loop backed through a stalled FUSE mount");
     eprintln!("refresh took {took:?}");
     let entry = entry.expect("keyed");
     assert_ne!(entry.flags & FS_NOTRUST, 0, "loop-backed: FS_NOTRUST");
     assert_eq!(reason, LOOP_UNVERIFIED);
+}
+
+/// A symlink under `/dev/disk/by-label/` that the test points at device
+/// nodes, as udev does for a filesystem label: relative (`../../<name>`), so
+/// it resolves beneath `/dev`. Removed on drop, with the directories the test
+/// had to make.
+struct LabelLink {
+    path: PathBuf,
+    made: Vec<PathBuf>,
+}
+
+impl LabelLink {
+    fn new(label: &str, dev: &str) -> Self {
+        let mut made = Vec::new();
+        for d in ["/dev/disk", "/dev/disk/by-label"] {
+            if !Path::new(d).exists() {
+                fs::create_dir(d).unwrap();
+                made.push(PathBuf::from(d));
+            }
+        }
+        let link = Self {
+            path: Path::new("/dev/disk/by-label").join(label),
+            made,
+        };
+        link.point_at(dev);
+        link
+    }
+
+    /// Points the link at `/dev/<name>` of `dev` (`/dev/loop3`, say), atomically.
+    fn point_at(&self, dev: &str) {
+        let name = Path::new(dev).strip_prefix("/dev").unwrap();
+        let tmp = self.path.with_extension("tmp");
+        let _ = fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(Path::new("../..").join(name), &tmp).unwrap();
+        fs::rename(&tmp, &self.path).unwrap();
+    }
+
+    fn source(&self) -> &str {
+        self.path.to_str().unwrap()
+    }
+}
+
+impl Drop for LabelLink {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        for d in self.made.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+    }
+}
+
+/// `/dev/<DEVNAME>` of the block device a path lives on; `None` when it is
+/// not on a block device (an overlay or tmpfs root).
+fn block_dev_node(path: &Path) -> Option<String> {
+    let (major, minor) = taint::dev_major_minor(fs::metadata(path).ok()?.dev());
+    if major == 0 {
+        return None;
+    }
+    let uevent = fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/uevent")).ok()?;
+    uevent
+        .lines()
+        .find_map(|l| l.strip_prefix("DEVNAME="))
+        .map(|n| format!("/dev/{}", n.trim()))
+}
+
+const TRANSIENT: Option<NotrustReason> = Some(NotrustReason::UninspectableTransient);
+
+#[test]
+#[ignore = "root only: BPF, loop devices and mount; run in the rootful lane"]
+fn loop_mounted_through_relabelled_link_not_trusted() {
+    // Spot check F-A: root mounts a user's image through a content-derived link
+    // (mount(2) with /dev/disk/by-label/<L>, no canonicalisation). The user
+    // relabels the image so that udev points the link at a fixed disk with the
+    // same label. The classifier must inspect the mounted device, not the disk
+    // the link names now; the link is ignored (B0-L2F audit F-F2).
+    let Some((losetup, mkfs)) = loop_tools() else { return };
+    let Some(fixed) = block_dev_node(Path::new("/")) else {
+        assert!(
+            !std::env::var("PRXSD_TEST_REQUIRE_LOOP").is_ok_and(|v| v == "1"),
+            "the root filesystem must be on a block device on this lane"
+        );
+        eprintln!("skipped: the root filesystem is not on a block device");
+        return;
+    };
+    let h = H::new();
+    // Control (audit F-T1): the disk the link will name classifies clean, so the
+    // old code, which inspected the link's target, would have trusted the loop.
+    let root = kdev_of(Path::new("/"));
+    let root_entry = h.maps.fs_entry(root).unwrap().expect("root keyed");
+    let root_reason = h.maps.notrust_reason(root);
+    let lo = LoopFs::new(&h.path("relabel.img"), 1000, &losetup, &mkfs);
+    let link = LabelLink::new(&format!("prxsd-relabel-{}", std::process::id()), &lo.dev);
+    let mnt = h.path("loop-relabel");
+    mount_fs(link.source(), &mnt, "ext4", None).unwrap();
+    let kdev = kdev_of(&mnt);
+    // The relabel, before the first classification of the mount.
+    link.point_at(&fixed);
+    h.maps.refresh_fs_table().unwrap();
+    let entry = h.maps.fs_entry(kdev).unwrap().expect("keyed");
+    let reason = h.maps.notrust_reason(kdev);
+    let root_after = h.maps.fs_entry(root).unwrap().expect("root keyed").flags & FS_NOTRUST;
+    let f = mnt.join("x");
+    fs::copy(&h.sleep, &f).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    h.trust(&f, 0);
+    let trusted = h.kernel_trusted(&f);
+    umount(&mnt);
+    drop(link);
+    eprintln!("link pointed at {fixed}: {entry:?} {reason:?}");
+    assert_eq!(
+        root_entry.flags & FS_NOTRUST,
+        0,
+        "control: the root disk {fixed} classifies clean"
+    );
+    assert_eq!(root_reason, None, "control: the root disk {fixed} classifies clean");
+    assert_ne!(
+        entry.flags & FS_NOTRUST,
+        0,
+        "a relabelled link never makes the loop trusted"
+    );
+    assert_eq!(reason, LOOP_UNVERIFIED, "the mounted loop decides, not the link");
+    assert!(!trusted, "the kernel refuses trust on the loop's filesystem");
+    assert_eq!(root_after, 0, "the root disk is untouched");
+}
+
+/// A brd RAM disk `/dev/ram0` with a fresh ext4 (fixed, local storage that
+/// classifies clean), or a skip (a failure with
+/// `PRXSD_TEST_REQUIRE_RAMDISK=1`). Only a RAM disk this test loaded is
+/// used, and the module is removed on drop.
+struct RamDisk {
+    dev: String,
+}
+
+impl RamDisk {
+    fn new(mkfs: &Path) -> Option<Self> {
+        let required = std::env::var("PRXSD_TEST_REQUIRE_RAMDISK").is_ok_and(|v| v == "1");
+        let skip = |why: &str| {
+            assert!(!required, "RAM disk: {why}");
+            eprintln!("skipped: RAM disk: {why}");
+        };
+        if Path::new("/sys/block/ram0").exists() {
+            skip("ram0 exists already and is not this test's");
+            return None;
+        }
+        let Some(modprobe) = which_opt("modprobe") else {
+            skip("no modprobe");
+            return None;
+        };
+        let loaded = Command::new(modprobe)
+            .args(["brd", "rd_nr=1", "rd_size=32768"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !loaded {
+            skip("modprobe brd failed");
+            return None;
+        }
+        let disk = Self {
+            dev: "/dev/ram0".to_owned(),
+        };
+        let deadline = Instant::now() + WAIT;
+        while fs::File::open(&disk.dev).is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ok = Command::new(mkfs).args(["-q", "-F"]).arg(&disk.dev).status().unwrap();
+        assert!(ok.success(), "mkfs.ext4 on the RAM disk");
+        Some(disk)
+    }
+}
+
+impl Drop for RamDisk {
+    fn drop(&mut self) {
+        if let Some(rmmod) = which_opt("rmmod") {
+            let _ = Command::new(rmmod).arg("brd").status();
+        }
+    }
+}
+
+/// Removes the device node `node` (as while udev re-creates it).
+fn remove_node(node: &str) {
+    fs::remove_file(node).unwrap();
+}
+
+/// Creates `/dev/<name>` again as the block device of `/sys/block/<name>/dev`, mode 0600.
+fn make_node(node: &str) {
+    let name = Path::new(node).file_name().unwrap().to_string_lossy().into_owned();
+    let mm = fs::read_to_string(format!("/sys/block/{name}/dev")).unwrap();
+    let (ma, mi) = mm.trim().split_once(':').unwrap();
+    let c = CString::new(node).unwrap();
+    let rdev = libc::makedev(ma.parse().unwrap(), mi.parse().unwrap());
+    // SAFETY: a valid path, a block-device mode and a device number read from sysfs.
+    assert_eq!(unsafe { libc::mknod(c.as_ptr(), libc::S_IFBLK | 0o600, rdev) }, 0);
+}
+
+#[test]
+#[ignore = "root only: BPF, a RAM disk and mount; run in the rootful lane"]
+fn transient_missing_node_lifted_then_final_after_retries() {
+    // Spot check F-F: a device node that is not there for a while (udev
+    // re-creating it) is transient: untrusted, inspected again at the next
+    // refresh, and its mark is cleared once the mount classifies clean; after
+    // TRANSIENT_RETRIES failed retries it is final.
+    let Some((_, mkfs)) = loop_tools() else { return };
+    let Some(ram) = RamDisk::new(&mkfs) else { return };
+    let h = H::new();
+    let mnt = h.path("ram");
+    mount_fs(&ram.dev, &mnt, "ext4", None).unwrap();
+    let kdev = kdev_of(&mnt);
+    let notrust = |h: &H| h.maps.fs_entry(kdev).unwrap().expect("keyed").flags & FS_NOTRUST != 0;
+    h.maps.refresh_fs_table().unwrap();
+    let control = (notrust(&h), h.maps.notrust_reason(kdev));
+    let f = mnt.join("x");
+    fs::copy(&h.sleep, &f).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    h.trust(&f, 0);
+    let control_trusted = h.kernel_trusted(&f);
+    // The node is gone: transient, untrusted.
+    remove_node(&ram.dev);
+    h.maps.refresh_fs_table().unwrap();
+    let marked = (notrust(&h), h.maps.notrust_reason(kdev), h.kernel_trusted(&f));
+    // It is back: the mark is lifted, the old trust counts again.
+    make_node(&ram.dev);
+    h.maps.refresh_fs_table().unwrap();
+    let lifted = (notrust(&h), h.maps.notrust_reason(kdev), h.kernel_trusted(&f));
+    // Gone for good: transient through every retry, then final.
+    remove_node(&ram.dev);
+    let mut seen = Vec::new();
+    for _ in 0..=TRANSIENT_RETRIES {
+        h.maps.refresh_fs_table().unwrap();
+        seen.push(h.maps.notrust_reason(kdev));
+    }
+    make_node(&ram.dev);
+    h.maps.refresh_fs_table().unwrap();
+    let final_state = (notrust(&h), h.maps.notrust_reason(kdev), h.kernel_trusted(&f));
+    umount(&mnt);
+    drop(ram);
+    assert_eq!(control, (false, None), "control: a fixed RAM disk");
+    assert!(control_trusted, "control: trusted on the RAM disk");
+    assert_eq!(marked, (true, TRANSIENT, false), "a transient state never grants trust");
+    assert_eq!(lifted, (false, None, true), "lifted once the mount classifies clean");
+    let (last, retries) = seen.split_last().unwrap();
+    assert!(
+        retries.iter().all(|r| *r == TRANSIENT),
+        "transient while retried: {seen:?}"
+    );
+    assert_eq!(
+        *last,
+        Some(NotrustReason::Uninspectable),
+        "final after the last retry: {seen:?}"
+    );
+    assert_eq!(
+        final_state,
+        (true, Some(NotrustReason::Uninspectable), false),
+        "a final state is never lifted"
+    );
 }
 
 #[test]
