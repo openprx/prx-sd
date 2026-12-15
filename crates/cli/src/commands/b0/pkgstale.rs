@@ -67,6 +67,12 @@ pub fn fingerprint(root: &Path) -> Fingerprint {
             files.extend(inner);
         }
     }
+    // A Flatpak update deploys a new commit and moves its `active` link.
+    files.extend(
+        prx_sd_trust::baseline::flatpak_deployments(root)
+            .into_iter()
+            .map(|d| (d.strip_prefix(root).unwrap_or(&d).to_string_lossy().into_owned(), 0, 0)),
+    );
     Fingerprint { files }
 }
 
@@ -178,6 +184,17 @@ mod tests {
         );
         std::fs::write(root.join("var/lib/dpkg/status"), b"Package: a\nPackage: b\n").unwrap();
         assert_ne!(fingerprint(root), first);
+
+        // A Flatpak update: a new commit and its `active` link.
+        let branch = root.join("var/lib/flatpak/app/org.example.App/x86_64/stable");
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        std::fs::create_dir_all(branch.join(&old).join("files")).unwrap();
+        std::fs::create_dir_all(branch.join(&new).join("files")).unwrap();
+        std::os::unix::fs::symlink(&old, branch.join("active")).unwrap();
+        let before = fingerprint(root);
+        std::fs::remove_file(branch.join("active")).unwrap();
+        std::os::unix::fs::symlink(&new, branch.join("active")).unwrap();
+        assert_ne!(fingerprint(root), before);
 
         let path = stamp_path(root);
         assert_eq!(load(&path), None);

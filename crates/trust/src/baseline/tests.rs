@@ -322,3 +322,70 @@ fn reindex_after_change_keeps_unchanged_and_refuses_unlinked_dpkg() {
     assert_eq!(class(&fx, "usr/bin/newtool").class, TrustClass::Untrusted);
     assert_eq!(fx.store.baseline().unwrap(), Some(base));
 }
+
+#[test]
+fn flatpak_active_deployments_are_package_verified() {
+    let fx = Fixture::new();
+    let new = "a".repeat(64);
+    let old = "b".repeat(64);
+    let app = "var/lib/flatpak/app/org.mozilla.firefox/x86_64/stable";
+    let rt = "var/lib/flatpak/runtime/org.freedesktop.Platform/x86_64/24.08";
+    fx.file(
+        &format!("{app}/{new}/files/lib/firefox/firefox"),
+        b"\x7fELF firefox new",
+    );
+    fx.file(
+        &format!("{app}/{old}/files/lib/firefox/firefox"),
+        b"\x7fELF firefox old",
+    );
+    fx.file(&format!("{rt}/{new}/files/bin/python3.12"), b"\x7fELF python");
+    fx.file(&format!("{rt}/{new}/files/bin/planted"), b"\x7fELF planted");
+    std::os::unix::fs::symlink(&new, fx.root.join(app).join("active")).unwrap();
+    std::os::unix::fs::symlink(&new, fx.root.join(rt).join("active")).unwrap();
+    let planted = fx
+        .table
+        .identity(&fx.open(&format!("{rt}/{new}/files/bin/planted")))
+        .unwrap();
+    fx.store
+        .record_gov_written(planted.obj, crate::records::GovWritten { tree_id: 7, at_ms: 1 })
+        .unwrap();
+    let o = opts(&fx, &[], start_after_files());
+    let mut rec = BaselineRecord::default();
+    index_flatpak(&fx.store, &fx.table, &fx.sets, &o, &mut rec).unwrap();
+    assert_eq!(rec.package_verified, 2, "{rec:?}");
+    let firefox = class(&fx, &format!("{app}/{new}/files/lib/firefox/firefox"));
+    assert_eq!(firefox.class, TrustClass::PackageVerified);
+    assert!(matches!(firefox.provenance.unwrap().origin, Origin::AppStore { .. }));
+    let python = class(&fx, &format!("{rt}/{new}/files/bin/python3.12"));
+    assert_ne!(python.provenance.unwrap().bits & bits::INTERP, 0);
+    assert_eq!(
+        class(&fx, &format!("{app}/{old}/files/lib/firefox/firefox")).class,
+        TrustClass::Untrusted
+    );
+    assert_eq!(
+        class(&fx, &format!("{rt}/{new}/files/bin/planted")).class,
+        TrustClass::Untrusted
+    );
+    // A second run hashes nothing already trusted.
+    let mut again = BaselineRecord::default();
+    index_flatpak(&fx.store, &fx.table, &fx.sets, &o, &mut again).unwrap();
+    assert_eq!(again.package_verified, 0);
+}
+
+#[test]
+fn flatpak_deployment_writable_by_others_is_not_trusted() {
+    let fx = Fixture::new();
+    let new = "c".repeat(64);
+    let app = "var/lib/flatpak/app/org.example.App/x86_64/stable";
+    fx.file(&format!("{app}/{new}/files/bin/app"), b"\x7fELF app");
+    std::os::unix::fs::symlink(&new, fx.root.join(app).join("active")).unwrap();
+    crate::testutil::set_mode(&fx.root.join(app), 0o777);
+    let o = opts(&fx, &[], start_after_files());
+    let mut rec = BaselineRecord::default();
+    index_flatpak(&fx.store, &fx.table, &fx.sets, &o, &mut rec).unwrap();
+    assert_eq!(rec.package_verified, 0);
+    assert_eq!(
+        class(&fx, &format!("{app}/{new}/files/bin/app")).class,
+        TrustClass::Untrusted
+    );
+}

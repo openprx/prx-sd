@@ -13,6 +13,8 @@ paths = ["/var/lib/dpkg/**", "/var/lib/rpm/**", "/usr/lib/sysimage/rpm/**", "/va
          # snap images and the assertions snapd checked them against: a store revision's image is trusted
          # whole while mounted (Lead decision 2026-12-15)
          "/var/lib/snapd/snaps/**", "/var/lib/snapd/assertions/**",
+         # the system Flatpak installation: its active deployments are trusted (Lead decision 2026-12-15)
+         "/var/lib/flatpak/**",
          # repository metadata that package trust relies on (revision 6.1, B0-L1 audit M7)
          "/var/lib/apt/lists/**", "/var/lib/pacman/sync/**",
          "/var/cache/dnf/*/repodata/**", "/var/cache/dnf/*.solv", "/var/cache/dnf/*.solvx",

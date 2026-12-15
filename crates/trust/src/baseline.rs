@@ -191,6 +191,185 @@ fn code_extension(path: &Path) -> bool {
             .is_some_and(|n| n.contains(".so."))
 }
 
+/// Where the system-wide Flatpak installation lives, relative to the root.
+pub const FLATPAK_SYSTEM: &str = "var/lib/flatpak";
+
+/// The `files` directories of the system Flatpak installation's active
+/// deployments.
+///
+/// Every `{app,runtime}/<id>/<arch>/<branch>/active` link that names a commit directory beside it. No link other than `active` is
+/// followed, and only to a commit name (64 hex digits).
+pub fn flatpak_deployments(root: &Path) -> Vec<PathBuf> {
+    fn dirs(path: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        out.sort();
+        out
+    }
+    let base = root.join(FLATPAK_SYSTEM);
+    let mut out = Vec::new();
+    for kind in ["app", "runtime"] {
+        for id in dirs(&base.join(kind)) {
+            for arch in dirs(&id) {
+                for branch in dirs(&arch) {
+                    let Ok(target) = std::fs::read_link(branch.join("active")) else {
+                        continue;
+                    };
+                    let Some(commit) = target
+                        .to_str()
+                        .filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+                    else {
+                        continue;
+                    };
+                    let files = branch.join(commit).join("files");
+                    if std::fs::symlink_metadata(&files).is_ok_and(|m| m.is_dir()) {
+                        out.push(files);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether every directory from `base` down to `dir` belongs to `owner` and
+/// is writable by nobody else.
+#[cfg(unix)]
+fn owned_chain(base: &Path, dir: &Path, owner: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(rest) = dir.strip_prefix(base) else {
+        return false;
+    };
+    let mut at = base.to_path_buf();
+    let mut ok = owned_dir(&at, owner);
+    for c in rest.components() {
+        at.push(c);
+        ok = ok && owned_dir(&at, owner);
+    }
+    ok && std::fs::symlink_metadata(dir).is_ok_and(|m| m.uid() == owner)
+}
+
+#[cfg(unix)]
+fn owned_dir(path: &Path, owner: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == owner && m.mode() & 0o022 == 0)
+}
+
+/// Trusts the code files of the system Flatpak installation's active
+/// deployments.
+///
+/// They become `package-verified` with origin `AppStore("flatpak")` (Lead
+/// decision 2026-12-15). Flatpak checks a commit's signature before
+/// it deploys it, and the installation is root's: governed root may not
+/// write it (`trust-anchors`), and a file a governed process ever wrote is
+/// never trusted. Each file must be root's and writable by nobody else,
+/// below directories that are, unchanged while it is hashed, with no writer
+/// open. Files already trusted are not hashed again, so a run after an
+/// update reads only what the update added.
+#[cfg(unix)]
+pub fn index_flatpak(
+    store: &TrustStore,
+    table: &FsTable,
+    sets: &ObjectSets,
+    opts: &BaselineOptions,
+    rec: &mut BaselineRecord,
+) -> Result<(), IndexError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let base = opts.root.join(FLATPAK_SYSTEM);
+    let owner = opts.package_owner_uid;
+    for files in flatpak_deployments(&opts.root) {
+        if !owned_chain(&base, &files, owner) {
+            continue;
+        }
+        let walker = walkdir::WalkDir::new(&files)
+            .follow_links(false)
+            .same_file_system(true)
+            .into_iter()
+            .filter_entry(|e| !e.file_type().is_dir() || owned_dir(e.path(), owner));
+        for entry in walker.filter_map(Result::ok) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok((file, meta)) = crate::fsutil::open_regular(entry.path()) else {
+                continue;
+            };
+            if meta.uid() != owner || meta.mode() & 0o022 != 0 {
+                continue;
+            }
+            let mut head = [0u8; 4];
+            let n = std::io::Read::read(&mut &file, &mut head).unwrap_or(0);
+            if !code_candidate(entry.path(), &meta, head.get(..n).unwrap_or_default()) {
+                continue;
+            }
+            trust_app_store_file(store, table, sets, opts, &file, entry.path(), rec)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`index_flatpak`] for one open code file.
+#[cfg(unix)]
+fn trust_app_store_file(
+    store: &TrustStore,
+    table: &FsTable,
+    sets: &ObjectSets,
+    opts: &BaselineOptions,
+    file: &File,
+    path: &Path,
+    rec: &mut BaselineRecord,
+) -> Result<(), IndexError> {
+    let Ok(before) = table.identity(file) else {
+        rec.skipped_incomplete += 1;
+        return Ok(());
+    };
+    if store.provenance(&before)?.is_some_and(|p| p.trust.is_trusted()) {
+        return Ok(());
+    }
+    rec.package_files += 1;
+    if store.gov_written(before.obj)?.is_some() {
+        rec.skipped_not_eligible += 1;
+        return Ok(());
+    }
+    if crate::writegen::writers_open_or_unknown(&*opts.write_gen, file, before.obj) {
+        rec.skipped_incomplete += 1;
+        return Ok(());
+    }
+    let Some(gen_before) = crate::writegen::trust_generation(&*opts.write_gen, file, before.obj) else {
+        rec.skipped_incomplete += 1;
+        return Ok(());
+    };
+    let Ok(found) = pkgdb::inspect(file) else {
+        rec.skipped_incomplete += 1;
+        opts.write_gen.release_unused(file, before.obj);
+        return Ok(());
+    };
+    if table.identity(file).ok() != Some(before) {
+        rec.skipped_incomplete += 1;
+        opts.write_gen.release_unused(file, before.obj);
+        return Ok(());
+    }
+    let shown = system_path(opts, path);
+    let store_name = crate::bounded::BoundedStr::truncated("flatpak");
+    let mut p = Provenance::untrusted(Origin::AppStore { store: store_name }, crate::now_ms(), &shown);
+    p.sha256 = Some(found.digests.sha256);
+    p.trust = TrustClass::PackageVerified;
+    p.reason = TrustReason::PackageVerified;
+    p.bits = sets.identity_bits(&shown, &found.needed);
+    if crate::index::insert_by_generation(store, &*opts.write_gen, file, before, p, gen_before)? {
+        rec.package_verified += 1;
+    } else {
+        rec.skipped_incomplete += 1;
+    }
+    Ok(())
+}
+
 /// The scanner: it scans the content of the open descriptor it is given
 /// (from offset 0), never the file by its path, so the identity recorded is
 /// that of the bytes scanned (audit M8).
@@ -217,6 +396,8 @@ pub fn run(
     store.put_baseline(rec)?;
     if opts.packages {
         index_system_packages(store, table, sets, opts, &IndexMode::Baseline, &mut rec)?;
+        #[cfg(unix)]
+        index_flatpak(store, table, sets, opts, &mut rec)?;
         progress(&rec);
     }
     let start_ns = opts.started_ms.saturating_mul(1_000_000);
@@ -352,6 +533,8 @@ pub fn reindex_system_packages(
 ) -> Result<BaselineRecord, IndexError> {
     let mut rec = BaselineRecord::default();
     index_system_packages(store, table, sets, opts, mode, &mut rec)?;
+    #[cfg(unix)]
+    index_flatpak(store, table, sets, opts, &mut rec)?;
     Ok(rec)
 }
 
