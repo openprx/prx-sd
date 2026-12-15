@@ -137,8 +137,15 @@ do_uninstall() {
         if [ -f "$service_file" ]; then
             $MAYBE_SUDO systemctl stop prx-sd 2>/dev/null || true
             $MAYBE_SUDO systemctl disable prx-sd 2>/dev/null || true
-            $MAYBE_SUDO rm -f "$service_file"
+            $MAYBE_SUDO systemctl stop prx-sd-dns.socket 2>/dev/null || true
+            $MAYBE_SUDO systemctl disable prx-sd-dns.socket 2>/dev/null || true
+            $MAYBE_SUDO rm -f "$service_file" /etc/systemd/system/prx-sd-dns.socket
             $MAYBE_SUDO systemctl daemon-reload 2>/dev/null || true
+            # The kernel programs of default protection stay pinned when the
+            # service stops; uninstalling removes them.
+            if [ -d /sys/fs/bpf/prx-sd ]; then
+                $MAYBE_SUDO rm -rf --one-file-system /sys/fs/bpf/prx-sd 2>/dev/null || true
+            fi
             success "Removed systemd service"
         fi
     fi
@@ -323,33 +330,82 @@ install_systemd_service() {
 
     $MAYBE_SUDO tee "$service_file" > /dev/null <<EOF
 [Unit]
-Description=PRX-SD Antivirus Real-time Protection
-After=network.target
+Description=PRX-SD real-time and default protection
 Documentation=https://github.com/openprx/prx-sd
+After=local-fs.target
+# Restart on any exit without a start limit: a failed monitoring source must
+# not leave the host unprotected.
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
-ExecStart=${BIN_DIR}/sd monitor /home /tmp /var/tmp --data-dir ${DATA_DIR}
-Restart=on-failure
-RestartSec=5
+# Ready once default protection is attached and the monitor's marks are in
+# place; the watchdog hears from the service only while its own watchdog
+# finds the sources and the loop fresh (B0-L8, P010 L0 5.1).
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+# The first start compiles the full rule set before it is ready.
+TimeoutStartSec=5min
+# The fanotify back end with blocking (P010 L0-D4): a host where fanotify
+# fails does not silently become detect-only. Default protection starts with
+# it (P000-D8: governed from the end of the first-run baseline).
+ExecStart=${BIN_DIR}/sd monitor --backend fanotify --block /home /tmp /var/tmp --data-dir ${DATA_DIR}
+# The DNS proxy socket of governed programs, held by systemd across restarts.
+Sockets=prx-sd-dns.socket
+Restart=always
+RestartSec=1
+# A start that keeps failing backs off to 30 s (systemd 254 and later).
+RestartSteps=5
+RestartMaxDelaySec=30
 User=root
+# The protection must not be the process the kernel kills under memory
+# pressure.
+OOMScoreAdjust=-1000
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+
+# Logging
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=prx-sd
 
-# Security hardening
-ProtectSystem=strict
-ReadWritePaths=${DATA_DIR} /tmp /var/tmp
-# Status socket of the service (/run/prx-sd/status.sock): ProtectSystem=strict
-# makes /run read-only, so systemd creates the directory, owned by root.
+# Status socket and protection notices (/run/prx-sd), kept across restarts.
 RuntimeDirectory=prx-sd
 RuntimeDirectoryMode=0755
-ProtectHome=read-only
+RuntimeDirectoryPreserve=restart
+# No ProtectSystem, ProtectHome, ProtectKernelTunables, ProtectControlGroups
+# or private mounts (P010 L0-D2, B0-L8): the service restores versions and
+# quarantines in the homes and everywhere threats land, pins its programs in
+# /sys/fs/bpf and places governed process trees in their own cgroups.
 NoNewPrivileges=false
-PrivateTmp=false
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target
+Also=prx-sd-dns.socket
+EOF
+    # The DNS proxy socket of default protection (B0 design 4.4).
+    $MAYBE_SUDO tee /etc/systemd/system/prx-sd-dns.socket > /dev/null <<'EOF'
+[Unit]
+Description=PRX-SD DNS proxy socket for governed programs
+Documentation=https://github.com/prx-sd/prx-sd
+# B0 design 4.4 and 4.5: the kernel rewrites the DNS traffic of governed
+# (untrusted) programs to this address, which is distinct from the
+# systemd-resolved stubs 127.0.0.53 and 127.0.0.54. systemd holds the
+# privileged port across service restarts, so no governed program can bind it
+# while prx-sd restarts. Trusted programs never use it.
+Before=prx-sd.service
+
+[Socket]
+ListenDatagram=127.0.83.68:53
+ListenStream=127.0.83.68:53
+# 127.0.0.0/8 is local on lo; FreeBind keeps the bind independent of the
+# order in which interfaces come up.
+FreeBind=true
+Service=prx-sd.service
+
+[Install]
+WantedBy=sockets.target
 EOF
 
     $MAYBE_SUDO systemctl daemon-reload

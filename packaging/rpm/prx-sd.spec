@@ -11,6 +11,8 @@ Packager:       Sylvode LLC <info@sylvode.org>
 Source0:        https://github.com/openprx/prx-sd/releases/download/v%{version}/sd-linux-%{_target_cpu}
 Source1:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/libreoffice/prx-sd.xcd
 Source2:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/desktop/prx-sd-agent.desktop
+Source3:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/systemd/prx-sd.service
+Source4:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/systemd/prx-sd-dns.socket
 
 # Pre-built binary — no build requirements
 AutoReqProv:    no
@@ -29,21 +31,46 @@ install -Dm755 %{SOURCE0} %{buildroot}%{_bindir}/sd
 install -Dm644 %{SOURCE1} %{buildroot}%{_libdir}/libreoffice/share/registry/prx-sd.xcd
 # The protection notices agent of each desktop session (sd agent).
 install -Dm644 %{SOURCE2} %{buildroot}%{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop
+# The service and the DNS proxy socket of default protection (B0-L8).
+install -Dm644 %{SOURCE3} %{buildroot}%{_prefix}/lib/systemd/system/prx-sd.service
+sed -i 's|/usr/local/bin/sd |%{_bindir}/sd |' %{buildroot}%{_prefix}/lib/systemd/system/prx-sd.service
+install -Dm644 %{SOURCE4} %{buildroot}%{_prefix}/lib/systemd/system/prx-sd-dns.socket
 
 %post
 mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload
+# Default protection is on by default (P000-D8): the first install of a
+# version that ships it enables and starts the service; afterwards the
+# administrator's choice stands, and an upgrade does not restart the running
+# service (its kernel programs stay pinned; the new binary runs from its next
+# start).
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    if [ ! -e /etc/prx-sd/.default-protection-enabled ] && systemctl enable prx-sd-dns.socket prx-sd.service >/dev/null 2>&1; then
+        : > /etc/prx-sd/.default-protection-enabled
+        systemctl --no-block restart prx-sd.service || true
+        echo "PRX-SD protection is on. Turn it off with: sudo systemctl disable --now prx-sd"
+    fi
 fi
 echo "PRX-SD installed. Run: sd scan /path/to/check"
 
 %preun
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl stop prx-sd 2>/dev/null || true
-    systemctl disable prx-sd 2>/dev/null || true
+# Only on removal: an upgrade leaves the service running.
+if [ "$1" -eq 0 ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop prx-sd.service prx-sd-dns.socket 2>/dev/null || true
+        systemctl disable prx-sd.service prx-sd-dns.socket 2>/dev/null || true
+    fi
+    # The kernel programs stay pinned when the service stops; removing the
+    # package removes them.
+    if [ -d /sys/fs/bpf/prx-sd ]; then
+        rm -rf --one-file-system /sys/fs/bpf/prx-sd || true
+    fi
+    rm -f /etc/prx-sd/.default-protection-enabled
 fi
 
 %files
 %{_bindir}/sd
 %{_libdir}/libreoffice/share/registry/prx-sd.xcd
 %{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop
+%{_prefix}/lib/systemd/system/prx-sd.service
+%{_prefix}/lib/systemd/system/prx-sd-dns.socket

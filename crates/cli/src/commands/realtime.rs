@@ -902,6 +902,8 @@ pub async fn run(
     )
     .await?;
     b0.monitor_ready();
+    #[cfg(unix)]
+    super::sdnotify::ready();
 
     println!(
         "\n{} Monitoring active. Press {} to stop.\n",
@@ -1351,6 +1353,8 @@ async fn try_fanotify_monitor(
     )
     .await?;
     b0.monitor_ready();
+    #[cfg(unix)]
+    super::sdnotify::ready();
 
     // Drain events from the fanotify receiver. Permission events were
     // answered by the reader; the service's own events (its scans and its
@@ -1542,6 +1546,8 @@ async fn try_ebpf_monitor(
     };
 
     b0.monitor_ready();
+    #[cfg(unix)]
+    super::sdnotify::ready();
     println!(
         "{} eBPF pipeline started — streaming events + correlation (Ctrl+C to stop)",
         ">>>".green().bold()

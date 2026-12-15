@@ -26,6 +26,10 @@ use super::realtime::{EXIT_SOURCE_FAILED, SourceFailure};
 
 /// How often the watchdog evaluates its verdict.
 pub(super) const WATCHDOG_PERIOD: Duration = Duration::from_millis(500);
+
+/// How often the unit's watchdog (`WatchdogSec=60`) is told the service is
+/// healthy.
+const SYSTEMD_PING_EVERY: Duration = Duration::from_secs(10);
 /// How long the exit path waits for stderr to accept its one line.
 pub(super) const STDERR_GRACE: Duration = Duration::from_millis(100);
 
@@ -151,6 +155,7 @@ pub(super) fn spawn_watchdog(
     let disarmed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&disarmed);
     let thread = std::thread::Builder::new().name("sd-watchdog".into()).spawn(move || {
+        let mut pinged: Option<Instant> = None;
         loop {
             std::thread::sleep(limits.period);
             let verdict = watchdog_verdict(&view, &limits, Instant::now());
@@ -163,6 +168,12 @@ pub(super) fn spawn_watchdog(
             if let Some(verdict) = verdict {
                 on_failure(&plan, verdict.backend.unwrap_or(plan.backend), verdict.reason);
                 return;
+            }
+            // The unit's watchdog hears from the service only while this
+            // one finds it healthy.
+            if pinged.is_none_or(|t| t.elapsed() >= SYSTEMD_PING_EVERY) {
+                super::sdnotify::watchdog();
+                pinged = Some(Instant::now());
             }
         }
     })?;

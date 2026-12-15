@@ -1,0 +1,18 @@
+#!/bin/sh
+# prerm of the prx-sd package. An upgrade leaves the service running (B0-L8).
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl stop prx-sd.service prx-sd-dns.socket 2>/dev/null || true
+            systemctl disable prx-sd.service prx-sd-dns.socket 2>/dev/null || true
+        fi
+        # The kernel programs stay pinned when the service stops, so that
+        # protection survives a restart; removing the package removes them.
+        if [ -d /sys/fs/bpf/prx-sd ]; then
+            rm -rf --one-file-system /sys/fs/bpf/prx-sd || true
+        fi
+        rm -f /etc/prx-sd/.default-protection-enabled
+        ;;
+esac

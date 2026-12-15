@@ -1,0 +1,39 @@
+#!/bin/sh
+# postinst of the prx-sd package.
+set -e
+
+mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
+
+# Import the built-in hashes.
+if command -v sd >/dev/null 2>&1; then
+    for f in /etc/prx-sd/sha256_blocklist.txt /etc/prx-sd/md5_blocklist.txt; do
+        if [ -f "$f" ]; then
+            sd --data-dir /etc/prx-sd --log-level error import "$f" 2>/dev/null || true
+        fi
+    done
+fi
+
+# Default protection is on by default (P000-D8): the first configure of a
+# version that ships it enables and starts the service, which then runs the
+# first-run baseline. Afterwards the administrator's choice stands, and an
+# upgrade does not restart the running service: its kernel programs stay
+# pinned and protecting, and the new binary runs from its next start.
+MARKER=/etc/prx-sd/.default-protection-enabled
+if [ "$1" = configure ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    if [ ! -e "$MARKER" ]; then
+        if systemctl enable prx-sd-dns.socket prx-sd.service >/dev/null 2>&1; then
+            : > "$MARKER"
+            systemctl --no-block restart prx-sd.service || true
+            echo "PRX-SD protection is on. Status: sd status"
+            echo "  Turn it off with: sudo systemctl disable --now prx-sd"
+        else
+            echo "PRX-SD: the protection service could not be enabled; see: systemctl status prx-sd"
+        fi
+    fi
+fi
+
+echo ""
+echo "PRX-SD installed."
+echo "  Scan:    sd scan /path/to/check"
+echo "  Update:  sd update"

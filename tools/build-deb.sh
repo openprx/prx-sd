@@ -53,8 +53,9 @@ log "Copying files..."
 cp "$BINARY" "$DEB_DIR/usr/local/bin/sd"
 chmod 755 "$DEB_DIR/usr/local/bin/sd"
 
-# Systemd service.
-cp "$PROJECT_DIR/packaging/systemd/prx-sd.service" "$DEB_DIR/usr/lib/systemd/system/"
+# Systemd service and the DNS proxy socket of default protection.
+install -m644 "$PROJECT_DIR/packaging/systemd/prx-sd.service" "$DEB_DIR/usr/lib/systemd/system/prx-sd.service"
+install -m644 "$PROJECT_DIR/packaging/systemd/prx-sd-dns.socket" "$DEB_DIR/usr/lib/systemd/system/prx-sd-dns.socket"
 
 # Desktop entry.
 cp "$PROJECT_DIR/packaging/desktop/prx-sd.desktop" "$DEB_DIR/usr/share/applications/"
@@ -94,51 +95,9 @@ Description: Open-source Rust antivirus engine
  and automatic threat remediation.
 EOF
 
-# Post-install script.
-cat > "$DEB_DIR/DEBIAN/postinst" << 'EOF'
-#!/bin/sh
-set -e
-
-# Create data directory.
-mkdir -p /etc/prx-sd/signatures
-mkdir -p /etc/prx-sd/quarantine
-mkdir -p /etc/prx-sd/audit
-
-# Import built-in hashes if sd binary is available.
-if command -v sd >/dev/null 2>&1; then
-    for f in /etc/prx-sd/sha256_blocklist.txt /etc/prx-sd/md5_blocklist.txt; do
-        if [ -f "$f" ]; then
-            sd --data-dir /etc/prx-sd --log-level error import "$f" 2>/dev/null || true
-        fi
-    done
-fi
-
-# Reload systemd and enable service.
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload
-    echo "PRX-SD installed. Enable real-time protection with:"
-    echo "  sudo systemctl enable --now prx-sd"
-fi
-
-echo ""
-echo "PRX-SD installed successfully!"
-echo "  Scan:    sd scan /path/to/check"
-echo "  Update:  sd update"
-echo "  Monitor: sudo systemctl start prx-sd"
-EOF
-chmod 755 "$DEB_DIR/DEBIAN/postinst"
-
-# Pre-remove script.
-cat > "$DEB_DIR/DEBIAN/prerm" << 'EOF'
-#!/bin/sh
-set -e
-
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl stop prx-sd 2>/dev/null || true
-    systemctl disable prx-sd 2>/dev/null || true
-fi
-EOF
-chmod 755 "$DEB_DIR/DEBIAN/prerm"
+# Maintainer scripts: default protection on at the first install (B0-L8).
+install -m755 "$PROJECT_DIR/packaging/deb/postinst" "$DEB_DIR/DEBIAN/postinst"
+install -m755 "$PROJECT_DIR/packaging/deb/prerm" "$DEB_DIR/DEBIAN/prerm"
 
 # Conffiles (prevent overwriting user config on upgrade).
 cat > "$DEB_DIR/DEBIAN/conffiles" << 'EOF'

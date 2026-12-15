@@ -319,6 +319,10 @@ With fanotify, every program start by another process is held while it is checke
 
 With default protection on, with or without `--block`, a program running under it that writes a file the scan finds known-bad (listed hash or `Malicious` verdict) is stopped together with every process started from it, and the file is quarantined.
 
+#### The protection service on Linux
+
+The deb and rpm packages ship the systemd units `prx-sd.service` (`sd monitor --backend fanotify --block /home /tmp /var/tmp --data-dir /etc/prx-sd`) and `prx-sd-dns.socket` (the DNS proxy of programs under default protection). The first install of a version that ships them enables and starts the service, so default protection is on without a further step; from then on your choice stands (`sudo systemctl disable --now prx-sd` turns it off, and later upgrades do not turn it back on). The service tells systemd it is ready only once default protection is attached and the monitor's marks are in place, and it keeps systemd's watchdog fed only while its own checks find it healthy; it restarts at once after any exit and is the last process the kernel kills under memory pressure. An upgrade does not restart the running service: the kernel programs keep protecting, and the new version runs from the next start of the service. Removing the package stops the service and removes the kernel programs.
+
 ### `sd daemon [PATHS...]`
 
 Run as a background daemon with real-time monitoring and automatic signature updates: every `--update-hours` hours it runs the same update as [`sd update`](#sd-update) (newest commit of the signature repository, its own archive, the trees replaced whole, the commit recorded last) and reloads the engine when something was installed. A failed check or install is logged and changes nothing that is recorded; with `update_server_url` set, the update is refused and logged as for `sd update`.

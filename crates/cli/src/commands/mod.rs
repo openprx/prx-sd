@@ -28,6 +28,8 @@ pub mod runtime;
 pub mod scan;
 pub mod scan_usb;
 pub mod schedule;
+#[cfg(unix)]
+pub mod sdnotify;
 pub mod self_update;
 pub mod shell_hook;
 pub mod status;

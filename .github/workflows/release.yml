@@ -156,8 +156,9 @@ jobs:
           cp binary/${{ matrix.artifact }} "$DEB_DIR/usr/local/bin/sd"
           chmod 755 "$DEB_DIR/usr/local/bin/sd"
 
-          # Systemd service
-          cp packaging/systemd/prx-sd.service "$DEB_DIR/usr/lib/systemd/system/"
+          # Systemd service and the DNS proxy socket of default protection
+          install -m644 packaging/systemd/prx-sd.service "$DEB_DIR/usr/lib/systemd/system/prx-sd.service"
+          install -m644 packaging/systemd/prx-sd-dns.socket "$DEB_DIR/usr/lib/systemd/system/prx-sd-dns.socket"
 
           # Desktop entry, and the protection notices agent of each desktop session
           cp packaging/desktop/prx-sd.desktop "$DEB_DIR/usr/share/applications/"
@@ -191,32 +192,9 @@ jobs:
           # Remove leading spaces from heredoc (control file is whitespace-sensitive)
           sed -i 's/^          //' "$DEB_DIR/DEBIAN/control"
 
-          cat > "$DEB_DIR/DEBIAN/postinst" << 'EOF'
-          #!/bin/sh
-          set -e
-          mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
-          if command -v sd >/dev/null 2>&1; then
-              for f in /etc/prx-sd/sha256_blocklist.txt /etc/prx-sd/md5_blocklist.txt; do
-                  [ -f "$f" ] && sd --data-dir /etc/prx-sd --log-level error import "$f" 2>/dev/null || true
-              done
-          fi
-          if command -v systemctl >/dev/null 2>&1; then
-              systemctl daemon-reload
-          fi
-          EOF
-          sed -i 's/^          //' "$DEB_DIR/DEBIAN/postinst"
-          chmod 755 "$DEB_DIR/DEBIAN/postinst"
-
-          cat > "$DEB_DIR/DEBIAN/prerm" << 'EOF'
-          #!/bin/sh
-          set -e
-          if command -v systemctl >/dev/null 2>&1; then
-              systemctl stop prx-sd 2>/dev/null || true
-              systemctl disable prx-sd 2>/dev/null || true
-          fi
-          EOF
-          sed -i 's/^          //' "$DEB_DIR/DEBIAN/prerm"
-          chmod 755 "$DEB_DIR/DEBIAN/prerm"
+          # Maintainer scripts: default protection on at the first install (B0-L8)
+          install -m755 packaging/deb/postinst "$DEB_DIR/DEBIAN/postinst"
+          install -m755 packaging/deb/prerm "$DEB_DIR/DEBIAN/prerm"
 
           mkdir -p target/debian
           dpkg-deb --build "$DEB_DIR" target/debian/
@@ -242,6 +220,8 @@ jobs:
           cp binary/${{ matrix.artifact }} ~/rpmbuild/SOURCES/sd-linux-${RPM_ARCH}
           cp packaging/libreoffice/prx-sd.xcd ~/rpmbuild/SOURCES/prx-sd.xcd
           cp packaging/desktop/prx-sd-agent.desktop ~/rpmbuild/SOURCES/prx-sd-agent.desktop
+          cp packaging/systemd/prx-sd.service ~/rpmbuild/SOURCES/prx-sd.service
+          cp packaging/systemd/prx-sd-dns.socket ~/rpmbuild/SOURCES/prx-sd-dns.socket
 
           cat > ~/rpmbuild/SPECS/prx-sd.spec << SPEC_EOF
           Name:           prx-sd
@@ -255,6 +235,8 @@ jobs:
           Source0:        sd-linux-${RPM_ARCH}
           Source1:        prx-sd.xcd
           Source2:        prx-sd-agent.desktop
+          Source3:        prx-sd.service
+          Source4:        prx-sd-dns.socket
           AutoReqProv:    no
           # The ebpf build links libelf and zlib dynamically (P010 L3a).
           Requires:       elfutils-libelf, zlib
@@ -267,20 +249,39 @@ jobs:
           install -Dm755 %{SOURCE0} %{buildroot}%{_bindir}/sd
           install -Dm644 %{SOURCE1} %{buildroot}%{_libdir}/libreoffice/share/registry/prx-sd.xcd
           install -Dm644 %{SOURCE2} %{buildroot}%{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop
+          install -Dm644 %{SOURCE3} %{buildroot}%{_prefix}/lib/systemd/system/prx-sd.service
+          sed -i 's|/usr/local/bin/sd |%{_bindir}/sd |' %{buildroot}%{_prefix}/lib/systemd/system/prx-sd.service
+          install -Dm644 %{SOURCE4} %{buildroot}%{_prefix}/lib/systemd/system/prx-sd-dns.socket
 
           %post
           mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
+          # Default protection on at the first install of a version that ships it (B0-L8).
+          if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+              systemctl daemon-reload || true
+              if [ ! -e /etc/prx-sd/.default-protection-enabled ] && systemctl enable prx-sd-dns.socket prx-sd.service >/dev/null 2>&1; then
+                  : > /etc/prx-sd/.default-protection-enabled
+                  systemctl --no-block restart prx-sd.service || true
+              fi
+          fi
 
           %preun
-          if command -v systemctl >/dev/null 2>&1; then
-              systemctl stop prx-sd 2>/dev/null || true
-              systemctl disable prx-sd 2>/dev/null || true
+          if [ "\$1" -eq 0 ]; then
+              if command -v systemctl >/dev/null 2>&1; then
+                  systemctl stop prx-sd.service prx-sd-dns.socket 2>/dev/null || true
+                  systemctl disable prx-sd.service prx-sd-dns.socket 2>/dev/null || true
+              fi
+              if [ -d /sys/fs/bpf/prx-sd ]; then
+                  rm -rf --one-file-system /sys/fs/bpf/prx-sd || true
+              fi
+              rm -f /etc/prx-sd/.default-protection-enabled
           fi
 
           %files
           %{_bindir}/sd
           %{_libdir}/libreoffice/share/registry/prx-sd.xcd
           %{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop
+          %{_prefix}/lib/systemd/system/prx-sd.service
+          %{_prefix}/lib/systemd/system/prx-sd-dns.socket
           SPEC_EOF
 
           # For cross-arch (aarch64 on x86_64 runner), we need to define platform macros
