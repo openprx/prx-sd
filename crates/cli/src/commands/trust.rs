@@ -276,6 +276,30 @@ fn print_explanation(path: &Path, e: &TrustExplanation) {
     if e.index_missing {
         println!("  {}", "no trust index yet: run `sd trust baseline`".yellow());
     }
+    #[cfg(target_os = "linux")]
+    if let Some(mount) = std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .and_then(|t| snap_image_of(&t, path))
+    {
+        println!(
+            "  image:       snap store image {}: the service trusts its programs while it is mounted, once it has verified the image (not kept in the index)",
+            safe(&mount)
+        );
+    }
+}
+
+/// The mount point of the snap store image `path` lies on (the longest
+/// matching `squashfs` mount at `/snap/<name>/<revision>`), from the text
+/// of `/proc/self/mountinfo`.
+#[cfg(target_os = "linux")]
+fn snap_image_of(mountinfo: &str, path: &Path) -> Option<String> {
+    mountinfo
+        .lines()
+        .filter_map(prx_sd_realtime::taint::parse_mountinfo_line)
+        .filter(|m| m.fstype == "squashfs" && prx_sd_realtime::taint::snap_image_file(&m.mount_point).is_some())
+        .filter(|m| path.starts_with(&m.mount_point))
+        .max_by_key(|m| m.mount_point.len())
+        .map(|m| m.mount_point)
 }
 
 /// `sd trust explain <path>`.
@@ -1148,6 +1172,24 @@ mod tests {
 
     /// A package name reaches rpm's command line: only the characters
     /// package names use, never an option.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explain_names_the_snap_image_a_path_is_on() {
+        let info = "29 1 7:3 / /snap/firefox/5091 ro,nodev,relatime shared:12 - squashfs /dev/loop3 ro\n\
+                    30 1 7:4 / /snap/hello/x1 ro,nodev,relatime shared:13 - squashfs /dev/loop4 ro\n\
+                    31 1 0:5 / /tmp rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            snap_image_of(info, Path::new("/snap/firefox/5091/usr/lib/firefox/firefox")).as_deref(),
+            Some("/snap/firefox/5091")
+        );
+        assert_eq!(
+            snap_image_of(info, Path::new("/snap/hello/x1/bin/hello")),
+            None,
+            "sideload"
+        );
+        assert_eq!(snap_image_of(info, Path::new("/tmp/a")), None);
+    }
+
     #[test]
     fn package_names_are_plain() {
         for ok in [
