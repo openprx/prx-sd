@@ -1213,16 +1213,31 @@ static __always_inline int mem_key_perm(void *key_ref, int need)
     return mem_refuse(cur, p, RR_A1, 0, 0x600 | (__u32)need);
 }
 
-SEC("lsm/key_permission")
-int BPF_PROG(mem_t1_keyperm_lsm, void *key_ref, const struct cred *cred, int need)
+/*
+ * key_ref_t points to a struct the kernel only declares, and the verifier
+ * refuses a typed read of such an argument ("type FWD is not a struct"):
+ * the arguments are read through bpf_get_func_arg (5.17+) instead. The
+ * loader drops this pair where the kernel refuses it (degraded A1 keys).
+ */
+static __always_inline int mem_key_perm_args(void *ctx)
 {
-    return mem_key_perm(key_ref, need);
+    __u64 key_ref = 0;
+    __u64 need = 0;
+    if (bpf_get_func_arg(ctx, 0, &key_ref) || bpf_get_func_arg(ctx, 2, &need))
+        return 0;
+    return mem_key_perm((void *)key_ref, (int)need);
+}
+
+SEC("lsm/key_permission")
+int BPF_PROG(mem_t1_keyperm_lsm)
+{
+    return mem_key_perm_args(ctx);
 }
 
 SEC("fmod_ret/security_key_permission")
-int BPF_PROG(mem_t1_keyperm_fmod, void *key_ref, const struct cred *cred, int need)
+int BPF_PROG(mem_t1_keyperm_fmod)
 {
-    return mem_key_perm(key_ref, need);
+    return mem_key_perm_args(ctx);
 }
 
 /* ── Names: socket-objects, runtime-directory entries, command-server directories ── */
@@ -1233,40 +1248,46 @@ int BPF_PROG(mem_t1_keyperm_fmod, void *key_ref, const struct cred *cred, int ne
  * first bytes of a longer name: its prefix hashes still match, its exact hash
  * is 0 and matches nothing (audit MF-5).
  */
-static __always_inline void hash_name(const char *buf, __u32 n, bool full, const __u32 *lens, __u32 nlens,
-                                      struct name_hashes *h)
+/* The FNV-1a 64 hash of buf[0..n) from `seed`. */
+static __always_inline __u64 hash_bytes(const char *buf, __u32 n, __u64 seed)
 {
-    __u64 he = NAME_SEED_EXACT;
-    __u64 hp = NAME_SEED_PREFIX;
-    /* A zero length is a bare `*`: the prefix hash of no bytes. */
-#pragma unroll
-    for (int j = 0; j < SOCKNAME_PREFIX_LENS; j++)
-        h->prefix[j] = (j < (int)nlens && lens && lens[j] == 0) ? NAME_SEED_PREFIX : 0;
+    __u64 h = seed;
     for (int i = 0; i < NAME_MAX_HASHED; i++) {
         if (i >= (int)n)
             break;
-        __u8 c = buf[i];
-        he = (he ^ c) * FNV_PRIME;
-        hp = (hp ^ c) * FNV_PRIME;
-#pragma unroll
-        for (int j = 0; j < SOCKNAME_PREFIX_LENS; j++) {
-            if (j < (int)nlens && lens[j] == (__u32)(i + 1))
-                h->prefix[j] = hp;
-        }
+        h = (h ^ (__u8)buf[i]) * FNV_PRIME;
     }
-    h->exact = full ? he : 0;
+    return h;
 }
 
 /* The exact FNV-1a 64 hash of buf[0..n) alone: no prefix table on the stack (audit MF-11 a). */
 static __always_inline __u64 hash_exact(const char *buf, __u32 n)
 {
-    __u64 he = NAME_SEED_EXACT;
-    for (int i = 0; i < NAME_MAX_HASHED; i++) {
-        if (i >= (int)n)
-            break;
-        he = (he ^ (__u8)buf[i]) * FNV_PRIME;
+    return hash_bytes(buf, n, NAME_SEED_EXACT);
+}
+
+/*
+ * One loop per configured prefix length, each ending at its own length: a
+ * single walk that compared every length with every position let the
+ * compiler keep the lengths in registers, and the verifier then carried
+ * each comparison's outcome as a state of its own through all 64 bytes
+ * (E2BIG on the kernel).
+ */
+static __always_inline void hash_name(const char *buf, __u32 n, bool full, const __u32 *lens, __u32 nlens,
+                                      struct name_hashes *h)
+{
+    h->exact = full ? hash_exact(buf, n) : 0;
+#pragma unroll
+    for (int j = 0; j < SOCKNAME_PREFIX_LENS; j++) {
+        __u32 l = (j < (int)nlens && lens) ? lens[j] : NAME_MAX_HASHED + 1;
+        /* A zero length is a bare `*`: the prefix hash of no bytes. */
+        if (l == 0)
+            h->prefix[j] = NAME_SEED_PREFIX;
+        else if (l <= n)
+            h->prefix[j] = hash_bytes(buf, l, NAME_SEED_PREFIX);
+        else
+            h->prefix[j] = 0;
     }
-    return he;
 }
 
 /*

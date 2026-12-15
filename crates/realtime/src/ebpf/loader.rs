@@ -2437,28 +2437,43 @@ fn open_taint(plan: &LoadPlan, with_syscall: bool, with_origin: bool) -> Result<
 
 /// Loads the taint object with the optional programs the kernel takes: the
 /// kfunc control program and origin capture, each dropped in turn when the
-/// load fails. Returns the skeleton and which of the two it carries.
-fn load_taint_variants(plan: &LoadPlan) -> Result<(TaintSkel<'static>, bool, bool)> {
+/// load fails, and last the kernel key refusal pair (its arguments need
+/// `bpf_get_func_arg` in the hook's program type). Returns the skeleton,
+/// which of the first two it carries, and the plan it was loaded with.
+fn load_taint_variants(plan: &LoadPlan) -> Result<(TaintSkel<'static>, bool, bool, LoadPlan)> {
     let origin = plan.funcs.origin;
     let mut tries = vec![(true, origin), (false, origin)];
     if origin {
         tries.extend([(true, false), (false, false)]);
     }
+    let mut plans = vec![plan.clone()];
+    if plan.funcs.mem.keyperm() {
+        let mut p = plan.clone();
+        p.funcs.mem = p.funcs.mem.without_keyperm();
+        plans.push(p);
+    }
     let mut last = None;
-    for (syscall, with_origin) in tries {
-        match load_taint(plan, syscall, with_origin) {
-            Ok(s) => {
-                if !syscall {
-                    tracing::info!("syscall control program not loaded; using the task iterator");
+    for (i, plan) in plans.into_iter().enumerate() {
+        for &(syscall, with_origin) in &tries {
+            match load_taint(&plan, syscall, with_origin) {
+                Ok(s) => {
+                    if !syscall {
+                        tracing::info!("syscall control program not loaded; using the task iterator");
+                    }
+                    if origin && !with_origin {
+                        tracing::warn!("origin capture not loaded: downloads are not told apart (degraded)");
+                    }
+                    if i > 0 {
+                        tracing::warn!(
+                            "kernel key refusal not loaded: a governed program may use a kernel key it did not create (degraded A1)"
+                        );
+                    }
+                    return Ok((s, syscall, with_origin, plan));
                 }
-                if origin && !with_origin {
-                    tracing::warn!("origin capture not loaded: downloads are not told apart (degraded)");
+                Err(e) => {
+                    tracing::info!(syscall, origin = with_origin, "taint load variant refused: {e:#}");
+                    last = Some(e);
                 }
-                return Ok((s, syscall, with_origin));
-            }
-            Err(e) => {
-                tracing::info!(syscall, origin = with_origin, "taint load variant refused: {e:#}");
-                last = Some(e);
             }
         }
     }
@@ -2827,10 +2842,10 @@ impl TaintRuntime {
 
         // 2. Load; without the kfunc control program, and without origin
         //    capture (B0-L6), where the kernel refuses them.
-        let (skel, with_syscall, with_origin) = load_taint_variants(&plan)?;
+        let (skel, with_syscall, with_origin, loaded) = load_taint_variants(&plan)?;
         let plan = LoadPlan {
             origin: with_origin,
-            ..plan
+            ..loaded
         };
         // MF-4: while programs of a running generation or another layout
         // act, a self-protection failure aborts this start before the flip:

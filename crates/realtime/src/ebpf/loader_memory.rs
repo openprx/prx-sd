@@ -65,6 +65,10 @@ pub(super) struct MemFuncs {
     perf_lsm: bool,
     /// `security_perf_event_alloc`: the same with `fmod_ret` (absent without `CONFIG_PERF_EVENTS`).
     perf_fn: bool,
+    /// `bpf_lsm_key_permission` (absent without `CONFIG_KEYS`): kernel key refusal with LSM programs.
+    keyperm_lsm: bool,
+    /// `security_key_permission`: the same with `fmod_ret`.
+    keyperm_fn: bool,
 }
 
 impl MemFuncs {
@@ -80,6 +84,23 @@ impl MemFuncs {
             iter_task_vma: has("bpf_iter_task_vma"),
             perf_lsm: has("bpf_lsm_perf_event_alloc"),
             perf_fn: has("security_perf_event_alloc"),
+            keyperm_lsm: has("bpf_lsm_key_permission"),
+            keyperm_fn: has("security_key_permission"),
+        }
+    }
+
+    /// Whether the kernel key refusal pair is planned.
+    pub(super) const fn keyperm(self) -> bool {
+        self.keyperm_lsm || self.keyperm_fn
+    }
+
+    /// The same without the kernel key refusal pair, for a kernel that
+    /// refuses to load it.
+    pub(super) const fn without_keyperm(self) -> Self {
+        Self {
+            keyperm_lsm: false,
+            keyperm_fn: false,
+            ..self
         }
     }
 
@@ -219,8 +240,8 @@ macro_rules! t1_pairs {
                 "mem_t1_keyperm",
                 &$p.mem_t1_keyperm_lsm,
                 &$p.mem_t1_keyperm_fmod,
-                true,
-                true,
+                $f.keyperm_lsm,
+                $f.keyperm_fn,
             ),
             (
                 "mem_t1_ustream",
@@ -362,8 +383,8 @@ pub(super) fn set_autoload(p: &mut OpenTaintProgs<'_>, plan: &LoadPlan, with_sys
         (&mut p.mem_t1_ioctl_fmod, fmod),
         (&mut p.mem_t1_ioctlc_lsm, lsm && f.ioctl_compat_lsm),
         (&mut p.mem_t1_ioctlc_fmod, fmod && f.ioctl_compat_fn),
-        (&mut p.mem_t1_keyperm_lsm, lsm),
-        (&mut p.mem_t1_keyperm_fmod, fmod),
+        (&mut p.mem_t1_keyperm_lsm, lsm && f.keyperm_lsm),
+        (&mut p.mem_t1_keyperm_fmod, fmod && f.keyperm_fn),
         (&mut p.mem_t1_ustream_lsm, lsm),
         (&mut p.mem_t1_ustream_fmod, fmod),
         (&mut p.mem_t1_umaysend_lsm, lsm),
