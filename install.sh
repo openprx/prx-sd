@@ -159,6 +159,8 @@ do_uninstall() {
             $MAYBE_SUDO rm -f "$service_file" /etc/systemd/system/prx-sd-dns.socket \
                 /usr/share/polkit-1/actions/org.sylvode.prx-sd.policy \
                 /etc/xdg/autostart/prx-sd-agent.desktop \
+                /usr/lib/libreoffice/share/registry/prx-sd.xcd \
+                /usr/lib64/libreoffice/share/registry/prx-sd.xcd \
                 "${SERVICE_DATA_DIR}/.default-protection-enabled"
             $MAYBE_SUDO systemctl daemon-reload 2>/dev/null || true
             # The kernel programs of default protection stay pinned when the
@@ -492,6 +494,34 @@ Terminal=false
 NoDisplay=true
 X-GNOME-Autostart-enabled=true
 EOF
+
+    # LibreOffice macro security (as packaged): macros in a downloaded
+    # document never run, and no profile or program can lower that.
+    local lo
+    for lo in /usr/lib/libreoffice /usr/lib64/libreoffice; do
+        if [ -d "$lo/share/registry" ]; then
+            $MAYBE_SUDO tee "$lo/share/registry/prx-sd.xcd" >/dev/null <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- PRX-SD default protection: LibreOffice macro security (very high, no trusted locations, finalized). -->
+<oor:data xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:oor="http://openoffice.org/2001/registry">
+  <dependency file="main"/>
+  <oor:component-data oor:name="Common" oor:package="org.openoffice.Office">
+    <node oor:name="Security">
+      <node oor:name="Scripting">
+        <prop oor:name="MacroSecurityLevel" oor:op="fuse" oor:finalized="true">
+          <value>3</value>
+        </prop>
+        <prop oor:name="SecureURL" oor:op="fuse" oor:finalized="true">
+          <value/>
+        </prop>
+      </node>
+    </node>
+  </oor:component-data>
+</oor:data>
+EOF
+            $MAYBE_SUDO chmod 644 "$lo/share/registry/prx-sd.xcd"
+        fi
+    done
 
     $MAYBE_SUDO systemctl daemon-reload
     success "Systemd service installed at ${service_file}"
