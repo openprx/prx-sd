@@ -17,6 +17,7 @@ use prx_sd_trust::explain::store_dir;
 use prx_sd_trust::index::{ActiveAllowlist, TrustIndex};
 use prx_sd_trust::objsets::read_local_dir;
 use prx_sd_trust::pattern::Homes;
+use prx_sd_trust::pkgdb::PackageFiles;
 use prx_sd_trust::{ObjectSets, TrustClass, TrustStore};
 
 /// The root-owned local additions to the object sets (design 1.6, S4).
@@ -823,22 +824,31 @@ async fn grant_listed(
 }
 
 /// Package names of dpkg, rpm, pacman and apk: letters, digits and `+-._@`.
-fn package_name_ok(name: &str) -> bool {
+pub fn package_name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('-')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "+-._@".contains(c))
 }
 
-/// The installed version and files of rpm package `name`, from rpm itself.
+/// The installed version and files of rpm package `name`, from rpm itself:
+/// the absolute binary, a cleared environment and an empty home of its own,
+/// so no user macro or configuration file changes the answer.
 #[cfg(unix)]
-fn rpm_package_files(name: &str) -> Option<(String, Vec<PathBuf>)> {
-    let rpm = ["/usr/bin/rpm", "/bin/rpm"]
-        .into_iter()
-        .find(|p| Path::new(p).is_file())?;
+fn rpm_package_files(data_dir: &Path, name: &str) -> Option<(String, PackageFiles)> {
+    use prx_sd_trust::rpm::{RPM_BINARY, RPM_ENV, RPM_HOME_VARS, prepare_home};
+    if !Path::new(RPM_BINARY).is_file() {
+        return None;
+    }
+    let home = store_dir(data_dir).join("rpm-allow-home");
+    prepare_home(&home).ok()?;
     let run = |args: &[&str]| {
-        std::process::Command::new(rpm)
-            .args(args)
+        let mut cmd = std::process::Command::new(RPM_BINARY);
+        cmd.env_clear().envs(RPM_ENV);
+        for var in RPM_HOME_VARS {
+            cmd.env(var, &home);
+        }
+        cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
@@ -846,29 +856,28 @@ fn rpm_package_files(name: &str) -> Option<(String, Vec<PathBuf>)> {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
     };
-    let version = run(&["-q", "--qf", "%{VERSION}-%{RELEASE}", "--", name])?;
-    let files = run(&["-ql", "--", name])?
-        .lines()
-        .filter(|l| l.starts_with('/'))
-        .map(PathBuf::from)
-        .collect();
-    Some((version, files))
+    let version = run(&["-q", "--qf", "%{VERSION}-%{RELEASE}", "--", name]);
+    let files = run(&["-q", "--dump", "--", name]);
+    let _ = std::fs::remove_dir(&home);
+    Some((version?, prx_sd_trust::pkgdb::rpm_dump_files(&files?)))
 }
 
-/// The code files among `paths` not yet trusted for `uid`.
+/// The code files among `paths` not yet trusted for `uid`, and the files
+/// that no longer match the digest their package recorded (left out).
 #[cfg(unix)]
 fn listed_files(
     store: &TrustStore,
-    paths: &[PathBuf],
+    paths: &PackageFiles,
     uid: u32,
     engine: Option<&ScanEngine>,
-) -> Result<(Vec<FolderFile>, u64)> {
+) -> Result<(Vec<FolderFile>, u64, Vec<PathBuf>)> {
     let table = store.fs_table()?;
     let index = TrustIndex::new(store, ActiveAllowlist::default());
     let sets = effective_sets();
     let mut out = Vec::new();
     let mut trusted = 0u64;
-    for path in paths {
+    let mut altered = Vec::new();
+    for (path, recorded) in paths {
         let Some((file, bits)) = crate::commands::b0::images::code_file(path, &sets) else {
             continue;
         };
@@ -880,32 +889,37 @@ fn listed_files(
             trusted += 1;
             continue;
         }
-        let sha = sha256_of(&file).with_context(|| prx_sd_tui::terminal_safe_path(path))?;
+        let digests = prx_sd_trust::index::hash_file(&file)
+            .with_context(|| format!("cannot read {}", prx_sd_tui::terminal_safe_path(path)))?;
+        if recorded.is_some_and(|d| !digests.matches(d)) {
+            altered.push(path.clone());
+            continue;
+        }
         out.push(FolderFile {
             path: path.clone(),
             id,
-            sha,
+            sha: digests.sha256.0,
             bits,
             size: file.metadata().map_or(0, |m| m.len()),
             scan: engine.map(|e| scan_descriptor(e, &file, path, ALLOW_SCAN_MAX)),
         });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((out, trusted))
+    Ok((out, trusted, altered))
 }
 
 #[cfg(not(unix))]
 fn listed_files(
     _store: &TrustStore,
-    _paths: &[PathBuf],
+    _paths: &PackageFiles,
     _uid: u32,
     _engine: Option<&ScanEngine>,
-) -> Result<(Vec<FolderFile>, u64)> {
+) -> Result<(Vec<FolderFile>, u64, Vec<PathBuf>)> {
     bail!("allowing a package needs Linux")
 }
 
 #[cfg(not(unix))]
-fn rpm_package_files(_name: &str) -> Option<(String, Vec<PathBuf>)> {
+fn rpm_package_files(_data_dir: &Path, _name: &str) -> Option<(String, PackageFiles)> {
     None
 }
 
@@ -944,7 +958,7 @@ pub async fn run_allow_package(
     };
     let found = prx_sd_trust::pkgdb::package_files(Path::new("/"), name)
         .map(|(m, v, f)| (m.as_str().to_owned(), v, f))
-        .or_else(|| rpm_package_files(name).map(|(v, f)| ("rpm".to_owned(), v, f)));
+        .or_else(|| rpm_package_files(data_dir, name).map(|(v, f)| ("rpm".to_owned(), v, f)));
     let Some((manager, installed, paths)) = found else {
         bail!(
             "no installed package is named {}",
@@ -973,13 +987,25 @@ pub async fn run_allow_package(
     println!("{}", shown.bold());
     let engine = allow_engine(data_dir).await;
     println!("Reading the program files of the package...");
-    let (store, files, trusted) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (store, files, trusted, altered) = tokio::task::spawn_blocking(move || -> Result<_> {
         let store = TrustStore::open(&store_path).context("cannot open the trust store")?;
-        let (files, trusted) = listed_files(&store, &paths, uid, engine.as_deref())?;
-        Ok((store, files, trusted))
+        let (files, trusted, altered) = listed_files(&store, &paths, uid, engine.as_deref())?;
+        Ok((store, files, trusted, altered))
     })
     .await
     .context("allow stopped unexpectedly")??;
+    if !altered.is_empty() {
+        for p in altered.iter().take(5) {
+            println!(
+                "  changed since it was installed: {}",
+                prx_sd_tui::terminal_safe_path(p)
+            );
+        }
+        println!(
+            "{} file(s) no longer match what the package installed and are left out.",
+            altered.len()
+        );
+    }
     let reason = reason.unwrap_or_else(|| format!("{shown} allowed by root with sd trust allow --package"));
     let grant = Listed {
         what: "package",
@@ -1124,7 +1150,14 @@ mod tests {
     /// package names use, never an option.
     #[test]
     fn package_names_are_plain() {
-        for ok in ["google-chrome-stable", "code", "libstdc++6", "zoom_x86_64", "python3.12", "pkg@1"] {
+        for ok in [
+            "google-chrome-stable",
+            "code",
+            "libstdc++6",
+            "zoom_x86_64",
+            "python3.12",
+            "pkg@1",
+        ] {
             assert!(package_name_ok(ok), "{ok}");
         }
         for bad in ["", "-qa", "a b", "x;rm", "a/b", "../x", "x\n"] {

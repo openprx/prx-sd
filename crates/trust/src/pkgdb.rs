@@ -486,12 +486,16 @@ pub fn dpkg_packages(root: &Path, apt: &AptIndex) -> Vec<InstalledPackage> {
     out
 }
 
+/// The files of one package, with the digest the package recorded for each
+/// when it records one.
+pub type PackageFiles = Vec<(PathBuf, Option<FileDigest>)>;
+
 /// The manager, installed version and files of the installed package `name`.
 ///
 /// For a grant of the whole package (`sd trust allow --package`): dpkg
-/// (`md5sums`, else the `.list` file list), pacman and apk; `None` when no
-/// installed package has that name.
-pub fn package_files(root: &Path, name: &str) -> Option<(PkgManager, String, Vec<PathBuf>)> {
+/// (`md5sums`, else the `.list` file list without digests), pacman and apk;
+/// `None` when no installed package has that name.
+pub fn package_files(root: &Path, name: &str) -> Option<(PkgManager, String, PackageFiles)> {
     if let Some(found) = dpkg_package_files(root, name) {
         return Some(found);
     }
@@ -499,10 +503,32 @@ pub fn package_files(root: &Path, name: &str) -> Option<(PkgManager, String, Vec
         .into_iter()
         .chain(apk_packages(root))
         .find(|p| p.name == name)
-        .map(|p| (p.manager, p.version, p.files.into_iter().map(|(f, _)| f).collect()))
+        .map(|p| (p.manager, p.version, p.files))
 }
 
-fn dpkg_package_files(root: &Path, name: &str) -> Option<(PkgManager, String, Vec<PathBuf>)> {
+/// The files of `rpm -q --dump`: each line is the path, then ten fields
+/// (size, mtime, digest, mode, owner, group, config, doc, rdev, link), the
+/// digest SHA-256 or, from old packages, MD5.
+pub fn rpm_dump_files(text: &str) -> PackageFiles {
+    text.lines()
+        .filter_map(|line| {
+            let mut tail = line.rsplitn(11, ' ');
+            let fields: Vec<&str> = tail.by_ref().take(10).collect();
+            let path = tail.next()?;
+            if fields.len() != 10 || !path.starts_with('/') {
+                return None;
+            }
+            let digest = fields.get(7).and_then(|d| match d.len() {
+                64 => Sha256::from_hex(d).map(FileDigest::Sha256),
+                32 => md5_from_hex(d).map(FileDigest::Md5),
+                _ => None,
+            });
+            Some((PathBuf::from(path), digest))
+        })
+        .collect()
+}
+
+fn dpkg_package_files(root: &Path, name: &str) -> Option<(PkgManager, String, PackageFiles)> {
     let dpkg = root.join("var/lib/dpkg");
     let status = std::fs::read_to_string(dpkg.join("status")).ok()?;
     let para = paragraphs(&status).into_iter().find(|p| {
@@ -516,12 +542,16 @@ fn dpkg_package_files(root: &Path, name: &str) -> Option<(PkgManager, String, Ve
             let files = text
                 .lines()
                 .filter_map(|l| l.split_once("  "))
-                .map(|(_, p)| PathBuf::from("/").join(p))
+                .map(|(h, p)| (PathBuf::from("/").join(p), md5_from_hex(h).map(FileDigest::Md5)))
                 .collect();
             return Some((PkgManager::Dpkg, version, files));
         }
         if let Ok(text) = std::fs::read_to_string(info.join(format!("{stem}.list"))) {
-            let files = text.lines().filter(|l| l.starts_with('/')).map(PathBuf::from).collect();
+            let files = text
+                .lines()
+                .filter(|l| l.starts_with('/'))
+                .map(|l| (PathBuf::from(l), None))
+                .collect();
             return Some((PkgManager::Dpkg, version, files));
         }
     }

@@ -769,13 +769,15 @@ fn package_files_by_name() {
     );
     let (m, v, files) = package_files(&fx.root, "chromey").unwrap();
     assert_eq!((m, v.as_str()), (PkgManager::Dpkg, "1.2-1"));
+    let paths: Vec<&PathBuf> = files.iter().map(|(p, _)| p).collect();
     assert_eq!(
-        files,
+        paths,
         [
-            PathBuf::from("/opt/chromey/chromey"),
-            PathBuf::from("/opt/chromey/wrap")
+            &PathBuf::from("/opt/chromey/chromey"),
+            &PathBuf::from("/opt/chromey/wrap")
         ]
     );
+    assert!(files.iter().all(|(_, d)| matches!(d, Some(FileDigest::Md5(_)))));
     assert!(package_files(&fx.root, "absent").is_none());
     // No md5sums: the .list names every path (directories too).
     let status = fx.root.join("var/lib/dpkg/status");
@@ -789,5 +791,23 @@ fn package_files_by_name() {
     .unwrap();
     let (_, v, files) = package_files(&fx.root, "zoomy").unwrap();
     assert_eq!(v, "6.0");
-    assert_eq!(files.last(), Some(&PathBuf::from("/opt/zoomy/zoomy")));
+    assert_eq!(files.last(), Some(&(PathBuf::from("/opt/zoomy/zoomy"), None)));
+}
+
+/// `rpm -q --dump`: the path may hold spaces; the digest is SHA-256 or MD5.
+#[test]
+fn rpm_dump_lines() {
+    let sha = "ab".repeat(32);
+    let md5 = "cd".repeat(16);
+    let zero = "0".repeat(64);
+    let text = format!(
+        "/opt/app/app 120 1700000000 {sha} 0100755 root root 0 0 0 X\n\
+         /opt/app/my file 5 1700000000 {md5} 0100644 root root 0 0 0 X\n\
+         /opt/app 4096 1700000000 {zero} 040755 root root 0 0 0 X\n\
+         garbage line\n"
+    );
+    let files = rpm_dump_files(&text);
+    assert_eq!(files.len(), 3);
+    assert!(matches!(files.first(), Some((p, Some(FileDigest::Sha256(_)))) if p == Path::new("/opt/app/app")));
+    assert!(matches!(files.get(1), Some((p, Some(FileDigest::Md5(_)))) if p == Path::new("/opt/app/my file")));
 }

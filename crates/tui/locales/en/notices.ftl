@@ -66,6 +66,12 @@ notices-refused-allow-send = To let it send what it read: { $command }
 # for an administrator's password).
 notices-action-allow = Trust this program…
 
+# Button of a refusal notification when the program came with an installed
+# package: trust every program of that package (the system then asks for an
+# administrator's password).
+# $package (Text) the package's name
+notices-action-allow-package = Trust { $package }…
+
 # Button of a send refusal notification: let the program send what it read.
 notices-action-allow-send = Let it send…
 

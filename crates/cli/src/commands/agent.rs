@@ -97,6 +97,9 @@ struct Offer {
     label: String,
     program: PathBuf,
     send: bool,
+    /// The installed package (name, version) the program came with: the
+    /// button trusts the whole package.
+    package: Option<(String, String)>,
     done: String,
     failed: String,
 }
@@ -118,7 +121,10 @@ fn offer(o: &Offer) {
     match out {
         Ok(out) if out.status.success() => {
             if String::from_utf8_lossy(&out.stdout).trim() == "allow" {
-                let ok = grant(&o.program, o.send);
+                let ok = match &o.package {
+                    Some((name, version)) => grant_package(name, version),
+                    None => grant(&o.program, o.send),
+                };
                 notify(&o.title, if ok { &o.done } else { &o.failed });
             }
         }
@@ -152,22 +158,108 @@ fn grant(program: &Path, send: bool) -> bool {
     cmd.status().is_ok_and(|s| s.success())
 }
 
-/// The button of notice `n`, when it offers one.
-fn offer_of(words: &NoticeText, n: &Notice) -> Option<Offer> {
+/// `pkexec sd trust allow --package <name> --package-version <version>
+/// --user <me>`: every program file of the package as installed now; true
+/// when granted.
+fn grant_package(name: &str, version: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    std::process::Command::new("pkexec")
+        .arg(exe)
+        .args(["trust", "allow", "--package", name, "--package-version", version])
+        .args(["--user", &my_uid().to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Output of a package query with a cleared environment; `None` when it
+/// fails or the tool is absent.
+fn query(tool: &str, args: &[&std::ffi::OsStr]) -> Option<String> {
+    if !Path::new(tool).is_file() {
+        return None;
+    }
+    std::process::Command::new(tool)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// The installed package (name, version) that owns `program`, from dpkg or
+/// rpm.
+fn package_of(program: &Path) -> Option<(String, String)> {
+    use std::ffi::OsStr;
+    let dpkg = "/usr/bin/dpkg-query";
+    if let Some(out) = query(dpkg, &[OsStr::new("-S"), OsStr::new("--"), program.as_os_str()]) {
+        let (names, _) = out.lines().next()?.split_once(": ")?;
+        let name = names.split(':').next()?.trim();
+        if names.contains(',') || !crate::commands::trust::package_name_ok(name) {
+            return None;
+        }
+        let version = query(
+            dpkg,
+            &[
+                OsStr::new("-W"),
+                OsStr::new("-f=${Version}"),
+                OsStr::new("--"),
+                OsStr::new(name),
+            ],
+        )?;
+        return Some((name.to_owned(), version.trim().to_owned())).filter(|(_, v)| !v.is_empty());
+    }
+    let out = query(
+        "/usr/bin/rpm",
+        &[
+            OsStr::new("-qf"),
+            OsStr::new("--qf"),
+            OsStr::new("%{NAME}\\n%{VERSION}-%{RELEASE}\\n"),
+            OsStr::new("--"),
+            program.as_os_str(),
+        ],
+    )?;
+    let mut lines = out.lines();
+    let (name, version) = (lines.next()?.trim(), lines.next()?.trim());
+    (lines.next().is_none() && crate::commands::trust::package_name_ok(name) && !version.is_empty())
+        .then(|| (name.to_owned(), version.to_owned()))
+}
+
+/// The installed package of a program, or none.
+type PackageOf<'a> = &'a dyn Fn(&Path) -> Option<(String, String)>;
+
+/// The button of notice `n`, when it offers one: trust the program's
+/// package when it came with one (not for a send refusal, whose grant is
+/// narrower), else the program.
+fn offer_of(words: &NoticeText, n: &Notice, owner: PackageOf<'_>) -> Option<Offer> {
     let program = PathBuf::from(&n.program);
     if !program.is_absolute() {
         return None;
     }
     let (label, send) = words.allow_action(&n.facts())?;
     let (title, body) = words.text(&n.facts());
+    let package = if send { None } else { owner(&program) };
+    let (label, shown) = match &package {
+        Some((name, _)) => (words.allow_package_action(name), name.as_str()),
+        None => (label, n.program.as_str()),
+    };
     Some(Offer {
         title,
         body: body.join("\n"),
         label,
-        done: words.allow_result(&n.program, true),
-        failed: words.allow_result(&n.program, false),
+        done: words.allow_result(shown, true),
+        failed: words.allow_result(shown, false),
         program,
         send,
+        package,
     })
 }
 
@@ -181,7 +273,7 @@ enum Shown {
 /// thread.
 fn show(words: &NoticeText, shown: &[Notice], waiting: &Arc<AtomicUsize>) {
     let free = OFFERS_MAX.saturating_sub(waiting.load(Ordering::Acquire));
-    for s in rounds(words, shown, free) {
+    for s in rounds(words, shown, free, &package_of) {
         match s {
             Shown::Plain(title, body) => notify(&title, &body),
             Shown::Offer(o) => {
@@ -228,12 +320,12 @@ fn read_new(file: &Path, pos: Position) -> Result<(Vec<Notice>, Position)> {
 /// The notices of one round as notifications: at most [`SHOW_MAX`], the
 /// first `offers` of those that offer a grant with their button, then one
 /// that counts the rest.
-fn rounds(text: &NoticeText, new: &[Notice], mut offers: usize) -> Vec<Shown> {
+fn rounds(text: &NoticeText, new: &[Notice], mut offers: usize, owner: PackageOf<'_>) -> Vec<Shown> {
     let mut out: Vec<Shown> = new
         .iter()
         .take(SHOW_MAX)
         .map(|n| {
-            if let Some(o) = offer_of(text, n).filter(|_| offers > 0) {
+            if let Some(o) = (offers > 0).then(|| offer_of(text, n, owner)).flatten() {
                 offers -= 1;
                 return Shown::Offer(Box::new(o));
             }
@@ -373,10 +465,10 @@ mod tests {
     fn a_burst_is_summed_up() {
         let many: Vec<Notice> = (0..7).map(|i| Notice::new(Kind::Refused, i)).collect();
         let en = NoticeText::for_tag("en");
-        let shown = rounds(&en, &many, OFFERS_MAX);
+        let shown = rounds(&en, &many, OFFERS_MAX, &no_package);
         assert_eq!(shown.len(), SHOW_MAX + 1);
         assert!(matches!(shown.last(), Some(Shown::Plain(_, body)) if body.starts_with("3 more")));
-        assert_eq!(rounds(&en, many.get(..2).unwrap(), OFFERS_MAX).len(), 2);
+        assert_eq!(rounds(&en, many.get(..2).unwrap(), OFFERS_MAX, &no_package).len(), 2);
     }
 
     /// A refusal of a named program gets the button while buttons are
@@ -388,13 +480,43 @@ mod tests {
         named.program = "/home/a/Downloads/upl".to_owned();
         let bare = Notice::new(Kind::Refused, 2).rule("P1");
         let round = [named.clone(), bare, named];
-        let shown = rounds(&en, &round, 1);
+        let shown = rounds(&en, &round, 1, &no_package);
         assert!(matches!(shown.first(), Some(Shown::Offer(o)) if o.send && o.label == "Let it send…"));
         assert!(matches!(shown.get(1), Some(Shown::Plain(..))));
         assert!(matches!(shown.get(2), Some(Shown::Plain(..))), "no button left");
         let mut relative = Notice::new(Kind::Refused, 3);
         relative.program = "tool".to_owned();
-        assert!(matches!(rounds(&en, &[relative], 1).first(), Some(Shown::Plain(..))));
+        assert!(matches!(
+            rounds(&en, &[relative], 1, &no_package).first(),
+            Some(Shown::Plain(..))
+        ));
+    }
+
+    fn no_package(_: &Path) -> Option<(String, String)> {
+        None
+    }
+
+    /// A refused program that came with an installed package offers the
+    /// whole package; a send refusal keeps the narrower per-program grant.
+    #[test]
+    fn programs_of_packages_offer_the_package() {
+        let en = NoticeText::for_tag("en");
+        let owner =
+            |p: &Path| (p == Path::new("/opt/chromey/chromey")).then(|| ("chromey".to_owned(), "1.2-1".to_owned()));
+        let mut a3 = Notice::new(Kind::Refused, 1).rule("A3");
+        a3.program = "/opt/chromey/chromey".to_owned();
+        let mut p1 = a3.clone();
+        p1.rule = "P1".to_owned();
+        let mut other = a3.clone();
+        other.program = "/home/a/Downloads/tool".to_owned();
+        let shown = rounds(&en, &[a3, p1, other], 3, &owner);
+        assert!(matches!(shown.first(), Some(Shown::Offer(o))
+            if o.label == "Trust chromey…" && o.package == Some(("chromey".to_owned(), "1.2-1".to_owned()))
+                && o.done.contains("chromey")));
+        assert!(matches!(shown.get(1), Some(Shown::Offer(o)) if o.send && o.package.is_none()));
+        assert!(
+            matches!(shown.get(2), Some(Shown::Offer(o)) if o.package.is_none() && o.label == "Trust this program…")
+        );
     }
 
     #[test]

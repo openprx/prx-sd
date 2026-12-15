@@ -185,6 +185,12 @@ impl NoticeText {
         Some((self.plain(&label), send))
     }
 
+    /// The label of the button that trusts every program of `package`, the
+    /// installed package the refused program came with.
+    pub fn allow_package_action(&self, package: &str) -> String {
+        self.plain(&msg::notices_action_allow_package(&SafeText::new(package)))
+    }
+
     /// The line shown after a grant from the button: done, or not.
     pub fn allow_result(&self, program: &str, done: bool) -> String {
         let program = SafeText::new(program);
