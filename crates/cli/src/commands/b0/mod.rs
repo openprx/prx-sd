@@ -14,16 +14,25 @@
 //! [`B0Service::bind`], which combines the back end's own reason with B0's
 //! by the A29d precedence whenever either changes.
 
+// The portable parts of the Linux service: built and tested everywhere,
+// used only where `linux` is built.
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod audit;
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod component;
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod events;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub mod linux;
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod model;
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod pkgstale;
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+pub mod sets;
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod sync;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -118,12 +127,14 @@ impl Shared {
 pub struct B0Service {
     shared: Arc<Shared>,
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    running: Option<linux::Running>,
+    running: Mutex<Option<linux::Running>>,
 }
 
 impl std::fmt::Debug for B0Service {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("B0Service").field("status", &self.shared.status()).finish()
+        f.debug_struct("B0Service")
+            .field("status", &self.shared.status())
+            .finish_non_exhaustive()
     }
 }
 
@@ -134,7 +145,7 @@ impl B0Service {
         Self {
             shared: Shared::new(),
             #[cfg(all(target_os = "linux", feature = "ebpf"))]
-            running: None,
+            running: Mutex::new(None),
         }
     }
 
@@ -155,7 +166,7 @@ impl B0Service {
         match linux::Running::start(config, Arc::clone(&shared), linux::registered_components()) {
             Ok(running) => Self {
                 shared,
-                running: Some(running),
+                running: Mutex::new(Some(running)),
             },
             Err(e) => Self::off(&format!("{e:#}")),
         }
@@ -180,36 +191,44 @@ impl B0Service {
 
     /// The service watches B0's worker: when it ends, the service ends (a
     /// restart reloads B0 on its pinned state). `None` when B0 is off.
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub fn sidecar(&self) -> Option<(&'static str, SourceLiveness, bool)> {
-        #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        if let Some(running) = &self.running {
-            return Some(("default protection", running.liveness(), true));
-        }
+        self.running
+            .lock()
+            .as_ref()
+            .map(|running| ("default protection", running.liveness(), true))
+    }
+
+    /// Without eBPF there is no worker to watch.
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    #[expect(clippy::unused_self, reason = "the same call as on Linux with eBPF")]
+    pub const fn sidecar(&self) -> Option<(&'static str, SourceLiveness, bool)> {
         None
     }
 
     /// The monitor's marks are in place: components may arm.
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub fn monitor_ready(&self) {
-        #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        if let Some(running) = &self.running {
+        if let Some(running) = self.running.lock().as_ref() {
             running.monitor_ready();
         }
     }
 
+    /// Without eBPF there are no components to arm.
+    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
+    #[expect(clippy::unused_self, reason = "the same call as on Linux with eBPF")]
+    pub const fn monitor_ready(&self) {}
+
     /// Stops the components and the worker. The kernel programs and maps
     /// stay pinned (design 1.11): taint survives the restart.
-    pub fn stop(&mut self, kind: StopKind) {
+    pub fn stop(&self, kind: StopKind) {
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
-        if let Some(mut running) = self.running.take() {
+        let running = self.running.lock().take();
+        if let Some(mut running) = running {
             running.stop(kind);
         }
         let _ = kind;
         self.shared.publish(B0Status::OFF);
-    }
-
-    /// Whether the data directory's trust store path, for logs.
-    pub fn store_dir(data_dir: &Path) -> std::path::PathBuf {
-        prx_sd_trust::explain::store_dir(data_dir)
     }
 }
 
@@ -239,9 +258,15 @@ mod tests {
         shared.bind(&fanotify, Some(R::VerdictUnavailable));
         shared.bind(&notify, Some(R::NoAuthSource));
         shared.bind(&could_block, None);
-        assert_eq!(fanotify.load(), (Enforcement::DetectOnly, Some(R::DefaultProtectionOff)));
+        assert_eq!(
+            fanotify.load(),
+            (Enforcement::DetectOnly, Some(R::DefaultProtectionOff))
+        );
         assert_eq!(notify.load(), (Enforcement::DetectOnly, Some(R::NoAuthSource)));
-        assert_eq!(could_block.load(), (Enforcement::DetectOnly, Some(R::DefaultProtectionOff)));
+        assert_eq!(
+            could_block.load(),
+            (Enforcement::DetectOnly, Some(R::DefaultProtectionOff))
+        );
 
         let rows = DegradedRow::OtherNamespaces.mask();
         shared.publish(B0Status {
@@ -271,7 +296,7 @@ mod tests {
     /// and stopping twice is harmless.
     #[test]
     fn off_service_reports_off() {
-        let mut b0 = B0Service::off("test");
+        let b0 = B0Service::off("test");
         assert_eq!(b0.shared.status(), B0Status::OFF);
         assert!(b0.sidecar().is_none());
         b0.monitor_ready();

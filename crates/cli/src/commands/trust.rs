@@ -32,7 +32,8 @@ fn is_root(data_dir: &Path) -> Result<bool> {
     Ok(sdk(data_dir)?.privilege() == Privilege::Root)
 }
 
-fn effective_sets() -> ObjectSets {
+/// The compiled object sets plus the root-owned local additions.
+pub fn effective_sets() -> ObjectSets {
     let homes = Homes::system();
     let mut sets = ObjectSets::compiled(&homes);
     let (local, skipped) = read_local_dir(Path::new(LOCAL_SETS_DIR));
@@ -65,10 +66,7 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
     } else {
         std::env::var_os("HOME").map(PathBuf::from).into_iter().collect()
     };
-    let trust = super::decide_data_dir(data_dir);
-    let mut config = super::data_dir_config(&trust);
-    super::apply_config_json(&mut config, &trust, super::read_config_json(&trust).as_ref(), false);
-    let engine = Arc::new(ScanEngine::new(config).context("failed to initialise scan engine")?);
+    let engine = baseline_engine(data_dir)?;
     let dir = store_dir(data_dir);
     let trust_dir = data_dir.to_path_buf();
     let record = tokio::task::spawn_blocking(move || -> Result<prx_sd_trust::records::BaselineRecord> {
@@ -89,20 +87,6 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
                  the baseline runs after the service has started"
             );
         }
-        let sets = effective_sets();
-        let id = store.baseline()?.map_or(1, |b| b.id.saturating_add(1));
-        // sd's private rpm keyring and empty rpm home, in the data directory
-        // (security-tools); only root reads the system rpm database (design 1.1).
-        let rpm_dirs = root.then(|| prx_sd_trust::rpm::RpmDirs::under(&trust_dir));
-        let opts = BaselineOptions::system(homes, prx_sd_trust::now_ms(), id, rpm_dirs);
-        // The engine scans the bytes of the descriptor the baseline keyed,
-        // never the file by its path again (audit M8).
-        let max_file = opts.max_file;
-        let scan = |file: &std::fs::File, path: &Path| -> ScanOutcome {
-            read_descriptor(file, max_file).map_or(ScanOutcome::Incomplete, |bytes| {
-                outcome_of(&engine.scan_bytes(&bytes, &path.to_string_lossy()))
-            })
-        };
         let mut last = 0;
         let mut progress = |rec: &prx_sd_trust::records::BaselineRecord| {
             if !json && rec.inspected >= last + 1000 {
@@ -110,16 +94,13 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
                 eprintln!("  inspected {} programs, learned {}", rec.inspected, rec.learned);
             }
         };
-        let rec = baseline::run(
-            &store,
-            &table,
-            &sets,
-            &opts,
-            &scan,
-            baseline::has_origin_url,
-            &mut progress,
-        )?;
-        Ok(rec)
+        let job = BaselineJob {
+            trust_dir,
+            root,
+            homes,
+            write_gen: prx_sd_trust::writegen::none(),
+        };
+        baseline_blocking(&store, &table, &engine, &job, &mut progress)
     })
     .await
     .context("the baseline stopped unexpectedly")??;
@@ -145,6 +126,75 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
     println!("  skipped, scan incomplete:   {}", record.skipped_incomplete);
     println!("  skipped, not eligible:      {}", record.skipped_not_eligible);
     Ok(())
+}
+
+/// The scan engine of the baseline, configured from the data directory.
+pub fn baseline_engine(data_dir: &Path) -> Result<Arc<ScanEngine>> {
+    let trust = super::decide_data_dir(data_dir);
+    let mut config = super::data_dir_config(&trust);
+    super::apply_config_json(&mut config, &trust, super::read_config_json(&trust).as_ref(), false);
+    Ok(Arc::new(
+        ScanEngine::new(config).context("failed to initialise scan engine")?,
+    ))
+}
+
+/// What a baseline run needs besides the store, the table and the engine.
+#[derive(Debug, Clone)]
+pub struct BaselineJob {
+    /// The data directory (sd's private rpm keyring and home).
+    pub trust_dir: PathBuf,
+    /// Run as root: the system package databases are read.
+    pub root: bool,
+    /// The homes whose application locations are learned.
+    pub homes: Vec<PathBuf>,
+    /// Where write generations are read (the kernel's, in the service).
+    pub write_gen: Arc<dyn prx_sd_trust::writegen::WriteGenSource>,
+}
+
+/// The first-run baseline, shared by `sd trust baseline` and the service
+/// (B0-SVC): installed packages, verified package caches, and clean
+/// programs in application locations. The caller checks that none ran yet.
+pub fn baseline_blocking(
+    store: &TrustStore,
+    table: &prx_sd_trust::FsTable,
+    engine: &ScanEngine,
+    job: &BaselineJob,
+    progress: &mut dyn FnMut(&prx_sd_trust::records::BaselineRecord),
+) -> Result<prx_sd_trust::records::BaselineRecord> {
+    let sets = effective_sets();
+    let id = store.baseline()?.map_or(1, |b| b.id.saturating_add(1));
+    // sd's private rpm keyring and empty rpm home, in the data directory
+    // (security-tools); only root reads the system rpm database (design 1.1).
+    let rpm_dirs = job.root.then(|| prx_sd_trust::rpm::RpmDirs::under(&job.trust_dir));
+    let mut opts = BaselineOptions::system(job.homes.clone(), prx_sd_trust::now_ms(), id, rpm_dirs);
+    opts.write_gen = Arc::clone(&job.write_gen);
+    // The engine scans the bytes of the descriptor the baseline keyed,
+    // never the file by its path again (audit M8).
+    let max_file = opts.max_file;
+    let scan = |file: &std::fs::File, path: &Path| -> ScanOutcome {
+        read_descriptor(file, max_file).map_or(ScanOutcome::Incomplete, |bytes| {
+            outcome_of(&engine.scan_bytes(&bytes, &path.to_string_lossy()))
+        })
+    };
+    Ok(baseline::run(
+        store,
+        table,
+        &sets,
+        &opts,
+        &scan,
+        baseline::has_origin_url,
+        progress,
+    )?)
+}
+
+/// The options of a package re-import by the service: the system homes,
+/// root, and the kernel's write generations.
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+pub fn reindex_options(job: &BaselineJob) -> BaselineOptions {
+    let rpm_dirs = job.root.then(|| prx_sd_trust::rpm::RpmDirs::under(&job.trust_dir));
+    let mut opts = BaselineOptions::system(job.homes.clone(), prx_sd_trust::now_ms(), 0, rpm_dirs);
+    opts.write_gen = Arc::clone(&job.write_gen);
+    opts
 }
 
 /// The content of `file` from offset 0, at most `max` bytes; `None` when it

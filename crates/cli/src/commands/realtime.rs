@@ -13,7 +13,9 @@ use prx_sd_realtime::ransomware::{RansomwareConfig, RansomwareDetector, Ransomwa
 use notify::{RecursiveMode, Watcher};
 use prx_sd_realtime::liveness::{SourceLiveness, source_liveness};
 use prx_sd_safefs::ops::{self, Expect};
-use prx_sd_sdk::{BeaconBackend, BeaconInfo, DetectOnlyReason, EnforcementCell, Heartbeat, ServiceBeacon};
+use prx_sd_sdk::{B0Cell, BeaconBackend, BeaconInfo, DetectOnlyReason, EnforcementCell, Heartbeat, ServiceBeacon};
+
+use super::b0::{B0Service, StopKind};
 use tokio::sync::mpsc;
 
 use crate::MonitorBackend;
@@ -106,16 +108,20 @@ async fn received(listener: Option<tokio::signal::windows::CtrlC>) {
 /// heartbeat from its event loop and drops the beacon on shutdown, which
 /// removes the socket. The socket reports the data directory `trust` judged,
 /// the one the service works in (P008 batch 2b, audit M1), and `enforcement`
-/// as the service's blocking state (contract A29b).
+/// as the service's blocking state (contract A29b), and `b0` as the tier
+/// and degraded rows of default protection (contract A29d).
 pub(super) async fn start_beacon(
     trust: &DataDirTrust,
     watching: u32,
     backend: BeaconBackend,
     enforcement: EnforcementCell,
+    b0: B0Cell,
     source: SourceLiveness,
 ) -> (Heartbeat, Option<ServiceBeacon>) {
     let heartbeat = Heartbeat::with_source(source);
-    let info = BeaconInfo::judged(trust, watching, backend).with_enforcement(enforcement);
+    let info = BeaconInfo::judged(trust, watching, backend)
+        .with_enforcement(enforcement)
+        .with_b0(b0);
     let beacon = ServiceBeacon::start(info, heartbeat.clone()).await;
     (heartbeat, beacon)
 }
@@ -375,11 +381,12 @@ impl ServiceGuard {
         watching: u32,
         backend: BeaconBackend,
         enforcement: EnforcementCell,
+        b0: B0Cell,
         source: SourceLiveness,
         pid_file: Option<PathBuf>,
         sidecar: Option<(&'static str, SourceLiveness, bool)>,
     ) -> Result<Self> {
-        let (heartbeat, beacon) = start_beacon(trust, watching, backend, enforcement, source.clone()).await;
+        let (heartbeat, beacon) = start_beacon(trust, watching, backend, enforcement, b0, source.clone()).await;
         let mut guard = Self::new(
             heartbeat,
             Some(source),
@@ -777,6 +784,16 @@ pub async fn run(
     // logged with the path and the reason, and monitoring continues.
     super::check_vault_at_start(&trust);
 
+    // Default protection starts before any back end, so the monitor's
+    // fanotify groups start after its programs (B0 design 1.3). Off unless
+    // root on Linux with eBPF and a trusted data directory.
+    let b0 = {
+        let trust = Arc::clone(&trust);
+        tokio::task::spawn_blocking(move || B0Service::start(&trust))
+            .await
+            .unwrap_or_else(|_| B0Service::off("the start of default protection panicked"))
+    };
+
     // Try the back ends in order; `--backend auto` falls through to the next
     // one when a back end is unavailable, an explicit back end fails.
     let order = match backend {
@@ -790,7 +807,7 @@ pub async fn run(
             // ── eBPF backend (Linux only) ─────────────────────────────
             MonitorBackend::Ebpf => {
                 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-                if let Some(result) = try_ebpf_monitor(&backend, ebpf_policy.as_deref(), &trust).await {
+                if let Some(result) = try_ebpf_monitor(&backend, ebpf_policy.as_deref(), &trust, &b0).await {
                     return result;
                 }
                 #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
@@ -804,7 +821,7 @@ pub async fn run(
             // ── fanotify backend (Linux only, pre-execution blocking) ─
             MonitorBackend::Fanotify => {
                 #[cfg(target_os = "linux")]
-                match try_fanotify_monitor(&paths, block_mode, &trust).await {
+                match try_fanotify_monitor(&paths, block_mode, &trust, &b0).await {
                     Ok(()) => return Ok(()),
                     Err(e) => {
                         if matches!(backend, MonitorBackend::Fanotify) {
@@ -871,16 +888,20 @@ pub async fn run(
     // itself, so a signal sent on the announcement takes the shutdown path.
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
+    let enforcement = detect_only_no_auth_source();
+    b0.bind(&enforcement, Some(DetectOnlyReason::NoAuthSource));
     let mut guard = ServiceGuard::start(
         &trust,
         watched_count(&paths),
         BeaconBackend::Notify,
-        detect_only_no_auth_source(),
+        enforcement,
+        b0.cell(),
         source,
         None,
-        None,
+        b0.sidecar(),
     )
     .await?;
+    b0.monitor_ready();
 
     println!(
         "\n{} Monitoring active. Press {} to stop.\n",
@@ -993,6 +1014,8 @@ pub async fn run(
     }
 
     drop(guard);
+    // Absent mode is in force before the monitor's marks go (B0 design 1.11).
+    b0.stop(StopKind::Deliberate);
     drop(watcher);
     println!("{} Monitor stopped.", ">>>".green().bold());
     Ok(())
@@ -1216,7 +1239,12 @@ fn trusted_self_binary() -> Option<prx_sd_realtime::own_processes::SelfBinary> {
 /// Returns `Ok(())` if fanotify started and ran until Ctrl+C.
 /// Returns `Err` if fanotify is unavailable (no `CAP_SYS_ADMIN`, etc.).
 #[cfg(target_os = "linux")]
-async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<DataDirTrust>) -> Result<()> {
+async fn try_fanotify_monitor(
+    paths: &[PathBuf],
+    block_mode: bool,
+    trust: &Arc<DataDirTrust>,
+    b0: &B0Service,
+) -> Result<()> {
     use prx_sd_realtime::linux::FanotifyMonitor;
     use prx_sd_realtime::monitor::FileSystemMonitor;
 
@@ -1279,16 +1307,21 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
     let source = monitor
         .liveness()
         .context("fanotify monitor started without a source liveness")?;
+    let own = fanotify_detect_only_reason(block_mode);
+    let enforcement = EnforcementCell::detect_only(own);
+    b0.bind(&enforcement, Some(own));
     let mut guard = ServiceGuard::start(
         trust,
         watched_count(paths),
         BeaconBackend::Fanotify,
-        EnforcementCell::detect_only(fanotify_detect_only_reason(block_mode)),
+        enforcement,
+        b0.cell(),
         source,
         None,
-        None,
+        b0.sidecar(),
     )
     .await?;
+    b0.monitor_ready();
 
     // Drain events from the fanotify receiver. Permission events were
     // answered by the reader; the service's own events (its scans and its
@@ -1334,6 +1367,7 @@ async fn try_fanotify_monitor(paths: &[PathBuf], block_mode: bool, trust: &Arc<D
     }
 
     drop(guard);
+    b0.stop(StopKind::Deliberate);
     monitor.stop().await.ok();
     // `post_dropped` (L0 2.5): written or started files never passed on for
     // scanning because the event channel was full.
@@ -1353,6 +1387,7 @@ async fn try_ebpf_monitor(
     backend: &MonitorBackend,
     policy_path: Option<&Path>,
     trust: &Arc<DataDirTrust>,
+    b0: &B0Service,
 ) -> Option<Result<()>> {
     use prx_sd_realtime::ebpf;
 
@@ -1421,15 +1456,18 @@ async fn try_ebpf_monitor(
     // pipeline watches the whole system, one scope, and only with a policy
     // does it scan or act.
     let source = pipeline.liveness();
+    let enforcement = detect_only_no_auth_source();
+    b0.bind(&enforcement, Some(DetectOnlyReason::NoAuthSource));
     let started = when_source_ready(&source, SOURCE_READY_TIMEOUT, || {
         ServiceGuard::start(
             trust,
             ebpf_watching(policy_rules),
             BeaconBackend::Ebpf,
-            detect_only_no_auth_source(),
+            enforcement.clone(),
+            b0.cell(),
             source.clone(),
             None,
-            None,
+            b0.sidecar(),
         )
     })
     .await;
@@ -1445,6 +1483,7 @@ async fn try_ebpf_monitor(
         }
     };
 
+    b0.monitor_ready();
     println!(
         "{} eBPF pipeline started — streaming events + correlation (Ctrl+C to stop)",
         ">>>".green().bold()
@@ -1491,6 +1530,7 @@ async fn try_ebpf_monitor(
     }
 
     drop(guard);
+    b0.stop(StopKind::Deliberate);
     let snap = pipeline.metrics().snapshot();
     println!();
     println!("{snap}");
@@ -1816,6 +1856,7 @@ mod tests {
             1,
             BeaconBackend::Notify,
             detect_only_no_auth_source(),
+            B0Cell::off(),
             source,
         )
         .await;

@@ -1,4 +1,5 @@
 pub mod adblock;
+pub mod b0;
 pub mod community;
 pub mod config;
 pub mod daemon;

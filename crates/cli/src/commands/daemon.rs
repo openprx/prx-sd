@@ -580,6 +580,8 @@ pub async fn run(
         prx_sd_sdk::BeaconBackend::Notify,
         // No authorisation of program starts: detection only (A29b C6).
         realtime::detect_only_no_auth_source(),
+        // `sd daemon` runs no default protection (B0 runs in `sd monitor`).
+        prx_sd_sdk::B0Cell::off(),
         source,
         pid_file.clone(),
         sidecar,

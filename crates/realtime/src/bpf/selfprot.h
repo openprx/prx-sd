@@ -148,6 +148,7 @@ struct prot_proc {
 #define EV_SP_ABSENT   64 /* a governed operation while absent; aux: ABS_* */
 #define EV_SP_ENTERED  65 /* the exit hook put absent mode in force */
 #define EV_SP_REFUSED  66 /* a self-protection refusal (tier 1); aux: SPR_* */
+#define EV_SET_REFUSED 67 /* an object-set refusal (tier 1, B0-L3); aux: rule | SOP_* << 8 | set bits << 16 */
 
 /* aux of EV_SP_ABSENT */
 #define ABS_CREATE         1 /* create on a versioned filesystem (allowed, recorded) */
@@ -190,6 +191,86 @@ struct prot_proc {
 #define SPC_CREATED_FULL     5 /* tree_created inserts that failed: such objects read as pre-existing */
 #define SPC_LISTEN_FULL      6 /* listen_tree inserts that failed: such listeners are not the tree's own (refused) */
 #define SPC_PARK_FULL        7 /* absent_parked inserts that failed: the stopped process is killed instead */
-#define SPC_MAX              8
+#define SPC_SET_REFUSALS     8 /* object-set refusals (B0-L3) */
+#define SPC_MAX              12
+
+/* ── Object sets (B0-L3, design 1.6 and 3.2 to 3.5) ─────────────────────── */
+
+/* Set bits (prx-sd-trust objsets.rs SetMask) */
+#define SM_CRED      (1u << 0)
+#define SM_BACKUPS   (1u << 2)
+#define SM_PERSIST   (1u << 3)
+#define SM_SECTOOLS  (1u << 4)
+#define SM_ANCHORS   (1u << 5)
+#define SM_KCODE     (1u << 6)
+#define SM_KCTL      (1u << 7)
+#define SM_HOLDING   (1u << 11)
+#define SM_INITCTL   (1u << 12)
+#define SM_REPOMETA  (1u << 13)
+#define SM_ANCHOR_UP (1u << 14)
+#define SM_PKGDB     (1u << 15)
+#define SM_RAWDEV    (1u << 16)
+#define SM_BITS      ((1u << 24) - 1)
+
+/* Name entry bits (setmap.rs NM_*) */
+#define NM_PREFIX  (1u << 29)
+#define NM_SUBTREE (1u << 30)
+#define NM_NOT     (1u << 31)
+
+/* protected_dir flags (setmap.rs PD_*) */
+#define PD_ANCESTOR        (1u << 0)
+#define PD_HOLDING         (1u << 1)
+#define PD_SYNC_ROOT       (1u << 2)
+#define PD_SET_DIR         (1u << 3)
+#define PD_ANCHOR_ANCESTOR (1u << 4)
+
+#define SETS_LENS  4  /* prefix or suffix lengths hashed (setmap.rs MAX_LENS) */
+#define SETS_WALK  16 /* ancestors checked for subtree directories */
+
+/* File operations of the set rules (aux of EV_SET_REFUSED) */
+#define SOP_READ      0 /* open for reading */
+#define SOP_WRITE     1 /* open for writing, O_TRUNC, truncate */
+#define SOP_CREATE    2 /* create, mkdir, mknod, symlink */
+#define SOP_LINK      3 /* the object a hard link names */
+#define SOP_LINK_INTO 4 /* the new name of a hard link */
+#define SOP_UNLINK    5
+#define SOP_RMDIR     6
+#define SOP_RENAME    7 /* the object renamed */
+#define SOP_INTO      8 /* the name renamed into or over */
+#define SOP_IOCTL     9 /* a snapshot destruction ioctl */
+
+/* Value of protected_dir[obj_key] */
+struct set_dir_val {
+    __u32 subtree; /* set bits of the directory and everything below it */
+    __u32 flags;   /* PD_* */
+};
+
+/* Key of set_names: a name `depth` components below the anchor directory. */
+struct set_name_key {
+    struct obj_key anchor;
+    __u32 depth;
+    __u32 pad;
+    __u64 chain; /* chain hash of the components between the anchor and the name */
+    __u64 name;  /* exact, prefix, suffix or wildcard hash of the name */
+};
+
+/* The single entry of sets_cfg. */
+struct sets_cfg {
+    __u32 loaded;                   /* 1 once the service loaded the sets */
+    __u32 names;                    /* 1 when set_names holds entries */
+    __u32 n_prefix;                 /* used entries of prefix_lens */
+    __u32 n_suffix;                 /* used entries of suffix_lens */
+    __u32 prefix_lens[SETS_LENS];
+    __u32 suffix_lens[SETS_LENS];
+};
+
+/* The hashes of one name (sets.bpf.h sname_of). */
+struct sname {
+    __u64 exact;
+    __u64 prefix[SETS_LENS];
+    __u64 suffix[SETS_LENS];
+    __u32 ok;
+    __u32 pad;
+};
 
 #endif /* __PRXSD_SELFPROT_H */

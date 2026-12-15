@@ -180,6 +180,23 @@ fn helper_ops() {
                     last_errno(i64::from(rc))
                 }
             }
+            "ioctl" => {
+                // A snapshot destruction command on an ordinary file: ENOTTY
+                // if the refusal fails (no snapshot is named).
+                let f = fs::File::open(p[1]);
+                match f {
+                    Ok(f) => {
+                        let cmd: u64 = u64::from_str_radix(p[2], 16).unwrap();
+                        let mut arg = vec![0u8; 4096];
+                        // SAFETY: ioctl(2) on an open descriptor with a zeroed buffer of the
+                        // largest argument size these commands take.
+                        let rc =
+                            unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&f), cmd as _, arg.as_mut_ptr()) };
+                        last_errno(i64::from(rc))
+                    }
+                    Err(e) => e.raw_os_error().unwrap_or(-1),
+                }
+            }
             "rename" => errno_of(&fs::rename(p[1], p[2])),
             "link" => errno_of(&fs::hard_link(p[1], p[2])),
             "connect" => errno_of(&std::os::unix::net::UnixStream::connect(p[1])),
@@ -1716,4 +1733,180 @@ fn tainted_root_journal_and_resolve_still_allowed() {
         }
         assert_eq!(ops.run(&[op, sock]), 0, "{sock}");
     }
+}
+
+// ── Object sets in the kernel (B0-L3, design 3.2 to 3.5) ────────────────────
+
+fn load_sets(h: &H, plan: &sp::SetPlan) -> sp::SetLoadReport {
+    let r = h.rt.selfprot().unwrap().maps().load_sets(&h.maps, plan).unwrap();
+    assert!(r.unresolved.is_empty(), "every test path is named: {:?}", r.unresolved);
+    r
+}
+
+fn set_refusals(h: &H) -> i64 {
+    h.rt.selfprot().unwrap().maps().counter(sp::SPC_SET_REFUSALS).unwrap()
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn credential_store_read_refused_and_own_files_allowed_t1() {
+    // A1: a governed process reads no credential store it did not create.
+    let Some(h) = t1() else { return };
+    let cred = h.path("id_test");
+    fs::write(&cred, b"secret").unwrap();
+    let plain = h.path("notes");
+    fs::write(&plain, b"x").unwrap();
+    load_sets(
+        &h,
+        &sp::SetPlan {
+            members: vec![(cred.clone(), sp::set_bits::CRED)],
+            ..sp::SetPlan::default()
+        },
+    );
+    let before = set_refusals(&h);
+    let mut ops = h.ops();
+    assert_eq!(ops.run(&["open_r", cred.to_str().unwrap()]), EPERM);
+    assert_eq!(ops.run(&["open_w", cred.to_str().unwrap()]), EPERM);
+    assert_eq!(ops.run(&["open_r", plain.to_str().unwrap()]), 0);
+    assert!(set_refusals(&h) >= before + 2);
+    // The ungoverned test process is not affected.
+    assert_eq!(fs::read(&cred).unwrap(), b"secret");
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn persistence_names_refuse_create_before_they_exist_t1() {
+    // A3: names not created yet (`*.desktop`, `autostart/**`) are refused at
+    // create, long names included; an exclusion is honoured.
+    use prx_sd_trust::setmap::{NM_NOT, NM_SUBTREE, NameKey};
+    let Some(h) = t1() else { return };
+    let anchor = h.dir.path().to_path_buf();
+    let desktop = NameKey::of("*.desktop");
+    let name = |key: NameKey, value: u32| sp::SetName {
+        anchor: anchor.clone(),
+        depth: 0,
+        chain: 0,
+        name: key.hash(),
+        value,
+    };
+    let auto = h.path("autostart");
+    fs::create_dir(&auto).unwrap();
+    load_sets(
+        &h,
+        &sp::SetPlan {
+            names: vec![
+                name(desktop, sp::set_bits::PERSIST),
+                name(NameKey::of("keep.desktop"), sp::set_bits::PERSIST | NM_NOT),
+                name(NameKey::of("autostart"), sp::set_bits::PERSIST | NM_SUBTREE),
+            ],
+            suffix_lens: vec![8],
+            ..sp::SetPlan::default()
+        },
+    );
+    let mut ops = h.ops();
+    let p = |n: &str| h.path(n).to_str().unwrap().to_owned();
+    assert_eq!(ops.run(&["create", &p("evil.desktop")]), EPERM);
+    let long = format!("{}.desktop", "a".repeat(90));
+    assert_eq!(
+        ops.run(&["create", &p(&long)]),
+        EPERM,
+        "a long name matches by its tail"
+    );
+    assert_eq!(ops.run(&["create", &p("keep.desktop")]), 0, "exclusion");
+    assert_eq!(ops.run(&["create", &p("plain.txt")]), 0);
+    assert_eq!(ops.run(&["create", &p("autostart/job")]), EPERM, "below a subtree name");
+    assert_eq!(ops.run(&["mkdir", &p("autostart/sub")]), EPERM);
+    // A rename into a persistence name is refused too.
+    assert_eq!(ops.run(&["rename", &p("plain.txt"), &p("moved.desktop")]), EPERM);
+    assert!(!h.path("evil.desktop").exists());
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn backups_unlink_refused_read_allowed_t1() {
+    // A2: backups are read, never removed, renamed or written.
+    let Some(h) = t1() else { return };
+    let repo = h.path("backup");
+    fs::create_dir(&repo).unwrap();
+    let snap = repo.join("snap.tar");
+    fs::write(&snap, b"data").unwrap();
+    load_sets(
+        &h,
+        &sp::SetPlan {
+            dirs: vec![(repo, sp::set_bits::BACKUPS, 0)],
+            ..sp::SetPlan::default()
+        },
+    );
+    let mut ops = h.ops();
+    let s = snap.to_str().unwrap();
+    assert_eq!(ops.run(&["open_r", s]), 0);
+    assert_eq!(ops.run(&["unlink", s]), EPERM);
+    assert_eq!(ops.run(&["open_w", s]), EPERM);
+    assert_eq!(ops.run(&["rename", s, h.path("out.tar").to_str().unwrap()]), EPERM);
+    assert_eq!(ops.run(&["link", s, h.path("hard").to_str().unwrap()]), EPERM);
+    assert_eq!(fs::read(&snap).unwrap(), b"data");
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn trust_anchor_and_its_ancestor_refused_t1() {
+    // A6: a trust anchor is not modified, and a directory above one is not
+    // renamed away (the anchor would leave its path).
+    let Some(h) = t1() else { return };
+    let up = h.path("etc-like");
+    fs::create_dir(&up).unwrap();
+    let anchor = up.join("trusted.gpg");
+    fs::write(&anchor, b"key").unwrap();
+    load_sets(
+        &h,
+        &sp::SetPlan {
+            members: vec![(anchor.clone(), sp::set_bits::ANCHORS)],
+            dirs: vec![(up.clone(), 0, prx_sd_trust::setmap::PD_ANCHOR_ANCESTOR)],
+            ..sp::SetPlan::default()
+        },
+    );
+    let mut ops = h.ops();
+    assert_eq!(ops.run(&["open_r", anchor.to_str().unwrap()]), 0);
+    assert_eq!(ops.run(&["open_w", anchor.to_str().unwrap()]), EPERM);
+    assert_eq!(ops.run(&["unlink", anchor.to_str().unwrap()]), EPERM);
+    assert_eq!(
+        ops.run(&["rename", up.to_str().unwrap(), h.path("moved").to_str().unwrap()]),
+        EPERM
+    );
+    assert!(anchor.exists());
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn snapshot_destroy_ioctl_refused_t1() {
+    // A2 (M13): snapshot and device-mapper destruction commands.
+    let Some(h) = t1() else { return };
+    let f = h.path("plain");
+    fs::write(&f, b"x").unwrap();
+    let mut ops = h.ops();
+    // BTRFS_IOC_SNAP_DESTROY: _IOW(0x94, 15, struct btrfs_ioctl_vol_args).
+    assert_eq!(ops.run(&["ioctl", f.to_str().unwrap(), "5000940f"]), EPERM);
+    // DM_DEV_REMOVE: _IOWR(0xfd, 4, struct dm_ioctl).
+    assert_eq!(ops.run(&["ioctl", f.to_str().unwrap(), "c138fd04"]), EPERM);
+    // An unrelated command reaches the filesystem (FIONREAD on a file: 0).
+    assert_eq!(ops.run(&["ioctl", f.to_str().unwrap(), "541b"]), 0);
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn block_device_write_open_refused_t1() {
+    // A2: a governed process opens no block device for writing.
+    let Some(h) = t1() else { return };
+    let dev = h.path("blk");
+    let c = cstr(dev.to_str().unwrap());
+    // SAFETY: mknod(2) with a valid path; loop device 7:0 (opening it changes nothing).
+    let rc = unsafe { libc::mknod(c.as_ptr(), libc::S_IFBLK | 0o600, libc::makedev(7, 0)) };
+    assert_eq!(rc, 0, "mknod");
+    let own = fs::OpenOptions::new().write(true).open(&dev);
+    if skip_unless(errno_of(&own) != libc::EACCES, "the test directory is on a nodev mount") {
+        return;
+    }
+    drop(own);
+    let mut ops = h.ops();
+    assert_eq!(ops.run(&["open_w", dev.to_str().unwrap()]), EPERM);
 }

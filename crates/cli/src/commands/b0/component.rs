@@ -449,6 +449,6 @@ mod tests {
         late.register(Box::new(Fake::new("late")));
         let mut ctx = Ctx::default();
         late.stop_all(&mut ctx, StopKind::Deliberate);
-        assert!(ctx.log.is_empty());
+        assert!(ctx.log.is_empty(), "{:?}", ctx.log);
     }
 }

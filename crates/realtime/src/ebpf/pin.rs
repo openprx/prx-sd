@@ -178,7 +178,7 @@ const SHARED_MAPS: [&str; 7] = [
 /// This object's own maps, by pin name (`protected_inode` and `doc_inode`
 /// are filled by the object-set and network batches, which declare them
 /// identically).
-pub const OWN_MAPS: [&str; 13] = [
+pub const OWN_MAPS: [&str; 17] = [
     "sd_state",
     "sp_cfg",
     "sp_counters",
@@ -192,6 +192,10 @@ pub const OWN_MAPS: [&str; 13] = [
     "listen_tree",
     "recon_plan",
     "absent_parked",
+    "protected_dir",
+    "set_names",
+    "set_anchors",
+    "sets_cfg",
 ];
 
 /// One program of the object: its link name, the program for each refusal
@@ -242,7 +246,7 @@ const fn optional(p: Prog) -> Prog {
 }
 
 /// Every program that is attached (the two task iterators are run, not attached).
-const PROGS: [Prog; 40] = [
+const PROGS: [Prog; 41] = [
     tracing("sp_exit", None),
     tracing("sp_file_open", Some("security_file_open")),
     tracing("sp_file_permission", Some("security_file_permission")),
@@ -382,6 +386,12 @@ const PROGS: [Prog; 40] = [
         "sp_t1_file_truncate_lsm",
         "sp_t1_file_truncate_fmod",
         "file_truncate",
+    )),
+    optional(tier1(
+        "sp_t1_file_ioctl",
+        "sp_t1_file_ioctl_lsm",
+        "sp_t1_file_ioctl_fmod",
+        "file_ioctl",
     )),
 ];
 
@@ -564,6 +574,11 @@ struct SpInner {
     recon_plan: MapHandle,
     tree_state: MapHandle,
     trusted_inode: MapHandle,
+    protected_inode: MapHandle,
+    protected_dir: MapHandle,
+    set_names: MapHandle,
+    set_anchors: MapHandle,
+    sets_cfg: MapHandle,
     dump_prog: OwnedFd,
     apply_prog: OwnedFd,
 }
@@ -599,6 +614,11 @@ impl SelfProtMaps {
                 recon_plan: pinned(maps_dir, "recon_plan")?,
                 tree_state: pinned(maps_dir, "tree_state")?,
                 trusted_inode: pinned(maps_dir, "trusted_inode")?,
+                protected_inode: pinned(maps_dir, "protected_inode")?,
+                protected_dir: pinned(maps_dir, "protected_dir")?,
+                set_names: pinned(maps_dir, "set_names")?,
+                set_anchors: pinned(maps_dir, "set_anchors")?,
+                sets_cfg: pinned(maps_dir, "sets_cfg")?,
                 dump_prog: prog_fd(skel, "sp_recon_dump")?,
                 apply_prog: prog_fd(skel, "sp_recon_apply")?,
             }),
@@ -630,7 +650,7 @@ impl SelfProtMaps {
             .context("sp_cfg update")
     }
 
-    /// Every counter, by `SPC_*` index (gaps 8 and 9).
+    /// Every counter, by `SPC_*` index.
     pub fn counters(&self) -> Vec<i64> {
         (0..sp::SPC_MAX).map(|i| self.counter(i).unwrap_or(0)).collect()
     }
@@ -720,16 +740,98 @@ impl SelfProtMaps {
     }
 
     fn replace<K: AsRef<[u8]>>(map: &MapHandle, what: &str, entries: &[(K, u32)]) -> Result<()> {
+        let e: Vec<(&[u8], [u8; 4])> = entries.iter().map(|(k, v)| (k.as_ref(), v.to_ne_bytes())).collect();
+        Self::replace_bytes(map, what, &e)
+    }
+
+    /// Makes `map` hold exactly `entries`: every entry written, then every
+    /// other key removed (no window in which a kept entry is missing).
+    fn replace_bytes<K: AsRef<[u8]>, V: AsRef<[u8]>>(map: &MapHandle, what: &str, entries: &[(K, V)]) -> Result<()> {
         let want: HashSet<Vec<u8>> = entries.iter().map(|(k, _)| k.as_ref().to_vec()).collect();
         let stale: Vec<Vec<u8>> = map.keys().filter(|k| !want.contains(k)).collect();
         for (k, v) in entries {
-            map.update(k.as_ref(), &v.to_ne_bytes(), MapFlags::ANY)
+            map.update(k.as_ref(), v.as_ref(), MapFlags::ANY)
                 .with_context(|| format!("{what} update"))?;
         }
         for k in stale {
             let _ = map.delete(&k);
         }
         Ok(())
+    }
+
+    /// Loads the object sets (B0-L3): members, subtree and flagged
+    /// directories, and names, with paths turned into object keys. Replaces
+    /// what an earlier load wrote; paths whose object cannot be named are
+    /// reported (`partial_coverage`).
+    pub fn load_sets(&self, taint: &TaintMaps, plan: &sp::SetPlan) -> Result<sp::SetLoadReport> {
+        let mut report = sp::SetLoadReport::default();
+        let mut key_of = |p: &Path| {
+            let k = open_for_key(p).ok().and_then(|f| taint.object_key(&f).ok().flatten());
+            if k.is_none() {
+                report.unresolved.push(p.to_owned());
+            }
+            k
+        };
+        let mut members: HashMap<[u8; ObjKey::KERNEL_SIZE], u32> = HashMap::new();
+        for (path, bits) in &plan.members {
+            if let Some(k) = key_of(path) {
+                *members.entry(k.to_kernel_bytes()).or_default() |= *bits;
+            }
+        }
+        let mut dirs: HashMap<[u8; ObjKey::KERNEL_SIZE], sp::SetDirVal> = HashMap::new();
+        for (path, subtree, flags) in &plan.dirs {
+            if let Some(k) = key_of(path) {
+                let v = dirs.entry(k.to_kernel_bytes()).or_default();
+                v.subtree |= *subtree;
+                v.flags |= *flags;
+            }
+        }
+        let mut names: HashMap<[u8; sp::SetNameKey::KERNEL_SIZE], u32> = HashMap::new();
+        let mut anchors: HashMap<[u8; ObjKey::KERNEL_SIZE], u32> = HashMap::new();
+        let mut anchor_cache: HashMap<PathBuf, Option<ObjKey>> = HashMap::new();
+        for n in &plan.names {
+            let k = *anchor_cache
+                .entry(n.anchor.clone())
+                .or_insert_with(|| key_of(&n.anchor));
+            let Some(anchor) = k else { continue };
+            let nk = sp::SetNameKey {
+                anchor,
+                depth: u32::from(n.depth),
+                chain: n.chain,
+                name: n.name,
+            };
+            *names.entry(nk.to_kernel_bytes()).or_default() |= n.value;
+            *anchors.entry(anchor.to_kernel_bytes()).or_default() |= 1u32.checked_shl(u32::from(n.depth)).unwrap_or(0);
+        }
+        let cfg = sp::SetsCfg::new(!names.is_empty(), &plan.prefix_lens, &plan.suffix_lens);
+        let members: Vec<_> = members.into_iter().collect();
+        let dirs: Vec<_> = dirs.into_iter().map(|(k, v)| (k, v.to_kernel_bytes())).collect();
+        let names: Vec<_> = names.into_iter().collect();
+        let anchors: Vec<_> = anchors.into_iter().collect();
+        Self::replace(&self.inner.protected_inode, "protected_inode", &members)?;
+        Self::replace_bytes(&self.inner.protected_dir, "protected_dir", &dirs)?;
+        Self::replace(&self.inner.set_names, "set_names", &names)?;
+        Self::replace(&self.inner.set_anchors, "set_anchors", &anchors)?;
+        self.inner
+            .sets_cfg
+            .update(&KEY0, &cfg.to_kernel_bytes(), MapFlags::ANY)
+            .context("sets_cfg update")?;
+        report.members = members.len();
+        report.dirs = dirs.len();
+        report.names = names.len();
+        report.anchors = anchors.len();
+        report.truncated = plan.truncated;
+        Ok(report)
+    }
+
+    /// The set bits recorded for an object (`protected_inode`).
+    pub fn set_member(&self, key: &ObjKey) -> Result<Option<u32>> {
+        let v = self
+            .inner
+            .protected_inode
+            .lookup(&key.to_kernel_bytes(), MapFlags::ANY)
+            .context("protected_inode lookup")?;
+        Ok(v.and_then(|b| Some(u32::from_ne_bytes(b.get(..4)?.try_into().ok()?))))
     }
 
     /// Replaces the `kernel-control` names.

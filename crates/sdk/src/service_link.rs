@@ -344,7 +344,7 @@ impl EnforcementCell {
 
     /// The current state: never [`Enforcement::Unknown`], and a reason only
     /// with [`Enforcement::DetectOnly`].
-    pub(crate) fn load(&self) -> (Enforcement, Option<DetectOnlyReason>) {
+    pub fn load(&self) -> (Enforcement, Option<DetectOnlyReason>) {
         decode_enforcement(self.0.load(Ordering::Acquire))
     }
 }

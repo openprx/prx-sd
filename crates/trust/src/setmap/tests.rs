@@ -113,3 +113,71 @@ fn browser_and_editor_extensions_are_persistence() {
         assert!(sets.sets_of(Path::new(p)).has(SetMask::PERSISTENCE), "{p}");
     }
 }
+
+#[test]
+fn package_databases_carry_pkgdb_and_long_names_still_match() {
+    let (t, plan) = host();
+    let r = t.path();
+    let dpkg = plan
+        .dirs
+        .get(&r.join("var/lib/dpkg"))
+        .copied()
+        .unwrap_or_default()
+        .subtree
+        | plan.members.get(&r.join("var/lib/dpkg/status")).copied().unwrap_or(0);
+    assert_ne!(dpkg & SetMask::TRUST_ANCHORS, 0, "{dpkg:#x}");
+    assert_ne!(dpkg & SetMask::PKGDB, 0, "X-12: the manager's own database");
+    // A name longer than the hashed length matches by its first and last bytes.
+    let long = format!("{}.desktop", "a".repeat(80));
+    assert!(NameKey::of("*.desktop").matches(&long));
+    assert!(NameKey::of("aaa*").matches(&long));
+    assert!(NameKey::Wild.matches(&long));
+    assert!(!NameKey::of(long.as_str()).matches(&long), "no exact key that long");
+}
+
+/// More prefix or suffix lengths than the kernel hashes: the longer ones are
+/// shortened to a kept length from their own text, never to `*`, and an
+/// exclusion is never widened.
+#[test]
+fn compiled_sets_shorten_long_prefixes_without_wildcards() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mkdir(r, "tmp");
+    mkdir(r, "home/alice/.ssh");
+    let sets = ObjectSets::compiled(&Homes {
+        homes: vec!["/root".to_owned(), "/home/alice".to_owned()],
+    });
+    let plan = resolve(&sets, r, Limits::default(), &[]);
+    assert!(plan.prefix_lens.len() <= MAX_LENS && plan.suffix_lens.len() <= MAX_LENS);
+    assert!(!plan.truncated, "shortening keeps full coverage");
+    let tmp = r.join("tmp");
+    let bits = |name: &str| -> u32 {
+        plan.names
+            .iter()
+            .filter(|(k, v)| k.anchor == tmp && k.depth == 0 && **v & NM_NOT == 0 && k.name.matches(name))
+            .fold(0, |acc, (_, v)| acc | v)
+    };
+    assert_ne!(bits("krb5cc_1000") & SetMask::CREDENTIAL_STORES, 0);
+    assert_eq!(
+        bits("build.log") & SetMask::CREDENTIAL_STORES,
+        0,
+        "not every file in /tmp"
+    );
+    assert!(
+        !plan.names.iter().any(|(k, v)| k.anchor == tmp
+            && k.name == NameKey::Wild
+            && *v & NM_NOT == 0
+            && *v & SetMask::CREDENTIAL_STORES != 0),
+        "no wildcard credential entry in /tmp"
+    );
+    for (k, v) in &plan.names {
+        if *v & NM_NOT != 0 {
+            assert_ne!(
+                k.name,
+                NameKey::Wild,
+                "an exclusion was widened to `*` under {}",
+                k.anchor.display()
+            );
+        }
+    }
+}

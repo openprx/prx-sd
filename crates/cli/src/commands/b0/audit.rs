@@ -110,6 +110,9 @@ pub fn event_line(ev: &TaintEvent, now_ms: i64, gov: Option<GovRecord>) -> Optio
         EventKind::PlaceNow => "place_now",
         EventKind::FailClosed => "fail_closed",
         EventKind::TreeReleased => "tree_released",
+        EventKind::PendingHash => "pending_hash",
+        EventKind::Hijack => "hijack",
+        EventKind::MapSweep => "map_sweep",
         EventKind::BprmLevel | EventKind::Unknown(_) => return None,
     };
     let mut line = json!({
@@ -132,10 +135,7 @@ pub fn event_line(ev: &TaintEvent, now_ms: i64, gov: Option<GovRecord>) -> Optio
                 "generation": ev.obj.generation,
             }),
         );
-        map.insert(
-            "recovered".into(),
-            json!(ev.aux == GOV_RECOVERED_AUX),
-        );
+        map.insert("recovered".into(), json!(ev.aux == GOV_RECOVERED_AUX));
         if let Some(gov) = gov {
             map.insert("record".into(), json!(gov.as_str()));
         }
@@ -231,6 +231,8 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)]
+
     use prx_sd_realtime::taint::ObjKey;
 
     use super::*;

@@ -302,6 +302,13 @@ max_entries = "1"
 type = "BPF_MAP_TYPE_HASH"
 value = "struct proc_trust_fb"
 
+[maps.protected_dir]
+key = "struct obj_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct set_dir_val"
+
 [maps.protected_inode]
 key = "struct obj_key"
 map_flags = "BPF_F_NO_PREALLOC"
@@ -346,6 +353,32 @@ key = "__u32"
 max_entries = "1"
 type = "BPF_MAP_TYPE_ARRAY"
 value = "struct sd_state"
+
+[maps.set_anchors]
+key = "struct obj_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.set_names]
+key = "struct set_name_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "131072"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.sets_cfg]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct sets_cfg"
+
+[maps.sets_scratch]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_PERCPU_ARRAY"
+value = "struct sets_scratch"
 
 [maps.sk_dns]
 key = "int"
@@ -525,7 +558,12 @@ proc_trust_fb = ["struct proc_trust t", "__u64 start_boottime"]
 prot_proc = ["__u64 start_boottime", "__u32 bits", "__u32 pad"]
 recon_ent = ["__u64 start_boottime", "__u64 tree_id", "__u32 bits", "__u32 root", "__s32 result", "__u32 done"]
 sd_state = ["__u64 heartbeat_ns", "__u64 absent_since_ns", "__u64 start_boottime", "__u32 tgid", "__u32 absent", "__u64 absences"]
+set_dir_val = ["__u32 subtree", "__u32 flags"]
+set_name_key = ["struct obj_key anchor", "__u32 depth", "__u32 pad", "__u64 chain", "__u64 name"]
+sets_cfg = ["__u32 loaded", "__u32 names", "__u32 n_prefix", "__u32 n_suffix", "__u32 prefix_lens[SETS_LENS]", "__u32 suffix_lens[SETS_LENS]"]
+sets_scratch = ["char head[SNAME_MAX]", "char tail[SNAME_MAX]", "struct sname h[3]"]
 sk_tag = ["__u64 user_tree", "__u64 owner_tree", "__u64 peer_tree", "__u32 user_tgid", "__u32 flags", "__u32 id_bits", "__u32 kind"]
+sname = ["__u64 exact", "__u64 prefix[SETS_LENS]", "__u64 suffix[SETS_LENS]", "__u32 ok", "__u32 pad"]
 sock_ino_key = ["__u32 dev", "__u32 pad", "__u64 ino"]
 sock_key = ["struct obj_key dir", "__u64 name_hash"]
 sock_tag = ["__u64 tree_id", "__u32 class", "__u32 id_bits", "__u32 uid", "__u32 flags"]

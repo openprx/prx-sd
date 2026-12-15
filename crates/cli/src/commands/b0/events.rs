@@ -22,6 +22,7 @@ pub const fn kernel_form(k: KernelKey) -> StoredKey {
 }
 
 /// The kernel key of a trust-crate key in kernel form.
+#[cfg(test)]
 pub const fn kernel_key(k: StoredKey) -> KernelKey {
     KernelKey {
         fs: k.fs,
@@ -46,14 +47,16 @@ pub fn record_gov_written(store: &TrustStore, table: &FsTable, ev: &TaintEvent, 
     } else {
         ev.tree_id
     };
-    Some(match store.record_gov_written(obj, GovWritten { tree_id, at_ms: now_ms }) {
-        Ok(GovWrittenInsert::Recorded) => GovRecord::Recorded,
-        Ok(GovWrittenInsert::Full) => GovRecord::Full,
-        Err(e) => {
-            tracing::error!("gov_written not recorded: {e}");
-            GovRecord::Failed
-        }
-    })
+    Some(
+        match store.record_gov_written(obj, GovWritten { tree_id, at_ms: now_ms }) {
+            Ok(GovWrittenInsert::Recorded) => GovRecord::Recorded,
+            Ok(GovWrittenInsert::Full) => GovRecord::Full,
+            Err(e) => {
+                tracing::error!("gov_written not recorded: {e}");
+                GovRecord::Failed
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -94,7 +97,10 @@ mod tests {
     #[test]
     fn gov_written_is_recorded_under_the_stored_key() {
         let (_dir, store, table) = store_with_table();
-        assert_eq!(record_gov_written(&store, &table, &gov(3, 17), 500), Some(GovRecord::Recorded));
+        assert_eq!(
+            record_gov_written(&store, &table, &gov(3, 17), 500),
+            Some(GovRecord::Recorded)
+        );
         let stored = table.stored_key(kernel_form(gov(3, 17).obj)).unwrap();
         assert_ne!(stored.fs, 3, "the persistent number, not the runtime one");
         assert_eq!(
@@ -118,7 +124,10 @@ mod tests {
     #[test]
     fn gov_written_on_an_unmapped_filesystem_and_other_events() {
         let (_dir, store, table) = store_with_table();
-        assert_eq!(record_gov_written(&store, &table, &gov(8, 1), 1), Some(GovRecord::Unmapped));
+        assert_eq!(
+            record_gov_written(&store, &table, &gov(8, 1), 1),
+            Some(GovRecord::Unmapped)
+        );
         let mut other = gov(3, 1);
         other.kind = EventKind::TreeNew;
         assert_eq!(record_gov_written(&store, &table, &other, 1), None);

@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::objsets::{ObjectSets, SetId, SetMask};
+use crate::objsets::{ObjectSets, PACKAGE_DATABASES, SetId, SetMask};
 use crate::pattern::{Pattern, PatternComp};
 
 /// Name entry bit: an intermediate component of a set pattern (no
@@ -139,6 +139,20 @@ impl NameKey {
         Self::Wild
     }
 
+    /// The literal text a prefix or suffix key hashes (`None` for an exact
+    /// or wildcard key).
+    pub fn literal(glob: &str) -> Option<&str> {
+        let first = glob.find('*')?;
+        let last = glob.rfind('*').unwrap_or(first);
+        if first > 0 {
+            return glob.get(..first);
+        }
+        if first == last && last + 1 < glob.len() {
+            return glob.get(last + 1..);
+        }
+        None
+    }
+
     /// The key of an intermediate component: exact, or any name.
     pub fn intermediate(glob: &str) -> u64 {
         if glob.contains('*') {
@@ -149,15 +163,15 @@ impl NameKey {
     }
 
     /// Whether the kernel's hashing of `name` produces this key (the
-    /// userspace mirror of the kernel lookup, for tests and `explain`).
+    /// userspace mirror of the kernel lookup, for tests and `explain`). A
+    /// name longer than [`NAME_MAX_HASHED`] matches no exact key; its prefix
+    /// and suffix keys use its first and last bytes, and `*` matches it, so
+    /// a long name cannot slip past a `*.desktop` entry.
     pub fn matches(self, name: &str) -> bool {
         let b = name.as_bytes();
-        if b.len() > NAME_MAX_HASHED {
-            return false;
-        }
         match self {
-            Self::Exact(h) => fnv(SEED_EXACT, b) == h,
-            Self::Wild => true,
+            Self::Exact(h) => b.len() <= NAME_MAX_HASHED && fnv(SEED_EXACT, b) == h,
+            Self::Wild => !b.is_empty(),
             Self::Prefix { len, hash } => b.get(..usize::from(len)).is_some_and(|p| fnv(SEED_PREFIX, p) == hash),
             Self::Suffix { len, hash } => b
                 .len()
@@ -253,6 +267,7 @@ pub fn resolve(sets: &ObjectSets, root: &Path, limits: Limits, extra_backups: &[
         limits,
         plan: KernelPlan::default(),
         budget: 0,
+        literals: BTreeMap::new(),
     };
     for id in KERNEL_SETS {
         let Some(mask) = id.mask() else { continue };
@@ -263,7 +278,11 @@ pub fn resolve(sets: &ObjectSets, root: &Path, limits: Limits, extra_backups: &[
                 {
                     r.plan.runtime_persistence.push(format!("$XDG_RUNTIME_DIR/{rt}"));
                 }
-                r.pattern(p, mask.0, excludes);
+                // X-12: a package manager's own database keeps PKGDB in the
+                // kernel, the one anchor a `PT_PKGFILE` manager may write.
+                let pkgdb = id == SetId::TrustAnchors && PACKAGE_DATABASES.contains(&p.to_source().as_str());
+                let bits = if pkgdb { mask.0 | SetMask::PKGDB } else { mask.0 };
+                r.pattern(p, bits, excludes);
             }
             for x in excludes {
                 r.exclusion(x, mask.0);
@@ -303,6 +322,8 @@ struct Resolver<'a> {
     plan: KernelPlan,
     /// Entries read for the current pattern.
     budget: usize,
+    /// The literal text of every prefix and suffix name key, for shortening.
+    literals: BTreeMap<NameEntryKey, String>,
 }
 
 impl Resolver<'_> {
@@ -529,6 +550,9 @@ impl Resolver<'_> {
                 self.plan.truncated = true;
                 return;
             }
+            if let Some(text) = NameKey::literal(g) {
+                self.literals.entry(key.clone()).or_insert_with(|| text.to_owned());
+            }
             *self.plan.names.entry(key).or_default() |= value;
             chain = chain_next(chain, NameKey::intermediate(g));
         }
@@ -599,23 +623,57 @@ impl Resolver<'_> {
         self.plan.suffix_lens = suf;
     }
 
-    /// Re-keys names whose length is not among the first `MAX_LENS - 1`
-    /// lengths plus the shortest, to the nearest shorter kept length.
+    /// Keeps the [`MAX_LENS`] shortest prefix and suffix lengths and
+    /// re-keys every other prefix or suffix entry to the longest kept length
+    /// below it, hashing the first (prefix) or last (suffix) bytes of its
+    /// text: `krb5cc_*` becomes `krb5c*`, which matches more names (tighter)
+    /// and never every name. An exclusion is not widened: one whose length
+    /// is not kept is dropped (the objects stay in the set). Only an entry
+    /// whose text is unknown falls back to `*`, reported as truncation.
     fn shorten(&mut self, pre: &[u8], suf: &[u8]) {
         let keep = |all: &[u8]| -> Vec<u8> { all.iter().copied().take(MAX_LENS).collect() };
         let (kp, ks) = (keep(pre), keep(suf));
-        // The text of a shortened key is not known from its hash, so the
-        // entry becomes a wildcard: tighter, and reported as truncation.
+        let below = |kept: &[u8], len: u8| kept.iter().copied().filter(|l| *l <= len).max();
         let names = std::mem::take(&mut self.plan.names);
         for (mut k, v) in names {
-            match k.name {
-                NameKey::Prefix { len, .. } if !kp.contains(&len) => k.name = NameKey::Wild,
-                NameKey::Suffix { len, .. } if !ks.contains(&len) => k.name = NameKey::Wild,
-                _ => {}
+            let text = self.literals.get(&k).map(String::as_bytes);
+            let (prefix, len) = match k.name {
+                NameKey::Prefix { len, .. } if !kp.contains(&len) => (true, len),
+                NameKey::Suffix { len, .. } if !ks.contains(&len) => (false, len),
+                _ => {
+                    *self.plan.names.entry(k).or_default() |= v;
+                    continue;
+                }
+            };
+            if v & NM_NOT != 0 {
+                continue;
             }
+            let kept = below(if prefix { &kp } else { &ks }, len);
+            let short = kept.zip(text).and_then(|(kl, t)| {
+                let n = usize::from(kl);
+                let part = if prefix {
+                    t.get(..n)
+                } else {
+                    t.len().checked_sub(n).and_then(|i| t.get(i..))
+                }?;
+                Some(if prefix {
+                    NameKey::Prefix {
+                        len: kl,
+                        hash: fnv(SEED_PREFIX, part),
+                    }
+                } else {
+                    NameKey::Suffix {
+                        len: kl,
+                        hash: fnv(SEED_SUFFIX, part),
+                    }
+                })
+            });
+            k.name = short.unwrap_or_else(|| {
+                self.plan.truncated = true;
+                NameKey::Wild
+            });
             *self.plan.names.entry(k).or_default() |= v;
         }
-        self.plan.truncated = true;
         self.plan.prefix_lens = kp;
         self.plan.suffix_lens = ks;
     }

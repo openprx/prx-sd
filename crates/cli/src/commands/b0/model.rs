@@ -84,7 +84,7 @@ impl B0Status {
 }
 
 /// The wire tier of a probe decision.
-pub const fn wire_tier(decision: &TierDecision) -> B0Tier {
+pub const fn wire_tier(decision: TierDecision) -> B0Tier {
     match (decision.tier, decision.refusal) {
         (Tier::Tier1, Some(Refusal::Lsm)) => B0Tier::T1Lsm,
         (Tier::Tier1, Some(Refusal::FmodRet)) => B0Tier::T1FmodRet,
@@ -101,7 +101,7 @@ pub const fn wire_tier(decision: &TierDecision) -> B0Tier {
 /// governed process has root credentials. The rows of a layer that is not
 /// running are not stated: its core rule is then not enforcing, which
 /// already keeps the service from PROTECTED.
-pub const fn core_rows(decision: &TierDecision, governed_root: bool) -> u32 {
+pub const fn core_rows(decision: TierDecision, governed_root: bool) -> u32 {
     let mut rows = DegradedRow::OtherNamespaces.mask();
     let tier2 = matches!(wire_tier(decision), B0Tier::T2);
     if tier2 || !decision.path_rows {
@@ -120,7 +120,7 @@ pub const fn core_rows(decision: &TierDecision, governed_root: bool) -> u32 {
 /// reports. The tier is reported once the programs are attached; PROTECTED
 /// (no reason) only when the programs act and every core rule is enforced
 /// by a component that has not failed.
-pub fn status(phase: Phase, decision: &TierDecision, core_degraded: u32, reports: &[ComponentReport]) -> B0Status {
+pub fn status(phase: Phase, decision: TierDecision, core_degraded: u32, reports: &[ComponentReport]) -> B0Status {
     let tier = wire_tier(decision);
     if phase == Phase::Off || tier == B0Tier::Off {
         return B0Status::OFF;
@@ -173,7 +173,7 @@ mod tests {
             (Tier::Off, None, B0Tier::Off),
         ];
         for (tier, refusal, wire) in cases {
-            assert_eq!(wire_tier(&decision(tier, refusal, true)), wire, "{tier:?} {refusal:?}");
+            assert_eq!(wire_tier(decision(tier, refusal, true)), wire, "{tier:?} {refusal:?}");
         }
     }
 
@@ -181,10 +181,10 @@ mod tests {
     fn core_rows_follow_tier_and_tainted_root() {
         use DegradedRow as R;
         let t1 = decision(Tier::Tier1, Some(Refusal::Lsm), true);
-        assert_eq!(core_rows(&t1, true), R::OtherNamespaces.mask());
+        assert_eq!(core_rows(t1, true), R::OtherNamespaces.mask());
         let t1_no_path = decision(Tier::Tier1, Some(Refusal::Lsm), false);
         assert_eq!(
-            core_rows(&t1_no_path, false),
+            core_rows(t1_no_path, false),
             R::OtherNamespaces.mask() | R::A2RootUnlink.mask() | R::V1PathTruncate.mask()
         );
         let t2 = decision(Tier::Tier2, None, false);
@@ -192,8 +192,8 @@ mod tests {
             | R::A2RootUnlink.mask()
             | R::V1PathTruncate.mask()
             | R::MappedTrustedWrite.mask();
-        assert_eq!(core_rows(&t2, false), base);
-        assert_eq!(core_rows(&t2, true), base | R::TaintedRootT2.mask());
+        assert_eq!(core_rows(t2, false), base);
+        assert_eq!(core_rows(t2, true), base | R::TaintedRootT2.mask());
     }
 
     /// Off, or not started: tier off and `default_protection_off`, never a
@@ -201,10 +201,10 @@ mod tests {
     #[test]
     fn status_off_whatever_the_components_say() {
         let t1 = decision(Tier::Tier1, Some(Refusal::Lsm), true);
-        assert_eq!(status(Phase::Off, &t1, 0, &[all_core()]), B0Status::OFF);
+        assert_eq!(status(Phase::Off, t1, 0, &[all_core()]), B0Status::OFF);
         let off = decision(Tier::Off, None, false);
         for phase in [Phase::Starting, Phase::BaselinePending, Phase::Active] {
-            assert_eq!(status(phase, &off, 1, &[all_core()]), B0Status::OFF, "{phase:?}");
+            assert_eq!(status(phase, off, 1, &[all_core()]), B0Status::OFF, "{phase:?}");
         }
     }
 
@@ -213,7 +213,7 @@ mod tests {
         let t2 = decision(Tier::Tier2, None, true);
         let rows = DegradedRow::OtherNamespaces.mask();
         assert_eq!(
-            status(Phase::Starting, &t2, rows, &[all_core()]),
+            status(Phase::Starting, t2, rows, &[all_core()]),
             B0Status {
                 tier: B0Tier::T2,
                 degraded: rows,
@@ -221,10 +221,10 @@ mod tests {
             }
         );
         assert_eq!(
-            status(Phase::BaselinePending, &t2, rows, &[all_core()]).reason,
+            status(Phase::BaselinePending, t2, rows, &[all_core()]).reason,
             Some(DetectOnlyReason::BaselinePending)
         );
-        assert_eq!(status(Phase::Active, &t2, rows, &[all_core()]).reason, None);
+        assert_eq!(status(Phase::Active, t2, rows, &[all_core()]).reason, None);
     }
 
     /// PROTECTED needs every core rule from a live component; a failed
@@ -233,7 +233,7 @@ mod tests {
     fn status_protected_only_with_every_core_rule() {
         let t1 = decision(Tier::Tier1, Some(Refusal::FmodRet), true);
         assert_eq!(
-            status(Phase::Active, &t1, 0, &[]).reason,
+            status(Phase::Active, t1, 0, &[]).reason,
             Some(DetectOnlyReason::DefaultProtectionOff)
         );
         let partial = ComponentReport {
@@ -247,10 +247,10 @@ mod tests {
             failed: false,
         };
         assert_eq!(
-            status(Phase::Active, &t1, 0, std::slice::from_ref(&partial)).reason,
+            status(Phase::Active, t1, 0, std::slice::from_ref(&partial)).reason,
             Some(DetectOnlyReason::DefaultProtectionOff)
         );
-        let both = status(Phase::Active, &t1, 1, &[partial.clone(), m.clone()]);
+        let both = status(Phase::Active, t1, 1, &[partial.clone(), m.clone()]);
         assert_eq!(both.reason, None);
         assert_eq!(both.tier, B0Tier::T1FmodRet);
         assert_eq!(
@@ -258,7 +258,7 @@ mod tests {
             1 | DegradedRow::SessionBus.mask() | DegradedRow::X11Session.mask()
         );
         let failed_m = ComponentReport { failed: true, ..m };
-        let down = status(Phase::Active, &t1, 0, &[partial, failed_m]);
+        let down = status(Phase::Active, t1, 0, &[partial, failed_m]);
         assert_eq!(down.reason, Some(DetectOnlyReason::DefaultProtectionOff));
         assert_eq!(down.degraded, DegradedRow::SessionBus.mask());
     }

@@ -1225,6 +1225,8 @@ static __always_inline bool unmirrored(struct inode *inode)
     return v && *v == SCOPE_UNMIRRORED;
 }
 
+#include "sets.bpf.h"
+
 static __always_inline int t1_file_open(struct file *file)
 {
     struct task_struct *cur = bpf_get_current_task_btf();
@@ -1245,6 +1247,11 @@ static __always_inline int t1_file_open(struct file *file)
             refused(cur, p, why);
             return -EPERM;
         }
+    }
+    if (d) {
+        int r = set_check(cur, p, d, write ? SOP_WRITE : SOP_READ);
+        if (r)
+            return r;
     }
     if (!sd_absent())
         return 0;
@@ -1452,7 +1459,7 @@ int BPF_PROG(sp_t1_move_mount_fmod, const struct path *from_path, const struct p
 }
 
 /* A new name under a kernel-code subtree (create, mkdir, mknod, symlink, link target directory). */
-static __always_inline int t1_new_name(struct dentry *dentry)
+static __always_inline int t1_new_name(struct dentry *dentry, __u32 op)
 {
     struct task_struct *cur = bpf_get_current_task_btf();
     struct proc_trust *p = governed_current(cur);
@@ -1467,73 +1474,75 @@ static __always_inline int t1_new_name(struct dentry *dentry)
         refused(cur, p, SPR_KCODE);
         return -EPERM;
     }
-    return 0;
+    return set_check(cur, p, dentry, op);
 }
 
 SEC("lsm/inode_create")
 int BPF_PROG(sp_t1_inode_create_lsm, struct inode *dir, struct dentry *dentry)
 {
-    return t1_new_name(dentry);
+    return t1_new_name(dentry, SOP_CREATE);
 }
 
 SEC("fmod_ret/security_inode_create")
 int BPF_PROG(sp_t1_inode_create_fmod, struct inode *dir, struct dentry *dentry)
 {
-    return t1_new_name(dentry);
+    return t1_new_name(dentry, SOP_CREATE);
 }
 
 SEC("lsm/inode_mkdir")
 int BPF_PROG(sp_t1_inode_mkdir_lsm, struct inode *dir, struct dentry *dentry)
 {
-    return t1_new_name(dentry);
+    return t1_new_name(dentry, SOP_CREATE);
 }
 
 SEC("fmod_ret/security_inode_mkdir")
 int BPF_PROG(sp_t1_inode_mkdir_fmod, struct inode *dir, struct dentry *dentry)
 {
-    return t1_new_name(dentry);
+    return t1_new_name(dentry, SOP_CREATE);
 }
 
 SEC("lsm/inode_mknod")
 int BPF_PROG(sp_t1_inode_mknod_lsm, struct inode *dir, struct dentry *dentry)
 {
-    return t1_new_name(dentry);
+    return t1_new_name(dentry, SOP_CREATE);
 }
 
 SEC("fmod_ret/security_inode_mknod")
 int BPF_PROG(sp_t1_inode_mknod_fmod, struct inode *dir, struct dentry *dentry)
 {
-    return t1_new_name(dentry);
+    return t1_new_name(dentry, SOP_CREATE);
 }
 
 SEC("lsm/inode_symlink")
 int BPF_PROG(sp_t1_inode_symlink_lsm, struct inode *dir, struct dentry *dentry)
 {
-    return t1_new_name(dentry);
+    return t1_new_name(dentry, SOP_CREATE);
 }
 
 SEC("fmod_ret/security_inode_symlink")
 int BPF_PROG(sp_t1_inode_symlink_fmod, struct inode *dir, struct dentry *dentry)
 {
-    return t1_new_name(dentry);
+    return t1_new_name(dentry, SOP_CREATE);
 }
 
 static __always_inline int t1_link(struct dentry *old_dentry, struct dentry *new_dentry)
 {
-    int r = t1_new_name(new_dentry);
+    int r = t1_new_name(new_dentry, SOP_LINK_INTO);
     if (r)
         return r;
     struct task_struct *cur = bpf_get_current_task_btf();
     struct proc_trust *p = governed_current(cur);
-    if (p && on_bpffs_node(old_dentry)) {
+    if (!p)
+        return 0;
+    if (on_bpffs_node(old_dentry)) {
         refused(cur, p, SPR_BPFFS);
         return -EPERM;
     }
-    if (p && kcode_object(old_dentry)) {
+    if (kcode_object(old_dentry)) {
         refused(cur, p, SPR_KCODE);
         return -EPERM;
     }
-    return 0;
+    return set_check(cur, p, old_dentry, SOP_LINK);
 }
 
 /*
@@ -1589,7 +1598,7 @@ int BPF_PROG(sp_t1_inode_link_fmod, struct dentry *old_dentry, struct inode *dir
  * program), a kernel-code object, an object in the mirror lag, and while
  * absent a pre-existing object on a versioned filesystem.
  */
-static __always_inline int t1_remove(struct dentry *dentry)
+static __always_inline int t1_remove(struct dentry *dentry, __u32 op)
 {
     struct task_struct *cur = bpf_get_current_task_btf();
     struct proc_trust *p = governed_current(cur);
@@ -1608,6 +1617,9 @@ static __always_inline int t1_remove(struct dentry *dentry)
         refused(cur, p, SPR_MIRROR);
         return -EPERM;
     }
+    int r = set_check(cur, p, dentry, op);
+    if (r)
+        return r;
     struct obj_key k = {};
     if (sd_absent() && pre_existing_versioned(inode, &k))
         return absent_refuse(cur, p, ABS_REFUSE_UNLINK, &k);
@@ -1617,28 +1629,35 @@ static __always_inline int t1_remove(struct dentry *dentry)
 SEC("lsm/inode_unlink")
 int BPF_PROG(sp_t1_inode_unlink_lsm, struct inode *dir, struct dentry *dentry)
 {
-    return t1_remove(dentry);
+    return t1_remove(dentry, SOP_UNLINK);
 }
 
 SEC("fmod_ret/security_inode_unlink")
 int BPF_PROG(sp_t1_inode_unlink_fmod, struct inode *dir, struct dentry *dentry)
 {
-    return t1_remove(dentry);
+    return t1_remove(dentry, SOP_UNLINK);
 }
 
 SEC("lsm/inode_rmdir")
 int BPF_PROG(sp_t1_inode_rmdir_lsm, struct inode *dir, struct dentry *dentry)
 {
-    return t1_remove(dentry);
+    return t1_remove(dentry, SOP_RMDIR);
 }
 
 SEC("fmod_ret/security_inode_rmdir")
 int BPF_PROG(sp_t1_inode_rmdir_fmod, struct inode *dir, struct dentry *dentry)
 {
-    return t1_remove(dentry);
+    return t1_remove(dentry, SOP_RMDIR);
 }
 
-static __always_inline int t1_rename(struct dentry *old_dentry, struct dentry *new_dentry)
+/*
+ * A rename: the object renamed and the name renamed into or over. The LSM
+ * hook sees RENAME_EXCHANGE as two calls (security_inode_rename calls it
+ * once each way); the fmod_ret program sees one call with the flags and
+ * checks both ways itself (`exchange`).
+ */
+#define RENAME_EXCHANGE (1 << 1)
+static __always_inline int t1_rename(struct dentry *old_dentry, struct dentry *new_dentry, bool exchange)
 {
     struct task_struct *cur = bpf_get_current_task_btf();
     struct proc_trust *p = governed_current(cur);
@@ -1658,6 +1677,15 @@ static __always_inline int t1_rename(struct dentry *old_dentry, struct dentry *n
         refused(cur, p, SPR_MIRROR);
         return -EPERM;
     }
+    int r = set_check(cur, p, old_dentry, SOP_RENAME);
+    if (!r)
+        r = set_check(cur, p, new_dentry, SOP_INTO);
+    if (!r && exchange)
+        r = set_check(cur, p, new_dentry, SOP_RENAME);
+    if (!r && exchange)
+        r = set_check(cur, p, old_dentry, SOP_INTO);
+    if (r)
+        return r;
     if (!sd_absent())
         return 0;
     struct obj_key k = {};
@@ -1670,21 +1698,25 @@ SEC("lsm/inode_rename")
 int BPF_PROG(sp_t1_inode_rename_lsm, struct inode *old_dir, struct dentry *old_dentry, struct inode *new_dir,
              struct dentry *new_dentry)
 {
-    return t1_rename(old_dentry, new_dentry);
+    return t1_rename(old_dentry, new_dentry, false);
 }
 
 SEC("fmod_ret/security_inode_rename")
 int BPF_PROG(sp_t1_inode_rename_fmod, struct inode *old_dir, struct dentry *old_dentry, struct inode *new_dir,
-             struct dentry *new_dentry)
+             struct dentry *new_dentry, unsigned int flags)
 {
-    return t1_rename(old_dentry, new_dentry);
+    return t1_rename(old_dentry, new_dentry, flags & RENAME_EXCHANGE);
 }
 
-/* Tier 1 truncate (S-1): refused while absent for a pre-existing file; a resumed process is killed. */
-static __always_inline int t1_truncate(struct inode *inode)
+/*
+ * Tier 1 truncate (S-1): a set object by its rules (a write); refused while
+ * absent for a pre-existing file; a resumed process is killed.
+ */
+static __always_inline int t1_truncate(struct dentry *d)
 {
     struct task_struct *cur = bpf_get_current_task_btf();
     struct proc_trust *p = governed_current(cur);
+    struct inode *inode = d ? BPF_CORE_READ(d, d_inode) : NULL;
     if (!p || !inode)
         return 0;
     struct obj_key k = {};
@@ -1693,6 +1725,9 @@ static __always_inline int t1_truncate(struct inode *inode)
         absent_kill(cur, p, ABS_KILL_RESUMED, &k);
         return -EPERM;
     }
+    int r = set_check(cur, p, d, SOP_WRITE);
+    if (r)
+        return r;
     if (!sd_absent() || !is_reg(inode))
         return 0;
     if (pre_existing_versioned(inode, &k))
@@ -1703,25 +1738,25 @@ static __always_inline int t1_truncate(struct inode *inode)
 SEC("lsm/path_truncate")
 int BPF_PROG(sp_t1_path_truncate_lsm, const struct path *path)
 {
-    return t1_truncate(BPF_CORE_READ(path, dentry, d_inode));
+    return t1_truncate(BPF_CORE_READ(path, dentry));
 }
 
 SEC("fmod_ret/security_path_truncate")
 int BPF_PROG(sp_t1_path_truncate_fmod, const struct path *path)
 {
-    return t1_truncate(BPF_CORE_READ(path, dentry, d_inode));
+    return t1_truncate(BPF_CORE_READ(path, dentry));
 }
 
 SEC("lsm/file_truncate")
 int BPF_PROG(sp_t1_file_truncate_lsm, struct file *file)
 {
-    return t1_truncate(BPF_CORE_READ(file, f_inode));
+    return t1_truncate(BPF_CORE_READ(file, f_path.dentry));
 }
 
 SEC("fmod_ret/security_file_truncate")
 int BPF_PROG(sp_t1_file_truncate_fmod, struct file *file)
 {
-    return t1_truncate(BPF_CORE_READ(file, f_inode));
+    return t1_truncate(BPF_CORE_READ(file, f_path.dentry));
 }
 
 /*

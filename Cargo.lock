@@ -5888,6 +5888,7 @@ dependencies = [
  "indicatif",
  "lettre",
  "notify",
+ "parking_lot",
  "predicates",
  "prx-sd-core",
  "prx-sd-quarantine",

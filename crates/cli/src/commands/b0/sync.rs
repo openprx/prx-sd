@@ -152,9 +152,11 @@ pub fn plan(
             continue;
         };
         let matching = by_obj.get(&stored).and_then(|idx| {
-            idx.iter()
-                .copied()
-                .find(|&i| wants.get(i).is_some_and(|w| (w.id.ctime_ns, w.id.size) == (held.ctime_ns, held.size)))
+            idx.iter().copied().find(|&i| {
+                wants
+                    .get(i)
+                    .is_some_and(|w| (w.id.ctime_ns, w.id.size) == (held.ctime_ns, held.size))
+            })
         });
         let Some(want) = matching.and_then(|i| wants.get(i)) else {
             // Not wanted: revoked, re-classified untrusted, or another
@@ -176,8 +178,7 @@ pub fn plan(
             out.update.push((*key, desired));
         }
     }
-    let mut load: Vec<(StoredKey, Vec<usize>)> =
-        by_obj.into_iter().filter(|(obj, _)| !handled.contains(obj)).collect();
+    let mut load: Vec<(StoredKey, Vec<usize>)> = by_obj.into_iter().filter(|(obj, _)| !handled.contains(obj)).collect();
     load.sort_unstable_by_key(|(obj, _)| *obj);
     out.load = load.into_iter().map(|(_, idx)| idx).collect();
     out
@@ -365,6 +366,6 @@ mod tests {
         assert_eq!(got.remove, vec![kernel(1)]);
         assert_eq!(got.update.len(), 1);
         assert_eq!(got.update.first().map(|(_, v)| v.id_bits), Some(1 | (3 << 16)));
-        assert!(got.load.is_empty());
+        assert!(got.load.is_empty(), "{:?}", got.load);
     }
 }

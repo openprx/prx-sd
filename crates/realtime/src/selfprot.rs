@@ -61,6 +61,8 @@ pub const EV_SP_ABSENT: u32 = 64;
 pub const EV_SP_ENTERED: u32 = 65;
 /// Critical ring kind: a self-protection refusal (`aux`: [`SelfRefusal`]).
 pub const EV_SP_REFUSED: u32 = 66;
+/// An object-set refusal (tier 1, B0-L3); `aux` is a [`SetRefusal`].
+pub const EV_SET_REFUSED: u32 = 67;
 
 /// `sp_counters` index: processes stopped by absent mode.
 pub const SPC_ABSENT_STOPS: u32 = 0;
@@ -78,8 +80,10 @@ pub const SPC_CREATED_FULL: u32 = 5;
 pub const SPC_LISTEN_FULL: u32 = 6;
 /// `sp_counters` index: `absent_parked` inserts that failed; the process was killed instead (gap 9).
 pub const SPC_PARK_FULL: u32 = 7;
+/// `sp_counters` index: object-set refusals (B0-L3).
+pub const SPC_SET_REFUSALS: u32 = 8;
 /// Size of `sp_counters`.
-pub const SPC_MAX: u32 = 8;
+pub const SPC_MAX: u32 = 12;
 
 /// Superblock magics of the pseudo filesystems `kctl_path` names objects on.
 pub const PROC_SUPER_MAGIC: u32 = 0x9fa0;
@@ -500,6 +504,300 @@ impl ReconEnt {
             result: i32::from_ne_bytes(b.get(24..28)?.try_into().ok()?),
             done: rd_u32(b, 28)? != 0,
         })
+    }
+}
+
+// ── Object sets in the kernel (B0-L3, design 1.6 and 3.2 to 3.5) ────────────
+
+/// Set bits as the kernel keeps them (prx-sd-trust `SetMask`).
+pub mod set_bits {
+    /// `credential-stores` (A1).
+    pub const CRED: u32 = 1 << 0;
+    /// `backups` (A2).
+    pub const BACKUPS: u32 = 1 << 2;
+    /// `persistence` (A3).
+    pub const PERSIST: u32 = 1 << 3;
+    /// `security-tools` (A6).
+    pub const SECTOOLS: u32 = 1 << 4;
+    /// `trust-anchors` (A6).
+    pub const ANCHORS: u32 = 1 << 5;
+    /// `kernel-code` (A5).
+    pub const KCODE: u32 = 1 << 6;
+    /// `kernel-control` (A5).
+    pub const KCTL: u32 = 1 << 7;
+    /// A holding directory of credential stores.
+    pub const HOLDING: u32 = 1 << 11;
+    /// The system manager's control FIFO.
+    pub const INITCTL: u32 = 1 << 12;
+    /// Repository metadata (part of `trust-anchors`).
+    pub const REPOMETA: u32 = 1 << 13;
+    /// A directory above a `trust-anchors` member.
+    pub const ANCHOR_UP: u32 = 1 << 14;
+    /// A package manager's own database.
+    pub const PKGDB: u32 = 1 << 15;
+    /// A raw device.
+    pub const RAWDEV: u32 = 1 << 16;
+    /// Every set bit.
+    pub const MASK: u32 = (1 << 24) - 1;
+}
+
+/// File operations of the set rules (`SOP_*`).
+pub mod set_op {
+    /// Open for reading.
+    pub const READ: u32 = 0;
+    /// Open for writing, `O_TRUNC`, truncate.
+    pub const WRITE: u32 = 1;
+    /// Create, mkdir, mknod, symlink.
+    pub const CREATE: u32 = 2;
+    /// The object a hard link names.
+    pub const LINK: u32 = 3;
+    /// The new name of a hard link.
+    pub const LINK_INTO: u32 = 4;
+    /// Unlink.
+    pub const UNLINK: u32 = 5;
+    /// Rmdir.
+    pub const RMDIR: u32 = 6;
+    /// The object renamed.
+    pub const RENAME: u32 = 7;
+    /// The name renamed into or over.
+    pub const INTO: u32 = 8;
+    /// A snapshot destruction ioctl.
+    pub const IOCTL: u32 = 9;
+}
+
+/// The refusal rule of a set operation, 1 to 6 for A1 to A6 (0: none).
+///
+/// The copy of `set_rule` in `sets.bpf.h`, which mirrors prx-sd-trust
+/// `decide.rs` (checked row by row in the tests). Precedence A1 > A6 > A5 >
+/// A2 > A3.
+#[allow(clippy::fn_params_excessive_bools)] // the kernel function's arguments, one each
+pub const fn set_rule(s: u32, op: u32, own_created: bool, pkgfile: bool, root: bool, blockdev: bool) -> u32 {
+    use set_bits as b;
+    let write = op == set_op::WRITE;
+    let create = op == set_op::CREATE;
+    let unlink = op == set_op::UNLINK;
+    let rmdir = op == set_op::RMDIR;
+    let rename = op == set_op::RENAME || op == set_op::INTO;
+    let link = op == set_op::LINK || op == set_op::LINK_INTO;
+    let into = op == set_op::INTO || op == set_op::LINK_INTO;
+    let modifies = write || create || unlink || rename || link || rmdir;
+    if s & b::CRED != 0 && !own_created {
+        return 1;
+    }
+    if s & b::HOLDING != 0 && (rename || rmdir) {
+        return 1;
+    }
+    let own_db = pkgfile && s & b::PKGDB != 0 && s & b::REPOMETA == 0;
+    if (s & b::SECTOOLS != 0 || (s & b::ANCHORS != 0 && !own_db)) && modifies {
+        return 6;
+    }
+    if s & b::ANCHOR_UP != 0 && (rename || rmdir) {
+        return 6;
+    }
+    if s & (b::KCODE | b::KCTL) != 0 && (write || create || rename || link) {
+        return 5;
+    }
+    if s & b::BACKUPS != 0 && (write || unlink || rename || rmdir || link) {
+        return 2;
+    }
+    if (blockdev || s & b::RAWDEV != 0) && write {
+        return 2;
+    }
+    if s & b::PERSIST != 0 && (write || create || into) {
+        return 3;
+    }
+    if root && s & b::INITCTL != 0 && write {
+        return 6;
+    }
+    0
+}
+
+/// `aux` of an [`EV_SET_REFUSED`] record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetRefusal {
+    /// 1 to 6: A1 to A6.
+    pub rule: u32,
+    /// `set_op::*`.
+    pub op: u32,
+    /// The object's set bits (the low 16).
+    pub bits: u32,
+}
+
+impl SetRefusal {
+    /// Splits an `aux` value.
+    pub const fn from_aux(aux: u32) -> Self {
+        Self {
+            rule: aux & 0xff,
+            op: (aux >> 8) & 0xff,
+            bits: aux >> 16,
+        }
+    }
+}
+
+/// Value of `protected_dir[obj_key]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SetDirVal {
+    /// Set bits of the directory and everything below it.
+    pub subtree: u32,
+    /// `PD_*` flags (prx-sd-trust `setmap.rs`).
+    pub flags: u32,
+}
+
+impl SetDirVal {
+    /// Size of `struct set_dir_val`.
+    pub const KERNEL_SIZE: usize = 8;
+
+    /// Kernel layout.
+    pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
+        let mut b = [0u8; Self::KERNEL_SIZE];
+        put(&mut b, 0, &self.subtree.to_ne_bytes());
+        put(&mut b, 4, &self.flags.to_ne_bytes());
+        b
+    }
+}
+
+/// Key of `set_names`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetNameKey {
+    /// The anchor directory.
+    pub anchor: ObjKey,
+    /// Components between the anchor and the name (0 to 2).
+    pub depth: u32,
+    /// Chain hash of those components.
+    pub chain: u64,
+    /// Exact, prefix, suffix or wildcard hash of the name.
+    pub name: u64,
+}
+
+impl SetNameKey {
+    /// Size of `struct set_name_key`.
+    pub const KERNEL_SIZE: usize = 48;
+
+    /// Kernel layout.
+    pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
+        let mut b = [0u8; Self::KERNEL_SIZE];
+        put(&mut b, 0, &self.anchor.to_kernel_bytes());
+        put(&mut b, 24, &self.depth.to_ne_bytes());
+        put(&mut b, 32, &self.chain.to_ne_bytes());
+        put(&mut b, 40, &self.name.to_ne_bytes());
+        b
+    }
+}
+
+/// Prefix or suffix lengths the kernel hashes (`SETS_LENS`).
+pub const SETS_LENS: usize = 4;
+
+/// The single entry of `sets_cfg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SetsCfg {
+    /// 1 once the sets are loaded.
+    pub loaded: u32,
+    /// 1 when `set_names` holds entries.
+    pub names: u32,
+    /// Used entries of `prefix_lens`.
+    pub n_prefix: u32,
+    /// Used entries of `suffix_lens`.
+    pub n_suffix: u32,
+    /// Prefix lengths.
+    pub prefix_lens: [u32; SETS_LENS],
+    /// Suffix lengths.
+    pub suffix_lens: [u32; SETS_LENS],
+}
+
+impl SetsCfg {
+    /// Size of `struct sets_cfg`.
+    pub const KERNEL_SIZE: usize = 48;
+
+    /// A loaded configuration with the plan's lengths (at most [`SETS_LENS`] each).
+    pub fn new(names: bool, prefix: &[u8], suffix: &[u8]) -> Self {
+        let mut c = Self {
+            loaded: 1,
+            names: u32::from(names),
+            ..Self::default()
+        };
+        for (slot, l) in c.prefix_lens.iter_mut().zip(prefix) {
+            *slot = u32::from(*l);
+            c.n_prefix += 1;
+        }
+        for (slot, l) in c.suffix_lens.iter_mut().zip(suffix) {
+            *slot = u32::from(*l);
+            c.n_suffix += 1;
+        }
+        c
+    }
+
+    /// Kernel layout.
+    pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
+        let mut b = [0u8; Self::KERNEL_SIZE];
+        put(&mut b, 0, &self.loaded.to_ne_bytes());
+        put(&mut b, 4, &self.names.to_ne_bytes());
+        put(&mut b, 8, &self.n_prefix.to_ne_bytes());
+        put(&mut b, 12, &self.n_suffix.to_ne_bytes());
+        for (i, l) in self.prefix_lens.iter().enumerate() {
+            put(&mut b, 16 + 4 * i, &l.to_ne_bytes());
+        }
+        for (i, l) in self.suffix_lens.iter().enumerate() {
+            put(&mut b, 32 + 4 * i, &l.to_ne_bytes());
+        }
+        b
+    }
+}
+
+/// One `set_names` entry by anchor path (prx-sd-trust `setmap::NameEntryKey`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetName {
+    /// The anchor directory (a host path).
+    pub anchor: PathBuf,
+    /// Components between the anchor and the name.
+    pub depth: u8,
+    /// Chain hash of those components.
+    pub chain: u64,
+    /// The name's key hash.
+    pub name: u64,
+    /// Set bits and `NM_*` flags.
+    pub value: u32,
+}
+
+/// The kernel form of the object sets with host paths (prx-sd-trust
+/// `setmap::KernelPlan`; the service converts it, so this crate does not
+/// depend on the trust crate).
+#[derive(Debug, Clone, Default)]
+pub struct SetPlan {
+    /// Existing set objects and their set bits.
+    pub members: Vec<(PathBuf, u32)>,
+    /// `protected_dir`: `(path, subtree bits, PD_* flags)`.
+    pub dirs: Vec<(PathBuf, u32, u32)>,
+    /// `set_names`.
+    pub names: Vec<SetName>,
+    /// Prefix lengths hashed.
+    pub prefix_lens: Vec<u8>,
+    /// Suffix lengths hashed.
+    pub suffix_lens: Vec<u8>,
+    /// A limit of the resolution was reached.
+    pub truncated: bool,
+}
+
+/// What a set load wrote, and what it could not name.
+#[derive(Debug, Clone, Default)]
+pub struct SetLoadReport {
+    /// `protected_inode` entries.
+    pub members: usize,
+    /// `protected_dir` entries.
+    pub dirs: usize,
+    /// `set_names` entries.
+    pub names: usize,
+    /// Anchor directories.
+    pub anchors: usize,
+    /// Paths whose object could not be named (`partial_coverage`).
+    pub unresolved: Vec<PathBuf>,
+    /// The plan was truncated (`partial_coverage`).
+    pub truncated: bool,
+}
+
+impl SetLoadReport {
+    /// Coverage is partial (design 3.2: reported as `partial_coverage`).
+    pub const fn partial(&self) -> bool {
+        self.truncated || !self.unresolved.is_empty()
     }
 }
 
@@ -2540,6 +2838,168 @@ mod tests {
             .rows(),
             D_KCTL
         );
+    }
+
+    /// The kernel's set rules (`set_rule`) give the decision table's answer
+    /// for every combination of set bits, operation and subject.
+    #[test]
+    fn set_rules_mirror_the_decision_table() {
+        use prx_sd_trust::decide::{Access, Decision, ObjectView, ProcFlags, RefuseRule, TreeView};
+        use prx_sd_trust::{SetMask, decide};
+        let bits = [
+            set_bits::CRED,
+            set_bits::BACKUPS,
+            set_bits::PERSIST,
+            set_bits::SECTOOLS,
+            set_bits::ANCHORS,
+            set_bits::KCODE,
+            set_bits::KCTL,
+            set_bits::HOLDING,
+            set_bits::INITCTL,
+            set_bits::REPOMETA,
+            set_bits::ANCHOR_UP,
+            set_bits::PKGDB,
+            set_bits::RAWDEV,
+        ];
+        let ops = [
+            (
+                set_op::READ,
+                Access::Open {
+                    read: true,
+                    write: false,
+                    trunc: false,
+                },
+            ),
+            (
+                set_op::WRITE,
+                Access::Open {
+                    read: false,
+                    write: true,
+                    trunc: false,
+                },
+            ),
+            (set_op::CREATE, Access::Create),
+            (set_op::LINK_INTO, Access::Link),
+            (set_op::UNLINK, Access::Unlink),
+            (set_op::RMDIR, Access::Rmdir),
+            (
+                set_op::RENAME,
+                Access::Rename {
+                    over_existing: false,
+                    source_member: true,
+                },
+            ),
+            (
+                set_op::INTO,
+                Access::Rename {
+                    over_existing: false,
+                    source_member: false,
+                },
+            ),
+        ];
+        let mut checked = 0u32;
+        for combo in 0u32..(1 << bits.len()) {
+            let s = bits
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| combo & (1 << i) != 0)
+                .fold(0, |acc, (_, b)| acc | b);
+            for (op, access) in ops {
+                for subject in 0u32..16 {
+                    let (own, pkgfile, root, blockdev) =
+                        (subject & 1 != 0, subject & 2 != 0, subject & 4 != 0, subject & 8 != 0);
+                    let mut flags = ProcFlags::UNTRUSTED;
+                    if pkgfile {
+                        flags |= ProcFlags::PKGFILE;
+                    }
+                    if root {
+                        flags |= ProcFlags::ROOTCRED;
+                    }
+                    let tree = TreeView::from_flags(ProcFlags(flags), None);
+                    let object = ObjectView {
+                        sets: SetMask(s),
+                        own_tree_created: own,
+                        block_dev: blockdev,
+                        ..ObjectView::default()
+                    };
+                    let want = match decide(&tree, &object, access) {
+                        Decision::Refuse(RefuseRule::A1) => 1,
+                        Decision::Refuse(RefuseRule::A2) => 2,
+                        Decision::Refuse(RefuseRule::A3) => 3,
+                        Decision::Refuse(RefuseRule::A5) => 5,
+                        Decision::Refuse(RefuseRule::A6) => 6,
+                        other => {
+                            assert!(matches!(other, Decision::Allow), "{other:?}");
+                            0
+                        }
+                    };
+                    assert_eq!(
+                        set_rule(s, op, own, pkgfile, root, blockdev),
+                        want,
+                        "bits {s:#x} op {op} own {own} pkgfile {pkgfile} root {root} blockdev {blockdev}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, (1 << 13) * 8 * 16);
+        // The linked object itself: as a link without the `into` part.
+        assert_eq!(set_rule(set_bits::PERSIST, set_op::LINK, false, false, false, false), 0);
+        assert_eq!(set_rule(set_bits::BACKUPS, set_op::LINK, false, false, false, false), 2);
+        assert_eq!(
+            SetRefusal::from_aux(3 | (8 << 8) | (0x18 << 16)),
+            SetRefusal {
+                rule: 3,
+                op: set_op::INTO,
+                bits: 0x18
+            }
+        );
+    }
+
+    #[test]
+    fn set_abi_layouts() {
+        use prx_sd_trust::SetMask;
+        let key = ObjKey {
+            fs: 1,
+            generation: 2,
+            subvol: 3,
+            ino: 4,
+        };
+        let k = SetNameKey {
+            anchor: key,
+            depth: 2,
+            chain: 5,
+            name: 6,
+        }
+        .to_kernel_bytes();
+        assert_eq!(k[..24], key.to_kernel_bytes());
+        assert_eq!(rd_u32(&k, 24), Some(2));
+        assert_eq!(rd_u64(&k, 32), Some(5));
+        assert_eq!(rd_u64(&k, 40), Some(6));
+        let c = SetsCfg::new(true, &[3, 7, 9, 11, 13], &[4]);
+        assert_eq!((c.n_prefix, c.n_suffix), (4, 1));
+        let b = c.to_kernel_bytes();
+        assert_eq!(rd_u32(&b, 16), Some(3));
+        assert_eq!(rd_u32(&b, 28), Some(11));
+        assert_eq!(rd_u32(&b, 32), Some(4));
+        let d = SetDirVal { subtree: 9, flags: 2 }.to_kernel_bytes();
+        assert_eq!((rd_u32(&d, 0), rd_u32(&d, 4)), (Some(9), Some(2)));
+        // The set bits are prx-sd-trust's.
+        assert_eq!(set_bits::CRED, SetMask::CREDENTIAL_STORES);
+        assert_eq!(set_bits::BACKUPS, SetMask::BACKUPS);
+        assert_eq!(set_bits::PERSIST, SetMask::PERSISTENCE);
+        assert_eq!(set_bits::SECTOOLS, SetMask::SECURITY_TOOLS);
+        assert_eq!(set_bits::ANCHORS, SetMask::TRUST_ANCHORS);
+        assert_eq!(set_bits::KCODE, SetMask::KERNEL_CODE);
+        assert_eq!(set_bits::KCTL, SetMask::KERNEL_CONTROL);
+        assert_eq!(set_bits::HOLDING, SetMask::HOLDING);
+        assert_eq!(set_bits::INITCTL, SetMask::INITCTL);
+        assert_eq!(set_bits::REPOMETA, SetMask::REPOSITORY_METADATA);
+        assert_eq!(set_bits::ANCHOR_UP, SetMask::ANCHOR_ANCESTOR);
+        assert_eq!(set_bits::PKGDB, SetMask::PKGDB);
+        assert_eq!(set_bits::RAWDEV, SetMask::RAW_DEVICE);
+        assert_eq!(set_bits::MASK, prx_sd_trust::setmap::SET_BITS_MASK);
+        assert_eq!(SETS_LENS, prx_sd_trust::setmap::MAX_LENS);
     }
 
     #[test]

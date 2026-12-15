@@ -32,7 +32,10 @@ pub struct Fingerprint {
 fn stamp(path: &Path) -> Option<(i64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     let md = std::fs::symlink_metadata(path).ok()?;
-    Some((md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec()), md.size()))
+    Some((
+        md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec()),
+        md.size(),
+    ))
 }
 
 #[cfg(not(unix))]
@@ -169,7 +172,10 @@ mod tests {
         std::fs::write(root.join("var/lib/rpm/rpmdb.sqlite"), b"x").unwrap();
         let first = fingerprint(root);
         let names: Vec<&str> = first.files.iter().map(|(n, _, _)| n.as_str()).collect();
-        assert_eq!(names, ["var/lib/dpkg/status", "var/lib/rpm", "var/lib/rpm/rpmdb.sqlite"]);
+        assert_eq!(
+            names,
+            ["var/lib/dpkg/status", "var/lib/rpm", "var/lib/rpm/rpmdb.sqlite"]
+        );
         std::fs::write(root.join("var/lib/dpkg/status"), b"Package: a\nPackage: b\n").unwrap();
         assert_ne!(fingerprint(root), first);
 
