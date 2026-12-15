@@ -236,7 +236,7 @@ mod tests {
         let (_, body) = t.text(&facts(NoticeKind::Stopped, "rule_m"));
         assert_eq!(
             body.last().map(String::as_str),
-            Some("Its changes can be undone with: sudo sd recover --tree 7")
+            Some("Its changes are being put back. If anything is still missing: sudo sd recover --tree 7")
         );
         let (_, body) = t.text(&facts(NoticeKind::Restored, ""));
         assert_eq!(

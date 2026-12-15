@@ -25,7 +25,7 @@ notices-stopped-destroying = { $program } 已被停止：它正在破坏文件�
 notices-stopped-persistence = { $program } 已被停止：它试图把自己设为开机自动运行。
 notices-stopped-takeover = { $program } 已被停止：它试图控制另一个程序。
 notices-stopped-other = { $program } 已被停止：它违反了保护规则。
-notices-stopped-undo = 可用以下命令撤销它所做的更改：{ $command }
+notices-stopped-undo = 正在自动恢复它所做的更改。如果仍有缺失：{ $command }
 
 ## Reverted and restored
 

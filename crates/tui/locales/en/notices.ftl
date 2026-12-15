@@ -100,9 +100,10 @@ notices-stopped-takeover = { $program } was stopped: it tried to take over anoth
 # $program (Text) the program's path, or the text of notices-unknown-program
 notices-stopped-other = { $program } was stopped: it broke a protection rule.
 
-# Body, last line: the command that undoes what the program changed.
+# Body, last line: the service puts back what the program changed by itself;
+# the command is for anything still missing afterwards.
 # $command (Text) the command, never translated (sudo sd recover --tree N)
-notices-stopped-undo = Its changes can be undone with: { $command }
+notices-stopped-undo = Its changes are being put back. If anything is still missing: { $command }
 
 ## Reverted and restored
 
