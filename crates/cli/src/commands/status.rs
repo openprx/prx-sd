@@ -5,7 +5,7 @@ use anyhow::Result;
 use colored::Colorize;
 
 use prx_sd_core::{DataDirTrust, SignatureDbOpen};
-use prx_sd_sdk::{B0Tier, DetectOnlyReason, Enforcement, Sdk, SdkOptions, SystemService};
+use prx_sd_sdk::{B0Tier, DegradedRow, DetectOnlyReason, Enforcement, Sdk, SdkOptions, SystemService};
 
 use crate::output;
 
@@ -58,6 +58,7 @@ enum Seen {
         tier: B0Tier,
         enforcement: Enforcement,
         reason: Option<DetectOnlyReason>,
+        /// The `b0_degraded` bits.
         degraded: u32,
     },
     /// No service answers.
@@ -75,7 +76,7 @@ impl Seen {
                 tier: p.b0_tier,
                 enforcement: p.enforcement,
                 reason: p.detect_only_reason,
-                degraded: p.b0_degraded.count_ones(),
+                degraded: p.b0_degraded,
             },
             SystemService::Absent => Self::Absent,
             SystemService::Untrusted { reason } => Self::Untrusted(format!("{reason:?}")),
@@ -136,10 +137,10 @@ fn protection(seen: &Seen) -> (Level, String, Vec<String>) {
                     None => "threats are detected but not blocked".to_owned(),
                 });
             }
-            if *degraded > 0 {
-                lines.push(format!(
-                    "{degraded} protection row(s) run reduced on this system (sd tui shows which)"
-                ));
+            let rows = DegradedRow::from_bits(*degraded);
+            if !rows.is_empty() {
+                lines.push(format!("reduced on this system ({}):", rows.len()));
+                lines.extend(rows.into_iter().map(|row| format!("  - {}", row_text(row))));
             }
             (level, verdict.to_owned(), lines)
         }
@@ -160,6 +161,48 @@ fn protection(seen: &Seen) -> (Level, String, Vec<String>) {
             )],
         ),
         Seen::Unknown => (Level::Warn, "UNKNOWN".to_owned(), Vec::new()),
+    }
+}
+
+/// What a degraded row leaves open, in plain words (design 1.9).
+const fn row_text(row: DegradedRow) -> &'static str {
+    match row {
+        DegradedRow::TaintedRootT2 => {
+            "a program sd watches that runs as root can switch protection off (this kernel has no BPF LSM)"
+        }
+        DegradedRow::A2RootUnlink => "a watched program running as root can delete or rename backups",
+        DegradedRow::A2SnapshotIoctl => "a watched program running as root can remove filesystem snapshots",
+        DegradedRow::A3RenameInto => "a file moved into a startup location is put back afterwards, not refused",
+        DegradedRow::A4Yama => "a watched program can attach to other programs of the same user (ptrace)",
+        DegradedRow::A5RootLoad => "a watched program running as root can load kernel code from memory",
+        DegradedRow::A6RootSignal => "a watched program running as root can stop sd",
+        DegradedRow::V1PathTruncate => "emptying a file by its path is not refused (it still counts towards rule M)",
+        DegradedRow::P1CgroupFallback => "network rules reach a program taken over while running a few ms late",
+        DegradedRow::AgentSockets => "a watched program can use ssh-agent, gpg-agent and the kernel keyring",
+        DegradedRow::OtherNamespaces => "files on filesystems mounted only inside containers are not covered",
+        DegradedRow::Mounts => "a watched program running as root can mount over protected folders (undone within 1 s)",
+        DegradedRow::CommandServers => "a watched program can reach tmux, screen, editor and container sockets",
+        DegradedRow::LegacyTiocsti => "a watched program can type into its terminal",
+        DegradedRow::SessionBus => "the desktop message bus is not filtered for watched programs",
+        DegradedRow::KernelControl => "a watched program running as root can change kernel settings for up to 10 s",
+        DegradedRow::X11Session => "on X11 any program can type into other windows and read keystrokes",
+        DegradedRow::ServiceAbsentT2 => "while the service is down, watched programs are stopped rather than refused",
+        DegradedRow::SyncRootRename => {
+            "a file moved into a sync folder after reading documents is put back, not refused"
+        }
+        DegradedRow::MappedTrustedWrite => {
+            "a write to a library running programs use is caught as it starts, not refused"
+        }
+        DegradedRow::NetPrograms => "some network rules are not loaded",
+        DegradedRow::DnsUnproxied => "name lookups of watched programs are not checked",
+        DegradedRow::SocketFamilies => "a watched program that opens a refused kind of socket is killed instead",
+        DegradedRow::UnixConnects => "local connects to name resolvers are not refused",
+        DegradedRow::LayoutMigration => "state of another sd version was not carried over (rebuilt at start)",
+        DegradedRow::VersionStoreFull => "a version store is full: changes to existing files there are refused",
+        DegradedRow::ProgramsRefused => {
+            "the kernel refused some protection programs; what they guard is open (journalctl -u prx-sd names them)"
+        }
+        _ => "a reduced row this version of sd does not know",
     }
 }
 
@@ -366,11 +409,17 @@ mod tests {
             tier: B0Tier::T2,
             enforcement: Enforcement::DetectOnly,
             reason: Some(DetectOnlyReason::BaselinePending),
-            degraded: 2,
+            degraded: DegradedRow::A2RootUnlink.mask() | DegradedRow::TaintedRootT2.mask(),
         };
         let (level, verdict, lines) = protection(&learning);
-        assert_eq!((level, verdict.as_str(), lines.len()), (Level::Good, "ON (reduced)", 3));
+        assert_eq!((level, verdict.as_str(), lines.len()), (Level::Good, "ON (reduced)", 5));
         assert!(lines.iter().any(|l| l.starts_with("first start")));
+        assert_eq!(lines.get(2).map(String::as_str), Some("reduced on this system (2):"));
+        assert!(
+            lines.get(3).is_some_and(|l| l.contains("switch protection off")),
+            "D-ROOT first"
+        );
+        assert!(lines.get(4).is_some_and(|l| l.contains("backups")));
         let off = Seen::Verified {
             tier: B0Tier::Off,
             enforcement: Enforcement::DetectOnly,
