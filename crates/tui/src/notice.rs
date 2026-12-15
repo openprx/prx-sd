@@ -110,7 +110,7 @@ impl NoticeText {
                     "A5" => msg::notices_refused_kernel(&program),
                     "A6" => msg::notices_refused_security(&program),
                     "SVC" => msg::notices_refused_service(&program),
-                    "P1" => msg::notices_refused_send(&program),
+                    "P1" | "P1S" => msg::notices_refused_send(&program),
                     "UPDATE" => msg::notices_refused_update(&program),
                     _ => msg::notices_refused_other(&program),
                 };
@@ -265,6 +265,20 @@ mod tests {
         assert_eq!(t.allow_action(&named), Some(("Trust this program…".to_owned(), false)));
         let send = NoticeFacts { rule: "P1", ..named };
         assert_eq!(t.allow_action(&send), Some(("Let it send…".to_owned(), true)));
+        // A script an interpreter ran: the send refusal's text, full trust.
+        let script = NoticeFacts {
+            rule: "P1S",
+            path: "",
+            ..named
+        };
+        assert_eq!(t.allow_action(&script), Some(("Trust this program…".to_owned(), false)));
+        assert_eq!(
+            t.text(&script).1,
+            vec![
+                "/home/a/Downloads/tool read your documents and then tried to send data out.".to_owned(),
+                "If you trust this program: sudo sd trust allow /home/a/Downloads/tool".to_owned(),
+            ]
+        );
         assert_eq!(
             t.allow_action(&NoticeFacts {
                 rule: "UPDATE",

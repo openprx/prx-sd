@@ -18,13 +18,20 @@
 //!   listed program) is also loaded into the kernel's `send_allow`, which
 //!   sets the flag at the exec of the program's next tree, before it runs.
 //!
+//! A tree an interpreter runs a script in is not identified (allowing it
+//! would allow the interpreter), but its notice names the script, read
+//! from the root's arguments at the tree's start: trusting the script
+//! makes its next runs trusted as a whole.
+//!
 //! The program stays governed: it still cannot read secrets, install
 //! itself or change protected files; only the send after a document read is
 //! no longer refused.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,6 +45,7 @@ use prx_sd_realtime::net::prompt::{
 };
 use prx_sd_realtime::taint::{self, EventKind, TaintEvent};
 use prx_sd_trust::index::{ActiveAllowlist, TrustIndex};
+use prx_sd_trust::interp::GrammarTable;
 use prx_sd_trust::{Answer, FsTable, IdentityKey, ObjKey, PromptTrigger, TrustStore};
 
 use super::notices::{self, Notice};
@@ -59,6 +67,17 @@ const NOT_A_PROGRAM: u32 = taint::PT_HIJACKED
 
 /// The program behind each identity, for the notice.
 type Paths = Rc<RefCell<HashMap<ProgramId, PathBuf>>>;
+
+/// What the P1 thread knows of the trees it was told about.
+struct Trees<'a> {
+    store: &'a TrustStore,
+    table: &'a FsTable,
+    paths: Paths,
+    net: &'a NetMaps,
+    grammar: Option<&'a GrammarTable>,
+    /// The untrusted script each interpreter tree runs, for its notice.
+    scripts: HashMap<u64, PathBuf>,
+}
 
 /// The program identity of a stored identity key (the broker treats it as
 /// an opaque key).
@@ -186,6 +205,32 @@ fn identify_root(store: &TrustStore, table: &FsTable, ev: &TaintEvent) -> Option
     Some((TreeIdentity { key, lineage: None }, path))
 }
 
+/// The script the root of an interpreter tree runs: the operand its
+/// grammar finds in the root's arguments, against the root's working
+/// directory, when it is a regular file that is not trusted for `uid`.
+/// For the notice only: the grant it offers is bound to what the agent
+/// reads when the user asks for it.
+fn script_of(grammar: &GrammarTable, store: &TrustStore, table: &FsTable, tgid: u32, uid: u32) -> Option<PathBuf> {
+    let exe = std::fs::read_link(format!("/proc/{tgid}/exe")).ok()?;
+    let g = grammar.grammar_for_name(exe.file_name()?.to_str()?)?;
+    let area = std::fs::read(format!("/proc/{tgid}/cmdline")).ok()?;
+    let op = PathBuf::from(OsString::from_vec(grammar.parse(g, &area).operand?));
+    let path = if op.is_absolute() {
+        op
+    } else {
+        std::fs::read_link(format!("/proc/{tgid}/cwd")).ok()?.join(op)
+    };
+    let file = File::open(&path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let id = table.identity(&file).ok()?;
+    let class = TrustIndex::new(store, ActiveAllowlist::default())
+        .classify(&id, uid)
+        .ok()?;
+    (!class.class.is_trusted()).then_some(path)
+}
+
 /// What the P1 thread is told, in arrival order.
 pub enum P1In {
     /// A refusal from the kernel or the DNS proxy.
@@ -242,9 +287,24 @@ fn preload(net: &NetMaps, store: &TrustStore, table: &FsTable) {
 }
 
 /// The P1 thread. Returns when every sender of `rx` is gone.
-pub fn run(rx: &Receiver<P1In>, store: &Arc<TrustStore>, table: &FsTable, flags: TaintMaps, net: &NetMaps) {
+pub fn run(
+    rx: &Receiver<P1In>,
+    store: &Arc<TrustStore>,
+    table: &FsTable,
+    flags: TaintMaps,
+    net: &NetMaps,
+    grammar: Option<&GrammarTable>,
+) {
     preload(net, store, table);
     let paths: Paths = Rc::new(RefCell::new(HashMap::new()));
+    let mut trees = Trees {
+        store,
+        table,
+        paths: Rc::clone(&paths),
+        net,
+        grammar,
+        scripts: HashMap::new(),
+    };
     let mut broker = P1Broker::new(
         NoticeSink {
             paths: Rc::clone(&paths),
@@ -259,8 +319,8 @@ pub fn run(rx: &Receiver<P1In>, store: &Arc<TrustStore>, table: &FsTable, flags:
     let mut checked = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(P1In::Refused(ev)) => refused(&mut broker, ev, &mut logged),
-            Ok(P1In::Tree(ev)) => tree_event(&mut broker, &ev, store, table, &paths, net),
+            Ok(P1In::Refused(ev)) => refused(&mut broker, ev, &mut logged, &trees.scripts),
+            Ok(P1In::Tree(ev)) => tree_event(&mut broker, &ev, &mut trees),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -279,14 +339,23 @@ fn now_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
-fn tree_event(broker: &mut Broker, ev: &TaintEvent, store: &TrustStore, table: &FsTable, paths: &Paths, net: &NetMaps) {
+fn tree_event(broker: &mut Broker, ev: &TaintEvent, t: &mut Trees<'_>) {
+    let (store, table, net) = (t.store, t.table, t.net);
     match ev.kind {
         EventKind::TreeNew => {
             let Some((id, path)) = identify_root(store, table, ev) else {
+                if ev.flags & (taint::PT_HIJACKED | taint::PT_NETPIPE) == 0
+                    && let Some(script) = t.grammar.and_then(|g| script_of(g, store, table, ev.tgid, ev.uid))
+                {
+                    if t.scripts.len() >= PATHS_MAX {
+                        t.scripts.clear();
+                    }
+                    t.scripts.insert(ev.tree_id, script);
+                }
                 return;
             };
             if let PromptKey::Program { identity, .. } = id.key {
-                let mut p = paths.borrow_mut();
+                let mut p = t.paths.borrow_mut();
                 if p.len() >= PATHS_MAX {
                     p.clear();
                 }
@@ -303,12 +372,15 @@ fn tree_event(broker: &mut Broker, ev: &TaintEvent, store: &TrustStore, table: &
                 Err(e) => tracing::warn!(tree = ev.tree_id, "send permission not applied: {e:#}"),
             }
         }
-        EventKind::TreeEnd => broker.on_tree_exit(ev.tree_id),
+        EventKind::TreeEnd => {
+            t.scripts.remove(&ev.tree_id);
+            broker.on_tree_exit(ev.tree_id);
+        }
         _ => {}
     }
 }
 
-fn refused(broker: &mut Broker, ev: P1Event, logged: &mut HashSet<u64>) {
+fn refused(broker: &mut Broker, ev: P1Event, logged: &mut HashSet<u64>, scripts: &HashMap<u64, PathBuf>) {
     let (tree, tgid, uid, channel, port) = (ev.tree_id, ev.tgid, ev.uid, ev.channel.clone(), ev.port);
     let outcome = broker.on_event(ev);
     if logged.len() >= LOGGED_MAX {
@@ -333,8 +405,14 @@ fn refused(broker: &mut Broker, ev: P1Event, logged: &mut HashSet<u64>) {
                     "a program that read your documents tried to send data out; refused"
                 );
                 // No program is named: the refusing process may be a
-                // trusted helper of the one that read the documents.
-                notices::post(uid, &Notice::new(notices::Kind::Refused, tree).rule("P1"));
+                // trusted helper of the one that read the documents. A
+                // script the tree runs is named, with full trust offered.
+                let n = Notice::new(notices::Kind::Refused, tree);
+                let n = match scripts.get(&tree) {
+                    Some(script) => n.rule("P1S").program(script),
+                    None => n.rule("P1"),
+                };
+                notices::post(uid, &n);
             }
         }
         Ok(_) => {
