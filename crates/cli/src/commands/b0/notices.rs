@@ -63,6 +63,9 @@ pub struct Notice {
     /// The process tree.
     #[serde(default)]
     pub tree: u64,
+    /// The tree runs code piped from the network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub piped: bool,
 }
 
 impl Notice {
@@ -75,6 +78,7 @@ impl Notice {
             rule: String::new(),
             count: 0,
             tree,
+            piped: false,
         }
     }
 
@@ -93,6 +97,12 @@ impl Notice {
     #[must_use]
     pub fn rule(mut self, r: &str) -> Self {
         r.clone_into(&mut self.rule);
+        self
+    }
+
+    #[must_use]
+    pub const fn piped(mut self, yes: bool) -> Self {
+        self.piped = yes;
         self
     }
 
@@ -117,6 +127,7 @@ impl Notice {
             rule: &self.rule,
             count: self.count,
             tree: self.tree,
+            piped: self.piped,
         }
     }
 }

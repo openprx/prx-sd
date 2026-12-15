@@ -40,6 +40,9 @@ pub struct NoticeFacts<'a> {
     pub count: u64,
     /// The process tree.
     pub tree: u64,
+    /// The tree runs code piped straight from the network (`curl … | sh`):
+    /// no one program to trust, so the text says what to do instead.
+    pub piped: bool,
 }
 
 /// Formats notices in one locale.
@@ -119,6 +122,9 @@ impl NoticeText {
                 let mut body = vec![self.plain(&what)];
                 if !f.path.is_empty() {
                     body.push(self.plain(&msg::notices_refused_object(&path)));
+                }
+                if f.piped && f.program.is_empty() {
+                    body.push(self.plain(&msg::notices_refused_piped()));
                 }
                 // A flagged update is never offered for trust.
                 if !f.program.is_empty() && f.rule != "UPDATE" {
@@ -223,6 +229,7 @@ mod tests {
             rule,
             count: 3,
             tree: 7,
+            piped: false,
         }
     }
 
@@ -373,6 +380,25 @@ mod tests {
         );
         let (_, body) = t.text(&facts(NoticeKind::Stopped, "persistence"));
         assert!(body.iter().any(|l| l.ends_with("sudo sd recover --tree 7")));
+    }
+
+    /// Code piped from the network has no program to trust: the text says
+    /// to save and run the installer as a file instead.
+    #[test]
+    fn a_piped_refusal_says_what_to_do_instead() {
+        let t = NoticeText::in_locale(Locale::En);
+        let piped = NoticeFacts {
+            program: "",
+            path: "",
+            piped: true,
+            ..facts(NoticeKind::Refused, "A3")
+        };
+        let body = t.text(&piped).1;
+        assert_eq!(body.len(), 2);
+        assert!(body.last().is_some_and(|l| l.contains("save it to a file")), "{body:?}");
+        assert_eq!(t.allow_action(&piped), None);
+        let zh = NoticeText::in_locale(Locale::ZhCn);
+        assert_eq!(zh.text(&piped).1.len(), 2);
     }
 
     #[test]

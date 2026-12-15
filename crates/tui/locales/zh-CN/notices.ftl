@@ -11,6 +11,7 @@ notices-refused-send = { $program } 读取了您的文档，随后试图向外�
 notices-refused-update = { $program } 的一次更新被恶意软件扫描器标记；新文件不受信任。
 notices-refused-other = { $program } 试图访问受保护的文件。
 notices-refused-object = 文件：{ $path }
+notices-refused-piped = 它直接运行了来自互联网的代码。若要运行您信任的安装程序，请先将其保存为文件，检查后再运行该文件。
 notices-refused-allow = 如果您信任此程序：{ $command }
 notices-refused-allow-send = 如果允许它发送所读取的内容：{ $command }
 notices-action-allow = 信任此程序…

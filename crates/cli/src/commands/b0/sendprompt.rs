@@ -75,7 +75,9 @@ pub enum TreeOrigin {
     Program(PathBuf),
     /// A trusted interpreter running this untrusted script.
     Script(PathBuf),
-    /// Nothing one grant would change (network pipe, hijack, inline code).
+    /// Code piped straight from the network (`curl … | sh`).
+    Piped,
+    /// Nothing one grant would change (hijack, inline code).
     Other,
 }
 
@@ -390,6 +392,8 @@ fn tree_event(broker: &mut Broker, ev: &TaintEvent, t: &mut Trees<'_>) {
                     }
                     t.set_origin(ev.tree_id, TreeOrigin::Script(script.clone()));
                     t.scripts.insert(ev.tree_id, script);
+                } else if ev.flags & taint::PT_NETPIPE != 0 {
+                    t.set_origin(ev.tree_id, TreeOrigin::Piped);
                 } else {
                     t.set_origin(ev.tree_id, TreeOrigin::Other);
                 }

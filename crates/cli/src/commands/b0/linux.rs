@@ -1357,7 +1357,10 @@ fn tell_refusal(ev: &prx_sd_realtime::taint::TaintEvent, origins: &super::sendpr
     let n = super::notices::Notice::new(super::notices::Kind::Refused, ev.tree_id).rule(&rule);
     let n = match refusal_program(origins, ev.tree_id, ev.tgid) {
         Some(p) => n.program(&p),
-        None => n,
+        None => n.piped(matches!(
+            origins.lock().get(&ev.tree_id),
+            Some(super::sendprompt::TreeOrigin::Piped)
+        )),
     };
     super::notices::post(ev.uid, &n);
 }
@@ -1369,7 +1372,7 @@ fn refusal_program(origins: &super::sendprompt::Origins, tree: u64, tgid: u32) -
     let origin = origins.lock().get(&tree).cloned();
     match origin {
         Some(TreeOrigin::Program(p) | TreeOrigin::Script(p)) => Some(p),
-        Some(TreeOrigin::Other) => None,
+        Some(TreeOrigin::Piped | TreeOrigin::Other) => None,
         None => std::fs::read_link(format!("/proc/{tgid}/exe")).ok(),
     }
 }
@@ -2026,7 +2029,7 @@ mod tests {
         origins
             .lock()
             .insert(2, TreeOrigin::Script(PathBuf::from("/home/a/Downloads/x.py")));
-        origins.lock().insert(3, TreeOrigin::Other);
+        origins.lock().insert(3, TreeOrigin::Piped);
         assert_eq!(
             refusal_program(&origins, 1, 1),
             Some(PathBuf::from("/home/a/Downloads/tool"))
