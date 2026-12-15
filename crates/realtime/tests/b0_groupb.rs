@@ -11,7 +11,9 @@
 //! ```
 //!
 //! Inert: `cat` and `sh` on files the test writes on a tmpfs it mounts
-//! itself (or, where tmpfs has no file handles, in a scratch directory).
+//! itself; the marks cover only that tmpfs. Each test holds a 60 s
+//! watchdog that aborts the test process, which closes its fanotify groups
+//! and so answers every open still held.
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr)]
@@ -31,6 +33,34 @@ struct Scratch {
     _tmp: tempfile::TempDir,
 }
 
+/// Aborts the process after 60 s unless dropped first.
+struct Watchdog(Arc<std::sync::atomic::AtomicBool>);
+
+impl Watchdog {
+    fn arm() -> Self {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < until {
+                if d.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("WATCHDOG: test ran past 60 s, aborting");
+            std::process::abort();
+        });
+        Self(done)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 impl Scratch {
     fn tmpfs() -> Self {
         let tmp = tempfile::tempdir().unwrap();
@@ -45,17 +75,6 @@ impl Scratch {
         Self {
             dir,
             mounted: true,
-            _tmp: tmp,
-        }
-    }
-
-    fn plain() -> Self {
-        let tmp = tempfile::tempdir_in("/var/tmp").unwrap();
-        let dir = tmp.path().join("fs");
-        std::fs::create_dir(&dir).unwrap();
-        Self {
-            dir,
-            mounted: false,
             _tmp: tmp,
         }
     }
@@ -112,6 +131,7 @@ fn cat(path: &Path) -> bool {
 #[test]
 #[ignore = "root only: fanotify filesystem marks; run in the rootful container"]
 fn held_opens_are_answered_by_the_policy() {
+    let _w = Watchdog::arm();
     let s = Scratch::tmpfs();
     for name in ["a-allow.txt", "a-deny.txt", "pool-allow.txt", "pool-deny.txt"] {
         std::fs::write(s.dir.join(name), b"x").unwrap();
@@ -139,13 +159,10 @@ fn held_opens_are_answered_by_the_policy() {
 #[test]
 #[ignore = "root only: fanotify filesystem marks; run in the rootful container"]
 fn changes_carry_names_and_objects() {
+    let _w = Watchdog::arm();
     let (mut g, rx) = NotifyGroup::start().unwrap();
-    let mut s = Scratch::tmpfs();
-    if let Err(e) = g.mark_filesystem(&s.dir) {
-        eprintln!("tmpfs has no file handles here ({e:#}); using /var/tmp");
-        s = Scratch::plain();
-        g.mark_filesystem(&s.dir).unwrap();
-    }
+    let s = Scratch::tmpfs();
+    g.mark_filesystem(&s.dir).unwrap();
     let ok = Command::new("sh")
         .arg("-c")
         .arg("echo one > a.txt && mv a.txt b.txt && rm b.txt")
