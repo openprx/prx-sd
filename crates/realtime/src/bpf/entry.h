@@ -183,10 +183,29 @@ struct argv_tok {
     __u64 eqhash;  /* hash of the bytes before the first '=' (--opt=value, MF-6a) */
 };
 
+/*
+ * The running state of the operand walk (opnd_step). It is kept in the map
+ * value, which the verifier does not track, not on the stack: there its
+ * counters were exact constants that changed with every byte, so no two
+ * iterations of the callback were the same state and the verifier walked
+ * every byte on every path (E2BIG at load).
+ */
+struct opnd_state {
+    __u32 clen;
+    __u32 count;
+    __u32 usable;
+    __u32 first;
+    __u32 second;
+    __u32 pad;
+    __u64 lit;
+    __u64 ch;
+};
+
 struct argv_scratch {
     char buf[2 * ARGV_MAX]; /* every index is masked with 2 * ARGV_MAX - 1 */
     struct argv_tok tok[TOKENS_MAX];
     __u64 comps[CHAIN_MAX]; /* operand components, first first */
+    struct opnd_state op;
 };
 
 /* Per-CPU scratch for a name read from the kernel. */

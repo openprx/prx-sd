@@ -1560,17 +1560,10 @@ static __always_inline __u64 shebang_sub(struct argv_scratch *s, __u32 nt, struc
     return 0;
 }
 
+/* The operand's place in the argument area; constant over the walk. */
 struct opnd_ctx {
     __u32 st;
     __u32 len;
-    __u32 clen;
-    __u32 count;
-    __u32 usable;
-    __u32 first;
-    __u32 second;
-    __u32 pad;
-    __u64 lit;
-    __u64 ch;
 };
 
 /* One byte of the operand, a '/' appended at the end (interp::operand_key). */
@@ -1581,33 +1574,40 @@ static long opnd_step(__u64 index, void *data)
     struct argv_scratch *s = bpf_map_lookup_elem(&argv_scratch, &zero);
     if (!s)
         return 1;
+    struct opnd_state *o = &s->op;
     __u32 j = (__u32)index;
     if (j > c->len)
         return 1;
     __u8 b = j < c->len ? s->buf[(c->st + j) & ARGV_MASK] : '/';
     if (j < c->len)
-        c->lit = fnv_step(c->lit, b);
+        o->lit = fnv_step(o->lit, b);
+    __u32 clen = o->clen;
     if (b == '/') {
-        bool dot = c->clen == 1 && c->first == '.';
-        bool dotdot = c->clen == 2 && c->first == '.' && c->second == '.';
+        bool dot = clen == 1 && o->first == '.';
+        bool dotdot = clen == 2 && o->first == '.' && o->second == '.';
         if (dotdot) {
-            c->usable = 0;
-        } else if (c->clen && !dot) {
-            if (c->count < CHAIN_MAX)
-                s->comps[c->count & (CHAIN_MAX - 1)] = c->ch;
-            c->count++;
+            o->usable = 0;
+        } else if (clen && !dot) {
+            __u32 count = o->count;
+            if (count < CHAIN_MAX)
+                s->comps[count & (CHAIN_MAX - 1)] = o->ch;
+            if (count <= CHAIN_MAX)
+                o->count = count + 1; /* CHAIN_MAX + 1: too many components */
         }
-        c->ch = FNV_OFF;
-        c->clen = 0;
+        o->ch = FNV_OFF;
+        o->clen = 0;
         return 0;
     }
-    if (c->clen == 0)
-        c->first = b;
-    else if (c->clen == 1)
-        c->second = b;
-    if (c->clen < NAME_HASH_MAX)
-        c->ch = fnv_step(c->ch, b);
-    c->clen++;
+    if (clen == 0)
+        o->first = b;
+    else if (clen == 1)
+        o->second = b;
+    if (clen < NAME_HASH_MAX) {
+        o->ch = fnv_step(o->ch, b);
+        o->clen = clen + 1;
+    } else {
+        o->clen = NAME_HASH_MAX; /* only 0, 1, 2 and "some" are told apart past the hashed bytes */
+    }
     return 0;
 }
 
@@ -1625,16 +1625,18 @@ static __always_inline void record_operand(struct argv_scratch *s, struct parse_
     struct opnd_ctx c = {};
     c.st = st;
     c.len = len;
-    c.usable = 1;
-    c.lit = FNV_OFF;
-    c.ch = FNV_OFF;
+    struct opnd_state *o = &s->op;
+    __builtin_memset(o, 0, sizeof(*o));
+    o->usable = 1;
+    o->lit = FNV_OFF;
+    o->ch = FNV_OFF;
     bpf_loop(LIT_MAX + 1, opnd_step, &c, 0);
-    ep->lit_hash = c.lit;
+    ep->lit_hash = o->lit;
     __u32 fl = EP_BIND | EP_LIT;
     if (abs)
         fl |= EP_LIT_ABS | EP_CHAIN_ABS;
-    __u32 count = c.count;
-    if (c.usable && count >= 1 && count <= CHAIN_MAX) {
+    __u32 count = o->count;
+    if (o->usable && count >= 1 && count <= CHAIN_MAX) {
         for (__u32 i = 0; i < CHAIN_MAX; i++) {
             if (i >= count)
                 break;
