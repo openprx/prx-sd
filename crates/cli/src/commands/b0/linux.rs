@@ -134,6 +134,9 @@ pub struct B0Context {
     pub grammar: Option<Arc<prx_sd_trust::interp::GrammarTable>>,
     /// What the service shares with the monitor (its file scanner).
     pub shared: Arc<Shared>,
+    /// What each governed tree started from, as the P1 thread found it (the
+    /// program a refusal notice offers to trust).
+    pub origins: super::sendprompt::Origins,
 }
 
 /// One registered layer.
@@ -719,6 +722,7 @@ impl Worker {
             set_plan: None,
             grammar: None,
             shared: Arc::clone(&shared),
+            origins: super::sendprompt::Origins::default(),
         };
         let mut registry = B0Registry::new();
         for c in components {
@@ -929,7 +933,7 @@ impl Worker {
                 let _ = self.ctx.runtime.maps().remove_trusted(&ev.obj);
             }
             self.audit.event(&ev, gov);
-            tell_refusal(&ev);
+            tell_refusal(&ev, &self.ctx.origins);
             if ev.kind == prx_sd_realtime::taint::EventKind::ListedCommand {
                 self.listed_command(&ev);
             }
@@ -1325,7 +1329,12 @@ static COMMAND_PATTERNS: std::sync::LazyLock<Vec<prx_sd_trust::objsets::CommandP
     std::sync::LazyLock::new(|| crate::commands::trust::effective_sets().command_patterns().to_vec());
 
 /// A tier 1 refusal in the critical ring, told to the process's user.
-fn tell_refusal(ev: &prx_sd_realtime::taint::TaintEvent) {
+///
+/// The program named (and offered for trust) is what the tree started
+/// from: its untrusted program, or the script a trusted interpreter runs;
+/// none when no one grant would change it (a network pipe). Before the P1
+/// thread has looked at the tree, the refusing process's own program.
+fn tell_refusal(ev: &prx_sd_realtime::taint::TaintEvent, origins: &super::sendprompt::Origins) {
     use prx_sd_realtime::selfprot::{EV_SET_REFUSED, EV_SP_REFUSED, SelfRefusal, SetRefusal};
     use prx_sd_realtime::taint::EventKind;
     let EventKind::Unknown(kind) = ev.kind else { return };
@@ -1346,11 +1355,23 @@ fn tell_refusal(ev: &prx_sd_realtime::taint::TaintEvent) {
         _ => return,
     };
     let n = super::notices::Notice::new(super::notices::Kind::Refused, ev.tree_id).rule(&rule);
-    let n = match std::fs::read_link(format!("/proc/{}/exe", ev.tgid)) {
-        Ok(p) => n.program(&p),
-        Err(_) => n,
+    let n = match refusal_program(origins, ev.tree_id, ev.tgid) {
+        Some(p) => n.program(&p),
+        None => n,
     };
     super::notices::post(ev.uid, &n);
+}
+
+/// The program a refusal in tree `tree` names: the tree's origin when the
+/// P1 thread recorded one, else the refusing process's own program.
+fn refusal_program(origins: &super::sendprompt::Origins, tree: u64, tgid: u32) -> Option<PathBuf> {
+    use super::sendprompt::TreeOrigin;
+    let origin = origins.lock().get(&tree).cloned();
+    match origin {
+        Some(TreeOrigin::Program(p) | TreeOrigin::Script(p)) => Some(p),
+        Some(TreeOrigin::Other) => None,
+        None => std::fs::read_link(format!("/proc/{tgid}/exe")).ok(),
+    }
 }
 
 /// One finished tree stop: logged, and told to the tree's users.
@@ -1467,16 +1488,19 @@ impl B0Component<B0Context> for NetComponent {
         }
         let (p1_tx, p1_rx) = mpsc::channel();
         let (p1_in_tx, p1_in_rx) = mpsc::channel();
-        let (store, table, flags, net, grammar) = (
+        let (store, table, flags, net, grammar, origins) = (
             Arc::clone(&ctx.store),
             Arc::clone(&ctx.table),
             ctx.runtime.maps().clone(),
             maps.clone(),
             ctx.grammar.clone(),
+            Arc::clone(&ctx.origins),
         );
         std::thread::Builder::new()
             .name("b0-p1".into())
-            .spawn(move || super::sendprompt::run(&p1_in_rx, &store, &table, flags, &net, grammar.as_deref()))
+            .spawn(move || {
+                super::sendprompt::run(&p1_in_rx, &store, &table, flags, &net, grammar.as_deref(), origins);
+            })
             .context("spawn the P1 thread")?;
         let forward_tx = p1_in_tx.clone();
         std::thread::Builder::new()
@@ -1988,6 +2012,35 @@ fn copy_open_files(dir: &Path, tgid: u32) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal names what its tree started from: the untrusted program,
+    /// or the script a trusted interpreter runs; nothing for a network pipe;
+    /// the refusing process's own program before the tree was looked at.
+    #[test]
+    fn refusals_name_the_tree_origin() {
+        use super::super::sendprompt::{Origins, TreeOrigin};
+        let origins = Origins::default();
+        origins
+            .lock()
+            .insert(1, TreeOrigin::Program(PathBuf::from("/home/a/Downloads/tool")));
+        origins
+            .lock()
+            .insert(2, TreeOrigin::Script(PathBuf::from("/home/a/Downloads/x.py")));
+        origins.lock().insert(3, TreeOrigin::Other);
+        assert_eq!(
+            refusal_program(&origins, 1, 1),
+            Some(PathBuf::from("/home/a/Downloads/tool"))
+        );
+        assert_eq!(
+            refusal_program(&origins, 2, 1),
+            Some(PathBuf::from("/home/a/Downloads/x.py"))
+        );
+        assert_eq!(refusal_program(&origins, 3, std::process::id()), None);
+        assert_eq!(
+            refusal_program(&origins, 4, std::process::id()),
+            std::fs::read_link("/proc/self/exe").ok()
+        );
+    }
 
     #[test]
     fn device_numbers_and_uuids_decode() {

@@ -68,6 +68,21 @@ const NOT_A_PROGRAM: u32 = taint::PT_HIJACKED
 /// The program behind each identity, for the notice.
 type Paths = Rc<RefCell<HashMap<ProgramId, PathBuf>>>;
 
+/// What a governed tree started from, for the notices of its refusals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeOrigin {
+    /// An untrusted program: trusting it is what helps.
+    Program(PathBuf),
+    /// A trusted interpreter running this untrusted script.
+    Script(PathBuf),
+    /// Nothing one grant would change (network pipe, hijack, inline code).
+    Other,
+}
+
+/// The origin of each tree the P1 thread was told about, shared with the
+/// service's refusal notices (which must not read user paths themselves).
+pub type Origins = Arc<parking_lot::Mutex<HashMap<u64, TreeOrigin>>>;
+
 /// What the P1 thread knows of the trees it was told about.
 struct Trees<'a> {
     store: &'a TrustStore,
@@ -77,6 +92,17 @@ struct Trees<'a> {
     grammar: Option<&'a GrammarTable>,
     /// The untrusted script each interpreter tree runs, for its notice.
     scripts: HashMap<u64, PathBuf>,
+    origins: Origins,
+}
+
+impl Trees<'_> {
+    fn set_origin(&self, tree: u64, origin: TreeOrigin) {
+        let mut o = self.origins.lock();
+        if o.len() >= PATHS_MAX {
+            o.clear();
+        }
+        o.insert(tree, origin);
+    }
 }
 
 /// The program identity of a stored identity key (the broker treats it as
@@ -304,6 +330,7 @@ pub fn run(
     flags: TaintMaps,
     net: &NetMaps,
     grammar: Option<&GrammarTable>,
+    origins: Origins,
 ) {
     preload(net, store, table);
     let paths: Paths = Rc::new(RefCell::new(HashMap::new()));
@@ -314,6 +341,7 @@ pub fn run(
         net,
         grammar,
         scripts: HashMap::new(),
+        origins,
     };
     let mut broker = P1Broker::new(
         NoticeSink {
@@ -360,10 +388,14 @@ fn tree_event(broker: &mut Broker, ev: &TaintEvent, t: &mut Trees<'_>) {
                     if t.scripts.len() >= PATHS_MAX {
                         t.scripts.clear();
                     }
+                    t.set_origin(ev.tree_id, TreeOrigin::Script(script.clone()));
                     t.scripts.insert(ev.tree_id, script);
+                } else {
+                    t.set_origin(ev.tree_id, TreeOrigin::Other);
                 }
                 return;
             };
+            t.set_origin(ev.tree_id, TreeOrigin::Program(path.clone()));
             if let PromptKey::Program { identity, .. } = id.key {
                 let mut p = t.paths.borrow_mut();
                 if p.len() >= PATHS_MAX {
@@ -384,6 +416,7 @@ fn tree_event(broker: &mut Broker, ev: &TaintEvent, t: &mut Trees<'_>) {
         }
         EventKind::TreeEnd => {
             t.scripts.remove(&ev.tree_id);
+            t.origins.lock().remove(&ev.tree_id);
             broker.on_tree_exit(ev.tree_id);
         }
         _ => {}
