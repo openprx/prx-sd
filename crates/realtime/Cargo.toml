@@ -45,6 +45,7 @@ test-hooks = []
 [dev-dependencies]
 prx-sd-realtime = { path = ".", features = ["test-hooks"] }
 # The compiled interpreter grammars, for the B0-L2E root tests (tests/b0_entry.rs).
+# The self-protection floors (src/selfprot.rs) are checked against the compiled object sets.
 prx-sd-trust = { workspace = true }
 
 [lints]
