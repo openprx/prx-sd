@@ -113,6 +113,7 @@ pub fn event_line(ev: &TaintEvent, now_ms: i64, gov: Option<GovRecord>) -> Optio
         EventKind::PendingHash => "pending_hash",
         EventKind::Hijack => "hijack",
         EventKind::MapSweep => "map_sweep",
+        EventKind::ListedCommand => "listed_command",
         EventKind::BprmLevel | EventKind::Unknown(_) => return None,
     };
     let mut line = json!({

@@ -1053,13 +1053,42 @@ static __always_inline bool taint_exec_base(struct task_struct *p, struct linux_
     return true;
 }
 
+/*
+ * A governed process that execs a listed command (command_patterns: snapshot and backup destruction, mount
+ * helpers; design 3.3, A2 and A3) is held stopped before its first instruction, so the service can read the new
+ * argv and kill or resume it (PT_STOP_CMDPAT). The stop is in place before the record goes out; a record that
+ * cannot go out would leave nothing to resume it, so the process is killed (M15).
+ */
+static __always_inline void cmdpat_hold(struct task_struct *p, struct linux_binprm *bprm)
+{
+    struct proc_trust *t = trust_get(p, false);
+    if (!t || !governed(t->flags))
+        return;
+    struct file *file = bprm->file;
+    if (!file || !file_trusted(file, task_uid(p)))
+        return;
+    struct obj_key k = {};
+    struct inode *inode = BPF_CORE_READ(file, f_inode);
+    if (!inode || !obj_key_of(inode, &k, NULL))
+        return;
+    struct trusted_val *tv = bpf_map_lookup_elem(&trusted_inode, &k);
+    if (!tv || !(tv->id_bits & ID_CMDPAT))
+        return;
+    __sync_fetch_and_or(&t->flags, PT_SD_STOPPED | PT_STOP_CMDPAT);
+    bpf_send_signal(SIGSTOP);
+    if (!emit(EV_CMDPAT, p, t->tree_id, t->flags, 0, &k))
+        bpf_send_signal(SIGKILL);
+}
+
 /* After the new image is committed and before its first instruction (KC-4). */
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(taint_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
 {
     /* The entry-point rules run after TR-4 (d) cleared the previous image's operand. */
-    if (taint_exec_base(p, bprm))
+    if (taint_exec_base(p, bprm)) {
         entry_exec(p, bprm);
+        cmdpat_hold(p, bprm);
+    }
     return 0;
 }
 

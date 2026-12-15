@@ -1045,6 +1045,36 @@ impl TaintMaps {
         })
     }
 
+    /// Ends the hold of a listed command (design 3.3): with `allow`, clears
+    /// `PT_STOP_CMDPAT` and resumes the process when nobody else keeps it
+    /// stopped; otherwise kills it. The pidfd is opened first, so a pid
+    /// reused after the process died is never signalled.
+    pub fn release_command(&self, pid: u32, allow: bool) -> Result<()> {
+        let pidfd = pidfd_open(pid).with_context(|| format!("pidfd of {pid}"))?;
+        let sig = if allow {
+            if !self.unstop(pid, None, taint::PT_STOP_CMDPAT)? {
+                return Ok(());
+            }
+            libc::SIGCONT
+        } else {
+            libc::SIGKILL
+        };
+        // SAFETY: pidfd_send_signal with a valid pidfd, a signal number, no siginfo and no flags.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("signal {sig} to {pid}"));
+        }
+        Ok(())
+    }
+
     /// Clears stop reason `reason` (a `PT_STOP_*` bit) of process `pid` in
     /// the kernel, and `PT_SD_STOPPED` with it when no other reason is left
     /// (audit round 2, G-R2-3). True when this caller must resume the
@@ -2956,6 +2986,28 @@ struct ServiceHooks<'a> {
 /// `aux` of a `GovWritten` event recovered from `gov_lost`.
 pub const GOV_RECOVERED: u32 = 1;
 
+/// Sends again every process still held at a listed command
+/// (`PT_STOP_CMDPAT`): its first record may have been lost, or the service
+/// restarted, and nothing else would resume or kill it (design 3.3). A
+/// second decision on a process already released changes nothing.
+fn resend_held_commands(recs: &[TrustRec], observer: Option<&std::sync::mpsc::Sender<TaintEvent>>) {
+    let Some(tx) = observer else { return };
+    let now = boottime_ns();
+    for r in recs.iter().filter(|r| r.flags & taint::PT_STOP_CMDPAT != 0) {
+        let _ = tx.send(TaintEvent {
+            ts_ns: now,
+            tree_id: r.tree_id,
+            kind: taint::EventKind::ListedCommand,
+            tgid: r.tgid,
+            tid: r.tgid,
+            uid: r.uid,
+            flags: r.flags,
+            aux: 0,
+            obj: ObjKey::default(),
+        });
+    }
+}
+
 /// Records every parked `gov_written` record, then resumes the writers the
 /// kernel stopped for them (design 1.10, audit M10): clears `PT_SD_STOPPED`
 /// with the start-time check and sends `SIGCONT` through a pidfd opened
@@ -3113,6 +3165,9 @@ fn run_taint_service(
                 && let Err(e) = recover_gov_lost(maps, r, observer)
             {
                 tracing::warn!("lost gov_written recovery failed: {e:#}");
+            }
+            if let Some(r) = &recs {
+                resend_held_commands(r, observer);
             }
         }
         if actions.is_empty() {

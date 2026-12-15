@@ -19,6 +19,8 @@
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod audit;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+pub mod cmdpat;
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod component;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod events;

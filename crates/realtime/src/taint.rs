@@ -62,6 +62,9 @@ pub const PT_COUNTED: u32 = 1 << 31;
 /// reason with [`PT_SD_STOPPED`] and clears only its own reason
 /// ([`CTL_PROC_UNSTOP`]); the process resumes only when no reason is left.
 pub const PT_STOP_GOVLOST: u32 = 1 << 30;
+/// Stop reason: a listed command held at exec until the service has read
+/// its argv (design 3.3, A2 and A3).
+pub const PT_STOP_CMDPAT: u32 = 1 << 25;
 /// Every stop reason bit (bits 24 to 30); bits 24 to 29 are free for further
 /// reasons (B0-L2S absent mode takes one).
 pub const PT_STOP_REASONS: u32 = 0x7f << 24;
@@ -942,6 +945,8 @@ pub enum EventKind {
     Hijack,
     /// Tier 2: a writer of a mapped trusted object was stopped for the mapper sweep (G2).
     MapSweep,
+    /// A governed process execed a listed command and is held stopped (3.3).
+    ListedCommand,
     /// A kind this build does not know.
     Unknown(u32),
 }
@@ -960,6 +965,7 @@ impl EventKind {
             8 => Self::PendingHash,
             9 => Self::Hijack,
             10 => Self::MapSweep,
+            11 => Self::ListedCommand,
             other => Self::Unknown(other),
         }
     }
@@ -1030,6 +1036,7 @@ impl TaintEvent {
             EventKind::PendingHash => 8,
             EventKind::Hijack => 9,
             EventKind::MapSweep => 10,
+            EventKind::ListedCommand => 11,
             EventKind::Unknown(v) => v,
         };
         let mut w = Wr::<{ Self::KERNEL_SIZE }>::new();

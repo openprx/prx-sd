@@ -837,8 +837,46 @@ impl Worker {
             }
             self.audit.event(&ev, gov);
             tell_refusal(&ev);
+            if ev.kind == prx_sd_realtime::taint::EventKind::ListedCommand {
+                self.listed_command(&ev);
+            }
             self.registry.on_taint_event(&mut self.ctx, &ev);
         }
+    }
+
+    /// A governed process held at a listed command (3.3): read its new argv,
+    /// then kill it (A2, A3) or resume it.
+    fn listed_command(&mut self, ev: &prx_sd_realtime::taint::TaintEvent) {
+        let pid = ev.tgid;
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return; // gone
+        };
+        let argv = super::cmdpat::split_cmdline(&raw);
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        let rule = super::cmdpat::rule(&COMMAND_PATTERNS, &exe, &argv, cwd.as_deref());
+        if let Err(e) = self.ctx.runtime.maps().release_command(pid, rule.is_none()) {
+            tracing::debug!(pid, "held command not released: {e:#}");
+            return;
+        }
+        let Some(rule) = rule else { return };
+        let shown: Vec<&str> = argv.iter().take(8).map(String::as_str).collect();
+        tracing::warn!(
+            pid,
+            tree = ev.tree_id,
+            rule = format!("A{rule}"),
+            exe = %exe.display(),
+            argv = ?shown,
+            "a governed program ran a listed command; it was killed"
+        );
+        self.audit.service(
+            "listed_command_refused",
+            json!({ "tgid": pid, "tree": ev.tree_id, "rule": rule, "exe": exe.to_string_lossy() }),
+        );
+        let n = super::notices::Notice::new(super::notices::Kind::Refused, ev.tree_id)
+            .rule(&format!("A{rule}"))
+            .program(&exe);
+        super::notices::post(ev.uid, &n);
     }
 
     fn drain_retired(&self) {
@@ -1141,6 +1179,10 @@ impl B0Component<B0Context> for StopComponent {
         drop(self.runtime.take());
     }
 }
+
+/// The command patterns in force for listed commands held at exec (3.3).
+static COMMAND_PATTERNS: std::sync::LazyLock<Vec<prx_sd_trust::objsets::CommandPattern>> =
+    std::sync::LazyLock::new(|| crate::commands::trust::effective_sets().command_patterns().to_vec());
 
 /// A tier 1 refusal in the critical ring, told to the process's user.
 fn tell_refusal(ev: &prx_sd_realtime::taint::TaintEvent) {

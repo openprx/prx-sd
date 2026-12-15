@@ -57,6 +57,7 @@
 /* Registered reasons of other units: B0-L2S absent mode (selfprot.h) and the B0-L2M sweep. */
 /* PT_STOP_ABSENT (1u << 24) is defined in selfprot.h. */
 #define PT_STOP_MAPSWEEP   (1u << 29) /* tier 2 mapped-trusted-object sweep (B0-L2M, revision 6.1 G2) */
+#define PT_STOP_CMDPAT     (1u << 25) /* a listed command held at exec until its argv is decided (3.3) */
 #define PT_STOP_REASONS    (0x7fu << 24)
 
 /* governed(p) (design 1.4, revision 3) */
@@ -163,6 +164,7 @@
 #define EV_PENDING_HASH  8  /* a memory-only exec by a non-governed process (L1-6) */
 #define EV_HIJACK        9  /* a trusted process became PT_HIJACKED (2.4); aux: HJ_* */
 #define EV_MAP_SWEEP    10  /* tier 2: a writer of a mapped trusted object was stopped (G2) */
+#define EV_CMDPAT       11  /* a governed process execed a listed command; held stopped for the service (3.3) */
 /* B0-L2S (selfprot.h): EV_SP_ABSENT 64, EV_SP_ENTERED 65, EV_SP_REFUSED 66. */
 
 /* ── Structures ───────────────────────────────────────────────────────── */
