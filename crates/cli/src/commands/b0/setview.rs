@@ -152,6 +152,66 @@ pub const fn into_rule(bits: u32, pkgfile: bool, root: bool) -> u32 {
     set_rule(bits, set_op::INTO, false, pkgfile, root, false)
 }
 
+/// Whether a write of network data into an object with set bits `bits`
+/// by a trusted writer is reverted (R2-5): persistence, package-manager
+/// names excepted.
+pub const fn reverts_network_writes(bits: u32) -> bool {
+    use prx_sd_realtime::selfprot::set_bits as b;
+    bits & b::PERSIST != 0 && bits & MANAGER_NAMES == 0
+}
+
+/// File contents by object, bounded in total: what a persistence member
+/// held at its last trusted open (R2-5). Over the bound everything kept so
+/// far is dropped, so the newest content always fits.
+pub struct Snapshots {
+    by: HashMap<(u64, u64), Vec<u8>>,
+    bytes: usize,
+    max: usize,
+}
+
+impl Snapshots {
+    /// An empty cache of at most `max` bytes.
+    pub fn new(max: usize) -> Self {
+        Self {
+            by: HashMap::new(),
+            bytes: 0,
+            max,
+        }
+    }
+
+    /// Keeps `content` for `obj`, in place of what was kept for it.
+    pub fn put(&mut self, obj: (u64, u64), content: Vec<u8>) {
+        if let Some(old) = self.by.remove(&obj) {
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+        if content.len() > self.max {
+            return;
+        }
+        if self.bytes + content.len() > self.max {
+            self.by.clear();
+            self.bytes = 0;
+        }
+        self.bytes += content.len();
+        self.by.insert(obj, content);
+    }
+
+    /// What is kept for `obj`.
+    pub fn get(&self, obj: (u64, u64)) -> Option<&[u8]> {
+        self.by.get(&obj).map(Vec::as_slice)
+    }
+
+    /// Whether anything is kept for `obj`.
+    pub fn contains(&self, obj: (u64, u64)) -> bool {
+        self.by.contains_key(&obj)
+    }
+
+    /// Bytes kept.
+    #[cfg(test)]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// The filesystems holding set objects, pseudo filesystems left out, in the
 /// order the plan names them.
 pub fn set_mounts(plan: &KernelPlan, mounts: &[PathBuf]) -> Vec<PathBuf> {
@@ -291,6 +351,35 @@ mod tests {
         assert_eq!(into_rule(b::ANCHORS | b::REPOMETA, false, false), 0);
         assert_eq!(into_rule(b::BACKUPS, false, false), 0, "not a D-A3r set");
         assert_eq!(into_rule(0, false, false), 0);
+    }
+
+    #[test]
+    fn kept_contents_stay_within_their_bound() {
+        let mut s = Snapshots::new(10);
+        s.put((1, 1), b"abcd".to_vec());
+        s.put((1, 2), b"efgh".to_vec());
+        assert_eq!(s.bytes(), 8);
+        s.put((1, 1), b"ab".to_vec());
+        assert_eq!(
+            (s.bytes(), s.get((1, 1))),
+            (6, Some(b"ab".as_slice())),
+            "replaced, not added"
+        );
+        s.put((1, 3), b"ijklmn".to_vec());
+        assert!(!s.contains((1, 2)), "over the bound the old contents go");
+        assert_eq!((s.bytes(), s.get((1, 3))), (6, Some(b"ijklmn".as_slice())));
+        s.put((1, 4), vec![0; 11]);
+        assert!(!s.contains((1, 4)), "larger than the whole bound: not kept");
+        assert!(s.contains((1, 3)));
+    }
+
+    #[test]
+    fn network_writes_are_reverted_in_persistence_only() {
+        assert!(reverts_network_writes(b::PERSIST));
+        assert!(reverts_network_writes(b::PERSIST | b::SECTOOLS));
+        assert!(!reverts_network_writes(b::CRED));
+        assert!(!reverts_network_writes(b::PERSIST | b::PKGDB));
+        assert!(!reverts_network_writes(0));
     }
 
     #[test]

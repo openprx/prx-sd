@@ -27,6 +27,14 @@
 //! a mirror link, refreshed when a trusted process replaces it), and stops
 //! the tree.
 //!
+//! Network data a trusted writer puts into a persistence object (R2-5:
+//! `curl u >> ~/.bashrc`, `curl -o ~/.config/autostart/u.desktop u`) is
+//! reverted in tier 2: every trusted open of a small persistence member
+//! keeps its content in memory (never once the object carries the kernel's
+//! network-derived mark), and a close after writing of an object with that
+//! mark puts the content back, or moves a file the writer created into the
+//! trash. The writer is trusted, so nothing is stopped.
+//!
 //! Rule M counts destructive changes per tree (a rewrite into random content
 //! of another type, a truncation below a tenth, the deletion of a kept file,
 //! a rename to an unknown extension) and stops the tree when a window
@@ -53,6 +61,7 @@ use prx_sd_realtime::groupb::{
 };
 use prx_sd_realtime::stop::{StopCause, StopHandle, StopReport};
 use prx_sd_realtime::taint::{INTENT_TRUNC, INTENT_WRITE, PT_PKGFILE};
+use prx_sd_realtime::taint_entry::OM_NET_DERIVED;
 use prx_sd_safefs::fsat;
 use prx_sd_sdk::{B0Tier, DegradedRow};
 use prx_sd_trust::objsets::{ObjectSets, SetMask};
@@ -64,7 +73,7 @@ use super::component::{B0Component, StopKind};
 use super::linux::B0Context;
 use super::model::{self, ComponentReport, CoreRule};
 use super::rule_m::{self, Windows};
-use super::setview::{self, SetsView, set_mounts};
+use super::setview::{self, SetsView, Snapshots, set_mounts};
 use super::versions::{self, Facts, Kind, Location, Record, Store};
 
 /// Pool threads that take the copies.
@@ -85,6 +94,10 @@ const MAINTAIN_EVERY: Duration = Duration::from_secs(3600);
 const VOLUMES_EVERY: Duration = Duration::from_secs(30);
 /// How long the restore waits for the last changes of a stopped tree.
 const SETTLE: Duration = Duration::from_millis(500);
+/// Persistence members larger than this keep no content in memory (R2-5).
+const SNAP_FILE_MAX: u64 = 256 << 10;
+/// How long a trusted creation of a persistence name counts as new.
+const FRESH_FOR: Duration = Duration::from_secs(600);
 /// Largest executable a rule M stop quarantines.
 const QUARANTINE_MAX: u64 = 512 << 20;
 
@@ -137,6 +150,10 @@ struct State {
     protected: Mutex<HashMap<PathBuf, (u64, u64)>>,
     /// A new plan's members are still to be mirrored.
     protect_dirty: AtomicBool,
+    /// Content of persistence members at their last trusted open (R2-5).
+    snapshots: Mutex<Snapshots>,
+    /// Persistence names a trusted process created, by object.
+    fresh: Mutex<HashMap<(u64, u64), (PathBuf, Instant)>>,
 }
 
 /// Where a governed creation stands.
@@ -465,10 +482,126 @@ impl State {
         Ok(Some((moved, restored)))
     }
 
+    // ── R2-5: network data into persistence by a trusted writer ────────────
+
+    fn snapshot_wanted(&self, md: &std::fs::Metadata, path: &Path) -> bool {
+        self.enforce_sets
+            && md.size() <= SNAP_FILE_MAX
+            && setview::reverts_network_writes(self.set_bits(md, Some(path)))
+    }
+
+    /// Whether the kernel marked the object as written by a process that
+    /// handled network data.
+    fn network_derived(&self, file: &File) -> bool {
+        matches!(self.maps.object_key(file), Ok(Some(k)) if self.maps.obj_mark(&k).is_ok_and(|m| m & OM_NET_DERIVED != 0))
+    }
+
+    /// Keeps the content of a persistence member a trusted process opens.
+    fn snapshot(&self, open: &HeldOpen) {
+        let Ok(md) = open.file.metadata() else { return };
+        let Some(path) = fd_path(&open.file) else { return };
+        if !self.snapshot_wanted(&md, &path) || self.network_derived(&open.file) {
+            return;
+        }
+        let content = read_head(&open.file, usize::try_from(md.size()).unwrap_or(0));
+        self.snapshots.lock().put((md.dev(), md.ino()), content);
+    }
+
+    /// A trusted creation of a persistence name (the revert removes it).
+    fn trusted_created(&self, path: &Path, md: &std::fs::Metadata) {
+        if !self.enforce_sets || !setview::reverts_network_writes(self.set_bits(md, Some(path))) {
+            return;
+        }
+        let mut f = self.fresh.lock();
+        if f.len() >= MAP_MAX {
+            f.retain(|_, (_, at)| at.elapsed() < FRESH_FOR);
+        }
+        f.insert((md.dev(), md.ino()), (path.to_path_buf(), Instant::now()));
+    }
+
+    /// A trusted writer closed a file: a persistence member that now
+    /// carries network data is reverted.
+    fn trusted_closed(&self, c: &FsChange) {
+        if !self.enforce_sets {
+            return;
+        }
+        // Every close after writing on the marked filesystems arrives here:
+        // only objects whose content was kept, or that were created at a
+        // persistence name, are opened (an O_PATH descriptor is enough to
+        // tell).
+        let Some(fd) = c.obj.as_ref().and_then(|h| h.open().ok()) else {
+            return;
+        };
+        let pathfd = File::from(fd);
+        let Ok(id) = pathfd.metadata() else { return };
+        let key = (id.dev(), id.ino());
+        if !self.snapshots.lock().contains(key) && !self.fresh.lock().contains_key(&key) {
+            return;
+        }
+        let Ok(file) = groupb::reopen_for_read(&OwnedFd::from(pathfd)) else {
+            return;
+        };
+        let Ok(md) = file.metadata() else { return };
+        if !md.is_file() {
+            return;
+        }
+        let Some(path) = fd_path(&file) else { return };
+        if !setview::reverts_network_writes(self.set_bits(&md, Some(&path))) || !self.network_derived(&file) {
+            return;
+        }
+        let writer = std::fs::read_link(format!("/proc/{}/exe", c.pid)).unwrap_or_default();
+        let obj = (md.dev(), md.ino());
+        let fresh = self
+            .fresh
+            .lock()
+            .remove(&obj)
+            .filter(|(p, at)| *p == path && at.elapsed() < FRESH_FOR);
+        let done = if fresh.is_some() {
+            self.trash_if_same(&path, obj)
+                .map(|t| format!("moved into the trash as {t}"))
+        } else {
+            let kept = self.snapshots.lock().get(obj).map(<[u8]>::to_vec);
+            kept.context("no earlier content was kept").and_then(|content| {
+                rewrite(&file, &content)?;
+                Ok("earlier content put back".to_owned())
+            })
+        };
+        match done {
+            Ok(how) => tracing::warn!(
+                pid = c.pid,
+                writer = %writer.display(),
+                path = %path.display(),
+                how,
+                "network data written into a startup location was reverted"
+            ),
+            Err(e) => tracing::error!(
+                pid = c.pid,
+                writer = %writer.display(),
+                path = %path.display(),
+                "network data written into a startup location was not reverted: {e:#}"
+            ),
+        }
+    }
+
+    /// Moves the entry at `path` into the trash when it is still `obj`.
+    fn trash_if_same(&self, path: &Path, obj: (u64, u64)) -> Result<String> {
+        let name = path.file_name().context("no name")?;
+        let dir = open_dir(path.parent().context("no parent")?)?;
+        let now = fsat::entry_facts(&dir, name)?.context("gone")?;
+        anyhow::ensure!((now.stamp.dev, now.stamp.ino) == obj, "replaced in the meantime");
+        let store = self
+            .store_for(obj.0, path)
+            .context("no version store on this filesystem")?;
+        let t = store.move_to_trash(&dir, name)?;
+        self.protected.lock().remove(path);
+        Ok(t)
+    }
+
     // ── V1: the held write-open ────────────────────────────────────────────
 
     fn version_open(&self, open: &HeldOpen) -> Result<OpenAnswer> {
         let Some(tree) = self.tree_of(open.pid) else {
+            self.snapshot(open);
             return Ok(OpenAnswer::Allow);
         };
         // Without the opener's intent the open counts as a read: a set
@@ -603,6 +736,8 @@ impl State {
             ChangeKind::CloseWrite => {
                 if let Some(tree) = tree {
                     self.closed_after_write(tree, &c);
+                } else if !c.is_dir {
+                    self.trusted_closed(&c);
                 }
             }
         }
@@ -628,6 +763,7 @@ impl State {
                 .and_then(open_regular)
                 .or_else(|| open_path_regular(&path))
         {
+            self.trusted_created(&path, &md);
             self.keep_protected(&path, &file, &md);
         }
         if !versions::in_scope(&path, &self.homes) {
@@ -699,7 +835,20 @@ impl State {
         let to_scope = versions::in_scope(&to_path, &self.homes);
         let from_scope = from_path.as_deref().is_some_and(|p| versions::in_scope(p, &self.homes));
         let Some(tree) = tree else {
-            if self.protects(&to_path) {
+            if self.protects(&to_path) && self.network_derived(&file) {
+                match self.undo_into(to, &to_path) {
+                    Ok(_) => tracing::warn!(
+                        pid = to.pid,
+                        path = %to_path.display(),
+                        "a network-derived file moved into a protected location was reverted"
+                    ),
+                    Err(e) => tracing::error!(
+                        pid = to.pid,
+                        path = %to_path.display(),
+                        "a network-derived file moved into a protected location was not reverted: {e:#}"
+                    ),
+                }
+            } else if self.protects(&to_path) {
                 self.keep_protected(&to_path, &file, &md);
             } else if to_scope && let Some(store) = self.store_for(md.dev(), &to_path) {
                 mirror(&store, &file, &md);
@@ -822,6 +971,7 @@ impl State {
                 self.note_pid(open.pid, p.tree_id);
                 if watched { None } else { Some(OpenAnswer::AllowIgnore) }
             }
+            _ if watched && self.snapshot_wanted(&md, &path) => None,
             _ if watched => Some(OpenAnswer::Allow),
             _ => Some(OpenAnswer::AllowIgnore),
         }
@@ -896,6 +1046,21 @@ fn remove_if_empty(path: &Path, obj: (u64, u64)) {
             Err(e) => tracing::warn!(path = %path.display(), "refused creation not removed: {e}"),
         }
     }
+}
+
+/// Puts `content` back into the object `file` holds (opened again for
+/// writing through its descriptor, so the same object whatever its name).
+/// The truncating open by sd also clears the kernel's network-derived mark.
+fn rewrite(file: &File, content: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let mut w = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .context("open for writing")?;
+    w.write_all(content).context("write")?;
+    w.sync_data().context("sync")?;
+    Ok(())
 }
 
 /// The existing directory at `path`, walked with descriptors.
@@ -1165,6 +1330,8 @@ impl B0Component<B0Context> for VersioningComponent {
             refusals: Mutex::new(HashMap::new()),
             protected: Mutex::new(HashMap::new()),
             protect_dirty: AtomicBool::new(false),
+            snapshots: Mutex::new(Snapshots::new(32 << 20)),
+            fresh: Mutex::new(HashMap::new()),
         });
         let perm = PermGroup::start(Arc::new(Policy(Arc::clone(&state))), COPY_WORKERS)?;
         let (notify, changes) = NotifyGroup::start()?;

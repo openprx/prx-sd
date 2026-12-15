@@ -80,7 +80,8 @@ pub struct Config {
     pub scope_cgroup: Option<PathBuf>,
     /// The cgroup tree of the per-tree cgroups.
     pub cgroup: CgroupLayout,
-    /// Never use `fmod_ret` refusal (a kernel where it misbehaves).
+    /// Never use `fmod_ret` refusal (a kernel where it misbehaves): set by
+    /// `PRX_SD_B0_NO_FMOD_RET=1` in the service's environment.
     pub disable_fmod_ret: bool,
     /// The root the object sets are resolved under (`/`).
     pub root: PathBuf,
@@ -94,7 +95,7 @@ impl Config {
             pin_dir: TaintOptions::system_pin_dir(),
             scope_cgroup: None,
             cgroup: CgroupLayout::system(),
-            disable_fmod_ret: false,
+            disable_fmod_ret: std::env::var_os("PRX_SD_B0_NO_FMOD_RET").is_some_and(|v| v == "1"),
             root: PathBuf::from("/"),
         }
     }
@@ -565,6 +566,11 @@ impl Worker {
     fn stage1(config: &Config, shared: Arc<Shared>, components: Vec<Component>) -> Result<Self> {
         let report = probe::run_probes();
         let decision = decide_tier(&report, config.disable_fmod_ret);
+        tracing::info!(
+            tier = ?model::wire_tier(decision),
+            fmod_ret_disabled = config.disable_fmod_ret,
+            "default protection tier chosen"
+        );
         if decision.tier == Tier::Off {
             anyhow::bail!("the kernel offers no B0 tier ({:?})", decision.off_reason);
         }
