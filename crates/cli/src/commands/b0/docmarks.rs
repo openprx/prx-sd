@@ -11,6 +11,10 @@
 //! kernel itself (`DOC_DERIVED`, 4.5); what a governed tree writes before
 //! is its own file and is not marked.
 //!
+//! A user directory that is a link (a Documents folder on a second disk) is
+//! a document location at its target too; [`data_roots`] gives those
+//! targets to versioning, so they are versioned like the homes.
+//!
 //! A home's `~/.config/user-dirs.dirs` that a program that is not governed
 //! writes anew (created or moved into place, as `xdg-user-dirs-update`
 //! and file managers do) is read again: the directories it names are added
@@ -59,6 +63,69 @@ fn user_dirs_text(home: &Path) -> Option<String> {
     Some(text)
 }
 
+/// The XDG user directories of `home`: its `user-dirs.dirs`, or the
+/// defaults.
+fn user_dirs_of(home: &Path) -> UserDirs {
+    user_dirs_text(home).map_or_else(|| UserDirs::defaults(home), |text| UserDirs::parse(home, &text))
+}
+
+/// `dirs` and, when one of its directories is a link, the same set with
+/// the link targets.
+fn with_targets(dirs: UserDirs) -> Vec<UserDirs> {
+    let resolved = dirs.resolved(|p| std::fs::canonicalize(p).ok());
+    std::iter::once(dirs).chain(resolved).collect()
+}
+
+/// Top-level directories that never hold a person's data folder.
+const SYSTEM_TOP: [&str; 17] = [
+    "/etc", "/usr", "/var", "/opt", "/boot", "/proc", "/sys", "/dev", "/run", "/tmp", "/bin", "/sbin", "/lib",
+    "/lib32", "/lib64", "/snap", "/root",
+];
+
+/// Whether `real` (a canonical directory) may be a person's data folder:
+/// at least two levels deep and not in a system location.
+fn data_root_allowed(real: &Path) -> bool {
+    real.components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count()
+        >= 2
+        && !SYSTEM_TOP.iter().any(|s| real.starts_with(s))
+}
+
+/// The folders of the people's XDG user directories outside every home (a
+/// Documents folder linked to, or named on, a second disk): directories the
+/// home's owner (not root) owns, outside system locations. Versioning
+/// treats them as it treats the homes.
+pub fn data_roots(homes: &[PathBuf]) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut out: Vec<PathBuf> = Vec::new();
+    for home in homes {
+        let Ok(owner) = std::fs::metadata(home).map(|m| m.uid()) else {
+            continue;
+        };
+        if owner == 0 {
+            continue;
+        }
+        for (_, dir) in user_dirs_of(home).iter() {
+            let Ok(real) = std::fs::canonicalize(dir) else {
+                continue;
+            };
+            if homes.iter().any(|h| real.starts_with(h))
+                || out.iter().any(|o| real.starts_with(o))
+                || !data_root_allowed(&real)
+            {
+                continue;
+            }
+            if std::fs::metadata(&real).is_ok_and(|m| m.is_dir() && m.uid() == owner) {
+                tracing::info!(home = %home.display(), "a user folder outside the home is protected too");
+                out.retain(|o| !o.starts_with(&real));
+                out.push(real);
+            }
+        }
+    }
+    out
+}
+
 /// The document marks of the homes.
 pub struct DocMarks {
     maps: NetMaps,
@@ -73,10 +140,7 @@ pub struct DocMarks {
 
 impl DocMarks {
     pub fn new(maps: NetMaps, table: Arc<FsTable>, homes: &[PathBuf]) -> (Arc<Self>, Receiver<PathBuf>) {
-        let dirs = homes
-            .iter()
-            .map(|h| user_dirs_text(h).map_or_else(|| UserDirs::defaults(h), |text| UserDirs::parse(h, &text)))
-            .collect();
+        let dirs = homes.iter().flat_map(|h| with_targets(user_dirs_of(h))).collect();
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
         let marks = Arc::new(Self {
             maps,
@@ -94,15 +158,12 @@ impl DocMarks {
         self.dirs
             .read()
             .iter()
-            .filter(|d| path.starts_with(d.home()))
+            .filter(|d| d.covers(path))
             .any(|d| classify(path, d, false) == DocClass::Doc)
     }
 
     fn in_a_home(&self, path: &Path) -> bool {
-        self.dirs
-            .read()
-            .iter()
-            .any(|d| path.starts_with(d.home()) && path != d.home())
+        self.dirs.read().iter().any(|d| d.covers(path) && path != d.home())
     }
 
     /// The home whose `user-dirs.dirs` is `path`.
@@ -129,7 +190,7 @@ impl DocMarks {
             return Vec::new();
         }
         tracing::info!(home = %home.display(), added = new.len(), "user directories changed; documents in the new ones are protected too");
-        dirs.push(next);
+        dirs.extend(with_targets(next));
         new
     }
 

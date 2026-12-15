@@ -196,6 +196,32 @@ impl UserDirs {
         self.dirs.iter().map(|(d, p)| (*d, p.as_path()))
     }
 
+    /// The same directories with each one `resolve` maps (a link followed
+    /// to a folder on another disk) replaced by its target; `None` when no
+    /// directory changes.
+    pub fn resolved(&self, resolve: impl Fn(&Path) -> Option<PathBuf>) -> Option<Self> {
+        let mut changed = false;
+        let dirs = self
+            .dirs
+            .iter()
+            .map(|(d, p)| {
+                let r = resolve(p).filter(|r| r != p && normal(r) && r != &self.home);
+                changed |= r.is_some();
+                (*d, r.unwrap_or_else(|| p.clone()))
+            })
+            .collect();
+        changed.then(|| Self {
+            home: self.home.clone(),
+            dirs,
+        })
+    }
+
+    /// Whether `path` is below the home or one of the directories (which
+    /// may lie outside the home).
+    pub fn covers(&self, path: &Path) -> bool {
+        path.starts_with(&self.home) || self.dirs.values().any(|d| path.starts_with(d))
+    }
+
     /// The directories of `self` that none of `known` has, whatever their
     /// role there: the ones a later change of the file adds, when the
     /// earlier sets are kept (paths only add, M4).
@@ -451,6 +477,29 @@ mod tests {
         assert_eq!(doc("/home/alice/data/export.CSV"), DocClass::Doc);
         assert_eq!(doc("/home/alice/scans/a.PDF"), DocClass::Doc);
         assert_eq!(doc("/tmp/.env"), DocClass::None, "outside the home");
+    }
+
+    /// A Documents folder that is a link to a second disk is a document
+    /// location at its target too.
+    #[test]
+    fn a_linked_user_directory_is_resolved_to_its_target() {
+        let d = UserDirs::defaults(&home());
+        assert!(d.resolved(|_| None).is_none());
+        let r = d
+            .resolved(|p| (p == home().join("Documents")).then(|| PathBuf::from("/data/alice/Documents")))
+            .unwrap();
+        assert_eq!(r.get(XdgDir::Documents), Some(Path::new("/data/alice/Documents")));
+        assert_eq!(r.get(XdgDir::Music), Some(home().join("Music").as_path()));
+        assert_eq!(
+            classify(Path::new("/data/alice/Documents/tax/2026.bin"), &r, false),
+            DocClass::Doc
+        );
+        assert!(r.covers(Path::new("/data/alice/Documents/x")) && r.covers(&home().join("y")));
+        assert!(!d.covers(Path::new("/data/alice/Documents/x")));
+        assert!(
+            d.resolved(|_| Some(home())).is_none(),
+            "the home itself is never a user directory"
+        );
     }
 
     /// A later change adds only the folders no earlier set has; a folder

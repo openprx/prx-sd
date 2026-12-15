@@ -123,7 +123,11 @@ type Before = HashMap<(u64, u64), (&'static str, u64)>;
 /// What every thread of the component shares.
 struct State {
     maps: TaintMaps,
+    /// The homes, and the people's data folders outside them
+    /// ([`super::docmarks::data_roots`]): the versioned scope.
     homes: Vec<PathBuf>,
+    /// The homes alone (their XDG user directories mark documents).
+    people: Vec<PathBuf>,
     mounts: Mutex<Vec<PathBuf>>,
     /// Stores by the `st_dev` of the files they keep.
     by_dev: Mutex<HashMap<u64, Option<Arc<Store>>>>,
@@ -1722,9 +1726,12 @@ impl B0Component<B0Context> for VersioningComponent {
             &homes,
             Arc::clone(&ctx.shared),
         );
+        let mut roots = homes.clone();
+        roots.extend(super::docmarks::data_roots(&homes));
         let state = Arc::new(State {
             maps: ctx.runtime.maps().clone(),
-            homes,
+            homes: roots,
+            people: homes,
             mounts: Mutex::new(versions::mount_points()),
             by_dev: Mutex::new(HashMap::new()),
             copied: Mutex::new(HashSet::new()),
@@ -1793,7 +1800,7 @@ impl B0Component<B0Context> for VersioningComponent {
         if let Some(st) = &self.state
             && let Some(net) = &ctx.net
         {
-            let (docs, rx) = DocMarks::new(net.maps().clone(), Arc::clone(&ctx.table), &st.homes);
+            let (docs, rx) = DocMarks::new(net.maps().clone(), Arc::clone(&ctx.table), &st.people);
             if st.docs.set(Arc::clone(&docs)).is_ok() {
                 let s = Arc::clone(st);
                 self.threads.push(
