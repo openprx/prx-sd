@@ -37,6 +37,7 @@ const FAN_REPORT_DIR_FID: libc::c_uint = 0x400;
 const FAN_REPORT_NAME: libc::c_uint = 0x800;
 
 const FAN_MARK_ADD: libc::c_uint = 0x01;
+const FAN_MARK_DONT_FOLLOW: libc::c_uint = 0x04;
 const FAN_MARK_IGNORED_MASK: libc::c_uint = 0x20;
 const FAN_MARK_FILESYSTEM: libc::c_uint = 0x100;
 const FAN_MARK_EVICTABLE: libc::c_uint = 0x200;
@@ -161,12 +162,54 @@ fn read_batch(group: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
     let n = unsafe { libc::read(group, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
     if n < 0 {
         let e = std::io::Error::last_os_error();
-        return match e.raw_os_error() {
-            Some(libc::EAGAIN | libc::EINTR) => Ok(0),
-            _ => Err(e),
+        return match read_error(e.raw_os_error()) {
+            ReadError::Retry => Ok(0),
+            ReadError::Dropped => {
+                dropped_event(&e);
+                Ok(0)
+            }
+            ReadError::Fatal => Err(e),
         };
     }
     Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// What a failed read of a group means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadError {
+    /// Nothing to read now.
+    Retry,
+    /// The first queued event could not be reported (its descriptor could
+    /// not be made: descriptor limits, a device that refuses to open). The
+    /// kernel has answered it (a permission event: denied) and dropped it;
+    /// the queue goes on, so the reader must too: a reader that stopped
+    /// would leave every later open on a marked filesystem waiting.
+    Dropped,
+    /// The group itself is unusable.
+    Fatal,
+}
+
+const fn read_error(errno: Option<i32>) -> ReadError {
+    match errno {
+        Some(libc::EAGAIN | libc::EINTR) => ReadError::Retry,
+        Some(libc::EBADF | libc::EINVAL | libc::EFAULT) | None => ReadError::Fatal,
+        Some(_) => ReadError::Dropped,
+    }
+}
+
+/// Logs a dropped event at most every ten seconds, and backs off briefly
+/// when the process is out of descriptors.
+fn dropped_event(e: &std::io::Error) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) >= 10 {
+        tracing::warn!("an open could not be reported to sd and was refused by the kernel: {e}");
+    }
+    if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The event records of one batch: `(metadata, the bytes after it)`.
@@ -311,6 +354,19 @@ impl PermGroup {
         mark(
             self.shared.group.as_raw_fd(),
             FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
+            FAN_OPEN_PERM,
+            AT_FDCWD,
+            Some(path),
+        )
+        .with_context(|| format!("group B mark on {}", path.display()))
+    }
+
+    /// Holds every open of the inode at `path` (a device node, which no
+    /// filesystem mark covers). The mark ends with the inode.
+    pub fn mark_inode(&self, path: &Path) -> Result<()> {
+        mark(
+            self.shared.group.as_raw_fd(),
+            FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW,
             FAN_OPEN_PERM,
             AT_FDCWD,
             Some(path),
@@ -781,4 +837,31 @@ pub fn generation(file: &File) -> u32 {
 pub fn plain_name(name: &OsStr) -> bool {
     let b = name.as_bytes();
     !b.is_empty() && b != b"." && b != b".." && !b.contains(&b'/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One event that cannot be reported never stops a reader; only an
+    /// unusable group does.
+    #[test]
+    fn a_dropped_event_keeps_the_reader_going() {
+        assert_eq!(read_error(Some(libc::EAGAIN)), ReadError::Retry);
+        assert_eq!(read_error(Some(libc::EINTR)), ReadError::Retry);
+        for e in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOMEDIUM,
+            libc::ENXIO,
+            libc::EACCES,
+            libc::EPERM,
+        ] {
+            assert_eq!(read_error(Some(e)), ReadError::Dropped, "errno {e}");
+        }
+        for e in [libc::EBADF, libc::EINVAL, libc::EFAULT] {
+            assert_eq!(read_error(Some(e)), ReadError::Fatal, "errno {e}");
+        }
+        assert_eq!(read_error(None), ReadError::Fatal);
+    }
 }

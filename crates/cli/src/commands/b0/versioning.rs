@@ -340,6 +340,23 @@ impl State {
         Some(OpenAnswer::Deny)
     }
 
+    /// Tier 2, A2: a governed open of a guarded disk is refused, whatever
+    /// its intent (the kernel keeps no intent for device nodes; a governed
+    /// process has no need to read a raw disk either, which would bypass the
+    /// credential set).
+    fn disk_decision(&self, tree: u64, open: &HeldOpen) -> Result<Option<OpenAnswer>> {
+        if !self.enforce_sets {
+            return Ok(None);
+        }
+        let md = open.file.metadata().context("fstat")?;
+        if !md.file_type().is_block_device() {
+            return Ok(None);
+        }
+        let path = fd_path(&open.file);
+        self.refused(tree, open.pid, 2, &md, path.as_deref(), false);
+        Ok(Some(OpenAnswer::Deny))
+    }
+
     // ── D-A3r: changes into protected names ────────────────────────────────
 
     /// The rule a governed rename, link or symlink into `path` breaks
@@ -604,6 +621,9 @@ impl State {
             self.snapshot(open);
             return Ok(OpenAnswer::Allow);
         };
+        if let Some(answer) = self.disk_decision(tree, open)? {
+            return Ok(answer);
+        }
         // Without the opener's intent the open counts as a read: a set
         // refusal of reads still applies, versioning does not.
         let intent = match self.maps.object_key(&open.file)? {
@@ -976,6 +996,16 @@ impl State {
         let Ok(md) = open.file.metadata() else {
             return Some(OpenAnswer::Allow);
         };
+        if self.enforce_sets && md.file_type().is_block_device() {
+            // A guarded disk: its own inode mark must never be ignored.
+            return match self.maps.lookup_pid(open.pid) {
+                Ok(Some(p)) if p.governed() && p.tree_id != 0 => {
+                    self.note_pid(open.pid, p.tree_id);
+                    None
+                }
+                _ => Some(OpenAnswer::Allow),
+            };
+        }
         if !md.is_file() {
             return Some(OpenAnswer::AllowIgnore);
         }
@@ -1282,6 +1312,9 @@ pub(super) struct VersioningComponent {
     notify: Option<NotifyGroup>,
     threads: Vec<JoinHandle<()>>,
     marked: Vec<PathBuf>,
+    /// Guarded disk nodes, by path and inode (a node made again is marked
+    /// again).
+    disks: HashSet<(PathBuf, u64)>,
     last_volumes: Option<Instant>,
     failed: bool,
     /// The set plan the sets view was built from (tier 2).
@@ -1309,6 +1342,27 @@ impl VersioningComponent {
                 (p, n, _) => tracing::warn!(mount = %m.display(), ?p, ?n, "group B not on this filesystem"),
             }
             self.marked.push(m.clone());
+        }
+        if st.enforce_sets {
+            self.guard_disks();
+        }
+    }
+
+    /// Tier 2: an inode mark on each fixed disk and partition node.
+    fn guard_disks(&mut self) {
+        let Some(perm) = &self.perm else { return };
+        for p in setview::raw_disks(Path::new("/sys/block"), Path::new("/dev")) {
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !md.file_type().is_block_device() || self.disks.contains(&(p.clone(), md.ino())) {
+                continue;
+            }
+            match perm.mark_inode(&p) {
+                Ok(()) => tracing::info!(device = %p.display(), "disk guarded against governed opens"),
+                Err(e) => tracing::warn!(device = %p.display(), "disk not guarded: {e:#}"),
+            }
+            self.disks.insert((p, md.ino()));
         }
     }
 

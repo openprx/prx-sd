@@ -230,6 +230,48 @@ pub fn set_mounts(plan: &KernelPlan, mounts: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// Block devices that are never guarded: virtual and removable media (an
+/// open of an empty drive's node fails, and the probing of such drives must
+/// not be refused).
+const DISK_SKIP: [&str; 6] = ["loop", "ram", "zram", "sr", "fd", "nbd"];
+
+/// The device nodes of the fixed disks and their partitions (A2 in tier 2:
+/// no filesystem mark covers `/dev`): every entry of `sys_block`
+/// (`/sys/block`) that is not removable, not empty and not virtual, as
+/// `dev/<name>`, and its partitions.
+pub fn raw_disks(sys_block: &Path, dev: &Path) -> Vec<PathBuf> {
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    let node = |name: &str| dev.join(name.replace('!', "/"));
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(sys_block) else {
+        return out;
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for name in names {
+        if DISK_SKIP.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let at = sys_block.join(&name);
+        if read(at.join("removable")).trim() == "1" || matches!(read(at.join("size")).trim(), "" | "0") {
+            continue;
+        }
+        out.push(node(&name));
+        let Ok(parts) = std::fs::read_dir(&at) else { continue };
+        let mut parts: Vec<String> = parts
+            .flatten()
+            .filter(|e| e.path().join("partition").is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        parts.sort();
+        out.extend(parts.iter().map(|p| node(p)));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -399,6 +441,41 @@ mod tests {
         let view = SetsView::build(&plan, ObjectSets::compiled(&Homes { homes: Vec::new() }));
         let (dev, ino) = md(&rc);
         assert_eq!(view.protected(), [(rc, dev, ino)].as_slice());
+    }
+
+    /// Fixed disks and their partitions are guarded; removable, empty and
+    /// virtual devices are not.
+    #[test]
+    fn fixed_disks_and_their_partitions_are_guarded() {
+        let t = tempfile::tempdir().unwrap();
+        let sys = t.path().join("sys/block");
+        let disk = |name: &str, removable: &str, size: &str, parts: &[&str]| {
+            let d = sys.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("removable"), removable).unwrap();
+            std::fs::write(d.join("size"), size).unwrap();
+            for p in parts {
+                std::fs::create_dir_all(d.join(p)).unwrap();
+                std::fs::write(d.join(p).join("partition"), "1\n").unwrap();
+            }
+            std::fs::create_dir_all(d.join("queue")).unwrap();
+        };
+        disk("nvme0n1", "0\n", "1000215216\n", &["nvme0n1p1", "nvme0n1p2"]);
+        disk("sda", "0\n", "100\n", &[]);
+        disk("sdb", "1\n", "62521344\n", &["sdb1"]);
+        disk("sdc", "0\n", "0\n", &[]);
+        disk("dm-0", "0\n", "100\n", &[]);
+        disk("loop0", "0\n", "100\n", &[]);
+        disk("sr0", "1\n", "0\n", &[]);
+        disk("cciss!c0d0", "0\n", "100\n", &[]);
+        let dev = Path::new("/dev");
+        let got = raw_disks(&sys, dev);
+        let want: Vec<PathBuf> = ["cciss/c0d0", "dm-0", "nvme0n1", "nvme0n1p1", "nvme0n1p2", "sda"]
+            .iter()
+            .map(|n| dev.join(n))
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(raw_disks(&t.path().join("none"), dev), Vec::<PathBuf>::new());
     }
 
     #[test]
