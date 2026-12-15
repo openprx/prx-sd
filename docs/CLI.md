@@ -482,6 +482,29 @@ A file written by a governed program never regains trust from its content, even 
 
 On Linux with eBPF, the protection service records, for each file a browser, mail client, archive tool, toolchain, governed program or program running network code creates, which program created it; and for each change of `user.xdg.origin.url`, which program made it. At a program's first run this gives its origin in `sd trust explain`: a download (with the host from `user.xdg.origin.url`, kept only when the program that created the file set it, and dropped for good when any other program changes it), code that came through a network pipe, a file extracted by a governed program or by an archive tool, a local build, or removable media. The origin is shown to help you decide; it never makes a program trusted. Records are kept for 30 days. On a kernel that refuses the recording programs, protection runs without it and origins stay `unknown`.
 
+## Recovering Files
+
+### `sd recover`
+
+On Linux with eBPF, default protection keeps versions of the files programs running under it change. Before such a program first writes a file that existed before, in a home directory or on a volume mounted under `/media` or `/run/media`, the open is held until a copy of the file is in the version store; a file over 256 MiB, or a filesystem with less than 5 % free space, refuses the write. Every file created outside governed programs is kept under a second, hidden name, so its content survives when a governed program deletes it; names nobody needs are dropped after an hour. What governed programs create, delete and rename is recorded. Hidden directories (caches, trash), `node_modules` and `target` are not versioned. The store is `.prx-sd-versions/` at the top of each such filesystem, owned by root with mode 0700.
+
+When a governed program, with everything started from it, encrypts, truncates, deletes or renames to unknown extensions more than 10 user files within 30 seconds, or 30 within five minutes, it is stopped; its changes are then restored and the programs it ran from your files are quarantined.
+
+```bash
+sudo sd recover --list
+sudo sd recover --tree 4026531840123 --dry-run
+sudo sd recover --tree 4026531840123
+```
+
+| Option | Description |
+|--------|-------------|
+| `--list` | List the process trees with recorded changes, newest first (the default without `--tree`) |
+| `--tree <ID>` | Restore that tree's changes: files it changed or deleted get their earlier content back, files it created or the renamed copies are removed |
+| `--dry-run` | With `--tree`: show what would be restored and removed, change nothing |
+| `--json` | JSON output |
+
+A restore writes a file only when the directory it goes into is still the one recorded (not moved, not replaced by a link), and never into credential stores, backups, persistence locations, security tools or system code. What it replaces or removes is kept in the store's trash. Root only.
+
 ## Shell Hook
 
 ### `sd shell-hook <SUBCOMMAND>`

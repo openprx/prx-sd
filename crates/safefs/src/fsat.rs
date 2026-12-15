@@ -1289,6 +1289,42 @@ pub fn link_within(dir: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()> {
     rustix::fs::linkat(dir, from, dir, to, AtFlags::empty()).map_err(io::Error::from)
 }
 
+/// `linkat(from_dir, from, to_dir, to, 0)` between two held directories.
+///
+/// A second name for the entry `from` in another directory of the same file
+/// system, without following a link at `from` (B0 version store mirror).
+/// `AlreadyExists` when `to` is taken by anything.
+pub fn link_between(from_dir: &Dir, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
+    rustix::fs::linkat(from_dir, from, to_dir, to, AtFlags::empty()).map_err(io::Error::from)
+}
+
+/// `linkat(file, "", to_dir, to, AT_EMPTY_PATH)`: a name for the open file.
+///
+/// Links exactly the inode `file` holds, whatever its names are now (Linux;
+/// needs `CAP_DAC_READ_SEARCH` for a file this process did not create).
+/// `AlreadyExists` when `to` is taken by anything.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn link_open_file(file: &File, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
+    rustix::fs::linkat(file, "", to_dir, to, AtFlags::EMPTY_PATH).map_err(io::Error::from)
+}
+
+/// `renameat(from_dir, from, to_dir, to)` only when `to` does not exist.
+///
+/// Both directories are held and on the same file system (Linux and macOS;
+/// `ENOSYS` elsewhere).
+pub fn rename_between_noreplace(from_dir: &Dir, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        rustix::fs::renameat_with(from_dir, from, to_dir, to, rustix::fs::RenameFlags::NOREPLACE)
+            .map_err(io::Error::from)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (from_dir, from, to_dir, to);
+        Err(io::Error::from_raw_os_error(Errno::NOSYS.raw_os_error()))
+    }
+}
+
 /// Set the extended attribute `name` to `value` on an open file
 /// (`fsetxattr`; design 4.2, `com.apple.quarantine` on restored files).
 #[cfg(target_os = "macos")]

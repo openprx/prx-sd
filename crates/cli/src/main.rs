@@ -341,6 +341,22 @@ enum Commands {
         #[command(subcommand)]
         action: TrustAction,
     },
+    /// Restore the files a program running under default protection changed,
+    /// deleted or created (Linux, root).
+    Recover {
+        /// The process tree to restore (`sd recover --list` shows them).
+        #[arg(long, conflicts_with = "list")]
+        tree: Option<u64>,
+        /// List the trees with recorded changes.
+        #[arg(long)]
+        list: bool,
+        /// Print what would be restored and removed; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Warn before a command line runs code straight from the network
     /// (`curl … | sh`); prints a snippet for the shell's start-up file.
     ShellHook {
@@ -690,6 +706,20 @@ async fn main() -> Result<()> {
             TrustAction::Revoke { path } => commands::trust::run_revoke(&data_dir, &path).await,
         },
         Commands::ShellHook { .. } => Ok(()),
+        #[cfg(unix)]
+        Commands::Recover {
+            tree,
+            list,
+            dry_run,
+            json,
+        } => commands::recover::run(commands::recover::Request {
+            tree,
+            list,
+            dry_run,
+            json,
+        }),
+        #[cfg(not(unix))]
+        Commands::Recover { .. } => anyhow::bail!("sd recover needs Linux"),
         Commands::Update {
             check_only,
             force,

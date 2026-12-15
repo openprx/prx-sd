@@ -120,6 +120,11 @@ pub struct B0Context {
     /// What rule K gets from B0 (identities, governed trees, the tree stop),
     /// once the stop component attached.
     pub rule_k: Option<prx_sd_realtime::rule_k::B0RuleK>,
+    /// The tree stop, once the stop component attached (rule M asks it).
+    pub stop: Option<prx_sd_realtime::stop::StopHandle>,
+    /// Finished stops, for the restore after a rule M stop (taken by the
+    /// versioning component).
+    pub stop_reports: Option<mpsc::Receiver<prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>>>,
 }
 
 /// One registered layer.
@@ -131,6 +136,7 @@ pub fn registered_components() -> Vec<Component> {
         Box::new(EntryComponent::default()),
         Box::new(SetsComponent::default()),
         Box::new(StopComponent::default()),
+        Box::new(super::versioning::VersioningComponent::default()),
         Box::new(NetComponent::default()),
         Box::new(OriginComponent::default()),
         Box::new(SelfProtComponent::default()),
@@ -610,6 +616,8 @@ impl Worker {
             scope_cgroup: config.scope_cgroup.clone(),
             net: None,
             rule_k: None,
+            stop: None,
+            stop_reports: None,
         };
         let mut registry = B0Registry::new();
         for c in components {
@@ -1084,15 +1092,21 @@ impl B0Component<B0Context> for StopComponent {
                 prx_sd_realtime::stop::KernelRefusals::Absent
             }
         };
+        let (reports_tx, reports_rx) = mpsc::channel();
         let (worker, handle) = spawn_stop_worker(
             ctx.runtime.maps().clone(),
             refusals,
             ctx.cgroup.clone(),
             stop_config(&ctx.decision),
-            |r: prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>| log_stop(&r),
+            move |r: prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>| {
+                log_stop(&r);
+                let _ = reports_tx.send(r);
+            },
         )
         .context("start the stop worker")?;
         self.worker = Some(worker);
+        ctx.stop = Some(handle.clone());
+        ctx.stop_reports = Some(reports_rx);
         ctx.rule_k = Some(prx_sd_realtime::rule_k::B0RuleK {
             lookup: Arc::new(prx_sd_realtime::ebpf::rule_k::TaintLookup::new(
                 ctx.runtime.maps().clone(),

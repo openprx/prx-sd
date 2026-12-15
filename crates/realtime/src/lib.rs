@@ -31,6 +31,8 @@ pub mod dns_proxy;
 pub mod event;
 #[cfg(unix)]
 pub mod failsafe;
+#[cfg(target_os = "linux")]
+pub mod groupb;
 pub mod ioc_filter;
 pub mod liveness;
 pub mod memory;

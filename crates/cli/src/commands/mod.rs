@@ -15,6 +15,8 @@ pub mod memscan;
 pub mod policy;
 pub mod quarantine;
 pub mod realtime;
+#[cfg(unix)]
+pub mod recover;
 pub mod report;
 #[cfg(target_os = "linux")]
 pub mod rootkit;
