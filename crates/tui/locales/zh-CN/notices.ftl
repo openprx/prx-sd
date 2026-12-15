@@ -13,6 +13,10 @@ notices-refused-other = { $program } 试图访问受保护的文件。
 notices-refused-object = 文件：{ $path }
 notices-refused-allow = 如果您信任此程序：{ $command }
 notices-refused-allow-send = 如果允许它发送所读取的内容：{ $command }
+notices-action-allow = 信任此程序…
+notices-action-allow-send = 允许它发送…
+notices-allow-done = 已允许 { $program }。
+notices-allow-failed = 未允许 { $program }。
 
 ## Stopped
 

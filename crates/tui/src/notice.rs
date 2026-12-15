@@ -157,6 +157,32 @@ impl NoticeText {
         }
     }
 
+    /// The button of a notice that offers a grant: its label and whether the
+    /// grant is send-only. `None` for every other notice (a flagged update
+    /// is never offered for trust).
+    pub fn allow_action(&self, f: &NoticeFacts<'_>) -> Option<(String, bool)> {
+        if f.kind != NoticeKind::Refused || f.program.is_empty() || f.rule == "UPDATE" {
+            return None;
+        }
+        let send = f.rule == "P1";
+        let label = if send {
+            msg::notices_action_allow_send()
+        } else {
+            msg::notices_action_allow()
+        };
+        Some((self.plain(&label), send))
+    }
+
+    /// The line shown after a grant from the button: done, or not.
+    pub fn allow_result(&self, program: &str, done: bool) -> String {
+        let program = SafeText::new(program);
+        self.plain(&if done {
+            msg::notices_allow_done(&program)
+        } else {
+            msg::notices_allow_failed(&program)
+        })
+    }
+
     /// Title and body of the notification that sums up `count` notices not
     /// shown one by one.
     pub fn more(&self, count: u64) -> (String, String) {
@@ -226,6 +252,37 @@ mod tests {
         assert!(
             zh.iter()
                 .any(|l| l.ends_with("sudo sd trust allow --send /home/a/Downloads/tool"))
+        );
+    }
+
+    #[test]
+    fn only_refusals_of_a_named_program_offer_the_button() {
+        let t = NoticeText::in_locale(Locale::En);
+        let named = NoticeFacts {
+            program: "/home/a/Downloads/tool",
+            ..facts(NoticeKind::Refused, "A1")
+        };
+        assert_eq!(t.allow_action(&named), Some(("Trust this program…".to_owned(), false)));
+        let send = NoticeFacts { rule: "P1", ..named };
+        assert_eq!(t.allow_action(&send), Some(("Let it send…".to_owned(), true)));
+        assert_eq!(
+            t.allow_action(&NoticeFacts {
+                rule: "UPDATE",
+                ..named
+            }),
+            None
+        );
+        assert_eq!(t.allow_action(&NoticeFacts { program: "", ..named }), None);
+        assert_eq!(
+            t.allow_action(&NoticeFacts {
+                kind: NoticeKind::Stopped,
+                ..named
+            }),
+            None
+        );
+        assert_eq!(
+            t.allow_result("/home/a/Downloads/tool", true),
+            "/home/a/Downloads/tool is allowed now."
         );
     }
 

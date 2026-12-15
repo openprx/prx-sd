@@ -62,6 +62,22 @@ notices-refused-allow = If you trust this program: { $command }
 # $command (Text) the command, never translated (sudo sd trust allow --send PATH)
 notices-refused-allow-send = To let it send what it read: { $command }
 
+# Button of a refusal notification: trust the program (the system then asks
+# for an administrator's password).
+notices-action-allow = Trust this program…
+
+# Button of a send refusal notification: let the program send what it read.
+notices-action-allow-send = Let it send…
+
+# After the button: the program is now trusted, or allowed to send.
+# $program (Text) the program's path
+notices-allow-done = { $program } is allowed now.
+
+# After the button: the grant did not happen (the password was not given,
+# or the program changed since the notice).
+# $program (Text) the program's path
+notices-allow-failed = { $program } was not allowed.
+
 ## Stopped
 
 # Title: default protection stopped a program.

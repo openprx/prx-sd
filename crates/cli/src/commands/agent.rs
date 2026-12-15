@@ -4,12 +4,18 @@
 //! notice file that the service writes, and shows each new notice as a
 //! desktop notification. `--list` prints the recent notices instead.
 //!
-//! Prompts (Allow / Not now), the channel to the service and the bus
-//! filtering of the full design come later; this agent only tells.
+//! A refusal of a named program carries a button: it asks for an
+//! administrator's password (`pkexec`) and runs `sd trust allow` (or
+//! `--send`) for this user, bound to the program's SHA-256 as the agent
+//! read it, so a program that changed since is not allowed. Prompts held
+//! open by the service, the channel to it and the bus filtering of the full
+//! design come later.
 
 use std::io::{Read as _, Seek as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -22,6 +28,9 @@ use super::b0::notices::{self, Notice};
 const POLL: Duration = Duration::from_secs(2);
 /// Notifications shown in one round; the rest are summed up in one.
 const SHOW_MAX: usize = 4;
+/// Notifications with a button waiting at once; past this they come
+/// without one.
+const OFFERS_MAX: usize = 4;
 /// At the very first start, notices older than this are not shown.
 const FIRST_START_WINDOW_MS: i64 = 3600 * 1000;
 
@@ -81,6 +90,119 @@ fn notify(title: &str, body: &str) {
     }
 }
 
+/// A notification with the grant button, waited on by its own thread.
+struct Offer {
+    title: String,
+    body: String,
+    label: String,
+    program: PathBuf,
+    send: bool,
+    done: String,
+    failed: String,
+}
+
+/// Shows `offer` and, when its button is pressed, asks for the grant.
+/// Falls back to a plain notification where `notify-send` has no buttons.
+fn offer(o: &Offer) {
+    let out = std::process::Command::new("notify-send")
+        .args([
+            "--app-name=PRX-SD",
+            "--icon=security-high",
+            &format!("--action=allow={}", o.label),
+            &o.title,
+            &escape_markup(&o.body),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => {
+            if String::from_utf8_lossy(&out.stdout).trim() == "allow" {
+                let ok = grant(&o.program, o.send);
+                notify(&o.title, if ok { &o.done } else { &o.failed });
+            }
+        }
+        _ => notify(&o.title, &o.body),
+    }
+}
+
+/// The first 16 hex characters of the program's SHA-256, as read now.
+fn fingerprint(program: &Path) -> Option<String> {
+    let f = std::fs::File::open(program).ok()?;
+    let sha = prx_sd_trust::index::hash_file(&f).ok()?.sha256.to_hex();
+    sha.get(..16).map(str::to_owned)
+}
+
+/// `pkexec sd trust allow [--send] --user <me> --fingerprint <fp> <program>`:
+/// the system asks for an administrator's password; true when granted.
+fn grant(program: &Path, send: bool) -> bool {
+    let (Some(fp), Ok(exe)) = (fingerprint(program), std::env::current_exe()) else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new("pkexec");
+    cmd.arg(exe).args(["trust", "allow"]);
+    if send {
+        cmd.arg("--send");
+    }
+    cmd.args(["--user", &my_uid().to_string(), "--fingerprint", &fp])
+        .arg(program)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+/// The button of notice `n`, when it offers one.
+fn offer_of(words: &NoticeText, n: &Notice) -> Option<Offer> {
+    let program = PathBuf::from(&n.program);
+    if !program.is_absolute() {
+        return None;
+    }
+    let (label, send) = words.allow_action(&n.facts())?;
+    let (title, body) = words.text(&n.facts());
+    Some(Offer {
+        title,
+        body: body.join("\n"),
+        label,
+        done: words.allow_result(&n.program, true),
+        failed: words.allow_result(&n.program, false),
+        program,
+        send,
+    })
+}
+
+/// One notification of a round.
+enum Shown {
+    Plain(String, String),
+    Offer(Box<Offer>),
+}
+
+/// Shows the notices of one round ([`rounds`]); a button waits on its own
+/// thread.
+fn show(words: &NoticeText, shown: &[Notice], waiting: &Arc<AtomicUsize>) {
+    let free = OFFERS_MAX.saturating_sub(waiting.load(Ordering::Acquire));
+    for s in rounds(words, shown, free) {
+        match s {
+            Shown::Plain(title, body) => notify(&title, &body),
+            Shown::Offer(o) => {
+                waiting.fetch_add(1, Ordering::AcqRel);
+                let w = Arc::clone(waiting);
+                let (title, body) = (o.title.clone(), o.body.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("sd-agent-offer".into())
+                    .spawn(move || {
+                        offer(&o);
+                        w.fetch_sub(1, Ordering::AcqRel);
+                    });
+                if spawned.is_err() {
+                    waiting.fetch_sub(1, Ordering::AcqRel);
+                    notify(&title, &body);
+                }
+            }
+        }
+    }
+}
+
 /// Reads what is new in `file` after `pos`; returns the notices and the
 /// new position.
 fn read_new(file: &Path, pos: Position) -> Result<(Vec<Notice>, Position)> {
@@ -103,19 +225,25 @@ fn read_new(file: &Path, pos: Position) -> Result<(Vec<Notice>, Position)> {
     ))
 }
 
-/// The notices of one round as notifications: at most [`SHOW_MAX`], then
-/// one that counts the rest.
-fn rounds(text: &NoticeText, new: &[Notice]) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = new
+/// The notices of one round as notifications: at most [`SHOW_MAX`], the
+/// first `offers` of those that offer a grant with their button, then one
+/// that counts the rest.
+fn rounds(text: &NoticeText, new: &[Notice], mut offers: usize) -> Vec<Shown> {
+    let mut out: Vec<Shown> = new
         .iter()
         .take(SHOW_MAX)
         .map(|n| {
+            if let Some(o) = offer_of(text, n).filter(|_| offers > 0) {
+                offers -= 1;
+                return Shown::Offer(Box::new(o));
+            }
             let (title, body) = text.text(&n.facts());
-            (title, body.join("\n"))
+            Shown::Plain(title, body.join("\n"))
         })
         .collect();
     if new.len() > SHOW_MAX {
-        out.push(text.more(u64::try_from(new.len() - SHOW_MAX).unwrap_or(u64::MAX)));
+        let (title, body) = text.more(u64::try_from(new.len() - SHOW_MAX).unwrap_or(u64::MAX));
+        out.push(Shown::Plain(title, body));
     }
     out
 }
@@ -164,6 +292,7 @@ pub fn run() -> Result<()> {
     let words = NoticeText::from_environment();
     tracing::debug!(locale = words.locale_tag(), "protection agent started");
     let mut pos = saved.unwrap_or_default();
+    let waiting = Arc::new(AtomicUsize::new(0));
     loop {
         if file.exists() {
             match read_new(&file, pos) {
@@ -171,9 +300,7 @@ pub fn run() -> Result<()> {
                     let cut = chrono::Utc::now().timestamp_millis() - FIRST_START_WINDOW_MS;
                     let recent = first_start && pos == Position::default();
                     let shown: Vec<Notice> = new.into_iter().filter(|n| !recent || n.at_ms >= cut).collect();
-                    for (title, body) in rounds(&words, &shown) {
-                        notify(&title, &body);
-                    }
+                    show(&words, &shown, &waiting);
                     if next != pos {
                         pos = next;
                         save(state.as_deref(), pos);
@@ -246,10 +373,28 @@ mod tests {
     fn a_burst_is_summed_up() {
         let many: Vec<Notice> = (0..7).map(|i| Notice::new(Kind::Refused, i)).collect();
         let en = NoticeText::for_tag("en");
-        let shown = rounds(&en, &many);
+        let shown = rounds(&en, &many, OFFERS_MAX);
         assert_eq!(shown.len(), SHOW_MAX + 1);
-        assert!(shown.last().unwrap().1.starts_with("3 more"));
-        assert_eq!(rounds(&en, many.get(..2).unwrap()).len(), 2);
+        assert!(matches!(shown.last(), Some(Shown::Plain(_, body)) if body.starts_with("3 more")));
+        assert_eq!(rounds(&en, many.get(..2).unwrap(), OFFERS_MAX).len(), 2);
+    }
+
+    /// A refusal of a named program gets the button while buttons are
+    /// free; one without a program, or past the free ones, is plain.
+    #[test]
+    fn refusals_of_named_programs_offer_the_grant() {
+        let en = NoticeText::for_tag("en");
+        let mut named = Notice::new(Kind::Refused, 1).rule("P1");
+        named.program = "/home/a/Downloads/upl".to_owned();
+        let bare = Notice::new(Kind::Refused, 2).rule("P1");
+        let round = [named.clone(), bare, named];
+        let shown = rounds(&en, &round, 1);
+        assert!(matches!(shown.first(), Some(Shown::Offer(o)) if o.send && o.label == "Let it send…"));
+        assert!(matches!(shown.get(1), Some(Shown::Plain(..))));
+        assert!(matches!(shown.get(2), Some(Shown::Plain(..))), "no button left");
+        let mut relative = Notice::new(Kind::Refused, 3);
+        relative.program = "tool".to_owned();
+        assert!(matches!(rounds(&en, &[relative], 1).first(), Some(Shown::Plain(..))));
     }
 
     #[test]
