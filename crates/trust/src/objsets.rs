@@ -603,12 +603,18 @@ pub struct ObjectSets {
     sockets: Vec<SocketEntry>,
     command_patterns: Vec<CommandPattern>,
     versions: BTreeMap<SetId, u64>,
+    /// The origin sets (relaxing `b0-tuning` data, 3.9): their role bits
+    /// travel with the identity like the bits above.
+    origin: crate::origin::OriginSets,
 }
 
 impl ObjectSets {
     /// The compiled floor alone.
     pub fn compiled(homes: &Homes) -> Self {
-        let mut sets = Self::default();
+        let mut sets = Self {
+            origin: crate::origin::OriginSets::compiled(),
+            ..Self::default()
+        };
         for (file, text) in COMPILED_FILES {
             // The compiled files are covered by `compiled_floor_parses`; a
             // file that failed would leave its set empty, never wider.
@@ -819,6 +825,17 @@ impl ObjectSets {
         &self.command_patterns
     }
 
+    /// The origin sets in force.
+    pub const fn origin_sets(&self) -> &crate::origin::OriginSets {
+        &self.origin
+    }
+
+    /// Replaces the origin sets (the effective `b0-tuning` value,
+    /// [`crate::origin::effective_origin_sets`]).
+    pub fn set_origin_sets(&mut self, origin: crate::origin::OriginSets) {
+        self.origin = origin;
+    }
+
     /// Highest shipped version per set.
     pub fn shipped_version(&self, id: SetId) -> Option<u64> {
         self.versions.get(&id).copied()
@@ -880,7 +897,7 @@ impl ObjectSets {
         if PACKAGE_HELPERS.contains(&name.as_ref()) || path.starts_with("/usr/lib/apt/methods") {
             out |= bits::PKGHELPER;
         }
-        out
+        out | self.origin.role_bits(&name)
     }
 }
 

@@ -258,6 +258,17 @@ pub mod bits {
     pub const SECPROC: u16 = 1 << 8;
     /// Member of the `credential-processes` set (2.3, 2.4 H-1).
     pub const CREDPROC: u16 = 1 << 9;
+    /// Member of the `browsers` origin set (3.9, B0-L6).
+    pub const BROWSER: u16 = 1 << 10;
+    /// Member of the `mail-clients` origin set (3.9, B0-L6).
+    pub const MAIL_CLIENT: u16 = 1 << 11;
+    /// Member of the `archive-tools` origin set (3.9, B0-L6).
+    pub const ARCHIVE_TOOL: u16 = 1 << 12;
+    /// Member of the `toolchains` origin set (3.9, B0-L6).
+    pub const TOOLCHAIN: u16 = 1 << 13;
+    /// Every origin-role bit: an identity carrying one makes the kernel
+    /// report its creations to the creation journal.
+    pub const ORIGIN_ROLES: u16 = BROWSER | MAIL_CLIENT | ARCHIVE_TOOL | TOOLCHAIN;
     /// Local name resolver (B0-L7N D-3): a governed connect to its loopback
     /// listener off port 53 is refused.
     pub const RESOLVER: u16 = 1 << 14;
@@ -495,5 +506,11 @@ mod tests {
         assert_eq!(bits::RESOLVER, 1 << 14);
         assert_eq!(bits::LOCALADMIN, 1 << 15);
         assert_eq!(bits::PKGHELPER, 1 << 7);
+        // `ID_*` of B0-L6 `origin.h`.
+        assert_eq!(bits::BROWSER, 1 << 10);
+        assert_eq!(bits::MAIL_CLIENT, 1 << 11);
+        assert_eq!(bits::ARCHIVE_TOOL, 1 << 12);
+        assert_eq!(bits::TOOLCHAIN, 1 << 13);
+        assert_eq!(bits::ORIGIN_ROLES, 0x3c00);
     }
 }

@@ -53,6 +53,8 @@ pub enum TrustDataError {
     SetFile(#[from] SetFileError),
     #[error(transparent)]
     Tuning(#[from] TuningError),
+    #[error("trust-data: {0}")]
+    OriginSets(#[from] crate::origin::OriginSetsError),
     #[error("trust-data: allowlist `{file}`: {detail}")]
     Allowlist { file: String, detail: String },
     #[error("trust-data: set {offered} is older than the accepted set {accepted} (rollback refused)")]
@@ -142,6 +144,8 @@ pub struct TrustTree {
     pub object_sets: Vec<(SetId, SetFile)>,
     pub allowlist: HashSet<Sha256>,
     pub rule_m: Option<RuleM>,
+    /// `b0-tuning/origin-sets.toml` (relaxing, 3.9).
+    pub origin_sets: Option<crate::origin::OriginSets>,
 }
 
 /// Validates a tree given as `path → bytes` (P007 5.8.2 hook): every file
@@ -185,6 +189,9 @@ pub fn validate_trust_tree(files: &BTreeMap<String, Vec<u8>>) -> Result<TrustTre
                 }
             }
             "b0-tuning" if name == "rule-m.toml" => tree.rule_m = Some(RuleMFile::parse(text)?),
+            "b0-tuning" if name == "origin-sets.toml" => {
+                tree.origin_sets = Some(crate::origin::OriginSets::parse(text)?);
+            }
             _ => return Err(TrustDataError::UnknownFile(path.clone())),
         }
     }
@@ -413,6 +420,10 @@ impl TrustData {
         }
         let relaxing_in_force = now_s < set.lapse_s();
         data.rule_m = effective_rule_m(set.tree.rule_m, relaxing_in_force);
+        data.sets.set_origin_sets(crate::origin::effective_origin_sets(
+            set.tree.origin_sets.clone(),
+            relaxing_in_force,
+        ));
         if relaxing_in_force {
             data.allowlist = Some((set.serial, set.digest, set.tree.allowlist.clone()));
         }
@@ -434,6 +445,7 @@ pub(crate) mod tests {
     use super::*;
     use prx_sd_crypto::{Pin, Role, SigningKey, crypto};
     use std::fmt::Write as _;
+    use crate::provenance::bits;
 
     pub fn base64(bytes: &[u8]) -> String {
         const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -684,6 +696,8 @@ pub(crate) mod tests {
         assert!(matches!(open_set(&renamed, &keys, c), Err(TrustDataError::Manifest(_))));
     }
 
+    const ORIGIN_SETS_FILE: &str = "schema = \"prx-sd-b0-tuning/1\"\n[origin_sets]\nbrowsers = [\"shipped-browser\"]\n";
+
     #[test]
     fn relaxing_data_lapses() {
         let c = crypto().unwrap();
@@ -695,17 +709,30 @@ pub(crate) mod tests {
             &key,
             Label::TrustData,
             20_261_208_120_000,
-            &[("allowlist/a.toml", ALLOW_FILE), ("b0-tuning/rule-m.toml", tuning)],
+            &[
+                ("allowlist/a.toml", ALLOW_FILE),
+                ("b0-tuning/rule-m.toml", tuning),
+                ("b0-tuning/origin-sets.toml", ORIGIN_SETS_FILE),
+            ],
         );
         let set = open_set(&set_dir, &trust_keys(&key, Role::Trust), c).unwrap();
         let created = parse_time("2026-12-08T12:00:00Z").unwrap();
+        let browser = |d: &TrustData| d.sets.origin_sets().role_bits("shipped-browser") & bits::BROWSER != 0;
         assert_eq!(set.lapse_s(), created + 60 * DAY_S);
         let before = TrustData::select(Some(Ok(set.clone())), None, created + DAY_S, &homes(), &[]);
         assert_eq!(before.rule_m.count_short, 20);
         assert!(before.allowlist.is_some());
+        assert!(browser(&before));
+        assert_eq!(
+            before.sets.identity_bits(Path::new("/opt/x/shipped-browser"), &[]) & bits::BROWSER,
+            bits::BROWSER
+        );
         let after = TrustData::select(Some(Ok(set)), None, created + 61 * DAY_S, &homes(), &[]);
         assert_eq!(after.rule_m, crate::tuning::COMPILED_RULE_M);
         assert!(after.allowlist.is_none());
+        // The origin sets lapse to the compiled lists like every relaxing value.
+        assert!(!browser(&after));
+        assert_eq!(after.sets.origin_sets(), &crate::origin::OriginSets::compiled());
         // Tightening data stays in force after the lapse.
         assert!(matches!(after.status, TrustDataStatus::Verified { .. }));
     }
