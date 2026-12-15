@@ -106,10 +106,8 @@ fn protection(seen: &Seen) -> (Level, String, Vec<String>) {
             let (level, verdict) = match tier {
                 B0Tier::T1Lsm | B0Tier::T1FmodRet => (Level::Good, "ON"),
                 B0Tier::T2 => {
-                    lines.push(
-                        "reduced: this kernel has no BPF LSM; refusals go through fanotify (boot with lsm=...,bpf for full protection)"
-                            .to_owned(),
-                    );
+                    lines.push("reduced: refusals go through fanotify, not the kernel's BPF LSM".to_owned());
+                    lines.push(lsm_hint(&KernelLsm::read()));
                     (Level::Good, "ON (reduced)")
                 }
                 B0Tier::Off => {
@@ -161,6 +159,50 @@ fn protection(seen: &Seen) -> (Level, String, Vec<String>) {
             )],
         ),
         Seen::Unknown => (Level::Warn, "UNKNOWN".to_owned(), Vec::new()),
+    }
+}
+
+/// What the running kernel says about its security modules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct KernelLsm {
+    /// `/sys/kernel/security/lsm`: the active modules, comma-separated.
+    active: Option<String>,
+    /// `CONFIG_BPF_LSM` in `/boot/config-<release>`: `None` when unknown.
+    built: Option<bool>,
+}
+
+impl KernelLsm {
+    fn read() -> Self {
+        let read = |p: &str, cap: u64| -> Option<String> {
+            let mut s = String::new();
+            std::fs::File::open(p).ok()?.take(cap).read_to_string(&mut s).ok()?;
+            Some(s)
+        };
+        let release = read("/proc/sys/kernel/osrelease", 256).map(|s| s.trim().to_owned());
+        let config = release
+            .filter(|r| !r.is_empty() && !r.contains('/'))
+            .and_then(|r| read(&format!("/boot/config-{r}"), 1024 * 1024));
+        Self {
+            active: read("/sys/kernel/security/lsm", 4096).map(|s| s.trim().trim_end_matches(',').to_owned()),
+            built: config.map(|c| c.lines().any(|l| l.trim() == "CONFIG_BPF_LSM=y")),
+        }
+    }
+}
+
+/// How to get full protection on a kernel where it runs reduced (tier 2).
+fn lsm_hint(k: &KernelLsm) -> String {
+    match (k.built, k.active.as_deref()) {
+        (Some(false), _) => {
+            "this kernel is built without the BPF LSM (CONFIG_BPF_LSM); full protection needs a kernel that has it"
+                .to_owned()
+        }
+        (_, Some(active)) if !active.is_empty() && !active.split(',').any(|m| m == "bpf") => format!(
+            "for full protection, add lsm={active},bpf to the kernel command line and reboot \
+             (GRUB: append it to GRUB_CMDLINE_LINUX in /etc/default/grub, then run update-grub or grub2-mkconfig)"
+        ),
+        _ => {
+            "for full protection, boot a kernel with the BPF LSM on (lsm=...,bpf on the kernel command line)".to_owned()
+        }
     }
 }
 
@@ -412,14 +454,14 @@ mod tests {
             degraded: DegradedRow::A2RootUnlink.mask() | DegradedRow::TaintedRootT2.mask(),
         };
         let (level, verdict, lines) = protection(&learning);
-        assert_eq!((level, verdict.as_str(), lines.len()), (Level::Good, "ON (reduced)", 5));
+        assert_eq!((level, verdict.as_str(), lines.len()), (Level::Good, "ON (reduced)", 6));
         assert!(lines.iter().any(|l| l.starts_with("first start")));
-        assert_eq!(lines.get(2).map(String::as_str), Some("reduced on this system (2):"));
+        assert_eq!(lines.get(3).map(String::as_str), Some("reduced on this system (2):"));
         assert!(
-            lines.get(3).is_some_and(|l| l.contains("switch protection off")),
+            lines.get(4).is_some_and(|l| l.contains("switch protection off")),
             "D-ROOT first"
         );
-        assert!(lines.get(4).is_some_and(|l| l.contains("backups")));
+        assert!(lines.get(5).is_some_and(|l| l.contains("backups")));
         let off = Seen::Verified {
             tier: B0Tier::Off,
             enforcement: Enforcement::DetectOnly,
@@ -430,6 +472,22 @@ mod tests {
         let (level, verdict, _) = protection(&Seen::Absent);
         assert_eq!((level, verdict.as_str()), (Level::Bad, "OFF"));
         assert_eq!(protection(&Seen::Untrusted("PeerNotRoot".into())).0, Level::Bad);
+    }
+
+    #[test]
+    fn the_lsm_hint_names_the_command_line_to_use() {
+        let k = |active: Option<&str>, built| KernelLsm {
+            active: active.map(str::to_owned),
+            built,
+        };
+        assert!(
+            lsm_hint(&k(Some("lockdown,capability,landlock,yama,apparmor"), Some(true)))
+                .contains("lsm=lockdown,capability,landlock,yama,apparmor,bpf to the kernel command line")
+        );
+        assert!(lsm_hint(&k(Some("capability,yama"), None)).contains("lsm=capability,yama,bpf"));
+        assert!(lsm_hint(&k(Some("capability,yama"), Some(false))).contains("built without the BPF LSM"));
+        assert!(lsm_hint(&k(None, None)).contains("lsm=...,bpf"));
+        assert!(lsm_hint(&k(Some("capability,bpf"), Some(true))).contains("lsm=...,bpf"));
     }
 
     #[test]
