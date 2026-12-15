@@ -2464,6 +2464,17 @@ fn load_taint_variants(plan: &LoadPlan) -> Result<(TaintSkel<'static>, bool, boo
         tries.extend([(true, false), (false, false)]);
     }
     let mut plan = plan.clone();
+    // Test builds: programs a load smoke found refused are left out from the
+    // start, so each test loads the object once.
+    #[cfg(feature = "test-hooks")]
+    if let Ok(skip) = std::env::var("PRX_SD_BPF_SKIP") {
+        plan.refused.extend(
+            skip.split(',')
+                .filter(|n| memory::optional(n))
+                .take(REFUSED_MAX)
+                .map(str::to_owned),
+        );
+    }
     let mut last = None;
     for &(syscall, with_origin) in &tries {
         loop {

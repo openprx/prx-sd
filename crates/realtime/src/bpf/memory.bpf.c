@@ -1248,14 +1248,26 @@ int BPF_PROG(mem_t1_keyperm_fmod)
  * first bytes of a longer name: its prefix hashes still match, its exact hash
  * is 0 and matches nothing (audit MF-5).
  */
-/* The FNV-1a 64 hash of buf[0..n) from `seed`. */
+/*
+ * The FNV-1a 64 hash of buf[0..n) from `seed`; buf holds NAME_MAX_HASHED
+ * bytes. Without a branch: every byte is hashed and the result kept only
+ * below n. A loop that stopped at n refined n's bounds once per byte, and
+ * each of the 64 ways out went on through the rest of the program as a
+ * state of its own (E2BIG on 6.12). The barriers keep the compiler from
+ * turning the mask back into a comparison.
+ */
 static __always_inline __u64 hash_bytes(const char *buf, __u32 n, __u64 seed)
 {
     __u64 h = seed;
+    __u64 len = n;
     for (int i = 0; i < NAME_MAX_HASHED; i++) {
-        if (i >= (int)n)
-            break;
-        h = (h ^ (__u8)buf[i]) * FNV_PRIME;
+        __u64 d = (__u64)i - len;
+        barrier_var(d);
+        /* All ones while i < len (d wrapped), else zero. */
+        __u64 keep = (__u64)0 - (d >> 63);
+        barrier_var(keep);
+        __u64 next = (h ^ (__u8)buf[i]) * FNV_PRIME;
+        h = (next & keep) | (h & ~keep);
     }
     return h;
 }
@@ -1267,11 +1279,10 @@ static __always_inline __u64 hash_exact(const char *buf, __u32 n)
 }
 
 /*
- * One loop per configured prefix length, each ending at its own length: a
- * single walk that compared every length with every position let the
- * compiler keep the lengths in registers, and the verifier then carried
- * each comparison's outcome as a state of its own through all 64 bytes
- * (E2BIG on the kernel).
+ * One branch-free walk per configured prefix length: a single walk that
+ * compared every length with every position let the compiler keep the
+ * lengths in registers, and the verifier then carried each comparison's
+ * outcome as a state of its own through all 64 bytes (E2BIG on the kernel).
  */
 static __always_inline void hash_name(const char *buf, __u32 n, bool full, const __u32 *lens, __u32 nlens,
                                       struct name_hashes *h)
@@ -1280,13 +1291,8 @@ static __always_inline void hash_name(const char *buf, __u32 n, bool full, const
 #pragma unroll
     for (int j = 0; j < SOCKNAME_PREFIX_LENS; j++) {
         __u32 l = (j < (int)nlens && lens) ? lens[j] : NAME_MAX_HASHED + 1;
-        /* A zero length is a bare `*`: the prefix hash of no bytes. */
-        if (l == 0)
-            h->prefix[j] = NAME_SEED_PREFIX;
-        else if (l <= n)
-            h->prefix[j] = hash_bytes(buf, l, NAME_SEED_PREFIX);
-        else
-            h->prefix[j] = 0;
+        /* A zero length is a bare `*`: hash_bytes of no bytes is the seed. */
+        h->prefix[j] = l <= n ? hash_bytes(buf, l, NAME_SEED_PREFIX) : 0;
     }
 }
 

@@ -677,9 +677,11 @@ fn unix_addr(name: &str) -> (libc::sockaddr_un, libc::socklen_t) {
 const WATCHDOG_BOUND: Duration = Duration::from_secs(60);
 
 /// The bound in force: an hour while `PRX_SD_BPF_SWEEP` loads every
-/// program of a refused object alone (the sweep of a failed load).
+/// program of a refused object alone (the sweep of a failed load), or while
+/// `PRX_SD_BPF_SMOKE` marks the load smoke (a load that leaves refused
+/// programs out loads the object once per refused program).
 fn watchdog_bound() -> Duration {
-    if std::env::var_os("PRX_SD_BPF_SWEEP").is_some() {
+    if std::env::var_os("PRX_SD_BPF_SWEEP").is_some() || std::env::var_os("PRX_SD_BPF_SMOKE").is_some() {
         Duration::from_secs(3600)
     } else {
         WATCHDOG_BOUND
