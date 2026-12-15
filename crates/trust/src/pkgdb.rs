@@ -676,6 +676,26 @@ pub fn inspect(file: &File) -> std::io::Result<Inspection> {
     })
 }
 
+/// The libraries an ELF file links (`DT_NEEDED`), read from the open file
+/// when it is at most `max` bytes; empty otherwise or when it does not parse.
+pub fn elf_needed(file: &File, max: u64) -> Vec<String> {
+    let Ok(md) = file.metadata() else {
+        return Vec::new();
+    };
+    if md.len() > max {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(md.len()).unwrap_or(0));
+    let mut f = file;
+    if std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).is_err() || f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    goblin::elf::Elf::parse(&buf).map_or_else(
+        |_| Vec::new(),
+        |e| e.libraries.iter().map(|s| (*s).to_owned()).collect(),
+    )
+}
+
 /// How the indexer runs.
 #[derive(Debug)]
 pub enum IndexMode<'a> {

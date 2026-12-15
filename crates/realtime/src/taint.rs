@@ -1444,6 +1444,40 @@ pub fn parse_kernel_release(r: &str) -> Option<(u32, u32)> {
 /// pool devices are walked), and any type not listed here.
 pub const TRUST_ELIGIBLE_FS: [&str; 7] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "tmpfs"];
 
+/// A verified snap image in the filesystem table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedImage {
+    /// Its filesystem number.
+    pub fs: u32,
+    /// `sb->s_dev` (kernel encoding).
+    pub kdev: u32,
+    /// Where it is mounted.
+    pub mount: std::path::PathBuf,
+}
+
+/// The image file under `/var/lib/snapd/snaps` that a snap revision mounted
+/// at `mount_point` comes from.
+///
+/// `/snap/<name>/<revision>` gives `<name>_<revision>.snap`. Only a store
+/// revision (digits) qualifies; a
+/// sideloaded one (`x1`, `snap install --dangerous`) was never checked
+/// against the store's assertions (design 1.1 `package-verified`, Lead
+/// decision 2026-12-15).
+pub fn snap_image_file(mount_point: &str) -> Option<String> {
+    let rest = mount_point.strip_prefix("/snap/")?;
+    let (name, rev) = rest.split_once('/')?;
+    let name_ok = name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    let rev_ok = !rev.is_empty() && rev.len() <= 12 && rev.bytes().all(|b| b.is_ascii_digit());
+    (name_ok && rev_ok).then(|| format!("{name}_{rev}.snap"))
+}
+
 /// Whether nothing on a filesystem of this type may be trusted: every type
 /// outside [`TRUST_ELIGIBLE_FS`] (design 1.2, revision 6.1, audit M9 and
 /// round 2).
@@ -1890,6 +1924,35 @@ pub fn tree_id_for(tgid: u32, start_boottime_ns: u64, boot_id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_images_only_for_store_revisions() {
+        assert_eq!(
+            snap_image_file("/snap/firefox/5091").as_deref(),
+            Some("firefox_5091.snap")
+        );
+        assert_eq!(
+            snap_image_file("/snap/core22/1722").as_deref(),
+            Some("core22_1722.snap")
+        );
+        assert_eq!(
+            snap_image_file("/snap/code_insiders/9").as_deref(),
+            Some("code_insiders_9.snap")
+        );
+        for bad in [
+            "/snap/firefox/x1",
+            "/snap/firefox/current",
+            "/snap/firefox/5091/usr",
+            "/snap/Firefox/1",
+            "/snap/../etc/1",
+            "/snap/a b/1",
+            "/media/snap/firefox/1",
+            "/snap/firefox/",
+            "/snap//1",
+        ] {
+            assert_eq!(snap_image_file(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn struct_sizes_match_taint_h() {

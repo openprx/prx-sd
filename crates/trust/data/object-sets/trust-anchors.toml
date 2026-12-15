@@ -1,6 +1,6 @@
 # Compiled floor of the trust-anchors set (B0 design 1.6, A6 semantics).
 format = "prx-sd-object-set/2"
-version = 2026120806
+version = 2026121501
 id = "trust-anchors"
 os = ["linux"]
 access = "write"
@@ -10,6 +10,9 @@ paths = ["/var/lib/dpkg/**", "/var/lib/rpm/**", "/usr/lib/sysimage/rpm/**", "/va
          "/etc/pacman.conf", "/etc/pacman.d/**", "/etc/apk/repositories",
          "/boot/**", "/efi/**", "/etc/default/grub", "/etc/default/grub.d/**", "/etc/grub.d/**",
          "/boot/loader/entries/**", "/etc/kernel/cmdline", "/etc/kernel/install.d/**",
+         # snap images and the assertions snapd checked them against: a store revision's image is trusted
+         # whole while mounted (Lead decision 2026-12-15)
+         "/var/lib/snapd/snaps/**", "/var/lib/snapd/assertions/**",
          # repository metadata that package trust relies on (revision 6.1, B0-L1 audit M7)
          "/var/lib/apt/lists/**", "/var/lib/pacman/sync/**",
          "/var/cache/dnf/*/repodata/**", "/var/cache/dnf/*.solv", "/var/cache/dnf/*.solvx",

@@ -24,6 +24,9 @@ pub mod cmdpat;
 pub mod component;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod events;
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+pub mod images;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub mod linux;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]

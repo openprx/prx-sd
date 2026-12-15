@@ -129,6 +129,9 @@ pub struct B0Context {
     /// The object sets resolved against the host, as last loaded (tier 2
     /// answers set accesses from it through group B).
     pub set_plan: Option<Arc<prx_sd_trust::setmap::KernelPlan>>,
+    /// The interpreter grammars the kernel words number, once the entry
+    /// component attached (the snap image thread words its files with it).
+    pub grammar: Option<Arc<prx_sd_trust::interp::GrammarTable>>,
 }
 
 /// One registered layer.
@@ -332,6 +335,82 @@ fn spawn_indexer(
     Ok((job_tx, done_rx))
 }
 
+// ── Snap images from the store ─────────────────────────────────────────────
+
+/// How often the worker looks for newly verified snap images.
+const IMAGES_EVERY: Duration = Duration::from_secs(1);
+
+struct ImageJob {
+    image: taint::VerifiedImage,
+    maps: TaintMaps,
+    grammar: Option<Arc<prx_sd_trust::interp::GrammarTable>>,
+}
+
+struct ImageDone {
+    fs: u32,
+    mount: PathBuf,
+    walked: super::images::Walked,
+    trusted: u64,
+    failed: u64,
+}
+
+/// The thread that trusts the code files of verified snap images (design
+/// 1.1 `package-verified`, Lead decision 2026-12-15), off the worker: a
+/// large image takes seconds to walk.
+struct ImageWorker {
+    jobs: mpsc::Sender<ImageJob>,
+    done: mpsc::Receiver<ImageDone>,
+    /// Filesystem numbers already handed on (numbers are never reused).
+    walked: HashSet<u32>,
+    last: Instant,
+}
+
+impl ImageWorker {
+    fn spawn() -> Result<Self> {
+        let (jobs, job_rx) = mpsc::channel::<ImageJob>();
+        let (done_tx, done) = mpsc::channel::<ImageDone>();
+        std::thread::Builder::new()
+            .name("b0-images".into())
+            .spawn(move || {
+                let sets = effective_sets();
+                while let Ok(job) = job_rx.recv() {
+                    let dev = (job.image.kdev >> 20, job.image.kdev & 0x000f_ffff);
+                    let (mut trusted, mut failed) = (0u64, 0u64);
+                    let walked = super::images::code_files(&job.image.mount, dev, &sets, |file, path, bits| {
+                        let word = job
+                            .grammar
+                            .as_ref()
+                            .map_or_else(|| u32::from(bits), |g| g.kernel_word(path, bits));
+                        match job.maps.trust_image_file(file, word) {
+                            Ok(_) => trusted += 1,
+                            Err(e) => {
+                                failed += 1;
+                                tracing::debug!(path = %path.display(), "snap image file not trusted: {e:#}");
+                            }
+                        }
+                    });
+                    let done = ImageDone {
+                        fs: job.image.fs,
+                        mount: job.image.mount,
+                        walked,
+                        trusted,
+                        failed,
+                    };
+                    if done_tx.send(done).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("spawn the B0 image thread")?;
+        Ok(Self {
+            jobs,
+            done,
+            walked: HashSet::new(),
+            last: Instant::now().checked_sub(IMAGES_EVERY).unwrap_or_else(Instant::now),
+        })
+    }
+}
+
 // ── Filesystem table ───────────────────────────────────────────────────────
 
 /// A mount point as `mountinfo` prints it, with its octal escapes decoded.
@@ -457,7 +536,9 @@ fn resync(ctx: &B0Context, registry: &B0Registry<B0Context>, full: bool) -> Resu
             inserted += 1;
         }
     }
-    for key in &plan.remove {
+    // The files of verified snap images are trusted by the image thread, not the index.
+    let images: HashSet<u32> = maps.verified_images().iter().map(|i| i.fs).collect();
+    for key in plan.remove.iter().filter(|k| !images.contains(&k.fs)) {
         if maps.remove_trusted(key).is_ok() {
             removed += 1;
         }
@@ -560,6 +641,7 @@ struct Worker {
     last_status: Instant,
     last_check: Instant,
     last_resync: Instant,
+    images: ImageWorker,
 }
 
 impl Worker {
@@ -628,6 +710,7 @@ impl Worker {
             stop: None,
             stop_reports: None,
             set_plan: None,
+            grammar: None,
         };
         let mut registry = B0Registry::new();
         for c in components {
@@ -675,6 +758,7 @@ impl Worker {
             last_status: now,
             last_check: now,
             last_resync: now,
+            images: ImageWorker::spawn()?,
         };
         worker.begin()?;
         worker.publish();
@@ -784,6 +868,7 @@ impl Worker {
         self.drain_retired();
         self.drain_jobs()?;
         let now = Instant::now();
+        self.check_images(now);
         if now.duration_since(self.last_check) >= CHECK_EVERY {
             self.last_check = now;
             self.governed_root = self
@@ -877,6 +962,43 @@ impl Worker {
             .rule(&format!("A{rule}"))
             .program(&exe);
         super::notices::post(ev.uid, &n);
+    }
+
+    /// Hands every snap image the filesystem table verified since the last
+    /// look to the image thread, and logs what it trusted.
+    fn check_images(&mut self, now: Instant) {
+        while let Ok(done) = self.images.done.try_recv() {
+            tracing::info!(
+                fs = done.fs,
+                mount = %done.mount.display(),
+                files = done.walked.files,
+                trusted = done.trusted,
+                failed = done.failed,
+                "snap image from the store: its programs are trusted while it is mounted"
+            );
+            self.audit.service(
+                "snap_image",
+                json!({ "fs": done.fs, "mount": done.mount.to_string_lossy(), "trusted": done.trusted, "failed": done.failed }),
+            );
+        }
+        if now.duration_since(self.images.last) < IMAGES_EVERY {
+            return;
+        }
+        self.images.last = now;
+        let current = self.ctx.runtime.maps().verified_images();
+        self.images.walked.retain(|fs| current.iter().any(|i| i.fs == *fs));
+        for image in current {
+            if self.images.walked.insert(image.fs) {
+                let job = ImageJob {
+                    image,
+                    maps: self.ctx.runtime.maps().clone(),
+                    grammar: self.ctx.grammar.clone(),
+                };
+                if self.images.jobs.send(job).is_err() {
+                    tracing::warn!("the snap image thread ended; new images stay untrusted");
+                }
+            }
+        }
     }
 
     fn drain_retired(&self) {
@@ -1086,6 +1208,7 @@ impl B0Component<B0Context> for EntryComponent {
             ),
             Err(e) => tracing::warn!("H-6 skip paths not loaded (persistence files there count as code files): {e:#}"),
         }
+        ctx.grammar = Some(Arc::new(table.clone()));
         self.table = Some(table);
         Ok(())
     }

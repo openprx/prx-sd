@@ -652,6 +652,208 @@ impl DevDir {
     }
 }
 
+impl DevDir {
+    /// The block device node `rel` beneath `/dev`, opened read-only for an
+    /// ioctl (a loop's status); anything but a block device is missing.
+    fn open_block(&self, rel: &str) -> Lookup<std::fs::File> {
+        if !self.mounts.allows(rel) {
+            return Lookup::Missing;
+        }
+        let Ok(path) = std::ffi::CString::new(rel) else {
+            return Lookup::Missing;
+        };
+        let Ok(flags) = u64::try_from(libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY) else {
+            return Lookup::Retry;
+        };
+        let how = OpenHow {
+            flags,
+            mode: 0,
+            resolve: libc::RESOLVE_BENEATH
+                | libc::RESOLVE_NO_XDEV
+                | libc::RESOLVE_NO_MAGICLINKS
+                | libc::RESOLVE_NO_SYMLINKS,
+        };
+        // SAFETY: openat2 with a valid directory descriptor, a NUL-terminated path and an
+        // `open_how` of exactly the size passed; the kernel only reads them.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.fd.as_raw_fd(),
+                path.as_ptr(),
+                &raw const how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        let Some(fd) = i32::try_from(rc).ok().filter(|fd| *fd >= 0) else {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ENXIO | libc::ELOOP) => Lookup::Missing,
+                _ => Lookup::Retry,
+            };
+        };
+        // SAFETY: a descriptor the kernel just returned; nothing else owns it.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        match file.metadata() {
+            Ok(md) if md.file_type().is_block_device() => Lookup::Found(file),
+            Ok(_) => Lookup::Missing,
+            Err(_) => Lookup::Retry,
+        }
+    }
+}
+
+/// `struct loop_info64` of `<linux/loop.h>`, with its field names.
+#[repr(C)]
+#[allow(clippy::struct_field_names)]
+struct LoopInfo64 {
+    lo_device: u64,
+    lo_inode: u64,
+    lo_rdevice: u64,
+    lo_offset: u64,
+    lo_sizelimit: u64,
+    lo_number: u32,
+    lo_encrypt_type: u32,
+    lo_encrypt_key_size: u32,
+    lo_flags: u32,
+    lo_file_name: [u8; 64],
+    lo_crypt_name: [u8; 64],
+    lo_encrypt_key: [u8; 32],
+    lo_init: [u64; 2],
+}
+
+/// `LOOP_GET_STATUS64`.
+const LOOP_GET_STATUS64: libc::Ioctl = 0x4C05;
+/// `LO_FLAGS_READ_ONLY`.
+const LO_FLAGS_READ_ONLY: u32 = 1;
+/// Where snapd keeps the images it checked against the store's assertions.
+const SNAP_IMAGES: &str = "/var/lib/snapd/snaps";
+
+/// What a loop device reads, from the kernel (not the `backing_file` text):
+/// the backing file's device (`st_dev` encoding), inode, and whether the loop
+/// is read-only with no offset or size limit.
+fn loop_backing(node: &std::fs::File) -> Option<(u64, u64, bool)> {
+    let mut info = LoopInfo64 {
+        lo_device: 0,
+        lo_inode: 0,
+        lo_rdevice: 0,
+        lo_offset: 0,
+        lo_sizelimit: 0,
+        lo_number: 0,
+        lo_encrypt_type: 0,
+        lo_encrypt_key_size: 0,
+        lo_flags: 0,
+        lo_file_name: [0; 64],
+        lo_crypt_name: [0; 64],
+        lo_encrypt_key: [0; 32],
+        lo_init: [0; 2],
+    };
+    // SAFETY: LOOP_GET_STATUS64 fills one `struct loop_info64`, which `info` is (repr(C), same
+    // layout), valid and writable for the call.
+    let rc = unsafe { libc::ioctl(node.as_raw_fd(), LOOP_GET_STATUS64, &raw mut info) };
+    if rc != 0 {
+        return None;
+    }
+    let plain = info.lo_flags & LO_FLAGS_READ_ONLY != 0 && info.lo_offset == 0 && info.lo_sizelimit == 0;
+    Some((info.lo_device, info.lo_inode, plain))
+}
+
+/// Whether a squashfs mount is a snap revision from the store (design 1.1
+/// `package-verified`, Lead decision 2026-12-15): mounted at
+/// `/snap/<name>/<revision>` with a store revision, from a read-only loop
+/// whose backing file, as the kernel reports it (device and inode, never the
+/// `backing_file` text), is `/var/lib/snapd/snaps/<name>_<revision>.snap`:
+/// root's, written by nobody else, on a filesystem this classification
+/// trusts. snapd mounts a store revision only after checking the image
+/// against the store's signed assertions, and governed processes may not
+/// write the images (`trust-anchors`) nor open the loop node (A2).
+///
+/// No path a user can mount on is walked: the loop node is opened beneath
+/// the `/dev` descriptor, and the image directory is root's. `Ok(None)` when
+/// verified; [`NotrustReason::FsType`] when not; no verdict when a lookup
+/// gave no answer this time.
+fn snap_image_verdict(
+    m: &MountRec,
+    mounts: &[MountRec],
+    disk_gid: Option<u32>,
+    dev: Option<&DevDir>,
+) -> blockstack::Verdict {
+    let untrusted = Ok(Some(NotrustReason::FsType));
+    if m.fstype != "squashfs" {
+        return untrusted;
+    }
+    let Some(image) = taint::snap_image_file(&m.mount_point) else {
+        return untrusted;
+    };
+    let Some(rel) = m.source.strip_prefix("/dev/").filter(|r| {
+        r.strip_prefix("loop")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }) else {
+        return untrusted;
+    };
+    let Some(dev) = dev else {
+        return untrusted;
+    };
+    let node = match dev.open_block(rel) {
+        Lookup::Found(f) => f,
+        Lookup::Missing => return untrusted,
+        Lookup::Retry => return Err(blockstack::NoVerdict),
+    };
+    let Ok(nmd) = node.metadata() else {
+        return Err(blockstack::NoVerdict);
+    };
+    let (maj, min) = taint::dev_major_minor(nmd.rdev());
+    if (maj, min) != (m.kdev >> 20, m.kdev & 0x000f_ffff)
+        || blockstack::writable_by_non_root(&file_facts(&nmd), disk_gid)
+        || has_posix_acl(Path::new(&format!("/proc/self/fd/{}", node.as_raw_fd())))
+    {
+        return untrusted;
+    }
+    let Some((back_dev, back_ino, plain)) = loop_backing(&node) else {
+        return Err(blockstack::NoVerdict);
+    };
+    drop(node);
+    if !plain {
+        return untrusted;
+    }
+    let root_only = |md: &std::fs::Metadata| md.uid() == 0 && md.mode() & 0o022 == 0 && md.dev() == back_dev;
+    let Ok(dir) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(SNAP_IMAGES)
+    else {
+        return untrusted;
+    };
+    if !dir.metadata().is_ok_and(|md| root_only(&md)) {
+        return untrusted;
+    }
+    let Ok(name) = std::ffi::CString::new(image) else {
+        return untrusted;
+    };
+    // SAFETY: openat with a valid directory descriptor and a NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return untrusted;
+    }
+    // SAFETY: a descriptor the kernel just returned; nothing else owns it.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let Ok(md) = file.metadata() else {
+        return untrusted;
+    };
+    if !md.file_type().is_file() || md.ino() != back_ino || !root_only(&md) {
+        return untrusted;
+    }
+    let (bmaj, bmin) = taint::dev_major_minor(back_dev);
+    let host_kdev = (bmaj << 20) | (bmin & 0x000f_ffff);
+    let Some(host) = mounts.iter().find(|h| h.kdev == host_kdev && h.fstype != "squashfs") else {
+        return untrusted;
+    };
+    blockstack::mount_forge_reason(Path::new("/sys"), host, &SysInspector(Some(dev)), disk_gid)
+}
+
 /// Reads the device nodes under `/dev` for the block-stack walk, through
 /// [`DevDir`]; never a loop's backing file (audit M9, P010 rule F-1).
 /// Without a `/dev` descriptor no node is found, which fails closed.
@@ -705,7 +907,15 @@ impl blockstack::Inspector for SysInspector<'_> {
 /// file is opened other than `O_PATH` descriptors on `/dev`. It may still
 /// take a while on a deep stack, so callers run it without holding any lock.
 /// [`blockstack::NoVerdict`] when a node lookup gave no answer.
-fn mount_notrust_reason(m: &MountRec, disk_gid: Option<u32>, dev: Option<&DevDir>) -> blockstack::Verdict {
+fn mount_notrust_reason(
+    m: &MountRec,
+    mounts: &[MountRec],
+    disk_gid: Option<u32>,
+    dev: Option<&DevDir>,
+) -> blockstack::Verdict {
+    if m.fstype == "squashfs" {
+        return snap_image_verdict(m, mounts, disk_gid, dev);
+    }
     blockstack::mount_forge_reason(Path::new("/sys"), m, &SysInspector(dev), disk_gid)
 }
 
@@ -725,6 +935,9 @@ struct FsTable {
     /// in the pending loop state or the transient state is
     /// ([`taint::reclassify`]).
     reasons: HashMap<u32, NotrustState>,
+    /// The verified snap images among the trusted entries, by device, with
+    /// their mount points.
+    images: HashMap<u32, PathBuf>,
 }
 
 impl FsTable {
@@ -1515,7 +1728,7 @@ impl TaintMaps {
         for m in &mounts {
             if !settled.contains(&m.kdev)
                 && tried.insert(m.kdev)
-                && let Ok(v) = mount_notrust_reason(m, disk_gid, dev.as_ref())
+                && let Ok(v) = mount_notrust_reason(m, &mounts, disk_gid, dev.as_ref())
             {
                 verdicts.insert(m.kdev, v);
             }
@@ -1663,6 +1876,22 @@ impl TaintMaps {
             }
             drop(table);
         }
+        {
+            // A trusted squashfs entry is a verified snap image: nothing else lifts that type.
+            let mut table = self.inner.fs_table.lock();
+            let images: HashMap<u32, PathBuf> = again
+                .iter()
+                .filter(|m| m.fstype == "squashfs" && taint::snap_image_file(&m.mount_point).is_some())
+                .filter(|m| {
+                    table
+                        .by_kdev
+                        .get(&m.kdev)
+                        .is_some_and(|e| e.flags & taint::FS_NOTRUST == 0)
+                })
+                .map(|m| (m.kdev, PathBuf::from(&m.mount_point)))
+                .collect();
+            table.images = images;
+        }
         for (kdev, fs, reason) in marked {
             tracing::info!(
                 kdev,
@@ -1679,6 +1908,66 @@ impl TaintMaps {
             );
         }
         Ok(added.len())
+    }
+
+    /// The verified snap images in the filesystem table (design 1.1
+    /// `package-verified`, Lead decision 2026-12-15), as of the last refresh.
+    pub fn verified_images(&self) -> Vec<taint::VerifiedImage> {
+        let table = self.inner.fs_table.lock();
+        let mut out: Vec<taint::VerifiedImage> = table
+            .images
+            .iter()
+            .filter_map(|(kdev, mount)| {
+                table.by_kdev.get(kdev).map(|e| taint::VerifiedImage {
+                    fs: e.fs,
+                    kdev: *kdev,
+                    mount: mount.clone(),
+                })
+            })
+            .collect();
+        drop(table);
+        out.sort_unstable_by_key(|i| i.fs);
+        out
+    }
+
+    /// Trusts one file of a verified snap image as `package-verified`, for
+    /// every uid. Key and identity come from the descriptor; the image is
+    /// read-only, so nothing can move them, and the write generation is the
+    /// object's own (reserved only when the table's floor was raised). Fails
+    /// when the file's filesystem is not a verified image now.
+    pub fn trust_image_file(&self, file: &std::fs::File, id_bits: u32) -> Result<ObjKey> {
+        let key = self
+            .object_key(file)?
+            .ok_or_else(|| anyhow::anyhow!("filesystem not in fs_index"))?;
+        let verified = {
+            let table = self.inner.fs_table.lock();
+            table
+                .by_kdev
+                .iter()
+                .any(|(kdev, e)| e.fs == key.fs && e.flags & taint::FS_NOTRUST == 0 && table.images.contains_key(kdev))
+        };
+        if !verified {
+            anyhow::bail!("{key}: not on a verified image");
+        }
+        let floor = self.wgen_state()?.floor;
+        let wgen = if floor == 0 {
+            self.write_gen_of(&key)?
+        } else {
+            self.write_gen(&key)?
+        };
+        let md = file.metadata().context("fstat")?;
+        self.insert_trusted(
+            &key,
+            &TrustedVal {
+                ctime_ns: ctime_ns_of(&md),
+                size: md.size(),
+                id_bits,
+                uid: taint::TRUST_ANY_UID,
+                class: TrustClass::PackageVerified,
+                wgen,
+            },
+        )?;
+        Ok(key)
     }
 
     /// Updates the `fs_index` entry of `kdev` only while it exists (EXIST:

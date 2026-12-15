@@ -175,6 +175,12 @@ const fn executable_bits(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Whether a file is code a loader or interpreter may run: ELF or `#!` by
+/// its first bytes, executable bits, or a code file name.
+pub fn code_candidate(path: &Path, meta: &std::fs::Metadata, head: &[u8]) -> bool {
+    head.starts_with(b"\x7fELF") || head.starts_with(b"#!") || executable_bits(meta) || code_extension(path)
+}
+
 fn code_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -266,9 +272,7 @@ fn learn_one(
     let mut head = [0u8; 4];
     let head_len = std::io::Read::read(&mut &file, &mut head).unwrap_or(0);
     let head = head.get(..head_len).unwrap_or_default();
-    let candidate =
-        head.starts_with(b"\x7fELF") || head.starts_with(b"#!") || executable_bits(&meta) || code_extension(path);
-    if !candidate {
+    if !code_candidate(path, &meta, head) {
         return Ok(());
     }
     rec.inspected += 1;
