@@ -456,6 +456,7 @@ The trust index records, for each program, a trust class and why it has it. Defa
 sd trust baseline [--json]
 sd trust explain <PATH> [--json]
 sd trust list [--class <CLASS>] [--limit <N>] [--json]
+sudo sd trust allow <PATH> [--reason <TEXT>] [--user <UID> | --all-users] [--fingerprint <HEX>]
 sd trust revoke <PATH>
 ```
 
@@ -464,6 +465,7 @@ sd trust revoke <PATH>
 | `baseline` | Run the first-run baseline once: index the installed packages, verify the cached package archives, and learn the clean programs in application locations (see below). Refused when a baseline already finished, and before the protection service has calibrated its filesystem table (the service runs the baseline at install) |
 | `explain <PATH>` | Show the program's class, reason, origin, first-seen time, SHA-256, identity bits (`INTERP`, `SHELL`, ...) and the object sets its path is in |
 | `list` | List identities in the index: root sees every record; another user sees only its own grants. `--class` takes a class name (`package-verified` or `package_verified`), `--limit` defaults to 1 000 |
+| `allow <PATH>` | Trust a program you have checked (root). It shows the program's record and SHA-256 and asks you to type the first 8 characters of the SHA-256 back; without a terminal, `--fingerprint` takes 16 or more leading characters instead. The grant is for the user who ran `sudo` unless `--user` or `--all-users` says otherwise, and it is bound to the file as shown: a file changed before the grant is refused, and a change after it ends the trust. The protection service applies it within a minute |
 | `revoke <PATH>` | Remove your grant and remembered prompt answers for the file's identity; root removes those of every user |
 
 Trust classes:
@@ -476,7 +478,7 @@ Trust classes:
 | `user-allowed` | Allowed by a user, for that user's programs only (by root: for everyone) |
 | `untrusted` | Anything else, including a file whose content changed after it was verified (`modified`) and a file the baseline scan detected (`baseline_detected`) |
 
-A file written by a governed program never regains trust from its content, even when the bytes match the package again. Nothing on an overlay, FUSE, network, removable or user-backed loop filesystem is trusted, and trust is kept across reboots by the filesystem UUID; a filesystem without a UUID holds no trust. The trust store is refused when its directory or database files belong to another user or are writable by others. Granting trust (`sd trust allow`) and reviewing prompts (`sd trust prompts`) come with the protection agent.
+A file written by a governed program never regains trust from its content, even when the bytes match the package again. Nothing on an overlay, FUSE, network, removable or user-backed loop filesystem is trusted, and trust is kept across reboots by the filesystem UUID; a filesystem without a UUID holds no trust. The trust store is refused when its directory or database files belong to another user or are writable by others. Granting trust from your own account without `sudo`, and reviewing prompts (`sd trust prompts`), come with the protection agent.
 
 #### Where a program came from
 

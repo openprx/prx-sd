@@ -103,6 +103,25 @@ pub enum TrustAction {
         #[arg(long)]
         json: bool,
     },
+    /// Trust a program you have checked (root): shows its fingerprint and
+    /// binds the grant to it, for the user who ran sudo unless told otherwise.
+    Allow {
+        /// The program to allow.
+        path: PathBuf,
+        /// Why it is allowed (kept with the grant).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Allow it for this uid instead of the user who ran sudo.
+        #[arg(long, conflicts_with = "all_users")]
+        user: Option<u32>,
+        /// Allow it for every user.
+        #[arg(long)]
+        all_users: bool,
+        /// Confirm without a terminal: 16 or more leading hex characters of
+        /// the file's SHA-256.
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
     /// Remove your grant and remembered answers for a program (root: all).
     Revoke {
         /// The file whose grants are removed.
@@ -703,6 +722,20 @@ async fn main() -> Result<()> {
             TrustAction::Baseline { json } => commands::trust::run_baseline(&data_dir, json).await,
             TrustAction::Explain { path, json } => commands::trust::run_explain(&data_dir, &path, json).await,
             TrustAction::List { class, limit, json } => commands::trust::run_list(&data_dir, class, limit, json).await,
+            TrustAction::Allow {
+                path,
+                reason,
+                user,
+                all_users,
+                fingerprint,
+            } => {
+                let target = match (all_users, user) {
+                    (true, _) => commands::trust::GrantFor::Everyone,
+                    (false, Some(u)) => commands::trust::GrantFor::Uid(u),
+                    (false, None) => commands::trust::GrantFor::Invoker,
+                };
+                commands::trust::run_allow(&data_dir, &path, reason, target, fingerprint).await
+            }
             TrustAction::Revoke { path } => commands::trust::run_revoke(&data_dir, &path).await,
         },
         Commands::ShellHook { .. } => Ok(()),

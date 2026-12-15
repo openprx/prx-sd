@@ -1,7 +1,9 @@
 //! `sd trust`: the trust index of default protection (P000 B0 design 1.1,
 //! 5.4). `baseline` runs the first-run baseline; `explain` and `list` read
-//! the index through the SDK; `revoke` removes grants and remembered
-//! answers. `allow` and `prompts` come with the agent channel (B0-L7).
+//! the index through the SDK; `allow` (root) records a grant bound to the
+//! identity and fingerprint shown; `revoke` removes grants and remembered
+//! answers. Grants from a user's own account and `prompts` come with the
+//! agent channel (B0-L7).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -299,6 +301,147 @@ pub async fn run_list(data_dir: &Path, class: Option<TrustClassView>, limit: usi
     Ok(())
 }
 
+/// Who a grant by root is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantFor {
+    /// The user who ran sudo (`SUDO_UID`).
+    Invoker,
+    /// One uid.
+    Uid(u32),
+    /// Every user (stored as uid 0).
+    Everyone,
+}
+
+/// The uid a grant is stored under: 0 is every user.
+fn grant_uid(target: GrantFor, sudo_uid: Option<&str>) -> Result<u32> {
+    match target {
+        GrantFor::Everyone => Ok(0),
+        GrantFor::Uid(u) => Ok(u),
+        GrantFor::Invoker => match sudo_uid.and_then(|v| v.trim().parse::<u32>().ok()) {
+            Some(u) => Ok(u),
+            None => bail!("say whom the grant is for: run it through sudo, or pass --user <UID> or --all-users"),
+        },
+    }
+}
+
+/// Lower-case hex of a digest.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Whether `typed` confirms the fingerprint `sha` (hex): at least `min`
+/// leading characters, case ignored.
+fn confirms(typed: &str, sha: &str, min: usize) -> bool {
+    let typed = typed.trim().to_ascii_lowercase();
+    typed.len() >= min && typed.len() <= sha.len() && sha.starts_with(&typed)
+}
+
+/// SHA-256 of the whole content of an open file.
+fn sha256_of(file: &std::fs::File) -> Result<[u8; 32]> {
+    Ok(prx_sd_trust::index::hash_file(file)
+        .context("cannot read the file")?
+        .sha256
+        .0)
+}
+
+/// `sd trust allow <path>` (root, 5.4): shows the program's record and
+/// fingerprint, asks for the fingerprint back (or takes `--fingerprint`),
+/// and records a `user-allowed` grant bound to the identity that was shown
+/// (object, change time, size): a file changed in between is refused.
+pub async fn run_allow(
+    data_dir: &Path,
+    path: &Path,
+    reason: Option<String>,
+    target: GrantFor,
+    fingerprint: Option<String>,
+) -> Result<()> {
+    if !is_root(data_dir)? {
+        bail!(
+            "granting trust needs root: run `sudo sd trust allow <PATH>` (allowing from your own account comes with the protection agent)"
+        );
+    }
+    let uid = grant_uid(target, std::env::var("SUDO_UID").ok().as_deref())?;
+    if fingerprint.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        bail!("no terminal to confirm on: pass --fingerprint with 16 or more leading characters of the SHA-256");
+    }
+    let path = absolute(path)?;
+    let e = sdk(data_dir)?.trust_explain(&path).await?;
+    print_explanation(&path, &e);
+    let dir = store_dir(data_dir);
+    if !dir.is_dir() {
+        bail!("no trust index yet: start the protection service, or run `sd trust baseline`");
+    }
+    let shown = prx_sd_tui::terminal_safe_path(&path);
+    let opened = path.clone();
+    let (store, file, id, sha) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = TrustStore::open(&dir).context("cannot open the trust store")?;
+        let (file, _) = prx_sd_trust::fsutil::open_regular(&opened).context("cannot open the file")?;
+        let id = store
+            .fs_table()?
+            .identity(&file)
+            .context("this file's filesystem holds no trust")?;
+        let sha = sha256_of(&file)?;
+        Ok((store, file, id, sha))
+    })
+    .await
+    .context("allow stopped unexpectedly")??;
+    let sha_hex = hex(&sha);
+    let index = TrustIndex::new(&store, ActiveAllowlist::default());
+    let now = index.classify(&id, uid)?;
+    let whom = if uid == 0 {
+        "every user".to_owned()
+    } else {
+        format!("uid {uid}")
+    };
+    if now.class.is_trusted() {
+        println!(
+            "{shown} is already trusted for {whom} ({}); nothing to do",
+            now.class.as_str()
+        );
+        return Ok(());
+    }
+    println!("  sha256:      {sha_hex}");
+    println!("  grant for:   {whom}");
+    let ok = if let Some(f) = fingerprint {
+        confirms(&f, &sha_hex, 16)
+    } else {
+        println!("Type the first 8 characters of the SHA-256 to allow it (anything else cancels):");
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("cannot read the answer")?;
+        confirms(&line, &sha_hex, 8)
+    };
+    if !ok {
+        bail!("the fingerprint did not match; nothing was granted");
+    }
+    // The identity bound now must be the one shown (a change rewrites the
+    // change time), and the service loads grants only for known records.
+    let current = store
+        .fs_table()?
+        .identity(&file)
+        .context("cannot derive the file's identity")?;
+    if store.provenance(&id)?.is_none() {
+        let mut p = prx_sd_trust::provenance::Provenance::untrusted(
+            prx_sd_trust::provenance::Origin::Unknown,
+            prx_sd_trust::now_ms(),
+            &path,
+        );
+        p.sha256 = Some(prx_sd_trust::Sha256(sha));
+        store.put_provenance(id, &p)?;
+    }
+    let reason = reason.unwrap_or_else(|| "allowed by root with sd trust allow".to_owned());
+    index.grant(id, current, uid, &reason, false)?;
+    println!(
+        "{shown}: allowed for {whom}. Default protection treats it as trusted within a minute, until its content changes."
+    );
+    Ok(())
+}
+
 /// `sd trust revoke <path>`: removes the caller's grant and remembered
 /// answers for the file's identity; root removes every grant and answer.
 pub async fn run_revoke(data_dir: &Path, path: &Path) -> Result<()> {
@@ -328,6 +471,39 @@ pub async fn run_revoke(data_dir: &Path, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grants_by_root_go_to_the_user_who_ran_sudo() {
+        assert_eq!(grant_uid(GrantFor::Invoker, Some("1000")).unwrap(), 1000);
+        assert!(grant_uid(GrantFor::Invoker, None).is_err());
+        assert!(grant_uid(GrantFor::Invoker, Some("x")).is_err());
+        assert_eq!(grant_uid(GrantFor::Uid(1001), Some("1000")).unwrap(), 1001);
+        assert_eq!(grant_uid(GrantFor::Everyone, Some("1000")).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_fingerprint_must_be_typed_back() {
+        let sha = hex(&[0xab; 32]);
+        assert!(confirms("abababab", &sha, 8));
+        assert!(confirms(" ABABABAB\n", &sha, 8), "case and whitespace are ignored");
+        assert!(!confirms("abababa", &sha, 8), "too short");
+        assert!(!confirms("y", &sha, 8));
+        assert!(!confirms("abababac", &sha, 8));
+        assert!(!confirms("abababababababab", &sha, 17));
+        assert!(confirms(&sha, &sha, 16));
+        assert!(!confirms(&format!("{sha}00"), &sha, 16));
+    }
+
+    #[test]
+    fn the_fingerprint_is_the_sha256_of_the_content() {
+        let t = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(t.path(), b"abc").unwrap();
+        let f = std::fs::File::open(t.path()).unwrap();
+        assert_eq!(
+            hex(&sha256_of(&f).unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn class_names_parse_both_spellings() {
