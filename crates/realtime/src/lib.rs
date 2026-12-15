@@ -33,6 +33,7 @@ pub mod event;
 pub mod failsafe;
 pub mod ioc_filter;
 pub mod liveness;
+pub mod memory;
 pub mod monitor;
 pub mod notify_fallback;
 pub mod protected_dirs;

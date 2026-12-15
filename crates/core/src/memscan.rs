@@ -22,6 +22,9 @@ const MAX_REGION_SIZE: u64 = 16 * 1024 * 1024;
 /// Read chunk size when pulling bytes from `/proc/pid/mem` (4 MB).
 const READ_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
+/// Most bytes one B0 memory-scan trigger reads (design 2.6).
+pub const MAX_TRIGGER_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Path prefixes considered safe -- regions mapped from these paths are skipped.
 const SAFE_PREFIXES: &[&str] = &["/usr/lib", "/lib", "/usr/share/locale", "/usr/share/zoneinfo"];
 
@@ -193,6 +196,62 @@ pub fn parse_proc_maps(pid: u32) -> Result<Vec<MemRegion>> {
     Ok(regions)
 }
 
+/// Every region of `/proc/{pid}/maps`, unfiltered (the B0 trigger scan selects its own).
+pub fn parse_proc_maps_all(pid: u32) -> Result<Vec<MemRegion>> {
+    let maps_path = format!("/proc/{pid}/maps");
+    let content = fs::read_to_string(&maps_path).with_context(|| format!("failed to read {maps_path}"))?;
+    Ok(content.lines().filter_map(parse_maps_line).collect())
+}
+
+/// Whether a region is executable memory that no trusted file backs.
+///
+/// That is an anonymous mapping (`[heap]`, `[stack]`, `[anon:...]` or no path) or a
+/// memory-only file (`/memfd:...`, a deleted file). The kernel's special
+/// mappings (`[vdso]`, `[vvar]`, `[vsyscall]`) are not.
+pub fn is_anon_exec(region: &MemRegion) -> bool {
+    if region.permissions.as_bytes().get(2) != Some(&b'x') {
+        return false;
+    }
+    match region.pathname.as_deref() {
+        None => true,
+        Some(p) if p.starts_with('[') => !matches!(p, "[vdso]" | "[vvar]" | "[vsyscall]" | "[vvar_vclock]"),
+        Some(p) => p.starts_with("/memfd:") || p.ends_with(" (deleted)"),
+    }
+}
+
+/// The regions one B0 memory-scan trigger reads (design 2.6).
+///
+/// The region that contains `trigger` (its start address) comes first, and
+/// the `SAFE_PREFIXES` skip does not apply to it; then the image's anonymous
+/// executable regions ([`is_anon_exec`]) in address order. Each region is cut
+/// to its first [`MAX_REGION_SIZE`] bytes and the total to
+/// [`MAX_TRIGGER_BYTES`].
+pub fn select_trigger_regions(all: &[MemRegion], trigger: Option<(u64, u64)>) -> Vec<MemRegion> {
+    let first = trigger.and_then(|(start, _)| all.iter().find(|r| r.start <= start && start < r.end));
+    let rest = all
+        .iter()
+        .filter(|r| is_anon_exec(r) && first.is_none_or(|f| f.start != r.start));
+    let mut out = Vec::new();
+    let mut budget = MAX_TRIGGER_BYTES;
+    for r in first.into_iter().chain(rest) {
+        if budget == 0 {
+            break;
+        }
+        let len = r.end.saturating_sub(r.start).min(MAX_REGION_SIZE).min(budget);
+        if len == 0 {
+            continue;
+        }
+        budget = budget.saturating_sub(len);
+        out.push(MemRegion {
+            start: r.start,
+            end: r.start.saturating_add(len),
+            permissions: r.permissions.clone(),
+            pathname: r.pathname.clone(),
+        });
+    }
+    out
+}
+
 /// Parse a single line from `/proc/pid/maps`.
 ///
 /// Format: `<start>-<end> <perms> <offset> <dev> <inode> [pathname]`
@@ -333,13 +392,76 @@ pub fn scan_process(
             });
         }
     };
+    Ok(scan_regions(
+        pid,
+        name,
+        &regions,
+        start,
+        yara,
+        db,
+        levels,
+        timeout_per_file_ms,
+    ))
+}
+
+/// Scans the regions a B0 memory-scan trigger selects (design 2.6).
+///
+/// Those are the triggering region (`trigger`, when the kernel knew it) and the image's
+/// anonymous executable regions, within [`MAX_TRIGGER_BYTES`]. Used for L1-6
+/// memory-only execs, L1-7 W→X and RWX, and H-1 and H-2 hijacks; a High or
+/// Critical match in executable memory of a trusted process is H-5
+/// ([`high_in_exec_region`]).
+#[allow(clippy::cast_possible_truncation)] // Scan durations will never exceed u64::MAX ms
+pub fn scan_trigger(
+    pid: u32,
+    trigger: Option<(u64, u64)>,
+    yara: &YaraEngine,
+    db: &HashSignatures,
+    levels: &LevelPolicy,
+    timeout_per_file_ms: u64,
+) -> Result<MemScanResult> {
+    let start = Instant::now();
+    let name = process_name(pid);
+    let all = parse_proc_maps_all(pid)?;
+    let regions = select_trigger_regions(&all, trigger);
+    Ok(scan_regions(
+        pid,
+        name,
+        &regions,
+        start,
+        yara,
+        db,
+        levels,
+        timeout_per_file_ms,
+    ))
+}
+
+/// Whether a result has a High or Critical match in an executable region (H-5).
+pub fn high_in_exec_region(result: &MemScanResult) -> bool {
+    result
+        .matched_regions
+        .iter()
+        .any(|m| m.permissions.as_bytes().get(2) == Some(&b'x') && m.severity.is_some_and(|s| s >= Severity::High))
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+fn scan_regions(
+    pid: u32,
+    name: String,
+    regions: &[MemRegion],
+    start: Instant,
+    yara: &YaraEngine,
+    db: &HashSignatures,
+    levels: &LevelPolicy,
+    timeout_per_file_ms: u64,
+) -> MemScanResult {
     let mut limits = ProcessScanLimits::new(timeout_per_file_ms);
 
     let mut matches: Vec<MemRegionMatch> = Vec::new();
     // (severity, source, name) of every match, for the process level.
     let mut ranked: Vec<(Severity, Option<String>, String)> = Vec::new();
 
-    for region in &regions {
+    for region in regions {
         if !limits.admit(start.elapsed()) {
             tracing::warn!(
                 pid,
@@ -405,7 +527,7 @@ pub fn scan_process(
     let (threat_level, threat_name, incomplete) = limits.finish(worst_level, worst_name);
     let details = incomplete.iter().map(Incomplete::describe).collect();
 
-    Ok(MemScanResult {
+    MemScanResult {
         pid,
         process_name: name,
         threat_level,
@@ -414,7 +536,7 @@ pub fn scan_process(
         scan_time_ms: start.elapsed().as_millis() as u64,
         details,
         incomplete,
-    })
+    }
 }
 
 /// [`scan_process`], with the disposition of design 4.8: `None` for the
@@ -597,6 +719,82 @@ mod tests {
             pathname: None,
         };
         assert!(!is_safe_mapping(&anon));
+    }
+
+    fn region(start: u64, end: u64, perms: &str, path: Option<&str>) -> MemRegion {
+        MemRegion {
+            start,
+            end,
+            permissions: perms.to_string(),
+            pathname: path.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn anon_exec_regions() {
+        assert!(is_anon_exec(&region(0, 1, "r-xp", None)));
+        assert!(is_anon_exec(&region(0, 1, "rwxp", Some("[heap]"))));
+        assert!(is_anon_exec(&region(0, 1, "r-xp", Some("[anon:jit]"))));
+        assert!(is_anon_exec(&region(0, 1, "r-xp", Some("/memfd:payload (deleted)"))));
+        assert!(is_anon_exec(&region(0, 1, "r-xp", Some("/tmp/x (deleted)"))));
+        assert!(!is_anon_exec(&region(0, 1, "r-xp", Some("[vdso]"))));
+        assert!(!is_anon_exec(&region(0, 1, "r-xp", Some("/usr/lib/libc.so.6"))));
+        assert!(!is_anon_exec(&region(0, 1, "rw-p", None)));
+    }
+
+    #[test]
+    fn trigger_regions_first_then_anon_exec_within_budget() {
+        let mib = 1024 * 1024;
+        let all = vec![
+            region(0x1000, 0x2000, "r-xp", Some("/usr/lib/libfoo.so")),
+            region(0x10_0000, 0x10_0000 + 40 * mib, "rwxp", None),
+            region(0x9000_0000, 0x9000_0000 + 20 * mib, "r-xp", None),
+            region(0xa000_0000, 0xa000_0000 + 20 * mib, "r-xp", Some("[anon:x]")),
+            region(0xb000_0000, 0xb000_1000, "rw-p", None),
+        ];
+        // The trigger is in a SAFE_PREFIXES library: still scanned first.
+        let sel = select_trigger_regions(&all, Some((0x1800, 0x1900)));
+        let starts: Vec<u64> = sel.iter().map(|r| r.start).collect();
+        assert_eq!(starts, vec![0x1000, 0x10_0000, 0x9000_0000, 0xa000_0000]);
+        let sizes: Vec<u64> = sel.iter().map(|r| r.end - r.start).collect();
+        assert_eq!(sizes, vec![0x1000, 16 * mib, 16 * mib, 16 * mib]);
+        assert!(sizes.iter().sum::<u64>() <= MAX_TRIGGER_BYTES);
+        // No trigger address (an mmap): the anonymous executable regions only, cut at 64 MiB.
+        let many: Vec<MemRegion> = (0..6u64)
+            .map(|i| region(i * 0x1000_0000, i * 0x1000_0000 + 16 * mib, "r-xp", None))
+            .collect();
+        let sel = select_trigger_regions(&many, None);
+        assert_eq!(sel.len(), 4);
+        assert_eq!(sel.iter().map(|r| r.end - r.start).sum::<u64>(), MAX_TRIGGER_BYTES);
+        // A trigger inside an anonymous region is not listed twice.
+        let sel = select_trigger_regions(&many, Some((16, 32)));
+        assert_eq!(sel.first().map(|r| r.start), Some(0));
+        assert_eq!(sel.iter().filter(|r| r.start == 0).count(), 1);
+    }
+
+    #[test]
+    fn h5_needs_high_in_executable_memory() {
+        let m = |perms: &str, sev| MemRegionMatch {
+            region_start: 0,
+            region_end: 1,
+            permissions: perms.to_string(),
+            rule_name: "r".to_string(),
+            severity: Some(sev),
+            level_source: None,
+        };
+        let mut res = MemScanResult {
+            pid: 1,
+            process_name: "p".to_string(),
+            threat_level: ThreatLevel::Clean,
+            threat_name: None,
+            matched_regions: vec![m("rw-p", Severity::Critical), m("r-xp", Severity::Medium)],
+            scan_time_ms: 0,
+            details: Vec::new(),
+            incomplete: Vec::new(),
+        };
+        assert!(!high_in_exec_region(&res));
+        res.matched_regions.push(m("r-xp", Severity::High));
+        assert!(high_in_exec_region(&res));
     }
 
     #[test]

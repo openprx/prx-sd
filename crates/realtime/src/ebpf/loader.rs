@@ -293,6 +293,11 @@ mod taint_skel {
     include!(concat!(env!("OUT_DIR"), "/taint.skel.rs"));
 }
 
+/// The memory layer's loader and service part (B0-L2M).
+#[path = "loader_memory.rs"]
+mod memory;
+pub use memory::{MemLink, MemService, MemServiceConfig, NameLoad};
+
 use crate::blockstack::{self, Lookup, NodeFacts, SourceNode};
 use crate::cgroup::{Member, TreePlacer};
 use crate::taint::{
@@ -822,6 +827,8 @@ struct MapsInner {
     /// `st_dev` (as `stat` reports it) to `(fs, subvol)`, from calibration.
     dev_map: Mutex<HashMap<u64, (u32, u64)>>,
     ticks: u64,
+    /// The memory layer's maps and iterators (B0-L2M).
+    mem: memory::MemMaps,
 }
 
 fn handle(map: &libbpf_rs::MapMut<'_>, name: &str) -> Result<MapHandle> {
@@ -1847,6 +1854,8 @@ struct KernelFuncs {
     fput: bool,
     file_free: bool,
     sb_shutdown: bool,
+    /// The memory layer's optional functions (B0-L2M).
+    mem: memory::MemFuncs,
 }
 
 impl KernelFuncs {
@@ -1861,6 +1870,7 @@ impl KernelFuncs {
             fput: has("__fput"),
             file_free: has("security_file_free"),
             sb_shutdown: has("generic_shutdown_super"),
+            mem: memory::MemFuncs::probe(),
         }
     }
 }
@@ -1971,6 +1981,7 @@ fn load_taint(plan: &LoadPlan, with_syscall: bool) -> Result<TaintSkel<'static>>
             map.set_pin_path(dir.join(name))
                 .with_context(|| format!("pin {name}"))?;
         }
+        memory::pin_maps(m, dir)?;
     }
 
     let f = plan.funcs;
@@ -1997,6 +2008,7 @@ fn load_taint(plan: &LoadPlan, with_syscall: bool) -> Result<TaintSkel<'static>>
     p.taint_file_free.set_autoload(file_free);
     p.taint_sb_shutdown.set_autoload(f.sb_shutdown);
     p.taint_ctl_syscall.set_autoload(with_syscall);
+    memory::set_autoload(p, plan, with_syscall);
 
     open.load().context("load taint programs")
 }
@@ -2011,7 +2023,7 @@ fn attach_list<'a, 'obj>(
     let (lsm, fmod) = (plan.lsm, plan.fmod);
     let (fput, file_free) = plan.release_prog();
     let pick = |l: &'a libbpf_rs::ProgramMut<'obj>, m: &'a libbpf_rs::ProgramMut<'obj>| if lsm { l } else { m };
-    vec![
+    let mut list = vec![
         ("taint_fork", &p.taint_fork, true),
         ("taint_bprm_creds", &p.taint_bprm_creds, true),
         ("taint_bprm_check", &p.taint_bprm_check, true),
@@ -2062,7 +2074,9 @@ fn attach_list<'a, 'obj>(
             pick(&p.taint_t1_inode_rename_lsm, &p.taint_t1_inode_rename_fmod),
             lsm || fmod,
         ),
-    ]
+    ];
+    list.extend(memory::attach_list(skel, plan));
+    list
 }
 
 /// The generation directories under `links/` other than `keep`, and links
@@ -2255,6 +2269,7 @@ impl TaintRuntime {
                 fs_table: Mutex::new(FsTable::default()),
                 dev_map: Mutex::new(HashMap::new()),
                 ticks: ticks_per_sec(),
+                mem: memory::MemMaps::new(&skel, &plan, with_syscall)?,
             }),
         };
 
@@ -2276,6 +2291,7 @@ impl TaintRuntime {
             };
         })?;
         maps.refresh_fs_table()?;
+        memory::configure(&maps, opts.scope_cgroup.is_some())?;
 
         // 4. Attach the new generation.
         let gen_dir = links_dir.join(format!("g{}", plan.my_gen));
@@ -2307,6 +2323,7 @@ impl TaintRuntime {
         }
         // Mounts that appeared while loading.
         maps.refresh_fs_table()?;
+        memory::after_attach(&maps, opts.tier, opts.scope_cgroup.is_some());
         tracing::info!(
             tier = opts.tier.as_str(),
             task_storage,
@@ -2395,12 +2412,26 @@ impl TaintService {
         observer: Option<std::sync::mpsc::Sender<TaintEvent>>,
         retired: Option<std::sync::mpsc::Sender<Vec<u32>>>,
     ) -> Result<Self> {
+        Self::start_with_memory(maps, placer, observer, retired, None)
+    }
+
+    /// [`Self::start_with_retired`], also passing the memory layer's ring
+    /// events to its threads and its released trees to the tree table
+    /// (B0-L2M; `mem` from [`MemService::start`]).
+    pub fn start_with_memory(
+        maps: TaintMaps,
+        placer: TreePlacer,
+        observer: Option<std::sync::mpsc::Sender<TaintEvent>>,
+        retired: Option<std::sync::mpsc::Sender<Vec<u32>>>,
+        mem: Option<MemLink>,
+    ) -> Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
         let r = Arc::clone(&running);
         let (handle, liveness) = spawn_reader("b0-taint", true, move |stamp| {
             let hooks = ServiceHooks {
                 observer: observer.as_ref(),
                 retired: retired.as_ref(),
+                mem: mem.as_ref(),
             };
             if let Err(e) = run_taint_service(&r, &maps, &placer, hooks, &stamp) {
                 tracing::error!("B0 taint service exited with error: {e:#}");
@@ -2441,6 +2472,7 @@ const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 struct ServiceHooks<'a> {
     observer: Option<&'a std::sync::mpsc::Sender<TaintEvent>>,
     retired: Option<&'a std::sync::mpsc::Sender<Vec<u32>>>,
+    mem: Option<&'a MemLink>,
 }
 
 /// `aux` of a `GovWritten` event recovered from `gov_lost`.
@@ -2547,8 +2579,20 @@ fn run_taint_service(
             if let Some(tx) = observer {
                 let _ = tx.send(ev);
             }
+            if let Some(m) = hooks.mem {
+                m.on_crit_event(&ev);
+            }
             let age = std::time::Duration::from_nanos(boot_now.saturating_sub(ev.ts_ns));
             if let Some(a) = table.on_event(&ev, now, age) {
+                actions.push(a);
+            }
+        }
+        // Trees released by a trusted content hash (B0-L2M, L1-6).
+        for ev in hooks.mem.map_or_default(MemLink::released) {
+            if let Some(tx) = observer {
+                let _ = tx.send(ev);
+            }
+            if let Some(a) = table.on_event(&ev, now, std::time::Duration::ZERO) {
                 actions.push(a);
             }
         }
@@ -2558,6 +2602,9 @@ fn run_taint_service(
         let mut recs = None;
         if sweep_due {
             last_sweep = now;
+            if let Some(m) = hooks.mem {
+                m.tick();
+            }
             match maps.members() {
                 Ok(r) => {
                     actions.extend(table.sweep(&r, &cgroup_ids, now, boot_now));

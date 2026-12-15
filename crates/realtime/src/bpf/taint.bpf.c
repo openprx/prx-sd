@@ -35,6 +35,7 @@
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 #include "taint.h"
+#include "memory.h"
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
@@ -327,10 +328,15 @@ static __always_inline bool governed(__u32 flags)
     return (flags & PT_GOVERNED_MASK) != 0;
 }
 
-/* Governed only through PT_INTERP_PENDING (placement waits, design 1.4). */
+/*
+ * Governed only through PT_INTERP_PENDING or PT_PENDING_HASH: placement
+ * waits (design 1.4 S3-1 for the operand; B0-L2M for the hash, which
+ * resolves within the same delay and must not move a trusted runc clone).
+ */
 static __always_inline bool pending_only(__u32 flags)
 {
-    return (flags & PT_GOVERNED_MASK) == PT_INTERP_PENDING;
+    __u32 g = flags & PT_GOVERNED_MASK;
+    return g && !(g & ~(PT_INTERP_PENDING | PT_PENDING_HASH));
 }
 
 static __always_inline __u64 mix64(__u64 x)
@@ -747,6 +753,15 @@ static __always_inline void add_governed(struct task_struct *t, struct proc_trus
         emit(EV_PLACE_NOW, t, p->tree_id, after, 0, NULL);
 }
 
+/* Call-ins of the memory layer (memory.bpf.c, included at the end of this file). */
+static __always_inline __u32 mem_exec_pending_bit(struct file *file);
+static __always_inline void mem_exec_memonly(struct task_struct *p, struct proc_trust *t, bool was_gov);
+static __always_inline bool mem_t1_keeps_trust(struct task_struct *cur, struct proc_trust *p, bool gov,
+                                               struct inode *inode);
+static __always_inline void mem_write_open(struct task_struct *cur, struct proc_trust *p, bool gov,
+                                           struct inode *inode);
+static __always_inline int mem_ctl_pending(struct task_struct *t, struct proc_trust *p, __u32 trusted);
+
 /* ── TR-1: fork (both tiers) ─────────────────────────────────────────── */
 
 SEC("tp_btf/sched_process_fork")
@@ -875,7 +890,7 @@ int BPF_PROG(taint_bprm_creds, struct linux_binprm *bprm)
                 ct->root_ident_slot = lt->root_ident_slot;
                 ct->cwd_ino = lt->cwd_ino;
                 __builtin_memcpy(ct->operand_chain, lt->operand_chain, sizeof(ct->operand_chain));
-                ct->flags = lt->flags & ~PT_EXEC_UNTRUSTED;
+                ct->flags = lt->flags & ~PT_EXEC_PENDING_MASK;
             } else {
                 /* A stale own entry left by an earlier failed exec. */
                 ct->tree_id = 0;
@@ -887,7 +902,7 @@ int BPF_PROG(taint_bprm_creds, struct linux_binprm *bprm)
 
     struct proc_trust *p = trust_get(l, false);
     if (p)
-        __sync_fetch_and_and(&p->flags, ~PT_EXEC_UNTRUSTED);
+        __sync_fetch_and_and(&p->flags, ~PT_EXEC_PENDING_MASK);
     return 0;
 }
 
@@ -925,7 +940,8 @@ int BPF_PROG(taint_bprm_check, struct linux_binprm *bprm)
         exec_fail_closed();
         return 0;
     }
-    __sync_fetch_and_or(&p->flags, PT_EXEC_UNTRUSTED);
+    /* A memory-only level waits for its content hash (L1-6, B0-L2M). */
+    __sync_fetch_and_or(&p->flags, mem_exec_pending_bit(file));
     return 0;
 }
 
@@ -951,7 +967,7 @@ int BPF_PROG(taint_release_task, struct task_struct *p)
     struct proc_trust *old = bpf_task_storage_get(&proc_trust, p, 0, 0);
     if (!old)
         return 0;
-    __u32 oflags = old->flags & ~PT_EXEC_UNTRUSTED;
+    __u32 oflags = old->flags & ~PT_EXEC_PENDING_MASK;
     struct proc_trust *nw = bpf_task_storage_get(&proc_trust, cur, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (!nw) {
         if (governed(oflags))
@@ -976,11 +992,11 @@ int BPF_PROG(taint_exec, struct task_struct *p, pid_t old_pid, struct linux_binp
         return 0;
 
     struct proc_trust *t = trust_get(p, false);
-    bool final_untrusted = false;
     struct file *file = bprm->file;
-    if (!t || !(t->flags & PT_EXEC_UNTRUSTED))
-        final_untrusted = file && !file_trusted(file, task_uid(p));
-    if (!t && !final_untrusted)
+    __u32 pend = t ? (t->flags & PT_EXEC_PENDING_MASK) : 0;
+    if (!(pend & PT_EXEC_UNTRUSTED) && file && !file_trusted(file, task_uid(p)))
+        pend |= mem_exec_pending_bit(file);
+    if (!t && !pend)
         return 0;
     if (!t) {
         t = trust_get(p, true);
@@ -992,10 +1008,12 @@ int BPF_PROG(taint_exec, struct task_struct *p, pid_t old_pid, struct linux_binp
     }
 
     __u32 flags = t->flags;
-    if ((flags & PT_EXEC_UNTRUSTED) || final_untrusted) {
-        __sync_fetch_and_and(&t->flags, ~PT_EXEC_UNTRUSTED);
+    if (pend)
+        __sync_fetch_and_and(&t->flags, ~PT_EXEC_PENDING_MASK);
+    if (pend & PT_EXEC_UNTRUSTED)
         add_governed(p, t, PT_UNTRUSTED);
-    }
+    else if (pend & PT_EXEC_MEMONLY)
+        mem_exec_memonly(p, t, governed(flags));
     /* TR-4 (d): an operand still unbound at exec governs the new image. */
     if (flags & PT_INTERP_PENDING) {
         __sync_fetch_and_and(&t->flags, ~(PT_INTERP_PENDING | PT_OPERAND_BOUND));
@@ -1158,7 +1176,14 @@ int BPF_PROG(taint_file_open, struct file *file)
      * refusal program, which ends trust only when it allows the open, so a
      * refused write never costs a trusted object its trust (G2).
      */
-    if (write && !(gov && tier1_progs))
+    bool keep = false;
+    if (write) {
+        /* Revision 6.1 G2 (B0-L2M): a refused marking write keeps the trust; tier 2 stops the writer. */
+        keep = mem_t1_keeps_trust(cur, p, gov, inode);
+        if (!keep)
+            mem_write_open(cur, p, gov, inode);
+    }
+    if (write && !(gov && tier1_progs) && !keep)
         end_trust(inode);
 
     if (!gov)
@@ -1581,6 +1606,8 @@ static __always_inline void ctl_proc(struct task_struct *t, struct ctl_req *r)
     r->result = 0;
     if (r->op == CTL_PROC_OR) {
         add_governed(t, p, r->bits & ~PT_COUNTED);
+    } else if (r->op == CTL_PROC_PENDING) {
+        r->result = mem_ctl_pending(t, p, r->bits);
     } else if (r->op == CTL_PROC_AND) {
         /* Governed flags are never cleared from userspace; stops only through CTL_PROC_UNSTOP. */
         __sync_fetch_and_and(&p->flags,
@@ -1599,7 +1626,7 @@ static __always_inline bool ctl_tree_op(__u32 op)
 
 static __always_inline bool ctl_proc_op(__u32 op)
 {
-    return op == CTL_PROC_OR || op == CTL_PROC_AND || op == CTL_PROC_UNSTOP;
+    return op == CTL_PROC_OR || op == CTL_PROC_AND || op == CTL_PROC_UNSTOP || op == CTL_PROC_PENDING;
 }
 
 /* bpf_task_from_pid variant, run with BPF_PROG_RUN; loaded where the kfunc is available. */
@@ -1724,3 +1751,7 @@ int taint_calib(struct bpf_iter__task_file *ctx)
     bpf_seq_write(seq, &r, sizeof(r));
     return 0;
 }
+
+/* ── Memory layer (B0-L2M): its own source unit in the same skeleton ─── */
+
+#include "memory.bpf.c"
