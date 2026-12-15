@@ -56,7 +56,7 @@ notices-refused-object = File: { $path }
 # Body, last line of a refusal in a process tree that runs code piped
 # straight from the internet (a command such as `curl … | sh`): there is no
 # program to trust; how to run an installer the user trusts instead.
-notices-refused-piped = It ran code straight from the internet. To run an installer you trust, save it to a file, check it, and run that file.
+notices-refused-piped = It ran code straight from the internet. To run an installer you trust, save it to a file, check it, and run that file; if sd refuses it, its notice offers to trust that file.
 
 # Body, last line: the command that trusts the program.
 # $command (Text) the command, never translated (sudo sd trust allow PATH)
