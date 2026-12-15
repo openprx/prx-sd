@@ -150,6 +150,8 @@ struct State {
     protected: Mutex<HashMap<PathBuf, (u64, u64)>>,
     /// A new plan's members are still to be mirrored.
     protect_dirty: AtomicBool,
+    /// A store is full: governed writes there are refused (D-VSTORE).
+    store_full: AtomicBool,
     /// Content of persistence members at their last trusted open (R2-5).
     snapshots: Mutex<Snapshots>,
     /// Persistence names a trusted process created, by object.
@@ -676,6 +678,7 @@ impl State {
                 return Ok(OpenAnswer::Deny);
             }
             versions::Admit::Full => {
+                self.store_full.store(true, Ordering::Release);
                 tracing::warn!(
                     pid = open.pid,
                     tree,
@@ -1251,6 +1254,7 @@ fn maintain_loop(st: &State, roots: &[PathBuf]) {
             continue;
         }
         last = Instant::now();
+        let mut full = false;
         for s in st.stores() {
             match s.expire(versions::RETENTION) {
                 Ok(t) if t.is_empty() => {}
@@ -1268,6 +1272,8 @@ fn maintain_loop(st: &State, roots: &[PathBuf]) {
                 tracing::warn!(mount = %s.mount.display(), "version store usage: {e:#}");
             }
             let u = s.usage();
+            full |= s.cap().is_some_and(|cap| u.total() >= cap)
+                || s.free_percent().is_some_and(|p| p < versions::FREE_MIN_PERCENT);
             tracing::info!(
                 mount = %s.mount.display(),
                 bytes = u.total(),
@@ -1275,6 +1281,13 @@ fn maintain_loop(st: &State, roots: &[PathBuf]) {
                 cap = s.cap().unwrap_or(0),
                 "version store usage"
             );
+        }
+        if st.store_full.swap(full, Ordering::AcqRel) != full {
+            if full {
+                tracing::warn!("a version store is full: governed writes to existing files there are refused");
+            } else {
+                tracing::info!("the version stores have room again");
+            }
         }
     }
 }
@@ -1421,6 +1434,7 @@ impl B0Component<B0Context> for VersioningComponent {
             refusals: Mutex::new(HashMap::new()),
             protected: Mutex::new(HashMap::new()),
             protect_dirty: AtomicBool::new(false),
+            store_full: AtomicBool::new(false),
             snapshots: Mutex::new(Snapshots::new(32 << 20)),
             fresh: Mutex::new(HashMap::new()),
         });
@@ -1520,6 +1534,13 @@ impl B0Component<B0Context> for VersioningComponent {
             // persistence location is not refused (D-A3r).
             enforcing.extend([CoreRule::A1, CoreRule::A3, CoreRule::A6]);
             degraded |= DegradedRow::A3RenameInto.mask();
+        }
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.store_full.load(Ordering::Acquire))
+        {
+            degraded |= DegradedRow::VersionStoreFull.mask();
         }
         ComponentReport {
             enforcing,

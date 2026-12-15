@@ -443,11 +443,15 @@ pub enum DegradedRow {
     /// carried over (fresh start with reconstruction), or a newer layout is
     /// left attached after a downgrade (B0-L2S, migration design Part A).
     LayoutMigration,
+    /// D-VSTORE, bit 25: a version store is full (its cap, or under 5 %
+    /// free on its filesystem), so governed writes to existing files there
+    /// are refused rather than versioned (design 3.6.4).
+    VersionStoreFull,
 }
 
 impl DegradedRow {
     /// Every row, in bit order.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::A2RootUnlink,
         Self::A2SnapshotIoctl,
         Self::A3RenameInto,
@@ -473,6 +477,7 @@ impl DegradedRow {
         Self::SocketFamilies,
         Self::UnixConnects,
         Self::LayoutMigration,
+        Self::VersionStoreFull,
     ];
 
     /// The fixed bit number of the row.
@@ -503,6 +508,7 @@ impl DegradedRow {
             Self::SocketFamilies => 22,
             Self::UnixConnects => 23,
             Self::LayoutMigration => 24,
+            Self::VersionStoreFull => 25,
         }
     }
 
@@ -1947,7 +1953,7 @@ mod tests {
         }
         let high: Vec<DegradedRow> = DegradedRow::ALL.into_iter().skip(10).collect();
         let bits = high.iter().fold(0, |acc, row| acc | row.mask());
-        let back = DegradedRow::from_bits(bits | (1 << 25));
+        let back = DegradedRow::from_bits(bits | (1 << 31));
         assert_eq!(back.first(), Some(&DegradedRow::TaintedRootT2));
         let mut sorted = back;
         sorted.sort_by_key(|row| row.bit());
