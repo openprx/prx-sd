@@ -28,9 +28,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use prx_sd_realtime::SourceLiveness;
 use prx_sd_realtime::cgroup::{CgroupLayout, PlacementMode, TreePlacer};
-use prx_sd_realtime::ebpf::loader::{GOV_RECOVERED, TaintService};
+use prx_sd_realtime::ebpf::loader::{GOV_RECOVERED, MemService, MemServiceConfig, TaintService};
 use prx_sd_realtime::ebpf::{Copier, TaintMaps, TaintOptions, TaintRuntime, probe};
 use prx_sd_realtime::liveness::source_liveness;
+use prx_sd_realtime::memory::{ContentTrust, MemEvent, MemScanSink};
 use prx_sd_realtime::selfprot::StartKind;
 use prx_sd_realtime::taint::{self, PT_ROOTCRED, TaintEvent, Tier, TierDecision, TrustRec, WriteSnapshot, decide_tier};
 use prx_sd_trust::baseline;
@@ -111,6 +112,11 @@ pub struct B0Context {
     pub trust_loaded: Option<(u64, usize)>,
     /// The tree cgroups (the stop worker freezes and kills through them).
     pub cgroup: CgroupLayout,
+    /// The test scope; `None` in production.
+    pub scope_cgroup: Option<PathBuf>,
+    /// The network programs, once the network component attached (held
+    /// here: the skeleton is not `Send`, the components are).
+    pub net: Option<prx_sd_realtime::ebpf::NetRuntime>,
     /// What rule K gets from B0 (identities, governed trees, the tree stop),
     /// once the stop component attached.
     pub rule_k: Option<prx_sd_realtime::rule_k::B0RuleK>,
@@ -122,8 +128,10 @@ pub type Component = Box<dyn B0Component<B0Context>>;
 /// The layers of default protection, in start order.
 pub fn registered_components() -> Vec<Component> {
     vec![
+        Box::new(EntryComponent::default()),
         Box::new(SetsComponent::default()),
         Box::new(StopComponent::default()),
+        Box::new(NetComponent::default()),
         Box::new(OriginComponent::default()),
         Box::new(SelfProtComponent::default()),
     ]
@@ -524,6 +532,8 @@ struct Worker {
     registry: B0Registry<B0Context>,
     shared: Arc<Shared>,
     service: TaintService,
+    mem: MemService,
+    mem_events: mpsc::Receiver<MemEvent>,
     events: mpsc::Receiver<TaintEvent>,
     retired: mpsc::Receiver<Vec<u32>>,
     jobs: mpsc::Sender<Job>,
@@ -569,7 +579,19 @@ impl Worker {
         let placer = TreePlacer::new(config.cgroup.clone(), mode).context("tree cgroups")?;
         let (ev_tx, ev_rx) = mpsc::channel();
         let (ret_tx, ret_rx) = mpsc::channel();
-        let service = TaintService::start_with_retired(maps.clone(), placer, Some(ev_tx), Some(ret_tx))?;
+        // The memory layer (B0-L2M): its threads, the content-hash trust of
+        // memory-only images (`by_sha`), and the scanner the monitor supplies.
+        let (mem_tx, mem_events) = mpsc::channel();
+        let (mem, mem_link) = MemService::start(
+            maps.clone(),
+            MemServiceConfig {
+                content_trust: Some(Arc::new(StoreContentTrust(Arc::clone(&store)))),
+                scanner: Some(Arc::clone(&shared) as Arc<dyn MemScanSink>),
+                audit: Some(mem_tx),
+            },
+        )
+        .context("start the memory layer")?;
+        let service = TaintService::start_with_memory(maps.clone(), placer, Some(ev_tx), Some(ret_tx), Some(mem_link))?;
         let (jobs, done) = spawn_indexer(
             Arc::clone(&store),
             Arc::clone(&table),
@@ -585,6 +607,8 @@ impl Worker {
             root: config.root.clone(),
             trust_loaded: None,
             cgroup: config.cgroup.clone(),
+            scope_cgroup: config.scope_cgroup.clone(),
+            net: None,
             rule_k: None,
         };
         let mut registry = B0Registry::new();
@@ -615,6 +639,8 @@ impl Worker {
             registry,
             shared,
             service,
+            mem,
+            mem_events,
             events: ev_rx,
             retired: ret_rx,
             jobs,
@@ -720,8 +746,13 @@ impl Worker {
                 tracing::error!("the B0 taint service ended");
                 break StopKind::Failure;
             }
+            if self.mem.liveness().iter().any(SourceLiveness::is_dead) {
+                tracing::error!("a B0 memory layer thread ended");
+                break StopKind::Failure;
+            }
         };
         self.registry.stop_all(&mut self.ctx, kind);
+        self.mem.stop();
         self.service.stop();
         self.audit.service("stop", json!({ "kind": format!("{kind:?}") }));
         self.shared.publish(model::B0Status::OFF);
@@ -729,6 +760,9 @@ impl Worker {
 
     fn step(&mut self) -> Result<()> {
         self.drain_events();
+        while let Ok(ev) = self.mem_events.try_recv() {
+            self.audit.memory(&ev);
+        }
         self.drain_retired();
         self.drain_jobs()?;
         let now = Instant::now();
@@ -920,6 +954,106 @@ impl B0Component<B0Context> for SetsComponent {
     }
 }
 
+// ── Entry points (B0-L2E): interpreter grammars, implicit operands, H-6 ───
+
+/// Loads the interpreter grammars and implicit operands of the effective
+/// `interpreters` set (TR-4) and the persistence paths H-6 leaves to A3
+/// (MF-8), and gives each trusted interpreter identity its grammar and tool
+/// in the kernel word. Without it every interpreter run with a named
+/// operand stays pending, and so governed.
+///
+/// The table is compiled once, at attach: the ids it numbers are in the
+/// kernel words of the fill, so a changed local `interpreters` file takes
+/// effect at the next service start.
+#[derive(Default)]
+struct EntryComponent {
+    table: Option<prx_sd_trust::interp::GrammarTable>,
+}
+
+impl B0Component<B0Context> for EntryComponent {
+    fn name(&self) -> &'static str {
+        "entry-points"
+    }
+
+    fn attach(&mut self, ctx: &mut B0Context) -> Result<()> {
+        use prx_sd_realtime::taint_entry::{
+            EntryTables, H6_SKIP_CHILDREN, H6_SKIP_SELF, H6_SKIP_SUBTREE, ImplicitSpec,
+        };
+        use prx_sd_trust::objsets::SkipScope;
+        let sets = effective_sets();
+        let table = prx_sd_trust::interp::GrammarTable::from_sets(&sets).context("compile the interpreter grammars")?;
+        let tables = EntryTables {
+            opts: table.kernel_opts(),
+            grammars: table.kernel_grammars(),
+            names: table.kernel_names(),
+            implicit: table
+                .kernel_implicit()
+                .iter()
+                .map(|r| ImplicitSpec {
+                    tool: r.tool,
+                    flags: r.flags,
+                    names: r
+                        .names
+                        .iter()
+                        .take(usize::try_from(r.count).unwrap_or(0))
+                        .copied()
+                        .collect(),
+                })
+                .collect(),
+            subs: table.kernel_implicit_subs(),
+        };
+        let maps = ctx.runtime.maps();
+        maps.load_entry_tables(&tables)
+            .context("load the interpreter grammars")?;
+        let skip: Vec<(PathBuf, u32)> = sets
+            .h6_skip_paths()
+            .into_iter()
+            .map(|(path, scope)| {
+                let bits = match scope {
+                    SkipScope::Object => H6_SKIP_SELF,
+                    SkipScope::Children => H6_SKIP_CHILDREN,
+                    SkipScope::Subtree => H6_SKIP_SUBTREE,
+                };
+                (ctx.root.join(path.strip_prefix("/").unwrap_or(&path)), bits)
+            })
+            .collect();
+        match maps.load_h6_skip(&skip) {
+            Ok(written) => tracing::info!(
+                grammars = tables.grammars.len(),
+                implicit = tables.implicit.len(),
+                h6_skip = written.len(),
+                "interpreter grammars loaded into the kernel"
+            ),
+            Err(e) => tracing::warn!("H-6 skip paths not loaded (persistence files there count as code files): {e:#}"),
+        }
+        self.table = Some(table);
+        Ok(())
+    }
+
+    fn kernel_word(&self, path: &Path, bits: u16) -> Option<u32> {
+        self.table.as_ref().map(|t| t.kernel_word(path, bits))
+    }
+
+    fn report(&self) -> ComponentReport {
+        ComponentReport::default()
+    }
+}
+
+/// The content-hash trust of memory-only images: `by_sha` of the trust index.
+struct StoreContentTrust(Arc<TrustStore>);
+
+impl ContentTrust for StoreContentTrust {
+    fn trusted_sha256(&self, sha256: &[u8; 32]) -> bool {
+        match self.0.by_sha(prx_sd_trust::Sha256(*sha256)) {
+            Ok(rec) => rec.is_some_and(|r| r.class.is_trusted()),
+            Err(e) => {
+                tracing::warn!("by_sha lookup failed (image left untrusted): {e}");
+                false
+            }
+        }
+    }
+}
+
 // ── Tree stop (B0-L4) and rule K's B0 side (B0-L10) ────────────────────────
 
 /// Loads the tree-stop refusals (tier 1), runs the stop worker, and gives
@@ -991,6 +1125,189 @@ fn log_stop(r: &prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>) {
         error = ?r.error,
         "governed tree stopped"
     );
+}
+
+// ── Network layer (B0-L7N) ─────────────────────────────────────────────────
+
+/// Resolver Unix sockets a governed process may use for names (D-3).
+const RESOLVER_SOCKETS: [&str; 2] = ["/run/systemd/resolve/io.systemd.Resolve", "/run/nscd/socket"];
+
+/// The network layer: the kernel programs (P1 document-then-send, IOC
+/// addresses, refused socket families), the service thread that reads
+/// their ring, and the governed DNS proxy that governed port-53 traffic is
+/// redirected to.
+///
+/// P1 refusals are prompts in the design (B0-L7, the per-user agent); until
+/// that agent exists they stay refused and are logged once per tree.
+#[derive(Default)]
+struct NetComponent {
+    service: Option<prx_sd_realtime::ebpf::NetService>,
+    proxy: Option<Arc<prx_sd_realtime::dns_proxy::governed::GovernedDnsProxy>>,
+    trees: Option<mpsc::Sender<TaintEvent>>,
+    degraded: u32,
+}
+
+/// The proxy's sockets: those systemd passed, else bound here.
+fn proxy_sockets() -> Vec<prx_sd_realtime::dns_proxy::governed::ActivatedSocket> {
+    use prx_sd_realtime::dns_proxy::governed::{ActivatedSocket, activated_sockets};
+    use prx_sd_realtime::net::abi::{PROXY_ADDR, PROXY_PORT};
+    match activated_sockets() {
+        Ok(s) if !s.is_empty() => return s,
+        Ok(_) => {}
+        Err(e) => tracing::warn!("socket activation: {e:#}"),
+    }
+    let mut out = Vec::new();
+    match std::net::UdpSocket::bind((PROXY_ADDR, PROXY_PORT)) {
+        Ok(s) => out.push(ActivatedSocket::Udp(s)),
+        Err(e) => tracing::warn!("governed DNS proxy (UDP) not bound: {e}"),
+    }
+    match std::net::TcpListener::bind((PROXY_ADDR, PROXY_PORT)) {
+        Ok(s) => out.push(ActivatedSocket::Tcp(s)),
+        Err(e) => tracing::warn!("governed DNS proxy (TCP) not bound: {e}"),
+    }
+    // Both or none: a redirect to a half-bound proxy breaks the other half.
+    if out.len() < 2 {
+        out.clear();
+    }
+    out
+}
+
+/// P1 refusals, until the per-user agent exists: logged once per tree.
+fn p1_loop(rx: &mpsc::Receiver<prx_sd_realtime::net::prompt::P1Event>) {
+    let mut seen: HashSet<u64> = HashSet::new();
+    while let Ok(ev) = rx.recv() {
+        if seen.len() > 4096 {
+            seen.clear();
+        }
+        if seen.insert(ev.tree_id) {
+            tracing::warn!(
+                tree = ev.tree_id,
+                tgid = ev.tgid,
+                uid = ev.uid,
+                channel = ?ev.channel,
+                port = ev.port,
+                "a program that read your documents tried to send data out; refused"
+            );
+        }
+    }
+}
+
+impl B0Component<B0Context> for NetComponent {
+    fn name(&self) -> &'static str {
+        "network"
+    }
+
+    fn attach(&mut self, ctx: &mut B0Context) -> Result<()> {
+        use prx_sd_realtime::dns_proxy::DnsFilters;
+        use prx_sd_realtime::dns_proxy::governed::ActivatedSocket;
+        use prx_sd_realtime::dns_proxy::governed::{GovernedDnsProxy, ProxyOptions};
+        use prx_sd_realtime::ebpf::{KernelClients, NetOptions, NetRuntime, NetService};
+        use prx_sd_realtime::net::tunnel::TunnelGuard;
+        use std::os::fd::AsFd as _;
+
+        let sockets = proxy_sockets();
+        let d = ctx.decision;
+        let mut opts = NetOptions::new(ctx.runtime.pin_dir().to_path_buf(), d.tier, d.refusal, d.btrfs_key);
+        if let Some(scope) = &ctx.scope_cgroup {
+            opts.cgroup_root.clone_from(scope);
+            opts.scope_cgroup = Some(scope.clone());
+        }
+        opts.dns_redirect = !sockets.is_empty();
+        let runtime = NetRuntime::start(&opts).context("load the network programs")?;
+        let maps = runtime.maps().clone();
+        for s in &sockets {
+            let fd = match s {
+                ActivatedSocket::Udp(u) => u.as_fd(),
+                ActivatedSocket::Tcp(t) => t.as_fd(),
+            };
+            if let Err(e) = maps.mark_proxy_socket(fd) {
+                tracing::warn!("governed DNS proxy socket not marked: {e:#}");
+            }
+        }
+        let resolvers: Vec<PathBuf> = RESOLVER_SOCKETS.iter().map(|p| ctx.root.join(&p[1..])).collect();
+        if let Err(e) = maps.set_resolver_sockets(&resolvers) {
+            tracing::warn!("resolver sockets not loaded: {e:#}");
+        }
+        let ips = ctx.data_dir.join("ioc").join("ip-blocklist.txt");
+        if ips.is_file() {
+            match prx_sd_realtime::ioc_filter::IocFilter::load_ip_blocklist(&ips).map(|f| maps.set_iocs_from(&f)) {
+                Ok(Ok(n)) => tracing::info!(count = n, "IOC addresses loaded for governed trees"),
+                Ok(Err(e)) | Err(e) => tracing::warn!("IOC addresses not loaded: {e:#}"),
+            }
+        }
+        let (p1_tx, p1_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("b0-p1".into())
+            .spawn(move || p1_loop(&p1_rx))
+            .context("spawn the P1 thread")?;
+        let (trees_tx, trees_rx) = mpsc::channel();
+        let service = NetService::start(maps.clone(), p1_tx.clone(), Some(trees_rx), None)
+            .context("start the network service")?;
+        let mut proxy_up = false;
+        if !sockets.is_empty() {
+            let data_dir = ctx.data_dir.clone();
+            let clients = Arc::new(KernelClients {
+                net: maps,
+                taint: ctx.runtime.maps().clone(),
+            });
+            let started = GovernedDnsProxy::start(
+                move || DnsFilters::load(&data_dir),
+                clients,
+                TunnelGuard::new(),
+                p1_tx,
+                ProxyOptions::default(),
+            )
+            .and_then(|p| p.serve(sockets).map(|_| p));
+            match started {
+                Ok(p) => {
+                    proxy_up = true;
+                    self.proxy = Some(p);
+                }
+                Err(e) => tracing::warn!("governed DNS proxy not started: {e:#}"),
+            }
+        }
+        let status = runtime.status();
+        self.degraded = status.degraded_rows();
+        if !proxy_up {
+            self.degraded |= prx_sd_realtime::net::policy::D_DNS;
+        }
+        if !status.missing.is_empty() {
+            tracing::warn!(missing = ?status.missing, "network programs not attached");
+        }
+        ctx.net = Some(runtime);
+        self.service = Some(service);
+        self.trees = Some(trees_tx);
+        Ok(())
+    }
+
+    fn on_taint_event(&mut self, _ctx: &mut B0Context, event: &TaintEvent) {
+        if event.kind == taint::EventKind::TreeNew
+            && let Some(tx) = &self.trees
+        {
+            let _ = tx.send(*event);
+        }
+    }
+
+    fn report(&self) -> ComponentReport {
+        let failed = self.service.as_ref().is_some_and(|s| s.liveness().is_dead());
+        ComponentReport {
+            enforcing: Vec::new(),
+            degraded: self.degraded,
+            failed,
+        }
+    }
+
+    fn stop(&mut self, ctx: &mut B0Context, _kind: StopKind) {
+        if let Some(p) = self.proxy.take() {
+            p.stop();
+        }
+        if let Some(mut s) = self.service.take() {
+            s.stop();
+        }
+        self.trees = None;
+        // The programs and maps stay pinned (design 1.11).
+        drop(ctx.net.take());
+    }
 }
 
 // ── Origin capture (B0-L6) ─────────────────────────────────────────────────

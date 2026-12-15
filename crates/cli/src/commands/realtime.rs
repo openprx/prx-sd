@@ -1289,6 +1289,12 @@ async fn try_fanotify_monitor(
     if let Some(gate) = &gate {
         monitor.set_rule_k(Arc::clone(gate))?;
     }
+    // The B0 memory layer scans its triggers with this engine.
+    b0.set_mem_scanner(Arc::new(super::rule_k::EngineMemScanner::new(
+        Arc::clone(&engine),
+        b0_rule_k.as_ref().map(|k| Arc::clone(&k.stopper)),
+        follow.clone(),
+    )));
     // Recorded before fanotify_init (P010 L0 section 4).
     if let Some(binary) = trusted_self_binary() {
         monitor.set_self_binary(binary)?;

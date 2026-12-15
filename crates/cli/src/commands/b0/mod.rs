@@ -38,6 +38,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use prx_sd_core::DataDirTrust;
 use prx_sd_realtime::SourceLiveness;
+use prx_sd_realtime::memory::{MemScanSink, ScanRequest, ScanVerdict};
 use prx_sd_sdk::{B0Cell, DetectOnlyReason, EnforcementCell};
 
 pub use component::StopKind;
@@ -65,12 +66,31 @@ struct Inner {
     bindings: Vec<Binding>,
 }
 
+/// The memory scanner the monitor supplies once its engine is loaded; until
+/// then a memory trigger is only counted (design 2.6).
+#[derive(Default)]
+pub struct MemScannerSlot(parking_lot::RwLock<Option<Arc<dyn MemScanSink>>>);
+
+impl std::fmt::Debug for MemScannerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.read().is_some() { "set" } else { "unset" })
+    }
+}
+
 /// What the B0 service publishes: its status into the beacon's B0 cell and
 /// into every bound enforcement cell.
 #[derive(Debug)]
 pub struct Shared {
     b0: B0Cell,
     inner: Mutex<Inner>,
+    mem_scanner: MemScannerSlot,
+}
+
+impl MemScanSink for Shared {
+    fn scan(&self, req: &ScanRequest) -> ScanVerdict {
+        let scanner = self.mem_scanner.0.read().clone();
+        scanner.map_or_else(ScanVerdict::default, |s| s.scan(req))
+    }
 }
 
 impl Shared {
@@ -82,6 +102,7 @@ impl Shared {
                 status: B0Status::OFF,
                 bindings: Vec::new(),
             }),
+            mem_scanner: MemScannerSlot::default(),
         };
         shared.b0.set(B0Status::OFF.tier, B0Status::OFF.degraded);
         Arc::new(shared)
@@ -182,6 +203,13 @@ impl B0Service {
     /// The beacon's B0 cell.
     pub fn cell(&self) -> B0Cell {
         self.shared.cell()
+    }
+
+    /// Supplies the memory scanner (the monitor's engine); it replaces the
+    /// one before.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_mem_scanner(&self, scanner: Arc<dyn MemScanSink>) {
+        *self.shared.mem_scanner.0.write() = Some(scanner);
     }
 
     /// Binds a back end's enforcement cell (see [`Shared::bind`]).

@@ -184,6 +184,43 @@ impl AuditLog {
         }
     }
 
+    /// Writes the line of a memory-layer record (design 2.6), within the
+    /// budgets of the record's tree.
+    pub fn memory(&mut self, ev: &prx_sd_realtime::memory::MemEvent) {
+        use prx_sd_realtime::memory as m;
+        let now_ms = now_ms();
+        let what = match ev.kind {
+            m::MEV_WX => "wx",
+            m::MEV_RWX => "rwx",
+            m::MEV_MEMEXEC => "memexec",
+            m::MEV_HIJACK => "hijack",
+            m::MEV_REFUSED => "refused",
+            _ => "other",
+        };
+        let line = json!({
+            "ts_ms": now_ms,
+            "kind": "memory",
+            "event": what,
+            "tgid": ev.tgid,
+            "tid": ev.tid,
+            "tree": ev.tree_id,
+            "start": ev.start,
+            "end": ev.end,
+            "prot": ev.prot,
+            "aux": ev.aux,
+            "target": ev.target,
+            "detail": ev.detail,
+        });
+        let second = u64::try_from(now_ms / 1000).unwrap_or(0);
+        let (ok, folded) = self.budget.admit(second, ev.tree_id);
+        if let Some(folded) = folded {
+            self.write(&folded);
+        }
+        if ok {
+            self.write(&line);
+        }
+    }
+
     /// Writes a service line (`kind` `service`), never folded.
     pub fn service(&mut self, step: &str, mut fields: Value) {
         if let Some(map) = fields.as_object_mut() {

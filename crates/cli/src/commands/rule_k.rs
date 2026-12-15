@@ -262,6 +262,81 @@ impl KFollowUp {
     }
 }
 
+/// The memory scanner of the B0 memory layer (design 2.6): the regions a
+/// trigger selects, scanned with the engine's rules and hashes. A High or
+/// Critical match in executable memory is H-5 (the service marks a trusted
+/// process hijacked); a `Malicious` verdict for a governed process is rule K
+/// in memory, and its tree is stopped.
+#[cfg(target_os = "linux")]
+pub struct EngineMemScanner {
+    engine: Arc<ScanEngine>,
+    stopper: Option<Arc<dyn prx_sd_realtime::rule_k::TreeStopper>>,
+    follow: KFollowUp,
+}
+
+#[cfg(target_os = "linux")]
+impl EngineMemScanner {
+    pub fn new(
+        engine: Arc<ScanEngine>,
+        stopper: Option<Arc<dyn prx_sd_realtime::rule_k::TreeStopper>>,
+        follow: KFollowUp,
+    ) -> Self {
+        Self {
+            engine,
+            stopper,
+            follow,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl prx_sd_realtime::memory::MemScanSink for EngineMemScanner {
+    fn scan(&self, req: &prx_sd_realtime::memory::ScanRequest) -> prx_sd_realtime::memory::ScanVerdict {
+        use prx_sd_core::memscan;
+        if self.engine.report_only() {
+            return prx_sd_realtime::memory::ScanVerdict::default();
+        }
+        let result = match memscan::scan_trigger(
+            req.tgid,
+            req.region,
+            &self.engine.yara,
+            &self.engine.signatures,
+            &self.engine.level_policy,
+            self.engine.config.timeout_per_file_ms,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(tgid = req.tgid, trigger = ?req.trigger, "memory scan not run: {e:#}");
+                return prx_sd_realtime::memory::ScanVerdict::default();
+            }
+        };
+        let verdict = prx_sd_realtime::memory::ScanVerdict {
+            high_or_critical_in_anon_exec: memscan::high_in_exec_region(&result),
+        };
+        if result.threat_level != ThreatLevel::Malicious {
+            return verdict;
+        }
+        let threat = result.threat_name.as_deref().unwrap_or("unknown");
+        tracing::warn!(
+            tgid = req.tgid,
+            tree = req.tree_id,
+            trigger = ?req.trigger,
+            process = %result.process_name,
+            threat,
+            "rule K: known-bad code in process memory"
+        );
+        if req.tree_id != 0
+            && let Some(stopper) = &self.stopper
+        {
+            let queued = stopper.stop_tree(req.tree_id);
+            let exe = PathBuf::from(format!("/proc/{}/exe", req.tgid));
+            let shown = std::fs::read_link(&exe).unwrap_or(exe);
+            self.follow.tree_stopped(&shown, threat, req.tgid, req.tree_id, queued);
+        }
+        verdict
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
