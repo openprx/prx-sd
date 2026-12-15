@@ -8,6 +8,7 @@
 //! - [`trustdata`]: verified `trust-data` sets (1.6, P007 6.9);
 //! - [`decide`]: the decision function (1.7);
 //! - [`index`]: classification, re-admission and grants (1.1, 5.3);
+//! - [`interp`]: interpreter grammars and implicit operands for the kernel (TR-4);
 //! - [`pkgdb`]: package trust (TR-11, TR-12);
 //! - [`baseline`]: the first-run baseline (1.1 `learned`, TR-5);
 //! - [`rpm`]: rpm signed origin, and [`child`]: the seam for B0-L2's
@@ -22,6 +23,7 @@ pub mod devid;
 pub mod explain;
 pub mod fsutil;
 pub mod index;
+pub mod interp;
 pub mod key;
 pub mod objsets;
 pub mod pattern;

@@ -982,14 +982,16 @@ int BPF_PROG(taint_release_task, struct task_struct *p)
     return 0;
 }
 
-/* After the new image is committed and before its first instruction (KC-4). */
-SEC("tp_btf/sched_process_exec")
-int BPF_PROG(taint_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
+/* B0-L2E entry-point taint: its maps and programs, and entry_exec(). */
+#include "entry.bpf.h"
+
+/* TR-2, TR-3, TR-4 (d), TR-8 for the new image; false when the exec is not followed. */
+static __always_inline bool taint_exec_base(struct task_struct *p, struct linux_binprm *bprm)
 {
     if (!active_for(p))
-        return 0;
+        return false;
     if (orphan_kill(p))
-        return 0;
+        return false;
 
     struct proc_trust *t = trust_get(p, false);
     struct file *file = bprm->file;
@@ -997,13 +999,13 @@ int BPF_PROG(taint_exec, struct task_struct *p, pid_t old_pid, struct linux_binp
     if (!(pend & PT_EXEC_UNTRUSTED) && file && !file_trusted(file, task_uid(p)))
         pend |= mem_exec_pending_bit(file);
     if (!t && !pend)
-        return 0;
+        return true;
     if (!t) {
         t = trust_get(p, true);
         if (!t) {
             /* No entry for an untrusted image: fail closed (M15). */
             exec_fail_closed();
-            return 0;
+            return false;
         }
     }
 
@@ -1028,6 +1030,16 @@ int BPF_PROG(taint_exec, struct task_struct *p, pid_t old_pid, struct linux_binp
         else
             __sync_fetch_and_and(&t->flags, ~PT_ROOTCRED);
     }
+    return true;
+}
+
+/* After the new image is committed and before its first instruction (KC-4). */
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(taint_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
+{
+    /* The entry-point rules run after TR-4 (d) cleared the previous image's operand. */
+    if (taint_exec_base(p, bprm))
+        entry_exec(p, bprm);
     return 0;
 }
 

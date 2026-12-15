@@ -299,6 +299,9 @@ mod memory;
 pub use memory::{MemLink, MemService, MemServiceConfig, NameLoad};
 
 use crate::blockstack::{self, Lookup, NodeFacts, SourceNode};
+/// B0-L2E entry-point taint: its probes, pins, attach list and table writes.
+mod entry;
+
 use crate::cgroup::{Member, TreePlacer};
 use crate::taint::{
     self, CNT_MAX, CalibRec, CtlReq, FileFacts, FsEntry, GovLostKey, GovLostVal, MountRec, NotrustReason, NotrustState,
@@ -829,6 +832,8 @@ struct MapsInner {
     ticks: u64,
     /// The memory layer's maps and iterators (B0-L2M).
     mem: memory::MemMaps,
+    /// The entry-point taint maps (B0-L2E).
+    entry: entry::EntryMaps,
 }
 
 fn handle(map: &libbpf_rs::MapMut<'_>, name: &str) -> Result<MapHandle> {
@@ -1891,6 +1896,7 @@ struct LoadPlan {
     lsm: bool,
     fmod: bool,
     funcs: KernelFuncs,
+    entry: entry::EntryFuncs,
 }
 
 impl LoadPlan {
@@ -1984,6 +1990,8 @@ fn load_taint(plan: &LoadPlan, with_syscall: bool) -> Result<TaintSkel<'static>>
         memory::pin_maps(m, dir)?;
     }
 
+    entry::configure(&mut open, plan)?;
+
     let f = plan.funcs;
     let (lsm, fmod) = (plan.lsm, plan.fmod);
     let (fput, file_free) = plan.release_prog();
@@ -2076,6 +2084,7 @@ fn attach_list<'a, 'obj>(
         ),
     ];
     list.extend(memory::attach_list(skel, plan));
+    list.extend(entry::attach_list(skel, plan));
     list
 }
 
@@ -2217,7 +2226,21 @@ impl TaintRuntime {
             lsm: tier1 && opts.refusal == Some(Refusal::Lsm),
             fmod: tier1 && opts.refusal == Some(Refusal::FmodRet),
             funcs,
+            entry: entry::EntryFuncs::probe(),
         };
+        if !plan.entry.bpf_loop {
+            tracing::warn!(
+                "bpf_loop unavailable: interpreter arguments are not parsed, so explicit script operands are not \
+                 bound (degraded TR-4)"
+            );
+        }
+        let unrecorded = plan.entry.unrecorded_pipe_fills();
+        if !unrecorded.is_empty() {
+            tracing::warn!(
+                ?unrecorded,
+                "pipe fill paths without a program: an unrecorded pipe counts as network data once records are lost (KC-16)"
+            );
+        }
 
         // 2. Load; without the kfunc control program where the kernel refuses it.
         let (skel, with_syscall) = match load_taint(&plan, true) {
@@ -2270,6 +2293,7 @@ impl TaintRuntime {
                 dev_map: Mutex::new(HashMap::new()),
                 ticks: ticks_per_sec(),
                 mem: memory::MemMaps::new(&skel, &plan, with_syscall)?,
+                entry: entry::EntryMaps::new(&skel, task_storage)?,
             }),
         };
 
@@ -2292,6 +2316,11 @@ impl TaintRuntime {
         })?;
         maps.refresh_fs_table()?;
         memory::configure(&maps, opts.scope_cgroup.is_some())?;
+        // The managers' locations (TR-11); without them every untrusted file a manager reads governs it.
+        match maps.load_pkg_dirs(Path::new("/")) {
+            Ok(dirs) => tracing::debug!(count = dirs.len(), "package manager locations loaded"),
+            Err(e) => tracing::warn!("package manager locations not loaded: {e:#}"),
+        }
 
         // 4. Attach the new generation.
         let gen_dir = links_dir.join(format!("g{}", plan.my_gen));
