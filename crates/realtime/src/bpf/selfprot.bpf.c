@@ -1280,7 +1280,52 @@ int BPF_PROG(sp_t1_file_open_fmod, struct file *file)
     return t1_file_open(file);
 }
 
-/* Writes through inherited or received descriptors of kernel-control, kernel-code or cgroup v1 objects. */
+/*
+ * A write through a held descriptor (inherited from a trusted parent, as in `prog >> ~/.bashrc`, or opened before
+ * the process was governed) into a set member: the rule of a write-open, decided by the object and its directory
+ * (two lookups; deeper subtrees and names are left to the open).
+ */
+static __always_inline int held_set_write(struct task_struct *cur, struct proc_trust *p, struct dentry *d)
+{
+    struct sets_cfg *c = scfg();
+    if (!c || !c->loaded)
+        return 0;
+    struct inode *inode = BPF_CORE_READ(d, d_inode);
+    if (!inode || !is_reg(inode))
+        return 0;
+    struct obj_key k = {};
+    if (!obj_key_of(inode, &k, NULL))
+        return 0;
+    __u32 bits = 0;
+    __u32 *m = bpf_map_lookup_elem(&protected_inode, &k);
+    if (m)
+        bits |= *m;
+    /* a file directly in a protected subtree directory (/etc/cron.d/x, ~/.config/autostart/x.desktop) */
+    struct dentry *up = parent_of(d);
+    struct inode *ui = up ? BPF_CORE_READ(up, d_inode) : NULL;
+    struct obj_key uk = {};
+    if (ui && obj_key_of(ui, &uk, NULL)) {
+        struct set_dir_val *v = bpf_map_lookup_elem(&protected_dir, &uk);
+        if (v)
+            bits |= v->subtree;
+    }
+    bits &= SM_BITS;
+    if (!bits)
+        return 0;
+    bool own = false;
+    if (bits & SM_CRED) {
+        __u64 *t = bpf_map_lookup_elem(&tree_created, &k);
+        own = t && *t == p->tree_id;
+    }
+    __u32 rule = set_rule(bits, SOP_WRITE, own, p->flags & PT_PKGFILE, task_rootcred(cur), false);
+    if (!rule)
+        return 0;
+    set_refused(cur, p, rule, SOP_WRITE, bits, &k);
+    return -EPERM;
+}
+
+/* Writes through inherited or received descriptors of kernel-control, kernel-code or cgroup v1 objects, and of
+ * set members. */
 static __always_inline int t1_file_permission(struct file *file, int mask)
 {
     if (!(mask & MAY_WRITE))
@@ -1297,7 +1342,7 @@ static __always_inline int t1_file_permission(struct file *file, int mask)
         refused(cur, p, why);
         return -EPERM;
     }
-    return 0;
+    return held_set_write(cur, p, d);
 }
 
 SEC("lsm/file_permission")
