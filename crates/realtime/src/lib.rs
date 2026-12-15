@@ -40,6 +40,8 @@ pub mod protected_dirs;
 pub mod ransomware;
 pub mod registry_monitor;
 pub mod selfprot;
+#[cfg(unix)]
+pub mod stop;
 pub mod taint;
 pub mod taint_entry;
 pub mod url_scanner;

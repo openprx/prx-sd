@@ -26,6 +26,8 @@ fn linux_ebpf_build() -> BuildResult {
         ("src/bpf/probe.bpf.c", "probe.skel.rs", &["-mcpu=v3"]),
         // B0-L2S self-protection: shares the taint maps through their pins.
         ("src/bpf/selfprot.bpf.c", "selfprot.skel.rs", &["-mcpu=v3"]),
+        // B0-L4 tree stop: its own unit on the taint unit's pinned maps.
+        ("src/bpf/stop.bpf.c", "stop.skel.rs", &["-mcpu=v3"]),
     ];
 
     for (source, skel, args) in skeletons {
@@ -49,6 +51,7 @@ fn linux_ebpf_build() -> BuildResult {
     println!("cargo:rerun-if-changed=src/bpf/entry.h");
     println!("cargo:rerun-if-changed=src/bpf/entry.bpf.h");
     println!("cargo:rerun-if-changed=src/bpf/selfprot.h");
+    println!("cargo:rerun-if-changed=src/bpf/stop.h");
     println!("cargo:rerun-if-changed=src/bpf/vmlinux.h");
     Ok(())
 }

@@ -9,23 +9,270 @@
 //! [`crate::persistence`]): nothing is written, removed or disabled.
 
 use std::collections::BTreeSet;
+use std::io;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
 use crate::PersistenceType;
 use crate::persistence::{PersistenceFinding, Scan, read_text};
 
-/// Kill a process by PID using SIGKILL.
+/// Kill a process by PID using SIGKILL, through a pidfd (P010 X2).
+///
+/// The caller has no start time to check, so this is only as safe against
+/// pid reuse as the caller's pid; callers that know the start time use
+/// [`ProcessRef::open`] with an [`ExpectedStart`].
 pub fn kill_process(pid: u32) -> Result<()> {
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-
-    #[allow(clippy::cast_possible_wrap)]
-    let nix_pid = Pid::from_raw(pid as i32);
-    kill(nix_pid, Signal::SIGKILL).with_context(|| format!("failed to kill process {pid}"))?;
+    let Some(process) = ProcessRef::open(pid, ExpectedStart::Any).with_context(|| format!("pidfd for {pid}"))? else {
+        anyhow::bail!("failed to kill process {pid}: no such process");
+    };
+    process
+        .signal(ProcSignal::Kill)
+        .with_context(|| format!("failed to kill process {pid}"))?;
     tracing::info!(pid = pid, "killed process via SIGKILL");
     Ok(())
+}
+
+// ── Processes held by a pidfd (P010 X2, B0-L4 tree stop) ────────────────────
+
+/// The start time a process must have for a pid to still name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedStart {
+    /// No check (the pid was learnt a moment ago from a trusted source).
+    Any,
+    /// `/proc/<pid>/stat` field 22, in clock ticks since boot.
+    Ticks(u64),
+    /// The kernel's `task->start_boottime` in nanoseconds (as a BPF task
+    /// iterator reports it); `/proc` prints it divided down to clock ticks.
+    BootNs(u64),
+}
+
+impl ExpectedStart {
+    /// Whether a process whose `/proc` start time is `ticks` (at `ticks_per_sec`) is the expected one.
+    pub const fn matches(self, ticks: u64, ticks_per_sec: u64) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Ticks(t) => t == ticks,
+            Self::BootNs(ns) => {
+                if ticks_per_sec == 0 {
+                    return false;
+                }
+                let ns_per_tick = 1_000_000_000 / ticks_per_sec;
+                ns_per_tick != 0 && ns / ns_per_tick == ticks
+            }
+        }
+    }
+}
+
+/// The signals the tree stop and the remediation send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcSignal {
+    /// `SIGKILL`.
+    Kill,
+    /// `SIGSTOP`.
+    Stop,
+    /// `SIGCONT`.
+    Cont,
+}
+
+impl ProcSignal {
+    const fn raw(self) -> rustix::process::Signal {
+        match self {
+            Self::Kill => rustix::process::Signal::KILL,
+            Self::Stop => rustix::process::Signal::STOP,
+            Self::Cont => rustix::process::Signal::CONT,
+        }
+    }
+}
+
+/// Field 22 (start time in clock ticks) of a `/proc/<pid>/stat` line.
+pub fn parse_stat_start_ticks(stat: &str) -> Option<u64> {
+    let after = stat.rsplit_once(')')?.1;
+    // Field 3 (state) is the first after the command; field 22 is 19 further.
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The start time of process `pid` in clock ticks (`/proc/<pid>/stat` field 22).
+pub fn start_ticks(pid: u32) -> Option<u64> {
+    parse_stat_start_ticks(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Clock ticks per second of `/proc/<pid>/stat`.
+pub fn ticks_per_second() -> u64 {
+    rustix::param::clock_ticks_per_second()
+}
+
+/// Whether a `pidfd_open` failure allows the `kill(2)` fallback: `ENOSYS`
+/// (kernel before 5.3) or `EPERM` (a container seccomp profile that predates
+/// pidfds). Any other error is reported.
+pub const fn pidfd_fallback_allowed(errno: rustix::io::Errno) -> bool {
+    matches!(errno, rustix::io::Errno::NOSYS | rustix::io::Errno::PERM)
+}
+
+/// Converts a pid to the kernel's type, refusing the values `kill(2)` reads
+/// as process groups or as the caller's own group: 0, and anything above
+/// `i32::MAX` (negative as an `i32`).
+pub fn checked_pid(pid: u32) -> Option<rustix::process::Pid> {
+    i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw)
+}
+
+/// How a [`ProcessRef`] reaches its process.
+#[derive(Debug)]
+enum Handle {
+    /// A pidfd: signals reach this process or nobody.
+    Pidfd(OwnedFd),
+    /// No pidfd on this kernel or under this seccomp profile: `kill(2)` on
+    /// the pid, each time after checking that the pid still names the
+    /// process with this start time (ticks). The check and the signal are
+    /// two steps, so a reuse inside that window is not excluded; the pid
+    /// would have to wrap around between them.
+    Pid { pid: rustix::process::Pid, start: u64 },
+}
+
+/// A process held by a pidfd (`pidfd_open`, Linux 5.3), or, where pidfds are
+/// unavailable, by its pid and start time.
+///
+/// A signal sent through the descriptor reaches the process it was opened
+/// on, or nobody: never a later process that reused the pid. The descriptor
+/// becomes readable when the process has exited, which tells a zombie that
+/// still holds its pid from a live process.
+#[derive(Debug)]
+pub struct ProcessRef {
+    pid: u32,
+    handle: Handle,
+}
+
+/// Whether `pid` names a process with start time `start` (ticks) that has not exited.
+fn pid_alive(pid: u32, start_tick: u64) -> bool {
+    let Ok(line) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = line
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|s| s.chars().next());
+    parse_stat_start_ticks(&line) == Some(start_tick) && !matches!(state, Some('Z' | 'X' | 'x') | None)
+}
+
+impl ProcessRef {
+    /// Opens a pidfd on thread-group leader `pid` and checks that the
+    /// process it names still has the `expected` start time. The check runs
+    /// after the open: a process the pid named before the open and still
+    /// names after it held it throughout, so the descriptor is on that
+    /// process.
+    ///
+    /// Where `pidfd_open` fails with `ENOSYS` or `EPERM`, the process is
+    /// held by pid and start time instead (see [`pidfd_fallback_allowed`]).
+    ///
+    /// `Ok(None)` when no such process exists any more, when the pid now
+    /// names another process (reuse), or for pid 0 and pids above
+    /// `i32::MAX`, which name no single process.
+    pub fn open(pid: u32, expected: ExpectedStart) -> io::Result<Option<Self>> {
+        let Some(p) = checked_pid(pid) else {
+            return Ok(None);
+        };
+        let handle = match rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()) {
+            Ok(fd) => {
+                if !matches!(expected, ExpectedStart::Any) {
+                    let Some(ticks) = start_ticks(pid) else {
+                        return Ok(None); // gone between the open and the read
+                    };
+                    if !expected.matches(ticks, ticks_per_second()) {
+                        return Ok(None);
+                    }
+                }
+                Handle::Pidfd(fd)
+            }
+            Err(rustix::io::Errno::SRCH) => return Ok(None),
+            Err(e) if pidfd_fallback_allowed(e) => {
+                let Some(ticks) = start_ticks(pid) else {
+                    return Ok(None);
+                };
+                if !expected.matches(ticks, ticks_per_second()) {
+                    return Ok(None);
+                }
+                tracing::debug!(pid, errno = %e, "pidfd_open unavailable; holding the process by pid and start time");
+                Handle::Pid { pid: p, start: ticks }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Some(Self { pid, handle }))
+    }
+
+    /// The pid the process was opened on.
+    pub const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the process is held by a pidfd (false: the `kill(2)` fallback).
+    pub const fn has_pidfd(&self) -> bool {
+        matches!(self.handle, Handle::Pidfd(_))
+    }
+
+    /// The pidfd, when the process is held by one.
+    pub fn pidfd(&self) -> Option<BorrowedFd<'_>> {
+        match &self.handle {
+            Handle::Pidfd(fd) => Some(fd.as_fd()),
+            Handle::Pid { .. } => None,
+        }
+    }
+
+    /// Sends `sig` (`pidfd_send_signal`, or `kill(2)` after the start-time
+    /// recheck). `Ok(false)` when the process has already gone (`ESRCH`, or
+    /// the pid names another process now).
+    pub fn signal(&self, sig: ProcSignal) -> io::Result<bool> {
+        let r = match &self.handle {
+            Handle::Pidfd(fd) => rustix::process::pidfd_send_signal(fd, sig.raw()),
+            Handle::Pid { pid, start } => {
+                if !pid_alive(self.pid, *start) {
+                    return Ok(false);
+                }
+                rustix::process::kill_process(*pid, sig.raw())
+            }
+        };
+        match r {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::SRCH) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether the process has exited; a zombie counts as exited.
+    pub fn has_exited(&self) -> io::Result<bool> {
+        self.wait_exit(Duration::ZERO)
+    }
+
+    /// Waits up to `timeout` for the process to exit; true once it has.
+    pub fn wait_exit(&self, timeout: Duration) -> io::Result<bool> {
+        let deadline = Instant::now().checked_add(timeout);
+        match &self.handle {
+            Handle::Pidfd(fd) => loop {
+                let left = deadline.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
+                let ts = rustix::event::Timespec {
+                    tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+                    tv_nsec: i64::from(left.subsec_nanos()),
+                };
+                let mut fds = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+                match rustix::event::poll(&mut fds, Some(&ts)) {
+                    Ok(_) => return Ok(fds.first().is_some_and(|f| !f.revents().is_empty())),
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            },
+            Handle::Pid { start, .. } => loop {
+                if !pid_alive(self.pid, *start) {
+                    return Ok(true);
+                }
+                let left = deadline.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
+                if left.is_zero() {
+                    return Ok(false);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(5)));
+            },
+        }
+    }
 }
 
 /// Report the persistence entries that name `path`; nothing is changed.
@@ -325,5 +572,133 @@ mod tests {
     #[test]
     fn isolation_succeeds_when_every_command_succeeds() {
         isolate_with(|_| Ok(())).expect("all commands succeeded");
+    }
+
+    #[test]
+    fn stat_start_ticks_parsed_after_the_command_name() {
+        // A command name with spaces and a closing parenthesis inside it.
+        let stat = format!("42 (a) b (c)) S {}777 0 0", "1 ".repeat(18));
+        assert_eq!(parse_stat_start_ticks(&stat), Some(777));
+        assert_eq!(parse_stat_start_ticks("42 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn expected_start_matches_ticks_and_boot_ns() {
+        assert!(ExpectedStart::Any.matches(5, 100));
+        assert!(ExpectedStart::Ticks(500).matches(500, 100));
+        assert!(!ExpectedStart::Ticks(500).matches(501, 100));
+        // 5.009 s at 100 Hz is tick 500.
+        assert!(ExpectedStart::BootNs(5_009_000_000).matches(500, 100));
+        assert!(!ExpectedStart::BootNs(5_010_000_000).matches(500, 100));
+        assert!(!ExpectedStart::BootNs(5_000_000_000).matches(500, 0));
+    }
+
+    /// An inert child (`sleep`) of this test, killed through a pidfd.
+    #[test]
+    fn pidfd_kill_reaches_the_process_and_reports_exit() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let start = start_ticks(pid).expect("start time of the child");
+        let p = ProcessRef::open(pid, ExpectedStart::Ticks(start))
+            .expect("pidfd_open")
+            .expect("the child is there");
+        assert_eq!(p.pid(), pid);
+        assert!(!p.has_exited().expect("poll"), "the child runs");
+        assert!(p.signal(ProcSignal::Kill).expect("pidfd_send_signal"));
+        assert!(p.wait_exit(Duration::from_secs(5)).expect("poll"), "the child exited");
+        // A zombie: still exited, signalling it is harmless.
+        assert!(p.has_exited().expect("poll"));
+        let status = child.wait().expect("wait");
+        assert!(!status.success());
+    }
+
+    #[test]
+    fn pidfd_open_refuses_a_different_start_time() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let start = start_ticks(pid).expect("start time of the child");
+        // The pid names a process that started at another time: treated as reused.
+        let wrong = ProcessRef::open(pid, ExpectedStart::Ticks(start.wrapping_add(1))).expect("pidfd_open");
+        assert!(wrong.is_none(), "a pid with another start time is never held");
+        let _ = child.kill();
+        let _ = child.wait();
+        // Reaped: the pid names nothing (or, after reuse, another start time).
+        let gone = ProcessRef::open(pid, ExpectedStart::Ticks(start)).expect("pidfd_open");
+        assert!(gone.is_none());
+    }
+    #[test]
+    fn pids_that_name_no_single_process_are_refused() {
+        // 0 is the caller's own process group for kill(2); values above
+        // i32::MAX are negative pids, which name process groups.
+        assert!(checked_pid(0).is_none());
+        assert!(checked_pid(1u32 << 31).is_none());
+        assert!(checked_pid(u32::MAX).is_none());
+        assert_eq!(
+            checked_pid(1).map(rustix::process::Pid::as_raw_nonzero).map(i32::from),
+            Some(1)
+        );
+        for pid in [0, 1u32 << 31, u32::MAX] {
+            assert!(
+                ProcessRef::open(pid, ExpectedStart::Any).expect("no error").is_none(),
+                "{pid}"
+            );
+        }
+        assert!(kill_process(0).is_err());
+    }
+
+    #[test]
+    fn only_enosys_and_eperm_fall_back_to_kill() {
+        assert!(pidfd_fallback_allowed(rustix::io::Errno::NOSYS));
+        assert!(pidfd_fallback_allowed(rustix::io::Errno::PERM));
+        assert!(!pidfd_fallback_allowed(rustix::io::Errno::SRCH));
+        assert!(!pidfd_fallback_allowed(rustix::io::Errno::MFILE));
+        assert!(!pidfd_fallback_allowed(rustix::io::Errno::INVAL));
+    }
+
+    /// The `kill(2)` fallback, as on a kernel without pidfds: the start time
+    /// is rechecked before every signal.
+    #[test]
+    fn fallback_handle_rechecks_the_start_time_before_kill() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let start = start_ticks(pid).expect("start time of the child");
+        let p = checked_pid(pid).expect("a valid pid");
+        let stale = ProcessRef {
+            pid,
+            handle: Handle::Pid {
+                pid: p,
+                start: start.wrapping_add(1),
+            },
+        };
+        assert!(!stale.has_pidfd() && stale.pidfd().is_none());
+        assert!(
+            !stale.signal(ProcSignal::Kill).expect("no error"),
+            "another start time: not signalled"
+        );
+        assert!(stale.has_exited().expect("no error"));
+        let live = ProcessRef {
+            pid,
+            handle: Handle::Pid { pid: p, start },
+        };
+        assert!(!live.has_exited().expect("no error"), "the child still runs");
+        assert!(live.signal(ProcSignal::Kill).expect("kill"));
+        assert!(
+            live.wait_exit(Duration::from_secs(5)).expect("no error"),
+            "a zombie counts as exited"
+        );
+        let _ = child.wait();
+        assert!(
+            !live.signal(ProcSignal::Kill).expect("no error"),
+            "reaped: nothing to signal"
+        );
     }
 }

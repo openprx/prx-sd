@@ -29,6 +29,7 @@ libc = "0.2"
 sha2 = { workspace = true }
 parking_lot = { workspace = true }
 libbpf-rs = { version = "0.24", optional = true }
+prx-sd-remediation = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.build-dependencies]
 libbpf-cargo = { version = "0.24", optional = true }
