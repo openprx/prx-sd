@@ -158,10 +158,14 @@ impl NoticeText {
     }
 
     /// The button of a notice that offers a grant: its label and whether the
-    /// grant is send-only. `None` for every other notice (a flagged update
-    /// is never offered for trust).
+    /// grant is send-only. Only refusals that legitimate programs commonly
+    /// meet (an autostart entry, a send after a document read) offer one: a
+    /// program refused reading secrets or touching backups, the kernel or
+    /// security tools is one click from a stealer's goal, so those keep the
+    /// command in the text for whoever knows the program. `None` for every
+    /// other notice (a flagged update is never offered for trust).
     pub fn allow_action(&self, f: &NoticeFacts<'_>) -> Option<(String, bool)> {
-        if f.kind != NoticeKind::Refused || f.program.is_empty() || f.rule == "UPDATE" {
+        if f.kind != NoticeKind::Refused || f.program.is_empty() || !matches!(f.rule, "A3" | "P1" | "P1S") {
             return None;
         }
         let send = f.rule == "P1";
@@ -260,9 +264,20 @@ mod tests {
         let t = NoticeText::in_locale(Locale::En);
         let named = NoticeFacts {
             program: "/home/a/Downloads/tool",
-            ..facts(NoticeKind::Refused, "A1")
+            ..facts(NoticeKind::Refused, "A3")
         };
         assert_eq!(t.allow_action(&named), Some(("Trust this program…".to_owned(), false)));
+        // Secrets, backups, kernel, security tools: no button, the command
+        // stays in the text.
+        for rule in ["A1", "A2", "A5", "A6", "SVC", "X"] {
+            assert_eq!(t.allow_action(&NoticeFacts { rule, ..named }), None, "{rule}");
+            assert!(
+                t.text(&NoticeFacts { rule, ..named })
+                    .1
+                    .iter()
+                    .any(|l| l.contains("sudo sd trust allow"))
+            );
+        }
         let send = NoticeFacts { rule: "P1", ..named };
         assert_eq!(t.allow_action(&send), Some(("Let it send…".to_owned(), true)));
         // A script an interpreter ran: the send refusal's text, full trust.

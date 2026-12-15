@@ -130,6 +130,29 @@ pub async fn run_baseline(data_dir: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Largest file `sd trust allow` scans; a larger one is allowed unscanned,
+/// with a note.
+const ALLOW_SCAN_MAX: u64 = 256 << 20;
+
+/// The scan engine `sd trust allow` checks a file with before it grants:
+/// `None`, with a note, when it cannot be built (the grant goes on: a
+/// broken signature set must not lock a user out of their own program).
+async fn allow_engine(data_dir: &Path) -> Option<Arc<ScanEngine>> {
+    println!("Scanning for known malware...");
+    let dir = data_dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || baseline_engine(&dir)).await {
+        Ok(Ok(engine)) => Some(engine),
+        Ok(Err(e)) => {
+            println!("  note: the malware scan is not available ({e:#}); allowing without it");
+            None
+        }
+        Err(e) => {
+            println!("  note: the malware scan is not available ({e}); allowing without it");
+            None
+        }
+    }
+}
+
 /// The scan engine of the baseline, configured from the data directory.
 pub fn baseline_engine(data_dir: &Path) -> Result<Arc<ScanEngine>> {
     let trust = super::decide_data_dir(data_dir);
@@ -402,7 +425,8 @@ pub async fn run_allow(
     }
     let shown = prx_sd_tui::terminal_safe_path(&path);
     let opened = path.clone();
-    let (store, file, id, sha) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let engine = allow_engine(data_dir).await;
+    let (store, file, id, sha, scanned) = tokio::task::spawn_blocking(move || -> Result<_> {
         let store = TrustStore::open(&dir).context("cannot open the trust store")?;
         let (file, _) = prx_sd_trust::fsutil::open_regular(&opened).context("cannot open the file")?;
         let id = store
@@ -410,10 +434,18 @@ pub async fn run_allow(
             .identity(&file)
             .context("this file's filesystem holds no trust")?;
         let sha = sha256_of(&file)?;
-        Ok((store, file, id, sha))
+        let scanned = engine.map(|e| scan_descriptor(&e, &file, &opened, ALLOW_SCAN_MAX));
+        Ok((store, file, id, sha, scanned))
     })
     .await
     .context("allow stopped unexpectedly")??;
+    match scanned {
+        Some(ScanOutcome::Detected) => {
+            bail!("the malware scanner flags this file; nothing was granted (`sd scan` shows the finding)")
+        }
+        Some(ScanOutcome::Incomplete) => println!("  note: the file could not be scanned whole; allowing without it"),
+        Some(ScanOutcome::Clean) | None => {}
+    }
     let sha_hex = hex(&sha);
     let index = TrustIndex::new(&store, ActiveAllowlist::default());
     let now = index.classify(&id, uid)?;
@@ -533,12 +565,18 @@ struct FolderFile {
     sha: [u8; 32],
     bits: u16,
     size: u64,
+    scan: Option<ScanOutcome>,
 }
 
 /// The code files of `dir` not yet trusted for `uid`, with their identity
 /// and digest; files on other filesystems or without trust are left out.
 #[cfg(unix)]
-fn folder_files(store: &TrustStore, dir: &Path, uid: u32) -> Result<(Vec<FolderFile>, u64)> {
+fn folder_files(
+    store: &TrustStore,
+    dir: &Path,
+    uid: u32,
+    engine: Option<&ScanEngine>,
+) -> Result<(Vec<FolderFile>, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     let table = store.fs_table()?;
     let index = TrustIndex::new(store, ActiveAllowlist::default());
@@ -569,6 +607,7 @@ fn folder_files(store: &TrustStore, dir: &Path, uid: u32) -> Result<(Vec<FolderF
                 sha,
                 bits,
                 size: file.metadata().map_or(0, |m| m.len()),
+                scan: engine.map(|e| scan_descriptor(e, file, path, ALLOW_SCAN_MAX)),
             }),
             Err(e) => failed = Some(e.context(prx_sd_tui::terminal_safe_path(path))),
         }
@@ -581,7 +620,12 @@ fn folder_files(store: &TrustStore, dir: &Path, uid: u32) -> Result<(Vec<FolderF
 }
 
 #[cfg(not(unix))]
-fn folder_files(_store: &TrustStore, _dir: &Path, _uid: u32) -> Result<(Vec<FolderFile>, u64)> {
+fn folder_files(
+    _store: &TrustStore,
+    _dir: &Path,
+    _uid: u32,
+    _engine: Option<&ScanEngine>,
+) -> Result<(Vec<FolderFile>, u64)> {
     bail!("allowing a folder needs Linux")
 }
 
@@ -624,15 +668,30 @@ async fn run_allow_folder(
     }
     let shown = prx_sd_tui::terminal_safe_path(dir);
     println!("{}", shown.bold());
+    let engine = allow_engine(data_dir).await;
     println!("Reading the program files of the folder...");
     let walked = dir.to_path_buf();
     let (store, files, trusted) = tokio::task::spawn_blocking(move || -> Result<_> {
         let store = TrustStore::open(&store_path).context("cannot open the trust store")?;
-        let (files, trusted) = folder_files(&store, &walked, uid)?;
+        let (files, trusted) = folder_files(&store, &walked, uid, engine.as_deref())?;
         Ok((store, files, trusted))
     })
     .await
     .context("allow stopped unexpectedly")??;
+    let flagged: Vec<&FolderFile> = files.iter().filter(|f| f.scan == Some(ScanOutcome::Detected)).collect();
+    if !flagged.is_empty() {
+        for f in flagged.iter().take(5) {
+            println!("  flagged: {}", prx_sd_tui::terminal_safe_path(&f.path));
+        }
+        bail!(
+            "the malware scanner flags {} file(s) of this folder; nothing was granted",
+            flagged.len()
+        );
+    }
+    let unscanned = files.iter().filter(|f| f.scan == Some(ScanOutcome::Incomplete)).count();
+    if unscanned > 0 {
+        println!("  note: {unscanned} file(s) could not be scanned whole");
+    }
     let whom = if uid == 0 {
         "every user".to_owned()
     } else {
@@ -787,6 +846,7 @@ mod tests {
             sha: [b; 32],
             bits: 0,
             size: 0,
+            scan: None,
         };
         let dir = Path::new("/opt/app");
         let a = folder_fingerprint(dir, &[file("/opt/app/a", 1), file("/opt/app/b", 2)]);
