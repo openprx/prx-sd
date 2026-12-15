@@ -45,6 +45,7 @@ mkdir -p "$DEB_DIR/usr/share/applications"
 mkdir -p "$DEB_DIR/etc/xdg/autostart"
 mkdir -p "$DEB_DIR/usr/share/doc/prx-sd"
 mkdir -p "$DEB_DIR/usr/lib/libreoffice/share/registry"
+mkdir -p "$DEB_DIR/usr/share/polkit-1/actions"
 
 # ─── 3. Copy files ──────────────────────────────────────────────────────────
 log "Copying files..."
@@ -61,6 +62,10 @@ install -m644 "$PROJECT_DIR/packaging/systemd/prx-sd-dns.socket" "$DEB_DIR/usr/l
 cp "$PROJECT_DIR/packaging/desktop/prx-sd.desktop" "$DEB_DIR/usr/share/applications/"
 # The protection notices agent of each desktop session (sd agent).
 install -m644 "$PROJECT_DIR/packaging/desktop/prx-sd-agent.desktop" "$DEB_DIR/etc/xdg/autostart/prx-sd-agent.desktop"
+# The password prompt of the agent's "Trust this program" button.
+sed 's|@SD_BIN@|/usr/local/bin/sd|' "$PROJECT_DIR/packaging/polkit/org.sylvode.prx-sd.policy" \
+    > "$DEB_DIR/usr/share/polkit-1/actions/org.sylvode.prx-sd.policy"
+chmod 644 "$DEB_DIR/usr/share/polkit-1/actions/org.sylvode.prx-sd.policy"
 
 # LibreOffice macro security layer (default protection).
 install -m644 "$PROJECT_DIR/packaging/libreoffice/prx-sd.xcd" "$DEB_DIR/usr/lib/libreoffice/share/registry/prx-sd.xcd"
@@ -87,6 +92,7 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Sylvode LLC <info@sylvode.org>
 Depends: libelf1t64 | libelf1, zlib1g
+Recommends: libnotify-bin, pkexec | policykit-1
 Homepage: https://github.com/openprx/prx-sd
 Description: Open-source Rust antivirus engine
  PRX-SD is a fast, modular antivirus engine written in Rust. Features:

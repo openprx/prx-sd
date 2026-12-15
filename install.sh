@@ -139,7 +139,8 @@ do_uninstall() {
             $MAYBE_SUDO systemctl disable prx-sd 2>/dev/null || true
             $MAYBE_SUDO systemctl stop prx-sd-dns.socket 2>/dev/null || true
             $MAYBE_SUDO systemctl disable prx-sd-dns.socket 2>/dev/null || true
-            $MAYBE_SUDO rm -f "$service_file" /etc/systemd/system/prx-sd-dns.socket
+            $MAYBE_SUDO rm -f "$service_file" /etc/systemd/system/prx-sd-dns.socket \
+                /usr/share/polkit-1/actions/org.sylvode.prx-sd.policy
             $MAYBE_SUDO systemctl daemon-reload 2>/dev/null || true
             # The kernel programs of default protection stay pinned when the
             # service stops; uninstalling removes them.
@@ -408,6 +409,31 @@ Service=prx-sd.service
 [Install]
 WantedBy=sockets.target
 EOF
+
+    # The password prompt of the "Trust this program" button of sd agent
+    # (pkexec matches the installed path of sd).
+    if [ -d /usr/share/polkit-1/actions ]; then
+        $MAYBE_SUDO tee /usr/share/polkit-1/actions/org.sylvode.prx-sd.policy >/dev/null <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>PRX-SD</vendor>
+  <vendor_url>https://sylvode.org</vendor_url>
+  <icon_name>security-high</icon_name>
+  <action id="org.sylvode.prx-sd.trust">
+    <description>Change what PRX-SD default protection allows</description>
+    <message>An administrator's password is required to let a program past PRX-SD default protection.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">${BIN_DIR}/sd</annotate>
+  </action>
+</policyconfig>
+EOF
+    fi
 
     $MAYBE_SUDO systemctl daemon-reload
     success "Systemd service installed at ${service_file}"

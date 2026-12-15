@@ -13,11 +13,14 @@ Source1:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/pac
 Source2:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/desktop/prx-sd-agent.desktop
 Source3:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/systemd/prx-sd.service
 Source4:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/systemd/prx-sd-dns.socket
+Source5:        https://raw.githubusercontent.com/openprx/prx-sd/v%{version}/packaging/polkit/org.sylvode.prx-sd.policy
 
 # Pre-built binary — no build requirements
 AutoReqProv:    no
 # The ebpf build links libelf and zlib dynamically.
 Requires:       elfutils-libelf, zlib
+# The notification and the password prompt of the agent's button.
+Recommends:     libnotify, polkit
 
 %description
 PRX-SD is a fast, modular antivirus engine written in Rust. Features include
@@ -35,6 +38,9 @@ install -Dm644 %{SOURCE2} %{buildroot}%{_sysconfdir}/xdg/autostart/prx-sd-agent.
 install -Dm644 %{SOURCE3} %{buildroot}%{_prefix}/lib/systemd/system/prx-sd.service
 sed -i 's|/usr/local/bin/sd |%{_bindir}/sd |' %{buildroot}%{_prefix}/lib/systemd/system/prx-sd.service
 install -Dm644 %{SOURCE4} %{buildroot}%{_prefix}/lib/systemd/system/prx-sd-dns.socket
+# The password prompt of the agent's "Trust this program" button.
+install -Dm644 %{SOURCE5} %{buildroot}%{_datadir}/polkit-1/actions/org.sylvode.prx-sd.policy
+sed -i 's|@SD_BIN@|%{_bindir}/sd|' %{buildroot}%{_datadir}/polkit-1/actions/org.sylvode.prx-sd.policy
 
 %post
 mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
@@ -76,3 +82,4 @@ fi
 %{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop
 %{_prefix}/lib/systemd/system/prx-sd.service
 %{_prefix}/lib/systemd/system/prx-sd-dns.socket
+%{_datadir}/polkit-1/actions/org.sylvode.prx-sd.policy

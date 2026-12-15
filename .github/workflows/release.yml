@@ -151,6 +151,7 @@ jobs:
           mkdir -p "$DEB_DIR/usr/share/applications"
           mkdir -p "$DEB_DIR/etc/xdg/autostart"
           mkdir -p "$DEB_DIR/usr/lib/libreoffice/share/registry"
+          mkdir -p "$DEB_DIR/usr/share/polkit-1/actions"
 
           # Binary
           cp binary/${{ matrix.artifact }} "$DEB_DIR/usr/local/bin/sd"
@@ -163,6 +164,10 @@ jobs:
           # Desktop entry, and the protection notices agent of each desktop session
           cp packaging/desktop/prx-sd.desktop "$DEB_DIR/usr/share/applications/"
           install -m644 packaging/desktop/prx-sd-agent.desktop "$DEB_DIR/etc/xdg/autostart/prx-sd-agent.desktop"
+          # The password prompt of the agent's "Trust this program" button
+          sed 's|@SD_BIN@|/usr/local/bin/sd|' packaging/polkit/org.sylvode.prx-sd.policy \
+            > "$DEB_DIR/usr/share/polkit-1/actions/org.sylvode.prx-sd.policy"
+          chmod 644 "$DEB_DIR/usr/share/polkit-1/actions/org.sylvode.prx-sd.policy"
 
           # LibreOffice macro security layer (default protection)
           install -m644 packaging/libreoffice/prx-sd.xcd "$DEB_DIR/usr/lib/libreoffice/share/registry/prx-sd.xcd"
@@ -182,6 +187,7 @@ jobs:
           Installed-Size: ${INSTALLED_SIZE}
           Maintainer: Sylvode LLC <info@sylvode.org>
           Depends: libelf1t64 | libelf1, zlib1g
+          Recommends: libnotify-bin, pkexec | policykit-1
           Homepage: https://github.com/openprx/prx-sd
           Description: Open-source Rust antivirus engine
            PRX-SD is a fast, modular antivirus engine written in Rust. Features:
@@ -222,6 +228,7 @@ jobs:
           cp packaging/desktop/prx-sd-agent.desktop ~/rpmbuild/SOURCES/prx-sd-agent.desktop
           cp packaging/systemd/prx-sd.service ~/rpmbuild/SOURCES/prx-sd.service
           cp packaging/systemd/prx-sd-dns.socket ~/rpmbuild/SOURCES/prx-sd-dns.socket
+          sed 's|@SD_BIN@|/usr/bin/sd|' packaging/polkit/org.sylvode.prx-sd.policy > ~/rpmbuild/SOURCES/org.sylvode.prx-sd.policy
 
           cat > ~/rpmbuild/SPECS/prx-sd.spec << SPEC_EOF
           Name:           prx-sd
@@ -237,9 +244,11 @@ jobs:
           Source2:        prx-sd-agent.desktop
           Source3:        prx-sd.service
           Source4:        prx-sd-dns.socket
+          Source5:        org.sylvode.prx-sd.policy
           AutoReqProv:    no
           # The ebpf build links libelf and zlib dynamically (P010 L3a).
           Requires:       elfutils-libelf, zlib
+          Recommends:     libnotify, polkit
           BuildArch:      ${RPM_ARCH}
 
           %description
@@ -252,6 +261,7 @@ jobs:
           install -Dm644 %{SOURCE3} %{buildroot}%{_prefix}/lib/systemd/system/prx-sd.service
           sed -i 's|/usr/local/bin/sd |%{_bindir}/sd |' %{buildroot}%{_prefix}/lib/systemd/system/prx-sd.service
           install -Dm644 %{SOURCE4} %{buildroot}%{_prefix}/lib/systemd/system/prx-sd-dns.socket
+          install -Dm644 %{SOURCE5} %{buildroot}%{_datadir}/polkit-1/actions/org.sylvode.prx-sd.policy
 
           %post
           mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
@@ -284,6 +294,7 @@ jobs:
           %{_sysconfdir}/xdg/autostart/prx-sd-agent.desktop
           %{_prefix}/lib/systemd/system/prx-sd.service
           %{_prefix}/lib/systemd/system/prx-sd-dns.socket
+          %{_datadir}/polkit-1/actions/org.sylvode.prx-sd.policy
           SPEC_EOF
 
           # For cross-arch (aarch64 on x86_64 runner), we need to define platform macros
