@@ -32,6 +32,8 @@ pub enum SetId {
     Interpreters,
     CommandServers,
     Forwarders,
+    Resolvers,
+    LocalAdmin,
     SocketObjects,
     CredentialProcesses,
     SecurityProcesses,
@@ -39,7 +41,7 @@ pub enum SetId {
 }
 
 impl SetId {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::CredentialStores,
         Self::CredentialAgents,
         Self::Backups,
@@ -55,6 +57,8 @@ impl SetId {
         Self::Interpreters,
         Self::CommandServers,
         Self::Forwarders,
+        Self::Resolvers,
+        Self::LocalAdmin,
         Self::SocketObjects,
         Self::CredentialProcesses,
         Self::SecurityProcesses,
@@ -78,6 +82,8 @@ impl SetId {
             Self::Interpreters => "interpreters",
             Self::CommandServers => "command-servers",
             Self::Forwarders => "forwarders",
+            Self::Resolvers => "resolvers",
+            Self::LocalAdmin => "local-admin",
             Self::SocketObjects => "socket-objects",
             Self::CredentialProcesses => "credential-processes",
             Self::SecurityProcesses => "security-processes",
@@ -306,7 +312,7 @@ pub enum SetFileError {
 
 /// The socket classes of `socket-objects` (design 1.6, R3-2). A class is
 /// one of these or the file is refused (audit S6).
-pub const SOCKET_CLASSES: [&str; 7] = [
+pub const SOCKET_CLASSES: [&str; 8] = [
     "bus-system",
     "bus-session",
     "credential-agent",
@@ -314,6 +320,7 @@ pub const SOCKET_CLASSES: [&str; 7] = [
     "root-daemon",
     "root-allowed",
     "command-server",
+    "resolver",
 ];
 
 /// The one socket class that relaxes (governed root may connect): taken from
@@ -443,6 +450,14 @@ pub const COMPILED_FILES: [(&str, &str); 18] = [
     (
         "object-sets/forwarders.toml",
         include_str!("../data/object-sets/forwarders.toml"),
+    ),
+    (
+        "object-sets/resolvers.toml",
+        include_str!("../data/object-sets/resolvers.toml"),
+    ),
+    (
+        "object-sets/local-admin.toml",
+        include_str!("../data/object-sets/local-admin.toml"),
     ),
     (
         "object-sets/socket-objects.toml",
@@ -610,6 +625,20 @@ impl ObjectSets {
         }
     }
 
+    /// Adds the paths a dynamic extractor found (`dynamic = [...]` of a set
+    /// file, for example `syncthing-folders` of `sync-roots`, 4.5) as a new
+    /// tier of `id`. Dynamic paths only add membership, like local additions
+    /// (`!` entries are ignored); a path that does not compile is skipped.
+    pub fn add_dynamic(&mut self, id: SetId, patterns: &[String], homes: &Homes) {
+        let mut t = Tier::default();
+        for p in patterns.iter().filter(|p| !p.starts_with('!')) {
+            t.includes.extend(pattern::compile(p, homes).unwrap_or_default());
+        }
+        if !t.includes.is_empty() {
+            self.paths.entry(id).or_default().push(t);
+        }
+    }
+
     /// The path sets `path` belongs to by the path matcher. The answer may
     /// only add to object membership (M4); it is never used to remove.
     pub fn sets_of(&self, path: &Path) -> SetMask {
@@ -665,8 +694,21 @@ impl ObjectSets {
         )
     }
 
+    /// The socket paths listed under `class`, expanded for `homes` (B0-L7N
+    /// D-3: the `resolver` class names the Unix sockets of local name
+    /// resolvers; the network layer refuses governed connections to them in
+    /// tier 1, whatever other class lists the same path).
+    pub fn socket_paths(&self, class: &str, homes: &Homes) -> Vec<Pattern> {
+        self.sockets
+            .iter()
+            .filter(|s| s.class == class)
+            .flat_map(|s| s.paths.iter())
+            .flat_map(|p| pattern::compile(p, homes).unwrap_or_default())
+            .collect()
+    }
+
     /// Names listed by a name set (net fetchers, command servers,
-    /// forwarders).
+    /// forwarders, resolvers, local-admin daemons).
     pub fn names(&self, id: SetId) -> &[String] {
         self.names.get(&id).map_or(&[], Vec::as_slice)
     }
@@ -732,6 +774,12 @@ impl ObjectSets {
         }
         if in_names(SetId::CredentialProcesses) {
             out |= bits::CREDPROC;
+        }
+        if in_names(SetId::Resolvers) {
+            out |= bits::RESOLVER;
+        }
+        if in_names(SetId::LocalAdmin) {
+            out |= bits::LOCALADMIN;
         }
         if self.command_patterns.iter().any(|c| c.binary == name) {
             out |= bits::CMDPAT;
@@ -958,6 +1006,12 @@ mod tests {
             sets.socket_class(Path::new("/run/systemd/resolve/io.systemd.Resolve"), &homes()),
             Some("root-allowed")
         );
+        // B0-L7N D-3: the same path is also a resolver socket.
+        let resolvers = sets.socket_paths("resolver", &homes());
+        for p in ["/run/systemd/resolve/io.systemd.Resolve", "/run/nscd/socket"] {
+            assert!(resolvers.iter().any(|r| r.matches(Path::new(p))), "{p}");
+        }
+        assert!(!resolvers.iter().any(|r| r.matches(Path::new("/run/docker.sock"))));
         let misplaced = "format = \"prx-sd-object-set/2\"\nversion = 1\nid = \"persistence\"\n\
                          repository-metadata = [\"/var/lib/apt/lists/**\"]\n";
         assert!(matches!(
@@ -1095,6 +1149,23 @@ mod tests {
         ));
     }
 
+    /// `syncthing-folders` roots (4.5, S9) join `sync-roots` and only add.
+    #[test]
+    fn dynamic_sync_roots_add_membership() {
+        let mut sets = ObjectSets::compiled(&homes());
+        let probe = Path::new("/srv/share/team/a.pdf");
+        assert!(!sets.sets_of(probe).has(SetMask::SYNC_ROOTS));
+        sets.add_dynamic(
+            SetId::SyncRoots,
+            &["/srv/share/team/**".to_owned(), "!/srv/share/team/**".to_owned()],
+            &homes(),
+        );
+        assert!(
+            sets.sets_of(probe).has(SetMask::SYNC_ROOTS),
+            "an exclusion cannot remove it"
+        );
+    }
+
     #[test]
     fn identity_bits_by_name_and_linkage() {
         let sets = ObjectSets::compiled(&homes());
@@ -1109,6 +1180,17 @@ mod tests {
         assert_ne!(b("/usr/lib/apt/methods/http") & bits::PKGHELPER, 0);
         assert_ne!(b("/usr/bin/btrfs") & bits::CMDPAT, 0);
         assert_ne!(b("/usr/bin/ssh") & bits::FWD, 0);
+        // Design 4.2 step 1a: the shipped forwarders.
+        for fwd in [
+            "/usr/bin/tor",
+            "/usr/sbin/privoxy",
+            "/usr/sbin/squid",
+            "/usr/bin/cloudflared",
+            "/usr/bin/pasta",
+        ] {
+            assert_ne!(b(fwd) & bits::FWD, 0, "{fwd}");
+        }
+        assert_eq!(b("/usr/bin/sshd") & bits::FWD, 0);
         assert_eq!(b("/usr/bin/ls"), 0);
         // B0-L2M (2.3): the process sets matched by identity at exec.
         assert_ne!(b("/usr/bin/ssh-agent") & bits::CREDPROC, 0);
@@ -1117,6 +1199,14 @@ mod tests {
         assert_ne!(b("/usr/sbin/auditd") & bits::SECPROC, 0);
         assert_eq!(b("/usr/sbin/auditd") & bits::CREDPROC, 0);
         assert_eq!(b("/usr/bin/ssh") & (bits::CREDPROC | bits::SECPROC), 0);
+        // B0-L7N: resolvers (D-3) and privileged loopback daemons.
+        for r in ["/usr/lib/systemd/systemd-resolved", "/usr/sbin/nscd", "/usr/sbin/dnsmasq", "/usr/bin/stubby"] {
+            assert_ne!(b(r) & bits::RESOLVER, 0, "{r}");
+        }
+        for d in ["/usr/bin/dockerd", "/usr/sbin/cupsd", "/usr/libexec/cockpit-ws", "/usr/sbin/libvirtd"] {
+            assert_ne!(b(d) & bits::LOCALADMIN, 0, "{d}");
+        }
+        assert_eq!(b("/usr/bin/ls") & (bits::RESOLVER | bits::LOCALADMIN), 0);
         let linked = sets.identity_bits(Path::new("/opt/app/bin/tool"), &["libpython3.12.so.1.0".to_owned()]);
         assert_ne!(linked & bits::INTERP, 0);
     }

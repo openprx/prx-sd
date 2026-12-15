@@ -258,6 +258,12 @@ pub mod bits {
     pub const SECPROC: u16 = 1 << 8;
     /// Member of the `credential-processes` set (2.3, 2.4 H-1).
     pub const CREDPROC: u16 = 1 << 9;
+    /// Local name resolver (B0-L7N D-3): a governed connect to its loopback
+    /// listener off port 53 is refused.
+    pub const RESOLVER: u16 = 1 << 14;
+    /// Privileged daemon with a loopback control listener (B0-L7N): a
+    /// governed connect to its loopback listener is refused.
+    pub const LOCALADMIN: u16 = 1 << 15;
 }
 
 /// The provenance record of one identity (design 1.3).
@@ -485,6 +491,9 @@ mod tests {
         // `ID_SECPROC` and `ID_CREDPROC` of B0-L2M `memory.h`.
         assert_eq!(bits::SECPROC, 1 << 8);
         assert_eq!(bits::CREDPROC, 1 << 9);
+        // `ID_RESOLVER` and `ID_LOCALADMIN` of B0-L7N `taint.h`.
+        assert_eq!(bits::RESOLVER, 1 << 14);
+        assert_eq!(bits::LOCALADMIN, 1 << 15);
         assert_eq!(bits::PKGHELPER, 1 << 7);
     }
 }

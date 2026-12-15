@@ -35,6 +35,7 @@ pub mod ioc_filter;
 pub mod liveness;
 pub mod memory;
 pub mod monitor;
+pub mod net;
 pub mod notify_fallback;
 pub mod protected_dirs;
 pub mod ransomware;

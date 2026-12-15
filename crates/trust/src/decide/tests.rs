@@ -148,7 +148,11 @@ fn rows() -> Vec<Row> {
     };
     let unix = |listener| Access::UnixConnect { listener };
     let connect = |scope, listener| Access::Connect { scope, listener };
-    let sock = |family, kind| Access::SockCreate { family, kind };
+    let sock = |family, kind| Access::SockCreate {
+        family,
+        kind,
+        protocol: 0,
+    };
     let mount = |target| Access::Mount { target };
     let mut v = vec![
         // N1: not governed, anything.
@@ -768,7 +772,15 @@ fn raw_socket_flags_are_masked() {
     let tree = TreeView::from_flags(ProcFlags(ProcFlags::UNTRUSTED), Some(TreeFlags(0)));
     for kind in [3u16, 3 | 0o4000, 3 | 0x800] {
         assert_eq!(
-            decide(&tree, &NONE, Access::SockCreate { family: 2, kind }),
+            decide(
+                &tree,
+                &NONE,
+                Access::SockCreate {
+                    family: 2,
+                    kind,
+                    protocol: 0
+                }
+            ),
             refuse(RefuseRule::Egress),
             "kind {kind:#x}"
         );
@@ -779,9 +791,58 @@ fn raw_socket_flags_are_masked() {
             &NONE,
             Access::SockCreate {
                 family: 2,
-                kind: 1 | 0x800
+                kind: 1 | 0x800,
+                protocol: 0
             }
         ),
         ALLOW
     );
+}
+
+/// Design 4.2 and 4.4 (M16): the family table. ICMP datagram sockets count
+/// as ICMP sockets and are refused like raw ones; MPTCP is TCP.
+#[test]
+fn n_socket_family_table() {
+    let tree = TreeView::from_flags(ProcFlags(ProcFlags::UNTRUSTED), Some(TreeFlags(0)));
+    let cases: [(u16, u16, u16, bool); 18] = [
+        (2, 1, 0, true),    // AF_INET stream
+        (2, 1, 6, true),    // TCP
+        (2, 1, 262, true),  // MPTCP
+        (10, 2, 0, true),   // AF_INET6 datagram
+        (10, 2, 17, true),  // UDP
+        (2, 2, 1, false),   // ICMP datagram socket
+        (10, 2, 58, false), // ICMPv6 datagram socket
+        (2, 3, 6, false),   // raw
+        (2, 1, 132, false), // SCTP stream
+        (2, 5, 132, false), // SCTP seqpacket
+        (1, 1, 0, true),    // AF_UNIX
+        (16, 3, 0, true),   // AF_NETLINK (raw type is how netlink sockets are made)
+        (38, 5, 0, true),   // AF_ALG
+        (17, 3, 0, false),  // AF_PACKET
+        (31, 1, 3, false),  // AF_BLUETOOTH RFCOMM
+        (40, 1, 0, false),  // AF_VSOCK
+        (44, 3, 0, false),  // AF_XDP
+        (30, 5, 0, false),  // AF_TIPC
+    ];
+    for (family, kind, protocol, ok) in cases {
+        assert_eq!(
+            super::socket_allowed(family, kind, protocol),
+            ok,
+            "{family}/{kind}/{protocol}"
+        );
+        let want = if ok { ALLOW } else { refuse(RefuseRule::Egress) };
+        assert_eq!(
+            decide(
+                &tree,
+                &NONE,
+                Access::SockCreate {
+                    family,
+                    kind: kind | 0o4000,
+                    protocol
+                }
+            ),
+            want,
+            "{family}/{kind}/{protocol}"
+        );
+    }
 }

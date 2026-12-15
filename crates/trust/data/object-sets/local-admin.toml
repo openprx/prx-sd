@@ -1,0 +1,10 @@
+# Compiled floor of the local-admin set (B0-L7N; identity bit LOCALADMIN).
+# Privileged daemons that take commands on a loopback TCP listener (container engines, printing,
+# virtualisation, local administration web interfaces). A governed connect to a loopback listener
+# of one of these identities is refused, as for the command servers (CMDSRV).
+format = "prx-sd-object-set/2"
+version = 2026121102
+id = "local-admin"
+names = ["dockerd", "containerd", "podman", "cupsd", "cups-browsed", "libvirtd", "virtqemud", "virtproxyd",
+         "cockpit-ws", "cockpit-tls", "snapd", "incusd", "lxd", "kubelet", "k3s", "k3s-server", "kube-apiserver",
+         "etcd", "webmin", "miniserv.pl", "usermin", "pcsd", "ovirt-engine", "rpcbind", "saned"]

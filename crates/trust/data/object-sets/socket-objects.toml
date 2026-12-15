@@ -1,6 +1,6 @@
 # Compiled floor of the socket-objects set (B0 design 1.6, R3-2).
 format = "prx-sd-object-set/2"
-version = 2026120802
+version = 2026121102
 id = "socket-objects"
 units = "read"
 [[socket]]
@@ -28,3 +28,7 @@ class = "root-allowed"
 paths = ["/run/systemd/journal/stdout", "/run/systemd/journal/socket", "/run/systemd/journal/dev-log", "/dev/log",
          "/run/systemd/notify", "/run/nscd/socket", "/run/systemd/resolve/io.systemd.Resolve",
          "/run/systemd/userdb/io.systemd.UserDatabase", "/run/systemd/userdb/io.systemd.Multiplexer"]
+[[socket]]
+class = "resolver"
+paths = ["/run/systemd/resolve/io.systemd.Resolve", "/run/nscd/socket", "/var/run/nscd/socket",
+         "/var/run/nscd/nscd.socket"]

@@ -839,11 +839,11 @@ struct MapsInner {
     entry: entry::EntryMaps,
 }
 
-fn handle(map: &libbpf_rs::MapMut<'_>, name: &str) -> Result<MapHandle> {
+pub(super) fn handle(map: &libbpf_rs::MapMut<'_>, name: &str) -> Result<MapHandle> {
     MapHandle::try_from(map).with_context(|| format!("handle on map {name}"))
 }
 
-fn prog_fd(prog: &libbpf_rs::ProgramMut<'_>, name: &str) -> Result<OwnedFd> {
+pub(super) fn prog_fd(prog: &libbpf_rs::ProgramMut<'_>, name: &str) -> Result<OwnedFd> {
     prog.as_fd()
         .try_clone_to_owned()
         .with_context(|| format!("dup program {name}"))
@@ -2139,7 +2139,7 @@ fn attach_list<'a, 'obj>(
 
 /// The generation directories under `links/` other than `keep`, and links
 /// pinned directly under `links/` by layout 1.
-fn stale_link_paths(links_dir: &Path, keep: &Path) -> Vec<PathBuf> {
+pub(super) fn stale_link_paths(links_dir: &Path, keep: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(links_dir) else {
         return Vec::new();
     };
@@ -2147,7 +2147,7 @@ fn stale_link_paths(links_dir: &Path, keep: &Path) -> Vec<PathBuf> {
 }
 
 /// Unpins every link at `path` (a pinned link, or a directory of them).
-fn unpin_links(path: &Path) -> Result<()> {
+pub(super) fn unpin_links(path: &Path) -> Result<()> {
     if path.is_dir() {
         for e in std::fs::read_dir(path)
             .with_context(|| format!("read {}", path.display()))?
@@ -2162,7 +2162,7 @@ fn unpin_links(path: &Path) -> Result<()> {
 }
 
 /// The cgroup id of a test scope and its level below the cgroup v2 root.
-fn scope_of(dir: &Path) -> Result<(u64, u32)> {
+pub(super) fn scope_of(dir: &Path) -> Result<(u64, u32)> {
     let md = std::fs::metadata(dir).with_context(|| format!("test scope {}", dir.display()))?;
     anyhow::ensure!(md.is_dir(), "test scope {} is not a cgroup directory", dir.display());
     let level = dir

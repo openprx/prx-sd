@@ -31,6 +31,8 @@ pub fn bit_names(value: u16) -> Vec<&'static str> {
         (bits::CMDPAT, "CMDPAT"),
         (bits::NETFETCH, "NETFETCH"),
         (bits::PKGHELPER, "PKGHELPER"),
+        (bits::RESOLVER, "RESOLVER"),
+        (bits::LOCALADMIN, "LOCALADMIN"),
     ]
     .into_iter()
     .filter(|(bit, _)| value & bit != 0)

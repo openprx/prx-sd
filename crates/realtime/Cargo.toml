@@ -19,6 +19,9 @@ adblock = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 chrono = { workspace = true }
 tempfile = "3"
+# Registrable domains for the DNS tunnelling rule (B0 design 4.4); already in
+# the tree through adblock.
+psl = "2.1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["fs"] }
@@ -47,6 +50,7 @@ test-hooks = []
 prx-sd-realtime = { path = ".", features = ["test-hooks"] }
 # The compiled interpreter grammars, for the B0-L2E root tests (tests/b0_entry.rs).
 # The self-protection floors (src/selfprot.rs) are checked against the compiled object sets.
+# The document rules of B0 design 4.3 in the network root tests (tests/b0_net.rs).
 prx-sd-trust = { workspace = true }
 
 [lints]
