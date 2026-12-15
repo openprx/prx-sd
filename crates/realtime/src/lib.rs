@@ -42,6 +42,8 @@ pub mod ransomware;
 pub mod registry_monitor;
 pub mod selfprot;
 #[cfg(unix)]
+pub mod rule_k;
+#[cfg(unix)]
 pub mod stop;
 pub mod taint;
 pub mod taint_entry;
