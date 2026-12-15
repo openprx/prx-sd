@@ -111,13 +111,15 @@ impl NoticeText {
                     "A6" => msg::notices_refused_security(&program),
                     "SVC" => msg::notices_refused_service(&program),
                     "P1" => msg::notices_refused_send(&program),
+                    "UPDATE" => msg::notices_refused_update(&program),
                     _ => msg::notices_refused_other(&program),
                 };
                 let mut body = vec![self.plain(&what)];
                 if !f.path.is_empty() {
                     body.push(self.plain(&msg::notices_refused_object(&path)));
                 }
-                if !f.program.is_empty() {
+                // A flagged update is never offered for trust.
+                if !f.program.is_empty() && f.rule != "UPDATE" {
                     let send = f.rule == "P1";
                     let mut command = SafeText::new(if send {
                         "sudo sd trust allow --send "
@@ -224,6 +226,24 @@ mod tests {
         assert!(
             zh.iter()
                 .any(|l| l.ends_with("sudo sd trust allow --send /home/a/Downloads/tool"))
+        );
+    }
+
+    #[test]
+    fn a_flagged_update_names_the_file_and_offers_no_trust() {
+        let t = NoticeText::in_locale(Locale::En);
+        let update = NoticeFacts {
+            program: "/home/a/Applications/app",
+            path: "/home/a/Applications/app/lib/new.so",
+            ..facts(NoticeKind::Refused, "UPDATE")
+        };
+        assert_eq!(
+            t.text(&update).1,
+            vec![
+                "An update of /home/a/Applications/app was flagged by the malware scanner; the new file is not trusted."
+                    .to_owned(),
+                "File: /home/a/Applications/app/lib/new.so".to_owned(),
+            ]
         );
     }
 

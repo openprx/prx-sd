@@ -173,11 +173,7 @@ pub fn baseline_blocking(
     // The engine scans the bytes of the descriptor the baseline keyed,
     // never the file by its path again (audit M8).
     let max_file = opts.max_file;
-    let scan = |file: &std::fs::File, path: &Path| -> ScanOutcome {
-        read_descriptor(file, max_file).map_or(ScanOutcome::Incomplete, |bytes| {
-            outcome_of(&engine.scan_bytes(&bytes, &path.to_string_lossy()))
-        })
-    };
+    let scan = |file: &std::fs::File, path: &Path| -> ScanOutcome { scan_descriptor(engine, file, path, max_file) };
     Ok(baseline::run(
         store,
         table,
@@ -201,6 +197,14 @@ pub fn reindex_options(job: &BaselineJob) -> BaselineOptions {
 
 /// The content of `file` from offset 0, at most `max` bytes; `None` when it
 /// cannot be read whole.
+/// The engine's verdict on the content of an open file (never reopened by
+/// its path): files over `max` bytes are incomplete.
+pub fn scan_descriptor(engine: &ScanEngine, file: &std::fs::File, path: &Path, max: u64) -> ScanOutcome {
+    read_descriptor(file, max).map_or(ScanOutcome::Incomplete, |bytes| {
+        outcome_of(&engine.scan_bytes(&bytes, &path.to_string_lossy()))
+    })
+}
+
 fn read_descriptor(file: &std::fs::File, max: u64) -> Option<Vec<u8>> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut f = file.try_clone().ok()?;

@@ -132,6 +132,8 @@ pub struct B0Context {
     /// The interpreter grammars the kernel words number, once the entry
     /// component attached (the snap image thread words its files with it).
     pub grammar: Option<Arc<prx_sd_trust::interp::GrammarTable>>,
+    /// What the service shares with the monitor (its file scanner).
+    pub shared: Arc<Shared>,
 }
 
 /// One registered layer.
@@ -716,6 +718,7 @@ impl Worker {
             stop_reports: None,
             set_plan: None,
             grammar: None,
+            shared: Arc::clone(&shared),
         };
         let mut registry = B0Registry::new();
         for c in components {

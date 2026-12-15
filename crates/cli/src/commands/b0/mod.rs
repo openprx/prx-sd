@@ -101,6 +101,20 @@ impl std::fmt::Debug for MemScannerSlot {
     }
 }
 
+/// Scans the content of an open file (the monitor's engine).
+pub type FileScan = Arc<dyn Fn(&std::fs::File, &std::path::Path) -> prx_sd_trust::baseline::ScanOutcome + Send + Sync>;
+
+/// The file scanner the monitor supplies once its engine is loaded; until
+/// then every file scans as incomplete.
+#[derive(Default)]
+pub struct FileScannerSlot(parking_lot::RwLock<Option<FileScan>>);
+
+impl std::fmt::Debug for FileScannerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.read().is_some() { "set" } else { "unset" })
+    }
+}
+
 /// What the B0 service publishes: its status into the beacon's B0 cell and
 /// into every bound enforcement cell.
 #[derive(Debug)]
@@ -108,6 +122,7 @@ pub struct Shared {
     b0: B0Cell,
     inner: Mutex<Inner>,
     mem_scanner: MemScannerSlot,
+    file_scanner: FileScannerSlot,
 }
 
 impl MemScanSink for Shared {
@@ -118,6 +133,14 @@ impl MemScanSink for Shared {
 }
 
 impl Shared {
+    /// The scanner's verdict on an open file; incomplete until the monitor
+    /// supplied its engine.
+    #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+    pub fn scan_file(&self, file: &std::fs::File, path: &std::path::Path) -> prx_sd_trust::baseline::ScanOutcome {
+        let scanner = self.file_scanner.0.read().clone();
+        scanner.map_or(prx_sd_trust::baseline::ScanOutcome::Incomplete, |s| s(file, path))
+    }
+
     /// Publishes default protection off until told otherwise.
     pub fn new() -> Arc<Self> {
         let shared = Self {
@@ -127,6 +150,7 @@ impl Shared {
                 bindings: Vec::new(),
             }),
             mem_scanner: MemScannerSlot::default(),
+            file_scanner: FileScannerSlot::default(),
         };
         shared.b0.set(B0Status::OFF.tier, B0Status::OFF.degraded);
         Arc::new(shared)
@@ -234,6 +258,13 @@ impl B0Service {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn set_mem_scanner(&self, scanner: Arc<dyn MemScanSink>) {
         *self.shared.mem_scanner.0.write() = Some(scanner);
+    }
+
+    /// Supplies the file scanner (the monitor's engine); it replaces the one
+    /// before.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_file_scanner(&self, scanner: FileScan) {
+        *self.shared.file_scanner.0.write() = Some(scanner);
     }
 
     /// Binds a back end's enforcement cell (see [`Shared::bind`]).

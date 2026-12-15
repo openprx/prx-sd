@@ -1720,6 +1720,7 @@ impl B0Component<B0Context> for VersioningComponent {
             Arc::new(KernelWriteGen(maps)),
             ctx.grammar.clone(),
             &homes,
+            Arc::clone(&ctx.shared),
         );
         let state = Arc::new(State {
             maps: ctx.runtime.maps().clone(),

@@ -8,6 +8,7 @@ notices-refused-kernel = { $program } 试图更改内核或内核设置。
 notices-refused-security = { $program } 试图更改安全工具。
 notices-refused-service = { $program } 试图与受保护的系统服务通信。
 notices-refused-send = { $program } 读取了您的文档，随后试图向外发送数据。
+notices-refused-update = { $program } 的一次更新被恶意软件扫描器标记；新文件不受信任。
 notices-refused-other = { $program } 试图访问受保护的文件。
 notices-refused-object = 文件：{ $path }
 notices-refused-allow = 如果您信任此程序：{ $command }

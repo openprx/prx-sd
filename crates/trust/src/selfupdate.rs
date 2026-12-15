@@ -31,6 +31,7 @@
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
+use crate::baseline::ScanOutcome;
 use crate::bounded::Sha256;
 use crate::index::IndexError;
 use crate::key::{FsTable, IdentityKey};
@@ -38,6 +39,17 @@ use crate::objsets::ObjectSets;
 use crate::provenance::bits;
 use crate::store::TrustStore;
 use crate::writegen::WriteGenSource;
+
+/// What [`learn`] did with a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Learn {
+    /// Learned: its identity and identity bits.
+    Learned(IdentityKey, u16),
+    /// Not learned: the scanner flagged it.
+    Detected,
+    /// Not learned: not a successor (or it changed meanwhile).
+    No,
+}
 
 /// Home directories shared by many programs: never an application folder.
 pub const SHARED_DIRS: [&str; 16] = [
@@ -110,6 +122,7 @@ pub struct Folder<'a> {
 /// identity and identity bits when it was recorded; `None` when it is not
 /// eligible, already trusted, or changed while it was hashed.
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 pub fn learn(
     store: &TrustStore,
     table: &FsTable,
@@ -118,50 +131,58 @@ pub fn learn(
     file: &File,
     path: &Path,
     folder: &Folder<'_>,
-) -> Result<Option<(IdentityKey, u16)>, IndexError> {
+    scan: &dyn Fn(&File, &Path) -> ScanOutcome,
+) -> Result<Learn, IndexError> {
     use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 
     use crate::provenance::{Origin, Provenance, TrustClass, TrustReason};
 
     if path == folder.root || !path.starts_with(folder.root) || !folder.root.starts_with(folder.home) {
-        return Ok(None);
+        return Ok(Learn::No);
     }
     let meta = file.metadata()?;
     if !meta.is_file() || meta.uid() != folder.owner || meta.mode() & 0o022 != 0 || meta.nlink() != 1 {
-        return Ok(None);
+        return Ok(Learn::No);
     }
     let Some(parent) = path.parent() else {
-        return Ok(None);
+        return Ok(Learn::No);
     };
     if !crate::baseline::owned_chain(folder.home, parent, folder.owner) {
-        return Ok(None);
+        return Ok(Learn::No);
     }
     let mut head = [0u8; 4];
     let n = file.read_at(&mut head, 0).unwrap_or(0);
     if !crate::baseline::code_candidate(path, &meta, head.get(..n).unwrap_or_default())
         || crate::baseline::has_origin_url(file)
     {
-        return Ok(None);
+        return Ok(Learn::No);
     }
     let Ok(before) = table.identity(file) else {
-        return Ok(None);
+        return Ok(Learn::No);
     };
     if store.provenance(&before)?.is_some_and(|p| p.trust.is_trusted()) || store.gov_written(before.obj)?.is_some() {
-        return Ok(None);
+        return Ok(Learn::No);
     }
     if crate::writegen::writers_open_or_unknown(source, file, before.obj) {
-        return Ok(None);
+        return Ok(Learn::No);
     }
     let Some(gen_before) = crate::writegen::trust_generation(source, file, before.obj) else {
-        return Ok(None);
+        return Ok(Learn::No);
     };
     let Ok(found) = crate::pkgdb::inspect(file) else {
         source.release_unused(file, before.obj);
-        return Ok(None);
+        return Ok(Learn::No);
     };
-    if table.identity(file).ok() != Some(before) {
+    // The engine scans the descriptor that was keyed, as at the baseline: an
+    // update the engine flags, or cannot finish, is not learned.
+    let outcome = scan(file, path);
+    if outcome != ScanOutcome::Clean || table.identity(file).ok() != Some(before) {
         source.release_unused(file, before.obj);
-        return Ok(None);
+        return Ok(if outcome == ScanOutcome::Detected {
+            Learn::Detected
+        } else {
+            Learn::No
+        });
     }
     let origin = Origin::SelfUpdate {
         updater_exe: folder.updater.unwrap_or(crate::origin::UNKNOWN_EXE),
@@ -173,7 +194,7 @@ pub fn learn(
     p.bits = sets.identity_bits(path, &found.needed);
     let id_bits = p.bits;
     if !crate::index::insert_by_generation(store, source, file, before, p, gen_before)? {
-        return Ok(None);
+        return Ok(Learn::No);
     }
     // The object's earlier successor records (before a chmod or a rename
     // changed its change time) are gone with that identity.
@@ -182,7 +203,7 @@ pub fn learn(
             store.update_provenance(old, |cur| cur.filter(|r| !superseded(r)))?;
         }
     }
-    Ok(Some((before, id_bits)))
+    Ok(Learn::Learned(before, id_bits))
 }
 
 /// A successor record never executed: replaced by the object's next one.
@@ -192,6 +213,7 @@ const fn superseded(rec: &crate::provenance::Provenance) -> bool {
 
 /// No folder is learned on this platform.
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 pub fn learn(
     _store: &TrustStore,
     _table: &FsTable,
@@ -200,8 +222,9 @@ pub fn learn(
     _file: &File,
     _path: &Path,
     _folder: &Folder<'_>,
-) -> Result<Option<(IdentityKey, u16)>, IndexError> {
-    Ok(None)
+    _scan: &dyn Fn(&File, &Path) -> ScanOutcome,
+) -> Result<Learn, IndexError> {
+    Ok(Learn::No)
 }
 
 #[cfg(all(test, unix))]

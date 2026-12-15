@@ -39,6 +39,12 @@ notices-refused-service = { $program } tried to talk to a protected system servi
 # $program (Text) the program's path, or the text of notices-unknown-program
 notices-refused-send = { $program } read your documents and then tried to send data out.
 
+# Body, first line: an application updated itself, and the scanner flagged
+# a file of the update; that file is not trusted (the application may not
+# start).
+# $program (Text) the application's folder, or the text of notices-unknown-program
+notices-refused-update = An update of { $program } was flagged by the malware scanner; the new file is not trusted.
+
 # Body, first line: any other refusal.
 # $program (Text) the program's path, or the text of notices-unknown-program
 notices-refused-other = { $program } tried to access a protected file.

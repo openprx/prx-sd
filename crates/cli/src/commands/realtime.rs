@@ -1237,6 +1237,11 @@ fn trusted_self_binary() -> Option<prx_sd_realtime::own_processes::SelfBinary> {
 /// Try to start the fanotify-based monitor with pre-execution blocking support.
 ///
 /// Returns `Ok(())` if fanotify started and ran until Ctrl+C.
+/// Largest update file of a self-updating application that is scanned (as
+/// the baseline's limit); a larger one is not learned.
+#[cfg(target_os = "linux")]
+const UPDATE_SCAN_MAX: u64 = 256 << 20;
+
 /// Returns `Err` if fanotify is unavailable (no `CAP_SYS_ADMIN`, etc.).
 #[cfg(target_os = "linux")]
 async fn try_fanotify_monitor(
@@ -1295,6 +1300,11 @@ async fn try_fanotify_monitor(
         b0_rule_k.as_ref().map(|k| Arc::clone(&k.stopper)),
         follow.clone(),
     )));
+    // And the updates of self-updating applications before they are trusted.
+    let update_engine = Arc::clone(&engine);
+    b0.set_file_scanner(Arc::new(move |file: &std::fs::File, path: &Path| {
+        super::trust::scan_descriptor(&update_engine, file, path, UPDATE_SCAN_MAX)
+    }));
     // Recorded before fanotify_init (P010 L0 section 4).
     if let Some(binary) = trusted_self_binary() {
         monitor.set_self_binary(binary)?;

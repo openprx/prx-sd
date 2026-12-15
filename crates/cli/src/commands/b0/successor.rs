@@ -29,10 +29,11 @@ use prx_sd_trust::bounded::Sha256;
 use prx_sd_trust::index::{ActiveAllowlist, TrustIndex};
 use prx_sd_trust::interp::GrammarTable;
 use prx_sd_trust::objsets::ObjectSets;
-use prx_sd_trust::selfupdate::{self, Folder};
+use prx_sd_trust::selfupdate::{self, Folder, Learn};
 use prx_sd_trust::{FsTable, IdentityKey, TrustClass, TrustStore};
 
 use super::events::kernel_form;
+use super::notices::{self, Notice};
 use super::sync::kernel_class;
 
 /// How long a process's executable is remembered for its events.
@@ -82,6 +83,9 @@ pub(super) struct Successors {
     bell: SyncSender<()>,
     /// Learned files per folder since its last log line.
     learned: Mutex<HashMap<PathBuf, (u64, Instant)>>,
+    /// The monitor's engine: an update it flags or cannot finish is not
+    /// learned.
+    scanner: Arc<super::Shared>,
 }
 
 impl Successors {
@@ -94,6 +98,7 @@ impl Successors {
         write_gen: Arc<dyn prx_sd_trust::writegen::WriteGenSource + Send + Sync>,
         grammar: Option<Arc<GrammarTable>>,
         homes: &[PathBuf],
+        scanner: Arc<super::Shared>,
     ) -> (Arc<Self>, Receiver<()>) {
         let (bell, rx) = mpsc::sync_channel(1);
         let homes = homes
@@ -112,6 +117,7 @@ impl Successors {
             pending: Mutex::new(HashMap::new()),
             bell,
             learned: Mutex::new(HashMap::new()),
+            scanner,
         };
         (Arc::new(s), rx)
     }
@@ -263,6 +269,7 @@ impl Successors {
             owner: w.owner,
             updater: w.updater,
         };
+        let scan = |f: &File, p: &Path| self.scanner.scan_file(f, p);
         match selfupdate::learn(
             &self.store,
             &self.table,
@@ -271,8 +278,9 @@ impl Successors {
             &file,
             &path,
             &folder,
+            &scan,
         ) {
-            Ok(Some((id, bits))) => {
+            Ok(Learn::Learned(id, bits)) => {
                 let word = self
                     .grammar
                     .as_ref()
@@ -282,7 +290,19 @@ impl Successors {
                 }
                 self.note(&w.root, &path);
             }
-            Ok(None) => {}
+            Ok(Learn::Detected) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    folder = %w.root.display(),
+                    "an application's update was flagged by the scanner; it stays untrusted"
+                );
+                let n = Notice::new(notices::Kind::Refused, 0)
+                    .rule("UPDATE")
+                    .program(&w.root)
+                    .path(&path);
+                notices::post(w.owner, &n);
+            }
+            Ok(Learn::No) => {}
             Err(e) => tracing::debug!(path = %path.display(), "self-update not learned: {e:#}"),
         }
     }

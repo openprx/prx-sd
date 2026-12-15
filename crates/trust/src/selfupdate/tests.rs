@@ -8,6 +8,13 @@ use crate::testutil::{Fixture, set_mode};
 use crate::writegen::NoWriteGen;
 
 fn learn_at(fx: &Fixture, root: &str, rel: &str) -> Option<(IdentityKey, u16)> {
+    match learn_scanned(fx, root, rel, ScanOutcome::Clean) {
+        Learn::Learned(id, bits) => Some((id, bits)),
+        Learn::Detected | Learn::No => None,
+    }
+}
+
+fn learn_scanned(fx: &Fixture, root: &str, rel: &str, outcome: ScanOutcome) -> Learn {
     let home = fx.root.join("home/alice");
     let root = fx.root.join(root);
     let folder = Folder {
@@ -18,7 +25,18 @@ fn learn_at(fx: &Fixture, root: &str, rel: &str) -> Option<(IdentityKey, u16)> {
     };
     let path = fx.root.join(rel);
     let file = File::open(&path).unwrap();
-    learn(&fx.store, &fx.table, &fx.sets, &NoWriteGen, &file, &path, &folder).unwrap()
+    let scan = move |_: &File, _: &Path| outcome;
+    learn(
+        &fx.store,
+        &fx.table,
+        &fx.sets,
+        &NoWriteGen,
+        &file,
+        &path,
+        &folder,
+        &scan,
+    )
+    .unwrap()
 }
 
 fn class(fx: &Fixture, rel: &str) -> TrustClass {
@@ -100,6 +118,25 @@ fn an_update_inside_the_folder_is_learned() {
     let records = fx.store.provenance_of_object(id.obj).unwrap();
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records.first().map(|r| r.0), Some(id));
+}
+
+#[test]
+fn an_update_the_scanner_flags_or_cannot_finish_is_not_learned() {
+    let fx = Fixture::new();
+    tree(&fx);
+    fx.file("home/alice/firefox/firefox", b"\x7fELF old");
+    let lib = "home/alice/firefox/libbad.so";
+    fx.file(lib, b"\x7fELF flagged");
+    set_mode(&fx.root.join(lib), 0o644);
+    assert_eq!(
+        learn_scanned(&fx, "home/alice/firefox", lib, ScanOutcome::Detected),
+        Learn::Detected
+    );
+    assert_eq!(
+        learn_scanned(&fx, "home/alice/firefox", lib, ScanOutcome::Incomplete),
+        Learn::No
+    );
+    assert_eq!(class(&fx, lib), TrustClass::Untrusted);
 }
 
 #[test]
