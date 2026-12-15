@@ -32,6 +32,8 @@ pub const PT_EXEC_PENDING_MASK: u32 = taint::PT_EXEC_UNTRUSTED | taint::PT_EXEC_
 pub const ID_SECPROC: u32 = 1 << 8;
 /// Identity bit of the `credential-processes` set (2.3, 2.4).
 pub const ID_CREDPROC: u32 = 1 << 9;
+/// Identity bit of the `browsers` origin set (B0-L6): a browser keeps credential severity, not the refusal.
+pub const ID_BROWSER: u32 = 1 << 10;
 
 /// `EV_HIJACK` aux: H-1, an executable mapping of an untrusted object.
 pub const HJ_MAP: u32 = 1;
@@ -61,6 +63,24 @@ pub const PP_SECPROC: u32 = 1 << 2;
 pub const PP_CREDPROC: u32 = 1 << 3;
 /// Written by the exec program from the identity.
 pub const PP_KERNEL: u32 = 1 << 4;
+/// A browser in the `credential-processes` set: flagged with credential severity, never refused (Lead ruling).
+pub const PP_CREDAUDIT: u32 = 1 << 5;
+
+/// The `protected_proc` bits the exec program writes for a trusted identity's bits (2.3).
+pub const fn exec_protection(id_bits: u32) -> u32 {
+    let mut bits = 0;
+    if id_bits & ID_SECPROC != 0 {
+        bits |= PP_SECPROC;
+    }
+    if id_bits & ID_CREDPROC != 0 {
+        bits |= if id_bits & ID_BROWSER != 0 {
+            PP_CREDAUDIT
+        } else {
+            PP_CREDPROC
+        };
+    }
+    bits
+}
 
 // ── Socket classes ──────────────────────────────────────────────────────────
 
@@ -176,10 +196,16 @@ pub const MCNT_BULK_DROPS: u32 = 3;
 pub const MCNT_PENDING: u32 = 4;
 /// Counter: tier 2 writers stopped for the mapper sweep.
 pub const MCNT_SWEEP_STOPS: u32 = 5;
-/// Counter: writers killed because no sweep record could be kept.
+/// Counter: writers killed because no sweep record could be kept, or resumed early and writing (S-2).
 pub const MCNT_SWEEP_KILLS: u32 = 6;
+/// Counter: socket tags the address-keyed copy could not hold (`fmod_ret` path).
+pub const MCNT_TAG_FULL: u32 = 7;
+/// Counter: signal-owner changes refused because their record could not be kept.
+pub const MCNT_FOWN_FULL: u32 = 8;
+/// Counter: `bpf_send_signal` failures.
+pub const MCNT_SIGNAL_FAIL: u32 = 9;
 /// Number of counters.
-pub const MCNT_MAX: u32 = 8;
+pub const MCNT_MAX: u32 = 10;
 
 // ── Refusal predicates (what the tier 1 programs implement) ─────────────────
 
@@ -212,16 +238,27 @@ pub const fn ptrace_refused(mode: u32, same_tree: bool) -> bool {
 pub const SIG_CORE_MASK: u32 =
     (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 11) | (1 << 24) | (1 << 25) | (1 << 31);
 
+/// Whether a governed caller may not signal, renice or reschedule a target.
+///
+/// `protected` holds the target's `PP_*` bits; `service_manager`: the
+/// target is PID 1 or a `systemd --user` manager. sd, the agent and the
+/// security processes are always refused; a service manager unless it is in
+/// the caller's own tree (Lead additions to A6).
+pub const fn signal_target_refused(protected: u32, service_manager: bool, same_tree: bool) -> bool {
+    protected & (PP_SD | PP_AGENT | PP_SECPROC) != 0 || (service_manager && !same_tree)
+}
+
 /// The rule that refuses signal `sig` from a governed process, or `None`.
 ///
 /// `protected` holds the target's `PP_*` bits. Every signal to sd, the agent
-/// and the security processes is refused (A6); a core-dumping signal to a
-/// process outside the tree too (A4, M21). Signal 0 only tests existence.
-pub const fn signal_refused(sig: i32, protected: u32, same_tree: bool) -> Option<u32> {
+/// and the security processes is refused, and to a service manager outside
+/// the tree (A6); a core-dumping signal to a process outside the tree too
+/// (A4, M21). Signal 0 only tests existence.
+pub const fn signal_refused(sig: i32, protected: u32, service_manager: bool, same_tree: bool) -> Option<u32> {
     if sig <= 0 {
         return None;
     }
-    if protected & (PP_SD | PP_AGENT | PP_SECPROC) != 0 {
+    if signal_target_refused(protected, service_manager, same_tree) {
         return Some(RR_A6);
     }
     if sig < 32 && SIG_CORE_MASK & (1 << sig) != 0 && !same_tree {
@@ -230,6 +267,12 @@ pub const fn signal_refused(sig: i32, protected: u32, same_tree: bool) -> Option
     None
 }
 
+/// `F_SETFL`.
+pub const F_SETFL: u32 = 4;
+/// `O_ASYNC` (`FASYNC`).
+pub const O_ASYNC: u64 = 0o20000;
+/// `FIOASYNC` (ioctl).
+pub const FIOASYNC: u32 = 0x5452;
 /// `F_SETOWN`.
 pub const F_SETOWN: u32 = 8;
 /// `F_SETSIG`.
@@ -250,6 +293,18 @@ pub const fn sets_signal_owner(cmd: u32, ioctl: bool) -> bool {
     }
 }
 
+/// A command that arms SIGIO without naming an owner (audit MF-3).
+///
+/// `F_SETFL` with `O_ASYNC`, or `FIOASYNC` with a non-zero argument (`arg` is the value the ioctl points
+/// to). A tty then signals its foreground process group, so the file is recorded like an owner change.
+pub const fn arms_sigio(cmd: u32, arg: u64, ioctl: bool) -> bool {
+    if ioctl {
+        cmd == FIOASYNC && arg != 0
+    } else {
+        cmd == F_SETFL && arg & O_ASYNC != 0
+    }
+}
+
 /// Whether a governed caller setting a signal owner is refused.
 ///
 /// Refused when the owner is a single process (`target` > 0; groups are decided at delivery) that is sd
@@ -260,11 +315,30 @@ pub const fn set_owner_refused(target: i32, target_protected: bool) -> bool {
 
 /// Whether a signal from a file whose owner a governed tree set is refused at delivery.
 ///
-/// Refused to sd and protected processes (`protected`: the target's `PP_*` bits) and
-/// to every process outside that tree. `security_task_kill` is not called on
-/// this path, so without it SIGIO with `F_SETSIG` = SIGKILL gets round A6.
-pub const fn sigio_refused(protected: u32, inside_tree: bool) -> bool {
-    protected & (PP_SD | PP_AGENT | PP_SECPROC) != 0 || !inside_tree
+/// Refused to sd, protected processes and service managers (`protected`:
+/// the target's `PP_*` bits) and to every process outside that tree.
+/// `security_task_kill` is not called on this path, so without it SIGIO
+/// with `F_SETSIG` = SIGKILL gets round A6.
+pub const fn sigio_refused(protected: u32, service_manager: bool, inside_tree: bool) -> bool {
+    protected & (PP_SD | PP_AGENT | PP_SECPROC) != 0 || service_manager || !inside_tree
+}
+
+/// `LSM_PRLIMIT_WRITE`.
+pub const LSM_PRLIMIT_WRITE: u32 = 2;
+
+/// A governed caller changing another process's resource limits (audit MF-4).
+///
+/// The kernel's own SIGXCPU and SIGKILL after a lowered `RLIMIT_CPU` never pass `task_kill`; the hook
+/// names no task, so every cross-process write is refused. The kernel calls the hook only across
+/// processes.
+pub const fn prlimit_refused(flags: u32) -> bool {
+    flags & LSM_PRLIMIT_WRITE != 0
+}
+
+/// A governed perf event that reaches past its own processes (audit MF-8): CPU-wide (no task), or
+/// sampling the kernel.
+pub const fn perf_refused(task_event: bool, exclude_kernel: bool) -> bool {
+    !task_event || !exclude_kernel
 }
 
 /// `TIOCSTI`.
@@ -279,10 +353,13 @@ pub const fn ioctl_refused(cmd: u32) -> bool {
 
 /// `LOCKDOWN_INTEGRITY_MAX` of the 6.x kernels (the programs use the running kernel's value).
 pub const LOCKDOWN_INTEGRITY_MAX: u32 = 20;
+/// `LOCKDOWN_CONFIDENTIALITY_MAX` of the 6.x kernels.
+pub const LOCKDOWN_CONFIDENTIALITY_MAX: u32 = 29;
 
-/// A5 (L1-11): the integrity group of lockdown reasons.
-pub const fn lockdown_refused(what: u32, integrity_max: u32) -> bool {
-    what > 0 && what < integrity_max
+/// A5 (L1-11, audit MF-8): every lockdown reason, integrity and confidentiality; the two group markers
+/// are not reasons.
+pub const fn lockdown_refused(what: u32, integrity_max: u32, confidentiality_max: u32) -> bool {
+    what > 0 && what != integrity_max && what < confidentiality_max
 }
 
 /// A5: `kernel_read_file` and `kernel_load_data`; id 0 (unknown) is not kernel code.
@@ -292,10 +369,16 @@ pub const fn kernel_load_refused(id: u32) -> bool {
 
 /// `KEY_NEED_READ`.
 pub const KEY_NEED_READ: u32 = 2;
+/// `KEY_NEED_WRITE`.
+pub const KEY_NEED_WRITE: u32 = 3;
+/// `KEY_NEED_SEARCH`.
+pub const KEY_NEED_SEARCH: u32 = 4;
 
-/// S15: a governed read of a key its own tree did not create.
-pub const fn key_read_refused(need: u32, creator_tree: Option<u64>, own_tree: u64) -> bool {
-    if need != KEY_NEED_READ {
+/// S15 and audit S-4: a governed read, write or (for a key that is not a keyring) search of a key its
+/// own tree did not create. Searching a key is the permission the public-key operations use.
+pub const fn key_use_refused(need: u32, keyring: bool, creator_tree: Option<u64>, own_tree: u64) -> bool {
+    let checked = need == KEY_NEED_READ || need == KEY_NEED_WRITE || (need == KEY_NEED_SEARCH && !keyring);
+    if !checked {
         return false;
     }
     match creator_tree {
@@ -869,7 +952,24 @@ impl CompiledNames {
     }
 
     /// Adds one pattern.
+    ///
+    /// A command-server directory also adds every name inside it as a
+    /// command-server socket, so a governed process cannot bind the server's
+    /// socket in a directory the real server left behind (audit MF-9). The
+    /// kernel can follow that only when at most the directory's own name is
+    /// globbed; for a globbed runtime-directory entry it stays a residual.
     pub fn add(&mut self, class: u32, pattern: &str, homes: &[PathBuf]) {
+        self.add_one(class, pattern, homes);
+        if class == SC_CMDSRV_DIR {
+            let inside = format!("{}/*", pattern.trim_end_matches('/'));
+            let before = self.rejected.len();
+            self.add_one(SC_CMDSRV, &inside, homes);
+            // The directory itself compiled; a socket pattern the kernel cannot follow is not an error.
+            self.rejected.truncate(before);
+        }
+    }
+
+    fn add_one(&mut self, class: u32, pattern: &str, homes: &[PathBuf]) {
         if let Some(rest) = pattern.strip_prefix("~/") {
             for h in homes {
                 let p = h.join(rest);
@@ -1116,6 +1216,9 @@ pub struct MemFacts {
     pub tiocsti: Tiocsti,
     /// Tier 1: the `inode_init_security_anon` hook (5.12+) refuses userfaultfd.
     pub anon_inode_hook: bool,
+    /// Tier 1: the `perf_event_alloc` hook refuses CPU-wide and kernel perf events (absent without
+    /// `CONFIG_PERF_EVENTS`, where there is nothing to refuse).
+    pub perf_hook: bool,
 }
 
 /// The degraded rows this layer contributes (`b0_degraded` bits).
@@ -1439,22 +1542,69 @@ mod tests {
 
     #[test]
     fn a6_and_core_signals() {
-        assert_eq!(signal_refused(9, PP_SD, true), Some(RR_A6), "sd even inside a tree");
-        assert_eq!(signal_refused(15, PP_AGENT, false), Some(RR_A6));
-        assert_eq!(signal_refused(19, PP_SECPROC, false), Some(RR_A6));
-        assert_eq!(signal_refused(0, PP_SD, false), None, "existence test");
+        assert_eq!(
+            signal_refused(9, PP_SD, false, true),
+            Some(RR_A6),
+            "sd even inside a tree"
+        );
+        assert_eq!(signal_refused(15, PP_AGENT, false, false), Some(RR_A6));
+        assert_eq!(signal_refused(19, PP_SECPROC, false, false), Some(RR_A6));
+        assert_eq!(signal_refused(0, PP_SD, false, false), None, "existence test");
+        // PID 1 and systemd --user (Lead additions): refused unless in the caller's own tree.
+        assert_eq!(signal_refused(15, 0, true, false), Some(RR_A6));
+        assert_eq!(
+            signal_refused(10, 0, true, false),
+            Some(RR_A6),
+            "SIGUSR1 to the manager"
+        );
+        assert_eq!(
+            signal_refused(15, 0, true, true),
+            None,
+            "a tree member that calls itself systemd"
+        );
         // Core-dumping signals to processes outside the tree (M21).
         for sig in [3, 4, 5, 6, 7, 8, 11, 24, 25, 31] {
-            assert_eq!(signal_refused(sig, 0, false), Some(RR_A4), "{sig}");
-            assert_eq!(signal_refused(sig, 0, true), None, "{sig} own tree");
+            assert_eq!(signal_refused(sig, 0, false, false), Some(RR_A4), "{sig}");
+            assert_eq!(signal_refused(sig, 0, false, true), None, "{sig} own tree");
         }
-        assert_eq!(signal_refused(15, 0, false), None, "plain TERM is not A4");
+        assert_eq!(signal_refused(15, 0, false, false), None, "plain TERM is not A4");
         assert_eq!(
-            signal_refused(9, PP_CREDPROC, false),
+            signal_refused(9, PP_CREDPROC, false, false),
             None,
             "credential processes: A4 is for memory"
         );
-        assert_eq!(signal_refused(40, 0, false), None, "real-time signals");
+        assert_eq!(signal_refused(40, 0, false, false), None, "real-time signals");
+        assert!(
+            signal_target_refused(PP_AGENT, false, true),
+            "nice of the agent, even in a tree"
+        );
+        assert!(!signal_target_refused(0, false, false), "nice of an ordinary process");
+    }
+
+    #[test]
+    fn a6_prlimit_and_a5_perf() {
+        assert!(
+            prlimit_refused(LSM_PRLIMIT_WRITE),
+            "RLIMIT_CPU or RLIMIT_NOFILE of another process"
+        );
+        assert!(prlimit_refused(LSM_PRLIMIT_WRITE | 1));
+        assert!(!prlimit_refused(1), "reading another process's limits");
+        assert!(perf_refused(false, true), "CPU-wide event");
+        assert!(perf_refused(true, false), "kernel sampling");
+        assert!(!perf_refused(true, true), "profiling its own processes");
+    }
+
+    #[test]
+    fn browsers_keep_credential_severity_without_refusal() {
+        assert_eq!(exec_protection(ID_CREDPROC), PP_CREDPROC);
+        assert_eq!(exec_protection(ID_CREDPROC | ID_BROWSER), PP_CREDAUDIT);
+        assert_eq!(exec_protection(ID_BROWSER), 0, "a browser outside the set");
+        assert_eq!(exec_protection(ID_SECPROC), PP_SECPROC);
+        assert_eq!(ID_BROWSER, u32::from(prx_sd_trust::provenance::bits::BROWSER));
+        assert_eq!(
+            PP_CREDAUDIT & (PP_SD | PP_AGENT | PP_SECPROC | PP_CREDPROC | PP_KERNEL),
+            0
+        );
     }
 
     #[test]
@@ -1467,39 +1617,63 @@ mod tests {
         assert!(!sets_signal_owner(1, false), "F_GETFD");
         assert!(!sets_signal_owner(9, false), "F_GETOWN");
         assert!(!sets_signal_owner(TIOCSTI, true));
+        // Arming without an owner: a tty then signals its foreground process group (MF-3).
+        assert!(arms_sigio(F_SETFL, O_ASYNC, false));
+        assert!(arms_sigio(F_SETFL, O_ASYNC | 0o4000, false));
+        assert!(!arms_sigio(F_SETFL, 0o4000, false), "O_NONBLOCK alone");
+        assert!(arms_sigio(FIOASYNC, 1, true));
+        assert!(!arms_sigio(FIOASYNC, 0, true), "turning it off");
+        assert!(!arms_sigio(F_SETFL, O_ASYNC, true), "F_SETFL is not an ioctl");
         assert!(set_owner_refused(4242, true), "owner sd or a protected process");
         assert!(!set_owner_refused(4242, false));
         assert!(!set_owner_refused(-4242, true), "process groups: decided at delivery");
         assert!(!set_owner_refused(0, true), "owner cleared");
-        assert!(sigio_refused(PP_SD, true), "sd, even named from inside a tree");
-        assert!(sigio_refused(PP_AGENT, false));
-        assert!(sigio_refused(PP_SECPROC, true));
-        assert!(sigio_refused(0, false), "any signal outside the tree, SIGKILL included");
-        assert!(!sigio_refused(0, true), "async I/O inside the own tree");
+        assert!(sigio_refused(PP_SD, false, true), "sd, even named from inside a tree");
+        assert!(sigio_refused(PP_AGENT, false, false));
+        assert!(sigio_refused(PP_SECPROC, false, true));
+        assert!(sigio_refused(0, true, true), "PID 1 or systemd --user");
         assert!(
-            !sigio_refused(PP_CREDPROC, true),
+            sigio_refused(0, false, false),
+            "any signal outside the tree, SIGKILL included"
+        );
+        assert!(!sigio_refused(0, false, true), "async I/O inside the own tree");
+        assert!(
+            !sigio_refused(PP_CREDPROC, false, true),
             "credential processes: A4 is for memory"
         );
     }
 
     #[test]
     fn a5_and_terminal_and_keys() {
-        assert!(lockdown_refused(1, LOCKDOWN_INTEGRITY_MAX));
-        assert!(!lockdown_refused(0, LOCKDOWN_INTEGRITY_MAX));
-        assert!(
-            !lockdown_refused(LOCKDOWN_INTEGRITY_MAX + 1, LOCKDOWN_INTEGRITY_MAX),
-            "confidentiality reasons"
-        );
+        let (imax, cmax) = (LOCKDOWN_INTEGRITY_MAX, LOCKDOWN_CONFIDENTIALITY_MAX);
+        assert!(lockdown_refused(1, imax, cmax));
+        assert!(!lockdown_refused(0, imax, cmax));
+        assert!(!lockdown_refused(imax, imax, cmax), "the integrity group marker");
+        // /proc/kcore, kprobes, tracefs, IPsec keys (MF-8).
+        assert!(lockdown_refused(imax + 1, imax, cmax), "confidentiality reasons");
+        assert!(lockdown_refused(cmax - 1, imax, cmax));
+        assert!(!lockdown_refused(cmax, imax, cmax), "the confidentiality group marker");
         assert!(kernel_load_refused(2));
         assert!(!kernel_load_refused(0));
         assert!(ioctl_refused(TIOCSTI));
         assert!(ioctl_refused(TIOCLINUX));
         assert!(!ioctl_refused(0x5401), "TCGETS");
-        assert!(key_read_refused(KEY_NEED_READ, None, 7));
-        assert!(key_read_refused(KEY_NEED_READ, Some(8), 7));
-        assert!(!key_read_refused(KEY_NEED_READ, Some(7), 7));
-        assert!(key_read_refused(KEY_NEED_READ, Some(0), 0), "tree 0 is never a match");
-        assert!(!key_read_refused(1, None, 7), "view only");
+        assert!(key_use_refused(KEY_NEED_READ, false, None, 7));
+        assert!(key_use_refused(KEY_NEED_READ, false, Some(8), 7));
+        assert!(!key_use_refused(KEY_NEED_READ, false, Some(7), 7));
+        assert!(
+            key_use_refused(KEY_NEED_READ, false, Some(0), 0),
+            "tree 0 is never a match"
+        );
+        assert!(!key_use_refused(1, false, None, 7), "view only");
+        // S-4: writes, and the search a public-key operation needs.
+        assert!(key_use_refused(KEY_NEED_WRITE, false, None, 7));
+        assert!(
+            key_use_refused(KEY_NEED_SEARCH, false, None, 7),
+            "keyctl_pkey_sign of the user's key"
+        );
+        assert!(!key_use_refused(KEY_NEED_SEARCH, true, None, 7), "searching a keyring");
+        assert!(!key_use_refused(KEY_NEED_SEARCH, false, Some(7), 7), "its own key");
         assert_eq!(key_ref_to_addr(0xffff_8880_1234_5671), 0xffff_8880_1234_5670);
     }
 
@@ -1648,6 +1822,34 @@ mod tests {
             SC_SET_PERSIST
         );
         assert_eq!(c.class_at(&run, 0, 0, "tmux-1000"), SC_CMDSRV_DIR);
+        // MF-9: a socket bound inside the server's directory is the server's socket.
+        assert_eq!(
+            c.class_at(&run, 1, runtime_path_hash(["tmux-1000"]), "default"),
+            SC_CMDSRV
+        );
+    }
+
+    #[test]
+    fn sockets_inside_command_server_directories_are_servers() {
+        let c = CompiledNames::compile(
+            [
+                (SC_CMDSRV_DIR, "/tmp/tmux-*"),
+                (SC_CMDSRV_DIR, "$XDG_RUNTIME_DIR/kitty-*"),
+            ],
+            &homes(),
+        );
+        assert!(
+            c.rejected.is_empty(),
+            "the kernel-unfollowable inside pattern is not an error: {:?}",
+            c.rejected
+        );
+        let tmp = Anchor::Path(PathBuf::from("/tmp"));
+        assert_eq!(c.class_at(&tmp, 0, 0, "tmux-1000"), SC_CMDSRV_DIR);
+        let tmux = mix64(prefix_hash(b"tmux-"));
+        assert_eq!(c.class_at(&tmp, 1, tmux, "default"), SC_CMDSRV, "squatted socket");
+        assert_eq!(c.class_at(&tmp, 1, tmux, "anything"), SC_CMDSRV);
+        assert_eq!(c.class_at(&tmp, 0, 0, "default"), SC_NONE, "not inside the directory");
+        assert!(c.name_prefix_lens.contains(&0), "the bare star");
     }
 
     #[test]
@@ -1708,6 +1910,7 @@ mod tests {
             yama_scope: Some(1),
             tiocsti,
             anon_inode_hook: anon,
+            perf_hook: true,
         };
         assert_eq!(degraded_rows(&facts(Tier::Off, Tiocsti::Absent, false)), 0);
         assert_eq!(degraded_rows(&facts(Tier::Tier1, Tiocsti::Absent, true)), 0);

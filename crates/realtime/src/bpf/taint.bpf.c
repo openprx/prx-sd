@@ -1010,6 +1010,13 @@ static __always_inline bool taint_exec_base(struct task_struct *p, struct linux_
     }
 
     __u32 flags = t->flags;
+    /*
+     * A memory-only image whose hash was still pending execs something else:
+     * the result can no longer be bound to the image that set the flag, so the
+     * process is untrusted from now on (B0-L2M audit MF-2).
+     */
+    if (flags & PT_PENDING_HASH)
+        add_governed(p, t, PT_UNTRUSTED);
     if (pend)
         __sync_fetch_and_and(&t->flags, ~PT_EXEC_PENDING_MASK);
     if (pend & PT_EXEC_UNTRUSTED)

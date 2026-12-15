@@ -54,6 +54,9 @@
  * reserved for further reasons (B0-L2S absent mode takes one of them).
  */
 #define PT_STOP_GOVLOST    (1u << 30)
+/* Registered reasons of other units: B0-L2S absent mode (selfprot.h) and the B0-L2M sweep. */
+/* PT_STOP_ABSENT (1u << 24) is defined in selfprot.h. */
+#define PT_STOP_MAPSWEEP   (1u << 29) /* tier 2 mapped-trusted-object sweep (B0-L2M, revision 6.1 G2) */
 #define PT_STOP_REASONS    (0x7fu << 24)
 
 /* governed(p) (design 1.4, revision 3) */
@@ -82,6 +85,12 @@
 #define ID_CMDPAT     (1u << 5)
 #define ID_NETFETCH   (1u << 6)
 #define ID_PKGHELPER  (1u << 7) /* manager-family helper identity (TR-11) */
+#define ID_SECPROC    (1u << 8)  /* security-processes set (B0-L2M, 2.3) */
+#define ID_CREDPROC   (1u << 9)  /* credential-processes set (B0-L2M, 2.3) */
+#define ID_BROWSER    (1u << 10) /* browsers origin set (B0-L6, 3.9) */
+#define ID_MAIL       (1u << 11) /* mail-clients origin set (B0-L6, 3.9) */
+#define ID_ARCHIVER   (1u << 12) /* archive-tools origin set (B0-L6, 3.9) */
+#define ID_TOOLCHAIN  (1u << 13) /* toolchains origin set (B0-L6, 3.9) */
 #define ID_RESOLVER   (1u << 14) /* a local name resolver (B0-L7N, D-3) */
 #define ID_LOCALADMIN (1u << 15) /* a privileged daemon with a loopback control listener (B0-L7N) */
 
@@ -150,6 +159,11 @@
 #define EV_FAIL_CLOSED   5 /* a child whose entry could not be created (M15) */
 #define EV_TREE_RELEASED 6 /* reserved for B0-L2E: a pending tree bound a trusted operand */
 #define EV_BPRM_LEVEL    7 /* test trace: one binfmt level seen by security_bprm_check */
+/* B0-L2M (memory.h): */
+#define EV_PENDING_HASH  8  /* a memory-only exec by a non-governed process (L1-6) */
+#define EV_HIJACK        9  /* a trusted process became PT_HIJACKED (2.4); aux: HJ_* */
+#define EV_MAP_SWEEP    10  /* tier 2: a writer of a mapped trusted object was stopped (G2) */
+/* B0-L2S (selfprot.h): EV_SP_ABSENT 64, EV_SP_ENTERED 65, EV_SP_REFUSED 66. */
 
 /* ── Structures ───────────────────────────────────────────────────────── */
 
@@ -265,6 +279,8 @@ struct gov_lost_val {
  * longer stopped by anyone, so the caller resumes it; 0: nothing to resume.
  */
 #define CTL_PROC_UNSTOP 5
+/* Resolve PT_PENDING_HASH (bits 1: trusted, 0: untrusted; B0-L2M, L1-6). */
+#define CTL_PROC_PENDING 6
 
 struct ctl_req {
     __u32 op;             /* CTL_* */

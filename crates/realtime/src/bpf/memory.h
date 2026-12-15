@@ -14,20 +14,15 @@
 #ifndef __PRXSD_MEMORY_H
 #define __PRXSD_MEMORY_H
 
-/* PT_EXEC_MEMONLY (taint.h, bit 14) is this layer's exec-window bit (L1-6). */
+/*
+ * PT_EXEC_MEMONLY (taint.h, bit 14) is this layer's exec-window bit (L1-6).
+ * The identity bits ID_SECPROC and ID_CREDPROC, the stop reason
+ * PT_STOP_MAPSWEEP, the ring kinds EV_PENDING_HASH, EV_HIJACK and
+ * EV_MAP_SWEEP and the control op CTL_PROC_PENDING are registered in taint.h
+ * with every other lane's numbers (audit S-9).
+ */
 /* Both exec-window pending bits; cleared together wherever one is. */
 #define PT_EXEC_PENDING_MASK (PT_EXEC_UNTRUSTED | PT_EXEC_MEMONLY)
-/* Stop reason of the tier 2 mapped-trusted-object sweep (revision 6.1, G2). */
-#define PT_STOP_MAPSWEEP   (1u << 29)
-
-/* Identity bits of the credential-processes and security-processes sets (2.3). */
-#define ID_SECPROC   (1u << 8)
-#define ID_CREDPROC  (1u << 9)
-
-/* Critical ring kinds of this layer (continuing taint.h's EV_*). */
-#define EV_PENDING_HASH  8  /* a memory-only exec by a non-governed process (L1-6) */
-#define EV_HIJACK        9  /* a trusted process became PT_HIJACKED (2.4); aux: HJ_* */
-#define EV_MAP_SWEEP    10  /* tier 2: a writer of a mapped trusted object was stopped (G2) */
 
 /* EV_HIJACK aux: the trigger. */
 #define HJ_MAP       1 /* H-1: executable mapping of an untrusted object */
@@ -35,15 +30,18 @@
 #define HJ_TRACEME   3 /* H-2: PTRACE_TRACEME towards a governed tracer of another tree */
 #define HJ_SCAN      5 /* H-5: memory scan verdict (set by the service) */
 
-/* Service control: resolve PT_PENDING_HASH (bits 1: trusted, 0: untrusted). */
-#define CTL_PROC_PENDING 6
-
 /* protected_proc bits (2.3, A6; credential processes for H-1 refusal and audit). */
 #define PP_SD       (1u << 0) /* sd's service and its workers */
 #define PP_AGENT    (1u << 1) /* the per-user sd agent */
 #define PP_SECPROC  (1u << 2) /* security-processes set */
 #define PP_CREDPROC (1u << 3) /* credential-processes set */
 #define PP_KERNEL   (1u << 4) /* set by the exec program from the identity (not by the service) */
+/*
+ * A browser in the credential-processes set: its untrusted mappings are
+ * flagged with credential severity but not refused (Lead ruling 2026-12-11:
+ * the CDM and codec plugins the browsers download themselves must load).
+ */
+#define PP_CREDAUDIT (1u << 5)
 
 /* Socket classes (design 1.6 socket-objects, 1.12). */
 #define SC_NONE           0
@@ -106,8 +104,11 @@
 #define MCNT_BULK_DROPS     3 /* failed reservations on mem_ring */
 #define MCNT_PENDING        4 /* memory-only execs set PT_PENDING_HASH */
 #define MCNT_SWEEP_STOPS    5 /* tier 2 writers stopped for the mapping sweep */
-#define MCNT_SWEEP_KILLS    6 /* writers killed because the sweep record could not be queued */
-#define MCNT_MAX            8
+#define MCNT_SWEEP_KILLS    6 /* writers killed because the sweep record could not be queued, or resumed and writing (S-2) */
+#define MCNT_TAG_FULL       7 /* socket tags the address-keyed copy could not hold (fmod_ret path, MF-1) */
+#define MCNT_FOWN_FULL      8 /* signal-owner changes refused because the record could not be kept (MF-3) */
+#define MCNT_SIGNAL_FAIL    9 /* bpf_send_signal failures (S-6) */
+#define MCNT_MAX           10
 
 /* Value of protected_proc[tgid]. */
 struct prot_proc {
@@ -178,10 +179,15 @@ struct key_owner {
     __u64 tree_id;
 };
 
-/* Key of tree_dirs: a directory entry by its parent object and name. */
-struct dir_key {
-    struct obj_key parent;
-    __u64 name_hash;
+/*
+ * Value of mkdir_mark[tid]: the dentry a governed mkdir is about to
+ * instantiate (MF-10). tree_dirs is keyed by the created directory's object,
+ * written when that dentry gets its inode in the same call.
+ */
+struct mkdir_mark {
+    __u64 dentry;
+    __u64 tree_id;
+    __u64 ts_ns;
 };
 
 /* Value of sweep_pending[tgid]: a writer stopped for the tier 2 sweep and the object it opened. */

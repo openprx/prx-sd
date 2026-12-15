@@ -61,6 +61,10 @@ pub(super) struct MemFuncs {
     iter_unix: bool,
     /// The task VMA iterator (5.12+): the tier 2 mapper sweep.
     iter_task_vma: bool,
+    /// `bpf_lsm_perf_event_alloc`: perf refusal with LSM programs (audit MF-8).
+    perf_lsm: bool,
+    /// `security_perf_event_alloc`: the same with `fmod_ret` (absent without `CONFIG_PERF_EVENTS`).
+    perf_fn: bool,
 }
 
 impl MemFuncs {
@@ -74,6 +78,8 @@ impl MemFuncs {
             unix_bind: has("unix_bind"),
             iter_unix: has("bpf_iter_unix"),
             iter_task_vma: has("bpf_iter_task_vma"),
+            perf_lsm: has("bpf_lsm_perf_event_alloc"),
+            perf_fn: has("security_perf_event_alloc"),
         }
     }
 
@@ -81,10 +87,14 @@ impl MemFuncs {
     const fn anon_hook(self, lsm: bool) -> bool {
         if lsm { self.anon_lsm } else { self.anon_fn }
     }
+
+    const fn perf_hook(self, lsm: bool) -> bool {
+        if lsm { self.perf_lsm } else { self.perf_fn }
+    }
 }
 
 /// The maps this layer pins, by pin name.
-const PINS: [&str; 11] = [
+const PINS: [&str; 13] = [
     "protected_proc",
     "sock_tags",
     "socket_names",
@@ -96,6 +106,8 @@ const PINS: [&str; 11] = [
     "sweep_pending",
     "mem_ring",
     "fown_tree",
+    "mkdir_mark",
+    "sock_tag_addr",
 ];
 
 /// Pins this layer's maps under the maps directory (pinned maps are reused,
@@ -113,6 +125,8 @@ pub(super) fn pin_maps(m: &mut OpenTaintMaps<'_>, dir: &Path) -> Result<()> {
         &mut m.sweep_pending,
         &mut m.mem_ring,
         &mut m.fown_tree,
+        &mut m.mkdir_mark,
+        &mut m.sock_tag_addr,
     ];
     for (name, map) in PINS.into_iter().zip(maps) {
         map.set_pin_path(dir.join(name))
@@ -140,17 +154,51 @@ macro_rules! t1_pairs {
                 true,
             ),
             ("mem_t1_kill", &$p.mem_t1_kill_lsm, &$p.mem_t1_kill_fmod, true, true),
+            (
+                "mem_t1_prlimit",
+                &$p.mem_t1_prlimit_lsm,
+                &$p.mem_t1_prlimit_fmod,
+                true,
+                true,
+            ),
+            (
+                "mem_t1_setnice",
+                &$p.mem_t1_setnice_lsm,
+                &$p.mem_t1_setnice_fmod,
+                true,
+                true,
+            ),
+            (
+                "mem_t1_setsched",
+                &$p.mem_t1_setsched_lsm,
+                &$p.mem_t1_setsched_fmod,
+                true,
+                true,
+            ),
+            (
+                "mem_t1_setioprio",
+                &$p.mem_t1_setioprio_lsm,
+                &$p.mem_t1_setioprio_fmod,
+                true,
+                true,
+            ),
             ("mem_t1_fcntl", &$p.mem_t1_fcntl_lsm, &$p.mem_t1_fcntl_fmod, true, true),
             ("mem_t1_sigio", &$p.mem_t1_sigio_lsm, &$p.mem_t1_sigio_fmod, true, true),
             ("mem_t1_kread", &$p.mem_t1_kread_lsm, &$p.mem_t1_kread_fmod, true, true),
             ("mem_t1_kload", &$p.mem_t1_kload_lsm, &$p.mem_t1_kload_fmod, true, true),
-            ("mem_t1_bpf", &$p.mem_t1_bpf_lsm, &$p.mem_t1_bpf_fmod, true, true),
             (
                 "mem_t1_lockdown",
                 &$p.mem_t1_lockdown_lsm,
                 &$p.mem_t1_lockdown_fmod,
                 true,
                 true,
+            ),
+            (
+                "mem_t1_perf",
+                &$p.mem_t1_perf_lsm,
+                &$p.mem_t1_perf_fmod,
+                $f.perf_lsm,
+                $f.perf_fn,
             ),
             (
                 "mem_t1_anon",
@@ -211,6 +259,13 @@ macro_rules! t1_pairs {
             ),
             ("mem_t1_ilink", &$p.mem_t1_ilink_lsm, &$p.mem_t1_ilink_fmod, true, true),
             (
+                "mem_t1_imknod",
+                &$p.mem_t1_imknod_lsm,
+                &$p.mem_t1_imknod_fmod,
+                true,
+                true,
+            ),
+            (
                 "mem_t1_irename",
                 &$p.mem_t1_irename_lsm,
                 &$p.mem_t1_irename_fmod,
@@ -257,6 +312,9 @@ macro_rules! tracing_progs {
             ("mem_listen", &$p.mem_listen, true),
             ("mem_unix_bind", &$p.mem_unix_bind, $f.unix_bind),
             ("mem_inode_mkdir", &$p.mem_inode_mkdir, true),
+            ("mem_d_instantiate", &$p.mem_d_instantiate, true),
+            ("mem_sk_free", &$p.mem_sk_free, true),
+            ("mem_sweep_write", &$p.mem_sweep_write, true),
             ("mem_mmap_exit", &$p.mem_mmap_exit, true),
             ("mem_mprotect_exit", &$p.mem_mprotect_exit, true),
         ]
@@ -271,13 +329,21 @@ pub(super) fn set_autoload(p: &mut OpenTaintProgs<'_>, plan: &LoadPlan, with_sys
     // One autoload decision per program; `&mut` access through the pair list is not possible, so
     // the pairs are listed by name here, mirroring `t1_pairs!`; the root test
     // `every_memory_program_attached` checks that each pair's link is pinned.
-    let pairs: [(&mut libbpf_rs::OpenProgramMut<'_>, bool); 50] = [
+    let pairs: [(&mut libbpf_rs::OpenProgramMut<'_>, bool); 60] = [
         (&mut p.mem_t1_ptrace_lsm, lsm),
         (&mut p.mem_t1_ptrace_fmod, fmod),
         (&mut p.mem_t1_traceme_lsm, lsm),
         (&mut p.mem_t1_traceme_fmod, fmod),
         (&mut p.mem_t1_kill_lsm, lsm),
         (&mut p.mem_t1_kill_fmod, fmod),
+        (&mut p.mem_t1_prlimit_lsm, lsm),
+        (&mut p.mem_t1_prlimit_fmod, fmod),
+        (&mut p.mem_t1_setnice_lsm, lsm),
+        (&mut p.mem_t1_setnice_fmod, fmod),
+        (&mut p.mem_t1_setsched_lsm, lsm),
+        (&mut p.mem_t1_setsched_fmod, fmod),
+        (&mut p.mem_t1_setioprio_lsm, lsm),
+        (&mut p.mem_t1_setioprio_fmod, fmod),
         (&mut p.mem_t1_fcntl_lsm, lsm),
         (&mut p.mem_t1_fcntl_fmod, fmod),
         (&mut p.mem_t1_sigio_lsm, lsm),
@@ -286,10 +352,10 @@ pub(super) fn set_autoload(p: &mut OpenTaintProgs<'_>, plan: &LoadPlan, with_sys
         (&mut p.mem_t1_kread_fmod, fmod),
         (&mut p.mem_t1_kload_lsm, lsm),
         (&mut p.mem_t1_kload_fmod, fmod),
-        (&mut p.mem_t1_bpf_lsm, lsm),
-        (&mut p.mem_t1_bpf_fmod, fmod),
         (&mut p.mem_t1_lockdown_lsm, lsm),
         (&mut p.mem_t1_lockdown_fmod, fmod),
+        (&mut p.mem_t1_perf_lsm, lsm && f.perf_lsm),
+        (&mut p.mem_t1_perf_fmod, fmod && f.perf_fn),
         (&mut p.mem_t1_anon_lsm, lsm && f.anon_lsm),
         (&mut p.mem_t1_anon_fmod, fmod && f.anon_fn),
         (&mut p.mem_t1_ioctl_lsm, lsm),
@@ -310,6 +376,8 @@ pub(super) fn set_autoload(p: &mut OpenTaintProgs<'_>, plan: &LoadPlan, with_sys
         (&mut p.mem_t1_isymlink_fmod, fmod),
         (&mut p.mem_t1_ilink_lsm, lsm),
         (&mut p.mem_t1_ilink_fmod, fmod),
+        (&mut p.mem_t1_imknod_lsm, lsm),
+        (&mut p.mem_t1_imknod_fmod, fmod),
         (&mut p.mem_t1_irename_lsm, lsm),
         (&mut p.mem_t1_irename_fmod, fmod),
         (&mut p.mem_t1_sbmount_lsm, lsm),
@@ -646,6 +714,7 @@ impl TaintMaps {
             yama_scope: read(YAMA_SCOPE).and_then(|s| s.trim().parse().ok()),
             tiocsti: Tiocsti::parse(read(TIOCSTI_SYSCTL).as_deref()),
             anon_inode_hook: self.mem().funcs.anon_hook(self.mem().lsm),
+            perf_hook: self.mem().funcs.perf_hook(self.mem().lsm),
         }
     }
 }

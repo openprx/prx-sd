@@ -10,6 +10,10 @@
 //! cargo test -p prx-sd-realtime --features ebpf --test b0_memory -- --ignored --test-threads=1
 //! ```
 //!
+//! **Expected tier.** `PRXSD_TEST_EXPECT_TIER=1|2` makes every harness
+//! assert the tier it got (tests forced to tier 2 expect 2), so a lane that
+//! should run tier 1 cannot pass its tier 1 assertions vacuously (audit S-8).
+//!
 //! **Scope and watchdog.** Every test runs in its own cgroup scope (design
 //! 1.10, audit M1) and holds a [`Watchdog`]: after [`WATCHDOG_BOUND`] it kills
 //! the process group of every helper the test started and ends the test
@@ -73,8 +77,9 @@ use prx_sd_realtime::ebpf::probe;
 use prx_sd_realtime::ebpf::{MemService, MemServiceConfig, TaintMaps, TaintOptions, TaintRuntime, TaintService};
 use prx_sd_realtime::memory::{
     self, CompiledNames, ContentTrust, D_A4, D_TTY, MCFG_REFUSE_UNTRUSTED_MAP, MCFG_SCOPE_NO_MAP_HIJACK,
-    MCNT_NONGOV_WX, MCNT_REFUSED, MEV_HIJACK, MEV_MEMEXEC, MemEvent, MemScanSink, MemTrigger, PP_AGENT, PP_SECPROC,
-    SC_CMDSRV, SC_CMDSRV_DIR, SC_CRED_AGENT, SC_PRIV_CONTROL, SC_SET_PERSIST, ScanRequest, ScanVerdict, Tiocsti,
+    MCNT_FOWN_FULL, MCNT_NONGOV_WX, MCNT_REFUSED, MEV_HIJACK, MEV_MEMEXEC, MemEvent, MemScanSink, MemTrigger, PP_AGENT,
+    PP_SECPROC, SC_CMDSRV, SC_CMDSRV_DIR, SC_CRED_AGENT, SC_PRIV_CONTROL, SC_SET_PERSIST, ScanRequest, ScanVerdict,
+    Tiocsti,
 };
 use prx_sd_realtime::taint::{
     self, ObjKey, PT_HIJACKED, PT_NETREAD, PT_PENDING_HASH, PT_UNTRUSTED, ProcTrust, TRUST_ANY_UID, Tier, TierDecision,
@@ -418,6 +423,80 @@ fn run_op(f: &[&str]) -> i32 {
             }
             // Owns a pipe's read end as `F_SETOWN` = <pid> with `F_SETSIG` = <sig> and O_ASYNC, then writes.
             "sigio" => sigio(num(f[1]), num(f[2]), f.get(3).copied()),
+            "fownflood" => fown_flood(num(f[1]), num(f[2])),
+            // Lowers another process's CPU limit to one second (the kernel would then send SIGXCPU and SIGKILL).
+            "prlimitcpu" => {
+                let lim = libc::rlimit64 {
+                    rlim_cur: 1,
+                    rlim_max: 1,
+                };
+                rci(libc::prlimit64(
+                    num(f[1]),
+                    libc::RLIMIT_CPU,
+                    &raw const lim,
+                    std::ptr::null_mut(),
+                ))
+            }
+            "setnice" => rci(libc::setpriority(libc::PRIO_PROCESS, num(f[1]), 19)),
+            // A CPU-wide cycle counter on CPU 0 (no task), kernel included.
+            "perfcpu" => {
+                let mut attr = [0u8; 128];
+                attr[4..8].copy_from_slice(&128u32.to_ne_bytes()); // size; type 0 = PERF_TYPE_HARDWARE, config 0 = cycles
+                let r = libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), -1, 0, -1, 0);
+                let e = rc(r);
+                if r >= 0 {
+                    libc::close(r as i32);
+                }
+                e
+            }
+            // Runs <ld.so> on a memfd holding a copy of <src>: `ld.so /proc/self/fd/N <args>`.
+            "ldsomemfd" => {
+                let bytes = fs::read(f[2]).unwrap();
+                let fd = libc::memfd_create(c("prxsdt-ld").as_ptr(), 0);
+                libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+                let operand = format!("/proc/self/fd/{fd}");
+                let mut args = vec![f[1], operand.as_str()];
+                args.extend_from_slice(&f[3..]);
+                let ld = libc::open(c(f[1]).as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                fexec(ld, &args)
+            }
+            // A copy of <sh> in a memfd running `sh -c 'exec <prog> <arg>'`: memory-only code that execs a file.
+            "memfdsh" => {
+                let script = format!("exec {} {}", f[2], f[3]);
+                let bytes = fs::read(f[1]).unwrap();
+                let fd = libc::memfd_create(c("prxsdt-sh").as_ptr(), 0);
+                libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+                let ro = libc::open(c(&format!("/proc/self/fd/{fd}")).as_ptr(), libc::O_RDONLY);
+                libc::close(fd);
+                fexec(ro, &["sh", "-c", &script])
+            }
+            // Opens <path>, unlinks it, then maps it executable (MF-7: a deleted file is not memory-only).
+            "mapxdel" => {
+                let fd = libc::open(c(f[1]).as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    return errno();
+                }
+                fs::remove_file(f[1]).unwrap();
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE,
+                    fd,
+                    0,
+                );
+                let e = if p == libc::MAP_FAILED { errno() } else { 0 };
+                libc::close(fd);
+                e
+            }
+            "uinput" => {
+                let fd = libc::open(c("/dev/uinput").as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    return errno();
+                }
+                libc::close(fd);
+                0
+            }
             other => panic!("unknown op {other}"),
         }
     }
@@ -458,6 +537,35 @@ fn sigio(owner: i32, sig: i32, how: Option<&str>) -> i32 {
         }
     }
     0
+}
+
+/// `fownflood,<n>,<target>`: arms up to `n` descriptors with this process
+/// as signal owner and keeps them, then (once one was refused: the record map
+/// is full) tries `sigio,<target>,SIGKILL`. Returns the last step's errno, or
+/// `ENOSPC` when all `n` were armed without a refusal.
+fn fown_flood(n: u32, target: i32) -> i32 {
+    // SAFETY: setrlimit, open and fcntl on descriptors this function creates and keeps.
+    unsafe {
+        let lim = libc::rlimit {
+            rlim_cur: libc::rlim_t::from(n) + 1024,
+            rlim_max: libc::rlim_t::from(n) + 1024,
+        };
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) < 0 {
+            return errno();
+        }
+        let me = std::process::id() as libc::c_int;
+        for _ in 0..n {
+            let fd = libc::open(c("/dev/null").as_ptr(), libc::O_RDONLY);
+            if fd < 0 {
+                return errno();
+            }
+            if libc::fcntl(fd, libc::F_SETOWN, me) < 0 {
+                say(&format!("FLOOD refused {}", errno()));
+                return sigio(target, libc::SIGKILL, None);
+            }
+        }
+    }
+    libc::ENOSPC
 }
 
 /// SIGIO to the own process (own tree): blocks `sig`, arms a pipe with this
@@ -867,6 +975,16 @@ impl H {
         let scope = Scope::new();
         let decision = decision(force_tier2);
         assert_ne!(decision.tier, Tier::Off, "B0 is off on this kernel: {decision:?}");
+        if let Ok(want) = std::env::var("PRXSD_TEST_EXPECT_TIER") {
+            let want = if force_tier2 {
+                Tier::Tier2
+            } else if want == "1" {
+                Tier::Tier1
+            } else {
+                Tier::Tier2
+            };
+            assert_eq!(decision.tier, want, "the lane expects {want:?}: {decision:?}");
+        }
         let mut opts = TaintOptions::from_decision(&decision);
         opts.pin_dir = PathBuf::from(format!(
             "/sys/fs/bpf/prx-sd-test-{}-{}/v{}",
@@ -1220,6 +1338,9 @@ fn every_memory_program_attached() {
         "mem_file_free",
         "mem_listen",
         "mem_inode_mkdir",
+        "mem_d_instantiate",
+        "mem_sk_free",
+        "mem_sweep_write",
         "mem_mmap_exit",
         "mem_mprotect_exit",
     ];
@@ -1232,7 +1353,10 @@ fn every_memory_program_attached() {
             "mem_t1_sigio",
             "mem_t1_kread",
             "mem_t1_kload",
-            "mem_t1_bpf",
+            "mem_t1_prlimit",
+            "mem_t1_setnice",
+            "mem_t1_setsched",
+            "mem_t1_setioprio",
             "mem_t1_lockdown",
             "mem_t1_ioctl",
             "mem_t1_keyperm",
@@ -1242,6 +1366,7 @@ fn every_memory_program_attached() {
             "mem_t1_imkdir",
             "mem_t1_isymlink",
             "mem_t1_ilink",
+            "mem_t1_imknod",
             "mem_t1_irename",
             "mem_t1_sbmount",
             "mem_t1_movemount",
@@ -1500,6 +1625,56 @@ fn a6_sigio_setsig_toward_protected_owner_refused_t1() {
 
 #[test]
 #[ignore = "root only: BPF; run in the rootful container"]
+fn a6_sigio_record_flood_still_refused_t1() {
+    // MF-3: a tree that fills the record map cannot arm one more descriptor,
+    // so a SIGKILL by SIGIO to a process outside the tree is never set up.
+    let h = H::new();
+    if !h.tier1() {
+        return;
+    }
+    let (target, pid, _, _) = h.target();
+    let before = h.maps.mem_counter(MCNT_FOWN_FULL).unwrap();
+    let g = h.governed(&[format!("fownflood,70000,{pid}")]);
+    let refused = g.expect("FLOOD refused ");
+    assert!(
+        is_refused(num(&refused)),
+        "the arming past the full map is refused: {refused}"
+    );
+    assert!(
+        is_refused(g.result("fownflood")),
+        "the SIGIO owner after the flood is refused"
+    );
+    assert!(h.maps.mem_counter(MCNT_FOWN_FULL).unwrap() > before);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(target.alive());
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn a6_prlimit_cpu_of_agent_refused_t1() {
+    // MF-4: the kernel's own SIGXCPU and SIGKILL after a lowered RLIMIT_CPU never pass task_kill.
+    let h = H::new();
+    let (agent, pid, _, _) = h.target();
+    h.maps.protect_process(pid, None, PP_AGENT).unwrap();
+    let (other, opid, _, _) = h.target();
+    let g = h.governed(&[
+        format!("prlimitcpu,{pid}"),
+        format!("prlimitcpu,{opid}"),
+        format!("setnice,{pid}"),
+    ]);
+    if h.tier1() {
+        assert_eq!(g.result("prlimitcpu"), EPERM, "the agent");
+        assert_eq!(g.result("prlimitcpu"), EPERM, "any process: the hook names no task");
+        assert_eq!(g.result("setnice"), EPERM, "renicing the agent");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(agent.alive() && other.alive());
+    }
+    let t = h.trusted(&[format!("prlimitcpu,{opid}")]);
+    assert_eq!(t.result("prlimitcpu"), 0, "control: not governed");
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
 fn a6_sigio_to_own_tree_still_delivered() {
     // Asynchronous I/O to the own process keeps working (SIGWINCH, blocked and waited for).
     let h = H::new();
@@ -1559,6 +1734,62 @@ fn l1_tainted_root_dev_mem_refused() {
     if h.tier1() {
         assert_eq!(g.result(name), EPERM);
         assert!(h.refused() > before);
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn l1_tainted_root_kcore_refused_t1() {
+    // MF-8: /proc/kcore is a confidentiality lockdown reason; it exposes every process's memory.
+    let h = H::new();
+    let t = h.trusted(&ops(&["open,/proc/kcore"]));
+    if t.result("open") != 0 {
+        eprintln!("skipped: /proc/kcore cannot be opened here without B0");
+        return;
+    }
+    let before = h.refused();
+    let g = h.governed(&ops(&["open,/proc/kcore"]));
+    if h.tier1() {
+        assert!(is_refused(g.result("open")));
+        assert!(h.refused() > before);
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn l1_tainted_root_cpu_perf_refused_t1() {
+    // MF-8: a CPU-wide perf event samples every process, with no ptrace check.
+    let h = H::new();
+    let t = h.trusted(&ops(&["perfcpu"]));
+    if t.result("perfcpu") != 0 {
+        eprintln!("skipped: perf_event_open is not available here (seccomp, paranoid level or no PMU)");
+        return;
+    }
+    if !h.maps.memory_facts(h.decision.tier).perf_hook {
+        eprintln!("skipped: no perf_event_alloc hook (no CONFIG_PERF_EVENTS LSM hook)");
+        return;
+    }
+    let before = h.refused();
+    let g = h.governed(&ops(&["perfcpu"]));
+    if h.tier1() {
+        assert!(is_refused(g.result("perfcpu")));
+        assert!(h.refused() > before);
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn uinput_open_from_governed_refused_t1() {
+    // A governed process creating an input device types into every window.
+    let h = H::new();
+    let t = h.trusted(&ops(&["uinput"]));
+    if t.result("uinput") != 0 {
+        eprintln!("skipped: no /dev/uinput here");
+        return;
+    }
+    let g = h.governed(&ops(&["uinput"]));
+    if h.tier1() {
+        assert!(is_refused(g.result("uinput")));
     }
 }
 
@@ -1870,6 +2101,42 @@ fn governed_precreate_tmux_dir_refused_t1() {
     }
 }
 
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn runtime_dir_long_unit_name_refused_t1() {
+    // MF-5: a name too long to hash is still inside the set directory.
+    let h = H::new();
+    let run = RuntimeDir::new(&h);
+    h.load_names(&[(SC_SET_PERSIST, "$XDG_RUNTIME_DIR/systemd/user/**".to_owned())]);
+    fs::create_dir_all(run.join("systemd/user")).unwrap();
+    let long = format!("{}.service", "a".repeat(90));
+    let unit = run.join(&format!("systemd/user/{long}"));
+    let g = h.governed(&[format!("create,{}", s(&unit))]);
+    if h.tier1() {
+        assert_eq!(g.result("create"), EPERM);
+        assert!(!unit.exists());
+    }
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn governed_squat_socket_in_existing_tmux_dir_refused_t1() {
+    // MF-9: the directory exists and no server runs; the governed process binds the server's socket.
+    let h = H::new();
+    let run = RuntimeDir::new(&h);
+    h.load_names(&[(SC_CMDSRV_DIR, format!("$XDG_RUNTIME_DIR/tmux-{RUNTIME_UID}"))]);
+    let d = run.join(&format!("tmux-{RUNTIME_UID}"));
+    fs::create_dir(&d).unwrap();
+    let sock = d.join("default");
+    let g = h.governed(&[format!("listen,{}", s(&sock))]);
+    if h.tier1() {
+        assert_eq!(g.result("listen"), EPERM);
+        assert!(!sock.exists());
+    }
+    let t = h.trusted(&[format!("listen,{}", s(&sock))]);
+    assert_eq!(t.result("listen"), 0, "control: the real server");
+}
+
 // ── Mounts (M7) ─────────────────────────────────────────────────────────────
 
 #[test]
@@ -1900,6 +2167,36 @@ fn a3_tainted_root_bind_mount_over_cron_d_refused_t1() {
             g.result("bindmount"),
             0,
             "an empty directory the tree created below /tmp"
+        );
+    }
+    let _ = fs::remove_dir(&own);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn a3_mount_over_directory_recreated_by_others_refused_t1() {
+    // MF-10: the tree created the directory, it was removed and someone else
+    // created it again: another object, no exemption.
+    let h = H::new();
+    let src = h.path("payload2");
+    fs::create_dir_all(&src).unwrap();
+    let own = Path::new("/tmp").join(format!("prxsdt-re-{}", std::process::id()));
+    let _ = fs::remove_dir(&own);
+    let mut g = h.governed(&[
+        format!("mkdir,{}", s(&own)),
+        "wait".to_owned(),
+        format!("bindmount,{},{}", s(&src), s(&own)),
+    ]);
+    assert_eq!(g.result("mkdir"), 0);
+    g.expect("READY");
+    fs::remove_dir(&own).unwrap();
+    fs::create_dir(&own).unwrap();
+    g.go();
+    if h.tier1() {
+        assert_eq!(
+            g.result("bindmount"),
+            EPERM,
+            "the same tree, but not its directory any more"
         );
     }
     let _ = fs::remove_dir(&own);
@@ -2137,6 +2434,71 @@ fn l1_memfd_clone_of_trusted_binary_cleared_by_hash() {
         "a trusted hash clears the pending flag: {e:?}"
     );
     assert!(h.not_governed(pid));
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn l1_memfd_payload_exec_of_trusted_binary_stays_governed() {
+    // MF-2: memory-only code that execs a trusted file at once must not be
+    // cleared by the hash of that file.
+    let h = H::new();
+    let svc = h.services();
+    let sha: [u8; 32] = sha2::Sha256::digest(fs::read(&h.sleep).unwrap()).into();
+    svc.trust.sha.lock().insert(sha);
+    let sh = which("sh");
+    let t = h.trusted(&[format!("memfdsh,{},{},30", s(&sh), s(&h.sleep))]);
+    let pid = t.pid();
+    assert!(
+        h.wait_flag(pid, PT_UNTRUSTED),
+        "the exec of a pending process is untrusted"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        h.entry(pid).is_some_and(|e| e.governed()),
+        "still governed after the service ran: {:?}",
+        h.entry(pid)
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn l1_ldso_memfd_operand_is_governed() {
+    // MF-6: `ld.so /proc/self/fd/N` runs a memfd payload under a trusted loader.
+    let h = H::new();
+    let Some(ldso) = fs::read_to_string("/proc/self/maps").ok().and_then(|m| {
+        exec_mappings(&m)
+            .into_iter()
+            .find(|p| memory::is_loader_name(&p.file_name().unwrap().to_string_lossy()))
+    }) else {
+        eprintln!("skipped: no dynamic loader mapped");
+        return;
+    };
+    let ld = h.path(&ldso.file_name().unwrap().to_string_lossy());
+    fs::copy(&ldso, &ld).unwrap();
+    fs::set_permissions(&ld, fs::Permissions::from_mode(0o755)).unwrap();
+    h.trust(&ld, 0);
+    let t = h.trusted(&[format!("ldsomemfd,{},{},30", s(&ld), s(&h.sleep))]);
+    assert!(
+        h.wait_flag(t.pid(), PT_UNTRUSTED),
+        "the memfd operand is untrusted code"
+    );
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn h_unlinked_untrusted_so_still_hijacks() {
+    // MF-7: unlinking a planted library between open and mmap does not make it memory.
+    let h = H::new();
+    let Some(lib) = spare_library(&h, "libgone.so") else {
+        eprintln!("skipped: no spare system library");
+        return;
+    };
+    if !h.enable_map_hijack_for_helpers() {
+        return;
+    }
+    let t = h.trusted(&[format!("mapxdel,{}", s(&lib))]);
+    assert_eq!(t.result("mapxdel"), 0);
+    assert!(h.wait_flag(t.pid(), PT_HIJACKED));
 }
 
 #[test]

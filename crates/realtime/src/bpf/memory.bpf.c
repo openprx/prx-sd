@@ -11,11 +11,15 @@
 //   2.2/2.3  A4: every PTRACE_MODE_ATTACH check and the listed PTRACE_MODE_READ
 //            checks (S16) outside the caller's tree, PTRACE_TRACEME towards a
 //            governed tracer of another tree, core-dumping signals to
-//            processes outside the tree (M21)
-//            A5: kernel_read_file, kernel_load_data, bpf (every command),
-//            locked_down (the integrity group), userfaultfd
-//            A6 (signal part): signals to sd, the per-user agent and the
-//            security-processes set
+//            processes outside the tree (M21), cross-process resource limits
+//            (prlimit: the kernel's own SIGXCPU and SIGKILL, audit MF-4)
+//            A5: kernel_read_file, kernel_load_data, locked_down (every
+//            reason, integrity and confidentiality, audit MF-8), CPU-wide and
+//            kernel perf events, userfaultfd; the bpf() refusal is B0-L2S's
+//            (selfprot.bpf.c, design 1.11)
+//            A6 (signal part): signals to sd, the per-user agent, the
+//            security-processes set, PID 1 and the per-user service manager,
+//            nice, scheduler and I/O priority changes of those
 //   1.12     credential agents, command servers matched by listener identity
 //            and by bound socket object (R3-2), privileged control sockets
 //            (X-2), the per-user runtime directory in the bind call (N2,
@@ -49,7 +53,6 @@
 #define TIOCSTI              0x5412
 #define TIOCLINUX            0x541C
 #define AF_UNIX_FAMILY       1
-#define BPF_PROG_LOAD_CMD    5
 #define FNV_PRIME            0x100000001b3ULL
 #define RUNTIME_MAX_DEPTH    4
 #define TMP_MAX_DEPTH        16
@@ -60,11 +63,27 @@
      (1u << 25) | (1u << 31))
 #define RR_TRUSTED 7 /* governed or marking write over a mapped trusted object (G2) */
 /* Signal owners (A6, SIGIO path): fcntl commands and ioctls that set or change a file's signal owner. */
+#define FCNTL_SETFL     4
 #define FCNTL_SETOWN    8
 #define FCNTL_SETSIG    10
 #define FCNTL_SETOWN_EX 15
 #define FIOSETOWN_CMD   0x8901
 #define SIOCSPGRP_CMD   0x8902
+#define FIOASYNC_CMD    0x5452
+#define O_ASYNC_FLAG    020000 /* FASYNC: a tty then signals its foreground process group (audit MF-3) */
+/* Memory-only objects live on internal (kernel) mounts: memfd, shared anonymous memory (audit MF-7). */
+#define SB_KERNMOUNT_FLAG (1UL << 22)
+/* Cross-process resource-limit writes (prlimit, audit MF-4). */
+#define LSM_PRLIMIT_WRITE_FLAG 2
+/* perf_event.attach_state: a per-task event (anything else is CPU-wide, audit MF-8). */
+#define PERF_ATTACH_TASK_FLAG 0x04
+/* /dev/uinput (char 10:223): synthetic input devices (Lead addition). */
+#define UINPUT_RDEV ((10u << 20) | 223u)
+#define S_IFMT_MASK  00170000
+#define S_IFSOCK_VAL 0140000
+#define S_IFCHR_VAL  0020000
+/* A governed mkdir's mark is valid only within the call that set it (MF-10). */
+#define MKDIR_MARK_NS 100000000ULL
 /* f_owner_ex.type values that name one task or one process (groups are decided at delivery). */
 #define OWNER_TID 0
 #define OWNER_PID 1
@@ -110,13 +129,36 @@ struct {
     __type(value, struct key_owner);
 } key_tree SEC(".maps");
 
-/* Directories a governed tree created, by (parent, name) (M7 mount exemption under /tmp). */
+/*
+ * Directories a governed tree created, by the created directory's object
+ * (M7 mount exemption under /tmp; audit MF-10: a refused or failed mkdir
+ * leaves nothing, and a directory someone else created later is a new object).
+ */
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 65536);
-    __type(key, struct dir_key);
+    __type(key, struct obj_key);
     __type(value, __u64);
 } tree_dirs SEC(".maps");
+
+/* A governed mkdir in progress, by thread id (MF-10). */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, __u32);
+    __type(value, struct mkdir_mark);
+} mkdir_mark SEC(".maps");
+
+/*
+ * The socket tags again, by socket address, for the fmod_ret programs, which
+ * may not call bpf_sk_storage_get (audit MF-1); dropped at sk free.
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __u64);
+    __type(value, struct sock_tag);
+} sock_tag_addr SEC(".maps");
 
 /* Writers stopped for the tier 2 sweep and the object each one opened (G2); the service deletes them. */
 struct {
@@ -144,10 +186,11 @@ struct {
 /*
  * Files whose signal owner or signal a governed tree set (A6, SIGIO path), by
  * file address, with that tree; dropped at file free and when a process that
- * is not governed sets the owner again.
+ * is not governed sets the owner again. Preallocated and never evicted: when
+ * a record cannot be added the governed change is refused (audit MF-3).
  */
 struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);
     __type(key, __u64);
     __type(value, __u64);
@@ -188,11 +231,19 @@ static __always_inline bool mem_name_is(const char *buf, const char *want, int l
     return true;
 }
 
-/* Memory-only file: a memfd or a deleted file (L1-6). */
+/*
+ * Memory-only file (L1-6): an unlinked inode on an internal mount (memfd,
+ * shared anonymous memory). A deleted file of a real filesystem is not: it
+ * goes through file_trusted like any other file (audit MF-7, an untrusted
+ * library unlinked just before the trusted process maps it).
+ */
 static __always_inline bool mem_file_memonly(struct file *file)
 {
     struct inode *inode = BPF_CORE_READ(file, f_inode);
-    return inode && BPF_CORE_READ(inode, i_nlink) == 0;
+    if (!inode || BPF_CORE_READ(inode, i_nlink) != 0)
+        return false;
+    unsigned long sbf = BPF_CORE_READ(inode, i_sb, s_flags);
+    return (sbf & SB_KERNMOUNT_FLAG) != 0;
 }
 
 /* Trusted identity bits of `file` for `uid`; false when the file is not a trusted identity. */
@@ -395,11 +446,20 @@ static __always_inline void mem_write_open(struct task_struct *cur, struct proc_
     if (bpf_map_update_elem(&sweep_pending, &tgid, &sp, BPF_ANY) != 0) {
         /* Nothing would ever resume or sweep for it: fail closed. */
         mcnt_add(MCNT_SWEEP_KILLS, 1);
-        bpf_send_signal(SIGKILL);
+        if (bpf_send_signal(SIGKILL) != 0)
+            mcnt_add(MCNT_SIGNAL_FAIL, 1);
         return;
     }
-    /* Signal first, then the flag: the service resumes only after it sees the flag. */
-    bpf_send_signal(SIGSTOP);
+    /*
+     * Signal first, then the flag: the service resumes only after it sees the
+     * flag. A stop that cannot be sent becomes a kill (audit S-6); a kill that
+     * cannot be sent is counted and the record stays for the service's poll.
+     */
+    if (bpf_send_signal(SIGSTOP) != 0) {
+        mcnt_add(MCNT_SIGNAL_FAIL, 1);
+        if (bpf_send_signal(SIGKILL) != 0)
+            mcnt_add(MCNT_SIGNAL_FAIL, 1);
+    }
     __sync_fetch_and_or(&p->flags, PT_SD_STOPPED | PT_STOP_MAPSWEEP);
     mcnt_add(MCNT_SWEEP_STOPS, 1);
     /* The prompt path; a lost record is found by the service's poll of sweep_pending. */
@@ -438,14 +498,23 @@ static __always_inline void mem_exec_memonly(struct task_struct *p, struct proc_
 /*
  * CTL_PROC_PENDING (service control): the content-hash result for a process
  * with PT_PENDING_HASH (L1-6, S20). Untrusted: PT_UNTRUSTED replaces it (and
- * a pending-only tree is placed now). Trusted: the flag is cleared. Returns
- * 1 when the process holds no governed flag afterwards (the service then
- * releases the tree), 0 when it is still governed, 2 when it was not pending.
+ * a pending-only tree is placed now). Trusted: the flag is cleared, but only
+ * while the process still runs a memory-only image; an exec since the flag
+ * was set already made it PT_UNTRUSTED (taint_exec_base), and any other image
+ * is treated as untrusted here (audit MF-2: the service hashes whatever
+ * /proc/<pid>/exe is when it gets to the job). Returns 1 when the process
+ * holds no governed flag afterwards (the service then releases the tree), 0
+ * when it is still governed, 2 when it was not pending.
  */
 static __always_inline int mem_ctl_pending(struct task_struct *t, struct proc_trust *p, __u32 trusted)
 {
     if (!(p->flags & PT_PENDING_HASH))
         return 2;
+    if (trusted) {
+        struct file *exe = BPF_CORE_READ(t, mm, exe_file);
+        if (!exe || !mem_file_memonly(exe))
+            trusted = 0;
+    }
     if (!trusted)
         add_governed(t, p, PT_UNTRUSTED);
     __sync_fetch_and_and(&p->flags, ~PT_PENDING_HASH);
@@ -465,8 +534,9 @@ int BPF_PROG(mem_exec_ident, struct task_struct *p, pid_t old_pid, struct linux_
     if (file_trusted_bits(bprm->file, task_uid(p), &ib)) {
         if (ib & ID_SECPROC)
             bits |= PP_SECPROC;
+        /* Browsers keep the credential severity but not the refusal (Lead ruling 2026-12-11). */
         if (ib & ID_CREDPROC)
-            bits |= PP_CREDPROC;
+            bits |= (ib & ID_BROWSER) ? PP_CREDAUDIT : PP_CREDPROC;
     }
     struct prot_proc *pp = bpf_map_lookup_elem(&protected_proc, &tgid);
     if (bits) {
@@ -579,6 +649,41 @@ int BPF_PROG(mem_traceme_exit, struct task_struct *parent, int ret)
 
 /* ── A6 signal part and core-dumping signals (2.3, M21) ──────────────── */
 
+/*
+ * The service managers: PID 1 (tgid 1 in the initial namespace) and a
+ * per-user `systemd --user` (its comm). A governed tree naming itself
+ * "systemd" only gains protection for itself.
+ */
+static __always_inline bool service_manager(struct task_struct *t)
+{
+    if (BPF_CORE_READ(t, tgid) == 1)
+        return true;
+    struct task_struct *l = leader_of(t);
+    if (!l)
+        return false;
+    char comm[16] = {};
+    BPF_CORE_READ_STR_INTO(&comm, l, comm);
+    return mem_name_is(comm, "systemd", 8);
+}
+
+/* sd, the agent, security processes and the service managers (A6, Lead additions). */
+static __always_inline bool signal_protected(struct task_struct *t)
+{
+    return (protected_bits(t) & (PP_SD | PP_AGENT | PP_SECPROC)) || service_manager(t);
+}
+
+/*
+ * A governed caller (entry `p`) acting on `t` by signal, nice, scheduler or
+ * I/O priority: sd, the agent and security processes always; a service
+ * manager unless it is a member of the caller's own tree.
+ */
+static __always_inline bool signal_target_refused(struct proc_trust *p, struct task_struct *t)
+{
+    if (protected_bits(t) & (PP_SD | PP_AGENT | PP_SECPROC))
+        return true;
+    return service_manager(t) && !same_tree(p, t);
+}
+
 static __always_inline int mem_task_kill(struct task_struct *target, int sig)
 {
     if (sig <= 0)
@@ -588,7 +693,7 @@ static __always_inline int mem_task_kill(struct task_struct *target, int sig)
     if (!p)
         return 0;
     __u32 tgt = BPF_CORE_READ(target, tgid);
-    if (protected_bits(target) & (PP_SD | PP_AGENT | PP_SECPROC))
+    if (signal_target_refused(p, target))
         return mem_refuse(cur, p, RR_A6, tgt, sig);
     if (sig < 32 && (SIG_CORE_MASK & (1u << sig)) && !same_tree(p, target))
         return mem_refuse(cur, p, RR_A4, tgt, sig);
@@ -605,6 +710,82 @@ SEC("fmod_ret/security_task_kill")
 int BPF_PROG(mem_t1_kill_fmod, struct task_struct *p, struct kernel_siginfo *info, int sig)
 {
     return mem_task_kill(p, sig);
+}
+
+/*
+ * prlimit on another process (the hook runs only when the target is not the
+ * caller): a lower RLIMIT_CPU makes the kernel itself send SIGXCPU and
+ * SIGKILL, and RLIMIT_NOFILE 0 starves sd's fanotify reads, with no
+ * task_kill check on the way (audit MF-4). The hook names no task, so every
+ * cross-process write by a governed caller is refused; reads are allowed.
+ */
+static __always_inline int mem_prlimit(unsigned int flags)
+{
+    if (!(flags & LSM_PRLIMIT_WRITE_FLAG))
+        return 0;
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct proc_trust *p = t1_governed(cur);
+    if (!p)
+        return 0;
+    return mem_refuse(cur, p, RR_A6, 0, 0xb00 | flags);
+}
+
+SEC("lsm/task_prlimit")
+int BPF_PROG(mem_t1_prlimit_lsm, const struct cred *cred, const struct cred *tcred, unsigned int flags)
+{
+    return mem_prlimit(flags);
+}
+
+SEC("fmod_ret/security_task_prlimit")
+int BPF_PROG(mem_t1_prlimit_fmod, const struct cred *cred, const struct cred *tcred, unsigned int flags)
+{
+    return mem_prlimit(flags);
+}
+
+/* Nice, scheduler and I/O priority of a protected process (audit MF-4 follow-up). */
+static __always_inline int mem_sched(struct task_struct *target, __u32 detail)
+{
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct proc_trust *p = t1_governed(cur);
+    if (!p || !target || !signal_target_refused(p, target))
+        return 0;
+    return mem_refuse(cur, p, RR_A6, BPF_CORE_READ(target, tgid), detail);
+}
+
+SEC("lsm/task_setnice")
+int BPF_PROG(mem_t1_setnice_lsm, struct task_struct *t, int nice)
+{
+    return mem_sched(t, 0xb10);
+}
+
+SEC("fmod_ret/security_task_setnice")
+int BPF_PROG(mem_t1_setnice_fmod, struct task_struct *t, int nice)
+{
+    return mem_sched(t, 0xb10);
+}
+
+SEC("lsm/task_setscheduler")
+int BPF_PROG(mem_t1_setsched_lsm, struct task_struct *t)
+{
+    return mem_sched(t, 0xb11);
+}
+
+SEC("fmod_ret/security_task_setscheduler")
+int BPF_PROG(mem_t1_setsched_fmod, struct task_struct *t)
+{
+    return mem_sched(t, 0xb11);
+}
+
+SEC("lsm/task_setioprio")
+int BPF_PROG(mem_t1_setioprio_lsm, struct task_struct *t, int ioprio)
+{
+    return mem_sched(t, 0xb12);
+}
+
+SEC("fmod_ret/security_task_setioprio")
+int BPF_PROG(mem_t1_setioprio_fmod, struct task_struct *t, int ioprio)
+{
+    return mem_sched(t, 0xb12);
 }
 
 /* ── A5: kernel code (2.3, L1-8, L1-11) ──────────────────────────────── */
@@ -644,25 +825,18 @@ int BPF_PROG(mem_t1_kload_fmod, int id)
     return id ? mem_kernel_reach(RR_A5, 0x200 | (__u32)id) : 0;
 }
 
-/* Every bpf() command from a governed process (1.11); a program load is A5, the rest A6. */
-SEC("lsm/bpf")
-int BPF_PROG(mem_t1_bpf_lsm, int cmd)
-{
-    return mem_kernel_reach(cmd == BPF_PROG_LOAD_CMD ? RR_A5 : RR_A6, 0x300 | (__u32)cmd);
-}
-
-SEC("fmod_ret/security_bpf")
-int BPF_PROG(mem_t1_bpf_fmod, int cmd)
-{
-    return mem_kernel_reach(cmd == BPF_PROG_LOAD_CMD ? RR_A5 : RR_A6, 0x300 | (__u32)cmd);
-}
-
-/* The integrity group of lockdown reasons: /dev/mem, kexec, ioperm, MSR, ... (L1-11). */
+/*
+ * Every lockdown reason (L1-11 and audit MF-8): the integrity group (/dev/mem,
+ * kexec, ioperm, MSR, ...) and the confidentiality group (/proc/kcore,
+ * kprobes and tracefs, kernel reads by perf and bpf, IPsec keys). The two
+ * group markers are not reasons.
+ */
 static __always_inline int mem_lockdown(int what)
 {
     int none = bpf_core_enum_value(enum lockdown_reason, LOCKDOWN_NONE);
-    int max = bpf_core_enum_value(enum lockdown_reason, LOCKDOWN_INTEGRITY_MAX);
-    if (what == none || what >= max)
+    int imax = bpf_core_enum_value(enum lockdown_reason, LOCKDOWN_INTEGRITY_MAX);
+    int cmax = bpf_core_enum_value(enum lockdown_reason, LOCKDOWN_CONFIDENTIALITY_MAX);
+    if (what == none || what == imax || what >= cmax)
         return 0;
     return mem_kernel_reach(RR_A5, 0x400 | (__u32)what);
 }
@@ -677,6 +851,39 @@ SEC("fmod_ret/security_locked_down")
 int BPF_PROG(mem_t1_lockdown_fmod, int what)
 {
     return mem_lockdown(what);
+}
+
+/*
+ * perf events by a governed caller that reach past its own processes: a
+ * CPU-wide event (no task attached: every process's user stacks with
+ * PERF_SAMPLE_STACK_USER, no ptrace check) or one that samples the kernel
+ * (audit MF-8). Checked at allocation, whose signature is the same on every
+ * supported kernel.
+ */
+static __always_inline int mem_perf(struct perf_event *event)
+{
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct proc_trust *p = t1_governed(cur);
+    if (!p || !event)
+        return 0;
+    bool task_event = BPF_CORE_READ(event, attach_state) & PERF_ATTACH_TASK_FLAG;
+    struct perf_event_attr *attr = &event->attr;
+    bool kernel = !BPF_CORE_READ_BITFIELD_PROBED(attr, exclude_kernel);
+    if (task_event && !kernel)
+        return 0;
+    return mem_kernel_reach(RR_A5, 0xc00 | (task_event ? 0 : 1) | (kernel ? 2 : 0));
+}
+
+SEC("lsm/perf_event_alloc")
+int BPF_PROG(mem_t1_perf_lsm, struct perf_event *event)
+{
+    return mem_perf(event);
+}
+
+SEC("fmod_ret/security_perf_event_alloc")
+int BPF_PROG(mem_t1_perf_fmod, struct perf_event *event)
+{
+    return mem_perf(event);
 }
 
 /* userfaultfd (L1-8): the anonymous inode "[userfaultfd]" (5.12+). */
@@ -739,11 +946,13 @@ static __always_inline __u64 file_of_fown(struct fown_struct *fown)
     return (__u64)fown - bpf_core_field_offset(struct file___fownemb, f_owner);
 }
 
-/* `tgid` (global) is sd or a protected process (A6); pid reuse only ever refuses a governed caller. */
+/* `tgid` (global) is sd, a protected process or PID 1 (A6); pid reuse only ever refuses a governed caller. */
 static __always_inline bool tgid_protected(__u32 tgid)
 {
     if (!tgid)
         return false;
+    if (tgid == 1)
+        return true;
     struct taint_cfg *c = cfg();
     if (c && c->sd_tgid == tgid)
         return true;
@@ -774,12 +983,16 @@ static __always_inline __u32 fown_owner_tgid(struct file *file)
  * file is recorded with its tree for the check at delivery. The owner pid of
  * F_SETOWN is the caller's view; the delivery check covers namespaces and
  * groups. A caller that is not governed setting the owner clears the record.
+ * Arming with F_SETFL O_ASYNC or FIOASYNC changes no owner (a tty signals its
+ * foreground process group) but is recorded the same way. A governed change
+ * whose record cannot be kept is refused (audit MF-3).
  */
 static __always_inline int mem_set_owner(struct file *file, unsigned int cmd, unsigned long arg, bool ioctl)
 {
+    bool arm = ioctl ? cmd == FIOASYNC_CMD : (cmd == FCNTL_SETFL && (arg & O_ASYNC_FLAG));
     bool own_cmd = ioctl ? (cmd == FIOSETOWN_CMD || cmd == SIOCSPGRP_CMD)
                          : (cmd == FCNTL_SETOWN || cmd == FCNTL_SETOWN_EX || cmd == FCNTL_SETSIG);
-    if (!own_cmd || !file)
+    if ((!own_cmd && !arm) || !file)
         return 0;
     struct task_struct *cur = bpf_get_current_task_btf();
     if (!active_for(cur))
@@ -787,8 +1000,23 @@ static __always_inline int mem_set_owner(struct file *file, unsigned int cmd, un
     __u64 key = (__u64)file;
     struct proc_trust *p = t1_governed(cur);
     if (!p) {
-        if (ioctl || cmd != FCNTL_SETSIG)
+        if (own_cmd && (ioctl || cmd != FCNTL_SETSIG))
             bpf_map_delete_elem(&fown_tree, &key);
+        return 0;
+    }
+    if (arm) {
+        if (ioctl) {
+            int on = 0;
+            if (bpf_probe_read_user(&on, sizeof(on), (const void *)arg) < 0)
+                return mem_refuse(cur, p, RR_A6, 0, 0x900 | cmd);
+            if (!on)
+                return 0;
+        }
+        __u64 t = p->tree_id;
+        if (bpf_map_update_elem(&fown_tree, &key, &t, BPF_ANY) != 0) {
+            mcnt_add(MCNT_FOWN_FULL, 1);
+            return mem_refuse(cur, p, RR_A6, 0, 0x900 | cmd);
+        }
         return 0;
     }
     int target = 0;
@@ -808,7 +1036,10 @@ static __always_inline int mem_set_owner(struct file *file, unsigned int cmd, un
     if (target > 0 && tgid_protected((__u32)target))
         return mem_refuse(cur, p, RR_A6, (__u32)target, 0x900 | cmd);
     __u64 tree = p->tree_id;
-    bpf_map_update_elem(&fown_tree, &key, &tree, BPF_ANY);
+    if (bpf_map_update_elem(&fown_tree, &key, &tree, BPF_ANY) != 0) {
+        mcnt_add(MCNT_FOWN_FULL, 1);
+        return mem_refuse(cur, p, RR_A6, (__u32)target, 0x900 | cmd);
+    }
     return 0;
 }
 
@@ -839,7 +1070,7 @@ static __always_inline int mem_sigio(struct task_struct *tsk, struct fown_struct
     if (!tree)
         return 0;
     __u64 owner_tree = *tree;
-    bool protected = protected_bits(tsk) & (PP_SD | PP_AGENT | PP_SECPROC);
+    bool protected = signal_protected(tsk);
     bool inside = false;
     struct task_struct *tl = leader_of(tsk);
     if (tl && owner_tree) {
@@ -878,7 +1109,7 @@ int BPF_PROG(mem_file_free, struct file *file)
 
 static __always_inline int mem_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-    if (cmd == FIOSETOWN_CMD || cmd == SIOCSPGRP_CMD)
+    if (cmd == FIOSETOWN_CMD || cmd == SIOCSPGRP_CMD || cmd == FIOASYNC_CMD)
         return mem_set_owner(file, cmd, arg, true);
     if (cmd != TIOCSTI && cmd != TIOCLINUX)
         return 0;
@@ -939,10 +1170,28 @@ int BPF_PROG(mem_key_free, struct key *key)
     return 0;
 }
 
-/* A governed read of a key its own tree did not create is refused. */
+/* A keyring (searched to find keys), as opposed to a key that holds material. */
+static __always_inline bool key_is_keyring(struct key *k)
+{
+    char name[8] = {};
+    const char *n = BPF_CORE_READ(k, type, name);
+    if (!n || bpf_probe_read_kernel_str(name, sizeof(name), n) < 0)
+        return false;
+    return mem_name_is(name, "keyring", 8);
+}
+
+/*
+ * A governed use of a key its own tree did not create is refused: reading
+ * or writing it, and searching a key that is not a keyring, which is the
+ * permission the public-key operations (keyctl_pkey_*: sign, decrypt) need
+ * (S15, audit S-4). Searching keyrings stays allowed.
+ */
 static __always_inline int mem_key_perm(void *key_ref, int need)
 {
-    if (need != bpf_core_enum_value(enum key_need_perm, KEY_NEED_READ))
+    bool rw = need == bpf_core_enum_value(enum key_need_perm, KEY_NEED_READ) ||
+              need == bpf_core_enum_value(enum key_need_perm, KEY_NEED_WRITE);
+    bool search = need == bpf_core_enum_value(enum key_need_perm, KEY_NEED_SEARCH);
+    if (!rw && !search)
         return 0;
     struct task_struct *cur = bpf_get_current_task_btf();
     struct proc_trust *p = t1_governed(cur);
@@ -951,6 +1200,8 @@ static __always_inline int mem_key_perm(void *key_ref, int need)
     __u64 addr = (__u64)key_ref & ~1ULL; /* key_ref_to_ptr: the low bit is the possession mark */
     struct key_owner *o = bpf_map_lookup_elem(&key_tree, &addr);
     if (o && p->tree_id && o->tree_id == p->tree_id)
+        return 0;
+    if (search && key_is_keyring((struct key *)addr))
         return 0;
     return mem_refuse(cur, p, RR_A1, 0, 0x600 | (__u32)need);
 }
@@ -974,8 +1225,13 @@ struct name_hashes {
     __u64 prefix[SOCKNAME_PREFIX_LENS];
 };
 
-/* FNV-1a 64 of buf[0..n): the exact hash and the prefix hash at each configured length (0: unused). */
-static __always_inline void hash_name(const char *buf, __u32 n, const __u32 *lens, __u32 nlens,
+/*
+ * FNV-1a 64 of buf[0..n): the exact hash and the prefix hash at each
+ * configured length (0: unused). `full` is false when buf holds only the
+ * first bytes of a longer name: its prefix hashes still match, its exact hash
+ * is 0 and matches nothing (audit MF-5).
+ */
+static __always_inline void hash_name(const char *buf, __u32 n, bool full, const __u32 *lens, __u32 nlens,
                                       struct name_hashes *h)
 {
     __u64 he = NAME_SEED_EXACT;
@@ -996,31 +1252,62 @@ static __always_inline void hash_name(const char *buf, __u32 n, const __u32 *len
                 h->prefix[j] = hp;
         }
     }
-    h->exact = he;
+    h->exact = full ? he : 0;
 }
 
-/* Reads a dentry name of at most NAME_MAX_HASHED - 1 bytes into buf; 0 when longer or unreadable. */
-static __always_inline __u32 read_dname(struct dentry *d, char *buf)
+/* The exact FNV-1a 64 hash of buf[0..n) alone: no prefix table on the stack (audit MF-11 a). */
+static __always_inline __u64 hash_exact(const char *buf, __u32 n)
+{
+    __u64 he = NAME_SEED_EXACT;
+    for (int i = 0; i < NAME_MAX_HASHED; i++) {
+        if (i >= (int)n)
+            break;
+        he = (he ^ (__u8)buf[i]) * FNV_PRIME;
+    }
+    return he;
+}
+
+/*
+ * Reads a dentry name into buf: the whole name when it is shorter than
+ * NAME_MAX_HASHED, else its first NAME_MAX_HASHED - 1 bytes with *full set to
+ * false (audit MF-5: a long name still matches prefix entries and still has
+ * its parent components checked). 0 when empty or unreadable.
+ */
+static __always_inline __u32 read_dname(struct dentry *d, char *buf, bool *full)
 {
     __u32 len = BPF_CORE_READ(d, d_name.len);
-    if (len == 0 || len >= NAME_MAX_HASHED)
+    if (len == 0)
         return 0;
+    *full = len < NAME_MAX_HASHED;
+    __u32 n = *full ? len : NAME_MAX_HASHED - 1;
     const unsigned char *s = BPF_CORE_READ(d, d_name.name);
-    if (bpf_probe_read_kernel_str(buf, NAME_MAX_HASHED, s) < 0)
+    if (bpf_probe_read_kernel(buf, n & (NAME_MAX_HASHED - 1), s) < 0)
         return 0;
-    return len;
+    return n;
 }
 
-/* The exact hash of a dentry's name; 0 when it cannot match any entry. */
+/* The exact hash of a dentry's name; 0 when it cannot match any entry (empty, unreadable or too long). */
 static __always_inline __u64 dname_exact(struct dentry *d)
 {
     char buf[NAME_MAX_HASHED] = {};
-    __u32 n = read_dname(d, buf);
-    if (!n)
+    bool full = false;
+    __u32 n = read_dname(d, buf, &full);
+    if (!n || !full)
         return 0;
-    struct name_hashes h = {};
-    hash_name(buf, n, NULL, 0, &h);
-    return h.exact;
+    return hash_exact(buf, n);
+}
+
+/* An exact name at (anchor, level, parent): the component checks of the runtime walk. */
+static __always_inline __u32 names_lookup_exact(const struct obj_key *anchor, __u32 level, __u64 parent_hash,
+                                                __u64 exact)
+{
+    struct sockname_key k = {};
+    k.anchor = *anchor;
+    k.level = level;
+    k.parent_hash = parent_hash;
+    k.name_hash = exact;
+    __u32 *c = bpf_map_lookup_elem(&socket_names, &k);
+    return c ? *c : SC_NONE;
 }
 
 static __always_inline __u32 names_lookup(const struct obj_key *anchor, __u32 level, __u64 parent_hash,
@@ -1100,15 +1387,17 @@ static __always_inline bool runtime_root(struct dentry *d, struct vfsmount *mnt,
  * (mount `mnt` when known). Object anchors first (level 0: the parent;
  * level 1: the grandparent with the parent's name), then the runtime
  * directory (levels 0 to RUNTIME_MAX_DEPTH - 1 below it). A directory on the
- * way down that is a persistence set directory makes the name SC_SET_PERSIST.
+ * way down that is a persistence set directory makes the name SC_SET_PERSIST,
+ * whatever the name's length (`full` false: buf holds only its first bytes).
  */
-static __always_inline __u32 name_class(struct dentry *parent, const char *buf, __u32 n, struct vfsmount *mnt)
+static __always_inline __u32 name_class(struct dentry *parent, const char *buf, __u32 n, bool full,
+                                        struct vfsmount *mnt)
 {
     struct mem_cfg *mc = mcfg();
     if (!mc || !n)
         return SC_NONE;
     struct name_hashes h = {};
-    hash_name(buf, n, mc->name_prefix_lens, mc->n_name_lens, &h);
+    hash_name(buf, n, full, mc->name_prefix_lens, mc->n_name_lens, &h);
     __u32 nl = mc->n_name_lens;
 
     struct obj_key ak = {};
@@ -1123,11 +1412,12 @@ static __always_inline __u32 name_class(struct dentry *parent, const char *buf, 
         struct inode *gi = BPF_CORE_READ(gp, d_inode);
         if (gi && obj_key_of(gi, &ak, NULL)) {
             char pb[NAME_MAX_HASHED] = {};
-            __u32 pn = read_dname(parent, pb);
+            bool pfull = false;
+            __u32 pn = read_dname(parent, pb, &pfull);
             if (pn) {
                 struct name_hashes ph = {};
-                hash_name(pb, pn, mc->parent_prefix_lens, mc->n_parent_lens, &ph);
-                __u32 c = names_lookup(&ak, 1, mix64(ph.exact), &h, nl);
+                hash_name(pb, pn, pfull, mc->parent_prefix_lens, mc->n_parent_lens, &ph);
+                __u32 c = ph.exact ? names_lookup(&ak, 1, mix64(ph.exact), &h, nl) : SC_NONE;
                 if (c)
                     return c;
 #pragma unroll
@@ -1171,30 +1461,30 @@ static __always_inline __u32 name_class(struct dentry *parent, const char *buf, 
     rk.fs = ANCHOR_RUNTIME;
     /* Components below the root, top first: d(k-1) ... d0; each checked as a set directory. */
     __u64 path = 0;
-    struct name_hashes ch = {};
+    __u64 ce = 0;
     if (k >= 3) {
-        ch.exact = dname_exact(d2);
-        if (!ch.exact)
+        ce = dname_exact(d2);
+        if (!ce)
             return SC_NONE;
-        if (names_lookup(&rk, 0, path, &ch, 0) == SC_SET_PERSIST)
+        if (names_lookup_exact(&rk, 0, path, ce) == SC_SET_PERSIST)
             return SC_SET_PERSIST;
-        path = mix64(path ^ ch.exact);
+        path = mix64(path ^ ce);
     }
     if (k >= 2) {
-        ch.exact = dname_exact(d1);
-        if (!ch.exact)
+        ce = dname_exact(d1);
+        if (!ce)
             return SC_NONE;
-        if (names_lookup(&rk, (__u32)(k - 2), path, &ch, 0) == SC_SET_PERSIST)
+        if (names_lookup_exact(&rk, (__u32)(k - 2), path, ce) == SC_SET_PERSIST)
             return SC_SET_PERSIST;
-        path = mix64(path ^ ch.exact);
+        path = mix64(path ^ ce);
     }
     if (k >= 1) {
-        ch.exact = dname_exact(d0);
-        if (!ch.exact)
+        ce = dname_exact(d0);
+        if (!ce)
             return SC_NONE;
-        if (names_lookup(&rk, (__u32)(k - 1), path, &ch, 0) == SC_SET_PERSIST)
+        if (names_lookup_exact(&rk, (__u32)(k - 1), path, ce) == SC_SET_PERSIST)
             return SC_SET_PERSIST;
-        path = mix64(path ^ ch.exact);
+        path = mix64(path ^ ce);
     }
     return names_lookup(&rk, (__u32)k, path, &h, nl);
 }
@@ -1203,13 +1493,14 @@ static __always_inline __u32 name_class(struct dentry *parent, const char *buf, 
 static __always_inline __u32 dentry_class(struct dentry *dentry)
 {
     char buf[NAME_MAX_HASHED] = {};
-    __u32 n = read_dname(dentry, buf);
+    bool full = false;
+    __u32 n = read_dname(dentry, buf, &full);
     if (!n)
         return SC_NONE;
     struct dentry *parent = BPF_CORE_READ(dentry, d_parent);
     if (!parent || parent == dentry)
         return SC_NONE;
-    return name_class(parent, buf, n, NULL);
+    return name_class(parent, buf, n, full, NULL);
 }
 
 /* The class of a Unix socket by its bound address (path or abstract, R3-2). */
@@ -1222,28 +1513,28 @@ static __always_inline __u32 sock_object_class(struct sock *sk)
     struct dentry *d = BPF_CORE_READ(u, path.dentry);
     char buf[NAME_MAX_HASHED] = {};
     if (d) {
-        __u32 n = read_dname(d, buf);
+        bool full = false;
+        __u32 n = read_dname(d, buf, &full);
         struct dentry *parent = BPF_CORE_READ(d, d_parent);
         if (!n || !parent || parent == d)
             return SC_NONE;
-        return name_class(parent, buf, n, BPF_CORE_READ(u, path.mnt));
+        return name_class(parent, buf, n, full, BPF_CORE_READ(u, path.mnt));
     }
-    /* Abstract: sun_path[0] is NUL, the name is the rest of the address. */
+    /* Abstract: sun_path[0] is NUL, the name is the rest of the address (a long one by its prefix, MF-5). */
     int alen = BPF_CORE_READ(addr, len);
     int nlen = alen - SUN_FAMILY_LEN - 1;
-    if (nlen <= 0 || nlen >= NAME_MAX_HASHED)
+    if (nlen <= 0)
         return SC_NONE;
-    __u32 sz = (__u32)nlen;
-    if (sz > NAME_MAX_HASHED - 1)
-        return SC_NONE;
+    bool full = nlen < NAME_MAX_HASHED;
+    __u32 sz = full ? (__u32)nlen : NAME_MAX_HASHED - 1;
     const char *src = (const char *)addr + bpf_core_field_offset(struct unix_address, name) + SUN_FAMILY_LEN + 1;
-    if (bpf_probe_read_kernel(buf, sz, src) < 0)
+    if (bpf_probe_read_kernel(buf, sz & (NAME_MAX_HASHED - 1), src) < 0)
         return SC_NONE;
     struct mem_cfg *mc = mcfg();
     if (!mc)
         return SC_NONE;
     struct name_hashes h = {};
-    hash_name(buf, sz, mc->name_prefix_lens, mc->n_name_lens, &h);
+    hash_name(buf, sz, full, mc->name_prefix_lens, mc->n_name_lens, &h);
     struct obj_key ak = {};
     ak.fs = ANCHOR_ABSTRACT;
     return names_lookup(&ak, 0, 0, &h, mc->n_name_lens);
@@ -1261,6 +1552,22 @@ static __always_inline __u64 governed_tree(struct task_struct *t)
 {
     struct proc_trust *p = trust_of_group(t);
     return (p && governed(p->flags)) ? p->tree_id : 0;
+}
+
+/* Copies a socket's tag into the address-keyed map the fmod_ret programs read (audit MF-1). */
+static __always_inline void tag_copy(struct sock *sk, struct sock_tag *t)
+{
+    __u64 addr = (__u64)sk;
+    if (bpf_map_update_elem(&sock_tag_addr, &addr, t, BPF_ANY) != 0)
+        mcnt_add(MCNT_TAG_FULL, 1);
+}
+
+SEC("fentry/security_sk_free")
+int BPF_PROG(mem_sk_free, struct sock *sk)
+{
+    __u64 addr = (__u64)sk;
+    bpf_map_delete_elem(&sock_tag_addr, &addr);
+    return 0;
 }
 
 /* Bound socket object (R3-2, N2): the class is written inside the bind call, whoever binds. */
@@ -1288,6 +1595,7 @@ int BPF_PROG(mem_unix_bind, struct socket *sock, struct sockaddr *uaddr, int add
     }
     t->tree_id = tree;
     t->uid = task_uid(cur);
+    tag_copy(sk, t);
     return 0;
 }
 
@@ -1325,11 +1633,17 @@ int BPF_PROG(mem_listen, struct socket *sock, int backlog)
         if (t->class == SC_NONE)
             t->class = SC_CMDSRV;
     }
+    tag_copy(sk, t);
     return 0;
 }
 
-/* A governed connect or send to a credential agent, command server or privileged control socket outside its tree. */
-static __always_inline int mem_unix_peer(struct sock *other)
+/*
+ * A governed connect or send to a credential agent, command server or
+ * privileged control socket outside its tree. The LSM programs read the
+ * socket storage; the fmod_ret programs, which may not call
+ * bpf_sk_storage_get, read the address-keyed copy (audit MF-1).
+ */
+static __always_inline int mem_unix_peer(struct sock *other, bool by_addr)
 {
     if (!other)
         return 0;
@@ -1337,7 +1651,13 @@ static __always_inline int mem_unix_peer(struct sock *other)
     struct proc_trust *p = t1_governed(cur);
     if (!p)
         return 0;
-    struct sock_tag *t = bpf_sk_storage_get(&sock_tags, other, 0, 0);
+    struct sock_tag *t = NULL;
+    if (by_addr) {
+        __u64 addr = (__u64)other;
+        t = bpf_map_lookup_elem(&sock_tag_addr, &addr);
+    } else {
+        t = bpf_sk_storage_get(&sock_tags, other, 0, 0);
+    }
     if (!t)
         return 0;
     __u32 cls = t->class;
@@ -1351,25 +1671,25 @@ static __always_inline int mem_unix_peer(struct sock *other)
 SEC("lsm/unix_stream_connect")
 int BPF_PROG(mem_t1_ustream_lsm, struct sock *sock, struct sock *other, struct sock *newsk)
 {
-    return mem_unix_peer(other);
+    return mem_unix_peer(other, false);
 }
 
 SEC("fmod_ret/security_unix_stream_connect")
 int BPF_PROG(mem_t1_ustream_fmod, struct sock *sock, struct sock *other, struct sock *newsk)
 {
-    return mem_unix_peer(other);
+    return mem_unix_peer(other, true);
 }
 
 SEC("lsm/unix_may_send")
 int BPF_PROG(mem_t1_umaysend_lsm, struct socket *sock, struct socket *other)
 {
-    return mem_unix_peer(other->sk);
+    return mem_unix_peer(other->sk, false);
 }
 
 SEC("fmod_ret/security_unix_may_send")
 int BPF_PROG(mem_t1_umaysend_fmod, struct socket *sock, struct socket *other)
 {
-    return mem_unix_peer(other->sk);
+    return mem_unix_peer((struct sock *)BPF_CORE_READ(other, sk), true);
 }
 
 /*
@@ -1424,6 +1744,7 @@ static __always_inline int unix_walk(struct bpf_iter__unix *ctx, bool ident)
         tg->tree_id = tree;
     }
     tg->uid = uid;
+    tag_copy(sk, tg);
     return 0;
 }
 
@@ -1504,6 +1825,41 @@ int BPF_PROG(mem_t1_ilink_fmod, struct dentry *old_dentry, struct inode *dir, st
     return mem_name_op(new_dentry, false);
 }
 
+/*
+ * A governed socket created under a listed socket name or inside a
+ * command-server directory (audit MF-9: with /tmp/tmux-<uid> already there
+ * and no server running, a governed process binding its `default` socket
+ * would receive the user's next tmux and its terminal). Other node types go
+ * through the ordinary name rules.
+ */
+static __always_inline int mem_mknod(struct dentry *dentry, umode_t mode)
+{
+    if ((mode & S_IFMT_MASK) != S_IFSOCK_VAL)
+        return mem_name_op(dentry, false);
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct proc_trust *p = t1_governed(cur);
+    if (!p)
+        return 0;
+    __u32 cls = dentry_class(dentry);
+    if (cls == SC_NONE || cls == SC_ROOT_ALLOWED)
+        return 0;
+    if (cls == SC_SET_PERSIST || cls == SC_SET_ANCESTOR)
+        return mem_refuse(cur, p, RR_A3, 0, cls);
+    return mem_refuse(cur, p, RR_A1, 0, 0xd00 | cls);
+}
+
+SEC("lsm/inode_mknod")
+int BPF_PROG(mem_t1_imknod_lsm, struct inode *dir, struct dentry *dentry, umode_t mode, unsigned int dev)
+{
+    return mem_mknod(dentry, mode);
+}
+
+SEC("fmod_ret/security_inode_mknod")
+int BPF_PROG(mem_t1_imknod_fmod, struct inode *dir, struct dentry *dentry, umode_t mode, unsigned int dev)
+{
+    return mem_mknod(dentry, mode);
+}
+
 SEC("lsm/inode_rename")
 int BPF_PROG(mem_t1_irename_lsm, struct inode *old_dir, struct dentry *old_dentry, struct inode *new_dir,
              struct dentry *new_dentry)
@@ -1520,24 +1876,13 @@ int BPF_PROG(mem_t1_irename_fmod, struct inode *old_dir, struct dentry *old_dent
 
 /* ── Mounts (M7, 3.4.1) ──────────────────────────────────────────────── */
 
-/* The (parent, name) key of a directory entry; false when the name cannot be keyed. */
-static __always_inline bool dir_key_of(struct dentry *d, struct dir_key *k)
-{
-    struct dentry *parent = BPF_CORE_READ(d, d_parent);
-    if (!parent || parent == d)
-        return false;
-    struct inode *pi = BPF_CORE_READ(parent, d_inode);
-    if (!pi || !obj_key_of(pi, &k->parent, NULL))
-        return false;
-    k->name_hash = dname_exact(d);
-    return k->name_hash != 0;
-}
-
 /*
  * Directories a governed tree creates: the only mount points it may use
- * (below /tmp). Recorded before creation by (parent, name), so the record
- * does not depend on vfs_mkdir's signature, which changed in 5.12, 6.3 and
- * 6.15; a failed mkdir leaves a record for a name the tree could have used.
+ * (below /tmp). The mkdir marks its dentry (vfs_mkdir's signature changed in
+ * 5.12, 6.3 and 6.15, so it is not traced); when that dentry gets its inode
+ * in the same call, the created directory's object is recorded with the tree
+ * (audit MF-10: a refused or failed mkdir records nothing, and a directory
+ * created later by someone else is another object).
  */
 SEC("fentry/security_inode_mkdir")
 int BPF_PROG(mem_inode_mkdir, struct inode *dir, struct dentry *dentry)
@@ -1548,8 +1893,32 @@ int BPF_PROG(mem_inode_mkdir, struct inode *dir, struct dentry *dentry)
     __u64 tree = governed_tree(cur);
     if (!tree)
         return 0;
-    struct dir_key k = {};
-    if (!dir_key_of(dentry, &k))
+    __u32 tid = BPF_CORE_READ(cur, pid);
+    struct mkdir_mark m = {};
+    m.dentry = (__u64)dentry;
+    m.tree_id = tree;
+    m.ts_ns = bpf_ktime_get_ns();
+    bpf_map_update_elem(&mkdir_mark, &tid, &m, BPF_ANY);
+    return 0;
+}
+
+SEC("fentry/security_d_instantiate")
+int BPF_PROG(mem_d_instantiate, struct dentry *dentry, struct inode *inode)
+{
+    if (!inode)
+        return 0;
+    struct task_struct *cur = bpf_get_current_task_btf();
+    __u32 tid = BPF_CORE_READ(cur, pid);
+    struct mkdir_mark *m = bpf_map_lookup_elem(&mkdir_mark, &tid);
+    if (!m || m->dentry != (__u64)dentry)
+        return 0;
+    __u64 tree = m->tree_id;
+    bool fresh = bpf_ktime_get_ns() - m->ts_ns < MKDIR_MARK_NS;
+    bpf_map_delete_elem(&mkdir_mark, &tid);
+    if (!fresh || (BPF_CORE_READ(inode, i_mode) & S_IFMT_MASK) != 0040000)
+        return 0;
+    struct obj_key k = {};
+    if (!obj_key_of(inode, &k, NULL))
         return 0;
     bpf_map_update_elem(&tree_dirs, &k, &tree, BPF_ANY);
     return 0;
@@ -1561,8 +1930,9 @@ static __always_inline bool own_tmp_dir(struct dentry *d, struct proc_trust *p)
     struct mem_cfg *mc = mcfg();
     if (!mc || !mc->tmp_set || !d)
         return false;
-    struct dir_key k = {};
-    if (!dir_key_of(d, &k))
+    struct inode *di = BPF_CORE_READ(d, d_inode);
+    struct obj_key k = {};
+    if (!di || !obj_key_of(di, &k, NULL))
         return false;
     __u64 *owner = bpf_map_lookup_elem(&tree_dirs, &k);
     if (!owner || !p->tree_id || *owner != p->tree_id)
@@ -1707,6 +2077,18 @@ int BPF_PROG(mem_t1_mprotect_fmod, struct vm_area_struct *vma, unsigned long req
     return mem_mprotect_refusal(vma, prot);
 }
 
+/*
+ * The loader run as a program mapping a memory-only object executable:
+ * `ld-linux.so /proc/self/fd/N` on a memfd runs that payload (design 2.1.3).
+ * The process becomes untrusted (audit MF-6).
+ */
+static __always_inline void map_exec_memonly(struct task_struct *cur, struct file *file)
+{
+    if (!file || is_own_exe(cur, file) || !exe_is_loader(cur))
+        return;
+    mark_hijacked(cur, HJ_MAP, NULL, PT_UNTRUSTED);
+}
+
 /* H-1 for a non-governed process; the loader run as a program takes the operand's identity (L1-4). */
 static __always_inline void map_exec_file(struct task_struct *cur, struct file *file)
 {
@@ -1740,6 +2122,8 @@ int BPF_PROG(mem_mmap_exit, struct file *file, unsigned long prot, unsigned long
     struct proc_trust *p = trust_of_group(cur);
     bool gov = p && governed(p->flags);
     if (!file || mem_file_memonly(file)) {
+        if (file && !gov)
+            map_exec_memonly(cur, file);
         if (prot & PROT_WRITE)
             anon_exec(cur, p, gov, MEV_RWX, 0, 0, (__u32)prot);
         return 0;
@@ -1764,6 +2148,8 @@ int BPF_PROG(mem_mprotect_exit, struct vm_area_struct *vma, unsigned long reqpro
     bool gov = p && governed(p->flags);
     struct file *file = BPF_CORE_READ(vma, vm_file);
     if (!file || mem_file_memonly(file)) {
+        if (file && !gov)
+            map_exec_memonly(cur, file);
         __u32 kind = ((prot & PROT_WRITE) || (vm_flags & VM_WRITE)) ? MEV_RWX : MEV_WX;
         anon_exec(cur, p, gov, kind, BPF_CORE_READ(vma, vm_start), BPF_CORE_READ(vma, vm_end), (__u32)prot);
         return 0;
@@ -1775,12 +2161,26 @@ int BPF_PROG(mem_mprotect_exit, struct vm_area_struct *vma, unsigned long reqpro
 
 /* ── TR-7 G2: marking writers of mapped trusted objects, tier 1 ──────── */
 
+/* /dev/uinput: a governed process creating input devices types into every window (Lead addition, A1). */
+static __always_inline bool is_uinput(struct inode *inode)
+{
+    if ((BPF_CORE_READ(inode, i_mode) & S_IFMT_MASK) != S_IFCHR_VAL)
+        return false;
+    return (__u32)BPF_CORE_READ(inode, i_rdev) == UINPUT_RDEV;
+}
+
 static __always_inline int mem_marking_write(struct file *file)
 {
-    if (!open_writes(file))
-        return 0;
     struct inode *inode = BPF_CORE_READ(file, f_inode);
     if (!inode)
+        return 0;
+    if (is_uinput(inode)) {
+        struct task_struct *ucur = bpf_get_current_task_btf();
+        struct proc_trust *up = t1_governed(ucur);
+        if (up)
+            return mem_refuse(ucur, up, RR_A1, 0, 0xe00);
+    }
+    if (!open_writes(file))
         return 0;
     struct task_struct *cur = bpf_get_current_task_btf();
     if (!active_for(cur))
@@ -1803,6 +2203,33 @@ SEC("fmod_ret/security_file_open")
 int BPF_PROG(mem_t1_fopen_fmod, struct file *file)
 {
     return mem_marking_write(file);
+}
+
+/*
+ * A writer stopped for the tier 2 sweep that someone resumed early (a tree
+ * member's SIGCONT; tier 2 refuses nothing) and writes before the sweep: it
+ * is killed, as in absent mode, before the data moves (audit S-2). Writes
+ * queued through io_uring before the stop are a stated residual (D-MAP).
+ */
+static __always_inline void sweep_writer_kill(void)
+{
+    struct task_struct *cur = bpf_get_current_task_btf();
+    if (!active_for(cur))
+        return;
+    struct proc_trust *p = trust_of_group(cur);
+    if (!p || !(p->flags & PT_STOP_MAPSWEEP))
+        return;
+    mcnt_add(MCNT_SWEEP_KILLS, 1);
+    if (bpf_send_signal(SIGKILL) != 0)
+        mcnt_add(MCNT_SIGNAL_FAIL, 1);
+}
+
+SEC("fentry/security_file_permission")
+int BPF_PROG(mem_sweep_write, struct file *file, int mask)
+{
+    if (mask & MAY_WRITE)
+        sweep_writer_kill();
+    return 0;
 }
 
 /* ── Iterator: processes mapping mem_sweep_obj executable (G2 tier 2 sweep) ── */
