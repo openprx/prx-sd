@@ -1196,7 +1196,9 @@ impl TaintMaps {
         let map = &self.inner.trusted_inode;
         let mut out = Vec::new();
         for k in map.keys() {
-            let Some(key) = ObjKey::from_kernel_bytes(&k) else { continue };
+            let Some(key) = ObjKey::from_kernel_bytes(&k) else {
+                continue;
+            };
             if let Some(v) = map
                 .lookup(&k, MapFlags::ANY)
                 .context("trusted_inode lookup")?
@@ -2455,7 +2457,7 @@ impl TaintRuntime {
             Err(e) => tracing::warn!("package manager locations not loaded: {e:#}"),
         }
         // Self-protection configuration and sets; absent mode until armed.
-        let mut selfprot = match sp_skel {
+        let selfprot = match sp_skel {
             Some(s) => match super::pin::SelfProtection::new(s, maps.clone(), &plan.maps_dir, opts.tier) {
                 Ok(sp) => Some(sp),
                 Err(e) => {

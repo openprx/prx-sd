@@ -331,8 +331,9 @@ fn learn_one(
     Ok(())
 }
 
-/// Re-indexes the installed packages after the baseline: the service runs
-/// it when a package database changed (design 1.10). The same discovery and
+/// Re-indexes the installed packages after the baseline.
+///
+/// The service runs it when a package database changed (design 1.10). The same discovery and
 /// guards as the baseline's package step, in `mode` (an
 /// [`IndexMode::Change`], so a changed package written by a governed
 /// manager, or a changed dpkg package without a linked verified archive,

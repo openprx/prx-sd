@@ -443,9 +443,9 @@ impl TrustData {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::provenance::bits;
     use prx_sd_crypto::{Pin, Role, SigningKey, crypto};
     use std::fmt::Write as _;
-    use crate::provenance::bits;
 
     pub fn base64(bytes: &[u8]) -> String {
         const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

@@ -152,7 +152,7 @@ impl SetMask {
     /// A package manager's own database file, part of `trust-anchors`: the
     /// only anchor a `PT_PKGFILE` manager may write (X-12, 3.5).
     pub const PKGDB: u32 = 1 << 15;
-    /// A raw-device node: block devices and SCSI or NVMe passthrough
+    /// A raw-device node: block devices and SCSI or `NVMe` passthrough
     /// character devices (A2, 3.3 M13; B0-L2S audit cross-lane item).
     pub const RAW_DEVICE: u32 = 1 << 16;
 
@@ -416,7 +416,7 @@ impl SetFile {
 }
 
 /// The compiled floor: every set file compiled into the binary.
-pub const COMPILED_FILES: [(&str, &str); 18] = [
+pub const COMPILED_FILES: [(&str, &str); 20] = [
     (
         "object-sets/security-tools.toml",
         include_str!("../data/object-sets/security-tools.toml"),
@@ -755,7 +755,9 @@ impl ObjectSets {
 
     /// The holding-directory patterns of `credential-stores`.
     pub fn holding_tiers(&self) -> impl Iterator<Item = (&[Pattern], &[Pattern])> {
-        self.holding.iter().map(|t| (t.includes.as_slice(), t.excludes.as_slice()))
+        self.holding
+            .iter()
+            .map(|t| (t.includes.as_slice(), t.excludes.as_slice()))
     }
 
     /// Whether `path` is repository metadata (revision 6.1, 1.6 and 3.5): a
@@ -1307,10 +1309,20 @@ mod tests {
         assert_eq!(b("/usr/sbin/auditd") & bits::CREDPROC, 0);
         assert_eq!(b("/usr/bin/ssh") & (bits::CREDPROC | bits::SECPROC), 0);
         // B0-L7N: resolvers (D-3) and privileged loopback daemons.
-        for r in ["/usr/lib/systemd/systemd-resolved", "/usr/sbin/nscd", "/usr/sbin/dnsmasq", "/usr/bin/stubby"] {
+        for r in [
+            "/usr/lib/systemd/systemd-resolved",
+            "/usr/sbin/nscd",
+            "/usr/sbin/dnsmasq",
+            "/usr/bin/stubby",
+        ] {
             assert_ne!(b(r) & bits::RESOLVER, 0, "{r}");
         }
-        for d in ["/usr/bin/dockerd", "/usr/sbin/cupsd", "/usr/libexec/cockpit-ws", "/usr/sbin/libvirtd"] {
+        for d in [
+            "/usr/bin/dockerd",
+            "/usr/sbin/cupsd",
+            "/usr/libexec/cockpit-ws",
+            "/usr/sbin/libvirtd",
+        ] {
             assert_ne!(b(d) & bits::LOCALADMIN, 0, "{d}");
         }
         assert_eq!(b("/usr/bin/ls") & (bits::RESOLVER | bits::LOCALADMIN), 0);

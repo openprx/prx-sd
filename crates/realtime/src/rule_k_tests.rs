@@ -41,7 +41,12 @@ fn default_fail_policy_allows_every_row() {
         FailRow::Overload,
         FailRow::Shutdown,
     ] {
-        for id in [Identity::NotTracked, Identity::Trusted, Identity::Untrusted, Identity::Unknown] {
+        for id in [
+            Identity::NotTracked,
+            Identity::Trusted,
+            Identity::Untrusted,
+            Identity::Unknown,
+        ] {
             assert!(p.allows(row, id, false), "{row:?} {id:?}");
         }
     }
@@ -54,7 +59,10 @@ fn hardened_fail_policy_denies_except_the_trust_exemption_and_root_owned_overloa
         assert!(p.allows(row, Identity::Trusted, false), "{row:?}");
         assert!(!p.allows(row, Identity::Untrusted, true), "{row:?}");
         assert!(!p.allows(row, Identity::Unknown, false), "{row:?}");
-        assert!(!p.allows(row, Identity::NotTracked, false), "{row:?}: nothing is exempt without the index");
+        assert!(
+            !p.allows(row, Identity::NotTracked, false),
+            "{row:?}: nothing is exempt without the index"
+        );
     }
     assert!(p.allows(FailRow::Overload, Identity::NotTracked, true));
     assert!(!p.allows(FailRow::Overload, Identity::NotTracked, false));
@@ -71,7 +79,10 @@ fn verdict_answers() {
     let hard = FailPolicy { hardened: true };
     for p in [FailPolicy::default(), hard] {
         assert_eq!(answer_for(&refuse, Identity::Trusted, p, true), (false, None));
-        assert_eq!(answer_for(&KVerdict::Clean, Identity::Untrusted, p, false), (true, None));
+        assert_eq!(
+            answer_for(&KVerdict::Clean, Identity::Untrusted, p, false),
+            (true, None)
+        );
     }
     assert_eq!(
         answer_for(&KVerdict::Incomplete, Identity::Untrusted, FailPolicy::default(), false),
@@ -219,7 +230,7 @@ fn rig(spec: RigSpec) -> Rig {
     let follow_up = move |r: ExecRefusal<&'static str>| {
         let _ = rtx.send(r);
     };
-    let gate = RuleKGate::start(scanners, b0, follow_up, spec.cfg).unwrap();
+    let gate = RuleKGate::start(scanners, b0.as_ref(), follow_up, spec.cfg).unwrap();
     let events: Arc<dyn ExecEvents> = Arc::new(Events {
         tx: atx,
         path: dir.path().join("prog"),
@@ -331,7 +342,10 @@ fn trusted_but_hash_listed_is_still_refused() {
     assert_eq!(r.plans.recv_timeout(WAIT).unwrap().1, ScanPlan::HashOnly);
     assert_eq!(r.answer(), (ino, false));
     let refusal = r.refusals.recv_timeout(WAIT).unwrap();
-    assert_eq!((refusal.identity, refusal.basis), (Identity::Trusted, KBasis::HashListed));
+    assert_eq!(
+        (refusal.identity, refusal.basis),
+        (Identity::Trusted, KBasis::HashListed)
+    );
 }
 
 #[test]
@@ -352,7 +366,10 @@ fn budget_answers_by_fail_policy_and_a_late_refusal_still_follows_up() {
     assert_eq!(r.answer(), (ino, true), "default fail policy: allow");
     let took = started.elapsed();
     assert!(took >= budget, "not before the budget: {took:?}");
-    assert!(took < Duration::from_millis(350), "at the budget, not at the verdict: {took:?}");
+    assert!(
+        took < Duration::from_millis(350),
+        "at the budget, not at the verdict: {took:?}"
+    );
     let refusal = r.refusals.recv_timeout(WAIT).unwrap();
     assert!(refusal.late);
     r.no_more_answers();
@@ -392,7 +409,11 @@ fn incomplete_and_failed_scans_take_the_fail_policy() {
         ..RigSpec::default()
     });
     let ino2 = r2.exec("b", 0);
-    assert_eq!(r2.answer(), (ino2, true), "a scanner panic is an engine failure, allowed by default");
+    assert_eq!(
+        r2.answer(),
+        (ino2, true),
+        "a scanner panic is an engine failure, allowed by default"
+    );
     assert_eq!(r.gate.counts().incomplete, 1);
     // The answer is written before the counter is read back.
     std::thread::sleep(Duration::from_millis(50));
@@ -412,7 +433,11 @@ fn owner_bound_answers_overload_at_once() {
     let first = r.exec("a", 0);
     let second = r.exec("b", 0);
     let got = r.answer();
-    assert_eq!(got, (second, true), "the second exec of the owner is answered first, at once");
+    assert_eq!(
+        got,
+        (second, true),
+        "the second exec of the owner is answered first, at once"
+    );
     assert_eq!(r.answer(), (first, true));
     assert_eq!(r.gate.counts().overload, 1);
     // The owner's count went back down: a third exec is queued again.

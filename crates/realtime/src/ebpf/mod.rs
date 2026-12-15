@@ -14,8 +14,8 @@ pub mod correlate;
 pub mod events;
 pub mod loader;
 pub mod metrics;
-pub mod pin;
 pub mod net_loader;
+pub mod pin;
 pub mod pipeline;
 pub mod policy;
 pub mod probe;
@@ -33,8 +33,8 @@ pub use loader::{
     TaintRuntime, TaintService,
 };
 pub use metrics::EbpfMetrics;
-pub use pin::{ArmAt, Armed, ReconReport, SelfProtMaps, SelfProtection, SetReport, StopRequeue};
 pub use net_loader::{KernelClients, NetMaps, NetOptions, NetRuntime, NetService};
+pub use pin::{ArmAt, Armed, ReconReport, SelfProtMaps, SelfProtection, SetReport, StopRequeue};
 pub use pipeline::{EbpfPipeline, PipelineOutput, PolicyConfig};
 pub use policy::{PolicyAction, PolicyEngine, PolicyMatch, PolicyRule, PolicySeverity};
 pub use state::{ProcessCache, TreeAction, TreeTable};

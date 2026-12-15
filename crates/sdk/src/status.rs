@@ -594,7 +594,7 @@ impl DetectOnlyReason {
     /// The reason a service reports when its parts give `a` and `b` (`None`:
     /// that part blocks): the one first in precedence; `None` only when both
     /// block.
-    pub fn first_of(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+    pub const fn first_of(a: Option<Self>, b: Option<Self>) -> Option<Self> {
         match (a, b) {
             (Some(a), Some(b)) => Some(if b.precedence() < a.precedence() { b } else { a }),
             (one, None) | (None, one) => one,
@@ -1927,7 +1927,7 @@ mod tests {
         let bits = high.iter().fold(0, |acc, row| acc | row.mask());
         let back = DegradedRow::from_bits(bits | (1 << 25));
         assert_eq!(back.first(), Some(&DegradedRow::TaintedRootT2));
-        let mut sorted = back.clone();
+        let mut sorted = back;
         sorted.sort_by_key(|row| row.bit());
         assert_eq!(sorted, high);
         assert_eq!(DegradedRow::from_bits(0), Vec::new());

@@ -1,7 +1,8 @@
 //! Rule K: known-bad programs are refused at exec and quarantined, and a
-//! governed tree that writes a known-bad file is stopped (design
-//! `P000-B0-default-protection-design.md`, revision 6.1, sections 3.8 and
-//! 1.7; P010 L0 2.3 and 2.5; batch B0-L10).
+//! governed tree that writes a known-bad file is stopped.
+//!
+//! Design `P000-B0-default-protection-design.md`, revision 6.1, sections 3.8
+//! and 1.7; P010 L0 2.3 and 2.5; batch B0-L10.
 //!
 //! **Exec hold.** Every `FAN_OPEN_EXEC_PERM` event the reader does not answer
 //! in its pre-pass is handed to the [`RuleKGate`] with the event descriptor,
@@ -633,7 +634,7 @@ impl RuleKGate {
     /// hash-only path), and `follow_up` for refusals.
     pub fn start<S, F>(
         scanners: Scanners<S>,
-        b0: Option<Arc<dyn B0Lookup>>,
+        b0: Option<&Arc<dyn B0Lookup>>,
         follow_up: F,
         cfg: GateConfig,
     ) -> std::io::Result<Self>
@@ -659,7 +660,7 @@ impl RuleKGate {
             let shared = Arc::clone(&shared);
             let scanners = Arc::clone(&scanners);
             let follow_up = Arc::clone(&follow_up);
-            let b0 = b0.clone();
+            let b0 = b0.cloned();
             let t = std::thread::Builder::new()
                 .name(format!("rule-k-scan-{i}"))
                 .spawn(move || dispatcher(&rx, &shared, &scanners, b0.as_deref(), follow_up.as_ref()))?;

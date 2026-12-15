@@ -265,7 +265,9 @@ pub fn host_of_url(value: &[u8]) -> Option<Host> {
             && name.split('.').all(|label| {
                 !label.is_empty()
                     && label.len() <= 63
-                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             });
         if !labels_ok {
             return None;
@@ -413,20 +415,17 @@ impl CreationRecord {
             self.host = HostState::Invalidated;
             return XattrOutcome::Invalidated;
         }
-        match value.and_then(host_of_url) {
-            Some(host) => {
-                self.host = HostState::Captured(host);
-                XattrOutcome::Captured
-            }
-            None => {
-                self.host = HostState::Absent;
-                XattrOutcome::Cleared
-            }
+        if let Some(host) = value.and_then(host_of_url) {
+            self.host = HostState::Captured(host);
+            XattrOutcome::Captured
+        } else {
+            self.host = HostState::Absent;
+            XattrOutcome::Cleared
         }
     }
 
     /// The captured host, if any.
-    pub fn host(&self) -> Option<&Host> {
+    pub const fn host(&self) -> Option<&Host> {
         match &self.host {
             HostState::Captured(h) => Some(h),
             HostState::Absent | HostState::Invalidated => None,
@@ -441,7 +440,9 @@ impl CreationRecord {
 pub enum Media {
     Fixed,
     /// Removable media; the filesystem UUID when it has one (hyphenated).
-    Removable { fs_uuid: Option<BoundedStr<64>> },
+    Removable {
+        fs_uuid: Option<BoundedStr<64>>,
+    },
 }
 
 impl Media {
@@ -561,12 +562,11 @@ impl<'a> OriginJournal<'a> {
         value: Option<Vec<u8>>,
         now_ms: i64,
     ) -> Result<XattrOutcome, StoreError> {
-        self.store.update_created(obj, move |current| match current {
-            Some(mut rec) => {
+        self.store.update_created(obj, move |current| {
+            current.map_or((None, XattrOutcome::Unchanged), |mut rec| {
                 let out = rec.on_origin_xattr(&setter, value.as_deref(), now_ms);
                 (Some(rec), out)
-            }
-            None => (None, XattrOutcome::Unchanged),
+            })
         })
     }
 

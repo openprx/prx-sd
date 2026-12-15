@@ -81,7 +81,10 @@ fn missing_set_directory_is_covered_by_names() {
     let autostart = r.join("home/alice/.config/autostart");
     assert!(name_bits(&plan, &autostart) & SetMask::PERSISTENCE != 0);
     assert!(name_bits(&plan, &autostart.join("evil.desktop")) & SetMask::PERSISTENCE != 0);
-    assert_eq!(name_bits(&plan, &r.join("home/alice/.toolrc")) & SetMask::PERSISTENCE, 0);
+    assert_eq!(
+        name_bits(&plan, &r.join("home/alice/.toolrc")) & SetMask::PERSISTENCE,
+        0
+    );
 }
 
 #[test]

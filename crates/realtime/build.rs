@@ -20,7 +20,7 @@ fn linux_ebpf_build() -> BuildResult {
     // (source, skeleton file). `taint` and `probe` use BPF atomics with fetch
     // (`__sync_fetch_and_or`, compare-and-swap), which need the v3 ISA
     // (kernel 5.12; the B0 baseline is 5.14).
-    let skeletons: [(&str, &str, &[&str]); 4] = [
+    let skeletons: [(&str, &str, &[&str]); 6] = [
         ("src/bpf/prxsd.bpf.c", "prxsd.skel.rs", &[]),
         ("src/bpf/taint.bpf.c", "taint.skel.rs", &["-mcpu=v3"]),
         ("src/bpf/probe.bpf.c", "probe.skel.rs", &["-mcpu=v3"]),

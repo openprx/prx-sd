@@ -130,7 +130,10 @@ fn origin_sets_file_bounded() {
 #[test]
 fn host_of_origin_url() {
     assert_eq!(host("https://Example.COM/a/b?c#d").as_deref(), Some("example.com"));
-    assert_eq!(host("http://user:pw@dl.example.org:8443/x").as_deref(), Some("dl.example.org"));
+    assert_eq!(
+        host("http://user:pw@dl.example.org:8443/x").as_deref(),
+        Some("dl.example.org")
+    );
     assert_eq!(host("https://example.com.").as_deref(), Some("example.com"));
     assert_eq!(host("https://example.com:").as_deref(), Some("example.com"));
     assert_eq!(host("ftp://files.example.net").as_deref(), Some("files.example.net"));
@@ -282,12 +285,23 @@ fn origin_rules_in_order() {
         }
     );
     let m = rec(&actor(10, bits::MAIL_CLIENT));
-    assert!(matches!(derive(Some(&m), false, &fixed), Origin::Download { host: None, .. }));
+    assert!(matches!(
+        derive(Some(&m), false, &fixed),
+        Origin::Download { host: None, .. }
+    ));
 
     // Network data: the object's mark, or a creator running network code.
     let cat = rec(&actor(40, 0));
-    assert_eq!(derive(Some(&cat), true, &fixed), Origin::NetworkPipe { writer_exe: SHA });
-    assert_eq!(derive(None, true, &usb), Origin::NetworkPipe { writer_exe: UNKNOWN_EXE });
+    assert_eq!(
+        derive(Some(&cat), true, &fixed),
+        Origin::NetworkPipe { writer_exe: SHA }
+    );
+    assert_eq!(
+        derive(None, true, &usb),
+        Origin::NetworkPipe {
+            writer_exe: UNKNOWN_EXE
+        }
+    );
     let netpipe = Actor {
         netpipe: true,
         governed: true,
@@ -325,7 +339,10 @@ fn origin_rules_in_order() {
 
     // Toolchain and archive tool.
     let ld = rec(&actor(50, bits::TOOLCHAIN));
-    assert_eq!(derive(Some(&ld), false, &usb), Origin::LocalBuild { toolchain_exe: SHA });
+    assert_eq!(
+        derive(Some(&ld), false, &usb),
+        Origin::LocalBuild { toolchain_exe: SHA }
+    );
     let tar = rec(&actor(51, bits::ARCHIVE_TOOL));
     assert_eq!(derive(Some(&tar), false, &usb), Origin::Extracted { parent: None });
 
@@ -464,10 +481,14 @@ fn first_exec_records_origin_without_touching_trust() {
         dl
     );
     let p = s.provenance(&ident(5)).unwrap().unwrap();
-    assert_eq!((p.trust, p.origin.clone(), p.executed), (TrustClass::Untrusted, dl.clone(), true));
+    assert_eq!(
+        (p.trust, p.origin.clone(), p.executed),
+        (TrustClass::Untrusted, dl.clone(), true)
+    );
     // A known origin is kept.
     assert_eq!(
-        j.record_first_exec(ident(5), Path::new("/x"), Origin::Unknown, 10).unwrap(),
+        j.record_first_exec(ident(5), Path::new("/x"), Origin::Unknown, 10)
+            .unwrap(),
         dl
     );
     // An untrusted record of unknown origin takes it.
@@ -485,7 +506,10 @@ fn first_exec_records_origin_without_touching_trust() {
         j.record_first_exec(ident(7), Path::new("/usr/bin/x"), dl, 10).unwrap(),
         Origin::Unknown
     );
-    assert_eq!(s.provenance(&ident(7)).unwrap().unwrap().trust, TrustClass::PackageVerified);
+    assert_eq!(
+        s.provenance(&ident(7)).unwrap().unwrap().trust,
+        TrustClass::PackageVerified
+    );
 }
 
 #[test]
@@ -497,22 +521,19 @@ fn lineage_root_follows_extracted_parents() {
         host: BoundedStr::new("dl.example.com"),
     };
     // installer (downloaded) -> payload (extracted by it) -> stage2.
-    j.record_first_exec(ident(1), Path::new("/d/installer"), dl.clone(), 1).unwrap();
+    j.record_first_exec(ident(1), Path::new("/d/installer"), dl.clone(), 1)
+        .unwrap();
     j.record_first_exec(
         ident(2),
         Path::new("/tmp/payload"),
-        Origin::Extracted {
-            parent: Some(ident(1)),
-        },
+        Origin::Extracted { parent: Some(ident(1)) },
         2,
     )
     .unwrap();
     j.record_first_exec(
         ident(3),
         Path::new("/tmp/stage2"),
-        Origin::Extracted {
-            parent: Some(ident(2)),
-        },
+        Origin::Extracted { parent: Some(ident(2)) },
         3,
     )
     .unwrap();
@@ -532,9 +553,7 @@ fn lineage_root_follows_extracted_parents() {
     j.record_first_exec(
         ident(8),
         Path::new("/tmp/self"),
-        Origin::Extracted {
-            parent: Some(ident(8)),
-        },
+        Origin::Extracted { parent: Some(ident(8)) },
         4,
     )
     .unwrap();

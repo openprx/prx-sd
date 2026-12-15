@@ -1,7 +1,9 @@
 //! The kernel form of the object sets (design 1.6 "Compiled forms", batch
-//! B0-L3): what the loader writes into `protected_inode`, `protected_dir`
-//! and `set_names`, as paths and name hashes. The loader turns the paths
-//! into object keys through the kernel's filesystem table.
+//! B0-L3).
+//!
+//! What the loader writes into `protected_inode`, `protected_dir` and
+//! `set_names`, as paths and name hashes. The loader turns the paths into
+//! object keys through the kernel's filesystem table.
 //!
 //! - **Members** (`protected_inode`): existing objects a pattern names. For a
 //!   pattern ending in `/**` only the directory is recorded (a subtree
@@ -72,7 +74,9 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// FNV-1a 64 of `bytes` from `seed`.
 pub fn fnv(seed: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(seed, |h, b| (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME))
+    bytes
+        .iter()
+        .fold(seed, |h, b| (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME))
 }
 
 /// The mixing function of the taint programs (`mix64` in `taint.bpf.c`).
@@ -302,11 +306,6 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
-    fn host(&self, logical: &Path) -> PathBuf {
-        let rel = logical.strip_prefix("/").unwrap_or(logical);
-        self.root.join(rel)
-    }
-
     fn logical(&self, host: &Path) -> PathBuf {
         host.strip_prefix(self.root)
             .map_or_else(|_| host.to_path_buf(), |r| Path::new("/").join(r))
@@ -326,7 +325,7 @@ impl Resolver<'_> {
         self.descend_names_only(&start, &comps, 0, bits | NM_NOT);
     }
 
-    fn spend(&mut self) -> bool {
+    const fn spend(&mut self) -> bool {
         self.budget += 1;
         if self.budget > self.limits.per_pattern {
             self.plan.truncated = true;
@@ -556,12 +555,17 @@ impl Resolver<'_> {
                 if !d.starts_with(self.root) || d == self.root.parent().unwrap_or(self.root) {
                     break;
                 }
-                let flags = PD_ANCESTOR | if anchor && d != self.root { PD_ANCHOR_ANCESTOR } else { 0 };
+                let flags = PD_ANCESTOR
+                    | if anchor && d != self.root {
+                        PD_ANCHOR_ANCESTOR
+                    } else {
+                        0
+                    };
                 let known = self.plan.dirs.get(d).is_some_and(|v| v.flags & flags == flags);
                 if known {
                     break;
                 }
-                self.dir(&d.to_path_buf(), 0, flags);
+                self.dir(d, 0, flags);
                 if d == self.root {
                     break;
                 }
@@ -671,9 +675,7 @@ fn level_bits(plan: &KernelPlan, anchor: &Path, between: &[String], name: &str) 
                     name: NameKey::Exact(0),
                 }..,
             )
-            .take_while(|(k, _)| {
-                k.anchor == anchor && usize::from(k.depth) == between.len() && k.chain == chain
-            })
+            .take_while(|(k, _)| k.anchor == anchor && usize::from(k.depth) == between.len() && k.chain == chain)
         {
             if !k.name.matches(name) {
                 continue;

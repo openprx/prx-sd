@@ -40,9 +40,9 @@ pub mod notify_fallback;
 pub mod protected_dirs;
 pub mod ransomware;
 pub mod registry_monitor;
-pub mod selfprot;
 #[cfg(unix)]
 pub mod rule_k;
+pub mod selfprot;
 #[cfg(unix)]
 pub mod stop;
 pub mod taint;
