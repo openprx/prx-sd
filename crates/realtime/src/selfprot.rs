@@ -30,8 +30,11 @@ pub const ABSENT_EXIT: u32 = 1;
 pub const ABSENT_DELIBERATE: u32 = 2;
 /// A service started and is not ready yet (marks not in place, C1).
 pub const ABSENT_STARTING: u32 = 3;
+/// The recorded service called execve (S-8).
+pub const ABSENT_EXEC: u32 = 4;
 
-/// A heartbeat older than this puts absent mode in force (1 s).
+/// A heartbeat older than this puts absent mode in force (1 s); so does one
+/// more than this in the future (S-2).
 pub const HEARTBEAT_STALE_NS: u64 = 1_000_000_000;
 /// How often the control thread writes the heartbeat (100 ms).
 pub const HEARTBEAT_EVERY_NS: u64 = 100_000_000;
@@ -71,6 +74,10 @@ pub const SPC_ABSENT_ENTERED: u32 = 3;
 pub const SPC_SELF_REFUSALS: u32 = 4;
 /// `sp_counters` index: `tree_created` inserts that failed.
 pub const SPC_CREATED_FULL: u32 = 5;
+/// `sp_counters` index: `listen_tree` inserts that failed (gap 8).
+pub const SPC_LISTEN_FULL: u32 = 6;
+/// `sp_counters` index: `absent_parked` inserts that failed; the process was killed instead (gap 9).
+pub const SPC_PARK_FULL: u32 = 7;
 /// Size of `sp_counters`.
 pub const SPC_MAX: u32 = 8;
 
@@ -84,6 +91,10 @@ pub const SECURITYFS_MAGIC: u32 = 0x7363_6673;
 pub const BINFMTFS_MAGIC: u32 = 0x4249_4e4d;
 /// `selinuxfs`.
 pub const SELINUX_MAGIC: u32 = 0xf97c_ff8c;
+/// `debugfs` (S-5).
+pub const DEBUGFS_MAGIC: u32 = 0x6462_6720;
+/// `tracefs` (S-5).
+pub const TRACEFS_MAGIC: u32 = 0x7472_6163;
 
 /// Magic of a pseudo filesystem type `kctl_path` can name objects on.
 pub fn pseudo_fs_magic(fstype: &str) -> Option<u32> {
@@ -93,6 +104,8 @@ pub fn pseudo_fs_magic(fstype: &str) -> Option<u32> {
         "securityfs" => Some(SECURITYFS_MAGIC),
         "binfmt_misc" => Some(BINFMTFS_MAGIC),
         "selinuxfs" => Some(SELINUX_MAGIC),
+        "debugfs" => Some(DEBUGFS_MAGIC),
+        "tracefs" => Some(TRACEFS_MAGIC),
         _ => None,
     }
 }
@@ -124,6 +137,12 @@ pub enum AbsentOp {
     RefuseSet,
     /// Tier 1.
     RefuseDoc,
+    /// Tier 1: `truncate(2)` or `ftruncate(2)` of a pre-existing file refused (S-1).
+    RefuseTruncate,
+    /// Tier 2: truncate of a pre-existing file; stopped (the cut data is not recoverable).
+    StopTruncate,
+    /// A process absent mode stopped was resumed by someone else; killed before it ran (S-1).
+    KillParked,
     /// A value this build does not know.
     Unknown(u32),
 }
@@ -144,6 +163,9 @@ impl AbsentOp {
             10 => Self::RefuseRename,
             11 => Self::RefuseSet,
             12 => Self::RefuseDoc,
+            13 => Self::RefuseTruncate,
+            14 => Self::StopTruncate,
+            15 => Self::KillParked,
             other => Self::Unknown(other),
         }
     }
@@ -170,6 +192,14 @@ pub enum SelfRefusal {
     SystemManager,
     /// Unlink or rename inside the mirror lag.
     MirrorLag,
+    /// A write to a cgroup v2 file (MF-5).
+    Cgroup,
+    /// A write to a per-process proc file of a protected process (MF-6).
+    ProcFile,
+    /// `pivot_root`, a mount move or `move_mount` (MF-2).
+    MountMove,
+    /// A remount of a kernel filesystem (S-4).
+    Remount,
     /// A value this build does not know.
     Unknown(u32),
 }
@@ -187,6 +217,10 @@ impl SelfRefusal {
             7 => Self::Socket,
             8 => Self::SystemManager,
             9 => Self::MirrorLag,
+            10 => Self::Cgroup,
+            11 => Self::ProcFile,
+            12 => Self::MountMove,
+            13 => Self::Remount,
             other => Self::Unknown(other),
         }
     }
@@ -380,11 +414,15 @@ pub struct ReconRec {
     pub exe_fs_flags: u32,
     /// The executable is a regular file.
     pub exe_reg: bool,
+    /// Links of the executable: 0 when it was deleted or replaced (S-3).
+    pub exe_nlink: u32,
+    /// Owner of the executable.
+    pub exe_uid: u32,
 }
 
 impl ReconRec {
     /// Size of `struct recon_rec`.
-    pub const KERNEL_SIZE: usize = 96;
+    pub const KERNEL_SIZE: usize = 104;
 
     /// Parses one record.
     pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
@@ -404,6 +442,8 @@ impl ReconRec {
             exe_size: rd_u64(b, 80)?,
             exe_fs_flags: rd_u32(b, 88)?,
             exe_reg: rd_u32(b, 92)? != 0,
+            exe_nlink: rd_u32(b, 96)?,
+            exe_uid: rd_u32(b, 100)?,
         })
     }
 
@@ -474,10 +514,14 @@ pub enum AbsentReason {
     Deliberate,
     /// A service started and is not ready yet.
     Starting,
+    /// The service replaced its image with execve (S-8).
+    Exec,
     /// No heartbeat was ever written.
     NoHeartbeat,
     /// The heartbeat is older than [`HEARTBEAT_STALE_NS`].
     Stale,
+    /// The heartbeat lies more than [`HEARTBEAT_STALE_NS`] in the future (S-2).
+    Future,
     /// An `absent` value this build does not know (treated as absent).
     Unknown(u32),
 }
@@ -488,8 +532,10 @@ impl fmt::Display for AbsentReason {
             Self::Exit => f.write_str("service exited"),
             Self::Deliberate => f.write_str("service stopped"),
             Self::Starting => f.write_str("service starting"),
+            Self::Exec => f.write_str("service replaced by exec"),
             Self::NoHeartbeat => f.write_str("no heartbeat"),
             Self::Stale => f.write_str("heartbeat stale"),
+            Self::Future => f.write_str("heartbeat in the future"),
             Self::Unknown(v) => write!(f, "absent ({v})"),
         }
     }
@@ -503,10 +549,14 @@ pub const fn absent_reason(st: &SdState, now_ns: u64) -> Option<AbsentReason> {
         ABSENT_EXIT => return Some(AbsentReason::Exit),
         ABSENT_DELIBERATE => return Some(AbsentReason::Deliberate),
         ABSENT_STARTING => return Some(AbsentReason::Starting),
+        ABSENT_EXEC => return Some(AbsentReason::Exec),
         other => return Some(AbsentReason::Unknown(other)),
     }
     if st.heartbeat_ns == 0 {
         return Some(AbsentReason::NoHeartbeat);
+    }
+    if st.heartbeat_ns > now_ns.saturating_add(HEARTBEAT_STALE_NS) {
+        return Some(AbsentReason::Future);
     }
     if now_ns > st.heartbeat_ns && now_ns - st.heartbeat_ns > HEARTBEAT_STALE_NS {
         return Some(AbsentReason::Stale);
@@ -589,7 +639,9 @@ impl Heartbeat {
     pub fn arm(&mut self, now_ns: u64) -> (SdState, Absence) {
         let reason = absent_reason(&self.found, now_ns).unwrap_or(AbsentReason::Stale);
         let since = match self.found.absent {
-            ABSENT_EXIT | ABSENT_DELIBERATE if self.found.absent_since_ns != 0 => Some(self.found.absent_since_ns),
+            ABSENT_EXIT | ABSENT_DELIBERATE | ABSENT_EXEC if self.found.absent_since_ns != 0 => {
+                Some(self.found.absent_since_ns)
+            }
             _ if self.found.heartbeat_ns != 0 => Some(self.found.heartbeat_ns.saturating_add(HEARTBEAT_STALE_NS)),
             _ => None,
         };
@@ -805,12 +857,15 @@ pub fn parse_mount_roots(text: &str) -> Vec<MountRoot> {
 /// Where the pseudo filesystems are mounted when the table does not say
 /// (not mounted yet at sd's start; the kernel matches by type, so the entry
 /// holds once they are).
-const KNOWN_PSEUDO: [(&str, &str); 5] = [
+const KNOWN_PSEUDO: [(&str, &str); 8] = [
     ("/proc", "proc"),
     ("/sys", "sysfs"),
     ("/sys/kernel/security", "securityfs"),
     ("/sys/fs/selinux", "selinuxfs"),
     ("/proc/sys/fs/binfmt_misc", "binfmt_misc"),
+    ("/sys/kernel/debug", "debugfs"),
+    ("/sys/kernel/tracing", "tracefs"),
+    ("/sys/kernel/debug/tracing", "tracefs"),
 ];
 
 fn components(p: &Path) -> Vec<String> {
@@ -889,7 +944,7 @@ pub fn kctl_keys(paths: &[SetPath], mounts: &[MountRoot]) -> (Vec<KctlKey>, Vec<
 /// The compiled floor of the `kernel-control` set (`prx-sd-trust`,
 /// `data/object-sets/kernel-control.toml`); the service passes the effective
 /// set, this is the default and the test reference.
-pub const KERNEL_CONTROL_FLOOR: [&str; 10] = [
+pub const KERNEL_CONTROL_FLOOR: [&str; 15] = [
     "/proc/sys/kernel/{core_pattern,modprobe,yama/ptrace_scope,kexec_load_disabled,modules_disabled,unprivileged_bpf_disabled,sysrq}",
     "/proc/sys/kernel/{poweroff_cmd,hotplug}",
     "/proc/sys/dev/tty/legacy_tiocsti",
@@ -900,6 +955,11 @@ pub const KERNEL_CONTROL_FLOOR: [&str; 10] = [
     "/sys/kernel/security/ima/policy",
     "/sys/fs/selinux/{load,enforce}",
     "/proc/sysrq-trigger",
+    "/proc/sys/kernel/{kptr_restrict,dmesg_restrict,perf_event_paranoid,randomize_va_space,io_uring_disabled}",
+    "/proc/sys/fs/{protected_symlinks,protected_hardlinks,protected_fifos,protected_regular,suid_dumpable}",
+    "/proc/sys/net/core/bpf_jit_harden",
+    "/sys/kernel/debug/**",
+    "/sys/kernel/tracing/**",
 ];
 
 /// The compiled floor of the `kernel-code` set (`prx-sd-trust`,
@@ -960,11 +1020,20 @@ pub fn sys_uid_max(login_defs: Option<&str>) -> u32 {
 
 // ── Conservative reconstruction (design 1.11) ───────────────────────────────
 
-/// Whether the executable a reconstruction record names is untrusted: no
-/// key, not a regular file, open for writing, on an `FS_NOTRUST`
-/// filesystem, or no current trusted entry (the kernel's `file_trusted`).
+/// Whether the executable a reconstruction record names is untrusted.
+///
+/// Untrusted: no key, not a regular file, open for writing, deleted or
+/// replaced (no link left, S-3: the package databases keep no hash of the
+/// old version, so an upgrade cannot be told from a swap), on an
+/// `FS_NOTRUST` filesystem, or no current trusted entry (the kernel's
+/// `file_trusted`).
 pub fn exe_untrusted(rec: &ReconRec, tv: Option<&TrustedVal>, wgen: WgenState, current_wgen: u64) -> bool {
-    if !rec.exe_has_key || !rec.exe_reg || rec.exe_writers > 0 || rec.exe_fs_flags & taint::FS_NOTRUST != 0 {
+    if !rec.exe_has_key
+        || !rec.exe_reg
+        || rec.exe_writers > 0
+        || rec.exe_nlink == 0
+        || rec.exe_fs_flags & taint::FS_NOTRUST != 0
+    {
         return true;
     }
     !tv.is_some_and(|tv| tv.trusts(rec.exe_ctime_ns, rec.exe_size, rec.uid, wgen, current_wgen))
@@ -1149,7 +1218,10 @@ pub fn plan_map(name: &str, old: Option<&MapSpec>, new: &MapSpec) -> Result<MapA
     let Some(old) = old else {
         return Ok(MapAction::Create);
     };
-    if old == new {
+    if LAYOUT_CONFIG.contains(&name) {
+        return Ok(MapAction::Create);
+    }
+    if old == new && !NEVER_REUSED.contains(&name) {
         return Ok(MapAction::Reuse);
     }
     if old.map_type != new.map_type {
@@ -1168,6 +1240,122 @@ pub fn plan_map(name: &str, old: Option<&MapSpec>, new: &MapSpec) -> Result<MapA
             to: new.value_size,
         })),
         std::cmp::Ordering::Greater => Err(MigrateError::ValueShrank(name.to_owned())),
+    }
+}
+
+/// Version of the pinned map layout; its maps and structs are recorded in
+/// `src/bpf/layouts/v<L>.toml` and checked by `tests/layout_abi.rs`
+/// (migration design Part A: append-only).
+///
+/// 2: write generation, `gov_lost`, `tree_cgroup`, `fs_retired`, the 48-byte
+/// `taint_cfg` (fix round 2). 3: `gov_lost` keyed by object and tree, the
+/// write-generation table sized from `trusted_inode` (fix round 3); the
+/// self-protection, memory and network maps of B0-L2S, L2M and L7N.
+pub const LAYOUT_VERSION: u32 = 3;
+
+/// Maps a layout never shares with another, even with an identical definition.
+///
+/// Migration design section 1, Part A: each layout gates on its own
+/// configuration, keeps its own service record and rings, and counts its own
+/// tree members, so attaching a new layout never switches the old one off
+/// and a double-applied count never reaches the other.
+pub const NEVER_REUSED: [&str; 9] = [
+    "taint_cfg",
+    "sp_cfg",
+    "sd_state",
+    "crit_ring",
+    "mem_ring",
+    "net_ring",
+    "counters",
+    "sp_counters",
+    "tree_members",
+];
+
+/// The configuration and service record of a layout: written by the start
+/// of that layout, never copied from another (a copy would bring the old
+/// generation number and service record along).
+pub const LAYOUT_CONFIG: [&str; 3] = ["taint_cfg", "sp_cfg", "sd_state"];
+
+/// Offsets of the frozen prefix of `struct taint_cfg` (Part A): a later
+/// layout appends only, so a successor service writes `sd_tgid` into an older
+/// layout and sets `generation` to 0 to turn it off.
+pub const TAINT_CFG_SD_TGID_AT: usize = 8;
+/// See [`TAINT_CFG_SD_TGID_AT`].
+pub const TAINT_CFG_GENERATION_AT: usize = 32;
+
+/// `value` with its first bytes replaced by `prefix`: a write of a frozen
+/// prefix into another layout's (equal or larger) value. `None` when the
+/// value is shorter than the prefix.
+pub fn with_prefix(value: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = value.to_vec();
+    out.get_mut(..prefix.len())?.copy_from_slice(prefix);
+    Some(out)
+}
+
+/// The layout directories newer than `current` that hold pinned maps (a
+/// downgrade: never migrated or unpinned, migration design section 5).
+pub fn newer_layouts<S: AsRef<str>>(entries: &[S], current: u32, with_maps: impl Fn(&str) -> bool) -> Vec<u32> {
+    let mut out: Vec<u32> = entries
+        .iter()
+        .filter_map(|e| {
+            let name = e.as_ref();
+            let v: u32 = name.strip_prefix('v')?.parse().ok()?;
+            (v > current && with_maps(name)).then_some(v)
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Degraded row D-KCTL (bit 14 of A29d).
+pub const D_KCTL: u32 = 1 << 14;
+/// Degraded row D-ROOT (bit 16): tier 1 refusals that protect sd from
+/// governed root are missing.
+pub const D_ROOT: u32 = 1 << 16;
+/// Degraded row D-SVC (bit 17): self-protection did not load; absent mode
+/// and the heartbeat are not enforced.
+pub const D_SVC: u32 = 1 << 17;
+/// Degraded row D-MIGRATE (bit 24): another map layout was found; this start
+/// did not carry its state (fresh start with reconstruction), or a newer
+/// layout is left attached (downgrade).
+pub const D_MIGRATE: u32 = 1 << 24;
+
+/// What a start found about self-protection and the layouts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpDegraded {
+    /// The self-protection object is loaded and attached.
+    pub loaded: bool,
+    /// The runtime runs at tier 1.
+    pub tier1: bool,
+    /// Tier 1 links of the object that are not attached.
+    pub missing_tier1: Vec<&'static str>,
+    /// The older layout this start did not migrate.
+    pub migrate_from: Option<u32>,
+    /// Newer layouts left attached.
+    pub newer: Vec<u32>,
+    /// Tier 2 drift that could not be restored.
+    pub drift_unrestored: bool,
+}
+
+impl SpDegraded {
+    /// The A29d rows (`D_*` bits).
+    pub const fn rows(&self) -> u32 {
+        let mut r = 0;
+        if !self.loaded {
+            r |= D_SVC;
+            if self.tier1 {
+                r |= D_ROOT;
+            }
+        } else if self.tier1 && !self.missing_tier1.is_empty() {
+            r |= D_ROOT;
+        }
+        if self.migrate_from.is_some() || !self.newer.is_empty() {
+            r |= D_MIGRATE;
+        }
+        if self.drift_unrestored {
+            r |= D_KCTL;
+        }
+        r
     }
 }
 
@@ -1428,6 +1616,151 @@ mod io {
 #[cfg(target_os = "linux")]
 pub use io::{BINFMT_DIR, DriftCheck, check_and_restore, record_baseline};
 
+// ── Unpinning without following symlinks (MF-1) ─────────────────────────────
+
+#[cfg(unix)]
+pub mod unpin {
+    //! Removal of a pinned tree that never follows a symlink.
+    //!
+    //! A path walk (`read_dir`, `remove_file` on joined paths) follows a
+    //! symlink planted inside the tree, so an unpin could remove files
+    //! anywhere sd can write. Here the root is reached one component at a
+    //! time with `O_NOFOLLOW`, every entry is classified with
+    //! `fstatat(AT_SYMLINK_NOFOLLOW)` relative to its directory's descriptor,
+    //! a non-directory (a pin, or a symlink) is removed by name with
+    //! `unlinkat`, and a directory is entered only through `openat` with
+    //! `O_NOFOLLOW`. On Linux each directory of the tree must be on bpffs
+    //! when `bpffs_only` is set.
+
+    use nix::dir::Dir;
+    use nix::errno::Errno;
+    use nix::fcntl::{AtFlags, OFlag, openat};
+    use nix::sys::stat::{Mode, SFlag, fstatat};
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    use std::ffi::{CStr, OsStr};
+    use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Component, Path};
+
+    /// Deepest directory level below the root that is entered.
+    pub const MAX_DEPTH: u32 = 16;
+
+    fn dir_flags() -> OFlag {
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+    }
+
+    fn open_dir(at: Option<&OwnedFd>, name: &OsStr) -> nix::Result<OwnedFd> {
+        let fd = openat(
+            at.map(std::os::fd::AsRawFd::as_raw_fd),
+            name,
+            dir_flags(),
+            Mode::empty(),
+        )?;
+        // SAFETY: openat returned a new descriptor that nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_fs(fd: &OwnedFd, bpffs_only: bool) -> nix::Result<()> {
+        if !bpffs_only {
+            return Ok(());
+        }
+        let st = nix::sys::statfs::fstatfs(fd.as_fd())?;
+        if st.filesystem_type() == nix::sys::statfs::BPF_FS_MAGIC {
+            Ok(())
+        } else {
+            Err(Errno::EXDEV)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the same signature as the Linux check, which fails off bpffs"
+    )]
+    fn check_fs(fd: &OwnedFd, bpffs_only: bool) -> nix::Result<()> {
+        let _ = (fd.as_fd(), bpffs_only);
+        Ok(())
+    }
+
+    fn is_dir(at: &OwnedFd, name: &CStr) -> nix::Result<bool> {
+        let st = fstatat(Some(at.as_raw_fd()), name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        Ok(SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR)
+    }
+
+    /// Removes the entry `name` of the directory `at`, and below it.
+    fn remove_at(at: &OwnedFd, name: &CStr, depth: u32, bpffs_only: bool) -> nix::Result<()> {
+        if !is_dir(at, name)? {
+            return unlinkat(Some(at.as_raw_fd()), name, UnlinkatFlags::NoRemoveDir);
+        }
+        if depth >= MAX_DEPTH {
+            return Err(Errno::ELOOP);
+        }
+        let dir = open_dir(Some(at), OsStr::from_bytes(name.to_bytes()))?;
+        check_fs(&dir, bpffs_only)?;
+        empty_dir(&dir, depth.saturating_add(1), bpffs_only)?;
+        unlinkat(Some(at.as_raw_fd()), name, UnlinkatFlags::RemoveDir)
+    }
+
+    fn empty_dir(dir: &OwnedFd, depth: u32, bpffs_only: bool) -> nix::Result<()> {
+        let names: Vec<std::ffi::CString> = {
+            let dup = dir
+                .try_clone()
+                .map_err(|e| Errno::from_raw(e.raw_os_error().unwrap_or(0)))?;
+            let mut d = Dir::from_fd(std::os::fd::IntoRawFd::into_raw_fd(dup))?;
+            d.iter()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_owned())
+                .filter(|n| n.to_bytes() != b"." && n.to_bytes() != b"..")
+                .collect()
+        };
+        for n in names {
+            match remove_at(dir, &n, depth, bpffs_only) {
+                Ok(()) | Err(Errno::ENOENT) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Unpins `path` and everything below it (a pin, or a directory of pins
+    /// and directories) without following any symlink, its own components
+    /// included. A missing `path` is not an error.
+    ///
+    /// # Errors
+    ///
+    /// A component of `path` that is a symlink (`ELOOP`), a directory of the
+    /// tree that is not on bpffs with `bpffs_only` (`EXDEV`, Linux), a tree
+    /// deeper than [`MAX_DEPTH`], or a failed removal.
+    pub fn unpin_tree(path: &Path, bpffs_only: bool) -> std::io::Result<()> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(std::io::Error::from_raw_os_error(Errno::EINVAL as i32));
+        };
+        let mut at = open_dir(None, OsStr::new("/")).map_err(std::io::Error::from)?;
+        for c in parent.components() {
+            match c {
+                Component::RootDir => {}
+                Component::Normal(n) => match open_dir(Some(&at), n) {
+                    Ok(fd) => at = fd,
+                    Err(Errno::ENOENT) => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                },
+                _ => return Err(std::io::Error::from_raw_os_error(Errno::EINVAL as i32)),
+            }
+        }
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::from_raw_os_error(Errno::EINVAL as i32))?;
+        if is_dir(&at, &name).is_ok_and(|d| d) {
+            let dir = open_dir(Some(&at), OsStr::from_bytes(name.to_bytes())).map_err(std::io::Error::from)?;
+            check_fs(&dir, bpffs_only).map_err(std::io::Error::from)?;
+        }
+        match remove_at(&at, &name, 0, bpffs_only) {
+            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
@@ -1441,7 +1774,7 @@ mod tests {
         assert_eq!(KctlKey::default().to_kernel_bytes().len(), 16);
         assert_eq!(SockKey::default().to_kernel_bytes().len(), 32);
         assert_eq!(ReconEnt::default().to_kernel_bytes().len(), 32);
-        assert_eq!(ReconRec::KERNEL_SIZE, 96);
+        assert_eq!(ReconRec::KERNEL_SIZE, 104);
         assert_eq!(PT_STOP_ABSENT & taint::PT_STOP_REASONS, PT_STOP_ABSENT);
         assert_eq!(PT_STOP_ABSENT & taint::PT_STOP_GOVLOST, 0);
         assert_eq!(
@@ -1482,6 +1815,8 @@ mod tests {
         b[28..32].copy_from_slice(&1u32.to_ne_bytes());
         b[56..64].copy_from_slice(&99u64.to_ne_bytes()); // exe.subvol
         b[88..92].copy_from_slice(&taint::FS_NOTRUST.to_ne_bytes());
+        b[96..100].copy_from_slice(&2u32.to_ne_bytes());
+        b[100..104].copy_from_slice(&1000u32.to_ne_bytes());
         let recs = ReconRec::parse_all(&b);
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0].tgid, 42);
@@ -1489,7 +1824,8 @@ mod tests {
         assert!(recs[0].has_entry);
         assert_eq!(recs[0].exe.subvol, 99);
         assert_eq!(recs[0].exe_fs_flags, taint::FS_NOTRUST);
-        assert_eq!(ReconRec::parse_all(&b[..100]).len(), 1, "a partial record is dropped");
+        assert_eq!((recs[0].exe_nlink, recs[0].exe_uid), (2, 1000));
+        assert_eq!(ReconRec::parse_all(&b[..150]).len(), 1, "a partial record is dropped");
     }
 
     // ── Heartbeat ──
@@ -1514,13 +1850,17 @@ mod tests {
             (ABSENT_EXIT, AbsentReason::Exit),
             (ABSENT_DELIBERATE, AbsentReason::Deliberate),
             (ABSENT_STARTING, AbsentReason::Starting),
+            (ABSENT_EXEC, AbsentReason::Exec),
             (77, AbsentReason::Unknown(77)),
         ] {
             let s = SdState { absent: v, ..present };
             assert_eq!(absent_reason(&s, 10_000_000_000), Some(r));
         }
-        // A heartbeat "in the future" (clock confusion) is not stale.
-        assert_eq!(absent_reason(&present, 1), None);
+        // A heartbeat up to 1 s ahead is not stale; further ahead it was not
+        // written by a running service (S-2).
+        assert_eq!(absent_reason(&present, 9_000_000_000), None);
+        assert_eq!(absent_reason(&present, 8_999_999_999), Some(AbsentReason::Future));
+        assert_eq!(absent_reason(&present, 1), Some(AbsentReason::Future));
     }
 
     #[test]
@@ -1717,9 +2057,12 @@ mod tests {
             hash: helper.1
         }));
         assert!(keys.contains(&KctlKey::whole_fs(BINFMTFS_MAGIC)));
+        assert!(keys.contains(&KctlKey::whole_fs(DEBUGFS_MAGIC)));
+        assert!(keys.contains(&KctlKey::whole_fs(TRACEFS_MAGIC)));
         // 9 kernel values, legacy_tiocsti, userfaultfd, binfmt_misc, uevent_helper,
-        // 3 AppArmor files, the IMA policy, 2 SELinux files, sysrq-trigger.
-        assert_eq!(keys.len(), 20);
+        // 3 AppArmor files, the IMA policy, 2 SELinux files, sysrq-trigger;
+        // 11 security sysctls (S-5), debugfs and tracefs.
+        assert_eq!(keys.len(), 33);
     }
 
     #[test]
@@ -1854,6 +2197,7 @@ mod tests {
             exe_reg: true,
             exe_ctime_ns: 5,
             exe_size: 6,
+            exe_nlink: 1,
             ..ReconRec::default()
         };
         let tv = TrustedVal {
@@ -1869,6 +2213,10 @@ mod tests {
         assert!(exe_untrusted(&rec, Some(&tv), st, 4), "written since");
         assert!(exe_untrusted(&rec, None, st, 3), "no entry");
         assert!(exe_untrusted(&ReconRec { exe_writers: 1, ..rec }, Some(&tv), st, 3));
+        assert!(
+            exe_untrusted(&ReconRec { exe_nlink: 0, ..rec }, Some(&tv), st, 3),
+            "deleted or replaced since it started (S-3)"
+        );
         assert!(exe_untrusted(
             &ReconRec {
                 exe_fs_flags: taint::FS_NOTRUST,
@@ -2059,6 +2407,139 @@ mod tests {
             ]
         );
         assert_eq!(diff_drift(&base, &[], &base.binfmt), Vec::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpin_never_follows_a_planted_symlink() {
+        let base = tempfile::tempdir().unwrap();
+        // macOS: /var and /tmp are symlinks; the walk refuses a symlinked component.
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let canary = base.join("canary");
+        std::fs::create_dir(&canary).unwrap();
+        std::fs::write(canary.join("keep"), b"x").unwrap();
+        let pins = base.join("pins");
+        std::fs::create_dir_all(pins.join("maps/sub")).unwrap();
+        std::fs::write(pins.join("maps/a"), b"").unwrap();
+        std::fs::write(pins.join("maps/sub/b"), b"").unwrap();
+        std::os::unix::fs::symlink(&canary, pins.join("maps/evil")).unwrap();
+        std::os::unix::fs::symlink(canary.join("keep"), pins.join("maps/sub/evil2")).unwrap();
+        unpin::unpin_tree(&pins, false).unwrap();
+        assert!(!pins.exists(), "the tree is gone");
+        assert!(canary.join("keep").exists(), "the symlink target survived");
+
+        // A symlinked root itself is refused, not followed.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&canary, &link).unwrap();
+        unpin::unpin_tree(&link.join("keep"), false).unwrap_err();
+        assert!(canary.join("keep").exists());
+        // The root being a symlink: the name is removed, the target stays.
+        unpin::unpin_tree(&link, false).unwrap();
+        assert!(!link.exists() && canary.join("keep").exists());
+        // Missing paths are not an error.
+        unpin::unpin_tree(&base.join("nothing/here"), false).unwrap();
+    }
+
+    #[test]
+    fn configuration_rings_and_counts_are_never_shared_across_layouts() {
+        let spec = MapSpec {
+            map_type: 2,
+            key_size: 4,
+            value_size: 48,
+            max_entries: 1,
+            map_flags: 0,
+        };
+        for name in NEVER_REUSED {
+            assert_ne!(plan_map(name, Some(&spec), &spec).unwrap(), MapAction::Reuse, "{name}");
+        }
+        for name in LAYOUT_CONFIG {
+            assert_eq!(plan_map(name, Some(&spec), &spec).unwrap(), MapAction::Create, "{name}");
+        }
+        assert_eq!(plan_map("tree_state", Some(&spec), &spec).unwrap(), MapAction::Reuse);
+        // The frozen prefix of taint_cfg sits where the successor writes it.
+        let c = taint::TaintCfg {
+            sd_tgid: 0x1122_3344,
+            generation: 0x5566_7788,
+            ..taint::TaintCfg::default()
+        }
+        .to_kernel_bytes();
+        assert_eq!(
+            c[TAINT_CFG_SD_TGID_AT..TAINT_CFG_SD_TGID_AT + 4],
+            0x1122_3344u32.to_ne_bytes()
+        );
+        assert_eq!(
+            c[TAINT_CFG_GENERATION_AT..TAINT_CFG_GENERATION_AT + 4],
+            0x5566_7788u32.to_ne_bytes()
+        );
+        assert_eq!(with_prefix(&[9; 6], &[1, 2]), Some(vec![1, 2, 9, 9, 9, 9]));
+        assert_eq!(with_prefix(&[9; 1], &[1, 2]), None);
+    }
+
+    #[test]
+    fn newer_layouts_are_listed_and_left_alone() {
+        let entries = ["v1", "v3", "v4", "v6", "probe", ".probe-v3"];
+        assert_eq!(newer_layouts(&entries, 3, |n| n != "v6"), vec![4]);
+        assert_eq!(newer_layouts(&entries, 3, |_| true), vec![4, 6]);
+        assert_eq!(migration_source(&entries, 3, |_| true), Some(1));
+    }
+
+    #[test]
+    fn self_protection_rows() {
+        let ok = SpDegraded {
+            loaded: true,
+            tier1: true,
+            ..SpDegraded::default()
+        };
+        assert_eq!(ok.rows(), 0);
+        assert_eq!(
+            SpDegraded {
+                loaded: false,
+                ..ok.clone()
+            }
+            .rows(),
+            D_SVC | D_ROOT
+        );
+        assert_eq!(
+            SpDegraded {
+                loaded: false,
+                tier1: false,
+                ..ok.clone()
+            }
+            .rows(),
+            D_SVC
+        );
+        assert_eq!(
+            SpDegraded {
+                missing_tier1: vec!["sp_t1_path_chmod"],
+                ..ok.clone()
+            }
+            .rows(),
+            D_ROOT
+        );
+        assert_eq!(
+            SpDegraded {
+                migrate_from: Some(2),
+                ..ok.clone()
+            }
+            .rows(),
+            D_MIGRATE
+        );
+        assert_eq!(
+            SpDegraded {
+                newer: vec![5],
+                ..ok.clone()
+            }
+            .rows(),
+            D_MIGRATE
+        );
+        assert_eq!(
+            SpDegraded {
+                drift_unrestored: true,
+                ..ok
+            }
+            .rows(),
+            D_KCTL
+        );
     }
 
     #[test]

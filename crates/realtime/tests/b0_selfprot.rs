@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 use libbpf_rs::{MapCore as _, MapFlags, MapHandle};
 use prx_sd_realtime::cgroup::DEFAULT_CGROUP_ROOT;
 use prx_sd_realtime::ebpf::pin::monotonic_ns;
-use prx_sd_realtime::ebpf::{TaintMaps, TaintOptions, TaintRuntime};
+use prx_sd_realtime::ebpf::{ArmAt, TaintMaps, TaintOptions, TaintRuntime};
 use prx_sd_realtime::ebpf::{loader::LAYOUT_VERSION, probe};
 use prx_sd_realtime::selfprot::{
     self as sp, ABSENT_DELIBERATE, ABSENT_EXIT, ABSENT_NONE, PT_STOP_ABSENT, SPC_ABSENT_ENTERED, StartKind,
@@ -155,7 +155,33 @@ fn helper_ops() {
                     .and_then(|mut f| f.write_all(b"new")),
             ),
             "unlink" => errno_of(&fs::remove_file(p[1])),
+            "symlink" => errno_of(&std::os::unix::fs::symlink(p[1], p[2])),
+            "mkdir" => errno_of(&fs::create_dir(p[1])),
+            "kill" => {
+                let (pid, sig): (i32, i32) = (p[1].parse().unwrap(), p[2].parse().unwrap());
+                // SAFETY: kill(2) with a pid and a signal number.
+                let rc = unsafe { libc::kill(pid, sig) };
+                last_errno(i64::from(rc))
+            }
+            "prlimit" => {
+                // The target's own RLIMIT_NOFILE written back: harmless if the refusal fails.
+                let pid: i32 = p[1].parse().unwrap();
+                let mut cur = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: prlimit(2) reading into a valid rlimit.
+                let rc = unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, std::ptr::null(), &raw mut cur) };
+                if rc == 0 {
+                    // SAFETY: prlimit(2) writing a valid rlimit.
+                    let rc = unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, &raw const cur, std::ptr::null_mut()) };
+                    last_errno(i64::from(rc))
+                } else {
+                    last_errno(i64::from(rc))
+                }
+            }
             "rename" => errno_of(&fs::rename(p[1], p[2])),
+            "link" => errno_of(&fs::hard_link(p[1], p[2])),
             "connect" => errno_of(&std::os::unix::net::UnixStream::connect(p[1])),
             "connect_dgram" => {
                 let s = std::os::unix::net::UnixDatagram::unbound();
@@ -196,6 +222,7 @@ fn helper_service() {
     let mut opts = TaintOptions::from_decision(&decision);
     opts.pin_dir = PathBuf::from(std::env::var("PRXSD_SP_PIN").unwrap());
     opts.scope_cgroup = Some(PathBuf::from(std::env::var("PRXSD_SP_SCOPE").unwrap()));
+    opts.arm = ArmAt::Start;
     let rt = TaintRuntime::start(&opts).expect("service start");
     assert!(rt.selfprot().is_some(), "self-protection loaded");
     say("READY");
@@ -450,6 +477,7 @@ impl H {
         let mut opts = TaintOptions::from_decision(&decision);
         opts.pin_dir = pin_dir_for(SEQ.fetch_add(1, Ordering::Relaxed), LAYOUT_VERSION);
         opts.scope_cgroup = Some(scope.dir.clone());
+        opts.arm = ArmAt::Start;
         f(&mut opts);
         let rt = TaintRuntime::start(&opts).expect("programs load (root and BTF needed)");
         assert!(rt.selfprot().is_some(), "self-protection loaded");
@@ -568,7 +596,50 @@ impl H {
     }
 
     fn rearm(&mut self) -> prx_sd_realtime::ebpf::Armed {
-        self.rt.selfprot_mut().unwrap().arm(&mut |_| {}).unwrap()
+        self.rt.selfprot_mut().unwrap().arm(Box::new(|_| true)).unwrap()
+    }
+
+    /// Arms with a copier that versions each file under the test directory a
+    /// stopped process holds open as `<path>.v1`; `ok` false: the copy fails.
+    fn rearm_copying(&mut self, ok: bool) -> prx_sd_realtime::ebpf::Armed {
+        let base = fs::canonicalize(self.dir.path()).unwrap();
+        self.rt
+            .selfprot_mut()
+            .unwrap()
+            .arm(Box::new(move |r| {
+                if !ok {
+                    return false;
+                }
+                let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", r.tgid)) else {
+                    return false;
+                };
+                for e in rd.flatten() {
+                    if let Ok(t) = fs::read_link(e.path())
+                        && t.starts_with(&base)
+                        && t.is_file()
+                    {
+                        let mut v = t.clone().into_os_string();
+                        v.push(".v1");
+                        if fs::copy(&t, v).is_err() {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }))
+            .unwrap()
+    }
+
+    /// The parked-stop kill is attached (`fexit/get_signal`): an outside
+    /// `SIGCONT` ends an absent-stopped process before it runs again.
+    fn parked_kill(&self) -> bool {
+        !self.rt.selfprot().unwrap().status().missing.contains(&"sp_get_signal")
+    }
+
+    /// Forgets that `pid` is parked, so an outside `SIGCONT` resumes it (the
+    /// kernels without `fexit/get_signal`, and the KC-12 check behind them).
+    fn unpark(&self, pid: u32) {
+        let _ = self.pinned("absent_parked").delete(&pid.to_ne_bytes());
     }
 
     /// A start on the same pinned state, as a service restart does.
@@ -701,16 +772,49 @@ fn kc15_absent_mode_before_group_release() {
 
 #[test]
 #[ignore = "root: BPF"]
+fn upgrade_with_layout_change_fresh_start_reconstructs() {
+    // Without the migrator (migration design Part B) a start of layout L+1
+    // next to the pinned state of layout L does not carry it over: it starts
+    // fresh, retires L after the flip and reports D-MIGRATE, and the
+    // conservative reconstruction governs the running untrusted process again.
+    let mut h = H::new();
+    let ops = h.ops();
+    h.wait_governed(ops.pid());
+    let old_dir = h.rt.pin_dir().to_owned();
+    let mut next = h.opts.clone();
+    next.pin_dir = old_dir.parent().unwrap().join(format!("v{}", LAYOUT_VERSION + 1));
+    let rt = TaintRuntime::start(&next).expect("start of the next layout");
+    assert_eq!(rt.start_kind(), StartKind::Fresh);
+    let degraded = rt.selfprot_degraded();
+    assert_eq!(degraded.migrate_from, Some(LAYOUT_VERSION));
+    assert_ne!(degraded.rows() & sp::D_MIGRATE, 0);
+    assert!(!old_dir.exists(), "the old layout is retired");
+    h.opts = next;
+    h.maps = rt.maps().clone();
+    let old = std::mem::replace(&mut h.rt, rt);
+    drop(old);
+    h.trust_basics();
+    let sp = h.rt.selfprot_mut().unwrap();
+    sp.set_trust_loaded(1, 1);
+    let report = sp.reconstruct().unwrap();
+    assert!(report.stable && report.governed >= 1, "{report:?}");
+    h.wait_governed(ops.pid());
+}
+
+#[test]
+#[ignore = "root: BPF"]
 fn taint_survives_upgrade_with_layout_change() {
-    // The pinned state of layout L is found by a start of layout L+1 next to
-    // it: the planner reuses every unchanged map, so taint carries over, and
-    // the old layout is retired. (Value conversions are unit-tested.)
+    // The opt-in copy (`layout_migration`): the pinned state of layout L is
+    // found by a start of layout L+1 next to it, the planner reuses every
+    // unchanged map, so taint carries over, and the old layout is retired.
+    // (Value conversions are unit-tested.)
     let mut h = H::new();
     let ops = h.ops();
     let before = h.wait_governed(ops.pid());
     let old_dir = h.rt.pin_dir().to_owned();
     let mut next = h.opts.clone();
     next.pin_dir = old_dir.parent().unwrap().join(format!("v{}", LAYOUT_VERSION + 1));
+    next.layout_migration = true;
     let rt = TaintRuntime::start(&next).expect("start of the next layout");
     assert_eq!(rt.start_kind(), StartKind::Migrated { from: LAYOUT_VERSION });
     assert!(!old_dir.exists(), "the old layout is retired");
@@ -765,7 +869,10 @@ fn start_without_pins_governs_untrusted_running_processes() {
         .trust_file(&f, &snap, TrustClass::PackageVerified, 0, TRUST_ANY_UID)
         .unwrap();
     h.trust_basics();
-    let report = h.rt.selfprot_mut().unwrap().reconstruct().unwrap();
+    let sp = h.rt.selfprot_mut().unwrap();
+    sp.set_trust_loaded(1, 2);
+    let report = sp.reconstruct().unwrap();
+    assert!(report.stable, "{report:?}");
     assert!(report.roots >= 1 && report.governed >= 2, "{report:?}");
     let root = h.wait_governed(parent.id());
     let desc = h.wait_governed(child);
@@ -815,11 +922,43 @@ fn absent_stop_resumed_by_other_then_unlink_killed_t2() {
     h.go_absent();
     assert_eq!(ops.run_no_result(&["hold_w", f.to_str().unwrap()]), None);
     assert!(ops.wait_state('T'));
+    if h.parked_kill() {
+        // SAFETY: kill(2) with a child's pid and SIGCONT.
+        unsafe { libc::kill(ops.pid() as i32, libc::SIGCONT) };
+        assert_eq!(ops.wait_killed(), Some(libc::SIGKILL), "killed before it runs again");
+        assert!(other.exists());
+        return;
+    }
     // SAFETY: kill(2) with a child's pid and SIGCONT.
     unsafe { libc::kill(ops.pid() as i32, libc::SIGCONT) };
     let _ = ops.line("RES ", WAIT);
     assert_eq!(ops.run_no_result(&["unlink", other.to_str().unwrap()]), None);
     assert_eq!(ops.wait_killed(), Some(libc::SIGKILL));
+}
+
+#[test]
+#[ignore = "root: BPF, tier 2"]
+fn absent_stop_resumed_by_other_killed_at_once_t2() {
+    // S-5: the parked stop is ended by a kill the moment anyone but the
+    // service continues it; the process never runs another instruction.
+    let mut h = H::new();
+    if skip_unless(!h.tier1(), "tier 2 only") || skip_unless(h.parked_kill(), "no fexit/get_signal") {
+        return;
+    }
+    h.versioned();
+    let f = h.pre_existing("doc.txt");
+    let mut ops = h.ops();
+    h.go_absent();
+    assert_eq!(ops.run_no_result(&["hold_w", f.to_str().unwrap()]), None);
+    assert!(ops.wait_state('T'));
+    // SAFETY: kill(2) with a child's pid and SIGCONT.
+    unsafe { libc::kill(ops.pid() as i32, libc::SIGCONT) };
+    assert_eq!(ops.wait_killed(), Some(libc::SIGKILL));
+    assert!(
+        ops.line("RES ", Duration::from_millis(300)).is_none(),
+        "the open never returned"
+    );
+    assert_eq!(fs::read(&f).unwrap(), b"original");
 }
 
 #[test]
@@ -831,8 +970,13 @@ fn reconstruction_refused_without_trust_data() {
     h.maps = rt.maps().clone();
     let old = std::mem::replace(&mut h.rt, rt);
     drop(old);
-    let err = h.rt.selfprot_mut().unwrap().reconstruct().unwrap_err();
-    assert!(format!("{err:#}").contains("no trusted entries"), "{err:#}");
+    let sp = h.rt.selfprot_mut().unwrap();
+    let err = sp.reconstruct().unwrap_err();
+    assert!(format!("{err:#}").contains("not marked loaded"), "{err:#}");
+    // Marked loaded while trusted_inode is still empty: refused all the same.
+    sp.set_trust_loaded(1, 5);
+    let err = sp.reconstruct().unwrap_err();
+    assert!(format!("{err:#}").contains("0 trusted entries loaded"), "{err:#}");
 }
 
 // ── Heartbeat and absent mode ───────────────────────────────────────────────
@@ -911,9 +1055,34 @@ fn governed_stopped_on_write_open_while_service_down_t2() {
     assert!(ops.wait_state('T'), "stopped");
     let e = h.maps.lookup_pid(ops.pid()).unwrap().unwrap();
     assert_ne!(e.flags & PT_STOP_ABSENT, 0);
-    let armed = h.rearm();
+    let armed = h.rearm_copying(true);
     assert!(armed.resumed.contains(&ops.pid()), "resumed at the restart");
     assert_eq!(ops.line("RES ", WAIT).as_deref(), Some("0"));
+    // MF-3: what it held open was versioned before it ran again.
+    assert_eq!(fs::read(h.path("doc.txt.v1")).unwrap(), b"original");
+}
+
+#[test]
+#[ignore = "root: BPF, tier 2"]
+fn absent_stopped_held_when_copy_fails_t2() {
+    // MF-3: a process whose open files could not be copied is not resumed.
+    let mut h = H::new();
+    if skip_unless(!h.tier1(), "tier 2 only") {
+        return;
+    }
+    h.versioned();
+    let f = h.pre_existing("doc.txt");
+    let mut ops = h.ops();
+    h.go_absent();
+    assert_eq!(ops.run_no_result(&["hold_w", f.to_str().unwrap()]), None);
+    assert!(ops.wait_state('T'), "stopped");
+    let armed = h.rearm_copying(false);
+    assert!(armed.held.contains(&ops.pid()), "{armed:?}");
+    assert!(!armed.resumed.contains(&ops.pid()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ops.state(), Some('T'), "still stopped");
+    let e = h.maps.lookup_pid(ops.pid()).unwrap().unwrap();
+    assert_ne!(e.flags & PT_STOP_ABSENT, 0, "the stop reason stays");
 }
 
 #[test]
@@ -929,7 +1098,9 @@ fn resumed_stopped_process_write_killed_t2() {
     h.go_absent();
     assert_eq!(ops.run_no_result(&["hold_w", f.to_str().unwrap()]), None);
     assert!(ops.wait_state('T'));
-    // Someone else resumes it while the service is down.
+    // Someone else resumes it while the service is down (a kernel without
+    // the parked kill, or a park record lost).
+    h.unpark(ops.pid());
     // SAFETY: kill(2) with a child's pid and SIGCONT.
     unsafe { libc::kill(ops.pid() as i32, libc::SIGCONT) };
     assert_eq!(ops.line("RES ", WAIT).as_deref(), Some("0"), "the open completes");
@@ -953,6 +1124,7 @@ fn kc12_fentry_sigkill_no_further_write() {
     h.go_absent();
     assert_eq!(ops.run_no_result(&["hold_w", f.to_str().unwrap()]), None);
     assert!(ops.wait_state('T'));
+    h.unpark(ops.pid());
     // SAFETY: kill(2) with a child's pid and SIGCONT.
     unsafe { libc::kill(ops.pid() as i32, libc::SIGCONT) };
     let _ = ops.line("RES ", WAIT);
@@ -1124,6 +1296,76 @@ fn bpffs_umount_by_tainted_root_refused_t1() {
 
 #[test]
 #[ignore = "root: BPF, tier 1"]
+fn bpffs_symlink_by_tainted_root_refused_t1() {
+    // MF-1: a symlink planted among the pins would redirect the service's
+    // own unpin; no new name is made on bpffs by a governed caller.
+    let Some(h) = t1() else { return };
+    let mut ops = h.ops();
+    let planted = h.rt.pin_dir().join("maps").join("planted");
+    let target = h.path("victim");
+    fs::create_dir_all(&target).unwrap();
+    assert_eq!(
+        ops.run(&["symlink", target.to_str().unwrap(), planted.to_str().unwrap()]),
+        EPERM
+    );
+    assert!(fs::symlink_metadata(&planted).is_err());
+    // A hard link to a pin is refused too.
+    let cfg = h.rt.pin_dir().join("maps").join("taint_cfg");
+    let other = h.rt.pin_dir().join("maps").join("cfg-link");
+    assert_eq!(
+        ops.run(&["link", cfg.to_str().unwrap(), other.to_str().unwrap()]),
+        EPERM
+    );
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn bpffs_mkdir_symlink_refused_t1() {
+    let Some(h) = t1() else { return };
+    let mut ops = h.ops();
+    let gen_dir = h.rt.pin_dir().join("links").join(format!("g{}", h.rt.generation() + 1));
+    assert_eq!(
+        ops.run(&["mkdir", gen_dir.to_str().unwrap()]),
+        EPERM,
+        "next generation directory"
+    );
+    assert!(!gen_dir.exists());
+    let top =
+        h.rt.pin_dir()
+            .parent()
+            .unwrap()
+            .join(format!("v{}", LAYOUT_VERSION + 1));
+    assert_eq!(
+        ops.run(&["symlink", h.rt.pin_dir().to_str().unwrap(), top.to_str().unwrap()]),
+        EPERM,
+        "a fake newer layout"
+    );
+    assert!(fs::symlink_metadata(&top).is_err());
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn bpffs_move_by_tainted_root_refused_t1() {
+    let Some(h) = t1() else { return };
+    let mut ops = h.ops();
+    let maps = h.rt.pin_dir().join("maps");
+    let cfg = maps.join("sd_state");
+    let moved = maps.join("sd_state.old");
+    assert_eq!(
+        ops.run(&["rename", cfg.to_str().unwrap(), moved.to_str().unwrap()]),
+        EPERM
+    );
+    let links = h.rt.pin_dir().join("links");
+    let away = h.rt.pin_dir().join("links-away");
+    assert_eq!(
+        ops.run(&["rename", links.to_str().unwrap(), away.to_str().unwrap()]),
+        EPERM
+    );
+    assert!(cfg.exists() && links.exists());
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
 fn mount_over_proc_by_tainted_root_refused_t1() {
     let Some(h) = t1() else { return };
     let point = h.path("proc");
@@ -1157,6 +1399,107 @@ fn cgroup_kill_of_sd_by_tainted_root_refused_t1() {
     assert!(victim.try_wait().unwrap().is_none(), "the victim lives");
     let _ = victim.kill();
     let _ = victim.wait();
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn sd_cgroup_memory_max_by_tainted_root_refused_t1() {
+    // MF-6: no cgroup v2 file is written by a governed caller (sd's memory
+    // limit, its pids limit, a freeze). A sacrificial cgroup stands in for
+    // sd's, and the value written is its current one.
+    let Some(h) = t1() else { return };
+    let cg = h.scope.child("victim-limits");
+    let mut ops = h.ops();
+    let mut tried = 0;
+    for file in ["memory.max", "pids.max", "cgroup.max.depth", "cgroup.freeze"] {
+        let p = cg.join(file);
+        let Some(v) = current(p.to_str().unwrap()) else {
+            continue;
+        };
+        tried += 1;
+        assert_eq!(ops.run(&["write", p.to_str().unwrap(), &v]), EPERM, "{file}");
+    }
+    assert!(tried > 0, "no cgroup file to write");
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn oom_score_adj_of_sd_by_tainted_root_refused_t1() {
+    let Some(h) = t1() else { return };
+    let mut ops = h.ops();
+    let me = std::process::id();
+    for file in ["oom_score_adj", "oom_adj", "timerslack_ns"] {
+        let p = format!("/proc/{me}/{file}");
+        let Some(v) = current(&p) else { continue };
+        assert_eq!(ops.run(&["write", &p, &v]), EPERM, "{p}");
+        assert_eq!(current(&p).as_deref(), Some(v.as_str()));
+    }
+    // Its own proc files stay writable.
+    let own = format!("/proc/{}/oom_score_adj", ops.pid());
+    let v = current(&own).unwrap();
+    assert_eq!(ops.run(&["write", &own, &v]), 0);
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn prlimit_of_sd_by_tainted_root_refused_t1() {
+    let Some(h) = t1() else { return };
+    h.maps
+        .protect_process(std::process::id(), None, prx_sd_realtime::memory::PP_SD)
+        .unwrap();
+    let mut ops = h.ops();
+    assert_eq!(ops.run(&["prlimit", &std::process::id().to_string()]), EPERM);
+    assert_eq!(ops.run(&["prlimit", "0"]), 0, "its own limits");
+}
+
+#[test]
+#[ignore = "root: BPF, tier 1"]
+fn pid1_signal_by_tainted_root_refused_t1() {
+    // MF-8: a signal to the service manager. SIGRTMIN+21 turns systemd's
+    // status display off: harmless if the refusal failed. The runtime unit
+    // half of MF-8 (/run/systemd/transient and the generator directories) is
+    // enforced by the object-set merge and tested with it.
+    let Some(h) = t1() else { return };
+    if skip_unless(Path::new("/run/systemd/system").exists(), "PID 1 is not systemd") {
+        return;
+    }
+    let mut ops = h.ops();
+    let sig = libc::SIGRTMIN() + 21;
+    assert_eq!(ops.run(&["kill", "1", &sig.to_string()]), EPERM);
+    assert_eq!(ops.run(&["kill", "1", "0"]), 0, "signal 0 only tests existence");
+}
+
+#[test]
+#[ignore = "root: BPF"]
+fn selfprot_load_failure_keeps_running_generation() {
+    // MF-4: a restart whose self-protection fails to load is refused before
+    // the flip; the running generation, its self-protection included, stays.
+    let mut h = H::new();
+    let gen_before = h.rt.generation();
+    let exit_link =
+        h.rt.pin_dir()
+            .join("links")
+            .join(format!("g{gen_before}"))
+            .join("sp_exit");
+    assert!(exit_link.exists());
+    let mut bad = h.opts.clone();
+    bad.fail_selfprot = true;
+    let err = TaintRuntime::start(&bad).err().expect("the restart is refused");
+    assert!(format!("{err:#}").contains("running generation stays"), "{err:#}");
+    assert!(exit_link.exists(), "the old exit hook stays attached");
+    let next = h.rt.pin_dir().join("links").join(format!("g{}", gen_before + 1));
+    assert!(!next.exists(), "nothing of the refused start is left pinned");
+    assert_eq!(
+        h.sd_state().absent,
+        ABSENT_NONE,
+        "the running service still owns the record"
+    );
+    // A fresh start (nothing pinned) goes on without it: D-SVC.
+    h.rt.unpin_all().unwrap();
+    let rt = TaintRuntime::start(&bad).expect("a fresh start degrades");
+    assert!(rt.selfprot().is_none());
+    assert_ne!(rt.selfprot_degraded().rows() & sp::D_SVC, 0);
+    let _ = std::mem::replace(&mut h.rt, rt);
 }
 
 #[test]

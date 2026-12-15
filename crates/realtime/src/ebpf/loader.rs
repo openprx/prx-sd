@@ -320,12 +320,8 @@ use taint_skel::{TaintSkel, TaintSkelBuilder};
 
 /// Root of sd's pinned BPF state (design 1.11).
 pub const PIN_ROOT: &str = "/sys/fs/bpf/prx-sd";
-/// Version of the pinned map layout; a change needs the migration of B0-L2S.
-///
-/// 2: write generation, `gov_lost`, `tree_cgroup`, `fs_retired`, the 48-byte
-/// `taint_cfg` (fix round 2). 3: `gov_lost` keyed by object and tree, the
-/// write-generation table sized from `trusted_inode` (fix round 3).
-pub const LAYOUT_VERSION: u32 = 3;
+/// Version of the pinned map layout ([`crate::selfprot::LAYOUT_VERSION`]).
+pub const LAYOUT_VERSION: u32 = crate::selfprot::LAYOUT_VERSION;
 /// Upper bound of the fallback hash (design 1.4).
 pub const FALLBACK_CAP_MAX: u32 = 4_194_304;
 /// Capacity of `trusted_inode` (`max_entries` in `taint.bpf.c`).
@@ -342,12 +338,9 @@ pub const WGEN_CAP_DEFAULT: u32 = TRUSTED_CAP + WGEN_HEADROOM;
 
 /// How to load the taint programs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "test-hooks",
-    expect(
-        clippy::struct_excessive_bools,
-        reason = "independent load options; the fourth is the test-only hook switch"
-    )
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent load options, each read by its own step of the start"
 )]
 pub struct TaintOptions {
     /// `<root>/v<layout>`; maps go under `maps/`, links under `links/g<generation>/`.
@@ -377,8 +370,16 @@ pub struct TaintOptions {
     /// Tests only: load as if `bpf_loop` were absent (the pre-5.17 argument rule, audit MF-4).
     #[cfg(feature = "test-hooks")]
     pub no_bpf_loop: bool,
+    /// Tests only: the self-protection load fails (MF-4).
+    #[cfg(feature = "test-hooks")]
+    pub fail_selfprot: bool,
     /// Who clears absent mode after the activation (B0-L2S, design 1.11).
     pub arm: super::pin::ArmAt,
+    /// Carry the pinned state of an older map layout over (the copy of
+    /// `pin::Migration`). Off until the migrator of the migration design
+    /// (Part B) lands: an older layout is then retired after the flip and
+    /// this start reconstructs (D-MIGRATE, MF-7).
+    pub layout_migration: bool,
     /// Flip `taint_cfg.generation` to the new programs inside
     /// [`TaintRuntime::start`]. `false` leaves them attached but inactive
     /// (the previous generation, if any, keeps acting) until
@@ -410,7 +411,10 @@ impl TaintOptions {
             hide_sb_shutdown: false,
             #[cfg(feature = "test-hooks")]
             no_bpf_loop: false,
-            arm: super::pin::ArmAt::Start,
+            #[cfg(feature = "test-hooks")]
+            fail_selfprot: false,
+            arm: super::pin::ArmAt::Caller,
+            layout_migration: false,
             activate: true,
         }
     }
@@ -2181,19 +2185,10 @@ pub(super) fn stale_link_paths(links_dir: &Path, keep: &Path) -> Vec<PathBuf> {
     rd.flatten().map(|e| e.path()).filter(|p| p != keep).collect()
 }
 
-/// Unpins every link at `path` (a pinned link, or a directory of them).
+/// Unpins every link at `path` (a pinned link, or a directory of them),
+/// never following a symlink (MF-1).
 pub(super) fn unpin_links(path: &Path) -> Result<()> {
-    if path.is_dir() {
-        for e in std::fs::read_dir(path)
-            .with_context(|| format!("read {}", path.display()))?
-            .flatten()
-        {
-            std::fs::remove_file(e.path()).with_context(|| format!("unpin {}", e.path().display()))?;
-        }
-        std::fs::remove_dir(path).with_context(|| format!("remove {}", path.display()))
-    } else {
-        std::fs::remove_file(path).with_context(|| format!("unpin {}", path.display()))
-    }
+    super::pin::unpin_tree(path)
 }
 
 /// The cgroup id of a test scope and its level below the cgroup v2 root.
@@ -2219,9 +2214,15 @@ pub struct TaintRuntime {
     active: bool,
     /// The old map layout this start reuses; retired after the flip (B0-L2S MF-7).
     migration: Option<super::pin::Migration>,
+    /// An older layout this start did not carry over (version, directory):
+    /// retired after the flip (MF-7, D-MIGRATE).
+    retire: Option<(u32, PathBuf)>,
+    /// Newer layouts left attached (a downgrade, D-MIGRATE).
+    newer: Vec<u32>,
     /// Kept for the steps of [`Self::activate`] that follow the flip.
     tier: Tier,
     scoped: bool,
+    #[cfg(feature = "test-hooks")]
     arm: super::pin::ArmAt,
 }
 
@@ -2294,11 +2295,43 @@ impl TaintRuntime {
         // Design 1.11, upgrade with a new map layout: no state of this layout,
         // but an older layout next to it.
         let from_pins = prev.is_some();
-        let old_layout = if from_pins {
+        let found_old = if from_pins {
             None
         } else {
-            super::pin::find_old_layout(&opts.pin_dir)?
+            super::pin::find_old_layout(&opts.pin_dir).unwrap_or_else(|e| {
+                tracing::warn!("older map layout not read: {e:#}");
+                None
+            })
         };
+        // MF-7: without the migrator an older layout is not carried over.
+        // It keeps acting (absent mode) until the flip, this service is
+        // recorded in it (M2), and it is retired after the flip; this start
+        // is fresh and reconstructs (D-MIGRATE).
+        let (old_layout, retire) = match found_old {
+            Some(o) if !opts.layout_migration => {
+                super::pin::adopt_layout(&o.dir);
+                tracing::warn!(
+                    from = o.version,
+                    "older map layout found and not migrated: fresh start with reconstruction (D-MIGRATE)"
+                );
+                (None, Some((o.version, o.dir)))
+            }
+            other => (other, None),
+        };
+        // A newer layout (a downgrade) is never migrated or unpinned; this
+        // service records itself in it and heartbeats it.
+        let current_layout = opts
+            .pin_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix('v'))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(LAYOUT_VERSION);
+        let newer = super::pin::newer_layouts(&opts.pin_dir, current_layout);
+        for (v, dir) in &newer {
+            tracing::warn!(layout = v, "newer map layout left attached (downgrade, D-MIGRATE)");
+            super::pin::adopt_layout(dir);
+        }
         let prev = prev.or_else(|| old_layout.as_ref().and_then(|o| o.cfg));
         let prev_gen = prev.map_or(0, |c| c.generation);
         let task_storage = match prev.map(|c| c.storage_mode) {
@@ -2388,9 +2421,24 @@ impl TaintRuntime {
                 (load_taint(&plan, false)?, false)
             }
         };
+        // MF-4: while programs of a running generation or another layout
+        // act, a self-protection failure aborts this start before the flip:
+        // the old generation, whose self-protection is in force, stays.
+        let old_in_force = from_pins || retire.is_some() || migrated_from.is_some();
         let sp_plan = sp_plan(&plan);
-        let sp_skel = match super::pin::load_selfprot(&sp_plan) {
+        #[cfg(feature = "test-hooks")]
+        let loaded = if opts.fail_selfprot {
+            Err(anyhow::anyhow!("self-protection load failure injected"))
+        } else {
+            super::pin::load_selfprot(&sp_plan)
+        };
+        #[cfg(not(feature = "test-hooks"))]
+        let loaded = super::pin::load_selfprot(&sp_plan);
+        let sp_skel = match loaded {
             Ok(s) => Some(s),
+            Err(e) if old_in_force => {
+                return Err(e).context("B0 self-protection not loaded; the running generation stays in force");
+            }
             Err(e) => {
                 tracing::error!("B0 self-protection not loaded (degraded: D-SVC, D-ROOT): {e:#}");
                 None
@@ -2471,47 +2519,39 @@ impl TaintRuntime {
             Err(e) => tracing::warn!("package manager locations not loaded: {e:#}"),
         }
         // Self-protection configuration and sets; absent mode until armed.
-        let selfprot = match sp_skel {
-            Some(s) => match super::pin::SelfProtection::new(s, maps.clone(), &plan.maps_dir, opts.tier) {
-                Ok(sp) => Some(sp),
-                Err(e) => {
-                    tracing::error!("B0 self-protection not configured (degraded: D-SVC, D-ROOT): {e:#}");
-                    None
+        let extra_states: Vec<MapHandle> = newer
+            .iter()
+            .filter_map(|(_, dir)| MapHandle::from_pinned_path(dir.join("maps").join("sd_state")).ok())
+            .collect();
+        let mut selfprot = match sp_skel {
+            Some((s, missing)) => {
+                match super::pin::SelfProtection::new(s, maps.clone(), &plan.maps_dir, opts.tier, missing, extra_states)
+                {
+                    Ok(sp) => Some(sp),
+                    Err(e) if old_in_force => {
+                        return Err(e)
+                            .context("B0 self-protection not configured; the running generation stays in force");
+                    }
+                    Err(e) => {
+                        tracing::error!("B0 self-protection not configured (degraded: D-SVC, D-ROOT): {e:#}");
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
 
-        // 4. Attach the new generation.
+        // 4. Attach the new generation. Any failure unpins what was attached
+        // (MF-4): the generation was never flipped, so nothing else changes.
         let gen_dir = links_dir.join(format!("g{}", plan.my_gen));
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&gen_dir)
             .with_context(|| format!("create {}", gen_dir.display()))?;
-        for (name, prog, enabled) in attach_list(&skel, &plan) {
-            if !enabled {
-                continue;
-            }
-            let path = gen_dir.join(name);
-            if path.exists() {
-                std::fs::remove_file(&path).with_context(|| format!("remove stale {}", path.display()))?;
-            }
-            let mut link = match prog.attach() {
-                Ok(link) => link,
-                // An optional entry program whose function is in BTF but cannot be
-                // traced (inlined or cloned): its fall-back engages, B0 stays up (MF-10).
-                Err(e) if entry::optional(name) => {
-                    tracing::warn!(program = name, "optional entry program not attached: {e:#}");
-                    entry::attach_failed(&maps, name);
-                    continue;
-                }
-                Err(e) => return Err(e).with_context(|| format!("attach {name}")),
-            };
-            link.pin(&path).with_context(|| format!("pin link {name}"))?;
-        }
-        if let Some(sp) = &selfprot {
-            super::pin::attach_selfprot(sp.skel(), &sp_plan, &gen_dir)?;
+        if let Err(e) = attach_generation(&skel, &plan, &maps, &gen_dir, selfprot.as_mut(), &sp_plan, old_in_force) {
+            super::pin::clear_dir(&gen_dir);
+            return Err(e);
         }
 
         tracing::info!(
@@ -2536,8 +2576,11 @@ impl TaintRuntime {
             start_kind,
             active: false,
             migration,
+            retire,
+            newer: newer.iter().map(|(v, _)| *v).collect(),
             tier: opts.tier,
             scoped: opts.scope_cgroup.is_some(),
+            #[cfg(feature = "test-hooks")]
             arm: opts.arm,
         };
         if opts.activate {
@@ -2545,7 +2588,64 @@ impl TaintRuntime {
         }
         Ok(rt)
     }
+}
 
+/// Step 4 of [`TaintRuntime::start`]: attaches every enabled taint program
+/// and the self-protection programs, pinning their links under `gen_dir`. A
+/// self-protection attach failure is an error while an old generation acts
+/// (MF-4), else self-protection is dropped (D-SVC).
+fn attach_generation(
+    skel: &TaintSkel<'static>,
+    plan: &LoadPlan,
+    maps: &TaintMaps,
+    gen_dir: &Path,
+    selfprot: Option<&mut super::pin::SelfProtection>,
+    sp_plan: &super::pin::SpPlan,
+    old_in_force: bool,
+) -> Result<()> {
+    {
+        for (name, prog, enabled) in attach_list(skel, plan) {
+            if !enabled {
+                continue;
+            }
+            let path = gen_dir.join(name);
+            if path.exists() {
+                std::fs::remove_file(&path).with_context(|| format!("remove stale {}", path.display()))?;
+            }
+            let mut link = match prog.attach() {
+                Ok(link) => link,
+                // An optional entry program whose function is in BTF but cannot be
+                // traced (inlined or cloned): its fall-back engages, B0 stays up (MF-10).
+                Err(e) if entry::optional(name) => {
+                    tracing::warn!(program = name, "optional entry program not attached: {e:#}");
+                    entry::attach_failed(maps, name);
+                    continue;
+                }
+                Err(e) => return Err(e).with_context(|| format!("attach {name}")),
+            };
+            link.pin(&path).with_context(|| format!("pin link {name}"))?;
+        }
+    }
+    if let Some(sp) = selfprot {
+        let mut missing = Vec::new();
+        match super::pin::attach_selfprot(sp.skel(), sp_plan, gen_dir, &mut missing) {
+            Ok(()) => sp.note_missing(missing),
+            Err(e) if old_in_force => {
+                return Err(e).context("B0 self-protection not attached; the running generation stays in force");
+            }
+            Err(e) => {
+                // The taint links stay; the attached self-protection links are
+                // detached with the generation directory only on a later
+                // restart, and act as the runtime's (D-SVC is reported).
+                tracing::error!("B0 self-protection not attached whole (degraded: D-SVC, D-ROOT): {e:#}");
+                sp.note_failed();
+            }
+        }
+    }
+    Ok(())
+}
+
+impl TaintRuntime {
     /// Steps 5 and 6 of [`Self::start`]: `taint_cfg.generation` flips to this
     /// runtime's programs in one map write, the old map layout of a migration
     /// is retired, then the links of every other generation are unpinned and,
@@ -2564,6 +2664,9 @@ impl TaintRuntime {
         {
             tracing::warn!("old layout not fully retired: {e:#}");
         }
+        if let Some((_, dir)) = &self.retire {
+            super::pin::retire_layout(dir);
+        }
 
         // 6. Detach the old generation.
         let links_dir = self.pin_dir.join("links");
@@ -2576,9 +2679,10 @@ impl TaintRuntime {
         // Mounts that appeared while loading.
         self.maps.refresh_fs_table()?;
         memory::after_attach(&self.maps, self.tier, self.scoped);
+        #[cfg(feature = "test-hooks")]
         if self.arm == super::pin::ArmAt::Start
             && let Some(sp) = self.selfprot.as_mut()
-            && let Err(e) = sp.arm(&mut |_| {})
+            && let Err(e) = sp.arm(Box::new(|_| true))
         {
             tracing::error!("B0 self-protection not armed: {e:#}");
         }
@@ -2596,6 +2700,20 @@ impl TaintRuntime {
     /// loaded (design 1.11).
     pub const fn start_kind(&self) -> crate::selfprot::StartKind {
         self.start_kind
+    }
+
+    /// What self-protection and the layouts report for the A29d rows
+    /// (`SpDegraded::rows`: D-SVC, D-ROOT, D-MIGRATE, D-KCTL).
+    pub fn selfprot_degraded(&self) -> crate::selfprot::SpDegraded {
+        let sp = self.selfprot.as_ref();
+        crate::selfprot::SpDegraded {
+            loaded: sp.is_some_and(super::pin::SelfProtection::attached),
+            tier1: self.tier == Tier::Tier1,
+            missing_tier1: sp.map_or_default(super::pin::SelfProtection::missing_tier1),
+            migrate_from: self.retire.as_ref().map(|(v, _)| *v),
+            newer: self.newer.clone(),
+            drift_unrestored: false,
+        }
     }
 
     /// The self-protection object, when it loaded.
@@ -2633,12 +2751,7 @@ impl TaintRuntime {
         }
         let _ = std::fs::remove_dir(&links_dir);
         let maps_dir = self.pin_dir.join("maps");
-        if let Ok(rd) = std::fs::read_dir(&maps_dir) {
-            for e in rd.flatten() {
-                std::fs::remove_file(e.path()).with_context(|| format!("unpin {}", e.path().display()))?;
-            }
-        }
-        let _ = std::fs::remove_dir(&maps_dir);
+        super::pin::unpin_tree(&maps_dir)?;
         let _ = std::fs::remove_dir(&self.pin_dir);
         Ok(())
     }

@@ -439,11 +439,15 @@ pub enum DegradedRow {
     SocketFamilies,
     /// D-UCONN, bit 23: Unix connects to resolvers and forwarders not refused (B0-L7N).
     UnixConnects,
+    /// D-MIGRATE, bit 24: another map layout was found and its state not
+    /// carried over (fresh start with reconstruction), or a newer layout is
+    /// left attached after a downgrade (B0-L2S, migration design Part A).
+    LayoutMigration,
 }
 
 impl DegradedRow {
     /// Every row, in bit order.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::A2RootUnlink,
         Self::A2SnapshotIoctl,
         Self::A3RenameInto,
@@ -468,6 +472,7 @@ impl DegradedRow {
         Self::DnsUnproxied,
         Self::SocketFamilies,
         Self::UnixConnects,
+        Self::LayoutMigration,
     ];
 
     /// The fixed bit number of the row.
@@ -497,6 +502,7 @@ impl DegradedRow {
             Self::DnsUnproxied => 21,
             Self::SocketFamilies => 22,
             Self::UnixConnects => 23,
+            Self::LayoutMigration => 24,
         }
     }
 
@@ -1956,6 +1962,13 @@ mod tests {
             assert_eq!(D_SOCK, DegradedRow::SocketFamilies.mask());
             assert_eq!(D_UCONN, DegradedRow::UnixConnects.mask());
             assert_eq!(prx_sd_realtime::memory::D_MAP, DegradedRow::MappedTrustedWrite.mask());
+        }
+        {
+            use prx_sd_realtime::selfprot::{D_KCTL, D_MIGRATE, D_ROOT, D_SVC};
+            assert_eq!(D_KCTL, DegradedRow::KernelControl.mask());
+            assert_eq!(D_ROOT, DegradedRow::TaintedRootT2.mask());
+            assert_eq!(D_SVC, DegradedRow::ServiceAbsentT2.mask());
+            assert_eq!(D_MIGRATE, DegradedRow::LayoutMigration.mask());
         }
         assert_eq!(
             DegradedRow::from_bits(DegradedRow::A2RootUnlink.mask() | DegradedRow::TaintedRootT2.mask()),

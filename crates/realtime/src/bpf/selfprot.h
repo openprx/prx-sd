@@ -28,11 +28,20 @@
 #define ABSENT_EXIT       1 /* the last thread of the service exited (sched_process_exit, KC-15) */
 #define ABSENT_DELIBERATE 2 /* the service wrote it before a deliberate exit */
 #define ABSENT_STARTING   3 /* a service started and is not yet ready (marks not in place, C1) */
+#define ABSENT_EXEC       4 /* the recorded service called execve (sched_process_exec, S-8) */
 
-/* A heartbeat older than this puts absent mode in force (design 1.11). */
+/*
+ * A heartbeat older than this puts absent mode in force (design 1.11); so
+ * does one more than this in the future (a forged or corrupted value, S-2).
+ */
 #define HEARTBEAT_STALE_NS 1000000000ULL
 
-/* Single entry of `sd_state`: heartbeat and service identity (design 1.11). */
+/*
+ * Single entry of `sd_state`: heartbeat and service identity (design 1.11).
+ * The whole struct is a frozen prefix (migration design, Part A): a later
+ * layout only appends, and a successor service writes `heartbeat_ns`,
+ * `start_boottime`, `tgid` and `absent` of an older layout.
+ */
 struct sd_state {
     __u64 heartbeat_ns;    /* CLOCK_MONOTONIC of the last heartbeat (suspend does not age it); 0: none */
     __u64 absent_since_ns; /* CLOCK_MONOTONIC when an exit or a deliberate stop set `absent`; 0: not set */
@@ -100,6 +109,8 @@ struct recon_rec {
     __u64 exe_size;
     __u32 exe_fs_flags;
     __u32 exe_reg;        /* the executable is a regular file */
+    __u32 exe_nlink;      /* links of the executable: 0 when it was deleted or replaced (S-3) */
+    __u32 exe_uid;        /* owner of the executable */
 };
 
 /* Value of `recon_plan[tgid]`: what sp_recon_apply writes into the process entry. */
@@ -114,6 +125,21 @@ struct recon_ent {
 
 /* aux of an EV_TREE_NEW raised by the reconstruction */
 #define RECON_AUX 1
+
+/*
+ * protected_proc of memory.bpf.c, declared identically here so the pin is
+ * shared (the bits are memory.h's PP_*).
+ */
+struct prot_proc {
+    __u64 start_boottime; /* 0: any process with this tgid */
+    __u32 bits;
+    __u32 pad;
+};
+#ifndef PP_SD
+#define PP_SD      (1u << 0)
+#define PP_AGENT   (1u << 1)
+#define PP_SECPROC (1u << 2)
+#endif
 
 /*
  * Critical ring kinds of this unit (design 1.10: absent-mode records go on the
@@ -136,6 +162,9 @@ struct recon_ent {
 #define ABS_REFUSE_RENAME 10 /* T1 */
 #define ABS_REFUSE_SET    11 /* T1 */
 #define ABS_REFUSE_DOC    12 /* T1 */
+#define ABS_REFUSE_TRUNC  13 /* T1: truncate(2) or ftruncate(2) of a pre-existing file refused (S-1) */
+#define ABS_STOP_TRUNC    14 /* T2: truncate of a pre-existing file; stopped (the data is gone: D-SVC) */
+#define ABS_KILL_PARKED   15 /* a process stopped by absent mode was resumed by someone else: killed on its way back to user mode (S-1) */
 
 /* aux of EV_SP_REFUSED */
 #define SPR_BPF       1 /* bpf() */
@@ -147,6 +176,10 @@ struct recon_ent {
 #define SPR_SOCKET    7 /* governed root connect or send to a root daemon not on the allow list */
 #define SPR_SYSMGR    8 /* governed root write-open of /run/initctl */
 #define SPR_MIRROR    9 /* unlink or rename of an object inside the mirror lag (3.6.3) */
+#define SPR_CGROUP   10 /* write to a cgroup v2 file (MF-5) */
+#define SPR_PROCFS   11 /* write to a per-process proc file of sd, the agent, a security process or PID 1 (MF-6) */
+#define SPR_PIVOT    12 /* pivot_root, a mount move or move_mount (MF-2) */
+#define SPR_REMOUNT  13 /* remount of a kernel filesystem (S-4) */
 
 /* Counter indices of `sp_counters` */
 #define SPC_ABSENT_STOPS     0
@@ -155,6 +188,8 @@ struct recon_ent {
 #define SPC_ABSENT_ENTERED   3
 #define SPC_SELF_REFUSALS    4
 #define SPC_CREATED_FULL     5 /* tree_created inserts that failed: such objects read as pre-existing */
+#define SPC_LISTEN_FULL      6 /* listen_tree inserts that failed: such listeners are not the tree's own (refused) */
+#define SPC_PARK_FULL        7 /* absent_parked inserts that failed: the stopped process is killed instead */
 #define SPC_MAX              8
 
 #endif /* __PRXSD_SELFPROT_H */

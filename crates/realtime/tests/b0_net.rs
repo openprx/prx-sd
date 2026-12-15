@@ -1880,7 +1880,10 @@ fn n_resolver_unix_socket_refused_t1() {
             drop(c);
         }
     });
-    assert_eq!(h.net.maps().set_resolver_sockets(std::slice::from_ref(&sock)).unwrap(), 1);
+    assert_eq!(
+        h.net.maps().set_resolver_sockets(std::slice::from_ref(&sock)).unwrap(),
+        1
+    );
     let (mut p, _) = h.governed(&s(&[&format!("unix {}", sock.display())]));
     let r = p.errno(0);
     if h.tier1() {

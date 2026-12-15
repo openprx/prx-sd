@@ -46,21 +46,30 @@ use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Who clears absent mode after a start (design 1.11: absent mode stays in
 /// force until the service's marks are in place).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ArmAt {
-    /// [`super::TaintRuntime::start`] arms once the programs are attached:
-    /// for a runtime that has no marks of its own to wait for.
-    #[default]
-    Start,
     /// The caller arms with [`SelfProtection::arm`] once its own marks (the
-    /// fanotify groups of the versioning and the mirror) are in place.
+    /// fanotify groups of the versioning and the mirror) are in place, and
+    /// hands it the copier that versions what a stopped process holds open
+    /// (MF-3). The only choice outside tests.
+    #[default]
     Caller,
+    /// Tests only: [`super::TaintRuntime::start`] arms once the programs are
+    /// attached, with a copier that takes no copy and resumes every stopped
+    /// process (a harness has no versioning of its own).
+    #[cfg(feature = "test-hooks")]
+    Start,
 }
+
+/// Copies what a process absent mode stopped holds open for writing, before
+/// it is resumed (`pidfd_getfd`, design 1.11); `true` when the copies were
+/// taken. A process whose copy failed is not resumed (MF-3).
+pub type Copier = Box<dyn FnMut(&TrustRec) -> bool + Send>;
 
 // ── Clocks and descriptors ──────────────────────────────────────────────────
 
@@ -94,15 +103,15 @@ fn pidfd_open_thread(tid: u32) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// `SIGCONT` through a pidfd opened before the start-time check, so a reused
+/// A signal through a pidfd opened before the start-time check, so a reused
 /// pid is never signalled.
-fn sigcont(pidfd: BorrowedFd<'_>) -> std::io::Result<()> {
+fn signal(pidfd: BorrowedFd<'_>, sig: libc::c_int) -> std::io::Result<()> {
     // SAFETY: pidfd_send_signal with a valid pidfd, a signal number, no siginfo and no flags.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
             pidfd.as_raw_fd(),
-            libc::SIGCONT,
+            sig,
             std::ptr::null::<libc::siginfo_t>(),
             0,
         )
@@ -124,19 +133,10 @@ fn dir_entries(dir: &Path) -> Vec<String> {
     )
 }
 
-/// Unpins everything at `path`: a pin, or a directory of pins and directories.
-fn unpin_tree(path: &Path) -> Result<()> {
-    if path.is_dir() {
-        for e in std::fs::read_dir(path)
-            .with_context(|| format!("read {}", path.display()))?
-            .flatten()
-        {
-            unpin_tree(&e.path())?;
-        }
-        std::fs::remove_dir(path).with_context(|| format!("remove {}", path.display()))
-    } else {
-        std::fs::remove_file(path).with_context(|| format!("unpin {}", path.display()))
-    }
+/// Unpins everything at `path`: a pin, or a directory of pins and
+/// directories, never following a symlink and only on bpffs (MF-1).
+pub(super) fn unpin_tree(path: &Path) -> Result<()> {
+    sp::unpin::unpin_tree(path, true).with_context(|| format!("unpin {}", path.display()))
 }
 
 // ── Loading and attaching ───────────────────────────────────────────────────
@@ -165,19 +165,20 @@ impl SpPlan {
 }
 
 /// The taint maps this object shares, by pin name.
-const SHARED_MAPS: [&str; 6] = [
+const SHARED_MAPS: [&str; 7] = [
     "tree_state",
     "tree_members",
     "fs_index",
     "taint_cfg",
     "counters",
     "crit_ring",
+    "protected_proc",
 ];
 
 /// This object's own maps, by pin name (`protected_inode` and `doc_inode`
 /// are filled by the object-set and network batches, which declare them
 /// identically).
-pub const OWN_MAPS: [&str; 12] = [
+pub const OWN_MAPS: [&str; 13] = [
     "sd_state",
     "sp_cfg",
     "sp_counters",
@@ -190,10 +191,12 @@ pub const OWN_MAPS: [&str; 12] = [
     "sock_allow",
     "listen_tree",
     "recon_plan",
+    "absent_parked",
 ];
 
 /// One program of the object: its link name, the program for each refusal
 /// mechanism, and the kernel functions it needs.
+#[derive(Clone, Copy)]
 struct Prog {
     link: &'static str,
     /// Tracing program, or the LSM variant of a tier 1 program.
@@ -204,6 +207,10 @@ struct Prog {
     func: Option<&'static str>,
     /// LSM hook of the LSM variant.
     hook: Option<&'static str>,
+    /// Part of the core: a load that fails with the core alone fails the
+    /// object. Every other program is added one at a time when the full load
+    /// fails, and reported when it does not load (MF-4).
+    core: bool,
 }
 
 const fn tracing(link: &'static str, func: Option<&'static str>) -> Prog {
@@ -213,6 +220,7 @@ const fn tracing(link: &'static str, func: Option<&'static str>) -> Prog {
         fmod: None,
         func,
         hook: None,
+        core: true,
     }
 }
 
@@ -223,11 +231,18 @@ const fn tier1(link: &'static str, lsm: &'static str, fmod: &'static str, hook: 
         fmod: Some(fmod),
         func: None,
         hook: Some(hook),
+        core: true,
     }
 }
 
+/// A program outside the core (round 2: exec, truncate, resumed processes,
+/// inode free, reconstruction forks, remounts, `pivot_root`, chmod).
+const fn optional(p: Prog) -> Prog {
+    Prog { core: false, ..p }
+}
+
 /// Every program that is attached (the two task iterators are run, not attached).
-const PROGS: [Prog; 28] = [
+const PROGS: [Prog; 40] = [
     tracing("sp_exit", None),
     tracing("sp_file_open", Some("security_file_open")),
     tracing("sp_file_permission", Some("security_file_permission")),
@@ -331,6 +346,43 @@ const PROGS: [Prog; 28] = [
         "sp_t1_unix_send_fmod",
         "unix_may_send",
     ),
+    optional(tracing("sp_exec", None)),
+    optional(tracing("sp_path_truncate", Some("security_path_truncate"))),
+    optional(tracing("sp_file_truncate", Some("security_file_truncate"))),
+    optional(tracing("sp_signal_deliver", None)),
+    optional(tracing("sp_get_signal", Some("get_signal"))),
+    optional(tracing("sp_inode_free", Some("security_inode_free"))),
+    optional(tracing("sp_recon_fork", None)),
+    optional(tier1(
+        "sp_t1_sb_remount",
+        "sp_t1_sb_remount_lsm",
+        "sp_t1_sb_remount_fmod",
+        "sb_remount",
+    )),
+    optional(tier1(
+        "sp_t1_sb_pivotroot",
+        "sp_t1_sb_pivotroot_lsm",
+        "sp_t1_sb_pivotroot_fmod",
+        "sb_pivotroot",
+    )),
+    optional(tier1(
+        "sp_t1_path_chmod",
+        "sp_t1_path_chmod_lsm",
+        "sp_t1_path_chmod_fmod",
+        "path_chmod",
+    )),
+    optional(tier1(
+        "sp_t1_path_truncate",
+        "sp_t1_path_truncate_lsm",
+        "sp_t1_path_truncate_fmod",
+        "path_truncate",
+    )),
+    optional(tier1(
+        "sp_t1_file_truncate",
+        "sp_t1_file_truncate_lsm",
+        "sp_t1_file_truncate_fmod",
+        "file_truncate",
+    )),
 ];
 
 /// The program of `p` this plan attaches, if any.
@@ -349,9 +401,50 @@ fn selected(p: &Prog, plan: &SpPlan, has: &dyn Fn(&str) -> bool) -> Option<&'sta
     }
 }
 
-/// Opens and loads the self-protection object per `plan`. Shared maps are
-/// reused through their pins (the taint object pinned them first).
-pub(super) fn load_selfprot(plan: &SpPlan) -> Result<SelfprotSkel<'static>> {
+/// The programs of `plan` that are not loaded: tier 1 hooks this kernel
+/// lacks (`selected` found no mechanism), and those in `skip`.
+fn not_loaded(plan: &SpPlan, skip: &[&'static str]) -> Vec<&'static str> {
+    let has = super::probe::kernel_has_func;
+    // Before 6.2 ftruncate goes through security_path_truncate: no file_truncate hook is no gap.
+    let ftruncate_hook = has("security_file_truncate");
+    let mut out: Vec<&'static str> = PROGS
+        .iter()
+        .filter(|p| selected(p, plan, &has).is_none() && (p.hook.is_none() || plan.tier1()))
+        .filter(|p| ftruncate_hook || !p.link.ends_with("file_truncate"))
+        .map(|p| p.link)
+        .collect();
+    out.extend(skip.iter().copied());
+    out
+}
+
+/// Loads the object with every program; when that fails, the core alone,
+/// then each other program added one at a time (MF-4: one program the
+/// verifier refuses on this kernel never takes the rest down). Returns the
+/// skeleton and the links that are not loaded.
+pub(super) fn load_selfprot(plan: &SpPlan) -> Result<(SelfprotSkel<'static>, Vec<&'static str>)> {
+    let first = match load_selfprot_skip(plan, &[]) {
+        Ok(skel) => return Ok((skel, not_loaded(plan, &[]))),
+        Err(e) => e,
+    };
+    tracing::warn!("self-protection did not load whole ({first:#}); loading the core, then each other program");
+    let optional: Vec<&'static str> = PROGS.iter().filter(|p| !p.core).map(|p| p.link).collect();
+    let mut skip = optional.clone();
+    load_selfprot_skip(plan, &skip).context("load the self-protection core")?;
+    for link in &optional {
+        skip.retain(|l| l != link);
+        if let Err(e) = load_selfprot_skip(plan, &skip) {
+            tracing::warn!(program = link, "self-protection program not loaded: {e:#}");
+            skip.push(link);
+        }
+    }
+    let skel = load_selfprot_skip(plan, &skip).context("load self-protection")?;
+    Ok((skel, not_loaded(plan, &skip)))
+}
+
+/// Opens and loads the self-protection object per `plan` without the
+/// programs of the links in `skip`. Shared maps are reused through their
+/// pins (the taint object pinned them first).
+fn load_selfprot_skip(plan: &SpPlan, skip: &[&'static str]) -> Result<SelfprotSkel<'static>> {
     // Allowed under the Box::leak ban for the reason given in `loader::load_taint`:
     // libbpf-rs `OpenObject` needs 'static storage, once per loaded skeleton, no key material.
     #[allow(clippy::disallowed_methods)]
@@ -401,7 +494,9 @@ pub(super) fn load_selfprot(plan: &SpPlan) -> Result<SelfprotSkel<'static>> {
         if name.starts_with("sp_recon_") {
             continue;
         }
-        let load = PROGS.iter().any(|p| selected(p, plan, &has) == Some(name.as_str()));
+        let load = PROGS
+            .iter()
+            .any(|p| !skip.contains(&p.link) && selected(p, plan, &has) == Some(name.as_str()));
         prog.set_autoload(load);
     }
     open.load().context("load self-protection programs")
@@ -410,23 +505,41 @@ pub(super) fn load_selfprot(plan: &SpPlan) -> Result<SelfprotSkel<'static>> {
 /// Attaches every selected program of `skel` and pins its link under
 /// `gen_dir` (the taint generation directory, so step 6 of the restart
 /// replacement detaches it with the taint links).
-pub(super) fn attach_selfprot(skel: &SelfprotSkel<'_>, plan: &SpPlan, gen_dir: &Path) -> Result<()> {
+/// An optional program that fails to attach is added to `missing`; a core
+/// program that fails is an error.
+pub(super) fn attach_selfprot(
+    skel: &SelfprotSkel<'_>,
+    plan: &SpPlan,
+    gen_dir: &Path,
+    missing: &mut Vec<&'static str>,
+) -> Result<()> {
     let has = super::probe::kernel_has_func;
-    let wanted: HashMap<&'static str, &'static str> = PROGS
+    let wanted: HashMap<&'static str, &Prog> = PROGS
         .iter()
-        .filter_map(|p| selected(p, plan, &has).map(|prog| (prog, p.link)))
+        .filter_map(|p| selected(p, plan, &has).map(|prog| (prog, p)))
         .collect();
     for prog in skel.object().progs_mut() {
+        if !prog.autoload() {
+            continue;
+        }
         let name = prog.name().to_string_lossy().into_owned();
-        let Some(link_name) = wanted.get(name.as_str()) else {
+        let Some(p) = wanted.get(name.as_str()) else {
             continue;
         };
-        let path = gen_dir.join(link_name);
+        let path = gen_dir.join(p.link);
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("remove stale {}", path.display()))?;
         }
-        let mut link = prog.attach().with_context(|| format!("attach {name}"))?;
-        link.pin(&path).with_context(|| format!("pin link {link_name}"))?;
+        let mut link = match prog.attach() {
+            Ok(l) => l,
+            Err(e) if !p.core => {
+                tracing::warn!(program = p.link, "self-protection program not attached: {e:#}");
+                missing.push(p.link);
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("attach {name}")),
+        };
+        link.pin(&path).with_context(|| format!("pin link {}", p.link))?;
     }
     Ok(())
 }
@@ -515,6 +628,11 @@ impl SelfProtMaps {
             .sp_cfg
             .update(&KEY0, &cfg.to_kernel_bytes(), MapFlags::ANY)
             .context("sp_cfg update")
+    }
+
+    /// Every counter, by `SPC_*` index (gaps 8 and 9).
+    pub fn counters(&self) -> Vec<i64> {
+        (0..sp::SPC_MAX).map(|i| self.counter(i).unwrap_or(0)).collect()
     }
 
     /// One counter (`SPC_*`).
@@ -645,8 +763,9 @@ impl SelfProtMaps {
             .collect()
     }
 
-    fn trusted_empty(&self) -> bool {
-        self.inner.trusted_inode.keys().next().is_none()
+    /// Entries of `trusted_inode`, counted up to `cap` (the walk stops there).
+    fn trusted_count(&self, cap: usize) -> usize {
+        self.inner.trusted_inode.keys().take(cap.max(1)).count()
     }
 
     /// Every thread-group leader in scope, as the reconstruction sees it.
@@ -654,8 +773,9 @@ impl SelfProtMaps {
         Ok(ReconRec::parse_all(&run_iter(self.inner.dump_prog.as_fd(), None)?))
     }
 
-    /// Writes `plan`, runs the apply iterator, and returns each process's result.
-    fn recon_apply(&self, plan: &[sp::ReconPlanEntry]) -> Result<Vec<(u32, ReconEnt)>> {
+    /// Writes `plan` (entries already planned keep their state) and runs the
+    /// apply iterator.
+    fn recon_apply(&self, plan: &[sp::ReconPlanEntry]) -> Result<()> {
         for e in plan {
             let ent = ReconEnt {
                 start_boottime: e.start_boottime,
@@ -665,24 +785,41 @@ impl SelfProtMaps {
                 result: 0,
                 done: false,
             };
-            self.inner
+            match self
+                .inner
                 .recon_plan
-                .update(&e.tgid.to_ne_bytes(), &ent.to_kernel_bytes(), MapFlags::ANY)
-                .context("recon_plan update")?;
-        }
-        let run = run_iter(self.inner.apply_prog.as_fd(), None);
-        let mut out = Vec::with_capacity(plan.len());
-        for e in plan {
-            let key = e.tgid.to_ne_bytes();
-            if let Some(b) = self.inner.recon_plan.lookup(&key, MapFlags::ANY).ok().flatten()
-                && let Some(ent) = ReconEnt::from_kernel_bytes(&b)
+                .update(&e.tgid.to_ne_bytes(), &ent.to_kernel_bytes(), MapFlags::NO_EXIST)
             {
-                out.push((e.tgid, ent));
+                Ok(()) => {}
+                Err(e) if e.kind() == libbpf_rs::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e).context("recon_plan update"),
             }
-            let _ = self.inner.recon_plan.delete(&key);
         }
-        run.context("reconstruction iterator")?;
-        Ok(out)
+        run_iter(self.inner.apply_prog.as_fd(), None).context("reconstruction iterator")?;
+        Ok(())
+    }
+
+    /// Every plan entry: those the service wrote and those `sp_recon_fork`
+    /// added for children forked meanwhile (S-3).
+    fn recon_entries(&self) -> Vec<(u32, ReconEnt)> {
+        self.inner
+            .recon_plan
+            .keys()
+            .filter_map(|k| {
+                let tgid = u32::from_ne_bytes(k.get(..4)?.try_into().ok()?);
+                let v = self.inner.recon_plan.lookup(&k, MapFlags::ANY).ok().flatten()?;
+                Some((tgid, ReconEnt::from_kernel_bytes(&v)?))
+            })
+            .collect()
+    }
+
+    /// Empties the plan once the reconstruction ends.
+    fn recon_clear(&self) {
+        // Collected first: deleting while walking a BPF hash skips entries.
+        let all: Vec<Vec<u8>> = self.inner.recon_plan.keys().collect();
+        for k in all {
+            let _ = self.inner.recon_plan.delete(&k);
+        }
     }
 }
 
@@ -773,7 +910,15 @@ fn sock_entries(taint: &TaintMaps, paths: &[&str], report: &mut SetReport) -> Ve
 
 /// How often `tree_created` drops the entries of ended trees.
 const PRUNE_EVERY: Duration = Duration::from_secs(60);
-/// The reconstruction repeats for processes started while it ran.
+/// How often the heartbeat thread looks for processes absent mode stopped
+/// while the service was present (a stalled heartbeat, S-2).
+const STALL_EVERY: Duration = Duration::from_secs(1);
+/// How often the kernel filesystems sd needs are checked (S-4).
+const MOUNT_EVERY: Duration = Duration::from_secs(10);
+/// The reconstruction applies until no planned process is left undone, for
+/// at most this long (S-3).
+const RECON_DEADLINE: Duration = Duration::from_secs(5);
+/// The reconstruction dumps again for processes started while it ran.
 const RECON_ROUNDS: u32 = 3;
 
 /// The result of [`SelfProtection::arm`].
@@ -783,6 +928,9 @@ pub struct Armed {
     pub absence: Absence,
     /// Processes absent mode stopped that were resumed.
     pub resumed: Vec<u32>,
+    /// Processes absent mode stopped whose copy failed: they stay stopped
+    /// with `PT_STOP_ABSENT` (MF-3); the service decides (restore, kill).
+    pub held: Vec<u32>,
     /// Objects whose mirror link was still missing: restore points for the
     /// mirror service (R2-11).
     pub unmirrored: Vec<ObjKey>,
@@ -800,8 +948,14 @@ pub struct ReconReport {
     pub roots: usize,
     /// Rounds run.
     pub rounds: u32,
+    /// Every planned process was applied before the deadline (S-3).
+    pub stable: bool,
     /// Processes the kernel did not take: `(tgid, -errno)`.
     pub failed: Vec<(u32, i32)>,
+    /// Processes whose executable was deleted or replaced since they started:
+    /// governed all the same (S-3; the package databases keep no hash of the
+    /// old version, so an upgrade cannot be told from a swap).
+    pub replaced: Vec<u32>,
     /// Trees whose stop was in progress (`TS_STOPPING`), handed to the stop
     /// hook when one is set.
     pub stopping: Vec<u64>,
@@ -811,27 +965,113 @@ pub struct ReconReport {
 /// once both batches are merged).
 pub type StopRequeue = Box<dyn FnMut(u64) + Send>;
 
+/// A kernel filesystem sd needs that is not as it must be (S-4): ATTENTION
+/// NEEDED.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountAlert {
+    /// The mount point.
+    pub path: PathBuf,
+    /// What is wrong.
+    pub what: &'static str,
+    /// The heartbeat thread put it right (a read-only remount undone).
+    pub restored: bool,
+}
+
+/// What the service reports about self-protection (A29d rows).
+#[derive(Debug, Clone, Default)]
+pub struct SpStatus {
+    /// Links of the self-protection object that are not attached.
+    pub missing: Vec<&'static str>,
+    /// Every `SPC_*` counter.
+    pub counters: Vec<i64>,
+    /// Kernel filesystem alerts of the heartbeat thread.
+    pub mounts: Vec<MountAlert>,
+}
+
+/// The service instance of this process that owns `sd_state` (S-8). A
+/// restart in the same process starts the new instance before it drops the
+/// old one: only the owner writes the record, under this lock, so the old
+/// heartbeat thread and the old drop never overwrite the new start.
+static SD_OWNER: Mutex<u64> = parking_lot::const_mutex(0);
+static SD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Runs `f` under the owner lock when instance `seq` owns `sd_state`.
+fn as_owner<T>(seq: u64, f: impl FnOnce() -> T) -> Option<T> {
+    let owner = SD_OWNER.lock();
+    let out = (*owner == seq).then(f);
+    drop(owner);
+    out
+}
+
+/// State the heartbeat thread shares with the service.
+struct Shared {
+    /// This instance's number for [`SD_OWNER`].
+    seq: u64,
+    hb: Mutex<Heartbeat>,
+    drift: Mutex<Vec<Drift>>,
+    mounts: Mutex<Vec<MountAlert>>,
+    copier: Mutex<Option<Copier>>,
+    /// The other layouts' `sd_state` this service heartbeats too (a newer
+    /// layout left attached on a downgrade, migration design section 5).
+    extra_states: Vec<MapHandle>,
+}
+
 /// The self-protection programs, their maps, and the heartbeat thread.
 pub struct SelfProtection {
     skel: SelfprotSkel<'static>,
     maps: SelfProtMaps,
     taint: TaintMaps,
     tier: Tier,
-    hb: Arc<Mutex<Heartbeat>>,
-    drift: Arc<Mutex<Vec<Drift>>>,
+    shared: Arc<Shared>,
     baseline: Option<DriftBaseline>,
     running: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     sets: SetReport,
     stop_requeue: Option<StopRequeue>,
+    missing: Vec<&'static str>,
+    /// A core link did not attach on a fresh start (D-SVC).
+    failed: bool,
+    /// `(generation, count)` of the trust data the service loaded (S-3).
+    trust_loaded: Option<(u64, usize)>,
+    /// The owner this instance took `sd_state` from; given back when it is
+    /// dropped unarmed (a start that failed after it, MF-4).
+    prev_owner: u64,
+}
+
+/// The leader start time of this process as the kernel records it
+/// (`start_boottime`, S-6); 0 when the iterator does not see it (a test scope
+/// that excludes the test process).
+fn own_start_boottime(maps: &SelfProtMaps) -> u64 {
+    let pid = std::process::id();
+    run_iter(maps.inner.dump_prog.as_fd(), Some(pid))
+        .ok()
+        .and_then(|b| ReconRec::parse_all(&b).into_iter().find(|r| r.tgid == pid))
+        .map_or(0, |r| r.start_boottime)
+}
+
+/// The OOM killer leaves sd to the last (MF-6); a failure only warns.
+fn protect_from_oom() {
+    if let Err(e) = std::fs::write("/proc/self/oom_score_adj", b"-1000") {
+        tracing::warn!("oom_score_adj not set: {e}");
+    }
 }
 
 impl SelfProtection {
     /// Takes over a loaded object: writes the configuration and the sets,
     /// and puts absent mode in force until [`Self::arm`] (`absent =
     /// STARTING`, design 1.11). Called before the generation flip.
-    pub(super) fn new(skel: SelfprotSkel<'static>, taint: TaintMaps, maps_dir: &Path, tier: Tier) -> Result<Self> {
+    /// `missing` lists the links that did not load; `extra_states` the
+    /// `sd_state` maps of other layouts this service heartbeats too.
+    pub(super) fn new(
+        skel: SelfprotSkel<'static>,
+        taint: TaintMaps,
+        maps_dir: &Path,
+        tier: Tier,
+        missing: Vec<&'static str>,
+        extra_states: Vec<MapHandle>,
+    ) -> Result<Self> {
         let maps = SelfProtMaps::open(&skel, maps_dir)?;
+        let seq = SD_SEQ.fetch_add(1, Ordering::Relaxed);
         let login_defs = std::fs::read_to_string("/etc/login.defs").ok();
         maps.set_cfg(&SpCfg {
             sys_uid_max: sp::sys_uid_max(login_defs.as_deref()),
@@ -842,15 +1082,23 @@ impl SelfProtection {
             maps,
             taint,
             tier,
-            hb: Arc::new(Mutex::new(
-                Heartbeat::starting(0, 0, SdState::default(), monotonic_ns()).0,
-            )),
-            drift: Arc::new(Mutex::new(Vec::new())),
+            shared: Arc::new(Shared {
+                seq,
+                hb: Mutex::new(Heartbeat::starting(0, 0, SdState::default(), monotonic_ns()).0),
+                drift: Mutex::new(Vec::new()),
+                mounts: Mutex::new(Vec::new()),
+                copier: Mutex::new(None),
+                extra_states,
+            }),
             baseline: (tier == Tier::Tier2).then(sp::record_baseline),
             running: Arc::new(AtomicBool::new(false)),
             thread: None,
             sets: SetReport::default(),
             stop_requeue: None,
+            missing,
+            failed: false,
+            trust_loaded: None,
+            prev_owner: 0,
         };
         me.load_sets(
             &sp::KERNEL_CONTROL_FLOOR,
@@ -858,12 +1106,22 @@ impl SelfProtection {
             &sp::ROOT_ALLOWED_FLOOR,
         )?;
         let found = me.maps.sd_state()?;
-        // The leader start time stays 0: the exit hook then matches the tgid
-        // alone, which cannot be reused while this process lives, and once it
-        // exited the hook has already set `absent`.
-        let (hb, st) = Heartbeat::starting(std::process::id(), 0, found, monotonic_ns());
-        me.maps.put_sd_state(&st)?;
-        *me.hb.lock() = hb;
+        // The real leader start time (S-6): with it the exit hook never takes
+        // a reused tgid for sd. 0 when the iterator cannot see this process.
+        let start = own_start_boottime(&me.maps);
+        let (hb, st) = Heartbeat::starting(std::process::id(), start, found, monotonic_ns());
+        {
+            let mut owner = SD_OWNER.lock();
+            me.prev_owner = std::mem::replace(&mut *owner, seq);
+            let written = me.maps.put_sd_state(&st);
+            drop(owner);
+            written?;
+        }
+        for extra in &me.shared.extra_states {
+            let _ = put_prefix(extra, &st.to_kernel_bytes());
+        }
+        *me.shared.hb.lock() = hb;
+        protect_from_oom();
         Ok(me)
     }
 
@@ -873,9 +1131,9 @@ impl SelfProtection {
         let mut report = SetReport::default();
         let mounts = sp::parse_mount_roots(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
         let (kctl_paths, _) = sp::set_paths(kernel_control);
-        let (keys, unresolved) = sp::kctl_keys(&kctl_paths, &mounts);
+        let (found, unresolved) = sp::kctl_keys(&kctl_paths, &mounts);
         report.kctl_unresolved = unresolved;
-        self.maps.set_kctl(&keys)?;
+        self.maps.set_kctl(&found)?;
         let (code_paths, _) = sp::set_paths(kernel_code);
         let code = kcode_entries(&self.taint, &code_paths, &mut report);
         self.maps.set_kcode(&code)?;
@@ -902,16 +1160,55 @@ impl SelfProtection {
         &self.skel
     }
 
+    /// Adds the links that did not attach.
+    pub(super) fn note_missing(&mut self, links: Vec<&'static str>) {
+        self.missing.extend(links);
+    }
+
+    /// A core link did not attach: self-protection is not whole (D-SVC).
+    pub(super) const fn note_failed(&mut self) {
+        self.failed = true;
+    }
+
+    /// Every core link is attached.
+    pub const fn attached(&self) -> bool {
+        !self.failed
+    }
+
+    /// The tier 1 links that are not attached (D-ROOT).
+    pub fn missing_tier1(&self) -> Vec<&'static str> {
+        self.missing
+            .iter()
+            .copied()
+            .filter(|l| PROGS.iter().any(|p| p.link == *l && p.hook.is_some()))
+            .collect()
+    }
+
+    /// Links that are not attached, the counters and the mount alerts.
+    pub fn status(&self) -> SpStatus {
+        SpStatus {
+            missing: self.missing.clone(),
+            counters: self.maps.counters(),
+            mounts: self.shared.mounts.lock().clone(),
+        }
+    }
+
     /// Sets the hook that queues a tree for stopping again (B0-L4).
     pub fn set_stop_requeue(&mut self, hook: StopRequeue) {
         self.stop_requeue = Some(hook);
     }
 
+    /// Records that the trust data is loaded: `count` trusted entries of
+    /// generation `generation` (S-3). [`Self::reconstruct`] refuses without
+    /// it, and when `trusted_inode` holds fewer entries.
+    pub const fn set_trust_loaded(&mut self, generation: u64, count: usize) {
+        self.trust_loaded = Some((generation, count));
+    }
+
     /// Hands every tree still marked `TS_STOPPING` to the stop hook: a stop
     /// in progress when the service went down is finished by this start.
-    /// Runs at [`Self::arm`] and [`Self::reconstruct`]; with
-    /// [`ArmAt::Start`] the arm runs inside the start, before a hook can be
-    /// set, so the service calls this once after setting it.
+    /// Runs at [`Self::arm`] and [`Self::reconstruct`]; when the arm runs
+    /// before a hook is set, the service calls this once after setting it.
     pub fn requeue_stopping(&mut self) -> Vec<u64> {
         let trees = sp::stopping_trees(&self.maps.tree_flags());
         if let Some(hook) = self.stop_requeue.as_mut() {
@@ -925,65 +1222,48 @@ impl SelfProtection {
     }
 
     /// Clears absent mode (the marks are in place), resumes the processes
-    /// absent mode stopped, and starts the heartbeat thread. `before_resume`
-    /// runs for each stopped process before it is resumed, while it cannot
-    /// write: the versioning copies the files it holds open for writing
-    /// (`pidfd_getfd`, design 1.11).
-    pub fn arm(&mut self, before_resume: &mut dyn FnMut(&TrustRec)) -> Result<Armed> {
+    /// absent mode stopped whose open files `copier` copied, and starts the
+    /// heartbeat thread, which keeps the copier for processes stopped later
+    /// by a stalled heartbeat (S-2). A process whose copy fails stays stopped
+    /// and is listed in [`Armed::held`] (MF-3).
+    pub fn arm(&mut self, copier: Copier) -> Result<Armed> {
         anyhow::ensure!(self.thread.is_none(), "self-protection is already armed");
-        let (st, absence) = self.hb.lock().arm(monotonic_ns());
-        self.maps.put_sd_state(&st)?;
+        *self.shared.copier.lock() = Some(copier);
+        let (st, absence) = self.shared.hb.lock().arm(monotonic_ns());
+        as_owner(self.shared.seq, || self.maps.put_sd_state(&st))
+            .context("another self-protection instance of this process owns sd_state")??;
+        for extra in &self.shared.extra_states {
+            let _ = put_prefix(extra, &st.to_kernel_bytes());
+        }
         let unmirrored = self.maps.unmirrored();
-        let resumed = self.resume_stopped(before_resume);
+        let (resumed, held) = resume_stopped(&self.taint, &self.shared, false);
         let stopping = self.requeue_stopping();
         self.running.store(true, Ordering::Release);
         let thread = {
             let running = Arc::clone(&self.running);
-            let hb = Arc::clone(&self.hb);
+            let shared = Arc::clone(&self.shared);
             let maps = self.maps.clone();
-            let drift = Arc::clone(&self.drift);
+            let taint = self.taint.clone();
             let baseline = self.baseline.clone();
             std::thread::Builder::new()
                 .name("b0-heartbeat".into())
-                .spawn(move || heartbeat_loop(&running, &hb, &maps, baseline.as_ref(), &drift))
+                .spawn(move || heartbeat_loop(&running, &shared, &maps, &taint, baseline.as_ref()))
                 .context("spawn heartbeat thread")?
         };
         self.thread = Some(thread);
-        tracing::info!(reason = %absence.reason, resumed = resumed.len(), "B0 self-protection armed");
+        tracing::info!(
+            reason = %absence.reason,
+            resumed = resumed.len(),
+            held = held.len(),
+            "B0 self-protection armed"
+        );
         Ok(Armed {
             absence,
             resumed,
+            held,
             unmirrored,
             stopping,
         })
-    }
-
-    fn resume_stopped(&self, before_resume: &mut dyn FnMut(&TrustRec)) -> Vec<u32> {
-        let recs = match self.taint.members() {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("absent-stopped processes not listed: {e:#}");
-                return Vec::new();
-            }
-        };
-        let mut out = Vec::new();
-        for r in recs.iter().filter(|r| r.flags & sp::PT_STOP_ABSENT != 0) {
-            let Ok(pidfd) = pidfd_open(r.tgid) else { continue };
-            before_resume(r);
-            match self.taint.unstop(r.tgid, Some(r.start_boottime), sp::PT_STOP_ABSENT) {
-                Ok(true) => {}
-                Ok(false) => continue, // another stopper keeps it stopped
-                Err(e) => {
-                    tracing::debug!(tgid = r.tgid, "absent-stopped process not resumed: {e:#}");
-                    continue;
-                }
-            }
-            if let Err(e) = sigcont(pidfd.as_fd()) {
-                tracing::debug!(tgid = r.tgid, "SIGCONT: {e}");
-            }
-            out.push(r.tgid);
-        }
-        out
     }
 
     /// Stops the heartbeat thread without telling the kernel: absent mode
@@ -999,21 +1279,50 @@ impl SelfProtection {
     /// are released (design 1.11).
     pub fn deliberate_exit(&mut self) -> Result<()> {
         self.stop_heartbeat();
-        let st = self.hb.lock().deliberate_exit(monotonic_ns());
-        self.maps.put_sd_state(&st)
+        let st = self.shared.hb.lock().deliberate_exit(monotonic_ns());
+        as_owner(self.shared.seq, || self.maps.put_sd_state(&st)).unwrap_or(Ok(()))
+    }
+
+    /// The deliberate stop of a drop: written only while this instance owns
+    /// `sd_state` and the record names this process, so a newer runtime in
+    /// the same process (a restart) or another service process is not put
+    /// into absent mode (S-8). An instance dropped unarmed gives the record
+    /// back to the instance it took it from.
+    fn exit_if_owner(&mut self) {
+        let armed = self.thread.is_some();
+        self.stop_heartbeat();
+        let mut owner = SD_OWNER.lock();
+        if *owner != self.shared.seq {
+            return;
+        }
+        if !armed {
+            *owner = self.prev_owner;
+            return;
+        }
+        match self.maps.sd_state() {
+            Ok(st) if st.tgid == std::process::id() => {
+                let st = self.shared.hb.lock().deliberate_exit(monotonic_ns());
+                if let Err(e) = self.maps.put_sd_state(&st) {
+                    tracing::warn!("absent mode not written at exit: {e:#}");
+                }
+            }
+            Ok(_) => tracing::debug!("sd_state belongs to another service process; left as it is"),
+            Err(e) => tracing::warn!("sd_state not read at exit: {e:#}"),
+        }
+        drop(owner);
     }
 
     /// Changes found by the tier 2 drift check that could not be undone, and
     /// those that were (ATTENTION NEEDED, D-KCTL).
     pub fn drift(&self) -> Vec<Drift> {
-        self.drift.lock().clone()
+        self.shared.drift.lock().clone()
     }
 
     /// Runs the drift check now (also at each tier probe); tier 2 only.
     pub fn check_drift(&self) -> Vec<Drift> {
         self.baseline
             .as_ref()
-            .map_or_else(Vec::new, |b| run_drift_check(b, &self.drift))
+            .map_or_else(Vec::new, |b| run_drift_check(b, &self.shared.drift))
     }
 
     /// The tier the runtime started at.
@@ -1025,71 +1334,104 @@ impl SelfProtection {
     /// (design 1.11): every running process whose executable identity is
     /// untrusted, and its descendants, become governed, a tree per untrusted
     /// ancestor, recorded as reconstructed (`EV_TREE_NEW` with
-    /// [`sp::RECON_AUX`]). Refused while no trusted entry is loaded: every
-    /// process would read as untrusted.
+    /// [`sp::RECON_AUX`]). Refused until [`Self::set_trust_loaded`] names the
+    /// trust data and `trusted_inode` holds it: every process would read as
+    /// untrusted (S-3). Children forked while it runs join the plan in the
+    /// kernel (`sp_recon_fork`), and the plan is applied until no entry is
+    /// left undone.
     pub fn reconstruct(&mut self) -> Result<ReconReport> {
+        let Some((generation, count)) = self.trust_loaded else {
+            anyhow::bail!("conservative reconstruction refused: the trust data is not marked loaded");
+        };
+        let held = self.maps.trusted_count(count);
         anyhow::ensure!(
-            !self.maps.trusted_empty(),
-            "conservative reconstruction refused: no trusted entries are loaded"
+            held >= count && count > 0,
+            "conservative reconstruction refused: {held} trusted entries loaded, {count} expected (generation {generation})"
         );
         let cfg: TaintCfg = self.taint.cfg()?;
         let wgen = self.taint.wgen_state()?;
         let exempt = [std::process::id(), cfg.sd_tgid];
         let mut seen: HashSet<(u32, u64)> = HashSet::new();
         let mut report = ReconReport::default();
-        for round in 1..=RECON_ROUNDS {
-            let recs = self.maps.recon_dump()?;
-            let fresh = recs.iter().any(|r| !seen.contains(&(r.tgid, r.start_boottime)));
-            if round > 1 && !fresh {
-                break;
-            }
-            seen.extend(recs.iter().map(|r| (r.tgid, r.start_boottime)));
-            let procs: Vec<ReconProc> = recs
-                .iter()
-                .map(|r| {
-                    let tv = if r.exe_has_key {
-                        self.taint.trusted(&r.exe).ok().flatten()
-                    } else {
-                        None
-                    };
-                    let current = if r.exe_has_key {
-                        self.taint.write_gen_of(&r.exe).unwrap_or(u64::MAX)
-                    } else {
-                        u64::MAX
-                    };
-                    ReconProc {
-                        tgid: r.tgid,
-                        ppid: r.ppid,
-                        start_boottime: r.start_boottime,
-                        kthread: r.kthread,
-                        exe_untrusted: sp::exe_untrusted(r, tv.as_ref(), wgen, current),
-                        governed_tree: (r.has_entry && taint::governed(r.flags)).then_some(r.tree_id),
-                    }
-                })
-                .collect();
-            let plan = sp::plan_reconstruction(&procs, cfg.boot_id, &exempt);
-            report.rounds = round;
-            if plan.is_empty() {
-                continue;
-            }
-            for (tgid, ent) in self.maps.recon_apply(&plan)? {
-                match ent.result {
-                    0 if ent.done => {
-                        report.governed += 1;
-                        if ent.root {
-                            report.roots += 1;
+        let mut replaced = HashSet::new();
+        let deadline = Instant::now() + RECON_DEADLINE;
+        let result = (|| -> Result<()> {
+            for round in 1..=RECON_ROUNDS {
+                let recs = self.maps.recon_dump()?;
+                let fresh = recs.iter().any(|r| !seen.contains(&(r.tgid, r.start_boottime)));
+                if round > 1 && !fresh {
+                    break;
+                }
+                seen.extend(recs.iter().map(|r| (r.tgid, r.start_boottime)));
+                replaced.extend(
+                    recs.iter()
+                        .filter(|r| r.exe_has_key && r.exe_nlink == 0)
+                        .map(|r| r.tgid),
+                );
+                let procs: Vec<ReconProc> = recs
+                    .iter()
+                    .map(|r| {
+                        let tv = if r.exe_has_key {
+                            self.taint.trusted(&r.exe).ok().flatten()
+                        } else {
+                            None
+                        };
+                        let current = if r.exe_has_key {
+                            self.taint.write_gen_of(&r.exe).unwrap_or(u64::MAX)
+                        } else {
+                            u64::MAX
+                        };
+                        ReconProc {
+                            tgid: r.tgid,
+                            ppid: r.ppid,
+                            start_boottime: r.start_boottime,
+                            kthread: r.kthread,
+                            exe_untrusted: sp::exe_untrusted(r, tv.as_ref(), wgen, current),
+                            governed_tree: (r.has_entry && taint::governed(r.flags)).then_some(r.tree_id),
                         }
+                    })
+                    .collect();
+                let plan = sp::plan_reconstruction(&procs, cfg.boot_id, &exempt);
+                report.rounds = round;
+                if plan.is_empty() {
+                    continue;
+                }
+                self.maps.recon_apply(&plan)?;
+                // Forked children joined the plan undone: apply until none is left.
+                while self.maps.recon_entries().iter().any(|(_, e)| !e.done) {
+                    if Instant::now() >= deadline {
+                        return Ok(());
                     }
-                    0 | 1 => {}
-                    err => report.failed.push((tgid, err)),
+                    self.maps.recon_apply(&[])?;
                 }
             }
+            Ok(())
+        })();
+        let entries = self.maps.recon_entries();
+        self.maps.recon_clear();
+        result?;
+        report.stable = entries.iter().all(|(_, e)| e.done);
+        for (tgid, ent) in entries {
+            match ent.result {
+                0 if ent.done => {
+                    report.governed += 1;
+                    if ent.root {
+                        report.roots += 1;
+                    }
+                }
+                0 | 1 => {}
+                err => report.failed.push((tgid, err)),
+            }
         }
+        report.replaced = replaced.into_iter().collect();
+        report.replaced.sort_unstable();
         report.stopping = self.requeue_stopping();
         tracing::info!(
             governed = report.governed,
             roots = report.roots,
             rounds = report.rounds,
+            stable = report.stable,
+            replaced = report.replaced.len(),
             "conservative reconstruction"
         );
         Ok(report)
@@ -1098,8 +1440,65 @@ impl SelfProtection {
 
 impl Drop for SelfProtection {
     fn drop(&mut self) {
-        self.stop_heartbeat();
+        self.exit_if_owner();
     }
+}
+
+/// Resumes the processes absent mode stopped: each is copied first (the
+/// copier), then its stop reason cleared, then continued through a pidfd
+/// opened before the start-time check. Without a copier, or when the copy
+/// fails, the process stays stopped and is returned as held; with `kill` it
+/// is killed instead (S-2: a process stopped by a stalled heartbeat while
+/// the service was present). Returns `(resumed, held or killed)`.
+fn resume_stopped(taint: &TaintMaps, shared: &Shared, kill: bool) -> (Vec<u32>, Vec<u32>) {
+    let recs = match taint.members() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("absent-stopped processes not listed: {e:#}");
+            return (Vec::new(), Vec::new());
+        }
+    };
+    let mut resumed = Vec::new();
+    let mut held = Vec::new();
+    // Taken out for the walk, so the lock is not held while the copier runs.
+    let mut copier = shared.copier.lock().take();
+    for r in recs.iter().filter(|r| r.flags & sp::PT_STOP_ABSENT != 0) {
+        let Ok(pidfd) = pidfd_open(r.tgid) else { continue };
+        if !copier.as_mut().is_some_and(|c| c(r)) {
+            if kill {
+                if let Err(e) = signal(pidfd.as_fd(), libc::SIGKILL) {
+                    tracing::debug!(tgid = r.tgid, "SIGKILL: {e}");
+                }
+                tracing::warn!(
+                    tgid = r.tgid,
+                    "absent-stopped process killed: its open files were not copied"
+                );
+            } else {
+                tracing::warn!(
+                    tgid = r.tgid,
+                    "absent-stopped process held: its open files were not copied"
+                );
+            }
+            held.push(r.tgid);
+            continue;
+        }
+        match taint.unstop(r.tgid, Some(r.start_boottime), sp::PT_STOP_ABSENT) {
+            Ok(true) => {}
+            Ok(false) => continue, // another stopper keeps it stopped
+            Err(e) => {
+                tracing::debug!(tgid = r.tgid, "absent-stopped process not resumed: {e:#}");
+                continue;
+            }
+        }
+        if let Err(e) = signal(pidfd.as_fd(), libc::SIGCONT) {
+            tracing::debug!(tgid = r.tgid, "SIGCONT: {e}");
+        }
+        resumed.push(r.tgid);
+    }
+    if let Some(c) = copier {
+        *shared.copier.lock() = Some(c);
+    }
+    (resumed, held)
 }
 
 fn run_drift_check(base: &DriftBaseline, out: &Mutex<Vec<Drift>>) -> Vec<Drift> {
@@ -1119,30 +1518,151 @@ fn run_drift_check(base: &DriftBaseline, out: &Mutex<Vec<Drift>>) -> Vec<Drift> 
     r.found
 }
 
+/// The kernel filesystems sd needs (S-4): bpffs (pins) and cgroup2 (the
+/// tree cgroups and the stop), each with its filesystem magic.
+const SD_MOUNTS: [(&str, u32); 2] = [("/sys/fs/bpf", 0xcafe_4a11), ("/sys/fs/cgroup", 0x6367_7270)];
+
+/// The magic of the filesystem at `path`, and whether it is mounted read-only.
+fn fs_state(path: &Path) -> std::io::Result<(u32, bool)> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: an all-zero statfs is a valid value for the kernel to fill.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: statfs(2) with a valid NUL-terminated path and a writable struct.
+    if unsafe { libc::statfs(c.as_ptr(), &raw mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // f_type is a signed word on some targets; the magics fit in 32 bits.
+    let magic = u32::try_from(st.f_type & 0xffff_ffff).unwrap_or(0);
+    // SAFETY: an all-zero statvfs is a valid value for the kernel to fill.
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: statvfs(3) with a valid NUL-terminated path and a writable struct.
+    if unsafe { libc::statvfs(c.as_ptr(), &raw mut vfs) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((magic, vfs.f_flag & libc::ST_RDONLY != 0))
+}
+
+/// Checks the kernel filesystems sd needs: the right filesystem, writable.
+/// A read-only remount is undone (`MS_REMOUNT|MS_BIND`, then `MS_REMOUNT`).
+fn check_mounts() -> Vec<MountAlert> {
+    let mut out = Vec::new();
+    for (path, magic) in SD_MOUNTS {
+        let p = Path::new(path);
+        let (found, read_only) = match fs_state(p) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(path, "ATTENTION NEEDED: kernel filesystem not readable: {e}");
+                out.push(MountAlert {
+                    path: p.to_owned(),
+                    what: "not reachable",
+                    restored: false,
+                });
+                continue;
+            }
+        };
+        if found != magic {
+            tracing::error!(
+                path,
+                found,
+                "ATTENTION NEEDED: another filesystem is mounted over a kernel filesystem"
+            );
+            out.push(MountAlert {
+                path: p.to_owned(),
+                what: "wrong filesystem",
+                restored: false,
+            });
+            continue;
+        }
+        if !read_only {
+            continue;
+        }
+        let restored = remount_rw(p);
+        tracing::error!(
+            path,
+            restored,
+            "ATTENTION NEEDED: kernel filesystem remounted read-only"
+        );
+        out.push(MountAlert {
+            path: p.to_owned(),
+            what: "read-only",
+            restored,
+        });
+    }
+    out
+}
+
+fn remount_rw(p: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    for flags in [libc::MS_REMOUNT | libc::MS_BIND, libc::MS_REMOUNT] {
+        // SAFETY: mount(2) with a valid NUL-terminated target, no source, type or data.
+        let rc = unsafe { libc::mount(std::ptr::null(), c.as_ptr(), std::ptr::null(), flags, std::ptr::null()) };
+        if rc == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn heartbeat_loop(
     running: &AtomicBool,
-    hb: &Mutex<Heartbeat>,
+    shared: &Shared,
     maps: &SelfProtMaps,
+    taint: &TaintMaps,
     baseline: Option<&DriftBaseline>,
-    drift: &Mutex<Vec<Drift>>,
 ) {
     let every = Duration::from_nanos(sp::HEARTBEAT_EVERY_NS);
     let drift_every = Duration::from_secs(sp::DRIFT_EVERY_SECS);
     let mut last_drift = Instant::now();
     let mut last_prune = Instant::now();
+    let mut last_stall = Instant::now();
+    let mut last_mounts: Option<Instant> = None;
+    let mut stops = maps.counter(sp::SPC_ABSENT_STOPS).unwrap_or(0);
     while running.load(Ordering::Acquire) {
-        let beat = hb.lock().beat(monotonic_ns());
-        if let Some(st) = beat
-            && let Err(e) = maps.put_sd_state(&st)
-        {
-            tracing::warn!("heartbeat write failed: {e:#}");
-        }
+        let beat = shared.hb.lock().beat(monotonic_ns());
+        // A newer instance of this process owns the record: this one stays
+        // quiet (it is about to be dropped, or given the record back).
+        let owner = as_owner(shared.seq, || {
+            if let Some(st) = beat {
+                if let Err(e) = maps.put_sd_state(&st) {
+                    tracing::warn!("heartbeat write failed: {e:#}");
+                }
+                for extra in &shared.extra_states {
+                    let _ = put_prefix(extra, &st.to_kernel_bytes());
+                }
+            }
+        })
+        .is_some();
         let now = Instant::now();
+        if owner && now.duration_since(last_stall) >= STALL_EVERY {
+            last_stall = now;
+            let n = maps.counter(sp::SPC_ABSENT_STOPS).unwrap_or(stops);
+            if n != stops {
+                // The heartbeat stalled long enough for absent mode to stop
+                // writers while the service was present (S-2).
+                stops = n;
+                let (resumed, killed) = resume_stopped(taint, shared, true);
+                tracing::warn!(
+                    resumed = resumed.len(),
+                    killed = killed.len(),
+                    "processes stopped during a heartbeat stall handled"
+                );
+            }
+        }
+        if last_mounts.is_none_or(|t| now.duration_since(t) >= MOUNT_EVERY) {
+            last_mounts = Some(now);
+            let alerts = check_mounts();
+            if !alerts.is_empty() {
+                shared.mounts.lock().extend(alerts);
+            }
+        }
         if let Some(b) = baseline
             && now.duration_since(last_drift) >= drift_every
         {
             last_drift = now;
-            run_drift_check(b, drift);
+            run_drift_check(b, &shared.drift);
         }
         if now.duration_since(last_prune) >= PRUNE_EVERY {
             last_prune = now;
@@ -1284,14 +1804,6 @@ impl Migration {
         self.old.dir.join("maps")
     }
 
-    /// Whether `taint_cfg` is the same map object in both layouts: the flip
-    /// then switches the old programs off in the same write.
-    pub(super) fn cfg_reused(&self) -> bool {
-        self.actions
-            .iter()
-            .any(|(n, a)| n == "taint_cfg" && *a == MapAction::Reuse)
-    }
-
     /// Pins every reused old map under the new layout, so the load takes it.
     pub(super) fn pin_reused(&self) -> Result<()> {
         for (name, action) in &self.actions {
@@ -1343,26 +1855,14 @@ impl Migration {
         Ok(())
     }
 
-    /// After the flip: stops the old programs (when `taint_cfg` was not
-    /// shared), merges what they recorded since the first pass, and unpins
-    /// the old layout.
+    /// After the flip: stops the old programs (`taint_cfg` is never shared
+    /// across layouts, so the old one is switched off by its own write),
+    /// merges what they recorded since the first pass, and unpins the old
+    /// layout.
     pub(super) fn finish(mut self) -> Result<()> {
         self.committed = true;
         let old_links = self.old.dir.join("links");
-        if !self.cfg_reused() {
-            // Detaching the old links stops the old programs; the old
-            // configuration is switched off too, for links pinned elsewhere.
-            if let Ok(m) = pinned(&self.old_maps(), "taint_cfg")
-                && let Some(mut c) = m
-                    .lookup(&KEY0, MapFlags::ANY)
-                    .ok()
-                    .flatten()
-                    .and_then(|b| TaintCfg::from_kernel_bytes(&b))
-            {
-                c.generation = 0;
-                let _ = m.update(&KEY0, &c.to_kernel_bytes(), MapFlags::ANY);
-            }
-        }
+        switch_off(&self.old_maps());
         clear_dir(&old_links);
         self.copy(Pass::Merge)?;
         clear_dir(&self.old.dir);
@@ -1469,6 +1969,101 @@ fn copy_task_storage(old: &MapHandle, new: &MapHandle, conv: ValueConversion, pa
         }
     }
     Ok(())
+}
+
+// ── Other layouts without a migrator (Part A of the migration design) ──────
+
+/// Writes `prefix` over the start of entry 0 of an array map of another
+/// layout, keeping the bytes that layout appended.
+pub(super) fn put_prefix(map: &MapHandle, prefix: &[u8]) -> Result<()> {
+    let cur = map.lookup(&KEY0, MapFlags::ANY).context("lookup")?.unwrap_or_default();
+    let v = sp::with_prefix(&cur, prefix).context("value shorter than the frozen prefix")?;
+    map.update(&KEY0, &v, MapFlags::ANY).context("update")
+}
+
+/// Sets `generation` of a layout's `taint_cfg` to 0: its programs stop acting.
+fn switch_off(maps_dir: &Path) {
+    let Ok(m) = pinned(maps_dir, "taint_cfg") else { return };
+    let Ok(Some(cur)) = m.lookup(&KEY0, MapFlags::ANY) else {
+        return;
+    };
+    let mut v = cur;
+    if let Some(g) = v.get_mut(sp::TAINT_CFG_GENERATION_AT..sp::TAINT_CFG_GENERATION_AT + 4) {
+        g.copy_from_slice(&0u32.to_ne_bytes());
+    }
+    if let Err(e) = m.update(&KEY0, &v, MapFlags::ANY) {
+        tracing::warn!("{}: old layout not switched off: {e}", maps_dir.display());
+    }
+}
+
+/// Makes this service the one an older or newer layout's programs exempt and
+/// protect (M2): its tgid in that layout's `taint_cfg.sd_tgid`. Best effort.
+pub(super) fn adopt_layout(dir: &Path) {
+    let maps = dir.join("maps");
+    let Ok(m) = pinned(&maps, "taint_cfg") else { return };
+    let Ok(Some(mut v)) = m.lookup(&KEY0, MapFlags::ANY) else {
+        return;
+    };
+    if let Some(t) = v.get_mut(sp::TAINT_CFG_SD_TGID_AT..sp::TAINT_CFG_SD_TGID_AT + 4) {
+        t.copy_from_slice(&std::process::id().to_ne_bytes());
+    }
+    if let Err(e) = m.update(&KEY0, &v, MapFlags::ANY) {
+        tracing::warn!("{}: service not recorded in the other layout: {e}", dir.display());
+    }
+}
+
+/// The pinned `sd_state` of each newer layout next to `pin_dir`, which this
+/// service heartbeats (a downgrade: the newer layout is never unpinned, and
+/// its programs see a present service, migration design section 5).
+pub(super) fn newer_layouts(pin_dir: &Path, current: u32) -> Vec<(u32, PathBuf)> {
+    let Some(root) = pin_dir.parent() else {
+        return Vec::new();
+    };
+    let entries = dir_entries(root);
+    sp::newer_layouts(&entries, current, |n| {
+        root.join(n).join("maps").join("taint_cfg").exists()
+    })
+    .into_iter()
+    .map(|v| (v, root.join(format!("v{v}"))))
+    .collect()
+}
+
+/// `PT_*` flags of `tgid` in another layout's process table, by pidfd
+/// (task storage) or by tgid (the fallback hash).
+fn old_flags(maps_dir: &Path, tgid: u32) -> Option<u32> {
+    if let Ok(m) = pinned(maps_dir, "proc_trust") {
+        let fd = pidfd_open(tgid).ok()?;
+        let v = m.lookup(&fd.as_raw_fd().to_ne_bytes(), MapFlags::ANY).ok()??;
+        return ProcTrust::from_kernel_bytes(&v).map(|p| p.flags);
+    }
+    let m = pinned(maps_dir, "proc_trust_fb").ok()?;
+    let v = m.lookup(&tgid.to_ne_bytes(), MapFlags::ANY).ok()??;
+    taint::ProcTrustFb::from_kernel_bytes(&v).map(|p| p.trust.flags)
+}
+
+/// Retires an older layout this start did not migrate (MF-7, after the
+/// flip): its programs are switched off and detached, the processes its
+/// absent mode stopped are killed (their open files were never copied and no
+/// layout of this release can resume them safely: the D-MIGRATE cost), and
+/// its pins are removed without following a symlink. Errors are logged; the
+/// start never fails for them.
+pub(super) fn retire_layout(dir: &Path) {
+    let maps = dir.join("maps");
+    switch_off(&maps);
+    clear_dir(&dir.join("links"));
+    for tgid in dir_entries(Path::new("/proc"))
+        .iter()
+        .filter_map(|n| n.parse::<u32>().ok())
+    {
+        if old_flags(&maps, tgid).is_some_and(|f| f & sp::PT_STOP_ABSENT != 0)
+            && let Ok(fd) = pidfd_open(tgid)
+        {
+            tracing::warn!(tgid, "process stopped by the retired layout's absent mode killed");
+            let _ = signal(fd.as_fd(), libc::SIGKILL);
+        }
+    }
+    clear_dir(dir);
+    tracing::info!(layout = %dir.display(), "older map layout retired without migration (D-MIGRATE)");
 }
 
 /// The scratch directory of the probe load: `<root>/.probe-v<L>`.

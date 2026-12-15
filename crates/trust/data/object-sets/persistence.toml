@@ -1,6 +1,6 @@
 # Compiled floor of the persistence set (B0 design 1.6, A3; membership rule M8).
 format = "prx-sd-object-set/2"
-version = 2026120803
+version = 2026121501
 id = "persistence"
 os = ["linux"]
 access = "write"
@@ -15,7 +15,9 @@ paths = ["/etc/cron*/**", "/var/spool/cron/**", "/etc/anacrontab", "/etc/systemd
          "/{lib,usr/lib}/udev/rules.d/**", "/run/udev/rules.d/**",
          "/usr/lib/systemd/{system-generators,user-generators,system-environment-generators,user-environment-generators}/**",
          "/etc/systemd/{system-generators,user-generators,system-environment-generators,user-environment-generators}/**",
-         "/usr/lib/systemd/{system-shutdown,system-sleep}/**", "/usr/lib/environment.d/**", "/etc/environment.d/**",
+         "/usr/lib/systemd/{system-shutdown,system-sleep}/**",
+         "/run/systemd/{system,system.control,transient,generator,generator.early,generator.late}/**",
+         "/run/systemd/user/**", "/usr/lib/environment.d/**", "/etc/environment.d/**",
          "/etc/initramfs-tools/**", "/usr/share/initramfs-tools/**", "/etc/dracut.conf", "/etc/dracut.conf.d/**",
          "/usr/lib/dracut/modules.d/**", "/etc/mkinitcpio.conf", "/etc/mkinitcpio.conf.d/**", "/usr/lib/initcpio/**",
          "/etc/apt/apt.conf", "/etc/apt/apt.conf.d/**", "/etc/dnf/dnf.conf", "/etc/dnf/plugins/**",

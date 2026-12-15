@@ -1,0 +1,541 @@
+# Pinned map layout 3 of the B0 objects (taint, entry, memory, self-protection,
+# network): every map under /sys/fs/bpf/prx-sd/v3/maps and the structs of its
+# keys, values and ring records. An append-only ABI (migration design Part A),
+# checked against the sources by tests/layout_abi.rs. A released layout's
+# manifest is never edited: a change after the first release takes a new
+# layout number and a new manifest that declares its migrator.
+#
+# migrator: how a start of this layout treats an older layout found next to
+# it. "fresh": the older state is not carried over; the start reconstructs
+# and reports D-MIGRATE.
+
+layout = 3
+migrator = "fresh"
+frozen = ["taint_cfg", "sd_state", "taint_event", "mem_event", "net_event"]
+
+[maps.absent_parked]
+key = "__u32"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u64"
+
+[maps.argv_scratch]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_PERCPU_ARRAY"
+value = "struct argv_scratch"
+
+[maps.conn_peer]
+key = "struct conn_key"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct conn_val"
+
+[maps.counters]
+key = "__u32"
+max_entries = "CNT_MAX"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "__s64"
+
+[maps.crit_ring]
+max_entries = "256 * 1024"
+type = "BPF_MAP_TYPE_RINGBUF"
+
+[maps.ctl_req]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct ctl_req"
+
+[maps.dns_client]
+key = "struct dns_client_key"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct dns_client_val"
+
+[maps.doc_inode]
+key = "struct obj_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "1048576"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.entry_cfg]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "__u32"
+
+[maps.entry_counters]
+key = "__u32"
+max_entries = "ECNT_MAX"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "__s64"
+
+[maps.entry_defer]
+key = "__u32"
+max_entries = "16384"
+type = "BPF_MAP_TYPE_LRU_HASH"
+value = "struct entry_defer"
+
+[maps.entry_proc]
+key = "int"
+map_flags = "BPF_F_NO_PREALLOC"
+type = "BPF_MAP_TYPE_TASK_STORAGE"
+value = "struct entry_proc"
+
+[maps.entry_proc_fb]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct entry_proc_fb"
+
+[maps.ep_zero]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_PERCPU_ARRAY"
+value = "struct entry_proc_fb"
+
+[maps.fown_tree]
+key = "__u64"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u64"
+
+[maps.fs_index]
+key = "__u32"
+max_entries = "4096"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct fs_entry"
+
+[maps.fs_retired]
+key = "__u32"
+max_entries = "4096"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u64"
+
+[maps.gov_lost]
+key = "struct gov_lost_key"
+max_entries = "16384"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct gov_lost_val"
+
+[maps.gov_seen]
+key = "struct obj_key"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_LRU_HASH"
+value = "__u64"
+
+[maps.h6_skip]
+key = "struct obj_key"
+max_entries = "4096"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.implicit_sub]
+key = "struct opt_key"
+max_entries = "1024"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.implicit_tool]
+key = "__u32"
+max_entries = "GRAMMARS_MAX"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct implicit_row"
+
+[maps.interp_grammar]
+key = "__u32"
+max_entries = "GRAMMARS_MAX"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "__u32"
+
+[maps.interp_names]
+key = "__u64"
+max_entries = "1024"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.interp_opts]
+key = "struct opt_key"
+max_entries = "4096"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.ioc_v4]
+key = "struct ioc4_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "262144"
+type = "BPF_MAP_TYPE_LPM_TRIE"
+value = "__u32"
+
+[maps.ioc_v6]
+key = "struct ioc6_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "262144"
+type = "BPF_MAP_TYPE_LPM_TRIE"
+value = "__u32"
+
+[maps.kcode_obj]
+key = "struct obj_key"
+max_entries = "4096"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.kctl_path]
+key = "struct kctl_key"
+max_entries = "1024"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.key_tree]
+key = "__u64"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_LRU_HASH"
+value = "struct key_owner"
+
+[maps.listen_tree]
+key = "__u64"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u64"
+
+[maps.mem_cfg]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct mem_cfg"
+
+[maps.mem_counters]
+key = "__u32"
+max_entries = "MCNT_MAX"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "__s64"
+
+[maps.mem_ring]
+max_entries = "256 * 1024"
+type = "BPF_MAP_TYPE_RINGBUF"
+
+[maps.mem_sweep_obj]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct obj_key"
+
+[maps.mkdir_mark]
+key = "__u32"
+max_entries = "16384"
+type = "BPF_MAP_TYPE_LRU_HASH"
+value = "struct mkdir_mark"
+
+[maps.name_scratch]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_PERCPU_ARRAY"
+value = "struct name_scratch"
+
+[maps.net_cfg]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct net_cfg"
+
+[maps.net_counters]
+key = "__u32"
+max_entries = "NCNT_MAX"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "__s64"
+
+[maps.net_ring]
+max_entries = "256 * 1024"
+type = "BPF_MAP_TYPE_RINGBUF"
+
+[maps.obj_mark]
+key = "struct obj_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "262144"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.open_intent]
+key = "struct open_intent_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.orphan]
+key = "__u32"
+max_entries = "16384"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u64"
+
+[maps.p1_seen]
+key = "__u64"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_LRU_HASH"
+value = "__u64"
+
+[maps.pipe_mark]
+key = "__u64"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.pkg_dirs]
+key = "struct obj_key"
+max_entries = "4096"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.proc_trust]
+key = "int"
+map_flags = "BPF_F_NO_PREALLOC"
+type = "BPF_MAP_TYPE_TASK_STORAGE"
+value = "struct proc_trust"
+
+[maps.proc_trust_fb]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct proc_trust_fb"
+
+[maps.protected_inode]
+key = "struct obj_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "1048576"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.protected_proc]
+key = "__u32"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct prot_proc"
+
+[maps.pt_zero]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_PERCPU_ARRAY"
+value = "struct proc_trust_fb"
+
+[maps.recon_plan]
+key = "__u32"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct recon_ent"
+
+[maps.resolver_sock]
+key = "struct sock_ino_key"
+max_entries = "64"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.scope_obj]
+key = "struct obj_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "1048576"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.sd_state]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct sd_state"
+
+[maps.sk_dns]
+key = "int"
+map_flags = "BPF_F_NO_PREALLOC"
+type = "BPF_MAP_TYPE_SK_STORAGE"
+value = "struct dns_orig"
+
+[maps.sk_tag]
+key = "int"
+map_flags = "BPF_F_NO_PREALLOC"
+type = "BPF_MAP_TYPE_SK_STORAGE"
+value = "struct sk_tag"
+
+[maps.sock_allow]
+key = "struct sock_key"
+max_entries = "1024"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.sock_gov]
+key = "__u32"
+max_entries = "16384"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.sock_mark]
+key = "__u64"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.sock_tag_addr]
+key = "__u64"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct sock_tag"
+
+[maps.sock_tags]
+key = "int"
+map_flags = "BPF_F_NO_PREALLOC"
+type = "BPF_MAP_TYPE_SK_STORAGE"
+value = "struct sock_tag"
+
+[maps.socket_names]
+key = "struct sockname_key"
+max_entries = "16384"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.sp_cfg]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct sp_cfg"
+
+[maps.sp_counters]
+key = "__u32"
+max_entries = "SPC_MAX"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "__s64"
+
+[maps.sweep_pending]
+key = "__u32"
+max_entries = "4096"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct sweep_pending"
+
+[maps.t1_verdict]
+key = "struct t1_key"
+max_entries = "16384"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u32"
+
+[maps.taint_cfg]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct taint_cfg"
+
+[maps.tree_cgroup]
+key = "__u64"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "262144"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u64"
+
+[maps.tree_created]
+key = "struct obj_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "1048576"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u64"
+
+[maps.tree_dirs]
+key = "struct obj_key"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_LRU_HASH"
+value = "__u64"
+
+[maps.tree_members]
+key = "__u64"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "262144"
+type = "BPF_MAP_TYPE_HASH"
+value = "__s64"
+
+[maps.tree_net]
+key = "__u64"
+max_entries = "65536"
+type = "BPF_MAP_TYPE_LRU_HASH"
+value = "struct tree_net"
+
+[maps.tree_state]
+key = "__u64"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "262144"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct tree_state"
+
+[maps.trusted_inode]
+key = "struct obj_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "2097152"
+type = "BPF_MAP_TYPE_HASH"
+value = "struct trusted_val"
+
+[maps.wgen]
+key = "struct obj_key"
+map_flags = "BPF_F_NO_PREALLOC"
+max_entries = "262144"
+type = "BPF_MAP_TYPE_HASH"
+value = "__u64"
+
+[maps.wgen_state]
+key = "__u32"
+max_entries = "1"
+type = "BPF_MAP_TYPE_ARRAY"
+value = "struct wgen_state"
+
+[rings]
+crit_ring = "taint_event"
+mem_ring = "mem_event"
+net_ring = "net_event"
+
+[structs]
+argv_scratch = ["char buf[2 * ARGV_MAX]", "struct argv_tok tok[TOKENS_MAX]", "__u64 comps[CHAIN_MAX]"]
+argv_tok = ["__u16 start", "__u16 len", "__u16 bstart", "__u16 eq", "__u64 hash", "__u64 base", "__u64 eqhash"]
+conn_key = ["__u32 client[4]", "__u32 server[4]", "__u32 client_port", "__u32 server_port", "__u32 family", "__u32 pad"]
+conn_val = ["__u64 tree_id", "__u64 ts_ns"]
+ctl_req = ["__u32 op", "__u32 tgid", "__u64 start_boottime", "__u64 tree_id", "__u32 bits", "__s32 result", "__u32 out_flags", "__u32 done", "__u64 out_tree"]
+dns_client_key = ["__u32 proto", "__u32 addr", "__u32 port"]
+dns_client_val = ["__u64 tree_id", "__u32 tgid", "__u32 pad", "__u64 ts_ns"]
+dns_orig = ["__u8 addr[16]", "__u32 port", "__u32 family"]
+entry_defer = ["__u64 bind", "__u64 pkg"]
+entry_proc = ["__u32 id_bits", "__u32 eflags", "__u64 lit_hash", "struct obj_key cwd", "__u64 code_obj", "__u64 sub_hash", "__u64 impl_names[IMPLICIT_NAMES_MAX]", "__u64 unused0", "__u64 unused1", "__u32 chain_len", "__u32 x_levels", "__u32 x_l1_bits", "__u32 pad"]
+entry_proc_fb = ["struct entry_proc e", "__u64 start_boottime"]
+fs_entry = ["__u32 fs", "__u32 flags", "__u32 magic", "__u32 pad"]
+gov_lost_key = ["struct obj_key obj", "__u64 tree_id"]
+gov_lost_val = ["__u32 tgid", "__u32 tid"]
+implicit_row = ["__u32 flags", "__u32 count", "__u64 names[IMPLICIT_NAMES_MAX]"]
+ioc4_key = ["__u32 prefixlen", "__u32 addr"]
+ioc6_key = ["__u32 prefixlen", "__u8 addr[16]"]
+kctl_key = ["__u32 magic", "__u32 depth", "__u64 hash"]
+key_owner = ["__u64 tree_id"]
+mem_cfg = ["__u32 flags", "__u32 n_name_lens", "__u32 name_prefix_lens[SOCKNAME_PREFIX_LENS]", "__u32 parent_prefix_lens[SOCKNAME_PREFIX_LENS]", "__u32 n_parent_lens", "__u32 run_user_set", "struct obj_key run_user", "__u32 tmp_set", "__u32 pad", "struct obj_key tmp"]
+mem_event = ["__u64 ts_ns", "__u64 tree_id", "__u64 start", "__u64 end", "__u32 kind", "__u32 tgid", "__u32 tid", "__u32 flags", "__u32 prot", "__u32 aux", "__u32 target", "__u32 detail", "struct obj_key obj"]
+mkdir_mark = ["__u64 dentry", "__u64 tree_id", "__u64 ts_ns"]
+name_scratch = ["char buf[LIT_MAX * 2]"]
+net_cfg = ["__u32 generation", "__u32 flags", "__u32 proxy_ip4", "__u32 proxy_port"]
+net_event = ["__u64 ts_ns", "__u64 tree_id", "__u32 kind", "__u32 tgid", "__u32 uid", "__u32 tree_flags", "__u32 family", "__u32 proto", "__u32 port", "__u32 aux", "__u8 addr[16]", "struct obj_key obj"]
+obj_key = ["__u32 fs", "__u32 generation", "__u64 subvol", "__u64 ino"]
+open_intent_key = ["__u32 tgid", "__u32 pad", "struct obj_key obj"]
+opt_key = ["__u32 id", "__u32 pad", "__u64 hash"]
+proc_trust = ["__u64 tree_id", "__u32 flags", "__u32 root_ident_slot", "__u64 operand_chain[8]", "__u64 cwd_ino"]
+proc_trust_fb = ["struct proc_trust t", "__u64 start_boottime"]
+prot_proc = ["__u64 start_boottime", "__u32 bits", "__u32 pad"]
+recon_ent = ["__u64 start_boottime", "__u64 tree_id", "__u32 bits", "__u32 root", "__s32 result", "__u32 done"]
+sd_state = ["__u64 heartbeat_ns", "__u64 absent_since_ns", "__u64 start_boottime", "__u32 tgid", "__u32 absent", "__u64 absences"]
+sk_tag = ["__u64 user_tree", "__u64 owner_tree", "__u64 peer_tree", "__u32 user_tgid", "__u32 flags", "__u32 id_bits", "__u32 kind"]
+sock_ino_key = ["__u32 dev", "__u32 pad", "__u64 ino"]
+sock_key = ["struct obj_key dir", "__u64 name_hash"]
+sock_tag = ["__u64 tree_id", "__u32 class", "__u32 id_bits", "__u32 uid", "__u32 flags"]
+sockname_key = ["struct obj_key anchor", "__u32 level", "__u32 pad", "__u64 parent_hash", "__u64 name_hash"]
+sp_cfg = ["__u32 sys_uid_max", "__u32 flags"]
+sweep_pending = ["__u64 start_boottime", "struct obj_key obj"]
+t1_key = ["__u32 tid", "__u32 hook"]
+taint_cfg = ["__u32 tier", "__u32 flags", "__u32 sd_tgid", "__u32 calib_tgid", "__u64 boot_id", "__u64 scope_cgroup", "__u32 generation", "__u32 storage_mode", "__u32 fs_next", "__u32 scope_level"]
+taint_event = ["__u64 ts_ns", "__u64 tree_id", "__u32 kind", "__u32 tgid", "__u32 tid", "__u32 uid", "__u32 flags", "__u32 aux", "struct obj_key obj"]
+tree_net = ["__u64 bytes", "__u64 packets", "__u64 drops", "__u64 refusals"]
+tree_state = ["__u32 flags", "__u32 destructive_30s", "__u64 cgroup_id", "__u32 uid", "__u32 pad"]
+trusted_val = ["__s64 ctime_ns", "__u64 size", "__u32 id_bits", "__u32 uid", "__u32 class", "__u32 pad", "__u64 wgen"]
+wgen_state = ["__u64 counter", "__u64 floor"]

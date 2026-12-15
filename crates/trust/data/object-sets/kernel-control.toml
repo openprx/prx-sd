@@ -1,7 +1,7 @@
 # Compiled floor of the kernel-control set (B0 design 1.6, A5; resolved to
 # inodes at start).
 format = "prx-sd-object-set/2"
-version = 2026120802
+version = 2026121501
 id = "kernel-control"
 os = ["linux"]
 access = "write"
@@ -9,4 +9,7 @@ paths = ["/proc/sys/kernel/{core_pattern,modprobe,yama/ptrace_scope,kexec_load_d
          "/proc/sys/kernel/{poweroff_cmd,hotplug}",
          "/proc/sys/dev/tty/legacy_tiocsti", "/proc/sys/vm/unprivileged_userfaultfd", "/proc/sys/fs/binfmt_misc/**",
          "/sys/kernel/uevent_helper", "/sys/kernel/security/apparmor/{.load,.replace,.remove}",
-         "/sys/kernel/security/ima/policy", "/sys/fs/selinux/{load,enforce}", "/proc/sysrq-trigger"]
+         "/sys/kernel/security/ima/policy", "/sys/fs/selinux/{load,enforce}", "/proc/sysrq-trigger",
+         "/proc/sys/kernel/{kptr_restrict,dmesg_restrict,perf_event_paranoid,randomize_va_space,io_uring_disabled}",
+         "/proc/sys/fs/{protected_symlinks,protected_hardlinks,protected_fifos,protected_regular,suid_dumpable}",
+         "/proc/sys/net/core/bpf_jit_harden", "/sys/kernel/debug/**", "/sys/kernel/tracing/**"]

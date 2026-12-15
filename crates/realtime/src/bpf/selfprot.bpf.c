@@ -8,7 +8,7 @@
 //        "pre-existing" in the kernel, scope_obj the mirror lag); the tier 1
 //        refusals that protect sd from tainted root: every bpf() command, the
 //        prx-sd node of bpffs, mounts over kernel filesystems, cgroup v1
-//        control files (v2 is refused by taint.bpf.c), the governed-root
+//        and v2 files (MF-5), per-process proc files of protected processes (MF-6), the governed-root
 //        socket allow list (R3-6, Lead decision 3), /run/initctl; the
 //        kernel-control and kernel-code sets (M12); conservative
 //        reconstruction when no pinned state exists.
@@ -50,6 +50,10 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define SECURITYFS_MAGIC 0x73636673
 #define BINFMTFS_MAGIC 0x42494e4d
 #define SELINUX_MAGIC 0xf97cff8c
+#define DEBUGFS_MAGIC 0x64626720
+#define TRACEFS_MAGIC 0x74726163
+#define MS_MOVE 8192
+#define JOBCTL_STOP_PENDING (1UL << 17)
 #define I_CTIME_QUERIED (1u << 31)
 #define SCOPE_MAX_DEPTH 32
 #define WALK_MAX_DEPTH 16
@@ -218,6 +222,26 @@ struct {
     __type(key, __u64);
     __type(value, __u64);
 } listen_tree SEC(".maps");
+
+/* sd, the agent and security processes by tgid: memory.bpf.c's map, shared through its pin. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __u32);
+    __type(value, struct prot_proc);
+} protected_proc SEC(".maps");
+
+/*
+ * Processes absent mode stopped whose SIGSTOP was delivered, by tgid, value
+ * the leader's start time (S-1): one that returns to user mode with
+ * PT_STOP_ABSENT still set was resumed by someone else.
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __u32);
+    __type(value, __u64);
+} absent_parked SEC(".maps");
 
 /* The reconstruction plan the service hands to sp_recon_apply, by tgid. */
 struct {
@@ -518,6 +542,8 @@ static __always_inline bool sd_absent(void)
     if (!hb)
         return true;
     __u64 now = bpf_ktime_get_ns();
+    if (hb > now + HEARTBEAT_STALE_NS)
+        return true; /* a heartbeat from the future was not written by a running service (S-2) */
     return now > hb && now - hb > HEARTBEAT_STALE_NS;
 }
 
@@ -527,26 +553,60 @@ static __always_inline bool sd_absent(void)
  * hold, so there is no allow window between the release and absent mode
  * (KC-15).
  */
-SEC("tp_btf/sched_process_exit")
-int BPF_PROG(sp_exit, struct task_struct *p)
+/*
+ * The recorded service, by taint_cfg.sd_tgid (the one source of truth, S-6)
+ * and the leader's start time when one is recorded.
+ */
+static __always_inline bool is_service(struct task_struct *p, struct taint_cfg *c, struct sd_state *st)
 {
-    if (!active_global())
-        return 0;
-    struct sd_state *st = sd_st();
-    if (!st || !st->tgid)
-        return 0;
-    if (BPF_CORE_READ(p, tgid) != st->tgid)
-        return 0;
-    if (BPF_CORE_READ(p, signal, live.counter) != 0)
-        return 0;
-    if (st->start_boottime && BPF_CORE_READ(p, group_leader, start_boottime) != st->start_boottime)
-        return 0;
-    if (__sync_val_compare_and_swap(&st->absent, ABSENT_NONE, ABSENT_EXIT) == ABSENT_NONE) {
+    __u32 sd = c->sd_tgid;
+    if (!sd || BPF_CORE_READ(p, tgid) != sd)
+        return false;
+    return !st->start_boottime || BPF_CORE_READ(p, group_leader, start_boottime) == st->start_boottime;
+}
+
+/*
+ * The service is gone (`why`): absent mode, and the recorded identity is
+ * cleared whatever the CAS found, so a reused tgid is never taken for sd.
+ */
+static __always_inline void service_gone(struct task_struct *p, struct taint_cfg *c, struct sd_state *st, __u32 why)
+{
+    if (__sync_val_compare_and_swap(&st->absent, ABSENT_NONE, why) == ABSENT_NONE) {
         st->absent_since_ns = bpf_ktime_get_ns();
         __sync_fetch_and_add(&st->absences, 1);
         sp_cnt(SPC_ABSENT_ENTERED);
-        emit(EV_SP_ENTERED, p, 0, 0, ABSENT_EXIT, NULL);
+        emit(EV_SP_ENTERED, p, 0, 0, why, NULL);
     }
+    st->tgid = 0;
+    c->sd_tgid = 0;
+}
+
+SEC("tp_btf/sched_process_exit")
+int BPF_PROG(sp_exit, struct task_struct *p)
+{
+    struct taint_cfg *c = cfg();
+    if (!c || c->generation != my_gen)
+        return 0;
+    struct sd_state *st = sd_st();
+    if (!st || !is_service(p, c, st))
+        return 0;
+    if (BPF_CORE_READ(p, signal, live.counter) != 0)
+        return 0;
+    service_gone(p, c, st, ABSENT_EXIT);
+    return 0;
+}
+
+/* The service replaced its image: whatever runs now is not the service that armed (S-8). */
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(sp_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
+{
+    struct taint_cfg *c = cfg();
+    if (!c || c->generation != my_gen)
+        return 0;
+    struct sd_state *st = sd_st();
+    if (!st || !is_service(p, c, st))
+        return 0;
+    service_gone(p, c, st, ABSENT_EXEC);
     return 0;
 }
 
@@ -850,8 +910,8 @@ int BPF_PROG(sp_socket_listen, struct socket *sock, int backlog)
         return 0;
     __u64 sk = (__u64)BPF_CORE_READ(sock, sk);
     __u64 tree = p->tree_id;
-    if (sk)
-        bpf_map_update_elem(&listen_tree, &sk, &tree, BPF_ANY);
+    if (sk && bpf_map_update_elem(&listen_tree, &sk, &tree, BPF_ANY) != 0)
+        sp_cnt(SPC_LISTEN_FULL);
     return 0;
 }
 
@@ -860,6 +920,115 @@ int BPF_PROG(sp_sk_free, struct sock *sk)
 {
     __u64 key = (__u64)sk;
     bpf_map_delete_elem(&listen_tree, &key);
+    return 0;
+}
+
+/*
+ * truncate(2) and ftruncate(2) (S-1): the open of a pre-existing file for
+ * writing is decided at open, but truncate by path needs no open, and an fd
+ * opened before the absence truncates without one. A resumed process is
+ * killed; tier 2 stops the truncating process while absent (the cut data is
+ * not recoverable: D-SVC), tier 1 refuses it below.
+ */
+static __always_inline void t2_truncate(struct inode *inode)
+{
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct proc_trust *p = governed_current(cur);
+    if (!p || !inode)
+        return;
+    struct obj_key k = {};
+    if (resumed_by_other(p)) {
+        obj_key_of(inode, &k, NULL);
+        absent_kill(cur, p, ABS_KILL_RESUMED, &k);
+        return;
+    }
+    if (tier1_progs || !sd_absent() || !is_reg(inode))
+        return;
+    if (pre_existing_versioned(inode, &k))
+        absent_stop(cur, p, ABS_STOP_TRUNC, &k);
+}
+
+SEC("fentry/security_path_truncate")
+int BPF_PROG(sp_path_truncate, const struct path *path)
+{
+    t2_truncate(BPF_CORE_READ(path, dentry, d_inode));
+    return 0;
+}
+
+SEC("fentry/security_file_truncate")
+int BPF_PROG(sp_file_truncate, struct file *file)
+{
+    t2_truncate(BPF_CORE_READ(file, f_inode));
+    return 0;
+}
+
+/*
+ * A process absent mode stopped is held by PT_STOP_ABSENT, not by the stop
+ * alone (S-1): the SIGSTOP delivery is recorded here, in the stopped
+ * process's own context, and the record checked when it leaves get_signal.
+ * A record that cannot be kept kills at once: the hold would not hold.
+ */
+SEC("tp_btf/signal_deliver")
+int BPF_PROG(sp_signal_deliver, int sig, struct kernel_siginfo *info, struct k_sigaction *ka)
+{
+    if (sig != SIGSTOP)
+        return 0;
+    struct task_struct *cur = bpf_get_current_task_btf();
+    if (!active_for(cur))
+        return 0;
+    struct proc_trust *p = trust_of_group(cur);
+    if (!p || !(p->flags & PT_STOP_ABSENT))
+        return 0;
+    struct task_struct *l = BPF_CORE_READ(cur, group_leader);
+    __u32 tgid = BPF_CORE_READ(cur, tgid);
+    __u64 start = BPF_CORE_READ(l, start_boottime);
+    if (bpf_map_update_elem(&absent_parked, &tgid, &start, BPF_ANY) != 0) {
+        sp_cnt(SPC_PARK_FULL);
+        absent_kill(cur, p, ABS_KILL_PARKED, NULL);
+    }
+    return 0;
+}
+
+/*
+ * Leaving get_signal after the stop: the service clears PT_STOP_ABSENT before
+ * its own SIGCONT, so a flag still set means someone else resumed the
+ * process. It is killed before it runs a user instruction (the SIGKILL is
+ * taken on the same return to user mode); every thread of the group passes
+ * here, so a thread that skipped the delivery is caught too.
+ */
+SEC("fexit/get_signal")
+int BPF_PROG(sp_get_signal, struct ksignal *ksig, bool ret)
+{
+    struct task_struct *cur = bpf_get_current_task_btf();
+    __u32 tgid = BPF_CORE_READ(cur, tgid);
+    __u64 *start = bpf_map_lookup_elem(&absent_parked, &tgid);
+    if (!start)
+        return 0;
+    struct task_struct *l = BPF_CORE_READ(cur, group_leader);
+    if (*start != BPF_CORE_READ(l, start_boottime)) {
+        bpf_map_delete_elem(&absent_parked, &tgid); /* a reused tgid */
+        return 0;
+    }
+    struct proc_trust *p = trust_of_group(cur);
+    if (!p || !(p->flags & PT_STOP_ABSENT)) {
+        bpf_map_delete_elem(&absent_parked, &tgid); /* resumed by the service */
+        return 0;
+    }
+    if (BPF_CORE_READ(cur, jobctl) & JOBCTL_STOP_PENDING)
+        return 0; /* still stopping (a group stop other threads have not joined yet) */
+    absent_kill(cur, p, ABS_KILL_PARKED, NULL);
+    return 0;
+}
+
+/* A deleted object's inode is freed: its tree_created key could match a reused inode number (S-9). */
+SEC("fentry/security_inode_free")
+int BPF_PROG(sp_inode_free, struct inode *inode)
+{
+    if (BPF_CORE_READ(inode, __i_nlink) != 0)
+        return 0;
+    struct obj_key k = {};
+    if (obj_key_of(inode, &k, NULL))
+        bpf_map_delete_elem(&tree_created, &k);
     return 0;
 }
 
@@ -922,7 +1091,7 @@ static __always_inline bool kctl_match(struct dentry *d)
 {
     __u32 magic = BPF_CORE_READ(d, d_sb, s_magic);
     if (magic != PROC_SUPER_MAGIC && magic != SYSFS_MAGIC && magic != SECURITYFS_MAGIC && magic != BINFMTFS_MAGIC &&
-        magic != SELINUX_MAGIC)
+        magic != SELINUX_MAGIC && magic != DEBUGFS_MAGIC && magic != TRACEFS_MAGIC)
         return false;
     struct kctl_key key = {};
     key.magic = magic;
@@ -982,6 +1151,70 @@ static __always_inline bool kcode_dir(struct dentry *parent)
     return (kcode_flags(parent, true) & KC_SUBTREE) != 0;
 }
 
+/* sd (taint_cfg.sd_tgid), the agent and security processes (protected_proc, start time checked), PID 1. */
+static __always_inline bool proc_protected(struct task_struct *t)
+{
+    struct task_struct *l = BPF_CORE_READ(t, group_leader);
+    if (!l)
+        return true; /* fail closed */
+    __u32 tgid = BPF_CORE_READ(l, pid);
+    if (tgid == 1)
+        return true;
+    struct taint_cfg *c = cfg();
+    if (c && c->sd_tgid && c->sd_tgid == tgid)
+        return true;
+    struct prot_proc *pp = bpf_map_lookup_elem(&protected_proc, &tgid);
+    if (!pp || !(pp->bits & (PP_SD | PP_AGENT | PP_SECPROC)))
+        return false;
+    return !pp->start_boottime || pp->start_boottime == BPF_CORE_READ(l, start_boottime);
+}
+
+/*
+ * A per-process proc file (/proc/<pid>/..., /proc/<pid>/task/<tid>/...) of a
+ * protected process (MF-6): oom_score_adj, oom_adj, make-it-fail,
+ * timerslack_ns, sched settings, the attr files. The proc inode names the pid; its
+ * PIDTYPE_PID task is the thread the directory stands for.
+ */
+static __always_inline bool proc_file_of_protected(struct inode *inode)
+{
+    if (!bpf_core_type_exists(struct proc_inode))
+        return false;
+    __u64 off = bpf_core_field_offset(struct proc_inode, vfs_inode);
+    struct proc_inode *pi = (void *)((char *)inode - off);
+    struct pid *pid = BPF_CORE_READ(pi, pid);
+    if (!pid)
+        return false; /* not a per-process file (sysctl, /proc/self link target, ...) */
+    struct hlist_node *first = BPF_CORE_READ(pid, tasks[0].first);
+    if (!first)
+        return false; /* the task is gone */
+    __u64 toff = bpf_core_field_offset(struct task_struct, pid_links);
+    struct task_struct *t = (void *)((char *)first - toff);
+    return proc_protected(t);
+}
+
+/* A governed write (open for writing or write) to a protected object of this unit; the SPR_* code or 0. */
+static __always_inline __u32 write_refusal(struct task_struct *cur, struct dentry *d)
+{
+    __u32 magic = BPF_CORE_READ(d, d_sb, s_magic);
+    if (magic == CGROUP_SUPER_MAGIC)
+        return SPR_CGROUP_V1;
+    if (magic == CGROUP2_SUPER_MAGIC)
+        return SPR_CGROUP;
+    if (magic == PROC_SUPER_MAGIC) {
+        struct inode *inode = BPF_CORE_READ(d, d_inode);
+        if (inode && proc_file_of_protected(inode))
+            return SPR_PROCFS;
+    }
+    if (kctl_match(d))
+        return SPR_KCTL;
+    __u32 kf = kcode_flags(d, true);
+    if (kf & KC_SYSMGR)
+        return task_rootcred(cur) ? SPR_SYSMGR : 0;
+    if (kf & (KC_EXACT | KC_SUBTREE))
+        return SPR_KCODE;
+    return 0;
+}
+
 /* The mirror-lag refusal (3.6.3): an in-scope object whose mirror link is not yet made. */
 static __always_inline bool unmirrored(struct inode *inode)
 {
@@ -1006,24 +1239,10 @@ static __always_inline int t1_file_open(struct file *file)
     __u32 fmode = BPF_CORE_READ(file, f_mode);
     __u32 fflags = BPF_CORE_READ(file, f_flags);
     bool write = (fmode & FMODE_WRITE) || (fflags & O_TRUNC);
-    if (write) {
-        __u32 magic = BPF_CORE_READ(d, d_sb, s_magic);
-        if (magic == CGROUP_SUPER_MAGIC) {
-            refused(cur, p, SPR_CGROUP_V1);
-            return -EPERM;
-        }
-        if (kctl_match(d)) {
-            refused(cur, p, SPR_KCTL);
-            return -EPERM;
-        }
-        __u32 kf = kcode_flags(d, true);
-        if (kf & KC_SYSMGR) {
-            if (task_rootcred(cur)) {
-                refused(cur, p, SPR_SYSMGR);
-                return -EPERM;
-            }
-        } else if (kf & (KC_EXACT | KC_SUBTREE)) {
-            refused(cur, p, SPR_KCODE);
+    if (write && d) {
+        __u32 why = write_refusal(cur, d);
+        if (why) {
+            refused(cur, p, why);
             return -EPERM;
         }
     }
@@ -1066,22 +1285,9 @@ static __always_inline int t1_file_permission(struct file *file, int mask)
     struct dentry *d = BPF_CORE_READ(file, f_path.dentry);
     if (!d)
         return 0;
-    __u32 magic = BPF_CORE_READ(d, d_sb, s_magic);
-    if (magic == CGROUP_SUPER_MAGIC) {
-        refused(cur, p, SPR_CGROUP_V1);
-        return -EPERM;
-    }
-    if (kctl_match(d)) {
-        refused(cur, p, SPR_KCTL);
-        return -EPERM;
-    }
-    __u32 kf = kcode_flags(d, true);
-    if ((kf & KC_SYSMGR) && task_rootcred(cur)) {
-        refused(cur, p, SPR_SYSMGR);
-        return -EPERM;
-    }
-    if (kf & (KC_EXACT | KC_SUBTREE)) {
-        refused(cur, p, SPR_KCODE);
+    __u32 why = write_refusal(cur, d);
+    if (why) {
+        refused(cur, p, why);
         return -EPERM;
     }
     return 0;
@@ -1129,28 +1335,95 @@ static __always_inline bool kernel_fs(__u32 magic)
            magic == PROC_SUPER_MAGIC || magic == SECURITYFS_MAGIC || magic == SYSFS_MAGIC;
 }
 
+/*
+ * Mount changes are refused only to callers in the initial user namespace:
+ * a caller in a child user namespace (a rootless container) changes mounts
+ * of its own mount namespaces only, never the kernel filesystems sd uses.
+ */
+static __always_inline bool init_userns(struct task_struct *t)
+{
+    return BPF_CORE_READ(t, cred, user_ns, level) == 0;
+}
+
 static __always_inline int t1_mount_over(__u32 magic)
 {
     if (!kernel_fs(magic))
         return 0;
     struct task_struct *cur = bpf_get_current_task_btf();
     struct proc_trust *p = governed_current(cur);
-    if (!p)
+    if (!p || !init_userns(cur))
         return 0;
     refused(cur, p, SPR_MOUNT);
     return -EPERM;
 }
 
-SEC("lsm/sb_mount")
-int BPF_PROG(sp_t1_sb_mount_lsm, const char *dev_name, const struct path *path)
+/* A governed mount call refused whatever its target: mount moves, move_mount, pivot_root, remounts. */
+static __always_inline int t1_refuse_governed(__u32 why)
 {
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct proc_trust *p = governed_current(cur);
+    if (!p || !init_userns(cur))
+        return 0;
+    refused(cur, p, why);
+    return -EPERM;
+}
+
+/*
+ * A mount move takes a mount from under the eyes of every path rule (MF-2),
+ * so it is refused whatever the target; other mounts over a kernel
+ * filesystem are refused by the target.
+ */
+static __always_inline int t1_sb_mount(const struct path *path, unsigned long flags)
+{
+    if (flags & MS_MOVE)
+        return t1_refuse_governed(SPR_PIVOT);
     return t1_mount_over(BPF_CORE_READ(path, dentry, d_sb, s_magic));
 }
 
-SEC("fmod_ret/security_sb_mount")
-int BPF_PROG(sp_t1_sb_mount_fmod, const char *dev_name, const struct path *path)
+SEC("lsm/sb_mount")
+int BPF_PROG(sp_t1_sb_mount_lsm, const char *dev_name, const struct path *path, const char *type,
+             unsigned long flags)
 {
-    return t1_mount_over(BPF_CORE_READ(path, dentry, d_sb, s_magic));
+    return t1_sb_mount(path, flags);
+}
+
+SEC("fmod_ret/security_sb_mount")
+int BPF_PROG(sp_t1_sb_mount_fmod, const char *dev_name, const struct path *path, const char *type,
+             unsigned long flags)
+{
+    return t1_sb_mount(path, flags);
+}
+
+/* A remount of a kernel filesystem: read-only bpffs or cgroupfs would stop sd's own writes (S-4). */
+static __always_inline int t1_remount(struct super_block *sb)
+{
+    if (!kernel_fs(BPF_CORE_READ(sb, s_magic)))
+        return 0;
+    return t1_refuse_governed(SPR_REMOUNT);
+}
+
+SEC("lsm/sb_remount")
+int BPF_PROG(sp_t1_sb_remount_lsm, struct super_block *sb, void *mnt_opts)
+{
+    return t1_remount(sb);
+}
+
+SEC("fmod_ret/security_sb_remount")
+int BPF_PROG(sp_t1_sb_remount_fmod, struct super_block *sb, void *mnt_opts)
+{
+    return t1_remount(sb);
+}
+
+SEC("lsm/sb_pivotroot")
+int BPF_PROG(sp_t1_sb_pivotroot_lsm, const struct path *old_path, const struct path *new_path)
+{
+    return t1_refuse_governed(SPR_PIVOT);
+}
+
+SEC("fmod_ret/security_sb_pivotroot")
+int BPF_PROG(sp_t1_sb_pivotroot_fmod, const struct path *old_path, const struct path *new_path)
+{
+    return t1_refuse_governed(SPR_PIVOT);
 }
 
 SEC("lsm/sb_umount")
@@ -1165,24 +1438,17 @@ int BPF_PROG(sp_t1_sb_umount_fmod, struct vfsmount *mnt)
     return t1_mount_over(BPF_CORE_READ(mnt, mnt_sb, s_magic));
 }
 
-static __always_inline int t1_move_mount(const struct path *from, const struct path *to)
-{
-    int r = t1_mount_over(BPF_CORE_READ(to, dentry, d_sb, s_magic));
-    if (r)
-        return r;
-    return t1_mount_over(BPF_CORE_READ(from, dentry, d_sb, s_magic));
-}
-
+/* Every governed move_mount (MF-2): with the new mount API it is also how a detached tree is attached. */
 SEC("lsm/move_mount")
 int BPF_PROG(sp_t1_move_mount_lsm, const struct path *from_path, const struct path *to_path)
 {
-    return t1_move_mount(from_path, to_path);
+    return t1_refuse_governed(SPR_PIVOT);
 }
 
 SEC("fmod_ret/security_move_mount")
 int BPF_PROG(sp_t1_move_mount_fmod, const struct path *from_path, const struct path *to_path)
 {
-    return t1_move_mount(from_path, to_path);
+    return t1_refuse_governed(SPR_PIVOT);
 }
 
 /* A new name under a kernel-code subtree (create, mkdir, mknod, symlink, link target directory). */
@@ -1192,6 +1458,11 @@ static __always_inline int t1_new_name(struct dentry *dentry)
     struct proc_trust *p = governed_current(cur);
     if (!p || !dentry)
         return 0;
+    /* create, mkdir, mknod, symlink or link below the prx-sd node: a planted symlink would steer sd's unpin (MF-1) */
+    if (on_bpffs_node(dentry)) {
+        refused(cur, p, SPR_BPFFS);
+        return -EPERM;
+    }
     if (kcode_dir(BPF_CORE_READ(dentry, d_parent))) {
         refused(cur, p, SPR_KCODE);
         return -EPERM;
@@ -1254,11 +1525,51 @@ static __always_inline int t1_link(struct dentry *old_dentry, struct dentry *new
         return r;
     struct task_struct *cur = bpf_get_current_task_btf();
     struct proc_trust *p = governed_current(cur);
+    if (p && on_bpffs_node(old_dentry)) {
+        refused(cur, p, SPR_BPFFS);
+        return -EPERM;
+    }
     if (p && kcode_object(old_dentry)) {
         refused(cur, p, SPR_KCODE);
         return -EPERM;
     }
     return 0;
+}
+
+/*
+ * chmod of a pin or directory below the prx-sd node, or of a kernel-code
+ * object (MF-1). chown is not hooked: its kuid_t and kgid_t arguments are
+ * passed by value, which trampolines accept only from 6.1, and a pin handed
+ * to another uid is still only reachable through bpf(), refused above.
+ */
+static __always_inline int t1_chmod(const struct path *path)
+{
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct proc_trust *p = governed_current(cur);
+    if (!p)
+        return 0;
+    struct dentry *d = BPF_CORE_READ(path, dentry);
+    if (on_bpffs_node(d)) {
+        refused(cur, p, SPR_BPFFS);
+        return -EPERM;
+    }
+    if (kcode_object(d)) {
+        refused(cur, p, SPR_KCODE);
+        return -EPERM;
+    }
+    return 0;
+}
+
+SEC("lsm/path_chmod")
+int BPF_PROG(sp_t1_path_chmod_lsm, const struct path *path)
+{
+    return t1_chmod(path);
+}
+
+SEC("fmod_ret/security_path_chmod")
+int BPF_PROG(sp_t1_path_chmod_fmod, const struct path *path)
+{
+    return t1_chmod(path);
 }
 
 SEC("lsm/inode_link")
@@ -1369,6 +1680,50 @@ int BPF_PROG(sp_t1_inode_rename_fmod, struct inode *old_dir, struct dentry *old_
     return t1_rename(old_dentry, new_dentry);
 }
 
+/* Tier 1 truncate (S-1): refused while absent for a pre-existing file; a resumed process is killed. */
+static __always_inline int t1_truncate(struct inode *inode)
+{
+    struct task_struct *cur = bpf_get_current_task_btf();
+    struct proc_trust *p = governed_current(cur);
+    if (!p || !inode)
+        return 0;
+    struct obj_key k = {};
+    if (resumed_by_other(p)) {
+        obj_key_of(inode, &k, NULL);
+        absent_kill(cur, p, ABS_KILL_RESUMED, &k);
+        return -EPERM;
+    }
+    if (!sd_absent() || !is_reg(inode))
+        return 0;
+    if (pre_existing_versioned(inode, &k))
+        return absent_refuse(cur, p, ABS_REFUSE_TRUNC, &k);
+    return 0;
+}
+
+SEC("lsm/path_truncate")
+int BPF_PROG(sp_t1_path_truncate_lsm, const struct path *path)
+{
+    return t1_truncate(BPF_CORE_READ(path, dentry, d_inode));
+}
+
+SEC("fmod_ret/security_path_truncate")
+int BPF_PROG(sp_t1_path_truncate_fmod, const struct path *path)
+{
+    return t1_truncate(BPF_CORE_READ(path, dentry, d_inode));
+}
+
+SEC("lsm/file_truncate")
+int BPF_PROG(sp_t1_file_truncate_lsm, struct file *file)
+{
+    return t1_truncate(BPF_CORE_READ(file, f_inode));
+}
+
+SEC("fmod_ret/security_file_truncate")
+int BPF_PROG(sp_t1_file_truncate_fmod, struct file *file)
+{
+    return t1_truncate(BPF_CORE_READ(file, f_inode));
+}
+
 /*
  * Governed root may reach root-owned listeners only on the allow list, or
  * listeners of its own tree (R3-6, Lead decision 3). "Root-owned" is a
@@ -1474,9 +1829,35 @@ int sp_recon_dump(struct bpf_iter__task *ctx)
             int writers = BPF_CORE_READ(inode, i_writecount.counter);
             r.exe_writers = writers > 0 ? (__u32)writers : 0;
             r.exe_reg = is_reg(inode) ? 1 : 0;
+            r.exe_nlink = BPF_CORE_READ(inode, __i_nlink);
+            r.exe_uid = BPF_CORE_READ(inode, i_uid.val);
         }
     }
     bpf_seq_write(seq, &r, sizeof(r));
+    return 0;
+}
+
+/*
+ * A process forked by a planned process while the reconstruction runs (S-3):
+ * it would be missed between the dump and the apply, so it joins the plan
+ * with its parent's tree, as a member. The service keeps the plan entries
+ * until the reconstruction ends and applies until no entry is left undone.
+ */
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(sp_recon_fork, struct task_struct *parent, struct task_struct *child)
+{
+    if (BPF_CORE_READ(child, pid) != BPF_CORE_READ(child, tgid))
+        return 0; /* a thread: the process is already planned */
+    __u32 ptgid = BPF_CORE_READ(parent, tgid);
+    struct recon_ent *e = bpf_map_lookup_elem(&recon_plan, &ptgid);
+    if (!e)
+        return 0;
+    struct recon_ent ce = {};
+    ce.start_boottime = BPF_CORE_READ(child, start_boottime);
+    ce.tree_id = e->tree_id;
+    ce.bits = e->bits;
+    __u32 ctgid = BPF_CORE_READ(child, tgid);
+    bpf_map_update_elem(&recon_plan, &ctgid, &ce, BPF_NOEXIST);
     return 0;
 }
 
