@@ -670,3 +670,88 @@ fn md5_from_hex_rejects_sign_in_pair() {
     assert!(md5_from_hex(&"f+".repeat(16)).is_none());
     assert!(md5_from_hex(&"-f".repeat(16)).is_none());
 }
+
+/// A PEP 552 header: magic, flags, then the source's mtime and size (low 32 bits).
+fn pyc_header(flags: u32, mtime: u32, size: u32) -> Vec<u8> {
+    let mut v = b"\xcb\x0d\x0d\x0a".to_vec();
+    v.extend_from_slice(&flags.to_le_bytes());
+    v.extend_from_slice(&mtime.to_le_bytes());
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(b"\xe3 code object body");
+    v
+}
+
+#[test]
+fn bytecode_of_a_verified_source_is_trusted_when_its_header_matches() {
+    use std::os::unix::fs::MetadataExt as _;
+    const PY: &[u8] = b"def f():\n    return 1\n";
+    let mut fx = Fixture::new();
+    fx.apt_entry("pylib", "1.0", ARCHIVE);
+    fx.dpkg("pylib", "1.0", &[("usr/lib/python3/dist-packages/m.py", PY)], None);
+    let meta = std::fs::metadata(fx.root.join("usr/lib/python3/dist-packages/m.py")).unwrap();
+    let (mtime, size) = (
+        u32::try_from(meta.mtime()).unwrap(),
+        u32::try_from(meta.size()).unwrap(),
+    );
+    let cache = "usr/lib/python3/dist-packages/__pycache__";
+    fx.file(&format!("{cache}/m.cpython-312.pyc"), &pyc_header(0, mtime, size));
+    fx.file(&format!("{cache}/m.cpython-312.opt-1.pyc"), &pyc_header(0, mtime, size));
+    fx.file(
+        &format!("{cache}/m.cpython-311.pyc"),
+        &pyc_header(0, mtime.wrapping_add(1), size),
+    );
+    fx.file(&format!("{cache}/m.cpython-313.pyc"), &pyc_header(1, mtime, size));
+    fx.file(&format!("{cache}/mm.cpython-312.pyc"), &pyc_header(0, mtime, size));
+    fx.file(&format!("{cache}/m.cpython-310.pyc"), &pyc_header(0, mtime, size));
+    crate::testutil::set_mode(&fx.root.join(format!("{cache}/m.cpython-310.pyc")), 0o666);
+    let counts = baseline_index(&fx, &dpkg_packages(&fx.root, &apt(&fx)));
+    assert_eq!((counts.verified, counts.bytecode), (1, 2));
+    assert_eq!(
+        class(&fx, &format!("{cache}/m.cpython-312.pyc")),
+        TrustClass::PackageVerified
+    );
+    assert_eq!(
+        class(&fx, &format!("{cache}/m.cpython-312.opt-1.pyc")),
+        TrustClass::PackageVerified
+    );
+    let id = fx
+        .table
+        .identity(&fx.open(&format!("{cache}/m.cpython-312.pyc")))
+        .unwrap();
+    assert_eq!(
+        fx.store.provenance(&id).unwrap().unwrap().reason,
+        TrustReason::PackageBytecode
+    );
+    // Stale, hash-based, another module's and writable files are not.
+    for rel in [
+        "m.cpython-311.pyc",
+        "m.cpython-313.pyc",
+        "mm.cpython-312.pyc",
+        "m.cpython-310.pyc",
+    ] {
+        assert_eq!(class(&fx, &format!("{cache}/{rel}")), TrustClass::Untrusted, "{rel}");
+    }
+}
+
+#[test]
+fn bytecode_written_by_a_governed_process_is_not_trusted() {
+    use std::os::unix::fs::MetadataExt as _;
+    const PY: &[u8] = b"x = 1\n";
+    let mut fx = Fixture::new();
+    fx.apt_entry("pylib", "1.0", ARCHIVE);
+    fx.dpkg("pylib", "1.0", &[("usr/lib/python3/dist-packages/g.py", PY)], None);
+    let meta = std::fs::metadata(fx.root.join("usr/lib/python3/dist-packages/g.py")).unwrap();
+    let (mtime, size) = (
+        u32::try_from(meta.mtime()).unwrap(),
+        u32::try_from(meta.size()).unwrap(),
+    );
+    let rel = "usr/lib/python3/dist-packages/__pycache__/g.cpython-312.pyc";
+    fx.file(rel, &pyc_header(0, mtime, size));
+    let obj = fx.table.identity(&fx.open(rel)).unwrap().obj;
+    fx.store
+        .record_gov_written(obj, GovWritten { tree_id: 9, at_ms: 1 })
+        .unwrap();
+    let counts = baseline_index(&fx, &dpkg_packages(&fx.root, &apt(&fx)));
+    assert_eq!(counts.bytecode, 0);
+    assert_eq!(class(&fx, rel), TrustClass::Untrusted);
+}

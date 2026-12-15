@@ -374,6 +374,9 @@ pub struct TaintOptions {
     /// Tests only: start as if `generic_shutdown_super` could not be traced.
     #[cfg(feature = "test-hooks")]
     pub hide_sb_shutdown: bool,
+    /// Tests only: load as if `bpf_loop` were absent (the pre-5.17 argument rule, audit MF-4).
+    #[cfg(feature = "test-hooks")]
+    pub no_bpf_loop: bool,
     /// Who clears absent mode after the activation (B0-L2S, design 1.11).
     pub arm: super::pin::ArmAt,
     /// Flip `taint_cfg.generation` to the new programs inside
@@ -405,6 +408,8 @@ impl TaintOptions {
             wgen_capacity: None,
             #[cfg(feature = "test-hooks")]
             hide_sb_shutdown: false,
+            #[cfg(feature = "test-hooks")]
+            no_bpf_loop: false,
             arm: super::pin::ArmAt::Start,
             activate: true,
         }
@@ -2328,10 +2333,18 @@ impl TaintRuntime {
             funcs,
             entry: entry::EntryFuncs::probe(),
         };
+        #[cfg(feature = "test-hooks")]
+        let plan = if opts.no_bpf_loop {
+            let mut plan = plan;
+            plan.entry.bpf_loop = false;
+            plan
+        } else {
+            plan
+        };
         if !plan.entry.bpf_loop {
             tracing::warn!(
-                "bpf_loop unavailable: interpreter arguments are not parsed, so explicit script operands are not \
-                 bound (degraded TR-4)"
+                "bpf_loop unavailable (D-ARGV): an interpreter started with arguments stays pending and governed, \
+                 since its script operand cannot be parsed (degraded TR-4)"
             );
         }
         let unrecorded = plan.entry.unrecorded_pipe_fills();
@@ -2483,7 +2496,17 @@ impl TaintRuntime {
             if path.exists() {
                 std::fs::remove_file(&path).with_context(|| format!("remove stale {}", path.display()))?;
             }
-            let mut link = prog.attach().with_context(|| format!("attach {name}"))?;
+            let mut link = match prog.attach() {
+                Ok(link) => link,
+                // An optional entry program whose function is in BTF but cannot be
+                // traced (inlined or cloned): its fall-back engages, B0 stays up (MF-10).
+                Err(e) if entry::optional(name) => {
+                    tracing::warn!(program = name, "optional entry program not attached: {e:#}");
+                    entry::attach_failed(&maps, name);
+                    continue;
+                }
+                Err(e) => return Err(e).with_context(|| format!("attach {name}")),
+            };
             link.pin(&path).with_context(|| format!("pin link {name}"))?;
         }
         if let Some(sp) = &selfprot {

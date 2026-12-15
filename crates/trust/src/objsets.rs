@@ -202,6 +202,7 @@ impl SetMask {
 /// One `[[interpreter]]` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // the fields of a set file entry
 pub struct InterpreterEntry {
     pub names: Vec<String>,
     pub class: Vec<String>,
@@ -228,6 +229,17 @@ pub struct InterpreterEntry {
     /// Non-option words skipped before the operand (`deno run x.ts`).
     #[serde(default)]
     pub skip: Vec<String>,
+    /// Options whose value is code (`node -r`, `perl -M`): the process is
+    /// never released by its operand (audit MF-6c).
+    #[serde(default)]
+    pub code_value: Vec<String>,
+    /// An argument starting with `@` names an argument file (java): the
+    /// parse is undecided there.
+    #[serde(default)]
+    pub argfile: bool,
+    /// A first non-option ending in `.java` is the operand (java source-file mode).
+    #[serde(default)]
+    pub java_source: bool,
 }
 
 /// One `[[implicit]]` entry (R2-6).
@@ -500,9 +512,16 @@ pub const COMPILED_FILES: [(&str, &str); 20] = [
 ];
 
 /// Package managers (TR-11), identity bit `PKGMGR`.
-pub const PACKAGE_MANAGERS: [&str; 12] = [
+///
+/// `dpkg-deb`, `dpkg-split` and `rpm2archive` are the processes that actually
+/// open a package archive for dpkg and rpm (audit MF-1); the archive's
+/// verdict then reaches the manager that started them.
+pub const PACKAGE_MANAGERS: [&str; 15] = [
     "dpkg",
+    "dpkg-deb",
+    "dpkg-split",
     "rpm",
+    "rpm2archive",
     "apt",
     "apt-get",
     "dnf",
@@ -753,6 +772,34 @@ impl ObjectSets {
             .collect()
     }
 
+    /// What the interpreter code-file rule (H-6) leaves to the persistence
+    /// rule A3 (audit MF-8): the paths of `persistence` include patterns
+    /// that are literal up to a trailing `**` (the subtree), up to a
+    /// trailing `*` or `*.<code extension>` component (the directory's
+    /// children), or throughout (the object). Patterns with a wildcard
+    /// earlier, or with an exclude at or below them, are left out, so
+    /// `~/.local/lib/python*/site-packages/*.pth` stays under H-6.
+    pub fn h6_skip_paths(&self) -> Vec<(std::path::PathBuf, SkipScope)> {
+        let mut out = Vec::new();
+        for (includes, excludes) in self.tiers(SetId::Persistence) {
+            for p in includes {
+                let Some((path, scope)) = skip_scope(p) else { continue };
+                let src = path.to_string_lossy().into_owned();
+                let below = |e: &Pattern| {
+                    let e = e.to_source();
+                    e == src || e.starts_with(&format!("{}/", src.trim_end_matches('/')))
+                };
+                if excludes.iter().any(below) {
+                    continue;
+                }
+                if !out.iter().any(|(q, s)| *q == path && *s == scope) {
+                    out.push((path, scope));
+                }
+            }
+        }
+        out
+    }
+
     /// The holding-directory patterns of `credential-stores`.
     pub fn holding_tiers(&self) -> impl Iterator<Item = (&[Pattern], &[Pattern])> {
         self.holding
@@ -903,6 +950,40 @@ impl ObjectSets {
     }
 }
 
+/// How much of a path the interpreter code-file rule leaves to A3
+/// ([`ObjectSets::h6_skip_paths`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipScope {
+    /// The object itself.
+    Object,
+    /// The directory's direct children.
+    Children,
+    /// Everything below the directory.
+    Subtree,
+}
+
+fn skip_scope(p: &Pattern) -> Option<(std::path::PathBuf, SkipScope)> {
+    use pattern::PatternComp;
+    let comps: Vec<PatternComp<'_>> = p.components().collect();
+    let (last, init) = comps.split_last()?;
+    let mut dir = std::path::PathBuf::from("/");
+    for c in init {
+        match c {
+            PatternComp::Glob(g) if !g.contains('*') => dir.push(g),
+            _ => return None,
+        }
+    }
+    match last {
+        PatternComp::AnyDepth => Some((dir, SkipScope::Subtree)),
+        PatternComp::Glob(g) if !g.contains('*') => Some((dir.join(g), SkipScope::Object)),
+        PatternComp::Glob(g) => {
+            let ext = g.strip_prefix("*.");
+            let code = ext.is_some_and(|e| crate::interp::CODE_EXTENSIONS.contains(&e));
+            (*g == "*" || code).then_some((dir, SkipScope::Children))
+        }
+    }
+}
+
 /// Reads the root-owned local extension directory (S4).
 ///
 /// Only files that are owned by root and not writable by group or other, in a directory that is
@@ -1009,6 +1090,37 @@ mod tests {
         Homes {
             homes: vec!["/root".to_owned(), "/home/alice".to_owned()],
         }
+    }
+
+    #[test]
+    fn h6_skip_paths_cover_start_up_files_but_not_pth() {
+        let mut sets = ObjectSets::compiled(&homes());
+        sets.add_dynamic(
+            SetId::Persistence,
+            &["/home/alice/.config/sh/aliases.sh".to_owned()],
+            &homes(),
+        );
+        let skip = sets.h6_skip_paths();
+        let has = |p: &str, s: SkipScope| skip.iter().any(|(q, t)| q == Path::new(p) && *t == s);
+        assert!(has("/home/alice/.bashrc.d", SkipScope::Subtree));
+        assert!(has("/etc/profile.d", SkipScope::Subtree));
+        assert!(has("/home/alice/.vim", SkipScope::Subtree));
+        assert!(has("/home/alice/.config/plasma-workspace/env", SkipScope::Children));
+        assert!(has("/home/alice/.bashrc", SkipScope::Object));
+        assert!(
+            has("/home/alice/.config/sh/aliases.sh", SkipScope::Object),
+            "an rc-sourced file"
+        );
+        assert!(has("/root/.emacs.d/init.el", SkipScope::Object));
+        // Wildcards before the end, or a glob that names no code file: not listed.
+        assert!(!skip.iter().any(|(q, _)| q.to_string_lossy().contains("site-packages")));
+        assert!(
+            !skip
+                .iter()
+                .any(|(q, _)| q.starts_with("/lib") && q.to_string_lossy().contains("security"))
+        );
+        assert!(!has("/etc", SkipScope::Children), "/etc/sddm* names no code file");
+        assert!(!has("/home/alice/.config", SkipScope::Children));
     }
 
     #[test]
@@ -1286,6 +1398,13 @@ mod tests {
         assert_ne!(b("/usr/bin/curl") & bits::NETFETCH, 0);
         assert_ne!(b("/usr/bin/tmux") & bits::CMDSRV, 0);
         assert_ne!(b("/usr/bin/dpkg") & bits::PKGMGR, 0);
+        assert_ne!(
+            b("/usr/bin/dpkg-deb") & bits::PKGMGR,
+            0,
+            "the archive reader under dpkg"
+        );
+        assert_ne!(b("/usr/bin/dpkg-split") & bits::PKGMGR, 0);
+        assert_ne!(b("/usr/bin/rpm2archive") & bits::PKGMGR, 0);
         assert_ne!(b("/usr/lib/apt/methods/http") & bits::PKGHELPER, 0);
         assert_ne!(b("/usr/bin/btrfs") & bits::CMDPAT, 0);
         assert_ne!(b("/usr/bin/ssh") & bits::FWD, 0);

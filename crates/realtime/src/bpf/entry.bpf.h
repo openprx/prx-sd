@@ -178,6 +178,30 @@ struct {
     __type(value, struct name_scratch);
 } name_scratch SEC(".maps");
 
+/* A zero entry_proc_fb: the source of a new fallback entry, so no 128-byte initialiser sits on the stack. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct entry_proc_fb);
+} ep_zero SEC(".maps");
+
+/* Deferred open decisions by thread (audit MF-12: one slot per process raced between threads). */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, __u32); /* tid */
+    __type(value, struct entry_defer);
+} entry_defer SEC(".maps");
+
+/* Persistence directories whose code files H-6 does not apply to (audit MF-8; filled by the service). */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct obj_key);
+    __type(value, __u32); /* H6_SKIP_* */
+} h6_skip SEC(".maps");
+
 /* ── Small helpers ───────────────────────────────────────────────────── */
 
 static __always_inline void ecnt_add(__u32 idx, __s64 v)
@@ -254,12 +278,17 @@ static __always_inline struct entry_proc *ep_get(struct task_struct *t, bool cre
     }
     if (!create)
         return NULL;
-    struct entry_proc_fb init = {};
-    init.start_boottime = start;
-    if (bpf_map_update_elem(&entry_proc_fb, &tid, &init, BPF_NOEXIST) != 0)
+    __u32 zero = 0;
+    struct entry_proc_fb *init = bpf_map_lookup_elem(&ep_zero, &zero);
+    if (!init)
+        return NULL;
+    if (bpf_map_update_elem(&entry_proc_fb, &tid, init, BPF_NOEXIST) != 0)
         return NULL;
     fb = bpf_map_lookup_elem(&entry_proc_fb, &tid);
-    return fb ? &fb->e : NULL;
+    if (!fb)
+        return NULL;
+    fb->start_boottime = start;
+    return &fb->e;
 }
 
 static __always_inline void ep_delete(struct task_struct *t)
@@ -368,14 +397,19 @@ static __always_inline void reader_take(struct task_struct *cur, struct taint_cf
     __u32 flags = p ? p->flags : 0;
     if (net_exempt(cur, c, flags, ep))
         return;
+    /*
+     * Bytes a marking writer passed on (`cat` of a download) are network data
+     * for the reader as well (audit MF-7, R3-4): `cat x | sh` and
+     * `sh -c "$(cat x)"` must see them.
+     */
     __u32 add = 0;
-    if (bits & (W_NETDATA | W_GOV))
+    if (bits & (W_NETDATA | W_GOV | W_MARKING))
         add |= PT_NETDATA;
     if (bits & W_MARKING)
         add |= PT_NETREAD;
     if (add)
         proc_or(l, add);
-    if (ep && (ep->eflags & EP_CODE_STREAM) && ep->code_obj == obj && (bits & (W_NETDATA | W_GOV)))
+    if (ep && (ep->eflags & EP_CODE_STREAM) && ep->code_obj == obj && (bits & (W_NETDATA | W_GOV | W_MARKING)))
         gov_or(l, PT_NETPIPE);
 }
 
@@ -835,14 +869,18 @@ static __always_inline bool implicit_match(struct file *file, struct entry_proc 
     return false;
 }
 
-/* Turns on the implicit files of `tool` (subcommand checked); false when they do not apply. */
+/*
+ * Turns on the implicit files of `tool` (subcommand checked, unless the
+ * arguments cannot be read: then any subcommand counts, MF-4); false when
+ * they do not apply.
+ */
 static __always_inline bool implicit_activate(struct entry_proc *ep, __u32 tool)
 {
     __u32 key = tool & 0xff;
     struct implicit_row *row = bpf_map_lookup_elem(&implicit_tool, &key);
     if (!row || !(row->flags & IMPL_PRESENT) || !row->count)
         return false;
-    if (row->flags & IMPL_NEEDS_SUB) {
+    if ((row->flags & IMPL_NEEDS_SUB) && has_bpf_loop) {
         struct opt_key sk = {};
         sk.id = key;
         sk.hash = ep->sub_hash;
@@ -912,8 +950,11 @@ static __always_inline void bind_decide(struct task_struct *cur, struct task_str
         }
     }
     __sync_fetch_and_or(&p->flags, PT_OPERAND_BOUND);
-    __sync_fetch_and_and(&p->flags, ~PT_INTERP_PENDING);
     ecnt_add(ECNT_BOUND_TRUSTED, 1);
+    /* More code than the operand was named (MF-6c): bound, but still governed. */
+    if (ep->eflags & EP_NORELEASE)
+        return;
+    __sync_fetch_and_and(&p->flags, ~PT_INTERP_PENDING);
     if (pending_only(before))
         tree_release(l, p);
 }
@@ -981,6 +1022,9 @@ struct parse_res {
     __u32 op_start;
     __u32 op_len;
     __u64 sub_hash;
+    __u32 norelease;
+    __u32 op_abs;  /* parse_fallback: the operand is absolute */
+    __u64 fb_lit;  /* parse_fallback: the operand's literal hash */
 };
 
 static __always_inline __u32 opt_of(__u32 g, __u64 h)
@@ -1018,6 +1062,9 @@ struct tok_ctx {
     __u32 trunc;
     __u64 h;
     __u64 b;
+    __u64 eqh;
+    __u32 bstart;
+    __u32 eq;
 };
 
 static long tok_step(__u64 index, void *data)
@@ -1032,8 +1079,17 @@ static long tok_step(__u64 index, void *data)
         return 1;
     __u8 ch = s->buf[i & ARGV_MASK];
     if (ch) {
+        if (ch == '=' && !c->eq) {
+            c->eq = i - c->start + 1;
+            c->eqh = c->h;
+        }
         c->h = fnv_step(c->h, ch);
-        c->b = ch == '/' ? FNV_OFF : fnv_step(c->b, ch);
+        if (ch == '/') {
+            c->b = FNV_OFF;
+            c->bstart = i - c->start + 1;
+        } else {
+            c->b = fnv_step(c->b, ch);
+        }
         return 0;
     }
     if (c->nt >= TOKENS_MAX) {
@@ -1045,10 +1101,16 @@ static long tok_step(__u64 index, void *data)
     tk->len = i - c->start;
     tk->hash = c->h;
     tk->base = c->b;
+    tk->bstart = c->bstart;
+    tk->eq = c->eq;
+    tk->eqhash = c->eqh;
     c->nt++;
     c->start = i + 1;
     c->h = FNV_OFF;
     c->b = FNV_OFF;
+    c->bstart = 0;
+    c->eq = 0;
+    c->eqh = 0;
     return 0;
 }
 
@@ -1095,6 +1157,8 @@ struct parse_ctx {
     __u32 outcome;
     __u32 op_start;
     __u32 op_len;
+    __u32 have_op;
+    __u32 norelease;
     __u64 sub_hash;
 };
 
@@ -1105,18 +1169,61 @@ static __always_inline long parse_end(struct parse_ctx *c, __u32 outcome)
     return 1;
 }
 
-/* The operand at [st, st + len); the argument after it is the subcommand. */
-static __always_inline long parse_operand(struct parse_ctx *c, struct argv_scratch *s, __u32 st, __u32 len)
+/* Code other than the operand ends the parse: with an operand the process is never released (MF-6c). */
+static __always_inline long parse_code(struct parse_ctx *c, __u32 outcome)
+{
+    if (c->have_op) {
+        c->norelease = 1;
+        return parse_end(c, OUT_OPERAND);
+    }
+    return parse_end(c, outcome);
+}
+
+static __always_inline void parse_record(struct parse_ctx *c, struct argv_scratch *s, __u32 st, __u32 len)
 {
     c->op_start = st;
     c->op_len = len;
     c->sub_hash = c->i < c->nt ? s->tok[c->i & (TOKENS_MAX - 1)].hash : 0;
+    c->have_op = 1;
+}
+
+/* An operand named by an option (-f x, -fx, --file=x): the options go on, a second one is more code. */
+static __always_inline long parse_opt_operand(struct parse_ctx *c, struct argv_scratch *s, __u32 st, __u32 len)
+{
+    if (c->have_op)
+        c->norelease = 1;
+    else
+        parse_record(c, s, st, len);
+    return 0;
+}
+
+/* The first non-option as the operand; after an option-named operand it is data and ends the parse. */
+static __always_inline long parse_operand(struct parse_ctx *c, struct argv_scratch *s, __u32 st, __u32 len)
+{
+    if (!c->have_op)
+        parse_record(c, s, st, len);
     return parse_end(c, OUT_OPERAND);
 }
 
 static __always_inline __u32 out_of(__u32 kind)
 {
     return kind == OPT_INLINE ? OUT_INLINE : (kind == OPT_STDIN ? OUT_STDIN : OUT_MODULE);
+}
+
+static __always_inline bool ends_code(__u32 kind)
+{
+    return kind == OPT_INLINE || kind == OPT_STDIN || kind == OPT_MODULE;
+}
+
+/* The token ends in ".java" (GF_JAVA_SOURCE). */
+static __always_inline bool java_source(struct argv_scratch *s, __u32 st, __u32 len)
+{
+    if (len < 6)
+        return false;
+    __u32 e = st + len;
+    return s->buf[(e - 5) & ARGV_MASK] == '.' && s->buf[(e - 4) & ARGV_MASK] == 'j' &&
+           s->buf[(e - 3) & ARGV_MASK] == 'a' && s->buf[(e - 2) & ARGV_MASK] == 'v' &&
+           s->buf[(e - 1) & ARGV_MASK] == 'a';
 }
 
 /* One argument; mirrors the loop body of prx_sd_trust::interp::GrammarTable::parse. */
@@ -1129,14 +1236,16 @@ static long parse_step(__u64 index, void *data)
         return 1;
     struct argv_tok *t = &s->tok[c->i & (TOKENS_MAX - 1)];
     c->i++;
-    if (c->expect == OPT_VALUE) {
+    __u32 st = t->start;
+    __u32 len = t->len;
+    if (c->expect == OPT_VALUE || c->expect == OPT_CODEVALUE) {
         c->expect = 0;
         return 0;
     }
-    __u32 st = t->start;
-    __u32 len = t->len;
-    if (c->expect == OPT_OPERAND)
-        return parse_operand(c, s, st, len);
+    if (c->expect == OPT_OPERAND) {
+        c->expect = 0;
+        return parse_opt_operand(c, s, st, len);
+    }
     __u8 c0 = len > 0 ? s->buf[st & ARGV_MASK] : 0;
     __u8 c1 = len > 1 ? s->buf[(st + 1) & ARGV_MASK] : 0;
     if (!c->done) {
@@ -1145,13 +1254,30 @@ static long parse_step(__u64 index, void *data)
             return 0;
         }
         if (len == 1 && c0 == '-')
-            return parse_end(c, OUT_STDIN);
+            return parse_code(c, OUT_STDIN);
+        /* An argument file before the operand is undecided; after it (java -jar x @a) it is the program's. */
+        if (c0 == '@' && (c->gfl & GF_ATFILE))
+            return parse_end(c, c->have_op ? OUT_OPERAND : OUT_TRUNCATED);
         if (len > 1 && (c0 == '-' || (c0 == '+' && (c->gfl & GF_SHELL)))) {
             __u32 kd = opt_of(c->g, t->hash);
             if (kd && kd != OPT_SKIP) {
-                if (kd == OPT_INLINE || kd == OPT_STDIN || kd == OPT_MODULE)
-                    return parse_end(c, out_of(kd));
+                if (ends_code(kd))
+                    return parse_code(c, out_of(kd));
+                if (kd == OPT_CODEVALUE)
+                    c->norelease = 1;
                 c->expect = kd;
+                return 0;
+            }
+            /* --opt=value (MF-6a): the option is the part before '='. */
+            __u32 eq = t->eq;
+            if (c0 == '-' && c1 == '-' && eq > 2 && eq <= len) {
+                __u32 ek = opt_of(c->g, t->eqhash);
+                if (ends_code(ek))
+                    return parse_code(c, out_of(ek));
+                if (ek == OPT_CODEVALUE)
+                    c->norelease = 1;
+                if (ek == OPT_OPERAND)
+                    return parse_opt_operand(c, s, st + eq, len - eq);
                 return 0;
             }
             if (c0 == '-' && c1 != '-' && len > 2) {
@@ -1163,18 +1289,20 @@ static long parse_step(__u64 index, void *data)
                     if (!lk || lk == OPT_SKIP)
                         continue;
                     bool last = j == len - 1;
-                    if (lk == OPT_VALUE) {
+                    if (lk == OPT_VALUE || lk == OPT_CODEVALUE) {
+                        if (lk == OPT_CODEVALUE)
+                            c->norelease = 1;
                         if (last)
-                            c->expect = OPT_VALUE;
+                            c->expect = lk;
                         break;
                     }
-                    if (lk == OPT_INLINE || lk == OPT_STDIN || lk == OPT_MODULE)
-                        return parse_end(c, out_of(lk));
+                    if (ends_code(lk))
+                        return parse_code(c, out_of(lk));
                     if (last) {
                         c->expect = OPT_OPERAND;
                         break;
                     }
-                    return parse_operand(c, s, st + j + 1, len - j - 1);
+                    return parse_opt_operand(c, s, st + j + 1, len - j - 1);
                 }
             }
             return 0;
@@ -1184,8 +1312,10 @@ static long parse_step(__u64 index, void *data)
         if (wk == OPT_SKIP)
             return 0;
         if (wk == OPT_INLINE)
-            return parse_end(c, OUT_INLINE);
+            return parse_code(c, OUT_INLINE);
     }
+    if (c->have_op)
+        return parse_end(c, OUT_OPERAND); /* data after an option-named operand */
     __u32 nonopt = c->gfl & GF_NONOPT_MASK;
     if (nonopt == GF_NONOPT_OPERAND)
         return parse_operand(c, s, st, len);
@@ -1193,7 +1323,23 @@ static long parse_step(__u64 index, void *data)
         return parse_end(c, OUT_INLINE);
     if (nonopt == GF_NONOPT_SKIP)
         return 0;
+    if ((c->gfl & GF_JAVA_SOURCE) && java_source(s, st, len))
+        return parse_operand(c, s, st, len);
     return parse_end(c, OUT_STOP);
+}
+
+/* A basename starting with "busybox" or "toybox": the multiplexer under another name (MF-6d). */
+static __always_inline bool multiplexer_name(struct argv_scratch *s, struct argv_tok *t)
+{
+    __u32 b = t->start + t->bstart;
+    __u32 n = t->len > t->bstart ? t->len - t->bstart : 0;
+    if (n >= 7 && s->buf[b & ARGV_MASK] == 'b' && s->buf[(b + 1) & ARGV_MASK] == 'u' &&
+        s->buf[(b + 2) & ARGV_MASK] == 's' && s->buf[(b + 3) & ARGV_MASK] == 'y' &&
+        s->buf[(b + 4) & ARGV_MASK] == 'b' && s->buf[(b + 5) & ARGV_MASK] == 'o' && s->buf[(b + 6) & ARGV_MASK] == 'x')
+        return true;
+    return n >= 6 && s->buf[b & ARGV_MASK] == 't' && s->buf[(b + 1) & ARGV_MASK] == 'o' &&
+           s->buf[(b + 2) & ARGV_MASK] == 'y' && s->buf[(b + 3) & ARGV_MASK] == 'b' &&
+           s->buf[(b + 4) & ARGV_MASK] == 'o' && s->buf[(b + 5) & ARGV_MASK] == 'x';
 }
 
 /* The grammar parse; mirrors prx_sd_trust::interp::GrammarTable::parse. */
@@ -1202,9 +1348,16 @@ static __always_inline void parse_argv(struct argv_scratch *s, __u32 nt, bool tr
     r->outcome = OUT_STOP;
     r->grammar = g0;
     r->sub_hash = 0;
-    __u32 gfl = gflags_of(g0);
-    if (!g0 || !(gfl & GF_PRESENT))
+    r->norelease = 0;
+    if (!g0)
         return;
+    __u32 gfl = gflags_of(g0);
+    if (!(gfl & GF_PRESENT)) {
+        /* The table is not loaded (or failed to): no rule would be fail-open (MF-5). */
+        ecnt_add(ECNT_GRAMMAR_ABSENT, 1);
+        r->outcome = OUT_TRUNCATED;
+        return;
+    }
     __u32 g = g0;
     __u32 i = 1;
     if (gfl & GF_APPLET) {
@@ -1213,15 +1366,22 @@ static __always_inline void parse_argv(struct argv_scratch *s, __u32 nt, bool tr
             return;
         }
         __u32 a = name_grammar(s->tok[0].base);
-        if (a == g) {
-            if (nt < 2)
+        if (a == g || (!a && multiplexer_name(s, &s->tok[0]))) {
+            if (nt < 2) {
+                r->outcome = trunc ? OUT_TRUNCATED : OUT_STOP;
                 return;
+            }
             a = name_grammar(s->tok[1].base);
             i = 2;
         }
         __u32 af = gflags_of(a);
-        if (!a || !(af & GF_PRESENT) || (af & GF_APPLET))
+        if (!a || (af & GF_APPLET))
             return;
+        if (!(af & GF_PRESENT)) {
+            ecnt_add(ECNT_GRAMMAR_ABSENT, 1);
+            r->outcome = OUT_TRUNCATED;
+            return;
+        }
         g = a;
         gfl = af;
         r->grammar = a;
@@ -1233,13 +1393,145 @@ static __always_inline void parse_argv(struct argv_scratch *s, __u32 nt, bool tr
     c.nt = nt;
     bpf_loop(TOKENS_MAX, parse_step, &c, 0);
     if (!c.fin) {
-        r->outcome = trunc ? OUT_TRUNCATED : OUT_NONE;
-        return;
+        if (c.have_op) {
+            c.outcome = OUT_OPERAND;
+            if (trunc)
+                c.norelease = 1; /* the cut-off rest may name more code */
+        } else {
+            r->outcome = trunc ? OUT_TRUNCATED : OUT_NONE;
+            return;
+        }
     }
     r->outcome = c.outcome;
     r->op_start = c.op_start;
     r->op_len = c.op_len;
     r->sub_hash = c.sub_hash;
+    r->norelease = c.norelease;
+}
+
+/*
+ * Without bpf_loop (before 5.17) the grammar parse cannot run (MF-4,
+ * D-ARGV). argv[1] alone decides, with bounded loops: none is code from
+ * stdin (the fd 0 rules apply); "-", an inline, stdin or module option, or
+ * an inline word ends as in the full parse; a first non-option of an operand
+ * grammar is the operand, bound by its literal form only (the dentry form
+ * needs the loop). Anything else leaves the process pending and governed. A
+ * multi-call binary is an interpreter or shell by its argv[0]; the
+ * multiplexer itself is undecided. Mirrors interp::GrammarTable::parse_fallback.
+ */
+#define FB_ARG0_MAX 128
+#define FB_ARG1_OFF 128
+
+static __always_inline void parse_fallback(struct task_struct *p, struct linux_binprm *bprm, __u32 grammar,
+                                           struct parse_res *r)
+{
+    int argc = BPF_CORE_READ(bprm, argc);
+    r->grammar = grammar;
+    r->outcome = OUT_TRUNCATED;
+    __u32 gfl = gflags_of(grammar);
+    if (!(gfl & GF_PRESENT)) {
+        ecnt_add(ECNT_GRAMMAR_ABSENT, 1);
+        return;
+    }
+    __u32 zero = 0;
+    struct argv_scratch *s = bpf_map_lookup_elem(&argv_scratch, &zero);
+    struct mm_struct *mm = BPF_CORE_READ(p, mm);
+    if (!s || !mm)
+        return;
+    unsigned long as = BPF_CORE_READ(mm, arg_start);
+    long n0 = bpf_probe_read_user_str(s->buf, FB_ARG0_MAX, (const void *)as);
+    if (n0 <= 0)
+        return;
+    __u32 g = grammar;
+    if (gfl & GF_APPLET) {
+        if (n0 <= 1)
+            return;
+        __u64 b = FNV_OFF;
+        __u32 bst = 0;
+        for (__u32 j = 0; j < FB_ARG0_MAX; j++) {
+            if (j >= (__u32)n0 - 1)
+                break;
+            __u8 ch = s->buf[j & ARGV_MASK];
+            if (ch == '/') {
+                b = FNV_OFF;
+                bst = j + 1;
+            } else {
+                b = fnv_step(b, ch);
+            }
+        }
+        __u32 a = name_grammar(b);
+        struct argv_tok t0 = {};
+        t0.len = (__u16)(n0 - 1);
+        t0.bstart = (__u16)bst;
+        if (a == grammar || (!a && multiplexer_name(s, &t0)))
+            return; /* the applet is argv[1]: undecided */
+        __u32 af = gflags_of(a);
+        if (!a || (af & GF_APPLET)) {
+            r->outcome = OUT_STOP;
+            return;
+        }
+        g = a;
+        gfl = af;
+        r->grammar = a;
+    }
+    if (argc <= 1) {
+        r->outcome = OUT_NONE;
+        return;
+    }
+    if (n0 >= FB_ARG0_MAX)
+        return; /* argv[1] cannot be found */
+    long n1 = bpf_probe_read_user_str(s->buf + FB_ARG1_OFF, LIT_MAX + 2, (const void *)(as + n0));
+    if (n1 <= 1 || n1 > LIT_MAX + 1)
+        return;
+    __u64 h = FNV_OFF;
+    for (__u32 j = 0; j < LIT_MAX; j++) {
+        if (j >= (__u32)n1 - 1)
+            break;
+        h = fnv_step(h, s->buf[(FB_ARG1_OFF + j) & ARGV_MASK]);
+    }
+    __u32 len = (__u32)n1 - 1;
+    __u8 c0 = s->buf[FB_ARG1_OFF];
+    if (len == 1 && c0 == '-') {
+        r->outcome = OUT_STDIN;
+        return;
+    }
+    if (c0 == '@' && (gfl & GF_ATFILE))
+        return;
+    __u32 kd = opt_of(g, h);
+    if (len > 1 && (c0 == '-' || (c0 == '+' && (gfl & GF_SHELL)))) {
+        if (ends_code(kd))
+            r->outcome = out_of(kd);
+        return;
+    }
+    if (kd == OPT_INLINE) {
+        r->outcome = OUT_INLINE;
+        return;
+    }
+    if (kd == OPT_SKIP)
+        return;
+    __u32 nonopt = gfl & GF_NONOPT_MASK;
+    if (nonopt == GF_NONOPT_OPERAND) {
+        r->outcome = OUT_OPERAND;
+        r->fb_lit = h;
+        r->op_len = len;
+        r->op_abs = c0 == '/';
+    } else if (nonopt == GF_NONOPT_INLINE) {
+        r->outcome = OUT_INLINE;
+    } else if (nonopt == GF_NONOPT_STOP && !((gfl & GF_JAVA_SOURCE) && java_source(s, FB_ARG1_OFF, len))) {
+        r->outcome = OUT_STOP;
+    }
+}
+
+/* The fall-back operand: the literal form only (record_operand without the loop). */
+static __always_inline void record_literal(struct parse_res *r, struct entry_proc *ep)
+{
+    if (!r->op_abs && !(ep->eflags & EP_CWD))
+        return; /* no anchor for a relative operand */
+    ep->lit_hash = r->fb_lit;
+    __u32 fl = EP_BIND | EP_LIT;
+    if (r->op_abs)
+        fl |= EP_LIT_ABS;
+    __sync_fetch_and_or(&ep->eflags, fl);
 }
 
 /* The argument after the one equal to bprm->filename (a #! start's subcommand). */
@@ -1250,9 +1542,9 @@ static __always_inline __u64 shebang_sub(struct argv_scratch *s, __u32 nt, struc
     if (!ns)
         return 0;
     const char *fname = BPF_CORE_READ(bprm, filename);
-    long n = bpf_probe_read_kernel_str(ns->buf, LIT_MAX + 1, fname);
-    if (n <= 1 || n > LIT_MAX)
-        return 0; /* empty, or longer than LIT_MAX (the read stopped at the bound) */
+    long n = bpf_probe_read_kernel_str(ns->buf, LIT_MAX + 2, fname);
+    if (n <= 1 || n > LIT_MAX + 1)
+        return 0; /* empty, or longer than LIT_MAX (the read stopped at the bound; audit S-2) */
     __u64 h = FNV_OFF;
     for (__u32 j = 0; j < LIT_MAX; j++) {
         if (j >= (__u32)n - 1)
@@ -1417,7 +1709,7 @@ static __always_inline void fd0_rules(struct task_struct *p, struct entry_proc *
     } else {
         return;
     }
-    if (bits & (W_NETDATA | W_GOV))
+    if (bits & (W_NETDATA | W_GOV | W_MARKING))
         gov_or(p, PT_NETPIPE);
     if (code_from_stdin && obj) {
         ep->code_obj = obj;
@@ -1509,7 +1801,8 @@ static __always_inline void entry_exec(struct task_struct *p, struct linux_binpr
             parse_argv(s, nt, trunc, grammar, &r);
         else if (has_bpf_loop)
             r.outcome = OUT_TRUNCATED;
-        /* else: no grammar without bpf_loop (degraded); an applet binary then is neither interpreter nor shell. */
+        else
+            parse_fallback(p, bprm, grammar, &r);
         /* A multi-call binary is an interpreter or a shell only through its applet. */
         __u32 gf_eff = gflags_of(r.grammar);
         if (gflags_of(grammar) & GF_APPLET) {
@@ -1539,7 +1832,11 @@ static __always_inline void entry_exec(struct task_struct *p, struct linux_binpr
         if (r.outcome == OUT_OPERAND && s) {
             ep->sub_hash = r.sub_hash;
             record_operand(s, &r, t, ep);
+        } else if (r.outcome == OUT_OPERAND && r.op_len) {
+            record_literal(&r, ep);
         }
+        if (r.norelease)
+            __sync_fetch_and_or(&ep->eflags, EP_NORELEASE);
         add_governed(p, t, PT_INTERP_PENDING);
     } else if (r.outcome == OUT_INLINE) {
         __sync_fetch_and_or(&ep->eflags, EP_INLINE);
@@ -1630,7 +1927,9 @@ int BPF_PROG(entry_open_marks, struct file *file)
             obj_mark_set(&k, OM_NET_DERIVED);
         else if ((m & OM_NET_DERIVED) && !governed(flags) && (BPF_CORE_READ(file, f_flags) & O_TRUNC))
             obj_mark_clear(&k, OM_NET_DERIVED); /* a trusted rewrite (an editor saving it) */
-        return 0;
+        /* O_RDWR reads as well (S-1): the read rules below apply to the mark it had. */
+        if (BPF_CORE_READ(file, f_flags) & O_TRUNC)
+            return 0;
     }
     if (exempt || !entry_open_reads(file))
         return 0;
@@ -1710,6 +2009,19 @@ int BPF_PROG(entry_inode_free, struct inode *inode)
     return 0;
 }
 
+/* The current thread's deferral record (MF-12); `create` makes it. */
+static __always_inline struct entry_defer *defer_of(struct task_struct *cur, bool create)
+{
+    __u32 tid = BPF_CORE_READ(cur, pid);
+    struct entry_defer *d = bpf_map_lookup_elem(&entry_defer, &tid);
+    if (d || !create)
+        return d;
+    struct entry_defer z = {};
+    if (bpf_map_update_elem(&entry_defer, &tid, &z, BPF_NOEXIST) != 0 && !bpf_map_lookup_elem(&entry_defer, &tid))
+        return NULL;
+    return bpf_map_lookup_elem(&entry_defer, &tid);
+}
+
 /* TR-4 (b), (f): every open of a process with a recorded operand is checked. */
 SEC("fentry/security_file_open")
 int BPF_PROG(entry_open_bind, struct file *file)
@@ -1733,11 +2045,43 @@ int BPF_PROG(entry_open_bind, struct file *file)
     struct inode *inode = BPF_CORE_READ(file, f_inode);
     struct obj_key k = {};
     if (inode && obj_key_of(inode, &k, NULL) && (obj_mark_of(&k) & OM_PKGMGR_WRITTEN)) {
-        ep->defer_bind = (__u64)file;
-        return 0;
+        struct entry_defer *d = defer_of(cur, true);
+        if (d) {
+            d->bind = (__u64)file;
+            return 0;
+        }
+        /* No record: decided now, before the hold (the untrusted outcome still governs). */
     }
     bind_decide(cur, l, p, ep, file, imp);
     return 0;
+}
+
+/*
+ * A persistence file: the object, or a child of a listed persistence
+ * directory (MF-8). Its writes are A3's; a shell sourcing ~/.bashrc.d/x.sh
+ * is the user's own start-up, not H-6. `self` is the file's own key.
+ */
+static __always_inline bool h6_persistence(struct dentry *d, const struct obj_key *self)
+{
+    __u32 *sv = bpf_map_lookup_elem(&h6_skip, self);
+    if (sv && (*sv & H6_SKIP_SELF))
+        return true;
+    for (int i = 0; i < H6_SKIP_DEPTH; i++) {
+        struct dentry *par = d ? BPF_CORE_READ(d, d_parent) : NULL;
+        if (!par || par == d)
+            return false;
+        d = par;
+        struct inode *inode = BPF_CORE_READ(d, d_inode);
+        struct obj_key k = {};
+        if (!inode || !obj_key_of(inode, &k, NULL))
+            continue;
+        __u32 *v = bpf_map_lookup_elem(&h6_skip, &k);
+        if (!v)
+            continue;
+        if ((*v & H6_SKIP_SUBTREE) || (i == 0 && (*v & H6_SKIP_CHILDREN)))
+            return true;
+    }
+    return false;
 }
 
 /* H-6: a non-governed interpreter reading untrusted code as data is hijacked. */
@@ -1754,9 +2098,9 @@ static __always_inline bool code_ext(struct dentry *d)
     __u32 tail = len < 8 ? len : 8;
     if (bpf_probe_read_kernel(s->buf, tail & 15, nm + (len - tail)) < 0)
         return false;
-    /* The last '.', at most six bytes from the end (the longest extension, "class", has five). */
+    /* The last '.', at most seven bytes from the end (the longest extensions, "coffee", "groovy", have six). */
     int dot = -1;
-    for (int k = 1; k <= 6; k++) {
+    for (int k = 1; k <= 7; k++) {
         int idx = (int)tail - k;
         if (idx < 1)
             break;
@@ -1768,16 +2112,18 @@ static __always_inline bool code_ext(struct dentry *d)
     if (dot < 0)
         return false;
     __u64 v = 0;
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 6; k++) {
         int idx = dot + 1 + k;
         if (idx >= (int)tail)
             break;
         v |= (__u64)(__u8)s->buf[idx & 15] << (8 * k);
     }
+#define E1(a) ((__u64)(a))
 #define E2(a, b) ((__u64)(a) | ((__u64)(b) << 8))
 #define E3(a, b, c) (E2(a, b) | ((__u64)(c) << 16))
 #define E4(a, b, c, d) (E3(a, b, c) | ((__u64)(d) << 24))
 #define E5(a, b, c, d, e) (E4(a, b, c, d) | ((__u64)(e) << 32))
+#define E6(a, b, c, d, e, f) (E5(a, b, c, d, e) | ((__u64)(f) << 40))
     switch (v) {
     case E2('p', 'y'):
     case E3('p', 'y', 'c'):
@@ -1797,14 +2143,34 @@ static __always_inline bool code_ext(struct dentry *d)
     case E3('j', 'a', 'r'):
     case E5('c', 'l', 'a', 's', 's'):
     case E3('p', 'y', 'z'):
+    /* audit S-4 */
+    case E2('t', 's'):
+    case E3('m', 't', 's'):
+    case E3('c', 't', 's'):
+    case E3('t', 's', 'x'):
+    case E3('j', 's', 'x'):
+    case E4('j', 'a', 'v', 'a'):
+    case E3('a', 'w', 'k'):
+    case E3('p', 's', '1'):
+    case E4('p', 's', 'm', '1'):
+    case E4('p', 'h', 'a', 'r'):
+    case E1('R'):
+    case E2('j', 'l'):
+    case E2('e', 'l'):
+    case E6('g', 'r', 'o', 'o', 'v', 'y'):
+    case E3('k', 't', 's'):
+    case E6('c', 'o', 'f', 'f', 'e', 'e'):
+    case E3('p', 'y', 'w'):
         return true;
     default:
         return false;
     }
+#undef E1
 #undef E2
 #undef E3
 #undef E4
 #undef E5
+#undef E6
 }
 
 SEC("fentry/security_file_open")
@@ -1813,13 +2179,14 @@ int BPF_PROG(entry_open_h6, struct file *file)
     struct task_struct *cur = bpf_get_current_task_btf();
     if (!active_for(cur))
         return 0;
-    if (!entry_open_reads(file) || entry_open_writes(file))
+    if (!entry_open_reads(file))
         return 0;
     struct task_struct *l = leader_of(cur);
     if (!l)
         return 0;
     struct entry_proc *ep = ep_get(l, false);
-    if (!ep || !(ep->id_bits & ID_INTERP))
+    /* Named interpreters only: an editor that only links a runtime (vim with libpython) has no grammar (D-3). */
+    if (!ep || !(ep->id_bits & ID_INTERP) || !((ep->id_bits >> ID_GRAMMAR_SHIFT) & 0xff))
         return 0;
     struct proc_trust *p = trust_get(l, false);
     __u32 flags = p ? p->flags : 0;
@@ -1834,8 +2201,12 @@ int BPF_PROG(entry_open_h6, struct file *file)
     if (file_trusted(file, task_uid(cur)))
         return 0;
     struct obj_key k = {};
-    if (obj_key_of(inode, &k, NULL) && (obj_mark_of(&k) & OM_PKGMGR_WRITTEN))
+    __u32 m = obj_key_of(inode, &k, NULL) ? obj_mark_of(&k) : 0;
+    if (m & OM_PKGMGR_WRITTEN)
         return 0; /* written by the trusted manager family (byte-compiled modules of a package) */
+    /* Persistence the user's start-up reads, unless network data was written into it. */
+    if (k.ino && !(m & OM_NET_DERIVED) && h6_persistence(BPF_CORE_READ(file, f_path.dentry), &k))
+        return 0;
     gov_or(l, PT_HIJACKED);
     return 0;
 }
@@ -1865,11 +2236,26 @@ static __always_inline bool pseudo_fs(struct inode *inode)
     }
 }
 
-/* The pkg_dirs bits of the nearest listed ancestor directory, crossing mounts; 0 when none is listed. */
+/* A directory someone other than root can plant files in: not root-owned, other-writable, or group-writable by a non-root group. */
+static __always_inline bool dir_user_writable(struct inode *inode)
+{
+    __u32 mode = BPF_CORE_READ(inode, i_mode);
+    if (BPF_CORE_READ(inode, i_uid.val) != 0 || (mode & 0002))
+        return true;
+    return (mode & 0020) && BPF_CORE_READ(inode, i_gid.val) != 0;
+}
+
+/*
+ * The pkg_dirs bits of the nearest listed ancestor directory, crossing
+ * mounts; 0 when none is listed. The exemption does not reach through a
+ * directory on the way up that a user can write (MF-3: $XDG_RUNTIME_DIR and
+ * /run/lock below an exempt /run).
+ */
 static __always_inline __u32 pkg_dir_bits(struct file *file)
 {
     struct dentry *d = BPF_CORE_READ(file, f_path.dentry);
     struct vfsmount *mnt = BPF_CORE_READ(file, f_path.mnt);
+    bool user_dir = false;
     for (int i = 0; i < PKG_WALK_MAX; i++) {
         if (!d)
             return 0;
@@ -1881,17 +2267,34 @@ static __always_inline __u32 pkg_dir_bits(struct file *file)
         struct inode *inode = BPF_CORE_READ(d, d_inode);
         struct obj_key k = {};
         if (inode && obj_key_of(inode, &k, NULL)) {
+            if (dir_user_writable(inode))
+                user_dir = true;
             __u32 *v = bpf_map_lookup_elem(&pkg_dirs, &k);
             if (v)
-                return *v;
+                return user_dir ? (*v & ~PKGDIR_EXEMPT) : *v;
         }
     }
     return 0;
 }
 
+/*
+ * PT_PKGFILE on the manager, and on the manager that started this family
+ * member (MF-1): dpkg runs dpkg-deb on the archive and then writes the
+ * database and runs the scripts itself, as does rpm under zypper.
+ */
 static __always_inline void pkgfile_govern(struct task_struct *l)
 {
     gov_or(l, PT_INTERP | PT_PKGFILE);
+    struct task_struct *pp = l->real_parent;
+    struct task_struct *pl = pp ? leader_of(pp) : NULL;
+    if (!pl)
+        return;
+    struct entry_proc *pe = ep_get(pl, false);
+    if (pe && (pe->eflags & EP_PKGMGR)) {
+        struct proc_trust *pt = trust_get(pl, false);
+        if (!pt || (pt->flags & (PT_INTERP | PT_PKGFILE)) != (PT_INTERP | PT_PKGFILE))
+            gov_or(pl, PT_INTERP | PT_PKGFILE);
+    }
 }
 
 SEC("fentry/security_file_open")
@@ -1900,7 +2303,7 @@ int BPF_PROG(entry_open_pkg, struct file *file)
     struct task_struct *cur = bpf_get_current_task_btf();
     if (!active_for(cur))
         return 0;
-    if (!entry_open_reads(file) || entry_open_writes(file))
+    if (!entry_open_reads(file))
         return 0;
     struct task_struct *l = leader_of(cur);
     if (!l)
@@ -1928,15 +2331,20 @@ int BPF_PROG(entry_open_pkg, struct file *file)
     if (m & OM_PKGFILE_OK)
         return 0;
     __u32 bits = pkg_dir_bits(file);
+    /* Configuration and the managers' own state first (MF-2): dpkg reading its info/ files is not TR-11. */
+    if (bits & PKGDIR_EXEMPT)
+        return 0;
     bool verify = entry_flags() & ECFG_PKG_VERIFY;
     if ((bits & PKGDIR_CACHE) || (m & OM_PKGMGR_WRITTEN)) {
         if (!verify)
             return 0; /* no verification hold yet: cache paths are not decided here (degraded, reported) */
-        ep->defer_pkg = (__u64)file;
-        return 0;
+        struct entry_defer *d = defer_of(cur, true);
+        if (d) {
+            d->pkg = (__u64)file;
+            return 0;
+        }
+        /* No record for the deferral: govern now (fail closed). */
     }
-    if (bits & PKGDIR_EXEMPT)
-        return 0;
     pkgfile_govern(l); /* (i): an untrusted, unverified regular file outside the managers' paths */
     return 0;
 }
@@ -1957,21 +2365,20 @@ int BPF_PROG(entry_filp_exit, int dfd, struct filename *pathname, const struct o
     bool failed = !ret || is_err_ptr(ret);
     struct proc_trust *p = trust_get(l, false);
 
-    if (ep->defer_pkg) {
-        bool mine = !failed && ep->defer_pkg == (__u64)ret;
-        ep->defer_pkg = 0;
-        if (mine) {
+    struct entry_defer *d = defer_of(cur, false);
+    if (d) {
+        __u64 dpkg = d->pkg;
+        __u64 dbind = d->bind;
+        __u32 tid = BPF_CORE_READ(cur, pid);
+        bpf_map_delete_elem(&entry_defer, &tid);
+        if (dpkg && !failed && dpkg == (__u64)ret) {
             struct inode *inode = BPF_CORE_READ(ret, f_inode);
             struct obj_key k = {};
             __u32 m = inode && obj_key_of(inode, &k, NULL) ? obj_mark_of(&k) : 0;
             if (!(m & OM_PKGFILE_OK) && !file_trusted(ret, task_uid(cur)))
                 pkgfile_govern(l);
         }
-    }
-    if (ep->defer_bind) {
-        bool mine = !failed && ep->defer_bind == (__u64)ret;
-        ep->defer_bind = 0;
-        if (mine && p)
+        if (dbind && !failed && dbind == (__u64)ret && p)
             bind_decide(cur, l, p, ep, ret, implicit_match(ret, ep));
     }
     if (failed || !p || !(p->flags & (PT_INTERP_PENDING | PT_OPERAND_BOUND)) || !(ep->eflags & EP_LIT))
@@ -1982,8 +2389,8 @@ int BPF_PROG(entry_filp_exit, int dfd, struct filename *pathname, const struct o
     if (!s)
         return 0;
     const char *name = BPF_CORE_READ(pathname, name);
-    long n = bpf_probe_read_kernel_str(s->buf, LIT_MAX + 1, name);
-    if (n <= 1 || n > LIT_MAX)
+    long n = bpf_probe_read_kernel_str(s->buf, LIT_MAX + 2, name);
+    if (n <= 1 || n > LIT_MAX + 1)
         return 0;
     __u64 h = FNV_OFF;
     for (__u32 j = 0; j < LIT_MAX; j++) {

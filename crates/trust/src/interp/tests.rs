@@ -304,10 +304,318 @@ fn truncation_fails_safe() {
 }
 
 #[test]
-fn unknown_grammar_is_no_rule() {
+fn absent_grammar_row_stays_pending() {
+    // MF-5: an identity whose grammar row was not loaded is undecided, not "no rule".
     let t = table();
     assert_eq!(t.parse(0, &area(&["x", "y"])).outcome, Outcome::Stop);
-    assert_eq!(t.parse(250, &area(&["x", "y"])).outcome, Outcome::Stop);
+    assert_eq!(t.parse(250, &area(&["x", "y"])).outcome, Outcome::Truncated);
+    assert_eq!(t.parse_fallback(250, &area(&["x"])).outcome, Outcome::Truncated);
+}
+
+/// (identity basename, argv, outcome, operand, norelease)
+type Case2 = (
+    &'static str,
+    &'static [&'static str],
+    Outcome,
+    Option<&'static str>,
+    bool,
+);
+
+const AUDIT_CASES: &[Case2] = &[
+    // MF-6a: --opt=value.
+    (
+        "gawk",
+        &["gawk", "--file=evil.awk"],
+        Outcome::Operand,
+        Some("evil.awk"),
+        false,
+    ),
+    (
+        "gmake",
+        &["gmake", "--file=G.mk", "all"],
+        Outcome::Operand,
+        Some("G.mk"),
+        false,
+    ),
+    ("node", &["node", "--eval=1"], Outcome::Inline, None, false),
+    (
+        "node",
+        &["node", "--require=/tmp/e.js", "app.js"],
+        Outcome::Operand,
+        Some("app.js"),
+        true,
+    ),
+    (
+        "node",
+        &["node", "--inspect=9229", "app.js"],
+        Outcome::Operand,
+        Some("app.js"),
+        false,
+    ),
+    (
+        "gdb",
+        &["gdb", "--command=c.gdb", "prog"],
+        Outcome::Operand,
+        Some("c.gdb"),
+        false,
+    ),
+    // MF-6b: gawk -E, gdb init files, java argument files and source mode.
+    (
+        "gawk",
+        &["gawk", "-E", "evil.awk", "data"],
+        Outcome::Operand,
+        Some("evil.awk"),
+        false,
+    ),
+    (
+        "gawk",
+        &["gawk", "-i", "lib.awk", "-f", "p.awk"],
+        Outcome::Operand,
+        Some("p.awk"),
+        true,
+    ),
+    (
+        "gdb",
+        &["gdb", "-ix", "evil.gdb", "prog"],
+        Outcome::Operand,
+        Some("evil.gdb"),
+        false,
+    ),
+    (
+        "gdb",
+        &["gdb", "-iex", "shell id", "prog"],
+        Outcome::Inline,
+        None,
+        false,
+    ),
+    ("java", &["java", "@args.txt"], Outcome::Truncated, None, false),
+    (
+        "java",
+        &["java", "-jar", "app.jar", "@x"],
+        Outcome::Operand,
+        Some("app.jar"),
+        false,
+    ),
+    ("java", &["java", "-cp", "x", "@args"], Outcome::Truncated, None, false),
+    (
+        "java",
+        &["java", "Evil.java"],
+        Outcome::Operand,
+        Some("Evil.java"),
+        false,
+    ),
+    (
+        "java",
+        &["java", "--source", "21", "/tmp/E.java", "a"],
+        Outcome::Operand,
+        Some("/tmp/E.java"),
+        false,
+    ),
+    ("java", &["java", "Main.class"], Outcome::Stop, None, false),
+    // MF-6c: more code than the operand.
+    (
+        "gawk",
+        &["gawk", "-f", "t.awk", "-f", "evil.awk"],
+        Outcome::Operand,
+        Some("t.awk"),
+        true,
+    ),
+    (
+        "awk",
+        &["awk", "-f", "t.awk", "data"],
+        Outcome::Operand,
+        Some("t.awk"),
+        false,
+    ),
+    (
+        "php",
+        &["php", "-f", "x.php", "-r", "evil();"],
+        Outcome::Operand,
+        Some("x.php"),
+        true,
+    ),
+    (
+        "php",
+        &["php", "-d", "auto_prepend_file=/tmp/e", "x.php"],
+        Outcome::Operand,
+        Some("x.php"),
+        true,
+    ),
+    (
+        "pwsh",
+        &["pwsh", "-File", "x.ps1", "-Command", "x"],
+        Outcome::Operand,
+        Some("x.ps1"),
+        true,
+    ),
+    (
+        "gdb",
+        &["gdb", "-x", "a.gdb", "-ex", "shell id"],
+        Outcome::Operand,
+        Some("a.gdb"),
+        true,
+    ),
+    (
+        "gdb",
+        &["gdb", "-x", "a.gdb", "-"],
+        Outcome::Operand,
+        Some("a.gdb"),
+        true,
+    ),
+    (
+        "node",
+        &["node", "-r", "dotenv/config", "app.js"],
+        Outcome::Operand,
+        Some("app.js"),
+        true,
+    ),
+    (
+        "node",
+        &["node", "--loader", "x.mjs", "app.js"],
+        Outcome::Operand,
+        Some("app.js"),
+        true,
+    ),
+    (
+        "perl",
+        &["perl", "-MData::Dumper", "x.pl"],
+        Outcome::Operand,
+        Some("x.pl"),
+        true,
+    ),
+    (
+        "perl",
+        &["perl", "-Ilib", "x.pl"],
+        Outcome::Operand,
+        Some("x.pl"),
+        false,
+    ),
+    (
+        "ruby",
+        &["ruby", "-r", "json", "x.rb"],
+        Outcome::Operand,
+        Some("x.rb"),
+        true,
+    ),
+    (
+        "lua5.4",
+        &["lua5.4", "-l", "m", "x.lua"],
+        Outcome::Operand,
+        Some("x.lua"),
+        true,
+    ),
+    (
+        "bash",
+        &["bash", "--rcfile", "rc", "x.sh"],
+        Outcome::Operand,
+        Some("x.sh"),
+        true,
+    ),
+    (
+        "python3",
+        &["python3", "x.py", "-c", "y"],
+        Outcome::Operand,
+        Some("x.py"),
+        false,
+    ),
+    // MF-6d: the multiplexer under another name.
+    (
+        "busybox",
+        &["busybox.static", "sh", "x.sh"],
+        Outcome::Operand,
+        Some("x.sh"),
+        false,
+    ),
+    (
+        "busybox",
+        &["/tmp/toybox-x86_64", "sh", "-c", "x"],
+        Outcome::Inline,
+        None,
+        false,
+    ),
+    ("busybox", &["busybox-1.36", "ls"], Outcome::Stop, None, false),
+    ("busybox", &["busybox.static"], Outcome::Stop, None, false),
+];
+
+#[test]
+fn audit_round_two_grammar_cases() {
+    let t = table();
+    for (exe, argv, outcome, operand, norelease) in AUDIT_CASES {
+        let p = t.parse(g(&t, exe), &area(argv));
+        assert_eq!(p.outcome, *outcome, "{exe} {argv:?}: {p:?}");
+        assert_eq!(
+            p.operand.as_deref(),
+            operand.map(str::as_bytes),
+            "{exe} {argv:?}: operand"
+        );
+        assert_eq!(p.norelease, *norelease, "{exe} {argv:?}: norelease");
+    }
+}
+
+#[test]
+fn a_cut_off_rest_after_an_option_operand_is_never_released() {
+    let t = table();
+    let long = "x".repeat(ARGV_MAX);
+    let p = t.parse(g(&t, "gawk"), &area(&["gawk", "-f", "t.awk", "-v", &long]));
+    assert_eq!(p.outcome, Outcome::Operand);
+    assert!(p.norelease, "the rest may name more code");
+}
+
+/// (identity basename, argv, outcome, operand) of the parse without `bpf_loop`.
+const FALLBACK_CASES: &[Case] = &[
+    ("python3", &["python3"], Outcome::None, None),
+    (
+        "python3",
+        &["python3", "/usr/bin/tool", "-c", "x"],
+        Outcome::Operand,
+        Some("/usr/bin/tool"),
+    ),
+    ("python3", &["python3", "x.py"], Outcome::Operand, Some("x.py")),
+    ("python3", &["python3", "-c", "x"], Outcome::Inline, None),
+    ("python3", &["python3", "-m", "x"], Outcome::Module, None),
+    ("python3", &["python3", "-"], Outcome::Stdin, None),
+    ("python3", &["python3", "-u", "x.py"], Outcome::Truncated, None),
+    ("bash", &["sh", "-c", "x"], Outcome::Inline, None),
+    ("bash", &["bash", "-s"], Outcome::Stdin, None),
+    ("bash", &["bash", "-e", "x.sh"], Outcome::Truncated, None),
+    ("deno", &["deno", "eval", "1"], Outcome::Inline, None),
+    ("deno", &["deno", "run", "x.ts"], Outcome::Truncated, None),
+    ("gawk", &["gawk", "{print}"], Outcome::Inline, None),
+    ("java", &["java", "Main"], Outcome::Stop, None),
+    ("java", &["java", "E.java"], Outcome::Truncated, None),
+    ("java", &["java", "@a"], Outcome::Truncated, None),
+    ("make", &["make", "all"], Outcome::Truncated, None),
+    ("busybox", &["sh", "-c", "x"], Outcome::Inline, None),
+    ("busybox", &["busybox", "sh", "-c", "x"], Outcome::Truncated, None),
+    ("busybox", &["busybox.static", "sh"], Outcome::Truncated, None),
+    ("busybox", &["ls", "-l"], Outcome::Stop, None),
+];
+
+#[test]
+fn parse_without_bpf_loop() {
+    let t = table();
+    for (exe, argv, outcome, operand) in FALLBACK_CASES {
+        let p = t.parse_fallback(g(&t, exe), &area(argv));
+        assert_eq!(p.outcome, *outcome, "{exe} {argv:?}: {p:?}");
+        assert_eq!(
+            p.operand.as_deref(),
+            operand.map(str::as_bytes),
+            "{exe} {argv:?}: operand"
+        );
+        assert!(!p.norelease);
+    }
+    // argv[0] too long to find argv[1]; an operand too long for the literal form.
+    let py = g(&t, "python3");
+    let long0 = "p".repeat(FB_ARG0_MAX);
+    assert_eq!(
+        t.parse_fallback(py, &area(&[&long0, "x.py"])).outcome,
+        Outcome::Truncated
+    );
+    let long1 = format!("/{}", "y".repeat(LIT_MAX));
+    assert_eq!(
+        t.parse_fallback(py, &area(&["python3", &long1])).outcome,
+        Outcome::Truncated
+    );
 }
 
 #[test]

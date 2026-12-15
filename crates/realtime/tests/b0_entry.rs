@@ -61,7 +61,9 @@ use prx_sd_realtime::taint::{
     self, EventKind, ObjKey, PT_HIJACKED, PT_INTERP, PT_INTERP_PENDING, PT_NETDATA, PT_NETPIPE, PT_OPERAND_BOUND,
     PT_PKGFILE, ProcTrust, TRUST_ANY_UID, TaintEvent, Tier, TrustClass,
 };
-use prx_sd_realtime::taint_entry::{EntryTables, ImplicitSpec, OM_NET_DERIVED, OM_PKGFILE_OK, PKG_DIRS, PKGDIR_EXEMPT};
+use prx_sd_realtime::taint_entry::{
+    EntryTables, H6_SKIP_SUBTREE, ImplicitSpec, OM_NET_DERIVED, OM_PKGFILE_OK, PKG_DIRS, PKGDIR_EXEMPT,
+};
 use prx_sd_trust::interp::GrammarTable;
 use prx_sd_trust::objsets::ObjectSets;
 use prx_sd_trust::pattern::Homes;
@@ -249,6 +251,11 @@ struct E {
 
 impl E {
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    /// As [`Self::new`], with the start options adjusted by `adjust`.
+    fn with(adjust: impl FnOnce(&mut TaintOptions)) -> Self {
         let serial = SERIAL.lock();
         let wd = Watchdog::arm();
         // Mounted before the programs start, so the start's filesystem table has it.
@@ -267,6 +274,7 @@ impl E {
             prx_sd_realtime::ebpf::loader::LAYOUT_VERSION
         ));
         opts.scope_cgroup = Some(scope.dir.clone());
+        adjust(&mut opts);
         let rt = TaintRuntime::start(&opts).expect("taint programs load (root and BTF needed)");
         let maps = rt.maps().clone();
 
@@ -942,4 +950,236 @@ fn governed_write_to_pkgfile_object_refused_t1() {
     let mut c = spawn_grouped(Command::new(&u).arg("-c").arg(format!("echo x >> {}", deb.display()))).unwrap();
     assert!(!c.wait().unwrap().success(), "the write-open is refused");
     assert_eq!(fs::read_to_string(&deb).unwrap(), "!<arch>\n");
+}
+
+// ── Audit round 2 (2026-12-11 L2E audit) ────────────────────────────────────
+
+/// bash (a marking process) writes the two-line park script for `pidfile` from the network into `name`.
+fn net_derived_script(e: &mut E, name: &str, pidfile: &Path) -> PathBuf {
+    let bash = e.tool("bash");
+    let port = serve(e.park(pidfile));
+    let f = e.path(name);
+    let cmd = format!(
+        "exec 3</dev/tcp/127.0.0.1/{port}; read -r a <&3; read -r b <&3; printf '%s\\n%s\\n' \"$a\" \"$b\" > {}",
+        f.display()
+    );
+    let mut c = spawn_grouped(Command::new(&bash).arg("-c").arg(cmd).current_dir(e.fs.path())).unwrap();
+    assert!(c.wait().unwrap().success());
+    assert_ne!(e.maps.obj_mark(&e.key(&f)).unwrap() & OM_NET_DERIVED, 0);
+    f
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn cat_of_net_derived_file_piped_to_sh_is_tainted() {
+    // MF-7: what a marking reader passes on through a pipe is network data.
+    let mut e = E::new();
+    let pidfile = e.path("p");
+    let f = net_derived_script(&mut e, "dl.sh", &pidfile);
+    let cat = e.tool("cat");
+    let sh = e.sh.clone();
+    let cmd = format!("{} {} | {}", cat.display(), f.display(), sh.display());
+    e.spawn(Command::new(&sh).arg("-c").arg(cmd));
+    let pid = wait_pid(&pidfile);
+    e.wait_flags(pid, PT_NETPIPE);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn sh_c_of_cat_net_derived_is_tainted() {
+    // MF-7: `sh -c "$(cat x)"`: the substitution's bytes are network data.
+    let mut e = E::new();
+    let pidfile = e.path("p");
+    let f = net_derived_script(&mut e, "dl.sh", &pidfile);
+    let cat = e.tool("cat");
+    let bash = e.tool("bash");
+    let cmd = format!("{} -c \"$({} {})\"", e.sh.display(), cat.display(), f.display());
+    e.spawn(Command::new(&bash).arg("-c").arg(cmd));
+    let pid = wait_pid(&pidfile);
+    e.wait_flags(pid, PT_NETPIPE);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn trusted_manager_reading_own_info_files_not_governed() {
+    // MF-2: dpkg reading info/ files it created itself, with the verification hold on.
+    let mut e = E::new();
+    let dpkg = manager(&e);
+    let db = e.path("var-lib-dpkg");
+    fs::create_dir_all(db.join("info")).unwrap();
+    let mut dirs: Vec<(&str, u32)> = PKG_DIRS.to_vec();
+    dirs.extend(LIB_DIRS.iter().map(|d| (*d, PKGDIR_EXEMPT)));
+    let db_str = db.to_str().unwrap().to_owned();
+    dirs.push((db_str.as_str(), PKGDIR_EXEMPT));
+    e.maps.load_pkg_dir_list(Path::new("/"), &dirs).unwrap();
+    e.maps.set_pkg_verify_hold(true).unwrap();
+    let list = db.join("info/tool.list");
+    let pidfile = e.path("pm");
+    let cmd = format!(
+        "echo /usr/bin/tool > {l}; echo $$ > {}; exec 3< {l}; {} 10",
+        pidfile.display(),
+        e.sleep.display(),
+        l = list.display()
+    );
+    e.spawn(Command::new(&dpkg).arg("-c").arg(cmd));
+    let pid = wait_pid(&pidfile);
+    e.assert_not_governed(pid);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn dpkg_reading_package_under_user_writable_dir_governed() {
+    // MF-3: a user-writable directory below an exempt one ($XDG_RUNTIME_DIR, /run/lock under /run).
+    let mut e = E::new();
+    let dpkg = manager(&e);
+    let run = e.path("run");
+    let user = run.join("user-1000");
+    fs::create_dir_all(&user).unwrap();
+    fs::set_permissions(&user, fs::Permissions::from_mode(0o1777)).unwrap();
+    let mut dirs: Vec<(&str, u32)> = PKG_DIRS.to_vec();
+    dirs.extend(LIB_DIRS.iter().map(|d| (*d, PKGDIR_EXEMPT)));
+    let run_str = run.to_str().unwrap().to_owned();
+    dirs.push((run_str.as_str(), PKGDIR_EXEMPT));
+    e.maps.load_pkg_dir_list(Path::new("/"), &dirs).unwrap();
+    let deb = user.join("zoom.deb");
+    fs::write(&deb, "!<arch>\n").unwrap();
+    let pid = manager_reads(&mut e, &dpkg, deb.to_str().unwrap(), Stdio::null());
+    e.wait_flags(pid, PT_INTERP | PT_PKGFILE);
+    // Control: a file directly in the exempt root-owned directory stays exempt.
+    let own = run.join("dpkg.state");
+    fs::write(&own, "x\n").unwrap();
+    let pid = manager_reads(&mut e, &dpkg, own.to_str().unwrap(), Stdio::null());
+    e.assert_not_governed(pid);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn dpkg_deb_child_reading_package_governs_parent_manager() {
+    // MF-1: dpkg runs dpkg-deb on the archive, then writes and runs the scripts itself.
+    let mut e = E::new();
+    let dpkg = manager(&e);
+    let dpkg_deb = e.tool_as(&e.sh, "dpkg-deb");
+    let deb = e.file("zoom.deb", "!<arch>\n");
+    let pidfile = e.path("pm");
+    let cmd = format!(
+        "echo $$ > {}; {} -c 'exec 3< {}'; {} 10",
+        pidfile.display(),
+        dpkg_deb.display(),
+        deb.display(),
+        e.sleep.display()
+    );
+    e.spawn(Command::new(&dpkg).arg("-c").arg(cmd));
+    let pid = wait_pid(&pidfile);
+    e.wait_flags(pid, PT_INTERP | PT_PKGFILE);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn bashrc_d_sh_sourced_by_interactive_bash_not_hijacked() {
+    // MF-8: a persistence directory's code files are A3's, not H-6's.
+    let mut e = E::new();
+    let bash = e.tool("bash");
+    let rcd = e.path("bashrc.d");
+    fs::create_dir_all(&rcd).unwrap();
+    let part = rcd.join("aliases.sh");
+    fs::write(&part, "alias ll='ls -l'\n").unwrap();
+    let run = |e: &mut E, file: &Path, tag: &str| {
+        let pidfile = e.path(tag);
+        let cmd = format!(
+            "echo $$ > {}; . {}; {} 10",
+            pidfile.display(),
+            file.display(),
+            e.sleep.display()
+        );
+        e.spawn(Command::new(&bash).arg("-c").arg(cmd));
+        wait_pid(&pidfile)
+    };
+    // Control first: without the directory listed, H-6 applies.
+    let pid = run(&mut e, &part, "p0");
+    e.wait_flags(pid, PT_HIJACKED);
+    let written = e.maps.load_h6_skip(&[(rcd.clone(), H6_SKIP_SUBTREE)]).unwrap();
+    assert_eq!(written, vec![rcd.clone()]);
+    let pid = run(&mut e, &part, "p1");
+    e.assert_not_governed(pid);
+    // Network data written into it is H-6's again.
+    let pidfile = e.path("p2x");
+    let dl = net_derived_script(&mut e, "bashrc.d/dl.sh", &pidfile);
+    let pid = run(&mut e, &dl, "p2");
+    e.wait_flags(pid, PT_HIJACKED);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn editor_linking_a_runtime_is_not_h6() {
+    // D-3: an INTERP identity without a grammar (vim with libpython) reading a .py is not hijacked.
+    let mut e = E::new();
+    let vim = e.tool_as(&e.sh, "vim");
+    let f = e.file("plugin.py", "print(1)\n");
+    let pidfile = e.path("p");
+    let word = prx_sd_trust::interp::kernel_id_word(bits::INTERP, 0, 0);
+    let file = fs::File::open(&vim).unwrap();
+    let snap = e.maps.write_snapshot(&file).unwrap();
+    e.maps
+        .trust_file(&file, &snap, TrustClass::PackageVerified, word, TRUST_ANY_UID)
+        .unwrap();
+    let cmd = format!(
+        "echo $$ > {}; exec 3< {}; {} 10",
+        pidfile.display(),
+        f.display(),
+        e.sleep.display()
+    );
+    e.spawn(Command::new(&vim).arg("-c").arg(cmd));
+    e.assert_not_governed(wait_pid(&pidfile));
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn second_code_option_keeps_trusted_operand_pending() {
+    // MF-6c: `bash --rcfile x trusted.sh` binds the trusted operand but is never released.
+    let mut e = E::new();
+    let bash = e.tool("bash");
+    let pidfile = e.path("p");
+    let script = e.file("ok.sh", &e.park(&pidfile));
+    e.trust(&script);
+    let rc = e.file("rc", "true\n");
+    e.spawn(Command::new(&bash).arg("--rcfile").arg(&rc).arg(&script));
+    let pid = wait_pid(&pidfile);
+    let t = e.wait_flags(pid, PT_OPERAND_BOUND);
+    assert_ne!(t.flags & PT_INTERP_PENDING, 0, "still pending: {t:?}");
+    // Control: the same script alone is released.
+    let second = e.path("p2");
+    let script2 = e.file("ok2.sh", &e.park(&second));
+    e.trust(&script2);
+    e.spawn(Command::new(&bash).arg(&script2));
+    let pid = wait_pid(&second);
+    e.assert_not_governed(pid);
+}
+
+#[test]
+#[ignore = "root only: BPF; run in the rootful container"]
+fn without_bpf_loop_operands_bind_by_literal_and_options_stay_pending() {
+    // MF-4 (D-ARGV): the pre-5.17 rule, forced on this kernel.
+    let mut e = E::with(|o| o.no_bpf_loop = true);
+    let bash = e.tool("bash");
+    // A trusted operand binds by its literal form and is released.
+    let p1 = e.path("p1");
+    let ok = e.file("ok.sh", &e.park(&p1));
+    e.trust(&ok);
+    e.spawn(Command::new(&bash).arg(&ok));
+    e.assert_not_governed(wait_pid(&p1));
+    // An untrusted one governs.
+    let p2 = e.path("p2");
+    let bad = e.file("bad.sh", &e.park(&p2));
+    e.spawn(Command::new(&bash).arg(&bad));
+    e.wait_flags(wait_pid(&p2), PT_INTERP);
+    // An option first: undecided, so pending (governed).
+    let p3 = e.path("p3");
+    let ok3 = e.file("ok3.sh", &e.park(&p3));
+    e.trust(&ok3);
+    e.spawn(Command::new(&bash).arg("-e").arg(&ok3));
+    e.wait_flags(wait_pid(&p3), PT_INTERP_PENDING);
+    // Inline code is decided from argv[1] alone.
+    let p4 = e.path("p4");
+    e.spawn(Command::new(&bash).arg("-c").arg(e.park(&p4)));
+    e.assert_not_governed(wait_pid(&p4));
 }

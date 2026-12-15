@@ -93,6 +93,14 @@ struct {
     __type(value, struct proc_trust_fb);
 } proc_trust_fb SEC(".maps");
 
+/* A zero proc_trust_fb: the source of a new fallback entry, so no initialiser sits on the stack (B0-L2E stack). */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct proc_trust_fb);
+} pt_zero SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 262144);
@@ -599,13 +607,18 @@ static __always_inline struct proc_trust *trust_get(struct task_struct *t, bool 
         return NULL;
     if (cnt_get(CNT_FB_USED) >= (__s64)fb_cap)
         return NULL;
-    struct proc_trust_fb init = {};
-    init.start_boottime = start;
-    if (bpf_map_update_elem(&proc_trust_fb, &tid, &init, BPF_NOEXIST) != 0)
+    __u32 zero = 0;
+    struct proc_trust_fb *init = bpf_map_lookup_elem(&pt_zero, &zero);
+    if (!init)
+        return NULL;
+    if (bpf_map_update_elem(&proc_trust_fb, &tid, init, BPF_NOEXIST) != 0)
         return NULL;
     cnt_add(CNT_FB_USED, 1);
     fb = bpf_map_lookup_elem(&proc_trust_fb, &tid);
-    return fb ? &fb->t : NULL;
+    if (!fb)
+        return NULL;
+    fb->start_boottime = start;
+    return &fb->t;
 }
 
 static __always_inline void trust_delete_fb(struct task_struct *t)

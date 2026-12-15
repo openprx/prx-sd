@@ -163,8 +163,10 @@ pub const ECNT_BOUND_TRUSTED: u32 = 5;
 pub const ECNT_BOUND_UNTRUSTED: u32 = 6;
 /// Pending trees released after a trusted binding.
 pub const ECNT_RELEASED: u32 = 7;
+/// Interpreters whose grammar row was not loaded (left pending and governed, audit MF-5).
+pub const ECNT_GRAMMAR_ABSENT: u32 = 8;
 /// Number of counters.
-pub const ECNT_MAX: u32 = 8;
+pub const ECNT_MAX: u32 = 9;
 
 // ── `entry_proc.eflags` ─────────────────────────────────────────────────────
 
@@ -190,6 +192,20 @@ pub const EP_IMPLICIT: u32 = 1 << 8;
 pub const EP_SHEBANG: u32 = 1 << 9;
 /// `cwd` holds the anchor captured at exec.
 pub const EP_CWD: u32 = 1 << 10;
+/// More code than the operand was named (a second operand, a code-loading
+/// option): a trusted binding does not release the process (audit MF-6c).
+pub const EP_NORELEASE: u32 = 1 << 11;
+
+// ── `h6_skip` values (audit MF-8) ───────────────────────────────────────────
+
+/// The directory's direct children are persistence files H-6 leaves to A3.
+pub const H6_SKIP_CHILDREN: u32 = 1 << 0;
+/// Every file below the directory (up to [`H6_SKIP_DEPTH`] levels).
+pub const H6_SKIP_SUBTREE: u32 = 1 << 1;
+/// The object itself (a listed file, a file an rc file sources).
+pub const H6_SKIP_SELF: u32 = 1 << 2;
+/// Levels the kernel walks up from an opened file.
+pub const H6_SKIP_DEPTH: usize = 6;
 
 // ── Structures ──────────────────────────────────────────────────────────────
 
@@ -478,8 +494,9 @@ impl ProcFacts {
         if self.net_exempt() {
             return 0;
         }
+        // Bytes a marking writer passed on are network data too (audit MF-7, R3-4).
         let mut add = 0;
-        if bits & (W_NETDATA | W_GOV) != 0 {
+        if bits & (W_NETDATA | W_GOV | W_MARKING) != 0 {
             add |= PT_NETDATA;
             if code_stream {
                 add |= PT_NETPIPE;
@@ -518,15 +535,21 @@ impl ProcFacts {
     }
 }
 
-/// H-6 applies: a non-governed (or only pending) interpreter.
+/// H-6 applies: a non-governed (or only pending) named interpreter.
+///
+/// An identity that is `INTERP` only by linking a runtime (vim with
+/// libpython) has no grammar and is left out (D-3).
 pub const fn h6_applies(flags: u32, id_word: u32) -> bool {
-    id_word & ID_INTERP != 0 && (flags & crate::taint::PT_GOVERNED_MASK & !PT_INTERP_PENDING) == 0
+    id_word & ID_INTERP != 0
+        && word_grammar(id_word) != 0
+        && (flags & crate::taint::PT_GOVERNED_MASK & !PT_INTERP_PENDING) == 0
 }
 
 /// The extensions H-6 treats as code (design 2.4; `interp::CODE_EXTENSIONS`).
 pub const CODE_EXTENSIONS: &[&str] = &[
     "py", "pyc", "pth", "js", "mjs", "cjs", "rb", "pl", "pm", "lua", "php", "sh", "bash", "zsh", "tcl", "jar", "class",
-    "pyz",
+    "pyz", "ts", "mts", "cts", "tsx", "jsx", "java", "awk", "ps1", "psm1", "phar", "R", "jl", "el", "groovy", "kts",
+    "coffee", "pyw",
 ];
 
 /// Whether a file name has an H-6 code extension.
@@ -552,10 +575,29 @@ pub enum PkgDecision {
     AfterHold,
 }
 
+/// The `pkg_dirs` value the kernel uses for a file.
+///
+/// It is the nearest listed ancestor's, without the exemption when a
+/// directory on the way up is one a user can write (audit MF-3:
+/// `$XDG_RUNTIME_DIR`, `/run/lock` below an exempt `/run`).
+pub const fn pkg_dir_effective(listed: u32, user_writable_on_way: bool) -> u32 {
+    if user_writable_on_way {
+        listed & !PKGDIR_EXEMPT
+    } else {
+        listed
+    }
+}
+
 /// TR-11 for a read-open of a regular file (`trusted`: a trusted identity;
-/// `mark`: its `obj_mark`; `dir`: the nearest listed `pkg_dirs` value).
+/// `mark`: its `obj_mark`; `dir`: the effective `pkg_dirs` value).
+///
+/// The exemption is decided first (audit MF-2): a trusted dpkg reading the
+/// `info/` files it created is not reading a package.
 pub const fn pkg_decision(trusted: bool, mark: u32, dir: u32, verify_hold: bool) -> PkgDecision {
     if trusted || mark & OM_PKGFILE_OK != 0 {
+        return PkgDecision::Allow;
+    }
+    if dir & PKGDIR_EXEMPT != 0 {
         return PkgDecision::Allow;
     }
     if dir & PKGDIR_CACHE != 0 || mark & OM_PKGMGR_WRITTEN != 0 {
@@ -565,18 +607,18 @@ pub const fn pkg_decision(trusted: bool, mark: u32, dir: u32, verify_hold: bool)
             PkgDecision::Allow
         };
     }
-    if dir & PKGDIR_EXEMPT != 0 {
-        return PkgDecision::Allow;
-    }
     PkgDecision::Govern
 }
 
-/// The flags a binding adds: untrusted governs; trusted clears pending.
-pub const fn bind_flags(trusted: bool) -> (u32, u32) {
-    if trusted {
-        (crate::taint::PT_OPERAND_BOUND, PT_INTERP_PENDING)
-    } else {
+/// The flags a binding adds and clears: untrusted governs; trusted clears
+/// pending unless more code than the operand was named (`norelease`).
+pub const fn bind_flags(trusted: bool, norelease: bool) -> (u32, u32) {
+    if !trusted {
         (PT_INTERP, PT_INTERP_PENDING)
+    } else if norelease {
+        (crate::taint::PT_OPERAND_BOUND, 0)
+    } else {
+        (crate::taint::PT_OPERAND_BOUND, PT_INTERP_PENDING)
     }
 }
 

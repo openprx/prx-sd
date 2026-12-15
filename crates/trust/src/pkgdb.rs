@@ -709,6 +709,8 @@ pub struct IndexCounts {
     pub packages: u64,
     pub files: u64,
     pub verified: u64,
+    /// Byte-compiled modules trusted through their verified source (MF-9).
+    pub bytecode: u64,
 }
 
 fn under_root(root: &Path, path: &Path) -> PathBuf {
@@ -802,6 +804,7 @@ pub fn index_packages(
         let mut pkgs = Vec::new();
         let mut inserted = Vec::new();
         let mut releases = Releases::default();
+        let mut sources = Vec::new();
         for f in opened {
             // The write generation before the content is read (TR-7, G1);
             // a file open for writing is not verified now.
@@ -849,6 +852,9 @@ pub fn index_packages(
             } else if f.digest.is_some() && !digest_ok {
                 p.reason = TrustReason::Modified;
             }
+            if verified && f.path.extension().is_some_and(|e| e == "py") {
+                sources.push((f.path.clone(), f.meta.clone()));
+            }
             if verified {
                 inserted.push((f.file, f.id, p.clone(), gen_before));
             } else {
@@ -868,6 +874,42 @@ pub fn index_packages(
                     record_ctime_ns: record_ctime,
                 },
             ));
+        }
+        for (py, meta) in &sources {
+            for pyc in bytecode_candidates(&opts.root, py) {
+                let Some(f) = open_owned(table, &opts.root, &pyc, None) else {
+                    continue;
+                };
+                let gen_read = crate::writegen::trust_generation(&*opts.write_gen, &f.file, f.id.obj);
+                let writers =
+                    crate::writegen::writers_open_or_unknown(&*opts.write_gen, &f.file, f.id.obj) || gen_read.is_none();
+                let reserved = gen_read.is_some();
+                let ok = !writers
+                    && owner_ok(&f.meta, opts.owner_uid)
+                    && store.gov_written(f.id.obj)?.is_none()
+                    && bytecode_matches(&f.file, meta);
+                let found = if ok { inspect(&f.file).ok() } else { None };
+                let Some(found) = found.filter(|_| table.identity(&f.file).ok() == Some(f.id)) else {
+                    releases.unused(reserved, f.id.obj, f.file);
+                    continue;
+                };
+                let mut p = Provenance::untrusted(
+                    Origin::PackageManager {
+                        manager: pkg.manager,
+                        package: BoundedStr::truncated(&pkg.name),
+                        version: BoundedStr::truncated(&pkg.version),
+                    },
+                    now,
+                    &f.path,
+                );
+                p.sha256 = Some(found.digests.sha256);
+                p.trust = TrustClass::PackageVerified;
+                p.reason = TrustReason::PackageBytecode;
+                p.write_gen = gen_read.flatten();
+                counts.bytecode += 1;
+                provs.push((f.id, p.clone()));
+                inserted.push((f.file, f.id, p, gen_read.flatten()));
+            }
         }
         let scripts = package_scripts(pkg, origin_ok);
         store.put_provenance_batch(&provs)?;
@@ -1020,6 +1062,47 @@ fn recheck_generations(
         }
     }
     Ok(lost)
+}
+
+/// `<dir>/__pycache__/<stem>.*.pyc` next to the source `py` (under `root`),
+/// as paths without the root.
+fn bytecode_candidates(root: &Path, py: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem)) = (py.parent(), py.file_stem().and_then(|s| s.to_str())) else {
+        return Vec::new();
+    };
+    let cache = dir.join("__pycache__");
+    let Ok(entries) = std::fs::read_dir(under_root(root, &cache)) else {
+        return Vec::new();
+    };
+    let prefix = format!("{stem}.");
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(&prefix) && Path::new(n).extension().is_some_and(|e| e == "pyc"))
+        .filter(|n| n.len() > prefix.len() + 4)
+        .map(|n| cache.join(n))
+        .collect()
+}
+
+/// A timestamp-based `.pyc` (PEP 552 flags 0) whose header names the
+/// source's modification time and size; hash-based files are not admitted.
+#[cfg(unix)]
+fn bytecode_matches(pyc: &File, source: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+    let mut h = [0u8; 16];
+    if pyc.read_exact_at(&mut h, 0).is_err() {
+        return false;
+    }
+    let word = |i: usize| h.get(i..i + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    // Python keeps the low 32 bits of both.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (mtime, size) = (source.mtime() as u32, source.size() as u32);
+    word(4) == Some(0) && word(8) == Some(mtime) && word(12) == Some(size)
+}
+
+#[cfg(not(unix))]
+const fn bytecode_matches(_pyc: &File, _source: &std::fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(unix)]

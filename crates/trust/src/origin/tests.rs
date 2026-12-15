@@ -585,18 +585,25 @@ fn journal_bounded_by_lru_and_thirty_days() {
     // Touching an old record keeps it.
     j.on_origin_xattr(key(0), browser, Some(b"https://a.example/".to_vec()), 100)
         .unwrap();
+    // Over capacity: evicted down to 95 % (19), the least recently touched first.
     j.on_created(key(20), browser, 101).unwrap();
     assert_eq!(s.created_count().unwrap(), 19);
     assert!(j.record(key(0)).unwrap().is_some());
     assert!(j.record(key(1)).unwrap().is_none());
+    assert!(j.record(key(2)).unwrap().is_none());
     assert!(j.record(key(20)).unwrap().is_some());
 
     // Thirty days after the last touch a record is pruned.
     let day = 86_400_000;
-    assert_eq!(j.prune(30 * day + 50).unwrap(), 18);
-    assert_eq!(s.created_count().unwrap(), 1);
+    assert_eq!(j.prune(30 * day + 50).unwrap(), 17);
+    assert_eq!(
+        s.created_count().unwrap(),
+        2,
+        "key 0 (touched at 100) and key 20 (at 101) stay"
+    );
+    assert!(j.record(key(0)).unwrap().is_some());
     assert!(j.record(key(20)).unwrap().is_some());
-    assert_eq!(j.prune(30 * day + 101).unwrap(), 1);
+    assert_eq!(j.prune(30 * day + 101).unwrap(), 2);
     assert_eq!(s.created_count().unwrap(), 0);
 }
 

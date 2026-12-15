@@ -40,6 +40,7 @@
 #define OPT_MODULE  4
 #define OPT_OPERAND 5
 #define OPT_SKIP    6
+#define OPT_CODEVALUE 7 /* takes a value that is code (node -r, perl -M): the process is never released (MF-6c) */
 
 /* ── Grammar flags (interp_grammar values) ────────────────────────────── */
 
@@ -51,6 +52,8 @@
 #define GF_APPLET         (1u << 4)
 #define GF_SHELL          (1u << 5)
 #define GF_INTERP         (1u << 6)
+#define GF_ATFILE         (1u << 7)  /* an argument starting with '@' names an argument file: undecided */
+#define GF_JAVA_SOURCE    (1u << 8)  /* a first non-option ending in ".java" is the operand (source-file mode) */
 #define GF_PRESENT        (1u << 31) /* set by the loader on every filled row */
 
 /* implicit_tool flags */
@@ -80,6 +83,7 @@
 #define EP_IMPLICIT    (1u << 8)  /* implicit operand names in impl_names (TR-4 (f)) */
 #define EP_SHEBANG     (1u << 9)  /* started through #! (TR-4 (a)) */
 #define EP_CWD         (1u << 10) /* cwd holds the anchor object captured at exec */
+#define EP_NORELEASE   (1u << 11) /* more code than the operand (a second operand, a code-loading option): never released */
 #define EP_X_UNTRUSTED (1u << 16) /* exec window: a file of this exec's binfmt chain was untrusted */
 #define EP_X_MASK      (0xffu << 16)
 
@@ -115,7 +119,8 @@
 #define ECNT_BOUND_TRUSTED 5 /* operands bound to a trusted object */
 #define ECNT_BOUND_UNTRUSTED 6
 #define ECNT_RELEASED      7 /* pending trees released after a trusted binding */
-#define ECNT_MAX           8
+#define ECNT_GRAMMAR_ABSENT 8 /* interpreters whose grammar row was not loaded (pending, governed) */
+#define ECNT_MAX           9
 
 /* ── Structures ───────────────────────────────────────────────────────── */
 
@@ -142,8 +147,8 @@ struct entry_proc {
     __u64 code_obj;  /* EP_CODE_STREAM: pipe_inode_info or sock of fd 0 at exec */
     __u64 sub_hash;  /* hash of the argument after the operand (implicit subcommand) */
     __u64 impl_names[IMPLICIT_NAMES_MAX];
-    __u64 defer_bind; /* struct file * whose binding waits for do_filp_open's return */
-    __u64 defer_pkg;  /* struct file * whose TR-11 decision waits for it */
+    __u64 unused0;    /* was defer_bind: deferrals are per thread now (entry_defer, audit MF-12) */
+    __u64 unused1;    /* was defer_pkg */
     __u32 chain_len;  /* components in proc_trust.operand_chain; 0: the dentry form cannot bind */
     __u32 x_levels;   /* exec window: binfmt levels seen */
     __u32 x_l1_bits;  /* exec window: identity word of the first-level file when trusted */
@@ -155,13 +160,27 @@ struct entry_proc_fb {
     __u64 start_boottime;
 };
 
+/* Deferred decisions of one thread's open (entry_defer, keyed by tid; audit MF-12). */
+struct entry_defer {
+    __u64 bind; /* struct file * whose binding waits for do_filp_open's return */
+    __u64 pkg;  /* struct file * whose TR-11 decision waits for it */
+};
+
+/* h6_skip values: persistence directories whose code files H-6 leaves to A3 (audit MF-8). */
+#define H6_SKIP_CHILDREN (1u << 0) /* direct children */
+#define H6_SKIP_SUBTREE  (1u << 1) /* any depth (up to H6_SKIP_DEPTH) */
+#define H6_SKIP_SELF     (1u << 2) /* the object itself (a listed file, a file an rc file sources) */
+#define H6_SKIP_DEPTH    6
+
 /* Per-CPU scratch of the exec parser. */
 struct argv_tok {
     __u16 start;
     __u16 len;
-    __u32 pad;
+    __u16 bstart;  /* offset of the basename within the token */
+    __u16 eq;      /* 1 + offset of the first '=', 0 when none */
     __u64 hash;
     __u64 base;
+    __u64 eqhash;  /* hash of the bytes before the first '=' (--opt=value, MF-6a) */
 };
 
 struct argv_scratch {

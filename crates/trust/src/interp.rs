@@ -38,6 +38,8 @@ pub const CLUSTER_MAX: usize = 8;
 pub const NAME_HASH_MAX: usize = 64;
 /// Longest operand the kernel binds (literal and component forms).
 pub const LIT_MAX: usize = 256;
+/// Bytes of argv[0] the fall-back parse reads, its NUL included (`FB_ARG0_MAX`).
+pub const FB_ARG0_MAX: usize = 128;
 /// Components of a bindable operand (`proc_trust.operand_chain`).
 pub const CHAIN_MAX: usize = 8;
 /// Files one implicit tool names.
@@ -57,6 +59,9 @@ pub mod opt {
     pub const OPERAND: u32 = 5;
     /// A non-option word passed over before the operand (`deno run`).
     pub const SKIP: u32 = 6;
+    /// Takes a value that is code (`node -r`, `perl -M`): the process is
+    /// never released by its operand (audit MF-6c).
+    pub const CODEVALUE: u32 = 7;
 }
 
 /// Grammar flags (`interp_grammar` values, `entry.h` `GF_*`).
@@ -77,6 +82,10 @@ pub mod gf {
     pub const SHELL: u32 = 1 << 5;
     /// The grammar's class includes `INTERP` (effective for applets).
     pub const INTERP: u32 = 1 << 6;
+    /// An argument starting with `@` names an argument file: undecided.
+    pub const ATFILE: u32 = 1 << 7;
+    /// A first non-option ending in `.java` is the operand.
+    pub const JAVA_SOURCE: u32 = 1 << 8;
 }
 
 /// Implicit tool flags (`implicit_tool` values, `entry.h` `IMPL_*`).
@@ -89,10 +98,11 @@ pub mod implicit {
 pub const NONOPT_KINDS: [&str; 4] = ["operand", "inline", "skip", "stop"];
 
 /// Extensions of code files that H-6 checks when an interpreter reads them
-/// (design 2.4). The kernel matches the same list on the dentry name.
-pub const CODE_EXTENSIONS: [&str; 18] = [
+/// (design 2.4, audit S-4). The kernel matches the same list on the dentry name.
+pub const CODE_EXTENSIONS: [&str; 35] = [
     "py", "pyc", "pth", "js", "mjs", "cjs", "rb", "pl", "pm", "lua", "php", "sh", "bash", "zsh", "tcl", "jar", "class",
-    "pyz",
+    "pyz", "ts", "mts", "cts", "tsx", "jsx", "java", "awk", "ps1", "psm1", "phar", "R", "jl", "el", "groovy", "kts",
+    "coffee", "pyw",
 ];
 
 /// 64-bit FNV-1a; the kernel computes the same (`entry.bpf.h` `fnv_step`).
@@ -223,6 +233,10 @@ pub struct Parse {
     pub sub_hash: Option<u64>,
     /// The grammar that applied (the applet's for a multi-call binary).
     pub grammar: u8,
+    /// More code than the operand was named (a second operand, a code
+    /// option, inline code after it, a cut-off rest): a trusted binding
+    /// does not release the process (audit MF-6c).
+    pub norelease: bool,
 }
 
 /// The normalised operand (TR-4 (b)).
@@ -244,6 +258,12 @@ struct Tok {
     len: usize,
     hash: u64,
     base: u64,
+    /// Offset of the basename within the token.
+    bstart: usize,
+    /// 1 + offset of the first `=`; 0 when none.
+    eq: usize,
+    /// Hash of the bytes before the first `=`.
+    eqhash: u64,
 }
 
 /// The kernel's first pass: NUL-terminated arguments of the first
@@ -256,6 +276,7 @@ fn tokenize(area: &[u8]) -> (Vec<Tok>, bool) {
     let mut start = 0;
     let mut h = fnv1a64(b"");
     let mut base = h;
+    let (mut bstart, mut eq, mut eqhash) = (0, 0, 0);
     for (i, &b) in area.iter().take(n).enumerate() {
         if b == 0 {
             if toks.len() == TOKENS_MAX {
@@ -267,18 +288,27 @@ fn tokenize(area: &[u8]) -> (Vec<Tok>, bool) {
                 len: i - start,
                 hash: h,
                 base,
+                bstart,
+                eq,
+                eqhash,
             });
             start = i + 1;
             h = fnv1a64(b"");
             base = h;
+            (bstart, eq, eqhash) = (0, 0, 0);
             continue;
         }
+        if b == b'=' && eq == 0 {
+            eq = i - start + 1;
+            eqhash = h;
+        }
         h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-        base = if b == b'/' {
-            fnv1a64(b"")
+        if b == b'/' {
+            base = fnv1a64(b"");
+            bstart = i - start + 1;
         } else {
-            (base ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-        };
+            base = (base ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
     }
     if start < n {
         // A last argument without its NUL was cut off.
@@ -328,14 +358,21 @@ impl GrammarTable {
             if e.class.iter().any(|c| c == "INTERP") {
                 flags |= gf::INTERP;
             }
+            if e.argfile {
+                flags |= gf::ATFILE;
+            }
+            if e.java_source {
+                flags |= gf::JAVA_SOURCE;
+            }
             let mut opts = Vec::new();
-            let kinds: [(&[String], u32); 6] = [
+            let kinds: [(&[String], u32); 7] = [
                 (&e.takes_value, opt::VALUE),
                 (&e.inline, opt::INLINE),
                 (&e.stdin, opt::STDIN),
                 (&e.module, opt::MODULE),
                 (&e.operand, opt::OPERAND),
                 (&e.skip, opt::SKIP),
+                (&e.code_value, opt::CODEVALUE),
             ];
             for (list, kind) in kinds {
                 for o in list {
@@ -464,7 +501,7 @@ impl GrammarTable {
 
     /// The kernel's argv parse for an identity of grammar `grammar`, over the
     /// argument area (NUL-terminated arguments, `mm->arg_start` to
-    /// `mm->arg_end`).
+    /// `mm->arg_end`). Mirrors `entry.bpf.h` `parse_argv` and `parse_step`.
     pub fn parse(&self, grammar: u8, area: &[u8]) -> Parse {
         let (toks, truncated) = tokenize(area);
         let mut out = Parse {
@@ -472,8 +509,14 @@ impl GrammarTable {
             operand: None,
             sub_hash: None,
             grammar,
+            norelease: false,
         };
-        if grammar == 0 || !self.flags.contains_key(&grammar) {
+        if grammar == 0 {
+            return out;
+        }
+        if !self.flags.contains_key(&grammar) {
+            // The row is not loaded: no rule would be fail-open (audit MF-5).
+            out.outcome = Outcome::Truncated;
             return out;
         }
         let mut g = grammar;
@@ -485,8 +528,12 @@ impl GrammarTable {
                 return out;
             };
             let mut applet = self.names.get(&t0.base).copied();
-            if applet == Some(g) {
-                applet = toks.get(1).and_then(|t1| self.names.get(&t1.base).copied());
+            if applet == Some(g) || (applet.is_none() && multiplexer_name(area, t0)) {
+                let Some(t1) = toks.get(1) else {
+                    out.outcome = if truncated { Outcome::Truncated } else { Outcome::Stop };
+                    return out;
+                };
+                applet = self.names.get(&t1.base).copied();
                 i = 2;
             }
             match applet {
@@ -498,47 +545,54 @@ impl GrammarTable {
                 _ => return out,
             }
         }
-        let sub = |idx: usize| toks.get(idx).map(|t| t.hash);
-        let bytes = |t: &Tok| area.get(t.start..t.start + t.len).unwrap_or(&[]);
+        let mut state = ParseState {
+            toks: &toks,
+            area,
+            out,
+            have_op: false,
+        };
         let mut expect = 0u32;
         let mut opts_done = false;
         while let Some(t) = toks.get(i).copied() {
             i += 1;
-            if expect == opt::VALUE {
+            if expect == opt::VALUE || expect == opt::CODEVALUE {
                 expect = 0;
                 continue;
             }
             if expect == opt::OPERAND {
-                out.outcome = Outcome::Operand;
-                out.operand = Some(bytes(&t).to_vec());
-                out.sub_hash = sub(i);
-                return out;
+                expect = 0;
+                state.opt_operand(t.start, t.len, i);
+                continue;
             }
-            let b = bytes(&t);
-            let c0 = b.first().copied().unwrap_or(0);
-            let c1 = b.get(1).copied().unwrap_or(0);
+            let bytes = area.get(t.start..t.start + t.len).unwrap_or(&[]);
+            let c0 = bytes.first().copied().unwrap_or(0);
+            let c1 = bytes.get(1).copied().unwrap_or(0);
             if !opts_done {
-                if b == b"--" {
+                if bytes == b"--" {
                     opts_done = true;
                     continue;
                 }
-                if b == b"-" {
-                    out.outcome = Outcome::Stdin;
-                    return out;
+                if bytes == b"-" {
+                    return state.code(Outcome::Stdin);
+                }
+                if c0 == b'@' && flags & gf::ATFILE != 0 {
+                    // Undecided before the operand; after it (`java -jar x @a`) the program's.
+                    let o = if state.have_op {
+                        Outcome::Operand
+                    } else {
+                        Outcome::Truncated
+                    };
+                    return state.end(o);
                 }
                 if t.len > 1 && (c0 == b'-' || (c0 == b'+' && flags & gf::SHELL != 0)) {
-                    match self.option_token(g, &t, b, c0 == b'-' && c1 != b'-') {
+                    match self.option_token(g, &t, bytes, c0, c1) {
                         Step::Next => {}
                         Step::Expect(k) => expect = k,
-                        Step::End(o) => {
-                            out.outcome = o;
-                            return out;
-                        }
-                        Step::Operand(op) => {
-                            out.outcome = Outcome::Operand;
-                            out.operand = Some(op);
-                            out.sub_hash = sub(i);
-                            return out;
+                        Step::End(o) => return state.code(o),
+                        Step::Operand(off) => state.opt_operand(t.start + off, t.len - off, i),
+                        Step::CodeValue(e) => {
+                            state.out.norelease = true;
+                            expect = e;
                         }
                     }
                     continue;
@@ -546,39 +600,149 @@ impl GrammarTable {
                 // Words listed in the grammar (`deno run`, `deno eval`).
                 match self.opt(g, t.hash) {
                     Some(opt::SKIP) => continue,
-                    Some(opt::INLINE) => {
-                        out.outcome = Outcome::Inline;
-                        return out;
-                    }
+                    Some(opt::INLINE) => return state.code(Outcome::Inline),
                     _ => {}
                 }
             }
+            if state.have_op {
+                return state.end(Outcome::Operand); // data after an option-named operand
+            }
             match flags & gf::NONOPT_MASK {
-                gf::NONOPT_OPERAND => {
-                    out.outcome = Outcome::Operand;
-                    out.operand = Some(b.to_vec());
-                    out.sub_hash = sub(i);
-                    return out;
-                }
-                gf::NONOPT_INLINE => {
-                    out.outcome = Outcome::Inline;
-                    return out;
-                }
+                gf::NONOPT_OPERAND => return state.operand(t.start, t.len, i),
+                gf::NONOPT_INLINE => return state.end(Outcome::Inline),
                 gf::NONOPT_SKIP => {}
-                _ => return out,
+                _ if flags & gf::JAVA_SOURCE != 0 && bytes.len() >= 6 && bytes.ends_with(b".java") => {
+                    return state.operand(t.start, t.len, i);
+                }
+                _ => return state.end(Outcome::Stop),
             }
         }
-        out.outcome = if truncated { Outcome::Truncated } else { Outcome::None };
+        if state.have_op {
+            state.out.outcome = Outcome::Operand;
+            if truncated {
+                state.out.norelease = true; // the cut-off rest may name more code
+            }
+            return state.out;
+        }
+        state.out.outcome = if truncated { Outcome::Truncated } else { Outcome::None };
+        state.out
+    }
+
+    /// The kernel's parse without `bpf_loop` (before 5.17; audit MF-4,
+    /// D-ARGV): `argv[1]` alone decides. Mirrors `entry.bpf.h`
+    /// `parse_fallback`; an operand binds by its literal form only.
+    pub fn parse_fallback(&self, grammar: u8, area: &[u8]) -> Parse {
+        let mut out = Parse {
+            outcome: Outcome::Truncated,
+            operand: None,
+            sub_hash: None,
+            grammar,
+            norelease: false,
+        };
+        if grammar == 0 {
+            out.outcome = Outcome::Stop;
+            return out;
+        }
+        if !self.flags.contains_key(&grammar) {
+            return out;
+        }
+        let nargs = area.split(|b| *b == 0).skip(1).count();
+        let mut words = area.split(|b| *b == 0);
+        let name0 = words.next().unwrap_or(&[]);
+        // bpf_probe_read_user_str of FB_ARG0_MAX bytes: at most FB_ARG0_MAX - 1 of them.
+        let n0 = name0.len().min(FB_ARG0_MAX - 1) + 1;
+        let mut g = grammar;
+        let mut flags = self.gflags(g);
+        if flags & gf::APPLET != 0 {
+            let seen = name0.get(..n0 - 1).unwrap_or(name0);
+            if seen.is_empty() {
+                return out;
+            }
+            let bstart = seen.iter().rposition(|b| *b == b'/').map_or(0, |p| p + 1);
+            let a = self.names.get(&fnv1a64(seen.get(bstart..).unwrap_or(&[]))).copied();
+            let base = seen.get(bstart..).unwrap_or(&[]);
+            if a == Some(g) || (a.is_none() && (base.starts_with(b"busybox") || base.starts_with(b"toybox"))) {
+                return out;
+            }
+            match a {
+                Some(a) if self.gflags(a) & gf::APPLET == 0 => {
+                    g = a;
+                    flags = self.gflags(a);
+                    out.grammar = a;
+                }
+                _ => {
+                    out.outcome = Outcome::Stop;
+                    return out;
+                }
+            }
+        }
+        if nargs <= 1 {
+            out.outcome = Outcome::None;
+            return out;
+        }
+        if n0 >= FB_ARG0_MAX {
+            return out;
+        }
+        let Some(second) = words.next() else { return out };
+        if second.is_empty() || second.len() > LIT_MAX {
+            return out;
+        }
+        let h = fnv1a64(second);
+        let c0 = second.first().copied().unwrap_or(0);
+        if second == b"-" {
+            out.outcome = Outcome::Stdin;
+            return out;
+        }
+        if c0 == b'@' && flags & gf::ATFILE != 0 {
+            return out;
+        }
+        let kind = self.opt(g, h);
+        if second.len() > 1 && (c0 == b'-' || (c0 == b'+' && flags & gf::SHELL != 0)) {
+            if let Some(k @ (opt::INLINE | opt::STDIN | opt::MODULE)) = kind
+                && let Step::End(o) = Step::of_kind(k)
+            {
+                out.outcome = o;
+            }
+            return out;
+        }
+        match kind {
+            Some(opt::INLINE) => {
+                out.outcome = Outcome::Inline;
+                return out;
+            }
+            Some(opt::SKIP) => return out,
+            _ => {}
+        }
+        match flags & gf::NONOPT_MASK {
+            gf::NONOPT_OPERAND => {
+                out.outcome = Outcome::Operand;
+                out.operand = Some(second.to_vec());
+            }
+            gf::NONOPT_INLINE => out.outcome = Outcome::Inline,
+            gf::NONOPT_STOP if !(flags & gf::JAVA_SOURCE != 0 && second.len() >= 6 && second.ends_with(b".java")) => {
+                out.outcome = Outcome::Stop;
+            }
+            _ => {}
+        }
         out
     }
 
-    /// One option token: the whole token first, then (`cluster`: a single
-    /// dash) its letters 1..=[`CLUSTER_MAX`], as the kernel scans them.
-    fn option_token(&self, g: u8, t: &Tok, b: &[u8], cluster: bool) -> Step {
+    /// One option token (`c0`, `c1`: its first bytes): the whole token,
+    /// then `--opt=value` by the part before `=`, then (a single dash) its
+    /// letters 1..=[`CLUSTER_MAX`], as the kernel scans them.
+    fn option_token(&self, g: u8, t: &Tok, b: &[u8], c0: u8, c1: u8) -> Step {
         if let Some(k) = self.opt(g, t.hash).filter(|k| *k != opt::SKIP) {
             return Step::of_kind(k);
         }
-        if !cluster || t.len <= 2 {
+        if c0 == b'-' && c1 == b'-' && t.eq > 2 && t.eq <= t.len {
+            return match self.opt(g, t.eqhash) {
+                Some(k @ (opt::INLINE | opt::STDIN | opt::MODULE)) => Step::of_kind(k),
+                Some(opt::CODEVALUE) => Step::CodeValue(0),
+                Some(opt::OPERAND) => Step::Operand(t.eq),
+                _ => Step::Next,
+            };
+        }
+        if c0 != b'-' || c1 == b'-' || t.len <= 2 {
             return Step::Next;
         }
         for j in 1..t.len.min(CLUSTER_MAX + 1) {
@@ -588,15 +752,11 @@ impl GrammarTable {
             };
             let last = j == t.len - 1;
             return match k {
-                opt::VALUE | opt::OPERAND if !last => {
-                    if k == opt::VALUE {
-                        // An attached value: the rest of the token is the value.
-                        Step::Next
-                    } else {
-                        Step::Operand(b.get(j + 1..).unwrap_or(&[]).to_vec())
-                    }
-                }
-                _ => Step::of_kind(k),
+                opt::VALUE => Step::Expect(if last { opt::VALUE } else { 0 }),
+                opt::CODEVALUE => Step::CodeValue(if last { opt::CODEVALUE } else { 0 }),
+                opt::INLINE | opt::STDIN | opt::MODULE => Step::of_kind(k),
+                _ if last => Step::Expect(opt::OPERAND),
+                _ => Step::Operand(j + 1),
             };
         }
         Step::Next
@@ -620,12 +780,15 @@ impl GrammarTable {
 enum Step {
     /// Nothing; go on with the next token.
     Next,
-    /// The next token is a value (`opt::VALUE`) or the operand (`opt::OPERAND`).
+    /// The next token is a value (`opt::VALUE`, `opt::CODEVALUE`) or the
+    /// operand (`opt::OPERAND`); 0: nothing.
     Expect(u32),
-    /// The parse ends with this outcome.
+    /// Code other than the operand ends the parse with this outcome.
     End(Outcome),
-    /// The operand is attached to the option.
-    Operand(Vec<u8>),
+    /// The operand is attached to the option, from this offset in the token.
+    Operand(usize),
+    /// A code-loading option: the process is never released; then as `Expect`.
+    CodeValue(u32),
 }
 
 impl Step {
@@ -636,9 +799,65 @@ impl Step {
             opt::STDIN => Self::End(Outcome::Stdin),
             opt::MODULE => Self::End(Outcome::Module),
             opt::VALUE => Self::Expect(opt::VALUE),
+            opt::CODEVALUE => Self::CodeValue(opt::CODEVALUE),
             _ => Self::Expect(opt::OPERAND),
         }
     }
+}
+
+/// The running parse: the outcome so far and whether an operand was taken.
+struct ParseState<'a> {
+    toks: &'a [Tok],
+    area: &'a [u8],
+    out: Parse,
+    have_op: bool,
+}
+
+impl ParseState<'_> {
+    fn end(mut self, o: Outcome) -> Parse {
+        self.out.outcome = o;
+        self.out
+    }
+
+    /// Code other than the operand: with an operand the process is never released.
+    fn code(mut self, o: Outcome) -> Parse {
+        if self.have_op {
+            self.out.norelease = true;
+            return self.end(Outcome::Operand);
+        }
+        self.end(o)
+    }
+
+    /// `next`: index of the token after the operand's (its subcommand).
+    fn record(&mut self, start: usize, len: usize, next: usize) {
+        self.out.operand = Some(self.area.get(start..start + len).unwrap_or(&[]).to_vec());
+        self.out.sub_hash = self.toks.get(next).map(|t| t.hash);
+        self.have_op = true;
+    }
+
+    /// An operand named by an option: the options go on; a second one is more code.
+    fn opt_operand(&mut self, start: usize, len: usize, next: usize) {
+        if self.have_op {
+            self.out.norelease = true;
+        } else {
+            self.record(start, len, next);
+        }
+    }
+
+    /// The first non-option as the operand; it ends the parse.
+    fn operand(mut self, start: usize, len: usize, next: usize) -> Parse {
+        if !self.have_op {
+            self.record(start, len, next);
+        }
+        self.end(Outcome::Operand)
+    }
+}
+
+/// A basename starting with `busybox` or `toybox`: the multiplexer under
+/// another name (audit MF-6d).
+fn multiplexer_name(area: &[u8], t: &Tok) -> bool {
+    let name = area.get(t.start + t.bstart..t.start + t.len).unwrap_or(&[]);
+    name.starts_with(b"busybox") || name.starts_with(b"toybox")
 }
 
 /// The kernel's operand normalisation (TR-4 (b)).

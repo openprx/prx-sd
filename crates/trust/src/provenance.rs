@@ -199,6 +199,9 @@ pub enum TrustReason {
     BaselineDetected,
     /// Trust was withdrawn (allowlist entry removed, grant revoked).
     Revoked,
+    /// The byte-compiled module of a verified package source, its header
+    /// naming that source's time and size (audit L2E MF-9).
+    PackageBytecode,
 }
 
 impl TrustReason {
@@ -215,6 +218,7 @@ impl TrustReason {
             Self::Modified => "content changed after it was verified",
             Self::BaselineDetected => "detected by the baseline scan",
             Self::Revoked => "trust revoked",
+            Self::PackageBytecode => "byte-compiled module of a verified package file",
         }
     }
 }

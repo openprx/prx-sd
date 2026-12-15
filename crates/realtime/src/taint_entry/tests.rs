@@ -144,12 +144,13 @@ fn reader_flags_table() {
     // S3-4: an inherited PT_NETDATA or a governed writer does not make the reader marking.
     assert_eq!(p.reader_flags(W_NETDATA, false), PT_NETDATA);
     assert_eq!(p.reader_flags(W_GOV, false), PT_NETDATA);
-    assert_eq!(p.reader_flags(W_MARKING, false), PT_NETREAD);
+    // MF-7: what a marking writer (cat of a download) passes on is network data.
+    assert_eq!(p.reader_flags(W_MARKING, false), PT_NETREAD | PT_NETDATA);
     assert_eq!(p.reader_flags(W_NETDATA, true), PT_NETDATA | PT_NETPIPE);
     assert_eq!(
         p.reader_flags(W_MARKING, true),
-        PT_NETREAD,
-        "marking alone is not network data"
+        PT_NETREAD | PT_NETDATA | PT_NETPIPE,
+        "cat x | sh"
     );
     assert_eq!(p.reader_flags(0, true), 0);
     let fam = ProcFacts {
@@ -204,25 +205,48 @@ fn marking_table() {
 
 #[test]
 fn h6_table() {
-    assert!(h6_applies(0, ID_INTERP));
-    assert!(
-        h6_applies(PT_INTERP_PENDING, ID_INTERP),
-        "pending counts as not governed"
-    );
-    assert!(h6_applies(PT_OPERAND_BOUND | PT_NETIO, ID_INTERP));
-    assert!(!h6_applies(PT_INTERP, ID_INTERP));
-    assert!(!h6_applies(PT_HIJACKED, ID_INTERP));
+    let py = id_word(u16::try_from(ID_INTERP).unwrap(), 2, 0);
+    assert!(h6_applies(0, py));
+    assert!(h6_applies(PT_INTERP_PENDING, py), "pending counts as not governed");
+    assert!(h6_applies(PT_OPERAND_BOUND | PT_NETIO, py));
+    assert!(!h6_applies(PT_INTERP, py));
+    assert!(!h6_applies(PT_HIJACKED, py));
     assert!(!h6_applies(0, ID_SHELL));
+    assert!(
+        !h6_applies(0, ID_INTERP),
+        "INTERP by linkage only (vim with libpython): D-3"
+    );
 }
 
 #[test]
 fn code_extension_table() {
     for name in [
-        "a.py", "x.pyc", "evil.pth", "m.mjs", "lib.pm", "A.class", "app.jar", "s.sh", "z.pyz",
+        "a.py",
+        "x.pyc",
+        "evil.pth",
+        "m.mjs",
+        "lib.pm",
+        "A.class",
+        "app.jar",
+        "s.sh",
+        "z.pyz",
+        "evil.ts",
+        "Evil.java",
+        "x.awk",
+        "a.ps1",
+        "m.psm1",
+        "a.phar",
+        "s.R",
+        "x.jl",
+        "init.el",
+        "b.groovy",
+        "b.kts",
+        "a.coffee",
+        "x.pyw",
     ] {
         assert!(code_extension(name.as_bytes()), "{name}");
     }
-    for name in ["a.txt", "py", ".py", "a.py.txt", "a.json", "a.", "x.pyw", "Makefile"] {
+    for name in ["a.txt", "py", ".py", "a.py.txt", "a.json", "a.", "x.r", "Makefile"] {
         assert!(!code_extension(name.as_bytes()), "{name}");
     }
 }
@@ -240,7 +264,14 @@ fn pkg_decision_table() {
         // Cache paths and family creations wait for the verification hold.
         (false, 0, PKGDIR_LISTED | PKGDIR_CACHE, true, AfterHold),
         (false, OM_PKGMGR_WRITTEN, 0, true, AfterHold),
-        (false, OM_PKGMGR_WRITTEN, PKGDIR_LISTED | PKGDIR_EXEMPT, true, AfterHold),
+        // MF-2: dpkg reading the info/ files it wrote is not a package read, hold or not.
+        (
+            false,
+            OM_PKGMGR_WRITTEN,
+            PKGDIR_LISTED | PKGDIR_EXEMPT | PKGDIR_MARK,
+            true,
+            Allow,
+        ),
         // Without the hold they are never governed by a race (degraded, reported).
         (false, 0, PKGDIR_LISTED | PKGDIR_CACHE, false, Allow),
         (false, OM_PKGMGR_WRITTEN, 0, false, Allow),
@@ -252,6 +283,33 @@ fn pkg_decision_table() {
             "{trusted} {mark:#x} {dir:#x} {hold}"
         );
     }
+}
+
+#[test]
+fn user_writable_directories_lose_the_exemption() {
+    // MF-3: /run/user/<uid>/x.deb, /run/lock/x.deb below the exempt /run.
+    let run = PKGDIR_LISTED | PKGDIR_EXEMPT;
+    assert_eq!(pkg_dir_effective(run, true), PKGDIR_LISTED);
+    assert_eq!(
+        pkg_decision(false, 0, pkg_dir_effective(run, true), false),
+        PkgDecision::Govern
+    );
+    assert_eq!(pkg_dir_effective(run, false), run, "root's own directories keep it");
+    let cache = PKGDIR_LISTED | PKGDIR_CACHE | PKGDIR_MARK;
+    assert_eq!(pkg_dir_effective(cache, true), cache);
+}
+
+#[test]
+fn bind_keeps_a_process_with_more_code_governed() {
+    // MF-6c: awk -f trusted.awk -f evil.awk.
+    assert_eq!(bind_flags(true, false), (PT_OPERAND_BOUND, PT_INTERP_PENDING));
+    assert_eq!(bind_flags(true, true), (PT_OPERAND_BOUND, 0), "bound, still pending");
+    assert_eq!(bind_flags(false, true), (PT_INTERP, PT_INTERP_PENDING));
+    // A fork copies EP_FORK_COPY only; the child's own exec decides again.
+    assert_eq!(
+        EP_NORELEASE & (EP_FAMILY | EP_PKGMGR | EP_INLINE | EP_CODE_STREAM | EP_SHEBANG),
+        0
+    );
 }
 
 #[test]
@@ -273,6 +331,6 @@ fn pkg_dirs_are_absolute_and_unique() {
 
 #[test]
 fn bind_flags_table() {
-    assert_eq!(bind_flags(true), (PT_OPERAND_BOUND, PT_INTERP_PENDING));
-    assert_eq!(bind_flags(false), (PT_INTERP, PT_INTERP_PENDING));
+    assert_eq!(bind_flags(true, false), (PT_OPERAND_BOUND, PT_INTERP_PENDING));
+    assert_eq!(bind_flags(false, false), (PT_INTERP, PT_INTERP_PENDING));
 }

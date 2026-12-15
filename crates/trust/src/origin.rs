@@ -256,7 +256,7 @@ pub fn host_of_url(value: &[u8]) -> Option<Host> {
             None => (host_port, None),
         };
         if let Some(port) = port
-            && (port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
+            && !port_digits_ok(port)
         {
             return None;
         }
@@ -282,9 +282,14 @@ pub fn host_of_url(value: &[u8]) -> Option<Host> {
 fn port_ok(after: &str) -> Option<()> {
     match after.strip_prefix(':') {
         None if after.is_empty() => Some(()),
-        Some(p) if p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) => Some(()),
+        Some(p) if port_digits_ok(p) => Some(()),
         _ => None,
     }
+}
+
+/// An empty port (the scheme's default) or a decimal one up to 65535.
+fn port_digits_ok(p: &str) -> bool {
+    p.is_empty() || (p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok())
 }
 
 // ── The creation journal ────────────────────────────────────────────────────

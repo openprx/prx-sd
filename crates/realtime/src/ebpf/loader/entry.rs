@@ -9,8 +9,8 @@ use super::taint_skel::{OpenTaintSkel, TaintSkel};
 use super::{LoadPlan, TaintMaps};
 use crate::taint::ObjKey;
 use crate::taint_entry::{
-    ECFG_PKG_VERIFY, ECNT_MAX, EntryProc, EntryTables, GRAMMARS_MAX, ImplicitRow, OM_PKGFILE_OK, PKG_DIRS,
-    PKGDIR_LISTED,
+    ECFG_PKG_VERIFY, ECNT_MAX, ECNT_PIPE_LOST, ECNT_SOCK_LOST, EntryProc, EntryTables, GRAMMARS_MAX, ImplicitRow,
+    OM_PKGFILE_OK, PKG_DIRS, PKGDIR_LISTED,
 };
 use anyhow::{Context, Result};
 use libbpf_rs::{MapCore as _, MapFlags, MapHandle};
@@ -133,6 +133,7 @@ pub(super) fn configure(open: &mut OpenTaintSkel<'_>, plan: &LoadPlan) -> Result
         ("sock_mark", &mut m.sock_mark),
         ("obj_mark", &mut m.obj_mark),
         ("pkg_dirs", &mut m.pkg_dirs),
+        ("h6_skip", &mut m.h6_skip),
         ("entry_cfg", &mut m.entry_cfg),
         ("entry_counters", &mut m.entry_counters),
     ];
@@ -221,6 +222,66 @@ pub(super) fn attach_list<'a, 'obj>(
     ]
 }
 
+/// Programs whose function the BTF lists but that may still fail to attach
+/// (a static function the compiler inlined or cloned, `notrace`): their
+/// failure is a degraded row, not a failed start (audit MF-10).
+const OPTIONAL: [&str; 17] = [
+    "entry_inet_recv",
+    "entry_inet6_recv",
+    "entry_pipe_write",
+    "entry_pipe_read",
+    "entry_add_to_pipe",
+    "entry_splice_p2p",
+    "entry_link_pipe",
+    "entry_splice_from_pipe",
+    "entry_do_splice",
+    "entry_free_pipe",
+    "entry_unix_stream_send",
+    "entry_unix_stream_sendpage",
+    "entry_unix_dgram_send",
+    "entry_unix_may_send",
+    "entry_unix_stream_recv",
+    "entry_unix_dgram_recv",
+    "entry_sk_free",
+];
+
+/// Pipe and socket fill paths: when one of them is not traced, writes through
+/// it leave no record, so the KC-16 fall-back must count every unrecorded
+/// pipe or socket as network data.
+const PIPE_FILLS: [&str; 5] = [
+    "entry_pipe_write",
+    "entry_add_to_pipe",
+    "entry_splice_p2p",
+    "entry_link_pipe",
+    "entry_do_splice",
+];
+const SOCK_FILLS: [&str; 4] = [
+    "entry_unix_stream_send",
+    "entry_unix_stream_sendpage",
+    "entry_unix_dgram_send",
+    "entry_unix_may_send",
+];
+
+/// Whether `name` is an optional entry program.
+pub(super) fn optional(name: &str) -> bool {
+    OPTIONAL.contains(&name)
+}
+
+/// After an optional program failed to attach: a fill path engages the
+/// fall-back (fail closed); the others are logged only.
+pub(super) fn attach_failed(maps: &TaintMaps, name: &str) {
+    let idx = if PIPE_FILLS.contains(&name) {
+        ECNT_PIPE_LOST
+    } else if SOCK_FILLS.contains(&name) {
+        ECNT_SOCK_LOST
+    } else {
+        return;
+    };
+    if let Err(e) = maps.entry_counter_add(idx, 1) {
+        tracing::warn!("entry fall-back counter: {e:#}");
+    }
+}
+
 /// Handles on the entry maps the service writes.
 pub(super) struct EntryMaps {
     interp_opts: MapHandle,
@@ -230,6 +291,7 @@ pub(super) struct EntryMaps {
     implicit_sub: MapHandle,
     obj_mark: MapHandle,
     pkg_dirs: MapHandle,
+    h6_skip: MapHandle,
     entry_cfg: MapHandle,
     entry_counters: MapHandle,
     entry_proc: Option<MapHandle>,
@@ -247,6 +309,7 @@ impl EntryMaps {
             implicit_sub: h(&m.implicit_sub, "implicit_sub")?,
             obj_mark: h(&m.obj_mark, "obj_mark")?,
             pkg_dirs: h(&m.pkg_dirs, "pkg_dirs")?,
+            h6_skip: h(&m.h6_skip, "h6_skip")?,
             entry_cfg: h(&m.entry_cfg, "entry_cfg")?,
             entry_counters: h(&m.entry_counters, "entry_counters")?,
             entry_proc: if task_storage {
@@ -337,6 +400,41 @@ impl TaintMaps {
         }
         replace_hash(&e.pkg_dirs, "pkg_dirs", &rows)?;
         Ok(written)
+    }
+
+    /// Fills `h6_skip` with the persistence directories H-6 leaves to A3
+    /// (audit MF-8), replacing every earlier row: `(directory, H6_SKIP_*)`.
+    /// Returns the directories that exist and were written.
+    pub fn load_h6_skip(&self, dirs: &[(std::path::PathBuf, u32)]) -> Result<Vec<std::path::PathBuf>> {
+        let e = self.entry();
+        let mut rows = Vec::new();
+        let mut written = Vec::new();
+        for (dir, bits) in dirs {
+            let Ok(file) = std::fs::File::open(dir) else { continue };
+            if !file.metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let Some(key) = self.object_key(&file)? else { continue };
+            rows.push((key.to_kernel_bytes().to_vec(), bits.to_ne_bytes().to_vec()));
+            written.push(dir.clone());
+        }
+        replace_hash(&e.h6_skip, "h6_skip", &rows)?;
+        Ok(written)
+    }
+
+    /// Adds `v` to entry counter `idx` (the fall-back counters are sticky).
+    pub(super) fn entry_counter_add(&self, idx: u32, v: i64) -> Result<()> {
+        let e = self.entry();
+        let k = idx.to_ne_bytes();
+        let cur = e
+            .entry_counters
+            .lookup(&k, MapFlags::ANY)
+            .context("entry_counters lookup")?
+            .and_then(|b| b.get(0..8).and_then(|s| s.try_into().ok()).map(i64::from_ne_bytes))
+            .unwrap_or(0);
+        e.entry_counters
+            .update(&k, &(cur + v).to_ne_bytes(), MapFlags::ANY)
+            .context("entry_counters update")
     }
 
     /// Records a verified package file (TR-11): the indexer calls this after
