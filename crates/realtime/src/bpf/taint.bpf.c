@@ -165,9 +165,10 @@ struct {
 /*
  * FUSE superblocks served by a trusted AppImage runtime, by sb->s_dev: the
  * runtime serves its own image, whose content the trust in the runtime
- * file covers, so its files are trusted for the runtime's uid. Entries go
- * with the superblock (taint_sb_shutdown): anonymous FUSE devices are
- * reused.
+ * file covers, so its files are trusted for the runtime's uid while that
+ * file keeps its trusted entry and the write generation it had at the
+ * mount (the server reads the image from it). Entries go with the
+ * superblock (taint_sb_shutdown): anonymous FUSE devices are reused.
  */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -553,6 +554,20 @@ static __always_inline bool trusted_current(struct inode *inode, struct obj_key 
 }
 
 /*
+ * Whether the image mark `img` still holds for a process of `uid`: the
+ * runtime file is trusted and not written since the mount.
+ */
+static __always_inline bool img_current(struct img_sb_val *img, __u32 uid)
+{
+    if (img->uid != uid)
+        return false;
+    struct trusted_val *tv = bpf_map_lookup_elem(&trusted_inode, &img->rt);
+    if (!tv || tv->class == TC_UNTRUSTED || tv->wgen != img->wgen)
+        return false;
+    return wgen_current(&img->rt) == img->wgen;
+}
+
+/*
  * True when `file` is a trusted identity for a process of `uid` (design 1.2,
  * TR-3, TR-7): on a filesystem without FS_NOTRUST, present in trusted_inode
  * with the same ctime, size and write generation, at or above the floor, and
@@ -569,7 +584,7 @@ static __always_inline bool file_trusted(struct file *file, __u32 uid)
     __u32 sdev = BPF_CORE_READ(inode, i_sb, s_dev);
     struct img_sb_val *img = bpf_map_lookup_elem(&img_sb, &sdev);
     if (img)
-        return img->uid == uid && BPF_CORE_READ(inode, i_writecount.counter) <= 0;
+        return img_current(img, uid) && BPF_CORE_READ(inode, i_writecount.counter) <= 0;
     if (!obj_key_of(inode, &k, &fs_flags))
         return false;
     if (BPF_CORE_READ(inode, i_writecount.counter) > 0)
@@ -1476,9 +1491,10 @@ int BPF_PROG(taint_sb_shutdown, struct super_block *sb)
 
 /*
  * Whether `t` is a trusted, not governed process running a trusted AppImage
- * runtime; `*uid` is then its uid.
+ * runtime; `v` then holds its uid, its runtime file and that file's write
+ * generation.
  */
-static __always_inline bool img_server(struct task_struct *t, __u32 *uid)
+static __always_inline bool img_server(struct task_struct *t, struct img_sb_val *v)
 {
     if (!t || governed(group_flags(t)))
         return false;
@@ -1494,7 +1510,9 @@ static __always_inline bool img_server(struct task_struct *t, __u32 *uid)
     __u32 u = task_uid(t);
     if (!file_trusted(exe, u))
         return false;
-    *uid = u;
+    v->uid = u;
+    v->rt = k;
+    v->wgen = wgen_current(&k);
     return true;
 }
 
@@ -1522,7 +1540,7 @@ int BPF_PROG(img_fuse_mount, struct fs_context *fc, int ret)
     __u32 dev = BPF_CORE_READ(root, d_sb, s_dev);
     struct task_struct *cur = bpf_get_current_task_btf();
     struct img_sb_val v = {};
-    if (!img_server(cur, &v.uid) && !img_server(cur->real_parent, &v.uid))
+    if (!img_server(cur, &v) && !img_server(cur->real_parent, &v))
         return 0;
     bpf_map_update_elem(&img_sb, &dev, &v, BPF_ANY);
     return 0;

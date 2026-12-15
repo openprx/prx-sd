@@ -1449,29 +1449,34 @@ impl TaintMaps {
             .context("appimage_rt update")
     }
 
-    /// The uid whose processes trust the files of the FUSE superblock
-    /// `dev` (kernel encoding), when a trusted `AppImage` runtime mounted it.
-    pub fn image_mark(&self, dev: u32) -> Result<Option<u32>> {
+    /// The image mark of the FUSE superblock `dev` (kernel encoding), when
+    /// a trusted `AppImage` runtime mounted it.
+    pub fn image_mark(&self, dev: u32) -> Result<Option<taint::ImageMark>> {
         let v = self
             .inner
             .img_sb
             .lookup(&dev.to_ne_bytes(), MapFlags::ANY)
             .context("img_sb")?;
-        Ok(v.and_then(|b| b.get(..4).and_then(|u| u.try_into().ok()).map(u32::from_ne_bytes)))
+        Ok(v.and_then(|b| taint::ImageMark::from_kernel_bytes(&b)))
     }
 
-    /// Marks superblock `dev` as an image served for `uid` (tests only: the
+    /// Marks superblock `dev` as the image of runtime file `runtime` for
+    /// `uid`, at the runtime's current write generation (tests only: the
     /// kernel side of the lookup, on a file system no runtime serves).
     #[cfg(feature = "test-hooks")]
-    pub fn set_image_mark(&self, dev: u32, uid: Option<u32>) -> Result<()> {
+    pub fn set_image_mark(&self, dev: u32, mark: Option<(u32, ObjKey)>) -> Result<()> {
         let key = dev.to_ne_bytes();
-        let Some(uid) = uid else {
+        let Some((uid, runtime)) = mark else {
             return delete_key(&self.inner.img_sb, &key, "img_sb");
         };
-        let value: Vec<u8> = uid.to_ne_bytes().into_iter().chain([0; 4]).collect();
+        let value = taint::ImageMark {
+            uid,
+            runtime,
+            wgen: self.write_gen_of(&runtime)?,
+        };
         self.inner
             .img_sb
-            .update(&key, &value, MapFlags::ANY)
+            .update(&key, &value.to_kernel_bytes(), MapFlags::ANY)
             .context("img_sb update")
     }
 
@@ -1526,13 +1531,20 @@ impl TaintMaps {
     /// userspace mirror of `file_trusted` in `taint.bpf.c` (rule K, B0-L10).
     /// A regular file on a filesystem without `FS_NOTRUST`, present in
     /// `trusted_inode` with the same change time, size and write generation,
-    /// at or above the floor, and for a user grant held by `uid`. The
-    /// open-writer check is left out: an exec with a writer open fails with
-    /// `ETXTBSY` anyway.
+    /// at or above the floor, and for a user grant held by `uid`; or a file
+    /// of an `AppImage` image whose mark holds for `uid`. The open-writer
+    /// check is left out: an exec with a writer open fails with `ETXTBSY`
+    /// anyway.
     pub fn file_trusted(&self, file: &std::fs::File, uid: u32) -> Result<bool> {
         let md = file.metadata().context("fstat")?;
         if !md.is_file() {
             return Ok(false);
+        }
+        let (major, minor) = taint::dev_major_minor(md.dev());
+        if let Some(mark) = self.image_mark(taint::kernel_dev(major, minor))? {
+            let tv = self.trusted(&mark.runtime)?;
+            let current = self.write_gen_of(&mark.runtime)?;
+            return Ok(mark.trusts(uid, tv.as_ref(), current));
         }
         let Some(key) = self.object_key(file)? else {
             return Ok(false);

@@ -458,6 +458,51 @@ impl TrustedVal {
     }
 }
 
+/// Value of `img_sb[s_dev]`: a FUSE superblock a trusted `AppImage`
+/// runtime mounted. Its files are trusted for `uid` while the runtime file
+/// keeps a trusted entry with the write generation it had at the mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageMark {
+    /// The runtime's uid.
+    pub uid: u32,
+    /// The runtime file.
+    pub runtime: ObjKey,
+    /// Its write generation at the mount.
+    pub wgen: u64,
+}
+
+impl ImageMark {
+    /// Size of the kernel value (`struct img_sb_val`).
+    pub const KERNEL_SIZE: usize = 8 + ObjKey::KERNEL_SIZE + 8;
+
+    /// Encodes the value.
+    pub fn to_kernel_bytes(&self) -> [u8; Self::KERNEL_SIZE] {
+        let mut w = Wr::<{ Self::KERNEL_SIZE }>::new();
+        w.u32(self.uid);
+        w.u32(0);
+        w.put(&self.runtime.to_kernel_bytes());
+        w.u64(self.wgen);
+        w.done()
+    }
+
+    /// Decodes a value.
+    pub fn from_kernel_bytes(b: &[u8]) -> Option<Self> {
+        let uid = Rd::new(b).u32()?;
+        let runtime = ObjKey::from_kernel_bytes(b.get(8..8 + ObjKey::KERNEL_SIZE)?)?;
+        let wgen = Rd::new(b.get(8 + ObjKey::KERNEL_SIZE..)?).u64()?;
+        Some(Self { uid, runtime, wgen })
+    }
+
+    /// The kernel's check (`img_current` in `taint.bpf.c`): the uid, and the
+    /// runtime's trusted entry `tv` at the mount's write generation, which
+    /// is still the current one.
+    pub fn trusts(&self, uid: u32, tv: Option<&TrustedVal>, current_wgen: u64) -> bool {
+        self.uid == uid
+            && tv.is_some_and(|tv| tv.class != TrustClass::Untrusted && tv.wgen == self.wgen)
+            && current_wgen == self.wgen
+    }
+}
+
 /// What the indexer read before hashing an object (TR-7, G1; audit round 3,
 /// R3-M1).
 ///
@@ -1939,6 +1984,39 @@ pub fn tree_id_for(tgid: u32, start_boottime_ns: u64, boot_id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_marks_round_trip_and_follow_the_runtime() {
+        let runtime = ObjKey {
+            fs: 3,
+            generation: 7,
+            subvol: 0,
+            ino: 99,
+        };
+        let m = ImageMark {
+            uid: 1000,
+            runtime,
+            wgen: 5,
+        };
+        assert_eq!(ImageMark::from_kernel_bytes(&m.to_kernel_bytes()), Some(m));
+        let tv = TrustedVal {
+            ctime_ns: 1,
+            size: 2,
+            id_bits: 0,
+            uid: 1000,
+            class: TrustClass::UserAllowed,
+            wgen: 5,
+        };
+        assert!(m.trusts(1000, Some(&tv), 5));
+        assert!(!m.trusts(0, Some(&tv), 5), "another uid");
+        assert!(!m.trusts(1000, None, 5), "the runtime lost its trust");
+        assert!(!m.trusts(1000, Some(&tv), 6), "the runtime was written since the mount");
+        let later = TrustedVal { wgen: 6, ..tv };
+        assert!(
+            !m.trusts(1000, Some(&later), 6),
+            "trusted again later, not the image that was mounted"
+        );
+    }
 
     #[test]
     fn appimage_runtimes_by_their_magic() {

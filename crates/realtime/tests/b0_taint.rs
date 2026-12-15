@@ -3102,12 +3102,12 @@ fn appimage_copy(h: &H, name: &str) -> PathBuf {
     p
 }
 
-/// Waits until the mark of `dev` matches `want`; returns the last value.
-fn wait_image_mark(h: &H, dev: u32, want: Option<u32>) -> Option<u32> {
+/// Waits until `dev` has a mark (`present`) or none; returns the last value.
+fn wait_image_mark(h: &H, dev: u32, present: bool) -> Option<taint::ImageMark> {
     let deadline = Instant::now() + WAIT;
     loop {
         let got = h.maps.image_mark(dev).unwrap();
-        if got == want || Instant::now() > deadline {
+        if got.is_some() == present || Instant::now() > deadline {
             return got;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -3139,22 +3139,20 @@ fn appimage_runtime_marks_its_fuse_mount() {
     // superblock.
     let h = H::new();
     let rt = appimage_copy(&h, "app.AppImage");
-    h.trust(&rt, 0);
+    let key = h.trust(&rt, 0);
     let dir = h.path("img");
     let mut helper = h.helper(&rt, "fuse_mount", &[dir.to_str().unwrap()]);
     let Some(dev) = helper_mount(&helper) else {
         return;
     };
-    assert_eq!(
-        wait_image_mark(&h, dev, Some(0)),
-        Some(0),
-        "the trusted runtime marked its mount"
-    );
+    let mark = wait_image_mark(&h, dev, true).expect("the trusted runtime marked its mount");
+    assert_eq!((mark.uid, mark.runtime), (0, key));
+    assert_eq!(mark.wgen, h.maps.write_gen_of(&key).unwrap());
     helper.go();
     helper.expect("UNMOUNTED");
     drop(helper);
     assert_eq!(
-        wait_image_mark(&h, dev, None),
+        wait_image_mark(&h, dev, false),
         None,
         "the mark went with the superblock"
     );
@@ -3172,7 +3170,7 @@ fn untrusted_or_governed_runtime_marks_nothing() {
         return;
     };
     assert_eq!(
-        wait_image_mark(&h, dev, Some(0)),
+        wait_image_mark(&h, dev, true),
         None,
         "an untrusted runtime marks nothing"
     );
@@ -3199,35 +3197,44 @@ fn untrusted_or_governed_runtime_marks_nothing() {
         return;
     };
     assert_ne!(e.flags & PT_UNTRUSTED, 0);
-    assert_eq!(
-        wait_image_mark(&h, dev, Some(0)),
-        None,
-        "a governed runtime marks nothing"
-    );
+    assert_eq!(wait_image_mark(&h, dev, true), None, "a governed runtime marks nothing");
 }
 
 #[test]
 #[ignore = "root only: BPF; run in the rootful container"]
 fn image_files_trusted_for_the_runtime_uid_only() {
     // The kernel side of the lookup, on a tmpfs marked as an image: its
-    // files count as trusted for the marked uid and for no other.
+    // files count as trusted for the marked uid and for no other, and only
+    // while the runtime file is trusted and unwritten since the mount.
     let h = H::new();
+    let rt = h.copy_exe(&h.sleep.clone(), "rt");
+    let key = h.trust(&rt, 0);
     let mnt = h.path("imgfs");
     mount_fs("tmpfs", &mnt, "tmpfs", Some("size=16m")).unwrap();
     h.maps.refresh_fs_table().unwrap();
     let f = mnt.join("x");
     fs::copy(&h.sleep, &f).unwrap();
     fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    let mirror = |uid: u32| h.maps.file_trusted(&fs::File::open(&f).unwrap(), uid).unwrap();
     assert!(!h.kernel_trusted(&f), "control: an untrusted file");
     let dev = kdev_of(&mnt);
-    h.maps.set_image_mark(dev, Some(0)).unwrap();
+    h.maps.set_image_mark(dev, Some((0, key))).unwrap();
     assert!(h.kernel_trusted(&f), "a file of the image, for the runtime's uid");
+    assert!(mirror(0), "the userspace mirror agrees");
     {
         let _w = fs::OpenOptions::new().append(true).open(&f).unwrap();
         assert!(!h.kernel_trusted(&f), "never while a writer has it open");
     }
-    h.maps.set_image_mark(dev, Some(1000)).unwrap();
+    h.maps.set_image_mark(dev, Some((1000, key))).unwrap();
     assert!(!h.kernel_trusted(&f), "another uid's image");
+    assert!(!mirror(0));
+    h.maps.set_image_mark(dev, Some((0, key))).unwrap();
+    assert!(h.kernel_trusted(&f));
+    // A write-open of the runtime file moves its generation: the image it
+    // serves may no longer be the one that was trusted.
+    drop(fs::OpenOptions::new().append(true).open(&rt).unwrap());
+    assert!(!h.kernel_trusted(&f), "the runtime was written since the mount");
+    assert!(!mirror(0));
     h.maps.set_image_mark(dev, None).unwrap();
     assert!(!h.kernel_trusted(&f));
     umount(&mnt);
