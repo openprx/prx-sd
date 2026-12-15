@@ -124,8 +124,9 @@ type Before = HashMap<(u64, u64), (&'static str, u64)>;
 struct State {
     maps: TaintMaps,
     /// The homes, and the people's data folders outside them
-    /// ([`super::docmarks::data_roots`]): the versioned scope.
-    homes: Vec<PathBuf>,
+    /// ([`super::docmarks::data_roots`]): the versioned scope. A data
+    /// folder found later is added (never removed while the service runs).
+    homes: parking_lot::RwLock<Vec<PathBuf>>,
     /// The homes alone (their XDG user directories mark documents).
     people: Vec<PathBuf>,
     mounts: Mutex<Vec<PathBuf>>,
@@ -838,7 +839,7 @@ impl State {
             return Ok(OpenAnswer::Deny);
         }
         let path = fd_path(&open.file).context("the opened file's path")?;
-        if !versions::in_scope(&path, &self.homes) {
+        if !versions::in_scope(&path, &self.homes.read()) {
             return Ok(OpenAnswer::Allow);
         }
         let Some(store) = self.store_for(md.dev(), &path) else {
@@ -919,8 +920,12 @@ impl State {
         {
             s.on_change(&c);
         }
+        // A name created or moved in, or the user directories file rewritten
+        // in place (by a program that is not governed).
         if tree.is_none()
-            && matches!(c.kind, ChangeKind::Create | ChangeKind::MovedTo)
+            && (matches!(c.kind, ChangeKind::Create | ChangeKind::MovedTo)
+                || (matches!(c.kind, ChangeKind::CloseWrite)
+                    && c.name.as_deref().is_some_and(|n| n == OsStr::new("user-dirs.dirs"))))
             && let Some(d) = self.docs.get()
             && let Some(path) = entry_path(&c)
         {
@@ -1005,7 +1010,7 @@ impl State {
             self.trusted_created(&path, &md);
             self.keep_protected(&path, &file, &md);
         }
-        if !versions::in_scope(&path, &self.homes) {
+        if !versions::in_scope(&path, &self.homes.read()) {
             return;
         }
         let Some((file, md)) = c
@@ -1033,7 +1038,7 @@ impl State {
 
     fn deleted(&self, tree: u64, c: &FsChange, obj: Option<&Handle>) {
         let Some(path) = entry_path(c) else { return };
-        if !versions::in_scope(&path, &self.homes) {
+        if !versions::in_scope(&path, &self.homes.read()) {
             return;
         }
         // The object outlives its last name only through the mirror: one
@@ -1071,8 +1076,10 @@ impl State {
         let Some((file, md)) = obj.and_then(open_regular).or_else(|| open_path_regular(&to_path)) else {
             return;
         };
-        let to_scope = versions::in_scope(&to_path, &self.homes);
-        let from_scope = from_path.as_deref().is_some_and(|p| versions::in_scope(p, &self.homes));
+        let to_scope = versions::in_scope(&to_path, &self.homes.read());
+        let from_scope = from_path
+            .as_deref()
+            .is_some_and(|p| versions::in_scope(p, &self.homes.read()));
         let Some(tree) = tree else {
             if self.protects(&to_path) && self.network_derived(&file) {
                 match self.undo_into(to, &to_path) {
@@ -1197,7 +1204,7 @@ impl State {
             };
             // Only programs among the user's files: an interpreter or a
             // system program the tree ran is left alone.
-            if !md.is_file() || !versions::in_scope(&path, &self.homes) || !seen.insert((md.dev(), md.ino())) {
+            if !md.is_file() || !versions::in_scope(&path, &self.homes.read()) || !seen.insert((md.dev(), md.ino())) {
                 continue;
             }
             follow.tree_stopped(&path, "B0.RuleM.MassDestruction", m.member.tgid, tree, true);
@@ -1241,7 +1248,7 @@ impl State {
         };
         // An inode may be ignored (for every opener, until it is modified)
         // only when neither versioning nor a set covers it.
-        let watched = versions::in_scope(&path, &self.homes) || self.set_bits(&md, Some(&path)) != 0;
+        let watched = versions::in_scope(&path, &self.homes.read()) || self.set_bits(&md, Some(&path)) != 0;
         match self.maps.lookup_pid(open.pid) {
             Ok(Some(p)) if p.governed() && p.tree_id != 0 => {
                 self.note_pid(open.pid, p.tree_id);
@@ -1467,7 +1474,7 @@ fn mirror_walk(st: &State, roots: &[PathBuf]) -> usize {
             if !st.running.load(Ordering::Acquire) {
                 return n;
             }
-            if !e.file_type().is_file() || !versions::in_scope(e.path(), &st.homes) {
+            if !e.file_type().is_file() || !versions::in_scope(e.path(), &st.homes.read()) {
                 continue;
             }
             let Ok(file) = groupb::open_nofollow_for_read(e.path()) else {
@@ -1493,6 +1500,31 @@ fn mirror_walk(st: &State, roots: &[PathBuf]) -> usize {
     n
 }
 
+impl State {
+    /// Adds the people's data folders outside the homes that are not in the
+    /// scope yet (at the start, and when a Documents folder is moved to
+    /// another disk later) and returns them. On the mirror thread only.
+    fn find_data_roots(&self) -> Vec<PathBuf> {
+        let found = super::docmarks::data_roots(&self.people);
+        let mut homes = self.homes.write();
+        let new: Vec<PathBuf> = found
+            .into_iter()
+            .filter(|r| !homes.iter().any(|h| r.starts_with(h)))
+            .collect();
+        for r in &new {
+            tracing::info!(
+                folders = homes.len() + 1,
+                "a data folder outside the homes is versioned too"
+            );
+            homes.push(r.clone());
+        }
+        new
+    }
+}
+
+/// How often the data folders outside the homes are looked for again.
+const DATA_ROOTS_EVERY: Duration = Duration::from_secs(30);
+
 fn maintain_loop(st: &State, roots: &[PathBuf]) {
     let protect = |st: &State| {
         if st.protect_dirty.swap(false, Ordering::AcqRel) {
@@ -1501,15 +1533,29 @@ fn maintain_loop(st: &State, roots: &[PathBuf]) {
         }
     };
     protect(st);
-    let n = mirror_walk(st, roots);
+    if let Some(d) = st.docs.get() {
+        d.load();
+    }
+    let mut roots = roots.to_vec();
+    roots.extend(st.find_data_roots());
+    let n = mirror_walk(st, &roots);
     tracing::info!(files = n, "versioning: files present at start mirrored");
     if let Some(d) = st.docs.get() {
         tracing::info!(documents = d.marked(), "documents present at start marked");
     }
     let mut last = Instant::now();
+    let mut last_roots = Instant::now();
     while st.running.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(500));
         protect(st);
+        if last_roots.elapsed() >= DATA_ROOTS_EVERY {
+            last_roots = Instant::now();
+            let added = st.find_data_roots();
+            if !added.is_empty() {
+                let n = mirror_walk(st, &added);
+                tracing::info!(files = n, "versioning: files of a new data folder mirrored");
+            }
+        }
         if last.elapsed() < MAINTAIN_EVERY {
             continue;
         }
@@ -1599,7 +1645,7 @@ impl VersioningComponent {
         let Some(st) = &self.state else { return };
         let mounts = versions::mount_points();
         st.mounts.lock().clone_from(&mounts);
-        let versioned = marked_mounts(&st.homes, &mounts);
+        let versioned = marked_mounts(&st.homes.read(), &mounts);
         let sets = self.set_plan.as_deref().map_or_default(|p| set_mounts(p, &mounts));
         for m in versioned.iter().chain(&sets) {
             if self.marked.contains(m) {
@@ -1734,11 +1780,12 @@ impl B0Component<B0Context> for VersioningComponent {
             &homes,
             Arc::clone(&ctx.shared),
         );
-        let mut roots = homes.clone();
-        roots.extend(super::docmarks::data_roots(&homes));
+        // The data folders outside the homes are found on the mirror thread
+        // (find_data_roots): resolving them reads paths the user controls.
+        let roots = homes.clone();
         let state = Arc::new(State {
             maps: ctx.runtime.maps().clone(),
-            homes: roots,
+            homes: parking_lot::RwLock::new(roots),
             people: homes,
             mounts: Mutex::new(versions::mount_points()),
             by_dev: Mutex::new(HashMap::new()),
@@ -1824,6 +1871,7 @@ impl B0Component<B0Context> for VersioningComponent {
             let roots = self.marked.clone();
             let roots: Vec<PathBuf> = s
                 .homes
+                .read()
                 .iter()
                 .cloned()
                 .chain(

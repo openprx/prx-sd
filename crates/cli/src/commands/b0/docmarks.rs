@@ -15,9 +15,15 @@
 //! a document location at its target too; [`data_roots`] gives those
 //! targets to versioning, so they are versioned like the homes.
 //!
+//! Nothing here reads a person's files on the service's main thread: a
+//! path the user controls can lead into a FUSE file system whose server
+//! never answers, which would hold the service. The directories are loaded
+//! on the document or mirror thread ([`DocMarks::load`]), and [`data_roots`]
+//! runs on the mirror thread.
+//!
 //! A home's `~/.config/user-dirs.dirs` that a program that is not governed
-//! writes anew (created or moved into place, as `xdg-user-dirs-update`
-//! and file managers do) is read again: the directories it names are added
+//! writes anew (created, moved into place or rewritten, as
+//! `xdg-user-dirs-update` and file managers do) is read again: the directories it names are added
 //! to the home's (paths only add, M4) and walked, so a Documents folder
 //! moved elsewhere stays protected. A governed rewrite is never read.
 
@@ -28,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::Duration;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use prx_sd_realtime::ebpf::NetMaps;
 use prx_sd_realtime::groupb;
 use prx_sd_realtime::net::abi::DOC_DOC;
@@ -117,7 +123,6 @@ pub fn data_roots(homes: &[PathBuf]) -> Vec<PathBuf> {
                 continue;
             }
             if std::fs::metadata(&real).is_ok_and(|m| m.is_dir() && m.uid() == owner) {
-                tracing::info!(home = %home.display(), "a user folder outside the home is protected too");
                 out.retain(|o| !o.starts_with(&real));
                 out.push(real);
             }
@@ -133,24 +138,41 @@ pub struct DocMarks {
     /// Each home's XDG user directories: those read at the start, and
     /// those of each later change of its `user-dirs.dirs` (only added).
     dirs: RwLock<Vec<UserDirs>>,
+    /// The homes, and whether their directories were loaded.
+    homes: Vec<PathBuf>,
+    loaded: Mutex<bool>,
     tx: SyncSender<PathBuf>,
     marked: AtomicU64,
     dropped: AtomicU64,
 }
 
 impl DocMarks {
+    /// Reads nothing: the directories are loaded by [`Self::load`].
     pub fn new(maps: NetMaps, table: Arc<FsTable>, homes: &[PathBuf]) -> (Arc<Self>, Receiver<PathBuf>) {
-        let dirs = homes.iter().flat_map(|h| with_targets(user_dirs_of(h))).collect();
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
         let marks = Arc::new(Self {
             maps,
             table,
-            dirs: RwLock::new(dirs),
+            dirs: RwLock::new(Vec::new()),
+            homes: homes.to_vec(),
+            loaded: Mutex::new(false),
             tx,
             marked: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         });
         (marks, rx)
+    }
+
+    /// Loads the homes' directories, links resolved, once (the first
+    /// caller does it; another waits for it). Never on the main thread.
+    pub fn load(&self) {
+        let mut loaded = self.loaded.lock();
+        if *loaded {
+            return;
+        }
+        let dirs: Vec<UserDirs> = self.homes.iter().flat_map(|h| with_targets(user_dirs_of(h))).collect();
+        self.dirs.write().extend(dirs);
+        *loaded = true;
     }
 
     /// Whether `path` is a document of one of the homes.
@@ -243,6 +265,7 @@ impl DocMarks {
     /// The marking thread: marks what [`Self::changed`] queued until
     /// `running` is cleared.
     pub fn run(&self, rx: &Receiver<PathBuf>, running: &AtomicBool) {
+        self.load();
         let mut dropped = 0;
         while running.load(Ordering::Acquire) {
             match rx.recv_timeout(Duration::from_millis(500)) {
