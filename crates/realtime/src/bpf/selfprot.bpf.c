@@ -782,8 +782,9 @@ int BPF_PROG(sp_file_permission, struct file *file, int mask)
 }
 
 /* ... or maps a file shared and writable. */
+/* security_mmap_file has three arguments (the LSM hook's reqprot is not one of them). */
 SEC("fentry/security_mmap_file")
-int BPF_PROG(sp_mmap_file, struct file *file, unsigned long reqprot, unsigned long prot, unsigned long flags)
+int BPF_PROG(sp_mmap_file, struct file *file, unsigned long prot, unsigned long flags)
 {
     if (!file || !(prot & PROT_WRITE) || !(flags & MAP_SHARED))
         return 0;

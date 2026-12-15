@@ -151,14 +151,23 @@ static __always_inline int origin_xattr(struct dentry *dentry, const char *name,
     return 0;
 }
 
-/* vfs_setxattr(idmap or userns, dentry, name, value, size, flags): six arguments since 5.12. */
+/*
+ * vfs_setxattr(idmap or userns, dentry, name, value, size, flags): six
+ * arguments since 5.12. `value` is a `const void *`, which the verifier
+ * refuses to read as a typed argument ("type UNKNOWN is not a struct" on
+ * 6.12): it, the size and the result are read with the helpers instead.
+ */
 SEC("fexit/vfs_setxattr")
-int BPF_PROG(origin_setxattr, void *idmap, struct dentry *dentry, const char *name, const void *value, size_t size,
-             int flags, int ret)
+int BPF_PROG(origin_setxattr, void *idmap, struct dentry *dentry, const char *name)
 {
-    if (ret != 0)
+    __u64 ret = 0;
+    __u64 value = 0;
+    __u64 size = 0;
+    if (bpf_get_func_ret(ctx, &ret) || (int)ret != 0)
         return 0;
-    return origin_xattr(dentry, name, value, size, ORIGIN_XATTR_SET);
+    if (bpf_get_func_arg(ctx, 3, &value) || bpf_get_func_arg(ctx, 4, &size))
+        return 0;
+    return origin_xattr(dentry, name, (const void *)value, (size_t)size, ORIGIN_XATTR_SET);
 }
 
 /* vfs_removexattr(idmap or userns, dentry, name). */

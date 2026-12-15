@@ -100,6 +100,28 @@ static __always_inline struct sets_cfg *scfg(void)
 }
 
 /*
+ * FNV-1a of t[(from + i) & (SNAME_MAX - 1)] for i < n, from `seed`, without a
+ * branch: every byte is hashed and the result kept only below n. A loop that
+ * stopped at n refined n's bounds at every byte and the verifier carried
+ * each way out as a state of its own (E2BIG on 6.12, as hash_bytes in
+ * memory.bpf.c). The barriers keep the mask from becoming a comparison.
+ */
+static __always_inline __u64 sname_hash(const char *t, __u32 from, __u32 n, __u64 seed)
+{
+    __u64 h = seed;
+    __u64 len = n;
+    for (int i = 0; i < SNAME_MAX - 1; i++) {
+        __u64 d = (__u64)i - len;
+        barrier_var(d);
+        __u64 keep = (__u64)0 - (d >> 63);
+        barrier_var(keep);
+        __u64 next = (h ^ (__u8)t[(from + i) & (SNAME_MAX - 1)]) * SNAME_PRIME;
+        h = (next & keep) | (h & ~keep);
+    }
+    return h;
+}
+
+/*
  * The hashes of a dentry's name (design 1.6 compiled forms): exact (names of
  * at most SNAME_MAX - 1 bytes), the prefix of each configured length from
  * its first bytes, the suffix of each configured length from its last bytes.
@@ -128,37 +150,22 @@ static __always_inline void sname_of(struct dentry *d, struct sets_cfg *c, struc
             return;
     }
     h->ok = 1;
-    __u64 he = SNAME_SEED_EXACT;
-    __u64 hp = SNAME_SEED_PREFIX;
     __u32 np = c->n_prefix < SETS_LENS ? c->n_prefix : SETS_LENS;
     __u32 ns = c->n_suffix < SETS_LENS ? c->n_suffix : SETS_LENS;
-    for (int i = 0; i < SNAME_MAX - 1; i++) {
-        if (i >= (int)hn)
-            break;
-        __u8 ch = s->head[i & (SNAME_MAX - 1)];
-        he = (he ^ ch) * SNAME_PRIME;
-        hp = (hp ^ ch) * SNAME_PRIME;
+    h->exact = len < SNAME_MAX ? sname_hash((const char *)s->head, 0, hn, SNAME_SEED_EXACT) : 0;
 #pragma unroll
-        for (int j = 0; j < SETS_LENS; j++) {
-            if (j < (int)np && c->prefix_lens[j] == (__u32)(i + 1))
-                h->prefix[j] = hp;
-        }
+    for (int j = 0; j < SETS_LENS; j++) {
+        __u32 l = j < (int)np ? c->prefix_lens[j] : 0;
+        if (l != 0 && l <= hn)
+            h->prefix[j] = sname_hash((const char *)s->head, 0, l, SNAME_SEED_PREFIX);
     }
-    h->exact = len < SNAME_MAX ? he : 0;
-    const char *t = len >= SNAME_MAX ? s->tail : s->head;
+    const char *t = len >= SNAME_MAX ? (const char *)s->tail : (const char *)s->head;
 #pragma unroll
     for (int j = 0; j < SETS_LENS; j++) {
         __u32 l = c->suffix_lens[j];
         if (j >= (int)ns || l == 0 || l > tn)
             continue;
-        __u64 hs = SNAME_SEED_SUFFIX;
-        __u32 from = tn - l;
-        for (int i = 0; i < SNAME_MAX - 1; i++) {
-            if (i >= (int)l)
-                break;
-            hs = (hs ^ (__u8)t[(from + i) & (SNAME_MAX - 1)]) * SNAME_PRIME;
-        }
-        h->suffix[j] = hs;
+        h->suffix[j] = sname_hash(t, tn - l, l, SNAME_SEED_SUFFIX);
     }
 }
 
