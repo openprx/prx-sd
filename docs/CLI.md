@@ -903,11 +903,13 @@ sd report report.html --input results.json
 
 ### `sd status`
 
-Show daemon status including PID, uptime, signature version, and threats blocked.
+Show whether default protection is on (Linux), then the daemon status including PID, uptime, signature version, and threats blocked.
 
 ```bash
 sd status
 ```
+
+The first line comes from the protection service's root-owned status socket, checked the same way as in `sd tui`, and needs no root: `ON` (refusals in the kernel), `ON (reduced)` (a kernel without the BPF LSM: refusals go through fanotify), `OFF` (the service is not running, with the command that turns it on, or it runs but default protection could not start), `UNVERIFIED` (something answers on the socket but fails a check) or `UNKNOWN`. Lines under it say when the service is still learning the installed programs at its first start, when threats are only detected, and how many protection rows run reduced on this system.
 
 The PID file (`prx-sd.pid` in the data directory) is read without following a link, only when it is a regular file, and only its first 64 bytes; anything else is shown as `no PID file`. On an untrusted data directory the read-only note comes first, and the PID file is all that is read: the signature database and the quarantine vault are not opened, and both lines say `not read (data directory not trusted)`. On a trusted data directory the signature database is opened only after the [signature database check](#signature-database-check); when it fails, the line is `Signatures: not opened (signatures/<entry> <problem>)`.
 

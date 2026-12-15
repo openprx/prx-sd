@@ -1356,8 +1356,8 @@ fn detect_only_reason(proof: &ServiceProof) -> Option<DetectOnlyReason> {
 
 impl Sdk {
     /// What the status socket of the root service proves for this data
-    /// directory; at most 500 ms.
-    async fn system_service(&self) -> SystemService {
+    /// directory; at most 500 ms. Reads nothing in the data directory.
+    pub async fn system_service(&self) -> SystemService {
         crate::service_link::probe(&self.inner.service_link, self.inner.paths.data_dir.as_path()).await
     }
 

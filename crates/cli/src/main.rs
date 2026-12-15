@@ -867,7 +867,7 @@ async fn main() -> Result<()> {
             } => commands::email_alert::run_send(&threat_name, &threat_level, &file_path, &data_dir).await,
         },
         Commands::Report { output, input } => commands::report::run(&output, &input),
-        Commands::Status => commands::status::run(&data_dir),
+        Commands::Status => commands::status::run(&data_dir).await,
         Commands::SelfUpdate { check_only } => commands::self_update::run(check_only, &data_dir).await,
         Commands::InstallIntegration => commands::integration::run(&data_dir),
         // The adblock commands download lists with a blocking HTTP client,

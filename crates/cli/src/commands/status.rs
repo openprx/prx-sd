@@ -5,6 +5,7 @@ use anyhow::Result;
 use colored::Colorize;
 
 use prx_sd_core::{DataDirTrust, SignatureDbOpen};
+use prx_sd_sdk::{B0Tier, DetectOnlyReason, Enforcement, Sdk, SdkOptions, SystemService};
 
 use crate::output;
 
@@ -49,6 +50,130 @@ fn parse_pid(reader: impl std::io::Read) -> Option<u32> {
     std::str::from_utf8(&bytes).ok()?.trim().parse::<u32>().ok()
 }
 
+/// What the status socket of the protection service showed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    /// A root service answered and passed every check.
+    Verified {
+        tier: B0Tier,
+        enforcement: Enforcement,
+        reason: Option<DetectOnlyReason>,
+        degraded: u32,
+    },
+    /// No service answers.
+    Absent,
+    /// Something answers but failed a check.
+    Untrusted(String),
+    /// No status socket on this platform, or no answer could be asked for.
+    Unknown,
+}
+
+impl Seen {
+    fn of(s: &SystemService) -> Self {
+        match s {
+            SystemService::Verified(p) => Self::Verified {
+                tier: p.b0_tier,
+                enforcement: p.enforcement,
+                reason: p.detect_only_reason,
+                degraded: p.b0_degraded.count_ones(),
+            },
+            SystemService::Absent => Self::Absent,
+            SystemService::Untrusted { reason } => Self::Untrusted(format!("{reason:?}")),
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// How a protection verdict is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Good,
+    Warn,
+    Bad,
+}
+
+/// The verdict on default protection and the lines under it, in plain words.
+fn protection(seen: &Seen) -> (Level, String, Vec<String>) {
+    match seen {
+        Seen::Verified {
+            tier,
+            enforcement,
+            reason,
+            degraded,
+        } => {
+            let mut lines = Vec::new();
+            let (level, verdict) = match tier {
+                B0Tier::T1Lsm | B0Tier::T1FmodRet => (Level::Good, "ON"),
+                B0Tier::T2 => {
+                    lines.push(
+                        "reduced: this kernel has no BPF LSM; refusals go through fanotify (boot with lsm=...,bpf for full protection)"
+                            .to_owned(),
+                    );
+                    (Level::Good, "ON (reduced)")
+                }
+                B0Tier::Off => {
+                    lines.push(
+                        "the service runs, but default protection could not start; see: journalctl -u prx-sd"
+                            .to_owned(),
+                    );
+                    (Level::Bad, "OFF")
+                }
+                _ => {
+                    lines.push("the service does not report default protection (an older version)".to_owned());
+                    (Level::Warn, "UNKNOWN")
+                }
+            };
+            if *enforcement == Enforcement::DetectOnly {
+                lines.push(match reason {
+                    Some(DetectOnlyReason::BaselinePending) => {
+                        "first start: the service is learning the installed programs; protection begins when it ends"
+                            .to_owned()
+                    }
+                    Some(DetectOnlyReason::BlockOff) => {
+                        "threats are detected but not blocked (--block is off)".to_owned()
+                    }
+                    Some(r) => format!("threats are detected but not blocked ({r:?})"),
+                    None => "threats are detected but not blocked".to_owned(),
+                });
+            }
+            if *degraded > 0 {
+                lines.push(format!(
+                    "{degraded} protection row(s) run reduced on this system (sd tui shows which)"
+                ));
+            }
+            (level, verdict.to_owned(), lines)
+        }
+        Seen::Absent => (
+            Level::Bad,
+            "OFF".to_owned(),
+            vec![if cfg!(target_os = "linux") {
+                "the protection service is not running; turn it on: sudo systemctl enable --now prx-sd".to_owned()
+            } else {
+                "the protection service is not running".to_owned()
+            }],
+        ),
+        Seen::Untrusted(why) => (
+            Level::Bad,
+            "UNVERIFIED".to_owned(),
+            vec![format!(
+                "something answers on the service's status socket but failed a check ({why})"
+            )],
+        ),
+        Seen::Unknown => (Level::Warn, "UNKNOWN".to_owned(), Vec::new()),
+    }
+}
+
+/// What the protection service's status socket shows (at most 500 ms).
+async fn seen(data_dir: &Path) -> Seen {
+    match Sdk::open(SdkOptions::new(data_dir)) {
+        Ok(sdk) => Seen::of(&sdk.system_service().await),
+        Err(e) => {
+            tracing::debug!(error = %e, "service status not read");
+            Seen::Unknown
+        }
+    }
+}
+
 /// Check whether a process with the given PID is running.
 fn is_process_running(pid: u32) -> bool {
     // Check /proc/<pid> on Linux, or use `kill -0` via command on other Unix.
@@ -82,7 +207,23 @@ fn is_process_running(pid: u32) -> bool {
 /// vault are shown as [`NOT_READ`], and nothing in the directory is opened
 /// for writing or created.
 #[allow(clippy::unnecessary_wraps)]
-pub fn run(data_dir: &Path) -> Result<()> {
+pub async fn run(data_dir: &Path) -> Result<()> {
+    // Default protection first (Linux, where it exists): it is what an
+    // ordinary user asks about.
+    if cfg!(target_os = "linux") {
+        let (level, verdict, lines) = protection(&seen(data_dir).await);
+        let verdict = match level {
+            Level::Good => verdict.green().bold(),
+            Level::Warn => verdict.yellow().bold(),
+            Level::Bad => verdict.red().bold(),
+        };
+        println!("  {:<22} {verdict}", "Default protection:".bold());
+        for line in lines {
+            println!("  {:<22} {line}", "");
+        }
+        println!();
+    }
+
     let trust = super::decide_data_dir(data_dir);
     if let Some(notice) = super::untrusted_listing_notice(&trust) {
         eprintln!("{} {notice}", "note:".yellow());
@@ -211,6 +352,36 @@ pub fn run(data_dir: &Path) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn default_protection_is_told_in_plain_words() {
+        let on = Seen::Verified {
+            tier: B0Tier::T1Lsm,
+            enforcement: Enforcement::Blocking,
+            reason: None,
+            degraded: 0,
+        };
+        assert_eq!(protection(&on), (Level::Good, "ON".to_owned(), Vec::new()));
+        let learning = Seen::Verified {
+            tier: B0Tier::T2,
+            enforcement: Enforcement::DetectOnly,
+            reason: Some(DetectOnlyReason::BaselinePending),
+            degraded: 2,
+        };
+        let (level, verdict, lines) = protection(&learning);
+        assert_eq!((level, verdict.as_str(), lines.len()), (Level::Good, "ON (reduced)", 3));
+        assert!(lines.iter().any(|l| l.starts_with("first start")));
+        let off = Seen::Verified {
+            tier: B0Tier::Off,
+            enforcement: Enforcement::DetectOnly,
+            reason: Some(DetectOnlyReason::DefaultProtectionOff),
+            degraded: 0,
+        };
+        assert_eq!(protection(&off).0, Level::Bad);
+        let (level, verdict, _) = protection(&Seen::Absent);
+        assert_eq!((level, verdict.as_str()), (Level::Bad, "OFF"));
+        assert_eq!(protection(&Seen::Untrusted("PeerNotRoot".into())).0, Level::Bad);
+    }
 
     #[test]
     fn the_pid_is_read_from_at_most_64_bytes() {
