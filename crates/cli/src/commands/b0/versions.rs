@@ -295,6 +295,8 @@ pub struct Store {
     index: parking_lot::Mutex<Option<File>>,
     seq: AtomicU64,
     usage: parking_lot::Mutex<Usage>,
+    /// The last eviction: at most one a minute (a full store is walked).
+    evicted: parking_lot::Mutex<Option<std::time::Instant>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -373,6 +375,7 @@ impl Store {
             index: parking_lot::Mutex::new(None),
             seq: AtomicU64::new(0),
             usage: parking_lot::Mutex::new(Usage::default()),
+            evicted: parking_lot::Mutex::new(None),
         };
         let records = s.records()?;
         let last = records.iter().map(|r| r.seq).max().unwrap_or(0);
@@ -467,6 +470,13 @@ impl Store {
         let first = self.usage.lock().admit(tree, size, cap);
         if first != Admit::Full {
             return first;
+        }
+        {
+            let mut last = self.evicted.lock();
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+                return first;
+            }
+            *last = Some(std::time::Instant::now());
         }
         if let Err(e) = self.evict() {
             tracing::warn!(mount = %self.mount.display(), "version store eviction: {e:#}");

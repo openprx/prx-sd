@@ -193,7 +193,9 @@ enum ReadError {
 const fn read_error(errno: Option<i32>) -> ReadError {
     match errno {
         Some(libc::EAGAIN | libc::EINTR) => ReadError::Retry,
-        Some(libc::EBADF | libc::EINVAL | libc::EFAULT) | None => ReadError::Fatal,
+        // EINVAL is not here: the open of the event's file can fail with it,
+        // and the buffer is always large enough for a record.
+        Some(libc::EBADF | libc::EFAULT) | None => ReadError::Fatal,
         Some(_) => ReadError::Dropped,
     }
 }
@@ -870,10 +872,11 @@ mod tests {
             libc::ENXIO,
             libc::EACCES,
             libc::EPERM,
+            libc::EINVAL,
         ] {
             assert_eq!(read_error(Some(e)), ReadError::Dropped, "errno {e}");
         }
-        for e in [libc::EBADF, libc::EINVAL, libc::EFAULT] {
+        for e in [libc::EBADF, libc::EFAULT] {
             assert_eq!(read_error(Some(e)), ReadError::Fatal, "errno {e}");
         }
         assert_eq!(read_error(None), ReadError::Fatal);
