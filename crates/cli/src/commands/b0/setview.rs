@@ -478,6 +478,25 @@ mod tests {
         assert_eq!(raw_disks(&t.path().join("none"), dev), Vec::<PathBuf>::new());
     }
 
+    /// The kernel-control files resolve to the A5 set by path (tier 2 has
+    /// no object key for them before the open), and only writes are refused.
+    #[test]
+    fn kernel_control_files_are_refused_for_writes() {
+        let sets = ObjectSets::compiled(&Homes { homes: Vec::new() });
+        for p in [
+            "/proc/sys/kernel/core_pattern",
+            "/proc/sys/fs/binfmt_misc/register",
+            "/sys/kernel/uevent_helper",
+        ] {
+            let bits = sets.sets_of(Path::new(p)).0 & REFUSAL_SETS;
+            assert_ne!(bits & b::KCTL, 0, "{p}");
+            assert_eq!(refusal(bits, true, false, true, false), 5, "{p}");
+            assert_eq!(refusal(bits, false, false, true, false), 0, "{p}");
+        }
+        let (paths, _) = prx_sd_realtime::selfprot::set_paths(&prx_sd_realtime::selfprot::KERNEL_CONTROL_FLOOR);
+        assert!(paths.iter().all(|p| PSEUDO.iter().any(|x| p.path().starts_with(x))));
+    }
+
     #[test]
     fn set_filesystems_leave_pseudo_filesystems_out() {
         let mut plan = KernelPlan::default();

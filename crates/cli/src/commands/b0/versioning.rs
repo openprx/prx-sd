@@ -1325,8 +1325,8 @@ pub(super) struct VersioningComponent {
     notify: Option<NotifyGroup>,
     threads: Vec<JoinHandle<()>>,
     marked: Vec<PathBuf>,
-    /// Guarded disk nodes, by path and inode (a node made again is marked
-    /// again).
+    /// Inodes marked one by one (disk nodes, kernel-control files), by path
+    /// and inode: a node made again is marked again.
     disks: HashSet<(PathBuf, u64)>,
     last_volumes: Option<Instant>,
     failed: bool,
@@ -1358,6 +1358,42 @@ impl VersioningComponent {
         }
         if st.enforce_sets {
             self.guard_disks();
+            self.guard_kernel_control();
+        }
+    }
+
+    /// Tier 2: inode marks on the `kernel-control` files of procfs, sysfs
+    /// and securityfs (no filesystem mark covers them), and child marks on
+    /// its subtrees; a governed write-open there is then refused (A5) by the
+    /// set decision, instead of only being restored by the drift check.
+    fn guard_kernel_control(&mut self) {
+        let Some(perm) = &self.perm else { return };
+        let (paths, _) = prx_sd_realtime::selfprot::set_paths(&prx_sd_realtime::selfprot::KERNEL_CONTROL_FLOOR);
+        let mut marked = 0usize;
+        for sp in paths {
+            let (p, children) = match sp {
+                prx_sd_realtime::selfprot::SetPath::Exact(p) => (p, false),
+                prx_sd_realtime::selfprot::SetPath::Subtree(p) => (p, true),
+            };
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if (children && !md.is_dir()) || self.disks.contains(&(p.clone(), md.ino())) {
+                continue;
+            }
+            let r = if children {
+                perm.mark_children(&p)
+            } else {
+                perm.mark_inode(&p)
+            };
+            match r {
+                Ok(()) => marked += 1,
+                Err(e) => tracing::debug!(path = %p.display(), "kernel-control file not marked: {e:#}"),
+            }
+            self.disks.insert((p, md.ino()));
+        }
+        if marked > 0 {
+            tracing::info!(marked, "kernel-control files answered through group B");
         }
     }
 

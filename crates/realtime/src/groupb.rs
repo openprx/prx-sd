@@ -50,6 +50,7 @@ const FAN_CREATE: u64 = 0x100;
 const FAN_DELETE: u64 = 0x200;
 const FAN_Q_OVERFLOW: u64 = 0x4000;
 const FAN_OPEN_PERM: u64 = 0x0001_0000;
+const FAN_EVENT_ON_CHILD: u64 = 0x0800_0000;
 const FAN_ONDIR: u64 = 0x4000_0000;
 
 const FAN_ALLOW: u32 = 0x01;
@@ -355,6 +356,19 @@ impl PermGroup {
             self.shared.group.as_raw_fd(),
             FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
             FAN_OPEN_PERM,
+            AT_FDCWD,
+            Some(path),
+        )
+        .with_context(|| format!("group B mark on {}", path.display()))
+    }
+
+    /// Holds every open of the entries directly in the directory `path`
+    /// (a pseudo filesystem directory no filesystem mark covers).
+    pub fn mark_children(&self, path: &Path) -> Result<()> {
+        mark(
+            self.shared.group.as_raw_fd(),
+            FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW,
+            FAN_OPEN_PERM | FAN_EVENT_ON_CHILD,
             AT_FDCWD,
             Some(path),
         )
