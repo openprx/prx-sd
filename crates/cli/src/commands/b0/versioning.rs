@@ -645,6 +645,25 @@ impl State {
             );
             return Ok(OpenAnswer::Deny);
         }
+        match store.admit(tree, md.size()) {
+            versions::Admit::Yes => {}
+            versions::Admit::TreeQuota => {
+                tracing::warn!(
+                    pid = open.pid,
+                    tree,
+                    "governed write-open refused: the tree's share of the version store is used up"
+                );
+                return Ok(OpenAnswer::Deny);
+            }
+            versions::Admit::Full => {
+                tracing::warn!(
+                    pid = open.pid,
+                    tree,
+                    "governed write-open refused: the version store is full"
+                );
+                return Ok(OpenAnswer::Deny);
+            }
+        }
         let loc = Location::of(&path).context("no parent")?;
         let facts = Facts::of(&md, groupb::generation(&open.file));
         let head = read_head(&open.file, HEAD);
@@ -1203,11 +1222,29 @@ fn maintain_loop(st: &State, roots: &[PathBuf]) {
         }
         last = Instant::now();
         for s in st.stores() {
+            match s.expire(versions::RETENTION) {
+                Ok(t) if t.is_empty() => {}
+                Ok(t) => {
+                    tracing::info!(mount = %s.mount.display(), trees = t.len(), "versioning: expired restore points removed");
+                }
+                Err(e) => tracing::warn!(mount = %s.mount.display(), "version store expiry: {e:#}"),
+            }
             match s.prune_mirror(MIRROR_KEEP) {
                 Ok(0) => {}
                 Ok(k) => tracing::info!(mount = %s.mount.display(), removed = k, "versioning: mirror pruned"),
                 Err(e) => tracing::warn!(mount = %s.mount.display(), "mirror prune: {e:#}"),
             }
+            if let Err(e) = s.measure() {
+                tracing::warn!(mount = %s.mount.display(), "version store usage: {e:#}");
+            }
+            let u = s.usage();
+            tracing::info!(
+                mount = %s.mount.display(),
+                bytes = u.total(),
+                trees = u.by_tree.len(),
+                cap = s.cap().unwrap_or(0),
+                "version store usage"
+            );
         }
     }
 }

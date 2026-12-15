@@ -36,6 +36,76 @@ pub const INDEX: &str = "index.jsonl";
 pub const COPY_MAX: u64 = 256 << 20;
 /// Below this share of free space, governed write-opens are refused (3.6.4).
 pub const FREE_MIN_PERCENT: u64 = 5;
+/// How long a tree's restore points and the trash are kept (3.6.4).
+pub const RETENTION: Duration = Duration::from_hours(7 * 24);
+/// The share of the filesystem one tree's restore points may take, of the cap.
+pub const TREE_QUOTA_PERCENT: u64 = 25;
+
+/// The size cap of a store on a filesystem of `total` bytes (3.6.4): 10 %.
+/// (The design's floor of 2 GiB above 20 GiB never binds: a tenth of such a
+/// filesystem is already more.)
+pub const fn cap_of(total: u64) -> u64 {
+    total / 10
+}
+
+/// Whether a copy of a given size may be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    Yes,
+    /// The tree's own restore points would pass its quota.
+    TreeQuota,
+    /// The store would pass its cap, and nothing left to evict.
+    Full,
+}
+
+/// Bytes a store holds, by kind (reflinked copies count nothing until they
+/// diverge, which happens in the original, so they are not counted).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Copied content by tree.
+    pub by_tree: std::collections::HashMap<u64, u64>,
+    /// The trash.
+    pub trash: u64,
+    /// Mirror entries whose original is gone.
+    pub orphans: u64,
+}
+
+impl Usage {
+    pub fn total(&self) -> u64 {
+        self.by_tree.values().sum::<u64>() + self.trash + self.orphans
+    }
+
+    /// The answer for a copy of `size` bytes by `tree` under `cap`.
+    pub fn admit(&self, tree: u64, size: u64, cap: u64) -> Admit {
+        let quota = cap / 100 * TREE_QUOTA_PERCENT;
+        if self.by_tree.get(&tree).copied().unwrap_or(0) + size > quota {
+            Admit::TreeQuota
+        } else if self.total() + size > cap {
+            Admit::Full
+        } else {
+            Admit::Yes
+        }
+    }
+
+    fn of_records(records: &[Record]) -> Self {
+        let mut u = Self::default();
+        for r in records.iter().filter(|r| r.kind == Kind::Content && !r.cloned) {
+            *u.by_tree.entry(r.tree).or_insert(0) += r.size;
+        }
+        u
+    }
+}
+
+/// Trees whose newest record is older than `retention` at `now_ms`.
+pub fn expired_trees(records: &[Record], now_ms: i64, retention: Duration) -> std::collections::HashSet<u64> {
+    let cut = now_ms - i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+    let mut last: std::collections::HashMap<u64, i64> = std::collections::HashMap::new();
+    for r in records {
+        let e = last.entry(r.tree).or_insert(r.at_ms);
+        *e = (*e).max(r.at_ms);
+    }
+    last.into_iter().filter(|(_, at)| *at < cut).map(|(t, _)| t).collect()
+}
 
 /// What a record says happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +154,9 @@ pub struct Record {
     /// The bytes in the store, relative to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<String>,
+    /// The copy is a reflink (shares the original's blocks).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloned: bool,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -185,6 +258,7 @@ impl Record {
             mtime_ns: facts.mtime_ns,
             size: facts.size,
             blob: None,
+            cloned: false,
         }
     }
 
@@ -220,6 +294,7 @@ pub struct Store {
     root: Dir,
     index: parking_lot::Mutex<Option<File>>,
     seq: AtomicU64,
+    usage: parking_lot::Mutex<Usage>,
 }
 
 impl std::fmt::Debug for Store {
@@ -297,9 +372,14 @@ impl Store {
             root,
             index: parking_lot::Mutex::new(None),
             seq: AtomicU64::new(0),
+            usage: parking_lot::Mutex::new(Usage::default()),
         };
-        let last = s.records()?.iter().map(|r| r.seq).max().unwrap_or(0);
+        let records = s.records()?;
+        let last = records.iter().map(|r| r.seq).max().unwrap_or(0);
         s.seq.store(last, Ordering::Relaxed);
+        let mut u = Usage::of_records(&records);
+        u.trash = s.trash_bytes().unwrap_or(0);
+        *s.usage.lock() = u;
         Ok(s)
     }
 
@@ -366,7 +446,124 @@ impl Store {
         let mut rec = Record::new(Kind::Content, tree, facts, at);
         rec.seq = seq;
         rec.blob = Some(format!("c/{tree}/{name}"));
-        self.append(rec)
+        rec.cloned = cloned;
+        let rec = self.append(rec)?;
+        if !cloned {
+            *self.usage.lock().by_tree.entry(tree).or_insert(0) += facts.size;
+        }
+        Ok(rec)
+    }
+
+    /// The cap of this store (3.6.4).
+    pub fn cap(&self) -> Option<u64> {
+        fsat::free_space(&self.root).ok().map(|f| cap_of(f.total))
+    }
+
+    /// Whether `tree` may have a copy of `size` bytes taken (3.6.4): within
+    /// its quota and the cap, after evicting what is not a governed restore
+    /// point (mirror entries nobody refers to, expired trash).
+    pub fn admit(&self, tree: u64, size: u64) -> Admit {
+        let Some(cap) = self.cap() else { return Admit::Yes };
+        let first = self.usage.lock().admit(tree, size, cap);
+        if first != Admit::Full {
+            return first;
+        }
+        if let Err(e) = self.evict() {
+            tracing::warn!(mount = %self.mount.display(), "version store eviction: {e:#}");
+        }
+        self.usage.lock().admit(tree, size, cap)
+    }
+
+    /// Frees what is not a governed restore point: mirror entries no record
+    /// refers to whose original is gone, and trash past retention.
+    pub fn evict(&self) -> Result<()> {
+        self.prune_mirror(Duration::ZERO)?;
+        self.expire_trash(RETENTION)?;
+        self.measure()
+    }
+
+    /// Recomputes what the store holds (index, trash, orphaned mirror bytes).
+    pub fn measure(&self) -> Result<()> {
+        let mut u = Usage::of_records(&self.records()?);
+        u.trash = self.trash_bytes()?;
+        u.orphans = self.orphan_bytes()?;
+        *self.usage.lock() = u;
+        Ok(())
+    }
+
+    /// What the store holds now.
+    pub fn usage(&self) -> Usage {
+        self.usage.lock().clone()
+    }
+
+    /// Drops the restore points of trees whose newest record is past
+    /// `retention`: their copies and their records. Returns the trees.
+    pub fn expire(&self, retention: Duration) -> Result<Vec<u64>> {
+        let mut guard = self.index.lock();
+        let records = self.records()?;
+        let gone = expired_trees(&records, chrono::Utc::now().timestamp_millis(), retention);
+        if gone.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The index first: a copy without a record is never used again.
+        let tmp = OsStr::new("index.jsonl.new");
+        let _ = fsat::unlink_file(&self.root, tmp);
+        let mut out = fsat::create_file_exclusive(&self.root, tmp).context("create the new index")?;
+        for r in records.iter().filter(|r| !gone.contains(&r.tree)) {
+            out.write_all((serde_json::to_string(r)? + "\n").as_bytes())?;
+        }
+        out.sync_all()?;
+        fsat::rename_within(&self.root, tmp, OsStr::new(INDEX)).context("replace the index")?;
+        *guard = None;
+        drop(guard);
+        let c = self.dir(&["c"])?;
+        for t in &gone {
+            remove_tree(&c, OsStr::new(&t.to_string()), 0)?;
+        }
+        self.expire_trash(retention)?;
+        self.measure()?;
+        Ok(gone.into_iter().collect())
+    }
+
+    /// Removes trash entries that changed more than `retention` ago.
+    fn expire_trash(&self, retention: Duration) -> Result<()> {
+        let t = self.dir(&["t"])?;
+        let cut = chrono::Utc::now().timestamp() - i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
+        for name in fsat::list_names(&t)? {
+            if let Some(f) = fsat::entry_facts(&t, &name)?
+                && f.stamp.ctime_sec < cut
+            {
+                remove_tree(&t, &name, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes in the trash (regular files at its top level and below).
+    fn trash_bytes(&self) -> Result<u64> {
+        let t = self.dir(&["t"])?;
+        tree_bytes(&t, 0)
+    }
+
+    /// Bytes of mirror entries that are the last name of their object.
+    fn orphan_bytes(&self) -> Result<u64> {
+        let Ok(m) = fsat::open_existing_dir(&self.root, OsStr::new("m"), euid()) else {
+            return Ok(0);
+        };
+        let mut n = 0;
+        for shard in fsat::list_names(&m)? {
+            let Ok(d) = fsat::open_existing_dir(&m, &shard, euid()) else {
+                continue;
+            };
+            for name in fsat::list_names(&d)? {
+                if let Some(f) = fsat::entry_facts(&d, &name)?
+                    && f.nlink <= 1
+                {
+                    n += f.stamp.size;
+                }
+            }
+        }
+        Ok(n)
     }
 
     /// Links the open file into the mirror; `false` when it was already there.
@@ -478,6 +675,46 @@ impl Store {
         std::io::copy(file, &mut dst)?;
         Ok(name)
     }
+}
+
+/// Most directory levels the store's own removals descend.
+const REMOVE_DEPTH: u32 = 32;
+
+/// Removes the entry `name` of `dir`, a directory with everything below it.
+fn remove_tree(dir: &Dir, name: &OsStr, depth: u32) -> Result<()> {
+    let Some(f) = fsat::entry_facts(dir, name)? else {
+        return Ok(());
+    };
+    if f.kind != fsat::EntryKind::Directory {
+        return fsat::unlink_file(dir, name).context("unlink");
+    }
+    anyhow::ensure!(depth < REMOVE_DEPTH, "too deep");
+    let sub = fsat::open_existing_dir(dir, name, euid()).map_err(|e| anyhow::anyhow!("open: {e:?}"))?;
+    for n in fsat::list_names(&sub)? {
+        remove_tree(&sub, &n, depth + 1)?;
+    }
+    fsat::remove_dir_if_same(dir, name, &sub).context("rmdir")?;
+    Ok(())
+}
+
+/// Bytes of the regular files below `dir`.
+fn tree_bytes(dir: &Dir, depth: u32) -> Result<u64> {
+    let mut n = 0;
+    for name in fsat::list_names(dir)? {
+        let Some(f) = fsat::entry_facts(dir, &name)? else {
+            continue;
+        };
+        match f.kind {
+            fsat::EntryKind::RegularFile => n += f.stamp.size,
+            fsat::EntryKind::Directory if depth < REMOVE_DEPTH => {
+                if let Ok(sub) = fsat::open_existing_dir(dir, &name, euid()) {
+                    n += tree_bytes(&sub, depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(n)
 }
 
 /// `FICLONE` where available.
@@ -983,6 +1220,92 @@ mod tests {
     fn names_round_trip_through_hex() {
         assert_eq!(unhex(&hex(b"a\xffb")).unwrap(), b"a\xffb");
         assert_eq!(unescape_mount("/mnt/a\\040b"), "/mnt/a b");
+    }
+
+    #[test]
+    fn cap_is_a_tenth_of_the_filesystem() {
+        assert_eq!(cap_of(10 << 30), 1 << 30);
+        assert_eq!(cap_of(20 << 30), 2 << 30);
+        assert_eq!(
+            cap_of(21 << 30),
+            (21 << 30) / 10,
+            "above 20 GiB a tenth is already over 2 GiB"
+        );
+        assert_eq!(cap_of(100 << 30), 10 << 30);
+    }
+
+    #[test]
+    fn a_tree_is_held_to_its_quota_before_the_store_fills() {
+        let mut u = Usage::default();
+        u.by_tree.insert(1, 20);
+        u.trash = 30;
+        // cap 100: quota 25 per tree.
+        assert_eq!(u.admit(1, 5, 100), Admit::Yes);
+        assert_eq!(u.admit(1, 6, 100), Admit::TreeQuota);
+        assert_eq!(u.admit(2, 25, 100), Admit::Yes);
+        u.orphans = 40;
+        assert_eq!(u.admit(2, 20, 100), Admit::Full);
+        assert_eq!(u.total(), 90);
+    }
+
+    #[test]
+    fn trees_expire_after_their_newest_record() {
+        let rec = |tree, at_ms| Record {
+            at_ms,
+            tree,
+            ..Record::new(
+                Kind::Created,
+                tree,
+                &Facts::of(&std::fs::metadata("/").unwrap(), 0),
+                &Location::of(Path::new("/x")).unwrap(),
+            )
+        };
+        let day = 24 * 3600 * 1000;
+        let now = 100 * day;
+        let records = vec![
+            rec(1, now - 9 * day),
+            rec(1, now - 8 * day),
+            rec(2, now - 9 * day),
+            rec(2, now - day),
+        ];
+        let gone = expired_trees(&records, now, RETENTION);
+        assert_eq!(gone.into_iter().collect::<Vec<_>>(), vec![1]);
+    }
+
+    /// Expiry drops the tree's records and copies and keeps the others; the
+    /// usage follows.
+    #[test]
+    fn expiry_removes_copies_and_records_of_old_trees() {
+        let t = tempfile::tempdir().unwrap();
+        let mount = t.path().join("fs");
+        let home = mount.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = Store::open_or_create(&mount).unwrap();
+        let doc = home.join("a.txt");
+        std::fs::write(&doc, b"twelve bytes").unwrap();
+        let at = Location::of(&doc).unwrap();
+        store
+            .copy_content(5, &File::open(&doc).unwrap(), &facts(&doc), &at)
+            .unwrap();
+        store
+            .copy_content(6, &File::open(&doc).unwrap(), &facts(&doc), &at)
+            .unwrap();
+        assert_eq!(store.usage().by_tree.get(&5), Some(&12));
+        assert_eq!(store.admit(5, 1), Admit::Yes);
+        // Nothing is past a retention of an hour yet; with none, every tree is.
+        assert_eq!(store.expire(Duration::from_hours(1)).unwrap(), Vec::<u64>::new());
+        std::thread::sleep(Duration::from_millis(5));
+        let mut gone = store.expire(Duration::ZERO).unwrap();
+        gone.sort_unstable();
+        assert_eq!(gone, vec![5, 6]);
+        assert_eq!(store.records().unwrap(), Vec::<Record>::new());
+        assert!(!mount.join(STORE_DIR).join("c/5").exists());
+        assert_eq!(store.usage().total(), 0);
+        // The index is usable again afterwards.
+        store
+            .copy_content(7, &File::open(&doc).unwrap(), &facts(&doc), &at)
+            .unwrap();
+        assert_eq!(store.records().unwrap().len(), 1);
     }
 
     /// D-A3r: what a governed process put at a protected name goes to the
