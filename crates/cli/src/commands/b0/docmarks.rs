@@ -10,6 +10,12 @@
 //! What a governed tree writes after a document read is marked by the
 //! kernel itself (`DOC_DERIVED`, 4.5); what a governed tree writes before
 //! is its own file and is not marked.
+//!
+//! A home's `~/.config/user-dirs.dirs` that a program that is not governed
+//! writes anew (created or moved into place, as `xdg-user-dirs-update`
+//! and file managers do) is read again: the directories it names are added
+//! to the home's (paths only add, M4) and walked, so a Documents folder
+//! moved elsewhere stays protected. A governed rewrite is never read.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -18,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::Duration;
 
+use parking_lot::RwLock;
 use prx_sd_realtime::ebpf::NetMaps;
 use prx_sd_realtime::groupb;
 use prx_sd_realtime::net::abi::DOC_DOC;
@@ -33,13 +40,17 @@ const FOLDER_FILES_MAX: usize = 100_000;
 
 /// Largest `user-dirs.dirs` read.
 const USER_DIRS_MAX: u64 = 64 << 10;
+/// The file of the XDG user directories, below a home.
+const USER_DIRS_FILE: &str = ".config/user-dirs.dirs";
+/// Directory sets kept per home (the start one and later changes).
+const USER_DIRS_SETS_MAX: usize = 16;
 
 /// The text of a home's `~/.config/user-dirs.dirs`: a regular file, not
 /// followed through a link (the user owns it: a FIFO or a link to another
 /// file must not hold or mislead the service).
 fn user_dirs_text(home: &Path) -> Option<String> {
     use std::io::Read as _;
-    let file = groupb::open_nofollow_for_read(&home.join(".config/user-dirs.dirs")).ok()?;
+    let file = groupb::open_nofollow_for_read(&home.join(USER_DIRS_FILE)).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -52,8 +63,9 @@ fn user_dirs_text(home: &Path) -> Option<String> {
 pub struct DocMarks {
     maps: NetMaps,
     table: Arc<FsTable>,
-    /// Each home and its XDG user directories, read at the start.
-    dirs: Vec<UserDirs>,
+    /// Each home's XDG user directories: those read at the start, and
+    /// those of each later change of its `user-dirs.dirs` (only added).
+    dirs: RwLock<Vec<UserDirs>>,
     tx: SyncSender<PathBuf>,
     marked: AtomicU64,
     dropped: AtomicU64,
@@ -69,7 +81,7 @@ impl DocMarks {
         let marks = Arc::new(Self {
             maps,
             table,
-            dirs,
+            dirs: RwLock::new(dirs),
             tx,
             marked: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -80,13 +92,45 @@ impl DocMarks {
     /// Whether `path` is a document of one of the homes.
     pub fn is_document(&self, path: &Path) -> bool {
         self.dirs
+            .read()
             .iter()
             .filter(|d| path.starts_with(d.home()))
             .any(|d| classify(path, d, false) == DocClass::Doc)
     }
 
     fn in_a_home(&self, path: &Path) -> bool {
-        self.dirs.iter().any(|d| path.starts_with(d.home()) && path != d.home())
+        self.dirs
+            .read()
+            .iter()
+            .any(|d| path.starts_with(d.home()) && path != d.home())
+    }
+
+    /// The home whose `user-dirs.dirs` is `path`.
+    fn user_dirs_home(&self, path: &Path) -> Option<PathBuf> {
+        self.dirs
+            .read()
+            .iter()
+            .map(UserDirs::home)
+            .find(|h| path == h.join(USER_DIRS_FILE))
+            .map(Path::to_path_buf)
+    }
+
+    /// Adds the directories of `home`'s current `user-dirs.dirs` and
+    /// returns those that are new, to be walked.
+    fn reread_user_dirs(&self, home: &Path) -> Vec<PathBuf> {
+        let Some(text) = user_dirs_text(home) else {
+            return Vec::new();
+        };
+        let next = UserDirs::parse(home, &text);
+        let mut dirs = self.dirs.write();
+        let known: Vec<&UserDirs> = dirs.iter().filter(|d| d.home() == home).collect();
+        let new = next.dirs_not_in(&known);
+        if new.is_empty() || known.len() >= USER_DIRS_SETS_MAX {
+            return Vec::new();
+        }
+        tracing::info!(home = %home.display(), added = new.len(), "user directories changed; documents in the new ones are protected too");
+        dirs.push(next);
+        new
     }
 
     /// Marks the open `file` as a document; false when it has no key here.
@@ -120,7 +164,9 @@ impl DocMarks {
     /// A file or folder a program that is not governed created or moved
     /// to `path` (the notification reader; never blocks).
     pub fn changed(&self, path: PathBuf, is_dir: bool) {
-        let wanted = if is_dir {
+        let wanted = if !is_dir && path.ends_with(USER_DIRS_FILE) {
+            self.user_dirs_home(&path).is_some()
+        } else if is_dir {
             self.in_a_home(&path)
         } else {
             self.is_document(&path)
@@ -155,6 +201,12 @@ impl DocMarks {
     }
 
     fn mark_path(&self, path: &Path, running: &AtomicBool) {
+        if let Some(home) = self.user_dirs_home(path) {
+            for dir in self.reread_user_dirs(&home) {
+                self.mark_path(&dir, running);
+            }
+            return;
+        }
         let Ok(md) = std::fs::symlink_metadata(path) else {
             return;
         };

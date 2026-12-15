@@ -195,6 +195,17 @@ impl UserDirs {
     pub fn iter(&self) -> impl Iterator<Item = (XdgDir, &Path)> {
         self.dirs.iter().map(|(d, p)| (*d, p.as_path()))
     }
+
+    /// The directories of `self` that none of `known` has, whatever their
+    /// role there: the ones a later change of the file adds, when the
+    /// earlier sets are kept (paths only add, M4).
+    pub fn dirs_not_in(&self, known: &[&Self]) -> Vec<PathBuf> {
+        self.dirs
+            .values()
+            .filter(|p| !known.iter().any(|k| k.dirs.values().any(|q| q == *p)))
+            .cloned()
+            .collect()
+    }
 }
 
 /// An absolute path without `.` or `..` components.
@@ -440,6 +451,20 @@ mod tests {
         assert_eq!(doc("/home/alice/data/export.CSV"), DocClass::Doc);
         assert_eq!(doc("/home/alice/scans/a.PDF"), DocClass::Doc);
         assert_eq!(doc("/tmp/.env"), DocClass::None, "outside the home");
+    }
+
+    /// A later change adds only the folders no earlier set has; a folder
+    /// that moved back, or to another role, is not new.
+    #[test]
+    fn a_change_of_the_user_directories_adds_only_new_folders() {
+        let start = UserDirs::parse(&home(), "XDG_DOCUMENTS_DIR=\"$HOME/Docs\"\n");
+        let moved = UserDirs::parse(
+            &home(),
+            "XDG_DOCUMENTS_DIR=\"$HOME/Papers\"\nXDG_MUSIC_DIR=\"$HOME/Docs\"\n",
+        );
+        assert_eq!(moved.dirs_not_in(&[&start]), vec![home().join("Papers")]);
+        assert_eq!(start.dirs_not_in(&[&start, &moved]), Vec::<PathBuf>::new());
+        assert_eq!(UserDirs::defaults(&home()).dirs_not_in(&[]).len(), XdgDir::ALL.len());
     }
 
     #[test]
