@@ -40,15 +40,17 @@ install -Dm644 %{SOURCE4} %{buildroot}%{_prefix}/lib/systemd/system/prx-sd-dns.s
 mkdir -p /etc/prx-sd/signatures /etc/prx-sd/quarantine /etc/prx-sd/audit
 # Default protection is on by default (P000-D8): the first install of a
 # version that ships it enables and starts the service; afterwards the
-# administrator's choice stands, and an upgrade does not restart the running
-# service (its kernel programs stay pinned; the new binary runs from its next
-# start).
+# administrator's choice stands. An upgrade restarts a running service so
+# the new binary runs at once (its kernel programs stay pinned across the
+# restart).
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
     if [ ! -e /etc/prx-sd/.default-protection-enabled ] && systemctl enable prx-sd-dns.socket prx-sd.service >/dev/null 2>&1; then
         : > /etc/prx-sd/.default-protection-enabled
         systemctl --no-block restart prx-sd.service || true
         echo "PRX-SD protection is on. Turn it off with: sudo systemctl disable --now prx-sd"
+    elif [ "$1" -ge 2 ]; then
+        systemctl --no-block try-restart prx-sd.service || true
     fi
 fi
 echo "PRX-SD installed. Run: sd scan /path/to/check"

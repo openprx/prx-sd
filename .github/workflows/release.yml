@@ -261,6 +261,8 @@ jobs:
               if [ ! -e /etc/prx-sd/.default-protection-enabled ] && systemctl enable prx-sd-dns.socket prx-sd.service >/dev/null 2>&1; then
                   : > /etc/prx-sd/.default-protection-enabled
                   systemctl --no-block restart prx-sd.service || true
+              elif [ "\$1" -ge 2 ]; then
+                  systemctl --no-block try-restart prx-sd.service || true
               fi
           fi
 

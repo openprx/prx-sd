@@ -15,9 +15,10 @@ fi
 
 # Default protection is on by default (P000-D8): the first configure of a
 # version that ships it enables and starts the service, which then runs the
-# first-run baseline. Afterwards the administrator's choice stands, and an
-# upgrade does not restart the running service: its kernel programs stay
-# pinned and protecting, and the new binary runs from its next start.
+# first-run baseline. Afterwards the administrator's choice stands. An
+# upgrade restarts a running service so the new binary (and its fixes) runs
+# at once; its kernel programs stay pinned and protecting across the
+# restart.
 MARKER=/etc/prx-sd/.default-protection-enabled
 if [ "$1" = configure ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
@@ -30,6 +31,8 @@ if [ "$1" = configure ] && [ -d /run/systemd/system ] && command -v systemctl >/
         else
             echo "PRX-SD: the protection service could not be enabled; see: systemctl status prx-sd"
         fi
+    elif [ -n "$2" ]; then
+        systemctl --no-block try-restart prx-sd.service || true
     fi
 fi
 
