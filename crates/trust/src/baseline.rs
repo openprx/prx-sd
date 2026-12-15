@@ -210,7 +210,7 @@ pub fn run(
     };
     store.put_baseline(rec)?;
     if opts.packages {
-        index_system_packages(store, table, sets, opts, &mut rec)?;
+        index_system_packages(store, table, sets, opts, &IndexMode::Baseline, &mut rec)?;
         progress(&rec);
     }
     let start_ns = opts.started_ms.saturating_mul(1_000_000);
@@ -331,11 +331,31 @@ fn learn_one(
     Ok(())
 }
 
+/// Re-indexes the installed packages after the baseline: the service runs
+/// it when a package database changed (design 1.10). The same discovery and
+/// guards as the baseline's package step, in `mode` (an
+/// [`IndexMode::Change`], so a changed package written by a governed
+/// manager, or a changed dpkg package without a linked verified archive,
+/// gets no signed origin). The counts are returned in a record with only
+/// the package fields set; the stored baseline record is not changed.
+pub fn reindex_system_packages(
+    store: &TrustStore,
+    table: &FsTable,
+    sets: &ObjectSets,
+    opts: &BaselineOptions,
+    mode: &IndexMode<'_>,
+) -> Result<BaselineRecord, IndexError> {
+    let mut rec = BaselineRecord::default();
+    index_system_packages(store, table, sets, opts, mode, &mut rec)?;
+    Ok(rec)
+}
+
 fn index_system_packages(
     store: &TrustStore,
     table: &FsTable,
     sets: &ObjectSets,
     opts: &BaselineOptions,
+    mode: &IndexMode<'_>,
     rec: &mut BaselineRecord,
 ) -> Result<(), IndexError> {
     // A file that cannot be keyed counts as governed-written, and a store
@@ -401,7 +421,7 @@ fn index_system_packages(
         owner_uid: opts.package_owner_uid,
         write_gen: std::sync::Arc::clone(&opts.write_gen),
     };
-    let counts = pkgdb::index_packages(store, table, sets, &packages, &index_opts, &IndexMode::Baseline)?;
+    let counts = pkgdb::index_packages(store, table, sets, &packages, &index_opts, mode)?;
     rec.package_files = counts.files;
     rec.package_verified = counts.verified;
     // Archives cached before sd carry no manager-written mark: verify them

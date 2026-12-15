@@ -121,6 +121,8 @@ errors-health-warning-service-detect-only-unspecified = 防护服务能检测威
 errors-health-warning-service-detect-only-not-reported = 防护服务未报告是否拦截威胁（升级后请重启该服务）
 errors-health-warning-service-detect-only-partial-coverage = 防护服务无法在所有位置拦截威胁，因为部分文件系统上无法监视程序启动
 errors-health-warning-service-detect-only-unconfined-workers = 防护服务不拦截威胁，因为扫描进程未被隔离（缺少扫描用户或系统调用过滤）
+errors-health-warning-service-detect-only-default-protection-off = 防护服务不拦截威胁，因为针对未知程序的默认防护未完全运行
+errors-health-warning-service-detect-only-baseline-pending = 防护服务暂不拦截威胁，因为首次清点已安装程序尚未完成
 
 errors-health-warning-yara-rule-files-failed = 有 { $count } 个 YARA 规则文件加载失败
 errors-health-warning-yara-counts-stale = YARA 规则统计已过时

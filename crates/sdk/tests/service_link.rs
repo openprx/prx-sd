@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use prx_sd_sdk::{
-    BeaconBackend, BeaconInfo, DetectOnlyReason, Enforcement, EnforcementCell, HealthWarning, Heartbeat, Sdk,
-    SdkOptions, ServiceBeacon, ServiceLink, ServiceProof, ServiceProofFailure, ServiceState, SystemService,
+    B0Cell, B0Tier, BeaconBackend, BeaconInfo, DegradedRow, DetectOnlyReason, Enforcement, EnforcementCell,
+    HealthWarning, Heartbeat, Sdk, SdkOptions, ServiceBeacon, ServiceLink, ServiceProof, ServiceProofFailure,
+    ServiceState, SystemService,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -697,6 +698,8 @@ async fn service_probe_reads_enforcement_and_reason() {
         ("verdict_unavailable", R::VerdictUnavailable),
         ("partial_coverage", R::PartialCoverage),
         ("unconfined_workers", R::UnconfinedWorkers),
+        ("default_protection_off", R::DefaultProtectionOff),
+        ("baseline_pending", R::BaselinePending),
     ] {
         cases.push((
             format!("detect only {wire}"),
@@ -795,7 +798,8 @@ async fn service_beacon_reports_enforcement_changes() {
 
 /// Length of the template reply the beacon size-checks at start, for a data
 /// directory path of `path_len` bytes, a start time of `time_len` bytes and,
-/// when `reason` is given, `detect_only` with that reason.
+/// when `reason` is given, `detect_only` with that reason. The B0 fields are
+/// always there, at their longest (contract A29d).
 fn template_len(path_len: usize, time_len: usize, reason: Option<&str>) -> usize {
     let mut value = serde_json::json!({
         "magic": "prx-sd-status",
@@ -807,6 +811,8 @@ fn template_len(path_len: usize, time_len: usize, reason: Option<&str>) -> usize
         "data_dir": "d".repeat(path_len),
         "watching": u32::MAX,
         "backend": "notify",
+        "b0_tier": "t1_fmod_ret",
+        "b0_degraded": u32::MAX,
     });
     if let Some(reason) = reason {
         let object = value.as_object_mut().unwrap();
@@ -846,6 +852,8 @@ async fn service_beacon_template_fits_longest_enforcement() {
         R::VerdictUnavailable,
         R::PartialCoverage,
         R::UnconfinedWorkers,
+        R::DefaultProtectionOff,
+        R::BaselinePending,
     ]
     .into_iter()
     .map(|reason| serde_json::to_value(reason).unwrap().as_str().unwrap().to_string())
@@ -893,11 +901,112 @@ async fn service_beacon_template_fits_longest_enforcement() {
         R::VerdictUnavailable,
         R::PartialCoverage,
         R::UnconfinedWorkers,
+        R::DefaultProtectionOff,
+        R::BaselinePending,
     ];
     for reason in reasons {
         cell.set_detect_only(reason);
         let proof = verified(system_service(&accepted, link.clone()).await, "accepted");
         assert_eq!(proof.detect_only_reason, Some(reason));
+    }
+}
+
+/// Contract A29d: the reply carries the tier and the degraded rows the
+/// service's B0 cell holds at reply time; every wire tier and the high row
+/// bits survive the round trip.
+#[tokio::test]
+async fn status_reply_carries_b0_tier_and_degraded() {
+    let fx = fixture();
+    let link = own_link(&fx.run);
+    let b0 = B0Cell::off();
+    let _beacon = ServiceBeacon::start_at(
+        &link,
+        BeaconInfo::new(&fx.data, 1, BeaconBackend::Fanotify)
+            .with_enforcement(EnforcementCell::detect_only(DetectOnlyReason::DefaultProtectionOff))
+            .with_b0(b0.clone()),
+        Heartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let probe = || async { verified(system_service(&fx.data, link.clone()).await, "probe") };
+
+    let proof = probe().await;
+    assert_eq!((proof.b0_tier, proof.b0_degraded), (B0Tier::Off, 0));
+    assert!(!proof.b0_degraded_unknown);
+    assert_eq!(proof.detect_only_reason, Some(DetectOnlyReason::DefaultProtectionOff));
+
+    let rows = DegradedRow::TaintedRootT2.mask() | DegradedRow::OtherNamespaces.mask() | (1 << 31);
+    for tier in B0Tier::WIRE {
+        b0.set(tier, rows);
+        let proof = probe().await;
+        assert_eq!((proof.b0_tier, proof.b0_degraded), (tier, rows), "{tier:?}");
+        assert!(!proof.b0_degraded_unknown);
+        // Rows outside the core never add a health warning of their own.
+        let health = sdk_for(&fx.data, link.clone()).dashboard().await.unwrap().health;
+        assert!(
+            health.contains(&HealthWarning::ServiceDetectOnly {
+                reason: DetectOnlyReason::DefaultProtectionOff
+            }),
+            "{health:?}"
+        );
+    }
+    assert_eq!(
+        DegradedRow::from_bits(rows),
+        vec![DegradedRow::TaintedRootT2, DegradedRow::OtherNamespaces]
+    );
+}
+
+/// Contract A29d, lenient parse: an absent or malformed `b0_tier` is
+/// `Unknown`; an absent or malformed `b0_degraded` is 0 with
+/// `b0_degraded_unknown`. Neither is refused as a bad reply.
+#[tokio::test]
+async fn service_probe_defaults_missing_b0_to_unknown() {
+    let fx = fixture();
+    let cases = [
+        ("absent", serde_json::json!({}), B0Tier::Unknown, 0, true),
+        (
+            "malformed",
+            serde_json::json!({"b0_tier": 3, "b0_degraded": "x"}),
+            B0Tier::Unknown,
+            0,
+            true,
+        ),
+        (
+            "unknown tier",
+            serde_json::json!({"b0_tier": "t0", "b0_degraded": 5}),
+            B0Tier::Unknown,
+            5,
+            false,
+        ),
+        (
+            "negative rows",
+            serde_json::json!({"b0_tier": "t2", "b0_degraded": -1}),
+            B0Tier::T2,
+            0,
+            true,
+        ),
+        (
+            "rows above u32",
+            serde_json::json!({"b0_tier": "off", "b0_degraded": 4_294_967_296_u64}),
+            B0Tier::Off,
+            0,
+            true,
+        ),
+        (
+            "well formed",
+            serde_json::json!({"b0_tier": "t1_lsm", "b0_degraded": 65_536}),
+            B0Tier::T1Lsm,
+            65_536,
+            false,
+        ),
+    ];
+    for (name, extra, tier, rows, unknown) in cases {
+        let dir = fx.root.join(name.replace(' ', "_"));
+        let _server = fake_server(&dir, reply_with(&fx.data, &extra));
+        let proof = verified(system_service(&fx.data, own_link(&dir)).await, name);
+        assert_eq!(proof.b0_tier, tier, "{name}");
+        assert_eq!(proof.b0_degraded, rows, "{name}");
+        assert_eq!(proof.b0_degraded_unknown, unknown, "{name}");
     }
 }
 

@@ -325,6 +325,178 @@ pub struct ServiceProof {
     /// Why the service only detects: `Some` exactly when `enforcement` is
     /// [`Enforcement::DetectOnly`], never [`DetectOnlyReason::NotReported`].
     pub detect_only_reason: Option<DetectOnlyReason>,
+    /// The B0 tier the service runs default protection at (contract A29d);
+    /// [`B0Tier::Unknown`] when the reply does not say (an older service).
+    #[serde(default)]
+    pub b0_tier: B0Tier,
+    /// The degraded rows the service reports, one fixed bit per row
+    /// ([`DegradedRow`]). Degraded rows outside the B0 core do not change
+    /// `enforcement` and are not health warnings: they are shown as lines
+    /// under the verdict (A29d).
+    #[serde(default)]
+    pub b0_degraded: u32,
+    /// The reply carried no readable `b0_degraded` (absent or malformed);
+    /// `b0_degraded` is then 0.
+    #[serde(default)]
+    pub b0_degraded_unknown: bool,
+}
+
+/// The tier a verified service runs default protection (B0) at (contract
+/// A29d, design 1.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum B0Tier {
+    /// Tier 1 with in-kernel refusal through the BPF LSM.
+    T1Lsm,
+    /// Tier 1 with in-kernel refusal through `fmod_ret` programs.
+    T1FmodRet,
+    /// Tier 2: tracing taint, refusals through fanotify, Yama and file
+    /// ownership.
+    T2,
+    /// Default protection does not run (no BTF, no permission events, not
+    /// built with eBPF, not started).
+    Off,
+    /// Client only: the reply does not say, or says something this version
+    /// does not know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl B0Tier {
+    /// The tiers a service sends on the wire.
+    pub const WIRE: [Self; 4] = [Self::T1Lsm, Self::T1FmodRet, Self::T2, Self::Off];
+
+    /// The wire value; `None` for [`Self::Unknown`].
+    pub const fn wire(self) -> Option<&'static str> {
+        match self {
+            Self::T1Lsm => Some("t1_lsm"),
+            Self::T1FmodRet => Some("t1_fmod_ret"),
+            Self::T2 => Some("t2"),
+            Self::Off => Some("off"),
+            Self::Unknown => None,
+        }
+    }
+
+    /// The tier with this wire value; `None` for anything else.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::WIRE.into_iter().find(|tier| tier.wire() == Some(value))
+    }
+}
+
+/// A degraded row of design 1.9 with its fixed bit in `b0_degraded`
+/// (contract A29d): new rows take new bits, bits are never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DegradedRow {
+    /// D-A2a, bit 0.
+    A2RootUnlink,
+    /// D-A2b, bit 1.
+    A2SnapshotIoctl,
+    /// D-A3r, bit 2.
+    A3RenameInto,
+    /// D-A4, bit 3.
+    A4Yama,
+    /// D-A5, bit 4.
+    A5RootLoad,
+    /// D-A6, bit 5.
+    A6RootSignal,
+    /// D-V1, bit 6.
+    V1PathTruncate,
+    /// D-P1, bit 7.
+    P1CgroupFallback,
+    /// D-AG, bit 8.
+    AgentSockets,
+    /// D-NS, bit 9.
+    OtherNamespaces,
+    /// D-MNT, bit 10.
+    Mounts,
+    /// D-CS, bit 11.
+    CommandServers,
+    /// D-TTY, bit 12.
+    LegacyTiocsti,
+    /// D-DBUS, bit 13.
+    SessionBus,
+    /// D-KCTL, bit 14.
+    KernelControl,
+    /// D-X11, bit 15.
+    X11Session,
+    /// D-ROOT, bit 16.
+    TaintedRootT2,
+    /// D-SVC, bit 17.
+    ServiceAbsentT2,
+    /// D-SYNC, bit 18.
+    SyncRootRename,
+    /// D-MAP, bit 19 (design revision 6.1, G2).
+    MappedTrustedWrite,
+}
+
+impl DegradedRow {
+    /// Every row, in bit order.
+    pub const ALL: [Self; 20] = [
+        Self::A2RootUnlink,
+        Self::A2SnapshotIoctl,
+        Self::A3RenameInto,
+        Self::A4Yama,
+        Self::A5RootLoad,
+        Self::A6RootSignal,
+        Self::V1PathTruncate,
+        Self::P1CgroupFallback,
+        Self::AgentSockets,
+        Self::OtherNamespaces,
+        Self::Mounts,
+        Self::CommandServers,
+        Self::LegacyTiocsti,
+        Self::SessionBus,
+        Self::KernelControl,
+        Self::X11Session,
+        Self::TaintedRootT2,
+        Self::ServiceAbsentT2,
+        Self::SyncRootRename,
+        Self::MappedTrustedWrite,
+    ];
+
+    /// The fixed bit number of the row.
+    pub const fn bit(self) -> u32 {
+        match self {
+            Self::A2RootUnlink => 0,
+            Self::A2SnapshotIoctl => 1,
+            Self::A3RenameInto => 2,
+            Self::A4Yama => 3,
+            Self::A5RootLoad => 4,
+            Self::A6RootSignal => 5,
+            Self::V1PathTruncate => 6,
+            Self::P1CgroupFallback => 7,
+            Self::AgentSockets => 8,
+            Self::OtherNamespaces => 9,
+            Self::Mounts => 10,
+            Self::CommandServers => 11,
+            Self::LegacyTiocsti => 12,
+            Self::SessionBus => 13,
+            Self::KernelControl => 14,
+            Self::X11Session => 15,
+            Self::TaintedRootT2 => 16,
+            Self::ServiceAbsentT2 => 17,
+            Self::SyncRootRename => 18,
+            Self::MappedTrustedWrite => 19,
+        }
+    }
+
+    /// The row's bit in a `b0_degraded` set.
+    pub const fn mask(self) -> u32 {
+        1 << self.bit()
+    }
+
+    /// The rows of a `b0_degraded` set this version knows, D-ROOT first in
+    /// tier 2 (design 1.9: shown first), then in bit order. Unknown bits
+    /// are ignored.
+    pub fn from_bits(bits: u32) -> Vec<Self> {
+        let mut rows: Vec<Self> = Self::ALL.into_iter().filter(|row| bits & row.mask() != 0).collect();
+        rows.sort_by_key(|row| (*row != Self::TaintedRootT2, row.bit()));
+        rows
+    }
 }
 
 /// Whether a verified service blocks threats or only detects them (contract
@@ -360,6 +532,12 @@ pub enum DetectOnlyReason {
     /// The scan workers are not confined (scan user or system-call filter
     /// missing).
     UnconfinedWorkers,
+    /// Default protection (B0) does not enforce its core: tier `off`, or one
+    /// of the core rows A1, A3, A6, V1 and rule M not enforcing (A29d).
+    DefaultProtectionOff,
+    /// The first-run baseline is still running; default protection governs
+    /// from its end (A29d, P000-D8).
+    BaselinePending,
     /// Client only: `detect_only` without a reason this version knows.
     Unspecified,
     /// Client only: the service does not report its enforcement.
@@ -369,12 +547,14 @@ pub enum DetectOnlyReason {
 impl DetectOnlyReason {
     /// The reasons a service sends on the wire, in no particular order.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) const WIRE: [Self; 5] = [
+    pub(crate) const WIRE: [Self; 7] = [
         Self::NoAuthSource,
         Self::BlockOff,
         Self::VerdictUnavailable,
         Self::PartialCoverage,
         Self::UnconfinedWorkers,
+        Self::DefaultProtectionOff,
+        Self::BaselinePending,
     ];
 
     /// The wire value; `None` for the client-only reasons.
@@ -386,7 +566,38 @@ impl DetectOnlyReason {
             Self::VerdictUnavailable => Some("verdict_unavailable"),
             Self::PartialCoverage => Some("partial_coverage"),
             Self::UnconfinedWorkers => Some("unconfined_workers"),
+            Self::DefaultProtectionOff => Some("default_protection_off"),
+            Self::BaselinePending => Some("baseline_pending"),
             Self::Unspecified | Self::NotReported => None,
+        }
+    }
+
+    /// Rank in the precedence of contract A29d, 0 first: one reason per
+    /// reply, the first of `no_auth_source`, `block_off`,
+    /// `default_protection_off`, `baseline_pending`, `partial_coverage`,
+    /// `verdict_unavailable`, `unconfined_workers`. The client-only reasons
+    /// come last.
+    pub const fn precedence(self) -> u8 {
+        match self {
+            Self::NoAuthSource => 0,
+            Self::BlockOff => 1,
+            Self::DefaultProtectionOff => 2,
+            Self::BaselinePending => 3,
+            Self::PartialCoverage => 4,
+            Self::VerdictUnavailable => 5,
+            Self::UnconfinedWorkers => 6,
+            Self::Unspecified => 7,
+            Self::NotReported => 8,
+        }
+    }
+
+    /// The reason a service reports when its parts give `a` and `b` (`None`:
+    /// that part blocks): the one first in precedence; `None` only when both
+    /// block.
+    pub fn first_of(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(if b.precedence() < a.precedence() { b } else { a }),
+            (one, None) | (None, one) => one,
         }
     }
 
@@ -1389,6 +1600,9 @@ mod tests {
             backend: "notify".to_string(),
             enforcement: Enforcement::Blocking,
             detect_only_reason: None,
+            b0_tier: B0Tier::T1Lsm,
+            b0_degraded: 0,
+            b0_degraded_unknown: false,
         };
         let proof = |data_dir_matches| watching_proof(data_dir_matches, 1);
         let running = ServiceState::Running { pid: 7, since: None };
@@ -1479,6 +1693,9 @@ mod tests {
             backend: "fanotify".to_string(),
             enforcement,
             detect_only_reason,
+            b0_tier: B0Tier::T2,
+            b0_degraded: DegradedRow::TaintedRootT2.mask(),
+            b0_degraded_unknown: false,
         }
     }
 
@@ -1628,7 +1845,7 @@ mod tests {
     }
 
     /// The wire values of the reasons are their serde names, and only the
-    /// five wire reasons have one.
+    /// seven wire reasons have one.
     #[test]
     fn detect_only_reason_wire_values() {
         for reason in DetectOnlyReason::WIRE {
@@ -1642,6 +1859,82 @@ mod tests {
         for value in ["unspecified", "not_reported", "other", "", "BLOCK_OFF"] {
             assert_eq!(DetectOnlyReason::from_wire(value), None, "{value}");
         }
+    }
+
+    /// Contract A29d: one reason per reply, in the order `no_auth_source`,
+    /// `block_off`, `default_protection_off`, `baseline_pending`,
+    /// `partial_coverage`, `verdict_unavailable`, `unconfined_workers`; a
+    /// part that blocks gives no reason; both blocking gives none.
+    #[test]
+    fn enforcement_reason_follows_precedence() {
+        use DetectOnlyReason as R;
+        let order = [
+            R::NoAuthSource,
+            R::BlockOff,
+            R::DefaultProtectionOff,
+            R::BaselinePending,
+            R::PartialCoverage,
+            R::VerdictUnavailable,
+            R::UnconfinedWorkers,
+            R::Unspecified,
+            R::NotReported,
+        ];
+        for (i, a) in order.iter().enumerate() {
+            assert_eq!(usize::from(a.precedence()), i, "{a:?}");
+            for b in order.iter().skip(i) {
+                assert_eq!(R::first_of(Some(*a), Some(*b)), Some(*a), "{a:?} {b:?}");
+                assert_eq!(R::first_of(Some(*b), Some(*a)), Some(*a), "{b:?} {a:?}");
+            }
+            assert_eq!(R::first_of(Some(*a), None), Some(*a));
+            assert_eq!(R::first_of(None, Some(*a)), Some(*a));
+        }
+        assert_eq!(R::first_of(None, None), None);
+        assert_eq!(order.len(), R::WIRE.len() + 2);
+    }
+
+    /// Contract A29d: the tiers' wire values are their serde names; anything
+    /// else reads `Unknown`.
+    #[test]
+    fn b0_tier_wire_values() {
+        for tier in B0Tier::WIRE {
+            let wire = tier.wire().unwrap();
+            assert_eq!(serde_json::to_value(tier).unwrap(), serde_json::json!(wire));
+            assert_eq!(B0Tier::from_wire(wire), Some(tier));
+            assert_eq!(serde_json::from_value::<B0Tier>(serde_json::json!(wire)).unwrap(), tier);
+        }
+        assert_eq!(B0Tier::Unknown.wire(), None);
+        assert_eq!(B0Tier::from_wire("unknown"), None);
+        assert_eq!(
+            serde_json::from_value::<B0Tier>(serde_json::json!("t3")).unwrap(),
+            B0Tier::Unknown
+        );
+        assert_eq!(B0Tier::default(), B0Tier::Unknown);
+    }
+
+    /// Contract A29d and design 1.9: every row keeps its fixed bit (bits 10
+    /// to 19 included), no two rows share one, a set of bits reads back as
+    /// its rows with D-ROOT first, and bits this version does not know are
+    /// ignored.
+    #[test]
+    fn degraded_bits_10_to_18_round_trip() {
+        let mut seen = 0_u32;
+        for (i, row) in DegradedRow::ALL.into_iter().enumerate() {
+            assert_eq!(usize::try_from(row.bit()).unwrap(), i, "{row:?}");
+            assert_eq!(seen & row.mask(), 0, "{row:?} reuses a bit");
+            seen |= row.mask();
+        }
+        let high: Vec<DegradedRow> = DegradedRow::ALL.into_iter().skip(10).collect();
+        let bits = high.iter().fold(0, |acc, row| acc | row.mask());
+        let back = DegradedRow::from_bits(bits | (1 << 25));
+        assert_eq!(back.first(), Some(&DegradedRow::TaintedRootT2));
+        let mut sorted = back.clone();
+        sorted.sort_by_key(|row| row.bit());
+        assert_eq!(sorted, high);
+        assert_eq!(DegradedRow::from_bits(0), Vec::new());
+        assert_eq!(
+            DegradedRow::from_bits(DegradedRow::A2RootUnlink.mask() | DegradedRow::TaintedRootT2.mask()),
+            vec![DegradedRow::TaintedRootT2, DegradedRow::A2RootUnlink]
+        );
     }
 
     // ── P002 batch 1e-4 ─────────────────────────────────────────────────────

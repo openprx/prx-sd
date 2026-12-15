@@ -292,3 +292,33 @@ fn baseline_insert_racing_a_write_is_not_learned() {
     // The taken-back insert gave its write-generation reservation back.
     assert_eq!(source.1.load(Ordering::SeqCst), 1);
 }
+
+/// The service's re-import after a package-database change: an unchanged
+/// package keeps `package-verified`, a dpkg package installed since then
+/// without a verified archive linked to its dpkg stays untrusted (R3-5,
+/// F-4), and the stored baseline record is not touched.
+#[test]
+fn reindex_after_change_keeps_unchanged_and_refuses_unlinked_dpkg() {
+    let mut fx = Fixture::new();
+    fx.apt_entry("tool", "1.0", b"cached archive");
+    fx.dpkg("tool", "1.0", &[("usr/bin/tool", b"\x7fELF tool")], None);
+    let started = start_after_files();
+    let o = opts(&fx, &[], started);
+    let base = run_with(&fx, &o, no_origin);
+    assert_eq!(class(&fx, "usr/bin/tool").class, TrustClass::PackageVerified);
+
+    fx.apt_entry("newtool", "2.0", b"new archive");
+    fx.dpkg("newtool", "2.0", &[("usr/bin/newtool", b"\x7fELF new")], None);
+    let links = crate::pkgdb::ArchiveLinks::default();
+    let mode = IndexMode::Change {
+        writer: crate::records::DbWriter::Trusted,
+        writer_tgid: 0,
+        links: &links,
+    };
+    let rec = reindex_system_packages(&fx.store, &fx.table, &fx.sets, &o, &mode).unwrap();
+    assert_eq!((rec.package_files, rec.package_verified), (2, 1));
+    assert_eq!(rec.learned, 0);
+    assert_eq!(class(&fx, "usr/bin/tool").class, TrustClass::PackageVerified);
+    assert_eq!(class(&fx, "usr/bin/newtool").class, TrustClass::Untrusted);
+    assert_eq!(fx.store.baseline().unwrap(), Some(base));
+}

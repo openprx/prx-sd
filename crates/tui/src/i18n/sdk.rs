@@ -261,6 +261,8 @@ impl Localize for DetectOnlyReason {
             Self::VerdictUnavailable => msg::errors_health_warning_service_detect_only_verdict_unavailable(),
             Self::PartialCoverage => msg::errors_health_warning_service_detect_only_partial_coverage(),
             Self::UnconfinedWorkers => msg::errors_health_warning_service_detect_only_unconfined_workers(),
+            Self::DefaultProtectionOff => msg::errors_health_warning_service_detect_only_default_protection_off(),
+            Self::BaselinePending => msg::errors_health_warning_service_detect_only_baseline_pending(),
             Self::NotReported => msg::errors_health_warning_service_detect_only_not_reported(),
             // `Unspecified`, and a reason a newer SDK adds: the generic line,
             // which still says the service does not block.
@@ -568,8 +570,8 @@ mod tests {
         for v in [HashDbOffReason::DataDirUntrusted, HashDbOffReason::DatabaseUntrusted] {
             add(format!("{v:?}"), v.msg());
         }
-        // Every reason, as the health line it gives: the five wire values
-        // (A29c included) and the two the client derives.
+        // Every reason, as the health line it gives: the seven wire values
+        // (A29c and A29d included) and the two the client derives.
         for reason in ALL_REASONS {
             add(format!("{reason:?}"), HealthWarning::ServiceDetectOnly { reason }.msg());
         }
@@ -621,12 +623,14 @@ mod tests {
     }
 
     /// Every `DetectOnlyReason` of this version.
-    const ALL_REASONS: [DetectOnlyReason; 7] = [
+    const ALL_REASONS: [DetectOnlyReason; 9] = [
         DetectOnlyReason::NoAuthSource,
         DetectOnlyReason::BlockOff,
         DetectOnlyReason::VerdictUnavailable,
         DetectOnlyReason::PartialCoverage,
         DetectOnlyReason::UnconfinedWorkers,
+        DetectOnlyReason::DefaultProtectionOff,
+        DetectOnlyReason::BaselinePending,
         DetectOnlyReason::Unspecified,
         DetectOnlyReason::NotReported,
     ];
@@ -640,7 +644,7 @@ mod tests {
         // `AdblockCategory` values (batch 4d).
         assert_eq!(
             values.len(),
-            15 + 18 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 7 + 8 + 3 + 4 + 4 + 9 + 1 + 2 + 1 + 6
+            15 + 18 + 4 + 10 + 4 + 3 + 3 + 3 + 12 + 9 + 8 + 3 + 4 + 4 + 9 + 1 + 2 + 1 + 6
         );
         // A reason's own message is its health line.
         for reason in ALL_REASONS {
