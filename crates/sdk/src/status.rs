@@ -447,11 +447,15 @@ pub enum DegradedRow {
     /// free on its filesystem), so governed writes to existing files there
     /// are refused rather than versioned (design 3.6.4).
     VersionStoreFull,
+    /// D-PROG, bit 26: protection programs the kernel refused to load run
+    /// without them; what each would refuse is not refused (the service log
+    /// names them).
+    ProgramsRefused,
 }
 
 impl DegradedRow {
     /// Every row, in bit order.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::A2RootUnlink,
         Self::A2SnapshotIoctl,
         Self::A3RenameInto,
@@ -478,6 +482,7 @@ impl DegradedRow {
         Self::UnixConnects,
         Self::LayoutMigration,
         Self::VersionStoreFull,
+        Self::ProgramsRefused,
     ];
 
     /// The fixed bit number of the row.
@@ -509,6 +514,7 @@ impl DegradedRow {
             Self::UnixConnects => 23,
             Self::LayoutMigration => 24,
             Self::VersionStoreFull => 25,
+            Self::ProgramsRefused => 26,
         }
     }
 

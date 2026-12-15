@@ -89,21 +89,6 @@ impl MemFuncs {
         }
     }
 
-    /// Whether the kernel key refusal pair is planned.
-    pub(super) const fn keyperm(self) -> bool {
-        self.keyperm_lsm || self.keyperm_fn
-    }
-
-    /// The same without the kernel key refusal pair, for a kernel that
-    /// refuses to load it.
-    pub(super) const fn without_keyperm(self) -> Self {
-        Self {
-            keyperm_lsm: false,
-            keyperm_fn: false,
-            ..self
-        }
-    }
-
     /// Whether tier 1 refuses userfaultfd with the selected refusal kind.
     const fn anon_hook(self, lsm: bool) -> bool {
         if lsm { self.anon_lsm } else { self.anon_fn }
@@ -112,6 +97,14 @@ impl MemFuncs {
     const fn perf_hook(self, lsm: bool) -> bool {
         if lsm { self.perf_lsm } else { self.perf_fn }
     }
+}
+
+/// Whether the load may leave program `name` out when the kernel refuses
+/// it: the memory layer's refusal and tracing programs, each of which
+/// guards one row (the taint core, the entry points and self-protection
+/// may not be left out).
+pub(super) fn optional(name: &str) -> bool {
+    name.starts_with("mem_")
 }
 
 /// The maps this layer pins, by pin name.
@@ -461,10 +454,12 @@ impl MemMaps {
         let f = plan.funcs.mem;
         let m = &skel.maps;
         let p = &skel.progs;
+        // A program the kernel refused is not loaded: its walk is not run.
+        let loaded = |name: &str| !plan.refused.contains(name);
         let unix_walk_prog = match (f.iter_unix, with_syscall) {
-            (false, _) => None,
-            (true, true) => Some(prog_fd(&p.mem_unix_walk, "mem_unix_walk")?),
-            (true, false) => Some(prog_fd(&p.mem_unix_walk_obj, "mem_unix_walk_obj")?),
+            (true, true) if loaded("mem_unix_walk") => Some(prog_fd(&p.mem_unix_walk, "mem_unix_walk")?),
+            (true, false) if loaded("mem_unix_walk_obj") => Some(prog_fd(&p.mem_unix_walk_obj, "mem_unix_walk_obj")?),
+            _ => None,
         };
         Ok(Self {
             protected_proc: handle(&m.protected_proc, "protected_proc")?,
@@ -475,7 +470,7 @@ impl MemMaps {
             mem_sweep_obj: handle(&m.mem_sweep_obj, "mem_sweep_obj")?,
             sweep_pending: handle(&m.sweep_pending, "sweep_pending")?,
             mem_ring: handle(&m.mem_ring, "mem_ring")?,
-            sweep_prog: if f.iter_task_vma {
+            sweep_prog: if f.iter_task_vma && loaded("mem_sweep_vma") {
                 Some(prog_fd(&p.mem_sweep_vma, "mem_sweep_vma")?)
             } else {
                 None

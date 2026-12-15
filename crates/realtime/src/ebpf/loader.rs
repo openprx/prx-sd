@@ -310,7 +310,7 @@ use crate::taint::{
 };
 use libbpf_rs::{MapFlags, MapHandle};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -2295,6 +2295,9 @@ struct LoadPlan {
     entry: entry::EntryFuncs,
     /// The origin capture programs are loaded (B0-L6); decided by the load.
     origin: bool,
+    /// Memory-layer programs left out because the kernel refused them
+    /// (degraded); decided by the load.
+    refused: BTreeSet<String>,
 }
 
 impl LoadPlan {
@@ -2432,29 +2435,39 @@ fn open_taint(plan: &LoadPlan, with_syscall: bool, with_origin: bool) -> Result<
     p.origin_setxattr.set_autoload(with_origin);
     p.origin_removexattr.set_autoload(with_origin);
     memory::set_autoload(p, plan, with_syscall);
+    if !plan.refused.is_empty() {
+        for mut prog in open.open_object_mut().progs_mut() {
+            if plan.refused.contains(prog.name().to_string_lossy().as_ref()) {
+                prog.set_autoload(false);
+            }
+        }
+    }
     Ok(open)
 }
 
+/// The most memory-layer programs one load leaves out before it gives up.
+const REFUSED_MAX: usize = 16;
+
 /// Loads the taint object with the optional programs the kernel takes: the
 /// kfunc control program and origin capture, each dropped in turn when the
-/// load fails, and last the kernel key refusal pair (its arguments need
-/// `bpf_get_func_arg` in the hook's program type). Returns the skeleton,
-/// which of the first two it carries, and the plan it was loaded with.
+/// load fails. A memory-layer program the kernel refuses (its verifier, a
+/// hook it cannot take) is left out and the load tried again, so one
+/// refused refusal program degrades its row instead of turning default
+/// protection off; any other refused program fails the load. Returns the
+/// skeleton, which of the first two it carries, and the plan it was loaded
+/// with.
 fn load_taint_variants(plan: &LoadPlan) -> Result<(TaintSkel<'static>, bool, bool, LoadPlan)> {
+    super::libbpf_log::install();
     let origin = plan.funcs.origin;
     let mut tries = vec![(true, origin), (false, origin)];
     if origin {
         tries.extend([(true, false), (false, false)]);
     }
-    let mut plans = vec![plan.clone()];
-    if plan.funcs.mem.keyperm() {
-        let mut p = plan.clone();
-        p.funcs.mem = p.funcs.mem.without_keyperm();
-        plans.push(p);
-    }
+    let mut plan = plan.clone();
     let mut last = None;
-    for (i, plan) in plans.into_iter().enumerate() {
-        for &(syscall, with_origin) in &tries {
+    for &(syscall, with_origin) in &tries {
+        loop {
+            let _ = super::libbpf_log::take_failed();
             match load_taint(&plan, syscall, with_origin) {
                 Ok(s) => {
                     if !syscall {
@@ -2463,16 +2476,37 @@ fn load_taint_variants(plan: &LoadPlan) -> Result<(TaintSkel<'static>, bool, boo
                     if origin && !with_origin {
                         tracing::warn!("origin capture not loaded: downloads are not told apart (degraded)");
                     }
-                    if i > 0 {
-                        tracing::warn!(
-                            "kernel key refusal not loaded: a governed program may use a kernel key it did not create (degraded A1)"
+                    if !plan.refused.is_empty() {
+                        tracing::error!(
+                            refused = ?plan.refused,
+                            "protection programs the kernel refused are left out; what they refuse is not refused (degraded)"
                         );
                     }
                     return Ok((s, syscall, with_origin, plan));
                 }
                 Err(e) => {
-                    tracing::info!(syscall, origin = with_origin, "taint load variant refused: {e:#}");
+                    let failed = super::libbpf_log::take_failed();
+                    tracing::info!(
+                        syscall,
+                        origin = with_origin,
+                        ?failed,
+                        "taint load variant refused: {e:#}"
+                    );
                     last = Some(e);
+                    // libbpf names the first program the kernel refused
+                    // (with the test sweep, every one): those of the memory
+                    // layer are left out and the load tried again.
+                    let drop: Vec<String> = failed
+                        .into_iter()
+                        .filter(|n| memory::optional(n) && !plan.refused.contains(n))
+                        .collect();
+                    if drop.is_empty() || plan.refused.len() + drop.len() > REFUSED_MAX {
+                        break;
+                    }
+                    for name in drop {
+                        tracing::warn!(program = %name, "the kernel refused a protection program; loading without it");
+                        plan.refused.insert(name);
+                    }
                 }
             }
         }
@@ -2648,6 +2682,8 @@ pub struct TaintRuntime {
     scoped: bool,
     /// Origin capture is loaded (B0-L6).
     origin: bool,
+    /// Memory-layer programs the kernel refused, left out (degraded).
+    refused: Vec<String>,
     #[cfg(feature = "test-hooks")]
     arm: super::pin::ArmAt,
 }
@@ -2793,6 +2829,7 @@ impl TaintRuntime {
             funcs,
             entry: entry::EntryFuncs::probe(),
             origin: false,
+            refused: BTreeSet::new(),
         };
         #[cfg(feature = "test-hooks")]
         let plan = if opts.no_bpf_loop {
@@ -3007,6 +3044,7 @@ impl TaintRuntime {
             tier: opts.tier,
             scoped: opts.scope_cgroup.is_some(),
             origin: plan.origin,
+            refused: plan.refused.iter().cloned().collect(),
             #[cfg(feature = "test-hooks")]
             arm: opts.arm,
         };
@@ -3032,7 +3070,7 @@ fn attach_generation(
 ) -> Result<()> {
     {
         for (name, prog, enabled) in attach_list(skel, plan) {
-            if !enabled {
+            if !enabled || plan.refused.contains(prog.name().to_string_lossy().as_ref()) {
                 continue;
             }
             let path = gen_dir.join(name);
@@ -3160,6 +3198,12 @@ impl TaintRuntime {
     /// Whether origin capture is loaded (B0-L6).
     pub const fn origin_loaded(&self) -> bool {
         self.origin
+    }
+
+    /// The memory-layer programs the kernel refused, which this generation
+    /// runs without (what each refuses is not refused: degraded).
+    pub fn refused_programs(&self) -> &[String] {
+        &self.refused
     }
 
     /// The self-protection object, when it loaded.

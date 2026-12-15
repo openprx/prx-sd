@@ -152,6 +152,7 @@ pub fn registered_components() -> Vec<Component> {
         Box::new(NetComponent::default()),
         Box::new(OriginComponent::default()),
         Box::new(SelfProtComponent::default()),
+        Box::new(ProgramsComponent::default()),
     ]
 }
 
@@ -1860,6 +1861,42 @@ fn parse_uuid(s: &str) -> Option<[u8; 16]> {
         *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
     }
     Some(out)
+}
+
+// ── Refused programs ───────────────────────────────────────────────────────
+
+/// States D-PROG while the generation runs without programs the kernel
+/// refused to load (the load leaves a refused memory-layer program out
+/// rather than turning default protection off).
+#[derive(Default)]
+struct ProgramsComponent {
+    rows: u32,
+}
+
+impl B0Component<B0Context> for ProgramsComponent {
+    fn name(&self) -> &'static str {
+        "programs"
+    }
+
+    fn attach(&mut self, ctx: &mut B0Context) -> Result<()> {
+        let refused = ctx.runtime.refused_programs();
+        if !refused.is_empty() {
+            tracing::error!(
+                ?refused,
+                "default protection runs without programs the kernel refused (D-PROG)"
+            );
+            self.rows = prx_sd_sdk::DegradedRow::ProgramsRefused.mask();
+        }
+        Ok(())
+    }
+
+    fn report(&self) -> ComponentReport {
+        ComponentReport {
+            enforcing: Vec::new(),
+            degraded: self.rows,
+            failed: false,
+        }
+    }
 }
 
 // ── Self-protection (B0-L2S) ───────────────────────────────────────────────

@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod correlate;
 pub mod events;
+pub mod libbpf_log;
 pub mod loader;
 pub mod metrics;
 pub mod net_loader;
