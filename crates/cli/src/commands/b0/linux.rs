@@ -125,6 +125,9 @@ pub struct B0Context {
     /// Finished stops, for the restore after a rule M stop (taken by the
     /// versioning component).
     pub stop_reports: Option<mpsc::Receiver<prx_sd_realtime::stop::StopReport<std::os::fd::OwnedFd>>>,
+    /// The object sets resolved against the host, as last loaded (tier 2
+    /// answers set accesses from it through group B).
+    pub set_plan: Option<Arc<prx_sd_trust::setmap::KernelPlan>>,
 }
 
 /// One registered layer.
@@ -618,6 +621,7 @@ impl Worker {
             rule_k: None,
             stop: None,
             stop_reports: None,
+            set_plan: None,
         };
         let mut registry = B0Registry::new();
         for c in components {
@@ -899,12 +903,15 @@ struct SetsComponent {
 }
 
 impl SetsComponent {
-    fn load(&mut self, ctx: &B0Context) -> Result<()> {
+    fn load(&mut self, ctx: &mut B0Context) -> Result<()> {
+        let (resolved, plan) = sets::host_plan(&effective_sets(), &ctx.root, &[]);
+        // Published first: tier 2 answers from it even when the kernel object
+        // that carries the set programs is missing.
+        ctx.set_plan = Some(Arc::new(resolved));
         let sp = ctx
             .runtime
             .selfprot()
             .context("the self-protection object, which carries the set programs, is not loaded")?;
-        let (_, plan) = sets::host_plan(&effective_sets(), &ctx.root, &[]);
         let report = sp.maps().load_sets(ctx.runtime.maps(), &plan)?;
         if report.partial() && !self.partial {
             tracing::warn!(
@@ -947,8 +954,8 @@ impl B0Component<B0Context> for SetsComponent {
     }
 
     fn report(&self) -> ComponentReport {
-        // Tier 2 answers set accesses through fanotify (group B), which is
-        // not wired yet: the rules count only where the kernel refuses.
+        // In tier 2 the versioning component's group B answers set accesses
+        // and reports those rules itself.
         let enforcing = if self.loaded && self.tier1 && self.whole {
             vec![CoreRule::A1, CoreRule::A3, CoreRule::A6]
         } else {

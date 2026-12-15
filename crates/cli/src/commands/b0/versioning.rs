@@ -11,6 +11,15 @@
 //! governed deletion leaves its content in the store. A background walk
 //! mirrors the files that were there before the service started.
 //!
+//! In tier 2 (no refusal in the kernel) the same permission group answers
+//! the set accesses of governed processes (3.2 to 3.5): an open of a
+//! credential store, a write-open of a persistence, backup, security-tool or
+//! trust-anchor object, with the kernel's own decision table
+//! (`selfprot::set_rule`); membership is by object first (the resolved set
+//! members) with the path matcher as an add-only second layer. A file a
+//! governed process created under a refused name is removed once it is
+//! known to be empty and the same object.
+//!
 //! Rule M counts destructive changes per tree (a rewrite into random content
 //! of another type, a truncation below a tenth, the deletion of a kept file,
 //! a rename to an unknown extension) and stops the tree when a window
@@ -21,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::os::fd::{AsRawFd as _, OwnedFd};
-use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::os::unix::fs::{FileExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,15 +45,18 @@ use prx_sd_realtime::groupb::{
     self, ChangeKind, FsChange, Handle, HeldOpen, NotifyGroup, OpenAnswer, OpenPolicy, PermGroup,
 };
 use prx_sd_realtime::stop::{StopCause, StopHandle, StopReport};
-use prx_sd_realtime::taint::{INTENT_TRUNC, INTENT_WRITE};
+use prx_sd_realtime::taint::{INTENT_TRUNC, INTENT_WRITE, PT_PKGFILE};
+use prx_sd_sdk::{B0Tier, DegradedRow};
 use prx_sd_trust::objsets::{ObjectSets, SetMask};
 use prx_sd_trust::pattern::Homes;
+use prx_sd_trust::setmap::KernelPlan;
 use prx_sd_trust::tuning::{COMPILED_RULE_M, RuleM};
 
 use super::component::{B0Component, StopKind};
 use super::linux::B0Context;
-use super::model::{ComponentReport, CoreRule};
+use super::model::{self, ComponentReport, CoreRule};
 use super::rule_m::{self, Windows};
+use super::setview::{self, SetsView, set_mounts};
 use super::versions::{self, Facts, Kind, Location, Record, Store};
 
 /// Pool threads that take the copies.
@@ -105,6 +117,23 @@ struct State {
     rule: RuleM,
     stop: Option<StopHandle>,
     running: AtomicBool,
+    /// Tier 2: set accesses are answered here.
+    enforce_sets: bool,
+    sets: parking_lot::RwLock<Option<Arc<SetsView>>>,
+    /// Governed creations and refused creating opens, by object, so the one
+    /// that comes second removes the empty file.
+    creates: Mutex<HashMap<(u64, u64), CreateMark>>,
+    /// Last refusal record per `(tree, dev, ino)` (one per second).
+    refusals: Mutex<HashMap<(u64, u64, u64), Instant>>,
+}
+
+/// Where a governed creation stands.
+#[derive(Debug, Clone)]
+enum CreateMark {
+    /// Group B refused the creating open; the creation not seen yet.
+    Refused(PathBuf),
+    /// The creation was seen; no refusal yet.
+    Created(PathBuf),
 }
 
 impl State {
@@ -173,20 +202,135 @@ impl State {
         s.insert(v)
     }
 
+    /// Set bits of an object, when tier 2 answers set accesses here.
+    fn set_bits(&self, md: &std::fs::Metadata, path: Option<&Path>) -> u32 {
+        if !self.enforce_sets {
+            return 0;
+        }
+        self.sets
+            .read()
+            .as_ref()
+            .map_or(0, |v| v.bits(md.dev(), md.ino(), path))
+    }
+
+    /// A refused set access: the record (one per tree, object and second),
+    /// and the removal of an empty file the refused open created.
+    fn refused(&self, tree: u64, pid: u32, rule: u32, md: &std::fs::Metadata, path: Option<&Path>, write: bool) {
+        let key = (tree, md.dev(), md.ino());
+        let now = Instant::now();
+        let log = {
+            let mut r = self.refusals.lock();
+            if r.len() >= MAP_MAX {
+                r.clear();
+            }
+            let fresh = r
+                .get(&key)
+                .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(1));
+            if fresh {
+                r.insert(key, now);
+            }
+            fresh
+        };
+        if log {
+            tracing::warn!(
+                tree,
+                pid,
+                rule = format!("A{rule}"),
+                path = %path.map_or_default(|p| p.display().to_string()),
+                "default protection refused a governed open (group B)"
+            );
+        }
+        if write
+            && md.size() == 0
+            && let Some(path) = path
+        {
+            let obj = (md.dev(), md.ino());
+            let seen = {
+                let mut c = self.creates.lock();
+                match c.remove(&obj) {
+                    Some(CreateMark::Created(p)) if p == path => true,
+                    _ => {
+                        if c.len() >= MAP_MAX {
+                            c.clear();
+                        }
+                        c.insert(obj, CreateMark::Refused(path.to_path_buf()));
+                        false
+                    }
+                }
+            };
+            if seen {
+                remove_if_empty(path, obj);
+            }
+        }
+    }
+
+    /// A governed creation (notification side): removes it when its open was
+    /// refused already, else remembers it for the refusal.
+    fn governed_created(&self, path: &Path, md: &std::fs::Metadata) {
+        if md.size() != 0 || self.set_bits(md, Some(path)) == 0 {
+            return;
+        }
+        let obj = (md.dev(), md.ino());
+        let refused = {
+            let mut c = self.creates.lock();
+            match c.remove(&obj) {
+                Some(CreateMark::Refused(p)) if p == path => true,
+                _ => {
+                    if c.len() >= MAP_MAX {
+                        c.clear();
+                    }
+                    c.insert(obj, CreateMark::Created(path.to_path_buf()));
+                    false
+                }
+            }
+        };
+        if refused {
+            remove_if_empty(path, obj);
+        }
+    }
+
+    /// Tier 2 set decision for a governed open: `Some(Deny)` when refused.
+    fn set_decision(&self, tree: u64, open: &HeldOpen, md: &std::fs::Metadata, write: bool) -> Option<OpenAnswer> {
+        if !self.enforce_sets {
+            return None;
+        }
+        let path = fd_path(&open.file);
+        let bits = self.set_bits(md, path.as_deref());
+        if bits == 0 {
+            return None;
+        }
+        let flags = self.maps.lookup_pid(open.pid).ok().flatten().map_or(0, |p| p.flags);
+        let pkgfile = flags & PT_PKGFILE != 0;
+        let root = effective_uid_of(open.pid) == Some(0);
+        let blockdev = md.file_type().is_block_device();
+        let rule = setview::refusal(bits, write, pkgfile, root, blockdev);
+        if rule == 0 {
+            return None;
+        }
+        self.refused(tree, open.pid, rule, md, path.as_deref(), write);
+        Some(OpenAnswer::Deny)
+    }
+
     // ── V1: the held write-open ────────────────────────────────────────────
 
     fn version_open(&self, open: &HeldOpen) -> Result<OpenAnswer> {
         let Some(tree) = self.tree_of(open.pid) else {
             return Ok(OpenAnswer::Allow);
         };
-        let Some(key) = self.maps.object_key(&open.file)? else {
-            return Ok(OpenAnswer::Allow);
+        // Without the opener's intent the open counts as a read: a set
+        // refusal of reads still applies, versioning does not.
+        let intent = match self.maps.object_key(&open.file)? {
+            Some(key) => self.maps.open_intent(open.pid, &key)?,
+            None => 0,
         };
-        let intent = self.maps.open_intent(open.pid, &key)?;
-        if intent & (INTENT_WRITE | INTENT_TRUNC) == 0 {
+        let write = intent & (INTENT_WRITE | INTENT_TRUNC) != 0;
+        let md = open.file.metadata().context("fstat")?;
+        if let Some(answer) = self.set_decision(tree, open, &md, write) {
+            return Ok(answer);
+        }
+        if !write {
             return Ok(OpenAnswer::Allow);
         }
-        let md = open.file.metadata().context("fstat")?;
         if self.copied.lock().contains(&(tree, md.dev(), md.ino())) {
             return Ok(OpenAnswer::Allow);
         }
@@ -200,6 +344,9 @@ impl State {
             return Ok(OpenAnswer::Deny);
         }
         let path = fd_path(&open.file).context("the opened file's path")?;
+        if !versions::in_scope(&path, &self.homes) {
+            return Ok(OpenAnswer::Allow);
+        }
         let Some(store) = self.store_for(md.dev(), &path) else {
             return Ok(OpenAnswer::Allow);
         };
@@ -285,6 +432,16 @@ impl State {
 
     fn created(&self, tree: Option<u64>, c: &FsChange) {
         let Some(path) = entry_path(c) else { return };
+        if tree.is_some()
+            && self.enforce_sets
+            && let Some((_, md)) = c
+                .obj
+                .as_ref()
+                .and_then(open_regular)
+                .or_else(|| open_path_regular(&path))
+        {
+            self.governed_created(&path, &md);
+        }
         if !versions::in_scope(&path, &self.homes) {
             return;
         }
@@ -467,15 +624,16 @@ impl State {
         let Some(path) = fd_path(&open.file) else {
             return Some(OpenAnswer::Allow);
         };
-        if !versions::in_scope(&path, &self.homes) {
-            return Some(OpenAnswer::AllowIgnore);
-        }
+        // An inode may be ignored (for every opener, until it is modified)
+        // only when neither versioning nor a set covers it.
+        let watched = versions::in_scope(&path, &self.homes) || self.set_bits(&md, Some(&path)) != 0;
         match self.maps.lookup_pid(open.pid) {
             Ok(Some(p)) if p.governed() && p.tree_id != 0 => {
                 self.note_pid(open.pid, p.tree_id);
-                None
+                if watched { None } else { Some(OpenAnswer::AllowIgnore) }
             }
-            _ => Some(OpenAnswer::Allow),
+            _ if watched => Some(OpenAnswer::Allow),
+            _ => Some(OpenAnswer::AllowIgnore),
         }
     }
 }
@@ -491,10 +649,7 @@ impl OpenPolicy for Policy {
         match self.0.version_open(open) {
             Ok(a) => a,
             Err(e) => {
-                tracing::warn!(
-                    pid = open.pid,
-                    "governed write-open refused: no version could be taken: {e:#}"
-                );
+                tracing::warn!(pid = open.pid, "governed open refused: it could not be answered: {e:#}");
                 OpenAnswer::Deny
             }
         }
@@ -527,6 +682,41 @@ impl Pending {
         self.attrib.retain(|_, (_, at)| at.elapsed() <= PAIR_WITHIN);
         self.moved.retain(|_, (_, at)| at.elapsed() <= PAIR_WITHIN);
     }
+}
+
+/// Removes the empty file `obj` at `path` (a creation group B refused),
+/// relative to a walked parent and only when it is still that object.
+fn remove_if_empty(path: &Path, obj: (u64, u64)) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Ok(w) = prx_sd_safefs::fsat::walk(parent, prx_sd_safefs::fsat::effective_uid()) else {
+        return;
+    };
+    if !w.missing.is_empty() {
+        return;
+    }
+    let dir = w.deepest;
+    let Ok(f) = prx_sd_safefs::fsat::open_file_nofollow(&dir, name) else {
+        return;
+    };
+    let same = f
+        .metadata()
+        .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == obj && m.size() == 0);
+    if same {
+        match prx_sd_safefs::fsat::unlink_if_same(&dir, name, &f) {
+            Ok(true) => tracing::info!(path = %path.display(), "refused creation removed"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(path = %path.display(), "refused creation not removed: {e}"),
+        }
+    }
+}
+
+/// The effective uid of `pid` (`/proc/<pid>/status`).
+fn effective_uid_of(pid: u32) -> Option<u32> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = s.lines().find(|l| l.starts_with("Uid:"))?;
+    line.split_whitespace().nth(2)?.parse().ok()
 }
 
 fn fd_path(file: &File) -> Option<PathBuf> {
@@ -691,6 +881,8 @@ pub(super) struct VersioningComponent {
     marked: Vec<PathBuf>,
     last_volumes: Option<Instant>,
     failed: bool,
+    /// The set plan the sets view was built from (tier 2).
+    set_plan: Option<Arc<KernelPlan>>,
 }
 
 impl VersioningComponent {
@@ -698,18 +890,44 @@ impl VersioningComponent {
         let Some(st) = &self.state else { return };
         let mounts = versions::mount_points();
         st.mounts.lock().clone_from(&mounts);
-        for m in marked_mounts(&st.homes, &mounts) {
-            if self.marked.contains(&m) {
+        let versioned = marked_mounts(&st.homes, &mounts);
+        let sets = self.set_plan.as_deref().map_or_default(|p| set_mounts(p, &mounts));
+        for m in versioned.iter().chain(&sets) {
+            if self.marked.contains(m) {
                 continue;
             }
-            let perm = self.perm.as_ref().map(|p| p.mark_filesystem(&m));
-            let notify = self.notify.as_ref().map(|n| n.mark_filesystem(&m));
-            match (perm, notify) {
-                (Some(Ok(())), Some(Ok(()))) => tracing::info!(mount = %m.display(), "versioning on"),
-                (p, n) => tracing::warn!(mount = %m.display(), ?p, ?n, "versioning not on this filesystem"),
+            let perm = self.perm.as_ref().map(|p| p.mark_filesystem(m));
+            let notify = self.notify.as_ref().map(|n| n.mark_filesystem(m));
+            match (perm, notify, versioned.contains(m)) {
+                (Some(Ok(())), Some(Ok(())), true) => tracing::info!(mount = %m.display(), "versioning on"),
+                (Some(Ok(())), Some(Ok(())), false) => {
+                    tracing::info!(mount = %m.display(), "object sets answered on this filesystem");
+                }
+                (p, n, _) => tracing::warn!(mount = %m.display(), ?p, ?n, "group B not on this filesystem"),
             }
-            self.marked.push(m);
+            self.marked.push(m.clone());
         }
+    }
+
+    /// Tier 2: takes up a new set plan (the sets component publishes one at
+    /// every load).
+    fn take_set_plan(&mut self, ctx: &B0Context) {
+        let Some(st) = &self.state else { return };
+        if !st.enforce_sets {
+            return;
+        }
+        let Some(plan) = &ctx.set_plan else { return };
+        if self.set_plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, plan)) {
+            return;
+        }
+        let view = SetsView::build(plan, crate::commands::trust::effective_sets());
+        tracing::info!(
+            objects = view.objects(),
+            dirs = view.dirs(),
+            "tier 2: object sets answered through group B"
+        );
+        *st.sets.write() = Some(Arc::new(view));
+        self.set_plan = Some(Arc::clone(plan));
     }
 }
 
@@ -739,12 +957,17 @@ impl B0Component<B0Context> for VersioningComponent {
             rule: COMPILED_RULE_M,
             stop: ctx.stop.clone(),
             running: AtomicBool::new(true),
+            enforce_sets: model::wire_tier(ctx.decision) == B0Tier::T2,
+            sets: parking_lot::RwLock::new(None),
+            creates: Mutex::new(HashMap::new()),
+            refusals: Mutex::new(HashMap::new()),
         });
         let perm = PermGroup::start(Arc::new(Policy(Arc::clone(&state))), COPY_WORKERS)?;
         let (notify, changes) = NotifyGroup::start()?;
         self.perm = Some(perm);
         self.notify = Some(notify);
         self.state = Some(Arc::clone(&state));
+        self.take_set_plan(ctx);
 
         let s = Arc::clone(&state);
         self.threads.push(
@@ -795,7 +1018,7 @@ impl B0Component<B0Context> for VersioningComponent {
         Ok(())
     }
 
-    fn tick(&mut self, _ctx: &mut B0Context) {
+    fn tick(&mut self, ctx: &mut B0Context) {
         // A permission group nobody reads would hold every open on the
         // filesystem: close it the moment its reader is gone.
         if self.perm.as_ref().is_some_and(|p| p.liveness().is_dead()) {
@@ -808,7 +1031,10 @@ impl B0Component<B0Context> for VersioningComponent {
             drop(self.notify.take());
             self.failed = true;
         }
-        if self.last_volumes.is_some_and(|t| t.elapsed() >= VOLUMES_EVERY) {
+        let had = self.set_plan.clone();
+        self.take_set_plan(ctx);
+        let new_plan = !matches!((&had, &self.set_plan), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
+        if new_plan || self.last_volumes.is_some_and(|t| t.elapsed() >= VOLUMES_EVERY) {
             self.last_volumes = Some(Instant::now());
             self.mark_new_volumes();
         }
@@ -819,12 +1045,23 @@ impl B0Component<B0Context> for VersioningComponent {
             return ComponentReport::default();
         }
         let mut enforcing = vec![CoreRule::V1];
+        let mut degraded = 0;
         if self.state.as_ref().is_some_and(|s| s.stop.is_some()) {
             enforcing.push(CoreRule::M);
         }
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.enforce_sets && s.sets.read().is_some())
+        {
+            // Tier 2 refuses the opens; a rename, link or symlink into a
+            // persistence location is not refused (D-A3r).
+            enforcing.extend([CoreRule::A1, CoreRule::A3, CoreRule::A6]);
+            degraded |= DegradedRow::A3RenameInto.mask();
+        }
         ComponentReport {
             enforcing,
-            degraded: 0,
+            degraded,
             failed: false,
         }
     }

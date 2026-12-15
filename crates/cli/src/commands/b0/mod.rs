@@ -32,6 +32,9 @@ pub mod pkgstale;
 pub mod rule_m;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod sets;
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+pub mod setview;
 #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
 pub mod sync;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]

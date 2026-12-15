@@ -1,0 +1,253 @@
+//! The object sets as tier 2 answers them (design 3.2 to 3.5): group B
+//! holds the opens of governed processes, and this view says which set an
+//! opened object belongs to and whether the open is refused.
+//!
+//! Membership is by object first: the members the set plan resolved are
+//! kept by `(dev, ino)`, so a hard link or a rename of a member keeps it in
+//! the set (M4). The path matcher and the subtree bits of the protected
+//! directories are an add-only second layer, which also covers names created
+//! after the plan was resolved. The refusal is the kernel's own decision
+//! table ([`set_rule`]), so both tiers answer alike.
+
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use prx_sd_realtime::selfprot::{set_op, set_rule};
+use prx_sd_trust::objsets::ObjectSets;
+use prx_sd_trust::setmap::KernelPlan;
+
+use super::versions;
+
+/// Pseudo filesystems: never marked for group B.
+const PSEUDO: [&str; 3] = ["/proc", "/sys", "/dev"];
+
+/// The set bits the decision table acts on (`user-files` and the other
+/// path sets are not refusal sets).
+const REFUSAL_SETS: u32 = {
+    use prx_sd_realtime::selfprot::set_bits as b;
+    b::CRED
+        | b::BACKUPS
+        | b::PERSIST
+        | b::SECTOOLS
+        | b::ANCHORS
+        | b::KCODE
+        | b::KCTL
+        | b::HOLDING
+        | b::INITCTL
+        | b::REPOMETA
+        | b::ANCHOR_UP
+        | b::PKGDB
+        | b::RAWDEV
+};
+
+/// The sets as group B sees them.
+pub struct SetsView {
+    /// Set bits of the resolved members, by `(dev, ino)`.
+    by_obj: HashMap<(u64, u64), u32>,
+    /// `protected_dir` subtree bits, by directory path.
+    dirs: Vec<(PathBuf, u32)>,
+    sets: ObjectSets,
+}
+
+impl SetsView {
+    /// The view of a resolved plan; members that are gone are left out.
+    pub fn build(plan: &KernelPlan, sets: ObjectSets) -> Self {
+        let mut by_obj = HashMap::new();
+        for (p, bits) in &plan.members {
+            if let Ok(md) = std::fs::symlink_metadata(p) {
+                *by_obj.entry((md.dev(), md.ino())).or_insert(0) |= *bits;
+            }
+        }
+        let dirs = plan
+            .dirs
+            .iter()
+            .filter(|(_, v)| v.subtree != 0)
+            .map(|(p, v)| (p.clone(), v.subtree))
+            .collect();
+        Self { by_obj, dirs, sets }
+    }
+
+    /// Refusal set bits of the object `(dev, ino)`, reached at `path` when
+    /// known.
+    pub fn bits(&self, dev: u64, ino: u64, path: Option<&Path>) -> u32 {
+        let mut bits = self.by_obj.get(&(dev, ino)).copied().unwrap_or(0);
+        if let Some(path) = path {
+            bits |= self.sets.sets_of(path).0;
+            for (d, sub) in &self.dirs {
+                if path.starts_with(d) && path != d.as_path() {
+                    bits |= *sub;
+                }
+            }
+        }
+        bits & REFUSAL_SETS
+    }
+
+    /// Objects kept by identity.
+    pub fn objects(&self) -> usize {
+        self.by_obj.len()
+    }
+
+    /// Protected directories with subtree bits.
+    pub const fn dirs(&self) -> usize {
+        self.dirs.len()
+    }
+}
+
+/// The rule (1 to 6 for A1 to A6) that refuses an open by a governed
+/// process of an object with set bits `bits`; 0 when the open is allowed.
+/// `pkgfile`: the opener is a package manager that opened an untrusted
+/// package file itself (its own database stays writable, X-12).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the kernel decision's subject facts, one each"
+)]
+pub const fn refusal(bits: u32, write: bool, pkgfile: bool, root: bool, blockdev: bool) -> u32 {
+    let op = if write { set_op::WRITE } else { set_op::READ };
+    set_rule(bits, op, false, pkgfile, root, blockdev)
+}
+
+/// The filesystems holding set objects, pseudo filesystems left out, in the
+/// order the plan names them.
+pub fn set_mounts(plan: &KernelPlan, mounts: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in plan.members.keys().chain(plan.dirs.keys()) {
+        if PSEUDO.iter().any(|x| p.starts_with(x)) {
+            continue;
+        }
+        if let Some(m) = versions::mount_of(p, mounts)
+            && !PSEUDO.iter().any(|x| m.starts_with(x))
+            && !out.contains(&m)
+        {
+            out.push(m);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use prx_sd_realtime::selfprot::set_bits as b;
+    use prx_sd_trust::pattern::Homes;
+    use prx_sd_trust::setmap::DirValue;
+
+    fn md(p: &Path) -> (u64, u64) {
+        let m = std::fs::symlink_metadata(p).unwrap();
+        (m.dev(), m.ino())
+    }
+
+    /// A member stays a member under another name (hard link, rename), and a
+    /// name the path matcher knows counts before any plan reload.
+    #[test]
+    fn membership_follows_the_object_and_the_path_only_adds() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home/alice");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let key = home.join(".ssh/id_ed25519");
+        std::fs::write(&key, b"k").unwrap();
+        let mut plan = KernelPlan::default();
+        plan.members.insert(key.clone(), b::CRED);
+        let homes = Homes {
+            homes: vec![home.to_string_lossy().into_owned()],
+        };
+        let view = SetsView::build(&plan, ObjectSets::compiled(&homes));
+        assert_eq!(view.objects(), 1);
+
+        let elsewhere = t.path().join("copy-name");
+        std::fs::hard_link(&key, &elsewhere).unwrap();
+        let (dev, ino) = md(&elsewhere);
+        assert_ne!(
+            view.bits(dev, ino, Some(&elsewhere)) & b::CRED,
+            0,
+            "the hard link is the member"
+        );
+
+        let fresh = home.join(".ssh/id_new");
+        std::fs::write(&fresh, b"n").unwrap();
+        let (dev, ino) = md(&fresh);
+        assert_ne!(
+            view.bits(dev, ino, Some(&fresh)) & b::CRED,
+            0,
+            "a key created after the plan is matched by its path"
+        );
+
+        let notes = home.join("notes.txt");
+        std::fs::write(&notes, b"p").unwrap();
+        let (dev, ino) = md(&notes);
+        assert_eq!(view.bits(dev, ino, Some(&notes)), 0, "user files are not a refusal set");
+    }
+
+    #[test]
+    fn protected_directories_cover_what_is_below_them() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("cron.d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plan = KernelPlan::default();
+        plan.dirs.insert(
+            dir.clone(),
+            DirValue {
+                subtree: b::PERSIST,
+                flags: 0,
+            },
+        );
+        let view = SetsView::build(&plan, ObjectSets::compiled(&Homes { homes: Vec::new() }));
+        assert_eq!(view.dirs(), 1);
+        assert_eq!(view.bits(1, 2, Some(&dir.join("job"))), b::PERSIST);
+        assert_eq!(
+            view.bits(1, 2, Some(&dir)),
+            0,
+            "the directory itself is not below itself"
+        );
+        assert_eq!(view.bits(1, 2, None), 0);
+    }
+
+    #[test]
+    fn refusals_follow_the_kernel_table() {
+        assert_eq!(
+            refusal(b::CRED, false, false, false, false),
+            1,
+            "credential stores: any open"
+        );
+        assert_eq!(
+            refusal(b::PERSIST, false, false, false, false),
+            0,
+            "persistence may be read"
+        );
+        assert_eq!(refusal(b::PERSIST, true, false, false, false), 3);
+        assert_eq!(refusal(b::SECTOOLS, true, false, false, false), 6);
+        assert_eq!(refusal(b::BACKUPS, true, false, false, false), 2);
+        assert_eq!(refusal(b::ANCHORS | b::PKGDB, true, false, false, false), 6);
+        assert_eq!(
+            refusal(b::ANCHORS | b::PKGDB, true, true, false, false),
+            0,
+            "a package manager with its own package file writes its database"
+        );
+        assert_eq!(
+            refusal(b::ANCHORS | b::PKGDB | b::REPOMETA, true, true, false, false),
+            6
+        );
+        assert_eq!(refusal(0, true, false, true, false), 0);
+    }
+
+    #[test]
+    fn set_filesystems_leave_pseudo_filesystems_out() {
+        let mut plan = KernelPlan::default();
+        plan.members.insert(PathBuf::from("/boot/grub/grub.cfg"), b::ANCHORS);
+        plan.members.insert(PathBuf::from("/etc/cron.d/job"), b::PERSIST);
+        plan.members.insert(PathBuf::from("/proc/sys/kernel/modprobe"), b::KCTL);
+        plan.members.insert(PathBuf::from("/home/a/.ssh/id_rsa"), b::CRED);
+        let mounts = vec![
+            PathBuf::from("/home"),
+            PathBuf::from("/boot"),
+            PathBuf::from("/proc"),
+            PathBuf::from("/"),
+        ];
+        assert_eq!(
+            set_mounts(&plan, &mounts),
+            vec![PathBuf::from("/boot"), PathBuf::from("/"), PathBuf::from("/home")]
+        );
+    }
+}
