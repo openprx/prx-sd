@@ -541,7 +541,7 @@ mem_ring = "mem_event"
 net_ring = "net_event"
 
 [structs]
-argv_scratch = ["char buf[2 * ARGV_MAX]", "struct argv_tok tok[TOKENS_MAX]", "__u64 comps[CHAIN_MAX]", "struct opnd_state op"]
+argv_scratch = ["char buf[2 * ARGV_MAX]", "struct argv_tok tok[TOKENS_MAX]", "__u64 comps[CHAIN_MAX]", "struct opnd_state op", "struct parse_ctx pc"]
 argv_tok = ["__u16 start", "__u16 len", "__u16 bstart", "__u16 eq", "__u64 hash", "__u64 base", "__u64 eqhash"]
 conn_key = ["__u32 client[4]", "__u32 server[4]", "__u32 client_port", "__u32 server_port", "__u32 family", "__u32 pad"]
 conn_val = ["__u64 tree_id", "__u64 ts_ns"]
@@ -568,6 +568,7 @@ net_cfg = ["__u32 generation", "__u32 flags", "__u32 proxy_ip4", "__u32 proxy_po
 net_event = ["__u64 ts_ns", "__u64 tree_id", "__u32 kind", "__u32 tgid", "__u32 uid", "__u32 tree_flags", "__u32 family", "__u32 proto", "__u32 port", "__u32 aux", "__u8 addr[16]", "struct obj_key obj"]
 obj_key = ["__u32 fs", "__u32 generation", "__u64 subvol", "__u64 ino"]
 opnd_state = ["__u32 clen", "__u32 count", "__u32 usable", "__u32 first", "__u32 second", "__u32 pad", "__u64 lit", "__u64 ch"]
+parse_ctx = ["__u32 g", "__u32 gfl", "__u32 i", "__u32 nt", "__u32 expect", "__u32 done", "__u32 fin", "__u32 outcome", "__u32 op_start", "__u32 op_len", "__u32 have_op", "__u32 norelease", "__u64 sub_hash"]
 open_intent_key = ["__u32 tgid", "__u32 pad", "struct obj_key obj"]
 opt_key = ["__u32 id", "__u32 pad", "__u64 hash"]
 proc_trust = ["__u64 tree_id", "__u32 flags", "__u32 root_ident_slot", "__u64 operand_chain[8]", "__u64 cwd_ino"]

@@ -1146,22 +1146,6 @@ static __always_inline __u32 read_argv(struct task_struct *p, struct argv_scratc
     return c.nt;
 }
 
-struct parse_ctx {
-    __u32 g;
-    __u32 gfl;
-    __u32 i;
-    __u32 nt;
-    __u32 expect;
-    __u32 done;
-    __u32 fin;
-    __u32 outcome;
-    __u32 op_start;
-    __u32 op_len;
-    __u32 have_op;
-    __u32 norelease;
-    __u64 sub_hash;
-};
-
 static __always_inline long parse_end(struct parse_ctx *c, __u32 outcome)
 {
     c->outcome = outcome;
@@ -1229,10 +1213,14 @@ static __always_inline bool java_source(struct argv_scratch *s, __u32 st, __u32 
 /* One argument; mirrors the loop body of prx_sd_trust::interp::GrammarTable::parse. */
 static long parse_step(__u64 index, void *data)
 {
-    struct parse_ctx *c = data;
+    (void)index;
+    (void)data;
     __u32 zero = 0;
     struct argv_scratch *s = bpf_map_lookup_elem(&argv_scratch, &zero);
-    if (!s || c->i >= c->nt)
+    if (!s)
+        return 1;
+    struct parse_ctx *c = &s->pc;
+    if (c->i >= c->nt)
         return 1;
     struct argv_tok *t = &s->tok[c->i & (TOKENS_MAX - 1)];
     c->i++;
@@ -1386,27 +1374,28 @@ static __always_inline void parse_argv(struct argv_scratch *s, __u32 nt, bool tr
         gfl = af;
         r->grammar = a;
     }
-    struct parse_ctx c = {};
-    c.g = g;
-    c.gfl = gfl;
-    c.i = i;
-    c.nt = nt;
-    bpf_loop(TOKENS_MAX, parse_step, &c, 0);
-    if (!c.fin) {
-        if (c.have_op) {
-            c.outcome = OUT_OPERAND;
+    struct parse_ctx *c = &s->pc;
+    __builtin_memset(c, 0, sizeof(*c));
+    c->g = g;
+    c->gfl = gfl;
+    c->i = i;
+    c->nt = nt;
+    bpf_loop(TOKENS_MAX, parse_step, NULL, 0);
+    if (!c->fin) {
+        if (c->have_op) {
+            c->outcome = OUT_OPERAND;
             if (trunc)
-                c.norelease = 1; /* the cut-off rest may name more code */
+                c->norelease = 1; /* the cut-off rest may name more code */
         } else {
             r->outcome = trunc ? OUT_TRUNCATED : OUT_NONE;
             return;
         }
     }
-    r->outcome = c.outcome;
-    r->op_start = c.op_start;
-    r->op_len = c.op_len;
-    r->sub_hash = c.sub_hash;
-    r->norelease = c.norelease;
+    r->outcome = c->outcome;
+    r->op_start = c->op_start;
+    r->op_len = c->op_len;
+    r->sub_hash = c->sub_hash;
+    r->norelease = c->norelease;
 }
 
 /*

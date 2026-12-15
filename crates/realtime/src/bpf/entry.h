@@ -201,11 +201,34 @@ struct opnd_state {
     __u64 ch;
 };
 
+/*
+ * The running state of the grammar parse (parse_step), in the map value for
+ * the same reason as opnd_state: its token index and its flags (an option
+ * expecting a value, "--" seen, an operand recorded) were exact constants on
+ * the stack, and their combinations multiplied at every argument.
+ */
+struct parse_ctx {
+    __u32 g;
+    __u32 gfl;
+    __u32 i;
+    __u32 nt;
+    __u32 expect;
+    __u32 done;
+    __u32 fin;
+    __u32 outcome;
+    __u32 op_start;
+    __u32 op_len;
+    __u32 have_op;
+    __u32 norelease;
+    __u64 sub_hash;
+};
+
 struct argv_scratch {
     char buf[2 * ARGV_MAX]; /* every index is masked with 2 * ARGV_MAX - 1 */
     struct argv_tok tok[TOKENS_MAX];
     __u64 comps[CHAIN_MAX]; /* operand components, first first */
     struct opnd_state op;
+    struct parse_ctx pc;
 };
 
 /* Per-CPU scratch for a name read from the kernel. */
